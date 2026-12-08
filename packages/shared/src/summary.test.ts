@@ -150,4 +150,73 @@ describe("B6 §6 deterministic document summary extraction (B12 N-01)", () => {
     const md = "  \n  前   の\t\t文\r\n  中   の文  \n\n\n  後   の文  ";
     expect(extractDocumentSummary(md)).toBe("前 の 文 中 の文 後 の文");
   });
+  it("excludes Type 6 HTML through the matching close across blank lines", () => {
+    expect(
+      extractDocumentSummary(
+        "<details>\n<summary>補足</summary>\n\n内部メモ\n\n</details>\n\n本文",
+      ),
+    ).toBe("本文");
+
+    expect(
+      extractDocumentSummary(
+        "<DIV>\n\n<div>\n\n内側\n\n</div>\n\n外側\n<!-- </div> -->\n\n続き\n\n</DIV>\n\n本文",
+      ),
+    ).toBe("本文");
+
+    expect(extractDocumentSummary("<div>\nテキスト\n\n段落")).toBe("段落");
+  });
+
+  it("skips HTML comments when looking for a closing emphasis delimiter", () => {
+    expect(extractDocumentSummary("**本文<!--注記**続き-->後文**")).toBe("本文後文");
+    expect(extractDocumentSummary("~~前文<!--注記~~\n\n続き-->後文~~")).toBe("前文後文");
+  });
+
+  it("preserves reference links and images whose labels are undefined", () => {
+    expect(extractDocumentSummary("確認項目：[担当][期限]")).toBe("確認項目：[担当][期限]");
+    expect(extractDocumentSummary("画像：![構成図][図版]")).toBe("画像：![構成図][図版]");
+  });
+
+  it("resolves forward references with normalized labels", () => {
+    expect(extractDocumentSummary("確認項目：[担当][期限]\n\n[期限]: https://example.com")).toBe(
+      "確認項目：担当",
+    );
+
+    const md = [
+      "[担当][  TEAM\t Owner  ] ![構成図][STRASSE] [同意][]",
+      "",
+      "> [team owner]: https://example.com/team",
+      "",
+      "[Straße]: https://example.com/image.png",
+      "[同意]: https://example.com/consent",
+    ].join("\n");
+
+    expect(extractDocumentSummary(md)).toBe("担当 構成図 同意");
+  });
+
+  it("does not register definitions inside code or HTML blocks", () => {
+    const md = [
+      "[担当][期限] ![構成図][図版]",
+      "",
+      "```md",
+      "[期限]: https://example.com",
+      "```",
+      "",
+      "<details>",
+      "",
+      "[図版]: https://example.com/image.png",
+      "",
+      "</details>",
+    ].join("\n");
+
+    expect(extractDocumentSummary(md)).toBe("[担当][期限] ![構成図][図版]");
+  });
+
+  it("accepts only integer maxCodePoints values from 1 through 240", () => {
+    expect(extractDocumentSummary("本文", 1)).toBe("…");
+    expect(extractDocumentSummary("あ".repeat(240), 240)).toBe("あ".repeat(240));
+
+    for (const limit of [-1, 0, 1.5, 241, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => extractDocumentSummary("本文", limit)).toThrow(RangeError);
+    }
+  });
 });

@@ -309,4 +309,48 @@ describe("history_eligible and ordered history fingerprint", () => {
     expect(calls[1]).toBe('\n["u1",1,"user",null,"h(3)"]');
     expect(fp).toBe(`h(${(calls[1] ?? "").length})`);
   });
+  it("B12 C-02: keeps base history and fingerprint stable after a late prior-turn reply", async () => {
+    const priorUser = msg({ id: "u1", turn_seq: 1, server_seq: 1 });
+    const onTimeReply = msg({
+      id: "a1",
+      turn_seq: 1,
+      server_seq: 2,
+      sender_type: "ai_member",
+      sender_member_id: "member-a",
+      delivery_status: "completed",
+      content_md: "境界確定前の応答",
+    });
+    const currentUser = msg({ id: "u2", turn_seq: 2, server_seq: 3 });
+    const before = [priorUser, onTimeReply, currentUser];
+    const cutoffServerSeq = computeHistoryCutoffServerSeq(before, currentUser.turn_seq);
+    expect(cutoffServerSeq).toBe(onTimeReply.server_seq);
+
+    const lateReply = msg({
+      id: "b1",
+      turn_seq: 1,
+      server_seq: 4,
+      sender_type: "ai_member",
+      sender_member_id: "member-b",
+      delivery_status: "completed",
+      content_md: "境界確定後の応答",
+    });
+    expect(isHistoryEligible(lateReply)).toBe(true);
+    expect(lateReply.server_seq).toBeGreaterThan(cutoffServerSeq);
+
+    const after = [...before, lateReply];
+    const baseBefore = selectBaseHistoryMessages(before, currentUser.turn_seq, cutoffServerSeq);
+    expect(baseBefore).toEqual([priorUser, onTimeReply]);
+    expect(selectBaseHistoryMessages(after, currentUser.turn_seq, cutoffServerSeq)).toEqual(
+      baseBefore,
+    );
+
+    const fingerprintBefore = await computeBaseHistoryFingerprint(
+      before,
+      currentUser.turn_seq,
+      cutoffServerSeq,
+    );
+    expect(await computeBaseHistoryFingerprint(after, currentUser.turn_seq, cutoffServerSeq)).toBe(
+      fingerprintBefore,
+    );
+  });
 });

@@ -95,13 +95,28 @@ function toDate(input: DateTimeInput): Date {
     }
     return new Date(input);
   }
-  const parsed = new Date(input);
-  if (!Number.isFinite(parsed.getTime())) {
+
+  const match =
+    /^(\d{4}-\d{2}-\d{2})(?:T((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d+))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.exec(
+      input,
+    );
+  if (match === null || match[0] !== input || match[1] === undefined) {
     throw new RangeError(`Invalid date string: ${input}`);
   }
-  return parsed;
-}
 
+  const [, datePart, timePart, fraction, offset] = match;
+  const midnight = new Date(`${datePart}T00:00:00.000Z`);
+  if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== datePart) {
+    throw new RangeError(`Invalid date string: ${input}`);
+  }
+
+  if (timePart === undefined) {
+    return midnight;
+  }
+
+  const milliseconds = (fraction ?? "").slice(0, 3).padEnd(3, "0");
+  return new Date(`${datePart}T${timePart}.${milliseconds}${offset}`);
+}
 /**
  * 時点を共通規約 §1 の UTC ISO 8601 表記 `YYYY-MM-DDTHH:mm:ss.SSSZ` に変換する。
  */

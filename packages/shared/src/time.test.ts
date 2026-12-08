@@ -64,6 +64,26 @@ describe("time utilities and P8 formatters", () => {
       expect(ScheduledDateSchema.safeParse("2026-13-01").success).toBe(false);
       expect(() => toUtcIsoString(Number.NaN)).toThrow(RangeError);
     });
+    it("requires a date-only string or a full date-time with an explicit offset", () => {
+      expect(resolveTokyoDate("2026-12-07T18:00:00Z")).toBe("2026-12-08");
+      expect(resolveTokyoDate("2026-12-07T18:00:00+09:00")).toBe("2026-12-07");
+      expect(resolveTokyoDate("2026-12-08")).toBe("2026-12-08");
+      expect(toUtcIsoString("2026-12-08")).toBe("2026-12-08T00:00:00.000Z");
+      expect(toUtcIsoString("2026-12-07T18:00:00.1234-05:00")).toBe("2026-12-07T23:00:00.123Z");
+
+      for (const input of [
+        "2026-12-07T18:00:00",
+        "2026-12-07 18:00:00Z",
+        "2026-12-07T18:00Z",
+        "2026-12-07T18:00:00+0900",
+        "2026-12-07T18:00:00+24:00",
+        "2026-12-08\n",
+        "2026-02-29",
+        "2026-02-29T18:00:00Z",
+      ]) {
+        expect(() => resolveTokyoDate(input)).toThrow(RangeError);
+      }
+    });
   });
 
   describe("P8 point-in-time formatters (5 formats)", () => {

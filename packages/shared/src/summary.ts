@@ -97,7 +97,16 @@ const INDENTED_CODE = /^(?: {4}|\t)/;
 const BLOCKQUOTE_LINE = /^ {0,3}> ?(.*)$/;
 const LIST_ITEM_START = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+|$)(.*)$/;
 const TASK_LIST_PREFIX = /^\[[ xX]\][ \t]+/;
-const LINK_REF_DEF = /^ {0,3}\[[^\]]+\]:[ \t]*\S/;
+const LINK_REF_DEF = /^ {0,3}\[((?:\\[\\[\]]|[^[\]])+)\]:[ \t]*\S/;
+
+function normalizeReferenceLabel(label: string): string {
+  const collapsed = label.trim().replace(/\s+/g, " ");
+  // Fold each code point independently so context-sensitive casing cannot
+  // change the lookup key. Dotless i has its own default case-folding key.
+  return Array.from(collapsed, (character) =>
+    character === "ı" ? character : character.toLowerCase().toUpperCase().toLowerCase(),
+  ).join("");
+}
 const TABLE_DELIMITER_ROW = /^ {0,3}\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)*\|?[ \t]*$/;
 const ASCII_PUNCTUATION = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
 
@@ -115,15 +124,27 @@ export function extractDocumentSummary(
   contentMd: string,
   maxCodePoints: number = DOCUMENT_SUMMARY_MAX_CODE_POINTS,
 ): string | null {
-  if (!Number.isInteger(maxCodePoints) || maxCodePoints < 1) {
-    throw new RangeError(`maxCodePoints must be an integer >= 1, got ${maxCodePoints}`);
+  if (
+    !Number.isInteger(maxCodePoints) ||
+    maxCodePoints < 1 ||
+    maxCodePoints > DOCUMENT_SUMMARY_MAX_CODE_POINTS
+  ) {
+    throw new RangeError(
+      `maxCodePoints must be an integer between 1 and ${DOCUMENT_SUMMARY_MAX_CODE_POINTS}, got ${maxCodePoints}`,
+    );
   }
 
   const normalizedLines = contentMd.replace(/\r\n?/g, "\n").split("\n");
-  const chunks: string[] = [];
-  extractBlocksToChunks(normalizedLines, chunks);
+  const rawChunks: string[] = [];
+  const referenceLabels = new Set<string>();
+  extractBlocksToChunks(normalizedLines, rawChunks, referenceLabels);
 
-  const normalized = chunks.join(" ").replace(/\s+/g, " ").trim();
+  const normalized = rawChunks
+    .map((chunk) => extractInlineText(chunk, referenceLabels))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+
   if (normalized.length === 0) {
     return null;
   }
@@ -260,7 +281,18 @@ function skipHtmlBlock(lines: string[], startIndex: number, htmlType: number): n
     return i;
   }
 
-  // Type 6 & 7: skip until blank line
+  if (htmlType === 6 && /^ {0,3}<[A-Za-z]/.test(firstLine)) {
+    const source = lines.slice(startIndex).join("\n");
+    const openingTag = parseHtmlConstruct(source, firstLine.indexOf("<"));
+    if (openingTag?.kind === "open") {
+      const closeEnd = findMatchingHtmlCloseEnd(source, openingTag.endIndex, openingTag.tagName);
+      if (closeEnd !== -1) {
+        return startIndex + source.slice(0, closeEnd).split("\n").length;
+      }
+    }
+  }
+
+  // Type 6 without a matching close and Type 7 end at a blank line.
   while (i < lines.length && !BLANK_LINE.test(lines[i] ?? "")) {
     i += 1;
   }
@@ -423,7 +455,11 @@ function isBlockInterrupt(line: string): boolean {
   return false;
 }
 
-function extractBlocksToChunks(lines: string[], chunks: string[]): void {
+function extractBlocksToChunks(
+  lines: string[],
+  rawChunks: string[],
+  referenceLabels: Set<string>,
+): void {
   let i = 0;
 
   while (i < lines.length) {
@@ -481,10 +517,15 @@ function extractBlocksToChunks(lines: string[], chunks: string[]): void {
       continue;
     }
 
-    // 7. Link reference definition (excluded)
-    if (LINK_REF_DEF.test(line)) {
-      i += 1;
-      continue;
+    // 7. Link reference definition (excluded from summary text)
+    const definition = LINK_REF_DEF.exec(line);
+    if (definition !== null) {
+      const label = normalizeReferenceLabel(definition[1] ?? "");
+      if (label.length > 0) {
+        referenceLabels.add(label);
+        i += 1;
+        continue;
+      }
     }
 
     // 8. Blockquote (recursively extract)
@@ -498,7 +539,7 @@ function extractBlocksToChunks(lines: string[], chunks: string[]): void {
         innerLines.push(bqMatch[1] ?? "");
         i += 1;
       }
-      extractBlocksToChunks(innerLines, chunks);
+      extractBlocksToChunks(innerLines, rawChunks, referenceLabels);
       continue;
     }
 
@@ -514,7 +555,7 @@ function extractBlocksToChunks(lines: string[], chunks: string[]): void {
       while (i < lines.length) {
         const nextLine = lines[i] ?? "";
         if (BLANK_LINE.test(nextLine)) {
-          // Include blank line only if followed by indented continuation
+          // Include blank line only if followed by indented continuation.
           let lookahead = i + 1;
           while (lookahead < lines.length && BLANK_LINE.test(lines[lookahead] ?? "")) {
             lookahead += 1;
@@ -542,22 +583,18 @@ function extractBlocksToChunks(lines: string[], chunks: string[]): void {
           break;
         }
 
-        // Lazy continuation line inside list item
         itemLines.push(nextLine.trimStart());
         i += 1;
       }
 
-      extractBlocksToChunks(itemLines, chunks);
+      extractBlocksToChunks(itemLines, rawChunks, referenceLabels);
       continue;
     }
 
-    // 10. GFM Table (extract each cell separately to guarantee space separation)
+    // 10. GFM table (keep cells separate for whitespace normalization)
     if (isTableStart(lines, i)) {
-      const headerCells = splitTableRow(line);
-      for (const cell of headerCells) {
-        pushInlineChunk(cell, chunks);
-      }
-      i += 2; // Skip header + delimiter row
+      rawChunks.push(...splitTableRow(line));
+      i += 2;
 
       while (i < lines.length) {
         const rowLine = lines[i] ?? "";
@@ -574,10 +611,7 @@ function extractBlocksToChunks(lines: string[], chunks: string[]): void {
           end = findInlineCommentContinuation(row, lines, i);
         }
 
-        const cells = splitTableRow(row);
-        for (const cell of cells) {
-          pushInlineChunk(cell, chunks);
-        }
+        rawChunks.push(...splitTableRow(row));
       }
       continue;
     }
@@ -610,7 +644,7 @@ function extractBlocksToChunks(lines: string[], chunks: string[]): void {
     }
 
     if (!isSetextHeading) {
-      pushInlineChunk(paraLines.join("\n"), chunks);
+      rawChunks.push(paraLines.join("\n"));
     }
   }
 }
@@ -650,13 +684,6 @@ function stripLeadingIndent(line: string, targetWidth: number): string {
     }
   }
   return line.slice(i);
-}
-
-function pushInlineChunk(rawInline: string, chunks: string[]): void {
-  const extracted = extractInlineText(rawInline).replace(/\s+/g, " ").trim();
-  if (extracted.length > 0) {
-    chunks.push(extracted);
-  }
 }
 
 function countRun(text: string, start: number, char: string): number {
@@ -898,6 +925,13 @@ function findClosingDelimiter(text: string, start: number, delimiter: string): n
       i = closeTicks !== -1 ? closeTicks + (runEnd - i) : runEnd;
       continue;
     }
+    if (text.startsWith("<!--", i)) {
+      const comment = parseHtmlConstruct(text, i);
+      if (comment !== null) {
+        i = comment.endIndex;
+        continue;
+      }
+    }
     if (text.startsWith(delimiter, i)) {
       const prev = text[i - 1];
       const next = text[i + len];
@@ -912,7 +946,7 @@ function findClosingDelimiter(text: string, start: number, delimiter: string): n
   return -1;
 }
 
-function extractInlineText(source: string): string {
+function extractInlineText(source: string, referenceLabels: ReadonlySet<string>): string {
   let out = "";
   let i = 0;
 
@@ -948,7 +982,7 @@ function extractInlineText(source: string): string {
       continue;
     }
 
-    // 3. Autolink or Inline HTML (autolink keeps URL/email; HTML tag & content between tags excluded)
+    // 3. Autolink or inline HTML
     if (ch === "<") {
       const autolink = parseAutolink(source, i);
       if (autolink !== null) {
@@ -969,22 +1003,31 @@ function extractInlineText(source: string): string {
       }
     }
 
-    // 4. Image ![alt](url) or ![alt][ref] -> keep alt text
-    if (ch === "!" && source[i + 1] === "[") {
-      const closeBracket = findMatchingBracket(source, i + 1);
+    // 4. Links and images
+    const isImage = ch === "!" && source[i + 1] === "[";
+    if (ch === "[" || isImage) {
+      const openBracket = isImage ? i + 1 : i;
+      const closeBracket = findMatchingBracket(source, openBracket);
       if (closeBracket !== -1) {
-        const altRaw = source.slice(i + 2, closeBracket);
-        if (source[closeBracket + 1] === "(") {
-          const closeParen = findLinkDestinationEnd(source, closeBracket + 1);
+        const label = source.slice(openBracket + 1, closeBracket);
+        const suffixStart = closeBracket + 1;
+        if (source[suffixStart] === "(") {
+          const closeParen = findLinkDestinationEnd(source, suffixStart);
           if (closeParen !== -1) {
-            out += extractInlineText(altRaw);
+            out += extractInlineText(label, referenceLabels);
             i = closeParen + 1;
             continue;
           }
-        } else if (source[closeBracket + 1] === "[") {
-          const refClose = findMatchingBracket(source, closeBracket + 1);
+        } else if (source[suffixStart] === "[") {
+          const refClose = findMatchingBracket(source, suffixStart);
           if (refClose !== -1) {
-            out += extractInlineText(altRaw);
+            const reference = source.slice(suffixStart + 1, refClose);
+            const referenceLabel = normalizeReferenceLabel(reference || label);
+            if (referenceLabels.has(referenceLabel)) {
+              out += extractInlineText(label, referenceLabels);
+            } else {
+              out += source.slice(i, refClose + 1);
+            }
             i = refClose + 1;
             continue;
           }
@@ -992,30 +1035,7 @@ function extractInlineText(source: string): string {
       }
     }
 
-    // 5. Link [label](url) or [label][ref] -> keep label text
-    if (ch === "[") {
-      const closeBracket = findMatchingBracket(source, i);
-      if (closeBracket !== -1) {
-        const labelRaw = source.slice(i + 1, closeBracket);
-        if (source[closeBracket + 1] === "(") {
-          const closeParen = findLinkDestinationEnd(source, closeBracket + 1);
-          if (closeParen !== -1) {
-            out += extractInlineText(labelRaw);
-            i = closeParen + 1;
-            continue;
-          }
-        } else if (source[closeBracket + 1] === "[") {
-          const refClose = findMatchingBracket(source, closeBracket + 1);
-          if (refClose !== -1) {
-            out += extractInlineText(labelRaw);
-            i = refClose + 1;
-            continue;
-          }
-        }
-      }
-    }
-
-    // 6. Emphasis / Strong / Strikethrough delimiters
+    // 5. Emphasis / strong / strikethrough
     if (ch === "*" || ch === "_" || ch === "~") {
       const tripleDelim = source.slice(i, i + 3);
       const doubleDelim = source.slice(i, i + 2);
@@ -1038,7 +1058,7 @@ function extractInlineText(source: string): string {
         if (validStart) {
           const closeIdx = findClosingDelimiter(source, i + delimiter.length, delimiter);
           if (closeIdx !== -1) {
-            out += extractInlineText(source.slice(i + delimiter.length, closeIdx));
+            out += extractInlineText(source.slice(i + delimiter.length, closeIdx), referenceLabels);
             i = closeIdx + delimiter.length;
             continue;
           }
@@ -1046,7 +1066,6 @@ function extractInlineText(source: string): string {
       }
     }
 
-    // 7. Regular text character
     out += ch;
     i += 1;
   }
