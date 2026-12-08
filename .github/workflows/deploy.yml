@@ -1,0 +1,56 @@
+name: Deploy Production
+
+# 手動トリガー + GitHub Environment (production) の承認を挟む本番デプロイ雛形。
+# D1 バインディング実 ID・公開ドメイン設定は T-32 で整備し、
+# 公開前受入ゲート（T-30 / T-31）および人間承認を経てから本番配備を実行する。
+on:
+  workflow_dispatch:
+    inputs:
+      release_note:
+        description: "対象版・確認メモ（D1 マイグレーション有無など）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Worker to Production
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify before deploy
+        run: |
+          pnpm lint
+          pnpm typecheck
+          pnpm test
+          pnpm build
+
+      - name: Deploy Worker (prod)
+        working-directory: apps/worker
+        env:
+          # 秘密値は GitHub Environment (production) の Secrets に最小権限で設定すること。
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm exec wrangler deploy --env prod

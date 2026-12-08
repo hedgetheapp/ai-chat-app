@@ -1,0 +1,22 @@
+{
+  "name": "@ai-chat-app/worker",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "wrangler deploy --env staging --dry-run --outdir dist"
+  },
+  "dependencies": {
+    "@ai-chat-app/shared": "workspace:*",
+    "hono": "5.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261207.1",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2",
+    "wrangler": "4.171.1"
+  }
+}
