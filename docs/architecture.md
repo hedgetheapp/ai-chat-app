@@ -347,6 +347,7 @@ UI では、**人の対応なしに進む状態は静かに表示し、人が対
 4. **接続能力差の表現**：`ai_providers` に接続ごとの能力フラグ（`supports_model_selection`, `supports_effort_selection`, `supports_custom_prompt`, `supports_usage_reporting`, `supports_server_session`, `supports_file_injection`, `supports_streaming`, `observed_model_only`）を保持し、UI の入力欄制御と Runner の引数生成の単一正本とする。
 5. **D1 確定会話正本と継続セッションの補助状態化**：①アプリ内の会話（`conversations` と確定済み `messages`）を唯一の正本とする。②AI 実行側のセッションは**再利用可能な補助状態**として、独立したテーブル `ai_execution_sessions` に格納する。`ai_execution_sessions` には、順序付き履歴指紋（`synced_history_fingerprint`）、参考用の反映済み確定境界（`synced_through_turn_seq` / `synced_through_server_seq`）、汚染状態（`continuity_state`）、実行中ロック（`in_flight_job_id` / `in_flight_generation`）、設定指紋（`effective_config_hash`）、実行環境識別子（`runtime_env_id`）を保持し、結果確定と同一の D1 バッチで更新する。取得できない項目（Muse の使用量・実モデルなど）は、すべて `NULL` を許容する。
 6. **清志のタスクシュート保護不変条件**：`tasks.owner_type = 'user'` の行の作成および並び替えは、清志の直接操作、または清志が確認したタスク整理の反映によってのみ行う。AI の承認待ち（`approval_requests` / `ai_jobs.status = 'waiting_approval'`）から自動挿入する経路は設けない。
+7. **マイグレーションの分離と採番**：初回マイグレーション `0001_phase1_initial.sql` は、確定済みの Phase 1 の16テーブルと16明示インデックスのみを含む。`audit_logs` は含め、`runner_heartbeats`、`memories_and_rules`、Phase 2 以降のテーブルは含めない。確定済み差分は連番の後続マイグレーションで追加し、適用済みファイルは改名・改変・再採番しない。採番は DB ごとに独立とする。
 
 ### 3.2 エンティティ関連図（ER 概要）
 
@@ -442,6 +443,7 @@ CREATE TABLE ai_members (
   id TEXT PRIMARY KEY,                      -- UUIDv7（モデル入替しても不変）
   name TEXT NOT NULL,                       -- 呼び名（例: ネオン、カーボン、たわし）
   role_title TEXT NOT NULL DEFAULT '',      -- 肩書きメモ（例: オーケストレーター）
+  icon_preset_id TEXT,                      -- Phase 1 はプリセット識別子のみを保持する。未設定は NULL（頭文字アイコン表示）。
   provider_id TEXT NOT NULL REFERENCES ai_providers(id),
   default_model TEXT,                       -- 接続非対応時は NULL
   default_effort TEXT,                      -- 接続非対応時は NULL
@@ -671,6 +673,26 @@ CREATE INDEX idx_tasks_user_date ON tasks(owner_type, scheduled_date, sort_order
 CREATE INDEX idx_tasks_project ON tasks(project_id, status, updated_at DESC);
 
 -- ============================================================
+-- D-1: タスク整理
+-- 以下の2テーブルは初回マイグレーションには含めず、後続マイグレーション 0002_task_organization.sql で作成する。
+-- ============================================================
+CREATE TABLE task_list_versions (
+  owner_type TEXT,
+  scheduled_date TEXT,
+  version INTEGER,
+  PRIMARY KEY (owner_type, scheduled_date)
+);
+
+CREATE TABLE task_organization_applied_items (
+  proposal_message_id TEXT,
+  item_key TEXT,
+  operation_id TEXT,
+  result_json TEXT,
+  applied_at TEXT,
+  PRIMARY KEY (proposal_message_id, item_key)
+);
+
+-- ============================================================
 -- 6. ドキュメント／ノート & タスク双方向リンク（Phase 1〜、R2 は Phase 2〜）
 -- ============================================================
 CREATE TABLE documents (
@@ -686,7 +708,9 @@ CREATE TABLE documents (
   author_effort_snapshot TEXT,
   doc_status TEXT NOT NULL DEFAULT 'draft', -- canonical（清志承認済み正本）| draft | proposal | minutes | archived
   base_document_id TEXT REFERENCES documents(id), -- AI による正本への改訂案の元ドキュメント
-  is_pinned_context INTEGER NOT NULL DEFAULT 1, -- プロジェクトメンバー AI の自動参照対象（※安全既定値 0 への変更は機能別設計で確定）
+  base_document_revision INTEGER,           -- AI 改訂案の起案時に読んだ元正本の revision（NULL 可）。承認時に現行の元正本の revision と照合する。
+  -- 初回マイグレーションから DEFAULT 0 とし、既存行の初期化規則は置かない。新規作成時はアプリからも 0 を明示する。
+  is_pinned_context INTEGER NOT NULL DEFAULT 0, -- プロジェクトメンバー AI の自動参照対象
   revision INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -778,6 +802,8 @@ CREATE TABLE approval_requests (
   updated_at TEXT NOT NULL
 );
 
+注記（D-5b、2026-12-07 本人決定）：承認機能の本格導入に先行し、Phase 1 から既存の承認経路の記録構造に承認時刻と承認メッセージへの参照を残す。過去分の欠損は許容しない。`approval_requests` は Phase 2〜3 で導入し、Phase 1 には前倒ししない。
+
 CREATE TABLE routines (
   id TEXT PRIMARY KEY,                      -- Phase 3（定期実行定義）
   project_id TEXT REFERENCES projects(id),
@@ -801,6 +827,11 @@ CREATE TABLE fcm_devices (
   created_at TEXT NOT NULL
 );
 
+-- ============================================================
+-- D-3: runner_heartbeats
+-- 初回マイグレーションには含めず、後続マイグレーション 0004_runner_heartbeats.sql で作成する。
+-- アイドル時の定期報告と UI のオンライン判定までを Phase 1 の受入条件とする。
+-- ============================================================
 CREATE TABLE runner_heartbeats (
   runner_id TEXT PRIMARY KEY,
   host_label TEXT NOT NULL,
@@ -828,7 +859,7 @@ CREATE INDEX idx_audit_logs_time ON audit_logs(created_at DESC);
 ### 3.5 AI による「タスク羅列 → 整理 → 今日のタスクシュート反映」のデータフロー（Phase 1）
 1. 清志がメイン会話またはプロジェクト会話でタスクを羅列し、「タスク整理して」と投稿すると、`messages` と `ai_jobs (job_type='task_organize')` が原子的に作成される。
 2. AI メンバーは、対象プロジェクトおよび指定日の既存 `tasks`（`owner_type='user'`）を読み込み、構造化 JSON（`add_user_tasks` / `reorder_user_tasks` / `delegate_ai_tasks` / `link_documents`）を応答メッセージ（`messages.structured_actions_json`）として返す。
-3. UI はチャット内に**整理案カード**を表示する。清志が「今日のタスク一覧へ反映（一括／項目選択）」を押すか、即時反映を明示的に指示すると、`POST /api/v1/tasks/apply-organization` を実行し、`tasks` テーブルと `task_document_links` に書き込む。この API は `operation_id` によって冪等性を確保する。保存済み提案 ID や一覧版の競合検査など、API 契約の詳細は機能別設計に記載する。
+3. UI はチャット内に**整理案カード**を表示する。清志が「今日のタスク一覧へ反映（一括／項目選択）」を押すか、即時反映を明示的に指示すると、`POST /api/v1/tasks/apply-organization` を実行し、`tasks` テーブルと `task_document_links` に書き込む。書き込み先の記述は、`ai_jobs` の状態更新、`task_list_versions`、`task_organization_applied_items`、`operations` を含む機能別設計 B2 §5 の列挙で読み替える。この API は `operation_id` によって冪等性を確保する。保存済み提案 ID や一覧版の競合検査など、API 契約の詳細は機能別設計に記載する。
 4. 清志が明示的に指示していない AI の処理で承認待ちのもの（`approval_requests` や `ai_jobs.status='waiting_approval'`）は、別テーブル・別ビューに留まり、清志の `tasks (owner_type='user')` には一切書き込まれない。
 
 ---
@@ -941,7 +972,7 @@ Phase 1 で保存・表示を保証するのは、完成本文と、正常な手
   - 単一利用者認可ミドルウェアの仕様で、別アカウントの拒否を定める。この認可境界は、Phase 4 の認証主体の対応付けおよびデータ移行とは区別する。
   - 無料枠の予算管理として、D1 の実行計画を計測し、未認証の失敗を記録しないよう監査ログの記録対象を絞り込む。
   - 時刻形式の統一、`scheduled_date` のタイムゾーンと日付切替規則、`sort_order` のタイブレークと再採番条件を定める。
-  - 接続能力表の生成元を一元化し、観測モデルと指定値を区別する。`is_pinned_context` の既定値を定める。検討対象の既定値は `0` とする。
+  - 接続能力表の生成元を一元化し、観測モデルと指定値を区別する。`is_pinned_context` の既定値は機能別設計 B6 で `0` と確定し、本書 §3.4 に反映済みである。
   - 初回 DDL では Phase 1 対象テーブルのみを作成し、Phase 2 以降のテーブルはマイグレーションを分離する。
 - **工程(5) 運用・見張り詳細設計／runbook**
   - 移設対象と VM 交換をまたいで保持する状態を分離し、見張りロック解放後の起動予約を定める。永続領域の実在と 4 接続の移設条件を確認し、Runner の移設可否と 4 経路それぞれの利用可否を分けて検証する。
