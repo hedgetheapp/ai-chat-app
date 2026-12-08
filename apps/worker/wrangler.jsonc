@@ -3,23 +3,52 @@
   "name": "ai-chat-app-worker",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "preview_urls": false,
+  // 10 回 / 60 秒は B7 §10 で本人が確定するまでの仮置き値。
+  // namespace_id は環境ごとに分ける（同一 ID だと環境をまたいでカウンタを共有するため）。
+  "ratelimits": [
+    {
+      "name": "SIGNIN_RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": { "limit": 10, "period": 60 }
+    }
+  ],
   // D1 バインディング（APP_DB / AUTH_DB）の実 ID は T-32 で設定する。
+  // d1_databases の各要素は binding、database_name、database_id を持つ。
+  // APP_DB の migrations_dir は ../../migrations/app、
+  // AUTH_DB の migrations_dir は ../../migrations/auth。
   // 実在しないプレースホルダ ID や秘密値はここに記載しない。
   // Durable Object（RunnerHub）のバインディングは T-33 で追加する。
   "env": {
     "staging": {
       "name": "ai-chat-app-worker-staging",
       "workers_dev": true,
-      "preview_urls": false
-      // D1 バインディング（APP_DB / AUTH_DB）の実 ID は T-32 で設定する。
+      "preview_urls": false,
+      // 10 回 / 60 秒は B7 §10 で本人が確定するまでの仮置き値。
+      "ratelimits": [
+        {
+          "name": "SIGNIN_RATE_LIMITER",
+          "namespace_id": "1002",
+          "simple": { "limit": 10, "period": 60 }
+        }
+      ]
+      // この環境の PUBLIC_ORIGIN と D1 バインディングの実 ID は T-32 で設定する。
     },
     "prod": {
       "name": "ai-chat-app-worker-prod",
       "workers_dev": false,
-      "preview_urls": false
-      // D1 バインディング（APP_DB / AUTH_DB）の実 ID および公開ドメイン routes は T-32 で設定する。
+      "preview_urls": false,
+      // 10 回 / 60 秒は B7 §10 で本人が確定するまでの仮置き値。
+      "ratelimits": [
+        {
+          "name": "SIGNIN_RATE_LIMITER",
+          "namespace_id": "1003",
+          "simple": { "limit": 10, "period": 60 }
+        }
+      ]
+      // この環境の PUBLIC_ORIGIN、D1 バインディングの実 ID、公開ドメイン routes は T-32 で設定する。
     }
   }
 }

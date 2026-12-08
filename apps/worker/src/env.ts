@@ -1,0 +1,43 @@
+export type WorkerEnv = {
+  AUTH_DB: D1Database;
+  APP_DB: D1Database;
+  PUBLIC_ORIGIN: string;
+  BETTER_AUTH_SECRET: string;
+  RUNNER_AUTH_TOKEN: string;
+  RUNNER_AUTH_TOKEN_NEXT?: string;
+  SIGNIN_RATE_LIMITER?: {
+    limit(input: { key: string }): Promise<{ success: boolean }>;
+  };
+  SIGNIN_RATE_LIMIT_MAX?: string | number;
+  SIGNIN_RATE_LIMIT_WINDOW_SEC?: string | number;
+};
+
+export type PublicOrigin = {
+  origin: string;
+  host: string;
+};
+
+export type AppEnv = {
+  Bindings: WorkerEnv;
+  Variables: {
+    publicOrigin: PublicOrigin;
+    appUserId: string;
+  };
+};
+
+export function resolvePublicOrigin(value: unknown): PublicOrigin | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  try {
+    const url = new URL(value);
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.origin !== value) {
+      return null;
+    }
+
+    return { origin: url.origin, host: url.host };
+  } catch {
+    return null;
+  }
+}
