@@ -178,6 +178,8 @@ describe("ブートストラップと復旧の通し", () => {
     async () => {
       await copyFile(bootstrapRecordPath, recordPath);
       const deps = makeDeps(harness, recordPath);
+      // 前提はこのテスト自身で確立する: 現在のパスワードを newPassword にそろえてから検証する。
+      await resetAdminPassword(deps, { password: newPassword });
       const previousLogin = await signIn(harness, email, newPassword);
       expect(previousLogin.status).toBe(200);
       const previousCookie = requireSessionCookie(previousLogin.cookie);
