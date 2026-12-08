@@ -1,0 +1,617 @@
+import {
+  computeHistoryFingerprint,
+  defaultWebCryptoSha256Hex,
+  type HistoryMessage,
+} from "@ai-chat-app/shared";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { createAuth } from "../src/auth";
+import { createApp } from "../src/index";
+import { getJob, type JobRow } from "../src/jobs/shared";
+import { newId } from "../src/settings/members";
+import { createHarness, type Harness, PUBLIC_ORIGIN, RUNNER_AUTH_TOKEN } from "./harness";
+
+const initial = Date.parse("2026-01-01T00:00:00.000Z");
+const hookTimeout = 120_000;
+const testTimeout = 60_000;
+
+type Fixture = { provider: string; conversation: string; members: [string, string] };
+
+type Claim = {
+  job: JobRow;
+  lease_token: string;
+  attempt_generation: number;
+  lease_expires_at: string;
+  session_plan: {
+    mode: string;
+    provider_session_id: string | null;
+    execution_session_id: string | null;
+  };
+  confirmed_history: Omit<HistoryMessage, "delivery_status">[];
+};
+
+function ownership(claim: Claim) {
+  return { lease_token: claim.lease_token, attempt_generation: claim.attempt_generation };
+}
+
+describe("T-09 B1 Runner API", () => {
+  let harness: Harness;
+  let app: ReturnType<typeof createApp>;
+  let cookie: string;
+  let clock = initial;
+
+  const iso = () => new Date(clock).toISOString();
+  const id = () => newId(clock);
+
+  beforeAll(async () => {
+    harness = await createHarness();
+    app = createApp({ now: () => clock });
+    const email = "b1-runner-owner@example.com";
+    const password = "runner-test-password-1234";
+    const auth = createAuth(harness.env, { allowSignUp: true });
+    const { user } = await auth.api.signUpEmail({ body: { email, password, name: "Owner" } });
+    await harness.appDb
+      .prepare(
+        `INSERT INTO app_users (id, auth_subject_id, display_name, created_at, updated_at)
+       VALUES (?, ?, 'Owner', ?, ?)`,
+      )
+      .bind(id(), user.id, iso(), iso())
+      .run();
+
+    const response = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/auth/sign-in/email`, {
+      method: "POST",
+      headers: { Origin: PUBLIC_ORIGIN, "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password }),
+    });
+    expect(response.status).toBe(200);
+    const session = response.headers
+      .getSetCookie()
+      .find((value) => value.startsWith("__Secure-better-auth.session_token="));
+    if (!session) throw new Error("Missing Better Auth session cookie");
+    cookie = session.split(";", 1).join("");
+  }, hookTimeout);
+
+  afterAll(async () => {
+    await harness?.dispose();
+  }, hookTimeout);
+
+  beforeEach(() => {
+    clock = initial;
+  });
+
+  function post(path: string, body: object, runner: boolean) {
+    return app.request(
+      `${PUBLIC_ORIGIN}${path}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(runner
+            ? { Authorization: `Bearer ${RUNNER_AUTH_TOKEN}` }
+            : { Cookie: cookie, Origin: PUBLIC_ORIGIN }),
+        },
+        body: JSON.stringify(body),
+      },
+      harness.env,
+    );
+  }
+
+  async function expectJson(response: Response, status: number, body: object) {
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual(body);
+  }
+
+  async function seed(): Promise<Fixture> {
+    const provider = id();
+    const conversation = id();
+    const members: Fixture["members"] = [id(), id()];
+    const db = harness.appDb;
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO ai_providers (
+           id, provider_key, display_name, adapter_type, supports_server_session, created_at, updated_at
+         ) VALUES (?, ?, 'Codex', 'codex_exec', 1, ?, ?)`,
+        )
+        .bind(provider, `runner-${provider}`, iso(), iso()),
+      ...members.map((member) =>
+        db
+          .prepare(
+            `INSERT INTO ai_members (id, name, provider_id, created_at, updated_at)
+         VALUES (?, 'Member', ?, ?, ?)`,
+          )
+          .bind(member, provider, iso(), iso()),
+      ),
+      db
+        .prepare(
+          `INSERT INTO conversations (id, scope_type, created_at, updated_at) VALUES (?, 'main', ?, ?)`,
+        )
+        .bind(conversation, iso(), iso()),
+    ]);
+    return { provider, conversation, members };
+  }
+
+  async function accept(fixture: Fixture, member = fixture.members[0]) {
+    const messageId = id();
+    const response = await post(
+      `/api/v1/conversations/${fixture.conversation}/messages`,
+      {
+        message_id: messageId,
+        content_md: `投稿 ${messageId}`,
+        recipients: [{ member_id: member }],
+      },
+      false,
+    );
+    expect(response.status).toBe(200);
+    const ack = (await response.json()) as { job_ids: string[] };
+    const jobId = ack.job_ids[0];
+    if (!jobId) throw new Error("Missing job ID");
+    return { jobId, messageId };
+  }
+
+  async function addSameTurnJob(source: string, member: string, createdOffset: number) {
+    const jobId = id();
+    await harness.appDb
+      .prepare(
+        `INSERT INTO ai_jobs (
+         id, message_id, conversation_id, turn_group_id, turn_seq, target_member_id,
+         provider_id, effective_config_hash, job_type, created_at, updated_at
+       )
+       SELECT ?, message_id, conversation_id, turn_group_id, turn_seq, ?, provider_id,
+              effective_config_hash, job_type, ?, ?
+       FROM ai_jobs WHERE id = ?`,
+      )
+      .bind(jobId, member, new Date(clock + createdOffset).toISOString(), iso(), source)
+      .run();
+    return jobId;
+  }
+
+  function claim(fixture: Fixture) {
+    return post(
+      "/api/v1/runner/jobs/claim",
+      {
+        runner_id: "runner-test",
+        runtime_env_id: "vm-a",
+        eligible_provider_ids: [fixture.provider],
+      },
+      true,
+    );
+  }
+
+  async function take(fixture: Fixture, expectedJob: string): Promise<Claim> {
+    const response = await claim(fixture);
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as Claim;
+    expect(result.job.id).toBe(expectedJob);
+    return result;
+  }
+
+  function report(claim: Claim, endpoint: string, body: object = {}) {
+    return post(
+      `/api/v1/runner/jobs/${claim.job.id}/${endpoint}`,
+      {
+        ...ownership(claim),
+        ...body,
+      },
+      true,
+    );
+  }
+
+  async function completion(claim: Claim, content_md = "確定応答") {
+    const session_outcome = {
+      mode: claim.session_plan.mode,
+      provider_session_id: claim.session_plan.provider_session_id ?? "provider-session",
+      actual_model: null,
+      usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+    };
+    const payload_hash = await defaultWebCryptoSha256Hex(
+      JSON.stringify({ content_md, session_outcome }),
+    );
+    return {
+      result_id: `${claim.job.id}:${claim.attempt_generation}`,
+      payload_hash,
+      session_outcome,
+      payload: { content_md },
+      runtime_env_id: "vm-a",
+    };
+  }
+
+  function cancel(jobId: string) {
+    return post(`/api/v1/jobs/${jobId}/cancel`, {}, false);
+  }
+
+  async function history(fixture: Fixture) {
+    const { results } = await harness.appDb
+      .prepare(
+        `SELECT id, turn_seq, server_seq, sender_type, sender_member_id, delivery_status, content_md
+       FROM messages WHERE conversation_id = ? ORDER BY turn_seq, server_seq`,
+      )
+      .bind(fixture.conversation)
+      .all<HistoryMessage>();
+    return results;
+  }
+
+  async function session(sessionId: string | null) {
+    if (sessionId === null) throw new Error("Missing execution session ID");
+    return harness.appDb
+      .prepare("SELECT * FROM ai_execution_sessions WHERE id = ?")
+      .bind(sessionId)
+      .first();
+  }
+
+  async function state(fixture: Fixture) {
+    const [conversation, messages, sessions, jobs] = await Promise.all([
+      harness.appDb
+        .prepare("SELECT * FROM conversations WHERE id = ?")
+        .bind(fixture.conversation)
+        .first(),
+      history(fixture),
+      harness.appDb
+        .prepare("SELECT * FROM ai_execution_sessions WHERE conversation_id = ? ORDER BY id")
+        .bind(fixture.conversation)
+        .all(),
+      harness.appDb
+        .prepare("SELECT * FROM ai_jobs WHERE conversation_id = ? ORDER BY id")
+        .bind(fixture.conversation)
+        .all(),
+    ]);
+    return { conversation, messages, sessions: sessions.results, jobs: jobs.results };
+  }
+
+  test(
+    "受付から確定まで進み、先行ターンの確定後に履歴を固定して継続を再利用する",
+    async () => {
+      const fixture = await seed();
+      const first = await accept(fixture);
+      const second = await accept(fixture);
+      const firstClaim = await take(fixture, first.jobId);
+      expect(firstClaim.session_plan.mode).toBe("fresh_initial");
+      expect((await claim(fixture)).status).toBe(204);
+
+      const body = await completion(firstClaim);
+      const response = await report(firstClaim, "complete", body);
+      const ack = { result_id: body.result_id, server_seq: 3, committed: true };
+      await expectJson(response, 200, ack);
+
+      const saved = await state(fixture);
+      const preceding = saved.messages.filter((message) => message.turn_seq === 1);
+      const fingerprint = await computeHistoryFingerprint(preceding);
+      expect(saved.conversation).toMatchObject({ last_server_seq: 3 });
+      expect(saved.messages).toHaveLength(3);
+      expect(preceding[1]).toMatchObject({
+        content_md: body.payload.content_md,
+        delivery_status: "completed",
+        server_seq: 3,
+      });
+      const firstJob = await getJob(harness.appDb, first.jobId);
+      expect(firstJob).toMatchObject({
+        status: "completed",
+        result_id: body.result_id,
+        result_message_id: preceding[1]?.id,
+        usage_total_tokens: 5,
+        actual_sec: null,
+      });
+      expect(saved.sessions).toHaveLength(1);
+      expect(saved.sessions[0]).toMatchObject({
+        continuity_state: "clean",
+        synced_history_fingerprint: fingerprint,
+        synced_through_server_seq: 3,
+        committed_turn_count: 1,
+      });
+
+      await expectJson(await report(firstClaim, "complete", body), 200, ack);
+      expect(await state(fixture)).toEqual(saved);
+
+      const next = await take(fixture, second.jobId);
+      expect(next.job).toMatchObject({
+        history_cutoff_turn_seq: 2,
+        history_cutoff_server_seq: 3,
+        base_history_fingerprint: fingerprint,
+      });
+      expect(next.confirmed_history.map((message) => message.id)).toEqual([
+        first.messageId,
+        preceding[1]?.id,
+        second.messageId,
+      ]);
+      expect(next.session_plan).toEqual({
+        mode: "reuse_provider_session",
+        provider_session_id: "provider-session",
+        execution_session_id: firstJob?.execution_session_id,
+      });
+      expect(await session(next.session_plan.execution_session_id)).toMatchObject({
+        in_flight_job_id: second.jobId,
+        in_flight_generation: 1,
+      });
+
+      expect((await report(next, "complete", await completion(next))).status).toBe(200);
+      const third = await accept(fixture);
+      await harness.appDb
+        .prepare("UPDATE ai_jobs SET effective_config_hash = ? WHERE id = ?")
+        .bind("changed-config", third.jobId)
+        .run();
+      expect((await take(fixture, third.jobId)).session_plan.mode).toBe("fresh_with_history");
+    },
+    testTimeout,
+  );
+
+  test(
+    "同一ターンの同一メンバーを直列化し、別メンバーを並列実行する",
+    async () => {
+      const fixture = await seed();
+      const first = await accept(fixture);
+      const duplicate = await addSameTurnJob(first.jobId, fixture.members[0], 1);
+      const other = await addSameTurnJob(first.jobId, fixture.members[1], 2);
+      const a = await take(fixture, first.jobId);
+      const b = await take(fixture, other);
+      expect((await claim(fixture)).status).toBe(204);
+      expect((await getJob(harness.appDb, duplicate))?.status).toBe("queued");
+      expect((await report(a, "complete", await completion(a))).status).toBe(200);
+      expect((await report(b, "complete", await completion(b))).status).toBe(200);
+      await expectJson(await cancel(duplicate), 200, { status: "cancelled" });
+
+      // A のセッションは、後から確定した B の応答を採録していない。
+      const next = await accept(fixture);
+      const nextClaim = await take(fixture, next.jobId);
+      const firstSession = await session(
+        (await getJob(harness.appDb, first.jobId))?.execution_session_id ?? null,
+      );
+      expect(nextClaim.session_plan.mode).toBe("fresh_with_history");
+      expect(nextClaim.job.base_history_fingerprint).not.toEqual(
+        firstSession?.synced_history_fingerprint,
+      );
+      expect(nextClaim.confirmed_history.map((message) => message.sender_member_id)).toContain(
+        fixture.members[1],
+      );
+    },
+    testTimeout,
+  );
+
+  test(
+    "期限切れの再 claim は履歴を維持し、旧セッションを無効化する",
+    async () => {
+      const fixture = await seed();
+      const first = await take(fixture, (await accept(fixture)).jobId);
+      expect((await report(first, "complete", await completion(first))).status).toBe(200);
+      const next = await take(fixture, (await accept(fixture)).jobId);
+      expect(next.session_plan.mode).toBe("reuse_provider_session");
+
+      clock += 60_000;
+      const reclaimed = await take(fixture, next.job.id);
+      expect(reclaimed.attempt_generation).toBe(next.attempt_generation + 1);
+      expect(reclaimed.lease_token).not.toBe(next.lease_token);
+      expect(reclaimed.job).toMatchObject({
+        history_cutoff_turn_seq: next.job.history_cutoff_turn_seq,
+        history_cutoff_server_seq: next.job.history_cutoff_server_seq,
+        base_history_fingerprint: next.job.base_history_fingerprint,
+      });
+      expect(reclaimed.confirmed_history).toEqual(next.confirmed_history);
+      expect(reclaimed.session_plan).toEqual({
+        mode: "fresh_with_history",
+        provider_session_id: null,
+        execution_session_id: null,
+      });
+      expect(await session(next.session_plan.execution_session_id)).toMatchObject({
+        continuity_state: "dirty_uncommitted",
+        invalidated_reason: "lease_expired_before_commit",
+        in_flight_job_id: null,
+        in_flight_generation: null,
+      });
+
+      const before = await state(fixture);
+      await expectJson(await report(next, "complete", await completion(next)), 409, {
+        error: "conflict",
+        reason: "generation_superseded",
+      });
+      expect(await state(fixture)).toEqual(before);
+    },
+    testTimeout,
+  );
+
+  test(
+    "started は冪等で、heartbeat は取消要求後に延長せず失効後に復活させない",
+    async () => {
+      const fixture = await seed();
+      const running = await take(fixture, (await accept(fixture)).jobId);
+      const started = iso();
+      await expectJson(await report(running, "started"), 200, { started_at: started });
+      clock += 10_000;
+      await expectJson(await report(running, "started"), 200, { started_at: started });
+      const extended = new Date(clock + 60_000).toISOString();
+      await expectJson(await report(running, "heartbeat", { progress: 10 }), 200, {
+        cancel_requested: false,
+        lease_expires_at: extended,
+      });
+
+      await expectJson(await cancel(running.job.id), 200, {
+        status: "running",
+        cancel_requested: true,
+      });
+      expect((await getJob(harness.appDb, running.job.id))?.cancel_requested).toBe(1);
+      clock += 10_000;
+      await expectJson(await report(running, "heartbeat"), 200, {
+        cancel_requested: true,
+        lease_expires_at: extended,
+      });
+
+      const before = await state(fixture);
+      await expectJson(await report(running, "complete", await completion(running)), 409, {
+        error: "conflict",
+        reason: "cancel_requested",
+      });
+      expect(await state(fixture)).toEqual(before);
+
+      const separate = await seed();
+      const expiryJobId = (await accept(separate)).jobId;
+      const expiring = await take(separate, expiryJobId);
+      clock += 60_000;
+      await expectJson(await report(expiring, "heartbeat"), 409, {
+        error: "conflict",
+        reason: "generation_superseded",
+      });
+      expect((await getJob(harness.appDb, expiring.job.id))?.lease_expires_at).toBe(
+        expiring.lease_expires_at,
+      );
+    },
+    testTimeout,
+  );
+
+  test(
+    "再試行可能な失敗を再 claim し、枠消尽で failed に確定する",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      await harness.appDb
+        .prepare("UPDATE ai_jobs SET max_attempts = 2 WHERE id = ?")
+        .bind(jobId)
+        .run();
+      const first = await take(fixture, jobId);
+      const failure = { error_code: "CLI_TIMEOUT", error_message: "x".repeat(600) };
+      await expectJson(await report(first, "fail", failure), 200, {
+        status: "running",
+        retry_pending: true,
+      });
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({
+        lease_token: null,
+        lease_expires_at: iso(),
+        execution_session_id: null,
+        error_code: "CLI_TIMEOUT",
+        error_message: "x".repeat(500),
+      });
+      await expectJson(await report(first, "fail", failure), 200, {
+        status: "running",
+        retry_pending: true,
+      });
+      const second = await take(fixture, jobId);
+      expect(second.attempt_generation).toBe(2);
+      await expectJson(await report(second, "fail", failure), 200, {
+        status: "failed",
+        retry_pending: false,
+      });
+      const saved = await state(fixture);
+      expect(saved.jobs[0]).toMatchObject({ status: "failed", error_code: "ATTEMPTS_EXHAUSTED" });
+      expect((await getJob(harness.appDb, jobId))?.error_message).toContain("CLI_TIMEOUT");
+      expect(saved.messages).toHaveLength(2);
+      await expectJson(await report(second, "fail", failure), 200, {
+        status: "failed",
+        retry_pending: false,
+      });
+      expect(await state(fixture)).toEqual(saved);
+    },
+    testTimeout,
+  );
+
+  test.each([
+    {
+      code: "CLI_INCOMPATIBLE",
+      policy: "manual_review_on_unknown",
+      expected: "failed",
+      stored: "CLI_INCOMPATIBLE",
+    },
+    {
+      code: "SESSION_UNRESUMABLE",
+      policy: "manual_review_on_unknown",
+      expected: "unresumable",
+      stored: "SESSION_UNRESUMABLE",
+    },
+    {
+      code: "PROVIDER_TEMPORARILY_UNAVAILABLE",
+      policy: "manual_review_on_unknown",
+      expected: "manual_review",
+      stored: "EXECUTION_OUTCOME_UNKNOWN",
+    },
+  ])(
+    "$code を $expected に確定する",
+    async ({ code, policy, expected, stored }) => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      await harness.appDb
+        .prepare("UPDATE ai_jobs SET retry_policy = ? WHERE id = ?")
+        .bind(policy, jobId)
+        .run();
+      const running = await take(fixture, jobId);
+      await expectJson(await report(running, "fail", { error_code: code }), 200, {
+        status: expected,
+        retry_pending: false,
+      });
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({
+        status: expected,
+        error_code: stored,
+      });
+      expect((await history(fixture)).at(-1)).toMatchObject({ sender_type: "system" });
+      if (expected === "manual_review") {
+        expect((await getJob(harness.appDb, jobId))?.error_message).toContain(code);
+        await expectJson(await cancel(jobId), 409, {
+          error: "manual_review_requires_decision",
+          current: { status: "manual_review" },
+        });
+      }
+    },
+    testTimeout,
+  );
+
+  test(
+    "停止報告の途中本文を一度だけ保存し、同一結果 ID の本文差し替えを拒否する",
+    async () => {
+      const fixture = await seed();
+      const running = await take(fixture, (await accept(fixture)).jobId);
+      const partial = { partial_content_md: "途中まで" };
+      await expectJson(await report(running, "cancelled", partial), 200, { status: "cancelled" });
+
+      const before = await state(fixture);
+      expect(before.messages).toHaveLength(2);
+      expect(before.messages[1]).toMatchObject({
+        delivery_status: "cancelled",
+        sender_type: "ai_member",
+        content_md: partial.partial_content_md,
+      });
+      expect(before.jobs[0]).toMatchObject({
+        status: "cancelled",
+        result_message_id: before.messages[1]?.id,
+        result_id: `${running.job.id}:${running.attempt_generation}`,
+      });
+      await expectJson(await report(running, "cancelled", partial), 200, { status: "cancelled" });
+      await expectJson(
+        await report(running, "cancelled", { partial_content_md: "違う本文" }),
+        409,
+        {
+          error: "conflict",
+          reason: "result_mismatch",
+        },
+      );
+      expect(await state(fixture)).toEqual(before);
+    },
+    testTimeout,
+  );
+
+  test(
+    "UI 取消は queued と所有者なしの running を即時確定する",
+    async () => {
+      const fixture = await seed();
+      const queued = await accept(fixture);
+      await expectJson(await cancel(queued.jobId), 200, { status: "cancelled" });
+      const snapshot = await state(fixture);
+      await expectJson(await cancel(queued.jobId), 200, { status: "cancelled" });
+      expect(await state(fixture)).toEqual(snapshot);
+      expect(snapshot.messages).toHaveLength(2);
+      expect(snapshot.messages[1]?.sender_type).toBe("system");
+
+      const ownerless = await take(fixture, (await accept(fixture)).jobId);
+      await expectJson(
+        await report(ownerless, "fail", { error_code: "CLI_RESPONSE_INVALID" }),
+        200,
+        {
+          status: "running",
+          retry_pending: true,
+        },
+      );
+      await expectJson(await cancel(ownerless.job.id), 200, { status: "cancelled" });
+      expect(await getJob(harness.appDb, ownerless.job.id)).toMatchObject({
+        status: "cancelled",
+        lease_token: null,
+        ended_at: iso(),
+      });
+      expect((await history(fixture)).at(-1)?.sender_type).toBe("system");
+      expect((await claim(fixture)).status).toBe(204);
+    },
+    testTimeout,
+  );
+});
