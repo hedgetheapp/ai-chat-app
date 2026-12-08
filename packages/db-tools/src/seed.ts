@@ -3,6 +3,7 @@ import {
   allowedEffortsSchema,
   type ProviderDefinition,
   providerDefinitionSchema,
+  requiredProviderKeys,
 } from "./provider-definitions.js";
 
 export interface SeedStatement {
@@ -90,8 +91,15 @@ export function buildSeedStatements(
 ): SeedStatement[] {
   z.iso.datetime().parse(timestamp);
   const providers = z.array(providerDefinitionSchema).parse(definitions);
-  if (new Set(providers.map(({ provider_key }) => provider_key)).size !== providers.length) {
+  const providerKeys = new Set(providers.map(({ provider_key }) => provider_key));
+
+  if (providerKeys.size !== providers.length) {
     throw new Error("Provider keys must be unique");
+  }
+
+  const missingKeys = requiredProviderKeys.filter((key) => !providerKeys.has(key));
+  if (missingKeys.length > 0) {
+    throw new Error(`Missing required provider keys: ${missingKeys.join(", ")}`);
   }
 
   const statements: SeedStatement[] = [];

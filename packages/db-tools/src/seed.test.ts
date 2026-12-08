@@ -139,6 +139,20 @@ describe("provider seed against APP_DB 0001", () => {
       null,
     ]);
   });
+  it("rejects an omitted built-in provider before changing seeded rows", () => {
+    apply();
+    const previous = snapshot();
+    expect(previous.models).toContainEqual(
+      expect.objectContaining({ model_slug: "gpt-6.1-terra", is_enabled: 1 }),
+    );
+
+    const changed = providerDefinitions.filter(({ provider_key }) => provider_key !== "codex_exec");
+
+    expect(() => apply(changed, 100, "2026-12-09T00:00:00.000Z")).toThrow(
+      "Missing required provider keys: codex_exec",
+    );
+    expect(snapshot()).toEqual(previous);
+  });
 });
 
 describe("model and effort resolution", () => {

@@ -86,6 +86,13 @@ export const providerDefinitionSchema = z
 
 export type ProviderDefinition = z.infer<typeof providerDefinitionSchema>;
 
+export const requiredProviderKeys = [
+  "gemini_agy",
+  "chatgpt_plan",
+  "muse_gadget",
+  "codex_exec",
+] as const;
+
 export const providerDefinitions: readonly ProviderDefinition[] = [
   {
     provider_key: "gemini_agy",

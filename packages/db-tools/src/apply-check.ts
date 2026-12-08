@@ -20,11 +20,11 @@ export type ApplyIssue =
   | { code: "unknown_applied" | "duplicate_applied"; database: DatabaseName; file: string }
   | { code: "applied_not_prefix" | "pending_mismatch"; database: DatabaseName };
 
-export interface ApplyCheckResult {
-  ok: boolean;
-  pending: Record<DatabaseName, string[]>;
-  issues: ApplyIssue[];
-}
+type PendingFiles = Record<DatabaseName, string[]>;
+
+export type ApplyCheckResult =
+  | { ok: true; pending: PendingFiles; issues: ApplyIssue[] }
+  | { ok: false; diagnosticPending: PendingFiles; issues: ApplyIssue[] };
 
 const databases: readonly DatabaseName[] = ["APP_DB", "AUTH_DB"];
 const initialFile: Record<DatabaseName, string> = {
@@ -38,10 +38,9 @@ function sameFiles(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((file, index) => file === right[index]);
 }
 
-/** `pending` is diagnostic. The caller may use it for apply only when `ok` is true. */
 export function checkApply(input: ApplyCheckInput): ApplyCheckResult {
   const issues: ApplyIssue[] = [];
-  const pending: ApplyCheckResult["pending"] = { APP_DB: [], AUTH_DB: [] };
+  const pending: PendingFiles = { APP_DB: [], AUTH_DB: [] };
   const commitSha = /^[0-9a-f]{40}$/i;
   const approvedRevision = input.approval.revision;
   const actualRevision = input.checkoutRevision;
@@ -93,5 +92,9 @@ export function checkApply(input: ApplyCheckInput): ApplyCheckResult {
     }
   }
 
-  return { ok: issues.length === 0, pending, issues };
+  if (issues.length > 0) {
+    return { ok: false, diagnosticPending: pending, issues };
+  }
+
+  return { ok: true, pending, issues };
 }

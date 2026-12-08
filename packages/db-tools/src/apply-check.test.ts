@@ -69,7 +69,7 @@ describe("migration apply check", () => {
       }),
     ).toMatchObject({
       ok: false,
-      pending: { APP_DB: [appInitial], AUTH_DB: [] },
+      diagnosticPending: { APP_DB: [appInitial], AUTH_DB: [] },
       issues: [{ code: "pending_mismatch", database: "AUTH_DB" }],
     });
   });
@@ -83,7 +83,7 @@ describe("migration apply check", () => {
       }),
     ).toMatchObject({
       ok: false,
-      pending: { APP_DB: [appInitial, appNext], AUTH_DB: [authInitial] },
+      diagnosticPending: { APP_DB: [appInitial, appNext], AUTH_DB: [authInitial] },
       issues: [{ code: "pending_mismatch", database: "APP_DB" }],
     });
   });
