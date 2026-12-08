@@ -12,12 +12,15 @@ import type { FixedWindowCounter } from "./security/rate-limit";
 import { createFixedWindowCounter, limitSignIn } from "./security/rate-limit";
 import { requireRunnerBearer } from "./security/runner-auth";
 import { requireSingleUser } from "./security/single-user";
+import type { ConnectionCheckPort } from "./settings/providers";
+import { registerSettingsRoutes } from "./settings/routes";
 
 type AppOptions = {
   now?: () => number;
   failures?: UnauthFailureCounter;
   signInCounter?: FixedWindowCounter;
   authFor?: (env: WorkerEnv) => Auth;
+  connectionCheckPort?: ConnectionCheckPort;
 };
 
 export function createApp({
@@ -25,6 +28,7 @@ export function createApp({
   failures = createUnauthFailureCounter(now),
   signInCounter = createFixedWindowCounter(),
   authFor = createAuth,
+  connectionCheckPort,
 }: AppOptions = {}) {
   const worker = new Hono<AppEnv>({
     getPath: (request) => new URL(request.url).pathname,
@@ -69,6 +73,7 @@ export function createApp({
   });
   worker.use("/api/v1/*", verifyOrigin, requireSingleUser(failures, authFor));
   worker.get("/api/v1/me", (c) => c.json({ appUserId: c.get("appUserId") }));
+  registerSettingsRoutes(worker, { now, connectionCheckPort });
 
   return worker;
 }
