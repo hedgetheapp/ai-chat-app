@@ -4,7 +4,14 @@ import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../env";
 import { countJobsByMember, countJobsForMember } from "./jobs-summary";
 import type { ProviderRow } from "./providers";
-import type { EffectiveSettings, MemberDefaults, ProjectOverrides, SettingsModel } from "./resolve";
+import type {
+  Adjustment,
+  EffectiveSettings,
+  MemberDefaults,
+  ProjectOverrides,
+  SettingsModel,
+  SettingsProvider,
+} from "./resolve";
 import { resolveEffectiveSettings, validateMemberSettings } from "./resolve";
 
 export type Flag = 0 | 1;
@@ -259,14 +266,40 @@ function completeDefaults(values: Partial<MemberDefaults>): MemberDefaults {
   };
 }
 
-function droppedSettings(before: EffectiveSettings | undefined, after: EffectiveSettings) {
+type DroppedField = "model" | "effort" | "custom_prompt";
+type DroppedReason = Adjustment["reason"] | "unsupported" | "model_unresolved" | "not_set";
+
+function droppedReason(
+  field: DroppedField,
+  after: EffectiveSettings,
+  provider: SettingsProvider,
+): DroppedReason {
+  const adjustment = after.adjustments.find((adjustment) => adjustment.field === field);
+  if (adjustment) {
+    return adjustment.reason;
+  }
+  if (field === "effort") {
+    if (provider.supports_model_selection === 0 || provider.supports_effort_selection === 0) {
+      return "unsupported";
+    }
+    if (after.model === null || after.adjustments.some(({ field }) => field === "model")) {
+      return "model_unresolved";
+    }
+  }
+  if (field === "custom_prompt" && provider.supports_custom_prompt === 0) {
+    return "unsupported";
+  }
+  return "not_set";
+}
+
+function droppedSettings(
+  before: EffectiveSettings | undefined,
+  after: EffectiveSettings,
+  provider: SettingsProvider,
+) {
   return (["model", "effort", "custom_prompt"] as const)
     .filter((field) => before && before[field] !== null && after[field] === null)
-    .map((field) => ({
-      field,
-      reason:
-        after.adjustments.find((adjustment) => adjustment.field === field)?.reason ?? "unsupported",
-    }));
+    .map((field) => ({ field, reason: droppedReason(field, after, provider) }));
 }
 
 function readProfile(input: Input) {
@@ -525,11 +558,8 @@ export function registerMemberRoutes(
         return invalid("project_member_id", "duplicate");
       }
       const patch = readOverrides(item);
-      validateOverridePatch(
-        connection,
-        patch,
-        patch.override_model ?? assignment.override_model ?? defaults.default_model,
-      );
+      const combined = mergeOverrides(assignment, patch);
+      validateOverridePatch(connection, patch, combined.override_model ?? defaults.default_model);
       patches.set(assignmentId, patch);
     }
 
@@ -548,7 +578,7 @@ export function registerMemberRoutes(
       resolveEffectiveSettings(connection.provider, connection.models, defaults, assignment);
 
     const [memberBefore, memberAfter] = await Promise.all([resolveBefore(), resolveAfter()]);
-    const memberDropped = droppedSettings(memberBefore, memberAfter);
+    const memberDropped = droppedSettings(memberBefore, memberAfter, connection.provider);
 
     const applied = input.confirm === true;
     let impactRows = assignments;
@@ -609,7 +639,7 @@ export function registerMemberRoutes(
           project_id: assignment.project_id,
           is_active: assignment.is_active,
           effective_settings: after,
-          dropped: droppedSettings(before, after),
+          dropped: droppedSettings(before, after, connection.provider),
         };
       }),
     );

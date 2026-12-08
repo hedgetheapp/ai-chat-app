@@ -239,6 +239,7 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
       {
         project_member_id: assignmentA.id,
         override_model: null,
+        override_effort: "high",
         project_prompt_append: "project rule",
       },
     ],
@@ -247,29 +248,29 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
   const switchPath = `${membersPath}/${member.id}/switch-provider`;
   const invalidUpdates = [
     {
-      providerId: "muse",
+      defaults: { provider_id: "muse" },
       patch: { project_prompt_append: "explicit prompt" },
       detail: { field: "project_prompt_append", reason: "unsupported" },
     },
     {
-      providerId: "next",
+      defaults: { provider_id: "next" },
       patch: { override_model: "old-extra" },
       detail: { field: "override_model", reason: "model_unavailable" },
     },
     {
-      providerId: "next",
+      defaults: { provider_id: "next" },
       patch: { override_model: "next-base", override_effort: "low" },
       detail: { field: "override_effort", reason: "effort_unavailable" },
     },
     {
-      providerId: "next",
-      patch: { override_model: null, override_effort: "high" },
-      detail: { field: "override_effort", reason: "model_unavailable" },
+      defaults: { provider_id: "next", default_model: "next-base" },
+      patch: { override_model: null, override_effort: "low" },
+      detail: { field: "override_effort", reason: "effort_unavailable" },
     },
   ];
-  for (const { providerId, patch, detail } of invalidUpdates) {
+  for (const { defaults, patch, detail } of invalidUpdates) {
     const body = {
-      provider_id: providerId,
+      ...defaults,
       assignment_updates: [
         { project_member_id: assignmentB.id, override_model: null },
         { project_member_id: assignmentA.id, ...patch },
@@ -287,7 +288,7 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
 
   const unsupportedPreview = await api<Impact>(switchPath, 200, "POST", { provider_id: "muse" });
   const dropped = [
-    { field: "model", reason: "unsupported" },
+    { field: "model", reason: "not_set" },
     { field: "effort", reason: "unsupported" },
     { field: "custom_prompt", reason: "unsupported" },
   ];
@@ -323,7 +324,7 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
         is_active: 0,
         dropped: [
           { field: "model", reason: "model_unavailable" },
-          { field: "effort", reason: "unsupported" },
+          { field: "effort", reason: "model_unresolved" },
         ],
         effective_settings: expect.objectContaining({
           adjustments: [{ field: "model", reason: "model_unavailable", savedValue: "old-extra" }],
@@ -349,6 +350,7 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
       expect.objectContaining({
         id: assignmentA.id,
         override_model: null,
+        override_effort: "high",
         project_prompt_append: "project rule",
       }),
       expect.objectContaining({ id: assignmentB.id, override_model: "old-extra", is_active: 0 }),
@@ -372,8 +374,43 @@ test("配属がないメンバーの差し替えでも既定プロンプトの�
     applied: false,
     impact: [],
     member_dropped: [
-      { field: "model", reason: "unsupported" },
+      { field: "model", reason: "not_set" },
       { field: "custom_prompt", reason: "unsupported" },
     ],
+  });
+}, 60_000);
+
+test("プロンプト対応の接続に切り替えて既定プロンプトを省略すると not_set を報告する", async () => {
+  const member = await api<Member>(membersPath, 201, "POST", {
+    name: "Prompt inheritance",
+    provider_id: "old",
+    default_custom_prompt: "saved prompt",
+  });
+  const project = await api<{ id: string }>("/api/v1/projects", 201, "POST", {
+    name: "Prompt inheritance",
+  });
+  const assignment = await api<Assignment>(`/api/v1/projects/${project.id}/members`, 201, "POST", {
+    member_id: member.id,
+  });
+
+  const switchPath = `${membersPath}/${member.id}/switch-provider`;
+  const request = { provider_id: "next" };
+  const preview = await api<Impact>(switchPath, 200, "POST", request);
+  const dropped = [{ field: "custom_prompt", reason: "not_set" }];
+
+  expect(preview).toMatchObject({
+    applied: false,
+    member_dropped: dropped,
+    impact: [
+      {
+        project_member_id: assignment.id,
+        dropped,
+        effective_settings: { custom_prompt: null },
+      },
+    ],
+  });
+  expect(await api(switchPath, 200, "POST", { ...request, confirm: true })).toEqual({
+    ...preview,
+    applied: true,
   });
 }, 60_000);
