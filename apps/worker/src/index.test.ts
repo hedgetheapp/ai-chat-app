@@ -190,4 +190,29 @@ describe("worker PUBLIC_ORIGIN configuration", () => {
       expect(health.status).toBe(200);
     },
   );
+
+  it("returns 401 with a valid PUBLIC_ORIGIN and 500 when it is missing or invalid", async () => {
+    const authFor = (() => ({
+      api: { getSession: async () => ({ response: null, headers: new Headers() }) },
+      handler: async () => new Response(),
+    })) as unknown as (env: WorkerEnv) => Auth;
+    const worker = createApp({ authFor });
+    const url = `${env.PUBLIC_ORIGIN}/api/v1/me`;
+    const { PUBLIC_ORIGIN: _publicOrigin, ...envWithoutPublicOrigin } = env;
+
+    const valid = await worker.request(url, { method: "GET" }, env);
+    const missing = await worker.request(url, { method: "GET" }, envWithoutPublicOrigin);
+    const invalid = await worker.request(
+      url,
+      { method: "GET" },
+      {
+        ...env,
+        PUBLIC_ORIGIN: "not-a-url",
+      },
+    );
+
+    expect(valid.status).toBe(401);
+    expect(missing.status).toBe(500);
+    expect(invalid.status).toBe(500);
+  });
 });
