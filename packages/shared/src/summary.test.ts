@@ -219,4 +219,27 @@ describe("B6 §6 deterministic document summary extraction (B12 N-01)", () => {
       expect(() => extractDocumentSummary("本文", limit)).toThrow(RangeError);
     }
   });
+  it("applies inline extraction rules inside unresolved references", () => {
+    expect(extractDocumentSummary("[担当<!--内部メモ-->][期限]")).toBe("[担当][期限]");
+    expect(extractDocumentSummary("[注1][資料](https://example.com)")).toBe("[注1]資料");
+  });
+
+  it("preserves malformed reference definition lines as paragraph text", () => {
+    const md = "[担当][期限]\n\n[期限]: https://example.com 補足説明";
+
+    expect(extractDocumentSummary(md)).toBe("[担当][期限] [期限]: https://example.com 補足説明");
+  });
+
+  it("accepts all three single-line reference title delimiters", () => {
+    const md = [
+      "[担当][期限] [資料][出典] [備考][補足]",
+      "",
+      '> [期限]: <https://example.com/due> "期限の説明"',
+      "",
+      "[出典]: https://example.com/source '出典の説明'",
+      "[補足]: https://example.com/notes (補足の説明)",
+    ].join("\n");
+
+    expect(extractDocumentSummary(md)).toBe("担当 資料 備考");
+  });
 });

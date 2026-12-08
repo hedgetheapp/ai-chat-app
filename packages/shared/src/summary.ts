@@ -97,7 +97,8 @@ const INDENTED_CODE = /^(?: {4}|\t)/;
 const BLOCKQUOTE_LINE = /^ {0,3}> ?(.*)$/;
 const LIST_ITEM_START = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+|$)(.*)$/;
 const TASK_LIST_PREFIX = /^\[[ xX]\][ \t]+/;
-const LINK_REF_DEF = /^ {0,3}\[((?:\\[\\[\]]|[^[\]])+)\]:[ \t]*\S/;
+const LINK_REF_DEF =
+  /^ {0,3}\[((?:\\[\\[\]]|[^[\]])+)\]:[ \t]*(?:<(?:\\[<>\\]|[^<>\\\r\n]|\\(?![<>\\]))*>|(?!<)\S+)(?:[ \t]+(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|\((?:\\[^\r\n]|[^()\\\r\n])*\)))?[ \t]*$/;
 
 function normalizeReferenceLabel(label: string): string {
   const collapsed = label.trim().replace(/\s+/g, " ");
@@ -1025,11 +1026,9 @@ function extractInlineText(source: string, referenceLabels: ReadonlySet<string>)
             const referenceLabel = normalizeReferenceLabel(reference || label);
             if (referenceLabels.has(referenceLabel)) {
               out += extractInlineText(label, referenceLabels);
-            } else {
-              out += source.slice(i, refClose + 1);
+              i = refClose + 1;
+              continue;
             }
-            i = refClose + 1;
-            continue;
           }
         }
       }
