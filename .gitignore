@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Cloudflare Wrangler / local secrets
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Test / coverage outputs
+coverage/
+
+# Logs & OS files
+*.log
+.DS_Store
