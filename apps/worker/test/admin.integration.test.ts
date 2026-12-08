@@ -119,7 +119,9 @@ describe("ブートストラップと復旧の通し", () => {
       expect(await me.json()).toEqual({ appUserId: result.appUserId });
 
       expect((await stat(recordPath)).mode & 0o777).toBe(0o600);
-      expect(await readFile(recordPath, "utf8")).not.toContain(password);
+      const record = await readFile(recordPath, "utf8");
+      expect(record).not.toContain(password);
+      expect(record).not.toContain(email);
     },
     testTimeout,
   );
@@ -152,6 +154,7 @@ describe("ブートストラップと復旧の通し", () => {
       expect(await countRows(harness.authDb, "session")).toBeGreaterThanOrEqual(1);
 
       const result = await resetAdminPassword(deps, { password: newPassword });
+      expect(await countRows(harness.authDb, "session")).toBe(0);
       expect(result.outcome).toBe("password-reset");
       expect(result.sessionsRevoked).toBeGreaterThanOrEqual(1);
 
@@ -166,6 +169,30 @@ describe("ブートストラップと復旧の通し", () => {
       const record = await readFile(recordPath, "utf8");
       expect(record).not.toContain(password);
       expect(record).not.toContain(newPassword);
+    },
+    testTimeout,
+  );
+
+  test(
+    "A-08 短すぎるパスワードへの復旧は止まり、旧資格情報が有効なまま",
+    async () => {
+      await copyFile(bootstrapRecordPath, recordPath);
+      const deps = makeDeps(harness, recordPath);
+      const previousLogin = await signIn(harness, email, newPassword);
+      expect(previousLogin.status).toBe(200);
+      const previousCookie = requireSessionCookie(previousLogin.cookie);
+      const previousRecord = await readFile(recordPath, "utf8");
+
+      for (const invalidPassword of ["short12", "a".repeat(129)]) {
+        const previousSessionCount = await countRows(harness.authDb, "session");
+
+        await expect(resetAdminPassword(deps, { password: invalidPassword })).rejects.toThrow();
+
+        expect(await countRows(harness.authDb, "session")).toBe(previousSessionCount);
+        expect((await signIn(harness, email, newPassword)).status).toBe(200);
+        expect((await getMe(harness, previousCookie)).status).toBe(200);
+        expect(await readFile(recordPath, "utf8")).toBe(previousRecord);
+      }
     },
     testTimeout,
   );
@@ -187,8 +214,13 @@ describe("片側中断からの復旧", () => {
     async () => {
       const deps = makeDeps(harness, recordPath);
       await expectAdminStateError(resetAdminPassword(deps, { password: newPassword }), "empty");
+      const previousRecord = await readFile(recordPath, "utf8");
+      await expect(
+        bootstrapAdminUser(deps, { ...bootstrapInput, password: "short12" }),
+      ).rejects.toThrow();
       expect(await countRows(harness.authDb, "user")).toBe(0);
       expect(await countRows(harness.appDb, "app_users")).toBe(0);
+      expect(await readFile(recordPath, "utf8")).toBe(previousRecord);
 
       const authSubjectId = await seedAuthUser(harness);
       const timestamp = new Date().toISOString();
@@ -197,7 +229,6 @@ describe("片側中断からの復旧", () => {
         type: "bootstrap",
         phase: "auth-created",
         authSubjectId,
-        email,
         startedAt: timestamp,
         updatedAt: timestamp,
       };

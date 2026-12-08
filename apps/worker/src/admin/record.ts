@@ -9,7 +9,6 @@ export type AdminOperation = {
   type: "bootstrap" | "password-reset";
   phase: string;
   authSubjectId?: string;
-  email?: string;
   startedAt: string;
   updatedAt: string;
   result?: string;
@@ -25,7 +24,7 @@ export interface AdminRecordStore {
   append(operation: AdminOperation): Promise<void>;
   update(
     id: string,
-    patch: Partial<Pick<AdminOperation, "phase" | "authSubjectId" | "email" | "result">> & {
+    patch: Partial<Pick<AdminOperation, "phase" | "authSubjectId" | "result">> & {
       updatedAt: string;
     },
   ): Promise<void>;

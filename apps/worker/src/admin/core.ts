@@ -4,6 +4,10 @@ import { createAuth } from "../auth";
 import type { WorkerEnv } from "../env";
 import type { AdminRecordStore } from "./record";
 
+// Better Auth のパスワード長の既定値と一致させる。
+const minPasswordLength = 8;
+const maxPasswordLength = 128;
+
 export type AdminDeps = {
   env: WorkerEnv;
   store: AdminRecordStore;
@@ -71,6 +75,14 @@ export async function classifyAdminState({ env, store }: AdminDeps): Promise<Adm
   return { kind: "incomplete-unknown" };
 }
 
+function assertPasswordLength(password: string): void {
+  if (password.length < minPasswordLength || password.length > maxPasswordLength) {
+    throw new Error(
+      `Password length must be between ${minPasswordLength} and ${maxPasswordLength} characters`,
+    );
+  }
+}
+
 function newId(now: () => number): string {
   return generateUuidV7({
     timestampMs: now(),
@@ -90,14 +102,16 @@ export async function bootstrapAdminUser(
   authSubjectId: string;
   appUserId: string;
 }> {
+  assertPasswordLength(input.password);
+
   const { env, store, now = Date.now } = deps;
   const id = newId(now);
   const startedAt = isoTime(now);
+  // 再開判定に必要なのは操作種別と、ユーザー作成後に記録する authSubjectId のみ。
   await store.append({
     id,
     type: "bootstrap",
     phase: "started",
-    email: input.email,
     startedAt,
     updatedAt: startedAt,
   });
@@ -180,6 +194,8 @@ export async function resetAdminPassword(
   authSubjectId: string;
   sessionsRevoked: number;
 }> {
+  assertPasswordLength(input.password);
+
   const { env, store, now = Date.now } = deps;
   const id = newId(now);
   const startedAt = isoTime(now);
