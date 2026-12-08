@@ -9,6 +9,7 @@ import {
   mergeOverrides,
   newId,
   nextTimestamp,
+  optionalString,
   prepareMember,
   readConnection,
   readInput,
@@ -16,12 +17,13 @@ import {
   readTransition,
   requiredString,
   updateColumns,
+  validateOverridePatch,
   validationError,
 } from "./members";
 import type { ProjectRow } from "./projects";
 import { getProject } from "./projects";
 import type { EffectiveSettings, MemberDefaults, ProjectOverrides } from "./resolve";
-import { resolveEffectiveSettings, validateMemberSettings } from "./resolve";
+import { resolveEffectiveSettings } from "./resolve";
 
 const path = "/api/v1/projects/:projectId/members";
 
@@ -115,44 +117,30 @@ async function assignmentView(
 }
 
 async function validateOverrides(
-  { provider, models }: Connection,
+  connection: Connection,
   defaults: MemberDefaults,
   saved: ProjectOverrides,
   patch: Partial<ProjectOverrides>,
   creating: boolean,
 ): Promise<ProjectOverrides> {
   const combined = mergeOverrides(saved, patch);
-  const result = validateMemberSettings(provider, models, {
-    model: patch.override_model,
-    effort: patch.override_effort,
-    customPrompt: patch.override_custom_prompt,
-    projectPromptAppend: patch.project_prompt_append,
-    modelForEffort: combined.override_model ?? defaults.default_model,
-  });
-  if (!result.ok) {
-    const fields = {
-      model: "override_model",
-      effort: "override_effort",
-      customPrompt: "override_custom_prompt",
-      projectPromptAppend: "project_prompt_append",
-    };
-    validationError(result.details.map(({ field, reason }) => ({ field: fields[field], reason })));
-  }
+  validateOverridePatch(connection, patch, combined.override_model ?? defaults.default_model);
 
   const modelChanged = patch.override_model !== undefined;
   const effortChanged = patch.override_effort !== undefined;
   if (creating || modelChanged || effortChanged) {
-    const { adjustments } = await resolveEffectiveSettings(provider, models, defaults, combined);
+    const { adjustments } = await resolveEffectiveSettings(
+      connection.provider,
+      connection.models,
+      defaults,
+      combined,
+    );
+    const fields = { model: "override_model", effort: "override_effort" } as const;
     const relevant = adjustments.filter(
-      ({ field }) => creating || modelChanged || (effortChanged && field === "effort"),
+      ({ field }) => creating || patch[fields[field]] !== undefined,
     );
     if (relevant.length > 0) {
-      validationError(
-        relevant.map(({ field, reason }) => ({
-          field: field === "model" ? "override_model" : "override_effort",
-          reason,
-        })),
-      );
+      validationError(relevant.map(({ field, reason }) => ({ field: fields[field], reason })));
     }
   }
   return combined;
@@ -247,9 +235,7 @@ async function changeActive(
     return { kind: "success", row: updated } as const;
   }
   const latest = await getAssignment(db, row.project_id, row.id);
-  return latest
-    ? ({ kind: "stale", current: assignmentState(latest) } as const)
-    : ({ kind: "missing" } as const);
+  return latest ? ({ kind: "stale", current: latest } as const) : ({ kind: "missing" } as const);
 }
 
 export function registerAssignmentRoutes(
@@ -360,6 +346,11 @@ export function registerAssignmentRoutes(
       return c.json(await assignmentView(row, context));
     }
 
+    const expectedUpdatedAt = optionalString(input, "expected_updated_at");
+    if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== row.updated_at) {
+      return c.json({ error: "stale_state", current: row }, 409);
+    }
+
     const result = await changeActive(db, row, context, 1, now);
     switch (result.kind) {
       case "success":
@@ -462,11 +453,11 @@ export function registerAssignmentRoutes(
     if (!row) {
       return c.json({ error: "not_found" }, 404);
     }
-    if (transition.isStale(row.is_active, row.updated_at)) {
-      return c.json({ error: "stale_state", current: assignmentState(row) }, 409);
-    }
     if (transition.target === row.is_active) {
       return c.json(assignmentState(row));
+    }
+    if (transition.isStale(row.is_active, row.updated_at)) {
+      return c.json({ error: "stale_state", current: assignmentState(row) }, 409);
     }
     const [project, member] = await Promise.all([
       getProject(db, row.project_id),
@@ -487,7 +478,7 @@ export function registerAssignmentRoutes(
           reactivated: false,
         });
       case "stale":
-        return c.json({ error: "stale_state", current: result.current }, 409);
+        return c.json({ error: "stale_state", current: assignmentState(result.current) }, 409);
       case "missing":
         return c.json({ error: "not_found" }, 404);
     }

@@ -50,7 +50,8 @@ beforeAll(async () => {
       `INSERT INTO ai_provider_models
          (id, provider_id, model_slug, display_name, is_default, allowed_efforts_json)
        VALUES ('base-model', 'test', 'base', 'Base', 1, '["low","high"]'),
-              ('alternate-model', 'test', 'alternate', 'Alternate', 0, '["low","high"]')`,
+              ('alternate-model', 'test', 'alternate', 'Alternate', 0, '["low","high"]'),
+              ('high-model', 'test', 'high-only', 'High only', 0, '["high"]')`,
     ),
   ]);
 }, 120_000);
@@ -109,17 +110,24 @@ test("作成したプロジェクトに初期会話があり、アーカイブ�
     sort_order: 1,
   });
   expect(edited).toMatchObject({ name: "新規プロジェクト", description: "更新", sort_order: 1 });
-  const archived = await api(`${projectPath}/archive`, 200, "POST", {
+  const archivePath = `${projectPath}/archive`;
+  const archiveRequest = {
     status: "archived",
     expected_status: "active",
     expected_updated_at: edited.updated_at,
-  });
-  expect(await api(`${projectPath}/archive`, 200, "POST", { status: "archived" })).toEqual(
-    archived,
-  );
+  };
+  const archived = await api<{ updated_at: string }>(archivePath, 200, "POST", archiveRequest);
+  expect(await api(archivePath, 200, "POST", archiveRequest)).toEqual(archived);
+  expect(
+    await api(archivePath, 409, "POST", {
+      status: "active",
+      expected_status: "archived",
+      expected_updated_at: edited.updated_at,
+    }),
+  ).toEqual({ error: "stale_state", current: archived });
   expect(await api(projectsPath, 200)).toEqual({ projects: [] });
   expect(await api(`${projectsPath}?include_archived=1`, 200)).toMatchObject({
-    projects: [{ id: project.id, status: "archived" }],
+    projects: [{ id: project.id, status: "archived", updated_at: archived.updated_at }],
   });
   expect(await loadConversation()).toEqual(conversation);
 }, 60_000);
@@ -135,6 +143,7 @@ test("呼ぶ・解除・再有効化で同じ配属と保存設定を使う", as
   });
   const assignment = await api<Assignment>(path, 201, "POST", {
     member_id: member.id,
+    expected_updated_at: timestamp,
     override_model: "alternate",
     override_effort: "high",
     project_prompt_append: "saved rule",
@@ -151,18 +160,20 @@ test("呼ぶ・解除・再有効化で同じ配属と保存設定を使う", as
   expect(
     await api(path, 200, "POST", {
       member_id: member.id,
+      expected_updated_at: timestamp,
       override_model: "base",
     }),
   ).toEqual(assignment);
   expect((await api<{ assignments: Assignment[] }>(path, 200)).assignments).toHaveLength(2);
 
   const activePath = `${path}/${assignment.id}/active`;
-  const inactive = await api<{ updated_at: string }>(activePath, 200, "POST", {
+  const deactivateRequest = {
     is_active: 0,
     expected_is_active: 1,
     expected_updated_at: assignment.updated_at,
-  });
-  expect(await api(activePath, 200, "POST", { is_active: 0 })).toEqual(inactive);
+  };
+  const inactive = await api<{ updated_at: string }>(activePath, 200, "POST", deactivateRequest);
+  expect(await api(activePath, 200, "POST", deactivateRequest)).toEqual(inactive);
   expect(
     await api(activePath, 409, "POST", {
       is_active: 1,
@@ -170,10 +181,26 @@ test("呼ぶ・解除・再有効化で同じ配属と保存設定を使う", as
     }),
   ).toEqual({ error: "stale_state", current: inactive });
 
+  const loadAssignment = () =>
+    harness.appDb.prepare("SELECT * FROM project_members WHERE id = ?").bind(assignment.id).first();
+  const inactiveRow = await loadAssignment();
+  expect(inactiveRow).toMatchObject({ is_active: 0, updated_at: inactive.updated_at });
+  expect(
+    await api(path, 409, "POST", {
+      member_id: member.id,
+      expected_updated_at: assignment.updated_at,
+    }),
+  ).toEqual({ error: "stale_state", current: inactiveRow });
+  expect(await loadAssignment()).toEqual(inactiveRow);
+
   await harness.appDb.prepare("UPDATE ai_providers SET is_enabled = 0 WHERE id = 'test'").run();
   try {
     expect(
-      await api(path, 200, "POST", { member_id: member.id, override_model: null }),
+      await api(path, 200, "POST", {
+        member_id: member.id,
+        expected_updated_at: inactive.updated_at,
+        override_model: null,
+      }),
     ).toMatchObject({
       id: assignment.id,
       is_active: 1,
@@ -264,7 +291,7 @@ test("プロジェクト内作成・配属の並び替え・override の部分�
     override_model: "alternate",
     override_effort: "high",
     project_prompt_append: "append",
-    effective_settings: { model: "alternate", effort: "high", customPrompt: "append" },
+    effective_settings: { model: "alternate", effort: "high", custom_prompt: "append" },
   });
   expect(
     await api(assignmentPath, 200, "PATCH", { override_model: null, override_effort: null }),
@@ -272,6 +299,26 @@ test("プロジェクト内作成・配属の並び替え・override の部分�
     override_model: null,
     override_effort: null,
     project_prompt_append: "append",
-    effective_settings: { model: "base", effort: "low", customPrompt: "append" },
+    effective_settings: { model: "base", effort: "low", custom_prompt: "append" },
+  });
+  expect(await api(assignmentPath, 200, "PATCH", { override_model: "high-only" })).toMatchObject({
+    override_model: "high-only",
+    override_effort: null,
+    effective_settings: {
+      model: "high-only",
+      effort: null,
+      custom_prompt: "append",
+      adjustments: [{ field: "effort", reason: "effort_unavailable", savedValue: "low" }],
+    },
+  });
+  expect(
+    await harness.appDb
+      .prepare("SELECT override_model, override_effort FROM project_members WHERE id = ?")
+      .bind(first.id)
+      .first(),
+  ).toEqual({ override_model: "high-only", override_effort: null });
+  expect(await api(assignmentPath, 400, "PATCH", { override_effort: "low" })).toEqual({
+    error: "validation_error",
+    details: [{ field: "override_effort", reason: "effort_unavailable" }],
   });
 }, 60_000);

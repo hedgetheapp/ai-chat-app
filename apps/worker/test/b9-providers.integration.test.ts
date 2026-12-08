@@ -136,7 +136,7 @@ async function seedFixtures(db: D1Database) {
     insertJob(memberId, "completed"),
   ]);
 
-  return { providerId, otherProviderId, memberId };
+  return { providerId, otherProviderId, memberId, archivedMemberId };
 }
 
 describe("T-08 B9 接続設定とジョブ集計", () => {
@@ -175,7 +175,7 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
   }
 
   test(
-    "一覧に能力フラグ、モデル、アーカイブ済みを含む利用メンバー総数を返す",
+    "一覧に能力フラグ、モデル、版、利用メンバー総数、ジョブ件数を返す",
     async () => {
       const app = createTestApp(() => initialTimeMs);
       const response = await request(app, providersPath);
@@ -197,7 +197,9 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
             supports_streaming: 0,
             observed_model_only: 0,
             capabilities_meta_json: { history_limit: 12 },
+            updated_at: initialTime,
             member_count: 2,
+            jobs: { queued: 2, running: 1 },
             models: [
               {
                 model_slug: "model-a",
@@ -224,7 +226,9 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
             supports_streaming: 0,
             observed_model_only: 1,
             capabilities_meta_json: null,
+            updated_at: initialTime,
             member_count: 0,
+            jobs: { queued: 0, running: 0 },
             models: [],
           },
         ],
@@ -271,10 +275,9 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
   );
 
   test(
-    "明示指定で有効化し、再送は同じ時刻を返し、古い期待値は拒否する",
+    "同じ時刻の状態変更で版が進み、同一本文の再送では版が変わらない",
     async () => {
-      let nowMs = initialTimeMs + 2000;
-      const app = createTestApp(() => nowMs);
+      const app = createTestApp(() => initialTimeMs);
 
       const setEnabled = (body: object) =>
         request(app, `${providersPath}/${fixtures.providerId}/enabled`, {
@@ -283,26 +286,25 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
           body: JSON.stringify(body),
         });
 
-      const enabled = await setEnabled({
+      const body = {
         is_enabled: 1,
         expected_is_enabled: 0,
         expected_updated_at: initialTime,
-      });
-      const current = { is_enabled: 1, updated_at: new Date(nowMs).toISOString() };
+      };
+      const enabled = await setEnabled(body);
+      const current = { is_enabled: 1, updated_at: new Date(initialTimeMs + 1).toISOString() };
       expect(enabled.status).toBe(200);
       expect(await enabled.json()).toEqual(current);
 
-      nowMs += 1000;
-      const retry = await setEnabled({ is_enabled: 1 });
+      const retry = await setEnabled(body);
       expect(retry.status).toBe(200);
       expect(await retry.json()).toEqual(current);
 
-      for (const body of [
+      for (const staleBody of [
         { is_enabled: 0, expected_is_enabled: 0 },
         { is_enabled: 0, expected_is_enabled: 1, expected_updated_at: initialTime },
-        { is_enabled: 1, expected_updated_at: initialTime },
       ]) {
-        const stale = await setEnabled(body);
+        const stale = await setEnabled(staleBody);
         expect(stale.status).toBe(409);
         expect(await stale.json()).toEqual({ error: "stale_state", current });
       }
@@ -322,7 +324,7 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
     "受付時の接続と対象メンバーで待機中・作業中を個別に数える",
     async () => {
       const { appDb } = harness;
-      const { providerId, otherProviderId, memberId } = fixtures;
+      const { providerId, otherProviderId, memberId, archivedMemberId } = fixtures;
       const providerCounts = { queued: 2, running: 1 };
       const memberCounts = { queued: 1, running: 1 };
 
@@ -337,6 +339,33 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
       expect(await countJobsForProvider(appDb, providerId)).toEqual(providerCounts);
       expect(await countJobsForProvider(appDb, otherProviderId)).toEqual({ queued: 0, running: 0 });
       expect(await countJobsForMember(appDb, memberId)).toEqual(memberCounts);
+
+      const app = createTestApp(() => initialTimeMs + 4000);
+      const providers = await request(app, providersPath);
+      expect(providers.status).toBe(200);
+      expect(await providers.json()).toMatchObject({
+        providers: [
+          { id: providerId, jobs: providerCounts },
+          { id: otherProviderId, jobs: { queued: 0, running: 0 } },
+        ],
+      });
+
+      const members = await request(app, "/api/v1/members?include_archived=1");
+      expect(members.status).toBe(200);
+      expect(await members.json()).toMatchObject({
+        members: [
+          { id: memberId, provider_id: otherProviderId, jobs: memberCounts },
+          { id: archivedMemberId, provider_id: providerId, jobs: { queued: 1, running: 0 } },
+        ],
+      });
+
+      const detail = await request(app, `/api/v1/members/${memberId}`);
+      expect(detail.status).toBe(200);
+      expect(await detail.json()).toMatchObject({
+        id: memberId,
+        provider_id: otherProviderId,
+        jobs: memberCounts,
+      });
     },
     testTimeout,
   );

@@ -38,8 +38,8 @@ export type Adjustment =
 export type EffectiveSettings = {
   model: string | null;
   effort: string | null;
-  customPrompt: string | null;
-  configHash: string;
+  custom_prompt: string | null;
+  config_hash: string;
   adjustments: Adjustment[];
 };
 
@@ -139,7 +139,7 @@ export async function resolveEffectiveSettings(
     }),
   );
 
-  return { model, effort, customPrompt, configHash, adjustments };
+  return { model, effort, custom_prompt: customPrompt, config_hash: configHash, adjustments };
 }
 
 export type MemberSettingsPatch = {
@@ -151,7 +151,7 @@ export type MemberSettingsPatch = {
 
 export type MemberSettingsValidationInput = MemberSettingsPatch & {
   // model を保存しない場合は現在の継承・上書き反映後の要求モデルを渡す。
-  // model を NULL で保存する場合は継承先の要求モデルを渡す。
+  // model を NULL で保存する場合は呼び出し元で effort の検証対象モデルを指定する。
   // NULL または省略時は接続の既定モデルを使う。
   modelForEffort?: string | null;
 };

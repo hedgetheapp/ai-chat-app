@@ -139,11 +139,11 @@ export function registerProjectRoutes(
     if (!current) {
       return c.json({ error: "not_found" }, 404);
     }
-    if (transition.isStale(current.status, current.updated_at)) {
-      return c.json({ error: "stale_state", current }, 409);
-    }
     if (transition.target === current.status) {
       return c.json(current);
+    }
+    if (transition.isStale(current.status, current.updated_at)) {
+      return c.json({ error: "stale_state", current }, 409);
     }
     const updated = await db
       .prepare(

@@ -62,7 +62,7 @@ describe("resolveEffectiveSettings", () => {
     expect(await resolveEffectiveSettings(provider, models, defaults)).toMatchObject({
       model: "base",
       effort: "low",
-      customPrompt: "Member instructions",
+      custom_prompt: "Member instructions",
       adjustments: [],
     });
   });
@@ -71,7 +71,7 @@ describe("resolveEffectiveSettings", () => {
     expect(await resolveEffectiveSettings(provider, models, defaults, assignment)).toMatchObject({
       model: "base",
       effort: "low",
-      customPrompt: "Member instructions\n\nProject instructions",
+      custom_prompt: "Member instructions\n\nProject instructions",
       adjustments: [],
     });
   });
@@ -86,7 +86,7 @@ describe("resolveEffectiveSettings", () => {
     expect(result).toMatchObject({
       model: "alternative",
       effort: "high",
-      customPrompt: "Override\n\nProject instructions",
+      custom_prompt: "Override\n\nProject instructions",
       adjustments: [],
     });
   });
@@ -98,7 +98,7 @@ describe("resolveEffectiveSettings", () => {
       { ...defaults, default_custom_prompt: null },
       assignment,
     );
-    expect(result.customPrompt).toBe("Project instructions");
+    expect(result.custom_prompt).toBe("Project instructions");
   });
 
   test("非対応項目は配属の追加指示も含めて NULL にする", async () => {
@@ -106,7 +106,7 @@ describe("resolveEffectiveSettings", () => {
     expect(result).toMatchObject({
       model: null,
       effort: null,
-      customPrompt: null,
+      custom_prompt: null,
       adjustments: [],
     });
   });
@@ -193,10 +193,10 @@ describe("resolveEffectiveSettings", () => {
         '"custom_prompt":"Member instructions\\n\\nProject instructions"}',
     );
 
-    expect(first.configHash).toMatch(/^[0-9a-f]{64}$/);
-    expect(first.configHash).toBe(expected);
-    expect(same.configHash).toBe(first.configHash);
-    expect(changed.configHash).not.toBe(first.configHash);
+    expect(first.config_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(first.config_hash).toBe(expected);
+    expect(same.config_hash).toBe(first.config_hash);
+    expect(changed.config_hash).not.toBe(first.config_hash);
   });
 });
 

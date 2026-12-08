@@ -1,5 +1,7 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import { countJobsByProvider } from "./jobs-summary";
+import { nextTimestamp } from "./members";
 import type { SettingsModel, SettingsProvider } from "./resolve";
 
 type Flag = 0 | 1;
@@ -22,7 +24,7 @@ export type ProviderRow = SettingsProvider &
     capabilities_meta_json: string | null;
   };
 
-type ProviderListRow = Omit<ProviderRow, "updated_at"> & {
+type ProviderListRow = ProviderRow & {
   member_count: number;
 };
 
@@ -72,7 +74,7 @@ const providerColumns = `
   p.id, p.provider_key, p.display_name, p.adapter_type, p.is_enabled,
   p.supports_model_selection, p.supports_effort_selection, p.supports_custom_prompt,
   p.supports_usage_reporting, p.supports_server_session, p.supports_file_injection,
-  p.supports_streaming, p.observed_model_only, p.capabilities_meta_json
+  p.supports_streaming, p.observed_model_only, p.capabilities_meta_json, p.updated_at
 `;
 
 function parseJson(value: string | null): unknown {
@@ -131,19 +133,22 @@ export function registerProviderRoutes(
 ): void {
   app.get(providersPath, async (c) => {
     const db = c.env.APP_DB;
-    const [providers, models] = await db.batch([
-      db.prepare(
-        `SELECT ${providerColumns},
-           (SELECT COUNT(*) FROM ai_members AS m WHERE m.provider_id = p.id) AS member_count
-         FROM ai_providers AS p
-         ORDER BY p.provider_key`,
-      ),
-      db.prepare(
-        `SELECT provider_id, model_slug, display_name, allowed_efforts_json,
-                is_default, is_enabled, sort_order
-         FROM ai_provider_models
-         ORDER BY provider_id, sort_order, model_slug`,
-      ),
+    const [[providers, models], jobsByProvider] = await Promise.all([
+      db.batch([
+        db.prepare(
+          `SELECT ${providerColumns},
+             (SELECT COUNT(*) FROM ai_members AS m WHERE m.provider_id = p.id) AS member_count
+           FROM ai_providers AS p
+           ORDER BY p.provider_key`,
+        ),
+        db.prepare(
+          `SELECT provider_id, model_slug, display_name, allowed_efforts_json,
+                  is_default, is_enabled, sort_order
+           FROM ai_provider_models
+           ORDER BY provider_id, sort_order, model_slug`,
+        ),
+      ]),
+      countJobsByProvider(db),
     ]);
 
     const modelsByProvider = new Map<string, ListedModel[]>();
@@ -163,6 +168,7 @@ export function registerProviderRoutes(
         ...provider,
         capabilities_meta_json: parseJson(provider.capabilities_meta_json),
         models: modelsByProvider.get(provider.id) ?? [],
+        jobs: jobsByProvider.get(provider.id) ?? { queued: 0, running: 0 },
       })),
     });
   });
@@ -221,14 +227,14 @@ export function registerProviderRoutes(
     if (!current) {
       return c.json({ error: "not_found" }, 404);
     }
+    if (target === current.is_enabled) {
+      return c.json(current);
+    }
     if (
       (expectedEnabled !== undefined && expectedEnabled !== current.is_enabled) ||
       (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updated_at)
     ) {
       return c.json({ error: "stale_state", current }, 409);
-    }
-    if (target === current.is_enabled) {
-      return c.json(current);
     }
 
     const updated = await db
@@ -238,7 +244,13 @@ export function registerProviderRoutes(
          WHERE id = ? AND is_enabled = ? AND updated_at = ?
          RETURNING is_enabled, updated_at`,
       )
-      .bind(target, new Date(now()).toISOString(), id, current.is_enabled, current.updated_at)
+      .bind(
+        target,
+        nextTimestamp(now, current.updated_at),
+        id,
+        current.is_enabled,
+        current.updated_at,
+      )
       .first<ProviderState>();
 
     if (updated) {
@@ -254,7 +266,7 @@ export function registerProviderRoutes(
 
   app.post(`${providersPath}/:id/connection-check`, async (c) => {
     const provider = await c.env.APP_DB.prepare(
-      `SELECT ${providerColumns}, p.updated_at FROM ai_providers AS p WHERE p.id = ?`,
+      `SELECT ${providerColumns} FROM ai_providers AS p WHERE p.id = ?`,
     )
       .bind(c.req.param("id"))
       .first<ProviderRow>();

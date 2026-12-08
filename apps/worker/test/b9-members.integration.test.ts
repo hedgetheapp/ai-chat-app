@@ -79,11 +79,14 @@ async function api<T = unknown>(
 
 type Member = { id: string; updated_at: string; default_model: string | null };
 type Assignment = { id: string; updated_at: string };
+type Dropped = { field: string; reason: string };
 type Impact = {
   applied: boolean;
+  member_dropped: Dropped[];
   impact: {
     project_member_id: string;
     is_active: number;
+    dropped: Dropped[];
     effective_settings: {
       model: string | null;
       adjustments: { field: string; reason: string }[];
@@ -104,6 +107,7 @@ test("名鑑の作成・表示名検索・部分編集・アーカイブ", async
         icon_preset_id: "star",
         provider_display_name: "Muse",
         effective_settings: { model: null, adjustments: [] },
+        jobs: { queued: 0, running: 0 },
       },
     ],
   });
@@ -122,13 +126,14 @@ test("名鑑の作成・表示名検索・部分編集・アーカイブ", async
   expect(edited).toMatchObject({ name: "ネオン改", default_model: "legacy-model" });
 
   const archivePath = `${membersPath}/${member.id}/archive`;
-  const archived = await api<{ updated_at: string }>(archivePath, 200, "POST", {
+  const archiveRequest = {
     is_archived: 1,
     expected_is_archived: 0,
     expected_updated_at: edited.updated_at,
-  });
+  };
+  const archived = await api<{ updated_at: string }>(archivePath, 200, "POST", archiveRequest);
   expect(archived).toMatchObject({ is_archived: 1, jobs: { queued: 0, running: 0 } });
-  expect(await api(archivePath, 200, "POST", { is_archived: 1 })).toEqual(archived);
+  expect(await api(archivePath, 200, "POST", archiveRequest)).toEqual(archived);
   expect(
     await api(archivePath, 409, "POST", {
       is_archived: 0,
@@ -140,7 +145,7 @@ test("名鑑の作成・表示名検索・部分編集・アーカイブ", async
   });
   expect(await api(membersPath, 200)).toEqual({ members: [] });
   expect(await api(`${membersPath}?include_archived=1`, 200)).toMatchObject({
-    members: [{ id: member.id, is_archived: 1 }],
+    members: [{ id: member.id, is_archived: 1, updated_at: archived.updated_at }],
   });
 }, 60_000);
 
@@ -169,6 +174,7 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
     provider_id: "old",
     default_model: "old-base",
     default_effort: "low",
+    default_custom_prompt: "old default",
   });
   const projectA = await api<{ id: string; conversation_id: string }>(
     "/api/v1/projects",
@@ -182,6 +188,7 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
   const assignmentA = await api<Assignment>(pathA, 201, "POST", {
     member_id: member.id,
     override_model: "old-extra",
+    project_prompt_append: "old project rule",
   });
   const assignmentB = await api<Assignment>(pathB, 201, "POST", {
     member_id: member.id,
@@ -238,23 +245,86 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
   };
 
   const switchPath = `${membersPath}/${member.id}/switch-provider`;
+  const invalidUpdates = [
+    {
+      providerId: "muse",
+      patch: { project_prompt_append: "explicit prompt" },
+      detail: { field: "project_prompt_append", reason: "unsupported" },
+    },
+    {
+      providerId: "next",
+      patch: { override_model: "old-extra" },
+      detail: { field: "override_model", reason: "model_unavailable" },
+    },
+    {
+      providerId: "next",
+      patch: { override_model: "next-base", override_effort: "low" },
+      detail: { field: "override_effort", reason: "effort_unavailable" },
+    },
+    {
+      providerId: "next",
+      patch: { override_model: null, override_effort: "high" },
+      detail: { field: "override_effort", reason: "model_unavailable" },
+    },
+  ];
+  for (const { providerId, patch, detail } of invalidUpdates) {
+    const body = {
+      provider_id: providerId,
+      assignment_updates: [
+        { project_member_id: assignmentB.id, override_model: null },
+        { project_member_id: assignmentA.id, ...patch },
+      ],
+    };
+    for (const input of [body, { ...body, confirm: true }]) {
+      expect(await api(switchPath, 400, "POST", input)).toEqual({
+        error: "validation_error",
+        details: [detail],
+      });
+      expect(await loadMember()).toEqual(memberBefore);
+      expect((await loadAssignments()).results).toEqual(assignmentsBefore);
+    }
+  }
+
+  const unsupportedPreview = await api<Impact>(switchPath, 200, "POST", { provider_id: "muse" });
+  const dropped = [
+    { field: "model", reason: "unsupported" },
+    { field: "effort", reason: "unsupported" },
+    { field: "custom_prompt", reason: "unsupported" },
+  ];
+  expect(unsupportedPreview).toMatchObject({ applied: false, member_dropped: dropped });
+  expect(unsupportedPreview.impact).toContainEqual(
+    expect.objectContaining({
+      project_member_id: assignmentA.id,
+      dropped,
+      effective_settings: expect.objectContaining({ custom_prompt: null }),
+    }),
+  );
+  expect(await loadMember()).toEqual(memberBefore);
+  expect((await loadAssignments()).results).toEqual(assignmentsBefore);
+
   const preview = await api<Impact>(switchPath, 200, "POST", request);
   expect(preview.applied).toBe(false);
+  expect(preview.member_dropped).toEqual([]);
   expect(preview.impact).toHaveLength(2);
   expect(preview.impact).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
         project_member_id: assignmentA.id,
+        dropped: [],
         effective_settings: expect.objectContaining({
           model: "next-base",
           effort: "high",
-          customPrompt: "new default\n\nproject rule",
+          custom_prompt: "new default\n\nproject rule",
           adjustments: [],
         }),
       }),
       expect.objectContaining({
         project_member_id: assignmentB.id,
         is_active: 0,
+        dropped: [
+          { field: "model", reason: "model_unavailable" },
+          { field: "effort", reason: "unsupported" },
+        ],
         effective_settings: expect.objectContaining({
           adjustments: [{ field: "model", reason: "model_unavailable", savedValue: "old-extra" }],
         }),
@@ -265,7 +335,7 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
   expect((await loadAssignments()).results).toEqual(assignmentsBefore);
 
   const confirmed = await api<Impact>(switchPath, 200, "POST", { ...request, confirm: true });
-  expect(confirmed).toEqual({ applied: true, impact: preview.impact });
+  expect(confirmed).toEqual({ ...preview, applied: true });
   expect(await loadMember()).toMatchObject({
     id: member.id,
     name: "Carbon",
@@ -285,4 +355,25 @@ test("差し替えのプレビューと確定、解除済み配属の影響、�
     ]),
   );
   expect(await loadJob()).toEqual(jobBefore);
+}, 60_000);
+
+test("配属がないメンバーの差し替えでも既定プロンプトの喪失を報告する", async () => {
+  const member = await api<Member>(membersPath, 201, "POST", {
+    name: "Unassigned",
+    provider_id: "old",
+    default_custom_prompt: "saved prompt",
+  });
+
+  expect(
+    await api(`${membersPath}/${member.id}/switch-provider`, 200, "POST", {
+      provider_id: "muse",
+    }),
+  ).toEqual({
+    applied: false,
+    impact: [],
+    member_dropped: [
+      { field: "model", reason: "unsupported" },
+      { field: "custom_prompt", reason: "unsupported" },
+    ],
+  });
 }, 60_000);

@@ -2,9 +2,9 @@ import { generateUuidV7 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../env";
-import { countJobsForMember } from "./jobs-summary";
+import { countJobsByMember, countJobsForMember } from "./jobs-summary";
 import type { ProviderRow } from "./providers";
-import type { MemberDefaults, ProjectOverrides, SettingsModel } from "./resolve";
+import type { EffectiveSettings, MemberDefaults, ProjectOverrides, SettingsModel } from "./resolve";
 import { resolveEffectiveSettings, validateMemberSettings } from "./resolve";
 
 export type Flag = 0 | 1;
@@ -206,6 +206,29 @@ export function mergeOverrides(
   };
 }
 
+export function validateOverridePatch(
+  { provider, models }: Connection,
+  patch: Partial<ProjectOverrides>,
+  modelForEffort: string | null,
+): void {
+  const result = validateMemberSettings(provider, models, {
+    model: patch.override_model,
+    effort: patch.override_effort,
+    customPrompt: patch.override_custom_prompt,
+    projectPromptAppend: patch.project_prompt_append,
+    modelForEffort,
+  });
+  if (!result.ok) {
+    const fields = {
+      model: "override_model",
+      effort: "override_effort",
+      customPrompt: "override_custom_prompt",
+      projectPromptAppend: "project_prompt_append",
+    };
+    validationError(result.details.map(({ field, reason }) => ({ field: fields[field], reason })));
+  }
+}
+
 function validateDefaults(
   { provider, models }: Connection,
   defaults: Partial<MemberDefaults>,
@@ -234,6 +257,16 @@ function completeDefaults(values: Partial<MemberDefaults>): MemberDefaults {
     default_effort: values.default_effort ?? null,
     default_custom_prompt: values.default_custom_prompt ?? null,
   };
+}
+
+function droppedSettings(before: EffectiveSettings | undefined, after: EffectiveSettings) {
+  return (["model", "effort", "custom_prompt"] as const)
+    .filter((field) => before && before[field] !== null && after[field] === null)
+    .map((field) => ({
+      field,
+      reason:
+        after.adjustments.find((adjustment) => adjustment.field === field)?.reason ?? "unsupported",
+    }));
 }
 
 function readProfile(input: Input) {
@@ -317,16 +350,19 @@ export function registerMemberRoutes(
 ): void {
   app.get(path, async (c) => {
     const db = c.env.APP_DB;
-    const [members, providers, models] = await db.batch([
-      db
-        .prepare(
-          `SELECT * FROM ai_members
-           WHERE (? = 1 OR is_archived = 0) AND instr(lower(name), lower(?)) > 0
-           ORDER BY name, id`,
-        )
-        .bind(Number(c.req.query("include_archived") === "1"), c.req.query("q") ?? ""),
-      db.prepare("SELECT * FROM ai_providers"),
-      db.prepare("SELECT * FROM ai_provider_models"),
+    const [[members, providers, models], jobsByMember] = await Promise.all([
+      db.batch([
+        db
+          .prepare(
+            `SELECT * FROM ai_members
+             WHERE (? = 1 OR is_archived = 0) AND instr(lower(name), lower(?)) > 0
+             ORDER BY name, id`,
+          )
+          .bind(Number(c.req.query("include_archived") === "1"), c.req.query("q") ?? ""),
+        db.prepare("SELECT * FROM ai_providers"),
+        db.prepare("SELECT * FROM ai_provider_models"),
+      ]),
+      countJobsByMember(db),
     ]);
     const connections = new Map<string, Connection>();
     for (const provider of (providers?.results ?? []) as ProviderRow[]) {
@@ -337,12 +373,15 @@ export function registerMemberRoutes(
     }
     return c.json({
       members: await Promise.all(
-        ((members?.results ?? []) as MemberRow[]).map((member) => {
+        ((members?.results ?? []) as MemberRow[]).map(async (member) => {
           const connection = connections.get(member.provider_id);
           if (!connection) {
             throw new Error("Missing member provider");
           }
-          return memberView(member, connection);
+          return {
+            ...(await memberView(member, connection)),
+            jobs: jobsByMember.get(member.id) ?? { queued: 0, running: 0 },
+          };
         }),
       ),
     });
@@ -364,7 +403,11 @@ export function registerMemberRoutes(
     if (!member) {
       return c.json({ error: "not_found" }, 404);
     }
-    return c.json(await memberView(member, await requireConnection(db, member.provider_id)));
+    const [connection, jobs] = await Promise.all([
+      requireConnection(db, member.provider_id),
+      countJobsForMember(db, member.id),
+    ]);
+    return c.json({ ...(await memberView(member, connection)), jobs });
   });
 
   app.patch(`${path}/:id`, async (c) => {
@@ -419,11 +462,11 @@ export function registerMemberRoutes(
     if (!current) {
       return c.json({ error: "not_found" }, 404);
     }
-    if (transition.isStale(current.is_archived, current.updated_at)) {
-      return c.json({ error: "stale_state", current }, 409);
-    }
     if (transition.target === current.is_archived) {
       return c.json({ ...current, jobs: await countJobsForMember(db, id) });
+    }
+    if (transition.isStale(current.is_archived, current.updated_at)) {
+      return c.json({ error: "stale_state", current }, 409);
     }
     const updated = await db
       .prepare(
@@ -451,7 +494,8 @@ export function registerMemberRoutes(
   app.post(`${path}/:id/switch-provider`, async (c) => {
     const db = c.env.APP_DB;
     const id = c.req.param("id");
-    if (!(await getMember(db, id))) {
+    const member = await getMember(db, id);
+    if (!member) {
       return c.json({ error: "not_found" }, 404);
     }
     const input = await readInput(c.req.raw);
@@ -464,7 +508,7 @@ export function registerMemberRoutes(
       .prepare("SELECT * FROM project_members WHERE member_id = ? ORDER BY project_id, id")
       .bind(id)
       .all<AssignmentRow>();
-    const assignmentIds = new Set(assignments.map((assignment) => assignment.id));
+    const assignmentsById = new Map(assignments.map((assignment) => [assignment.id, assignment]));
     const patches = new Map<string, ReturnType<typeof readOverrides>>();
     const updates = input.assignment_updates === undefined ? [] : input.assignment_updates;
     if (!Array.isArray(updates)) {
@@ -473,14 +517,38 @@ export function registerMemberRoutes(
     for (const value of updates) {
       const item = asInput(value, "assignment_updates");
       const assignmentId = requiredString(item, "project_member_id");
-      if (!assignmentIds.has(assignmentId)) {
+      const assignment = assignmentsById.get(assignmentId);
+      if (!assignment) {
         return invalid("project_member_id", "not_assigned_to_member");
       }
       if (patches.has(assignmentId)) {
         return invalid("project_member_id", "duplicate");
       }
-      patches.set(assignmentId, readOverrides(item));
+      const patch = readOverrides(item);
+      validateOverridePatch(
+        connection,
+        patch,
+        patch.override_model ?? assignment.override_model ?? defaults.default_model,
+      );
+      patches.set(assignmentId, patch);
     }
+
+    const previousConnection =
+      member.provider_id === providerId
+        ? connection
+        : await requireConnection(db, member.provider_id);
+    const resolveBefore = (assignment?: ProjectOverrides) =>
+      resolveEffectiveSettings(
+        previousConnection.provider,
+        previousConnection.models,
+        member,
+        assignment,
+      );
+    const resolveAfter = (assignment?: ProjectOverrides) =>
+      resolveEffectiveSettings(connection.provider, connection.models, defaults, assignment);
+
+    const [memberBefore, memberAfter] = await Promise.all([resolveBefore(), resolveAfter()]);
+    const memberDropped = droppedSettings(memberBefore, memberAfter);
 
     const applied = input.confirm === true;
     let impactRows = assignments;
@@ -528,18 +596,23 @@ export function registerMemberRoutes(
     }
 
     const impact = await Promise.all(
-      impactRows.map(async (assignment) => ({
-        project_member_id: assignment.id,
-        project_id: assignment.project_id,
-        is_active: assignment.is_active,
-        effective_settings: await resolveEffectiveSettings(
-          connection.provider,
-          connection.models,
-          defaults,
-          applied ? assignment : mergeOverrides(assignment, patches.get(assignment.id) ?? {}),
-        ),
-      })),
+      impactRows.map(async (assignment) => {
+        const previous = assignmentsById.get(assignment.id);
+        const [before, after] = await Promise.all([
+          previous ? resolveBefore(previous) : undefined,
+          resolveAfter(
+            applied ? assignment : mergeOverrides(assignment, patches.get(assignment.id) ?? {}),
+          ),
+        ]);
+        return {
+          project_member_id: assignment.id,
+          project_id: assignment.project_id,
+          is_active: assignment.is_active,
+          effective_settings: after,
+          dropped: droppedSettings(before, after),
+        };
+      }),
     );
-    return c.json({ applied, impact });
+    return c.json({ applied, impact, member_dropped: memberDropped });
   });
 }
