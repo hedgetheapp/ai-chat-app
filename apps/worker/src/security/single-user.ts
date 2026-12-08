@@ -13,14 +13,23 @@ export function requireSingleUser(
   authFor: (env: WorkerEnv) => ReturnType<typeof createAuth> = createAuth,
 ): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
-    let sessionCookies: string[];
+    let sessionCookies: string[] = [];
+    const appendSessionCookies = () => {
+      for (const cookie of sessionCookies) {
+        c.header("Set-Cookie", cookie, { append: true });
+      }
+    };
+
     try {
       const { response: session, headers } = await authFor(c.env).api.getSession({
         headers: c.req.raw.headers,
         returnHeaders: true,
       });
+      sessionCookies = headers?.getSetCookie() ?? [];
+
       if (!session) {
         failures.record("unauthenticated");
+        appendSessionCookies();
         return c.json({ error: "unauthorized" }, 401);
       }
 
@@ -31,18 +40,17 @@ export function requireSingleUser(
       if (results.length !== 1 || !appUser || appUser.auth_subject_id !== session.user.id) {
         failures.record("single_user_rejected");
         // 認可拒否でセッションは失効させない。UI は /me の 403 で通常画面への遷移を止める。
+        appendSessionCookies();
         return c.json({ error: "forbidden" }, 403);
       }
 
       c.set("appUserId", appUser.id);
-      sessionCookies = headers?.getSetCookie() ?? [];
     } catch {
+      appendSessionCookies();
       return c.json({ error: "internal_server_error" }, 500);
     }
 
     await next();
-    for (const cookie of sessionCookies) {
-      c.header("Set-Cookie", cookie, { append: true });
-    }
+    appendSessionCookies();
   };
 }

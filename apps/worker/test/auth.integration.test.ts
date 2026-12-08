@@ -105,6 +105,7 @@ describe("T-06 認証と認可", () => {
         headers: { Cookie: cookie },
       });
       expect(session.status).toBe(200);
+      expect(session.headers.get("Cache-Control")).toContain("no-store");
       expect(await session.json()).toMatchObject({ user: { email } });
 
       const signOut = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/auth/sign-out`, {
@@ -171,7 +172,9 @@ describe("T-06 認証と認可", () => {
       const secondEmail = "a03-second@example.com";
       const secondSubjectId = await seedUser(harness, secondEmail, password);
       const { cookie: secondCookie } = await signIn(harness, secondEmail, password);
-      expect((await getMe(harness, secondCookie)).status).toBe(403);
+      const secondMe = await getMe(harness, secondCookie);
+      expect(secondMe.status).toBe(403);
+      expect(await secondMe.json()).toEqual({ error: "forbidden" });
 
       const secondAppUserId = "01900000-0000-7000-8000-000000000002";
       await insertAppUser(harness, secondAppUserId, secondSubjectId);
@@ -230,9 +233,7 @@ describe("T-06 認証と認可", () => {
       const wrongCredentialsBody = await wrongCredentials.json();
       expect(unknownBody).toEqual(expect.any(Object));
       expect(wrongCredentialsBody).toEqual(expect.any(Object));
-      expect(Object.keys(unknownBody as object).sort()).toEqual(
-        Object.keys(wrongCredentialsBody as object).sort(),
-      );
+      expect(unknownBody).toEqual(wrongCredentialsBody);
     },
     testTimeout,
   );

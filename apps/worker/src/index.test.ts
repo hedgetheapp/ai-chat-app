@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { Auth } from "./auth";
 import type { WorkerEnv } from "./env";
 import { app, createApp } from "./index";
 import { createUnauthFailureCounter } from "./observability/unauth-failures";
@@ -60,6 +61,40 @@ describe("worker request guards", () => {
     expect(calls).toBe(0);
   });
 
+  it("rate limits sign-in by CF-Connecting-IP before calling the auth handler", async () => {
+    const keys: string[] = [];
+    let handlerCalls = 0;
+    const authFor = (() => ({
+      api: { getSession: async () => ({ response: null, headers: new Headers() }) },
+      handler: async () => {
+        handlerCalls += 1;
+        return new Response();
+      },
+    })) as unknown as (env: WorkerEnv) => Auth;
+    const worker = createApp({ authFor });
+
+    const response = await worker.request(
+      `${env.PUBLIC_ORIGIN}/api/auth/sign-in/email`,
+      {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "203.0.113.7", Origin: env.PUBLIC_ORIGIN },
+      },
+      {
+        ...env,
+        SIGNIN_RATE_LIMITER: {
+          async limit({ key }: { key: string }) {
+            keys.push(key);
+            return { success: false };
+          },
+        },
+      },
+    );
+
+    expect(response.status).toBe(429);
+    expect(keys).toEqual(["203.0.113.7"]);
+    expect(handlerCalls).toBe(0);
+  });
+
   it("does not expose sign-up or dispatch HEAD to Better Auth get-session", async () => {
     const signUp = await app.request(
       `${env.PUBLIC_ORIGIN}/api/auth/sign-up/email`,
@@ -106,6 +141,53 @@ describe("worker request guards", () => {
       );
 
       expect(response.status).toBe(404);
+    },
+  );
+});
+
+describe("worker /api/v1/me", () => {
+  it("forwards the session deletion cookie on 401", async () => {
+    const cookie = "__Secure-better-auth.session_token=; Max-Age=0; Path=/";
+    const headers = new Headers();
+    headers.append("Set-Cookie", cookie);
+    const authFor = (() => ({
+      api: { getSession: async () => ({ response: null, headers }) },
+      handler: async () => new Response(),
+    })) as unknown as (env: WorkerEnv) => Auth;
+    const worker = createApp({ authFor });
+
+    const response = await worker.request(`${env.PUBLIC_ORIGIN}/api/v1/me`, {}, env);
+
+    expect(response.status).toBe(401);
+    expect(response.headers.getSetCookie()).toContain(cookie);
+  });
+
+  it("forwards the session update cookie on 500 when APP_DB cannot be read", async () => {
+    const cookie = "__Secure-better-auth.session_token=updated-session; Path=/";
+    const headers = new Headers();
+    headers.append("Set-Cookie", cookie);
+    const authFor = (() => ({
+      api: { getSession: async () => ({ response: { user: { id: "subject-1" } }, headers }) },
+      handler: async () => new Response(),
+    })) as unknown as (env: WorkerEnv) => Auth;
+    const worker = createApp({ authFor });
+
+    const response = await worker.request(`${env.PUBLIC_ORIGIN}/api/v1/me`, {}, env);
+
+    expect(response.status).toBe(500);
+    expect(response.headers.getSetCookie()).toContain(cookie);
+  });
+});
+
+describe("worker PUBLIC_ORIGIN configuration", () => {
+  it.each([{}, { PUBLIC_ORIGIN: "not-a-url" }])(
+    "returns 500 for /api/v1/me and 200 for /health with configuration %j",
+    async (invalidEnv) => {
+      const me = await app.request(`${env.PUBLIC_ORIGIN}/api/v1/me`, {}, invalidEnv);
+      const health = await app.request(`${env.PUBLIC_ORIGIN}/health`, {}, invalidEnv);
+
+      expect(me.status).toBe(500);
+      expect(health.status).toBe(200);
     },
   );
 });
