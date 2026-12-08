@@ -1,0 +1,33 @@
+{
+  "name": "@ai-chat-app/db-tools",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./provider-definitions": {
+      "types": "./src/provider-definitions.ts",
+      "default": "./src/provider-definitions.ts"
+    },
+    "./seed": {
+      "types": "./src/seed.ts",
+      "default": "./src/seed.ts"
+    },
+    "./apply-check": {
+      "types": "./src/apply-check.ts",
+      "default": "./src/apply-check.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}
