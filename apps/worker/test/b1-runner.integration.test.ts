@@ -196,22 +196,31 @@ describe("T-09 B1 Runner API", () => {
     );
   }
 
-  async function completion(claim: Claim, content_md = "確定応答") {
+  async function completion(
+    claim: Claim,
+    {
+      runtimeEnvId = "vm-a",
+      reportSessionId = true,
+    }: { runtimeEnvId?: string; reportSessionId?: boolean } = {},
+  ) {
+    const content_md = "確定応答";
     const session_outcome = {
       mode: claim.session_plan.mode,
-      provider_session_id: claim.session_plan.provider_session_id ?? "provider-session",
+      provider_session_id: reportSessionId
+        ? (claim.session_plan.provider_session_id ?? "provider-session")
+        : undefined,
       actual_model: null,
       usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
     };
     const payload_hash = await defaultWebCryptoSha256Hex(
-      JSON.stringify({ content_md, session_outcome }),
+      JSON.stringify({ content_md, runtime_env_id: runtimeEnvId, session_outcome }),
     );
     return {
       result_id: `${claim.job.id}:${claim.attempt_generation}`,
       payload_hash,
       session_outcome,
       payload: { content_md },
-      runtime_env_id: "vm-a",
+      runtime_env_id: runtimeEnvId,
     };
   }
 
@@ -299,6 +308,16 @@ describe("T-09 B1 Runner API", () => {
       });
 
       await expectJson(await report(firstClaim, "complete", body), 200, ack);
+
+      // 変更後の入力に対応するハッシュを送り、保存済みハッシュとの比較まで通す。
+      const changedRuntime = await completion(firstClaim, { runtimeEnvId: "vm-b" });
+      await expectJson(await report(firstClaim, "complete", changedRuntime), 409, {
+        error: "conflict",
+        reason: "result_mismatch",
+      });
+      await expectJson(await report(firstClaim, "cancelled", { partial_content_md: "途中" }), 200, {
+        status: "completed",
+      });
       expect(await state(fixture)).toEqual(saved);
 
       const next = await take(fixture, second.jobId);
@@ -329,6 +348,31 @@ describe("T-09 B1 Runner API", () => {
         .bind("changed-config", third.jobId)
         .run();
       expect((await take(fixture, third.jobId)).session_plan.mode).toBe("fresh_with_history");
+    },
+    testTimeout,
+  );
+
+  test(
+    "継続 ID を省略して complete すると、次ターンは履歴付きの新規セッションになる",
+    async () => {
+      const fixture = await seed();
+      const first = await take(fixture, (await accept(fixture)).jobId);
+      const body = await completion(first, { reportSessionId: false });
+      expect((await report(first, "complete", body)).status).toBe(200);
+
+      const completed = await getJob(harness.appDb, first.job.id);
+      expect(await session(completed?.execution_session_id ?? null)).toMatchObject({
+        continuity_state: "clean",
+        provider_session_id: null,
+      });
+
+      const next = await take(fixture, (await accept(fixture)).jobId);
+      expect(next.session_plan).toEqual({
+        mode: "fresh_with_history",
+        provider_session_id: null,
+        execution_session_id: null,
+      });
+      expect(next.confirmed_history.map(({ id }) => id)).toContain(completed?.result_message_id);
     },
     testTimeout,
   );
@@ -427,6 +471,7 @@ describe("T-09 B1 Runner API", () => {
       });
       expect((await getJob(harness.appDb, running.job.id))?.cancel_requested).toBe(1);
       clock += 10_000;
+      await expectJson(await report(running, "started"), 200, { started_at: started });
       await expectJson(await report(running, "heartbeat"), 200, {
         cancel_requested: true,
         lease_expires_at: extended,
@@ -447,9 +492,33 @@ describe("T-09 B1 Runner API", () => {
         error: "conflict",
         reason: "generation_superseded",
       });
-      expect((await getJob(harness.appDb, expiring.job.id))?.lease_expires_at).toBe(
-        expiring.lease_expires_at,
-      );
+      await expectJson(await report(expiring, "started"), 409, {
+        error: "conflict",
+        reason: "generation_superseded",
+      });
+      expect(await getJob(harness.appDb, expiring.job.id)).toMatchObject({
+        lease_expires_at: expiring.lease_expires_at,
+        started_at: null,
+      });
+      await expectJson(await report(running, "started"), 200, { started_at: started });
+    },
+    testTimeout,
+  );
+
+  test(
+    "UI 取消要求の後は初回 started を拒否して started_at を NULL に保つ",
+    async () => {
+      const fixture = await seed();
+      const running = await take(fixture, (await accept(fixture)).jobId);
+      await expectJson(await cancel(running.job.id), 200, {
+        status: "running",
+        cancel_requested: true,
+      });
+      await expectJson(await report(running, "started"), 409, {
+        error: "conflict",
+        reason: "cancel_requested",
+      });
+      expect(await getJob(harness.appDb, running.job.id)).toMatchObject({ started_at: null });
     },
     testTimeout,
   );
@@ -499,39 +568,80 @@ describe("T-09 B1 Runner API", () => {
     testTimeout,
   );
 
+  test(
+    "再試行可能な fail の後に complete すると前世代のエラーを消す",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const first = await take(fixture, jobId);
+      const failure = { error_code: "CLI_TIMEOUT", error_message: "タイムアウト" };
+      await expectJson(await report(first, "fail", failure), 200, {
+        status: "running",
+        retry_pending: true,
+      });
+      const second = await take(fixture, jobId);
+      expect(second.attempt_generation).toBe(first.attempt_generation + 1);
+      expect(await getJob(harness.appDb, jobId)).toMatchObject(failure);
+      expect((await report(second, "complete", await completion(second))).status).toBe(200);
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({
+        status: "completed",
+        error_code: null,
+        error_message: null,
+      });
+    },
+    testTimeout,
+  );
+
   test.each([
     {
       code: "CLI_INCOMPATIBLE",
-      policy: "manual_review_on_unknown",
+      outcomeUnknown: undefined,
       expected: "failed",
       stored: "CLI_INCOMPATIBLE",
     },
     {
       code: "SESSION_UNRESUMABLE",
-      policy: "manual_review_on_unknown",
+      outcomeUnknown: undefined,
+      expected: "unresumable",
+      stored: "SESSION_UNRESUMABLE",
+    },
+    {
+      code: "SESSION_UNRESUMABLE",
+      outcomeUnknown: true,
       expected: "unresumable",
       stored: "SESSION_UNRESUMABLE",
     },
     {
       code: "PROVIDER_TEMPORARILY_UNAVAILABLE",
-      policy: "manual_review_on_unknown",
+      outcomeUnknown: undefined,
+      expected: "manual_review",
+      stored: "EXECUTION_OUTCOME_UNKNOWN",
+    },
+    {
+      code: "CLI_TIMEOUT",
+      outcomeUnknown: true,
+      expected: "manual_review",
+      stored: "EXECUTION_OUTCOME_UNKNOWN",
+    },
+    {
+      code: "CLI_INCOMPATIBLE",
+      outcomeUnknown: true,
       expected: "manual_review",
       stored: "EXECUTION_OUTCOME_UNKNOWN",
     },
   ])(
-    "$code を $expected に確定する",
-    async ({ code, policy, expected, stored }) => {
+    "$code を outcome_unknown=$outcomeUnknown で $expected に確定する",
+    async ({ code, outcomeUnknown, expected, stored }) => {
       const fixture = await seed();
       const { jobId } = await accept(fixture);
       await harness.appDb
-        .prepare("UPDATE ai_jobs SET retry_policy = ? WHERE id = ?")
-        .bind(policy, jobId)
+        .prepare("UPDATE ai_jobs SET retry_policy = 'manual_review_on_unknown' WHERE id = ?")
+        .bind(jobId)
         .run();
       const running = await take(fixture, jobId);
-      await expectJson(await report(running, "fail", { error_code: code }), 200, {
-        status: expected,
-        retry_pending: false,
-      });
+      const failure = { error_code: code, outcome_unknown: outcomeUnknown };
+      const ack = { status: expected, retry_pending: false };
+      await expectJson(await report(running, "fail", failure), 200, ack);
       expect(await getJob(harness.appDb, jobId)).toMatchObject({
         status: expected,
         error_code: stored,
@@ -544,12 +654,15 @@ describe("T-09 B1 Runner API", () => {
           current: { status: "manual_review" },
         });
       }
+      const saved = await state(fixture);
+      await expectJson(await report(running, "fail", failure), 200, ack);
+      expect(await state(fixture)).toEqual(saved);
     },
     testTimeout,
   );
 
   test(
-    "停止報告の途中本文を一度だけ保存し、同一結果 ID の本文差し替えを拒否する",
+    "停止報告の途中本文を一度だけ保存し、同一結果 ID の本文や結果不明フラグの差し替えを拒否する",
     async () => {
       const fixture = await seed();
       const running = await take(fixture, (await accept(fixture)).jobId);
@@ -577,7 +690,60 @@ describe("T-09 B1 Runner API", () => {
           reason: "result_mismatch",
         },
       );
+      await expectJson(
+        await report(running, "cancelled", { ...partial, outcome_unknown: true }),
+        409,
+        {
+          error: "conflict",
+          reason: "result_mismatch",
+        },
+      );
       expect(await state(fixture)).toEqual(before);
+    },
+    testTimeout,
+  );
+
+  test(
+    "結果不明の停止報告は途中本文と manual_review の到達記録を保存する",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      await harness.appDb
+        .prepare("UPDATE ai_jobs SET retry_policy = 'manual_review_on_unknown' WHERE id = ?")
+        .bind(jobId)
+        .run();
+      const running = await take(fixture, jobId);
+      const body = { outcome_unknown: true, partial_content_md: "途中まで" };
+      await expectJson(await report(running, "cancelled", body), 200, { status: "manual_review" });
+
+      const saved = await state(fixture);
+      expect(saved.messages).toHaveLength(3);
+      expect(saved.messages[1]).toMatchObject({
+        content_md: body.partial_content_md,
+        delivery_status: "cancelled",
+        sender_type: "ai_member",
+        server_seq: 2,
+      });
+      expect(saved.jobs[0]).toMatchObject({
+        status: "manual_review",
+        error_code: "EXECUTION_OUTCOME_UNKNOWN",
+        result_id: `${jobId}:${running.attempt_generation}`,
+        result_message_id: saved.messages[1]?.id,
+      });
+      expect(saved.messages[2]).toMatchObject({ sender_type: "system", server_seq: 3 });
+      const actions = await harness.appDb
+        .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+        .bind(saved.messages[2]?.id)
+        .first<string>("structured_actions_json");
+      expect(JSON.parse(actions ?? "null")).toEqual({
+        type: "job_state",
+        job_id: jobId,
+        status: "manual_review",
+        error_code: "EXECUTION_OUTCOME_UNKNOWN",
+      });
+
+      await expectJson(await report(running, "cancelled", body), 200, { status: "manual_review" });
+      expect(await state(fixture)).toEqual(saved);
     },
     testTimeout,
   );

@@ -1,10 +1,9 @@
 import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { createAuth } from "../src/auth";
 import { createApp } from "../src/index";
-import { registerAcceptanceRoutes } from "../src/jobs/acceptance";
 import { getJob } from "../src/jobs/shared";
-import { newId } from "../src/settings/members";
+import * as members from "../src/settings/members";
 import type { Harness } from "./harness";
 import { createHarness, PUBLIC_ORIGIN } from "./harness";
 
@@ -14,7 +13,7 @@ const hookTimeout = 120_000;
 const testTimeout = 60_000;
 
 function fixtureId(): string {
-  return newId(initialTimeMs);
+  return members.newId(initialTimeMs);
 }
 
 async function signInOwner(harness: Harness): Promise<string> {
@@ -149,9 +148,7 @@ describe("T-09 B1 メッセージ受付", () => {
   beforeAll(async () => {
     harness = await createHarness();
     cookie = await signInOwner(harness);
-    const now = () => initialTimeMs;
-    app = createApp({ now });
-    registerAcceptanceRoutes(app, { now, newId });
+    app = createApp({ now: () => initialTimeMs });
   }, hookTimeout);
 
   afterAll(async () => {
@@ -172,6 +169,19 @@ describe("T-09 B1 メッセージ受付", () => {
       },
       harness.env,
     );
+  }
+
+  function acceptanceState({ conversationId }: Fixtures) {
+    return harness.appDb
+      .prepare(
+        `SELECT last_server_seq, last_turn_seq, updated_at,
+           (SELECT count(*) FROM messages) AS messages,
+           (SELECT count(*) FROM ai_jobs) AS jobs,
+           (SELECT count(*) FROM operations) AS operations
+         FROM conversations WHERE id = ?`,
+      )
+      .bind(conversationId)
+      .first();
   }
 
   test(
@@ -271,15 +281,19 @@ describe("T-09 B1 メッセージ受付", () => {
   );
 
   test(
-    "同じ ID で本文が異なると fingerprint_mismatch を返す",
+    "同じ ID で本文またはジョブ種別が異なると fingerprint_mismatch を返す",
     async () => {
       const fixtures = await seedFixtures(harness.appDb);
       const body = messageBody(fixtures);
       expect((await post(fixtures, body)).status).toBe(200);
+      const before = await acceptanceState(fixtures);
 
-      const response = await post(fixtures, { ...body, content_md: "別の本文" });
-      expect(response.status).toBe(409);
-      expect(await response.json()).toEqual({ error: "fingerprint_mismatch" });
+      for (const change of [{ content_md: "別の本文" }, { job_type: "task_organize" }]) {
+        const response = await post(fixtures, { ...body, ...change });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: "fingerprint_mismatch" });
+      }
+      expect(await acceptanceState(fixtures)).toEqual(before);
     },
     testTimeout,
   );
@@ -332,12 +346,43 @@ describe("T-09 B1 メッセージ受付", () => {
   ];
 
   test.each(conflicts)(
-    "$name の場合は 409 を返す",
+    "$name の場合は 409 を返し、連番と受付テーブルを更新しない",
     async ({ options, expected }) => {
       const fixtures = await seedFixtures(harness.appDb, options);
+      const before = await acceptanceState(fixtures);
       const response = await post(fixtures, messageBody(fixtures));
       expect(response.status).toBe(409);
       expect(await response.json()).toEqual(expected);
+      expect(await acceptanceState(fixtures)).toEqual(before);
+    },
+    testTimeout,
+  );
+
+  test(
+    "最初のメンバー読み取りに古い既定モデルを返すと D1 の受付ガードが全書き込みを止める",
+    async () => {
+      const db = harness.appDb;
+      const fixtures = await seedFixtures(db);
+      const staleMember = await members.getMember(db, fixtures.memberId);
+      expect(staleMember?.default_model).toBe("model-a");
+
+      // 受付前に現在値をセットし、最初の読み取りだけに変更前の行を返す。
+      // NULL は接続の既定モデルへ解決されるので、再検査でも設定自体は有効。
+      await db
+        .prepare("UPDATE ai_members SET default_model = NULL WHERE id = ?")
+        .bind(fixtures.memberId)
+        .run();
+      const before = await acceptanceState(fixtures);
+      const getMember = vi.spyOn(members, "getMember").mockResolvedValueOnce(staleMember);
+      try {
+        const response = await post(fixtures, messageBody(fixtures));
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: "acceptance_conditions_changed" });
+        expect(getMember).toHaveBeenCalledTimes(2);
+        expect(await acceptanceState(fixtures)).toEqual(before);
+      } finally {
+        getMember.mockRestore();
+      }
     },
     testTimeout,
   );

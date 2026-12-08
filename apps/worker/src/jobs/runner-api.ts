@@ -44,7 +44,7 @@ type Provider = {
 
 type ReusableSession = {
   id: string;
-  provider_session_id: string | null;
+  provider_session_id: string;
 };
 
 const path = "/api/v1/runner/jobs";
@@ -183,6 +183,7 @@ const latestSession = `
 const reusableSession = `
   id = (${latestSession})
   AND continuity_state = 'clean' AND in_flight_job_id IS NULL
+  AND provider_session_id IS NOT NULL
   AND synced_history_fingerprint = ? AND effective_config_hash = ? AND runtime_env_id = ?`;
 
 function invalidateAttemptSessions(
@@ -552,15 +553,19 @@ const permanentErrors = new Set([
   "PROVIDER_AUTH_REQUIRED",
 ]);
 
-function classifyFailure(job: JobRow, code: string) {
+function classifyFailure(job: JobRow, code: string, outcomeUnknown: boolean) {
+  // 恒久系コードは副作用開始前、SESSION_UNRESUMABLE は再構成不能の分類。
+  // 実行結果が不明な場合は Runner が outcome_unknown で明示する。
+  // manual_review_on_unknown では、明示がなくても恒久系と再構成不能以外は結果不明とする。
   if (code === "SESSION_UNRESUMABLE") {
     return { status: "unresumable", code, prefix: null } as const;
   }
-  if (permanentErrors.has(code)) {
-    return { status: "failed", code, prefix: null } as const;
-  }
-  if (job.retry_policy === "manual_review_on_unknown") {
+  const permanent = permanentErrors.has(code);
+  if (job.retry_policy === "manual_review_on_unknown" && (outcomeUnknown || !permanent)) {
     return { status: "manual_review", code: "EXECUTION_OUTCOME_UNKNOWN", prefix: code } as const;
+  }
+  if (permanent) {
+    return { status: "failed", code, prefix: null } as const;
   }
   if (job.attempt_generation < job.max_attempts) {
     return { status: "running", code, prefix: null } as const;
@@ -572,9 +577,14 @@ function failurePrefix(code: string): string {
   return `[${JSON.stringify(code)}]`;
 }
 
-function failReplay(job: JobRow | null, generation: number, code: string): Response | null {
+function failReplay(
+  job: JobRow | null,
+  generation: number,
+  code: string,
+  outcomeUnknown: boolean,
+): Response | null {
   if (!job || job.attempt_generation !== generation) return null;
-  const expected = classifyFailure(job, code);
+  const expected = classifyFailure(job, code, outcomeUnknown);
   if (job.status !== expected.status || job.error_code !== expected.code) return null;
 
   if (job.status === "running") {
@@ -635,23 +645,31 @@ export function registerRunnerJobRoutes(
     const db = c.env.APP_DB;
     const id = c.req.param("id");
     const nowIso = new Date(now()).toISOString();
-    const startedAt = await db
-      .prepare(
-        `UPDATE ai_jobs SET started_at = ?, updated_at = ${nextUpdatedAtSql}
-       WHERE ${ownedRunning} AND started_at IS NULL RETURNING started_at`,
-      )
-      .bind(nowIso, nowIso, id, ownership.leaseToken, ownership.generation)
-      .first<string>("started_at");
-    if (startedAt !== null) return c.json({ started_at: startedAt });
+    const [, snapshot] = await db.batch<JobRow>([
+      db
+        .prepare(
+          `UPDATE ai_jobs SET started_at = ?, updated_at = ${nextUpdatedAtSql}
+         WHERE ${ownedRunning} AND started_at IS NULL
+           AND cancel_requested = 0 AND lease_expires_at > ?`,
+        )
+        .bind(nowIso, nowIso, id, ownership.leaseToken, ownership.generation, nowIso),
+      db.prepare("SELECT * FROM ai_jobs WHERE id = ?").bind(id),
+    ]);
 
-    const job = await getJob(db, id);
-    if (ownsRunning(job, ownership) && job.started_at !== null) {
-      return c.json({ started_at: job.started_at });
+    const job = snapshot?.results[0] ?? null;
+    const status = job?.status;
+    if (ownsRunning(job, ownership)) {
+      if (job.started_at !== null) return c.json({ started_at: job.started_at });
+      if (job.cancel_requested === 1) return conflict("cancel_requested");
+      return conflict("generation_superseded");
     }
-    if (job && isTerminalJobStatus(job.status)) return conflict("already_disposed");
+    if (status !== undefined && isTerminalJobStatus(status)) return conflict("already_disposed");
     return reportConflict(job, ownership);
   });
 
+  // 単一 Runner 運用では、経路②の Bearer 認証（B7）に加え、試行ごとの
+  // lease_token の所持を現 Runner の証明とする。claimed_by_runner_id は
+  // claim 時の記録であり、報告系では token と世代を照合する。
   app.post(`${path}/:id/heartbeat`, async (c) => {
     const ownership = readOwnership(await readInput(c.req.raw));
     const db = c.env.APP_DB;
@@ -693,7 +711,11 @@ export function registerRunnerJobRoutes(
     const outcome = readSessionOutcome(input.session_outcome);
     const runtimeEnvId = nullableString(input, "runtime_env_id") ?? null;
     const payloadHash = await defaultWebCryptoSha256Hex(
-      JSON.stringify({ content_md: content, session_outcome: outcome }),
+      JSON.stringify({
+        content_md: content,
+        runtime_env_id: runtimeEnvId,
+        session_outcome: outcome,
+      }),
     );
     if (input.result_id !== resultId || input.payload_hash !== payloadHash) {
       return conflict("result_mismatch");
@@ -753,7 +775,8 @@ export function registerRunnerJobRoutes(
                actual_sec = CAST(max(0, round((julianday(?) - julianday(started_at)) * 86400000))
                                  / 1000 AS INTEGER),
                usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
-               usage_total_tokens = ?, updated_at = ${nextUpdatedAtSql}
+               usage_total_tokens = ?, error_code = NULL, error_message = NULL,
+               updated_at = ${nextUpdatedAtSql}
            WHERE ${ownedRunning} AND cancel_requested = 0`,
           )
           .bind(
@@ -792,12 +815,13 @@ export function registerRunnerJobRoutes(
     const code = requiredString(input, "error_code");
     const message = nullableString(input, "error_message");
     optionalBoolean(input, "session_dirty");
+    const outcomeUnknown = optionalBoolean(input, "outcome_unknown") ?? false;
     const db = c.env.APP_DB;
     const id = c.req.param("id");
     const nowIso = new Date(now()).toISOString();
     let job = await getJob(db, id);
     if (ownsRunning(job, ownership) && job.cancel_requested === 0) {
-      const disposition = classifyFailure(job, code);
+      const disposition = classifyFailure(job, code, outcomeUnknown);
       const retry = disposition.status === "running";
       const unresumable = disposition.status === "unresumable";
       const prefix = disposition.prefix === null ? null : failurePrefix(disposition.prefix);
@@ -858,42 +882,46 @@ export function registerRunnerJobRoutes(
       }
       job = await getJob(db, id);
     }
-    return failReplay(job, ownership.generation, code) ?? reportConflict(job, ownership);
+    return (
+      failReplay(job, ownership.generation, code, outcomeUnknown) ?? reportConflict(job, ownership)
+    );
   });
 
   app.post(`${path}/:id/cancelled`, async (c) => {
     const input = await readInput(c.req.raw);
     const ownership = readOwnership(input);
     const partial = nullableString(input, "partial_content_md") ?? null;
-    const unknown = optionalBoolean(input, "outcome_unknown") ?? false;
+    const outcomeUnknown = optionalBoolean(input, "outcome_unknown") ?? false;
     const db = c.env.APP_DB;
     const id = c.req.param("id");
     const resultId = `${id}:${ownership.generation}`;
     const payloadHash = await defaultWebCryptoSha256Hex(
-      JSON.stringify({ partial_content_md: partial }),
+      JSON.stringify({ outcome_unknown: outcomeUnknown, partial_content_md: partial }),
     );
     const nowIso = new Date(now()).toISOString();
     let job = await getJob(db, id);
 
     if (ownsRunning(job, ownership)) {
-      const manual = unknown && job.retry_policy === "manual_review_on_unknown";
+      const manual = outcomeUnknown && job.retry_policy === "manual_review_on_unknown";
       const status = manual ? "manual_review" : "cancelled";
       const errorCode = manual ? "EXECUTION_OUTCOME_UNKNOWN" : null;
-      const messageId = newId(Date.parse(nowIso));
       const guard = generationGuard(id, ownership.leaseToken, ownership.generation);
-      const hasPartial = !manual && partial !== null && partial.length > 0;
+      const messageId = partial !== null && partial.length > 0 ? newId(Date.parse(nowIso)) : null;
       const results = await db.batch([
-        ...(hasPartial
+        ...(messageId !== null && partial !== null
           ? replyStatements(db, job, messageId, partial, "cancelled", nowIso, guard)
-          : arrivalRecordStatement(db, {
+          : []),
+        ...(manual || messageId === null
+          ? arrivalRecordStatement(db, {
               conversationId: job.conversation_id,
               job,
               status,
               errorCode,
               nowIso,
-              newMessageId: messageId,
+              newMessageId: newId(Date.parse(nowIso)),
               guard,
-            })),
+            })
+          : []),
         invalidateAttemptSessions(db, job, guard, nowIso, "dirty_uncommitted", "cancelled"),
         db
           .prepare(
@@ -906,7 +934,7 @@ export function registerRunnerJobRoutes(
             errorCode,
             resultId,
             payloadHash,
-            hasPartial ? messageId : null,
+            messageId,
             nowIso,
             nowIso,
             ...guard.binds,
@@ -916,8 +944,14 @@ export function registerRunnerJobRoutes(
       job = await getJob(db, id);
     }
 
-    if (job?.result_id === resultId && job.result_payload_hash !== payloadHash) {
-      return conflict("result_mismatch");
+    if (job?.status === "completed") return c.json({ status: job.status });
+    if (
+      job &&
+      (job.status === "cancelled" || job.status === "manual_review") &&
+      job.result_id === resultId
+    ) {
+      if (job.result_payload_hash !== payloadHash) return conflict("result_mismatch");
+      return c.json({ status: job.status });
     }
     if (job && (isTerminalJobStatus(job.status) || job.status === "manual_review")) {
       return c.json({ status: job.status });

@@ -1,7 +1,11 @@
 import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
-import type { AssignmentRow, RouteOptions as SettingsRouteOptions } from "../settings/members";
+import type {
+  AssignmentRow,
+  MemberRow,
+  RouteOptions as SettingsRouteOptions,
+} from "../settings/members";
 import {
   asInput,
   newId as generateId,
@@ -18,17 +22,6 @@ import { nextUpdatedAtSql } from "./shared";
 
 export type RouteOptions = SettingsRouteOptions & {
   newId?: (timestampMs: number) => string;
-};
-
-type Sequence = {
-  server_seq: number;
-  turn_seq: number;
-};
-
-type Ack = Sequence & {
-  ack: true;
-  message_id: string;
-  job_ids: string[];
 };
 
 type SavedOperation = {
@@ -74,6 +67,114 @@ function isUniqueConstraintError(error: unknown): boolean {
   );
 }
 
+async function checkAcceptance(db: D1Database, conversationId: string, memberId: string) {
+  const conversation = await db
+    .prepare("SELECT project_id FROM conversations WHERE id = ?")
+    .bind(conversationId)
+    .first<{ project_id: string | null }>();
+  if (!conversation) {
+    return Response.json({ error: "not_found" }, { status: 404 });
+  }
+
+  const projectId = conversation.project_id;
+  if (projectId !== null) {
+    const project = await getProject(db, projectId);
+    if (project?.status === "archived") {
+      return Response.json({ error: "project_archived" }, { status: 409 });
+    }
+  }
+
+  const member = await getMember(db, memberId);
+  if (!member) {
+    return Response.json(
+      { error: "member_not_nominatable", reason: "member_not_found" },
+      { status: 409 },
+    );
+  }
+  if (member.is_archived !== 0) {
+    return Response.json(
+      { error: "member_not_nominatable", reason: "member_archived" },
+      { status: 409 },
+    );
+  }
+
+  let assignment: AssignmentRow | null = null;
+  if (projectId !== null) {
+    assignment = await db
+      .prepare(
+        `SELECT * FROM project_members
+         WHERE project_id = ? AND member_id = ? AND is_active = 1`,
+      )
+      .bind(projectId, memberId)
+      .first<AssignmentRow>();
+    if (!assignment) {
+      return Response.json(
+        { error: "member_not_nominatable", reason: "assignment_inactive" },
+        { status: 409 },
+      );
+    }
+  }
+
+  const connection = await readConnection(db, member.provider_id);
+  if (connection?.provider.is_enabled !== 1) {
+    return Response.json(
+      { error: "member_not_nominatable", reason: "provider_disabled" },
+      { status: 409 },
+    );
+  }
+  const { provider, models } = connection;
+  const effective = await resolveEffectiveSettings(provider, models, member, assignment);
+  if (effective.adjustments.length > 0) {
+    return Response.json(
+      { error: "settings_require_adjustment", adjustments: effective.adjustments },
+      { status: 409 },
+    );
+  }
+
+  return { projectId, member, assignment, effective };
+}
+
+function acceptanceGuard(member: MemberRow, assignment: AssignmentRow | null) {
+  const activeAssignment = assignment
+    ? `AND EXISTS (
+         SELECT 1 FROM project_members AS a
+         WHERE a.id = ? AND a.project_id = ? AND a.member_id = member.id
+           AND a.is_active = 1
+           AND a.override_model IS ? AND a.override_effort IS ?
+           AND a.override_custom_prompt IS ? AND a.project_prompt_append IS ?
+       )`
+    : "";
+
+  return {
+    sql: `EXISTS (
+      SELECT 1 FROM ai_members AS member
+      JOIN ai_providers AS provider ON provider.id = member.provider_id
+      WHERE member.id = ? AND member.is_archived = 0
+        AND member.provider_id = ? AND provider.is_enabled = 1
+        AND member.default_model IS ? AND member.default_effort IS ?
+        AND member.default_custom_prompt IS ?
+        ${activeAssignment}
+    )`,
+    binds: [
+      member.id,
+      member.provider_id,
+      member.default_model,
+      member.default_effort,
+      member.default_custom_prompt,
+      ...(assignment
+        ? [
+            assignment.id,
+            assignment.project_id,
+            assignment.override_model,
+            assignment.override_effort,
+            assignment.override_custom_prompt,
+            assignment.project_prompt_append,
+          ]
+        : []),
+    ],
+  };
+}
+
 export function registerAcceptanceRoutes(
   app: Hono<AppEnv>,
   { now = Date.now, newId = generateId }: RouteOptions = {},
@@ -92,10 +193,6 @@ export function registerAcceptanceRoutes(
     const recipient = asInput(recipients[0], "recipients[0]");
     const memberId = nonemptyString(recipient.member_id, "recipients[0].member_id");
     const jobType = optionalString(input, "job_type") ?? "chat_reply";
-    const handler = getJobCommitHandler(jobType);
-    if (!handler) {
-      return c.json({ error: "job_type_not_integrated" }, 400);
-    }
 
     const db = c.env.APP_DB;
     const appUserId = c.get("appUserId");
@@ -114,55 +211,15 @@ export function registerAcceptanceRoutes(
       return replayOperation(existing, fingerprint);
     }
 
-    const conversation = await db
-      .prepare("SELECT project_id FROM conversations WHERE id = ?")
-      .bind(conversationId)
-      .first<{ project_id: string | null }>();
-    if (!conversation) {
-      return c.json({ error: "not_found" }, 404);
-    }
-    const projectId = conversation.project_id;
-    if (projectId !== null) {
-      const project = await getProject(db, projectId);
-      if (project?.status === "archived") {
-        return c.json({ error: "project_archived" }, 409);
-      }
+    const handler = getJobCommitHandler(jobType);
+    if (!handler) {
+      return c.json({ error: "job_type_not_integrated" }, 400);
     }
 
-    const member = await getMember(db, memberId);
-    if (!member) {
-      return c.json({ error: "member_not_nominatable", reason: "member_not_found" }, 409);
-    }
-    if (member.is_archived !== 0) {
-      return c.json({ error: "member_not_nominatable", reason: "member_archived" }, 409);
-    }
-
-    let assignment: AssignmentRow | null = null;
-    if (projectId !== null) {
-      assignment = await db
-        .prepare(
-          `SELECT * FROM project_members
-           WHERE project_id = ? AND member_id = ? AND is_active = 1`,
-        )
-        .bind(projectId, memberId)
-        .first<AssignmentRow>();
-      if (!assignment) {
-        return c.json({ error: "member_not_nominatable", reason: "assignment_inactive" }, 409);
-      }
-    }
-
-    const connection = await readConnection(db, member.provider_id);
-    if (connection?.provider.is_enabled !== 1) {
-      return c.json({ error: "member_not_nominatable", reason: "provider_disabled" }, 409);
-    }
-    const { provider, models } = connection;
-    const effective = await resolveEffectiveSettings(provider, models, member, assignment);
-    if (effective.adjustments.length > 0) {
-      return c.json(
-        { error: "settings_require_adjustment", adjustments: effective.adjustments },
-        409,
-      );
-    }
+    const checked = await checkAcceptance(db, conversationId, memberId);
+    if (checked instanceof Response) return checked;
+    const { projectId, member, assignment, effective } = checked;
+    const guard = acceptanceGuard(member, assignment);
 
     const timestampMs = now();
     const nowIso = new Date(timestampMs).toISOString();
@@ -177,30 +234,27 @@ export function registerAcceptanceRoutes(
              SET last_server_seq = last_server_seq + 1,
                  last_turn_seq = last_turn_seq + 1,
                  updated_at = ${nextUpdatedAtSql}
-             WHERE id = ?`,
+             WHERE id = ? AND ${guard.sql}`,
           )
-          .bind(nowIso, conversationId),
+          .bind(nowIso, conversationId, ...guard.binds),
         db
           .prepare(
             `INSERT INTO messages (
                id, conversation_id, project_id, server_seq, turn_seq,
                sender_type, content_md, delivery_status, created_at, updated_at
-             ) VALUES (
-               ?, ?, ?,
-               (SELECT last_server_seq FROM conversations WHERE id = ?),
-               (SELECT last_turn_seq FROM conversations WHERE id = ?),
-               'user', ?, 'accepted', ?, ?
-             )`,
+             )
+             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?, ?
+             FROM conversations WHERE id = ? AND ${guard.sql}`,
           )
           .bind(
             messageId,
             conversationId,
             projectId,
-            conversationId,
-            conversationId,
             content,
             nowIso,
             nowIso,
+            conversationId,
+            ...guard.binds,
           ),
         db
           .prepare(
@@ -209,10 +263,10 @@ export function registerAcceptanceRoutes(
                target_member_id, provider_id, effective_model, effective_effort,
                effective_custom_prompt, effective_config_hash, job_type, status,
                retry_policy, max_attempts, created_at, updated_at
-             ) VALUES (
-               ?, ?, ?, ?, ?, (SELECT last_turn_seq FROM conversations WHERE id = ?),
-               ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?
-             )`,
+             )
+             SELECT ?, ?, ?, ?, ?, last_turn_seq,
+                    ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?
+             FROM conversations WHERE id = ? AND ${guard.sql}`,
           )
           .bind(
             jobId,
@@ -220,9 +274,8 @@ export function registerAcceptanceRoutes(
             projectId,
             conversationId,
             messageId,
-            conversationId,
             memberId,
-            provider.id,
+            member.provider_id,
             effective.model,
             effective.effort,
             effective.custom_prompt,
@@ -232,6 +285,8 @@ export function registerAcceptanceRoutes(
             max_attempts,
             nowIso,
             nowIso,
+            conversationId,
+            ...guard.binds,
           ),
         db
           .prepare(
@@ -245,9 +300,9 @@ export function registerAcceptanceRoutes(
                       'server_seq', m.server_seq, 'turn_seq', m.turn_seq
                     ),
                     ?
-             FROM messages AS m WHERE m.id = ?`,
+             FROM messages AS m WHERE m.id = ? AND ${guard.sql}`,
           )
-          .bind(appUserId, fingerprint, jobId, nowIso, messageId),
+          .bind(appUserId, fingerprint, jobId, nowIso, messageId, ...guard.binds),
       ]);
     } catch (error) {
       if (isUniqueConstraintError(error)) {
@@ -259,20 +314,11 @@ export function registerAcceptanceRoutes(
       throw error;
     }
 
-    // 並行投稿が会話カウンターを進めても、この投稿に確定した連番を返す。
-    const sequence = await db
-      .prepare(
-        `SELECT m.server_seq, m.turn_seq
-         FROM conversations AS c JOIN messages AS m ON m.conversation_id = c.id
-         WHERE c.id = ? AND m.id = ?`,
-      )
-      .bind(conversationId, messageId)
-      .first<Sequence>();
-    if (!sequence) {
-      throw new Error("Accepted message sequence is missing");
-    }
+    const saved = await getOperation(db, appUserId, messageId);
+    if (saved) return replayOperation(saved, fingerprint);
 
-    const ack: Ack = { ack: true, message_id: messageId, job_ids: [jobId], ...sequence };
-    return c.json(ack, 200);
+    const rechecked = await checkAcceptance(db, conversationId, memberId);
+    if (rechecked instanceof Response) return rechecked;
+    return c.json({ error: "acceptance_conditions_changed" }, 409);
   });
 }
