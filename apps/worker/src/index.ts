@@ -8,6 +8,7 @@ import { registerJobRoutes } from "./jobs/routes";
 import type { UnauthFailureCounter } from "./observability/unauth-failures";
 import { createUnauthFailureCounter } from "./observability/unauth-failures";
 import { registerRunnerHubRoutes } from "./runner-hub";
+import { registerRunnerStatusRoutes } from "./runner-status";
 import { requirePublicHost } from "./security/host";
 import { requireOrigin } from "./security/origin";
 import type { FixedWindowCounter } from "./security/rate-limit";
@@ -68,19 +69,22 @@ export function createApp({
     return c.req.raw.method === "GET" ? handleAuth(c, next) : c.notFound();
   });
 
-  // 緊急切断だけは Runner 側の資格情報では実行できず、UI 側の権限
+  // 緊急切断と稼働状況の取得だけは Runner 側の資格情報では実行できず、UI 側の権限
   // （単一利用者セッション＋Origin 検査）を通す。それ以外の Runner 経路は Bearer 認証。
   const disconnectAllPath = "/api/v1/runner/ws/disconnect-all";
-  const isRunnerBearerPath = (path: string) =>
-    (path === "/api/v1/runner" || path.startsWith("/api/v1/runner/")) && path !== disconnectAllPath;
+  const runnerStatusPath = "/api/v1/runner/status";
+  const isRunnerBearerPath = (method: string, path: string) =>
+    (path === "/api/v1/runner" || path.startsWith("/api/v1/runner/")) &&
+    path !== disconnectAllPath &&
+    !(method === "GET" && path === runnerStatusPath);
   const verifyRunnerBearer = requireRunnerBearer(failures);
   worker.use("/api/v1/runner/*", async (c, next) => {
-    if (!isRunnerBearerPath(c.req.path)) return next();
+    if (!isRunnerBearerPath(c.req.method, c.req.path)) return next();
     return verifyRunnerBearer(c, next);
   });
 
   worker.use("/api/v1/*", async (c, next) => {
-    if (isRunnerBearerPath(c.req.path)) {
+    if (isRunnerBearerPath(c.req.method, c.req.path)) {
       return next();
     }
     await next();
@@ -88,7 +92,7 @@ export function createApp({
   });
   const verifySingleUser = requireSingleUser(failures, authFor);
   worker.use("/api/v1/*", async (c, next) => {
-    if (isRunnerBearerPath(c.req.path)) {
+    if (isRunnerBearerPath(c.req.method, c.req.path)) {
       return next();
     }
     // 手動で連鎖させる場合、内側ハンドラが返す Response はディスパッチャに届かないため、
@@ -102,6 +106,7 @@ export function createApp({
   worker.get("/api/v1/me", (c) => c.json({ appUserId: c.get("appUserId") }));
   registerSettingsRoutes(worker, { now, connectionCheckPort });
   registerRunnerHubRoutes(worker);
+  registerRunnerStatusRoutes(worker, { now: () => new Date(now()) });
   registerJobRoutes(worker, { now });
 
   return worker;
