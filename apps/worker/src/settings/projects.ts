@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import { AUDIT_EVENT_TYPES, recordAudit } from "../observability/audit";
 import type { RouteOptions } from "./members";
 import {
   invalid,
@@ -86,6 +87,25 @@ export function registerProjectRoutes(
     if (!project) {
       throw new Error("Project insert returned no row");
     }
+    const actorId = c.get("appUserId");
+    if (actorId) {
+      try {
+        await recordAudit(
+          db,
+          {
+            actorType: "user",
+            actorId,
+            eventType: AUDIT_EVENT_TYPES.adminOperation,
+            targetType: "project",
+            targetId: project.id,
+            summary: { operation: "project.create", result: "ok" },
+          },
+          timestamp,
+        );
+      } catch {
+        // 監査記録の失敗で、確定済みの作成を失敗扱いにしない。
+      }
+    }
     return c.json({ ...project, conversation_id: conversationId }, 201);
   });
 
@@ -113,6 +133,28 @@ export function registerProjectRoutes(
       [id, project.updated_at],
     )?.first<ProjectRow>();
     if (updated) {
+      const actorId = c.get("appUserId");
+      const changedFields = (Object.keys(fields) as (keyof typeof fields)[]).filter(
+        (field) => fields[field] !== undefined && project[field] !== updated[field],
+      );
+      if (actorId && changedFields.length > 0) {
+        try {
+          await recordAudit(
+            db,
+            {
+              actorType: "user",
+              actorId,
+              eventType: AUDIT_EVENT_TYPES.adminOperation,
+              targetType: "project",
+              targetId: id,
+              summary: { operation: "project.update", result: "ok", changed_fields: changedFields },
+            },
+            new Date(now()).toISOString(),
+          );
+        } catch {
+          // 監査記録の失敗で、確定済みの更新を失敗扱いにしない。
+        }
+      }
       return c.json(updated);
     }
     const latest = await getProject(db, id);
@@ -160,6 +202,25 @@ export function registerProjectRoutes(
       )
       .first<typeof current>();
     if (updated) {
+      const actorId = c.get("appUserId");
+      if (actorId) {
+        try {
+          await recordAudit(
+            db,
+            {
+              actorType: "user",
+              actorId,
+              eventType: AUDIT_EVENT_TYPES.adminOperation,
+              targetType: "project",
+              targetId: id,
+              summary: { operation: "project.archive", result: "ok" },
+            },
+            new Date(now()).toISOString(),
+          );
+        } catch {
+          // 監査記録の失敗で、確定済みの状態変更を失敗扱いにしない。
+        }
+      }
       return c.json(updated);
     }
     const latest = await load();

@@ -14,10 +14,10 @@ import {
   invalid,
   newId,
   optionalString,
-  type RouteOptions,
   readInput,
   requiredString,
 } from "../settings/members";
+import type { RouteOptions } from "./acceptance";
 import { getJobCommitHandler, type JobCommitHandler } from "./registry";
 import {
   arrivalRecordStatement,
@@ -677,7 +677,7 @@ function failReplay(
 
 export function registerRunnerJobRoutes(
   app: Hono<AppEnv>,
-  { now = Date.now }: RouteOptions = {},
+  { now = Date.now, budget }: RouteOptions = {},
 ): void {
   app.post(`${path}/claim`, async (c) => {
     const input = await readInput(c.req.raw);
@@ -793,65 +793,91 @@ export function registerRunnerJobRoutes(
       return conflict("result_mismatch");
     }
 
+    const replayOrConflict = (job: JobRow | null) => {
+      if (job?.status === "completed" && job.attempt_generation === ownership.generation) {
+        if (
+          job.result_id === resultId &&
+          job.result_payload_hash === payloadHash &&
+          job.result_message_id
+        ) {
+          return completeAck(db, resultId, job.result_message_id);
+        }
+        if (job.lease_token === ownership.leaseToken) return conflict("result_mismatch");
+      }
+      return reportConflict(job, ownership);
+    };
+
     const nowIso = new Date(now()).toISOString();
-    let job = await getJob(db, id);
-    if (ownsRunning(job, ownership) && job.cancel_requested === 0) {
-      const provider = await readProvider(db, job.provider_id);
-      const handler = getJobCommitHandler(job.job_type);
-      if (!provider || !handler) throw new Error("Job provider or commit handler is missing");
-      if (job.history_cutoff_turn_seq === null || job.history_cutoff_server_seq === null) {
-        throw new Error("Claimed job history cutoff is missing");
-      }
-
-      const messageId = newId(Date.parse(nowIso));
-      const history = selectConfirmedHistoryMessages(
-        await readHistory(db, job),
-        job.history_cutoff_turn_seq,
-        job.history_cutoff_server_seq,
-        job.message_id,
-      );
-      // 応答はこのターンの最後尾。バッチで採番する server_seq は指紋入力に含まれない。
-      const fingerprint = await computeHistoryFingerprint([
-        ...history,
-        {
-          id: messageId,
-          turn_seq: job.turn_seq,
-          sender_type: "ai_member",
-          sender_member_id: job.target_member_id,
-          delivery_status: "completed",
-          content_md: content,
-        },
-      ]);
-      const statements = buildCompleteBatch(
-        db,
-        job,
-        { ownership, resultId, payloadHash, content, outcome, runtimeEnvId },
-        {
-          provider,
-          handler,
-          messageId,
-          newSessionId: newId(Date.parse(nowIso)),
-          fingerprint,
-          nowIso,
-        },
-      );
-      const results = await db.batch(statements);
-
-      if (results.at(-1)?.meta.changes === 1) return completeAck(db, resultId, messageId);
-      job = await getJob(db, id);
+    const job = await getJob(db, id);
+    if (!ownsRunning(job, ownership) || job.cancel_requested !== 0) {
+      return replayOrConflict(job);
     }
 
-    if (job?.status === "completed" && job.attempt_generation === ownership.generation) {
-      if (
-        job.result_id === resultId &&
-        job.result_payload_hash === payloadHash &&
-        job.result_message_id
-      ) {
-        return completeAck(db, resultId, job.result_message_id);
-      }
-      if (job.lease_token === ownership.leaseToken) return conflict("result_mismatch");
+    const provider = await readProvider(db, job.provider_id);
+    const handler = getJobCommitHandler(job.job_type);
+    if (!provider || !handler) throw new Error("Job provider or commit handler is missing");
+    if (job.history_cutoff_turn_seq === null || job.history_cutoff_server_seq === null) {
+      throw new Error("Claimed job history cutoff is missing");
     }
-    return reportConflict(job, ownership);
+
+    const messageId = newId(Date.parse(nowIso));
+    const history = selectConfirmedHistoryMessages(
+      await readHistory(db, job),
+      job.history_cutoff_turn_seq,
+      job.history_cutoff_server_seq,
+      job.message_id,
+    );
+    // 応答はこのターンの最後尾。バッチで採番する server_seq は指紋入力に含まれない。
+    const fingerprint = await computeHistoryFingerprint([
+      ...history,
+      {
+        id: messageId,
+        turn_seq: job.turn_seq,
+        sender_type: "ai_member",
+        sender_member_id: job.target_member_id,
+        delivery_status: "completed",
+        content_md: content,
+      },
+    ]);
+    if (budget?.level("result_commit") === "exhausted") {
+      return c.json(
+        {
+          error: "budget_exhausted",
+          retry_after_sec: Math.ceil(budget.msUntilReset() / 1000),
+        },
+        503,
+      );
+    }
+
+    const statements = buildCompleteBatch(
+      db,
+      job,
+      { ownership, resultId, payloadHash, content, outcome, runtimeEnvId },
+      {
+        provider,
+        handler,
+        messageId,
+        newSessionId: newId(Date.parse(nowIso)),
+        fingerprint,
+        nowIso,
+      },
+    );
+    const results = await db.batch(statements);
+
+    if (results.at(-1)?.meta.changes === 1) {
+      if (budget) {
+        let rowsRead = 0;
+        let rowsWritten = 0;
+        for (const { meta } of results) {
+          rowsRead += meta?.rows_read ?? 0;
+          rowsWritten += meta?.rows_written ?? 0;
+        }
+        budget.recordD1("result_commit", rowsRead, rowsWritten);
+      }
+      return completeAck(db, resultId, messageId);
+    }
+
+    return replayOrConflict(await getJob(db, id));
   });
 
   app.post(`${path}/:id/fail`, async (c) => {

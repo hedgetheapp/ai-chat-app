@@ -1,6 +1,7 @@
 import type { MiddlewareHandler } from "hono";
 import { createAuth } from "../auth";
 import type { AppEnv, WorkerEnv } from "../env";
+import type { DenialAggregator } from "../observability/denial-aggregation";
 import type { UnauthFailureCounter } from "../observability/unauth-failures";
 
 type AppUser = {
@@ -11,6 +12,7 @@ type AppUser = {
 export function requireSingleUser(
   failures: UnauthFailureCounter,
   authFor: (env: WorkerEnv) => ReturnType<typeof createAuth> = createAuth,
+  denials?: DenialAggregator,
 ): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     let sessionCookies: string[] = [];
@@ -39,6 +41,17 @@ export function requireSingleUser(
       const [appUser] = results;
       if (results.length !== 1 || !appUser || appUser.auth_subject_id !== session.user.id) {
         failures.record("single_user_rejected");
+        if (denials) {
+          const normalizedPath = c.req.path
+            .split("/")
+            .map((segment) => (/^[A-Za-z0-9_-]{16,}$/.test(segment) ? ":id" : segment))
+            .join("/");
+          denials.record({
+            actorId: session.user.id,
+            operation: `${c.req.method} ${normalizedPath}`,
+            reason: "single_user_mismatch",
+          });
+        }
         // 認可拒否でセッションは失効させない。UI は /me の 403 で通常画面への遷移を止める。
         appendSessionCookies();
         return c.json({ error: "forbidden" }, 403);

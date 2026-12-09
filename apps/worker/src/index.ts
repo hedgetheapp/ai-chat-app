@@ -5,6 +5,10 @@ import type { Auth } from "./auth";
 import { createAuth } from "./auth";
 import type { AppEnv, WorkerEnv } from "./env";
 import { registerJobRoutes } from "./jobs/routes";
+import { runLeaseSweep } from "./jobs/sweep";
+import { AUDIT_EVENT_TYPES, recordAudit } from "./observability/audit";
+import { type BudgetTracker, createBudgetTracker } from "./observability/budget";
+import { createDenialAggregator, type DenialAggregator } from "./observability/denial-aggregation";
 import type { UnauthFailureCounter } from "./observability/unauth-failures";
 import { createUnauthFailureCounter } from "./observability/unauth-failures";
 import { requirePublicHost } from "./security/host";
@@ -22,7 +26,56 @@ type AppOptions = {
   signInCounter?: FixedWindowCounter;
   authFor?: (env: WorkerEnv) => Auth;
   connectionCheckPort?: ConnectionCheckPort;
+  budget?: BudgetTracker;
+  denials?: DenialAggregator;
 };
+
+export function createScheduledHandler({
+  budget,
+  denials,
+}: {
+  budget: BudgetTracker;
+  denials: DenialAggregator;
+}): (event: ScheduledEvent, env: WorkerEnv, ctx: ExecutionContext) => Promise<void> {
+  return async (_event, env, _ctx) => {
+    try {
+      await runLeaseSweep(env.APP_DB, { budget });
+    } catch (error) {
+      console.error("Lease sweep failed", error);
+    }
+
+    try {
+      const nowIso = new Date().toISOString();
+      for (const entry of denials.drain()) {
+        try {
+          await recordAudit(
+            env.APP_DB,
+            {
+              actorType: "user",
+              actorId: entry.actorId,
+              eventType: AUDIT_EVENT_TYPES.deniedAggregated,
+              targetType: entry.targetType,
+              targetId: entry.targetId,
+              summary: {
+                operation: entry.operation,
+                reason: entry.reason,
+                count: entry.count,
+                window_start: entry.windowStart,
+                window_end: entry.windowEnd,
+              },
+            },
+            nowIso,
+          );
+          budget.recordD1("audit", 0, 1);
+        } catch (error) {
+          console.error("Aggregated denial audit failed", error);
+        }
+      }
+    } catch (error) {
+      console.error("Denial aggregation flush failed", error);
+    }
+  };
+}
 
 export function createApp({
   now = Date.now,
@@ -30,11 +83,23 @@ export function createApp({
   signInCounter = createFixedWindowCounter(),
   authFor = createAuth,
   connectionCheckPort,
+  budget = createBudgetTracker(now),
+  denials = createDenialAggregator(now),
 }: AppOptions = {}) {
   const worker = new Hono<AppEnv>({
     getPath: (request) => new URL(request.url).pathname,
   });
   const verifyOrigin = requireOrigin(failures);
+
+  worker.use("/api/v1/*", (c, next) => {
+    const path = c.req.path;
+    if (path.startsWith("/api/v1/runner/")) {
+      budget.recordRequest(path.endsWith("/complete") ? "result_commit" : "heartbeat_report");
+    } else if (path.startsWith("/api/v1/")) {
+      budget.recordRequest(c.req.raw.method === "GET" ? "polling" : "admin");
+    }
+    return next();
+  });
 
   worker.use("*", requirePublicHost(failures));
 
@@ -74,7 +139,7 @@ export function createApp({
     await next();
     c.header("Cache-Control", "private, no-store");
   });
-  const verifySingleUser = requireSingleUser(failures, authFor);
+  const verifySingleUser = requireSingleUser(failures, authFor, denials);
   worker.use("/api/v1/*", async (c, next) => {
     if (c.req.path === "/api/v1/runner" || c.req.path.startsWith("/api/v1/runner/")) {
       return next();
@@ -89,11 +154,17 @@ export function createApp({
   });
   worker.get("/api/v1/me", (c) => c.json({ appUserId: c.get("appUserId") }));
   registerSettingsRoutes(worker, { now, connectionCheckPort });
-  registerJobRoutes(worker, { now });
+  registerJobRoutes(worker, { now, budget });
 
-  return worker;
+  return Object.assign(worker, { scheduled: createScheduledHandler({ budget, denials }) });
 }
 
-export const app = createApp();
+const budget = createBudgetTracker();
+const denials = createDenialAggregator();
 
-export default app;
+export const app = createApp({ budget, denials });
+
+export default {
+  fetch: app.fetch,
+  scheduled: app.scheduled,
+};

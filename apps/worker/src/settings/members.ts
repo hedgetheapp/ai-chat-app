@@ -2,6 +2,7 @@ import { generateUuidV7 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../env";
+import { AUDIT_EVENT_TYPES, recordAudit } from "../observability/audit";
 import { countJobsByMember, countJobsForMember } from "./jobs-summary";
 import type { ProviderRow } from "./providers";
 import type {
@@ -427,6 +428,25 @@ export function registerMemberRoutes(
     if (!member) {
       throw new Error("Member insert returned no row");
     }
+    const actorId = c.get("appUserId");
+    if (actorId) {
+      try {
+        await recordAudit(
+          db,
+          {
+            actorType: "user",
+            actorId,
+            eventType: AUDIT_EVENT_TYPES.adminOperation,
+            targetType: "ai_member",
+            targetId: member.id,
+            summary: { operation: "member.create", result: "ok" },
+          },
+          prepared.timestamp,
+        );
+      } catch {
+        // 監査記録の失敗で、確定済みの作成を失敗扱いにしない。
+      }
+    }
     return c.json(await memberView(member, prepared.connection), 201);
   });
 
@@ -469,6 +489,28 @@ export function registerMemberRoutes(
       [member.id, member.updated_at],
     )?.first<MemberRow>();
     if (updated) {
+      const actorId = c.get("appUserId");
+      const changedFields = (Object.keys(fields) as (keyof typeof fields)[]).filter(
+        (field) => fields[field] !== undefined && member[field] !== updated[field],
+      );
+      if (actorId && changedFields.length > 0) {
+        try {
+          await recordAudit(
+            db,
+            {
+              actorType: "user",
+              actorId,
+              eventType: AUDIT_EVENT_TYPES.adminOperation,
+              targetType: "ai_member",
+              targetId: updated.id,
+              summary: { operation: "member.update", result: "ok", changed_fields: changedFields },
+            },
+            new Date(now()).toISOString(),
+          );
+        } catch {
+          // 監査記録の失敗で、確定済みの更新を失敗扱いにしない。
+        }
+      }
       return c.json(await memberView(updated, connection));
     }
     const latest = await getMember(db, member.id);
@@ -516,6 +558,25 @@ export function registerMemberRoutes(
       )
       .first<typeof current>();
     if (updated) {
+      const actorId = c.get("appUserId");
+      if (actorId) {
+        try {
+          await recordAudit(
+            db,
+            {
+              actorType: "user",
+              actorId,
+              eventType: AUDIT_EVENT_TYPES.adminOperation,
+              targetType: "ai_member",
+              targetId: id,
+              summary: { operation: "member.archive", result: "ok" },
+            },
+            new Date(now()).toISOString(),
+          );
+        } catch {
+          // 監査記録の失敗で、確定済みの状態変更を失敗扱いにしない。
+        }
+      }
       return c.json({ ...updated, jobs: await countJobsForMember(db, id) });
     }
     const latest = await load();
@@ -623,6 +684,48 @@ export function registerMemberRoutes(
       );
       const results = await db.batch<AssignmentRow>(statements);
       impactRows = results.at(-1)?.results ?? [];
+      const actorId = c.get("appUserId");
+      if (actorId && (results[0]?.meta.changes ?? 0) > 0) {
+        const memberChanged =
+          member.provider_id !== providerId ||
+          member.default_model !== defaults.default_model ||
+          member.default_effort !== defaults.default_effort ||
+          member.default_custom_prompt !== defaults.default_custom_prompt;
+        const assignmentChanged = impactRows.some((assignment) => {
+          const before = assignmentsById.get(assignment.id);
+          const patch = patches.get(assignment.id);
+          return (
+            before &&
+            patch &&
+            (Object.keys(patch) as (keyof ProjectOverrides)[]).some(
+              (field) => patch[field] !== undefined && before[field] !== assignment[field],
+            )
+          );
+        });
+        if (memberChanged || assignmentChanged) {
+          try {
+            await recordAudit(
+              db,
+              {
+                actorType: "user",
+                actorId,
+                eventType: AUDIT_EVENT_TYPES.adminOperation,
+                targetType: "ai_member",
+                targetId: id,
+                summary: {
+                  operation: "member.switch_provider",
+                  result: "ok",
+                  from_provider_id: member.provider_id,
+                  to_provider_id: providerId,
+                },
+              },
+              timestamp,
+            );
+          } catch {
+            // 監査記録の失敗で、確定済みの差し替えを失敗扱いにしない。
+          }
+        }
+      }
     }
 
     const impact = await Promise.all(

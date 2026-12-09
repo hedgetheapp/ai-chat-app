@@ -1,15 +1,30 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import {
+  AUDIT_EVENT_TYPES,
+  type AuditEntry,
+  auditInsertStatementGuarded,
+  recordAudit,
+} from "../observability/audit";
+import type { BudgetTracker } from "../observability/budget";
 import { newId, type RouteOptions } from "../settings/members";
 import { arrivalRecordStatement, getJob, nextUpdatedAtSql } from "./shared";
 
 export function registerCancelRoutes(
   app: Hono<AppEnv>,
-  { now = Date.now }: RouteOptions = {},
+  { now = Date.now, budget }: RouteOptions & { budget?: BudgetTracker } = {},
 ): void {
   app.post("/api/v1/jobs/:id/cancel", async (c) => {
     const db = c.env.APP_DB;
     const id = c.req.param("id");
+    const audit = {
+      actorType: "user",
+      actorId: c.get("appUserId"),
+      eventType: AUDIT_EVENT_TYPES.manualCancel,
+      targetType: "ai_job",
+      targetId: id,
+      traceId: id,
+    } satisfies Omit<AuditEntry, "summary">;
 
     for (;;) {
       const job = await getJob(db, id);
@@ -42,12 +57,25 @@ export function registerCancelRoutes(
           .bind(nowIso, id, job.lease_token, job.attempt_generation)
           .run();
         // DO への取消通知は T-33 で追加する。
-        if (meta.changes === 1) return c.json({ status, cancel_requested: true });
+        if (meta.changes === 1) {
+          try {
+            await recordAudit(
+              db,
+              { ...audit, summary: { result: "cancel_requested", from_status: status } },
+              nowIso,
+            );
+            budget?.recordD1("audit", 0, 1);
+          } catch (error) {
+            console.error("Manual cancellation audit failed", id, error);
+          }
+          return c.json({ status, cancel_requested: true });
+        }
         continue;
       }
 
       const predicate = `id = ? AND status = ?${status === "running" ? " AND lease_token IS NULL" : ""}`;
       const binds = [id, status];
+      const guard = { sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE ${predicate})`, binds };
       const results = await db.batch([
         ...arrivalRecordStatement(db, {
           conversationId: job.conversation_id,
@@ -55,8 +83,14 @@ export function registerCancelRoutes(
           status: "cancelled",
           nowIso,
           newMessageId: newId(timestamp),
-          guard: { sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE ${predicate})`, binds },
+          guard,
         }),
+        auditInsertStatementGuarded(
+          db,
+          { ...audit, summary: { result: "cancelled", from_status: status } },
+          nowIso,
+          guard,
+        ),
         db
           .prepare(
             `UPDATE ai_jobs SET status = 'cancelled', ended_at = ?, updated_at = ${nextUpdatedAtSql}
@@ -64,7 +98,10 @@ export function registerCancelRoutes(
           )
           .bind(nowIso, nowIso, ...binds),
       ]);
-      if (results.at(-1)?.meta.changes === 1) return c.json({ status: "cancelled" });
+      if (results.at(-1)?.meta.changes === 1) {
+        budget?.recordD1("audit", 0, 1);
+        return c.json({ status: "cancelled" });
+      }
     }
   });
 }

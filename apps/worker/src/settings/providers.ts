@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import { AUDIT_EVENT_TYPES, recordAudit } from "../observability/audit";
 import { countJobsByProvider } from "./jobs-summary";
 import { nextTimestamp } from "./members";
 import type { SettingsModel, SettingsProvider } from "./resolve";
@@ -54,7 +55,6 @@ type ConnectionCheckResult =
 export interface ConnectionCheckPort {
   check(provider: ProviderRow): Promise<ConnectionCheckResult>;
 }
-
 type ProviderRouteOptions = {
   now?: () => number;
   connectionCheck?: ConnectionCheckPort;
@@ -254,6 +254,29 @@ export function registerProviderRoutes(
       .first<ProviderState>();
 
     if (updated) {
+      const actorId = c.get("appUserId");
+      if (actorId) {
+        try {
+          await recordAudit(
+            db,
+            {
+              actorType: "user",
+              actorId,
+              eventType: AUDIT_EVENT_TYPES.adminOperation,
+              targetType: "ai_provider",
+              targetId: id,
+              summary: {
+                operation: "provider.enabled",
+                result: "ok",
+                is_enabled: updated.is_enabled === 1,
+              },
+            },
+            new Date(now()).toISOString(),
+          );
+        } catch {
+          // 監査記録の失敗で、確定済みの設定変更を失敗扱いにしない。
+        }
+      }
       return c.json(updated);
     }
 

@@ -1,0 +1,183 @@
+import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
+import type { BudgetTracker } from "../observability/budget";
+import { newId } from "../settings/members";
+import {
+  arrivalRecordStatement,
+  type GenerationGuard,
+  type JobRow,
+  nextUpdatedAtSql,
+} from "./shared";
+
+const defaultMaxBatch = 50;
+const estimatedWritesPerDisposition = 6;
+
+export type SweepOptions = {
+  now?: () => number;
+  budget?: BudgetTracker;
+  maxBatch?: number;
+};
+
+type ExpiredJob = JobRow & { lease_expires_at: string };
+
+function buildSweepBatch(
+  db: D1Database,
+  job: ExpiredJob,
+  timestamp: number,
+  nowIso: string,
+): D1PreparedStatement[] {
+  const manual = job.retry_policy === "manual_review_on_unknown";
+  const disposition = manual
+    ? "manual_review"
+    : job.cancel_requested === 1
+      ? "cancelled"
+      : "failed";
+  const errorCode = manual
+    ? "EXECUTION_OUTCOME_UNKNOWN"
+    : disposition === "failed"
+      ? "ATTEMPTS_EXHAUSTED"
+      : null;
+
+  // fail と同じ形式で直前の障害コードと要約を残す。
+  const prefix = job.error_code === null ? null : `[${JSON.stringify(job.error_code)}]`;
+  const diagnostic = [prefix, job.error_message]
+    .filter((part) => part !== null)
+    .join(" ")
+    .slice(0, 500);
+
+  const guard: GenerationGuard = {
+    sql: `EXISTS (
+      SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'running'
+        AND lease_token IS ? AND attempt_generation = ?
+        AND lease_expires_at = ? AND lease_expires_at <= ?
+        AND retry_policy = ? AND cancel_requested = ? AND max_attempts = ?
+    )`,
+    binds: [
+      job.id,
+      job.lease_token,
+      job.attempt_generation,
+      job.lease_expires_at,
+      nowIso,
+      job.retry_policy,
+      job.cancel_requested,
+      job.max_attempts,
+    ],
+  };
+
+  return [
+    ...arrivalRecordStatement(db, {
+      conversationId: job.conversation_id,
+      job,
+      status: disposition,
+      errorCode,
+      nowIso,
+      newMessageId: newId(timestamp),
+      guard,
+    }),
+    db
+      .prepare(
+        `UPDATE ai_execution_sessions
+         SET continuity_state = 'dirty_uncommitted', invalidated_reason = 'lease_expired',
+             in_flight_job_id = NULL, in_flight_generation = NULL,
+             updated_at = ${nextUpdatedAtSql}
+         WHERE in_flight_job_id = ? AND ${guard.sql}`,
+      )
+      .bind(nowIso, job.id, ...guard.binds),
+    auditInsertStatementGuarded(
+      db,
+      {
+        actorType: "worker",
+        actorId: "lease-sweep",
+        eventType: AUDIT_EVENT_TYPES.leaseSweep,
+        targetType: "ai_job",
+        targetId: job.id,
+        traceId: job.id,
+        summary: {
+          disposition,
+          attempt_generation: job.attempt_generation,
+          retry_policy: job.retry_policy,
+          cancel_requested: job.cancel_requested,
+        },
+      },
+      nowIso,
+      guard,
+    ),
+    db
+      .prepare(
+        `UPDATE ai_jobs
+         SET status = ?, error_code = ?, error_message = ?, ended_at = ?,
+             updated_at = ${nextUpdatedAtSql}
+         WHERE id = ? AND ${guard.sql}`,
+      )
+      .bind(
+        disposition,
+        errorCode,
+        disposition === "cancelled" ? null : diagnostic || null,
+        nowIso,
+        nowIso,
+        job.id,
+        ...guard.binds,
+      ),
+  ];
+}
+
+export async function runLeaseSweep(
+  db: D1Database,
+  { now = Date.now, budget, maxBatch = defaultMaxBatch }: SweepOptions = {},
+): Promise<{ examined: number; processed: number }> {
+  let limit = Math.min(defaultMaxBatch, Math.floor(maxBatch));
+  if (budget) {
+    limit = Math.min(
+      limit,
+      Math.floor(budget.remainingWrites("sweep") / estimatedWritesPerDisposition),
+      budget.remainingWrites("audit"),
+    );
+    if (budget.level("sweep") === "tight") {
+      limit = Math.floor(limit / 2);
+    }
+  }
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return { examined: 0, processed: 0 };
+  }
+
+  const timestamp = now();
+  const nowIso = new Date(timestamp).toISOString();
+  const selection = await db
+    .prepare(
+      `SELECT * FROM ai_jobs INDEXED BY idx_ai_jobs_claim
+       WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+         AND (retry_policy = 'manual_review_on_unknown'
+              OR cancel_requested = 1 OR attempt_generation >= max_attempts)
+       ORDER BY lease_expires_at ASC
+       LIMIT ?`,
+    )
+    .bind(nowIso, limit)
+    .all<ExpiredJob>();
+
+  budget?.recordD1("sweep", selection.meta.rows_read, selection.meta.rows_written);
+  let processed = 0;
+  for (const job of selection.results) {
+    let results: D1Result[];
+    try {
+      results = await db.batch(buildSweepBatch(db, job, timestamp, nowIso));
+    } catch (error) {
+      console.error("Lease sweep disposition failed", job.id, error);
+      continue;
+    }
+
+    if (results.at(-1)?.meta.changes === 1) {
+      processed += 1;
+      if (budget) {
+        let rowsRead = 0;
+        let rowsWritten = 0;
+        for (const { meta } of results) {
+          rowsRead += meta.rows_read;
+          rowsWritten += meta.rows_written;
+        }
+        budget.recordD1("sweep", rowsRead, rowsWritten);
+        budget.recordD1("audit", 0, 1);
+      }
+    }
+  }
+
+  return { examined: selection.results.length, processed };
+}
