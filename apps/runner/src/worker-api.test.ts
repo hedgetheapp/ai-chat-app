@@ -160,4 +160,28 @@ describe("WorkerApi", () => {
     await expect(pending).rejects.toBeInstanceOf(WorkerApiServerError);
     await expect(pending).rejects.toMatchObject({ status: 503 });
   });
+
+  it("decides a 409 by status even when reading the body fails", async () => {
+    const brokenBody = {
+      status: 409,
+      headers: new Headers(),
+      text: () => Promise.reject(new Error("body read failed")),
+    } as unknown as Response;
+    const { api } = mockWorker(brokenBody);
+    await expect(api.heartbeat("job-1", ownership)).resolves.toEqual({
+      kind: "conflict",
+      reason: "unknown",
+    });
+  });
+
+  it("times out a hung request as a network error", async () => {
+    const fetchFn = vi.fn<typeof fetch>(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+    );
+    const api = new WorkerApi({ baseUrl, authToken, fetchFn, timeoutMs: 50 });
+    await expect(api.claim(claimInput)).rejects.toBeInstanceOf(WorkerApiNetworkError);
+  });
 });

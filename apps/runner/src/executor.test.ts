@@ -3,7 +3,12 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type ExecutionHandle, type ExecutionOutcome, MockAdapter } from "./adapter";
+import {
+  type ExecutionHandle,
+  type ExecutionOutcome,
+  MockAdapter,
+  type ProviderAdapter,
+} from "./adapter";
 import { ChildrenRegistry } from "./children";
 import { loadConfig } from "./config";
 import { JobExecutor, type OpsEvent } from "./executor";
@@ -458,5 +463,239 @@ describe("JobExecutor", () => {
       expect(events).toEqual([{ type: "auth_failed" }, { type: "auth_recovered" }]),
     );
     expect(api.callsFor("claim")).toHaveLength(2);
+  });
+
+  it("子の登録が保留中でも heartbeat の 409 で先に停止し、登録完了後に消し込む", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "runner-executor-reg-"));
+    cleanups.push(() => rm(stateDir, { recursive: true, force: true }));
+    const now = () => Date.now();
+    const config = loadConfig({
+      WORKER_URL: "https://worker.invalid",
+      RUNNER_AUTH_TOKEN: "token",
+      RUNNER_ID: "runner",
+      RUNTIME_ENV_ID: "runtime",
+      RUNNER_STATE_DIR: stateDir,
+      RUNNER_TMP_DIR: stateDir,
+      RUNNER_JOB_HEARTBEAT_INTERVAL_MS: "10",
+      RUNNER_STOP_GRACE_MS: "5",
+      RUNNER_EXECUTION_CONFIRM_MS: "10",
+      RUNNER_REPORT_RETRY_BASE_MS: "5",
+      RUNNER_REPORT_RETRY_MAX_MS: "20",
+    });
+    const api = new FakeWorkerApi(now);
+    api.enqueue(claim("job", now()));
+    api.next("heartbeat", () =>
+      Response.json({ error: "conflict", reason: "generation_superseded" }, { status: 409 }),
+    );
+
+    const order: string[] = [];
+    let resolveRegister!: () => void;
+    const registerGate = new Promise<void>((resolve) => {
+      resolveRegister = resolve;
+    });
+    const children = {
+      register: () => {
+        order.push("register:start");
+        return registerGate;
+      },
+      unregister: (pid: number) => {
+        order.push(`unregister:${pid}`);
+        return Promise.resolve();
+      },
+      list: () => [],
+    } as unknown as ChildrenRegistry;
+
+    let finish!: (outcome: ExecutionOutcome) => void;
+    const completion = new Promise<ExecutionOutcome>((resolve) => {
+      finish = resolve;
+    });
+    const handle: ExecutionHandle = {
+      pid: 424_242,
+      pgid: 424_242,
+      completion,
+      partialContent: () => "途中",
+      stop: () => {
+        order.push("stop");
+        finish({ kind: "failed", errorCode: "EXECUTION_STOPPED" });
+        return Promise.resolve("exited" as const);
+      },
+    };
+    const adapter: ProviderAdapter = {
+      providerId: "provider",
+      start: () => handle,
+    };
+    const slots = new SlotManager({
+      maxTotal: config.maxSlotsTotal,
+      maxPerProvider: config.maxSlotsPerProvider,
+      now,
+    });
+    const executor = new JobExecutor({
+      api,
+      slots,
+      config,
+      children,
+      adapters: new Map([[adapter.providerId, adapter]]),
+      now,
+    });
+    cleanups.push(() => executor.stopAll());
+    await executor.start();
+    executor.requestClaim();
+
+    // 登録が未完了のまま停止が走り、消し込みはまだ行われない。
+    await vi.waitFor(() => expect(order).toContain("stop"));
+    expect(order.indexOf("register:start")).toBeLessThan(order.indexOf("stop"));
+    expect(order).not.toContain("unregister:424242");
+    expect(api.callsFor("complete")).toHaveLength(0);
+    expect(api.callsFor("fail")).toHaveLength(0);
+    expect(api.callsFor("cancelled")).toHaveLength(0);
+
+    resolveRegister();
+    await vi.waitFor(() => expect(order).toContain("unregister:424242"));
+    expect(executor.activeCount()).toBe(0);
+  });
+
+  it("取消時に停止確認が残り lease を使い切っても outcome_unknown で停止報告を開始する", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "runner-executor-cancel-"));
+    cleanups.push(() => rm(stateDir, { recursive: true, force: true }));
+    // 実行開始には最低20秒の lease が要るため、時計のオフセットで残り時間を縮める。
+    let offset = 0;
+    const now = () => Date.now() + offset;
+    const config = loadConfig({
+      WORKER_URL: "https://worker.invalid",
+      RUNNER_AUTH_TOKEN: "token",
+      RUNNER_ID: "runner",
+      RUNTIME_ENV_ID: "runtime",
+      RUNNER_STATE_DIR: stateDir,
+      RUNNER_TMP_DIR: stateDir,
+      RUNNER_JOB_HEARTBEAT_INTERVAL_MS: "50",
+      RUNNER_STOP_GRACE_MS: "10000",
+      RUNNER_EXECUTION_CONFIRM_MS: "5000",
+      RUNNER_REPORT_RETRY_BASE_MS: "5",
+      RUNNER_REPORT_RETRY_MAX_MS: "20",
+    });
+    const api = new FakeWorkerApi(now);
+    const leaseMs = 21_000;
+    const jobClaim = {
+      ...claim("job", now()),
+      lease_expires_at: new Date(now() + leaseMs).toISOString(),
+    };
+    api.enqueue(jobClaim);
+    // 起動前チェックが2回（started の前後）走るため、取消は3回目の heartbeat で届ける。
+    // 3回目はテスト側の合図まで保留し、残り lease を縮めた状態で取消を届ける。
+    let allowCancel = false;
+    api.next("heartbeat", () =>
+      Response.json({
+        cancel_requested: false,
+        lease_expires_at: jobClaim.lease_expires_at,
+      }),
+    );
+    api.next("heartbeat", () =>
+      Response.json({
+        cancel_requested: false,
+        lease_expires_at: jobClaim.lease_expires_at,
+      }),
+    );
+    api.next("heartbeat", async () => {
+      while (!allowCancel) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return Response.json({
+        cancel_requested: true,
+        lease_expires_at: jobClaim.lease_expires_at,
+      });
+    });
+
+    const stopArgs: { grace: number; confirm: number }[] = [];
+    let stopCalls = 0;
+    const handle: ExecutionHandle = {
+      completion: new Promise<ExecutionOutcome>(() => {}),
+      partialContent: () => "途中",
+      stop: async (grace, confirm) => {
+        stopArgs.push({ grace, confirm });
+        stopCalls += 1;
+        // 1回目だけ、残り lease を使い切るまで終了を確認できない状態を再現する。
+        if (stopCalls === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 2_500));
+        }
+        return "unconfirmed" as const;
+      },
+    };
+    let adapterStarted = false;
+    const adapter: ProviderAdapter = {
+      providerId: "provider",
+      start: () => {
+        adapterStarted = true;
+        return handle;
+      },
+    };
+    const slots = new SlotManager({
+      maxTotal: config.maxSlotsTotal,
+      maxPerProvider: config.maxSlotsPerProvider,
+      now,
+    });
+    const children = await ChildrenRegistry.load(config);
+    const events: OpsEvent[] = [];
+    const executor = new JobExecutor({
+      api,
+      slots,
+      config,
+      children,
+      adapters: new Map([[adapter.providerId, adapter]]),
+      notify: (event: OpsEvent) => events.push(event),
+      now,
+    });
+    cleanups.push(() => executor.stopAll());
+    await executor.start();
+    executor.requestClaim();
+
+    await vi.waitFor(() => expect(adapterStarted).toBe(true));
+    // 時計を進めて残り lease を約2秒まで縮め、その状態で取消を届ける。
+    offset += 19_000;
+    allowCancel = true;
+
+    await vi.waitFor(() => expect(api.callsFor("cancelled")).toHaveLength(1), {
+      timeout: 15_000,
+    });
+    expect(api.callsFor("cancelled")[0]?.body).toMatchObject({
+      partial_content_md: "途中",
+      outcome_unknown: true,
+    });
+    // 停止には報告の開始予算（1秒）を差し引いた分だけが配られている。
+    expect(stopArgs[0]?.grace).toBe(0);
+    expect(stopArgs[0]?.confirm).toBeLessThanOrEqual(1_000);
+    expect(events).toContainEqual({ type: "execution_unconfirmed", jobId: "job" });
+    // 終了未確認のため枠は保持されたまま。
+    expect(executor.activeCount()).toBe(1);
+  }, 20_000);
+
+  it("保留した complete が再送時に cancel_requested なら停止報告へ切り替える", async () => {
+    const { api, executor, createExecutor, enqueue, stateDir } = await setup();
+    const path = join(stateDir, "runner.pending-reports.json");
+    const readPending = async () => JSON.parse(await readFile(path, "utf8"));
+
+    api.next("complete", () =>
+      Response.json({ error: "budget_exhausted", retry_after_sec: 0 }, { status: 503 }),
+    );
+    enqueue();
+    executor.requestClaim();
+    await vi.waitFor(async () => {
+      expect(executor.activeCount()).toBe(0);
+      expect(await readPending()).toMatchObject({ reports: [{ jobId: "job" }] });
+    });
+
+    await executor.stopAll();
+    api.next("complete", () =>
+      Response.json({ error: "conflict", reason: "cancel_requested" }, { status: 409 }),
+    );
+    await createExecutor().start();
+
+    await vi.waitFor(() => expect(api.callsFor("cancelled")).toHaveLength(1));
+    expect(api.callsFor("cancelled")[0]?.body).toMatchObject({
+      partial_content_md: "回答",
+      outcome_unknown: false,
+    });
+    await vi.waitFor(async () => {
+      expect(await readPending()).toEqual({ version: 1, reports: [] });
+    });
   });
 });

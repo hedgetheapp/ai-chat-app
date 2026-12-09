@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ExecutionHandle, ExecutionOutcome, ProviderAdapter } from "./adapter";
-import { type ChildrenRegistry, reapOrphans } from "./children";
+import type { ChildrenRegistry } from "./children";
 import type { RunnerConfig } from "./config";
 import type { SlotManager } from "./slots";
 import { readProcStartTicks, writeJsonAtomic } from "./state-files";
@@ -23,7 +23,9 @@ export type OpsEvent =
   | { type: "auth_recovered" }
   | { type: "execution_unconfirmed"; jobId: string }
   | { type: "report_deferred"; jobId: string }
-  | { type: "provider_cooldown"; providerId: string };
+  | { type: "provider_cooldown"; providerId: string }
+  | { type: "orphan_unverifiable"; jobId: string }
+  | { type: "orphan_unconfirmed"; jobId: string };
 
 export type ExecutorDeps = {
   api: WorkerApi;
@@ -33,6 +35,8 @@ export type ExecutorDeps = {
   children: ChildrenRegistry;
   notify?: (event: OpsEvent) => void;
   now?: () => number;
+  // 起動時の孤児回収が終わるまで claim を解禁しないための追加ゲート（runner.ts が供給）。
+  canClaimExtra?: () => boolean;
 };
 
 type PendingReport = {
@@ -56,6 +60,7 @@ type ActiveJob = {
   reason?: StopReason;
   handle?: ExecutionHandle;
   registeredPid?: number;
+  registration?: Promise<void>;
   exited: boolean;
   outcome?: ExecutionOutcome;
   leaseTimer?: NodeJS.Timeout;
@@ -66,6 +71,8 @@ type ActiveJob = {
 
 const pendingFilename = "runner.pending-reports.json";
 const pendingIntervalMs = 5_000;
+// 取消時の停止では、報告を開始するための予算を残り lease から先に差し引く。
+const reportReserveMs = 1_000;
 const authProbeMs = 60_000;
 const claimBackoffBaseMs = 15_000;
 const claimBackoffMaxMs = 60_000;
@@ -169,6 +176,7 @@ export class JobExecutor {
   private claimBackoff = claimBackoffBaseMs;
   private authFailed = false;
   private authProbeAt = 0;
+  private authProbeTimer?: NodeJS.Timeout;
 
   constructor(private readonly deps: ExecutorDeps) {
     this.now = deps.now ?? Date.now;
@@ -199,6 +207,7 @@ export class JobExecutor {
 
     this.shutdown.abort();
     clearInterval(this.pendingTimer);
+    clearTimeout(this.authProbeTimer);
     const jobs = [...this.active.values()];
     for (const job of jobs) this.interrupt(job, "shutdown");
 
@@ -234,8 +243,7 @@ export class JobExecutor {
     }
 
     if (this.shutdown.signal.aborted) return;
-    await reapOrphans(this.deps.children);
-    if (this.shutdown.signal.aborted) return;
+    // 孤児回収は runner.ts の初期化が担う（責任箇所は1つ。ここでは行わない）。
 
     this.ready = true;
     this.pendingTimer = setInterval(() => void this.replayPending(), pendingIntervalMs);
@@ -257,6 +265,9 @@ export class JobExecutor {
     this.authFailed = true;
     this.authProbeAt = this.now() + authProbeMs;
     this.notify({ type: "auth_failed" });
+    // 探査はポールの到着を待たず、60秒の時点で自律的に試みる。
+    this.authProbeTimer = setTimeout(() => this.requestClaim(), authProbeMs);
+    this.authProbeTimer.unref();
   }
 
   private canClaim(): boolean {
@@ -264,6 +275,7 @@ export class JobExecutor {
     return (
       this.ready &&
       !this.shutdown.signal.aborted &&
+      this.deps.canClaimExtra?.() !== false &&
       now >= this.claimUntil &&
       (!this.authFailed || now >= this.authProbeAt)
     );
@@ -333,6 +345,7 @@ export class JobExecutor {
       if (this.authFailed) {
         this.authFailed = false;
         this.authProbeAt = 0;
+        clearTimeout(this.authProbeTimer);
         this.notify({ type: "auth_recovered" });
       }
       if (response.kind === "none") return;
@@ -362,6 +375,10 @@ export class JobExecutor {
   private interrupt(job: ActiveJob, reason: StopReason): void {
     if (job.revoked.signal.aborted) return;
     if (reason === "cancel" && job.reason) return;
+    // 取消の処理が始まった後は、lease 失効などの後発の割り込みで理由を上書きしたり
+    // 報告経路（revoked）を閉じたりしない。停止報告は lease を過ぎても開始できる必要がある。
+    // 終了（shutdown）だけは従来どおり割り込める。
+    if (job.reason === "cancel" && reason !== "shutdown") return;
 
     job.reason = reason;
     if (reason !== "cancel") job.revoked.abort();
@@ -505,14 +522,20 @@ export class JobExecutor {
     job.heartbeatTimer.unref();
 
     if (handle.pid !== undefined) {
-      await children.register({
-        pid: handle.pid,
-        pgid: handle.pgid ?? 0,
-        proc_start_ticks: readProcStartTicks(handle.pid),
-        job_id: id,
-        started_at: started.startedAt,
-      });
       job.registeredPid = handle.pid;
+      // 登録の完了を待たずに実行経路を進める。登録が遅延しても heartbeat の 409 や
+      // lease 失効への停止が遅れないようにし、消し込み側（release）で直列化する。
+      job.registration = children
+        .register({
+          pid: handle.pid,
+          pgid: handle.pgid ?? 0,
+          proc_start_ticks: readProcStartTicks(handle.pid),
+          job_id: id,
+          started_at: started.startedAt,
+        })
+        .catch((error: unknown) => {
+          console.error("Runner child registration failed", id, error);
+        });
     }
 
     const outcome = await abortable(handle.completion, job.interrupted.signal);
@@ -567,11 +590,16 @@ export class JobExecutor {
   }
 
   private async reportCancellation(job: ActiveJob, confirmed: boolean): Promise<void> {
-    const remaining = job.leaseUntil - this.now();
-    if (!(remaining > 0) || job.revoked.signal.aborted) return;
+    if (job.revoked.signal.aborted) return;
 
+    // 終了未確認でも outcome_unknown で報告を開始する（枠は保持したまま）。
+    // 報告の窓は残り lease を基本とし、開始予算（reportReserveMs）を下限として確保する。
+    const remaining = job.leaseUntil - this.now();
+    const windowMs = Math.max(remaining, reportReserveMs);
+    const deadlineAt = this.now() + windowMs;
     const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(), remaining);
+    const timer = setTimeout(() => deadline.abort(), windowMs);
+    timer.unref();
     const signal = AbortSignal.any([job.revoked.signal, deadline.signal]);
     try {
       const body: CancelledBody = {
@@ -586,7 +614,7 @@ export class JobExecutor {
       await this.retryReport(
         () => this.deps.api.cancelled(job.claim.job.id, body),
         signal,
-        () => this.now() < job.leaseUntil,
+        () => this.now() < deadlineAt,
       );
     } finally {
       clearTimeout(timer);
@@ -622,12 +650,16 @@ export class JobExecutor {
 
     const { stopGraceMs, executionConfirmMs } = this.deps.config;
     const remaining = Math.max(0, job.leaseUntil - this.now());
-    const grace =
-      job.reason === "cancel"
-        ? Math.min(stopGraceMs, Math.max(0, remaining - executionConfirmMs))
-        : Math.min(stopGraceMs, remaining);
-    const confirm =
-      job.reason === "cancel" ? Math.min(executionConfirmMs, remaining) : executionConfirmMs;
+    let grace = Math.min(stopGraceMs, remaining);
+    let confirm = executionConfirmMs;
+    if (job.reason === "cancel") {
+      // 取消時は、停止確認が残り lease を使い切って報告を開始できなくならないよう、
+      // 報告の開始予算を先に差し引いた残りを停止に配る（確認枠を猶予より先に確保する）。
+      const stopBudget = Math.max(0, remaining - reportReserveMs);
+      const confirmAlloc = Math.min(executionConfirmMs, stopBudget);
+      grace = Math.min(stopGraceMs, stopBudget - confirmAlloc);
+      confirm = confirmAlloc;
+    }
 
     try {
       if ((await handle.stop(grace, confirm)) === "exited") {
@@ -671,6 +703,8 @@ export class JobExecutor {
   private async release(job: ActiveJob): Promise<void> {
     const { id, provider_id: providerId } = job.claim.job;
     try {
+      // 登録が未完了なら完了を待ってから消す（登録と消し込みの直列化）。
+      await job.registration?.catch(() => undefined);
       if (job.registeredPid !== undefined) {
         await this.deps.children.unregister(job.registeredPid);
       }
@@ -746,6 +780,21 @@ export class JobExecutor {
 
     try {
       const reply = await abortable(this.deps.api.complete(report.jobId, report.body), signal);
+      if (reply.kind === "conflict" && reply.reason === "cancel_requested") {
+        // 保留中に取消が確定していた場合は、通常経路と同じく停止報告へ切り替える。
+        // 途中本文には確定済みだった応答本文を使う。切替の送信に失敗したら手掛かりは残す。
+        await abortable(
+          this.deps.api.cancelled(report.jobId, {
+            ...report.ownership,
+            partial_content_md: report.body.payload.content_md,
+            outcome_unknown: false,
+          }),
+          signal,
+        );
+        await this.updatePending(key);
+        this.pendingBackoff.delete(key);
+        return;
+      }
       if (reply.kind === "budget_exhausted") {
         const updated = {
           ...report,

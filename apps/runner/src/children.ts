@@ -94,28 +94,75 @@ function killOrphan(pid: number, pgid: number): void {
   process.kill(pid, "SIGKILL");
 }
 
+// 記録のプロセスが消えた（または別プロセスに置き換わった）ことを確認する。
+// 照合不能（開始時刻が読めない・記録がない）場合は「消えた」とはみなさない。
+export function isRecordGone(record: ChildRecord): boolean {
+  if (!procExists(record.pid)) return true;
+  if (record.proc_start_ticks === null) return false;
+  const ticks = readProcStartTicks(record.pid);
+  if (ticks === null) return false;
+  return ticks !== record.proc_start_ticks;
+}
+
+export type ReapResult = {
+  reaped: number;
+  // プロセスは存在するが同一性を照合できなかった記録（シグナルは送っていない）。
+  unverifiable: ChildRecord[];
+  // シグナルを送ったが終了を確認できなかった記録（記録は保持し、claim を解禁しない）。
+  unconfirmed: ChildRecord[];
+};
+
 export async function reapOrphans(
   registry: ChildrenRegistry,
   killFn: (pid: number, pgid: number) => void = killOrphan,
-): Promise<number> {
-  let count = 0;
+  options?: { confirmMs?: number; pollMs?: number },
+): Promise<ReapResult> {
+  const confirmMs = options?.confirmMs ?? 5_000;
+  const pollMs = options?.pollMs ?? 50;
+  const result: ReapResult = { reaped: 0, unverifiable: [], unconfirmed: [] };
 
   for (const record of registry.list()) {
     const { pid, pgid, proc_start_ticks: recordedTicks } = record;
-    const ticks = readProcStartTicks(pid);
-    const matches = recordedTicks === null ? procExists(pid) : ticks === recordedTicks;
 
-    if (matches) {
-      try {
-        killFn(pid, pgid);
-        count += 1;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
+    if (!procExists(pid)) {
+      // 既に消えている記録は静かに消す。
+      await registry.unregister(pid);
+      continue;
     }
 
-    await registry.unregister(pid);
+    const ticks = readProcStartTicks(pid);
+    if (recordedTicks === null || ticks === null) {
+      // 照合不能：存在するプロセスへはシグナルを送らず、通知対象として返す。
+      result.unverifiable.push(record);
+      await registry.unregister(pid);
+      continue;
+    }
+
+    if (ticks !== recordedTicks) {
+      // PID が再利用されている。信号は送らず記録だけ消す。
+      await registry.unregister(pid);
+      continue;
+    }
+
+    try {
+      killFn(pid, pgid);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+
+    // シグナル送信は終了確認ではない。消滅まで待ってから記録を消す。
+    const deadline = Date.now() + confirmMs;
+    while (!isRecordGone(record) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+
+    if (isRecordGone(record)) {
+      await registry.unregister(pid);
+      result.reaped += 1;
+    } else {
+      result.unconfirmed.push(record);
+    }
   }
 
-  return count;
+  return result;
 }

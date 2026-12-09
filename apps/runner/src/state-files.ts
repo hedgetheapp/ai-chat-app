@@ -17,7 +17,9 @@ export async function writeJsonAtomic(
   }
 
   await Promise.all([mkdir(stateDir, { recursive: true }), mkdir(tmpDir, { recursive: true })]);
-  const temporaryPath = join(tmpDir, `${name}.tmp-${process.pid}-${++temporaryFileSequence}`);
+  // 一時ファイルは置換先と同じディレクトリに作る。別マウント間の rename（EXDEV）で
+  // 初期化が失敗しないよう、同一ファイルシステムであることを配置に依存させない。
+  const temporaryPath = join(stateDir, `${name}.tmp-${process.pid}-${++temporaryFileSequence}`);
   const file = await open(temporaryPath, "wx");
 
   try {

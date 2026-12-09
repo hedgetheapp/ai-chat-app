@@ -154,15 +154,24 @@ function retryAfterSec({ headers, body }: ApiResponse): number {
   return 1;
 }
 
+const defaultTimeoutMs = 30_000;
+
 export class WorkerApi {
   private readonly baseUrl: string;
   private readonly authToken: string;
   private readonly fetchFn: typeof fetch;
+  private readonly timeoutMs: number;
 
-  constructor(options: { baseUrl: string; authToken: string; fetchFn?: typeof fetch }) {
+  constructor(options: {
+    baseUrl: string;
+    authToken: string;
+    fetchFn?: typeof fetch;
+    timeoutMs?: number;
+  }) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.authToken = options.authToken;
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
+    this.timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
   }
 
   async claim(input: {
@@ -306,6 +315,11 @@ export class WorkerApi {
   }
 
   private async post(path: string, fields: Record<string, unknown>): Promise<ApiResponse> {
+    // リクエスト単位の期限を設け、応答が開いたままの接続に呼び出し側が占有され続けないようにする。
+    // タイムアウトは通信失敗として扱う（started では従来どおり「起動せず放棄」になる）。
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    timer.unref?.();
     const request: RequestInit = {
       method: "POST",
       headers: {
@@ -314,24 +328,37 @@ export class WorkerApi {
         Accept: "application/json",
       },
       body: JSON.stringify(fields),
+      signal: controller.signal,
     };
 
     let response: Response;
     try {
       response = await this.fetchFn(`${this.baseUrl}${path}`, request);
     } catch (cause) {
+      clearTimeout(timer);
       throw new WorkerApiNetworkError(cause);
     }
 
     const { status, headers } = response;
     if (status === 401 || status === 403) throw new WorkerApiAuthError(status);
-    if (status === 204) return { status, headers, body: null };
+    if (status === 204) {
+      clearTimeout(timer);
+      return { status, headers, body: null };
+    }
 
-    let raw: string;
+    let raw: string | null;
     try {
       raw = await response.text();
-    } catch (cause) {
-      throw new WorkerApiNetworkError(cause);
+    } catch {
+      raw = null;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (raw === null) {
+      // ステータスを受信済みなら、本文の読み取り失敗だけで一時障害にしない。
+      // 特に 409 は理由によらず確定として扱う（heartbeat の停止契約）。
+      if (status === 409) return { status, headers, body: null };
+      throw new WorkerApiNetworkError(new Error(`Response body read failed with status ${status}`));
     }
 
     let parsed: unknown;

@@ -81,3 +81,29 @@ it.skipIf(process.platform === "win32")(
     });
   },
 );
+
+it.skipIf(process.platform === "win32")(
+  "escalates to a group SIGKILL when a descendant survives the leader's exit",
+  async () => {
+    const script = `
+      const { spawn } = require("node:child_process");
+      const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      });
+      process.stdout.write(String(grandchild.pid));
+      process.once("SIGTERM", () => process.exit(0));
+      setInterval(() => {}, 1_000);
+    `;
+    await withChild(script, async (child, ready) => {
+      const [chunk] = (await ready) as [Buffer];
+      const grandchildPid = Number(chunk.toString("utf8"));
+      expect(grandchildPid).toBeGreaterThan(0);
+      expect(() => process.kill(grandchildPid, 0)).not.toThrow();
+
+      const handle = processExecutionHandle(child, Promise.resolve(outcome), () => null);
+      await expect(handle.stop(200, 3_000)).resolves.toBe("exited");
+      expect(child.exitCode).toBe(0);
+      expect(() => process.kill(grandchildPid, 0)).toThrow();
+    });
+  },
+);

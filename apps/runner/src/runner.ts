@@ -1,6 +1,6 @@
 import { APP_NAME } from "@ai-chat-app/shared";
 import type { ProviderAdapter } from "./adapter";
-import { ChildrenRegistry, reapOrphans } from "./children";
+import { type ChildRecord, ChildrenRegistry, isRecordGone, reapOrphans } from "./children";
 import { pollPhaseMs, type RunnerConfig } from "./config";
 import { JobExecutor, type OpsEvent } from "./executor";
 import { SlotManager } from "./slots";
@@ -38,6 +38,8 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
   let pollTimer: NodeJS.Timeout | undefined;
   let heartbeatTimer: NodeJS.Timeout | undefined;
   let heartbeatWrite: Promise<void> | undefined;
+  let foreignChildren: ChildRecord[] = [];
+  let foreignTimer: NodeJS.Timeout | undefined;
 
   const requestClaim = () => executor?.requestClaim();
 
@@ -51,10 +53,21 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
   }
 
   async function initialize(): Promise<void> {
+    const notify = deps.notify ?? ((event: OpsEvent) => console.warn(JSON.stringify(event)));
     const children = await ChildrenRegistry.load(config);
     if (stopping) return;
 
-    await reapOrphans(children);
+    // 孤児回収はここでのみ行う。終了を確認できない旧子が残る間は claim を解禁しない。
+    const reap = await reapOrphans(children, undefined, {
+      confirmMs: config.executionConfirmMs,
+    });
+    for (const record of reap.unverifiable) {
+      notify({ type: "orphan_unverifiable", jobId: record.job_id });
+    }
+    foreignChildren = reap.unconfirmed;
+    for (const record of foreignChildren) {
+      notify({ type: "orphan_unconfirmed", jobId: record.job_id });
+    }
     if (stopping) return;
 
     await writeIdentity(config);
@@ -84,10 +97,32 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
       }),
       config,
       children,
-      notify: deps.notify ?? ((event) => console.warn(JSON.stringify(event))),
+      notify,
+      canClaimExtra: () => foreignChildren.length === 0,
     });
     await executor.start();
     if (stopping) return;
+
+    if (foreignChildren.length > 0) {
+      foreignTimer = setInterval(() => {
+        void (async () => {
+          const remaining: ChildRecord[] = [];
+          for (const record of foreignChildren) {
+            if (isRecordGone(record)) {
+              await children.unregister(record.pid).catch(() => undefined);
+            } else {
+              remaining.push(record);
+            }
+          }
+          foreignChildren = remaining;
+          if (remaining.length === 0) {
+            if (foreignTimer) clearInterval(foreignTimer);
+            foreignTimer = undefined;
+            executor?.requestClaim();
+          }
+        })();
+      }, 5_000).unref();
+    }
 
     ws = new RunnerWsClient({
       workerUrl: config.workerUrl,
@@ -129,6 +164,7 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
 
     clearTimeout(pollTimer);
     clearInterval(heartbeatTimer);
+    if (foreignTimer) clearInterval(foreignTimer);
     ws?.stop();
 
     void initialized

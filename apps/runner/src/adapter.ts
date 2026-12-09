@@ -1,5 +1,33 @@
 import type { ChildProcess } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ClaimResponse, SessionOutcome } from "./worker-api";
+
+// プロセスグループに残存するメンバーがいるかを /proc で確認する。
+// 停止の終了確認はリーダーだけでなくグループ全体を対象にする（子孫の取り残し防止）。
+export function processGroupHasLiveMembers(pgid: number): boolean {
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    // /proc が読めない環境ではグループの残存を確認できないため、残存なしとは言わない。
+    return true;
+  }
+
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    if (Number(entry) === process.pid) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      // fields[0]=state, fields[1]=ppid, fields[2]=pgrp
+      if (Number(fields[2]) === pgid) return true;
+    } catch {
+      // 走査中に終了したプロセスは無視する。
+    }
+  }
+  return false;
+}
 
 export type ExecutionInput = {
   jobId: string;
@@ -94,22 +122,33 @@ export function processExecutionHandle(
     }
   }
 
+  const groupAlive = () => pid !== undefined && processGroupHasLiveMembers(pid);
+  const fullyExited = () => exited && !groupAlive();
+
   return {
     pid,
     pgid: pid,
     completion: Promise.all([completion, exit]).then(([outcome]) => outcome),
     partialContent,
     stop(graceMs, confirmMs) {
-      if (exited) return Promise.resolve("exited");
+      if (fullyExited()) return Promise.resolve("exited");
       stopping ??= (async () => {
         if (!killed) {
           send("SIGTERM");
-          if (await waitForExit(graceMs)) return "exited";
+          // 猶予内にリーダーが終了しても、グループに子孫が残っていれば KILL へ進む。
+          if ((await waitForExit(graceMs)) && !groupAlive()) return "exited";
           send("SIGKILL");
           killed = true;
         }
 
-        return (await waitForExit(confirmMs)) ? "exited" : "unconfirmed";
+        // 確認はリーダーの exit とグループの消滅の両方がそろうまで行う。
+        const deadline = Date.now() + confirmMs;
+        for (;;) {
+          if (fullyExited()) return "exited";
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) return "unconfirmed";
+          await delay(Math.min(25, remainingMs));
+        }
       })().finally(() => {
         stopping = undefined;
       });
