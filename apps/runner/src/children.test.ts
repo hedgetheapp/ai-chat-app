@@ -50,9 +50,12 @@ describe("reapOrphans", () => {
 
   it("開始時刻が食い違う記録（PID 再利用）にはシグナルを送らない", async () => {
     const registry = await setupRegistry();
+    // グループが残っていないことを決定的にするため、pgid には終了済みプロセスを使う。
+    const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await once(dead, "exit");
     await registry.register({
       pid: process.pid,
-      pgid: process.pid,
+      pgid: dead.pid as number,
       proc_start_ticks: 1,
       job_id: "job-reused",
       started_at: new Date().toISOString(),
@@ -109,5 +112,47 @@ describe("reapOrphans", () => {
     expect(killFn).not.toHaveBeenCalled();
     expect(result).toEqual({ reaped: 0, unverifiable: [], unconfirmed: [] });
     expect(registry.list()).toEqual([]);
+  });
+
+  it("リーダーが消えてもグループに子孫が残れば記録を保持し、消滅後に消す", async () => {
+    const registry = await setupRegistry();
+    const leader = spawn(
+      process.execPath,
+      [
+        "-e",
+        `
+          const { spawn } = require("node:child_process");
+          const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+            stdio: "ignore",
+          });
+          grandchild.unref();
+          process.stdout.write("ready");
+          setTimeout(() => process.exit(0), 50);
+        `,
+      ],
+      { detached: true, stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const leaderPid = leader.pid as number;
+    await once(leader.stdout, "data");
+    await once(leader, "exit");
+    await registry.register({
+      pid: leaderPid,
+      pgid: leaderPid,
+      proc_start_ticks: 42,
+      job_id: "job-group",
+      started_at: new Date().toISOString(),
+    });
+    const killFn = vi.fn();
+
+    const first = await reapOrphans(registry, killFn, { confirmMs: 50, pollMs: 10 });
+    expect(killFn).not.toHaveBeenCalled();
+    expect(first.unconfirmed.map((record) => record.job_id)).toEqual(["job-group"]);
+    expect(registry.list()).toHaveLength(1);
+
+    process.kill(-leaderPid, "SIGKILL");
+    await vi.waitFor(async () => {
+      await reapOrphans(registry, killFn, { confirmMs: 50, pollMs: 10 });
+      expect(registry.list()).toEqual([]);
+    });
   });
 });

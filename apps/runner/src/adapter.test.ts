@@ -87,9 +87,11 @@ it.skipIf(process.platform === "win32")(
   async () => {
     const script = `
       const { spawn } = require("node:child_process");
-      const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-        stdio: "ignore",
-      });
+      const grandchild = spawn(
+        process.execPath,
+        ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"],
+        { stdio: "ignore" },
+      );
       process.stdout.write(String(grandchild.pid));
       process.once("SIGTERM", () => process.exit(0));
       setInterval(() => {}, 1_000);

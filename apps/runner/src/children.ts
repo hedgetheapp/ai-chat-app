@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { readProcStartTicks, writeJsonAtomic } from "./state-files";
+import { processGroupHasLiveMembers, readProcStartTicks, writeJsonAtomic } from "./state-files";
 
 export type ChildRecord = {
   pid: number;
@@ -97,6 +97,8 @@ function killOrphan(pid: number, pgid: number): void {
 // 記録のプロセスが消えた（または別プロセスに置き換わった）ことを確認する。
 // 照合不能（開始時刻が読めない・記録がない）場合は「消えた」とはみなさない。
 export function isRecordGone(record: ChildRecord): boolean {
+  // リーダーが消えても、同じプロセスグループに子孫が残っていれば「消えた」とは言わない。
+  if (processGroupHasLiveMembers(record.pgid)) return false;
   if (!procExists(record.pid)) return true;
   if (record.proc_start_ticks === null) return false;
   const ticks = readProcStartTicks(record.pid);
@@ -124,9 +126,16 @@ export async function reapOrphans(
   for (const record of registry.list()) {
     const { pid, pgid, proc_start_ticks: recordedTicks } = record;
 
-    if (!procExists(pid)) {
-      // 既に消えている記録は静かに消す。
+    if (isRecordGone(record)) {
+      // リーダーもグループも消えている記録は静かに消す。
       await registry.unregister(pid);
+      continue;
+    }
+
+    if (!procExists(pid)) {
+      // リーダーは消えたがグループに子孫が残っている。新たなシグナルは送らず、
+      // グループの消滅を確認できるまで記録を保持する。
+      result.unconfirmed.push(record);
       continue;
     }
 
@@ -139,8 +148,12 @@ export async function reapOrphans(
     }
 
     if (ticks !== recordedTicks) {
-      // PID が再利用されている。信号は送らず記録だけ消す。
-      await registry.unregister(pid);
+      // PID が再利用されている。シグナルは送らない。グループが残っていれば記録を保持する。
+      if (processGroupHasLiveMembers(pgid)) {
+        result.unconfirmed.push(record);
+      } else {
+        await registry.unregister(pid);
+      }
       continue;
     }
 

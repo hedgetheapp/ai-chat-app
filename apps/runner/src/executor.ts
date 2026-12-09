@@ -261,13 +261,19 @@ export class JobExecutor {
   }
 
   private noteAuthFailure(): void {
-    if (this.authFailed) return;
+    const firstFailure = !this.authFailed;
     this.authFailed = true;
-    this.authProbeAt = this.now() + authProbeMs;
-    this.notify({ type: "auth_failed" });
-    // 探査はポールの到着を待たず、60秒の時点で自律的に試みる。
-    this.authProbeTimer = setTimeout(() => this.requestClaim(), authProbeMs);
-    this.authProbeTimer.unref();
+    if (firstFailure) this.notify({ type: "auth_failed" });
+    // 探査はポールの到着を待たず60秒ごとに自律的に試みる。探査自体が認証で
+    // 失敗した場合もタイマーを張り直し、回復まで探査を続ける。
+    if (!this.authProbeTimer) {
+      this.authProbeAt = this.now() + authProbeMs;
+      this.authProbeTimer = setTimeout(() => {
+        this.authProbeTimer = undefined;
+        this.requestClaim();
+      }, authProbeMs);
+      this.authProbeTimer.unref();
+    }
   }
 
   private canClaim(): boolean {
@@ -346,6 +352,7 @@ export class JobExecutor {
         this.authFailed = false;
         this.authProbeAt = 0;
         clearTimeout(this.authProbeTimer);
+        this.authProbeTimer = undefined;
         this.notify({ type: "auth_recovered" });
       }
       if (response.kind === "none") return;
@@ -375,25 +382,29 @@ export class JobExecutor {
   private interrupt(job: ActiveJob, reason: StopReason): void {
     if (job.revoked.signal.aborted) return;
     if (reason === "cancel" && job.reason) return;
-    // 取消の処理が始まった後は、lease 失効などの後発の割り込みで理由を上書きしたり
-    // 報告経路（revoked）を閉じたりしない。停止報告は lease を過ぎても開始できる必要がある。
-    // 終了（shutdown）だけは従来どおり割り込める。
-    if (job.reason === "cancel" && reason !== "shutdown") return;
 
     job.reason = reason;
     if (reason !== "cancel") job.revoked.abort();
     job.interrupted.abort();
   }
 
+  // ローカルの lease 期限切れは、取消処理中のジョブには割り込まない（停止報告は
+  // lease を過ぎても開始できる必要があるため）。Worker が 409 で所有権を明示的に
+  // 否定した場合は、通常の interrupt（ownership_lost）が報告経路を閉じる。
+  private expireLease(job: ActiveJob): void {
+    if (job.reason === "cancel") return;
+    this.interrupt(job, "ownership_lost");
+  }
+
   private armLease(job: ActiveJob): void {
     clearTimeout(job.leaseTimer);
     const remaining = job.leaseUntil - this.now();
     if (!(remaining > 0)) {
-      this.interrupt(job, "ownership_lost");
+      this.expireLease(job);
       return;
     }
     job.leaseTimer = setTimeout(() => {
-      this.interrupt(job, "ownership_lost");
+      this.expireLease(job);
     }, remaining);
     job.leaseTimer.unref();
   }

@@ -1,33 +1,7 @@
 import type { ChildProcess } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { processGroupHasLiveMembers } from "./state-files";
 import type { ClaimResponse, SessionOutcome } from "./worker-api";
-
-// プロセスグループに残存するメンバーがいるかを /proc で確認する。
-// 停止の終了確認はリーダーだけでなくグループ全体を対象にする（子孫の取り残し防止）。
-export function processGroupHasLiveMembers(pgid: number): boolean {
-  let entries: string[];
-  try {
-    entries = readdirSync("/proc");
-  } catch {
-    // /proc が読めない環境ではグループの残存を確認できないため、残存なしとは言わない。
-    return true;
-  }
-
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
-    if (Number(entry) === process.pid) continue;
-    try {
-      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      // fields[0]=state, fields[1]=ppid, fields[2]=pgrp
-      if (Number(fields[2]) === pgid) return true;
-    } catch {
-      // 走査中に終了したプロセスは無視する。
-    }
-  }
-  return false;
-}
 
 export type ExecutionInput = {
   jobId: string;

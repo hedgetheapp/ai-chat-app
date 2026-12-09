@@ -331,46 +331,47 @@ export class WorkerApi {
       signal: controller.signal,
     };
 
-    let response: Response;
     try {
-      response = await this.fetchFn(`${this.baseUrl}${path}`, request);
-    } catch (cause) {
-      clearTimeout(timer);
-      throw new WorkerApiNetworkError(cause);
-    }
+      let response: Response;
+      try {
+        response = await this.fetchFn(`${this.baseUrl}${path}`, request);
+      } catch (cause) {
+        throw new WorkerApiNetworkError(cause);
+      }
 
-    const { status, headers } = response;
-    if (status === 401 || status === 403) throw new WorkerApiAuthError(status);
-    if (status === 204) {
-      clearTimeout(timer);
-      return { status, headers, body: null };
-    }
+      const { status, headers } = response;
+      if (status === 401 || status === 403) throw new WorkerApiAuthError(status);
+      if (status === 204) return { status, headers, body: null };
 
-    let raw: string | null;
-    try {
-      raw = await response.text();
-    } catch {
-      raw = null;
+      let raw: string | null;
+      try {
+        raw = await response.text();
+      } catch {
+        raw = null;
+      }
+      if (raw === null) {
+        // ステータスを受信済みなら、本文の読み取り失敗だけで一時障害にしない。
+        // 特に 409 は理由によらず確定として扱う（heartbeat の停止契約）。
+        if (status === 409) return { status, headers, body: null };
+        throw new WorkerApiNetworkError(
+          new Error(`Response body read failed with status ${status}`),
+        );
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = null;
+      }
+      const body =
+        typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : null;
+      return { status, headers, body };
     } finally {
+      // 401/403 の早期 throw を含め、すべての経路でタイマーを解除する。
       clearTimeout(timer);
     }
-    if (raw === null) {
-      // ステータスを受信済みなら、本文の読み取り失敗だけで一時障害にしない。
-      // 特に 409 は理由によらず確定として扱う（heartbeat の停止契約）。
-      if (status === 409) return { status, headers, body: null };
-      throw new WorkerApiNetworkError(new Error(`Response body read failed with status ${status}`));
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = null;
-    }
-    const body =
-      typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    return { status, headers, body };
   }
 }

@@ -60,6 +60,19 @@ export async function readBootId(): Promise<string> {
   }
 }
 
+// プロセスグループに残存するメンバーがいるかを、グループへのシグナル0で確認する。
+// ESRCH のときだけ「残存なし」と言い、それ以外の結果・失敗はすべて残存側に倒す
+// （/proc 走査では個々の stat の読み取り失敗を取りこぼし、残存なしと誤判定し得るため）。
+export function processGroupHasLiveMembers(pgid: number): boolean {
+  if (!Number.isSafeInteger(pgid) || pgid <= 0) return true;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 export function readProcStartTicks(pid: number): number | null {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
 
