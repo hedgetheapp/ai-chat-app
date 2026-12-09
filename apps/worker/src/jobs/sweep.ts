@@ -171,8 +171,8 @@ export async function runLeaseSweep(
     }
 
     // 実績計上は成否と分離する：競合で全更新が0件でも、ガード照合に使った読み取りは計上する。
-    // バッチの書き込みには監査行が含まれるため、成立時は監査分（書込1行）を audit 主体へ
-    // 付け替え、物理量が全体へ二重に載らないようにする。
+    // 監査文（バッチの4番目）の実績は監査文自身の meta を audit 主体へ帰属させ、
+    // 残りを sweep 主体へ帰属させる（物理量が全体へ二重に載らない）。
     const disposed = results.at(-1)?.meta.changes === 1;
     if (budget) {
       let rowsRead = 0;
@@ -181,12 +181,11 @@ export async function runLeaseSweep(
         rowsRead += meta.rows_read;
         rowsWritten += meta.rows_written;
       }
-      if (disposed) {
-        budget.recordD1("sweep", rowsRead, Math.max(0, rowsWritten - 1));
-        budget.recordD1("audit", 0, 1);
-      } else {
-        budget.recordD1("sweep", rowsRead, rowsWritten);
-      }
+      const auditMeta = results[3]?.meta;
+      const auditRead = auditMeta?.rows_read ?? 0;
+      const auditWritten = auditMeta?.rows_written ?? 0;
+      budget.recordD1("sweep", rowsRead - auditRead, rowsWritten - auditWritten);
+      budget.recordD1("audit", auditRead, auditWritten);
     }
     if (disposed) {
       processed += 1;

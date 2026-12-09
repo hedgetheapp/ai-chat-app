@@ -475,8 +475,13 @@ describe("T-34 監査と結果確定の予算", () => {
       }
 
       const batchesBeforeReplay = batchMeta.length;
+      const limitedUsageBefore = budget.usage("result_commit");
       const replay = await complete(limitedApp);
       expect(replay.status).toBe(200);
+      // 冪等再送でも、ジョブ読み取りと ACK 生成の SELECT は result_commit に計上される。
+      const limitedUsageAfter = budget.usage("result_commit");
+      expect(limitedUsageAfter.rowsRead).toBeGreaterThan(limitedUsageBefore.rowsRead);
+      expect(limitedUsageAfter.rowsWritten).toBe(limitedUsageBefore.rowsWritten);
       expect(await replay.json()).toEqual(ack);
       // 再送は冪等 ACK のみで、新たな書き込みバッチは発生しない。
       for (const metas of batchMeta.slice(batchesBeforeReplay)) {

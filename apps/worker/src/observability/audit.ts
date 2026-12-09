@@ -101,8 +101,9 @@ export async function recordAuditCounted(
   budget?: BudgetTracker,
 ): Promise<boolean> {
   try {
-    await recordAudit(db, entry, nowIso);
-    budget?.recordD1("audit", 0, 1);
+    // 帰属は固定値ではなく監査文自身の meta（インデックス更新を含む実績）を使う。
+    const result = await auditInsertStatement(db, entry, nowIso).run();
+    budget?.recordD1("audit", result.meta.rows_read ?? 0, result.meta.rows_written ?? 0);
     return true;
   } catch {
     auditWriteFailures += 1;

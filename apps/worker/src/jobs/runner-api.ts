@@ -645,11 +645,27 @@ export function buildCompleteBatch(
   ];
 }
 
-async function completeAck(db: D1Database, resultId: string, messageId: string): Promise<Response> {
-  const serverSeq = await db
-    .prepare("SELECT server_seq FROM messages WHERE id = ?")
-    .bind(messageId)
-    .first<number>("server_seq");
+async function completeAck(
+  db: D1Database,
+  resultId: string,
+  messageId: string,
+  budget?: BudgetTracker,
+): Promise<Response> {
+  // ACK 生成の SELECT も result_commit の実績に含める（budget がある場合は meta の取れる
+  // batch 経由で読む）。
+  let serverSeq: number | null;
+  if (budget) {
+    const [result] = await db.batch<{ server_seq: number }>([
+      db.prepare("SELECT server_seq FROM messages WHERE id = ?").bind(messageId),
+    ]);
+    budget.recordD1("result_commit", result?.meta.rows_read ?? 0, result?.meta.rows_written ?? 0);
+    serverSeq = result?.results[0]?.server_seq ?? null;
+  } else {
+    serverSeq = await db
+      .prepare("SELECT server_seq FROM messages WHERE id = ?")
+      .bind(messageId)
+      .first<number>("server_seq");
+  }
   if (serverSeq === null) throw new Error("Committed result message is missing");
   return Response.json({ result_id: resultId, server_seq: serverSeq, committed: true });
 }
@@ -836,7 +852,7 @@ export function registerRunnerJobRoutes(
           job.result_payload_hash === payloadHash &&
           job.result_message_id
         ) {
-          return completeAck(db, resultId, job.result_message_id);
+          return completeAck(db, resultId, job.result_message_id, budget);
         }
         if (job.lease_token === ownership.leaseToken) return conflict("result_mismatch");
       }
@@ -916,7 +932,7 @@ export function registerRunnerJobRoutes(
     }
 
     if (results.at(-1)?.meta.changes === 1) {
-      return completeAck(db, resultId, messageId);
+      return completeAck(db, resultId, messageId, budget);
     }
 
     return replayOrConflict(await countedJob(db, id, budget));

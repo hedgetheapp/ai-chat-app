@@ -387,6 +387,60 @@ describe("T-34 lease sweep", () => {
   );
 
   test(
+    "監査文の実績は監査文自身の meta で audit 主体へ帰属する",
+    async () => {
+      const fixture = await seed({ retry_policy: "manual_review_on_unknown" });
+      const db = harness.appDb;
+      const captured: D1Result[][] = [];
+      const observedDb = new Proxy(db, {
+        get(target, property) {
+          if (property === "batch") {
+            return async (statements: D1PreparedStatement[]) => {
+              const results = await target.batch(statements);
+              captured.push(results);
+              return results;
+            };
+          }
+          if (property === "prepare") return target.prepare.bind(target);
+          return Reflect.get(target, property);
+        },
+      });
+      const budget = createBudgetTracker(now);
+
+      const outcome = await runLeaseSweep(observedDb, { now, budget });
+      expect(outcome.processed).toBeGreaterThan(0);
+      expect(await getJob(harness.appDb, fixture.id)).toMatchObject({ status: "manual_review" });
+
+      // 他テストの残存ジョブも処分され得るため、検証は全処分バッチの合算で行う。
+      const dispositions = captured.filter((results) => results.length === 5);
+      expect(dispositions.length).toBe(outcome.processed);
+      const auditRead = dispositions.reduce(
+        (sum, results) => sum + (results[3]?.meta.rows_read ?? 0),
+        0,
+      );
+      const auditWritten = dispositions.reduce(
+        (sum, results) => sum + (results[3]?.meta.rows_written ?? 0),
+        0,
+      );
+      expect(auditWritten).toBeGreaterThan(0);
+
+      // 監査主体の実績は監査文自身の meta の合算と一致する（固定値ではない）。
+      expect(budget.usage("audit")).toEqual({
+        requests: 0,
+        rowsRead: auditRead,
+        rowsWritten: auditWritten,
+      });
+      const totalWritten = captured
+        .flat()
+        .reduce((sum, result) => sum + result.meta.rows_written, 0);
+      expect(budget.usage("sweep").rowsWritten).toBe(totalWritten - auditWritten);
+      // 全体量は物理量として一度だけ数える。
+      expect(budget.globalUsage().rowsWritten).toBe(totalWritten);
+    },
+    testTimeout,
+  );
+
+  test(
     "sweep のリクエスト予算が枯渇していると書き込み残量があっても抽出しない",
     async () => {
       const fixture = await seed({ retry_policy: "manual_review_on_unknown" });
