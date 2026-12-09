@@ -150,9 +150,13 @@ describe("reapOrphans", () => {
     expect(registry.list()).toHaveLength(1);
 
     process.kill(-leaderPid, "SIGKILL");
-    await vi.waitFor(async () => {
-      await reapOrphans(registry, killFn, { confirmMs: 50, pollMs: 10 });
-      expect(registry.list()).toEqual([]);
-    });
+    // ゾンビの回収は環境（init の応答速度）に依存するため、待ち時間に余裕を持たせる。
+    await vi.waitFor(
+      async () => {
+        await reapOrphans(registry, killFn, { confirmMs: 50, pollMs: 10 });
+        expect(registry.list()).toEqual([]);
+      },
+      { timeout: 10_000, interval: 100 },
+    );
   });
 });
