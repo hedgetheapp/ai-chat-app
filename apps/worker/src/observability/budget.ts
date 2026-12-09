@@ -62,13 +62,19 @@ function budgetLevel(usage: BudgetUsage, limits: Readonly<BudgetUsage>): BudgetL
 
 export function createBudgetTracker(now: () => number = Date.now) {
   // アイソレート内で集計し、カウンタ更新のための D1 書き込みは行わない。
+  // 全体量（totals）は物理量として別に持ち、主体別への帰属は各行をちょうど1主体に
+  // 対応づける（例：スイープのバッチに含まれる監査行は audit 主体へ寄せ、sweep 側は差し引く）。
   let dayKey: number | undefined;
   const usageByConsumer = new Map<BudgetConsumer, BudgetUsage>();
+  const totals = emptyUsage();
 
   function syncDay(timestamp: number): number {
     const currentDay = Math.floor(timestamp / utcDayMs);
     if (currentDay !== dayKey) {
       usageByConsumer.clear();
+      totals.requests = 0;
+      totals.rowsRead = 0;
+      totals.rowsWritten = 0;
       dayKey = currentDay;
     }
     return currentDay;
@@ -87,13 +93,24 @@ export function createBudgetTracker(now: () => number = Date.now) {
     recordRequest(consumer: BudgetConsumer): void {
       syncDay(now());
       currentUsage(consumer).requests += 1;
+      totals.requests += 1;
+    },
+
+    // 主体に分類できない経路（/health、/api/auth/* 等）は全体件数にだけ計上する。
+    recordUnclassifiedRequest(): void {
+      syncDay(now());
+      totals.requests += 1;
     },
 
     recordD1(consumer: BudgetConsumer, rowsRead: number, rowsWritten: number): void {
       syncDay(now());
       const usage = currentUsage(consumer);
-      usage.rowsRead += validRowCount(rowsRead);
-      usage.rowsWritten += validRowCount(rowsWritten);
+      const read = validRowCount(rowsRead);
+      const written = validRowCount(rowsWritten);
+      usage.rowsRead += read;
+      usage.rowsWritten += written;
+      totals.rowsRead += read;
+      totals.rowsWritten += written;
     },
 
     usage(consumer: BudgetConsumer): BudgetUsage {
@@ -115,11 +132,12 @@ export function createBudgetTracker(now: () => number = Date.now) {
 
     globalLevel(): BudgetLevel {
       syncDay(now());
-      const total = emptyUsage();
-      for (const usage of usageByConsumer.values()) {
-        addUsage(total, usage);
-      }
-      return budgetLevel(total, BUDGET_LIMITS.global);
+      return budgetLevel(totals, BUDGET_LIMITS.global);
+    },
+
+    globalUsage(): BudgetUsage {
+      syncDay(now());
+      return { ...totals };
     },
 
     remainingWrites(consumer: BudgetConsumer): number {

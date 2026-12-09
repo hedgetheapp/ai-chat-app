@@ -131,7 +131,13 @@ export async function runLeaseSweep(
       Math.floor(budget.remainingWrites("sweep") / estimatedWritesPerDisposition),
       budget.remainingWrites("audit"),
     );
-    if (budget.level("sweep") === "tight") {
+    // 逼迫・枯渇で処理量が増える逆転を防ぐ：どちらかの主体が枯渇したら止め、
+    // どちらかが逼迫したら半減する（残量ベースの上限と併用）。
+    const sweepLevel = budget.level("sweep");
+    const auditLevel = budget.level("audit");
+    if (sweepLevel === "exhausted" || auditLevel === "exhausted") {
+      limit = 0;
+    } else if (sweepLevel === "tight" || auditLevel === "tight") {
       limit = Math.floor(limit / 2);
     }
   }
@@ -164,18 +170,26 @@ export async function runLeaseSweep(
       continue;
     }
 
-    if (results.at(-1)?.meta.changes === 1) {
-      processed += 1;
-      if (budget) {
-        let rowsRead = 0;
-        let rowsWritten = 0;
-        for (const { meta } of results) {
-          rowsRead += meta.rows_read;
-          rowsWritten += meta.rows_written;
-        }
-        budget.recordD1("sweep", rowsRead, rowsWritten);
-        budget.recordD1("audit", 0, 1);
+    // 実績計上は成否と分離する：競合で全更新が0件でも、ガード照合に使った読み取りは計上する。
+    // バッチの書き込みには監査行が含まれるため、成立時は監査分（書込1行）を audit 主体へ
+    // 付け替え、物理量が全体へ二重に載らないようにする。
+    const disposed = results.at(-1)?.meta.changes === 1;
+    if (budget) {
+      let rowsRead = 0;
+      let rowsWritten = 0;
+      for (const { meta } of results) {
+        rowsRead += meta.rows_read;
+        rowsWritten += meta.rows_written;
       }
+      if (disposed) {
+        budget.recordD1("sweep", rowsRead, Math.max(0, rowsWritten - 1));
+        budget.recordD1("audit", 0, 1);
+      } else {
+        budget.recordD1("sweep", rowsRead, rowsWritten);
+      }
+    }
+    if (disposed) {
+      processed += 1;
     }
   }
 

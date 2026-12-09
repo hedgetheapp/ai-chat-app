@@ -123,4 +123,37 @@ describe("createBudgetTracker", () => {
     snapshot.polling.requests = 100;
     expect(tracker.usage("polling").requests).toBe(2);
   });
+
+  it("counts physical totals once even when a write is re-attributed to audit", () => {
+    const tracker = createBudgetTracker(() => 0);
+    // スイープのバッチ（読10・書5、うち監査行の書込1）を sweep と audit に分けて帰属させる。
+    tracker.recordD1("sweep", 10, 4);
+    tracker.recordD1("audit", 0, 1);
+
+    expect(tracker.usage("sweep")).toEqual({ requests: 0, rowsRead: 10, rowsWritten: 4 });
+    expect(tracker.usage("audit")).toEqual({ requests: 0, rowsRead: 0, rowsWritten: 1 });
+    // 全体は物理量として一度だけ数える（二重計上しない）。
+    expect(tracker.globalUsage()).toEqual({ requests: 0, rowsRead: 10, rowsWritten: 5 });
+  });
+
+  it("counts unclassified requests only in the global total", () => {
+    const tracker = createBudgetTracker(() => 0);
+    tracker.recordUnclassifiedRequest();
+    tracker.recordRequest("admin");
+
+    expect(tracker.globalUsage().requests).toBe(2);
+    expect(tracker.usage("admin").requests).toBe(1);
+    expect(tracker.usage("polling").requests).toBe(0);
+  });
+
+  it("resets totals when the UTC day rolls over", () => {
+    let nowMs = 0;
+    const tracker = createBudgetTracker(() => nowMs);
+    tracker.recordRequest("sweep");
+    tracker.recordD1("sweep", 3, 2);
+    nowMs = 24 * 60 * 60 * 1_000;
+
+    expect(tracker.globalUsage()).toEqual({ requests: 0, rowsRead: 0, rowsWritten: 0 });
+    expect(tracker.usage("sweep")).toEqual({ requests: 0, rowsRead: 0, rowsWritten: 0 });
+  });
 });

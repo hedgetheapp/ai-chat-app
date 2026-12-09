@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
-import { AUDIT_EVENT_TYPES, recordAudit } from "../observability/audit";
+import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
 import type { RouteOptions } from "./members";
 import {
   invalid,
@@ -49,7 +49,7 @@ export function getProject(db: D1Database, id: string): Promise<ProjectRow | nul
 
 export function registerProjectRoutes(
   app: Hono<AppEnv>,
-  { now = Date.now }: RouteOptions = {},
+  { now = Date.now, budget }: RouteOptions = {},
 ): void {
   app.get(path, async (c) => {
     const { results } = await c.env.APP_DB.prepare(
@@ -90,7 +90,7 @@ export function registerProjectRoutes(
     const actorId = c.get("appUserId");
     if (actorId) {
       try {
-        await recordAudit(
+        await recordAuditCounted(
           db,
           {
             actorType: "user",
@@ -101,6 +101,7 @@ export function registerProjectRoutes(
             summary: { operation: "project.create", result: "ok" },
           },
           timestamp,
+          budget,
         );
       } catch {
         // 監査記録の失敗で、確定済みの作成を失敗扱いにしない。
@@ -139,7 +140,7 @@ export function registerProjectRoutes(
       );
       if (actorId && changedFields.length > 0) {
         try {
-          await recordAudit(
+          await recordAuditCounted(
             db,
             {
               actorType: "user",
@@ -150,6 +151,7 @@ export function registerProjectRoutes(
               summary: { operation: "project.update", result: "ok", changed_fields: changedFields },
             },
             new Date(now()).toISOString(),
+            budget,
           );
         } catch {
           // 監査記録の失敗で、確定済みの更新を失敗扱いにしない。
@@ -205,7 +207,7 @@ export function registerProjectRoutes(
       const actorId = c.get("appUserId");
       if (actorId) {
         try {
-          await recordAudit(
+          await recordAuditCounted(
             db,
             {
               actorType: "user",
@@ -216,6 +218,7 @@ export function registerProjectRoutes(
               summary: { operation: "project.archive", result: "ok" },
             },
             new Date(now()).toISOString(),
+            budget,
           );
         } catch {
           // 監査記録の失敗で、確定済みの状態変更を失敗扱いにしない。

@@ -1,4 +1,5 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
+import type { BudgetTracker } from "./budget";
 
 export const AUDIT_EVENT_TYPES = {
   manualCancel: "job.manual_cancel",
@@ -83,4 +84,28 @@ export async function recordAudit(
   nowIso: string,
 ): Promise<void> {
   await auditInsertStatement(db, entry, nowIso).run();
+}
+
+// 監査の書き込み失敗は操作自体を失敗扱いにしない経路（管理操作・拒否 flush）で使う。
+// 失敗は握りつぶす代わりに件数だけを観測可能にする（操作名や値は保持しない）。
+let auditWriteFailures = 0;
+
+export function auditWriteFailureCount(): number {
+  return auditWriteFailures;
+}
+
+export async function recordAuditCounted(
+  db: D1Database,
+  entry: AuditEntry,
+  nowIso: string,
+  budget?: BudgetTracker,
+): Promise<boolean> {
+  try {
+    await recordAudit(db, entry, nowIso);
+    budget?.recordD1("audit", 0, 1);
+    return true;
+  } catch {
+    auditWriteFailures += 1;
+    return false;
+  }
 }

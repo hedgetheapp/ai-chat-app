@@ -4,7 +4,6 @@ import {
   AUDIT_EVENT_TYPES,
   type AuditEntry,
   auditInsertStatementGuarded,
-  recordAudit,
 } from "../observability/audit";
 import type { BudgetTracker } from "../observability/budget";
 import { newId, type RouteOptions } from "../settings/members";
@@ -48,26 +47,31 @@ export function registerCancelRoutes(
         if (job.cancel_requested === 1) {
           return c.json({ status, cancel_requested: true });
         }
-        const { meta } = await db
-          .prepare(
-            `UPDATE ai_jobs SET cancel_requested = 1, updated_at = ${nextUpdatedAtSql}
+        // 監査 INSERT と取消要求の確定を同じバッチに置く（即時 cancelled と同じ形）。
+        // 監査だけ・要求だけが確定する中間状態を作らない。
+        const guard = {
+          sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'running'
+                  AND lease_token = ? AND attempt_generation = ? AND cancel_requested = 0)`,
+          binds: [id, job.lease_token, job.attempt_generation],
+        };
+        const results = await db.batch([
+          auditInsertStatementGuarded(
+            db,
+            { ...audit, summary: { result: "cancel_requested", from_status: status } },
+            nowIso,
+            guard,
+          ),
+          db
+            .prepare(
+              `UPDATE ai_jobs SET cancel_requested = 1, updated_at = ${nextUpdatedAtSql}
            WHERE id = ? AND status = 'running' AND lease_token = ?
              AND attempt_generation = ? AND cancel_requested = 0`,
-          )
-          .bind(nowIso, id, job.lease_token, job.attempt_generation)
-          .run();
+            )
+            .bind(nowIso, id, job.lease_token, job.attempt_generation),
+        ]);
         // DO への取消通知は T-33 で追加する。
-        if (meta.changes === 1) {
-          try {
-            await recordAudit(
-              db,
-              { ...audit, summary: { result: "cancel_requested", from_status: status } },
-              nowIso,
-            );
-            budget?.recordD1("audit", 0, 1);
-          } catch (error) {
-            console.error("Manual cancellation audit failed", id, error);
-          }
+        if (results.at(-1)?.meta.changes === 1) {
+          budget?.recordD1("audit", 0, 1);
           return c.json({ status, cancel_requested: true });
         }
         continue;

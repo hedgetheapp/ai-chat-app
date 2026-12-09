@@ -280,8 +280,9 @@ describe("T-34 監査と結果確定の予算", () => {
       expect(JSON.parse(connectionAudit.summary_json)).toMatchObject({
         operation: "provider.enabled",
         result: "ok",
-        is_enabled: false,
+        changed_fields: ["is_enabled"],
       });
+      expect(JSON.parse(connectionAudit.summary_json)).not.toHaveProperty("is_enabled");
       expect(connectionAudit.summary_json).not.toContain(providerDisplayName);
       expect(connectionAudit.summary_json).not.toContain(`runner-${provider}`);
 
@@ -294,14 +295,19 @@ describe("T-34 監査と結果確定の予算", () => {
   );
 
   test(
-    "認証済みユーザーへの3回の拒否を scheduled で1件に集約する",
+    "認証済みユーザーへの拒否を scheduled で主体ごとに1件へ集約する",
     async () => {
+      let denialNow = timestamp;
+      const denialClock = () => denialNow;
       const email = "t34-second@example.com";
       const subjectId = await seedUser(harness, email, "Second user");
       const cookie = await signIn(harness, email);
-      const budget = createBudgetTracker(now);
-      const denials = createDenialAggregator(now);
-      const denialApp = createApp({ now, budget, denials });
+      const otherEmail = "t34-third@example.com";
+      const otherSubjectId = await seedUser(harness, otherEmail, "Third user");
+      const otherCookie = await signIn(harness, otherEmail);
+      const budget = createBudgetTracker(denialClock);
+      const denials = createDenialAggregator(denialClock);
+      const denialApp = createApp({ now: denialClock, budget, denials });
 
       const unauthenticated = await denialApp.fetch(
         new Request(`${PUBLIC_ORIGIN}/api/v1/me`),
@@ -310,29 +316,47 @@ describe("T-34 監査と結果確定の予算", () => {
       );
       expect(unauthenticated.status).toBe(401);
 
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        const response = await denialApp.fetch(
-          new Request(`${PUBLIC_ORIGIN}/api/v1/me`, { headers: { Cookie: cookie } }),
-          harness.env,
-          ctx,
-        );
-        expect(response.status).toBe(403);
-        expect(await response.json()).toEqual({ error: "forbidden" });
-      }
+      const deny = async (sessionCookie: string, attempts: number) => {
+        for (let attempt = 0; attempt < attempts; attempt += 1) {
+          const response = await denialApp.fetch(
+            new Request(`${PUBLIC_ORIGIN}/api/v1/me`, { headers: { Cookie: sessionCookie } }),
+            harness.env,
+            ctx,
+          );
+          expect(response.status).toBe(403);
+          expect(await response.json()).toEqual({ error: "forbidden" });
+        }
+      };
+      await deny(cookie, 3);
+      await deny(otherCookie, 2);
 
+      // 窓が閉じる前の flush では保存されない（進行中の窓は集約を維持する）。
+      await denialApp.scheduled({ scheduledTime: denialNow } as ScheduledEvent, harness.env, ctx);
       expect(await auditRows("authz.denied_aggregated")).toHaveLength(0);
-      await denialApp.scheduled({ scheduledTime: timestamp } as ScheduledEvent, harness.env, ctx);
+
+      // 窓（5分）が閉じてから flush すると、主体ごとに1行へ集約される。
+      denialNow = timestamp + 6 * 60 * 1_000;
+      await denialApp.scheduled({ scheduledTime: denialNow } as ScheduledEvent, harness.env, ctx);
 
       const rows = await auditRows("authz.denied_aggregated");
-      expect(rows).toHaveLength(1);
-      const [audit] = rows;
+      expect(rows).toHaveLength(2);
+      const byActor = new Map(rows.map((row) => [row.actor_id, row]));
+      const audit = byActor.get(subjectId);
       if (!audit) throw new Error("Missing aggregated denial audit");
-      expect(audit).toMatchObject({ actor_type: "user", actor_id: subjectId });
+      expect(audit).toMatchObject({
+        actor_type: "user",
+        actor_id: subjectId,
+        target_id: subjectId,
+      });
       expect(JSON.parse(audit.summary_json)).toMatchObject({
-        operation: "GET /api/v1/me",
+        operation: "require_single_user",
         reason: "single_user_mismatch",
         count: 3,
       });
+      expect(audit.summary_json).not.toContain("/api/v1/me");
+      const otherAudit = byActor.get(otherSubjectId);
+      if (!otherAudit) throw new Error("Missing other aggregated denial audit");
+      expect(JSON.parse(otherAudit.summary_json)).toMatchObject({ count: 2 });
     },
     testTimeout,
   );
@@ -396,7 +420,15 @@ describe("T-34 監査と結果確定の予算", () => {
         error: "budget_exhausted",
         retry_after_sec: 43_200,
       });
-      expect(batchMeta).toHaveLength(0);
+      // 保留時は読み取りだけが走り、書き込み（changes / rows_written）は一切発生しない。
+      expect(batchMeta.length).toBeGreaterThan(0);
+      for (const metas of batchMeta) {
+        for (const meta of metas) {
+          expect(meta.changes ?? 0).toBe(0);
+          expect(meta.rows_written ?? 0).toBe(0);
+        }
+      }
+      batchMeta.length = 0;
       expect(await getJob(harness.appDb, jobId)).toEqual(before);
       expect(await resultMessages(fixture.conversation)).toEqual([]);
 
@@ -422,27 +454,36 @@ describe("T-34 監査と結果確定の予算", () => {
         result_message_id: messages[0]?.id,
       });
 
-      expect(batchMeta).toHaveLength(1);
-      const [meta] = batchMeta;
-      if (!meta) throw new Error("Missing completion batch");
+      // 確定バッチ（最終文の changes が 1）がちょうど1回だけ実行されている。
+      const commitBatches = batchMeta.filter((metas) => metas.at(-1)?.changes === 1);
+      expect(commitBatches).toHaveLength(1);
+      const allMetas = batchMeta.flat();
       const usage = recoveredBudget.usage("result_commit");
       expect(usage.requests).toBe(1);
-      if (meta.some((entry) => typeof entry?.rows_written === "number")) {
+      if (allMetas.some((entry) => typeof entry?.rows_written === "number")) {
         expect(usage.rowsWritten).toBeGreaterThan(0);
+        // 書き込みは確定バッチ経由のみで、読み取りバッチは書かない。
         expect(usage.rowsWritten).toBe(
-          meta.reduce((total, entry) => total + (entry?.rows_written ?? 0), 0),
+          allMetas.reduce((total, entry) => total + (entry?.rows_written ?? 0), 0),
         );
       }
-      if (meta.some((entry) => typeof entry?.rows_read === "number")) {
-        expect(usage.rowsRead).toBe(
-          meta.reduce((total, entry) => total + (entry?.rows_read ?? 0), 0),
-        );
+      if (allMetas.some((entry) => typeof entry?.rows_read === "number")) {
+        // 読み取りは確定バッチ分に加え、ジョブ・接続・履歴の事前読み取り分も計上される。
+        const batchReads = allMetas.reduce((total, entry) => total + (entry?.rows_read ?? 0), 0);
+        expect(usage.rowsRead).toBeGreaterThanOrEqual(batchReads);
+        expect(usage.rowsRead).toBeGreaterThan(0);
       }
 
+      const batchesBeforeReplay = batchMeta.length;
       const replay = await complete(limitedApp);
       expect(replay.status).toBe(200);
       expect(await replay.json()).toEqual(ack);
-      expect(batchMeta).toHaveLength(1);
+      // 再送は冪等 ACK のみで、新たな書き込みバッチは発生しない。
+      for (const metas of batchMeta.slice(batchesBeforeReplay)) {
+        for (const meta of metas) {
+          expect(meta.changes ?? 0).toBe(0);
+        }
+      }
       expect(await resultMessages(fixture.conversation)).toEqual(messages);
     },
     testTimeout,

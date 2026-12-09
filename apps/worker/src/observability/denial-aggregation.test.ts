@@ -97,4 +97,49 @@ describe("createDenialAggregator", () => {
     ]);
     expect(aggregator.pendingCount()).toBe(0);
   });
+
+  it("drains only closed windows and keeps aggregating across flushes within a window", () => {
+    let nowMs = 0;
+    const aggregator = createDenialAggregator(() => nowMs, { windowMs: 1_000, maxKeys: 2 });
+    aggregator.record(denial);
+    aggregator.record(denial);
+
+    // 進行中の窓は drainClosed で取り出されない。
+    expect(aggregator.drainClosed()).toEqual([]);
+    expect(aggregator.pendingCount()).toBe(2);
+
+    // 同じ窓の後半でさらに記録し、窓が閉じてから取り出すと1件に集約される。
+    nowMs = 500;
+    aggregator.record(denial);
+    nowMs = 1_000;
+    const drained = aggregator.drainClosed();
+    expect(drained).toHaveLength(1);
+    expect(drained[0]).toMatchObject({
+      actorId: "user-1",
+      count: 3,
+      windowStart: "1970-01-01T00:00:00.000Z",
+      windowEnd: "1970-01-01T00:00:01.000Z",
+    });
+    expect(aggregator.pendingCount()).toBe(0);
+  });
+
+  it("restores entries that failed to persist, including the overflow bucket", () => {
+    let nowMs = 0;
+    const aggregator = createDenialAggregator(() => nowMs, { windowMs: 1_000, maxKeys: 1 });
+    aggregator.record(denial);
+    aggregator.record({ ...denial, targetId: "job-2" });
+    aggregator.record({ ...denial, targetId: "job-3" });
+
+    nowMs = 1_000;
+    const drained = aggregator.drainClosed();
+    expect(drained).toHaveLength(2);
+    expect(aggregator.pendingCount()).toBe(0);
+
+    aggregator.restore(drained);
+    expect(aggregator.pendingCount()).toBe(3);
+
+    const redrained = aggregator.drainClosed();
+    expect(redrained).toEqual(drained);
+    expect(aggregator.pendingCount()).toBe(0);
+  });
 });

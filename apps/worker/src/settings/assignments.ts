@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
-import { AUDIT_EVENT_TYPES, recordAudit } from "../observability/audit";
+import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
 import type { AssignmentRow, Connection, Flag, MemberRow, RouteOptions } from "./members";
 import {
   getMember,
@@ -241,7 +241,7 @@ async function changeActive(
 
 export function registerAssignmentRoutes(
   app: Hono<AppEnv>,
-  { now = Date.now }: RouteOptions = {},
+  { now = Date.now, budget }: RouteOptions = {},
 ): void {
   app.get(path, async (c) => {
     const db = c.env.APP_DB;
@@ -330,7 +330,7 @@ export function registerAssignmentRoutes(
         const actorId = c.get("appUserId");
         if (actorId) {
           try {
-            await recordAudit(
+            await recordAuditCounted(
               db,
               {
                 actorType: "user",
@@ -341,6 +341,7 @@ export function registerAssignmentRoutes(
                 summary: { operation: "assignment.create", result: "ok" },
               },
               new Date(now()).toISOString(),
+              budget,
             );
           } catch {
             // 監査記録の失敗で、確定済みの作成を失敗扱いにしない。
@@ -377,7 +378,7 @@ export function registerAssignmentRoutes(
         const actorId = c.get("appUserId");
         if (actorId && result.row.is_active !== row.is_active) {
           try {
-            await recordAudit(
+            await recordAuditCounted(
               db,
               {
                 actorType: "user",
@@ -388,6 +389,7 @@ export function registerAssignmentRoutes(
                 summary: { operation: "assignment.activate", result: "ok" },
               },
               new Date(now()).toISOString(),
+              budget,
             );
           } catch {
             // 監査記録の失敗で、確定済みの再有効化を失敗扱いにしない。
@@ -436,7 +438,7 @@ export function registerAssignmentRoutes(
     const actorId = c.get("appUserId");
     if (actorId) {
       try {
-        await recordAudit(
+        await recordAuditCounted(
           db,
           {
             actorType: "user",
@@ -447,6 +449,7 @@ export function registerAssignmentRoutes(
             summary: { operation: "assignment.create", result: "ok" },
           },
           prepared.timestamp,
+          budget,
         );
       } catch {
         // 監査記録の失敗で、確定済みの作成を失敗扱いにしない。
@@ -498,7 +501,7 @@ export function registerAssignmentRoutes(
       );
       if (actorId && changedFields.length > 0) {
         try {
-          await recordAudit(
+          await recordAuditCounted(
             db,
             {
               actorType: "user",
@@ -513,6 +516,7 @@ export function registerAssignmentRoutes(
               },
             },
             new Date(now()).toISOString(),
+            budget,
           );
         } catch {
           // 監査記録の失敗で、確定済みの更新を失敗扱いにしない。
@@ -559,7 +563,7 @@ export function registerAssignmentRoutes(
         const actorId = c.get("appUserId");
         if (actorId && result.row.is_active !== row.is_active) {
           try {
-            await recordAudit(
+            await recordAuditCounted(
               db,
               {
                 actorType: "user",
@@ -577,6 +581,7 @@ export function registerAssignmentRoutes(
                       },
               },
               new Date(now()).toISOString(),
+              budget,
             );
           } catch {
             // 監査記録の失敗で、確定済みの状態変更を失敗扱いにしない。
@@ -653,7 +658,7 @@ export function registerAssignmentRoutes(
       );
       if (order.some((id, position) => previousPositions.get(id) !== position)) {
         try {
-          await recordAudit(
+          await recordAuditCounted(
             db,
             {
               actorType: "user",
@@ -664,6 +669,7 @@ export function registerAssignmentRoutes(
               summary: { operation: "assignment.reorder", result: "ok", count: order.length },
             },
             new Date(now()).toISOString(),
+            budget,
           );
         } catch {
           // 監査記録の失敗で、確定済みの並び替えを失敗扱いにしない。

@@ -2,7 +2,8 @@ import { generateUuidV7 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../env";
-import { AUDIT_EVENT_TYPES, recordAudit } from "../observability/audit";
+import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
+import type { BudgetTracker } from "../observability/budget";
 import { countJobsByMember, countJobsForMember } from "./jobs-summary";
 import type { ProviderRow } from "./providers";
 import type {
@@ -16,7 +17,7 @@ import type {
 import { resolveEffectiveSettings, validateMemberSettings } from "./resolve";
 
 export type Flag = 0 | 1;
-export type RouteOptions = { now?: () => number };
+export type RouteOptions = { now?: () => number; budget?: BudgetTracker };
 
 type Detail = { field: string; reason: string };
 type Input = Record<string, unknown>;
@@ -380,7 +381,7 @@ async function memberView(member: MemberRow, { provider, models }: Connection) {
 
 export function registerMemberRoutes(
   app: Hono<AppEnv>,
-  { now = Date.now }: RouteOptions = {},
+  { now = Date.now, budget }: RouteOptions = {},
 ): void {
   app.get(path, async (c) => {
     const db = c.env.APP_DB;
@@ -431,7 +432,7 @@ export function registerMemberRoutes(
     const actorId = c.get("appUserId");
     if (actorId) {
       try {
-        await recordAudit(
+        await recordAuditCounted(
           db,
           {
             actorType: "user",
@@ -442,6 +443,7 @@ export function registerMemberRoutes(
             summary: { operation: "member.create", result: "ok" },
           },
           prepared.timestamp,
+          budget,
         );
       } catch {
         // 監査記録の失敗で、確定済みの作成を失敗扱いにしない。
@@ -495,7 +497,7 @@ export function registerMemberRoutes(
       );
       if (actorId && changedFields.length > 0) {
         try {
-          await recordAudit(
+          await recordAuditCounted(
             db,
             {
               actorType: "user",
@@ -506,6 +508,7 @@ export function registerMemberRoutes(
               summary: { operation: "member.update", result: "ok", changed_fields: changedFields },
             },
             new Date(now()).toISOString(),
+            budget,
           );
         } catch {
           // 監査記録の失敗で、確定済みの更新を失敗扱いにしない。
@@ -561,7 +564,7 @@ export function registerMemberRoutes(
       const actorId = c.get("appUserId");
       if (actorId) {
         try {
-          await recordAudit(
+          await recordAuditCounted(
             db,
             {
               actorType: "user",
@@ -572,6 +575,7 @@ export function registerMemberRoutes(
               summary: { operation: "member.archive", result: "ok" },
             },
             new Date(now()).toISOString(),
+            budget,
           );
         } catch {
           // 監査記録の失敗で、確定済みの状態変更を失敗扱いにしない。
@@ -704,7 +708,7 @@ export function registerMemberRoutes(
         });
         if (memberChanged || assignmentChanged) {
           try {
-            await recordAudit(
+            await recordAuditCounted(
               db,
               {
                 actorType: "user",
@@ -715,11 +719,11 @@ export function registerMemberRoutes(
                 summary: {
                   operation: "member.switch_provider",
                   result: "ok",
-                  from_provider_id: member.provider_id,
-                  to_provider_id: providerId,
+                  changed_fields: ["provider_id"],
                 },
               },
               timestamp,
+              budget,
             );
           } catch {
             // 監査記録の失敗で、確定済みの差し替えを失敗扱いにしない。

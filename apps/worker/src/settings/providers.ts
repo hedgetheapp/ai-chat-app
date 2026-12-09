@@ -1,6 +1,7 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
-import { AUDIT_EVENT_TYPES, recordAudit } from "../observability/audit";
+import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
+import type { BudgetTracker } from "../observability/budget";
 import { countJobsByProvider } from "./jobs-summary";
 import { nextTimestamp } from "./members";
 import type { SettingsModel, SettingsProvider } from "./resolve";
@@ -58,6 +59,7 @@ export interface ConnectionCheckPort {
 type ProviderRouteOptions = {
   now?: () => number;
   connectionCheck?: ConnectionCheckPort;
+  budget?: BudgetTracker;
 };
 
 const defaultConnectionCheck: ConnectionCheckPort = {
@@ -129,7 +131,7 @@ async function runConnectionCheck(
 
 export function registerProviderRoutes(
   app: Hono<AppEnv>,
-  { now = Date.now, connectionCheck = defaultConnectionCheck }: ProviderRouteOptions = {},
+  { now = Date.now, connectionCheck = defaultConnectionCheck, budget }: ProviderRouteOptions = {},
 ): void {
   app.get(providersPath, async (c) => {
     const db = c.env.APP_DB;
@@ -257,7 +259,7 @@ export function registerProviderRoutes(
       const actorId = c.get("appUserId");
       if (actorId) {
         try {
-          await recordAudit(
+          await recordAuditCounted(
             db,
             {
               actorType: "user",
@@ -268,10 +270,11 @@ export function registerProviderRoutes(
               summary: {
                 operation: "provider.enabled",
                 result: "ok",
-                is_enabled: updated.is_enabled === 1,
+                changed_fields: ["is_enabled"],
               },
             },
             new Date(now()).toISOString(),
+            budget,
           );
         } catch {
           // 監査記録の失敗で、確定済みの設定変更を失敗扱いにしない。

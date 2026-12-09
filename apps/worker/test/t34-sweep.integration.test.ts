@@ -303,6 +303,7 @@ describe("T-34 lease sweep", () => {
     async () => {
       const fixture = await seed({ retry_policy: "manual_review_on_unknown" });
       const db = harness.appDb;
+      let observedChanges: number[] | undefined;
       const guardedDb = new Proxy(db, {
         get(target, property) {
           if (property === "batch") {
@@ -312,7 +313,8 @@ describe("T-34 lease sweep", () => {
                 .bind(future, fixture.id)
                 .run();
               const results = await target.batch(statements);
-              expect(results.map(({ meta }) => meta.changes)).toEqual([0, 0, 0, 0, 0]);
+              // runLeaseSweep の例外捕捉に飲まれないよう、検証は戻ってから行う。
+              observedChanges = results.map(({ meta }) => meta.changes);
               return results;
             };
           }
@@ -322,6 +324,7 @@ describe("T-34 lease sweep", () => {
       });
 
       expect(await runLeaseSweep(guardedDb, { now })).toEqual({ examined: 1, processed: 0 });
+      expect(observedChanges).toEqual([0, 0, 0, 0, 0]);
       expect(await getJob(db, fixture.id)).toMatchObject({
         status: "running",
         lease_expires_at: future,
@@ -377,6 +380,27 @@ describe("T-34 lease sweep", () => {
         processed: 0,
       });
       expect(budget.usage("sweep").rowsRead).toBe(0);
+      expect(await getJob(harness.appDb, fixture.id)).toMatchObject({ status: "running" });
+      expect(await auditRows(fixture.id)).toHaveLength(0);
+    },
+    testTimeout,
+  );
+
+  test(
+    "sweep のリクエスト予算が枯渇していると書き込み残量があっても抽出しない",
+    async () => {
+      const fixture = await seed({ retry_policy: "manual_review_on_unknown" });
+      const budget = createBudgetTracker(now);
+      for (let count = 0; count < BUDGET_LIMITS.consumers.sweep.requests; count += 1) {
+        budget.recordRequest("sweep");
+      }
+      expect(budget.level("sweep")).toBe("exhausted");
+      expect(budget.remainingWrites("sweep")).toBeGreaterThan(0);
+
+      expect(await runLeaseSweep(harness.appDb, { now, budget })).toEqual({
+        examined: 0,
+        processed: 0,
+      });
       expect(await getJob(harness.appDb, fixture.id)).toMatchObject({ status: "running" });
       expect(await auditRows(fixture.id)).toHaveLength(0);
     },

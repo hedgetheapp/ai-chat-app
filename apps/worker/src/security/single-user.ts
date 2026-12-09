@@ -42,13 +42,13 @@ export function requireSingleUser(
       if (results.length !== 1 || !appUser || appUser.auth_subject_id !== session.user.id) {
         failures.record("single_user_rejected");
         if (denials) {
-          const normalizedPath = c.req.path
-            .split("/")
-            .map((segment) => (/^[A-Za-z0-9_-]{16,}$/.test(segment) ? ":id" : segment))
-            .join("/");
+          // 操作名は固定値にし、生のパス片を集約キーや summary に残さない。
+          // 対象は認証済み主体そのもの（app_users と一致しない認証ユーザー）。
           denials.record({
             actorId: session.user.id,
-            operation: `${c.req.method} ${normalizedPath}`,
+            operation: "require_single_user",
+            targetType: "app_user",
+            targetId: session.user.id,
             reason: "single_user_mismatch",
           });
         }
