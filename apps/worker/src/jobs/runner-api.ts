@@ -18,7 +18,7 @@ import {
   readInput,
   requiredString,
 } from "../settings/members";
-import { getJobCommitHandler } from "./registry";
+import { getJobCommitHandler, type JobCommitHandler } from "./registry";
 import {
   arrivalRecordStatement,
   classifyReportConflict,
@@ -488,7 +488,7 @@ function commitSession(
     );
   }
 
-  if (job.execution_session_id !== null) {
+  if (sessionId === job.execution_session_id) {
     statements.push(
       db
         .prepare(
@@ -535,6 +535,78 @@ function commitSession(
     );
   }
   return statements;
+}
+
+type CompleteInput = {
+  ownership: Ownership;
+  resultId: string;
+  payloadHash: string;
+  content: string;
+  outcome: SessionOutcome;
+  runtimeEnvId: string | null;
+};
+
+type PreparedCompletion = {
+  provider: Provider;
+  handler: JobCommitHandler;
+  messageId: string;
+  newSessionId: string;
+  fingerprint: string;
+  nowIso: string;
+};
+
+export function buildCompleteBatch(
+  db: D1Database,
+  job: JobRow,
+  { ownership, resultId, payloadHash, content, outcome, runtimeEnvId }: CompleteInput,
+  { provider, handler, messageId, newSessionId, fingerprint, nowIso }: PreparedCompletion,
+): D1PreparedStatement[] {
+  const reservedSessionId = job.execution_session_id;
+  const sessionId =
+    reservedSessionId === outcome.discard_session_id
+      ? newSessionId
+      : (reservedSessionId ?? newSessionId);
+  const guard = generationGuardNoCancel(job.id, ownership.leaseToken, ownership.generation);
+
+  return [
+    ...replyStatements(db, job, messageId, content, "completed", nowIso, guard),
+    ...commitSession(
+      db,
+      job,
+      sessionId,
+      messageId,
+      outcome,
+      provider,
+      fingerprint,
+      runtimeEnvId,
+      nowIso,
+      guard,
+    ),
+    ...handler.buildCompleteStatements({ db, job, resultMessageId: messageId, nowIso, guard }),
+    db
+      .prepare(
+        `UPDATE ai_jobs
+       SET status = 'completed', execution_session_id = ?, result_id = ?,
+           result_payload_hash = ?, result_message_id = ?, ended_at = ?,
+           actual_sec = CAST(max(0, round((julianday(?) - julianday(started_at)) * 86400000))
+                             / 1000 AS INTEGER),
+           usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
+           usage_total_tokens = ?, error_code = NULL, error_message = NULL,
+           updated_at = ${nextUpdatedAtSql}
+       WHERE ${ownedRunning} AND cancel_requested = 0`,
+      )
+      .bind(
+        sessionId,
+        resultId,
+        payloadHash,
+        messageId,
+        nowIso,
+        nowIso,
+        ...Object.values(usageValues(outcome)),
+        nowIso,
+        ...guard.binds,
+      ),
+  ];
 }
 
 async function completeAck(db: D1Database, resultId: string, messageId: string): Promise<Response> {
@@ -732,7 +804,6 @@ export function registerRunnerJobRoutes(
       }
 
       const messageId = newId(Date.parse(nowIso));
-      const sessionId = job.execution_session_id ?? newId(Date.parse(nowIso));
       const history = selectConfirmedHistoryMessages(
         await readHistory(db, job),
         job.history_cutoff_turn_seq,
@@ -751,46 +822,20 @@ export function registerRunnerJobRoutes(
           content_md: content,
         },
       ]);
-      const guard = generationGuardNoCancel(id, ownership.leaseToken, ownership.generation);
-      const results = await db.batch([
-        ...replyStatements(db, job, messageId, content, "completed", nowIso, guard),
-        ...commitSession(
-          db,
-          job,
-          sessionId,
-          messageId,
-          outcome,
+      const statements = buildCompleteBatch(
+        db,
+        job,
+        { ownership, resultId, payloadHash, content, outcome, runtimeEnvId },
+        {
           provider,
+          handler,
+          messageId,
+          newSessionId: newId(Date.parse(nowIso)),
           fingerprint,
-          runtimeEnvId,
           nowIso,
-          guard,
-        ),
-        ...handler.buildCompleteStatements({ db, job, resultMessageId: messageId, nowIso, guard }),
-        db
-          .prepare(
-            `UPDATE ai_jobs
-           SET status = 'completed', execution_session_id = ?, result_id = ?,
-               result_payload_hash = ?, result_message_id = ?, ended_at = ?,
-               actual_sec = CAST(max(0, round((julianday(?) - julianday(started_at)) * 86400000))
-                                 / 1000 AS INTEGER),
-               usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
-               usage_total_tokens = ?, error_code = NULL, error_message = NULL,
-               updated_at = ${nextUpdatedAtSql}
-           WHERE ${ownedRunning} AND cancel_requested = 0`,
-          )
-          .bind(
-            sessionId,
-            resultId,
-            payloadHash,
-            messageId,
-            nowIso,
-            nowIso,
-            ...Object.values(usageValues(outcome)),
-            nowIso,
-            ...guard.binds,
-          ),
-      ]);
+        },
+      );
+      const results = await db.batch(statements);
 
       if (results.at(-1)?.meta.changes === 1) return completeAck(db, resultId, messageId);
       job = await getJob(db, id);

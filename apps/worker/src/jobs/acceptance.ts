@@ -1,11 +1,7 @@
 import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
-import type {
-  AssignmentRow,
-  MemberRow,
-  RouteOptions as SettingsRouteOptions,
-} from "../settings/members";
+import type { AssignmentRow, RouteOptions as SettingsRouteOptions } from "../settings/members";
 import {
   asInput,
   newId as generateId,
@@ -77,11 +73,10 @@ async function checkAcceptance(db: D1Database, conversationId: string, memberId:
   }
 
   const projectId = conversation.project_id;
-  if (projectId !== null) {
-    const project = await getProject(db, projectId);
-    if (project?.status === "archived") {
-      return Response.json({ error: "project_archived" }, { status: 409 });
-    }
+  const projectStatus =
+    projectId === null ? null : ((await getProject(db, projectId))?.status ?? null);
+  if (projectStatus === "archived") {
+    return Response.json({ error: "project_archived" }, { status: 409 });
   }
 
   const member = await getMember(db, memberId);
@@ -131,10 +126,43 @@ async function checkAcceptance(db: D1Database, conversationId: string, memberId:
     );
   }
 
-  return { projectId, member, assignment, effective };
+  const requestedModel = assignment?.override_model ?? member.default_model;
+  const model =
+    effective.model === null
+      ? null
+      : models.find((candidate) => candidate.model_slug === effective.model);
+  if (model === undefined) throw new Error("Resolved model is missing from the connection");
+
+  return {
+    projectId,
+    projectStatus,
+    member,
+    assignment,
+    provider,
+    effective,
+    model,
+    usesDefaultModel: model !== null && requestedModel === null,
+  };
 }
 
-function acceptanceGuard(member: MemberRow, assignment: AssignmentRow | null) {
+type AcceptanceSnapshot = Exclude<Awaited<ReturnType<typeof checkAcceptance>>, Response>;
+
+function acceptanceGuard({
+  projectId,
+  projectStatus,
+  member,
+  assignment,
+  provider,
+  model,
+  usesDefaultModel,
+}: AcceptanceSnapshot) {
+  const activeProject =
+    projectId === null
+      ? ""
+      : `AND EXISTS (
+           SELECT 1 FROM projects AS p
+           WHERE p.id = ? AND p.status = ? AND p.status = 'active'
+         )`;
   const activeAssignment = assignment
     ? `AND EXISTS (
          SELECT 1 FROM project_members AS a
@@ -143,6 +171,20 @@ function acceptanceGuard(member: MemberRow, assignment: AssignmentRow | null) {
            AND a.override_model IS ? AND a.override_effort IS ?
            AND a.override_custom_prompt IS ? AND a.project_prompt_append IS ?
        )`
+    : "";
+  const enabledModel = model
+    ? `AND EXISTS (
+         SELECT 1 FROM ai_provider_models AS m
+         WHERE m.provider_id = provider.id AND m.model_slug = ?
+           AND m.is_enabled = 1 AND m.allowed_efforts_json IS ?
+           ${usesDefaultModel ? "AND m.is_default = 1" : ""}
+       )`
+    : "";
+  const uniqueDefault = usesDefaultModel
+    ? `AND (
+         SELECT COUNT(*) FROM ai_provider_models AS m
+         WHERE m.provider_id = provider.id AND m.is_enabled = 1 AND m.is_default = 1
+       ) = 1`
     : "";
 
   return {
@@ -153,7 +195,13 @@ function acceptanceGuard(member: MemberRow, assignment: AssignmentRow | null) {
         AND member.provider_id = ? AND provider.is_enabled = 1
         AND member.default_model IS ? AND member.default_effort IS ?
         AND member.default_custom_prompt IS ?
+        AND provider.supports_model_selection = ?
+        AND provider.supports_effort_selection = ?
+        AND provider.supports_custom_prompt = ?
+        ${activeProject}
         ${activeAssignment}
+        ${enabledModel}
+        ${uniqueDefault}
     )`,
     binds: [
       member.id,
@@ -161,6 +209,10 @@ function acceptanceGuard(member: MemberRow, assignment: AssignmentRow | null) {
       member.default_model,
       member.default_effort,
       member.default_custom_prompt,
+      provider.supports_model_selection,
+      provider.supports_effort_selection,
+      provider.supports_custom_prompt,
+      ...(projectId === null ? [] : [projectId, projectStatus]),
       ...(assignment
         ? [
             assignment.id,
@@ -171,6 +223,7 @@ function acceptanceGuard(member: MemberRow, assignment: AssignmentRow | null) {
             assignment.project_prompt_append,
           ]
         : []),
+      ...(model ? [model.model_slug, model.allowed_efforts_json] : []),
     ],
   };
 }
@@ -218,8 +271,8 @@ export function registerAcceptanceRoutes(
 
     const checked = await checkAcceptance(db, conversationId, memberId);
     if (checked instanceof Response) return checked;
-    const { projectId, member, assignment, effective } = checked;
-    const guard = acceptanceGuard(member, assignment);
+    const { projectId, member, effective } = checked;
+    const guard = acceptanceGuard(checked);
 
     const timestampMs = now();
     const nowIso = new Date(timestampMs).toISOString();

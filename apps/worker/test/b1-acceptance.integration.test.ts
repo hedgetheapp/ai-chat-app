@@ -4,6 +4,7 @@ import { createAuth } from "../src/auth";
 import { createApp } from "../src/index";
 import { getJob } from "../src/jobs/shared";
 import * as members from "../src/settings/members";
+import * as projects from "../src/settings/projects";
 import type { Harness } from "./harness";
 import { createHarness, PUBLIC_ORIGIN } from "./harness";
 
@@ -382,6 +383,71 @@ describe("T-09 B1 メッセージ受付", () => {
         expect(await acceptanceState(fixtures)).toEqual(before);
       } finally {
         getMember.mockRestore();
+      }
+    },
+    testTimeout,
+  );
+
+  test(
+    "初回検査で active を読んでも、DB でアーカイブ済みなら受付ガードが全書き込みを止める",
+    async () => {
+      const db = harness.appDb;
+      const fixtures = await seedFixtures(db, { projectStatus: "active" });
+      if (fixtures.projectId === null) throw new Error("Missing project ID");
+      const staleProject = await projects.getProject(db, fixtures.projectId);
+      expect(staleProject?.status).toBe("active");
+
+      await db
+        .prepare("UPDATE projects SET status = 'archived' WHERE id = ?")
+        .bind(fixtures.projectId)
+        .run();
+      const before = await acceptanceState(fixtures);
+      const getProject = vi.spyOn(projects, "getProject").mockResolvedValueOnce(staleProject);
+      try {
+        const response = await post(fixtures, messageBody(fixtures));
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: "project_archived" });
+        // 初回検査を通過し、バッチ後の再検査でアーカイブを検出する。
+        expect(getProject).toHaveBeenCalledTimes(2);
+        expect(await acceptanceState(fixtures)).toEqual(before);
+      } finally {
+        getProject.mockRestore();
+      }
+    },
+    testTimeout,
+  );
+
+  test(
+    "初回検査で有効なモデルを読んでも、DB で無効なら受付ガードが全書き込みを止める",
+    async () => {
+      const db = harness.appDb;
+      const fixtures = await seedFixtures(db);
+      const staleConnection = await members.readConnection(db, fixtures.providerId);
+      expect(staleConnection?.models).toMatchObject([{ model_slug: "model-a", is_enabled: 1 }]);
+
+      await db
+        .prepare(
+          `UPDATE ai_provider_models SET is_enabled = 0
+           WHERE provider_id = ? AND model_slug = ?`,
+        )
+        .bind(fixtures.providerId, "model-a")
+        .run();
+      const before = await acceptanceState(fixtures);
+      const readConnection = vi
+        .spyOn(members, "readConnection")
+        .mockResolvedValueOnce(staleConnection);
+      try {
+        const response = await post(fixtures, messageBody(fixtures));
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({
+          error: "settings_require_adjustment",
+          adjustments: [{ field: "model", reason: "model_unavailable", savedValue: "model-a" }],
+        });
+        // 初回検査を通過し、バッチ後の再検査でモデルの無効化を検出する。
+        expect(readConnection).toHaveBeenCalledTimes(2);
+        expect(await acceptanceState(fixtures)).toEqual(before);
+      } finally {
+        readConnection.mockRestore();
       }
     },
     testTimeout,

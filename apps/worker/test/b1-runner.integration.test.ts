@@ -6,6 +6,8 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { createAuth } from "../src/auth";
 import { createApp } from "../src/index";
+import { getJobCommitHandler } from "../src/jobs/registry";
+import { buildCompleteBatch } from "../src/jobs/runner-api";
 import { getJob, type JobRow } from "../src/jobs/shared";
 import { newId } from "../src/settings/members";
 import { createHarness, type Harness, PUBLIC_ORIGIN, RUNNER_AUTH_TOKEN } from "./harness";
@@ -201,16 +203,24 @@ describe("T-09 B1 Runner API", () => {
     {
       runtimeEnvId = "vm-a",
       reportSessionId = true,
-    }: { runtimeEnvId?: string; reportSessionId?: boolean } = {},
+      providerSessionId = claim.session_plan.provider_session_id ?? "provider-session",
+      discardSessionId,
+    }: {
+      runtimeEnvId?: string;
+      reportSessionId?: boolean;
+      providerSessionId?: string;
+      discardSessionId?: string;
+    } = {},
   ) {
     const content_md = "確定応答";
     const session_outcome = {
       mode: claim.session_plan.mode,
-      provider_session_id: reportSessionId
-        ? (claim.session_plan.provider_session_id ?? "provider-session")
-        : undefined,
+      provider_session_id: reportSessionId ? providerSessionId : undefined,
+      discard_session_id: discardSessionId,
       actual_model: null,
-      usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+      actual_effort: undefined,
+      observed_model: undefined,
+      usage: { input_tokens: 3, output_tokens: 2, thinking_tokens: undefined, total_tokens: 5 },
     };
     const payload_hash = await defaultWebCryptoSha256Hex(
       JSON.stringify({ content_md, runtime_env_id: runtimeEnvId, session_outcome }),
@@ -230,10 +240,7 @@ describe("T-09 B1 Runner API", () => {
 
   async function history(fixture: Fixture) {
     const { results } = await harness.appDb
-      .prepare(
-        `SELECT id, turn_seq, server_seq, sender_type, sender_member_id, delivery_status, content_md
-       FROM messages WHERE conversation_id = ? ORDER BY turn_seq, server_seq`,
-      )
+      .prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY turn_seq, server_seq")
       .bind(fixture.conversation)
       .all<HistoryMessage>();
     return results;
@@ -353,6 +360,125 @@ describe("T-09 B1 Runner API", () => {
   );
 
   test(
+    "再利用予約したセッションを discard すると、旧行を失効させて新しい行に確定する",
+    async () => {
+      const fixture = await seed();
+      const first = await take(fixture, (await accept(fixture)).jobId);
+      expect((await report(first, "complete", await completion(first))).status).toBe(200);
+
+      const next = await take(fixture, (await accept(fixture)).jobId);
+      expect(next.session_plan.mode).toBe("reuse_provider_session");
+      const oldSessionId = next.session_plan.execution_session_id;
+      if (oldSessionId === null) throw new Error("Missing reserved session ID");
+      expect(next.job.execution_session_id).toBe(oldSessionId);
+      expect(await session(oldSessionId)).toMatchObject({ in_flight_job_id: next.job.id });
+
+      const body = await completion(next, {
+        providerSessionId: "replacement-provider-session",
+        discardSessionId: oldSessionId,
+      });
+      await expectJson(await report(next, "complete", body), 200, {
+        result_id: body.result_id,
+        server_seq: 4,
+        committed: true,
+      });
+
+      const completed = await getJob(harness.appDb, next.job.id);
+      const newSessionId = completed?.execution_session_id ?? null;
+      expect(completed?.status).toBe("completed");
+      expect(newSessionId).not.toBe(oldSessionId);
+      expect(await session(oldSessionId)).toMatchObject({
+        continuity_state: "expired",
+        provider_session_id: "provider-session",
+        last_committed_job_id: first.job.id,
+        in_flight_job_id: null,
+        in_flight_generation: null,
+      });
+      const saved = await state(fixture);
+      expect(saved.sessions).toHaveLength(2);
+      expect(await session(newSessionId)).toMatchObject({
+        continuity_state: "clean",
+        provider_session_id: "replacement-provider-session",
+        synced_history_fingerprint: await computeHistoryFingerprint(saved.messages),
+        synced_through_turn_seq: next.job.turn_seq,
+        synced_through_server_seq: 4,
+        last_committed_job_id: next.job.id,
+        committed_turn_count: 1,
+        in_flight_job_id: null,
+        in_flight_generation: null,
+      });
+    },
+    testTimeout,
+  );
+
+  test.each([
+    { change: "取消要求", update: "cancel_requested = 1" },
+    { change: "世代更新", update: "attempt_generation = attempt_generation + 1" },
+  ])(
+    "$change の前のスナップショットで complete バッチを直接実行しても全書き込みが 0 件になる",
+    async ({ update }) => {
+      const fixture = await seed();
+      const first = await take(fixture, (await accept(fixture)).jobId);
+      expect((await report(first, "complete", await completion(first))).status).toBe(200);
+
+      const running = await take(fixture, (await accept(fixture)).jobId);
+      expect(running.session_plan.mode).toBe("reuse_provider_session");
+      const oldSessionId = running.job.execution_session_id;
+      if (oldSessionId === null) throw new Error("Missing reserved session ID");
+
+      const db = harness.appDb;
+      const provider = await db
+        .prepare("SELECT provider_key, supports_server_session FROM ai_providers WHERE id = ?")
+        .bind(fixture.provider)
+        .first<{ provider_key: string; supports_server_session: number }>();
+      const handler = getJobCommitHandler(running.job.job_type);
+      if (!provider || !handler) throw new Error("Missing provider or commit handler");
+
+      const body = await completion(running, {
+        providerSessionId: "replacement-provider-session",
+        discardSessionId: oldSessionId,
+      });
+      const updateResult = await db
+        .prepare(`UPDATE ai_jobs SET ${update} WHERE id = ?`)
+        .bind(running.job.id)
+        .run();
+      expect(updateResult.meta.changes).toBe(1);
+      const before = await state(fixture);
+      const messageId = id();
+      const fingerprint = await computeHistoryFingerprint([
+        ...before.messages,
+        {
+          id: messageId,
+          turn_seq: running.job.turn_seq,
+          sender_type: "ai_member",
+          sender_member_id: running.job.target_member_id,
+          delivery_status: "completed",
+          content_md: body.payload.content_md,
+        },
+      ]);
+
+      // ハンドラの事前判定を経由せず、旧世代または取消前の値を SQL に渡す。
+      const statements = buildCompleteBatch(
+        db,
+        running.job,
+        {
+          ownership: { leaseToken: running.lease_token, generation: running.attempt_generation },
+          resultId: body.result_id,
+          payloadHash: body.payload_hash,
+          content: body.payload.content_md,
+          outcome: body.session_outcome,
+          runtimeEnvId: body.runtime_env_id,
+        },
+        { provider, handler, messageId, newSessionId: id(), fingerprint, nowIso: iso() },
+      );
+      const results = await db.batch(statements);
+      expect(results.map(({ meta }) => meta.changes)).toEqual([0, 0, 0, 0, 0]);
+      expect(await state(fixture)).toEqual(before);
+    },
+    testTimeout,
+  );
+
+  test(
     "継続 ID を省略して complete すると、次ターンは履歴付きの新規セッションになる",
     async () => {
       const fixture = await seed();
@@ -458,13 +584,12 @@ describe("T-09 B1 Runner API", () => {
       const started = iso();
       await expectJson(await report(running, "started"), 200, { started_at: started });
       clock += 10_000;
-      await expectJson(await report(running, "started"), 200, { started_at: started });
-      const extended = new Date(clock + 60_000).toISOString();
       await expectJson(await report(running, "heartbeat", { progress: 10 }), 200, {
         cancel_requested: false,
-        lease_expires_at: extended,
+        lease_expires_at: isoFromExtension(),
       });
 
+      const extended = new Date(clock + 60_000).toISOString();
       await expectJson(await cancel(running.job.id), 200, {
         status: "running",
         cancel_requested: true,
@@ -501,6 +626,10 @@ describe("T-09 B1 Runner API", () => {
         started_at: null,
       });
       await expectJson(await report(running, "started"), 200, { started_at: started });
+
+      function isoFromExtension() {
+        return new Date(clock + 60_000).toISOString();
+      }
     },
     testTimeout,
   );
