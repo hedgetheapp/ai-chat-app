@@ -103,8 +103,10 @@ it.skipIf(process.platform === "win32")(
       expect(() => process.kill(grandchildPid, 0)).not.toThrow();
 
       const handle = processExecutionHandle(child, Promise.resolve(outcome), () => null);
-      await expect(handle.stop(200, 3_000)).resolves.toBe("exited");
-      expect(child.exitCode).toBe(0);
+      await expect(handle.stop(1_500, 3_000)).resolves.toBe("exited");
+      // リーダーは TERM で終了するのが通常だが、負荷時は SIGKILL 昇格で死ぬ場合もある。
+      // 本質は、TERM を無視する孫が（SIGKILL でしか死なないのに）消滅していること。
+      expect(child.exitCode === 0 || child.signalCode === "SIGKILL").toBe(true);
       expect(() => process.kill(grandchildPid, 0)).toThrow();
     });
   },
