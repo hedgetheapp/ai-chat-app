@@ -1,0 +1,349 @@
+import type { HistoryMessage, RetryPolicy } from "@ai-chat-app/shared";
+
+export type RunnerJob = {
+  id: string;
+  conversation_id: string;
+  message_id: string;
+  provider_id: string;
+  target_member_id: string;
+  job_type: string;
+  retry_policy: RetryPolicy;
+  effective_model: string | null;
+  effective_effort: string | null;
+  effective_custom_prompt: string | null;
+  effective_config_hash: string;
+  turn_seq: number;
+};
+
+export type HistoryEntry = Pick<
+  HistoryMessage,
+  "id" | "turn_seq" | "server_seq" | "sender_type" | "sender_member_id" | "content_md"
+>;
+
+export type ClaimResponse = {
+  job: RunnerJob;
+  lease_token: string;
+  attempt_generation: number;
+  lease_expires_at: string;
+  session_plan: {
+    mode: string;
+    provider_session_id: string | null;
+    execution_session_id: string | null;
+  };
+  confirmed_history: HistoryEntry[];
+};
+
+export type Ownership = {
+  leaseToken: string;
+  generation: number;
+};
+
+export type SessionOutcome = {
+  mode: string;
+  provider_session_id: string | null;
+  actual_model: string | null;
+  usage: {
+    input_tokens?: number;
+    output_tokens?: number;
+    thinking_tokens?: number;
+    total_tokens?: number;
+  } | null;
+};
+
+export type CompleteBody = Ownership & {
+  result_id: string;
+  payload_hash: string;
+  payload: { content_md: string };
+  session_outcome: SessionOutcome;
+  runtime_env_id: string | null;
+};
+
+export type FailBody = Ownership & {
+  error_code: string;
+  error_message?: string | null;
+  session_dirty?: boolean;
+  outcome_unknown?: boolean;
+};
+
+export type CancelledBody = Ownership & {
+  partial_content_md?: string | null;
+  outcome_unknown?: boolean;
+};
+
+export class WorkerApiError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly error: string | undefined,
+  ) {
+    super(`Worker Runner API returned HTTP ${status}`);
+    this.name = "WorkerApiError";
+  }
+}
+
+export class WorkerApiAuthError extends WorkerApiError {
+  constructor(status: number) {
+    super(status, undefined);
+    this.name = "WorkerApiAuthError";
+  }
+}
+
+export class WorkerApiServerError extends WorkerApiError {
+  constructor(status: number, error: string | undefined) {
+    super(status, error);
+    this.name = "WorkerApiServerError";
+  }
+}
+
+export class WorkerApiNetworkError extends Error {
+  constructor(cause: unknown) {
+    super("Worker Runner API network request failed", { cause });
+    this.name = "WorkerApiNetworkError";
+  }
+}
+
+type ApiResponse = {
+  status: number;
+  headers: Headers;
+  body: Record<string, unknown> | null;
+};
+
+type Conflict = { kind: "conflict"; reason: string };
+type ReportResponse<T> = Conflict | { kind: "ok"; body: T };
+type ReportAction = "started" | "heartbeat" | "complete" | "fail" | "cancelled";
+
+const jobsPath = "/api/v1/runner/jobs";
+
+function jobPath(jobId: string, action: ReportAction): string {
+  return `${jobsPath}/${encodeURIComponent(jobId)}/${action}`;
+}
+
+function wireOwnership({ leaseToken, generation }: Ownership) {
+  return { lease_token: leaseToken, attempt_generation: generation };
+}
+
+function conflict(body: ApiResponse["body"]): Conflict {
+  return { kind: "conflict", reason: typeof body?.reason === "string" ? body.reason : "unknown" };
+}
+
+function unexpectedResponse({ status, body }: ApiResponse): never {
+  const error = typeof body?.error === "string" ? body.error : undefined;
+  if (status >= 500 && status <= 599) {
+    throw new WorkerApiServerError(status, error);
+  }
+  throw new WorkerApiError(status, error);
+}
+
+function successBody<T>(response: ApiResponse): T {
+  if (response.status !== 200 || response.body === null) {
+    return unexpectedResponse(response);
+  }
+  return response.body as T;
+}
+
+function retryAfterSec({ headers, body }: ApiResponse): number {
+  const seconds = body?.retry_after_sec;
+  if (typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0) {
+    return seconds;
+  }
+
+  const header = headers.get("Retry-After")?.trim();
+  if (header !== undefined && /^\d+$/.test(header)) {
+    const headerSeconds = Number(header);
+    if (Number.isSafeInteger(headerSeconds)) return headerSeconds;
+  }
+  return 1;
+}
+
+export class WorkerApi {
+  private readonly baseUrl: string;
+  private readonly authToken: string;
+  private readonly fetchFn: typeof fetch;
+
+  constructor(options: { baseUrl: string; authToken: string; fetchFn?: typeof fetch }) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.authToken = options.authToken;
+    this.fetchFn = options.fetchFn ?? globalThis.fetch;
+  }
+
+  async claim(input: {
+    runnerId: string;
+    runtimeEnvId: string;
+    eligibleProviderIds?: string[];
+  }): Promise<{ kind: "claimed"; claim: ClaimResponse } | { kind: "none" } | { kind: "conflict" }> {
+    const response = await this.post(`${jobsPath}/claim`, {
+      runner_id: input.runnerId,
+      runtime_env_id: input.runtimeEnvId,
+      eligible_provider_ids: input.eligibleProviderIds,
+    });
+    if (response.status === 204) return { kind: "none" };
+    if (response.status === 409) return { kind: "conflict" };
+
+    const claim = successBody<ClaimResponse>(response);
+    const job = claim.job;
+    return {
+      kind: "claimed",
+      claim: {
+        job: {
+          id: job.id,
+          conversation_id: job.conversation_id,
+          message_id: job.message_id,
+          provider_id: job.provider_id,
+          target_member_id: job.target_member_id,
+          job_type: job.job_type,
+          retry_policy: job.retry_policy,
+          effective_model: job.effective_model,
+          effective_effort: job.effective_effort,
+          effective_custom_prompt: job.effective_custom_prompt,
+          effective_config_hash: job.effective_config_hash,
+          turn_seq: job.turn_seq,
+        },
+        lease_token: claim.lease_token,
+        attempt_generation: claim.attempt_generation,
+        lease_expires_at: claim.lease_expires_at,
+        session_plan: claim.session_plan,
+        confirmed_history: claim.confirmed_history,
+      },
+    };
+  }
+
+  async started(
+    jobId: string,
+    ownership: Ownership,
+  ): Promise<{ kind: "started"; startedAt: string } | Conflict> {
+    const result = await this.report<{ started_at: string }>(jobId, "started", ownership);
+    if (result.kind === "conflict") return result;
+    return { kind: "started", startedAt: result.body.started_at };
+  }
+
+  async heartbeat(
+    jobId: string,
+    ownership: Ownership,
+    progress?: string,
+  ): Promise<{ kind: "ok"; cancelRequested: boolean; leaseExpiresAt: string } | Conflict> {
+    const result = await this.report<{ cancel_requested: boolean; lease_expires_at: string }>(
+      jobId,
+      "heartbeat",
+      ownership,
+      { progress },
+    );
+    if (result.kind === "conflict") return result;
+    return {
+      kind: "ok",
+      cancelRequested: result.body.cancel_requested,
+      leaseExpiresAt: result.body.lease_expires_at,
+    };
+  }
+
+  async complete(
+    jobId: string,
+    body: CompleteBody,
+  ): Promise<
+    | { kind: "committed"; serverSeq: number }
+    | Conflict
+    | { kind: "budget_exhausted"; retryAfterSec: number }
+  > {
+    const { leaseToken, generation, ...fields } = body;
+    const response = await this.post(jobPath(jobId, "complete"), {
+      ...fields,
+      ...wireOwnership({ leaseToken, generation }),
+    });
+    if (response.status === 409) return conflict(response.body);
+    if (response.status === 503 && response.body?.error === "budget_exhausted") {
+      return { kind: "budget_exhausted", retryAfterSec: retryAfterSec(response) };
+    }
+    return {
+      kind: "committed",
+      serverSeq: successBody<{ server_seq: number }>(response).server_seq,
+    };
+  }
+
+  async fail(
+    jobId: string,
+    body: FailBody,
+  ): Promise<{ kind: "recorded"; status: string; retryPending: boolean } | Conflict> {
+    const { leaseToken, generation, ...fields } = body;
+    const result = await this.report<{ status: string; retry_pending: boolean }>(
+      jobId,
+      "fail",
+      { leaseToken, generation },
+      fields,
+    );
+    if (result.kind === "conflict") return result;
+    return {
+      kind: "recorded",
+      status: result.body.status,
+      retryPending: result.body.retry_pending,
+    };
+  }
+
+  async cancelled(
+    jobId: string,
+    body: CancelledBody,
+  ): Promise<{ kind: "recorded"; status: string } | Conflict> {
+    const { leaseToken, generation, ...fields } = body;
+    const result = await this.report<{ status: string }>(
+      jobId,
+      "cancelled",
+      { leaseToken, generation },
+      fields,
+    );
+    if (result.kind === "conflict") return result;
+    return { kind: "recorded", status: result.body.status };
+  }
+
+  private async report<T>(
+    jobId: string,
+    action: Exclude<ReportAction, "complete">,
+    ownership: Ownership,
+    fields?: Record<string, unknown>,
+  ): Promise<ReportResponse<T>> {
+    const response = await this.post(jobPath(jobId, action), {
+      ...fields,
+      ...wireOwnership(ownership),
+    });
+    if (response.status === 409) return conflict(response.body);
+    return { kind: "ok", body: successBody<T>(response) };
+  }
+
+  private async post(path: string, fields: Record<string, unknown>): Promise<ApiResponse> {
+    const request: RequestInit = {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.authToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(fields),
+    };
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(`${this.baseUrl}${path}`, request);
+    } catch (cause) {
+      throw new WorkerApiNetworkError(cause);
+    }
+
+    const { status, headers } = response;
+    if (status === 401 || status === 403) throw new WorkerApiAuthError(status);
+    if (status === 204) return { status, headers, body: null };
+
+    let raw: string;
+    try {
+      raw = await response.text();
+    } catch (cause) {
+      throw new WorkerApiNetworkError(cause);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+    const body =
+      typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    return { status, headers, body };
+  }
+}

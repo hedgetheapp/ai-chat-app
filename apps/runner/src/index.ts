@@ -1,7 +1,14 @@
+import { MessageChannel } from "node:worker_threads";
+import { loadConfig } from "./config";
 import { startRunner } from "./runner";
 
 async function main(): Promise<void> {
-  const handle = startRunner();
+  const config = loadConfig();
+  const handle = startRunner(config);
+
+  // WS の再接続待ちを含め、停止処理が終わるまで CLI を維持する。
+  const { port1, port2 } = new MessageChannel();
+  port1.ref();
 
   const onSignal = () => {
     handle.stop();
@@ -10,7 +17,17 @@ async function main(): Promise<void> {
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
 
-  await handle.waitUntilStopped();
+  try {
+    await handle.waitUntilStopped();
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    port1.close();
+    port2.close();
+  }
 }
 
-void main();
+void main().catch((error: unknown) => {
+  console.error("Runner failed", error);
+  process.exitCode = 1;
+});

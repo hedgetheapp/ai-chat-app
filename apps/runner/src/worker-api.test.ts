@@ -1,0 +1,163 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  type ClaimResponse,
+  type CompleteBody,
+  WorkerApi,
+  WorkerApiAuthError,
+  WorkerApiError,
+  WorkerApiNetworkError,
+  WorkerApiServerError,
+} from "./worker-api";
+
+const baseUrl = "https://worker.example";
+const authToken = "test-token";
+const claimInput = {
+  runnerId: "runner-1",
+  runtimeEnvId: "env-1",
+  eligibleProviderIds: ["provider-1"],
+};
+const ownership = { leaseToken: "lease-1", generation: 1 };
+const claim: ClaimResponse = {
+  job: {
+    id: "job-1",
+    conversation_id: "conversation-1",
+    message_id: "message-1",
+    provider_id: "provider-1",
+    target_member_id: "member-1",
+    job_type: "reply",
+    retry_policy: "at_least_once",
+    effective_model: null,
+    effective_effort: null,
+    effective_custom_prompt: null,
+    effective_config_hash: "config-hash",
+    turn_seq: 1,
+  },
+  lease_token: "lease-1",
+  attempt_generation: 1,
+  lease_expires_at: "2026-12-09T00:01:00.000Z",
+  session_plan: {
+    mode: "fresh_initial",
+    provider_session_id: null,
+    execution_session_id: null,
+  },
+  confirmed_history: [],
+};
+
+const completeBody: CompleteBody = {
+  ...ownership,
+  result_id: "job-1:1",
+  payload_hash: "payload-hash",
+  payload: { content_md: "Answer" },
+  session_outcome: {
+    mode: "fresh_initial",
+    provider_session_id: null,
+    actual_model: null,
+    usage: null,
+  },
+  runtime_env_id: "env-1",
+};
+
+function mockWorker(response: Response) {
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(response);
+  const api = new WorkerApi({ baseUrl, authToken, fetchFn });
+  return { api, fetchFn };
+}
+
+describe("WorkerApi", () => {
+  it("claims a job, projects the job row, and sends an authenticated JSON request", async () => {
+    const { api, fetchFn } = mockWorker(
+      Response.json({ ...claim, job: { ...claim.job, status: "running" } }),
+    );
+
+    await expect(api.claim(claimInput)).resolves.toEqual({ kind: "claimed", claim });
+    expect(fetchFn).toHaveBeenCalledExactlyOnceWith(
+      `${baseUrl}/api/v1/runner/jobs/claim`,
+      expect.objectContaining({ method: "POST" }),
+    );
+    const request = fetchFn.mock.calls[0]?.[1];
+    const headers = new Headers(request?.headers);
+    expect(headers.get("Authorization")).toBe(`Bearer ${authToken}`);
+    expect(headers.get("Content-Type")).toBe("application/json");
+    expect(JSON.parse(String(request?.body))).toEqual({
+      runner_id: "runner-1",
+      runtime_env_id: "env-1",
+      eligible_provider_ids: ["provider-1"],
+    });
+  });
+
+  it("returns none for claim 204", async () => {
+    const { api } = mockWorker(new Response(null, { status: 204 }));
+    await expect(api.claim(claimInput)).resolves.toEqual({ kind: "none" });
+  });
+
+  it("returns conflict for claim 409", async () => {
+    const { api } = mockWorker(Response.json({ error: "conflict" }, { status: 409 }));
+    await expect(api.claim(claimInput)).resolves.toEqual({ kind: "conflict" });
+  });
+
+  it("returns the complete budget exhaustion delay and sends wire ownership fields", async () => {
+    const { api, fetchFn } = mockWorker(
+      Response.json({ error: "budget_exhausted", retry_after_sec: 37 }, { status: 503 }),
+    );
+
+    await expect(api.complete("job-1", completeBody)).resolves.toEqual({
+      kind: "budget_exhausted",
+      retryAfterSec: 37,
+    });
+    expect(fetchFn).toHaveBeenCalledExactlyOnceWith(
+      `${baseUrl}/api/v1/runner/jobs/job-1/complete`,
+      expect.objectContaining({ method: "POST" }),
+    );
+    const request = fetchFn.mock.calls[0]?.[1];
+    expect(new Headers(request?.headers).get("Authorization")).toBe(`Bearer ${authToken}`);
+    expect(JSON.parse(String(request?.body))).toEqual({
+      lease_token: "lease-1",
+      attempt_generation: 1,
+      result_id: completeBody.result_id,
+      payload_hash: completeBody.payload_hash,
+      payload: completeBody.payload,
+      session_outcome: completeBody.session_outcome,
+      runtime_env_id: completeBody.runtime_env_id,
+    });
+  });
+
+  it("returns the report conflict reason", async () => {
+    const { api } = mockWorker(
+      Response.json({ error: "conflict", reason: "generation_superseded" }, { status: 409 }),
+    );
+    await expect(api.started("job-1", ownership)).resolves.toEqual({
+      kind: "conflict",
+      reason: "generation_superseded",
+    });
+  });
+
+  it("throws WorkerApiAuthError with its status for 401", async () => {
+    const { api } = mockWorker(new Response(null, { status: 401 }));
+    const pending = api.claim(claimInput);
+    await expect(pending).rejects.toBeInstanceOf(WorkerApiAuthError);
+    await expect(pending).rejects.toMatchObject({ status: 401 });
+  });
+
+  it("throws WorkerApiNetworkError when fetch rejects", async () => {
+    const cause = new TypeError("fetch failed");
+    const fetchFn = vi.fn<typeof fetch>().mockRejectedValue(cause);
+    const api = new WorkerApi({ baseUrl, authToken, fetchFn });
+    const pending = api.claim(claimInput);
+    await expect(pending).rejects.toBeInstanceOf(WorkerApiNetworkError);
+    await expect(pending).rejects.toMatchObject({ cause });
+  });
+
+  it("preserves the status and error string for an unexpected client response", async () => {
+    const { api } = mockWorker(Response.json({ error: "invalid_input" }, { status: 400 }));
+    const pending = api.claim(claimInput);
+    await expect(pending).rejects.toBeInstanceOf(WorkerApiError);
+    await expect(pending).rejects.toMatchObject({ status: 400, error: "invalid_input" });
+  });
+
+  it("throws WorkerApiServerError for a generic complete 503", async () => {
+    const { api } = mockWorker(new Response("service unavailable", { status: 503 }));
+    const pending = api.complete("job-1", completeBody);
+    await expect(pending).rejects.toBeInstanceOf(WorkerApiServerError);
+    await expect(pending).rejects.toMatchObject({ status: 503 });
+  });
+});

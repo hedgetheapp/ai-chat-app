@@ -1,0 +1,462 @@
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type ExecutionHandle, type ExecutionOutcome, MockAdapter } from "./adapter";
+import { ChildrenRegistry } from "./children";
+import { loadConfig } from "./config";
+import { JobExecutor, type OpsEvent } from "./executor";
+import { SlotManager } from "./slots";
+import {
+  type ClaimResponse,
+  type SessionOutcome,
+  WorkerApi,
+  WorkerApiNetworkError,
+} from "./worker-api";
+
+type Action = "claim" | "started" | "heartbeat" | "complete" | "fail" | "cancelled";
+type RequestBody = Record<string, unknown>;
+type Script = (body: RequestBody) => Response | Promise<Response>;
+type Call = { action: Action; jobId: string | null; body: RequestBody };
+
+class FakeWorkerApi extends WorkerApi {
+  readonly calls: Call[] = [];
+
+  constructor(now: () => number) {
+    const calls: Call[] = [];
+    const jobs: ClaimResponse[] = [];
+    const scripts = new Map<Action, Script[]>();
+
+    super({
+      baseUrl: "https://worker.invalid",
+      authToken: "token",
+      async fetchFn(input, init) {
+        const path = new URL(String(input)).pathname.split("/");
+        const action = path.at(-1) as Action;
+        const jobId = action === "claim" ? null : decodeURIComponent(path.at(-2) ?? "");
+        const body = JSON.parse(String(init?.body)) as RequestBody;
+        calls.push({ action, jobId, body });
+        const script = scripts.get(action)?.shift();
+        if (script) return script(body);
+
+        switch (action) {
+          case "claim": {
+            const eligible = body.eligible_provider_ids as string[];
+            const index = jobs.findIndex(({ job }) => eligible.includes(job.provider_id));
+            if (index < 0) return new Response(null, { status: 204 });
+            return Response.json(jobs.splice(index, 1)[0]);
+          }
+          case "started":
+            return Response.json({ started_at: new Date(now()).toISOString() });
+          case "heartbeat":
+            return Response.json({
+              cancel_requested: false,
+              lease_expires_at: new Date(now() + 60_000).toISOString(),
+            });
+          case "complete":
+            return Response.json({ server_seq: 1 });
+          case "fail":
+            return Response.json({ status: "failed", retry_pending: false });
+          case "cancelled":
+            return Response.json({ status: "cancelled" });
+        }
+      },
+    });
+
+    this.calls = calls;
+    this.jobs = jobs;
+    this.scripts = scripts;
+  }
+
+  private readonly jobs: ClaimResponse[];
+  private readonly scripts: Map<Action, Script[]>;
+
+  enqueue(claim: ClaimResponse): void {
+    this.jobs.push(claim);
+  }
+
+  next(action: Action, script: Script): void {
+    const scripts = this.scripts.get(action) ?? [];
+    scripts.push(script);
+    this.scripts.set(action, scripts);
+  }
+
+  callsFor(action: Action): Call[] {
+    return this.calls.filter((call) => call.action === action);
+  }
+}
+
+const sessionOutcome: SessionOutcome = {
+  usage: { total_tokens: 3, output_tokens: 2, input_tokens: 1 },
+  actual_model: "model",
+  provider_session_id: null,
+  mode: "fresh",
+};
+
+const completed: ExecutionOutcome = {
+  kind: "completed",
+  contentMd: "回答",
+  sessionOutcome,
+};
+
+function claim(id: string, now: number): ClaimResponse {
+  return {
+    job: {
+      id,
+      conversation_id: "conversation",
+      message_id: "message",
+      provider_id: "provider",
+      target_member_id: "member",
+      job_type: "reply",
+      retry_policy: "at_least_once",
+      effective_model: null,
+      effective_effort: null,
+      effective_custom_prompt: null,
+      effective_config_hash: "config-hash",
+      turn_seq: 1,
+    },
+    lease_token: `lease-${id}`,
+    attempt_generation: 2,
+    lease_expires_at: new Date(now + 60_000).toISOString(),
+    session_plan: {
+      mode: "fresh",
+      provider_session_id: null,
+      execution_session_id: null,
+    },
+    confirmed_history: [],
+  };
+}
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+async function setup(options: { delayMs?: number; heartbeatMs?: number } = {}) {
+  const stateDir = await mkdtemp(join(tmpdir(), "runner-executor-"));
+  cleanups.push(() => rm(stateDir, { recursive: true, force: true }));
+
+  let offset = 0;
+  const now = () => Date.now() + offset;
+  const config = loadConfig({
+    WORKER_URL: "https://worker.invalid",
+    RUNNER_AUTH_TOKEN: "token",
+    RUNNER_ID: "runner",
+    RUNTIME_ENV_ID: "runtime",
+    RUNNER_STATE_DIR: stateDir,
+    RUNNER_TMP_DIR: stateDir,
+    RUNNER_JOB_HEARTBEAT_INTERVAL_MS: String(options.heartbeatMs ?? 1_000),
+    RUNNER_STOP_GRACE_MS: "5",
+    RUNNER_EXECUTION_CONFIRM_MS: "10",
+    RUNNER_REPORT_RETRY_BASE_MS: "5",
+    RUNNER_REPORT_RETRY_MAX_MS: "20",
+  });
+
+  const api = new FakeWorkerApi(now);
+  const slots = new SlotManager({
+    maxTotal: config.maxSlotsTotal,
+    maxPerProvider: config.maxSlotsPerProvider,
+    now,
+  });
+  const children = await ChildrenRegistry.load(config);
+  const events: OpsEvent[] = [];
+  const adapter = new MockAdapter({
+    providerId: "provider",
+    behavior: () => ({
+      delayMs: options.delayMs ?? 0,
+      outcome: completed,
+      partialContentMd: "途中",
+    }),
+  });
+  const deps = {
+    api,
+    slots,
+    config,
+    children,
+    adapters: new Map([[adapter.providerId, adapter]]),
+    notify: (event: OpsEvent) => events.push(event),
+    now,
+  };
+
+  function createExecutor(): JobExecutor {
+    const executor = new JobExecutor(deps);
+    cleanups.push(() => executor.stopAll());
+    return executor;
+  }
+
+  const executor = createExecutor();
+  await executor.start();
+
+  return {
+    api,
+    adapter,
+    children,
+    events,
+    executor,
+    createExecutor,
+    stateDir,
+    now,
+    advance(ms: number) {
+      offset += ms;
+    },
+    enqueue(id = "job") {
+      api.enqueue(claim(id, now()));
+    },
+  };
+}
+
+describe("JobExecutor", () => {
+  it("started の後に実行し、Worker と同じ結果 ID とハッシュで完了を報告する", async () => {
+    const { api, children, executor, enqueue } = await setup();
+    enqueue();
+    executor.requestClaim();
+
+    await vi.waitFor(() => {
+      expect(api.callsFor("complete")).toHaveLength(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+
+    const normalized = {
+      mode: "fresh",
+      provider_session_id: null,
+      actual_model: "model",
+      usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+    };
+    const expectedHash = createHash("sha256")
+      .update(
+        JSON.stringify({
+          content_md: "回答",
+          runtime_env_id: "runtime",
+          session_outcome: normalized,
+        }),
+      )
+      .digest("hex");
+
+    expect(api.calls.map(({ action }) => action)).toEqual(["claim", "started", "complete"]);
+    expect(api.callsFor("complete")[0]?.body).toEqual({
+      lease_token: "lease-job",
+      attempt_generation: 2,
+      result_id: "job:2",
+      payload_hash: expectedHash,
+      payload: { content_md: "回答" },
+      session_outcome: normalized,
+      runtime_env_id: "runtime",
+    });
+    expect(children.list()).toEqual([]);
+  });
+
+  it("接続の枠を使用中は同じ接続の次のジョブを claim しない", async () => {
+    const { api, adapter, executor, enqueue } = await setup({ delayMs: 60_000 });
+    enqueue("one");
+    enqueue("two");
+    executor.requestClaim();
+    await vi.waitFor(() => expect(adapter.starts).toHaveLength(1));
+
+    executor.requestClaim();
+    expect(api.callsFor("claim")).toHaveLength(1);
+    expect(api.callsFor("claim")[0]?.body.eligible_provider_ids).toEqual(["provider"]);
+
+    executor.cancelJob("one");
+    await vi.waitFor(() => expect(executor.activeCount()).toBe(0));
+    executor.requestClaim();
+    await vi.waitFor(() =>
+      expect(adapter.starts.map(({ jobId }) => jobId)).toEqual(["one", "two"]),
+    );
+  });
+
+  it("started の応答が失われた場合はアダプタを起動せず枠を解放する", async () => {
+    const { api, adapter, executor, enqueue } = await setup();
+    api.next("started", () => {
+      throw new WorkerApiNetworkError(new Error("connection lost"));
+    });
+    enqueue();
+    executor.requestClaim();
+
+    await vi.waitFor(() => {
+      expect(api.callsFor("started")).toHaveLength(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+    expect(adapter.starts).toEqual([]);
+    expect(api.calls.map(({ action }) => action)).toEqual(["claim", "started"]);
+  });
+
+  it("heartbeat のキャンセル要求を受けて停止し、途中本文を報告する", async () => {
+    const { api, adapter, executor, enqueue, now } = await setup({
+      delayMs: 60_000,
+      heartbeatMs: 10,
+    });
+    const start = adapter.start.bind(adapter);
+    const stopped = vi.fn();
+    vi.spyOn(adapter, "start").mockImplementation((input) => {
+      const handle = start(input);
+      return {
+        ...handle,
+        stop: (grace, confirm) => {
+          stopped();
+          return handle.stop(grace, confirm);
+        },
+      };
+    });
+    api.next("heartbeat", () =>
+      Response.json({
+        cancel_requested: true,
+        lease_expires_at: new Date(now() + 60_000).toISOString(),
+      }),
+    );
+
+    enqueue();
+    executor.requestClaim();
+    await vi.waitFor(() => {
+      expect(api.callsFor("cancelled")).toHaveLength(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(api.callsFor("cancelled")[0]?.body.partial_content_md).toBe("途中");
+  });
+
+  it("heartbeat の 409 で停止し、結果報告を送らない", async () => {
+    const { api, adapter, executor, enqueue } = await setup({
+      delayMs: 60_000,
+      heartbeatMs: 10,
+    });
+    const start = adapter.start.bind(adapter);
+    const stop = vi.fn<ExecutionHandle["stop"]>();
+    vi.spyOn(adapter, "start").mockImplementation((input) => {
+      const handle = start(input);
+      stop.mockImplementation(handle.stop);
+      return { ...handle, stop };
+    });
+    api.next("heartbeat", () => Response.json({ reason: "cancel_requested" }, { status: 409 }));
+
+    enqueue();
+    executor.requestClaim();
+    await vi.waitFor(() => {
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+    expect(api.calls.map(({ action }) => action)).toEqual(["claim", "started", "heartbeat"]);
+  });
+
+  it("budget_exhausted の本文を永続化し、再起動後に同じ本文を再送する", async () => {
+    const { api, executor, createExecutor, enqueue, stateDir, advance, events } = await setup();
+    const path = join(stateDir, "runner.pending-reports.json");
+    const readPending = async () => JSON.parse(await readFile(path, "utf8"));
+
+    api.next("complete", () =>
+      Response.json({ error: "budget_exhausted", retry_after_sec: 30 }, { status: 503 }),
+    );
+    enqueue();
+    executor.requestClaim();
+
+    await vi.waitFor(async () => {
+      expect(executor.activeCount()).toBe(0);
+      expect(events).toContainEqual({ type: "report_deferred", jobId: "job" });
+      expect(await readPending()).toMatchObject({
+        version: 1,
+        reports: [
+          {
+            jobId: "job",
+            ownership: { leaseToken: "lease-job", generation: 2 },
+            retryAfterSec: 30,
+            body: { result_id: "job:2" },
+          },
+        ],
+      });
+    });
+
+    await executor.stopAll();
+    const earlyRestart = createExecutor();
+    await earlyRestart.start();
+    expect(api.callsFor("complete")).toHaveLength(1);
+    await earlyRestart.stopAll();
+
+    advance(31_000);
+    await createExecutor().start();
+    await vi.waitFor(async () => {
+      expect(api.callsFor("complete")).toHaveLength(2);
+      expect(await readPending()).toEqual({ version: 1, reports: [] });
+    });
+    const [first, second] = api.callsFor("complete");
+    expect(second?.body).toEqual(first?.body);
+  });
+
+  it("complete が cancel_requested を返すと cancelled に切り替える", async () => {
+    const { api, executor, enqueue } = await setup();
+    api.next("complete", () => Response.json({ reason: "cancel_requested" }, { status: 409 }));
+    enqueue();
+    executor.requestClaim();
+
+    await vi.waitFor(() => {
+      expect(api.callsFor("cancelled")).toHaveLength(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+    expect(api.calls.map(({ action }) => action)).toEqual([
+      "claim",
+      "started",
+      "complete",
+      "cancelled",
+    ]);
+  });
+
+  it("終了未確認の子は枠と記録を保持し、後から終了を確認すると解放する", async () => {
+    const { api, adapter, children, events, executor, enqueue } = await setup();
+    const pid = 2_147_483_647;
+    let exited = false;
+    let finish!: (outcome: ExecutionOutcome) => void;
+    const completion = new Promise<ExecutionOutcome>((resolve) => {
+      finish = resolve;
+    });
+    const handle: ExecutionHandle = {
+      pid,
+      pgid: pid,
+      completion,
+      partialContent: () => "途中",
+      async stop() {
+        return exited ? "exited" : "unconfirmed";
+      },
+    };
+    vi.spyOn(adapter, "start").mockReturnValue(handle);
+
+    try {
+      enqueue();
+      executor.requestClaim();
+      await vi.waitFor(() => expect(children.list()).toMatchObject([{ pid, job_id: "job" }]));
+      executor.cancelJob("job");
+
+      await vi.waitFor(() => {
+        expect(events).toContainEqual({ type: "execution_unconfirmed", jobId: "job" });
+        expect(api.callsFor("cancelled")).toHaveLength(1);
+      });
+      expect(executor.activeCount()).toBe(1);
+      expect(children.list()).toMatchObject([{ pid, job_id: "job" }]);
+      expect(api.callsFor("cancelled")[0]?.body.outcome_unknown).toBe(true);
+    } finally {
+      exited = true;
+      finish({ kind: "failed", errorCode: "EXECUTION_STOPPED" });
+      await vi.waitFor(() => {
+        expect(executor.activeCount()).toBe(0);
+        expect(children.list()).toEqual([]);
+      });
+    }
+  });
+
+  it("401 の後は60秒間 claim を控え、探査成功時に回復を通知する", async () => {
+    const { api, events, executor, advance } = await setup();
+    api.next("claim", () => Response.json({ error: "unauthorized" }, { status: 401 }));
+
+    executor.requestClaim();
+    await vi.waitFor(() => expect(events).toEqual([{ type: "auth_failed" }]));
+    executor.requestClaim();
+    executor.requestClaim();
+    expect(api.callsFor("claim")).toHaveLength(1);
+
+    advance(60_000);
+    executor.requestClaim();
+    await vi.waitFor(() =>
+      expect(events).toEqual([{ type: "auth_failed" }, { type: "auth_recovered" }]),
+    );
+    expect(api.callsFor("claim")).toHaveLength(2);
+  });
+});

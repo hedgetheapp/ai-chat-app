@@ -1,0 +1,83 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import { once } from "node:events";
+import { expect, it } from "vitest";
+import { type ExecutionOutcome, processExecutionHandle } from "./adapter";
+
+const outcome: ExecutionOutcome = { kind: "failed", errorCode: "TEST_EXIT" };
+
+async function withChild(
+  script: string,
+  check: (child: ChildProcess, ready: Promise<unknown>) => Promise<void>,
+): Promise<void> {
+  const child = spawn(process.execPath, ["-e", script], {
+    detached: true,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const ready = Promise.race([
+    once(child.stdout, "data", { signal: AbortSignal.timeout(2_000) }),
+    closed.then(() => {
+      throw new Error("Child closed before reporting readiness");
+    }),
+  ]);
+  void ready.catch(() => undefined);
+
+  const onError = () => child.stdout.destroy();
+  child.on("error", onError);
+
+  try {
+    await check(child, ready);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+    child.off("error", onError);
+  }
+}
+
+it.skipIf(process.platform === "win32")("confirms exit after SIGTERM", async () => {
+  await withChild(
+    `
+      process.once("SIGTERM", () => process.exit(0));
+      process.stdout.write("ready");
+      setInterval(() => {}, 1_000);
+    `,
+    async (child, ready) => {
+      const handle = processExecutionHandle(child, Promise.resolve(outcome), () => null);
+      await ready;
+
+      await expect(handle.stop(1_000, 1_000)).resolves.toBe("exited");
+      expect(child.exitCode).toBe(0);
+      expect(child.signalCode).toBeNull();
+    },
+  );
+});
+
+it.skipIf(process.platform === "win32")("uses SIGKILL after the SIGTERM grace period", async () => {
+  await withChild(
+    `
+      process.on("SIGTERM", () => {});
+      process.stdout.write("ready");
+      setInterval(() => {}, 1_000);
+    `,
+    async (child, ready) => {
+      const handle = processExecutionHandle(child, Promise.resolve(outcome), () => null);
+      await ready;
+
+      await expect(handle.stop(100, 1_000)).resolves.toBe("exited");
+      expect(child.signalCode).toBe("SIGKILL");
+    },
+  );
+});
+
+it.skipIf(process.platform === "win32")(
+  "returns exited with zero wait for an exited child",
+  async () => {
+    await withChild('process.stdout.write("ready");', async (child, ready) => {
+      const exited = once(child, "exit");
+      await Promise.all([ready, exited]);
+
+      const handle = processExecutionHandle(child, Promise.resolve(outcome), () => null);
+      await expect(handle.stop(0, 0)).resolves.toBe("exited");
+    });
+  },
+);
