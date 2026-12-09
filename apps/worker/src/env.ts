@@ -5,6 +5,8 @@ export type WorkerEnv = {
   BETTER_AUTH_SECRET: string;
   RUNNER_AUTH_TOKEN: string;
   RUNNER_AUTH_TOKEN_NEXT?: string;
+  RUNNER_HUB?: DurableObjectNamespace;
+  RUNNER_WS_MAX_CONNECTION_MS?: string | number;
   SIGNIN_RATE_LIMITER?: {
     limit(input: { key: string }): Promise<{ success: boolean }>;
   };

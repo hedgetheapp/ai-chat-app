@@ -7,6 +7,7 @@ import type { AppEnv, WorkerEnv } from "./env";
 import { registerJobRoutes } from "./jobs/routes";
 import type { UnauthFailureCounter } from "./observability/unauth-failures";
 import { createUnauthFailureCounter } from "./observability/unauth-failures";
+import { registerRunnerHubRoutes } from "./runner-hub";
 import { requirePublicHost } from "./security/host";
 import { requireOrigin } from "./security/origin";
 import type { FixedWindowCounter } from "./security/rate-limit";
@@ -15,6 +16,8 @@ import { requireRunnerBearer } from "./security/runner-auth";
 import { requireSingleUser } from "./security/single-user";
 import type { ConnectionCheckPort } from "./settings/providers";
 import { registerSettingsRoutes } from "./settings/routes";
+
+export { RunnerHub } from "./runner-hub";
 
 type AppOptions = {
   now?: () => number;
@@ -89,6 +92,7 @@ export function createApp({
   });
   worker.get("/api/v1/me", (c) => c.json({ appUserId: c.get("appUserId") }));
   registerSettingsRoutes(worker, { now, connectionCheckPort });
+  registerRunnerHubRoutes(worker);
   registerJobRoutes(worker, { now });
 
   return worker;
