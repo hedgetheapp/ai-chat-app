@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import { APP_NAME } from "@ai-chat-app/shared";
 import type { ProviderAdapter } from "./adapter";
 import { type ChildRecord, ChildrenRegistry, isRecordGone, reapOrphans } from "./children";
@@ -38,6 +39,7 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
   let pollTimer: NodeJS.Timeout | undefined;
   let heartbeatTimer: NodeJS.Timeout | undefined;
   let heartbeatWrite: Promise<void> | undefined;
+  let statusReportTimer: NodeJS.Timeout | undefined;
   let foreignChildren: ChildRecord[] = [];
   let foreignTimer: NodeJS.Timeout | undefined;
 
@@ -70,7 +72,7 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
     }
     if (stopping) return;
 
-    await writeIdentity(config);
+    const identity = await writeIdentity(config);
     if (stopping) return;
 
     await writeHeartbeat();
@@ -84,12 +86,13 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
       }
     }
 
+    const api = new WorkerApi({
+      baseUrl: config.workerUrl,
+      authToken: config.authToken,
+      fetchFn: deps.fetchFn,
+    });
     executor = new JobExecutor({
-      api: new WorkerApi({
-        baseUrl: config.workerUrl,
-        authToken: config.authToken,
-        fetchFn: deps.fetchFn,
-      }),
+      api,
       adapters: deps.adapters ?? new Map<string, ProviderAdapter>(),
       slots: new RunnerSlots({
         maxTotal: config.maxSlotsTotal,
@@ -102,6 +105,31 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
     });
     await executor.start();
     if (stopping) return;
+
+    // D-3 稼働報告：起動直後に1回、その後はアイドル時も含め周期で送る。
+    // 失敗してもデーモンは止めず、次の周期で再試行する。
+    let statusReportInFlight = false;
+    const reportStatus = async (): Promise<void> => {
+      if (stopping || statusReportInFlight) return;
+      statusReportInFlight = true;
+      try {
+        await api.reportStatus({
+          runnerId: config.runnerId,
+          hostLabel: hostname(),
+          bootId: identity.boot_id,
+          wsConnected: ws?.connected ?? false,
+          activeJobsCount: executor?.activeCount() ?? 0,
+        });
+      } catch (error) {
+        console.error("Runner status report failed", error);
+      } finally {
+        statusReportInFlight = false;
+      }
+    };
+    statusReportTimer = setInterval(() => {
+      void reportStatus();
+    }, config.statusReportIntervalMs).unref();
+    void reportStatus();
 
     if (foreignChildren.length > 0) {
       foreignTimer = setInterval(() => {
@@ -164,6 +192,7 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
 
     clearTimeout(pollTimer);
     clearInterval(heartbeatTimer);
+    clearInterval(statusReportTimer);
     if (foreignTimer) clearInterval(foreignTimer);
     ws?.stop();
 

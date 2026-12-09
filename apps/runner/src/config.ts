@@ -10,6 +10,7 @@ export type RunnerConfig = {
   pollIntervalMs: number;
   heartbeatFileIntervalMs: number;
   jobHeartbeatIntervalMs: number;
+  statusReportIntervalMs: number;
   stopGraceMs: number;
   executionConfirmMs: number;
   providerCooldownMs: number;
@@ -52,6 +53,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     pollIntervalMs: positiveInteger(env.RUNNER_POLL_INTERVAL_MS, 60_000),
     heartbeatFileIntervalMs: Math.min(5_000, Math.max(2_000, heartbeatFileIntervalMs)),
     jobHeartbeatIntervalMs: positiveInteger(env.RUNNER_JOB_HEARTBEAT_INTERVAL_MS, 15_000),
+    statusReportIntervalMs: positiveInteger(env.RUNNER_STATUS_REPORT_INTERVAL_MS, 60_000),
     stopGraceMs: positiveInteger(env.RUNNER_STOP_GRACE_MS, 10_000),
     executionConfirmMs: positiveInteger(env.RUNNER_EXECUTION_CONFIRM_MS, 5_000),
     providerCooldownMs: positiveInteger(env.RUNNER_PROVIDER_COOLDOWN_MS, 30_000),

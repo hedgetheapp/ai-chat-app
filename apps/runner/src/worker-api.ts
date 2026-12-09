@@ -70,6 +70,15 @@ export type CancelledBody = Ownership & {
   outcome_unknown?: boolean;
 };
 
+export type StatusReportBody = {
+  runnerId: string;
+  hostLabel: string;
+  bootId: string;
+  wsConnected: boolean;
+  activeJobsCount: number;
+  providerHealth?: Record<string, unknown>;
+};
+
 export class WorkerApiError extends Error {
   constructor(
     public readonly status: number,
@@ -172,6 +181,19 @@ export class WorkerApi {
     this.authToken = options.authToken;
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
+  }
+
+  async reportStatus(body: StatusReportBody): Promise<void> {
+    const response = await this.post("/api/v1/runner/heartbeat", {
+      runner_id: body.runnerId,
+      host_label: body.hostLabel,
+      boot_id: body.bootId,
+      ws_connected: body.wsConnected,
+      active_jobs_count: body.activeJobsCount,
+      // undefined のキーは JSON.stringify で落ちるため、無い場合は送られない。
+      provider_health_json: body.providerHealth,
+    });
+    if (response.status !== 200) unexpectedResponse(response);
   }
 
   async claim(input: {

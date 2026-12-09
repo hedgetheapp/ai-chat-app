@@ -2,16 +2,17 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { MockAdapter } from "./adapter";
-import type { RunnerConfig } from "./config";
+import { loadConfig, type RunnerConfig } from "./config";
 import { type RunnerHandle, startRunner } from "./runner";
 import { type RunnerHeartbeatFile, type RunnerIdentity, readJsonFile } from "./state-files";
 import type { ClaimResponse } from "./worker-api";
 
 const jobsPath = "/api/v1/runner/jobs";
+const statusPath = "/api/v1/runner/heartbeat";
 
 function sendJson(response: ServerResponse, body: object): void {
   response.writeHead(200, { "Content-Type": "application/json" });
@@ -26,6 +27,11 @@ it("claims and completes a job while WS is offline, writes state and stops", asy
 
   const server = createServer((request, response) => {
     request.resume();
+
+    if (request.method === "POST" && request.url === statusPath) {
+      sendJson(response, { accepted: true, last_heartbeat_at: new Date().toISOString() });
+      return;
+    }
 
     if (request.method === "POST" && request.url === `${jobsPath}/claim`) {
       calls.push("claim");
@@ -95,6 +101,7 @@ it("claims and completes a job while WS is offline, writes state and stops", asy
       pollIntervalMs: 100,
       heartbeatFileIntervalMs: 25,
       jobHeartbeatIntervalMs: 15_000,
+      statusReportIntervalMs: 60_000,
       stopGraceMs: 100,
       executionConfirmMs: 100,
       providerCooldownMs: 100,
@@ -154,6 +161,92 @@ it("claims and completes a job while WS is offline, writes state and stops", asy
 
     handle.stop();
     await expect(handle.waitUntilStopped()).resolves.toBeUndefined();
+  } finally {
+    handle?.stop();
+    await handle?.waitUntilStopped().catch(() => undefined);
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeAllConnections();
+    await closed;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("reports runner status once at startup while idle and WS is offline", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runner-status-test-"));
+  const statusBodies: string[] = [];
+  let handle: RunnerHandle | undefined;
+
+  const server = createServer((request, response) => {
+    if (request.method === "POST" && request.url === statusPath) {
+      let body = "";
+      request.setEncoding("utf8");
+      request.on("data", (chunk: string) => {
+        body += chunk;
+      });
+      request.on("end", () => {
+        statusBodies.push(body);
+        sendJson(response, {
+          accepted: true,
+          last_heartbeat_at: new Date().toISOString(),
+        });
+      });
+      return;
+    }
+
+    request.resume();
+    if (request.method === "POST" && request.url === `${jobsPath}/claim`) {
+      response.writeHead(204).end();
+      return;
+    }
+
+    response.writeHead(404).end();
+  });
+
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+    const config = loadConfig({
+      WORKER_URL: `http://127.0.0.1:${port}`,
+      RUNNER_AUTH_TOKEN: "test-token",
+      RUNNER_ID: "runner-status-test",
+      RUNTIME_ENV_ID: "test-env",
+      RUNNER_STATE_DIR: join(root, "state"),
+      RUNNER_TMP_DIR: join(root, "tmp"),
+    });
+
+    handle = startRunner(config, {
+      webSocketFactory: () => ({
+        addEventListener() {},
+        send() {},
+        close() {},
+      }),
+    });
+
+    await vi.waitFor(
+      () => {
+        expect(statusBodies).toHaveLength(1);
+      },
+      { timeout: 3_000 },
+    );
+
+    const identity = await readJsonFile<RunnerIdentity>(
+      join(config.stateDir, "runner.identity.json"),
+    );
+    expect(identity).toMatchObject({ boot_id: expect.any(String) });
+
+    handle.stop();
+    await expect(handle.waitUntilStopped()).resolves.toBeUndefined();
+
+    expect(statusBodies.map((body) => JSON.parse(body))).toEqual([
+      {
+        runner_id: config.runnerId,
+        host_label: hostname(),
+        boot_id: identity?.boot_id,
+        ws_connected: false,
+        active_jobs_count: 0,
+      },
+    ]);
   } finally {
     handle?.stop();
     await handle?.waitUntilStopped().catch(() => undefined);
