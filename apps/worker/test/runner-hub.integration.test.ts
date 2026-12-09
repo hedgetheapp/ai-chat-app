@@ -58,10 +58,10 @@ function nextClose(socket: WebSocket): Promise<{ code: number; reason: string }>
   });
 }
 
-function disconnectAll(harness: Harness) {
+function disconnectAll(harness: Harness, cookie: string) {
   return harness.dispatchFetch(`${PUBLIC_ORIGIN}${wsPath}/disconnect-all`, {
     method: "POST",
-    headers: runnerHeaders,
+    headers: { Cookie: cookie, Origin: PUBLIC_ORIGIN },
   });
 }
 
@@ -125,8 +125,13 @@ async function seed(harness: Harness): Promise<Fixture> {
   return { provider, member, conversation };
 }
 
-async function acceptJob(harness: Harness, cookie: string, fixture: Fixture): Promise<string> {
-  const messageId = newId(Date.now());
+async function acceptJob(
+  harness: Harness,
+  cookie: string,
+  fixture: Fixture,
+  fixedMessageId?: string,
+): Promise<string> {
+  const messageId = fixedMessageId ?? newId(Date.now());
   const response = await harness.dispatchFetch(
     `${PUBLIC_ORIGIN}/api/v1/conversations/${fixture.conversation}/messages`,
     {
@@ -158,7 +163,7 @@ describe("T-33 RunnerHub", () => {
   }, hookTimeout);
 
   afterEach(async () => {
-    await disconnectAll(harness);
+    await disconnectAll(harness, cookie);
   }, testTimeout);
 
   afterAll(async () => {
@@ -210,7 +215,7 @@ describe("T-33 RunnerHub", () => {
       expect(response.status).toBe(401);
       expect(response.webSocket).toBeFalsy();
 
-      const disconnected = await disconnectAll(harness);
+      const disconnected = await disconnectAll(harness, cookie);
       expect(disconnected.status).toBe(200);
       expect(await disconnected.json()).toEqual({ closed: 1 });
       expect(await closed).toEqual({ code: 1000, reason: "revoked" });
@@ -221,7 +226,7 @@ describe("T-33 RunnerHub", () => {
   test(
     "接続がなくてもジョブ受付が成功する",
     async () => {
-      const disconnected = await disconnectAll(harness);
+      const disconnected = await disconnectAll(harness, cookie);
       expect(await disconnected.json()).toEqual({ closed: 0 });
       const jobId = await acceptJob(harness, cookie, await seed(harness));
       expect(
@@ -310,12 +315,94 @@ describe("T-33 RunnerHub", () => {
       first.accept();
       second.accept();
 
-      const response = await disconnectAll(harness);
+      const response = await disconnectAll(harness, cookie);
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ closed: 2 });
       expect(await closed).toEqual([
         { code: 1000, reason: "revoked" },
         { code: 1000, reason: "revoked" },
+      ]);
+    },
+    testTimeout,
+  );
+
+  test(
+    "disconnect-all は Runner Bearer だけでは拒否され、既存接続は通知を受信し続け、UI セッションでは revoked で閉じる",
+    async () => {
+      const fixture = await seed(harness);
+      const socket = await connect(harness, "runner-disconnect-auth");
+      const closed = nextClose(socket);
+      socket.accept();
+
+      // Bearer はあるが UI セッションがない要求は拒否される（Origin は正当なものを送る）。
+      const rejected = await harness.dispatchFetch(`${PUBLIC_ORIGIN}${wsPath}/disconnect-all`, {
+        method: "POST",
+        headers: { ...runnerHeaders, Origin: PUBLIC_ORIGIN },
+      });
+      expect(rejected.status).toBe(401);
+
+      // 拒否の後も既存接続は生きていて、起床通知を受信できる。
+      const message = nextMessage(socket);
+      const jobId = await acceptJob(harness, cookie, fixture);
+      expect(await message).toEqual({
+        type: "job_wakeup",
+        job_id: jobId,
+        provider_id: fixture.provider,
+      });
+
+      // UI セッション＋正当な Origin では切断できる。
+      const response = await disconnectAll(harness, cookie);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ closed: 1 });
+      expect(await closed).toEqual({ code: 1000, reason: "revoked" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "Alarm が期限切れ接続を通知なしで expired で閉じる",
+    async () => {
+      const maxConnectionMs = 250;
+      const shortLived = await createHarness({ runnerHub: { maxConnectionMs } });
+      try {
+        const socket = await connect(shortLived, "runner-alarm-expiry");
+        const closed = nextClose(socket);
+        socket.accept();
+
+        // 通知もフレームも送らず、Alarm による切断だけを待つ。
+        const result = await Promise.race([
+          closed,
+          delay(30_000).then(() => {
+            throw new Error("Alarm による切断が時間内に起きなかった");
+          }),
+        ]);
+        expect(result).toEqual({ code: 1000, reason: "expired" });
+      } finally {
+        await shortLived.dispose();
+      }
+    },
+    testTimeout,
+  );
+
+  test(
+    "同じ message_id の冪等再送では起床通知を二重に送らない",
+    async () => {
+      const fixture = await seed(harness);
+      const socket = await connect(harness, "runner-idempotent");
+      const frames: unknown[] = [];
+      socket.addEventListener("message", ({ data }) => {
+        if (typeof data === "string") frames.push(JSON.parse(data));
+      });
+      socket.accept();
+
+      const messageId = newId(Date.now());
+      const jobId = await acceptJob(harness, cookie, fixture, messageId);
+      const resentJobId = await acceptJob(harness, cookie, fixture, messageId);
+      expect(resentJobId).toBe(jobId);
+
+      await delay(1_500);
+      expect(frames).toEqual([
+        { type: "job_wakeup", job_id: jobId, provider_id: fixture.provider },
       ]);
     },
     testTimeout,
