@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createAuth } from "../src/auth";
+import { createApp } from "../src/index";
 import type { Harness } from "./harness";
 import { createHarness, PUBLIC_ORIGIN, RUNNER_AUTH_TOKEN } from "./harness";
 
@@ -260,5 +261,127 @@ describe("Runner heartbeat and status", () => {
       online_window_sec: 150,
       runners: [],
     });
+  });
+
+  it("enforces the 150-second online boundary in milliseconds (L-01)", async () => {
+    const harness = currentHarness();
+    const judgedAtMs = Date.parse("2026-12-13T00:05:00.000Z");
+    const exactOnlineAt = new Date(judgedAtMs - 150_000).toISOString();
+    const oneMsPastAt = new Date(judgedAtMs - 150_001).toISOString();
+
+    await harness.appDb.batch([
+      harness.appDb
+        .prepare(
+          `INSERT INTO runner_heartbeats (
+             runner_id, host_label, boot_id, provider_health_json, last_heartbeat_at
+           ) VALUES ('a-exact-150s', 'host', 'boot', NULL, ?)`,
+        )
+        .bind(exactOnlineAt),
+      harness.appDb
+        .prepare(
+          `INSERT INTO runner_heartbeats (
+             runner_id, host_label, boot_id, provider_health_json, last_heartbeat_at
+           ) VALUES ('b-past-150s', 'host', 'boot', NULL, ?)`,
+        )
+        .bind(oneMsPastAt),
+    ]);
+
+    const app = createApp({ now: () => judgedAtMs });
+    const response = await app.fetch(
+      new Request(statusUrl, {
+        headers: { Cookie: cookie, Origin: PUBLIC_ORIGIN },
+      }),
+      harness.env,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      judged_at: new Date(judgedAtMs).toISOString(),
+      online_window_sec: 150,
+      runners: [
+        {
+          runner_id: "a-exact-150s",
+          host_label: "host",
+          boot_id: "boot",
+          ws_connected: false,
+          active_jobs_count: 0,
+          provider_health: null,
+          last_heartbeat_at: exactOnlineAt,
+          age_sec: 150,
+          status: "online",
+        },
+        {
+          runner_id: "b-past-150s",
+          host_label: "host",
+          boot_id: "boot",
+          ws_connected: false,
+          active_jobs_count: 0,
+          provider_health: null,
+          last_heartbeat_at: oneMsPastAt,
+          age_sec: 150,
+          status: "offline",
+        },
+      ],
+    });
+  });
+
+  it("ignores older heartbeats so the stored row never rewinds (Q-02)", async () => {
+    const harness = currentHarness();
+    let clockMs = Date.parse("2026-12-13T00:10:00.000Z");
+    const app = createApp({ now: () => clockMs });
+
+    const newer = await app.fetch(
+      new Request(heartbeatUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${RUNNER_AUTH_TOKEN}`,
+        },
+        body: JSON.stringify({
+          ...heartbeat,
+          host_label: "host-newer",
+          boot_id: "boot-newer",
+          ws_connected: true,
+          active_jobs_count: 3,
+          provider_health_json: { codex: { available: true } },
+        }),
+      }),
+      harness.env,
+    );
+    expect(newer.status).toBe(200);
+
+    clockMs = Date.parse("2026-12-13T00:09:59.999Z");
+    const older = await app.fetch(
+      new Request(heartbeatUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${RUNNER_AUTH_TOKEN}`,
+        },
+        body: JSON.stringify({
+          ...heartbeat,
+          host_label: "host-older",
+          boot_id: "boot-older",
+          ws_connected: false,
+          active_jobs_count: 0,
+          provider_health_json: { codex: { available: false } },
+        }),
+      }),
+      harness.env,
+    );
+    expect(older.status).toBe(200);
+
+    const { results } = await harness.appDb.prepare("SELECT * FROM runner_heartbeats").all();
+    expect(results).toEqual([
+      {
+        runner_id: "runner-1",
+        host_label: "host-newer",
+        boot_id: "boot-newer",
+        ws_connected: 1,
+        active_jobs_count: 3,
+        provider_health_json: JSON.stringify({ codex: { available: true } }),
+        last_heartbeat_at: "2026-12-13T00:10:00.000Z",
+      },
+    ]);
   });
 });

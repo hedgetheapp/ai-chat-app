@@ -95,7 +95,8 @@ export function registerRunnerStatusRoutes(app: Hono<AppEnv>, { now }: { now: ()
            ws_connected = excluded.ws_connected,
            active_jobs_count = excluded.active_jobs_count,
            provider_health_json = excluded.provider_health_json,
-           last_heartbeat_at = excluded.last_heartbeat_at`,
+           last_heartbeat_at = excluded.last_heartbeat_at
+         WHERE excluded.last_heartbeat_at >= runner_heartbeats.last_heartbeat_at`,
     )
       .bind(
         runner_id,
@@ -122,10 +123,8 @@ export function registerRunnerStatusRoutes(app: Hono<AppEnv>, { now }: { now: ()
     const judgedAt = now();
     const judgedAtMs = judgedAt.getTime();
     const runners = results.map((row) => {
-      const ageSec = Math.max(
-        0,
-        Math.floor((judgedAtMs - Date.parse(row.last_heartbeat_at)) / 1000),
-      );
+      const ageMs = Math.max(0, judgedAtMs - Date.parse(row.last_heartbeat_at));
+      const ageSec = Math.floor(ageMs / 1000);
 
       return {
         runner_id: row.runner_id,
@@ -136,7 +135,7 @@ export function registerRunnerStatusRoutes(app: Hono<AppEnv>, { now }: { now: ()
         provider_health: parseProviderHealth(row.provider_health_json),
         last_heartbeat_at: row.last_heartbeat_at,
         age_sec: ageSec,
-        status: ageSec <= ONLINE_WINDOW_SEC ? "online" : "offline",
+        status: ageMs <= ONLINE_WINDOW_SEC * 1000 ? "online" : "offline",
       };
     });
 

@@ -23,6 +23,9 @@ IDENTITY = "runner.identity.json"
 HEARTBEAT = "runner.heartbeat.json"
 BREAKER = "watchdog.breaker.json"
 RESERVATION = "watchdog.start-reservation.json"
+BREAKER_VERSION = 2
+SENT_WAKES_LIMIT = 16
+WAKE_KINDS = ("breaker_tripped", "stop_unconfirmed")
 
 
 def utc_now():
@@ -34,6 +37,14 @@ def iso(value):
         return None
     return value.astimezone(timezone.utc).isoformat(
         timespec="seconds"
+    ).replace("+00:00", "Z")
+
+
+def iso_ms(value):
+    if value is None:
+        return None
+    return value.astimezone(timezone.utc).isoformat(
+        timespec="milliseconds"
     ).replace("+00:00", "Z")
 
 
@@ -150,35 +161,63 @@ def read_identity(directory):
         return None
 
 
-def proc_start_ticks(pid):
+def proc_stat(pid):
+    """Return (state_bytes, start_ticks) or None if absent; raise on error."""
     try:
         stat = (Path("/proc") / str(pid) / "stat").read_bytes()
     except (FileNotFoundError, ProcessLookupError):
         return None
 
-    # The first token after comm is field 3. Field 22 has index 19.
+    # The first token after comm is field 3 (state). Field 22 has index 19.
     end_comm = stat.rfind(b")")
-    fields = stat[end_comm + 1:].split()
-    if end_comm < 0 or len(fields) <= 19:
+    if end_comm < 0:
         raise ValueError(f"invalid /proc/{pid}/stat")
-    return int(fields[19])
+    fields = stat[end_comm + 1:].split()
+    if len(fields) <= 19:
+        raise ValueError(f"invalid /proc/{pid}/stat")
+    return fields[0], int(fields[19])
 
 
-def live_identity(directory):
+def proc_state(pid, ticks):
+    try:
+        info = proc_stat(pid)
+    except (OSError, ValueError):
+        return "unknown"
+    if info is None:
+        return "absent"
+    state, start_ticks = info
+    if state == b"Z" or start_ticks != ticks:
+        return "absent"
+    return "alive"
+
+
+def classify_identity(directory):
+    try:
+        identity = read_json(directory / IDENTITY)
+    except FileNotFoundError:
+        return "absent", None
+    except (OSError, ValueError):
+        return "unknown", None
+
     boot_id = kernel_value(BOOT_ID_PATH)
-    identity = read_identity(directory)
-    if identity is None:
-        return None
+    if not boot_id:
+        return "unknown", None
 
     identity_boot = identity.get("boot_id")
-    if boot_id and identity_boot and boot_id != identity_boot:
-        return None
+    if not isinstance(identity_boot, str) or not identity_boot:
+        return "unknown", None
+    if boot_id != identity_boot:
+        return "absent", None
 
     pid = identity.get("pid")
     ticks = identity.get("proc_start_ticks")
     if type(pid) is not int or pid <= 0 or type(ticks) is not int or ticks < 0:
-        return None
-    return identity if proc_start_ticks(pid) == ticks else None
+        return "unknown", None
+
+    state = proc_state(pid, ticks)
+    if state == "alive":
+        return "alive", identity
+    return state, None
 
 
 def heartbeat(directory):
@@ -209,14 +248,16 @@ def load_breaker(directory):
     state = optional_state(directory / BREAKER)
     if state is None:
         return {
-            "version": 1,
+            "version": BREAKER_VERSION,
             "attempts": [],
             "tripped": None,
-            "pending_wake": None,
+            "pending_wakes": [],
+            "sent_wakes": [],
+            "pending_start": None,
             "resets": [],
         }
 
-    if type(state["version"]) is not int or state["version"] != 1:
+    if type(state["version"]) is not int or state["version"] != BREAKER_VERSION:
         raise ValueError("unsupported watchdog breaker version")
 
     for key in ("attempts", "resets"):
@@ -225,18 +266,23 @@ def load_breaker(directory):
         for entry in state[key]:
             required_timestamp(entry["at"])
 
-    for key in ("tripped", "pending_wake"):
+    for key in ("tripped", "pending_start"):
         entry = state[key]
         if entry is not None:
             required_timestamp(entry["at"])
             if not isinstance(entry["id"], str) or not entry["id"]:
                 raise ValueError(f"invalid watchdog breaker ID: {key}")
 
-    pending = state["pending_wake"]
-    if pending is not None and pending["kind"] not in (
-        "breaker_tripped", "stop_unconfirmed"
-    ):
-        raise ValueError("invalid pending wake kind")
+    for key in ("pending_wakes", "sent_wakes"):
+        if not isinstance(state[key], list):
+            raise ValueError(f"invalid watchdog breaker field: {key}")
+        for entry in state[key]:
+            required_timestamp(entry["at"])
+            if not isinstance(entry["id"], str) or not entry["id"]:
+                raise ValueError(f"invalid watchdog breaker ID: {key}")
+            if entry["kind"] not in WAKE_KINDS:
+                raise ValueError(f"invalid wake kind in {key}")
+
     return state
 
 
@@ -290,35 +336,56 @@ def reset_breaker(directory):
     save_breaker(directory, state)
 
 
+def queue_wake(state, event_id, kind, at):
+    for entry in state["pending_wakes"]:
+        if entry["id"] == event_id:
+            return False
+    for entry in state["sent_wakes"]:
+        if entry["id"] == event_id:
+            return False
+    state["pending_wakes"].append({"id": event_id, "kind": kind, "at": at})
+    return True
+
+
 def retain_wake(directory, state, event_id, kind, at):
-    if state["pending_wake"] is None:
-        state["pending_wake"] = {"id": event_id, "kind": kind, "at": at}
+    if queue_wake(state, event_id, kind, at):
         save_breaker(directory, state)
 
 
 def send_pending(directory, state, wake_command):
-    pending = state["pending_wake"]
-    if pending is None or not wake_command:
+    if not wake_command:
         return
-    env = os.environ.copy()
-    env.update(WAKE_ID=pending["id"], WAKE_KIND=pending["kind"])
-    try:
-        result = subprocess.run(
-            ["bash", "-c", wake_command],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            timeout=10,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return
-    if result.returncode != 0:
-        return
-    state["pending_wake"] = None
-    save_breaker(directory, state)
+    while state["pending_wakes"]:
+        pending = state["pending_wakes"][0]
+        env = os.environ.copy()
+        env.update(WAKE_ID=pending["id"], WAKE_KIND=pending["kind"])
+        try:
+            result = subprocess.run(
+                ["bash", "-c", wake_command],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                timeout=10,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return
+        if result.returncode != 0:
+            return
+        state["pending_wakes"].pop(0)
+        state["sent_wakes"].append(pending)
+        if len(state["sent_wakes"]) > SENT_WAKES_LIMIT:
+            state["sent_wakes"] = state["sent_wakes"][-SENT_WAKES_LIMIT:]
+        save_breaker(directory, state)
+
+
+def stop_unconfirmed_wake_id(identity):
+    return (
+        f"stop-unconfirmed:{identity['boot_id']}:"
+        f"{identity['pid']}:{identity['proc_start_ticks']}"
+    )
 
 
 def stop_runner(directory, identity, timeout):
@@ -338,7 +405,10 @@ def stop_runner(directory, identity, timeout):
                 if exc.errno != errno.ENOSYS:
                     raise
 
-        if live_identity(directory) != identity:
+        current_state, current_identity = classify_identity(directory)
+        if current_state == "unknown":
+            return False
+        if current_state == "absent" or current_identity != identity:
             return True
         try:
             if pidfd is None:
@@ -350,7 +420,7 @@ def stop_runner(directory, identity, timeout):
 
         deadline = time.monotonic() + timeout
         while True:
-            if proc_start_ticks(pid) != ticks:
+            if proc_state(pid, ticks) == "absent":
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -373,6 +443,40 @@ def wait_for_progress(directory, before, timeout):
         time.sleep(min(0.5, remaining))
 
 
+def prune_attempts(state, now, window):
+    state["attempts"] = [
+        attempt for attempt in state["attempts"]
+        if (now - required_timestamp(attempt["at"])).total_seconds()
+        <= window
+    ]
+
+
+def can_start_runner(directory, state, config):
+    """Return True if a new start is allowed; otherwise handle wake/trip."""
+    tripped = state["tripped"]
+    if tripped is not None:
+        retain_wake(directory, state, tripped["id"], "breaker_tripped", tripped["at"])
+        send_pending(directory, state, config["wake"])
+        return False
+
+    now = utc_now()
+    prune_attempts(state, now, config["window"])
+    if len(state["attempts"]) >= config["max_attempts"]:
+        trip = {"id": new_id(), "at": iso(now)}
+        state["tripped"] = trip
+        queue_wake(state, trip["id"], "breaker_tripped", trip["at"])
+        save_breaker(directory, state)
+        send_pending(directory, state, config["wake"])
+        return False
+
+    if not config["start"]:
+        # 起動コマンド未設定は「起動無効」の構成として扱い、試行にも数えない。
+        send_pending(directory, state, config["wake"])
+        return False
+
+    return True
+
+
 def start_runner(directory, state, reservation, config):
     tripped = state["tripped"]
     if tripped is not None:
@@ -381,16 +485,20 @@ def start_runner(directory, state, reservation, config):
         return
 
     now = utc_now()
-    state["attempts"] = [
-        attempt for attempt in state["attempts"]
-        if (now - required_timestamp(attempt["at"])).total_seconds()
-        <= config["window"]
-    ]
+    pending_start = state["pending_start"]
+    if pending_start is not None:
+        elapsed = (now - required_timestamp(pending_start["at"])).total_seconds()
+        if elapsed <= config["start_grace"]:
+            send_pending(directory, state, config["wake"])
+            return
+        state["pending_start"] = None
+        save_breaker(directory, state)
+
+    prune_attempts(state, now, config["window"])
     if len(state["attempts"]) >= config["max_attempts"]:
         trip = {"id": new_id(), "at": iso(now)}
         state["tripped"] = trip
-        if state["pending_wake"] is None:
-            state["pending_wake"] = {**trip, "kind": "breaker_tripped"}
+        queue_wake(state, trip["id"], "breaker_tripped", trip["at"])
         save_breaker(directory, state)
         send_pending(directory, state, config["wake"])
         return
@@ -400,8 +508,11 @@ def start_runner(directory, state, reservation, config):
         send_pending(directory, state, config["wake"])
         return
 
+    attempt_id = new_id()
+    attempt_at = iso_ms(now)
     before, _ = heartbeat(directory)
-    state["attempts"].append({"id": new_id(), "at": iso(now)})
+    state["attempts"].append({"id": attempt_id, "at": attempt_at})
+    state["pending_start"] = {"id": attempt_id, "at": attempt_at}
     save_breaker(directory, state)
 
     with (directory / "runner.out.log").open("ab") as output:
@@ -415,16 +526,29 @@ def start_runner(directory, state, reservation, config):
         )
 
     progressed = wait_for_progress(directory, before, config["progress_wait"])
-    if reservation is not None and progressed is not None:
-        clear_reservation(directory, reservation, live_identity(directory), progressed)
+    if progressed is not None:
+        state["pending_start"] = None
+        save_breaker(directory, state)
+        if reservation is not None:
+            current_state, current_identity = classify_identity(directory)
+            if current_state == "alive":
+                clear_reservation(directory, reservation, current_identity, progressed)
     send_pending(directory, state, config["wake"])
 
 
 def poll(directory, config):
     state = load_breaker(directory)
-    identity = live_identity(directory)
+    identity_state, identity = classify_identity(directory)
+    if identity_state == "unknown":
+        send_pending(directory, state, config["wake"])
+        return
+
     reservation = load_reservation(directory)
-    if identity is not None:
+    if identity_state == "alive":
+        if state["pending_start"] is not None:
+            state["pending_start"] = None
+            save_breaker(directory, state)
+
         sample = heartbeat(directory)
         age = heartbeat_age(sample)
         if age is None:
@@ -433,15 +557,21 @@ def poll(directory, config):
             if started is not None:
                 age = (utc_now() - started).total_seconds()
         if age is not None and age <= config["stale"]:
-            clear_reservation(directory, reservation, identity, sample[0] or sample[1])
+            clear_reservation(directory, reservation, identity, sample[0])
             send_pending(directory, state, config["wake"])
             return
 
+        if not can_start_runner(directory, state, config):
+            return
+
         if not stop_runner(directory, identity, config["stop_confirm"]):
-            if state["pending_wake"] is None:
-                retain_wake(
-                    directory, state, new_id(), "stop_unconfirmed", iso(utc_now())
-                )
+            retain_wake(
+                directory,
+                state,
+                stop_unconfirmed_wake_id(identity),
+                "stop_unconfirmed",
+                iso(utc_now()),
+            )
             send_pending(directory, state, config["wake"])
             return
 
@@ -449,9 +579,10 @@ def poll(directory, config):
 
 
 def status(directory):
+    identity_state, _ = classify_identity(directory)
     print(json.dumps({
         "breaker": load_breaker(directory),
-        "runner_alive": live_identity(directory) is not None,
+        "runner_alive": identity_state == "alive",
         "heartbeat_age_sec": heartbeat_age(heartbeat(directory)),
         "start_reserved": (directory / RESERVATION).exists(),
     }, ensure_ascii=False, allow_nan=False))
@@ -476,6 +607,7 @@ def poll_config():
         "max_attempts": max_attempts,
         "progress_wait": seconds_setting("WATCHDOG_PROGRESS_WAIT_SEC", 30),
         "stop_confirm": seconds_setting("WATCHDOG_STOP_CONFIRM_SEC", 10),
+        "start_grace": seconds_setting("WATCHDOG_START_GRACE_SEC", 120),
     }
 
 
