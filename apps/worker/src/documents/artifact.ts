@@ -20,7 +20,9 @@ export type ArtifactBaseValidationResult =
  * - doc_status と base_document_id / base_document_revision の入力組み合わせ契約は
  *   readCompleteArtifact で 400 検証済み。
  * - base_document_id が指定されている場合（改訂案）は元文書が存在し、
- *   doc_status = 'canonical' かつ project_id がジョブと一致（NULL 同士も一致）すること。
+ *   doc_status = 'canonical' かつ project_id がジョブと一致（NULL 同士も一致）し、
+ *   宣言された base_document_revision が元正本の現行 revision 以下であること
+ *   （過去版の宣言は受理し、未来の基準版は拒否する）。
  */
 export async function validateArtifactBase(
   db: D1Database,
@@ -35,6 +37,9 @@ export async function validateArtifactBase(
     .bind(artifact.base_document_id)
     .first<BaseDocumentCheckRow>();
   if (base?.doc_status !== "canonical" || base.project_id !== job.project_id) {
+    return { ok: false, error: "artifact_base_invalid" };
+  }
+  if (artifact.base_document_revision === null || artifact.base_document_revision > base.revision) {
     return { ok: false, error: "artifact_base_invalid" };
   }
   return { ok: true };

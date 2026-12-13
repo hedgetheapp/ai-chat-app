@@ -49,6 +49,9 @@ export function buildApproveRevisionWriteBatch(
     approvalMessageId,
     nowIso,
   } = params;
+  if (baseDocumentRevision !== expectedBaseRevision) {
+    throw new RangeError("baseDocumentRevision must match expectedBaseRevision");
+  }
   const inheritFlag = inheritPinnedContext ? 1 : 0;
 
   const preGuard = {
@@ -195,7 +198,8 @@ export type CreateAndLinkWriteBatch = {
  * 新規文書作成＋タスク紐づけ（create-and-link）の書き込みバッチを構築する。
  * 文書 INSERT は存在ガードなしの通常 INSERT（タスク条件のみ）とし、
  * 同一 ID の競合作成は主キー一意制約違反でバッチ全体をロールバックさせる。
- * タスク側の revision / scheduled_date / owner_type 不一致時は全 statement が 0 件となる。
+ * タスク側の revision / scheduled_date / owner_type 不一致時は、
+ * すべての更新系 statement が changes = 0 となる（末尾の一覧版取得 SELECT は除く）。
  */
 export function buildCreateAndLinkWriteBatch(
   db: D1Database,

@@ -2211,4 +2211,228 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
     },
     testTimeout,
   );
+
+  test(
+    "Q-06 回帰 & M-05: 未来の基準版宣言（現行5に対し宣言6）は complete 409 でジョブ未完了・承認バッチの基準版不一致は RangeError",
+    async () => {
+      const db = harness.appDb;
+
+      // M-05: buildApproveRevisionWriteBatch は baseDocumentRevision !== expectedBaseRevision で RangeError
+      expect(() =>
+        buildApproveRevisionWriteBatch(db, {
+          appUserId: "owner",
+          proposalId: nextId(),
+          baseId: nextId(),
+          projectId: "proj-1",
+          baseDocumentRevision: 5,
+          expectedProposalRevision: 1,
+          expectedBaseRevision: 6,
+          inheritPinnedContext: false,
+          approvalMessageId: nextId(),
+          nowIso: new Date(tick()).toISOString(),
+        }),
+      ).toThrow(RangeError);
+
+      // Q-06: 元正本を作成し、revision 5 まで進める
+      const base = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", {
+        operation_id: nextOpId("q06-base"),
+        title: "Q-06 元正本",
+        content_md: "rev 1",
+        project_id: "proj-1",
+        doc_status: "canonical",
+      });
+      for (let rev = 1; rev < 5; rev += 1) {
+        await api(`/api/v1/documents/${base.document.id}`, 200, "PATCH", {
+          expected_revision: rev,
+          content_md: `rev ${rev + 1}`,
+        });
+      }
+
+      const job = await createAndClaimJob("proj-1");
+
+      // 現行 revision 5 に対して未来の基準版 6 を宣言 → 409 artifact_base_invalid
+      const err = (await completeJobRequest(
+        {
+          ...job,
+          contentMd: "未来の基準版を宣言した改訂案",
+          artifact: {
+            title: "Q-06 未来基準版案",
+            content_md: "future base revision",
+            doc_status: "proposal",
+            base_document_id: base.document.id,
+            base_document_revision: 6,
+          },
+        },
+        409,
+      )) as { error: string };
+      expect(err.error).toBe("artifact_base_invalid");
+
+      // ジョブは完了せず running のまま、成果物も保存されていない
+      const jobAfter = await db
+        .prepare("SELECT status, result_message_id FROM ai_jobs WHERE id = ?")
+        .bind(job.jobId)
+        .first<{ status: string; result_message_id: string | null }>();
+      expect(jobAfter).toEqual({ status: "running", result_message_id: null });
+
+      const artifactAfter = await db
+        .prepare("SELECT id FROM documents WHERE title = 'Q-06 未来基準版案'")
+        .first<{ id: string }>();
+      expect(artifactAfter).toBeNull();
+    },
+    testTimeout,
+  );
+
+  test(
+    "M-06: create-and-link 同一文書 ID を異なる2タスクから Promise.all 同時送信した HTTP レベルの競合応答分類と最終状態",
+    async () => {
+      const db = harness.appDb;
+
+      const createTask = async (title: string, scheduledDate: string): Promise<TaskRow> => {
+        const res = await api<{ task: TaskRow }>("/api/v1/tasks", 201, "POST", {
+          operation_id: nextOpId("m06-task"),
+          title,
+          project_id: "proj-1",
+          scheduled_date: scheduledDate,
+        });
+        return res.task;
+      };
+
+      const readTaskRev = async (taskId: string) =>
+        (
+          await db
+            .prepare("SELECT revision FROM tasks WHERE id = ?")
+            .bind(taskId)
+            .first<{ revision: number }>()
+        )?.revision;
+
+      const cases: Array<{
+        label: string;
+        dateA: string;
+        dateB: string;
+        titleA: string;
+        contentA: string;
+        titleB: string;
+        contentB: string;
+      }> = [
+        {
+          label: "同内容",
+          dateA: "2026-12-27",
+          dateB: "2026-12-28",
+          titleA: "M06 共通タイトル",
+          contentA: "M06 共通本文",
+          titleB: "M06 共通タイトル",
+          contentB: "M06 共通本文",
+        },
+        {
+          label: "異内容",
+          dateA: "2026-12-29",
+          dateB: "2026-12-30",
+          titleA: "M06 Aタイトル",
+          contentA: "M06 A本文",
+          titleB: "M06 Bタイトル",
+          contentB: "M06 B本文",
+        },
+      ];
+
+      for (const tc of cases) {
+        const taskA = await createTask(`M06-${tc.label}-A`, tc.dateA);
+        const taskB = await createTask(`M06-${tc.label}-B`, tc.dateB);
+        const verABefore = await getTaskListVersion(db, "user", tc.dateA);
+        const verBBefore = await getTaskListVersion(db, "user", tc.dateB);
+        const sharedDocId = nextId();
+
+        const [resA, resB] = await Promise.all([
+          rawApi<{ error?: string; document?: DocumentWithAuthor }>(
+            `/api/v1/tasks/${taskA.id}/document-links/create-and-link`,
+            "POST",
+            {
+              document_id: sharedDocId,
+              title: tc.titleA,
+              content_md: tc.contentA,
+              expected_revision: taskA.revision,
+            },
+          ),
+          rawApi<{ error?: string; document?: DocumentWithAuthor }>(
+            `/api/v1/tasks/${taskB.id}/document-links/create-and-link`,
+            "POST",
+            {
+              document_id: sharedDocId,
+              title: tc.titleB,
+              content_md: tc.contentB,
+              expected_revision: taskB.revision,
+            },
+          ),
+        ]);
+
+        const entries = [
+          {
+            task: taskA,
+            date: tc.dateA,
+            verBefore: verABefore,
+            title: tc.titleA,
+            content: tc.contentA,
+            res: resA,
+          },
+          {
+            task: taskB,
+            date: tc.dateB,
+            verBefore: verBBefore,
+            title: tc.titleB,
+            content: tc.contentB,
+            res: resB,
+          },
+        ];
+
+        const winners = entries.filter((e) => e.res.status === 201);
+        expect(winners, JSON.stringify({ resA, resB })).toHaveLength(1);
+        const winner = winners[0];
+        const loser = entries.find((e) => e !== winner);
+        if (!winner || !loser) {
+          throw new Error("Expected exactly one winner and one loser");
+        }
+
+        // 敗者の応答は規則に基づく分類（既存結果の成功、または 409 document_link_missing / document_content_mismatch）
+        if (loser.res.status === 409) {
+          expect(["document_link_missing", "document_content_mismatch"]).toContain(
+            loser.res.body.error,
+          );
+        } else {
+          expect(loser.res.status).toBe(200);
+        }
+
+        // 最終状態検証：文書は 1 行だけ、勝者タスクのみリンク・revision+1・一覧版+1、敗者タスクは不変
+        const docs = (
+          await db
+            .prepare("SELECT id, title, content_md, revision FROM documents WHERE id = ?")
+            .bind(sharedDocId)
+            .all<{ id: string; title: string; content_md: string; revision: number }>()
+        ).results;
+        expect(docs).toEqual([
+          {
+            id: sharedDocId,
+            title: winner.title,
+            content_md: winner.content,
+            revision: 1,
+          },
+        ]);
+
+        const links = (
+          await db
+            .prepare(
+              "SELECT task_id, document_id FROM task_document_links WHERE document_id = ? ORDER BY task_id",
+            )
+            .bind(sharedDocId)
+            .all<{ task_id: string; document_id: string }>()
+        ).results;
+        expect(links).toEqual([{ task_id: winner.task.id, document_id: sharedDocId }]);
+
+        expect(await readTaskRev(winner.task.id)).toBe(winner.task.revision + 1);
+        expect(await getTaskListVersion(db, "user", winner.date)).toBe(winner.verBefore + 1);
+
+        expect(await readTaskRev(loser.task.id)).toBe(loser.task.revision);
+        expect(await getTaskListVersion(db, "user", loser.date)).toBe(loser.verBefore);
+      }
+    },
+    testTimeout,
+  );
 });
