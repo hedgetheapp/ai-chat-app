@@ -5,6 +5,7 @@ import { OutboxRecorder } from "./recorder";
 import { type OnlineSource, OutboxSender, type VisibilitySource } from "./sender";
 import {
   type CancelResult,
+  type ConfirmedDiffResult,
   type ConfirmedMessage,
   type ConversationDisplayState,
   createInitialMetaRecord,
@@ -26,6 +27,7 @@ import {
   type OutboxEntry,
   type OutboxLockStatus,
   type OutboxMetaRecord,
+  type OutboxReconcileOutcome,
   type OutboxReplaceInput,
   type OutboxSnapshot,
   type OutboxStorageStatus,
@@ -268,9 +270,7 @@ export class OutboxEngine {
         this.broadcastChange(reason, conversationId);
         void this.refreshSnapshot();
       },
-      onReconcileAcked: async (ackedEntries, signal) => {
-        await this.reconcileAckedEntries(ackedEntries, signal);
-      },
+      onReconcileAcked: (ackedEntries, signal) => this.reconcileAckedEntries(ackedEntries, signal),
     });
   }
 
@@ -569,16 +569,18 @@ export class OutboxEngine {
   }
 
   /**
-   * 起動時・復帰時・送信後の acked 照合（B3 §8）。
+   * 起動時・復帰時・送信後の acked 照合（B3 §8・I-08・I-09）。
    * - acked は再 POST せず、確定一覧で message_id（と server_seq）を確認し表示用モデルへ反映した後にだけ削除する
    * - 一覧を取り直しても見つからない場合は照合未完了（reconcile_failed = true）として保持する
    * - ACK 未記録の行は削除しない
+   * - 結果を succeeded / progressed / temp_failure / aborted で返す
    */
   async reconcileAckedEntries(
     ackedEntries: readonly OutboxEntry[],
     signal?: AbortSignal,
-  ): Promise<void> {
-    if (!this.syncClient || !this.canMutate() || signal?.aborted || this.stopped) return;
+  ): Promise<OutboxReconcileOutcome> {
+    if (signal?.aborted || this.stopped) return "aborted";
+    if (!this.syncClient || !this.canMutate()) return "aborted";
 
     const byConversation = new Map<string, OutboxEntry[]>();
     for (const entry of ackedEntries) {
@@ -591,8 +593,14 @@ export class OutboxEngine {
       list.push(entry);
     }
 
+    if (byConversation.size === 0) return "succeeded";
+
+    let hadProgress = false;
+    let hadTempFailure = false;
+    let hadIncomplete = false;
+
     for (const [conversationId, entries] of byConversation.entries()) {
-      if (signal?.aborted || this.stopped || !this.canMutate()) return;
+      if (signal?.aborted || this.stopped || !this.canMutate()) return "aborted";
 
       const toDelete: string[] = [];
       const toMarkFailed: string[] = [];
@@ -604,35 +612,61 @@ export class OutboxEngine {
       );
       let syncSucceeded = true;
       if (missingBeforeSync.length > 0) {
-        syncSucceeded = await this.display.syncConversation(
+        const diffResult = await this.display.syncConversationWithResult(
           conversationId,
           signal ? { signal } : undefined,
         );
+        if (
+          diffResult.status === "aborted" ||
+          signal?.aborted ||
+          this.stopped ||
+          !this.canMutate()
+        ) {
+          return "aborted";
+        }
+        if (diffResult.status === "page_limit_incomplete") {
+          hadIncomplete = true;
+          hadProgress = true;
+          continue;
+        }
+        if (diffResult.status === "failed") {
+          hadTempFailure = true;
+          continue;
+        }
       }
 
-      if (!syncSucceeded || signal?.aborted || this.stopped || !this.canMutate()) {
-        continue;
-      }
-
-      // それでも見つからない行は、カーソルより前にある可能性を考慮して一覧を取り直す（fromSeq: 0）
+      // それでも見つからない行は、カーソルより前にある可能性を考慮して全件再取得（I-09: 専用進捗で続きから再開）
       const missingAfterDiff = entries.filter(
         (e) =>
           !this.display.hasConfirmedMatch(conversationId, e.message_id, e.save_ack?.server_seq),
       );
       if (missingAfterDiff.length > 0) {
-        const fullSyncOk = await this.display.syncConversation(
+        const fullResult = await this.display.syncConversationWithResult(
           conversationId,
-          signal ? { fromSeq: 0, signal } : { fromSeq: 0 },
+          signal ? { fullRescan: true, signal } : { fullRescan: true },
         );
-        if (!fullSyncOk || signal?.aborted || this.stopped || !this.canMutate()) {
+        if (
+          fullResult.status === "aborted" ||
+          signal?.aborted ||
+          this.stopped ||
+          !this.canMutate()
+        ) {
+          return "aborted";
+        }
+        if (fullResult.status === "page_limit_incomplete") {
+          hadIncomplete = true;
+          hadProgress = true;
+          continue;
+        }
+        if (fullResult.status === "failed") {
+          hadTempFailure = true;
           continue;
         }
         // 個別取得 API があれば念のため確認（I-05：個別取得では会話カーソルを進めない）
         if (this.syncClient.fetchMessageById) {
           for (const entry of missingAfterDiff) {
             if (signal?.aborted || this.stopped || !this.canMutate()) {
-              syncSucceeded = false;
-              break;
+              return "aborted";
             }
             if (
               !this.display.hasConfirmedMatch(
@@ -651,8 +685,12 @@ export class OutboxEngine {
                   this.display.addConfirmedMessagesWithoutCursor(conversationId, [found]);
                 }
               } catch {
+                if (signal?.aborted || this.stopped) {
+                  return "aborted";
+                }
                 // 取得失敗時は照合未完了扱いへ進めない
                 syncSucceeded = false;
+                hadTempFailure = true;
               }
             }
           }
@@ -660,6 +698,9 @@ export class OutboxEngine {
       }
 
       if (!syncSucceeded || signal?.aborted || this.stopped || !this.canMutate()) {
+        if (signal?.aborted || this.stopped || !this.canMutate()) {
+          return "aborted";
+        }
         continue;
       }
 
@@ -718,12 +759,22 @@ export class OutboxEngine {
             }
           },
         );
+        hadProgress = true;
         this.broadcastChange("reconciled", conversationId);
         await this.refreshSnapshot();
       } catch {
         // IDB 書き込み失敗時は保持して次回再試行
+        hadTempFailure = true;
       }
     }
+
+    if (hadTempFailure && !hadProgress) {
+      return "temp_failure";
+    }
+    if (hadIncomplete || hadTempFailure) {
+      return "progressed";
+    }
+    return "succeeded";
   }
 
   refreshSnapshot(): Promise<void> {
@@ -868,23 +919,45 @@ export function createFetchOutboxSyncClient(options?: {
   const fetchFn = options?.fetchFn ?? fetch;
   const httpTimeoutMs = options?.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
 
-  async function fetchWithTimeout(url: string, externalSignal?: AbortSignal): Promise<Response> {
+  async function fetchAndReadWithTimeout<T>(
+    url: string,
+    externalSignal: AbortSignal | undefined,
+    readBody: (res: Response) => Promise<T>,
+  ): Promise<T> {
     const controller = new AbortController();
-    const onExternalAbort = () => controller.abort();
+    let rejectOnAbort!: (err: unknown) => void;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      rejectOnAbort = reject;
+    });
+    abortPromise.catch(() => {});
+
+    const triggerAbort = (message: string) => {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+      rejectOnAbort(new DOMException(message, "AbortError"));
+    };
+
+    const onExternalAbort = () => triggerAbort("Sync aborted");
     if (externalSignal) {
       if (externalSignal.aborted) {
-        controller.abort();
+        triggerAbort("Sync aborted");
       } else {
         externalSignal.addEventListener("abort", onExternalAbort, { once: true });
       }
     }
-    const timer = setTimeout(() => controller.abort(), httpTimeoutMs);
+    const timer = setTimeout(() => triggerAbort("Sync timed out"), httpTimeoutMs);
     try {
-      return await fetchFn(url, {
+      const fetchPromise = fetchFn(url, {
         method: "GET",
         credentials: "same-origin",
         signal: controller.signal,
       });
+      fetchPromise.catch(() => {});
+      const res = await Promise.race([fetchPromise, abortPromise]);
+      const bodyPromise = readBody(res);
+      bodyPromise.catch(() => {});
+      return await Promise.race([bodyPromise, abortPromise]);
     } finally {
       clearTimeout(timer);
       externalSignal?.removeEventListener("abort", onExternalAbort);
@@ -894,33 +967,28 @@ export function createFetchOutboxSyncClient(options?: {
   return {
     async fetchMessagesAfter(conversationId, afterSeq, reqOptions) {
       const url = `${baseUrl}/api/v1/conversations/${encodeURIComponent(conversationId)}/sync?after_seq=${encodeURIComponent(String(afterSeq))}`;
-      const res = await fetchWithTimeout(url, reqOptions?.signal);
-      if (!res.ok) {
-        throw new Error(`Sync failed with status ${res.status}`);
-      }
-      return (await res.json()) as {
-        conversation_id: string;
-        boundary_seq: number;
-        applied_last_seq: number | null;
-        has_more: boolean;
-        reset_required: boolean;
-        messages: ConfirmedMessage[];
-      };
+      return fetchAndReadWithTimeout(url, reqOptions?.signal, async (res) => {
+        if (!res.ok) {
+          throw new Error(`Sync failed with status ${res.status}`);
+        }
+        return (await res.json()) as ConfirmedDiffResult;
+      });
     },
     async fetchMessageById(conversationId, messageId, reqOptions) {
       const url = `${baseUrl}/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`;
-      const res = await fetchWithTimeout(url, reqOptions?.signal);
-      if (res.status === 404) {
-        return null;
-      }
-      if (!res.ok) {
-        throw new Error(`Fetch message failed with status ${res.status}`);
-      }
-      const data = (await res.json()) as { message?: ConfirmedMessage } | ConfirmedMessage;
-      if ("message" in data && data.message) {
-        return data.message;
-      }
-      return data as ConfirmedMessage;
+      return fetchAndReadWithTimeout(url, reqOptions?.signal, async (res) => {
+        if (res.status === 404) {
+          return null;
+        }
+        if (!res.ok) {
+          throw new Error(`Fetch message failed with status ${res.status}`);
+        }
+        const data = (await res.json()) as { message?: ConfirmedMessage } | ConfirmedMessage;
+        if ("message" in data && data.message) {
+          return data.message;
+        }
+        return data as ConfirmedMessage;
+      });
     },
   };
 }

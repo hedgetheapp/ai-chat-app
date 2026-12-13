@@ -18,31 +18,109 @@ import {
   type OutboxErrorClass,
   type OutboxHttpResponse,
   type OutboxMetaRecord,
+  type OutboxReconcileOutcome,
   type OutboxSaveAck,
   type OutboxTransport,
 } from "./types";
 
 // RFC 9110 §5.6.7 HTTP-date の 3 形式（IMF-fixdate / obsolete RFC 850 / asctime）
 const HTTP_DATE_IMF_FIXDATE_RE =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
 const HTTP_DATE_RFC850_RE =
-  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
 const HTTP_DATE_ASCTIME_RE =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
 
-function isHttpDateFormat(value: string): boolean {
-  return (
-    HTTP_DATE_IMF_FIXDATE_RE.test(value) ||
-    HTTP_DATE_RFC850_RE.test(value) ||
-    HTTP_DATE_ASCTIME_RE.test(value)
-  );
+const HTTP_DATE_MONTHS: Readonly<Record<string, number>> = {
+  Jan: 0,
+  Feb: 1,
+  Mar: 2,
+  Apr: 3,
+  May: 4,
+  Jun: 5,
+  Jul: 6,
+  Aug: 7,
+  Sep: 8,
+  Oct: 9,
+  Nov: 10,
+  Dec: 11,
+};
+
+interface HttpDateComponents {
+  readonly year: number | null;
+  readonly year2: number | null;
+  readonly month: number;
+  readonly day: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly second: number;
+  readonly dateInput: string;
+}
+
+function parseHttpDateComponents(value: string): HttpDateComponents | null {
+  const imf = HTTP_DATE_IMF_FIXDATE_RE.exec(value);
+  if (imf) {
+    const [, dayStr, monthStr, yearStr, hourStr, minStr, secStr] = imf;
+    if (!dayStr || !monthStr || !yearStr || !hourStr || !minStr || !secStr) return null;
+    const month = HTTP_DATE_MONTHS[monthStr];
+    if (month === undefined) return null;
+    return {
+      year: Number(yearStr),
+      year2: null,
+      month,
+      day: Number(dayStr),
+      hour: Number(hourStr),
+      minute: Number(minStr),
+      second: Number(secStr),
+      dateInput: value,
+    };
+  }
+
+  const rfc850 = HTTP_DATE_RFC850_RE.exec(value);
+  if (rfc850) {
+    const [, dayStr, monthStr, year2Str, hourStr, minStr, secStr] = rfc850;
+    if (!dayStr || !monthStr || !year2Str || !hourStr || !minStr || !secStr) return null;
+    const month = HTTP_DATE_MONTHS[monthStr];
+    if (month === undefined) return null;
+    return {
+      year: null,
+      year2: Number(year2Str),
+      month,
+      day: Number(dayStr),
+      hour: Number(hourStr),
+      minute: Number(minStr),
+      second: Number(secStr),
+      dateInput: value,
+    };
+  }
+
+  const asctime = HTTP_DATE_ASCTIME_RE.exec(value);
+  if (asctime) {
+    const [, monthStr, dayStr, hourStr, minStr, secStr, yearStr] = asctime;
+    if (!monthStr || !dayStr || !hourStr || !minStr || !secStr || !yearStr) return null;
+    const month = HTTP_DATE_MONTHS[monthStr];
+    if (month === undefined) return null;
+    return {
+      year: Number(yearStr),
+      year2: null,
+      month,
+      day: Number(dayStr.trim()),
+      hour: Number(hourStr),
+      minute: Number(minStr),
+      second: Number(secStr),
+      // asctime() 形式はタイムゾーン省略時に GMT として解釈する（RFC 9110 §5.6.7）
+      dateInput: `${value} GMT`,
+    };
+  }
+
+  return null;
 }
 
 /**
  * Retry-After ヘッダを解釈して解除時刻（Unix ms）を返す（B3 §6.1・L-03）。
  * - 非負の整数秒 → nowMs + seconds * 1000
- * - 有効な HTTP-date（IMF-fixdate 等）→ 未来ならその時刻、過去なら nowMs（経過済み）
- * - 欠落・不正値（ISO 日付文字列等を含む）→ null（呼び出し側は通常バックオフのみ適用）
+ * - 有効な HTTP-date（IMF-fixdate 等、暦日・時刻の構成要素一致を確認）→ 未来ならその時刻、過去なら nowMs（経過済み）
+ * - 欠落・不正値（ISO 日付文字列や2月31日等の不正暦日を含む）→ null（呼び出し側は通常バックオフのみ適用）
  */
 export function parseRetryAfter(
   rawHeader: string | null | undefined,
@@ -58,15 +136,41 @@ export function parseRetryAfter(
     return nowMs + seconds * 1000;
   }
 
-  // HTTP-date 形式に限定して受理する（L-03）
-  if (!isHttpDateFormat(trimmed)) {
+  // HTTP-date 形式かつ構成要素を抽出して暦日・時刻を検証する（L-03）
+  const parts = parseHttpDateComponents(trimmed);
+  if (!parts) {
+    return null;
+  }
+  if (
+    parts.day < 1 ||
+    parts.day > 31 ||
+    parts.hour < 0 ||
+    parts.hour > 23 ||
+    parts.minute < 0 ||
+    parts.minute > 59 ||
+    parts.second < 0 ||
+    parts.second > 59
+  ) {
     return null;
   }
 
-  // asctime() 形式はタイムゾーン省略時に GMT として解釈する（RFC 9110 §5.6.7）
-  const dateInput = HTTP_DATE_ASCTIME_RE.test(trimmed) ? `${trimmed} GMT` : trimmed;
-  const parsedMs = Date.parse(dateInput);
+  const parsedMs = Date.parse(parts.dateInput);
   if (!Number.isFinite(parsedMs)) {
+    return null;
+  }
+  const d = new Date(parsedMs);
+  const yearMatches =
+    parts.year !== null
+      ? d.getUTCFullYear() === parts.year
+      : d.getUTCFullYear() % 100 === parts.year2;
+  if (
+    !yearMatches ||
+    d.getUTCMonth() !== parts.month ||
+    d.getUTCDate() !== parts.day ||
+    d.getUTCHours() !== parts.hour ||
+    d.getUTCMinutes() !== parts.minute ||
+    d.getUTCSeconds() !== parts.second
+  ) {
     return null;
   }
   return Math.max(parsedMs, nowMs);
@@ -306,7 +410,7 @@ export interface OutboxSenderOptions {
   readonly onReconcileAcked?: (
     ackedEntries: readonly OutboxEntry[],
     signal: AbortSignal,
-  ) => Promise<void>;
+  ) => Promise<OutboxReconcileOutcome | void>;
 }
 
 function createDefaultVisibilitySource(): VisibilitySource {
@@ -360,7 +464,7 @@ export class OutboxSender {
   private readonly onReconcileAcked?: (
     ackedEntries: readonly OutboxEntry[],
     signal: AbortSignal,
-  ) => Promise<void>;
+  ) => Promise<OutboxReconcileOutcome | void>;
 
   private started = false;
   private stopped = false;
@@ -372,6 +476,10 @@ export class OutboxSender {
   private activeSendAbortController: AbortController | null = null;
   private reconcileInFlight = false;
   private reconcileAbortController: AbortController | null = null;
+  private reconcileConsecutiveFailures = 0;
+  private reconcileNextAttemptAt: number | null = null;
+  private reconcileRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly reconcileTrackedAckIds = new Set<string>();
   private wakeResolvers: Array<() => void> = [];
   private pendingCommit: PendingPostSendCommit | null = null;
   private unsubVisibility: (() => void) | null = null;
@@ -469,9 +577,24 @@ export class OutboxSender {
     );
   }
 
+  private clearReconcileRetryTimer(): void {
+    if (this.reconcileRetryTimer !== null) {
+      clearTimeout(this.reconcileRetryTimer);
+      this.reconcileRetryTimer = null;
+    }
+  }
+
   private abortReconcile(): void {
+    this.clearReconcileRetryTimer();
     this.reconcileAbortController?.abort();
     this.reconcileAbortController = null;
+  }
+
+  private resetReconcileBackoff(): void {
+    this.clearReconcileRetryTimer();
+    this.reconcileConsecutiveFailures = 0;
+    this.reconcileNextAttemptAt = null;
+    this.reconcileTrackedAckIds.clear();
   }
 
   private triggerReconcileAcked(ackedEntries: readonly OutboxEntry[]): void {
@@ -482,19 +605,58 @@ export class OutboxSender {
     const controller = new AbortController();
     this.reconcileAbortController = controller;
     const entriesCopy = [...ackedEntries];
+    for (const entry of entriesCopy) {
+      this.reconcileTrackedAckIds.add(entry.message_id);
+    }
+
+    let outcome: OutboxReconcileOutcome = "succeeded";
     void Promise.resolve()
       .then(() => this.onReconcileAcked?.(entriesCopy, controller.signal))
+      .then((res) => {
+        if (res) {
+          outcome = res;
+        }
+      })
       .catch(() => {
-        // 照合失敗・中断時は acked 行を保持し、次回再試行する
+        outcome = controller.signal.aborted ? "aborted" : "temp_failure";
       })
       .finally(() => {
         if (this.reconcileAbortController === controller) {
           this.reconcileAbortController = null;
         }
         this.reconcileInFlight = false;
-        if (!this.stopped && this.isLeader && !this.isHidden() && !this.releaseAfterSend) {
-          this.wake();
+
+        if (outcome === "succeeded") {
+          this.resetReconcileBackoff();
+          if (!this.stopped && this.isLeader && !this.isHidden() && !this.releaseAfterSend) {
+            this.wake();
+          }
+        } else if (outcome === "progressed") {
+          this.reconcileConsecutiveFailures = 0;
+          this.reconcileNextAttemptAt = null;
+          if (!this.stopped && this.isLeader && !this.isHidden() && !this.releaseAfterSend) {
+            this.wake();
+          }
+        } else if (outcome === "temp_failure") {
+          // I-08: 一時失敗時は即時 wake() を行わず、専用バックオフ（1s→2s→…最大30s）以降に再試行する
+          this.reconcileConsecutiveFailures += 1;
+          const backoffMs = computeBackoffMs(
+            this.reconcileConsecutiveFailures,
+            this.backoffBaseMs,
+            this.backoffMaxMs,
+          );
+          this.reconcileNextAttemptAt = this.now() + backoffMs;
+          this.clearReconcileRetryTimer();
+          if (!this.stopped && this.isLeader && !this.isHidden() && !this.releaseAfterSend) {
+            this.reconcileRetryTimer = setTimeout(() => {
+              this.reconcileRetryTimer = null;
+              if (!this.stopped && this.isLeader && !this.isHidden() && !this.releaseAfterSend) {
+                this.wake();
+              }
+            }, backoffMs);
+          }
         }
+        // aborted 時はバックオフも即時 wake() も行わない
       });
   }
 
@@ -578,6 +740,10 @@ export class OutboxSender {
     } catch {
       // IDB 障害時はそのまま維持し、次の復旧契機で再確認する
     }
+    // I-08: online 復帰時は照合バックオフを解除して再確認を早める
+    this.clearReconcileRetryTimer();
+    this.reconcileConsecutiveFailures = 0;
+    this.reconcileNextAttemptAt = null;
     this.wake();
   }
 
@@ -677,12 +843,26 @@ export class OutboxSender {
           continue;
         }
 
-        // acked エントリの確定一覧照合は送信ループから切り離して並行起動する（I-01 / B3 §8）
+        // acked エントリの確定一覧照合は送信ループから切り離して並行起動する（I-01 / I-08 / B3 §8）
         const ackedEntries = snapshot.entries.filter(
           (e) => e.state === "acked" && e.save_ack !== null && !e.reconcile_failed,
         );
-        if (ackedEntries.length > 0 && this.onReconcileAcked) {
-          this.triggerReconcileAcked(ackedEntries);
+        if (ackedEntries.length === 0) {
+          this.resetReconcileBackoff();
+        } else if (this.onReconcileAcked && !this.reconcileInFlight) {
+          const nowForReconcile = this.now();
+          const hasNewAck = ackedEntries.some(
+            (e) => !this.reconcileTrackedAckIds.has(e.message_id),
+          );
+          if (hasNewAck) {
+            this.reconcileNextAttemptAt = null;
+          }
+          if (
+            this.reconcileNextAttemptAt === null ||
+            this.reconcileNextAttemptAt <= nowForReconcile
+          ) {
+            this.triggerReconcileAcked(ackedEntries);
+          }
         }
 
         // スナップショット取得・照合起動後に停止・非表示・ロック解放要求を再確認（I-02 (a)）
@@ -701,9 +881,20 @@ export class OutboxSender {
           if (this.releaseAfterSend || this.isHidden()) {
             break;
           }
+          let effectiveWakeAt = nextWakeAt;
+          if (
+            ackedEntries.length > 0 &&
+            !this.reconcileInFlight &&
+            this.reconcileNextAttemptAt !== null
+          ) {
+            effectiveWakeAt =
+              effectiveWakeAt === null
+                ? this.reconcileNextAttemptAt
+                : Math.min(effectiveWakeAt, this.reconcileNextAttemptAt);
+          }
           const delayMs =
-            nextWakeAt !== null
-              ? Math.max(0, Math.min(nextWakeAt - nowMs, this.pollIntervalMs))
+            effectiveWakeAt !== null
+              ? Math.max(0, Math.min(effectiveWakeAt - nowMs, this.pollIntervalMs))
               : this.pollIntervalMs;
           await this.waitUntilWakeOrTimeout(delayMs, releaseSignal);
           continue;

@@ -2,8 +2,10 @@ import {
   type ConfirmedMessage,
   type ConversationDisplayRow,
   type ConversationDisplayState,
+  type ConversationSyncResult,
   type DisplayRowCategory,
   isPendingOutboxState,
+  type OutboxDeletionReason,
   type OutboxDeletionTombstone,
   type OutboxEntry,
   type OutboxSnapshot,
@@ -117,12 +119,38 @@ export function buildConversationDisplayRows(
   return rows;
 }
 
+interface SyncingDeletedRecord {
+  readonly entry: OutboxEntry;
+  readonly reasonUnknown: boolean;
+  readonly enteredAfterStartSeq: number;
+}
+
+interface PendingSyncCaller {
+  readonly signal?: AbortSignal;
+  readonly resolve: (result: ConversationSyncResult) => void;
+  settled: boolean;
+  cleanup?: () => void;
+}
+
+interface PendingSyncSlot {
+  fullRescan: boolean;
+  fromSeq?: number;
+  callers: PendingSyncCaller[];
+}
+
 interface ConversationStore {
   cursorSeq: number;
+  fullRescanResumeSeq: number | null;
+  syncStartSeq: number;
   confirmedById: Map<string, ConfirmedMessage>;
-  syncingDeletedById: Map<string, OutboxEntry>;
+  syncingDeletedById: Map<string, SyncingDeletedRecord>;
   lastSyncError: string | null;
-  syncChain: Promise<void>;
+  activeSync: Promise<ConversationSyncResult> | null;
+  pendingSync: PendingSyncSlot | null;
+}
+
+function isTerminalLocalRemovalReason(reason: OutboxDeletionReason | undefined): boolean {
+  return reason === "cancelled" || reason === "replaced";
 }
 
 /**
@@ -226,12 +254,12 @@ export class OutboxDisplayModel {
         tombstoneById.set(tombstone.message_id, tombstone);
       }
 
-      // 既に「同期中」に保持している行のうち、tombstone または明示取り消しで cancelled が確定したものは確定行を待たずに除去（I-04）
+      // 既に「同期中」に保持している行のうち、tombstone（cancelled / replaced）または明示取り消しで終端が確定したものは確定行を待たずに除去（I-04 / Q-04）
       for (const [convId, store] of this.conversations.entries()) {
         for (const syncingId of [...store.syncingDeletedById.keys()]) {
           if (
             this.explicitlyCancelledIds.has(syncingId) ||
-            tombstoneById.get(syncingId)?.reason === "cancelled"
+            isTerminalLocalRemovalReason(tombstoneById.get(syncingId)?.reason)
           ) {
             store.syncingDeletedById.delete(syncingId);
             this.explicitlyCancelledIds.delete(syncingId);
@@ -249,16 +277,23 @@ export class OutboxDisplayModel {
       for (const [prevId, prevEntry] of this.prevEntriesById.entries()) {
         if (!nextById.has(prevId)) {
           affectedConversations.add(prevEntry.conversation_id);
-          const wasCancelled =
+          const tombstone = tombstoneById.get(prevId);
+          const isTerminalRemoval =
             this.explicitlyCancelledIds.has(prevId) ||
-            tombstoneById.get(prevId)?.reason === "cancelled";
+            isTerminalLocalRemovalReason(tombstone?.reason);
           this.explicitlyCancelledIds.delete(prevId);
 
-          if (!wasCancelled && prevEntry.state !== "failed_permanent") {
+          if (!isTerminalRemoval && prevEntry.state !== "failed_permanent") {
             const store = this.getOrCreateConversation(prevEntry.conversation_id);
             if (!store.confirmedById.has(prevId)) {
               // 他タブ削除を観測したが確定行を未適用：消さずに「同期中」として残す（B3 §8）
-              store.syncingDeletedById.set(prevId, prevEntry);
+              // tombstone が acked_reconciled であれば理由既知、喪失時は削除理由不明として管理する（I-04）
+              const reasonUnknown = tombstone?.reason !== "acked_reconciled";
+              store.syncingDeletedById.set(prevId, {
+                entry: prevEntry,
+                reasonUnknown,
+                enteredAfterStartSeq: store.syncStartSeq,
+              });
               conversationsNeedingSync.add(prevEntry.conversation_id);
             }
           }
@@ -307,7 +342,7 @@ export class OutboxDisplayModel {
     const store = this.conversations.get(conversationId);
     const confirmed = store ? [...store.confirmedById.values()] : [];
     const localEntries = this.snapshot.entries.filter((e) => e.conversation_id === conversationId);
-    const syncingDeleted = store ? [...store.syncingDeletedById.values()] : [];
+    const syncingDeleted = store ? [...store.syncingDeletedById.values()].map((r) => r.entry) : [];
 
     return {
       conversation_id: conversationId,
@@ -381,39 +416,191 @@ export class OutboxDisplayModel {
   }
 
   /**
+   * 会話の確定差分を取得し、会話単位で直列・統合適用する（B3 §8・§9・I-04・I-09・Q-05）。
+   * - 会話ごとに「実行中1件＋保留中の再実行1件まで」に統合する（Q-05）
+   * - 全件再取得（fullRescan: true）は専用カーソルで100ページ上限後の続きから再開する（I-09）
+   * - 結果を completed / page_limit_incomplete / failed / aborted に区別して返す（I-09）
+   */
+  syncConversationWithResult(
+    conversationId: string,
+    options?: {
+      readonly fromSeq?: number;
+      readonly fullRescan?: boolean;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<ConversationSyncResult> {
+    if (!this.syncClient) {
+      return Promise.resolve({ status: "failed", reachedSeq: 0 });
+    }
+    const store = this.getOrCreateConversation(conversationId);
+    if (options?.signal?.aborted) {
+      return Promise.resolve({ status: "aborted", reachedSeq: store.cursorSeq });
+    }
+
+    return new Promise<ConversationSyncResult>((resolve) => {
+      const caller: PendingSyncCaller = {
+        signal: options?.signal,
+        resolve,
+        settled: false,
+      };
+
+      if (store.activeSync === null) {
+        this.startSyncSlot(conversationId, store, {
+          fullRescan: Boolean(options?.fullRescan),
+          fromSeq: options?.fromSeq,
+          callers: [caller],
+        });
+        return;
+      }
+
+      // Q-05: 実行中 run がある場合は保留中の再実行1件まで統合する
+      if (store.pendingSync === null) {
+        store.pendingSync = {
+          fullRescan: Boolean(options?.fullRescan),
+          fromSeq: options?.fromSeq,
+          callers: [caller],
+        };
+      } else {
+        if (options?.fullRescan) {
+          store.pendingSync.fullRescan = true;
+        }
+        if (options?.fromSeq !== undefined) {
+          store.pendingSync.fromSeq =
+            store.pendingSync.fromSeq === undefined
+              ? options.fromSeq
+              : Math.min(store.pendingSync.fromSeq, options.fromSeq);
+        }
+        store.pendingSync.callers.push(caller);
+      }
+
+      // 待機中に呼び出し元の signal が中断された場合は即座に aborted を返す
+      if (caller.signal) {
+        const onPendingAbort = () => {
+          if (caller.settled) return;
+          caller.settled = true;
+          caller.resolve({ status: "aborted", reachedSeq: store.cursorSeq });
+          if (store.pendingSync) {
+            store.pendingSync.callers = store.pendingSync.callers.filter((c) => c !== caller);
+            if (store.pendingSync.callers.length === 0) {
+              store.pendingSync = null;
+            }
+          }
+        };
+        caller.signal.addEventListener("abort", onPendingAbort, { once: true });
+        caller.cleanup = () => {
+          caller.signal?.removeEventListener("abort", onPendingAbort);
+        };
+      }
+    });
+  }
+
+  /**
    * 会話の確定差分を取得し、会話単位で直列に適用する（B3 §8・§9）。
    * 適用に成功した連続範囲までカーソルを進め、取得失敗や安全上限未完了時は失敗（false）を返す。
    */
   syncConversation(
     conversationId: string,
-    options?: { readonly fromSeq?: number; readonly signal?: AbortSignal },
+    options?: {
+      readonly fromSeq?: number;
+      readonly fullRescan?: boolean;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<boolean> {
+    return this.syncConversationWithResult(conversationId, options).then(
+      (res) => res.status === "completed",
+    );
+  }
+
+  private startSyncSlot(
+    conversationId: string,
+    store: ConversationStore,
+    slot: PendingSyncSlot,
+  ): void {
     const client = this.syncClient;
     if (!client) {
-      return Promise.resolve(false);
+      for (const caller of slot.callers) {
+        if (!caller.settled) {
+          caller.settled = true;
+          caller.cleanup?.();
+          caller.resolve({ status: "failed", reachedSeq: store.cursorSeq });
+        }
+      }
+      return;
     }
-    const store = this.getOrCreateConversation(conversationId);
-    let succeeded = false;
 
-    const run = async () => {
+    // pending 中の abort リスナーを解除し、実行中用の abort 制御へ切り替える
+    const runController = new AbortController();
+    const activeCallers: PendingSyncCaller[] = [];
+    for (const caller of slot.callers) {
+      caller.cleanup?.();
+      caller.cleanup = undefined;
+      if (caller.settled) continue;
+      if (caller.signal?.aborted) {
+        caller.settled = true;
+        caller.resolve({ status: "aborted", reachedSeq: store.cursorSeq });
+        continue;
+      }
+      activeCallers.push(caller);
+    }
+
+    if (activeCallers.length === 0) {
+      if (store.pendingSync !== null) {
+        const nextSlot = store.pendingSync;
+        store.pendingSync = null;
+        this.startSyncSlot(conversationId, store, nextSlot);
+      }
+      return;
+    }
+
+    const checkAbortRun = () => {
+      const allAborted = activeCallers.every((c) => c.settled || c.signal?.aborted === true);
+      if (allAborted && !runController.signal.aborted) {
+        runController.abort();
+      }
+    };
+
+    for (const caller of activeCallers) {
+      if (caller.signal) {
+        const onRunAbort = () => {
+          if (!caller.settled) {
+            caller.settled = true;
+            caller.resolve({ status: "aborted", reachedSeq: store.cursorSeq });
+          }
+          checkAbortRun();
+        };
+        caller.signal.addEventListener("abort", onRunAbort, { once: true });
+        caller.cleanup = () => {
+          caller.signal?.removeEventListener("abort", onRunAbort);
+        };
+      }
+    }
+
+    let runPromise: Promise<ConversationSyncResult> | null = null;
+    runPromise = (async (): Promise<ConversationSyncResult> => {
+      const thisRunSeq = ++store.syncStartSeq;
+      let afterSeq = slot.fullRescan
+        ? (store.fullRescanResumeSeq ?? 0)
+        : slot.fromSeq !== undefined
+          ? slot.fromSeq
+          : store.cursorSeq;
+      let result: ConversationSyncResult = { status: "failed", reachedSeq: afterSeq };
+
       try {
-        let afterSeq = options?.fromSeq !== undefined ? options.fromSeq : store.cursorSeq;
         let hasMore = true;
         let guard = 0;
 
         while (hasMore && guard < 100) {
-          if (options?.signal?.aborted) {
+          if (runController.signal.aborted) {
             throw new DOMException("Sync aborted", "AbortError");
           }
           guard += 1;
-          const diff = await client.fetchMessagesAfter(
-            conversationId,
-            afterSeq,
-            options?.signal ? { signal: options.signal } : undefined,
-          );
+          const diff = await client.fetchMessagesAfter(conversationId, afterSeq, {
+            signal: runController.signal,
+          });
 
           if (diff.reset_required) {
             store.cursorSeq = 0;
+            store.fullRescanResumeSeq = null;
             afterSeq = 0;
             continue;
           }
@@ -440,24 +627,61 @@ export class OutboxDisplayModel {
         }
 
         if (hasMore) {
-          // ページ安全上限（100ページ）に hasMore のまま到達した場合は未完了扱い（I-05）
+          // ページ安全上限（100ページ）に hasMore のまま到達した場合は未完了扱い（I-05 / I-09）
+          if (slot.fullRescan) {
+            store.fullRescanResumeSeq = afterSeq;
+          }
           store.lastSyncError = "確定一覧の取得が上限に達したため未完了です";
-          succeeded = false;
+          result = { status: "page_limit_incomplete", reachedSeq: afterSeq };
         } else {
+          if (slot.fullRescan) {
+            store.fullRescanResumeSeq = null;
+          }
+          // I-04: 削除理由不明のまま「同期中」に入った後に末尾まで正常完了した同期で現れなかった行は退行させる
+          for (const [syncingId, rec] of [...store.syncingDeletedById.entries()]) {
+            if (
+              rec.reasonUnknown &&
+              thisRunSeq > rec.enteredAfterStartSeq &&
+              !store.confirmedById.has(syncingId)
+            ) {
+              store.syncingDeletedById.delete(syncingId);
+            }
+          }
           store.lastSyncError = null;
-          succeeded = true;
+          result = { status: "completed", reachedSeq: afterSeq };
         }
         this.emitConversation(conversationId);
       } catch (err) {
         // 取得失敗・中断時は前のカーソルを保持（B3 §9）
+        const isAborted =
+          runController.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError");
         store.lastSyncError = err instanceof Error ? err.message : "確定一覧の取得に失敗しました";
-        succeeded = false;
+        result = { status: isAborted ? "aborted" : "failed", reachedSeq: afterSeq };
         this.emitConversation(conversationId);
+      } finally {
+        for (const caller of activeCallers) {
+          caller.cleanup?.();
+          caller.cleanup = undefined;
+          if (!caller.settled) {
+            caller.settled = true;
+            caller.resolve(result);
+          }
+        }
+        if (store.activeSync === runPromise) {
+          store.activeSync = null;
+        }
+        if (store.pendingSync !== null) {
+          const nextSlot = store.pendingSync;
+          store.pendingSync = null;
+          this.startSyncSlot(conversationId, store, nextSlot);
+        }
       }
-    };
 
-    store.syncChain = store.syncChain.then(run, run);
-    return store.syncChain.then(() => succeeded);
+      return result;
+    })();
+
+    store.activeSync = runPromise;
   }
 
   private getOrCreateConversation(conversationId: string): ConversationStore {
@@ -465,10 +689,13 @@ export class OutboxDisplayModel {
     if (!store) {
       store = {
         cursorSeq: 0,
+        fullRescanResumeSeq: null,
+        syncStartSeq: 0,
         confirmedById: new Map(),
         syncingDeletedById: new Map(),
         lastSyncError: null,
-        syncChain: Promise.resolve(),
+        activeSync: null,
+        pendingSync: null,
       };
       this.conversations.set(conversationId, store);
     }

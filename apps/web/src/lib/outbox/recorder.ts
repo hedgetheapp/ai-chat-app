@@ -274,12 +274,13 @@ export class OutboxRecorder {
     const request = buildFixedRequestPayload(newMessageId, input);
 
     try {
+      let replacedOldMessageId: string | undefined;
       const outcome = await this.db.runTransaction(
-        [OUTBOX_STORE_ENTRIES],
+        [OUTBOX_STORE_ENTRIES, OUTBOX_STORE_META],
         "readwrite",
-        async ({ outbox }): Promise<ReplaceResult> => {
-          if (!outbox) {
-            throw new OutboxDbError("write_error", "Missing outbox store");
+        async ({ outbox, meta }): Promise<ReplaceResult> => {
+          if (!outbox || !meta) {
+            throw new OutboxDbError("write_error", "Missing object stores");
           }
           const existing = (await idbRequestToPromise(outbox.get(messageId))) as
             | OutboxEntry
@@ -321,14 +322,21 @@ export class OutboxRecorder {
             reconcile_failed: false,
           };
 
+          replacedOldMessageId = existing.message_id;
           await idbRequestToPromise(outbox.delete(existing.message_id));
           await idbRequestToPromise(outbox.put(replacement));
+          // Q-04: failed_permanent を観測していない他タブが旧行を「同期中」として残さないよう tombstone を記録する
+          await appendDeletionTombstones(
+            meta,
+            [{ message_id: existing.message_id, reason: "replaced", deleted_at: nowMs }],
+            nowMs,
+          );
           return { ok: true, entry: replacement };
         },
       );
 
       if (outcome.ok) {
-        this.onCommitted?.("replaced", outcome.entry.conversation_id);
+        this.onCommitted?.("replaced", outcome.entry.conversation_id, replacedOldMessageId);
       }
       return outcome;
     } catch (err) {

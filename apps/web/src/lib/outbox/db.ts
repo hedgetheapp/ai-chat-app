@@ -118,6 +118,24 @@ export function waitForTransaction(tx: IDBTransaction): Promise<void> {
   });
 }
 
+function trackStoreWrites(store: IDBObjectStore, onWrite: () => void): IDBObjectStore {
+  return new Proxy(store, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") {
+        return value;
+      }
+      if (prop === "put" || prop === "delete" || prop === "add" || prop === "clear") {
+        return (...args: unknown[]) => {
+          onWrite();
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      }
+      return (...args: unknown[]) => (value as (...a: unknown[]) => unknown).apply(target, args);
+    },
+  });
+}
+
 /**
  * Outbox 用 IndexedDB ラッパー。
  * - スキーマ v1（outbox ストア + meta ストア）の初期化とバージョン更新トランザクション移行
@@ -140,6 +158,8 @@ export class OutboxDb {
   private status: OutboxStorageStatus = "ready";
   private closed = false;
   private knownInitializedAt: number | null = null;
+  private pendingEvictedFlagPersist = false;
+  private persistingEvictedFlag = false;
 
   constructor(options: OutboxDbOptions = {}) {
     this.dbName = options.dbName ?? OUTBOX_DB_NAME;
@@ -347,28 +367,48 @@ export class OutboxDb {
     }
 
     const txDone = waitForTransaction(tx);
+    let didWrite = false;
+    const markWrite = () => {
+      didWrite = true;
+    };
     const stores: { outbox?: IDBObjectStore; meta?: IDBObjectStore; tx: IDBTransaction } = { tx };
     if (storeNames.includes(OUTBOX_STORE_ENTRIES)) {
-      stores.outbox = tx.objectStore(OUTBOX_STORE_ENTRIES);
+      const rawOutbox = tx.objectStore(OUTBOX_STORE_ENTRIES);
+      stores.outbox = mode === "readonly" ? rawOutbox : trackStoreWrites(rawOutbox, markWrite);
     }
     if (storeNames.includes(OUTBOX_STORE_META)) {
-      stores.meta = tx.objectStore(OUTBOX_STORE_META);
+      const rawMeta = tx.objectStore(OUTBOX_STORE_META);
+      stores.meta = mode === "readonly" ? rawMeta : trackStoreWrites(rawMeta, markWrite);
     }
 
     try {
       const result = await fn(stores);
       await txDone;
-      // L-02: write_error / quota_exceeded は読み取り成功では解除せず、書き込み成功時のみ解除する
+      // L-02: write_error / quota_exceeded は実書き込み（put/delete/add/clear）を伴うトランザクション成功時のみ解除する
       if (mode === "readonly") {
         if (this.status === "read_error") {
           this.setStatus("ready");
         }
-      } else if (
-        this.status === "read_error" ||
-        this.status === "write_error" ||
-        this.status === "quota_exceeded"
-      ) {
+      } else if (didWrite) {
+        if (
+          this.status === "read_error" ||
+          this.status === "write_error" ||
+          this.status === "quota_exceeded"
+        ) {
+          this.setStatus("ready");
+        }
+      } else if (this.status === "read_error") {
         this.setStatus("ready");
+      }
+
+      // I-10: 書き込み成功機会に未永続化の storage_evicted フラグを再試行する
+      if (
+        mode !== "readonly" &&
+        didWrite &&
+        this.pendingEvictedFlagPersist &&
+        !this.persistingEvictedFlag
+      ) {
+        await this.retryPendingEvictedFlagPersist();
       }
       return result;
     } catch (err) {
@@ -417,9 +457,10 @@ export class OutboxDb {
     );
     let meta = result.rawMeta;
     if (!meta) {
-      // meta が消失している場合は保存領域の追い出しを検出し、消失状態を meta にも保持する（Q-03）
-      const evicted = this.knownInitializedAt !== null;
+      // meta が消失している場合は保存領域の追い出しを検出し、消失状態を meta にも保持する（Q-03 / I-10）
+      const evicted = this.knownInitializedAt !== null || this.pendingEvictedFlagPersist;
       if (evicted) {
+        this.pendingEvictedFlagPersist = true;
         this.setStatus("storage_evicted");
       }
       meta = await this.ensureMetaInitialized(evicted);
@@ -429,15 +470,23 @@ export class OutboxDb {
       entries.length === 0 &&
       meta.next_enqueue_seq === 1
     ) {
-      // 既知の初期化時刻から作り直されており未達も空なら保存領域消失を検出（Q-03）
+      // 既知の初期化時刻から作り直されており未達も空なら保存領域消失を検出（Q-03 / I-10）
       this.setStatus("storage_evicted");
       this.knownInitializedAt = meta.initialized_at;
       if (!meta.storage_evicted) {
+        this.pendingEvictedFlagPersist = true;
         meta = await this.persistStorageEvictedFlag(meta);
+      } else {
+        this.pendingEvictedFlagPersist = false;
       }
     } else {
       if (meta.storage_evicted) {
+        this.pendingEvictedFlagPersist = false;
         this.setStatus("storage_evicted");
+      } else if (this.pendingEvictedFlagPersist) {
+        // I-10: 消失検出済み・永続化未完了なら読み取り機会でも再試行する
+        this.setStatus("storage_evicted");
+        meta = await this.persistStorageEvictedFlag(meta);
       }
       if (this.knownInitializedAt === null) {
         this.knownInitializedAt = meta.initialized_at;
@@ -453,27 +502,36 @@ export class OutboxDb {
       storage_evicted: evicted,
     };
     let saved = initialized;
-    await this.runTransaction([OUTBOX_STORE_META], "readwrite", async ({ meta }) => {
-      if (!meta) return;
-      const existing = (await idbRequestToPromise(meta.get(OUTBOX_META_KEY))) as
-        | OutboxMetaRecord
-        | undefined;
-      if (!existing) {
-        await idbRequestToPromise(meta.put(initialized));
-        saved = initialized;
-      } else if (evicted && !existing.storage_evicted) {
-        saved = { ...existing, storage_evicted: true };
-        await idbRequestToPromise(meta.put(saved));
-      } else {
-        saved = existing;
+    this.persistingEvictedFlag = true;
+    try {
+      await this.runTransaction([OUTBOX_STORE_META], "readwrite", async ({ meta }) => {
+        if (!meta) return;
+        const existing = (await idbRequestToPromise(meta.get(OUTBOX_META_KEY))) as
+          | OutboxMetaRecord
+          | undefined;
+        if (!existing) {
+          await idbRequestToPromise(meta.put(initialized));
+          saved = initialized;
+        } else if (evicted && !existing.storage_evicted) {
+          saved = { ...existing, storage_evicted: true };
+          await idbRequestToPromise(meta.put(saved));
+        } else {
+          saved = existing;
+        }
+      });
+      if (saved.storage_evicted) {
+        this.pendingEvictedFlagPersist = false;
       }
-    });
+    } finally {
+      this.persistingEvictedFlag = false;
+    }
     this.knownInitializedAt = saved.initialized_at;
     return saved;
   }
 
   private async persistStorageEvictedFlag(current: OutboxMetaRecord): Promise<OutboxMetaRecord> {
     const updated: OutboxMetaRecord = { ...current, storage_evicted: true };
+    this.persistingEvictedFlag = true;
     try {
       await this.runTransaction([OUTBOX_STORE_META], "readwrite", async ({ meta }) => {
         if (!meta) return;
@@ -482,10 +540,38 @@ export class OutboxDb {
           | undefined;
         await idbRequestToPromise(meta.put({ ...(existing ?? current), storage_evicted: true }));
       });
+      this.pendingEvictedFlagPersist = false;
     } catch {
-      // 書き込み失敗時もメモリ上の storage_evicted 状態は維持する
+      // 書き込み失敗時もメモリ上の storage_evicted 状態と再試行フラグを維持する（I-10）
+      this.pendingEvictedFlagPersist = true;
+      this.setStatus("storage_evicted");
+    } finally {
+      this.persistingEvictedFlag = false;
     }
     return updated;
+  }
+
+  private async retryPendingEvictedFlagPersist(): Promise<void> {
+    if (!this.pendingEvictedFlagPersist || this.persistingEvictedFlag) return;
+    this.persistingEvictedFlag = true;
+    try {
+      await this.runTransaction([OUTBOX_STORE_META], "readwrite", async ({ meta }) => {
+        if (!meta) return;
+        const existing = (await idbRequestToPromise(meta.get(OUTBOX_META_KEY))) as
+          | OutboxMetaRecord
+          | undefined;
+        if (!existing) return;
+        if (!existing.storage_evicted) {
+          await idbRequestToPromise(meta.put({ ...existing, storage_evicted: true }));
+        }
+      });
+      this.pendingEvictedFlagPersist = false;
+    } catch {
+      this.pendingEvictedFlagPersist = true;
+      this.setStatus("storage_evicted");
+    } finally {
+      this.persistingEvictedFlag = false;
+    }
   }
 
   /**

@@ -15,7 +15,16 @@ export const DEFAULT_BACKOFF_MAX_MS = 30_000;
 export const DEFAULT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_TOMBSTONE_MAX_ENTRIES = 200;
 
-export type OutboxDeletionReason = "cancelled" | "acked_reconciled";
+export type OutboxDeletionReason = "cancelled" | "acked_reconciled" | "replaced";
+
+export type OutboxReconcileOutcome = "succeeded" | "progressed" | "temp_failure" | "aborted";
+
+export type ConversationSyncStatus = "completed" | "page_limit_incomplete" | "failed" | "aborted";
+
+export interface ConversationSyncResult {
+  readonly status: ConversationSyncStatus;
+  readonly reachedSeq: number;
+}
 
 export interface OutboxDeletionTombstone {
   readonly message_id: string;
