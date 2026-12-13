@@ -313,7 +313,7 @@ describe("T-09 B1 メッセージ受付", () => {
         });
       }
 
-      const response = await post(fixtures, { ...body, job_type: "task_organize" });
+      const response = await post(fixtures, { ...body, job_type: "council_turn" });
       expect(response.status).toBe(400);
       expect(await response.json()).toEqual({ error: "job_type_not_integrated" });
     },

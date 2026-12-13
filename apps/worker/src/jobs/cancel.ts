@@ -101,6 +101,14 @@ export function registerCancelRoutes(
         ),
         db
           .prepare(
+            `UPDATE tasks
+             SET status = 'cancelled', revision = revision + 1, updated_at = ${nextUpdatedAtSql}
+             WHERE linked_job_id = ? AND owner_type = 'ai_member'
+               AND status IN ('todo', 'in_progress') AND (${guard.sql})`,
+          )
+          .bind(nowIso, id, ...guard.binds),
+        db
+          .prepare(
             `UPDATE ai_jobs SET status = 'cancelled', ended_at = ?, updated_at = ${nextUpdatedAtSql}
            WHERE ${predicate}`,
           )

@@ -10,6 +10,7 @@ export const AUDIT_EVENT_TYPES = {
   adminOperation: "admin.operation",
   reconstructionFailed: "history.reconstruction_failed",
   documentRevisionApproved: "document.revision_approved",
+  taskOrganizationApplied: "task.organization_applied",
 } as const;
 
 export type AuditActorType = "user" | "runner" | "worker" | "watchdog";
@@ -77,6 +78,40 @@ export function auditInsertStatementGuarded(
   guard: AuditGuard,
 ): D1PreparedStatement {
   return buildAuditInsert(db, entry, nowIso, guard);
+}
+
+/**
+ * summarySql.sql はアプリケーション内部で構築した信頼済みの SQL 式に限定する。
+ * リクエスト値等の可変データは必ず binds で渡す。
+ */
+export function auditInsertStatementSqlSummary(
+  db: D1Database,
+  entry: Omit<AuditEntry, "summary">,
+  summarySql: { sql: string; binds: readonly unknown[] },
+  nowIso: string,
+): D1PreparedStatement {
+  const id = generateUuidV7({
+    timestampMs: Date.parse(nowIso),
+    randomBytes: crypto.getRandomValues(new Uint8Array(10)),
+  });
+  return db
+    .prepare(
+      `INSERT INTO audit_logs (
+        id, actor_type, actor_id, event_type, target_type, target_id,
+        trace_id, summary_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ${summarySql.sql}, ?)`,
+    )
+    .bind(
+      id,
+      entry.actorType,
+      entry.actorId,
+      entry.eventType,
+      entry.targetType ?? null,
+      entry.targetId ?? null,
+      entry.traceId ?? null,
+      ...summarySql.binds,
+      nowIso,
+    );
 }
 
 export async function recordAudit(
