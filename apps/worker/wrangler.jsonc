@@ -6,6 +6,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "preview_urls": false,
+  "triggers": { "crons": ["* * * * *"] },
   // 10 回 / 60 秒は B7 §10 で本人が確定するまでの仮置き値。
   // namespace_id は環境ごとに分ける（同一 ID だと環境をまたいでカウンタを共有するため）。
   "ratelimits": [
@@ -29,6 +30,7 @@
       "name": "ai-chat-app-worker-staging",
       "workers_dev": true,
       "preview_urls": false,
+      "triggers": { "crons": ["* * * * *"] },
       // 10 回 / 60 秒は B7 §10 で本人が確定するまでの仮置き値。
       "ratelimits": [
         {
@@ -46,6 +48,7 @@
       "name": "ai-chat-app-worker-prod",
       "workers_dev": false,
       "preview_urls": false,
+      "triggers": { "crons": ["* * * * *"] },
       // 10 回 / 60 秒は B7 §10 で本人が確定するまでの仮置き値。
       "ratelimits": [
         {

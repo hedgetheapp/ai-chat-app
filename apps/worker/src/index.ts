@@ -5,6 +5,10 @@ import type { Auth } from "./auth";
 import { createAuth } from "./auth";
 import type { AppEnv, WorkerEnv } from "./env";
 import { registerJobRoutes } from "./jobs/routes";
+import { runLeaseSweep } from "./jobs/sweep";
+import { AUDIT_EVENT_TYPES, recordAuditCounted } from "./observability/audit";
+import { type BudgetTracker, createBudgetTracker } from "./observability/budget";
+import { createDenialAggregator, type DenialAggregator } from "./observability/denial-aggregation";
 import type { UnauthFailureCounter } from "./observability/unauth-failures";
 import { createUnauthFailureCounter } from "./observability/unauth-failures";
 import { registerRunnerHubRoutes } from "./runner-hub";
@@ -26,7 +30,59 @@ type AppOptions = {
   signInCounter?: FixedWindowCounter;
   authFor?: (env: WorkerEnv) => Auth;
   connectionCheckPort?: ConnectionCheckPort;
+  budget?: BudgetTracker;
+  denials?: DenialAggregator;
 };
+
+export function createScheduledHandler({
+  budget,
+  denials,
+}: {
+  budget: BudgetTracker;
+  denials: DenialAggregator;
+}): (event: ScheduledEvent, env: WorkerEnv, ctx: ExecutionContext) => Promise<void> {
+  return async (_event, env, _ctx) => {
+    // Cron の起動自体を sweep 主体のリクエストとして計上する（空振りでも1回）。
+    budget.recordRequest("sweep");
+    try {
+      await runLeaseSweep(env.APP_DB, { budget });
+    } catch (error) {
+      console.error("Lease sweep failed", error);
+    }
+
+    try {
+      const nowIso = new Date().toISOString();
+      // 閉じた窓だけを保存する。保存に失敗したエントリは集約へ戻し、次回に再試行する。
+      for (const entry of denials.drainClosed()) {
+        const saved = await recordAuditCounted(
+          env.APP_DB,
+          {
+            actorType: "user",
+            actorId: entry.actorId,
+            eventType: AUDIT_EVENT_TYPES.deniedAggregated,
+            targetType: entry.targetType,
+            targetId: entry.targetId,
+            summary: {
+              operation: entry.operation,
+              reason: entry.reason,
+              count: entry.count,
+              window_start: entry.windowStart,
+              window_end: entry.windowEnd,
+            },
+          },
+          nowIso,
+          budget,
+        );
+        if (!saved) {
+          denials.restore([entry]);
+          console.error("Aggregated denial audit failed; entry restored", entry.operation);
+        }
+      }
+    } catch (error) {
+      console.error("Denial aggregation flush failed", error);
+    }
+  };
+}
 
 export function createApp({
   now = Date.now,
@@ -34,11 +90,29 @@ export function createApp({
   signInCounter = createFixedWindowCounter(),
   authFor = createAuth,
   connectionCheckPort,
+  budget = createBudgetTracker(now),
+  denials = createDenialAggregator(now),
 }: AppOptions = {}) {
   const worker = new Hono<AppEnv>({
     getPath: (request) => new URL(request.url).pathname,
   });
   const verifyOrigin = requireOrigin(failures);
+
+  worker.use("*", (c, next) => {
+    // 全リクエストを全体件数へちょうど1回計上し、/api/v1/ 配下は主体にも分類する。
+    // 主体対応：Runner の結果確定（complete）→ result_commit、Runner の実行系
+    // （claim/started/heartbeat/fail/cancelled）→ heartbeat_report、UI の読み取り → polling、
+    // UI の書き込み・管理操作 → admin。それ以外（/health、/api/auth/*）は全体のみ。
+    const path = c.req.path;
+    if (path.startsWith("/api/v1/runner/")) {
+      budget.recordRequest(path.endsWith("/complete") ? "result_commit" : "heartbeat_report");
+    } else if (path.startsWith("/api/v1/")) {
+      budget.recordRequest(c.req.raw.method === "GET" ? "polling" : "admin");
+    } else {
+      budget.recordUnclassifiedRequest();
+    }
+    return next();
+  });
 
   worker.use("*", requirePublicHost(failures));
 
@@ -90,7 +164,7 @@ export function createApp({
     await next();
     c.header("Cache-Control", "private, no-store");
   });
-  const verifySingleUser = requireSingleUser(failures, authFor);
+  const verifySingleUser = requireSingleUser(failures, authFor, denials);
   worker.use("/api/v1/*", async (c, next) => {
     if (isRunnerBearerPath(c.req.method, c.req.path)) {
       return next();
@@ -104,14 +178,20 @@ export function createApp({
     return originResult ?? downstream;
   });
   worker.get("/api/v1/me", (c) => c.json({ appUserId: c.get("appUserId") }));
-  registerSettingsRoutes(worker, { now, connectionCheckPort });
+  registerSettingsRoutes(worker, { now, connectionCheckPort, budget });
   registerRunnerHubRoutes(worker);
   registerRunnerStatusRoutes(worker, { now: () => new Date(now()) });
-  registerJobRoutes(worker, { now });
+  registerJobRoutes(worker, { now, budget });
 
-  return worker;
+  return Object.assign(worker, { scheduled: createScheduledHandler({ budget, denials }) });
 }
 
-export const app = createApp();
+const budget = createBudgetTracker();
+const denials = createDenialAggregator();
 
-export default app;
+export const app = createApp({ budget, denials });
+
+export default {
+  fetch: app.fetch,
+  scheduled: app.scheduled,
+};

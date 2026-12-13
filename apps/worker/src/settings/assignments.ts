@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
 import type { AssignmentRow, Connection, Flag, MemberRow, RouteOptions } from "./members";
 import {
   getMember,
@@ -240,7 +241,7 @@ async function changeActive(
 
 export function registerAssignmentRoutes(
   app: Hono<AppEnv>,
-  { now = Date.now }: RouteOptions = {},
+  { now = Date.now, budget }: RouteOptions = {},
 ): void {
   app.get(path, async (c) => {
     const db = c.env.APP_DB;
@@ -326,6 +327,26 @@ export function registerAssignmentRoutes(
         now(),
       ).first<AssignmentRow>();
       if (created) {
+        const actorId = c.get("appUserId");
+        if (actorId) {
+          try {
+            await recordAuditCounted(
+              db,
+              {
+                actorType: "user",
+                actorId,
+                eventType: AUDIT_EVENT_TYPES.adminOperation,
+                targetType: "project_assignment",
+                targetId: created.id,
+                summary: { operation: "assignment.create", result: "ok" },
+              },
+              new Date(now()).toISOString(),
+              budget,
+            );
+          } catch {
+            // 監査記録の失敗で、確定済みの作成を失敗扱いにしない。
+          }
+        }
         return c.json(await assignmentView(created, context), 201);
       }
       row = await findAssignment(db, project.id, member.id);
@@ -353,8 +374,29 @@ export function registerAssignmentRoutes(
 
     const result = await changeActive(db, row, context, 1, now);
     switch (result.kind) {
-      case "success":
+      case "success": {
+        const actorId = c.get("appUserId");
+        if (actorId && result.row.is_active !== row.is_active) {
+          try {
+            await recordAuditCounted(
+              db,
+              {
+                actorType: "user",
+                actorId,
+                eventType: AUDIT_EVENT_TYPES.adminOperation,
+                targetType: "project_assignment",
+                targetId: result.row.id,
+                summary: { operation: "assignment.activate", result: "ok" },
+              },
+              new Date(now()).toISOString(),
+              budget,
+            );
+          } catch {
+            // 監査記録の失敗で、確定済みの再有効化を失敗扱いにしない。
+          }
+        }
         return c.json({ ...(await assignmentView(result.row, context)), reactivated: true });
+      }
       case "blocked":
         return c.json({
           ...(await assignmentView(result.row, context, result.effective)),
@@ -392,6 +434,26 @@ export function registerAssignmentRoutes(
     const assignment = assignments?.results[0] as AssignmentRow | undefined;
     if (!member || !assignment) {
       return invalid("project_id", "project_archived");
+    }
+    const actorId = c.get("appUserId");
+    if (actorId) {
+      try {
+        await recordAuditCounted(
+          db,
+          {
+            actorType: "user",
+            actorId,
+            eventType: AUDIT_EVENT_TYPES.adminOperation,
+            targetType: "project_assignment",
+            targetId: assignment.id,
+            summary: { operation: "assignment.create", result: "ok" },
+          },
+          prepared.timestamp,
+          budget,
+        );
+      } catch {
+        // 監査記録の失敗で、確定済みの作成を失敗扱いにしない。
+      }
     }
     return c.json(
       await assignmentView(assignment, {
@@ -433,6 +495,33 @@ export function registerAssignmentRoutes(
       [row.project_id, row.id, row.updated_at, member.id, member.updated_at],
     )?.first<AssignmentRow>();
     if (updated) {
+      const actorId = c.get("appUserId");
+      const changedFields = (Object.keys(patch) as (keyof typeof patch)[]).filter(
+        (field) => patch[field] !== undefined && row[field] !== updated[field],
+      );
+      if (actorId && changedFields.length > 0) {
+        try {
+          await recordAuditCounted(
+            db,
+            {
+              actorType: "user",
+              actorId,
+              eventType: AUDIT_EVENT_TYPES.adminOperation,
+              targetType: "project_assignment",
+              targetId: updated.id,
+              summary: {
+                operation: "assignment.update",
+                result: "ok",
+                changed_fields: changedFields,
+              },
+            },
+            new Date(now()).toISOString(),
+            budget,
+          );
+        } catch {
+          // 監査記録の失敗で、確定済みの更新を失敗扱いにしない。
+        }
+      }
       return c.json(await assignmentView(updated, context));
     }
     const latest = await getAssignment(db, row.project_id, row.id);
@@ -470,8 +559,36 @@ export function registerAssignmentRoutes(
     const context = { project, member, connection };
     const result = await changeActive(db, row, context, transition.target, now);
     switch (result.kind) {
-      case "success":
+      case "success": {
+        const actorId = c.get("appUserId");
+        if (actorId && result.row.is_active !== row.is_active) {
+          try {
+            await recordAuditCounted(
+              db,
+              {
+                actorType: "user",
+                actorId,
+                eventType: AUDIT_EVENT_TYPES.adminOperation,
+                targetType: "project_assignment",
+                targetId: result.row.id,
+                summary:
+                  result.row.is_active === 1
+                    ? { operation: "assignment.activate", result: "ok" }
+                    : {
+                        operation: "assignment.update",
+                        result: "ok",
+                        changed_fields: ["is_active"],
+                      },
+              },
+              new Date(now()).toISOString(),
+              budget,
+            );
+          } catch {
+            // 監査記録の失敗で、確定済みの状態変更を失敗扱いにしない。
+          }
+        }
         return c.json(assignmentState(result.row));
+      }
       case "blocked":
         return c.json({
           ...(await assignmentView(result.row, context, result.effective)),
@@ -499,7 +616,12 @@ export function registerAssignmentRoutes(
     }
 
     // 更新と対象集合の照合を同じ文で行い、同時に追加・解除された配属を検出する。
-    const [updated, active] = await db.batch<{ id: string }>([
+    const [previous, updated, active] = await db.batch<{ id: string; sort_order?: number }>([
+      db
+        .prepare(
+          "SELECT id, sort_order FROM project_members WHERE project_id = ? AND is_active = 1",
+        )
+        .bind(projectId),
       db
         .prepare(
           `WITH requested AS (SELECT value AS id, key AS position FROM json_each(?))
@@ -528,6 +650,31 @@ export function registerAssignmentRoutes(
     ]);
     if (updated?.results.length !== order.length || active?.results.length !== order.length) {
       return invalid("order", "expected_all_active_assignment_ids");
+    }
+    const actorId = c.get("appUserId");
+    if (actorId && previous) {
+      const previousPositions = new Map(
+        previous.results.map(({ id, sort_order }) => [id, sort_order]),
+      );
+      if (order.some((id, position) => previousPositions.get(id) !== position)) {
+        try {
+          await recordAuditCounted(
+            db,
+            {
+              actorType: "user",
+              actorId,
+              eventType: AUDIT_EVENT_TYPES.adminOperation,
+              targetType: "project",
+              targetId: projectId,
+              summary: { operation: "assignment.reorder", result: "ok", count: order.length },
+            },
+            new Date(now()).toISOString(),
+            budget,
+          );
+        } catch {
+          // 監査記録の失敗で、確定済みの並び替えを失敗扱いにしない。
+        }
+      }
     }
     return c.json({ order });
   });

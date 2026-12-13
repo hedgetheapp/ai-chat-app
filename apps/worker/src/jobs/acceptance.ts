@@ -1,6 +1,7 @@
 import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import type { BudgetTracker } from "../observability/budget";
 import { notifyJobQueued } from "../runner-hub";
 import type { AssignmentRow, RouteOptions as SettingsRouteOptions } from "../settings/members";
 import {
@@ -19,6 +20,7 @@ import { nextUpdatedAtSql } from "./shared";
 
 export type RouteOptions = SettingsRouteOptions & {
   newId?: (timestampMs: number) => string;
+  budget?: BudgetTracker;
 };
 
 type SavedOperation = {
