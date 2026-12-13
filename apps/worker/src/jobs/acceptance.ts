@@ -1,6 +1,7 @@
 import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import { notifyJobQueued } from "../runner-hub";
 import type { AssignmentRow, RouteOptions as SettingsRouteOptions } from "../settings/members";
 import {
   asInput,
@@ -279,8 +280,9 @@ export function registerAcceptanceRoutes(
     const jobId = newId(timestampMs);
     const { retry_policy, max_attempts } = handler.defaults;
 
+    let insertedOperation: boolean;
     try {
-      await db.batch([
+      const results = await db.batch([
         db
           .prepare(
             `UPDATE conversations
@@ -357,6 +359,7 @@ export function registerAcceptanceRoutes(
           )
           .bind(appUserId, fingerprint, jobId, nowIso, messageId, ...guard.binds),
       ]);
+      insertedOperation = results.at(-1)?.meta.changes === 1;
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         const winner = await getOperation(db, appUserId, messageId);
@@ -368,7 +371,16 @@ export function registerAcceptanceRoutes(
     }
 
     const saved = await getOperation(db, appUserId, messageId);
-    if (saved) return replayOperation(saved, fingerprint);
+    if (saved) {
+      if (insertedOperation) {
+        await notifyJobQueued(c.env, {
+          job_id: jobId,
+          provider_id: member.provider_id,
+          queued_at: nowIso,
+        });
+      }
+      return replayOperation(saved, fingerprint);
+    }
 
     const rechecked = await checkAcceptance(db, conversationId, memberId);
     if (rechecked instanceof Response) return rechecked;

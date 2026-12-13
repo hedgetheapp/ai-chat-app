@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import { notifyJobCancel } from "../runner-hub";
 import { newId, type RouteOptions } from "../settings/members";
 import { arrivalRecordStatement, getJob, nextUpdatedAtSql } from "./shared";
 
@@ -41,8 +42,10 @@ export function registerCancelRoutes(
           )
           .bind(nowIso, id, job.lease_token, job.attempt_generation)
           .run();
-        // DO への取消通知は T-33 で追加する。
-        if (meta.changes === 1) return c.json({ status, cancel_requested: true });
+        if (meta.changes === 1) {
+          await notifyJobCancel(c.env, { job_id: id });
+          return c.json({ status, cancel_requested: true });
+        }
         continue;
       }
 

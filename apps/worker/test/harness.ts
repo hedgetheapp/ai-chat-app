@@ -15,6 +15,7 @@ export type Harness = {
   authDb: D1Database;
   appDb: D1Database;
   env: WorkerEnv;
+  runnerHub?: DurableObjectNamespace;
   dispose: () => Promise<void>;
 };
 
@@ -37,7 +38,10 @@ async function applyMigrations(db: D1Database, directory: URL): Promise<void> {
   }
 }
 
-export async function createHarness(options?: { signInLimit?: number }): Promise<Harness> {
+export async function createHarness(options?: {
+  signInLimit?: number;
+  runnerHub?: { maxConnectionMs?: number };
+}): Promise<Harness> {
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL("./worker-entry.ts", import.meta.url))],
     bundle: true,
@@ -72,11 +76,13 @@ export async function createHarness(options?: { signInLimit?: number }): Promise
     throw new Error("esbuild did not produce a Worker bundle");
   }
 
+  const maxConnectionMs = options?.runnerHub?.maxConnectionMs;
   const bindings = {
     PUBLIC_ORIGIN,
     BETTER_AUTH_SECRET,
     RUNNER_AUTH_TOKEN,
     RUNNER_AUTH_TOKEN_NEXT,
+    ...(maxConnectionMs === undefined ? {} : { RUNNER_WS_MAX_CONNECTION_MS: maxConnectionMs }),
   };
   const mf = new Miniflare({
     modules: true,
@@ -86,6 +92,9 @@ export async function createHarness(options?: { signInLimit?: number }): Promise
     compatibilityFlags: ["nodejs_compat"],
     d1Databases: { AUTH_DB: "auth-test", APP_DB: "app-test" },
     bindings,
+    ...(options?.runnerHub
+      ? { durableObjects: { RUNNER_HUB: { className: "RunnerHub", useSQLite: true } } }
+      : {}),
     ratelimits: {
       SIGNIN_RATE_LIMITER: {
         namespace_id: "1001",
@@ -95,12 +104,14 @@ export async function createHarness(options?: { signInLimit?: number }): Promise
   });
 
   try {
-    const [authBinding, appBinding] = await Promise.all([
+    const [authBinding, appBinding, hubBinding] = await Promise.all([
       mf.getD1Database("AUTH_DB"),
       mf.getD1Database("APP_DB"),
+      options?.runnerHub ? mf.getDurableObjectNamespace("RUNNER_HUB") : undefined,
     ]);
     const authDb = authBinding as D1Database;
     const appDb = appBinding as D1Database;
+    const runnerHub = hubBinding as unknown as DurableObjectNamespace | undefined;
 
     await applyMigrations(authDb, new URL("../../../migrations/auth/", import.meta.url));
     await applyMigrations(appDb, new URL("../../../migrations/app/", import.meta.url));
@@ -109,7 +120,13 @@ export async function createHarness(options?: { signInLimit?: number }): Promise
       dispatchFetch: (url, init) => mf.dispatchFetch(url, init),
       authDb,
       appDb,
-      env: { ...bindings, AUTH_DB: authDb, APP_DB: appDb },
+      env: {
+        ...bindings,
+        AUTH_DB: authDb,
+        APP_DB: appDb,
+        ...(runnerHub ? { RUNNER_HUB: runnerHub } : {}),
+      },
+      ...(runnerHub ? { runnerHub } : {}),
       dispose: () => mf.dispose(),
     };
   } catch (error) {
