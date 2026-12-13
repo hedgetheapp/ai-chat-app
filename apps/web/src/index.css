@@ -1,0 +1,216 @@
+@import "@fontsource/noto-sans-jp/400.css";
+@import "@fontsource/noto-sans-jp/500.css";
+@import "@fontsource/noto-sans-jp/600.css";
+@import "tailwindcss";
+
+@theme {
+  /* ==========================================================================
+   * DESIGN.md §1 カラー
+   * ========================================================================== */
+
+  /* 共通色 */
+  --color-background: #f1f5f9;
+  --color-surface: #ffffff;
+  --color-border: #e2e8f0;
+  --color-border-strong: #cbd5e1;
+  --color-foreground: #0f172a;
+  --color-muted-foreground: #475569;
+  --color-accent: #4338ca;
+  --color-accent-hover: #3730a3;
+  --color-accent-foreground: #ffffff;
+  --color-ring: #4338ca;
+
+  /* 状態バッジ */
+  --color-state-idle-foreground: #334155;
+  --color-state-idle-background: #f1f5f9;
+  --color-state-working-foreground: #3730a3;
+  --color-state-working-background: #eef2ff;
+  --color-state-awaiting-foreground: #92400e;
+  --color-state-awaiting-background: #fffbeb;
+  --color-state-failed-foreground: #991b1b;
+  --color-state-failed-background: #fef2f2;
+  --color-state-complete-foreground: #065f46;
+  --color-state-complete-background: #ecfdf5;
+
+  /* 稼働インジケータ */
+  --color-presence-connected: #059669;
+  --color-presence-stale: #b45309;
+  --color-presence-unavailable: #475569;
+
+  /* shadcn/ui セマンティック変数（DESIGN.md §1 役割対応） */
+  --color-primary: #4338ca;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #f1f5f9;
+  --color-secondary-foreground: #0f172a;
+  --color-muted: #f1f5f9;
+  --color-card: #ffffff;
+  --color-card-foreground: #0f172a;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #0f172a;
+  --color-input: #cbd5e1;
+
+  /* ==========================================================================
+   * DESIGN.md §2 タイポグラフィ
+   * ========================================================================== */
+  --font-sans: "Noto Sans JP", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --text-xs: 0.6875rem;
+  --text-xs--line-height: 1.4;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.5;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.4;
+
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  /* ==========================================================================
+   * DESIGN.md §3 余白・レイアウト寸法
+   * ========================================================================== */
+  --spacing: 0.25rem;
+  --density-frame-padding: calc(var(--spacing) * 4);
+  --container-conversation: 48.75rem;
+  --size-sidebar: 15rem;
+  --size-header: 3rem;
+  --size-bottomnav: 3.5rem;
+  --pane-conversation-min: 340px;
+  --pane-board-min: 588px;
+  --layout-panes-min-content: 929px;
+
+  /* ==========================================================================
+   * DESIGN.md §4 角丸
+   * ========================================================================== */
+  --radius-sm: 0.25rem;
+  --radius-md: 0.375rem;
+  --radius-lg: 0.5rem;
+  --radius-full: 9999px;
+
+  /* ==========================================================================
+   * DESIGN.md §5 モーション
+   * ========================================================================== */
+  --duration-standard: 200ms;
+  --duration-short: 140ms;
+  --ease-ui: cubic-bezier(0.2, 0, 0, 1);
+
+  /* ==========================================================================
+   * DESIGN.md §6 情報密度（A3）
+   * ========================================================================== */
+  --density-message-leading: 1.625;
+  --density-message-gap: calc(var(--spacing) * 5);
+
+  /* ==========================================================================
+   * DESIGN.md §7 その他のグローバルトークン
+   * ========================================================================== */
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+  --size-touch-target-min: 44px;
+
+  /* ==========================================================================
+   * DESIGN.md §9 ボード・ジョブ詳細のトークン
+   * ========================================================================== */
+  --board-column-width: 272px;
+  --board-column-gap: 12px;
+  --board-card-padding: 12px;
+  --board-card-gap: 8px;
+  --board-group-gap: 16px;
+  --board-group-heading-gap: 8px;
+  --job-detail-width: 440px;
+  --job-detail-padding: 16px;
+  --board-exp-gauge-height: 4px;
+
+  /* ==========================================================================
+   * DESIGN.md §10 タスク一覧・整理承認のトークン
+   * ========================================================================== */
+  --task-row-min-height: 56px;
+  --task-row-padding-block: 8px;
+  --task-row-padding-inline: 12px;
+  --task-row-gap: 8px;
+  --task-handle-size: 44px;
+  --task-move-button-size: 44px;
+  --task-date-control-min-height: 44px;
+  --task-date-nav-gap: 8px;
+  --task-proposal-max-width: 640px;
+  --task-proposal-padding: 16px;
+  --task-proposal-item-gap: 8px;
+
+  /* ==========================================================================
+   * DESIGN.md §11 ドキュメントのトークン
+   * ========================================================================== */
+  --doc-content-max-width: 45rem;
+  --doc-list-row-padding-block: 12px;
+  --doc-list-row-padding-inline: 16px;
+  --doc-list-row-gap: 8px;
+  --doc-meta-gap: 12px;
+  --doc-editor-min-height: 320px;
+  --doc-diff-line-padding-inline: 12px;
+  --doc-diff-gutter-width: 28px;
+  --doc-link-dialog-max-width: 560px;
+
+  /* ==========================================================================
+   * DESIGN.md §12 設定系・メンバーアイコンのトークン
+   * ========================================================================== */
+  --settings-auth-max-width: 25rem;
+  --settings-content-max-width: 48rem;
+  --settings-form-max-width: 37.5rem;
+  --settings-row-padding-block: 12px;
+  --settings-row-padding-inline: 16px;
+  --settings-dialog-max-width: 560px;
+  --member-icon-size-sm: 24px;
+  --member-icon-size-md: 32px;
+  --member-icon-gap: 8px;
+
+  /* ==========================================================================
+   * DESIGN.md §13 ウィンドウ／編集面のトークン
+   * ========================================================================== */
+  --window-floating-width-default: clamp(420px, 38vw, 680px);
+  --window-floating-min-width: 360px;
+  --window-floating-min-height: 280px;
+  --window-titlebar-height: 44px;
+  --window-minimized-width: 320px;
+  --window-minimized-height: 46px;
+  --window-viewport-margin: 12px;
+  --editor-toolbar-height: 44px;
+  --outbox-content-max-width: 48rem;
+  --outbox-row-padding-block: 12px;
+  --outbox-row-padding-inline: 16px;
+  --outbox-row-gap: 8px;
+  --banner-padding-block: 10px;
+  --banner-padding-inline: 16px;
+  --reply-list-row-padding-block: 12px;
+  --reply-list-row-padding-inline: 16px;
+}
+
+/* DESIGN.md §6 密度トークンの既定値（共通フレームのルート要素で上書き可能） */
+:root {
+  --density-message-leading: 1.625;
+  --density-message-gap: calc(var(--spacing) * 5);
+  --density-frame-padding: calc(var(--spacing) * 4);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+  }
+
+  :focus-visible {
+    outline: var(--focus-ring-width) solid var(--color-ring);
+    outline-offset: var(--focus-ring-offset);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+    scroll-behavior: auto;
+  }
+}
