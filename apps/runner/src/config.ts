@@ -38,6 +38,7 @@ export type RunnerConfig = {
   musegadgetBin?: string;
   musegadgetStateDir?: string;
   musegadgetSocketPath?: string;
+  musegadgetExpectedNodeId?: string;
   adapterTimeoutMs?: number;
   proxyEnv?: ProxyEnvConfig;
 };
@@ -51,6 +52,7 @@ export type ResolvedAdapterConfig = {
   musegadgetBin: string;
   musegadgetStateDir?: string;
   musegadgetSocketPath?: string;
+  musegadgetExpectedNodeId?: string;
   adapterTimeoutMs: number;
   proxyEnv: ProxyEnvConfig;
 };
@@ -89,6 +91,7 @@ export function resolveAdapterConfig(config: RunnerConfig): ResolvedAdapterConfi
   }
   const rawMuseStateDir = config.musegadgetStateDir?.trim();
   const rawMuseSocketPath = config.musegadgetSocketPath?.trim();
+  const rawMuseExpectedNodeId = config.musegadgetExpectedNodeId?.trim();
   return {
     providerHomesRoot: resolve(
       config.providerHomesRoot?.trim() || join(config.stateDir, "provider-homes"),
@@ -100,6 +103,7 @@ export function resolveAdapterConfig(config: RunnerConfig): ResolvedAdapterConfi
     musegadgetBin: resolve(config.musegadgetBin?.trim() || defaultMusegadgetBin()),
     ...(rawMuseStateDir ? { musegadgetStateDir: resolve(rawMuseStateDir) } : {}),
     ...(rawMuseSocketPath ? { musegadgetSocketPath: resolve(rawMuseSocketPath) } : {}),
+    ...(rawMuseExpectedNodeId ? { musegadgetExpectedNodeId: rawMuseExpectedNodeId } : {}),
     adapterTimeoutMs,
     proxyEnv: extractProxyEnv(config.proxyEnv),
   };
@@ -168,6 +172,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
       : {}),
     ...(env.RUNNER_MUSEGADGET_SOCKET_PATH?.trim()
       ? { musegadgetSocketPath: env.RUNNER_MUSEGADGET_SOCKET_PATH.trim() }
+      : {}),
+    ...(env.RUNNER_MUSEGADGET_EXPECTED_NODE_ID?.trim()
+      ? { musegadgetExpectedNodeId: env.RUNNER_MUSEGADGET_EXPECTED_NODE_ID.trim() }
       : {}),
     adapterTimeoutMs,
     proxyEnv: extractProxyEnv(env),

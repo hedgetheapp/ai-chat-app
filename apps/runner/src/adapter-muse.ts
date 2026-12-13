@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { resolve as resolvePath } from "node:path";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { basename, dirname, resolve as resolvePath } from "node:path";
 import type { ExecutionHandle, ExecutionOutcome, ProviderAdapter } from "./adapter";
 import {
   buildChildEnv,
@@ -20,6 +21,7 @@ import {
   serializeStructuredHistory,
   utf8ByteLength,
 } from "./adapter-runtime";
+import { processGroupHasLiveMembers } from "./state-files";
 import type { SessionOutcome } from "./worker-api";
 
 /**
@@ -33,11 +35,15 @@ export const MUSE_PRODUCTION_SOCKET_PATH = "/run/musegadget/musegadget.sock";
 export const MUSE_MAX_PAYLOAD_BYTES = 32_768;
 export const MUSE_MAX_WAIT_SECONDS = 600;
 export const MUSE_SOCKET_TIMEOUT_MARGIN_MS = 30_000;
+export const MUSE_EXECUTION_TIMEOUT_BUFFER_MS = 5_000;
+export const MUSE_MIN_BUDGET_MS =
+  MUSE_SOCKET_TIMEOUT_MARGIN_MS + MUSE_EXECUTION_TIMEOUT_BUFFER_MS + 1_000;
 export const MUSE_RESPONSE_RECOVERY_LIMIT_BYTES = 65_536;
 
 const MUSE_INFO_TIMEOUT_MS = 10_000;
-const MUSE_EXECUTION_TIMEOUT_BUFFER_MS = 5_000;
-const MAX_STDERR_CLASSIFY_BYTES = 4_096;
+const DEFAULT_TIMEOUT_KILL_GRACE_MS = 5_000;
+const MAX_STDERR_CLASSIFY_CHARS = 4_096;
+const MAX_SYMLINK_HOPS = 40;
 
 export type MuseGadgetAdapterOptions = {
   /** musegadget 実行ファイルの絶対パス（MUSEGADGET_BIN または既定パス）。 */
@@ -52,6 +58,8 @@ export type MuseGadgetAdapterOptions = {
   dedicatedStateDir?: string;
   /** 専用デーモンのソケットパス（RUNNER_MUSEGADGET_SOCKET_PATH）。未設定なら起動しない。 */
   dedicatedSocketPath?: string;
+  /** 専用デーモンの期待 node ID（RUNNER_MUSEGADGET_EXPECTED_NODE_ID）。未設定・不一致は準備失敗。 */
+  expectedNodeId?: string;
   /** 子プロセス用の固定 PATH。 */
   childPath?: string;
   /** 子プロセス用の固定ロケール。 */
@@ -67,8 +75,10 @@ export type MuseGadgetAdapterOptions = {
   };
   /** B5/B6 の選定済み資料を受け取る拡張口（既定で空）。 */
   documents?: readonly SelectedDocument[];
-  /** アダプタ側実行タイムアウトの上書き（テスト用。既定は wait + 30s より長い値）。 */
+  /** アダプタ側実行タイムアウトの上書き（テスト用。既定は総予算から逆算した値）。 */
   executionTimeoutMs?: number;
+  /** 内部タイムアウト時の SIGTERM から SIGKILL までの猶予（ms、既定 5,000）。 */
+  timeoutKillGraceMs?: number;
 };
 
 export type ParsedMuseInfo = {
@@ -108,16 +118,111 @@ export function parseMuseInfoOutput(stdout: string): ParsedMuseInfo | null {
   return { nodeId, paired: true };
 }
 
-function isProductionMusePath(stateDir: string, socketPath: string): boolean {
+export type MuseTimeBudget = {
+  waitSeconds: number;
+  executionTimeoutMs: number;
+};
+
+/**
+ * 締切までの残り時間から `--wait` 秒数と実行タイムアウトを逆算する。
+ * ソケット余裕（30 秒）＋アダプタ余裕（5 秒）を予算の内側に含め、
+ * `--wait` が 1 秒未満になる場合は null（準備失敗）を返す。
+ */
+export function computeMuseTimeBudget(remainingMs: number): MuseTimeBudget | null {
+  const marginMs = MUSE_SOCKET_TIMEOUT_MARGIN_MS + MUSE_EXECUTION_TIMEOUT_BUFFER_MS;
+  const waitBudgetMs = remainingMs - marginMs;
+  const waitSeconds = Math.min(MUSE_MAX_WAIT_SECONDS, Math.floor(waitBudgetMs / 1_000));
+  if (waitSeconds < 1) {
+    return null;
+  }
+  const executionTimeoutMs = Math.min(remainingMs, waitSeconds * 1_000 + marginMs);
+  return {
+    waitSeconds,
+    executionTimeoutMs,
+  };
+}
+
+/**
+ * パスの実体（realpath）を解決する。
+ * 末尾がまだ存在しない場合は最も近い既存の祖先で実体を解決し、途中のシンボリックリンクも辿る。
+ * 権限不足・循環リンク等で実体を確認できない場合は null を返す（安全側フォールバック用）。
+ */
+export function resolveCanonicalPath(targetPath: string): string | null {
+  let current = resolvePath(targetPath);
+  const tail: string[] = [];
+  let hops = 0;
+
+  while (hops <= MAX_SYMLINK_HOPS) {
+    try {
+      const real = realpathSync(current);
+      return tail.length === 0 ? real : resolvePath(real, ...tail.slice().reverse());
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return null;
+      }
+      // 存在しない本番パスを指すシンボリックリンクも直接辿って実体先を比較する。
+      try {
+        const stat = lstatSync(current);
+        if (stat.isSymbolicLink()) {
+          const linkTarget = readlinkSync(current);
+          const parent = dirname(current);
+          let resolvedParent = parent;
+          try {
+            resolvedParent = realpathSync(parent);
+          } catch {
+            // 親が未解決のままでも相対リンク解決に使う
+          }
+          current = resolvePath(resolvedParent, linkTarget);
+          hops += 1;
+          continue;
+        }
+      } catch (lstatError) {
+        const lstatCode = (lstatError as NodeJS.ErrnoException).code;
+        if (lstatCode !== "ENOENT" && lstatCode !== "ENOTDIR") {
+          return null;
+        }
+      }
+
+      const parent = dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+
+  return null;
+}
+
+function isProductionOrUnresolvableMusePath(stateDir: string, socketPath: string): boolean {
   const trimmedState = stateDir.trim();
   const trimmedSocket = socketPath.trim();
   const resolvedState = resolvePath(trimmedState);
   const resolvedSocket = resolvePath(trimmedSocket);
+  const canonicalState = resolveCanonicalPath(trimmedState);
+  const canonicalSocket = resolveCanonicalPath(trimmedSocket);
+  if (canonicalState === null || canonicalSocket === null) {
+    return true;
+  }
+
+  const prodStateCandidates = new Set<string>([resolvePath(MUSE_PRODUCTION_STATE_DIR)]);
+  const canonicalProdState = resolveCanonicalPath(MUSE_PRODUCTION_STATE_DIR);
+  if (canonicalProdState !== null) {
+    prodStateCandidates.add(canonicalProdState);
+  }
+  const prodSocketCandidates = new Set<string>([resolvePath(MUSE_PRODUCTION_SOCKET_PATH)]);
+  const canonicalProdSocket = resolveCanonicalPath(MUSE_PRODUCTION_SOCKET_PATH);
+  if (canonicalProdSocket !== null) {
+    prodSocketCandidates.add(canonicalProdSocket);
+  }
+
   return (
-    trimmedState === MUSE_PRODUCTION_STATE_DIR ||
-    resolvedState === MUSE_PRODUCTION_STATE_DIR ||
-    trimmedSocket === MUSE_PRODUCTION_SOCKET_PATH ||
-    resolvedSocket === MUSE_PRODUCTION_SOCKET_PATH
+    prodStateCandidates.has(resolvedState) ||
+    prodStateCandidates.has(canonicalState) ||
+    prodSocketCandidates.has(resolvedSocket) ||
+    prodSocketCandidates.has(canonicalSocket)
   );
 }
 
@@ -174,7 +279,7 @@ function classifyMuseExit1Stderr(stderrSample: string): MuseExit1Classification 
     reason: "non_zero_exit",
     sideEffect: "unknown",
     sessionDirty: true,
-    outcomeUnknown: false,
+    outcomeUnknown: true,
   };
 }
 
@@ -193,16 +298,23 @@ export class MuseGadgetAdapter implements ProviderAdapter {
       return immediateFailureHandle(extracted.outcome);
     }
 
-    // 2. 専用デーモン設定の検証（未設定および既定の本番パスへのフォールバックを二重に拒否）
+    // 2. 専用デーモン設定の検証（未設定・本番実体パス・期待 node ID 未設定を拒否）
     const dedicatedStateDir = this.options.dedicatedStateDir?.trim() ?? "";
     const dedicatedSocketPath = this.options.dedicatedSocketPath?.trim() ?? "";
     if (
       !dedicatedStateDir ||
       !dedicatedSocketPath ||
-      isProductionMusePath(dedicatedStateDir, dedicatedSocketPath)
+      isProductionOrUnresolvableMusePath(dedicatedStateDir, dedicatedSocketPath)
     ) {
       return immediateFailureHandle(buildPreparationFailure("dedicated_daemon_not_configured"));
     }
+
+    const expectedNodeId = this.options.expectedNodeId?.trim() ?? "";
+    if (!expectedNodeId) {
+      return immediateFailureHandle(buildPreparationFailure("dedicated_daemon_identity_mismatch"));
+    }
+
+    const deadlineMs = Date.now() + this.options.timeoutMs;
 
     // 3. 実行ファイルの解決確認（未起動・未送信の準備失敗）
     if (!this.options.binaryPath.trim() || !isExecutableFile(this.options.binaryPath)) {
@@ -286,12 +398,17 @@ export class MuseGadgetAdapter implements ProviderAdapter {
         extras: museEnvExtras,
       });
 
-      // 5. 送信前の専用デーモン同一性確認（`musegadget info` で node id と paired: yes を確認）
+      // 5. 送信前の時間予算確認および専用デーモン同一性確認（`musegadget info` で node id と paired: yes を確認）
+      if (computeMuseTimeBudget(deadlineMs - Date.now()) === null) {
+        workspace.cleanupSync();
+        return immediateFailureHandle(buildPreparationFailure("insufficient_time_budget"));
+      }
+
       const infoResult = spawnSync(this.options.binaryPath, ["info"], {
         cwd: workspace.trialCwd,
         env,
         encoding: "utf8",
-        timeout: Math.min(MUSE_INFO_TIMEOUT_MS, this.options.timeoutMs),
+        timeout: Math.min(MUSE_INFO_TIMEOUT_MS, Math.max(1, deadlineMs - Date.now())),
         stdio: ["ignore", "pipe", "pipe"],
       });
 
@@ -305,12 +422,23 @@ export class MuseGadgetAdapter implements ProviderAdapter {
         return immediateFailureHandle(buildPreparationFailure("dedicated_daemon_not_ready"));
       }
 
-      // 6. 継続セッション再利用は無効化し、毎回新規 UUID を発行して stdin `-` で送信する。
+      if (parsedInfo.nodeId !== expectedNodeId) {
+        workspace.cleanupSync();
+        return immediateFailureHandle(
+          buildPreparationFailure("dedicated_daemon_identity_mismatch"),
+        );
+      }
+
+      // 6. 締切から info の実所要時間を差し引いた残り予算で --wait と実行タイムアウトを逆算する。
+      const timeBudget = computeMuseTimeBudget(deadlineMs - Date.now());
+      if (!timeBudget) {
+        workspace.cleanupSync();
+        return immediateFailureHandle(buildPreparationFailure("insufficient_time_budget"));
+      }
+
+      // 7. 継続セッション再利用は無効化し、毎回新規 UUID を発行して stdin `-` で送信する。
       const sessionId = randomUUID();
-      const waitSeconds = Math.max(
-        1,
-        Math.min(MUSE_MAX_WAIT_SECONDS, Math.floor(this.options.timeoutMs / 1_000)),
-      );
+      const waitSeconds = timeBudget.waitSeconds;
       const args: string[] = [
         "send-user-msg",
         "--session-id",
@@ -346,8 +474,8 @@ export class MuseGadgetAdapter implements ProviderAdapter {
       let stderrSample = "";
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => {
-        if (stderrSample.length < MAX_STDERR_CLASSIFY_BYTES) {
-          stderrSample += chunk.slice(0, MAX_STDERR_CLASSIFY_BYTES - stderrSample.length);
+        if (stderrSample.length < MAX_STDERR_CLASSIFY_CHARS) {
+          stderrSample += chunk.slice(0, MAX_STDERR_CLASSIFY_CHARS - stderrSample.length);
         }
       });
 
@@ -358,27 +486,38 @@ export class MuseGadgetAdapter implements ProviderAdapter {
         return text.length > 0 ? text : null;
       };
 
-      // CLI ソケットタイムアウト（wait + 30 秒）より長い実行タイムアウトを設定する。
-      const executionTimeoutMs =
-        this.options.executionTimeoutMs ??
-        Math.max(
-          this.options.timeoutMs,
-          waitSeconds * 1_000 + MUSE_SOCKET_TIMEOUT_MARGIN_MS + MUSE_EXECUTION_TIMEOUT_BUFFER_MS,
-        );
+      const executionTimeoutMs = this.options.executionTimeoutMs ?? timeBudget.executionTimeoutMs;
+      const killGraceMs = this.options.timeoutKillGraceMs ?? DEFAULT_TIMEOUT_KILL_GRACE_MS;
+
+      const sendSignal = (signal: NodeJS.Signals): void => {
+        if (child.pid === undefined) return;
+        try {
+          process.kill(-child.pid, signal);
+        } catch {
+          try {
+            process.kill(child.pid, signal);
+          } catch {
+            // ignore
+          }
+        }
+      };
 
       let timedOut = false;
+      let killTimer: NodeJS.Timeout | undefined;
       const timeoutTimer = setTimeout(() => {
         timedOut = true;
         if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-          try {
-            process.kill(-child.pid, "SIGTERM");
-          } catch {
-            try {
-              process.kill(child.pid, "SIGTERM");
-            } catch {
-              // ignore
+          sendSignal("SIGTERM");
+          killTimer = setTimeout(() => {
+            if (
+              child.pid !== undefined &&
+              ((child.exitCode === null && child.signalCode === null) ||
+                processGroupHasLiveMembers(child.pid))
+            ) {
+              sendSignal("SIGKILL");
             }
-          }
+          }, killGraceMs);
+          killTimer.unref();
         }
       }, executionTimeoutMs);
       timeoutTimer.unref();
@@ -389,6 +528,10 @@ export class MuseGadgetAdapter implements ProviderAdapter {
           if (settled) return;
           settled = true;
           clearTimeout(timeoutTimer);
+          if (killTimer !== undefined) {
+            clearTimeout(killTimer);
+            killTimer = undefined;
+          }
           resolve(outcome);
         };
 

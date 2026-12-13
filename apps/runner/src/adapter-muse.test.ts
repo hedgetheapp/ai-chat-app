@@ -1,14 +1,17 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  computeMuseTimeBudget,
+  MUSE_EXECUTION_TIMEOUT_BUFFER_MS,
   MUSE_MAX_PAYLOAD_BYTES,
   MUSE_MAX_WAIT_SECONDS,
   MUSE_PRODUCTION_SOCKET_PATH,
   MUSE_PRODUCTION_STATE_DIR,
   MUSE_RESPONSE_RECOVERY_LIMIT_BYTES,
+  MUSE_SOCKET_TIMEOUT_MARGIN_MS,
   MuseGadgetAdapter,
   parseMuseInfoOutput,
 } from "./adapter-muse";
@@ -158,6 +161,11 @@ describe("MuseGadgetAdapter", () => {
 
     try {
       const binPath = await createStubMuse(root, captureLogPath);
+      const aliasProdState = join(root, "alias-prod-state");
+      const aliasProdSocket = join(root, "alias-prod-sock");
+      await symlink(MUSE_PRODUCTION_STATE_DIR, aliasProdState);
+      await symlink(MUSE_PRODUCTION_SOCKET_PATH, aliasProdSocket);
+
       const invalidConfigs = [
         { stateDir: undefined, socketPath: undefined },
         { stateDir: join(root, "dedicated-state"), socketPath: undefined },
@@ -165,6 +173,8 @@ describe("MuseGadgetAdapter", () => {
         { stateDir: MUSE_PRODUCTION_STATE_DIR, socketPath: join(root, "dedicated.sock") },
         { stateDir: `${MUSE_PRODUCTION_STATE_DIR}/`, socketPath: join(root, "dedicated.sock") },
         { stateDir: join(root, "dedicated-state"), socketPath: MUSE_PRODUCTION_SOCKET_PATH },
+        { stateDir: aliasProdState, socketPath: join(root, "dedicated.sock") },
+        { stateDir: join(root, "dedicated-state"), socketPath: aliasProdSocket },
       ];
 
       for (const cfg of invalidConfigs) {
@@ -172,9 +182,10 @@ describe("MuseGadgetAdapter", () => {
           binaryPath: binPath,
           providerHome,
           trialRootDir,
-          timeoutMs: 10_000,
+          timeoutMs: 60_000,
           dedicatedStateDir: cfg.stateDir,
           dedicatedSocketPath: cfg.socketPath,
+          expectedNodeId: "dedicated-node-01",
         });
         const handle = adapter.start({
           jobId: "job-m-cfg",
@@ -187,6 +198,33 @@ describe("MuseGadgetAdapter", () => {
         if (outcome.kind === "failed") {
           expect(outcome.errorCode).toBe("PROVIDER_CONFIG_INVALID");
           expect(outcome.errorMessage).toContain("dedicated_daemon_not_configured");
+          expect(outcome.sessionDirty).toBe(false);
+          expect(outcome.outcomeUnknown).toBe(false);
+        }
+      }
+
+      // 期待 node ID 未設定は dedicated_daemon_identity_mismatch で起動前に拒否する
+      for (const missingNodeId of [undefined, "", "   "]) {
+        const adapter = new MuseGadgetAdapter({
+          binaryPath: binPath,
+          providerHome,
+          trialRootDir,
+          timeoutMs: 60_000,
+          dedicatedStateDir: join(root, "dedicated-state"),
+          dedicatedSocketPath: join(root, "dedicated.sock"),
+          expectedNodeId: missingNodeId,
+        });
+        const handle = adapter.start({
+          jobId: "job-m-missing-node-id",
+          providerId: "muse_gadget",
+          claim: makeClaim(),
+        });
+        const outcome = await handle.completion;
+        expect(handle.pid).toBeUndefined();
+        expect(outcome.kind).toBe("failed");
+        if (outcome.kind === "failed") {
+          expect(outcome.errorCode).toBe("PROVIDER_CONFIG_INVALID");
+          expect(outcome.errorMessage).toContain("dedicated_daemon_identity_mismatch");
           expect(outcome.sessionDirty).toBe(false);
           expect(outcome.outcomeUnknown).toBe(false);
         }
@@ -247,9 +285,10 @@ describe("MuseGadgetAdapter", () => {
           binaryPath: binPath,
           providerHome,
           trialRootDir,
-          timeoutMs: 10_000,
+          timeoutMs: 60_000,
           dedicatedStateDir: join(caseDir, "state"),
           dedicatedSocketPath: join(caseDir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
         });
 
         const handle = adapter.start({
@@ -267,6 +306,62 @@ describe("MuseGadgetAdapter", () => {
 
         const log = await readCapturedLog(captureLogPath);
         expect(log.map((entry) => entry.subcommand)).toEqual(["info"]);
+      }
+
+      // 期待 node ID が musegadget info の node id と不一致なら送信せず準備失敗、一致時のみ送信する
+      {
+        const caseDir = join(root, "node-id-check");
+        await mkdir(caseDir, { recursive: true });
+        const captureLogPath = join(caseDir, "capture.jsonl");
+        const binPath = await createStubMuse(caseDir, captureLogPath);
+
+        const mismatchAdapter = new MuseGadgetAdapter({
+          binaryPath: binPath,
+          providerHome,
+          trialRootDir,
+          timeoutMs: 60_000,
+          dedicatedStateDir: join(caseDir, "state"),
+          dedicatedSocketPath: join(caseDir, "muse.sock"),
+          expectedNodeId: "different-node-99",
+        });
+        const mismatchHandle = mismatchAdapter.start({
+          jobId: "job-m-mismatch",
+          providerId: "muse_gadget",
+          claim: makeClaim(),
+        });
+        const mismatchOutcome = await mismatchHandle.completion;
+        expect(mismatchHandle.pid).toBeUndefined();
+        expect(mismatchOutcome.kind).toBe("failed");
+        if (mismatchOutcome.kind === "failed") {
+          expect(mismatchOutcome.errorCode).toBe("PROVIDER_CONFIG_INVALID");
+          expect(mismatchOutcome.errorMessage).toContain("dedicated_daemon_identity_mismatch");
+          expect(mismatchOutcome.sessionDirty).toBe(false);
+          expect(mismatchOutcome.outcomeUnknown).toBe(false);
+        }
+        expect((await readCapturedLog(captureLogPath)).map((entry) => entry.subcommand)).toEqual([
+          "info",
+        ]);
+
+        const matchAdapter = new MuseGadgetAdapter({
+          binaryPath: binPath,
+          providerHome,
+          trialRootDir,
+          timeoutMs: 60_000,
+          dedicatedStateDir: join(caseDir, "state"),
+          dedicatedSocketPath: join(caseDir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
+        });
+        const matchOutcome = await matchAdapter.start({
+          jobId: "job-m-match",
+          providerId: "muse_gadget",
+          claim: makeClaim(),
+        }).completion;
+        expect(matchOutcome.kind).toBe("completed");
+        expect((await readCapturedLog(captureLogPath)).map((entry) => entry.subcommand)).toEqual([
+          "info",
+          "info",
+          "send-user-msg",
+        ]);
       }
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -298,6 +393,7 @@ describe("MuseGadgetAdapter", () => {
         timeoutMs: 900_000,
         dedicatedStateDir,
         dedicatedSocketPath,
+        expectedNodeId: "dedicated-node-01",
         envExtras: [
           {
             key: "HTTPS_PROXY",
@@ -403,9 +499,10 @@ describe("MuseGadgetAdapter", () => {
         binaryPath: binPath,
         providerHome,
         trialRootDir,
-        timeoutMs: 10_000,
+        timeoutMs: 60_000,
         dedicatedStateDir: join(root, "state"),
         dedicatedSocketPath: join(root, "muse.sock"),
+        expectedNodeId: "dedicated-node-01",
       });
 
       // serializeCurrentTurn wrapper overhead: "<<<AI_CHAT_CURRENT_TURN>>>\n\n<<<END_AI_CHAT_CURRENT_TURN>>>" = 58 bytes
@@ -475,20 +572,21 @@ describe("MuseGadgetAdapter", () => {
     await mkdir(providerHome, { recursive: true });
 
     try {
-      // 1. exit 0 かつ 65,535 バイト -> completed
+      // 1. exit 0 かつ 65,535 バイト -> completed（process.exitCode を使いフラッシュ漏れを防ぐ）
       {
         const dir = join(root, "ok-65535");
         await mkdir(dir, { recursive: true });
         const binPath = await createStubMuse(dir, join(dir, "cap.jsonl"), {
-          sendScript: `process.stdout.write("a".repeat(${MUSE_RESPONSE_RECOVERY_LIMIT_BYTES - 1})); process.exit(0);`,
+          sendScript: `process.stdout.write("a".repeat(${MUSE_RESPONSE_RECOVERY_LIMIT_BYTES - 1})); process.exitCode = 0;`,
         });
         const adapter = new MuseGadgetAdapter({
           binaryPath: binPath,
           providerHome,
           trialRootDir,
-          timeoutMs: 10_000,
+          timeoutMs: 60_000,
           dedicatedStateDir: join(dir, "state"),
           dedicatedSocketPath: join(dir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
         });
         const outcome = await adapter.start({
           jobId: "job-m-65535",
@@ -496,6 +594,11 @@ describe("MuseGadgetAdapter", () => {
           claim: makeClaim(),
         }).completion;
         expect(outcome.kind).toBe("completed");
+        if (outcome.kind === "completed") {
+          expect(Buffer.byteLength(outcome.contentMd, "utf8")).toBe(
+            MUSE_RESPONSE_RECOVERY_LIMIT_BYTES - 1,
+          );
+        }
       }
 
       // 2. exit 0 かつ 65,536 バイトちょうど (64 KiB) -> response_recovery_incomplete (completed にしない)
@@ -503,15 +606,16 @@ describe("MuseGadgetAdapter", () => {
         const dir = join(root, "trunc-65536");
         await mkdir(dir, { recursive: true });
         const binPath = await createStubMuse(dir, join(dir, "cap.jsonl"), {
-          sendScript: `process.stdout.write("b".repeat(${MUSE_RESPONSE_RECOVERY_LIMIT_BYTES})); process.exit(0);`,
+          sendScript: `process.stdout.write("b".repeat(${MUSE_RESPONSE_RECOVERY_LIMIT_BYTES})); process.exitCode = 0;`,
         });
         const adapter = new MuseGadgetAdapter({
           binaryPath: binPath,
           providerHome,
           trialRootDir,
-          timeoutMs: 10_000,
+          timeoutMs: 60_000,
           dedicatedStateDir: join(dir, "state"),
           dedicatedSocketPath: join(dir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
         });
         const outcome = await adapter.start({
           jobId: "job-m-65536",
@@ -539,9 +643,10 @@ describe("MuseGadgetAdapter", () => {
           binaryPath: binPath,
           providerHome,
           trialRootDir,
-          timeoutMs: 10_000,
+          timeoutMs: 60_000,
           dedicatedStateDir: join(dir, "state"),
           dedicatedSocketPath: join(dir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
         });
         const outcome = await adapter.start({
           jobId: "job-m-e3",
@@ -570,9 +675,10 @@ describe("MuseGadgetAdapter", () => {
           binaryPath: binPath,
           providerHome,
           trialRootDir,
-          timeoutMs: 10_000,
+          timeoutMs: 60_000,
           dedicatedStateDir: join(dir, "state"),
           dedicatedSocketPath: join(dir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
         });
         const outcome = await adapter.start({
           jobId: "job-m-e1u",
@@ -600,9 +706,10 @@ describe("MuseGadgetAdapter", () => {
           binaryPath: binPath,
           providerHome,
           trialRootDir,
-          timeoutMs: 10_000,
+          timeoutMs: 60_000,
           dedicatedStateDir: join(dir, "state"),
           dedicatedSocketPath: join(dir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
         });
         const outcome = await adapter.start({
           jobId: "job-m-e1nd",
@@ -630,9 +737,10 @@ describe("MuseGadgetAdapter", () => {
           binaryPath: binPath,
           providerHome,
           trialRootDir,
-          timeoutMs: 10_000,
+          timeoutMs: 60_000,
           dedicatedStateDir: join(dir, "state"),
           dedicatedSocketPath: join(dir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
         });
         const outcome = await adapter.start({
           jobId: "job-m-e1unreach",
@@ -648,10 +756,207 @@ describe("MuseGadgetAdapter", () => {
           expect(outcome.outcomeUnknown).toBe(false);
         }
       }
+
+      // 7. exit 1: stderr なし -> outcomeUnknown=true, sessionDirty=true, non_zero_exit
+      {
+        const dir = join(root, "exit-1-empty-stderr");
+        await mkdir(dir, { recursive: true });
+        const binPath = await createStubMuse(dir, join(dir, "cap.jsonl"), {
+          sendScript: `process.exit(1);`,
+        });
+        const adapter = new MuseGadgetAdapter({
+          binaryPath: binPath,
+          providerHome,
+          trialRootDir,
+          timeoutMs: 60_000,
+          dedicatedStateDir: join(dir, "state"),
+          dedicatedSocketPath: join(dir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
+        });
+        const outcome = await adapter.start({
+          jobId: "job-m-e1empty",
+          providerId: "muse_gadget",
+          claim: makeClaim(),
+        }).completion;
+        expect(outcome.kind).toBe("failed");
+        if (outcome.kind === "failed") {
+          expect(outcome.errorCode).toBe("CLI_RESPONSE_INVALID");
+          expect(outcome.errorMessage).toContain("non_zero_exit");
+          expect(outcome.sessionDirty).toBe(true);
+          expect(outcome.outcomeUnknown).toBe(true);
+        }
+      }
+
+      // 8. exit 1: 未知文言の stderr -> outcomeUnknown=true, sessionDirty=true, non_zero_exit（文言非転記）
+      {
+        const dir = join(root, "exit-1-unknown-stderr");
+        await mkdir(dir, { recursive: true });
+        const binPath = await createStubMuse(dir, join(dir, "cap.jsonl"), {
+          sendScript: `process.stderr.write("Unexpected daemon error: SECRET_UNKNOWN_E1\\n"); process.exit(1);`,
+        });
+        const adapter = new MuseGadgetAdapter({
+          binaryPath: binPath,
+          providerHome,
+          trialRootDir,
+          timeoutMs: 60_000,
+          dedicatedStateDir: join(dir, "state"),
+          dedicatedSocketPath: join(dir, "muse.sock"),
+          expectedNodeId: "dedicated-node-01",
+        });
+        const outcome = await adapter.start({
+          jobId: "job-m-e1unk",
+          providerId: "muse_gadget",
+          claim: makeClaim(),
+        }).completion;
+        expect(outcome.kind).toBe("failed");
+        if (outcome.kind === "failed") {
+          expect(outcome.errorCode).toBe("CLI_RESPONSE_INVALID");
+          expect(outcome.errorMessage).toContain("non_zero_exit");
+          expect(outcome.errorMessage).not.toContain("SECRET_UNKNOWN_E1");
+          expect(outcome.sessionDirty).toBe(true);
+          expect(outcome.outcomeUnknown).toBe(true);
+        }
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it("computes --wait and execution timeout within total time budget and fails before send when budget is insufficient", async () => {
+    const defaultBudget = computeMuseTimeBudget(300_000);
+    expect(defaultBudget).toEqual({
+      waitSeconds: 265,
+      executionTimeoutMs: 300_000,
+    });
+    expect(
+      (defaultBudget?.waitSeconds ?? 0) * 1_000 +
+        MUSE_SOCKET_TIMEOUT_MARGIN_MS +
+        MUSE_EXECUTION_TIMEOUT_BUFFER_MS,
+    ).toBeLessThanOrEqual(300_000);
+
+    const minBudget = computeMuseTimeBudget(36_000);
+    expect(minBudget).toEqual({
+      waitSeconds: 1,
+      executionTimeoutMs: 36_000,
+    });
+    expect(computeMuseTimeBudget(35_999)).toBeNull();
+
+    const cappedBudget = computeMuseTimeBudget(900_000);
+    expect(cappedBudget).toEqual({
+      waitSeconds: MUSE_MAX_WAIT_SECONDS,
+      executionTimeoutMs:
+        MUSE_MAX_WAIT_SECONDS * 1_000 +
+        MUSE_SOCKET_TIMEOUT_MARGIN_MS +
+        MUSE_EXECUTION_TIMEOUT_BUFFER_MS,
+    });
+    expect(cappedBudget?.executionTimeoutMs).toBeLessThanOrEqual(900_000);
+
+    const root = await mkdtemp(join(tmpdir(), "muse-budget-test-"));
+    const captureLogPath = join(root, "capture.jsonl");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubMuse(root, captureLogPath);
+
+      // 既定 300,000 ms では --wait + 余裕（35秒）が総予算 300,000 ms 以内に収まる
+      const defaultAdapter = new MuseGadgetAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 300_000,
+        dedicatedStateDir: join(root, "state"),
+        dedicatedSocketPath: join(root, "muse.sock"),
+        expectedNodeId: "dedicated-node-01",
+      });
+      const defaultOutcome = await defaultAdapter.start({
+        jobId: "job-m-default-budget",
+        providerId: "muse_gadget",
+        claim: makeClaim(),
+      }).completion;
+      expect(defaultOutcome.kind).toBe("completed");
+      const log = await readCapturedLog(captureLogPath);
+      const sendEntry = log.find((entry) => entry.subcommand === "send-user-msg");
+      const waitIdx = sendEntry?.argv.indexOf("--wait") ?? -1;
+      const waitVal = waitIdx !== -1 ? Number(sendEntry?.argv[waitIdx + 1]) : NaN;
+      expect(waitVal).toBeGreaterThanOrEqual(1);
+      expect(waitVal).toBeLessThanOrEqual(265);
+      expect(
+        waitVal * 1_000 + MUSE_SOCKET_TIMEOUT_MARGIN_MS + MUSE_EXECUTION_TIMEOUT_BUFFER_MS,
+      ).toBeLessThanOrEqual(300_000);
+
+      await rm(captureLogPath, { force: true });
+
+      // 小さい予算（35,000 ms）では送信前に準備失敗（insufficient_time_budget）
+      const smallAdapter = new MuseGadgetAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 35_000,
+        dedicatedStateDir: join(root, "state"),
+        dedicatedSocketPath: join(root, "muse.sock"),
+        expectedNodeId: "dedicated-node-01",
+      });
+      const smallHandle = smallAdapter.start({
+        jobId: "job-m-small-budget",
+        providerId: "muse_gadget",
+        claim: makeClaim(),
+      });
+      const smallOutcome = await smallHandle.completion;
+      expect(smallHandle.pid).toBeUndefined();
+      expect(smallOutcome.kind).toBe("failed");
+      if (smallOutcome.kind === "failed") {
+        expect(smallOutcome.errorCode).toBe("PROVIDER_CONFIG_INVALID");
+        expect(smallOutcome.errorMessage).toContain("insufficient_time_budget");
+        expect(smallOutcome.sessionDirty).toBe(false);
+        expect(smallOutcome.outcomeUnknown).toBe(false);
+      }
+      expect(await readCapturedLog(captureLogPath)).toHaveLength(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("escalates internal timeout from SIGTERM to SIGKILL when child ignores SIGTERM", async () => {
+    const root = await mkdtemp(join(tmpdir(), "muse-sigkill-test-"));
+    const captureLogPath = join(root, "capture.jsonl");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubMuse(root, captureLogPath, {
+        sendScript: `process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`,
+      });
+      const adapter = new MuseGadgetAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+        executionTimeoutMs: 2_000,
+        timeoutKillGraceMs: 100,
+        dedicatedStateDir: join(root, "state"),
+        dedicatedSocketPath: join(root, "muse.sock"),
+        expectedNodeId: "dedicated-node-01",
+      });
+      const outcome = await adapter.start({
+        jobId: "job-m-sigkill",
+        providerId: "muse_gadget",
+        claim: makeClaim(),
+      }).completion;
+      expect(outcome.kind).toBe("failed");
+      if (outcome.kind === "failed") {
+        expect(outcome.errorCode).toBe("CLI_TIMEOUT");
+        expect(outcome.errorMessage).toContain("execution_timeout");
+        expect(outcome.errorMessage).toContain("SIGKILL");
+        expect(outcome.sessionDirty).toBe(true);
+        expect(outcome.outcomeUnknown).toBe(true);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 10_000);
 
   it("registers muse_gadget in createDefaultAdapters and resolves paths to absolute", () => {
     const config = loadConfig({
@@ -664,12 +969,14 @@ describe("MuseGadgetAdapter", () => {
       MUSEGADGET_BIN: "./relative/musegadget",
       RUNNER_MUSEGADGET_STATE_DIR: "./relative/muse-state",
       RUNNER_MUSEGADGET_SOCKET_PATH: "./relative/muse.sock",
+      RUNNER_MUSEGADGET_EXPECTED_NODE_ID: "dedicated-node-01",
       [PROXY_ENV_KEYS[0]]: "http://proxy.local:3128",
     });
     const resolved = resolveAdapterConfig(config);
     expect(resolved.musegadgetBin).toBe(resolve("./relative/musegadget"));
     expect(resolved.musegadgetStateDir).toBe(resolve("./relative/muse-state"));
     expect(resolved.musegadgetSocketPath).toBe(resolve("./relative/muse.sock"));
+    expect(resolved.musegadgetExpectedNodeId).toBe("dedicated-node-01");
 
     const adapters = createDefaultAdapters(config);
     expect(adapters.has("muse_gadget")).toBe(true);

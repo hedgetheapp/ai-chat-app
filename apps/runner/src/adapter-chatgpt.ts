@@ -19,12 +19,14 @@ import {
   utf8ByteLength,
   writeReadOnlyFileSync,
 } from "./adapter-runtime";
+import { processGroupHasLiveMembers } from "./state-files";
 import type { HistoryEntry, SessionOutcome } from "./worker-api";
 
 /**
  * chatgpt_plan の入力トークン上限（B4s2 §2.4）。
- * 推定トークン数は保守的見積りとして UTF-8 バイト長を採用する（ASCII は 1B/文字、
- * 日本語は 3B/文字となるため、日本語入力でも実トークン数に対して過小評価にならない）。
+ * 上限は本アプリが定める保守的見積り（本文テキストに対する UTF-8 バイト長）に対するもの。
+ * 本文テキスト（ASCII は 1B/文字、日本語は 3B/文字）については実トークン数に対して
+ * 過小評価にならないが、メッセージ構造分（ロール・境界・プロバイダ側構造）は計測対象に含まない。
  */
 export const CHATGPT_HISTORY_LIMIT_TOKENS = 16_384;
 export const CHATGPT_TOTAL_BUDGET_TOKENS = 32_768;
@@ -38,7 +40,8 @@ export const CHATGPT_TRANSPORT_LIMIT_TOKENS = CHATGPT_TOTAL_BUDGET_TOKENS;
  */
 export const CHATGPT_ENV_EXTRAS: readonly EnvExtraSpec[] = [];
 
-const MAX_STDERR_CLASSIFY_BYTES = 4_096;
+const DEFAULT_TIMEOUT_KILL_GRACE_MS = 5_000;
+const MAX_STDERR_CLASSIFY_CHARS = 4_096;
 
 export type ChatGptMessage = {
   role: "user" | "assistant" | "system";
@@ -69,12 +72,15 @@ export type ChatGptPlanAdapterOptions = {
   };
   /** B5/B6 の選定済み資料を受け取る拡張口（既定で空）。 */
   documents?: readonly SelectedDocument[];
+  /** 内部タイムアウト時の SIGTERM から SIGKILL までの猶予（ms、既定 5,000）。 */
+  timeoutKillGraceMs?: number;
 };
 
 /**
- * 保守的トークン見積り（推定トークン数 = UTF-8 バイト長）。
+ * 本文テキストに対する保守的トークン見積り（推定トークン数 = UTF-8 バイト長）。
  * マルチバイト文字（日本語等）が 3 バイト/文字として計上されるため、
- * 実トークン数に対して過小評価にならない。
+ * 本文テキスト単体の実トークン数に対して過小評価にならない。
+ * なお、メッセージ構造分（ロール・境界・プロバイダ側構造）は含まない。
  */
 export function estimateChatGptTokens(text: string): number {
   return utf8ByteLength(text);
@@ -167,14 +173,8 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
   }
   if (!errorText) return null;
 
-  if (errorText.startsWith("HTTP 400")) {
-    return {
-      errorCode: "PROVIDER_CONFIG_INVALID",
-      reason: "provider_bad_request",
-      providerStatus: "HTTP_400",
-    };
-  }
   if (
+    (errorText.startsWith("HTTP ") && errorText.includes("oauth/token")) ||
     errorText.startsWith("HTTP 401") ||
     errorText.includes("no refresh token stored") ||
     errorText.includes("re-authorization") ||
@@ -184,6 +184,13 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
       errorCode: "PROVIDER_AUTH_REQUIRED",
       reason: "auth_required",
       providerStatus: "AUTH_REQUIRED",
+    };
+  }
+  if (errorText.startsWith("HTTP 400")) {
+    return {
+      errorCode: "PROVIDER_CONFIG_INVALID",
+      reason: "provider_bad_request",
+      providerStatus: "HTTP_400",
     };
   }
   if (
@@ -341,26 +348,43 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
       let stderrSample = "";
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => {
-        if (stderrSample.length < MAX_STDERR_CLASSIFY_BYTES) {
-          stderrSample += chunk.slice(0, MAX_STDERR_CLASSIFY_BYTES - stderrSample.length);
+        if (stderrSample.length < MAX_STDERR_CLASSIFY_CHARS) {
+          stderrSample += chunk.slice(0, MAX_STDERR_CLASSIFY_CHARS - stderrSample.length);
         }
       });
 
       const partialContent = (): string | null => null;
 
+      const killGraceMs = this.options.timeoutKillGraceMs ?? DEFAULT_TIMEOUT_KILL_GRACE_MS;
+      const sendSignal = (signal: NodeJS.Signals): void => {
+        if (child.pid === undefined) return;
+        try {
+          process.kill(-child.pid, signal);
+        } catch {
+          try {
+            process.kill(child.pid, signal);
+          } catch {
+            // ignore
+          }
+        }
+      };
+
       let timedOut = false;
+      let killTimer: NodeJS.Timeout | undefined;
       const timeoutTimer = setTimeout(() => {
         timedOut = true;
         if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-          try {
-            process.kill(-child.pid, "SIGTERM");
-          } catch {
-            try {
-              process.kill(child.pid, "SIGTERM");
-            } catch {
-              // ignore
+          sendSignal("SIGTERM");
+          killTimer = setTimeout(() => {
+            if (
+              child.pid !== undefined &&
+              ((child.exitCode === null && child.signalCode === null) ||
+                processGroupHasLiveMembers(child.pid))
+            ) {
+              sendSignal("SIGKILL");
             }
-          }
+          }, killGraceMs);
+          killTimer.unref();
         }
       }, this.options.timeoutMs);
       timeoutTimer.unref();
@@ -371,6 +395,10 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
           if (settled) return;
           settled = true;
           clearTimeout(timeoutTimer);
+          if (killTimer !== undefined) {
+            clearTimeout(killTimer);
+            killTimer = undefined;
+          }
           resolve(outcome);
         };
 

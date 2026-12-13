@@ -493,6 +493,18 @@ describe("ChatGptPlanAdapter", () => {
         forbiddenText: "SECRET_BODY_400",
       },
       {
+        name: "http-400-oauth-token",
+        script: `console.error(JSON.stringify({ error: "HTTP 400 from https://auth.openai.com/oauth/token: invalid_grant SECRET_OAUTH_400" })); process.exit(1);`,
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        forbiddenText: "SECRET_OAUTH_400",
+      },
+      {
+        name: "http-500-oauth-token",
+        script: `console.error(JSON.stringify({ error: "HTTP 500 from /oauth/token: SECRET_OAUTH_500" })); process.exit(1);`,
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        forbiddenText: "SECRET_OAUTH_500",
+      },
+      {
         name: "http-401",
         script: `console.error(JSON.stringify({ error: "HTTP 401 from /responses: SECRET_TOKEN_401" })); process.exit(1);`,
         expectedCode: "PROVIDER_AUTH_REQUIRED",
@@ -557,6 +569,44 @@ describe("ChatGptPlanAdapter", () => {
     }
   }, 15_000);
 
+  it("escalates internal timeout from SIGTERM to SIGKILL when child ignores SIGTERM", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-sigkill-test-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubChatGpt(
+        root,
+        capturePath,
+        `process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 2_000,
+        timeoutKillGraceMs: 100,
+      });
+      const outcome = await adapter.start({
+        jobId: "job-cg-sigkill",
+        providerId: "chatgpt_plan",
+        claim: makeClaim(),
+      }).completion;
+      expect(outcome.kind).toBe("failed");
+      if (outcome.kind === "failed") {
+        expect(outcome.errorCode).toBe("CLI_TIMEOUT");
+        expect(outcome.errorMessage).toContain("execution_timeout");
+        expect(outcome.errorMessage).toContain("SIGKILL");
+        expect(outcome.sessionDirty).toBe(true);
+        expect(outcome.outcomeUnknown).toBe(true);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 10_000);
+
   it("registers chatgpt_plan in createDefaultAdapters and resolves CHATGPT_PLAN_BIN to absolute path", () => {
     const config = loadConfig({
       WORKER_URL: "https://worker.example.com",
@@ -578,14 +628,16 @@ describe("ChatGptPlanAdapter", () => {
 
   it("verifies chatgpt_plan.py --messages-file parsing and flock serialization without real tokens", async () => {
     const root = await mkdtemp(join(tmpdir(), "chatgpt-wrapper-dry-test-"));
-    const wrapperPath = resolve(
-      process.env.HOME ?? "",
-      "workspace",
-      "custom-connectors",
-      "custom.chatgpt-plan",
-      "bin",
-      "chatgpt_plan.py",
-    );
+    const wrapperPath = process.env.CHATGPT_PLAN_BIN?.trim()
+      ? resolve(process.env.CHATGPT_PLAN_BIN.trim())
+      : resolve(
+          process.env.HOME ?? "",
+          "workspace",
+          "custom-connectors",
+          "custom.chatgpt-plan",
+          "bin",
+          "chatgpt_plan.py",
+        );
 
     try {
       const messagesFile = join(root, "messages.json");
@@ -602,10 +654,10 @@ describe("ChatGptPlanAdapter", () => {
       // Python のドライテスト：実トークン・実ネットワークは一切使わず、
       // load_messages_file / build_input_messages と token_write_lock + 同時 refresh の直列化を検証する。
       const pyTest = `
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
-import threading
 import time
 
 spec = importlib.util.spec_from_file_location("chatgpt_plan", ${JSON.stringify(wrapperPath)})
@@ -649,17 +701,14 @@ def fake_http_form(url, fields, timeout=60):
 
 mod.http_form = fake_http_form
 
-results = []
-def worker():
-    results.append(mod.refresh(failed_access_token="old_access"))
+with ThreadPoolExecutor(max_workers=2) as pool:
+    futures = [
+        pool.submit(mod.refresh, failed_access_token="old_access"),
+        pool.submit(mod.refresh, failed_access_token="old_access"),
+    ]
+    results = [f.result() for f in futures]
 
-t1 = threading.Thread(target=worker)
-t2 = threading.Thread(target=worker)
-t1.start()
-t2.start()
-t1.join()
-t2.join()
-
+assert len(results) == 2, f"expected 2 results, got {len(results)}"
 assert len(http_calls) == 1, f"expected 1 refresh call, got {len(http_calls)}"
 assert all(r["access_token"] == "new_access_1" for r in results)
 assert os.path.exists(mod.LOCK_PATH)

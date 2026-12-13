@@ -69,6 +69,7 @@ export function createDefaultAdapters(config: RunnerConfig): Map<string, Provide
     timeoutMs: resolved.adapterTimeoutMs,
     dedicatedStateDir: resolved.musegadgetStateDir,
     dedicatedSocketPath: resolved.musegadgetSocketPath,
+    expectedNodeId: resolved.musegadgetExpectedNodeId,
     envExtras,
   });
   adapters.set(gemini.providerId, gemini);
