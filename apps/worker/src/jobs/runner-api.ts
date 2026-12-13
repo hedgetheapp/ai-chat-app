@@ -8,6 +8,13 @@ import {
   selectConfirmedHistoryMessages,
 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
+import {
+  buildAiArtifactInsertStatements,
+  buildArtifactBaseGuard,
+  COMPLETE_ARTIFACT_DOC_STATUSES,
+  validateArtifactBase,
+} from "../documents/artifact";
+import type { CompleteArtifact, CompleteArtifactDocStatus } from "../documents/types";
 import type { AppEnv } from "../env";
 import type { BudgetTracker } from "../observability/budget";
 import {
@@ -137,6 +144,85 @@ function readSessionOutcome(raw: unknown) {
 }
 
 type SessionOutcome = ReturnType<typeof readSessionOutcome>;
+
+function readCompleteArtifact(raw: unknown): CompleteArtifact | null {
+  if (raw === undefined || raw === null) return null;
+  const input = asInput(raw, "payload.artifact");
+  const allowedKeys = new Set([
+    "title",
+    "content_md",
+    "doc_status",
+    "base_document_id",
+    "base_document_revision",
+  ]);
+  for (const key of Object.keys(input)) {
+    if (!allowedKeys.has(key)) {
+      return invalid(`payload.artifact.${key}`, "unknown_field");
+    }
+  }
+
+  const rawTitle = input.title;
+  if (typeof rawTitle !== "string" || rawTitle.trim().length === 0) {
+    return invalid("payload.artifact.title", "expected_nonempty_string");
+  }
+  const rawContent = input.content_md;
+  if (typeof rawContent !== "string") {
+    return invalid("payload.artifact.content_md", "expected_string");
+  }
+  const rawStatus = input.doc_status;
+  let docStatus: CompleteArtifactDocStatus = "draft";
+  if (rawStatus !== undefined) {
+    if (
+      typeof rawStatus !== "string" ||
+      !(COMPLETE_ARTIFACT_DOC_STATUSES as readonly string[]).includes(rawStatus)
+    ) {
+      return invalid("payload.artifact.doc_status", "invalid_doc_status");
+    }
+    docStatus = rawStatus as CompleteArtifactDocStatus;
+  }
+
+  const rawBaseId = input.base_document_id;
+  let baseDocumentId: string | null = null;
+  if (rawBaseId !== undefined && rawBaseId !== null) {
+    if (typeof rawBaseId !== "string" || rawBaseId.trim().length === 0) {
+      return invalid("payload.artifact.base_document_id", "expected_nonempty_string_or_null");
+    }
+    baseDocumentId = rawBaseId.trim();
+  }
+
+  const rawBaseRev = input.base_document_revision;
+  let baseDocumentRevision: number | null = null;
+  if (rawBaseRev !== undefined && rawBaseRev !== null) {
+    if (typeof rawBaseRev !== "number" || !Number.isSafeInteger(rawBaseRev) || rawBaseRev < 1) {
+      return invalid(
+        "payload.artifact.base_document_revision",
+        "expected_positive_integer_or_null",
+      );
+    }
+    baseDocumentRevision = rawBaseRev;
+  }
+
+  if (baseDocumentId === null && baseDocumentRevision !== null) {
+    return invalid(
+      "payload.artifact.base_document_revision",
+      "base_document_revision_requires_base_document_id",
+    );
+  }
+  if (docStatus !== "proposal" && baseDocumentId !== null) {
+    return invalid("payload.artifact.base_document_id", "base_document_id_requires_proposal");
+  }
+  if (docStatus === "proposal" && baseDocumentId !== null && baseDocumentRevision === null) {
+    return invalid("payload.artifact.base_document_revision", "base_document_revision_required");
+  }
+
+  return {
+    title: rawTitle.trim(),
+    content_md: rawContent,
+    doc_status: docStatus,
+    base_document_id: baseDocumentId,
+    base_document_revision: baseDocumentRevision,
+  };
+}
 
 function readProvider(db: D1Database, id: string): Promise<Provider | null> {
   return db
@@ -580,6 +666,7 @@ type CompleteInput = {
   content: string;
   outcome: SessionOutcome;
   runtimeEnvId: string | null;
+  artifact?: CompleteArtifact | null;
 };
 
 type PreparedCompletion = {
@@ -594,7 +681,15 @@ type PreparedCompletion = {
 export function buildCompleteBatch(
   db: D1Database,
   job: JobRow,
-  { ownership, resultId, payloadHash, content, outcome, runtimeEnvId }: CompleteInput,
+  {
+    ownership,
+    resultId,
+    payloadHash,
+    content,
+    outcome,
+    runtimeEnvId,
+    artifact = null,
+  }: CompleteInput,
   { provider, handler, messageId, newSessionId, fingerprint, nowIso }: PreparedCompletion,
 ): D1PreparedStatement[] {
   const reservedSessionId = job.execution_session_id;
@@ -603,9 +698,19 @@ export function buildCompleteBatch(
       ? newSessionId
       : (reservedSessionId ?? newSessionId);
   const guard = generationGuardNoCancel(job.id, ownership.leaseToken, ownership.generation);
+  const baseGuard =
+    artifact?.base_document_id != null
+      ? buildArtifactBaseGuard(job.project_id, artifact.base_document_id)
+      : null;
+  const effectiveGuard: GenerationGuard = baseGuard
+    ? {
+        sql: `(${guard.sql}) AND (${baseGuard.sql})`,
+        binds: [...guard.binds, ...baseGuard.binds],
+      }
+    : guard;
 
   return [
-    ...replyStatements(db, job, messageId, content, "completed", nowIso, guard),
+    ...replyStatements(db, job, messageId, content, "completed", nowIso, effectiveGuard),
     ...commitSession(
       db,
       job,
@@ -616,9 +721,25 @@ export function buildCompleteBatch(
       fingerprint,
       runtimeEnvId,
       nowIso,
-      guard,
+      effectiveGuard,
     ),
-    ...handler.buildCompleteStatements({ db, job, resultMessageId: messageId, nowIso, guard }),
+    ...handler.buildCompleteStatements({
+      db,
+      job,
+      resultMessageId: messageId,
+      nowIso,
+      guard: effectiveGuard,
+      artifact,
+    }),
+    ...(artifact !== null
+      ? buildAiArtifactInsertStatements(db, {
+          job,
+          artifact,
+          actualModel: outcome.actual_model ?? null,
+          nowIso,
+          guard,
+        })
+      : []),
     db
       .prepare(
         `UPDATE ai_jobs
@@ -629,7 +750,7 @@ export function buildCompleteBatch(
            usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
            usage_total_tokens = ?, error_code = NULL, error_message = NULL,
            updated_at = ${nextUpdatedAtSql}
-       WHERE ${ownedRunning} AND cancel_requested = 0`,
+       WHERE ${ownedRunning} AND cancel_requested = 0${baseGuard ? ` AND (${baseGuard.sql})` : ""}`,
       )
       .bind(
         sessionId,
@@ -641,6 +762,7 @@ export function buildCompleteBatch(
         ...Object.values(usageValues(outcome)),
         nowIso,
         ...guard.binds,
+        ...(baseGuard?.binds ?? []),
       ),
   ];
 }
@@ -830,17 +952,21 @@ export function registerRunnerJobRoutes(
     const db = c.env.APP_DB;
     const id = c.req.param("id");
     const resultId = `${id}:${ownership.generation}`;
-    const content = asInput(input.payload, "payload").content_md;
+    const payloadObj = asInput(input.payload, "payload");
+    const content = payloadObj.content_md;
     if (typeof content !== "string") return invalid("payload.content_md", "expected_string");
+    const artifact = readCompleteArtifact(payloadObj.artifact);
     const outcome = readSessionOutcome(input.session_outcome);
     const runtimeEnvId = nullableString(input, "runtime_env_id") ?? null;
-    const payloadHash = await defaultWebCryptoSha256Hex(
-      JSON.stringify({
-        content_md: content,
-        runtime_env_id: runtimeEnvId,
-        session_outcome: outcome,
-      }),
-    );
+    const hashInput: Record<string, unknown> = {
+      content_md: content,
+      runtime_env_id: runtimeEnvId,
+      session_outcome: outcome,
+    };
+    if (artifact !== null) {
+      hashInput.artifact = artifact;
+    }
+    const payloadHash = await defaultWebCryptoSha256Hex(JSON.stringify(hashInput));
     if (input.result_id !== resultId || input.payload_hash !== payloadHash) {
       return conflict("result_mismatch");
     }
@@ -877,6 +1003,13 @@ export function registerRunnerJobRoutes(
       );
     }
 
+    if (artifact !== null) {
+      const validation = await validateArtifactBase(db, job, artifact);
+      if (!validation.ok) {
+        return c.json({ error: validation.error }, 409);
+      }
+    }
+
     const provider = await countedProvider(db, job.provider_id, budget);
     const handler = getJobCommitHandler(job.job_type);
     if (!provider || !handler) throw new Error("Job provider or commit handler is missing");
@@ -908,7 +1041,7 @@ export function registerRunnerJobRoutes(
     const statements = buildCompleteBatch(
       db,
       job,
-      { ownership, resultId, payloadHash, content, outcome, runtimeEnvId },
+      { ownership, resultId, payloadHash, content, outcome, runtimeEnvId, artifact },
       {
         provider,
         handler,
@@ -935,7 +1068,15 @@ export function registerRunnerJobRoutes(
       return completeAck(db, resultId, messageId, budget);
     }
 
-    return replayOrConflict(await countedJob(db, id, budget));
+    const latestJob = await countedJob(db, id, budget);
+    if (
+      artifact !== null &&
+      ownsRunning(latestJob, ownership) &&
+      latestJob.cancel_requested === 0
+    ) {
+      return c.json({ error: "artifact_base_invalid" }, 409);
+    }
+    return replayOrConflict(latestJob);
   });
 
   app.post(`${path}/:id/fail`, async (c) => {
