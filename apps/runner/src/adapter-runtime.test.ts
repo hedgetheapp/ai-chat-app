@@ -294,7 +294,7 @@ describe("adapter-runtime", () => {
     });
   });
 
-  it("registers gemini_agy and codex_exec in createDefaultAdapters", () => {
+  it("registers all default adapters in createDefaultAdapters", () => {
     const config = loadConfig({
       WORKER_URL: "http://127.0.0.1:8787",
       RUNNER_AUTH_TOKEN: "test-token",
@@ -304,7 +304,12 @@ describe("adapter-runtime", () => {
       RUNNER_TMP_DIR: "/tmp/tmp",
     });
     const adapters = createDefaultAdapters(config);
-    expect([...adapters.keys()].sort()).toEqual(["codex_exec", "gemini_agy"]);
+    expect([...adapters.keys()].sort()).toEqual([
+      "chatgpt_plan",
+      "codex_exec",
+      "gemini_agy",
+      "muse_gadget",
+    ]);
   });
 
   it("normalizes relative adapter paths to absolute paths in resolveAdapterConfig (I-01)", () => {

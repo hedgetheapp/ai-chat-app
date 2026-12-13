@@ -34,6 +34,11 @@ export type RunnerConfig = {
   providerHomesRoot?: string;
   agyBin?: string;
   codexBin?: string;
+  chatgptPlanBin?: string;
+  musegadgetBin?: string;
+  musegadgetStateDir?: string;
+  musegadgetSocketPath?: string;
+  musegadgetExpectedNodeId?: string;
   adapterTimeoutMs?: number;
   proxyEnv?: ProxyEnvConfig;
 };
@@ -43,12 +48,27 @@ export type ResolvedAdapterConfig = {
   trialRootDir: string;
   agyBin: string;
   codexBin: string;
+  chatgptPlanBin: string;
+  musegadgetBin: string;
+  musegadgetStateDir?: string;
+  musegadgetSocketPath?: string;
+  musegadgetExpectedNodeId?: string;
   adapterTimeoutMs: number;
   proxyEnv: ProxyEnvConfig;
 };
 
 const defaultAgyBin = () => join(homedir(), "workspace", "tools", "antigravity-cli", "bin", "agy");
 const defaultCodexBin = () => join(homedir(), "workspace", "tools", "codex", "codex");
+const defaultChatgptPlanBin = () =>
+  join(
+    homedir(),
+    "workspace",
+    "custom-connectors",
+    "custom.chatgpt-plan",
+    "bin",
+    "chatgpt_plan.py",
+  );
+const defaultMusegadgetBin = () => "/opt/musegadget/venv/bin/musegadget";
 const defaultAdapterTimeoutMs = 300_000;
 export const MIN_ADAPTER_TIMEOUT_MS = 1_000;
 
@@ -69,6 +89,9 @@ export function resolveAdapterConfig(config: RunnerConfig): ResolvedAdapterConfi
   if (!Number.isSafeInteger(adapterTimeoutMs) || adapterTimeoutMs < MIN_ADAPTER_TIMEOUT_MS) {
     throw new Error(`Invalid adapterTimeoutMs: must be an integer >= ${MIN_ADAPTER_TIMEOUT_MS}`);
   }
+  const rawMuseStateDir = config.musegadgetStateDir?.trim();
+  const rawMuseSocketPath = config.musegadgetSocketPath?.trim();
+  const rawMuseExpectedNodeId = config.musegadgetExpectedNodeId?.trim();
   return {
     providerHomesRoot: resolve(
       config.providerHomesRoot?.trim() || join(config.stateDir, "provider-homes"),
@@ -76,6 +99,11 @@ export function resolveAdapterConfig(config: RunnerConfig): ResolvedAdapterConfi
     trialRootDir: resolve(join(config.tmpDir, "trials")),
     agyBin: resolve(config.agyBin?.trim() || defaultAgyBin()),
     codexBin: resolve(config.codexBin?.trim() || defaultCodexBin()),
+    chatgptPlanBin: resolve(config.chatgptPlanBin?.trim() || defaultChatgptPlanBin()),
+    musegadgetBin: resolve(config.musegadgetBin?.trim() || defaultMusegadgetBin()),
+    ...(rawMuseStateDir ? { musegadgetStateDir: resolve(rawMuseStateDir) } : {}),
+    ...(rawMuseSocketPath ? { musegadgetSocketPath: resolve(rawMuseSocketPath) } : {}),
+    ...(rawMuseExpectedNodeId ? { musegadgetExpectedNodeId: rawMuseExpectedNodeId } : {}),
     adapterTimeoutMs,
     proxyEnv: extractProxyEnv(config.proxyEnv),
   };
@@ -137,6 +165,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
       env.RUNNER_PROVIDER_HOMES_ROOT?.trim() || join(required.RUNNER_STATE_DIR, "provider-homes"),
     agyBin: env.AGY_BIN?.trim() || defaultAgyBin(),
     codexBin: env.CODEX_BIN?.trim() || defaultCodexBin(),
+    chatgptPlanBin: env.CHATGPT_PLAN_BIN?.trim() || defaultChatgptPlanBin(),
+    musegadgetBin: env.MUSEGADGET_BIN?.trim() || defaultMusegadgetBin(),
+    ...(env.RUNNER_MUSEGADGET_STATE_DIR?.trim()
+      ? { musegadgetStateDir: env.RUNNER_MUSEGADGET_STATE_DIR.trim() }
+      : {}),
+    ...(env.RUNNER_MUSEGADGET_SOCKET_PATH?.trim()
+      ? { musegadgetSocketPath: env.RUNNER_MUSEGADGET_SOCKET_PATH.trim() }
+      : {}),
+    ...(env.RUNNER_MUSEGADGET_EXPECTED_NODE_ID?.trim()
+      ? { musegadgetExpectedNodeId: env.RUNNER_MUSEGADGET_EXPECTED_NODE_ID.trim() }
+      : {}),
     adapterTimeoutMs,
     proxyEnv: extractProxyEnv(env),
   };

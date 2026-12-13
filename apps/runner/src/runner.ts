@@ -2,8 +2,10 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { APP_NAME } from "@ai-chat-app/shared";
 import type { ProviderAdapter } from "./adapter";
+import { ChatGptPlanAdapter } from "./adapter-chatgpt";
 import { CodexExecAdapter } from "./adapter-codex";
 import { GeminiAgyAdapter } from "./adapter-gemini";
+import { MuseGadgetAdapter } from "./adapter-muse";
 import type { EnvExtraSpec } from "./adapter-runtime";
 import { type ChildRecord, ChildrenRegistry, isRecordGone, reapOrphans } from "./children";
 import {
@@ -53,8 +55,27 @@ export function createDefaultAdapters(config: RunnerConfig): Map<string, Provide
     timeoutMs: resolved.adapterTimeoutMs,
     envExtras,
   });
+  const chatgpt = new ChatGptPlanAdapter({
+    binaryPath: resolved.chatgptPlanBin,
+    providerHome: join(resolved.providerHomesRoot, "chatgpt_plan"),
+    trialRootDir: resolved.trialRootDir,
+    timeoutMs: resolved.adapterTimeoutMs,
+    envExtras,
+  });
+  const muse = new MuseGadgetAdapter({
+    binaryPath: resolved.musegadgetBin,
+    providerHome: join(resolved.providerHomesRoot, "muse_gadget"),
+    trialRootDir: resolved.trialRootDir,
+    timeoutMs: resolved.adapterTimeoutMs,
+    dedicatedStateDir: resolved.musegadgetStateDir,
+    dedicatedSocketPath: resolved.musegadgetSocketPath,
+    expectedNodeId: resolved.musegadgetExpectedNodeId,
+    envExtras,
+  });
   adapters.set(gemini.providerId, gemini);
   adapters.set(codex.providerId, codex);
+  adapters.set(chatgpt.providerId, chatgpt);
+  adapters.set(muse.providerId, muse);
   return adapters;
 }
 
