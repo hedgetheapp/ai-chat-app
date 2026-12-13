@@ -14,6 +14,7 @@ import {
   isReadableRegularFile,
   managedProcessHandle,
   type SelectedDocument,
+  serializeAuxiliaryContext,
   serializeSelectedDocuments,
   toNonNegativeInt,
   utf8ByteLength,
@@ -272,6 +273,10 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
           ? job.effective_custom_prompt
           : "";
       const priorMessages = extracted.priorHistory.map(toChatGptMessage);
+      const auxiliaryText = serializeAuxiliaryContext(claim.auxiliary_context);
+      const auxiliaryMessages: ChatGptMessage[] = auxiliaryText
+        ? [{ role: "user", content: auxiliaryText }]
+        : [];
       const currentTurnContent = buildCurrentTurnContent(
         extracted.currentTurn,
         this.options.documents ?? [],
@@ -280,19 +285,26 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
         role: mapHistoryRole(extracted.currentTurn.sender_type),
         content: currentTurnContent,
       };
-      const allMessages: ChatGptMessage[] = [...priorMessages, currentTurnMessage];
+      const allMessages: ChatGptMessage[] = [
+        ...priorMessages,
+        ...auxiliaryMessages,
+        currentTurnMessage,
+      ];
 
       const instructionsTokens = instructionsText ? estimateChatGptTokens(instructionsText) : 0;
       const historyTokens = priorMessages.reduce(
         (sum, message) => sum + estimateChatGptTokens(message.content),
         0,
       );
+      const auxiliaryTokens = auxiliaryText ? estimateChatGptTokens(auxiliaryText) : 0;
       const currentTurnTokens = estimateChatGptTokens(currentTurnContent);
-      const totalBudgetTokens = instructionsTokens + historyTokens + currentTurnTokens;
+      const totalBudgetTokens =
+        instructionsTokens + historyTokens + auxiliaryTokens + currentTurnTokens;
       const transportTokens = totalBudgetTokens;
 
       const measurement = evaluatePreSendMeasurements({
         historyBytes: historyTokens,
+        auxiliaryBytes: auxiliaryTokens,
         historyLimitBytes: this.options.limits?.historyTokens ?? CHATGPT_HISTORY_LIMIT_TOKENS,
         checkHistory: priorMessages.length > 0,
         currentTurnBytes: currentTurnTokens,

@@ -3,6 +3,7 @@ import type { Handler } from "hono";
 import { Hono } from "hono";
 import type { Auth } from "./auth";
 import { createAuth } from "./auth";
+import { registerConversationRoutes } from "./conversations/routes";
 import { registerDocumentRoutes } from "./documents/routes";
 import type { AppEnv, WorkerEnv } from "./env";
 import { registerJobRoutes } from "./jobs/routes";
@@ -188,6 +189,7 @@ export function createApp({
   registerTaskRoutes(worker, { now });
   registerTaskOrganizeRoutes(worker, { now });
   registerDocumentRoutes(worker, { now });
+  registerConversationRoutes(worker, { now });
 
   return Object.assign(worker, { scheduled: createScheduledHandler({ budget, denials }) });
 }

@@ -20,6 +20,49 @@ export type HistoryEntry = Pick<
   "id" | "turn_seq" | "server_seq" | "sender_type" | "sender_member_id" | "content_md"
 >;
 
+export type AuxiliaryRootMessage = {
+  id: string;
+  sender_type: string;
+  sender_member_id: string | null;
+  content_md: string;
+};
+
+export type AuxiliaryPinnedDocument = {
+  id: string;
+  title: string;
+  content_md: string;
+  updated_at: string;
+};
+
+export type AuxiliaryCrossReferenceProject = {
+  project: {
+    id: string;
+    name: string;
+    description: string;
+  };
+  tasks: {
+    counts_by_status: Record<string, number>;
+    items: Array<{
+      id: string;
+      title: string;
+      status: string;
+      owner_type: string;
+    }>;
+  };
+  documents: Array<{
+    id: string;
+    title: string;
+    updated_at: string;
+    summary?: string;
+  }>;
+};
+
+export type AuxiliaryContext = {
+  root_message?: AuxiliaryRootMessage;
+  project_documents?: AuxiliaryPinnedDocument[];
+  cross_reference_pack?: AuxiliaryCrossReferenceProject[];
+};
+
 export type ClaimResponse = {
   job: RunnerJob;
   lease_token: string;
@@ -31,6 +74,7 @@ export type ClaimResponse = {
     execution_session_id: string | null;
   };
   confirmed_history: HistoryEntry[];
+  auxiliary_context?: AuxiliaryContext;
 };
 
 export type Ownership = {
@@ -233,6 +277,9 @@ export class WorkerApi {
         lease_expires_at: claim.lease_expires_at,
         session_plan: claim.session_plan,
         confirmed_history: claim.confirmed_history,
+        ...(claim.auxiliary_context !== undefined
+          ? { auxiliary_context: claim.auxiliary_context }
+          : {}),
       },
     };
   }

@@ -14,7 +14,7 @@ import {
 import { chmod, readdir, rm } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { type ExecutionHandle, type ExecutionOutcome, processExecutionHandle } from "./adapter";
-import type { ClaimResponse, HistoryEntry } from "./worker-api";
+import type { AuxiliaryContext, ClaimResponse, HistoryEntry } from "./worker-api";
 
 /**
  * B4s2 §2.4 で定められた履歴再構成の既定上限（gemini_agy / codex_exec 共通）。
@@ -69,6 +69,13 @@ export type FailureStage = "prepare" | "launch" | "send" | "collect";
 export type SideEffectState = "confirmed_not_started" | "confirmed_occurred" | "unknown";
 export type ChildProcessState = "not_started" | "exited" | "unconfirmed";
 
+export type MeasurementBreakdown = {
+  history: number;
+  auxiliary: number;
+  limit: number;
+  unit: MeasurementUnit;
+};
+
 export type FailureDiagnostic = {
   stage: FailureStage;
   reason: string;
@@ -82,6 +89,7 @@ export type FailureDiagnostic = {
     measured: number;
     limit: number;
     unit: MeasurementUnit;
+    breakdown?: MeasurementBreakdown;
   };
 };
 
@@ -402,6 +410,63 @@ export function serializeSelectedDocuments(documents: readonly SelectedDocument[
   return lines.join("\n");
 }
 
+export function serializeAuxiliaryContext(aux: AuxiliaryContext | undefined): string {
+  if (!aux) return "";
+  const boundary = "<<<AI_CHAT_AUXILIARY_CONTEXT>>>";
+  const endBoundary = "<<<END_AI_CHAT_AUXILIARY_CONTEXT>>>";
+  const escapeAux = (text: string) =>
+    escapeSectionContent(escapeSectionContent(text, boundary), endBoundary);
+
+  const blocks: string[] = [];
+
+  if (aux.root_message) {
+    const root = aux.root_message;
+    const speaker =
+      root.sender_type === "ai_member" && root.sender_member_id
+        ? `ai_member:${root.sender_member_id}`
+        : root.sender_type;
+    blocks.push(
+      `## Thread Root Message (id=${root.id} speaker=${speaker})\n${escapeAux(root.content_md)}`,
+    );
+  }
+
+  if (aux.project_documents && aux.project_documents.length > 0) {
+    const docBlocks = aux.project_documents.map(
+      (doc) =>
+        `### Document id=${doc.id} title=${JSON.stringify(doc.title)} updated_at=${doc.updated_at}\n${escapeAux(doc.content_md)}`,
+    );
+    blocks.push(`## Project Reference Documents\n\n${docBlocks.join("\n\n")}`);
+  }
+
+  if (aux.cross_reference_pack && aux.cross_reference_pack.length > 0) {
+    const projBlocks = aux.cross_reference_pack.map((entry) => {
+      const lines: string[] = [
+        `### Project id=${entry.project.id} name=${JSON.stringify(entry.project.name)}`,
+      ];
+      if (entry.project.description) {
+        lines.push(`Description: ${escapeAux(entry.project.description)}`);
+      }
+      lines.push(`Tasks counts: ${JSON.stringify(entry.tasks.counts_by_status)}`);
+      for (const task of entry.tasks.items) {
+        lines.push(
+          `- Task id=${task.id} status=${task.status} owner=${task.owner_type} title=${JSON.stringify(escapeAux(task.title))}`,
+        );
+      }
+      for (const doc of entry.documents) {
+        const summaryPart = doc.summary ? ` summary=${JSON.stringify(escapeAux(doc.summary))}` : "";
+        lines.push(
+          `- Document id=${doc.id} title=${JSON.stringify(escapeAux(doc.title))} updated_at=${doc.updated_at}${summaryPart}`,
+        );
+      }
+      return lines.join("\n");
+    });
+    blocks.push(`## Cross-Project Reference Pack\n\n${projBlocks.join("\n\n")}`);
+  }
+
+  if (blocks.length === 0) return "";
+  return `${boundary}\n# Auxiliary Context\n\n${blocks.join("\n\n")}\n${endBoundary}`;
+}
+
 export function serializeCurrentTurn(entry: HistoryEntry): string {
   const boundary = "<<<AI_CHAT_CURRENT_TURN>>>";
   const endBoundary = "<<<END_AI_CHAT_CURRENT_TURN>>>";
@@ -414,6 +479,7 @@ export function serializeCurrentTurn(entry: HistoryEntry): string {
 
 export type PreSendMeasurementInput = {
   historyBytes: number;
+  auxiliaryBytes?: number;
   historyLimitBytes: number;
   checkHistory: boolean;
   currentTurnBytes: number;
@@ -447,12 +513,15 @@ export function evaluatePreSendMeasurements(
   input: PreSendMeasurementInput,
 ): PreSendMeasurementResult {
   const unit: MeasurementUnit = input.unit ?? "utf8_bytes";
+  const auxiliaryBytes = input.auxiliaryBytes ?? 0;
+  const combinedHistoryBytes = input.historyBytes + auxiliaryBytes;
+  const checkHistoryOrAux = input.checkHistory || auxiliaryBytes > 0;
   const historyEntry: MeasurementEntry = {
     category: "history_reconstruction",
-    measured: input.historyBytes,
+    measured: combinedHistoryBytes,
     limit: input.historyLimitBytes,
     unit,
-    exceeded: input.checkHistory && input.historyBytes > input.historyLimitBytes,
+    exceeded: checkHistoryOrAux && combinedHistoryBytes > input.historyLimitBytes,
   };
   const currentTurnEntry: MeasurementEntry = {
     category: "current_turn",
@@ -503,6 +572,16 @@ export function evaluatePreSendMeasurements(
           measured: entry.measured,
           limit: entry.limit,
           unit: entry.unit,
+          ...(auxiliaryBytes > 0
+            ? {
+                breakdown: {
+                  history: input.historyBytes,
+                  auxiliary: auxiliaryBytes,
+                  limit: entry.limit,
+                  unit: entry.unit,
+                },
+              }
+            : {}),
         },
       }),
       sessionDirty: false,

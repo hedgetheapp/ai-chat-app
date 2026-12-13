@@ -101,12 +101,22 @@ type ArrivalRecord = {
   nowIso: string;
   newMessageId: string;
   guard?: GenerationGuard;
+  extraActions?: Record<string, unknown>;
 };
 
 // 返した順序で同じバッチに追加する。両文で成立するガードを渡す。
 export function arrivalRecordStatement(
   db: D1Database,
-  { conversationId, job, status, errorCode, nowIso, newMessageId, guard }: ArrivalRecord,
+  {
+    conversationId,
+    job,
+    status,
+    errorCode,
+    nowIso,
+    newMessageId,
+    guard,
+    extraActions,
+  }: ArrivalRecord,
 ): [D1PreparedStatement, D1PreparedStatement] {
   const condition = guard ? ` AND (${guard.sql})` : "";
   const guardBinds = guard?.binds ?? [];
@@ -115,6 +125,7 @@ export function arrivalRecordStatement(
     job_id: job.id,
     status,
     error_code: errorCode ?? null,
+    ...(extraActions ?? {}),
   });
 
   return [

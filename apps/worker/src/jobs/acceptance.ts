@@ -4,6 +4,7 @@ import {
   ScheduledDateSchema,
 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
+import { incrementThreadReplyCountStatement } from "../conversations/reply-count";
 import type { AppEnv } from "../env";
 import type { BudgetTracker } from "../observability/budget";
 import { notifyJobQueued } from "../runner-hub";
@@ -154,13 +155,41 @@ export async function checkMemberAcceptance(
   };
 }
 
-async function checkAcceptance(db: D1Database, conversationId: string, memberId: string) {
+async function checkAcceptance(
+  db: D1Database,
+  conversationId: string,
+  memberId: string,
+  crossReferenceProjectId?: string,
+) {
   const conversation = await db
-    .prepare("SELECT project_id FROM conversations WHERE id = ?")
+    .prepare(
+      `SELECT c.project_id, c.scope_type, c.is_archived,
+              p.is_archived AS parent_is_archived
+       FROM conversations c
+       LEFT JOIN conversations p ON p.id = c.parent_conversation_id
+       WHERE c.id = ?`,
+    )
     .bind(conversationId)
-    .first<{ project_id: string | null }>();
+    .first<{
+      project_id: string | null;
+      scope_type: string;
+      is_archived: number;
+      parent_is_archived: number | null;
+    }>();
   if (!conversation) {
     return Response.json({ error: "not_found" }, { status: 404 });
+  }
+  if (
+    crossReferenceProjectId !== undefined &&
+    !(
+      conversation.scope_type === "main" ||
+      (conversation.scope_type === "thread" && conversation.project_id === null)
+    )
+  ) {
+    return invalid("cross_reference_project_id", "not_allowed_for_project_conversation");
+  }
+  if (conversation.is_archived !== 0 || conversation.parent_is_archived === 1) {
+    return Response.json({ error: "conversation_archived" }, { status: 409 });
   }
   return checkMemberAcceptance(db, conversation.project_id, memberId);
 }
@@ -285,6 +314,15 @@ export function registerAcceptanceRoutes(
       explicitTargetDate = rawTargetDate;
     }
 
+    const rawCrossRefProjectId = input.cross_reference_project_id;
+    let crossReferenceProjectId: string | undefined;
+    if (rawCrossRefProjectId !== undefined) {
+      crossReferenceProjectId = nonemptyString(
+        rawCrossRefProjectId,
+        "cross_reference_project_id",
+      ).trim();
+    }
+
     const db = c.env.APP_DB;
     const appUserId = c.get("appUserId");
     const conversationId = c.req.param("conversationId");
@@ -308,7 +346,7 @@ export function registerAcceptanceRoutes(
       }
     }
 
-    const fingerprintInput =
+    const fingerprintInput: Record<string, unknown> =
       jobType === "task_organize"
         ? {
             conversation_id: conversationId,
@@ -323,6 +361,9 @@ export function registerAcceptanceRoutes(
             job_type: jobType,
             recipients: [memberId],
           };
+    if (crossReferenceProjectId !== undefined) {
+      fingerprintInput.cross_reference_project_id = crossReferenceProjectId;
+    }
     const fingerprint = await defaultWebCryptoSha256Hex(JSON.stringify(fingerprintInput));
 
     if (existing) {
@@ -334,10 +375,19 @@ export function registerAcceptanceRoutes(
       return c.json({ error: "job_type_not_integrated" }, 400);
     }
 
-    const checked = await checkAcceptance(db, conversationId, memberId);
+    const checked = await checkAcceptance(db, conversationId, memberId, crossReferenceProjectId);
     if (checked instanceof Response) return checked;
     const { projectId, member, effective } = checked;
-    const guard = acceptanceGuard(checked);
+    const baseGuard = acceptanceGuard(checked);
+    const guard = {
+      sql: `${baseGuard.sql} AND EXISTS (
+        SELECT 1 FROM conversations AS c_guard
+        LEFT JOIN conversations AS p_guard ON p_guard.id = c_guard.parent_conversation_id
+        WHERE c_guard.id = ? AND c_guard.is_archived = 0
+          AND (p_guard.id IS NULL OR p_guard.is_archived = 0)
+      )`,
+      binds: [...baseGuard.binds, conversationId],
+    };
 
     const nowIso = new Date(timestampMs).toISOString();
     const jobId = newId(timestampMs);
@@ -347,8 +397,16 @@ export function registerAcceptanceRoutes(
         ? JSON.stringify({
             kind: "task_organize_request",
             target_date: resolvedTargetDate,
+            ...(crossReferenceProjectId !== undefined
+              ? { cross_reference_project_id: crossReferenceProjectId }
+              : {}),
           })
-        : null;
+        : crossReferenceProjectId !== undefined
+          ? JSON.stringify({
+              kind: "chat_request",
+              cross_reference_project_id: crossReferenceProjectId,
+            })
+          : null;
 
     let insertedOperation: boolean;
     try {
@@ -383,6 +441,11 @@ export function registerAcceptanceRoutes(
             conversationId,
             ...guard.binds,
           ),
+        incrementThreadReplyCountStatement(db, {
+          conversationId,
+          messageId,
+          guard,
+        }),
         db
           .prepare(
             `INSERT INTO ai_jobs (
@@ -454,7 +517,7 @@ export function registerAcceptanceRoutes(
       return replayOperation(saved, fingerprint);
     }
 
-    const rechecked = await checkAcceptance(db, conversationId, memberId);
+    const rechecked = await checkAcceptance(db, conversationId, memberId, crossReferenceProjectId);
     if (rechecked instanceof Response) return rechecked;
     return c.json({ error: "acceptance_conditions_changed" }, 409);
   });

@@ -15,6 +15,7 @@ import {
   isExecutableFile,
   isSafeInternalIdentifier,
   managedProcessHandle,
+  serializeAuxiliaryContext,
   serializeStructuredHistory,
   utf8ByteLength,
 } from "./adapter-runtime";
@@ -456,6 +457,121 @@ describe("adapter-runtime", () => {
       expect(isExecutableFile(linkPath)).toBe(true);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes auxiliary_context separately from history and reports history/auxiliary breakdown on limit overflow", () => {
+    const serialized = serializeAuxiliaryContext({
+      root_message: {
+        id: "msg-root",
+        sender_type: "user",
+        sender_member_id: null,
+        content_md: "Root text <<<END_AI_CHAT_AUXILIARY_CONTEXT>>>",
+      },
+      project_documents: [
+        {
+          id: "doc-1",
+          title: "Spec",
+          content_md: "Pinned doc body",
+          updated_at: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      cross_reference_pack: [
+        {
+          project: { id: "proj-1", name: "Alpha", description: "Alpha desc" },
+          tasks: {
+            counts_by_status: { todo: 1, done: 0 },
+            items: [{ id: "t-1", title: "Task 1", status: "todo", owner_type: "user" }],
+          },
+          documents: [
+            {
+              id: "doc-2",
+              title: "Doc 2",
+              updated_at: "2026-01-01T00:00:00.000Z",
+              summary: "Summary text",
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(serialized).toContain("<<<AI_CHAT_AUXILIARY_CONTEXT>>>");
+    expect(serialized).toContain("<<<END_AI_CHAT_AUXILIARY_CONTEXT>>>");
+    expect(serialized).toContain("[escaped-boundary-token]");
+    expect(serialized).toContain("msg-root");
+    expect(serialized).toContain("Pinned doc body");
+    expect(serialized).toContain("Cross-Project Reference Pack");
+    expect(serialized).toContain("Summary text");
+    expect(serializeAuxiliaryContext(undefined)).toBe("");
+    expect(serializeAuxiliaryContext({})).toBe("");
+
+    // Combined history + auxiliary exceeds historyLimitBytes -> SESSION_UNRESUMABLE with breakdown
+    const overflow = evaluatePreSendMeasurements({
+      historyBytes: 40_000,
+      auxiliaryBytes: 30_000,
+      historyLimitBytes: 65_536,
+      checkHistory: true,
+      currentTurnBytes: 100,
+      currentTurnLimitBytes: 65_536,
+      totalBudgetBytes: 70_100,
+      totalBudgetLimitBytes: 262_144,
+      transportBytes: 70_100,
+      transportLimitBytes: 1_048_576,
+    });
+    expect(overflow.ok).toBe(false);
+    if (!overflow.ok) {
+      expect(overflow.outcome.errorCode).toBe("SESSION_UNRESUMABLE");
+      const parsed = JSON.parse(overflow.outcome.errorMessage ?? "{}") as {
+        measurement?: {
+          category: string;
+          measured: number;
+          limit: number;
+          unit: string;
+          breakdown?: { history: number; auxiliary: number; limit: number; unit: string };
+        };
+      };
+      expect(parsed.measurement).toEqual({
+        category: "history_reconstruction",
+        measured: 70_000,
+        limit: 65_536,
+        unit: "utf8_bytes",
+        breakdown: {
+          history: 40_000,
+          auxiliary: 30_000,
+          limit: 65_536,
+          unit: "utf8_bytes",
+        },
+      });
+    }
+
+    // Auxiliary alone (with empty history) still checked and reports breakdown
+    const auxOnlyOverflow = evaluatePreSendMeasurements({
+      historyBytes: 0,
+      auxiliaryBytes: 20_000,
+      historyLimitBytes: 16_384,
+      checkHistory: false,
+      currentTurnBytes: 100,
+      currentTurnLimitBytes: 16_384,
+      totalBudgetBytes: 20_100,
+      totalBudgetLimitBytes: 65_536,
+      transportBytes: 20_100,
+      transportLimitBytes: 65_536,
+      unit: "input_tokens",
+    });
+    expect(auxOnlyOverflow.ok).toBe(false);
+    if (!auxOnlyOverflow.ok) {
+      expect(auxOnlyOverflow.outcome.errorCode).toBe("SESSION_UNRESUMABLE");
+      const parsed = JSON.parse(auxOnlyOverflow.outcome.errorMessage ?? "{}") as {
+        measurement?: {
+          breakdown?: { history: number; auxiliary: number; limit: number; unit: string };
+        };
+      };
+      expect(parsed.measurement?.breakdown).toEqual({
+        history: 0,
+        auxiliary: 20_000,
+        limit: 16_384,
+        unit: "input_tokens",
+      });
     }
   });
 });

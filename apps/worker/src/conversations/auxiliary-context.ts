@@ -1,0 +1,317 @@
+import { extractDocumentSummary, TASK_STATUSES } from "@ai-chat-app/shared";
+import type { JobRow } from "../jobs/shared";
+import type {
+  AuxiliaryContext,
+  AuxiliaryCrossReferenceProject,
+  AuxiliaryPinnedDocument,
+  AuxiliaryRootMessage,
+  ConversationRow,
+} from "./types";
+
+export type AuxiliaryContextResult =
+  | { kind: "ok"; context: AuxiliaryContext | null }
+  | { kind: "missing_required"; reason: string };
+
+type ActiveProjectRow = {
+  id: string;
+  name: string;
+  description: string;
+};
+
+type PackTaskRow = {
+  id: string;
+  project_id: string;
+  title: string;
+  status: string;
+  owner_type: string;
+};
+
+type PackDocRow = {
+  id: string;
+  project_id: string;
+  title: string;
+  content_md: string;
+  updated_at: string;
+};
+
+/**
+ * 起源メッセージの structured_actions_json から cross_reference_project_id を取り出す。
+ */
+export function parseCrossReferenceProjectId(raw: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    const value = (parsed as Record<string, unknown>).cross_reference_project_id;
+    return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildCrossReferencePack(
+  projects: readonly ActiveProjectRow[],
+  tasks: readonly PackTaskRow[],
+  docs: readonly PackDocRow[],
+): AuxiliaryCrossReferenceProject[] {
+  const tasksByProject = new Map<string, PackTaskRow[]>();
+  for (const task of tasks) {
+    const list = tasksByProject.get(task.project_id);
+    if (list) list.push(task);
+    else tasksByProject.set(task.project_id, [task]);
+  }
+
+  const docsByProject = new Map<string, PackDocRow[]>();
+  for (const doc of docs) {
+    const list = docsByProject.get(doc.project_id);
+    if (list) list.push(doc);
+    else docsByProject.set(doc.project_id, [doc]);
+  }
+
+  return projects.map((project) => {
+    const projTasks = tasksByProject.get(project.id) ?? [];
+    const countsByStatus: Record<string, number> = {};
+    for (const status of TASK_STATUSES) {
+      countsByStatus[status] = 0;
+    }
+    for (const task of projTasks) {
+      countsByStatus[task.status] = (countsByStatus[task.status] ?? 0) + 1;
+    }
+
+    const projDocs = docsByProject.get(project.id) ?? [];
+    return {
+      project: {
+        id: project.id,
+        name: project.name,
+        description: project.description,
+      },
+      tasks: {
+        counts_by_status: countsByStatus,
+        items: projTasks.map(({ id, title, status, owner_type }) => ({
+          id,
+          title,
+          status,
+          owner_type,
+        })),
+      },
+      documents: projDocs.map((doc) => {
+        const summary = extractDocumentSummary(doc.content_md);
+        return {
+          id: doc.id,
+          title: doc.title,
+          updated_at: doc.updated_at,
+          ...(summary !== null ? { summary } : {}),
+        };
+      }),
+    };
+  });
+}
+
+function buildCrossRefStatements(
+  db: D1Database,
+  filterProjectId: string | null,
+): [D1PreparedStatement, D1PreparedStatement, D1PreparedStatement] {
+  if (filterProjectId !== null) {
+    return [
+      db
+        .prepare(
+          `SELECT id, name, description FROM projects
+           WHERE status = 'active' AND id = ?
+           ORDER BY sort_order ASC, id ASC`,
+        )
+        .bind(filterProjectId),
+      db
+        .prepare(
+          `SELECT id, project_id, title, status, owner_type FROM tasks
+           WHERE project_id IN (SELECT id FROM projects WHERE status = 'active' AND id = ?)
+           ORDER BY updated_at DESC, id ASC`,
+        )
+        .bind(filterProjectId),
+      db
+        .prepare(
+          `SELECT id, project_id, title, content_md, updated_at FROM documents
+           WHERE doc_status = 'canonical'
+             AND project_id IN (SELECT id FROM projects WHERE status = 'active' AND id = ?)
+           ORDER BY updated_at DESC, id ASC`,
+        )
+        .bind(filterProjectId),
+    ];
+  }
+
+  return [
+    db.prepare(
+      `SELECT id, name, description FROM projects
+       WHERE status = 'active'
+       ORDER BY sort_order ASC, id ASC`,
+    ),
+    db.prepare(
+      `SELECT id, project_id, title, status, owner_type FROM tasks
+       WHERE project_id IN (SELECT id FROM projects WHERE status = 'active')
+       ORDER BY updated_at DESC, id ASC`,
+    ),
+    db.prepare(
+      `SELECT id, project_id, title, content_md, updated_at FROM documents
+       WHERE doc_status = 'canonical'
+         AND project_id IN (SELECT id FROM projects WHERE status = 'active')
+       ORDER BY updated_at DESC, id ASC`,
+    ),
+  ];
+}
+
+function buildProjectAutoRefStatements(
+  db: D1Database,
+  projectId: string,
+  memberId: string,
+): [D1PreparedStatement, D1PreparedStatement] {
+  return [
+    db
+      .prepare(
+        `SELECT 1 AS assigned FROM project_members
+         WHERE project_id = ? AND member_id = ? AND is_active = 1
+         LIMIT 1`,
+      )
+      .bind(projectId, memberId),
+    db
+      .prepare(
+        `SELECT id, title, content_md, updated_at FROM documents
+         WHERE project_id = ? AND doc_status = 'canonical' AND is_pinned_context = 1
+         ORDER BY updated_at DESC, id ASC`,
+      )
+      .bind(projectId),
+  ];
+}
+
+/**
+ * claim 時点で会話の scope_type に応じた補助コンテキストを単一の読み取り境界で組み立てる。
+ * - DB 読み取り例外はそのまま上位へ伝播し、claim を確定させない（再試行対象に残す）。
+ * - 必須データの欠落（thread の分岐元欠落、絞り込み指定プロジェクトの不在・非 active 等）は
+ *   `{ kind: "missing_required", reason }` を返す。
+ * - 補助コンテキストが空の場合は `{ kind: "ok", context: null }` を返す。
+ */
+export async function assembleAuxiliaryContext(
+  db: D1Database,
+  job: JobRow,
+): Promise<AuxiliaryContextResult> {
+  const [convRes, originRes] = await db.batch([
+    db
+      .prepare(
+        `SELECT id, scope_type, project_id, parent_conversation_id, root_message_id
+         FROM conversations WHERE id = ?`,
+      )
+      .bind(job.conversation_id),
+    db.prepare("SELECT structured_actions_json FROM messages WHERE id = ?").bind(job.message_id),
+  ]);
+
+  const conversation = (convRes?.results[0] ?? null) as Pick<
+    ConversationRow,
+    "id" | "scope_type" | "project_id" | "parent_conversation_id" | "root_message_id"
+  > | null;
+  if (!conversation) {
+    return { kind: "missing_required", reason: "conversation_not_found" };
+  }
+
+  const originRow = (originRes?.results[0] ?? null) as {
+    structured_actions_json: string | null;
+  } | null;
+  const crossRefProjectId = parseCrossReferenceProjectId(
+    originRow?.structured_actions_json ?? null,
+  );
+
+  if (conversation.scope_type === "project_stream") {
+    const projectId = job.project_id ?? conversation.project_id;
+    if (!projectId) {
+      return { kind: "missing_required", reason: "project_stream_missing_project_id" };
+    }
+    const [assignRes, docsRes] = await db.batch(
+      buildProjectAutoRefStatements(db, projectId, job.target_member_id),
+    );
+    const isAssigned = (assignRes?.results.length ?? 0) > 0;
+    const docs = isAssigned ? ((docsRes?.results ?? []) as AuxiliaryPinnedDocument[]) : [];
+    if (docs.length === 0) {
+      return { kind: "ok", context: null };
+    }
+    return { kind: "ok", context: { project_documents: docs } };
+  }
+
+  if (conversation.scope_type === "main") {
+    const [projRes, tasksRes, docsRes] = await db.batch(
+      buildCrossRefStatements(db, crossRefProjectId),
+    );
+    const projects = (projRes?.results ?? []) as ActiveProjectRow[];
+    if (crossRefProjectId !== null && projects.length === 0) {
+      return { kind: "missing_required", reason: "cross_reference_project_not_active" };
+    }
+    if (projects.length === 0) {
+      return { kind: "ok", context: null };
+    }
+    const pack = buildCrossReferencePack(
+      projects,
+      (tasksRes?.results ?? []) as PackTaskRow[],
+      (docsRes?.results ?? []) as PackDocRow[],
+    );
+    return { kind: "ok", context: { cross_reference_pack: pack } };
+  }
+
+  if (conversation.scope_type !== "thread") {
+    return { kind: "ok", context: null };
+  }
+
+  // scope_type === 'thread'
+  if (!conversation.root_message_id) {
+    return { kind: "missing_required", reason: "thread_root_message_id_missing" };
+  }
+
+  const rootMsgStmt = db
+    .prepare(
+      `SELECT id, sender_type, sender_member_id, content_md
+       FROM messages WHERE id = ?`,
+    )
+    .bind(conversation.root_message_id);
+
+  if (conversation.project_id !== null) {
+    const [rootRes, assignRes, docsRes] = await db.batch([
+      rootMsgStmt,
+      ...buildProjectAutoRefStatements(db, conversation.project_id, job.target_member_id),
+    ]);
+    const rootMsg = (rootRes?.results[0] ?? null) as AuxiliaryRootMessage | null;
+    if (!rootMsg) {
+      return { kind: "missing_required", reason: "thread_root_message_not_found" };
+    }
+    const isAssigned = (assignRes?.results.length ?? 0) > 0;
+    const docs = isAssigned ? ((docsRes?.results ?? []) as AuxiliaryPinnedDocument[]) : [];
+    const context: AuxiliaryContext = {
+      root_message: rootMsg,
+      ...(docs.length > 0 ? { project_documents: docs } : {}),
+    };
+    return { kind: "ok", context };
+  }
+
+  // thread under main
+  const [rootRes, projRes, tasksRes, docsRes] = await db.batch([
+    rootMsgStmt,
+    ...buildCrossRefStatements(db, crossRefProjectId),
+  ]);
+  const rootMsg = (rootRes?.results[0] ?? null) as AuxiliaryRootMessage | null;
+  if (!rootMsg) {
+    return { kind: "missing_required", reason: "thread_root_message_not_found" };
+  }
+  const projects = (projRes?.results ?? []) as ActiveProjectRow[];
+  if (crossRefProjectId !== null && projects.length === 0) {
+    return { kind: "missing_required", reason: "cross_reference_project_not_active" };
+  }
+  const pack =
+    projects.length > 0
+      ? buildCrossReferencePack(
+          projects,
+          (tasksRes?.results ?? []) as PackTaskRow[],
+          (docsRes?.results ?? []) as PackDocRow[],
+        )
+      : [];
+  const context: AuxiliaryContext = {
+    root_message: rootMsg,
+    ...(pack.length > 0 ? { cross_reference_pack: pack } : {}),
+  };
+  return { kind: "ok", context };
+}

@@ -20,6 +20,7 @@ import {
   isSafeInternalIdentifier,
   managedProcessHandle,
   type SelectedDocument,
+  serializeAuxiliaryContext,
   serializeCurrentTurn,
   serializeStructuredHistory,
   toNonNegativeInt,
@@ -286,18 +287,25 @@ export class GeminiAgyAdapter implements ProviderAdapter {
       const serializedHistory = needHistoryFile
         ? serializeStructuredHistory(extracted.priorHistory)
         : "";
+      const serializedAuxiliary = serializeAuxiliaryContext(claim.auxiliary_context);
+      const needAuxiliaryFile = serializedAuxiliary.length > 0;
       const serializedCurrentTurn = serializeCurrentTurn(extracted.currentTurn);
 
       const stagedReferences: string[] = [];
       let documentsTotalBytes = 0;
 
-      if (needHistoryFile || documents.length > 0) {
+      if (needHistoryFile || needAuxiliaryFile || documents.length > 0) {
         const contextDir = join(workspace.trialCwd, "context");
         mkdirSync(contextDir, { recursive: true, mode: 0o700 });
 
         if (needHistoryFile) {
           writeReadOnlyFileSync(join(contextDir, "history.md"), serializedHistory);
           stagedReferences.push("context/history.md (confirmed conversation history)");
+        }
+
+        if (needAuxiliaryFile) {
+          writeReadOnlyFileSync(join(contextDir, "auxiliary.md"), serializedAuxiliary);
+          stagedReferences.push("context/auxiliary.md (auxiliary context)");
         }
 
         for (let idx = 0; idx < documents.length; idx += 1) {
@@ -354,12 +362,15 @@ export class GeminiAgyAdapter implements ProviderAdapter {
 
       // B4s1 §1.5 補強反映：ファイル渡し資料は参照文字列長ではなく実ファイルサイズで計測する。
       const historyBytes = utf8ByteLength(serializedHistory);
+      const auxiliaryBytes = utf8ByteLength(serializedAuxiliary);
       const currentTurnBytes = utf8ByteLength(serializedCurrentTurn);
-      const totalBudgetBytes = historyBytes + documentsTotalBytes + currentTurnBytes;
+      const totalBudgetBytes =
+        historyBytes + auxiliaryBytes + documentsTotalBytes + currentTurnBytes;
       const transportBytes = measureArgvAndEnvBytes(this.options.binaryPath, args, env);
 
       const measurement = evaluatePreSendMeasurements({
         historyBytes,
+        auxiliaryBytes,
         historyLimitBytes: this.options.limits?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES,
         checkHistory: needHistoryFile,
         currentTurnBytes,
