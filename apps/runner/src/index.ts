@@ -1,10 +1,12 @@
 import { MessageChannel } from "node:worker_threads";
 import { loadConfig } from "./config";
-import { startRunner } from "./runner";
+import { createDefaultAdapters, startRunner } from "./runner";
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const handle = startRunner(config);
+  const handle = startRunner(config, {
+    adapters: createDefaultAdapters(config),
+  });
 
   // WS の再接続待ちを含め、停止処理が終わるまで CLI を維持する。
   const { port1, port2 } = new MessageChannel();

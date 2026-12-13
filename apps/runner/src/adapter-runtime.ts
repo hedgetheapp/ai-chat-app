@@ -1,0 +1,628 @@
+import type { ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { chmod, readdir, rm } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { type ExecutionHandle, type ExecutionOutcome, processExecutionHandle } from "./adapter";
+import type { ClaimResponse, HistoryEntry } from "./worker-api";
+
+/**
+ * B4s2 §2.4 で定められた履歴再構成の既定上限（gemini_agy / codex_exec 共通）。
+ */
+export const DEFAULT_HISTORY_LIMIT_BYTES = 65_536;
+export const DEFAULT_CURRENT_TURN_LIMIT_BYTES = 65_536;
+export const DEFAULT_TOTAL_BUDGET_BYTES = 262_144;
+export const DEFAULT_ARG_TRANSPORT_LIMIT_BYTES = 131_072;
+export const DEFAULT_STDIN_TRANSPORT_LIMIT_BYTES = 1_048_576;
+
+/**
+ * 子プロセス用の固定 PATH（Runner 本体の PATH を継承しない）。
+ */
+export const DEFAULT_CHILD_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+export const DEFAULT_CHILD_LOCALE = "C.UTF-8";
+
+/**
+ * 経路②の秘密キー。許可リスト定義に誤って含まれても必ず拒否する。
+ */
+const FORBIDDEN_ENV_KEYS = new Set([
+  "RUNNER_AUTH_TOKEN",
+  "CF_ACCESS_CLIENT_ID",
+  "CF_ACCESS_CLIENT_SECRET",
+]);
+
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export type SelectedDocument = {
+  id: string;
+  displayName: string;
+  contentMd: string;
+  version?: string | null;
+};
+
+export type MeasurementCategory =
+  | "history_reconstruction"
+  | "current_turn"
+  | "total_budget"
+  | "transport_limit";
+
+export type MeasurementUnit = "utf8_bytes" | "input_tokens";
+
+export type MeasurementEntry = {
+  category: MeasurementCategory;
+  measured: number;
+  limit: number;
+  unit: MeasurementUnit;
+  exceeded: boolean;
+};
+
+export type FailureStage = "prepare" | "launch" | "send" | "collect";
+export type SideEffectState = "confirmed_not_started" | "confirmed_occurred" | "unknown";
+export type ChildProcessState = "not_started" | "exited" | "unconfirmed";
+
+export type FailureDiagnostic = {
+  stage: FailureStage;
+  reason: string;
+  side_effect: SideEffectState;
+  child: ChildProcessState;
+  exit_code?: number | null;
+  signal?: string | null;
+  provider_status?: string | null;
+  measurement?: {
+    category: MeasurementCategory;
+    measured: number;
+    limit: number;
+    unit: MeasurementUnit;
+  };
+};
+
+export type EnvExtraSpec = {
+  key: string;
+  reason: string;
+  source: string;
+  value: string | undefined;
+};
+
+export type TrialWorkspace = {
+  trialCwd: string;
+  trialTmpDir: string;
+  cleanup: () => Promise<void>;
+  cleanupSync: () => void;
+};
+
+export type TurnExtraction =
+  | {
+      ok: true;
+      currentTurn: HistoryEntry;
+      priorHistory: readonly HistoryEntry[];
+    }
+  | {
+      ok: false;
+      outcome: Extract<ExecutionOutcome, { kind: "failed" }>;
+    };
+
+export function isSafeInternalIdentifier(value: string): boolean {
+  if (!SAFE_IDENTIFIER_RE.test(value)) return false;
+  if (value === "." || value === "..") return false;
+  return true;
+}
+
+export function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+/**
+ * 秘密値・本文・未加工 stdout/stderr を含まない構造化診断文字列を生成する。
+ */
+export function formatFailureDiagnostic(diagnostic: FailureDiagnostic): string {
+  const payload: Record<string, unknown> = {
+    stage: diagnostic.stage,
+    reason: diagnostic.reason,
+    side_effect: diagnostic.side_effect,
+    child: diagnostic.child,
+  };
+  if (diagnostic.exit_code !== undefined) payload.exit_code = diagnostic.exit_code;
+  if (diagnostic.signal !== undefined) payload.signal = diagnostic.signal;
+  if (diagnostic.provider_status !== undefined) {
+    payload.provider_status = diagnostic.provider_status;
+  }
+  if (diagnostic.measurement !== undefined) {
+    payload.measurement = diagnostic.measurement;
+  }
+  return JSON.stringify(payload);
+}
+
+/**
+ * 隔離の準備失敗（未起動・未送信を確認済みの場合のみ使用する契約、B4s1 §1.2 補強反映）。
+ */
+export function buildPreparationFailure(
+  reason = "isolation_prepare_failed",
+  errorCode = "PROVIDER_CONFIG_INVALID",
+): Extract<ExecutionOutcome, { kind: "failed" }> {
+  return {
+    kind: "failed",
+    errorCode,
+    errorMessage: formatFailureDiagnostic({
+      stage: "prepare",
+      reason,
+      side_effect: "confirmed_not_started",
+      child: "not_started",
+    }),
+    sessionDirty: false,
+    outcomeUnknown: false,
+    partialContentMd: null,
+  };
+}
+
+/**
+ * confirmed_history から現ターン（id === job.message_id）とそれ以前の履歴を分離する。
+ * 現ターンが見つからない場合は起動せず失敗材料を返す。
+ */
+export function extractTurnInput(claim: ClaimResponse): TurnExtraction {
+  const targetId = claim.job.message_id;
+  const index = claim.confirmed_history.findIndex((entry) => entry.id === targetId);
+  if (index === -1) {
+    return {
+      ok: false,
+      outcome: buildPreparationFailure("current_turn_missing", "CURRENT_TURN_NOT_FOUND"),
+    };
+  }
+  const currentTurn = claim.confirmed_history[index];
+  if (!currentTurn) {
+    return {
+      ok: false,
+      outcome: buildPreparationFailure("current_turn_missing", "CURRENT_TURN_NOT_FOUND"),
+    };
+  }
+  return {
+    ok: true,
+    currentTurn,
+    priorHistory: claim.confirmed_history.slice(0, index),
+  };
+}
+
+/**
+ * 試行 cwd と試行専用 TMPDIR を Runner 管理ルート配下に 0700 で作成する。
+ * パス成分は検証済みの内部識別子のみ許可する。
+ */
+export function createTrialWorkspace(options: {
+  trialRootDir: string;
+  connectionKey: string;
+  memberId: string;
+  jobId: string;
+  attemptGeneration: number;
+}): TrialWorkspace {
+  const { trialRootDir, connectionKey, memberId, jobId, attemptGeneration } = options;
+  if (
+    !isSafeInternalIdentifier(connectionKey) ||
+    !isSafeInternalIdentifier(memberId) ||
+    !isSafeInternalIdentifier(jobId) ||
+    !Number.isSafeInteger(attemptGeneration) ||
+    attemptGeneration < 0
+  ) {
+    throw new Error("Invalid internal identifier for trial workspace");
+  }
+
+  const rootAbs = resolve(trialRootDir);
+  const suffix = randomBytes(6).toString("hex");
+  const leafName = `${jobId}-${attemptGeneration}-${suffix}`;
+  const trialCwd = resolve(rootAbs, connectionKey, memberId, leafName);
+  const trialTmpDir = resolve(rootAbs, ".tmp", connectionKey, memberId, leafName);
+
+  for (const candidate of [trialCwd, trialTmpDir]) {
+    const rel = relative(rootAbs, candidate);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+      throw new Error("Trial workspace path escaped managed root");
+    }
+  }
+
+  let createdCwd = false;
+  let createdTmp = false;
+  try {
+    mkdirSync(trialCwd, { recursive: true, mode: 0o700 });
+    createdCwd = true;
+    chmodSync(trialCwd, 0o700);
+    mkdirSync(trialTmpDir, { recursive: true, mode: 0o700 });
+    createdTmp = true;
+    chmodSync(trialTmpDir, 0o700);
+  } catch (error) {
+    if (createdCwd) {
+      try {
+        restoreDirPermissionsSync(trialCwd);
+        rmSync(trialCwd, { recursive: true, force: true });
+      } catch {
+        // 後片付け失敗時は元の例外を優先して伝播する。
+      }
+    }
+    if (createdTmp) {
+      try {
+        restoreDirPermissionsSync(trialTmpDir);
+        rmSync(trialTmpDir, { recursive: true, force: true });
+      } catch {
+        // 後片付け失敗時は元の例外を優先して伝播する。
+      }
+    }
+    throw error;
+  }
+
+  let cleaned = false;
+
+  const cleanupSync = (): void => {
+    if (cleaned) return;
+    restoreDirPermissionsSync(trialCwd);
+    rmSync(trialCwd, { recursive: true, force: true });
+    restoreDirPermissionsSync(trialTmpDir);
+    rmSync(trialTmpDir, { recursive: true, force: true });
+    cleaned = true;
+  };
+
+  const cleanup = async (): Promise<void> => {
+    if (cleaned) return;
+    await restoreDirPermissions(trialCwd);
+    await rm(trialCwd, { recursive: true, force: true });
+    await restoreDirPermissions(trialTmpDir);
+    await rm(trialTmpDir, { recursive: true, force: true });
+    cleaned = true;
+  };
+
+  return { trialCwd, trialTmpDir, cleanup, cleanupSync };
+}
+
+function restoreDirPermissionsSync(dir: string): void {
+  try {
+    const stat = lstatSync(dir);
+    if (!stat.isDirectory()) return;
+    chmodSync(dir, 0o700);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        restoreDirPermissionsSync(join(dir, entry.name));
+      }
+    }
+  } catch {
+    // すでに削除済みまたは未作成の場合は無視する。
+  }
+}
+
+async function restoreDirPermissions(dir: string): Promise<void> {
+  try {
+    await chmod(dir, 0o700);
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        await restoreDirPermissions(join(dir, entry.name));
+      }
+    }
+  } catch {
+    // すでに削除済みまたは未作成の場合は無視する。
+  }
+}
+
+/**
+ * 書き込み中は 0600、完了後に 0400（読み取り専用）にしてファイルを配置する（B4s1 §1.5）。
+ */
+export function writeReadOnlyFileSync(filePath: string, content: string): void {
+  writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+  chmodSync(filePath, 0o400);
+}
+
+/**
+ * 許可リスト方式で子プロセス環境を構築する。
+ * 空のマップから組み立て、Runner 本体の環境変数・経路②秘密は一切継承しない。
+ */
+export function buildChildEnv(options: {
+  providerHome: string;
+  trialTmpDir: string;
+  childPath?: string;
+  locale?: string;
+  extras?: readonly EnvExtraSpec[];
+}): Record<string, string> {
+  const providerHome = options.providerHome.trim();
+  const trialTmpDir = options.trialTmpDir.trim();
+  if (!providerHome || !trialTmpDir) {
+    throw new Error("providerHome and trialTmpDir are required");
+  }
+
+  const env: Record<string, string> = {};
+  env.HOME = providerHome;
+  env.PATH = options.childPath?.trim() || DEFAULT_CHILD_PATH;
+  const locale = options.locale?.trim() || DEFAULT_CHILD_LOCALE;
+  env.LANG = locale;
+  env.LC_ALL = locale;
+  env.TMPDIR = trialTmpDir;
+
+  for (const extra of options.extras ?? []) {
+    if (FORBIDDEN_ENV_KEYS.has(extra.key)) {
+      throw new Error(`Forbidden environment variable in allowlist: ${extra.key}`);
+    }
+    if (extra.value !== undefined) {
+      env[extra.key] = extra.value;
+    }
+  }
+
+  return env;
+}
+
+/**
+ * 本文中の区切り文字列で区画を閉じられないよう、開始・終了トークンをエスケープする。
+ */
+export function escapeSectionContent(content: string, boundaryToken: string): string {
+  if (!boundaryToken) return content;
+  return content.replaceAll(boundaryToken, "[escaped-boundary-token]");
+}
+
+export function serializeStructuredHistory(entries: readonly HistoryEntry[]): string {
+  if (entries.length === 0) return "";
+  const boundary = "<<<AI_CHAT_HISTORY_ENTRY>>>";
+  const endBoundary = "<<<END_AI_CHAT_HISTORY_ENTRY>>>";
+  const lines: string[] = ["# Confirmed Conversation History", ""];
+  for (const entry of entries) {
+    const speaker =
+      entry.sender_type === "ai_member" && entry.sender_member_id
+        ? `ai_member:${entry.sender_member_id}`
+        : entry.sender_type;
+    const escapedBody = escapeSectionContent(
+      escapeSectionContent(entry.content_md, boundary),
+      endBoundary,
+    );
+    lines.push(
+      `${boundary} turn_seq=${entry.turn_seq} server_seq=${entry.server_seq} role=${entry.sender_type} speaker=${speaker}`,
+    );
+    lines.push(escapedBody);
+    lines.push(endBoundary);
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+export function serializeSelectedDocuments(documents: readonly SelectedDocument[]): string {
+  if (documents.length === 0) return "";
+  const boundary = "<<<AI_CHAT_DOCUMENT>>>";
+  const endBoundary = "<<<END_AI_CHAT_DOCUMENT>>>";
+  const lines: string[] = ["# Selected Reference Documents", ""];
+  for (const doc of documents) {
+    const escapedBody = escapeSectionContent(
+      escapeSectionContent(doc.contentMd, boundary),
+      endBoundary,
+    );
+    const versionPart = doc.version ? ` version=${doc.version}` : "";
+    lines.push(`${boundary} id=${doc.id} name=${JSON.stringify(doc.displayName)}${versionPart}`);
+    lines.push(escapedBody);
+    lines.push(endBoundary);
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+export function serializeCurrentTurn(entry: HistoryEntry): string {
+  const boundary = "<<<AI_CHAT_CURRENT_TURN>>>";
+  const endBoundary = "<<<END_AI_CHAT_CURRENT_TURN>>>";
+  const escapedBody = escapeSectionContent(
+    escapeSectionContent(entry.content_md, boundary),
+    endBoundary,
+  );
+  return `${boundary}\n${escapedBody}\n${endBoundary}`;
+}
+
+export type PreSendMeasurementInput = {
+  historyBytes: number;
+  historyLimitBytes: number;
+  checkHistory: boolean;
+  currentTurnBytes: number;
+  currentTurnLimitBytes: number;
+  totalBudgetBytes: number;
+  totalBudgetLimitBytes: number;
+  transportBytes: number;
+  transportLimitBytes: number;
+  unit?: MeasurementUnit;
+};
+
+export type PreSendMeasurementResult =
+  | {
+      ok: true;
+      measurements: readonly MeasurementEntry[];
+    }
+  | {
+      ok: false;
+      measurements: readonly MeasurementEntry[];
+      outcome: Extract<ExecutionOutcome, { kind: "failed" }>;
+    };
+
+/**
+ * 送信前計測（4区分）を評価し、優先順位に従って失敗材料を返す（B4s1 §1.5 補強反映）。
+ * 優先順位：
+ * 1. SESSION_UNRESUMABLE（履歴再構成上限超過）
+ * 2. INPUT_LIMIT_EXCEEDED（現ターン単独超過）
+ * 3. INPUT_LIMIT_EXCEEDED（全体予算超過 / 搬送上限超過）
+ */
+export function evaluatePreSendMeasurements(
+  input: PreSendMeasurementInput,
+): PreSendMeasurementResult {
+  const unit: MeasurementUnit = input.unit ?? "utf8_bytes";
+  const historyEntry: MeasurementEntry = {
+    category: "history_reconstruction",
+    measured: input.historyBytes,
+    limit: input.historyLimitBytes,
+    unit,
+    exceeded: input.checkHistory && input.historyBytes > input.historyLimitBytes,
+  };
+  const currentTurnEntry: MeasurementEntry = {
+    category: "current_turn",
+    measured: input.currentTurnBytes,
+    limit: input.currentTurnLimitBytes,
+    unit,
+    exceeded: input.currentTurnBytes > input.currentTurnLimitBytes,
+  };
+  const totalBudgetEntry: MeasurementEntry = {
+    category: "total_budget",
+    measured: input.totalBudgetBytes,
+    limit: input.totalBudgetLimitBytes,
+    unit,
+    exceeded: input.totalBudgetBytes > input.totalBudgetLimitBytes,
+  };
+  const transportEntry: MeasurementEntry = {
+    category: "transport_limit",
+    measured: input.transportBytes,
+    limit: input.transportLimitBytes,
+    unit,
+    exceeded: input.transportBytes > input.transportLimitBytes,
+  };
+
+  const measurements: readonly MeasurementEntry[] = [
+    historyEntry,
+    currentTurnEntry,
+    totalBudgetEntry,
+    transportEntry,
+  ];
+
+  const makeFailure = (
+    entry: MeasurementEntry,
+    errorCode: string,
+    reason: string,
+  ): PreSendMeasurementResult => ({
+    ok: false,
+    measurements,
+    outcome: {
+      kind: "failed",
+      errorCode,
+      errorMessage: formatFailureDiagnostic({
+        stage: "prepare",
+        reason,
+        side_effect: "confirmed_not_started",
+        child: "not_started",
+        measurement: {
+          category: entry.category,
+          measured: entry.measured,
+          limit: entry.limit,
+          unit: entry.unit,
+        },
+      }),
+      sessionDirty: false,
+      outcomeUnknown: false,
+      partialContentMd: null,
+    },
+  });
+
+  if (historyEntry.exceeded) {
+    return makeFailure(historyEntry, "SESSION_UNRESUMABLE", "history_limit_exceeded");
+  }
+  if (currentTurnEntry.exceeded) {
+    return makeFailure(currentTurnEntry, "INPUT_LIMIT_EXCEEDED", "current_turn_limit_exceeded");
+  }
+  if (totalBudgetEntry.exceeded) {
+    return makeFailure(totalBudgetEntry, "INPUT_LIMIT_EXCEEDED", "total_budget_exceeded");
+  }
+  if (transportEntry.exceeded) {
+    return makeFailure(transportEntry, "INPUT_LIMIT_EXCEEDED", "transport_limit_exceeded");
+  }
+
+  return { ok: true, measurements };
+}
+
+/**
+ * 起動前に失敗が確定した場合の ExecutionHandle（子プロセス未起動）。
+ */
+export function immediateFailureHandle(
+  outcome: Extract<ExecutionOutcome, { kind: "failed" }>,
+): ExecutionHandle {
+  return {
+    completion: Promise.resolve(outcome),
+    partialContent: () => null,
+    stop: async () => "exited",
+  };
+}
+
+/**
+ * processExecutionHandle をラップし、子プロセスの停止確認後にのみ試行 cwd を削除する。
+ */
+export function managedProcessHandle(
+  child: ChildProcess,
+  completion: Promise<ExecutionOutcome>,
+  partialContent: () => string | null,
+  cleanup: () => Promise<void>,
+): ExecutionHandle {
+  const base = processExecutionHandle(child, completion, partialContent);
+  let cleaned = false;
+  let inFlightCleanup: Promise<void> | undefined;
+  const runCleanup = (): Promise<void> => {
+    if (cleaned) return Promise.resolve();
+    if (!inFlightCleanup) {
+      inFlightCleanup = cleanup()
+        .then(() => {
+          cleaned = true;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlightCleanup = undefined;
+        });
+    }
+    return inFlightCleanup;
+  };
+
+  return {
+    pid: base.pid,
+    pgid: base.pgid,
+    completion: base.completion.then(async (outcome) => {
+      // 正常・異常終了ともに、子プロセスグループの消滅を確認できた場合のみ削除する。
+      const exitStatus = await base.stop(0, 0);
+      if (exitStatus === "exited") {
+        await runCleanup();
+      }
+      return outcome;
+    }),
+    partialContent: base.partialContent,
+    async stop(graceMs, confirmMs) {
+      const status = await base.stop(graceMs, confirmMs);
+      if (status === "exited") {
+        await runCleanup();
+      }
+      return status;
+    },
+  };
+}
+
+/**
+ * 通常ファイル（シンボリックリンク不可）で読み取り可能かを検証する。
+ */
+export function isReadableRegularFile(filePath: string): boolean {
+  try {
+    const stat = lstatSync(filePath);
+    if (!stat.isFile()) return false;
+    accessSync(filePath, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 実行ファイルが通常ファイルとして存在し実行可能かを検証する（シンボリックリンク先も許容）。
+ */
+export function isExecutableFile(filePath: string): boolean {
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile()) return false;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 数値トークン使用量を正規化する（0 は有効値、非負整数以外は undefined）。
+ */
+export function toNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return value;
+  }
+  return undefined;
+}

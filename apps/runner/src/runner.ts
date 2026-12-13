@@ -1,13 +1,62 @@
 import { hostname } from "node:os";
+import { join } from "node:path";
 import { APP_NAME } from "@ai-chat-app/shared";
 import type { ProviderAdapter } from "./adapter";
+import { CodexExecAdapter } from "./adapter-codex";
+import { GeminiAgyAdapter } from "./adapter-gemini";
+import type { EnvExtraSpec } from "./adapter-runtime";
 import { type ChildRecord, ChildrenRegistry, isRecordGone, reapOrphans } from "./children";
-import { pollPhaseMs, type RunnerConfig } from "./config";
+import {
+  PROXY_ENV_KEYS,
+  type ProxyEnvConfig,
+  pollPhaseMs,
+  type RunnerConfig,
+  resolveAdapterConfig,
+} from "./config";
 import { JobExecutor, type OpsEvent } from "./executor";
 import { SlotManager } from "./slots";
 import { writeHeartbeatFile, writeIdentity } from "./state-files";
 import { WorkerApi } from "./worker-api";
 import { RunnerWsClient, type WebSocketFactory } from "./ws-client";
+
+function buildProxyEnvExtras(proxyEnv: ProxyEnvConfig): EnvExtraSpec[] {
+  const extras: EnvExtraSpec[] = [];
+  for (const key of PROXY_ENV_KEYS) {
+    const value = proxyEnv[key];
+    if (value !== undefined) {
+      extras.push({
+        key,
+        value,
+        reason: "egress_proxy",
+        source: "runner_config",
+      });
+    }
+  }
+  return extras;
+}
+
+export function createDefaultAdapters(config: RunnerConfig): Map<string, ProviderAdapter> {
+  const resolved = resolveAdapterConfig(config);
+  const envExtras = buildProxyEnvExtras(resolved.proxyEnv);
+  const adapters = new Map<string, ProviderAdapter>();
+  const gemini = new GeminiAgyAdapter({
+    binaryPath: resolved.agyBin,
+    providerHome: join(resolved.providerHomesRoot, "gemini_agy"),
+    trialRootDir: resolved.trialRootDir,
+    timeoutMs: resolved.adapterTimeoutMs,
+    envExtras,
+  });
+  const codex = new CodexExecAdapter({
+    binaryPath: resolved.codexBin,
+    providerHome: join(resolved.providerHomesRoot, "codex_exec"),
+    trialRootDir: resolved.trialRootDir,
+    timeoutMs: resolved.adapterTimeoutMs,
+    envExtras,
+  });
+  adapters.set(gemini.providerId, gemini);
+  adapters.set(codex.providerId, codex);
+  return adapters;
+}
 
 export interface RunnerHandle {
   readonly service: string;
@@ -93,7 +142,7 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
     });
     executor = new JobExecutor({
       api,
-      adapters: deps.adapters ?? new Map<string, ProviderAdapter>(),
+      adapters: deps.adapters ?? createDefaultAdapters(config),
       slots: new RunnerSlots({
         maxTotal: config.maxSlotsTotal,
         maxPerProvider: config.maxSlotsPerProvider,
