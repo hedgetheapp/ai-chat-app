@@ -253,14 +253,18 @@ function getOperation(
     .first<SavedOperation>();
 }
 
+function jsonResponse(body: string, status: number): Response {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 function replayOperation(operation: SavedOperation, fingerprint: string): Response {
   if (operation.request_fingerprint !== fingerprint) {
     return Response.json({ error: "fingerprint_mismatch" }, { status: 409 });
   }
-  return new Response(operation.response_json, {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-  });
+  return jsonResponse(operation.response_json, 200);
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -432,7 +436,7 @@ export function registerTaskRoutes(
         if (!created) {
           throw new Error("Task insert returned no row");
         }
-        return c.json({ task: created, list_version: null }, 201);
+        return jsonResponse(responseJson, 201);
       } catch (error) {
         if (isUniqueConstraintError(error)) {
           const winner = await getOperation(db, appUserId, operationId);
@@ -445,13 +449,6 @@ export function registerTaskRoutes(
     }
 
     for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
-      if (attempt > 0) {
-        const winner = await getOperation(db, appUserId, operationId);
-        if (winner) {
-          return replayOperation(winner, fingerprint);
-        }
-      }
-
       const [tasksResult, versionResult] = await db.batch([
         selectUserTasksForDateStatement(db, scheduledDate),
         selectTaskListVersionStatement(db, "user", scheduledDate),
@@ -464,6 +461,11 @@ export function registerTaskRoutes(
         : dateTasks.length;
 
       if (insertIndex === null) {
+        // 勝者自身の正常な挿入によって元の位置指定が無効化されることがあるため、先に勝者を確認する。
+        const winner = await getOperation(db, appUserId, operationId);
+        if (winner) {
+          return replayOperation(winner, fingerprint);
+        }
         return c.json(
           {
             error: "stale_state",
@@ -561,7 +563,13 @@ export function registerTaskRoutes(
       const insertResult = results[plan.renumberUpdates.length];
       const created = insertResult?.results[0] as TaskRow | undefined;
       if (created) {
-        return c.json({ task: created, list_version: nextListVersion }, 201);
+        return jsonResponse(responseJson, 201);
+      }
+
+      // 版ガード不成立時は、最終試行を含めて毎回同一 operation の勝者を確認する。
+      const winner = await getOperation(db, appUserId, operationId);
+      if (winner) {
+        return replayOperation(winner, fingerprint);
       }
     }
 

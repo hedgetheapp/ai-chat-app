@@ -84,20 +84,28 @@ afterAll(async () => {
   await harness?.dispose();
 }, 120_000);
 
+async function rawApi<T = unknown>(
+  path: string,
+  method = "GET",
+  body?: unknown,
+): Promise<{ status: number; body: T }> {
+  const response = await harness.dispatchFetch(`${PUBLIC_ORIGIN}${path}`, {
+    method,
+    headers: { Cookie: cookie, Origin: PUBLIC_ORIGIN, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: response.status, body: (await response.json()) as T };
+}
+
 async function api<T = unknown>(
   path: string,
   status: number,
   method = "GET",
   body?: unknown,
 ): Promise<T> {
-  const response = await harness.dispatchFetch(`${PUBLIC_ORIGIN}${path}`, {
-    method,
-    headers: { Cookie: cookie, Origin: PUBLIC_ORIGIN, "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const json = await response.json();
-  expect(response.status, JSON.stringify(json)).toBe(status);
-  return json as T;
+  const { status: actualStatus, body: json } = await rawApi<T>(path, method, body);
+  expect(actualStatus, JSON.stringify(json)).toBe(status);
+  return json;
 }
 
 type DateListResponse = { date: string; list_version: number; tasks: TaskRow[] };
@@ -758,23 +766,44 @@ test("C-02 同日 move-date に位置指定がある場合は 400 とし、位�
     scheduled_date: date,
   });
 
-  // before_task_id / after_task_id のいずれかがあると 400
-  await api(`${tasksPath}/${b.task.id}/move-date`, 400, "POST", {
-    expected_revision: b.task.revision,
-    from_date: date,
-    from_list_version: 2,
-    to_date: date,
-    to_list_version: 2,
-    before_task_id: null,
-    after_task_id: a.task.id,
+  // before_task_id / after_task_id のいずれかがあると 400（M-05: 理由コードまで検査）
+  const errWithAfter = await api<{ error: string; details: { field: string; reason: string }[] }>(
+    `${tasksPath}/${b.task.id}/move-date`,
+    400,
+    "POST",
+    {
+      expected_revision: b.task.revision,
+      from_date: date,
+      from_list_version: 2,
+      to_date: date,
+      to_list_version: 2,
+      before_task_id: null,
+      after_task_id: a.task.id,
+    },
+  );
+  expect(errWithAfter.error).toBe("validation_error");
+  expect(errWithAfter.details).toContainEqual({
+    field: "to_date",
+    reason: "same_date_position_use_reorder",
   });
-  await api(`${tasksPath}/${b.task.id}/move-date`, 400, "POST", {
-    expected_revision: b.task.revision,
-    from_date: date,
-    from_list_version: 2,
-    to_date: date,
-    to_list_version: 2,
-    before_task_id: a.task.id,
+
+  const errWithBefore = await api<{ error: string; details: { field: string; reason: string }[] }>(
+    `${tasksPath}/${b.task.id}/move-date`,
+    400,
+    "POST",
+    {
+      expected_revision: b.task.revision,
+      from_date: date,
+      from_list_version: 2,
+      to_date: date,
+      to_list_version: 2,
+      before_task_id: a.task.id,
+    },
+  );
+  expect(errWithBefore.error).toBe("validation_error");
+  expect(errWithBefore.details).toContainEqual({
+    field: "to_date",
+    reason: "same_date_position_use_reorder",
   });
 
   // 位置指定なしなら 200 変更なし
@@ -962,4 +991,150 @@ test("I-03 書き込み時競合（PATCH）：スナップショット後の別�
     title: "Winner Title",
     revision: 2,
   });
+}, 60_000);
+
+test("M-04 初回作成応答（保存応答と同一生成元）が DB 上の実体（GET）と完全一致する（非デフォルト項目・位置指定あり／日付なし）", async () => {
+  const date = "2026-12-19";
+  const a = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("m04-a"),
+    title: "M04 A",
+    scheduled_date: date,
+  });
+  const b = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("m04-b"),
+    title: "M04 B",
+    scheduled_date: date,
+  });
+
+  // 日付あり：description_md・project_id・estimated_sec・位置指定をすべて非デフォルトで指定
+  const datedPayload = {
+    operation_id: nextOpId("m04-dated"),
+    title: "M04 中間タスク",
+    description_md: "## 詳細\n- 箇条書き",
+    project_id: "proj-1",
+    scheduled_date: date,
+    estimated_sec: 1500,
+    before_task_id: a.task.id,
+    after_task_id: b.task.id,
+  };
+  const createdDated = await api<TaskMutationResponse>(tasksPath, 201, "POST", datedPayload);
+  expect(createdDated.list_version).toBe(3);
+
+  const listedDated = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  const fetchedDated = listedDated.tasks.find((t) => t.id === createdDated.task.id);
+  expect(fetchedDated).toEqual(createdDated.task);
+
+  const replayedDated = await api<TaskMutationResponse>(tasksPath, 200, "POST", datedPayload);
+  expect(replayedDated).toEqual(createdDated);
+
+  // 日付なし：非デフォルト項目を含む作成でも DB 上の実体と完全一致
+  const undatedPayload = {
+    operation_id: nextOpId("m04-undated"),
+    title: "M04 日付未指定タスク",
+    description_md: "未指定本文",
+    project_id: "proj-1",
+    scheduled_date: null,
+    estimated_sec: 900,
+  };
+  const createdUndated = await api<TaskMutationResponse>(tasksPath, 201, "POST", undatedPayload);
+  expect(createdUndated.list_version).toBeNull();
+
+  const listedUndated = await api<UndatedListResponse>(`${tasksPath}/undated`, 200);
+  const fetchedUndated = listedUndated.tasks.find((t) => t.id === createdUndated.task.id);
+  expect(fetchedUndated).toEqual(createdUndated.task);
+
+  const replayedUndated = await api<TaskMutationResponse>(tasksPath, 200, "POST", undatedPayload);
+  expect(replayedUndated).toEqual(createdUndated);
+}, 60_000);
+
+test("I-04 並行再送（位置指定なし・同一内容）：Promise.all で 201/200・同一タスク ID・登録 1 件・一覧版 +1 のみ", async () => {
+  const date = "2026-12-20";
+  const payload = {
+    operation_id: nextOpId("concurrent-same"),
+    title: "並行同一タスク",
+    description_md: "同時送信",
+    scheduled_date: date,
+  };
+
+  const [r1, r2] = await Promise.all([
+    rawApi<TaskMutationResponse>(tasksPath, "POST", payload),
+    rawApi<TaskMutationResponse>(tasksPath, "POST", payload),
+  ]);
+
+  expect([r1.status, r2.status].sort((x, y) => x - y)).toEqual([200, 201]);
+  expect(r1.body).toEqual(r2.body);
+  expect(r1.body.list_version).toBe(1);
+
+  const listed = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  expect(listed.list_version).toBe(1);
+  expect(listed.tasks).toHaveLength(1);
+  expect(listed.tasks[0]?.id).toBe(r1.body.task.id);
+}, 60_000);
+
+test("C-03 並行再送（位置指定あり・同一内容）：勝者の挿入で敗者の隣接指定が無効化されても 200 保存応答・登録 1 件", async () => {
+  const date = "2026-12-21";
+  const a = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("concurrent-pos-a"),
+    title: "Pos A",
+    scheduled_date: date,
+  });
+  const b = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("concurrent-pos-b"),
+    title: "Pos B",
+    scheduled_date: date,
+  });
+
+  const payload = {
+    operation_id: nextOpId("concurrent-pos-between"),
+    title: "Pos Between",
+    scheduled_date: date,
+    before_task_id: a.task.id,
+    after_task_id: b.task.id,
+  };
+
+  const [r1, r2] = await Promise.all([
+    rawApi<TaskMutationResponse>(tasksPath, "POST", payload),
+    rawApi<TaskMutationResponse>(tasksPath, "POST", payload),
+  ]);
+
+  expect([r1.status, r2.status].sort((x, y) => x - y)).toEqual([200, 201]);
+  expect(r1.body).toEqual(r2.body);
+  expect(r1.body.list_version).toBe(3);
+
+  const listed = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  expect(listed.list_version).toBe(3);
+  expect(listed.tasks.map((t) => t.id)).toEqual([a.task.id, r1.body.task.id, b.task.id]);
+}, 60_000);
+
+test("I-04 並行再送（異内容）：同一 operation_id で一方だけ 201、他方は 409 fingerprint_mismatch、登録 1 件", async () => {
+  const date = "2026-12-22";
+  const opId = nextOpId("concurrent-diff");
+  const payloadA = {
+    operation_id: opId,
+    title: "並行内容 A",
+    scheduled_date: date,
+  };
+  const payloadB = {
+    operation_id: opId,
+    title: "並行内容 B",
+    scheduled_date: date,
+  };
+
+  const [r1, r2] = await Promise.all([
+    rawApi<TaskMutationResponse | { error: string }>(tasksPath, "POST", payloadA),
+    rawApi<TaskMutationResponse | { error: string }>(tasksPath, "POST", payloadB),
+  ]);
+
+  expect([r1.status, r2.status].sort((x, y) => x - y)).toEqual([201, 409]);
+  const winner = r1.status === 201 ? r1 : r2;
+  const loser = r1.status === 409 ? r1 : r2;
+  expect(loser.body).toEqual({ error: "fingerprint_mismatch" });
+
+  const winnerBody = winner.body as TaskMutationResponse;
+  expect(winnerBody.list_version).toBe(1);
+
+  const listed = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  expect(listed.list_version).toBe(1);
+  expect(listed.tasks).toHaveLength(1);
+  expect(listed.tasks[0]).toEqual(winnerBody.task);
 }, 60_000);
