@@ -8,7 +8,13 @@ import {
 import type { BudgetTracker } from "../observability/budget";
 import { notifyJobCancel } from "../runner-hub";
 import { newId, type RouteOptions } from "../settings/members";
-import { arrivalRecordStatement, getJob, nextUpdatedAtSql } from "./shared";
+import {
+  actualSecExprSql,
+  addTotalActiveSecStatement,
+  arrivalRecordStatement,
+  getJob,
+  nextUpdatedAtSql,
+} from "./shared";
 
 export function registerCancelRoutes(
   app: Hono<AppEnv>,
@@ -107,12 +113,17 @@ export function registerCancelRoutes(
                AND status IN ('todo', 'in_progress') AND (${guard.sql})`,
           )
           .bind(nowIso, id, ...guard.binds),
+        ...(status === "running" ? [addTotalActiveSecStatement(db, job, nowIso, guard)] : []),
         db
           .prepare(
-            `UPDATE ai_jobs SET status = 'cancelled', ended_at = ?, updated_at = ${nextUpdatedAtSql}
-           WHERE ${predicate}`,
+            `UPDATE ai_jobs
+             SET status = 'cancelled',
+                 ended_at = COALESCE(ended_at, ?),
+                 actual_sec = COALESCE(actual_sec, ${actualSecExprSql}),
+                 updated_at = ${nextUpdatedAtSql}
+             WHERE ${predicate}`,
           )
-          .bind(nowIso, nowIso, ...binds),
+          .bind(nowIso, nowIso, nowIso, ...binds),
       ]);
       if (budget) {
         const auditMeta = results[2]?.meta;

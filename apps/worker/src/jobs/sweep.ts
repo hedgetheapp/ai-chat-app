@@ -2,6 +2,8 @@ import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability
 import type { BudgetTracker } from "../observability/budget";
 import { newId } from "../settings/members";
 import {
+  actualSecExprSql,
+  addTotalActiveSecStatement,
   arrivalRecordStatement,
   type GenerationGuard,
   type JobRow,
@@ -101,10 +103,12 @@ function buildSweepBatch(
       nowIso,
       guard,
     ),
+    addTotalActiveSecStatement(db, job, nowIso, guard),
     db
       .prepare(
         `UPDATE ai_jobs
          SET status = ?, error_code = ?, error_message = ?, ended_at = ?,
+             actual_sec = ${actualSecExprSql},
              updated_at = ${nextUpdatedAtSql}
          WHERE id = ? AND ${guard.sql}`,
       )
@@ -112,6 +116,7 @@ function buildSweepBatch(
         disposition,
         errorCode,
         disposition === "cancelled" ? null : diagnostic || null,
+        nowIso,
         nowIso,
         nowIso,
         job.id,

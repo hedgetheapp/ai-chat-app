@@ -68,6 +68,7 @@ export type BuildAiArtifactInsertParams = {
   actualModel: string | null;
   nowIso: string;
   guard: GenerationGuard;
+  documentId?: string;
 };
 
 /**
@@ -76,12 +77,14 @@ export type BuildAiArtifactInsertParams = {
  */
 export function buildAiArtifactInsertStatements(
   db: D1Database,
-  { job, artifact, actualModel, nowIso, guard }: BuildAiArtifactInsertParams,
+  { job, artifact, actualModel, nowIso, guard, documentId }: BuildAiArtifactInsertParams,
 ): D1PreparedStatement[] {
-  const docId = generateUuidV7({
-    timestampMs: Date.parse(nowIso),
-    randomBytes: crypto.getRandomValues(new Uint8Array(10)),
-  });
+  const docId =
+    documentId ??
+    generateUuidV7({
+      timestampMs: Date.parse(nowIso),
+      randomBytes: crypto.getRandomValues(new Uint8Array(10)),
+    });
   const modelSnapshot = actualModel ?? job.effective_model;
   const effortSnapshot = job.effective_effort;
 

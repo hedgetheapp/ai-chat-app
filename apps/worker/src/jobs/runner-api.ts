@@ -1,7 +1,9 @@
 import {
+  calculateJobCompletedExp,
   computeHistoryCutoffServerSeq,
   computeHistoryFingerprint,
   defaultWebCryptoSha256Hex,
+  EXP_REWARDS,
   type HistoryMessage,
   isTerminalJobStatus,
   type JobReportConflictReason,
@@ -18,6 +20,7 @@ import {
 } from "../documents/artifact";
 import type { CompleteArtifact, CompleteArtifactDocStatus } from "../documents/types";
 import type { AppEnv } from "../env";
+import { buildExpCreditStatements, type ExpCredit } from "../exp";
 import type { BudgetTracker } from "../observability/budget";
 import {
   asInput,
@@ -37,8 +40,11 @@ import {
 import type { RouteOptions } from "./acceptance";
 import { getJobCommitHandler, type JobCommitHandler } from "./registry";
 import {
+  actualSecExprSql,
+  addTotalActiveSecStatement,
   arrivalRecordStatement,
   classifyReportConflict,
+  computeActualSec,
   type GenerationGuard,
   generationGuard,
   generationGuardNoCancel,
@@ -385,6 +391,7 @@ async function claimCandidate(
         newMessageId: newId(Date.parse(nowIso)),
         guard,
       }),
+      ...(job.status === "running" ? [addTotalActiveSecStatement(db, job, nowIso, guard)] : []),
       db
         .prepare(
           `UPDATE ai_jobs AS j
@@ -393,6 +400,7 @@ async function claimCandidate(
                error_code = 'SESSION_UNRESUMABLE',
                error_message = ?,
                ended_at = ?,
+               actual_sec = ${actualSecExprSql},
                lease_token = NULL,
                lease_expires_at = NULL,
                claimed_by_runner_id = NULL,
@@ -400,7 +408,7 @@ async function claimCandidate(
                updated_at = ${nextUpdatedAtSql}
            WHERE ${predicate}`,
         )
-        .bind(auxResult.reason, nowIso, nowIso, ...binds),
+        .bind(auxResult.reason, nowIso, nowIso, nowIso, ...binds),
     ];
     await db.batch(unresumableStmts);
     return "unresumable";
@@ -591,7 +599,7 @@ async function claimCandidate(
            THEN ? ELSE history_cutoff_server_seq END,
          base_history_fingerprint = CASE WHEN history_cutoff_turn_seq IS NULL
            THEN ? ELSE base_history_fingerprint END,
-         started_at = NULL, updated_at = ${nextUpdatedAtSql}
+         updated_at = ${nextUpdatedAtSql}
      WHERE ${predicate} AND ${reserved.sql}
      RETURNING *`,
       )
@@ -640,7 +648,7 @@ async function claimCandidate(
   });
 }
 
-function replyStatements(
+export function replyStatements(
   db: D1Database,
   job: JobRow,
   id: string,
@@ -648,6 +656,7 @@ function replyStatements(
   status: "completed" | "cancelled",
   nowIso: string,
   guard: GenerationGuard,
+  structuredActionsJson: string | null = null,
 ): D1PreparedStatement[] {
   return [
     db
@@ -661,9 +670,9 @@ function replyStatements(
       .prepare(
         `INSERT INTO messages (
          id, conversation_id, project_id, server_seq, turn_seq, sender_type, sender_member_id,
-         content_md, delivery_status, job_id, created_at, updated_at
+         content_md, delivery_status, job_id, structured_actions_json, created_at, updated_at
        )
-       SELECT ?, c.id, ?, c.last_server_seq, ?, 'ai_member', ?, ?, ?, ?, ?, ?
+       SELECT ?, c.id, ?, c.last_server_seq, ?, 'ai_member', ?, ?, ?, ?, ?, ?, ?
        FROM conversations c WHERE c.id = ? AND ${guard.sql}`,
       )
       .bind(
@@ -674,6 +683,7 @@ function replyStatements(
         content,
         status,
         job.id,
+        structuredActionsJson,
         nowIso,
         nowIso,
         job.conversation_id,
@@ -813,6 +823,11 @@ type CompleteInput = {
   structuredActionsJson?: string | null;
 };
 
+type LinkedAiTask = {
+  id: string;
+  owner_member_id: string;
+};
+
 type PreparedCompletion = {
   provider: Provider;
   handler: JobCommitHandler;
@@ -820,6 +835,8 @@ type PreparedCompletion = {
   newSessionId: string;
   fingerprint: string;
   nowIso: string;
+  artifactDocumentId?: string | null;
+  linkedTasks?: readonly LinkedAiTask[];
 };
 
 export function buildCompleteBatch(
@@ -835,7 +852,16 @@ export function buildCompleteBatch(
     artifact = null,
     structuredActionsJson = null,
   }: CompleteInput,
-  { provider, handler, messageId, newSessionId, fingerprint, nowIso }: PreparedCompletion,
+  {
+    provider,
+    handler,
+    messageId,
+    newSessionId,
+    fingerprint,
+    nowIso,
+    artifactDocumentId,
+    linkedTasks = [],
+  }: PreparedCompletion,
 ): D1PreparedStatement[] {
   const reservedSessionId = job.execution_session_id;
   const sessionId =
@@ -854,8 +880,58 @@ export function buildCompleteBatch(
       }
     : guard;
 
+  const docId = artifact !== null ? (artifactDocumentId ?? newId(Date.parse(nowIso))) : null;
+  const replyActionsJson =
+    docId !== null && structuredActionsJson === null
+      ? JSON.stringify({ kind: "ai_artifact", document_id: docId })
+      : null;
+
+  const expCredits: ExpCredit[] = [
+    {
+      target_type: "ai_member",
+      target_id: job.target_member_id,
+      event_type: "job_completed",
+      exp_delta: calculateJobCompletedExp(computeActualSec(job.started_at, nowIso)),
+      source_ref_type: "ai_job",
+      source_ref_id: job.id,
+    },
+  ];
+  if (artifact !== null && artifact.base_document_id === null && docId !== null) {
+    expCredits.push({
+      target_type: "ai_member",
+      target_id: job.target_member_id,
+      event_type: "doc_created",
+      exp_delta: EXP_REWARDS.docCreated,
+      source_ref_type: "document",
+      source_ref_id: docId,
+      counter: "created_docs_count",
+    });
+  }
+  if (job.baton_source_type !== "user_instruction") {
+    for (const task of linkedTasks) {
+      expCredits.push({
+        target_type: "ai_member",
+        target_id: task.owner_member_id,
+        event_type: "task_completed",
+        exp_delta: EXP_REWARDS.taskCompleted,
+        source_ref_type: "task",
+        source_ref_id: task.id,
+        counter: "completed_tasks_count",
+      });
+    }
+  }
+
   return [
-    ...replyStatements(db, job, messageId, content, "completed", nowIso, effectiveGuard),
+    ...replyStatements(
+      db,
+      job,
+      messageId,
+      content,
+      "completed",
+      nowIso,
+      effectiveGuard,
+      replyActionsJson,
+    ),
     ...commitSession(
       db,
       job,
@@ -877,13 +953,14 @@ export function buildCompleteBatch(
       artifact,
       structuredActionsJson,
     }),
-    ...(artifact !== null
+    ...(artifact !== null && docId !== null
       ? buildAiArtifactInsertStatements(db, {
           job,
           artifact,
           actualModel: outcome.actual_model ?? null,
           nowIso,
           guard,
+          documentId: docId,
         })
       : []),
     ...(job.baton_source_type !== "user_instruction"
@@ -898,13 +975,14 @@ export function buildCompleteBatch(
             .bind(nowIso, job.id, ...effectiveGuard.binds),
         ]
       : []),
+    ...buildExpCreditStatements(db, expCredits, nowIso, effectiveGuard),
+    addTotalActiveSecStatement(db, job, nowIso, effectiveGuard),
     db
       .prepare(
         `UPDATE ai_jobs
        SET status = 'completed', execution_session_id = ?, result_id = ?,
            result_payload_hash = ?, result_message_id = ?, ended_at = ?,
-           actual_sec = CAST(max(0, round((julianday(?) - julianday(started_at)) * 86400000))
-                             / 1000 AS INTEGER),
+           actual_sec = ${actualSecExprSql},
            usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
            usage_total_tokens = ?, error_code = NULL, error_message = NULL,
            updated_at = ${nextUpdatedAtSql}
@@ -1267,7 +1345,23 @@ export function registerRunnerJobRoutes(
       throw new Error("Claimed job history cutoff is missing");
     }
 
+    let linkedTasks: LinkedAiTask[] = [];
+    if (job.baton_source_type !== "user_instruction") {
+      const linkedSql = `SELECT id, owner_member_id FROM tasks
+        WHERE linked_job_id = ? AND owner_type = 'ai_member'
+          AND status IN ('todo', 'in_progress') AND owner_member_id IS NOT NULL`;
+      if (budget) {
+        const [res] = await db.batch<LinkedAiTask>([db.prepare(linkedSql).bind(job.id)]);
+        budget.recordD1("result_commit", res?.meta.rows_read ?? 0, res?.meta.rows_written ?? 0);
+        linkedTasks = res?.results ?? [];
+      } else {
+        const res = await db.prepare(linkedSql).bind(job.id).all<LinkedAiTask>();
+        linkedTasks = res.results;
+      }
+    }
+
     const messageId = newId(Date.parse(nowIso));
+    const artifactDocumentId = artifact !== null ? newId(Date.parse(nowIso)) : null;
     const history = selectConfirmedHistoryMessages(
       await readHistory(db, job, (rowsRead, rowsWritten) =>
         budget?.recordD1("result_commit", rowsRead, rowsWritten),
@@ -1308,6 +1402,8 @@ export function registerRunnerJobRoutes(
         newSessionId: newId(Date.parse(nowIso)),
         fingerprint,
         nowIso,
+        artifactDocumentId,
+        linkedTasks,
       },
     );
     const results = await db.batch(statements);
@@ -1371,20 +1467,24 @@ export function registerRunnerJobRoutes(
         ),
         ...(retry
           ? []
-          : arrivalRecordStatement(db, {
-              conversationId: job.conversation_id,
-              job,
-              status: disposition.status,
-              errorCode: disposition.code,
-              nowIso,
-              newMessageId: newId(Date.parse(nowIso)),
-              guard,
-              ...(limitBreakdown ? { extraActions: { limit_breakdown: limitBreakdown } } : {}),
-            })),
+          : [
+              ...arrivalRecordStatement(db, {
+                conversationId: job.conversation_id,
+                job,
+                status: disposition.status,
+                errorCode: disposition.code,
+                nowIso,
+                newMessageId: newId(Date.parse(nowIso)),
+                guard,
+                ...(limitBreakdown ? { extraActions: { limit_breakdown: limitBreakdown } } : {}),
+              }),
+              addTotalActiveSecStatement(db, job, nowIso, guard),
+            ]),
         db
           .prepare(
             `UPDATE ai_jobs
            SET status = ?, error_code = ?, error_message = ?, ended_at = ?,
+               actual_sec = CASE WHEN ? = 1 THEN actual_sec ELSE ${actualSecExprSql} END,
                session_recovery_mode = CASE WHEN ? = 1 THEN 'unresumable' ELSE session_recovery_mode END,
                lease_token = CASE WHEN ? = 1 THEN NULL ELSE lease_token END,
                lease_expires_at = CASE WHEN ? = 1 THEN ? ELSE lease_expires_at END,
@@ -1398,6 +1498,8 @@ export function registerRunnerJobRoutes(
             disposition.code,
             diagnostic || null,
             retry ? null : nowIso,
+            Number(retry),
+            nowIso,
             Number(unresumable),
             Number(retry),
             Number(retry),
@@ -1466,10 +1568,12 @@ export function registerRunnerJobRoutes(
                 .bind(nowIso, job.id, ...guard.binds),
             ]
           : []),
+        addTotalActiveSecStatement(db, job, nowIso, guard),
         db
           .prepare(
             `UPDATE ai_jobs SET status = ?, error_code = ?, error_message = NULL, result_id = ?,
-             result_payload_hash = ?, result_message_id = ?, ended_at = ?, updated_at = ${nextUpdatedAtSql}
+             result_payload_hash = ?, result_message_id = ?, ended_at = ?,
+             actual_sec = ${actualSecExprSql}, updated_at = ${nextUpdatedAtSql}
            WHERE ${ownedRunning}`,
           )
           .bind(
@@ -1478,6 +1582,7 @@ export function registerRunnerJobRoutes(
             resultId,
             payloadHash,
             messageId,
+            nowIso,
             nowIso,
             nowIso,
             ...guard.binds,

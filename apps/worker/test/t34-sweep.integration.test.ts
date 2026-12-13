@@ -324,7 +324,7 @@ describe("T-34 lease sweep", () => {
       });
 
       expect(await runLeaseSweep(guardedDb, { now })).toEqual({ examined: 1, processed: 0 });
-      expect(observedChanges).toEqual([0, 0, 0, 0, 0]);
+      expect(observedChanges).toEqual([0, 0, 0, 0, 0, 0]);
       expect(await getJob(db, fixture.id)).toMatchObject({
         status: "running",
         lease_expires_at: future,
@@ -412,7 +412,7 @@ describe("T-34 lease sweep", () => {
       expect(await getJob(harness.appDb, fixture.id)).toMatchObject({ status: "manual_review" });
 
       // 他テストの残存ジョブも処分され得るため、検証は全処分バッチの合算で行う。
-      const dispositions = captured.filter((results) => results.length === 5);
+      const dispositions = captured.filter((results) => results.length === 6);
       expect(dispositions.length).toBe(outcome.processed);
       const auditRead = dispositions.reduce(
         (sum, results) => sum + (results[3]?.meta.rows_read ?? 0),

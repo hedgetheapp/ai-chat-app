@@ -64,6 +64,47 @@ export type GenerationGuard = {
 export const nextUpdatedAtSql =
   "max(?, strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'))";
 
+// B8 §4.1: started_at が未設定なら NULL のまま、開始済みなら max(0, floor(ended_at - started_at)) を整数秒で確定する。
+export const actualSecExprSql =
+  "CASE WHEN started_at IS NULL THEN NULL ELSE CAST(max(0, round((julianday(?) - julianday(started_at)) * 86400000)) / 1000 AS INTEGER) END";
+
+export function computeActualSec(startedAt: string | null, endedAtIso: string): number | null {
+  if (startedAt === null) return null;
+  const diffMs = Math.max(0, Math.round(Date.parse(endedAtIso) - Date.parse(startedAt)));
+  return Math.floor(diffMs / 1000);
+}
+
+/**
+ * B8 §4.2: 区間が初めて閉じる遷移バッチ内で、対象メンバーの total_active_sec に
+ * 確定した actual_sec を加算する（actual_sec IS NULL かつ started_at IS NOT NULL かつガード成立時のみ）。
+ * UPDATE ai_jobs の直前に置くことで、同一時刻での競合再適用でも二重加算しない。
+ */
+export function addTotalActiveSecStatement(
+  db: D1Database,
+  job: Pick<JobRow, "id" | "target_member_id">,
+  nowIso: string,
+  guard: GenerationGuard,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE ai_members
+       SET total_active_sec = total_active_sec + COALESCE((
+             SELECT CAST(max(0, round((julianday(?) - julianday(started_at)) * 86400000)) / 1000 AS INTEGER)
+             FROM ai_jobs
+             WHERE id = ? AND started_at IS NOT NULL AND actual_sec IS NULL
+           ), 0),
+           updated_at = ${nextUpdatedAtSql}
+       WHERE id = ?
+         AND EXISTS (
+           SELECT 1 FROM ai_jobs
+           WHERE id = ? AND target_member_id = ai_members.id
+             AND started_at IS NOT NULL AND actual_sec IS NULL
+             AND (${guard.sql})
+         )`,
+    )
+    .bind(nowIso, job.id, nowIso, job.target_member_id, job.id, ...guard.binds);
+}
+
 export function getJob(db: D1Database, id: string): Promise<JobRow | null> {
   return db.prepare("SELECT * FROM ai_jobs WHERE id = ?").bind(id).first<JobRow>();
 }
