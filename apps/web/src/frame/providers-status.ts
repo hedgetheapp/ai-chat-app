@@ -14,7 +14,10 @@ export function parseEnabledProvidersCount(raw: unknown): number | null {
       return null;
     }
     const row = item as Record<string, unknown>;
-    if (row.is_enabled === 1 || row.is_enabled === true) {
+    if (row.is_enabled !== 0 && row.is_enabled !== 1) {
+      return null;
+    }
+    if (row.is_enabled === 1) {
       enabled += 1;
     }
   }

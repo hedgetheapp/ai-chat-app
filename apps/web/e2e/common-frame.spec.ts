@@ -4,6 +4,7 @@ interface MockApiOptions {
   readonly runnerHeartbeatOffsetSec?: number;
   readonly onlineWindowSec?: number;
   readonly enabledProvidersCount?: number;
+  readonly runnerMode?: "ok" | "empty" | "fail";
 }
 
 const MOCK_PROJECTS = [
@@ -16,8 +17,17 @@ async function installFrameApiMocks(page: Page, options: MockApiOptions = {}) {
   const offsetSec = options.runnerHeartbeatOffsetSec ?? 10;
   const onlineWindowSec = options.onlineWindowSec ?? 150;
   const enabledProvidersCount = options.enabledProvidersCount ?? 1;
+  const runnerMode = options.runnerMode ?? "ok";
 
   await page.route("**/api/v1/runner/status", async (route) => {
+    if (runnerMode === "fail") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "internal_error" }),
+      });
+      return;
+    }
     const now = Date.now();
     const heartbeatIso = new Date(now - offsetSec * 1000).toISOString();
     await route.fulfill({
@@ -26,15 +36,18 @@ async function installFrameApiMocks(page: Page, options: MockApiOptions = {}) {
       body: JSON.stringify({
         judged_at: new Date(now).toISOString(),
         online_window_sec: onlineWindowSec,
-        runners: [
-          {
-            runner_id: "runner-e2e-1",
-            host_label: "vm-e2e-01",
-            last_heartbeat_at: heartbeatIso,
-            age_sec: offsetSec,
-            status: offsetSec < onlineWindowSec ? "online" : "offline",
-          },
-        ],
+        runners:
+          runnerMode === "empty"
+            ? []
+            : [
+                {
+                  runner_id: "runner-e2e-1",
+                  host_label: "vm-e2e-01",
+                  last_heartbeat_at: heartbeatIso,
+                  age_sec: offsetSec,
+                  status: offsetSec < onlineWindowSec ? "online" : "offline",
+                },
+              ],
       }),
     });
   });
@@ -287,5 +300,80 @@ test.describe("T-20 Common Frame (Android viewport)", () => {
     await expect(page.getByTestId("placeholder-s9")).toContainText(
       "選択中のプロジェクト：旧プロジェクト（閲覧専用）",
     );
+  });
+
+  test("I-4: runner detail popover stays within 390px viewport for empty and fail labels", async ({
+    page,
+  }) => {
+    await installFrameApiMocks(page, { runnerMode: "empty" });
+    await page.goto("/");
+
+    const statusRow = page.getByTestId("android-status-row");
+    const trigger = statusRow.getByTestId("runner-status-trigger");
+    await expect(trigger).toContainText("報告未受信");
+    await trigger.click();
+
+    const detail = statusRow.getByTestId("runner-status-detail");
+    await expect(detail).toBeVisible();
+    const box = await detail.boundingBox();
+    expect(box).not.toBeNull();
+    if (box) {
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(390);
+    }
+    await expect(detail).toContainText("最終応答");
+    await expect(detail).toContainText("最終取得");
+    await expect(detail.getByRole("button", { name: "再取得" })).toBeVisible();
+    await detail.getByRole("button", { name: "閉じる" }).click();
+    await expect(detail).toHaveCount(0);
+  });
+});
+
+test.describe("T-20 Common Frame (Android 360px viewport)", () => {
+  test.use({ viewport: { width: 360, height: 800 } });
+
+  test("I-4: runner detail popover stays within 360px viewport for short and long labels", async ({
+    page,
+  }) => {
+    // 短い表示「報告未受信」
+    await installFrameApiMocks(page, { runnerMode: "empty" });
+    await page.goto("/");
+
+    const statusRow = page.getByTestId("android-status-row");
+    const trigger = statusRow.getByTestId("runner-status-trigger");
+    await expect(trigger).toContainText("報告未受信");
+    await trigger.click();
+
+    const detail = statusRow.getByTestId("runner-status-detail");
+    await expect(detail).toBeVisible();
+    const emptyBox = await detail.boundingBox();
+    expect(emptyBox).not.toBeNull();
+    if (emptyBox) {
+      expect(emptyBox.x).toBeGreaterThanOrEqual(0);
+      expect(emptyBox.x + emptyBox.width).toBeLessThanOrEqual(360);
+    }
+    await expect(detail).toContainText("最終応答");
+    await expect(detail).toContainText("最終取得");
+    await expect(detail.getByRole("button", { name: "再取得" })).toBeVisible();
+    await detail.getByRole("button", { name: "閉じる" }).click();
+    await expect(detail).toHaveCount(0);
+
+    // 長い表示「接続状態を取得できません」
+    await page.unrouteAll();
+    await installFrameApiMocks(page, { runnerMode: "fail" });
+    await page.reload();
+
+    await expect(trigger).toContainText("接続状態を取得できません");
+    await trigger.click();
+    await expect(detail).toBeVisible();
+    const failBox = await detail.boundingBox();
+    expect(failBox).not.toBeNull();
+    if (failBox) {
+      expect(failBox.x).toBeGreaterThanOrEqual(0);
+      expect(failBox.x + failBox.width).toBeLessThanOrEqual(360);
+    }
+    await detail.getByRole("button", { name: "再取得" }).click();
+    await detail.getByRole("button", { name: "閉じる" }).click();
+    await expect(detail).toHaveCount(0);
   });
 });

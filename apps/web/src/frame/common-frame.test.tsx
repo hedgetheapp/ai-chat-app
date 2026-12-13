@@ -359,6 +359,97 @@ describe("C1 CommonFrame integration (banners, nav, S12 preservation, unsaved di
     });
   });
 
+  it("L-2: manages focus trap, focus return, and auth_paused recovery reset in unsaved relogin dialog", async () => {
+    mockFrameApis();
+    const engine = createTestOutboxEngine("unsaved_focus");
+    enginesToStop.push(engine);
+    await engine.start();
+    await setAuthPausedInDb(engine, true);
+
+    const { AuthPausedBanner } = await import("./auth-paused-banner");
+    const { OutboxProvider } = await import("./outbox-context");
+    const { UnsavedChangesProvider } = await import("./unsaved-changes-context");
+    const { createRootRoute, createRoute, createRouter } = await import("@tanstack/react-router");
+
+    const rootRoute = createRootRoute({
+      component: () => (
+        <OutboxProvider engine={engine}>
+          <UnsavedChangesProvider>
+            <button type="button" data-testid="bg-nav-btn">
+              背後ナビ
+            </button>
+            <AuthPausedBanner />
+            <DirtyProbe />
+          </UnsavedChangesProvider>
+        </OutboxProvider>
+      ),
+    });
+    const idx = createRoute({ getParentRoute: () => rootRoute, path: "/", component: () => null });
+    const login = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/login",
+      component: () => <div data-testid="login-reached">LOGIN</div>,
+    });
+    const testRouter = createRouter({
+      routeTree: rootRoute.addChildren([idx, login]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+
+    render(<RouterProvider router={testRouter} />);
+
+    const reloginBtn = await screen.findByRole("button", { name: "再ログイン" });
+    reloginBtn.focus();
+    fireEvent.click(reloginBtn);
+
+    const dialog = screen.getByTestId("unsaved-relogin-dialog");
+    const cancelBtn = screen.getByRole("button", { name: "キャンセル" });
+    const proceedBtn = screen.getByRole("button", { name: "再ログインへ進む" });
+
+    // Initial focus is on "キャンセル"
+    await waitFor(() => {
+      expect(cancelBtn).toHaveFocus();
+    });
+
+    // Tab cycles inside dialog and never escapes to background button
+    fireEvent.keyDown(document, { key: "Tab" });
+    // Note: fireEvent.keyDown does not move focus on non-boundary Tab in jsdom,
+    // so move focus to last button and verify wrap to first, and Shift+Tab from first wraps to last.
+    proceedBtn.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(cancelBtn).toHaveFocus();
+
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(proceedBtn).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(screen.getByTestId("bg-nav-btn")).not.toHaveFocus();
+
+    // Escape closes dialog and restores focus to "再ログイン"
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("unsaved-relogin-dialog")).not.toBeInTheDocument();
+    expect(reloginBtn).toHaveFocus();
+
+    // Re-open dialog, then clear auth_paused -> dialog disappears;
+    // when auth_paused becomes true again, dialog must NOT auto-open.
+    fireEvent.click(reloginBtn);
+    expect(screen.getByTestId("unsaved-relogin-dialog")).toBeInTheDocument();
+
+    await act(async () => {
+      await setAuthPausedInDb(engine, false);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("auth-paused-banner")).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("unsaved-relogin-dialog")).not.toBeInTheDocument();
+
+    await act(async () => {
+      await setAuthPausedInDb(engine, true);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("auth-paused-banner")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("unsaved-relogin-dialog")).not.toBeInTheDocument();
+  });
+
   it("shows offline banner independently when browser goes offline", async () => {
     mockFrameApis();
     Object.defineProperty(navigator, "onLine", {

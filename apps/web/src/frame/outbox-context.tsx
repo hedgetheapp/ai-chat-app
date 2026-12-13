@@ -45,11 +45,13 @@ export function OutboxProvider({ engine: injectedEngine, children }: OutboxProvi
   if (!injectedEngine && !ownedEngineRef.current) {
     ownedEngineRef.current = createDefaultOutboxEngine();
   }
-  const engine = injectedEngine ?? ownedEngineRef.current;
+  const ownedEngine = injectedEngine ? null : ownedEngineRef.current;
+  const engine = injectedEngine ?? ownedEngine;
   if (!engine) {
     throw new Error("OutboxEngine initialization failed.");
   }
 
+  const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [snapshot, setSnapshot] = useState<OutboxSnapshot>(() => engine.getSnapshot());
   const [pendingState, setPendingState] = useState<PendingCountState>(() =>
     engine.getPendingCount(),
@@ -57,6 +59,11 @@ export function OutboxProvider({ engine: injectedEngine, children }: OutboxProvi
   const [isReady, setIsReady] = useState<boolean>(() => engine.getSnapshot().snapshotSeq > 0);
 
   useEffect(() => {
+    if (stopTimerRef.current !== null) {
+      clearTimeout(stopTimerRef.current);
+      stopTimerRef.current = null;
+    }
+
     setSnapshot(engine.getSnapshot());
     setPendingState(engine.getPendingCount());
     setIsReady(engine.getSnapshot().snapshotSeq > 0);
@@ -83,15 +90,14 @@ export function OutboxProvider({ engine: injectedEngine, children }: OutboxProvi
       active = false;
       unsubSnapshot();
       unsubPending();
+      if (ownedEngine && engine === ownedEngine) {
+        stopTimerRef.current = setTimeout(() => {
+          stopTimerRef.current = null;
+          ownedEngine.stop();
+        }, 0);
+      }
     };
-  }, [engine]);
-
-  useEffect(() => {
-    return () => {
-      ownedEngineRef.current?.stop();
-      ownedEngineRef.current = null;
-    };
-  }, []);
+  }, [engine, ownedEngine]);
 
   const value = useMemo<OutboxContextValue>(
     () => ({

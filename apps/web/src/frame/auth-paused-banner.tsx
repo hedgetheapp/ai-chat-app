@@ -1,7 +1,8 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
+import { useModalDialog } from "../components/ui/use-modal-dialog";
 import {
   type OutboxPendingViewState,
   useOutboxPendingCount,
@@ -63,19 +64,22 @@ export function AuthPausedBanner() {
   });
 
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const isAuthPaused = snapshot.meta?.auth_paused === true;
 
   useEffect(() => {
-    if (!confirmOpen) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setConfirmOpen(false);
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [confirmOpen]);
+    if (!isAuthPaused) {
+      setConfirmOpen(false);
+    }
+  }, [isAuthPaused]);
 
-  if (snapshot.meta?.auth_paused !== true) {
+  useModalDialog({
+    open: confirmOpen && isAuthPaused,
+    containerRef: dialogRef,
+    onClose: () => setConfirmOpen(false),
+  });
+
+  if (!isAuthPaused) {
     return null;
   }
 
@@ -125,6 +129,8 @@ export function AuthPausedBanner() {
           role="presentation"
         >
           <div
+            ref={dialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-labelledby="unsaved-relogin-title"

@@ -35,7 +35,10 @@ export function parseProjectsResponse(raw: unknown): readonly ProjectSummary[] |
     if (typeof r.id !== "string" || r.id.length === 0 || typeof r.name !== "string") {
       return null;
     }
-    const status: ProjectStatus = r.status === "archived" ? "archived" : "active";
+    if (r.status !== "active" && r.status !== "archived") {
+      return null;
+    }
+    const status: ProjectStatus = r.status;
     const sortOrder =
       typeof r.sort_order === "number" && Number.isFinite(r.sort_order) ? r.sort_order : 0;
     items.push({

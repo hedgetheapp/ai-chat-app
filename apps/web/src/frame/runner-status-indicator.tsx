@@ -103,7 +103,7 @@ export function RunnerStatusIndicator({
           role="dialog"
           aria-label="稼働情報の詳細"
           data-testid="runner-status-detail"
-          className="absolute right-0 top-full z-40 mt-1 w-80 max-w-[calc(100vw-2rem)] rounded-[var(--radius-lg)] border border-border-strong bg-surface p-4 text-sm text-foreground shadow-sm"
+          className="absolute left-0 top-full z-40 mt-1 w-80 max-w-[calc(100vw-2rem)] rounded-[var(--radius-lg)] border border-border-strong bg-surface p-4 text-sm text-foreground shadow-sm md:left-auto md:right-0"
         >
           <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
             <h2 className="text-sm font-semibold text-foreground">稼働情報の詳細</h2>

@@ -24,6 +24,8 @@ export interface RunnerFetchState {
   readonly onlineWindowSec: number;
   readonly representativeRunner: RunnerRecord | null;
   readonly lastFetchedAt: string | null;
+  readonly lastJudgedAt: string | null;
+  readonly lastFetchedAtMs: number | null;
   readonly lastConfirmedHeartbeatAt: string | null;
   readonly lastConfirmedHostLabel: string | null;
 }
@@ -54,6 +56,8 @@ export const INITIAL_RUNNER_FETCH_STATE: RunnerFetchState = {
   onlineWindowSec: RUNNER_DEFAULT_ONLINE_WINDOW_SEC,
   representativeRunner: null,
   lastFetchedAt: null,
+  lastJudgedAt: null,
+  lastFetchedAtMs: null,
   lastConfirmedHeartbeatAt: null,
   lastConfirmedHostLabel: null,
 };
@@ -67,11 +71,10 @@ export function parseRunnerStatusResponse(raw: unknown): RunnerStatusResponse | 
     return null;
   }
   const obj = raw as Record<string, unknown>;
-  if (
-    typeof obj.online_window_sec !== "number" ||
-    !Number.isFinite(obj.online_window_sec) ||
-    obj.online_window_sec <= 0
-  ) {
+  if (!isFiniteTimestamp(obj.judged_at)) {
+    return null;
+  }
+  if (obj.online_window_sec !== RUNNER_DEFAULT_ONLINE_WINDOW_SEC) {
     return null;
   }
   if (!Array.isArray(obj.runners)) {
@@ -90,17 +93,20 @@ export function parseRunnerStatusResponse(raw: unknown): RunnerStatusResponse | 
     if (!isFiniteTimestamp(row.last_heartbeat_at)) {
       return null;
     }
+    if (typeof row.age_sec !== "number" || !Number.isFinite(row.age_sec) || row.age_sec < 0) {
+      return null;
+    }
     runners.push({
       runner_id: row.runner_id,
       host_label: typeof row.host_label === "string" ? row.host_label : row.runner_id,
       last_heartbeat_at: row.last_heartbeat_at,
-      age_sec: typeof row.age_sec === "number" && Number.isFinite(row.age_sec) ? row.age_sec : 0,
+      age_sec: row.age_sec,
       status: typeof row.status === "string" ? row.status : "unknown",
     });
   }
 
   return {
-    judged_at: isFiniteTimestamp(obj.judged_at) ? obj.judged_at : new Date().toISOString(),
+    judged_at: obj.judged_at,
     online_window_sec: obj.online_window_sec,
     runners,
   };
@@ -193,7 +199,20 @@ export function evaluateRunnerStatus(
 
   const heartbeatMs = Date.parse(state.representativeRunner.last_heartbeat_at);
   const windowMs = state.onlineWindowSec * 1000;
-  const elapsedMs = nowMs - heartbeatMs;
+  const judgedMs = state.lastJudgedAt !== null ? Date.parse(state.lastJudgedAt) : Number.NaN;
+  const hasOffsetFreeAnchor = Number.isFinite(judgedMs) && state.lastFetchedAtMs !== null;
+
+  let elapsedMs: number;
+  let onlineBoundaryMs: number;
+  if (hasOffsetFreeAnchor && state.lastFetchedAtMs !== null) {
+    const serverAgeMs = Math.max(0, judgedMs - heartbeatMs);
+    const sinceFetchMs = Math.max(0, nowMs - state.lastFetchedAtMs);
+    elapsedMs = serverAgeMs + sinceFetchMs;
+    onlineBoundaryMs = state.lastFetchedAtMs + (windowMs - serverAgeMs);
+  } else {
+    elapsedMs = nowMs - heartbeatMs;
+    onlineBoundaryMs = heartbeatMs + windowMs;
+  }
   const elapsedSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
 
   if (elapsedMs < windowMs) {
@@ -202,11 +221,11 @@ export function evaluateRunnerStatus(
       presenceStatus: "connected",
       label: "オンライン",
       isError: false,
-      description: `実行側 VM からの最終報告が ${state.onlineWindowSec} 秒以内です。`,
+      description: `実行側 VM からの最終報告が ${state.onlineWindowSec} 秒未満です。`,
       lastHeartbeatAt: state.representativeRunner.last_heartbeat_at,
       lastFetchedAt: state.lastFetchedAt,
       elapsedSeconds,
-      nextBoundaryMs: heartbeatMs + windowMs,
+      nextBoundaryMs: onlineBoundaryMs,
       hostLabel: state.representativeRunner.host_label,
     };
   }
@@ -245,6 +264,9 @@ export function useRunnerStatus(options?: UseRunnerStatusOptions): UseRunnerStat
   const [fetchState, setFetchState] = useState<RunnerFetchState>(INITIAL_RUNNER_FETCH_STATE);
   const [nowMs, setNowMs] = useState<number>(() => nowFn());
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [isVisible, setIsVisible] = useState<boolean>(
+    () => typeof document === "undefined" || document.visibilityState !== "hidden",
+  );
   const inFlightRef = useRef<AbortController | null>(null);
 
   const fetchStatus = useCallback(async () => {
@@ -285,14 +307,24 @@ export function useRunnerStatus(options?: UseRunnerStatusOptions): UseRunnerStat
       let rawJson: unknown;
       try {
         rawJson = await response.json();
-      } catch {
-        setFetchState((prev) => ({
-          ...prev,
-          phase: "unavailable",
-          representativeRunner: null,
-        }));
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof SyntaxError) {
+          setFetchState((prev) => ({
+            ...prev,
+            phase: "unavailable",
+            representativeRunner: null,
+          }));
+        } else {
+          setFetchState((prev) => ({
+            ...prev,
+            phase: "fetch_failed",
+          }));
+        }
         return;
       }
+
+      if (controller.signal.aborted) return;
 
       const parsed = parseRunnerStatusResponse(rawJson);
       if (!parsed) {
@@ -311,6 +343,8 @@ export function useRunnerStatus(options?: UseRunnerStatusOptions): UseRunnerStat
         onlineWindowSec: parsed.online_window_sec,
         representativeRunner: latestRunner,
         lastFetchedAt: fetchedIso,
+        lastJudgedAt: parsed.judged_at,
+        lastFetchedAtMs: currentNow,
         lastConfirmedHeartbeatAt: latestRunner?.last_heartbeat_at ?? prev.lastConfirmedHeartbeatAt,
         lastConfirmedHostLabel: latestRunner?.host_label ?? prev.lastConfirmedHostLabel,
       }));
@@ -347,16 +381,18 @@ export function useRunnerStatus(options?: UseRunnerStatusOptions): UseRunnerStat
       }
     };
 
-    const isVisible = () =>
+    const checkVisible = () =>
       typeof document === "undefined" || document.visibilityState !== "hidden";
 
-    if (isVisible()) {
+    if (checkVisible()) {
       void fetchStatus();
       startPolling();
     }
 
     const handleVisibilityChange = () => {
-      if (isVisible()) {
+      const visible = checkVisible();
+      setIsVisible(visible);
+      if (visible) {
         setNowMs(nowFn());
         void fetchStatus();
         startPolling();
@@ -366,7 +402,7 @@ export function useRunnerStatus(options?: UseRunnerStatusOptions): UseRunnerStat
     };
 
     const handleOnline = () => {
-      if (isVisible()) {
+      if (checkVisible()) {
         setNowMs(nowFn());
         void fetchStatus();
       }
@@ -395,8 +431,8 @@ export function useRunnerStatus(options?: UseRunnerStatusOptions): UseRunnerStat
 
   // 150 秒境界のタイマー再評価（次の照会を待たずにオンライン→オフラインへ切替）
   useEffect(() => {
+    if (!isVisible) return;
     if (evaluated.nextBoundaryMs === null) return;
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
 
     const delayMs = Math.max(0, evaluated.nextBoundaryMs - nowFn());
     const timer = setTimeout(() => {
@@ -404,19 +440,19 @@ export function useRunnerStatus(options?: UseRunnerStatusOptions): UseRunnerStat
     }, delayMs);
 
     return () => clearTimeout(timer);
-  }, [evaluated.nextBoundaryMs, nowFn]);
+  }, [evaluated.nextBoundaryMs, isVisible, nowFn]);
 
   // 表示中の相対経過時刻の定期更新
   useEffect(() => {
+    if (!isVisible) return;
     if (evaluated.kind !== "online" && evaluated.kind !== "offline") return;
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
 
     const timer = setInterval(() => {
       setNowMs(nowFn());
     }, RELATIVE_TICK_INTERVAL_MS);
 
     return () => clearInterval(timer);
-  }, [evaluated.kind, nowFn]);
+  }, [evaluated.kind, isVisible, nowFn]);
 
   return {
     status: evaluated,

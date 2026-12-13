@@ -1,7 +1,8 @@
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
+import { useModalDialog } from "../components/ui/use-modal-dialog";
 import { cn } from "../lib/utils";
 import { ChevronDownIcon } from "./nav-icons";
 import { type ProjectSummary, useProjects } from "./projects-context";
@@ -215,17 +216,13 @@ export function ProjectSwitcherSheet({
 }: ProjectSwitcherSheetProps) {
   const { setCurrentProjectId } = useProjects();
   const navigate = useNavigate();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  useModalDialog({
+    open,
+    containerRef: dialogRef,
+    onClose,
+  });
 
   if (!open) return null;
 
@@ -248,6 +245,8 @@ export function ProjectSwitcherSheet({
         className="fixed inset-0 bg-foreground/40"
       />
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="プロジェクト切替"
