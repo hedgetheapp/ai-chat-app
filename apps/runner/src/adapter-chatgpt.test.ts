@@ -1,0 +1,679 @@
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  CHATGPT_HISTORY_LIMIT_TOKENS,
+  CHATGPT_TOTAL_BUDGET_TOKENS,
+  ChatGptPlanAdapter,
+  estimateChatGptTokens,
+} from "./adapter-chatgpt";
+import { loadConfig, PROXY_ENV_KEYS, resolveAdapterConfig } from "./config";
+import { createDefaultAdapters } from "./runner";
+import type { ClaimResponse } from "./worker-api";
+
+type CapturedChatGptInvocation = {
+  argv: string[];
+  cwd: string;
+  env: Record<string, string>;
+  filesInCwd: string[];
+  messages: Array<{ role: string; content: string }> | null;
+  messagesMode: number | null;
+  instructions: string | null;
+  instructionsMode: number | null;
+};
+
+async function createStubChatGpt(
+  dir: string,
+  capturePath: string,
+  scriptBody: string,
+): Promise<string> {
+  const binPath = join(dir, "stub-chatgpt-plan");
+  const script = `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const argv = process.argv.slice(2);
+const cwd = process.cwd();
+const filesInCwd = fs.readdirSync(cwd).sort();
+const getOpt = (flag) => {
+  const idx = argv.indexOf(flag);
+  return idx !== -1 && idx + 1 < argv.length ? argv[idx + 1] : null;
+};
+const messagesPath = getOpt("--messages-file");
+const instructionsPath = getOpt("--instructions-file");
+fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
+  argv,
+  cwd,
+  env: process.env,
+  filesInCwd,
+  messages: messagesPath && fs.existsSync(messagesPath)
+    ? JSON.parse(fs.readFileSync(messagesPath, "utf8"))
+    : null,
+  messagesMode: messagesPath && fs.existsSync(messagesPath)
+    ? fs.statSync(messagesPath).mode & 0o777
+    : null,
+  instructions: instructionsPath && fs.existsSync(instructionsPath)
+    ? fs.readFileSync(instructionsPath, "utf8")
+    : null,
+  instructionsMode: instructionsPath && fs.existsSync(instructionsPath)
+    ? fs.statSync(instructionsPath).mode & 0o777
+    : null,
+}));
+${scriptBody}
+`;
+  await writeFile(binPath, script, { mode: 0o700 });
+  await chmod(binPath, 0o700);
+  return binPath;
+}
+
+function makeClaim(overrides?: {
+  history?: ClaimResponse["confirmed_history"];
+  customPrompt?: string | null;
+  effectiveModel?: string | null;
+  effectiveEffort?: string | null;
+  messageId?: string;
+}): ClaimResponse {
+  return {
+    job: {
+      id: "job-cg1",
+      conversation_id: "conv-cg1",
+      message_id: overrides?.messageId ?? "msg-3",
+      provider_id: "chatgpt_plan",
+      target_member_id: "member-cg1",
+      job_type: "reply",
+      retry_policy: "at_least_once",
+      effective_model:
+        overrides?.effectiveModel !== undefined ? overrides.effectiveModel : "gpt-6.1-sol",
+      effective_effort:
+        overrides?.effectiveEffort !== undefined ? overrides.effectiveEffort : "medium",
+      effective_custom_prompt:
+        overrides?.customPrompt !== undefined
+          ? overrides.customPrompt
+          : "You are a concise reviewer.",
+      effective_config_hash: "cfg-hash-cg1",
+      turn_seq: 3,
+    },
+    lease_token: "lease-cg1",
+    attempt_generation: 1,
+    lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+    session_plan: {
+      mode: "client_history_replay",
+      provider_session_id: "should-never-be-reused",
+      execution_session_id: null,
+    },
+    confirmed_history: overrides?.history ?? [
+      {
+        id: "msg-1",
+        turn_seq: 1,
+        server_seq: 1,
+        sender_type: "user",
+        sender_member_id: null,
+        content_md: "First user turn",
+      },
+      {
+        id: "msg-2",
+        turn_seq: 2,
+        server_seq: 2,
+        sender_type: "ai_member",
+        sender_member_id: "member-cg1",
+        content_md: "First assistant reply",
+      },
+      {
+        id: "msg-3",
+        turn_seq: 3,
+        server_seq: 3,
+        sender_type: "user",
+        sender_member_id: null,
+        content_md: "Current user question",
+      },
+    ],
+  };
+}
+
+describe("ChatGptPlanAdapter", () => {
+  it("builds messages-file with roles and inline docs, stages read-only instructions-file, isolates env, and returns usage/response_model with null session id", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-adapter-test-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    const prevToken = process.env.RUNNER_AUTH_TOKEN;
+    const prevCfId = process.env.CF_ACCESS_CLIENT_ID;
+    const prevCfSecret = process.env.CF_ACCESS_CLIENT_SECRET;
+    process.env.RUNNER_AUTH_TOKEN = "secret-runner-token";
+    process.env.CF_ACCESS_CLIENT_ID = "secret-cf-id";
+    process.env.CF_ACCESS_CLIENT_SECRET = "secret-cf-secret";
+
+    try {
+      const binPath = await createStubChatGpt(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({
+          model: "gpt-6.1-sol",
+          text: "Answer from ChatGPT",
+          response_id: "resp_123",
+          response_model: "gpt-6.1-sol-2026-11-01",
+          usage: {
+            input_tokens: 120,
+            output_tokens: 45,
+            total_tokens: 165,
+            output_tokens_details: { reasoning_tokens: 12 },
+          },
+          response_effort: "medium",
+        }));`,
+      );
+
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 10_000,
+        envExtras: [
+          {
+            key: "HTTPS_PROXY",
+            value: "http://proxy.local:8080",
+            reason: "egress_proxy",
+            source: "runner_config",
+          },
+        ],
+        documents: [
+          {
+            id: "doc-1",
+            displayName: "Spec.md",
+            contentMd: "Reference body text",
+            version: "v2",
+          },
+        ],
+      });
+
+      const handle = adapter.start({
+        jobId: "job-cg1",
+        providerId: "chatgpt_plan",
+        claim: makeClaim(),
+      });
+      const outcome = await handle.completion;
+
+      expect(outcome.kind).toBe("completed");
+      if (outcome.kind === "completed") {
+        expect(outcome.contentMd).toBe("Answer from ChatGPT");
+        expect(outcome.sessionOutcome).toEqual({
+          mode: "client_history_replay",
+          provider_session_id: null,
+          actual_model: "gpt-6.1-sol-2026-11-01",
+          usage: {
+            input_tokens: 120,
+            output_tokens: 45,
+            thinking_tokens: 12,
+            total_tokens: 165,
+          },
+        });
+      }
+
+      const captured = JSON.parse(await readFile(capturePath, "utf8")) as CapturedChatGptInvocation;
+      expect(captured.argv[0]).toBe("ask");
+      expect(captured.argv).toContain("--model");
+      expect(captured.argv).toContain("gpt-6.1-sol");
+      expect(captured.argv).toContain("--effort");
+      expect(captured.argv).toContain("medium");
+      expect(captured.argv).toContain("--instructions-file");
+      expect(captured.argv).toContain("--messages-file");
+
+      expect(captured.instructions).toBe("You are a concise reviewer.");
+      expect(captured.instructionsMode).toBe(0o400);
+      expect(captured.messagesMode).toBe(0o400);
+      expect(captured.messages).toHaveLength(3);
+      expect(captured.messages?.[0]).toEqual({ role: "user", content: "First user turn" });
+      expect(captured.messages?.[1]).toEqual({
+        role: "assistant",
+        content: "First assistant reply",
+      });
+      expect(captured.messages?.[2]?.role).toBe("user");
+      expect(captured.messages?.[2]?.content).toContain("Reference body text");
+      expect(captured.messages?.[2]?.content).toContain("Current user question");
+
+      expect(captured.env.HOME).toBe(providerHome);
+      expect(captured.env.HTTPS_PROXY).toBe("http://proxy.local:8080");
+      expect(captured.env.RUNNER_AUTH_TOKEN).toBeUndefined();
+      expect(captured.env.CF_ACCESS_CLIENT_ID).toBeUndefined();
+      expect(captured.env.CF_ACCESS_CLIENT_SECRET).toBeUndefined();
+
+      expect(existsSync(captured.cwd)).toBe(false);
+    } finally {
+      if (prevToken === undefined) delete process.env.RUNNER_AUTH_TOKEN;
+      else process.env.RUNNER_AUTH_TOKEN = prevToken;
+      if (prevCfId === undefined) delete process.env.CF_ACCESS_CLIENT_ID;
+      else process.env.CF_ACCESS_CLIENT_ID = prevCfId;
+      if (prevCfSecret === undefined) delete process.env.CF_ACCESS_CLIENT_SECRET;
+      else process.env.CF_ACCESS_CLIENT_SECRET = prevCfSecret;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("omits --effort when effective_effort is null and fails before launch when effective_model is null or empty", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-model-effort-test-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubChatGpt(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ text: "ok", response_model: "gpt-6.1-sol", usage: null }));`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 10_000,
+      });
+
+      for (const badModel of [null, "", "   "]) {
+        const handle = adapter.start({
+          jobId: "job-cg-nomodel",
+          providerId: "chatgpt_plan",
+          claim: makeClaim({ effectiveModel: badModel }),
+        });
+        const outcome = await handle.completion;
+        expect(handle.pid).toBeUndefined();
+        expect(outcome.kind).toBe("failed");
+        if (outcome.kind === "failed") {
+          expect(outcome.errorCode).toBe("PROVIDER_CONFIG_INVALID");
+          expect(outcome.errorMessage).toContain("effective_model_missing");
+        }
+      }
+      expect(existsSync(capturePath)).toBe(false);
+
+      const okHandle = adapter.start({
+        jobId: "job-cg-noeffort",
+        providerId: "chatgpt_plan",
+        claim: makeClaim({ effectiveEffort: null, customPrompt: null }),
+      });
+      const okOutcome = await okHandle.completion;
+      expect(okOutcome.kind).toBe("completed");
+      const captured = JSON.parse(await readFile(capturePath, "utf8")) as CapturedChatGptInvocation;
+      expect(captured.argv).not.toContain("--effort");
+      expect(captured.argv).not.toContain("--instructions-file");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces conservative UTF-8 byte token limits at 16,384 history and 32,768 total boundaries without launching CLI", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-limits-test-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    // 日本語 1 文字は UTF-8 で 3 バイトとして計上され、過小評価にならないことを明示確認する。
+    expect(estimateChatGptTokens("あ")).toBe(3);
+
+    try {
+      const binPath = await createStubChatGpt(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ text: "ok", response_model: "gpt-6.1-sol", usage: null }));`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 10_000,
+      });
+
+      // 履歴ちょうど 16,384 -> 起動成功
+      const exactHistory = "h".repeat(CHATGPT_HISTORY_LIMIT_TOKENS);
+      const exactHistoryHandle = adapter.start({
+        jobId: "job-cg-h-ok",
+        providerId: "chatgpt_plan",
+        claim: makeClaim({
+          customPrompt: null,
+          messageId: "msg-2",
+          history: [
+            {
+              id: "msg-1",
+              turn_seq: 1,
+              server_seq: 1,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: exactHistory,
+            },
+            {
+              id: "msg-2",
+              turn_seq: 2,
+              server_seq: 2,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "hi",
+            },
+          ],
+        }),
+      });
+      expect((await exactHistoryHandle.completion).kind).toBe("completed");
+      await rm(capturePath, { force: true });
+
+      // 履歴 16,385 -> 未起動 SESSION_UNRESUMABLE (unit: input_tokens)
+      const overHistoryHandle = adapter.start({
+        jobId: "job-cg-h-over",
+        providerId: "chatgpt_plan",
+        claim: makeClaim({
+          customPrompt: null,
+          messageId: "msg-2",
+          history: [
+            {
+              id: "msg-1",
+              turn_seq: 1,
+              server_seq: 1,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "h".repeat(CHATGPT_HISTORY_LIMIT_TOKENS + 1),
+            },
+            {
+              id: "msg-2",
+              turn_seq: 2,
+              server_seq: 2,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "hi",
+            },
+          ],
+        }),
+      });
+      const overHistoryOutcome = await overHistoryHandle.completion;
+      expect(overHistoryHandle.pid).toBeUndefined();
+      expect(existsSync(capturePath)).toBe(false);
+      expect(overHistoryOutcome.kind).toBe("failed");
+      if (overHistoryOutcome.kind === "failed") {
+        expect(overHistoryOutcome.errorCode).toBe("SESSION_UNRESUMABLE");
+        const diag = JSON.parse(overHistoryOutcome.errorMessage ?? "{}") as {
+          measurement?: { category: string; unit: string; measured: number; limit: number };
+        };
+        expect(diag.measurement).toEqual({
+          category: "history_reconstruction",
+          unit: "input_tokens",
+          measured: CHATGPT_HISTORY_LIMIT_TOKENS + 1,
+          limit: CHATGPT_HISTORY_LIMIT_TOKENS,
+        });
+      }
+
+      // 全体予算ちょうど 32,768 (instructions 10,000 + history 10,000 + current 12,768) -> 起動成功
+      const exactTotalHandle = adapter.start({
+        jobId: "job-cg-t-ok",
+        providerId: "chatgpt_plan",
+        claim: makeClaim({
+          customPrompt: "i".repeat(10_000),
+          messageId: "msg-2",
+          history: [
+            {
+              id: "msg-1",
+              turn_seq: 1,
+              server_seq: 1,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "h".repeat(10_000),
+            },
+            {
+              id: "msg-2",
+              turn_seq: 2,
+              server_seq: 2,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "c".repeat(CHATGPT_TOTAL_BUDGET_TOKENS - 20_000),
+            },
+          ],
+        }),
+      });
+      expect((await exactTotalHandle.completion).kind).toBe("completed");
+      await rm(capturePath, { force: true });
+
+      // 全体予算 32,769 -> 未起動 INPUT_LIMIT_EXCEEDED (unit: input_tokens)
+      const overTotalHandle = adapter.start({
+        jobId: "job-cg-t-over",
+        providerId: "chatgpt_plan",
+        claim: makeClaim({
+          customPrompt: "i".repeat(10_000),
+          messageId: "msg-2",
+          history: [
+            {
+              id: "msg-1",
+              turn_seq: 1,
+              server_seq: 1,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "h".repeat(10_000),
+            },
+            {
+              id: "msg-2",
+              turn_seq: 2,
+              server_seq: 2,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "c".repeat(CHATGPT_TOTAL_BUDGET_TOKENS - 20_000 + 1),
+            },
+          ],
+        }),
+      });
+      const overTotalOutcome = await overTotalHandle.completion;
+      expect(overTotalHandle.pid).toBeUndefined();
+      expect(existsSync(capturePath)).toBe(false);
+      expect(overTotalOutcome.kind).toBe("failed");
+      if (overTotalOutcome.kind === "failed") {
+        expect(overTotalOutcome.errorCode).toBe("INPUT_LIMIT_EXCEEDED");
+        const diag = JSON.parse(overTotalOutcome.errorMessage ?? "{}") as {
+          measurement?: { category: string; unit: string; measured: number; limit: number };
+        };
+        expect(diag.measurement).toEqual({
+          category: "total_budget",
+          unit: "input_tokens",
+          measured: CHATGPT_TOTAL_BUDGET_TOKENS + 1,
+          limit: CHATGPT_TOTAL_BUDGET_TOKENS,
+        });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies HTTP 400, auth required, rate limited, and invalid/empty responses without leaking raw stderr", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-errors-test-"));
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    const cases = [
+      {
+        name: "http-400",
+        script: `console.error(JSON.stringify({ error: "HTTP 400 from /responses: SECRET_BODY_400" })); process.exit(1);`,
+        expectedCode: "PROVIDER_CONFIG_INVALID",
+        forbiddenText: "SECRET_BODY_400",
+      },
+      {
+        name: "http-401",
+        script: `console.error(JSON.stringify({ error: "HTTP 401 from /responses: SECRET_TOKEN_401" })); process.exit(1);`,
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        forbiddenText: "SECRET_TOKEN_401",
+      },
+      {
+        name: "refresh-needed",
+        script: `console.error(JSON.stringify({ error: "no refresh token stored; re-authorization needed SECRET_AUTH" })); process.exit(1);`,
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        forbiddenText: "SECRET_AUTH",
+      },
+      {
+        name: "limit-exceeded",
+        script: `console.error(JSON.stringify({ error: "利用上限に到達しました（subscription_sharing_usage_limit_exceeded）。SECRET_LIMIT" })); process.exit(1);`,
+        expectedCode: "PROVIDER_RATE_LIMITED",
+        forbiddenText: "SECRET_LIMIT",
+      },
+      {
+        name: "limit-unavailable",
+        script: `console.error(JSON.stringify({ error: "使用可否を一時的に確認できませんでした（subscription_sharing_usage_unavailable）。SECRET_UNAVAIL" })); process.exit(1);`,
+        expectedCode: "PROVIDER_RATE_LIMITED",
+        forbiddenText: "SECRET_UNAVAIL",
+      },
+      {
+        name: "invalid-json",
+        script: `console.log("not-json-at-all");`,
+        expectedCode: "CLI_RESPONSE_INVALID",
+        forbiddenText: "not-json-at-all",
+      },
+      {
+        name: "empty-text",
+        script: `console.log(JSON.stringify({ text: "   ", response_model: "gpt-6.1-sol", usage: null }));`,
+        expectedCode: "CLI_RESPONSE_INVALID",
+        forbiddenText: "gpt-6.1-sol",
+      },
+    ];
+
+    try {
+      for (const tc of cases) {
+        const caseDir = join(root, tc.name);
+        await mkdir(caseDir, { recursive: true });
+        const binPath = await createStubChatGpt(caseDir, join(caseDir, "cap.json"), tc.script);
+        const adapter = new ChatGptPlanAdapter({
+          binaryPath: binPath,
+          providerHome,
+          trialRootDir,
+          timeoutMs: 10_000,
+        });
+        const outcome = await adapter.start({
+          jobId: `job-${tc.name}`,
+          providerId: "chatgpt_plan",
+          claim: makeClaim(),
+        }).completion;
+        expect(outcome.kind).toBe("failed");
+        if (outcome.kind === "failed") {
+          expect(outcome.errorCode).toBe(tc.expectedCode);
+          expect(outcome.errorMessage).not.toContain(tc.forbiddenText);
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("registers chatgpt_plan in createDefaultAdapters and resolves CHATGPT_PLAN_BIN to absolute path", () => {
+    const config = loadConfig({
+      WORKER_URL: "https://worker.example.com",
+      RUNNER_AUTH_TOKEN: "tok",
+      RUNNER_ID: "runner-1",
+      RUNTIME_ENV_ID: "env-1",
+      RUNNER_STATE_DIR: "./state",
+      RUNNER_TMP_DIR: "./tmp",
+      CHATGPT_PLAN_BIN: "./relative/chatgpt_plan.py",
+      [PROXY_ENV_KEYS[0]]: "http://proxy.local:3128",
+    });
+    const resolved = resolveAdapterConfig(config);
+    expect(resolved.chatgptPlanBin).toBe(resolve("./relative/chatgpt_plan.py"));
+
+    const adapters = createDefaultAdapters(config);
+    expect(adapters.has("chatgpt_plan")).toBe(true);
+    expect(adapters.get("chatgpt_plan")?.providerId).toBe("chatgpt_plan");
+  });
+
+  it("verifies chatgpt_plan.py --messages-file parsing and flock serialization without real tokens", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-wrapper-dry-test-"));
+    const wrapperPath = resolve(
+      process.env.HOME ?? "",
+      "workspace",
+      "custom-connectors",
+      "custom.chatgpt-plan",
+      "bin",
+      "chatgpt_plan.py",
+    );
+
+    try {
+      const messagesFile = join(root, "messages.json");
+      await writeFile(
+        messagesFile,
+        JSON.stringify([
+          { role: "system", content: "System note" },
+          { role: "user", content: "Hello" },
+          { role: "assistant", content: "Hi there" },
+          { role: "user", content: "Follow-up" },
+        ]),
+      );
+
+      // Python のドライテスト：実トークン・実ネットワークは一切使わず、
+      // load_messages_file / build_input_messages と token_write_lock + 同時 refresh の直列化を検証する。
+      const pyTest = `
+import importlib.util
+import json
+import os
+import threading
+import time
+
+spec = importlib.util.spec_from_file_location("chatgpt_plan", ${JSON.stringify(wrapperPath)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# 1. --messages-file パースと input 構築
+loaded = mod.load_messages_file(${JSON.stringify(messagesFile)})
+built = mod.build_input_messages(messages=loaded)
+assert len(built) == 4
+assert built[0] == {"role": "system", "content": [{"type": "input_text", "text": "System note"}]}
+assert built[2] == {"role": "assistant", "content": [{"type": "input_text", "text": "Hi there"}]}
+
+# 2. 従来の単一プロンプト構築の後方互換
+legacy = mod.build_input_messages(prompt="single prompt")
+assert legacy == [{"role": "user", "content": [{"type": "input_text", "text": "single prompt"}]}]
+
+# 3. token_write_lock (fcntl.flock) と同時 refresh の直列化確認（一時 state dir のみ使用）
+state_dir = ${JSON.stringify(join(root, "state"))}
+mod.STATE_DIR = state_dir
+mod.TOKENS_PATH = os.path.join(state_dir, "tokens.json")
+mod.LOCK_PATH = os.path.join(state_dir, "chatgpt-auth.lock")
+
+mod.save_json(mod.TOKENS_PATH, {
+    "access_token": "old_access",
+    "refresh_token": "old_refresh",
+    "client_id": "test_client",
+    "expires_at": int(time.time()) - 10,
+    "obtained_at": int(time.time()) - 3600,
+})
+
+http_calls = []
+def fake_http_form(url, fields, timeout=60):
+    http_calls.append(fields["refresh_token"])
+    time.sleep(0.1)
+    return 200, {
+        "access_token": "new_access_1",
+        "refresh_token": "new_refresh_1",
+        "expires_in": 3600,
+    }
+
+mod.http_form = fake_http_form
+
+results = []
+def worker():
+    results.append(mod.refresh(failed_access_token="old_access"))
+
+t1 = threading.Thread(target=worker)
+t2 = threading.Thread(target=worker)
+t1.start()
+t2.start()
+t1.join()
+t2.join()
+
+assert len(http_calls) == 1, f"expected 1 refresh call, got {len(http_calls)}"
+assert all(r["access_token"] == "new_access_1" for r in results)
+assert os.path.exists(mod.LOCK_PATH)
+assert os.path.getsize(mod.LOCK_PATH) == 0
+print(json.dumps({"ok": True, "http_calls": len(http_calls)}))
+`;
+
+      const out = execFileSync("python3", ["-c", pyTest], { encoding: "utf8" });
+      expect(JSON.parse(out)).toEqual({ ok: true, http_calls: 1 });
+
+      const lockStat = await stat(join(root, "state", "chatgpt-auth.lock"));
+      expect(lockStat.size).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
