@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { GeminiAgyAdapter } from "./adapter-gemini";
 import { serializeStructuredHistory, utf8ByteLength } from "./adapter-runtime";
+import { loadConfig, PROXY_ENV_KEYS } from "./config";
+import { createDefaultAdapters } from "./runner";
 import type { ClaimResponse } from "./worker-api";
 
 type CapturedInvocation = {
@@ -116,14 +118,38 @@ describe("GeminiAgyAdapter", () => {
         root,
         capturePath,
         `
-console.log(JSON.stringify({ type: "init", conversation_id: "agy-conv-123", model: "gemini-4-neon" }));
-console.log(JSON.stringify({ type: "delta", delta: "Hello " }));
 console.log(JSON.stringify({
-  type: "result",
-  status: "SUCCESS",
+  event: "init",
   conversation_id: "agy-conv-123",
-  response: "Hello from Gemini",
-  usage: { input_tokens: 10, output_tokens: 20, thinking_tokens: 5, total_tokens: 35 }
+  init: { model: "Gemini 4 Neon (Medium)", cwd: process.cwd(), tools: [], permission_mode: "request-review" }
+}));
+console.log(JSON.stringify({
+  event: "step_update",
+  step_update: { conversation_id: "agy-conv-123", step_index: 0, state: "DONE", step_type: "user_input", text_delta: "ignored user prompt" }
+}));
+console.log(JSON.stringify({
+  event: "step_update",
+  step_update: { conversation_id: "agy-conv-123", step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "Hello " }
+}));
+console.log(JSON.stringify({
+  event: "step_update",
+  step_update: { conversation_id: "agy-conv-123", step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "from Gemini" }
+}));
+console.log(JSON.stringify({
+  event: "step_update",
+  step_update: { conversation_id: "agy-conv-123", step_index: 1, state: "DONE", step_type: "agent_response", usage: { input_tokens: 10, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 0, total_tokens: 35 } }
+}));
+console.log(JSON.stringify({ event: "unknown_future_event", payload: { ignored: true } }));
+console.log(JSON.stringify({
+  event: "result",
+  result: {
+    conversation_id: "agy-conv-123",
+    status: "SUCCESS",
+    response: "Hello from Gemini\\n",
+    duration_seconds: 1.25,
+    num_turns: 1,
+    usage: { input_tokens: 10, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 0, total_tokens: 35 }
+  }
 }));
 `,
       );
@@ -142,12 +168,12 @@ console.log(JSON.stringify({
       const outcome = await handle.completion;
       expect(outcome).toEqual({
         kind: "completed",
-        contentMd: "Hello from Gemini",
-        partialContentMd: "Hello from Gemini",
+        contentMd: "Hello from Gemini\n",
+        partialContentMd: "Hello from Gemini\n",
         sessionOutcome: {
           mode: "fresh_with_history",
           provider_session_id: "agy-conv-123",
-          actual_model: "gemini-4-neon",
+          actual_model: "Gemini 4 Neon (Medium)",
           usage: {
             input_tokens: 10,
             output_tokens: 20,
@@ -211,8 +237,8 @@ console.log(JSON.stringify({
         root,
         capturePath,
         `
-console.log(JSON.stringify({ type: "init", model: "gemini-4-neon" }));
-console.log(JSON.stringify({ type: "result", status: "SUCCESS", response: "Resumed ok" }));
+console.log(JSON.stringify({ event: "init", init: { model: "Gemini 4 Neon (Medium)" } }));
+console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "Resumed ok" } }));
 `,
       );
       const adapter = new GeminiAgyAdapter({
@@ -300,7 +326,12 @@ console.log(JSON.stringify({ type: "result", status: "SUCCESS", response: "Resum
       const binBadStatus = await createStubAgy(
         root,
         capturePath,
-        `console.log(JSON.stringify({ type: "result", status: "ERROR", response: "partial" }));`,
+        `
+console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "user_input", text_delta: "not-response" } }));
+console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "partial " } }));
+console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "delta" } }));
+console.log(JSON.stringify({ event: "result", result: { status: "ERROR" } }));
+`,
       );
       const adapterBadStatus = new GeminiAgyAdapter({
         binaryPath: binBadStatus,
@@ -317,6 +348,7 @@ console.log(JSON.stringify({ type: "result", status: "SUCCESS", response: "Resum
       expect(badOutcome.kind).toBe("failed");
       if (badOutcome.kind === "failed") {
         expect(badOutcome.errorCode).toBe("CLI_RESPONSE_INVALID");
+        expect(badOutcome.partialContentMd).toBe("partial delta");
         const diag = JSON.parse(badOutcome.errorMessage ?? "{}");
         expect(diag).toMatchObject({
           stage: "collect",
@@ -332,7 +364,7 @@ console.log(JSON.stringify({ type: "result", status: "SUCCESS", response: "Resum
       const binEmpty = await createStubAgy(
         root,
         capturePath,
-        `console.log(JSON.stringify({ type: "result", status: "SUCCESS", response: "   " }));`,
+        `console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "   " } }));`,
       );
       const adapterEmpty = new GeminiAgyAdapter({
         binaryPath: binEmpty,
@@ -365,7 +397,7 @@ console.log(JSON.stringify({ type: "result", status: "SUCCESS", response: "Resum
       const binPath = await createStubAgy(
         root,
         capturePath,
-        `console.log(JSON.stringify({ type: "result", status: "SUCCESS", response: "ok" }));`,
+        `console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok" } }));`,
       );
       const claim = makeClaim();
       const exactHistoryBytes = utf8ByteLength(
@@ -412,6 +444,179 @@ console.log(JSON.stringify({ type: "result", status: "SUCCESS", response: "Resum
       const memberDir = join(trialRootDir, "gemini_agy", "member-g1");
       if (existsSync(memberDir)) {
         expect(readdirSync(memberDir)).toEqual([]);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("accumulates agent_response text_delta and step_update usage, and maps auth/timeout result statuses", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemini-delta-status-test-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const claim = makeClaim();
+
+      // Accumulates agent_response text_delta and step_update.usage when result omits response/usage
+      const binDeltaOnly = await createStubAgy(
+        root,
+        capturePath,
+        `
+console.log(JSON.stringify({ event: "init", conversation_id: "agy-conv-delta", init: { model: "Gemini 4 Neon" } }));
+console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "user_input", text_delta: "should-ignore" } }));
+console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", state: "ACTIVE", text_delta: "こんに" } }));
+console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", state: "ACTIVE", text_delta: "ちは" } }));
+console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", state: "DONE", usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 10, cache_read_tokens: 0, total_tokens: 120 } } }));
+console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS" } }));
+`,
+      );
+      const deltaOutcome = await new GeminiAgyAdapter({
+        binaryPath: binDeltaOnly,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+      }).start({ jobId: claim.job.id, providerId: "gemini_agy", claim }).completion;
+      expect(deltaOutcome).toEqual({
+        kind: "completed",
+        contentMd: "こんにちは",
+        partialContentMd: "こんにちは",
+        sessionOutcome: {
+          mode: "fresh_with_history",
+          provider_session_id: "agy-conv-delta",
+          actual_model: "Gemini 4 Neon",
+          usage: {
+            input_tokens: 100,
+            output_tokens: 20,
+            thinking_tokens: 10,
+            total_tokens: 120,
+          },
+        },
+      });
+
+      // result.status === "AUTH_REQUIRED" -> PROVIDER_AUTH_REQUIRED
+      const binAuth = await createStubAgy(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ event: "result", result: { status: "AUTH_REQUIRED" } }));`,
+      );
+      const authOutcome = await new GeminiAgyAdapter({
+        binaryPath: binAuth,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+      }).start({ jobId: claim.job.id, providerId: "gemini_agy", claim }).completion;
+      expect(authOutcome.kind).toBe("failed");
+      if (authOutcome.kind === "failed") {
+        expect(authOutcome.errorCode).toBe("PROVIDER_AUTH_REQUIRED");
+      }
+
+      // result.status === "TIMEOUT" -> CLI_TIMEOUT
+      const binTimeout = await createStubAgy(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ event: "result", result: { status: "TIMEOUT" } }));`,
+      );
+      const timeoutOutcome = await new GeminiAgyAdapter({
+        binaryPath: binTimeout,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+      }).start({ jobId: claim.job.id, providerId: "gemini_agy", claim }).completion;
+      expect(timeoutOutcome.kind).toBe("failed");
+      if (timeoutOutcome.kind === "failed") {
+        expect(timeoutOutcome.errorCode).toBe("CLI_TIMEOUT");
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("passes configured proxy env vars via Runner config and omits them when unset", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemini-proxy-test-"));
+    const capturePath = join(root, "capture.json");
+    const stateDir = join(root, "state");
+    const tmpDir = join(root, "tmp");
+
+    try {
+      const binPath = await createStubAgy(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok" } }));`,
+      );
+      const claim = makeClaim();
+
+      // Configured proxy env vars are forwarded via loadConfig -> createDefaultAdapters
+      const configWithProxy = loadConfig({
+        WORKER_URL: "http://127.0.0.1:8787",
+        RUNNER_AUTH_TOKEN: "secret-runner-token",
+        RUNNER_ID: "runner-proxy-1",
+        RUNTIME_ENV_ID: "env-1",
+        RUNNER_STATE_DIR: stateDir,
+        RUNNER_TMP_DIR: tmpDir,
+        AGY_BIN: binPath,
+        HTTP_PROXY: "http://proxy-user:proxy-pass@proxy.internal:8080",
+        HTTPS_PROXY: "http://proxy-user:proxy-pass@proxy.internal:8443",
+        http_proxy: "http://proxy.internal:8080",
+        https_proxy: "http://proxy.internal:8443",
+        NO_PROXY: "localhost,127.0.0.1",
+        no_proxy: "localhost,127.0.0.1",
+        UNRELATED_ENV: "must-not-pass",
+      });
+      const geminiWithProxy = createDefaultAdapters(configWithProxy).get("gemini_agy");
+      expect(geminiWithProxy).toBeDefined();
+      if (!geminiWithProxy) throw new Error("gemini_agy adapter missing");
+      const outcomeWithProxy = await geminiWithProxy.start({
+        jobId: claim.job.id,
+        providerId: "gemini_agy",
+        claim,
+      }).completion;
+      expect(outcomeWithProxy.kind).toBe("completed");
+
+      const capturedWithProxy = JSON.parse(
+        await readFile(capturePath, "utf8"),
+      ) as CapturedInvocation;
+      expect(capturedWithProxy.env.HTTP_PROXY).toBe(
+        "http://proxy-user:proxy-pass@proxy.internal:8080",
+      );
+      expect(capturedWithProxy.env.HTTPS_PROXY).toBe(
+        "http://proxy-user:proxy-pass@proxy.internal:8443",
+      );
+      expect(capturedWithProxy.env.http_proxy).toBe("http://proxy.internal:8080");
+      expect(capturedWithProxy.env.https_proxy).toBe("http://proxy.internal:8443");
+      expect(capturedWithProxy.env.NO_PROXY).toBe("localhost,127.0.0.1");
+      expect(capturedWithProxy.env.no_proxy).toBe("localhost,127.0.0.1");
+      expect(capturedWithProxy.env.RUNNER_AUTH_TOKEN).toBeUndefined();
+      expect(capturedWithProxy.env.UNRELATED_ENV).toBeUndefined();
+
+      // Unset proxy env vars are not present in child env
+      const configWithoutProxy = loadConfig({
+        WORKER_URL: "http://127.0.0.1:8787",
+        RUNNER_AUTH_TOKEN: "secret-runner-token",
+        RUNNER_ID: "runner-proxy-2",
+        RUNTIME_ENV_ID: "env-1",
+        RUNNER_STATE_DIR: stateDir,
+        RUNNER_TMP_DIR: tmpDir,
+        AGY_BIN: binPath,
+        HTTP_PROXY: "   ",
+      });
+      const geminiWithoutProxy = createDefaultAdapters(configWithoutProxy).get("gemini_agy");
+      expect(geminiWithoutProxy).toBeDefined();
+      if (!geminiWithoutProxy) throw new Error("gemini_agy adapter missing");
+      const outcomeWithoutProxy = await geminiWithoutProxy.start({
+        jobId: claim.job.id,
+        providerId: "gemini_agy",
+        claim,
+      }).completion;
+      expect(outcomeWithoutProxy.kind).toBe("completed");
+
+      const capturedWithoutProxy = JSON.parse(
+        await readFile(capturePath, "utf8"),
+      ) as CapturedInvocation;
+      for (const key of PROXY_ENV_KEYS) {
+        expect(capturedWithoutProxy.env[key]).toBeUndefined();
       }
     } finally {
       await rm(root, { recursive: true, force: true });

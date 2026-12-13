@@ -1,6 +1,18 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "NO_PROXY",
+  "no_proxy",
+] as const;
+
+export type ProxyEnvKey = (typeof PROXY_ENV_KEYS)[number];
+export type ProxyEnvConfig = Partial<Record<ProxyEnvKey, string>>;
+
 export type RunnerConfig = {
   workerUrl: string;
   authToken: string;
@@ -23,6 +35,7 @@ export type RunnerConfig = {
   agyBin?: string;
   codexBin?: string;
   adapterTimeoutMs?: number;
+  proxyEnv?: ProxyEnvConfig;
 };
 
 export type ResolvedAdapterConfig = {
@@ -31,11 +44,24 @@ export type ResolvedAdapterConfig = {
   agyBin: string;
   codexBin: string;
   adapterTimeoutMs: number;
+  proxyEnv: ProxyEnvConfig;
 };
 
 const defaultAgyBin = () => join(homedir(), "workspace", "tools", "antigravity-cli", "bin", "agy");
 const defaultCodexBin = () => join(homedir(), "workspace", "tools", "codex", "codex");
 const defaultAdapterTimeoutMs = 300_000;
+
+function extractProxyEnv(raw?: Partial<Record<string, string>>): ProxyEnvConfig {
+  const result: ProxyEnvConfig = {};
+  if (!raw) return result;
+  for (const key of PROXY_ENV_KEYS) {
+    const value = raw[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
 
 export function resolveAdapterConfig(config: RunnerConfig): ResolvedAdapterConfig {
   return {
@@ -49,6 +75,7 @@ export function resolveAdapterConfig(config: RunnerConfig): ResolvedAdapterConfi
       config.adapterTimeoutMs > 0
         ? config.adapterTimeoutMs
         : defaultAdapterTimeoutMs,
+    proxyEnv: extractProxyEnv(config.proxyEnv),
   };
 }
 
@@ -98,6 +125,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     agyBin: env.AGY_BIN?.trim() || defaultAgyBin(),
     codexBin: env.CODEX_BIN?.trim() || defaultCodexBin(),
     adapterTimeoutMs: positiveInteger(env.RUNNER_ADAPTER_TIMEOUT_MS, defaultAdapterTimeoutMs),
+    proxyEnv: extractProxyEnv(env),
   };
 }
 

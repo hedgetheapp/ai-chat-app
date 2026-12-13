@@ -41,6 +41,8 @@ export type CodexExecAdapterOptions = {
   childPath?: string;
   /** 子プロセス用の固定ロケール。 */
   locale?: string;
+  /** 宣言された追加環境変数（例: Runner 設定由来の egress プロキシ）。 */
+  envExtras?: readonly EnvExtraSpec[];
   /** 計測上限（受付スナップショットまたは接続定義の固定値）。 */
   limits?: {
     historyBytes?: number;
@@ -363,7 +365,7 @@ export class CodexExecAdapter implements ProviderAdapter {
         trialTmpDir: workspace.trialTmpDir,
         childPath: this.options.childPath,
         locale: this.options.locale,
-        extras: CODEX_ENV_EXTRAS,
+        extras: [...CODEX_ENV_EXTRAS, ...(this.options.envExtras ?? [])],
       });
 
       // 実バイナリの `codex exec --help` / `codex exec resume --help` に準拠：

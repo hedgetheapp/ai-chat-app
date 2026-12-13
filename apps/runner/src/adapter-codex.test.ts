@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CODEX_SANDBOX_MODE, CodexExecAdapter } from "./adapter-codex";
 import { serializeStructuredHistory, utf8ByteLength } from "./adapter-runtime";
+import { loadConfig, PROXY_ENV_KEYS } from "./config";
+import { createDefaultAdapters } from "./runner";
 import type { ClaimResponse } from "./worker-api";
 
 type CapturedCodexInvocation = {
@@ -375,6 +377,98 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
         expect(JSON.parse(turnLimitOutcome.errorMessage ?? "{}").measurement.category).toBe(
           "current_turn",
         );
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("passes configured proxy env vars via Runner config and omits them when unset", async () => {
+    const root = await mkdtemp(join(tmpdir(), "codex-proxy-test-"));
+    const capturePath = join(root, "capture.json");
+    const stateDir = join(root, "state");
+    const tmpDir = join(root, "tmp");
+
+    try {
+      const binPath = await createStubCodex(
+        root,
+        capturePath,
+        `
+console.log(JSON.stringify({ type: "thread.started", thread_id: "thread-proxy-1" }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "ok" } }));
+`,
+      );
+      const claim = makeClaim();
+
+      // Configured proxy env vars are forwarded via loadConfig -> createDefaultAdapters
+      const configWithProxy = loadConfig({
+        WORKER_URL: "http://127.0.0.1:8787",
+        RUNNER_AUTH_TOKEN: "secret-runner-token",
+        RUNNER_ID: "runner-proxy-1",
+        RUNTIME_ENV_ID: "env-1",
+        RUNNER_STATE_DIR: stateDir,
+        RUNNER_TMP_DIR: tmpDir,
+        CODEX_BIN: binPath,
+        HTTP_PROXY: "http://proxy-user:proxy-pass@proxy.internal:8080",
+        HTTPS_PROXY: "http://proxy-user:proxy-pass@proxy.internal:8443",
+        http_proxy: "http://proxy.internal:8080",
+        https_proxy: "http://proxy.internal:8443",
+        NO_PROXY: "localhost,127.0.0.1",
+        no_proxy: "localhost,127.0.0.1",
+        UNRELATED_ENV: "must-not-pass",
+      });
+      const codexWithProxy = createDefaultAdapters(configWithProxy).get("codex_exec");
+      expect(codexWithProxy).toBeDefined();
+      if (!codexWithProxy) throw new Error("codex_exec adapter missing");
+      const outcomeWithProxy = await codexWithProxy.start({
+        jobId: claim.job.id,
+        providerId: "codex_exec",
+        claim,
+      }).completion;
+      expect(outcomeWithProxy.kind).toBe("completed");
+
+      const capturedWithProxy = JSON.parse(
+        await readFile(capturePath, "utf8"),
+      ) as CapturedCodexInvocation;
+      expect(capturedWithProxy.env.HTTP_PROXY).toBe(
+        "http://proxy-user:proxy-pass@proxy.internal:8080",
+      );
+      expect(capturedWithProxy.env.HTTPS_PROXY).toBe(
+        "http://proxy-user:proxy-pass@proxy.internal:8443",
+      );
+      expect(capturedWithProxy.env.http_proxy).toBe("http://proxy.internal:8080");
+      expect(capturedWithProxy.env.https_proxy).toBe("http://proxy.internal:8443");
+      expect(capturedWithProxy.env.NO_PROXY).toBe("localhost,127.0.0.1");
+      expect(capturedWithProxy.env.no_proxy).toBe("localhost,127.0.0.1");
+      expect(capturedWithProxy.env.RUNNER_AUTH_TOKEN).toBeUndefined();
+      expect(capturedWithProxy.env.UNRELATED_ENV).toBeUndefined();
+
+      // Unset proxy env vars are not present in child env
+      const configWithoutProxy = loadConfig({
+        WORKER_URL: "http://127.0.0.1:8787",
+        RUNNER_AUTH_TOKEN: "secret-runner-token",
+        RUNNER_ID: "runner-proxy-2",
+        RUNTIME_ENV_ID: "env-1",
+        RUNNER_STATE_DIR: stateDir,
+        RUNNER_TMP_DIR: tmpDir,
+        CODEX_BIN: binPath,
+        HTTPS_PROXY: "",
+      });
+      const codexWithoutProxy = createDefaultAdapters(configWithoutProxy).get("codex_exec");
+      expect(codexWithoutProxy).toBeDefined();
+      if (!codexWithoutProxy) throw new Error("codex_exec adapter missing");
+      const outcomeWithoutProxy = await codexWithoutProxy.start({
+        jobId: claim.job.id,
+        providerId: "codex_exec",
+        claim,
+      }).completion;
+      expect(outcomeWithoutProxy.kind).toBe("completed");
+
+      const capturedWithoutProxy = JSON.parse(
+        await readFile(capturePath, "utf8"),
+      ) as CapturedCodexInvocation;
+      for (const key of PROXY_ENV_KEYS) {
+        expect(capturedWithoutProxy.env[key]).toBeUndefined();
       }
     } finally {
       await rm(root, { recursive: true, force: true });

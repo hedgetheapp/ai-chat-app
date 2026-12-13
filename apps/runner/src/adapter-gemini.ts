@@ -41,6 +41,8 @@ export type GeminiAgyAdapterOptions = {
   childPath?: string;
   /** 子プロセス用の固定ロケール。 */
   locale?: string;
+  /** 宣言された追加環境変数（例: Runner 設定由来の egress プロキシ）。 */
+  envExtras?: readonly EnvExtraSpec[];
   /** 計測上限（受付スナップショットまたは接続定義の固定値）。 */
   limits?: {
     historyBytes?: number;
@@ -114,48 +116,41 @@ function parseGeminiEventLine(line: string, state: ParsedGeminiStream): void {
     state.parseErrors += 1;
     return;
   }
-  const event = asRecord(parsed);
-  if (!event) {
+  const record = asRecord(parsed);
+  if (!record) {
     state.parseErrors += 1;
     return;
   }
 
-  const convId = asNonEmptyString(event.conversation_id) ?? asNonEmptyString(event.session_id);
-  if (convId) state.conversationId = convId;
-
-  const eventType = typeof event.type === "string" ? event.type : null;
-  if (eventType === "init") {
-    const model = asNonEmptyString(event.model);
-    if (model) state.actualModel = model;
-  }
-  const initObj = asRecord(event.init);
-  if (initObj) {
-    const initModel = asNonEmptyString(initObj.model);
-    if (initModel) state.actualModel = initModel;
-    const initConvId = asNonEmptyString(initObj.conversation_id);
-    if (initConvId) state.conversationId = initConvId;
-  }
-
-  if (eventType === "message" || eventType === "delta" || eventType === "assistant") {
-    const role = typeof event.role === "string" ? event.role : null;
-    if (role === null || role === "assistant" || role === "model") {
-      const chunk =
-        typeof event.delta === "string"
-          ? event.delta
-          : typeof event.text === "string"
-            ? event.text
-            : typeof event.content === "string"
-              ? event.content
-              : null;
-      if (chunk) state.accumulatedText += chunk;
+  const eventName = typeof record.event === "string" ? record.event : null;
+  if (eventName === "init") {
+    const convId = asNonEmptyString(record.conversation_id);
+    if (convId) state.conversationId = convId;
+    const initObj = asRecord(record.init);
+    if (initObj) {
+      const model = asNonEmptyString(initObj.model);
+      if (model) state.actualModel = model;
     }
+    return;
   }
 
-  const usage = extractUsage(event.usage);
-  if (usage) state.usage = usage;
+  if (eventName === "step_update") {
+    const stepUpdate = asRecord(record.step_update);
+    if (!stepUpdate) return;
+    if (stepUpdate.step_type === "agent_response" && typeof stepUpdate.text_delta === "string") {
+      state.accumulatedText += stepUpdate.text_delta;
+    }
+    const usage = extractUsage(stepUpdate.usage);
+    if (usage) state.usage = usage;
+    return;
+  }
 
-  if (eventType === "result" || typeof event.status === "string") {
-    const status = asNonEmptyString(event.status);
+  if (eventName === "result") {
+    const resultObj = asRecord(record.result);
+    if (!resultObj) return;
+    const convId = asNonEmptyString(resultObj.conversation_id);
+    if (convId) state.conversationId = convId;
+    const status = asNonEmptyString(resultObj.status);
     if (status) {
       state.resultStatus = status;
       if (status === "AUTH_REQUIRED" || status === "UNAUTHENTICATED") {
@@ -165,27 +160,11 @@ function parseGeminiEventLine(line: string, state: ParsedGeminiStream): void {
         state.timedOut = true;
       }
     }
-    const resultModel = asNonEmptyString(event.model);
-    if (resultModel && !state.actualModel) state.actualModel = resultModel;
-
-    const text =
-      typeof event.response === "string"
-        ? event.response
-        : typeof event.text === "string"
-          ? event.text
-          : typeof event.content === "string"
-            ? event.content
-            : null;
-    if (text !== null) state.resultText = text;
-  }
-
-  const errorObj = asRecord(event.error);
-  const errorCode = asNonEmptyString(event.error_code) ?? asNonEmptyString(errorObj?.code) ?? null;
-  if (errorCode === "AUTH_REQUIRED" || errorCode === "UNAUTHENTICATED") {
-    state.authRequired = true;
-  }
-  if (errorCode === "TIMEOUT" || errorCode === "DEADLINE_EXCEEDED") {
-    state.timedOut = true;
+    if (typeof resultObj.response === "string") {
+      state.resultText = resultObj.response;
+    }
+    const usage = extractUsage(resultObj.usage);
+    if (usage) state.usage = usage;
   }
 }
 
@@ -331,7 +310,7 @@ export class GeminiAgyAdapter implements ProviderAdapter {
         trialTmpDir: workspace.trialTmpDir,
         childPath: this.options.childPath,
         locale: this.options.locale,
-        extras: GEMINI_ENV_EXTRAS,
+        extras: [...GEMINI_ENV_EXTRAS, ...(this.options.envExtras ?? [])],
       });
 
       const printTimeoutSec = Math.max(1, Math.floor(this.options.timeoutMs / 1_000));
