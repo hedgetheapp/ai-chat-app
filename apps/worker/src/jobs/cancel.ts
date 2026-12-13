@@ -6,6 +6,7 @@ import {
   auditInsertStatementGuarded,
 } from "../observability/audit";
 import type { BudgetTracker } from "../observability/budget";
+import { notifyJobCancel } from "../runner-hub";
 import { newId, type RouteOptions } from "../settings/members";
 import { arrivalRecordStatement, getJob, nextUpdatedAtSql } from "./shared";
 
@@ -69,12 +70,12 @@ export function registerCancelRoutes(
             )
             .bind(nowIso, id, job.lease_token, job.attempt_generation),
         ]);
-        // DO への取消通知は T-33 で追加する。
         if (budget) {
           const auditMeta = results[0]?.meta;
           budget.recordD1("audit", auditMeta?.rows_read ?? 0, auditMeta?.rows_written ?? 0);
         }
         if (results.at(-1)?.meta.changes === 1) {
+          await notifyJobCancel(c.env, { job_id: id });
           return c.json({ status, cancel_requested: true });
         }
         continue;
