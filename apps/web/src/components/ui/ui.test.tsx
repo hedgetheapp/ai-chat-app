@@ -1,10 +1,14 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Button } from "./button";
 import { PresenceDot } from "./presence-dot";
 import { StateBadge } from "./state-badge";
 
 describe("Base UI components", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
   it("renders Button with variants, sizes, active states, and Radix Slot support", () => {
     render(
       <div>
@@ -21,7 +25,9 @@ describe("Base UI components", () => {
     const defaultBtn = screen.getByRole("button", { name: "保存" });
     const outlineBtn = screen.getByRole("button", { name: "キャンセル" });
     expect(defaultBtn).toHaveAttribute("type", "button");
-    expect(defaultBtn.className).toContain("active:bg-accent-hover");
+    const defaultBtnClasses = defaultBtn.className.split(/\s+/);
+    expect(defaultBtnClasses).toContain("active:bg-accent");
+    expect(defaultBtnClasses).not.toContain("active:bg-accent-hover");
     expect(outlineBtn).toBeInTheDocument();
     expect(outlineBtn.className).toContain("active:bg-border");
     expect(screen.getByRole("link", { name: "設定へ" })).toHaveAttribute("href", "/settings");
@@ -41,6 +47,53 @@ describe("Base UI components", () => {
     expect(el).toHaveAttribute("aria-disabled", "true");
     expect(el).toHaveAttribute("tabindex", "-1");
     expect(el ? fireEvent.click(el) : true).toBe(false);
+  });
+
+  it("sets disabled attribute when Button has asChild, disabled, and a native button child", () => {
+    render(
+      <Button asChild disabled>
+        <button type="button">保存</button>
+      </Button>,
+    );
+
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+  });
+
+  it("throws when Button has asChild and disabled with a Fragment child", () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(() =>
+        render(
+          <Button asChild disabled>
+            {/* biome-ignore lint/complexity/noUselessFragments: Fragment 子が拒否される回帰テストのため意図的に使用 */}
+            <>
+              <a href="/settings">設定へ</a>
+            </>
+          </Button>,
+        ),
+      ).toThrow();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it("throws when Button has asChild and disabled with an array child containing an element", () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(() =>
+        render(
+          <Button asChild disabled>
+            {[
+              <a key="x" href="/settings">
+                設定へ
+              </a>,
+            ]}
+          </Button>,
+        ),
+      ).toThrow();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 
   it("renders StateBadge with state attribute and required Japanese label", () => {

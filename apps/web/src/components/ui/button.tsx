@@ -5,6 +5,7 @@ import {
   type HTMLAttributes,
   isValidElement,
   type MouseEvent,
+  type ReactNode,
 } from "react";
 import { cn } from "../../lib/utils";
 
@@ -13,7 +14,7 @@ export type ButtonSize = "default" | "sm";
 
 const VARIANT_CLASSES: Readonly<Record<ButtonVariant, string>> = {
   default:
-    "bg-accent text-accent-foreground hover:bg-accent-hover active:bg-accent-hover border border-transparent",
+    "bg-accent text-accent-foreground hover:bg-accent-hover active:bg-accent border border-transparent",
   outline:
     "border border-border-strong bg-surface text-foreground hover:bg-background active:bg-border",
   ghost:
@@ -24,6 +25,19 @@ const SIZE_CLASSES: Readonly<Record<ButtonSize, string>> = {
   default: "min-h-10 px-4 py-2 text-base",
   sm: "min-h-8 px-3 py-1.5 text-sm",
 };
+
+const AS_CHILD_DISABLED_ERROR_MESSAGE =
+  "Button に asChild と disabled を併用する場合、子要素には単一の DOM 要素のみ指定できます。";
+
+function containsReactElement(node: ReactNode): boolean {
+  if (isValidElement(node)) {
+    return true;
+  }
+  if (Array.isArray(node)) {
+    return node.some(containsReactElement);
+  }
+  return false;
+}
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   readonly variant?: ButtonVariant;
@@ -58,20 +72,30 @@ export function Button({
     if (
       isValidElement<{
         className?: string;
+        disabled?: boolean;
         href?: string;
         onClick?: (event: MouseEvent<HTMLElement>) => void;
         tabIndex?: number;
         "aria-disabled"?: boolean | "true" | "false";
       }>(children)
     ) {
+      if (typeof children.type !== "string") {
+        throw new Error(AS_CHILD_DISABLED_ERROR_MESSAGE);
+      }
+
       return cloneElement(children, {
         ...(props as Record<string, unknown>),
+        ...(children.type === "button" ? { disabled: true } : {}),
         href: undefined,
         "aria-disabled": "true",
         tabIndex: -1,
         onClick: handleDisabledClick,
         className: cn(disabledClassName, children.props.className),
       });
+    }
+
+    if (Array.isArray(children) && containsReactElement(children)) {
+      throw new Error(AS_CHILD_DISABLED_ERROR_MESSAGE);
     }
 
     return (

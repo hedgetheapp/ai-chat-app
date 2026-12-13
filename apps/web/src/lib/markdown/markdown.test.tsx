@@ -247,6 +247,15 @@ describe("Markdown sanitizer (B4s1 §1.6 / B12 S-06)", () => {
     expect(container.textContent).toContain("未定義参照");
   });
 
+  it("renders undefined reference link syntax as plain text without creating an anchor element", () => {
+    const { container } = render(
+      <Markdown content="[未定義参照][no-def]" baseUrl={TEST_BASE_URL} />,
+    );
+
+    expect(container.querySelector("a")).toBeNull();
+    expect(container.textContent).toBe("[未定義参照][no-def]");
+  });
+
   it("restores list markers and nested list styles on the Markdown wrapper while preserving start attribute", () => {
     const payload = [
       "3. 親番号1",
