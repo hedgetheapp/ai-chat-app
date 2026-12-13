@@ -110,6 +110,18 @@ const SESSION_STATE_LABELS: Readonly<Record<SessionDisplayState, string>> = {
   unknown: "判定不可",
 };
 
+function buildUsageObject(
+  fields: Record<string, number | null>,
+): Record<string, number> | undefined {
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== null) {
+      result[key] = value;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 function parseJsonObject(raw: string | null): Record<string, unknown> | null {
   if (!raw) return null;
   try {
@@ -321,7 +333,7 @@ export function registerJobDetailRoutes(
                WHERE status = 'queued'
                  AND (
                    execution_session_id = ?
-                   OR (conversation_id = ? AND target_member_id = ?)
+                   OR (execution_session_id IS NULL AND conversation_id = ? AND target_member_id = ?)
                  )
                LIMIT 1`,
             )
@@ -348,6 +360,15 @@ export function registerJobDetailRoutes(
         const isMuse = providerRow?.provider_key === "muse_gadget";
         const appMeasuredTotalSec =
           measuredRow && measuredRow.measured_count > 0 ? measuredRow.total_sec : null;
+        const sessionUsage = isMuse
+          ? undefined
+          : buildUsageObject({
+              input_tokens: session.usage_input_tokens,
+              output_tokens: session.usage_output_tokens,
+              thinking_tokens: session.usage_thinking_tokens,
+              cache_read_tokens: session.usage_cache_read_tokens,
+              total_tokens: session.usage_total_tokens,
+            });
 
         executionSessionResponse = {
           id: session.id,
@@ -358,22 +379,14 @@ export function registerJobDetailRoutes(
           session_state: judged.state,
           session_state_label: judged.label,
           session_state_reason: judged.reason,
-          actual_model: session.actual_model,
-          actual_effort: session.actual_effort,
-          observed_model: session.observed_model,
+          ...(session.actual_model !== null ? { actual_model: session.actual_model } : {}),
+          ...(session.actual_effort !== null ? { actual_effort: session.actual_effort } : {}),
+          ...(session.observed_model !== null ? { observed_model: session.observed_model } : {}),
           committed_turn_count: session.committed_turn_count,
-          ...(isMuse ? {} : { provider_reported_turns: session.provider_reported_turns }),
-          ...(isMuse
-            ? {}
-            : {
-                usage: {
-                  input_tokens: session.usage_input_tokens,
-                  output_tokens: session.usage_output_tokens,
-                  thinking_tokens: session.usage_thinking_tokens,
-                  cache_read_tokens: session.usage_cache_read_tokens,
-                  total_tokens: session.usage_total_tokens,
-                },
-              }),
+          ...(!isMuse && session.provider_reported_turns !== null
+            ? { provider_reported_turns: session.provider_reported_turns }
+            : {}),
+          ...(sessionUsage !== undefined ? { usage: sessionUsage } : {}),
           app_measured_total_sec: appMeasuredTotalSec,
         };
       }
@@ -416,6 +429,12 @@ export function registerJobDetailRoutes(
       job.status === "failed" || job.status === "manual_review" || job.status === "unresumable";
 
     const approvalAuditSummary = parseJsonObject(approvalAuditRow?.summary_json ?? null);
+    const jobUsage = buildUsageObject({
+      input_tokens: job.usage_input_tokens,
+      output_tokens: job.usage_output_tokens,
+      thinking_tokens: job.usage_thinking_tokens,
+      total_tokens: job.usage_total_tokens,
+    });
 
     return c.json({
       job: {
@@ -452,12 +471,7 @@ export function registerJobDetailRoutes(
         },
         cancel_requested: job.cancel_requested === 1,
         error: showError ? { code: job.error_code, message: job.error_message } : null,
-        usage: {
-          input_tokens: job.usage_input_tokens,
-          output_tokens: job.usage_output_tokens,
-          thinking_tokens: job.usage_thinking_tokens,
-          total_tokens: job.usage_total_tokens,
-        },
+        ...(jobUsage !== undefined ? { usage: jobUsage } : {}),
         result_message_id: job.result_message_id,
         approval_payload:
           resultActions?.kind === "approval_request" ? resultActions.approval_payload : null,

@@ -279,3 +279,92 @@ export function buildExpCreditStatements(
 
   return statements;
 }
+
+/**
+ * complete バッチ内でリンクタスク更新より後ろに置き、タスク行の確定後状態から
+ * task_completed の付与先（t.owner_member_id）と挿入条件（linked_job_id・done・未計上）を
+ * 直接導出して EXP 計上・戦歴カウンタ・Lv／帯再計算を行う SQL 群を構築する。
+ */
+export function buildLinkedTaskCompletedExpStatements(
+  db: D1Database,
+  jobId: string,
+  expDelta: number,
+  nowIso: string,
+  guard?: ExpSqlGuard,
+): D1PreparedStatement[] {
+  if (!Number.isSafeInteger(expDelta) || expDelta < 0) {
+    throw new RangeError(`exp_delta must be a non-negative safe integer, got ${expDelta}`);
+  }
+  const timestampMs = Date.parse(nowIso);
+  const rowIdPrefix = newExpRowId(timestampMs);
+  const rangeStart = `${rowIdPrefix}:`;
+  const rangeEnd = `${rowIdPrefix};`;
+  const callerGuardSql = guard ? ` AND (${guard.sql})` : "";
+  const callerGuardBinds = guard?.binds ?? [];
+
+  return [
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO exp_events (
+           id, target_type, target_id, event_type, exp_delta,
+           source_ref_type, source_ref_id, created_at
+         )
+         SELECT ? || ':' || t.id, 'ai_member', t.owner_member_id, 'task_completed', ?,
+                'task', t.id, ?
+         FROM tasks t
+         WHERE t.linked_job_id = ?
+           AND t.owner_type = 'ai_member'
+           AND t.owner_member_id IS NOT NULL
+           AND t.status = 'done'
+           AND NOT EXISTS (
+             SELECT 1 FROM exp_events e
+             WHERE e.event_type = 'task_completed' AND e.source_ref_id = t.id
+           )${callerGuardSql}`,
+      )
+      .bind(rowIdPrefix, expDelta, nowIso, jobId, ...callerGuardBinds),
+    db
+      .prepare(
+        `UPDATE ai_members
+         SET rpg_exp = rpg_exp + (
+               SELECT COALESCE(SUM(e.exp_delta), 0)
+               FROM exp_events e
+               WHERE e.target_type = 'ai_member'
+                 AND e.target_id = ai_members.id
+                 AND e.event_type = 'task_completed'
+                 AND e.id >= ? AND e.id < ?
+             ),
+             completed_tasks_count = completed_tasks_count + (
+               SELECT COUNT(*)
+               FROM exp_events e
+               WHERE e.target_type = 'ai_member'
+                 AND e.target_id = ai_members.id
+                 AND e.event_type = 'task_completed'
+                 AND e.id >= ? AND e.id < ?
+             ),
+             updated_at = ${nextUpdatedAtSql}
+         WHERE EXISTS (
+           SELECT 1 FROM exp_events e
+           WHERE e.target_type = 'ai_member'
+             AND e.target_id = ai_members.id
+             AND e.event_type = 'task_completed'
+             AND e.id >= ? AND e.id < ?
+         )`,
+      )
+      .bind(rangeStart, rangeEnd, rangeStart, rangeEnd, nowIso, rangeStart, rangeEnd),
+    db
+      .prepare(
+        `UPDATE ai_members
+         SET rpg_level = ${levelFromExpSql("ai_members.rpg_exp")},
+             rpg_frame_tier = ${frameTierFromExpSql("ai_members.rpg_exp")},
+             updated_at = ${nextUpdatedAtSql}
+         WHERE EXISTS (
+           SELECT 1 FROM exp_events e
+           WHERE e.target_type = 'ai_member'
+             AND e.target_id = ai_members.id
+             AND e.event_type = 'task_completed'
+             AND e.id >= ? AND e.id < ?
+         )`,
+      )
+      .bind(nowIso, rangeStart, rangeEnd),
+  ];
+}

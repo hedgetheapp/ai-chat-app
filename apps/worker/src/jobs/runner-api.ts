@@ -20,7 +20,11 @@ import {
 } from "../documents/artifact";
 import type { CompleteArtifact, CompleteArtifactDocStatus } from "../documents/types";
 import type { AppEnv } from "../env";
-import { buildExpCreditStatements, type ExpCredit } from "../exp";
+import {
+  buildExpCreditStatements,
+  buildLinkedTaskCompletedExpStatements,
+  type ExpCredit,
+} from "../exp";
 import type { BudgetTracker } from "../observability/budget";
 import {
   asInput,
@@ -38,6 +42,7 @@ import {
   validateAndNormalizeProposal,
 } from "../tasks/organize-proposal";
 import type { RouteOptions } from "./acceptance";
+import { processPendingHandoffs } from "./baton";
 import { getJobCommitHandler, type JobCommitHandler } from "./registry";
 import {
   actualSecExprSql,
@@ -623,6 +628,46 @@ async function claimCandidate(
   const last = results.at(-1);
   if (last?.meta.changes !== 1) return null;
 
+  // C-04: バトン後継ジョブ（ai_handoff / user_approval）では、応答上の現在ターン（起点メッセージ）
+  // について successor_prompt 置換・approval_payload 付記を行う（DB 上の保存済みメッセージは変更しない）。
+  let originDisplayContentOverride: string | null = null;
+  if (job.baton_source_type === "ai_handoff" || job.baton_source_type === "user_approval") {
+    const originActionsRow = await db
+      .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+      .bind(job.message_id)
+      .first<{ structured_actions_json: string | null }>();
+    const originHistoryMsg = history.find((m) => m.id === job.message_id);
+    if (originActionsRow?.structured_actions_json && originHistoryMsg) {
+      try {
+        const parsed = JSON.parse(originActionsRow.structured_actions_json) as Record<
+          string,
+          unknown
+        >;
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          let displayContent = originHistoryMsg.content_md;
+          let changed = false;
+          if (typeof parsed.successor_prompt === "string" && parsed.successor_prompt.length > 0) {
+            displayContent = parsed.successor_prompt;
+            changed = true;
+          }
+          if (parsed.approval_payload !== undefined) {
+            const payloadJson = JSON.stringify(parsed.approval_payload);
+            displayContent =
+              displayContent.length > 0
+                ? `${displayContent}\n\n[approval_payload]\n${payloadJson}`
+                : `[approval_payload]\n${payloadJson}`;
+            changed = true;
+          }
+          if (changed) {
+            originDisplayContentOverride = displayContent;
+          }
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    }
+  }
+
   return Response.json({
     job: last.results[0],
     lease_token: leaseToken,
@@ -640,7 +685,10 @@ async function claimCandidate(
         server_seq,
         sender_type,
         sender_member_id,
-        content_md,
+        content_md:
+          id === job.message_id && originDisplayContentOverride !== null
+            ? originDisplayContentOverride
+            : content_md,
       }),
     ),
     ...(organizeContext ? { organize_context: organizeContext } : {}),
@@ -823,11 +871,6 @@ type CompleteInput = {
   structuredActionsJson?: string | null;
 };
 
-type LinkedAiTask = {
-  id: string;
-  owner_member_id: string;
-};
-
 type PreparedCompletion = {
   provider: Provider;
   handler: JobCommitHandler;
@@ -836,7 +879,6 @@ type PreparedCompletion = {
   fingerprint: string;
   nowIso: string;
   artifactDocumentId?: string | null;
-  linkedTasks?: readonly LinkedAiTask[];
 };
 
 export function buildCompleteBatch(
@@ -860,7 +902,6 @@ export function buildCompleteBatch(
     fingerprint,
     nowIso,
     artifactDocumentId,
-    linkedTasks = [],
   }: PreparedCompletion,
 ): D1PreparedStatement[] {
   const reservedSessionId = job.execution_session_id;
@@ -906,19 +947,6 @@ export function buildCompleteBatch(
       source_ref_id: docId,
       counter: "created_docs_count",
     });
-  }
-  if (job.baton_source_type !== "user_instruction") {
-    for (const task of linkedTasks) {
-      expCredits.push({
-        target_type: "ai_member",
-        target_id: task.owner_member_id,
-        event_type: "task_completed",
-        exp_delta: EXP_REWARDS.taskCompleted,
-        source_ref_type: "task",
-        source_ref_id: task.id,
-        counter: "completed_tasks_count",
-      });
-    }
   }
 
   return [
@@ -973,6 +1001,13 @@ export function buildCompleteBatch(
                  AND (${effectiveGuard.sql})`,
             )
             .bind(nowIso, job.id, ...effectiveGuard.binds),
+          ...buildLinkedTaskCompletedExpStatements(
+            db,
+            job.id,
+            EXP_REWARDS.taskCompleted,
+            nowIso,
+            effectiveGuard,
+          ),
         ]
       : []),
     ...buildExpCreditStatements(db, expCredits, nowIso, effectiveGuard),
@@ -1148,6 +1183,10 @@ export function registerRunnerJobRoutes(
     const timestamp = now();
     const nowIso = new Date(timestamp).toISOString();
     const expiresAt = new Date(timestamp + leaseMs).toISOString();
+
+    // I-04: handoff 状態のジョブ（古い順に最大5件）を自動確定してから claim 候補を探索する。
+    await processPendingHandoffs(c.env, timestamp);
+
     const { results } = await db
       .prepare(
         `SELECT j.* FROM ai_jobs j WHERE ${claimable}
@@ -1345,21 +1384,6 @@ export function registerRunnerJobRoutes(
       throw new Error("Claimed job history cutoff is missing");
     }
 
-    let linkedTasks: LinkedAiTask[] = [];
-    if (job.baton_source_type !== "user_instruction") {
-      const linkedSql = `SELECT id, owner_member_id FROM tasks
-        WHERE linked_job_id = ? AND owner_type = 'ai_member'
-          AND status IN ('todo', 'in_progress') AND owner_member_id IS NOT NULL`;
-      if (budget) {
-        const [res] = await db.batch<LinkedAiTask>([db.prepare(linkedSql).bind(job.id)]);
-        budget.recordD1("result_commit", res?.meta.rows_read ?? 0, res?.meta.rows_written ?? 0);
-        linkedTasks = res?.results ?? [];
-      } else {
-        const res = await db.prepare(linkedSql).bind(job.id).all<LinkedAiTask>();
-        linkedTasks = res.results;
-      }
-    }
-
     const messageId = newId(Date.parse(nowIso));
     const artifactDocumentId = artifact !== null ? newId(Date.parse(nowIso)) : null;
     const history = selectConfirmedHistoryMessages(
@@ -1403,7 +1427,6 @@ export function registerRunnerJobRoutes(
         fingerprint,
         nowIso,
         artifactDocumentId,
-        linkedTasks,
       },
     );
     const results = await db.batch(statements);

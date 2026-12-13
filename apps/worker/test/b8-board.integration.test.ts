@@ -172,6 +172,46 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
     return { projectId, providerId, conversationId, members: [memberA, memberB] };
   }
 
+  async function insertMessage(
+    fixture: Fixture,
+    options: {
+      conversationId?: string;
+      senderType?: "user" | "ai_member" | "system";
+      senderMemberId?: string | null;
+      contentMd?: string;
+    } = {},
+  ) {
+    const msgId = id();
+    const convId = options.conversationId ?? fixture.conversationId;
+    const nowIso = iso();
+    await harness.appDb.batch([
+      harness.appDb
+        .prepare(
+          `UPDATE conversations SET last_server_seq = last_server_seq + 1, updated_at = ? WHERE id = ?`,
+        )
+        .bind(nowIso, convId),
+      harness.appDb
+        .prepare(
+          `INSERT INTO messages (
+             id, conversation_id, project_id, server_seq, turn_seq, sender_type,
+             sender_member_id, content_md, delivery_status, created_at, updated_at
+           )
+           SELECT ?, c.id, c.project_id, c.last_server_seq, 1, ?, ?, ?, 'completed', ?, ?
+           FROM conversations c WHERE c.id = ?`,
+        )
+        .bind(
+          msgId,
+          options.senderType ?? "user",
+          options.senderMemberId ?? null,
+          options.contentMd ?? "承認します",
+          nowIso,
+          nowIso,
+          convId,
+        ),
+    ]);
+    return msgId;
+  }
+
   async function acceptJob(fixture: Fixture, memberId: string, content = "タスクを実行して") {
     const messageId = id();
     const res = await userReq(`/api/v1/conversations/${fixture.conversationId}/messages`, "POST", {
@@ -587,7 +627,7 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
 
       clock += 10_000;
       const opId1 = id();
-      const approvalMsgId = id();
+      const approvalMsgId = await insertMessage(fixture, { contentMd: "承認します" });
       const approveRes = await userReq(`/api/v1/jobs/${jobId}/approve`, "POST", {
         operation_id: opId1,
         approval_message_id: approvalMsgId,
@@ -612,12 +652,12 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
       // P-03: 別 operation_id での再承認 -> 409、EXP 再計上なし
       const diffOpRes = await userReq(`/api/v1/jobs/${jobId}/approve`, "POST", {
         operation_id: id(),
-        approval_message_id: id(),
+        approval_message_id: approvalMsgId,
       });
       expect(diffOpRes.status).toBe(409);
 
-      // EXP: AI +5, 本人 +10
-      expect((await getMemberStats(memberA))?.rpg_exp).toBe(5);
+      // I-01: EXP は AI: job_completed(10 + floor(45/300) = 10) + approval_granted(5) = 15, 本人 +10
+      expect((await getMemberStats(memberA))?.rpg_exp).toBe(15);
       expect((await getCommanderStats())?.commander_exp).toBe(startCommanderExp + 10);
 
       // D-5b: ジョブ詳細 API から承認最小記録が読み戻せる
@@ -1110,6 +1150,801 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
         execution_session: { session_state: string };
       };
       expect(closedDetail.execution_session.session_state).toBe("closed");
+    },
+    testTimeout,
+  );
+
+  // =========================================================================
+  // レビュー往復1 回帰テスト（I-01, I-02, I-03, I-04, C-02, C-04, C-06, M-01, M-02 等）
+  // =========================================================================
+
+  test(
+    "I-01 & C-01/C-07: 承認の全効果（元ジョブ completed・後継1件・job_completed を含む両対象 EXP・監査・operations）",
+    async () => {
+      const fixture = await seedFixture();
+      const [memberA] = fixture.members;
+      const beforeCommander = await getCommanderStats();
+      const startCommanderExp = beforeCommander?.commander_exp ?? 0;
+
+      const { jobId } = await acceptJob(fixture, memberA, "承認全効果テスト");
+      const claim = await claimJob(fixture);
+      await runnerPost(`/api/v1/runner/jobs/${jobId}/started`, {
+        lease_token: claim.lease_token,
+        attempt_generation: claim.attempt_generation,
+      });
+      // 600秒実行 -> job_completed = 10 + min(5, floor(600/300)) = 12
+      clock += 600_000;
+      const reqApproval = await runnerPost(`/api/v1/runner/jobs/${jobId}/request-approval`, {
+        lease_token: claim.lease_token,
+        attempt_generation: claim.attempt_generation,
+        content_md: "本番デプロイの承認をお願いします",
+        approval_payload: { action: "deploy", env: "prod" },
+      });
+      expect(reqApproval.status).toBe(200);
+      expect((await getMemberStats(memberA))?.total_active_sec).toBe(600);
+
+      clock += 30_000;
+      const opId = id();
+      const approvalMsgId = await insertMessage(fixture, { contentMd: "本番デプロイ承認" });
+      const approveRes = await userReq(`/api/v1/jobs/${jobId}/approve`, "POST", {
+        operation_id: opId,
+        approval_message_id: approvalMsgId,
+      });
+      expect(approveRes.status).toBe(200);
+      const approved = (await approveRes.json()) as {
+        status: string;
+        job_id: string;
+        successor_job_id: string;
+        approval_message_id: string;
+        approved_at: string;
+      };
+
+      // 永続化状態をすべて照合する
+      const originJob = await getJob(harness.appDb, jobId);
+      expect(originJob?.status).toBe("completed");
+      expect(originJob?.actual_sec).toBe(600);
+
+      const { results: successors } = await harness.appDb
+        .prepare("SELECT * FROM ai_jobs WHERE baton_source_job_id = ?")
+        .bind(jobId)
+        .all<JobRow>();
+      expect(successors).toHaveLength(1);
+      expect(successors[0]).toMatchObject({
+        id: approved.successor_job_id,
+        status: "queued",
+        baton_source_type: "user_approval",
+        retry_policy: "manual_review_on_unknown",
+        max_attempts: 1,
+      });
+
+      // EXP: AI = job_completed(12) + approval_granted(5) = 17, total_active_sec は再加算されない(600)
+      expect(await getMemberStats(memberA)).toMatchObject({
+        rpg_exp: 17,
+        total_active_sec: 600,
+      });
+      expect((await getCommanderStats())?.commander_exp).toBe(startCommanderExp + 10);
+
+      const aiEvents = await getExpEvents(memberA);
+      expect(aiEvents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            event_type: "job_completed",
+            exp_delta: 12,
+            source_ref_id: jobId,
+          }),
+          expect.objectContaining({
+            event_type: "approval_granted",
+            exp_delta: 5,
+            source_ref_id: jobId,
+          }),
+        ]),
+      );
+
+      // 監査記録
+      const audit = await harness.appDb
+        .prepare(
+          `SELECT actor_type, actor_id, event_type, target_type, target_id, trace_id
+           FROM audit_logs WHERE event_type = 'job.approval_granted' AND target_id = ?`,
+        )
+        .bind(jobId)
+        .first<{
+          actor_type: string;
+          actor_id: string;
+          event_type: string;
+          target_type: string;
+          target_id: string;
+          trace_id: string;
+        }>();
+      expect(audit).toMatchObject({
+        actor_type: "user",
+        actor_id: appUserId,
+        event_type: "job.approval_granted",
+        target_type: "ai_job",
+        target_id: jobId,
+        trace_id: approvalMsgId,
+      });
+
+      // operations
+      const opRow = await harness.appDb
+        .prepare(
+          `SELECT command_type, response_json FROM operations
+           WHERE app_user_id = ? AND operation_id = ?`,
+        )
+        .bind(appUserId, opId)
+        .first<{ command_type: string; response_json: string }>();
+      expect(opRow?.command_type).toBe("approve_job");
+      expect(JSON.parse(opRow?.response_json ?? "{}")).toEqual(approved);
+
+      // actual_sec が NULL のジョブの承認では job_completed = 10 になる
+      const { jobId: nullActualJobId } = await acceptJob(fixture, memberA, "started未報告の承認");
+      // 前ターンの後継を先に消化しないよう別メンバーのジョブにするか、後継を完了させる
+      const succClaim = await claimJob(fixture);
+      expect(succClaim.job.id).toBe(approved.successor_job_id);
+      await runnerPost(
+        `/api/v1/runner/jobs/${succClaim.job.id}/complete`,
+        await makeCompleteBody(succClaim, { content_md: "承認後実行完了" }),
+      );
+      const nullClaim = await claimJob(fixture);
+      expect(nullClaim.job.id).toBe(nullActualJobId);
+      // started を呼ばずに request-approval -> actual_sec = NULL
+      await runnerPost(`/api/v1/runner/jobs/${nullActualJobId}/request-approval`, {
+        lease_token: nullClaim.lease_token,
+        attempt_generation: nullClaim.attempt_generation,
+        content_md: "即承認依頼",
+        approval_payload: { ok: true },
+      });
+      const nullApprovalMsgId = await insertMessage(fixture, { contentMd: "即承認" });
+      const nullApproveRes = await userReq(`/api/v1/jobs/${nullActualJobId}/approve`, "POST", {
+        operation_id: id(),
+        approval_message_id: nullApprovalMsgId,
+      });
+      expect(nullApproveRes.status).toBe(200);
+      const nullJobEvent = await harness.appDb
+        .prepare(
+          `SELECT exp_delta FROM exp_events
+           WHERE event_type = 'job_completed' AND source_ref_id = ?`,
+        )
+        .bind(nullActualJobId)
+        .first<{ exp_delta: number }>();
+      expect(nullJobEvent?.exp_delta).toBe(10);
+    },
+    testTimeout,
+  );
+
+  test(
+    "I-02 & 競合: 成立済み承認/却下の同一 operation_id 再送と、承認・却下の競合",
+    async () => {
+      const fixture = await seedFixture();
+      const [memberA] = fixture.members;
+
+      // 1. 成立済み承認と同一 operation_id の再送（状態は既に completed でも保存応答を返す）
+      const { jobId } = await acceptJob(fixture, memberA, "承認再送テスト");
+      const claim = await claimJob(fixture);
+      await runnerPost(`/api/v1/runner/jobs/${jobId}/request-approval`, {
+        lease_token: claim.lease_token,
+        attempt_generation: claim.attempt_generation,
+        content_md: "承認してください",
+        approval_payload: { step: 1 },
+      });
+      const approvalMsgId = await insertMessage(fixture, { contentMd: "承認" });
+      const opId = id();
+      const firstRes = await userReq(`/api/v1/jobs/${jobId}/approve`, "POST", {
+        operation_id: opId,
+        approval_message_id: approvalMsgId,
+      });
+      expect(firstRes.status).toBe(200);
+      const firstBody = await firstRes.json();
+
+      // 同一 operation_id・同一指紋の再送 -> 409 ではなく保存応答 200
+      const replayRes = await userReq(`/api/v1/jobs/${jobId}/approve`, "POST", {
+        operation_id: opId,
+        approval_message_id: approvalMsgId,
+      });
+      expect(replayRes.status).toBe(200);
+      expect(await replayRes.json()).toEqual(firstBody);
+
+      // 同一 operation_id・異なる指紋 -> 409 fingerprint_mismatch
+      const otherMsgId = await insertMessage(fixture, { contentMd: "別承認" });
+      const mismatchRes = await userReq(`/api/v1/jobs/${jobId}/approve`, "POST", {
+        operation_id: opId,
+        approval_message_id: otherMsgId,
+      });
+      expect(mismatchRes.status).toBe(409);
+      expect(await mismatchRes.json()).toEqual({ error: "fingerprint_mismatch" });
+
+      // 2. 承認と却下の競合：片方だけが確定し、もう片方は状態不一致（409 invalid_state）
+      const fixture2 = await seedFixture();
+      const [member2A] = fixture2.members;
+      const { jobId: raceJobId } = await acceptJob(fixture2, member2A, "承認と却下の競合");
+      const raceClaim = await claimJob(fixture2);
+      await runnerPost(`/api/v1/runner/jobs/${raceJobId}/request-approval`, {
+        lease_token: raceClaim.lease_token,
+        attempt_generation: raceClaim.attempt_generation,
+        content_md: "承認か却下か",
+        approval_payload: { race: true },
+      });
+      const raceApprovalMsgId = await insertMessage(fixture2, { contentMd: "承認" });
+      const [approveRace, rejectRace] = await Promise.all([
+        userReq(`/api/v1/jobs/${raceJobId}/approve`, "POST", {
+          operation_id: id(),
+          approval_message_id: raceApprovalMsgId,
+        }),
+        userReq(`/api/v1/jobs/${raceJobId}/reject`, "POST", {
+          operation_id: id(),
+        }),
+      ]);
+      const statuses = [approveRace.status, rejectRace.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 409]);
+      const loser = approveRace.status === 409 ? approveRace : rejectRace;
+      expect(await loser.json()).toMatchObject({ error: "invalid_state" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "I-04 & C-04: claim フローでの handoff 自動確定・キャンセル時の後継抑止・後継 claim の prompt/approval_payload 伝達・approval_message_id 検証",
+    async () => {
+      const fixture = await seedFixture();
+      const [memberA, memberB] = fixture.members;
+
+      // 1. handoff 報告の後に Runner が claim -> 自動確定され後継が作成・元ジョブ completed・EXP 計上・後継がそのまま claim 可能
+      const { jobId } = await acceptJob(fixture, memberA, "自動引き継ぎテスト");
+      const claim1 = await claimJob(fixture);
+      await runnerPost(`/api/v1/runner/jobs/${jobId}/started`, {
+        lease_token: claim1.lease_token,
+        attempt_generation: claim1.attempt_generation,
+      });
+      clock += 300_000;
+      const successorPrompt = "一次分析の結果を踏まえ、最終報告を作成してください。";
+      const handoffRes = await runnerPost(`/api/v1/runner/jobs/${jobId}/handoff`, {
+        lease_token: claim1.lease_token,
+        attempt_generation: claim1.attempt_generation,
+        target_member_id: memberB,
+        content_md: "一次分析完了（会話表示用メッセージ）",
+        successor_prompt: successorPrompt,
+      });
+      expect(handoffRes.status).toBe(200);
+      expect((await getJob(harness.appDb, jobId))?.status).toBe("handoff");
+
+      // confirm-handoff を呼ばずに Runner が直接 claim する
+      const succClaim = await claimJob(fixture);
+      expect(succClaim.job.baton_source_type).toBe("ai_handoff");
+      expect(succClaim.job.baton_source_job_id).toBe(jobId);
+      expect(succClaim.job.target_member_id).toBe(memberB);
+
+      // 元ジョブは completed になり EXP（job_completed 11 + handoff 5 = 16）が計上されている
+      expect((await getJob(harness.appDb, jobId))?.status).toBe("completed");
+      expect((await getMemberStats(memberA))?.rpg_exp).toBe(16);
+
+      // C-04: handoff 後継の claim 応答で現在ターン（起点メッセージ）の content_md が successor_prompt になっている
+      const originTurn = succClaim.confirmed_history.find((m) => m.id === succClaim.job.message_id);
+      expect(originTurn?.content_md).toBe(successorPrompt);
+      // 保存済みメッセージは変更されていないこと
+      const savedMsg = await harness.appDb
+        .prepare("SELECT content_md FROM messages WHERE id = ?")
+        .bind(succClaim.job.message_id)
+        .first<{ content_md: string }>();
+      expect(savedMsg?.content_md).toBe("一次分析完了（会話表示用メッセージ）");
+
+      // 後継を完了させておく
+      await runnerPost(
+        `/api/v1/runner/jobs/${succClaim.job.id}/complete`,
+        await makeCompleteBody(succClaim, { content_md: "最終報告完了" }),
+      );
+
+      // 2. claim の前に利用者が handoff をキャンセルした場合、後続の claim でも後継は作られない
+      const { jobId: cancelHandoffJobId } = await acceptJob(
+        fixture,
+        memberA,
+        "キャンセルされる引き継ぎ",
+      );
+      const claim2 = await claimJob(fixture);
+      await runnerPost(`/api/v1/runner/jobs/${cancelHandoffJobId}/handoff`, {
+        lease_token: claim2.lease_token,
+        attempt_generation: claim2.attempt_generation,
+        target_member_id: memberB,
+        content_md: "引き継ぎ前出力",
+        successor_prompt: "実行されないはず",
+      });
+      const cancelRes = await userReq(`/api/v1/jobs/${cancelHandoffJobId}/cancel`, "POST");
+      expect(cancelRes.status).toBe(200);
+      expect((await getJob(harness.appDb, cancelHandoffJobId))?.status).toBe("cancelled");
+
+      const emptyClaimRes = await runnerPost("/api/v1/runner/jobs/claim", {
+        runner_id: "runner-b8",
+        runtime_env_id: "vm-b8",
+        eligible_provider_ids: [fixture.providerId],
+      });
+      expect(emptyClaimRes.status).toBe(204);
+      const { results: cancelSuccessors } = await harness.appDb
+        .prepare("SELECT id FROM ai_jobs WHERE baton_source_job_id = ?")
+        .bind(cancelHandoffJobId)
+        .all();
+      expect(cancelSuccessors).toHaveLength(0);
+
+      // 3. C-04: approve の approval_message_id 検証（存在しない / 他会話 / AI メッセージ -> 400）
+      //    および user_approval 後継の claim 応答に approval_payload が付記されること
+      const { jobId: approvalJobId } = await acceptJob(fixture, memberA, "承認メッセージ検証");
+      const claim3 = await claimJob(fixture);
+      await runnerPost(`/api/v1/runner/jobs/${approvalJobId}/request-approval`, {
+        lease_token: claim3.lease_token,
+        attempt_generation: claim3.attempt_generation,
+        content_md: "実行承認をお願いします",
+        approval_payload: { command: "migrate", dry_run: false },
+      });
+
+      // 存在しないメッセージ ID -> 400
+      const missingMsgRes = await userReq(`/api/v1/jobs/${approvalJobId}/approve`, "POST", {
+        operation_id: id(),
+        approval_message_id: "nonexistent-msg-id",
+      });
+      expect(missingMsgRes.status).toBe(400);
+
+      // 他会話のユーザーメッセージ ID -> 400
+      const otherFixture = await seedFixture();
+      const otherConvMsgId = await insertMessage(otherFixture, { contentMd: "他会話メッセージ" });
+      const otherConvRes = await userReq(`/api/v1/jobs/${approvalJobId}/approve`, "POST", {
+        operation_id: id(),
+        approval_message_id: otherConvMsgId,
+      });
+      expect(otherConvRes.status).toBe(400);
+
+      // AI のメッセージ ID -> 400
+      const aiMsgId = await insertMessage(fixture, {
+        senderType: "ai_member",
+        senderMemberId: memberA,
+        contentMd: "AI 発言",
+      });
+      const aiMsgRes = await userReq(`/api/v1/jobs/${approvalJobId}/approve`, "POST", {
+        operation_id: id(),
+        approval_message_id: aiMsgId,
+      });
+      expect(aiMsgRes.status).toBe(400);
+
+      // 正当なユーザーメッセージ ID -> 200
+      const validApprovalMsgId = await insertMessage(fixture, { contentMd: "OKです" });
+      const validApproveRes = await userReq(`/api/v1/jobs/${approvalJobId}/approve`, "POST", {
+        operation_id: id(),
+        approval_message_id: validApprovalMsgId,
+      });
+      expect(validApproveRes.status).toBe(200);
+
+      // user_approval 後継の claim 応答に approval_payload が付記される
+      const approvalSuccClaim = await claimJob(fixture);
+      const approvalOriginTurn = approvalSuccClaim.confirmed_history.find(
+        (m) => m.id === approvalSuccClaim.job.message_id,
+      );
+      expect(approvalOriginTurn?.content_md).toContain("実行承認をお願いします");
+      expect(approvalOriginTurn?.content_md).toContain(
+        JSON.stringify({ command: "migrate", dry_run: false }),
+      );
+    },
+    testTimeout,
+  );
+
+  test(
+    "C-02 & タスク再完了: 受付後の所有者変更で完了時点の所有者へ計上・他経路完了済みタスクの再計上防止・所有者変更後の再完了でも初回20のみ",
+    async () => {
+      const fixture = await seedFixture();
+      const [memberA, memberB] = fixture.members;
+      const db = harness.appDb;
+      const nowIso = iso();
+
+      // 1. 受付後にタスクの所有者が memberA -> memberB へ変更されてから結果確定 -> memberB へ計上される
+      const { jobId } = await acceptJob(fixture, memberA, "リンクタスク所有者変更テスト");
+      // baton_source_type を routine にしてリンクタスク自動完了経路を有効化
+      await db
+        .prepare("UPDATE ai_jobs SET baton_source_type = 'routine' WHERE id = ?")
+        .bind(jobId)
+        .run();
+
+      const task1Id = id();
+      await db
+        .prepare(
+          `INSERT INTO tasks (
+             id, owner_type, owner_member_id, project_id, title, status,
+             linked_job_id, created_at, updated_at
+           ) VALUES (?, 'ai_member', ?, ?, '担当者変更タスク', 'todo', ?, ?, ?)`,
+        )
+        .bind(task1Id, memberA, fixture.projectId, jobId, nowIso, nowIso)
+        .run();
+
+      const claim1 = await claimJob(fixture);
+      // claim 後にタスクの所有者を memberB に変更
+      await db
+        .prepare("UPDATE tasks SET owner_member_id = ? WHERE id = ?")
+        .bind(memberB, task1Id)
+        .run();
+
+      const comp1 = await runnerPost(
+        `/api/v1/runner/jobs/${jobId}/complete`,
+        await makeCompleteBody(claim1, { content_md: "完了" }),
+      );
+      expect(comp1.status).toBe(200);
+
+      // task_completed (20) は完了時点の所有者 memberB に計上され、memberA は job_completed (10) のみ
+      expect(await getMemberStats(memberB)).toMatchObject({
+        rpg_exp: 20,
+        completed_tasks_count: 1,
+      });
+      expect(await getMemberStats(memberA)).toMatchObject({
+        rpg_exp: 10,
+        completed_tasks_count: 0,
+      });
+
+      // 2. 他経路で先に完了・計上されたタスクは、結果確定から再計上されない
+      const { jobId: job2Id } = await acceptJob(fixture, memberA, "他経路完了済みタスクテスト");
+      await db
+        .prepare("UPDATE ai_jobs SET baton_source_type = 'routine' WHERE id = ?")
+        .bind(job2Id)
+        .run();
+      const task2Id = id();
+      await db
+        .prepare(
+          `INSERT INTO tasks (
+             id, owner_type, owner_member_id, project_id, title, status,
+             linked_job_id, created_at, updated_at
+           ) VALUES (?, 'ai_member', ?, ?, '先完了タスク', 'todo', ?, ?, ?)`,
+        )
+        .bind(task2Id, memberA, fixture.projectId, job2Id, nowIso, nowIso)
+        .run();
+
+      const claim2 = await claimJob(fixture);
+      // 先に他経路でタスクを done にし task_completed (+20) を計上する
+      await db.batch([
+        db
+          .prepare("UPDATE tasks SET status = 'done', revision = revision + 1 WHERE id = ?")
+          .bind(task2Id),
+        ...buildExpCreditStatements(
+          db,
+          [
+            {
+              target_type: "ai_member",
+              target_id: memberA,
+              event_type: "task_completed",
+              exp_delta: 20,
+              source_ref_type: "task",
+              source_ref_id: task2Id,
+              counter: "completed_tasks_count",
+            },
+          ],
+          nowIso,
+        ),
+      ]);
+      const expAfterOtherPath = (await getMemberStats(memberA))?.rpg_exp ?? 0;
+
+      // ジョブ結果確定 -> job_completed (+10) のみ加算、task_completed は再計上されない
+      const comp2 = await runnerPost(
+        `/api/v1/runner/jobs/${job2Id}/complete`,
+        await makeCompleteBody(claim2, { content_md: "結果確定" }),
+      );
+      expect(comp2.status).toBe(200);
+      expect(await getMemberStats(memberA)).toMatchObject({
+        rpg_exp: expAfterOtherPath + 10,
+        completed_tasks_count: 1,
+      });
+
+      // 3. タスクの再完了：所有者変更後に再完了しても、タスク単位では初回の20だけが計上される
+      const { jobId: job3Id } = await acceptJob(fixture, memberB, "所有者変更後の再完了テスト");
+      await db
+        .prepare("UPDATE ai_jobs SET baton_source_type = 'routine' WHERE id = ?")
+        .bind(job3Id)
+        .run();
+      await db
+        .prepare(
+          `UPDATE tasks
+           SET status = 'in_progress', owner_member_id = ?, linked_job_id = ?
+           WHERE id = ?`,
+        )
+        .bind(memberB, job3Id, task2Id)
+        .run();
+      const claim3 = await claimJob(fixture);
+      const expBBeforeRecomplete = (await getMemberStats(memberB))?.rpg_exp ?? 0;
+      const tasksBBeforeRecomplete = (await getMemberStats(memberB))?.completed_tasks_count ?? 0;
+      const comp3 = await runnerPost(
+        `/api/v1/runner/jobs/${job3Id}/complete`,
+        await makeCompleteBody(claim3, { content_md: "再完了" }),
+      );
+      expect(comp3.status).toBe(200);
+      // memberB には job_completed (+10) のみ加算され、task_completed (+20) は計上されない
+      expect(await getMemberStats(memberB)).toMatchObject({
+        rpg_exp: expBBeforeRecomplete + 10,
+        completed_tasks_count: tasksBBeforeRecomplete,
+      });
+      const { results: task2Events } = await db
+        .prepare(
+          "SELECT * FROM exp_events WHERE event_type = 'task_completed' AND source_ref_id = ?",
+        )
+        .bind(task2Id)
+        .all();
+      expect(task2Events).toHaveLength(1);
+    },
+    testTimeout,
+  );
+
+  test(
+    "レベル境界 (100 / 1,000 / 4,500 / 19,000) と文書の既存ベース (doc_created 不計上)",
+    async () => {
+      const fixture = await seedFixture();
+      const [memberA] = fixture.members;
+      const db = harness.appDb;
+
+      // 1. レベル境界：50 * L * (L - 1) の前後で Lv・帯が切り替わる
+      const boundaries: Array<{
+        beforeExp: number;
+        beforeLv: number;
+        beforeTier: string;
+        afterLv: number;
+        afterTier: string;
+      }> = [
+        { beforeExp: 99, beforeLv: 1, beforeTier: "bronze", afterLv: 2, afterTier: "bronze" },
+        { beforeExp: 999, beforeLv: 4, beforeTier: "bronze", afterLv: 5, afterTier: "silver" },
+        { beforeExp: 4499, beforeLv: 9, beforeTier: "silver", afterLv: 10, afterTier: "gold" },
+        { beforeExp: 18999, beforeLv: 19, beforeTier: "gold", afterLv: 20, afterTier: "epic" },
+      ];
+
+      for (const b of boundaries) {
+        // 境界-1 に設定し delta=0 で Lv・帯を再計算
+        await db
+          .prepare(
+            "UPDATE ai_members SET rpg_exp = ?, rpg_level = 1, rpg_frame_tier = 'bronze' WHERE id = ?",
+          )
+          .bind(b.beforeExp, memberA)
+          .run();
+        await db.batch(
+          buildExpCreditStatements(
+            db,
+            [
+              {
+                target_type: "ai_member",
+                target_id: memberA,
+                event_type: "job_completed",
+                exp_delta: 0,
+                source_ref_type: "ai_job",
+                source_ref_id: `boundary-pre-${b.beforeExp}`,
+              },
+            ],
+            iso(),
+          ),
+        );
+        expect(await getMemberStats(memberA)).toMatchObject({
+          rpg_exp: b.beforeExp,
+          rpg_level: b.beforeLv,
+          rpg_frame_tier: b.beforeTier,
+        });
+
+        // +1 して境界値ちょうどに到達
+        await db.batch(
+          buildExpCreditStatements(
+            db,
+            [
+              {
+                target_type: "ai_member",
+                target_id: memberA,
+                event_type: "job_completed",
+                exp_delta: 1,
+                source_ref_type: "ai_job",
+                source_ref_id: `boundary-hit-${b.beforeExp + 1}`,
+              },
+            ],
+            iso(),
+          ),
+        );
+        expect(await getMemberStats(memberA)).toMatchObject({
+          rpg_exp: b.beforeExp + 1,
+          rpg_level: b.afterLv,
+          rpg_frame_tier: b.afterTier,
+        });
+      }
+
+      // 2. 文書の既存ベース：既存文書を基にした成果物では doc_created が計上されない
+      const fixture2 = await seedFixture();
+      const [memberDoc] = fixture2.members;
+      const baseDocId = id();
+      await db
+        .prepare(
+          `INSERT INTO documents (
+             id, project_id, doc_kind, title, content_md, author_type,
+             doc_status, revision, is_pinned_context, created_at, updated_at
+           ) VALUES (?, ?, 'note', '既存仕様書', '# v1', 'user', 'canonical', 1, 0, ?, ?)`,
+        )
+        .bind(baseDocId, fixture2.projectId, iso(), iso())
+        .run();
+
+      const { jobId } = await acceptJob(fixture2, memberDoc, "既存仕様書の改訂案を作成");
+      const claim = await claimJob(fixture2);
+      const compRes = await runnerPost(
+        `/api/v1/runner/jobs/${jobId}/complete`,
+        await makeCompleteBody(claim, {
+          content_md: "改訂案を作成しました",
+          artifact: {
+            title: "既存仕様書 改訂案",
+            content_md: "# v2",
+            doc_status: "proposal",
+            base_document_id: baseDocId,
+            base_document_revision: 1,
+          },
+        }),
+      );
+      expect(compRes.status).toBe(200);
+      // job_completed (+10) のみ、doc_created (+15) は計上されず created_docs_count = 0
+      expect(await getMemberStats(memberDoc)).toMatchObject({
+        rpg_exp: 10,
+        created_docs_count: 0,
+      });
+      const docEvents = (await getExpEvents(memberDoc)).filter(
+        (e) => e.event_type === "doc_created",
+      );
+      expect(docEvents).toHaveLength(0);
+    },
+    testTimeout,
+  );
+
+  test(
+    "C-06 / I-03 / M-01 / M-02: セッション queued 絞り込み・優先順位・未取得項目省略と0保持・期間外完了のみボードの next_cursor",
+    async () => {
+      const fixture = await seedFixture();
+      const [memberA] = fixture.members;
+      const db = harness.appDb;
+
+      // 1. セッション作成（actual_model / actual_effort / observed_model が NULL、usage は input=0 のみ）
+      const { jobId: job1Id } = await acceptJob(fixture, memberA, "M-01 & C-06 テスト");
+      const claim1 = await claimJob(fixture);
+      const outcome = {
+        mode: claim1.session_plan.mode,
+        provider_session_id: "prov-sess-c06",
+        actual_model: null,
+        actual_effort: null,
+        observed_model: null,
+        usage: { input_tokens: 0, output_tokens: null, thinking_tokens: null, total_tokens: 0 },
+      };
+      const hashInput = {
+        content_md: "最小応答",
+        runtime_env_id: "vm-b8",
+        session_outcome: outcome,
+      };
+      const payloadHash = await defaultWebCryptoSha256Hex(JSON.stringify(hashInput));
+      const compRes = await runnerPost(`/api/v1/runner/jobs/${job1Id}/complete`, {
+        lease_token: claim1.lease_token,
+        attempt_generation: claim1.attempt_generation,
+        result_id: `${job1Id}:${claim1.attempt_generation}`,
+        payload_hash: payloadHash,
+        payload: { content_md: "最小応答" },
+        session_outcome: outcome,
+        runtime_env_id: "vm-b8",
+      });
+      expect(compRes.status).toBe(200);
+
+      // provider_reported_turns = 0 を設定して 0 が保持されることも確認
+      const sessionRow = await db
+        .prepare("SELECT execution_session_id FROM ai_jobs WHERE id = ?")
+        .bind(job1Id)
+        .first<{ execution_session_id: string }>();
+      const sessionId = sessionRow?.execution_session_id;
+      expect(sessionId).toBeTruthy();
+      await db
+        .prepare("UPDATE ai_execution_sessions SET provider_reported_turns = 0 WHERE id = ?")
+        .bind(sessionId)
+        .run();
+
+      // M-01: null 項目は省略され、0 は保持される
+      const detail1 = (await (await userReq(`/api/v1/jobs/${job1Id}`, "GET")).json()) as {
+        job: Record<string, unknown>;
+        execution_session: Record<string, unknown>;
+      };
+      expect(Object.hasOwn(detail1.execution_session, "actual_model")).toBe(false);
+      expect(Object.hasOwn(detail1.execution_session, "actual_effort")).toBe(false);
+      expect(Object.hasOwn(detail1.execution_session, "observed_model")).toBe(false);
+      expect(detail1.execution_session.provider_reported_turns).toBe(0);
+      expect(detail1.execution_session.usage).toEqual({ input_tokens: 0, total_tokens: 0 });
+      expect(detail1.job.usage).toEqual({ input_tokens: 0, total_tokens: 0 });
+
+      // C-06: 別セッションを明示した queued ジョブがあっても 'waiting' にならず 'resumable' のまま
+      const otherSessionId = id();
+      await db
+        .prepare(
+          `INSERT INTO ai_execution_sessions (
+             id, provider_id, member_id, project_id, conversation_id,
+             provider_session_id, session_mode, continuity_state,
+             effective_config_hash, last_used_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, 'prov-other', 'server_managed_aux', 'clean', 'hash', ?, ?, ?)`,
+        )
+        .bind(
+          otherSessionId,
+          fixture.providerId,
+          memberA,
+          fixture.projectId,
+          fixture.conversationId,
+          iso(),
+          iso(),
+          iso(),
+        )
+        .run();
+      const { jobId: otherSessQueuedJobId } = await acceptJob(
+        fixture,
+        memberA,
+        "別セッション明示queued",
+      );
+      await db
+        .prepare("UPDATE ai_jobs SET execution_session_id = ? WHERE id = ?")
+        .bind(otherSessionId, otherSessQueuedJobId)
+        .run();
+
+      const c06Detail = (await (await userReq(`/api/v1/jobs/${job1Id}`, "GET")).json()) as {
+        execution_session: { session_state: string };
+      };
+      expect(c06Detail.execution_session.session_state).toBe("resumable");
+
+      // I-03: 継続可能条件（clean + server_managed_aux + provider_session_id あり）と
+      //       使用予定条件（execution_session_id IS NULL の queued ジョブあり）が同時成立すると 'waiting' が優先される
+      await acceptJob(fixture, memberA, "未割当queuedジョブ");
+      const i03Detail = (await (await userReq(`/api/v1/jobs/${job1Id}`, "GET")).json()) as {
+        execution_session: { session_state: string; session_state_label: string };
+      };
+      expect(i03Detail.execution_session.session_state).toBe("waiting");
+      expect(i03Detail.execution_session.session_state_label).toBe("待機中");
+
+      // M-02: ボードの完了グループで表示分が0件でも期間外の完了がある場合は has_more=true と有効な next_cursor を返す
+      const fixtureM02 = await seedFixture();
+      const [memberM02] = fixtureM02.members;
+      const oldIso1 = new Date(clock - 10 * 24 * 60 * 60 * 1000).toISOString();
+      const oldIso2 = new Date(clock - 12 * 24 * 60 * 60 * 1000).toISOString();
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO tasks (
+               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
+             ) VALUES ('old-task-1', 'ai_member', ?, ?, '10日前の完了タスク', 'done', ?, ?)`,
+          )
+          .bind(memberM02, fixtureM02.projectId, oldIso1, oldIso1),
+        db
+          .prepare(
+            `INSERT INTO tasks (
+               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
+             ) VALUES ('old-task-2', 'ai_member', ?, ?, '12日前の完了タスク', 'done', ?, ?)`,
+          )
+          .bind(memberM02, fixtureM02.projectId, oldIso2, oldIso2),
+      ]);
+
+      const m02Board = (await (
+        await userReq(`/api/v1/projects/${fixtureM02.projectId}/board`, "GET")
+      ).json()) as {
+        columns: Array<{
+          member_id: string;
+          groups: {
+            completed: {
+              cards: Array<{ card_key: string }>;
+              total_count: number;
+              omitted_count: number;
+              older_count: number;
+              has_more: boolean;
+              next_cursor: string | null;
+            };
+          };
+        }>;
+      };
+      const col = m02Board.columns.find((c) => c.member_id === memberM02);
+      expect(col?.groups.completed.cards).toHaveLength(0);
+      expect(col?.groups.completed.total_count).toBe(2);
+      expect(col?.groups.completed.omitted_count).toBe(2);
+      expect(col?.groups.completed.older_count).toBe(2);
+      expect(col?.groups.completed.has_more).toBe(true);
+      const nextCursor = col?.groups.completed.next_cursor;
+      expect(nextCursor).toBeTruthy();
+
+      const olderCardsRes = await userReq(
+        `/api/v1/projects/${fixtureM02.projectId}/board/cards?member_id=${memberM02}&group=completed&cursor=${encodeURIComponent(nextCursor ?? "")}`,
+        "GET",
+      );
+      expect(olderCardsRes.status).toBe(200);
+      const olderPage = (await olderCardsRes.json()) as {
+        cards: Array<{ card_key: string }>;
+        has_more: boolean;
+        next_cursor: string | null;
+      };
+      expect(olderPage.cards.map((c) => c.card_key)).toEqual(["old-task-1", "old-task-2"]);
+      expect(olderPage.has_more).toBe(false);
+      expect(olderPage.next_cursor).toBeNull();
     },
     testTimeout,
   );

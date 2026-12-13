@@ -126,6 +126,210 @@ function parseHandoffPayload(raw: string | null): HandoffPayload | null {
   return null;
 }
 
+type ConfirmHandoffResult =
+  | { kind: "completed"; jobId: string; successorJobId: string; providerId: string; nowIso: string }
+  | { kind: "hop_limit_exceeded" }
+  | { kind: "invalid_state"; currentStatus: string | null }
+  | { kind: "payload_missing" }
+  | { kind: "acceptance_failed"; response: Response }
+  | { kind: "acceptance_changed" };
+
+export async function confirmHandoffJob(
+  db: D1Database,
+  job: JobRow,
+  timestampMs: number,
+  newId: (timestampMs: number) => string = generateId,
+): Promise<ConfirmHandoffResult> {
+  const id = job.id;
+  const nowIso = new Date(timestampMs).toISOString();
+
+  if (job.status !== "handoff") {
+    return { kind: "invalid_state", currentStatus: job.status };
+  }
+
+  // ホップ上限超過：後継を作らず元ジョブを failed(BATON_HOP_LIMIT) とし、EXP は発行しない。
+  if (job.baton_hop_count >= job.baton_max_hops) {
+    const guard = {
+      sql: "EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'handoff')",
+      binds: [id],
+    };
+    const results = await db.batch([
+      ...arrivalRecordStatement(db, {
+        conversationId: job.conversation_id,
+        job,
+        status: "failed",
+        errorCode: "BATON_HOP_LIMIT",
+        nowIso,
+        newMessageId: newId(timestampMs),
+        guard,
+      }),
+      db
+        .prepare(
+          `UPDATE ai_jobs
+           SET status = 'failed',
+               error_code = 'BATON_HOP_LIMIT',
+               error_message = 'Baton hop limit exceeded',
+               updated_at = ${nextUpdatedAtSql}
+           WHERE id = ? AND status = 'handoff'`,
+        )
+        .bind(nowIso, id),
+    ]);
+    if (results.at(-1)?.meta.changes === 1) {
+      return { kind: "hop_limit_exceeded" };
+    }
+    const latest = await getJob(db, id);
+    return { kind: "invalid_state", currentStatus: latest?.status ?? null };
+  }
+
+  if (!job.result_message_id) {
+    return { kind: "payload_missing" };
+  }
+  const resultMsg = await db
+    .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+    .bind(job.result_message_id)
+    .first<{ structured_actions_json: string | null }>();
+  const payload = parseHandoffPayload(resultMsg?.structured_actions_json ?? null);
+  if (!payload) {
+    return { kind: "payload_missing" };
+  }
+
+  const checked = await checkMemberAcceptance(db, job.project_id, payload.target_member_id);
+  if (checked instanceof Response) {
+    return { kind: "acceptance_failed", response: checked };
+  }
+
+  const accGuard = acceptanceGuard(checked);
+  const combinedGuard = {
+    sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'handoff') AND (${accGuard.sql})`,
+    binds: [id, ...accGuard.binds],
+  };
+  const successorJobId = newId(timestampMs);
+  const nextHopCount = job.baton_hop_count + 1;
+
+  const results = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO ai_jobs (
+           id, message_id, project_id, conversation_id, turn_group_id, turn_seq,
+           target_member_id, provider_id, effective_model, effective_effort,
+           effective_custom_prompt, effective_config_hash, job_type, status,
+           retry_policy, max_attempts, baton_source_type, baton_source_member_id,
+           baton_source_job_id, baton_hop_count, baton_max_hops,
+           created_at, updated_at
+         )
+         SELECT ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, 'queued',
+                'at_least_once', 3, 'ai_handoff', ?,
+                ?, ?, ?,
+                ?, ?
+         WHERE ${combinedGuard.sql}`,
+      )
+      .bind(
+        successorJobId,
+        job.result_message_id,
+        job.project_id,
+        job.conversation_id,
+        job.turn_group_id,
+        job.turn_seq,
+        payload.target_member_id,
+        checked.member.provider_id,
+        checked.effective.model,
+        checked.effective.effort,
+        checked.effective.custom_prompt,
+        checked.effective.config_hash,
+        job.job_type,
+        job.target_member_id,
+        job.id,
+        nextHopCount,
+        job.baton_max_hops,
+        nowIso,
+        nowIso,
+        ...combinedGuard.binds,
+      ),
+    ...buildExpCreditStatements(
+      db,
+      [
+        {
+          target_type: "ai_member",
+          target_id: job.target_member_id,
+          event_type: "job_completed",
+          exp_delta: calculateJobCompletedExp(job.actual_sec),
+          source_ref_type: "ai_job",
+          source_ref_id: job.id,
+        },
+        {
+          target_type: "ai_member",
+          target_id: job.target_member_id,
+          event_type: "handoff",
+          exp_delta: EXP_REWARDS.handoff,
+          source_ref_type: "ai_job",
+          source_ref_id: successorJobId,
+        },
+      ],
+      nowIso,
+      combinedGuard,
+    ),
+    db
+      .prepare(
+        `UPDATE ai_jobs
+         SET status = 'completed', updated_at = ${nextUpdatedAtSql}
+         WHERE id = ? AND status = 'handoff' AND (${accGuard.sql})`,
+      )
+      .bind(nowIso, id, ...accGuard.binds),
+  ]);
+
+  if (results.at(-1)?.meta.changes === 1) {
+    return {
+      kind: "completed",
+      jobId: job.id,
+      successorJobId,
+      providerId: checked.member.provider_id,
+      nowIso,
+    };
+  }
+
+  const latest = await getJob(db, id);
+  if (latest?.status !== "handoff") {
+    return { kind: "invalid_state", currentStatus: latest?.status ?? null };
+  }
+  return { kind: "acceptance_changed" };
+}
+
+/**
+ * claim ハンドラの先頭から呼び出され、handoff 状態のジョブ（古い順に最大5件）について
+ * confirm-handoff と同一の確定処理を試行する。1件の失敗で claim 全体を失敗させない。
+ */
+export async function processPendingHandoffs(
+  env: AppEnv["Bindings"],
+  timestampMs: number,
+  newId: (timestampMs: number) => string = generateId,
+): Promise<void> {
+  const db = env.APP_DB;
+  const { results: handoffJobs } = await db
+    .prepare(
+      `SELECT * FROM ai_jobs
+       WHERE status = 'handoff'
+       ORDER BY created_at ASC, id ASC
+       LIMIT 5`,
+    )
+    .all<JobRow>();
+
+  for (const job of handoffJobs) {
+    try {
+      const outcome = await confirmHandoffJob(db, job, timestampMs, newId);
+      if (outcome.kind === "completed") {
+        await notifyJobQueued(env, {
+          job_id: outcome.successorJobId,
+          provider_id: outcome.providerId,
+          queued_at: outcome.nowIso,
+        });
+      }
+    } catch {
+      // 1件の失敗で claim 全体を失敗させず、当該ジョブは handoff のまま残す。
+    }
+  }
+}
+
 export function registerBatonRoutes(
   app: Hono<AppEnv>,
   { now = Date.now, newId = generateId }: RouteOptions = {},
@@ -314,167 +518,38 @@ export function registerBatonRoutes(
     const db = c.env.APP_DB;
     const id = c.req.param("id");
     const timestampMs = now();
-    const nowIso = new Date(timestampMs).toISOString();
 
     const job = await getJob(db, id);
     if (!job) return c.json({ error: "not_found" }, 404);
-    if (job.status !== "handoff") {
-      return c.json({ error: "invalid_state", current: { status: job.status } }, 409);
-    }
 
-    // ホップ上限超過：後継を作らず元ジョブを failed(BATON_HOP_LIMIT) とし、EXP は発行しない。
-    if (job.baton_hop_count >= job.baton_max_hops) {
-      const guard = {
-        sql: "EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'handoff')",
-        binds: [id],
-      };
-      const results = await db.batch([
-        ...arrivalRecordStatement(db, {
-          conversationId: job.conversation_id,
-          job,
-          status: "failed",
-          errorCode: "BATON_HOP_LIMIT",
-          nowIso,
-          newMessageId: newId(timestampMs),
-          guard,
-        }),
-        db
-          .prepare(
-            `UPDATE ai_jobs
-             SET status = 'failed',
-                 error_code = 'BATON_HOP_LIMIT',
-                 error_message = 'Baton hop limit exceeded',
-                 updated_at = ${nextUpdatedAtSql}
-             WHERE id = ? AND status = 'handoff'`,
-          )
-          .bind(nowIso, id),
-      ]);
-      if (results.at(-1)?.meta.changes === 1) {
+    const outcome = await confirmHandoffJob(db, job, timestampMs, newId);
+    switch (outcome.kind) {
+      case "completed":
+        await notifyJobQueued(c.env, {
+          job_id: outcome.successorJobId,
+          provider_id: outcome.providerId,
+          queued_at: outcome.nowIso,
+        });
+        return c.json({
+          status: "completed",
+          job_id: outcome.jobId,
+          successor_job_id: outcome.successorJobId,
+        });
+      case "hop_limit_exceeded":
         return c.json({
           status: "failed",
           error_code: "BATON_HOP_LIMIT",
           successor_job_id: null,
         });
-      }
-      const latest = await getJob(db, id);
-      return c.json({ error: "invalid_state", current: { status: latest?.status ?? null } }, 409);
+      case "invalid_state":
+        return c.json({ error: "invalid_state", current: { status: outcome.currentStatus } }, 409);
+      case "payload_missing":
+        return c.json({ error: "handoff_payload_missing" }, 409);
+      case "acceptance_failed":
+        return outcome.response;
+      case "acceptance_changed":
+        return c.json({ error: "acceptance_conditions_changed" }, 409);
     }
-
-    if (!job.result_message_id) {
-      return c.json({ error: "handoff_payload_missing" }, 409);
-    }
-    const resultMsg = await db
-      .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
-      .bind(job.result_message_id)
-      .first<{ structured_actions_json: string | null }>();
-    const payload = parseHandoffPayload(resultMsg?.structured_actions_json ?? null);
-    if (!payload) {
-      return c.json({ error: "handoff_payload_missing" }, 409);
-    }
-
-    const checked = await checkMemberAcceptance(db, job.project_id, payload.target_member_id);
-    if (checked instanceof Response) {
-      return checked;
-    }
-
-    const accGuard = acceptanceGuard(checked);
-    const combinedGuard = {
-      sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'handoff') AND (${accGuard.sql})`,
-      binds: [id, ...accGuard.binds],
-    };
-    const successorJobId = newId(timestampMs);
-    const nextHopCount = job.baton_hop_count + 1;
-
-    const results = await db.batch([
-      db
-        .prepare(
-          `INSERT INTO ai_jobs (
-             id, message_id, project_id, conversation_id, turn_group_id, turn_seq,
-             target_member_id, provider_id, effective_model, effective_effort,
-             effective_custom_prompt, effective_config_hash, job_type, status,
-             retry_policy, max_attempts, baton_source_type, baton_source_member_id,
-             baton_source_job_id, baton_hop_count, baton_max_hops,
-             created_at, updated_at
-           )
-           SELECT ?, ?, ?, ?, ?, ?,
-                  ?, ?, ?, ?, ?, ?, ?, 'queued',
-                  'at_least_once', 3, 'ai_handoff', ?,
-                  ?, ?, ?,
-                  ?, ?
-           WHERE ${combinedGuard.sql}`,
-        )
-        .bind(
-          successorJobId,
-          job.result_message_id,
-          job.project_id,
-          job.conversation_id,
-          job.turn_group_id,
-          job.turn_seq,
-          payload.target_member_id,
-          checked.member.provider_id,
-          checked.effective.model,
-          checked.effective.effort,
-          checked.effective.custom_prompt,
-          checked.effective.config_hash,
-          job.job_type,
-          job.target_member_id,
-          job.id,
-          nextHopCount,
-          job.baton_max_hops,
-          nowIso,
-          nowIso,
-          ...combinedGuard.binds,
-        ),
-      ...buildExpCreditStatements(
-        db,
-        [
-          {
-            target_type: "ai_member",
-            target_id: job.target_member_id,
-            event_type: "job_completed",
-            exp_delta: calculateJobCompletedExp(job.actual_sec),
-            source_ref_type: "ai_job",
-            source_ref_id: job.id,
-          },
-          {
-            target_type: "ai_member",
-            target_id: job.target_member_id,
-            event_type: "handoff",
-            exp_delta: EXP_REWARDS.handoff,
-            source_ref_type: "ai_job",
-            source_ref_id: successorJobId,
-          },
-        ],
-        nowIso,
-        combinedGuard,
-      ),
-      db
-        .prepare(
-          `UPDATE ai_jobs
-           SET status = 'completed', updated_at = ${nextUpdatedAtSql}
-           WHERE id = ? AND status = 'handoff' AND (${accGuard.sql})`,
-        )
-        .bind(nowIso, id, ...accGuard.binds),
-    ]);
-
-    if (results.at(-1)?.meta.changes === 1) {
-      await notifyJobQueued(c.env, {
-        job_id: successorJobId,
-        provider_id: checked.member.provider_id,
-        queued_at: nowIso,
-      });
-      return c.json({
-        status: "completed",
-        job_id: job.id,
-        successor_job_id: successorJobId,
-      });
-    }
-
-    const latest = await getJob(db, id);
-    if (latest?.status !== "handoff") {
-      return c.json({ error: "invalid_state", current: { status: latest?.status ?? null } }, 409);
-    }
-    return c.json({ error: "acceptance_conditions_changed" }, 409);
   });
 
   // 4. 利用者：承認確定（waiting_approval -> completed + 後継 queued + EXP + D-5b 監査 + operations）
@@ -498,7 +573,21 @@ export function registerBatonRoutes(
     const job = await getJob(db, id);
     if (!job) return c.json({ error: "not_found" }, 404);
     if (job.status !== "waiting_approval") {
+      const recheckedOp = await getOperation(db, appUserId, operationId);
+      if (recheckedOp) return replayOperation(recheckedOp, fingerprint);
       return c.json({ error: "invalid_state", current: { status: job.status } }, 409);
+    }
+
+    const approvalMsg = await db
+      .prepare("SELECT conversation_id, sender_type FROM messages WHERE id = ?")
+      .bind(approvalMessageId)
+      .first<{ conversation_id: string; sender_type: string }>();
+    if (
+      !approvalMsg ||
+      approvalMsg.conversation_id !== job.conversation_id ||
+      approvalMsg.sender_type !== "user"
+    ) {
+      return invalid("approval_message_id", "invalid_approval_message");
     }
 
     const checked = await checkMemberAcceptance(db, job.project_id, job.target_member_id);
@@ -570,6 +659,14 @@ export function registerBatonRoutes(
         ...buildExpCreditStatements(
           db,
           [
+            {
+              target_type: "ai_member",
+              target_id: job.target_member_id,
+              event_type: "job_completed",
+              exp_delta: calculateJobCompletedExp(job.actual_sec),
+              source_ref_type: "ai_job",
+              source_ref_id: job.id,
+            },
             {
               target_type: "ai_member",
               target_id: job.target_member_id,
@@ -675,6 +772,8 @@ export function registerBatonRoutes(
     const job = await getJob(db, id);
     if (!job) return c.json({ error: "not_found" }, 404);
     if (job.status !== "waiting_approval") {
+      const recheckedOp = await getOperation(db, appUserId, operationId);
+      if (recheckedOp) return replayOperation(recheckedOp, fingerprint);
       return c.json({ error: "invalid_state", current: { status: job.status } }, 409);
     }
 

@@ -735,15 +735,17 @@ export function registerBoardRoutes(
             const omittedCount = allInGroup.length - visible.length;
             const hasMore = omittedCount > 0;
             const lastVisible = visible.at(-1);
+            const nextCursor = hasMore
+              ? lastVisible
+                ? encodeCursor({ sort_key: lastVisible._sort_key, card_id: lastVisible.card_key })
+                : encodeCursor({ sort_key: completedCutoffIso, card_id: "" })
+              : null;
             groupsResponse[groupKey] = {
               cards: visible.map(stripSortKey),
               total_count: allInGroup.length,
               omitted_count: omittedCount,
               has_more: hasMore,
-              next_cursor:
-                hasMore && lastVisible
-                  ? encodeCursor({ sort_key: lastVisible._sort_key, card_id: lastVisible.card_key })
-                  : null,
+              next_cursor: nextCursor,
               window_days: COMPLETED_WINDOW_DAYS,
               older_count: olderCount,
             };
