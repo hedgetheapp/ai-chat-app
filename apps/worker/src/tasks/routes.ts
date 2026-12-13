@@ -1,4 +1,5 @@
 import {
+  defaultWebCryptoSha256Hex,
   generateUuidV7,
   ScheduledDateSchema,
   type TaskStatus,
@@ -9,14 +10,18 @@ import type { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../env";
 import {
-  getTaskListVersion,
   incrementTaskListVersionStatement,
-  incrementTaskListVersionsGuardedStatement,
-  type SqlGuard,
   selectTaskListVersionStatement,
   type TaskOwnerType,
 } from "./list-versions";
 import { planInsertionSortOrder, resolveInsertionIndex } from "./sort-order";
+import {
+  buildMoveDateWriteBatch,
+  buildPatchWriteBatch,
+  buildReorderWriteBatch,
+  makeVersionGuard,
+  type PatchFieldUpdate,
+} from "./write-batches";
 
 export type TaskRouteOptions = {
   now?: () => number;
@@ -47,9 +52,15 @@ export type TaskRow = {
 type Input = Record<string, unknown>;
 type Detail = { field: string; reason: string };
 type VersionRow = { version: number };
+type TaskWithListVersionRow = TaskRow & { current_list_version: number | null };
+type SavedOperation = {
+  request_fingerprint: string;
+  response_json: string;
+};
 
 const BASE_PATH = "/api/v1/tasks";
-const MAX_CREATE_RETRIES = 3;
+// 日付ありタスク追加時の版競合に対する最大試行回数（初回を含む最大3回試行）
+const MAX_CREATE_ATTEMPTS = 3;
 
 function validationError(details: Detail[]): never {
   throw new HTTPException(400, {
@@ -201,17 +212,94 @@ function getTaskById(db: D1Database, id: string): Promise<TaskRow | null> {
   return db.prepare("SELECT * FROM tasks WHERE id = ?").bind(id).first<TaskRow>();
 }
 
-function makeVersionGuard(scheduledDate: string, expectedVersion: number): SqlGuard {
-  return {
-    sql: `COALESCE((SELECT version FROM task_list_versions WHERE owner_type = 'user' AND scheduled_date = ?), 0) = ?`,
-    binds: [scheduledDate, expectedVersion],
-  };
+async function getTaskWithListVersion(
+  db: D1Database,
+  id: string,
+): Promise<{ task: TaskRow; listVersion: number | null } | null> {
+  const row = await db
+    .prepare(
+      `SELECT
+         t.*,
+         CASE
+           WHEN t.scheduled_date IS NULL THEN NULL
+           ELSE COALESCE(v.version, 0)
+         END AS current_list_version
+       FROM tasks t
+       LEFT JOIN task_list_versions v
+         ON v.owner_type = t.owner_type
+        AND v.scheduled_date = t.scheduled_date
+       WHERE t.id = ?`,
+    )
+    .bind(id)
+    .first<TaskWithListVersionRow>();
+  if (!row) {
+    return null;
+  }
+  const { current_list_version: listVersion, ...task } = row;
+  return { task, listVersion };
 }
 
-function combineGuards(guards: readonly SqlGuard[]): SqlGuard {
+function getOperation(
+  db: D1Database,
+  appUserId: string,
+  operationId: string,
+): Promise<SavedOperation | null> {
+  return db
+    .prepare(
+      `SELECT request_fingerprint, response_json FROM operations
+       WHERE app_user_id = ? AND operation_id = ?`,
+    )
+    .bind(appUserId, operationId)
+    .first<SavedOperation>();
+}
+
+function replayOperation(operation: SavedOperation, fingerprint: string): Response {
+  if (operation.request_fingerprint !== fingerprint) {
+    return Response.json({ error: "fingerprint_mismatch" }, { status: 409 });
+  }
+  return new Response(operation.response_json, {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function isUniqueConstraintError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /UNIQUE constraint failed|SQLITE_CONSTRAINT_(?:UNIQUE|PRIMARYKEY)/i.test(error.message)
+  );
+}
+
+function buildCreatedTaskRow(params: {
+  id: string;
+  projectId: string | null;
+  title: string;
+  descriptionMd: string;
+  scheduledDate: string | null;
+  sortOrder: number;
+  estimatedSec: number | null;
+  nowIso: string;
+}): TaskRow {
   return {
-    sql: guards.map((guard) => `(${guard.sql})`).join(" AND "),
-    binds: guards.flatMap((guard) => guard.binds),
+    id: params.id,
+    owner_type: "user",
+    owner_member_id: null,
+    project_id: params.projectId,
+    title: params.title,
+    description_md: params.descriptionMd,
+    scheduled_date: params.scheduledDate,
+    sort_order: params.sortOrder,
+    status: "todo",
+    source_type: "user_manual",
+    estimated_sec: params.estimatedSec,
+    started_at: null,
+    ended_at: null,
+    actual_sec: null,
+    linked_conversation_id: null,
+    linked_job_id: null,
+    revision: 1,
+    created_at: params.nowIso,
+    updated_at: params.nowIso,
   };
 }
 
@@ -258,6 +346,7 @@ export function registerTaskRoutes(
   // 3. POST /api/v1/tasks
   app.post(BASE_PATH, async (c) => {
     const input = await readInput(c.req.raw);
+    const operationId = requiredString(input, "operation_id");
     const title = requiredString(input, "title");
     const descriptionMd = optionalString(input, "description_md") ?? "";
     const projectId = optionalNullableId(input, "project_id") ?? null;
@@ -275,6 +364,24 @@ export function registerTaskRoutes(
     }
 
     const db = c.env.APP_DB;
+    const appUserId = c.get("appUserId");
+    const fingerprint = await defaultWebCryptoSha256Hex(
+      JSON.stringify({
+        title,
+        description_md: descriptionMd,
+        project_id: projectId,
+        scheduled_date: scheduledDate,
+        estimated_sec: estimatedSec,
+        before_task_id: beforeTaskId,
+        after_task_id: afterTaskId,
+      }),
+    );
+
+    const existing = await getOperation(db, appUserId, operationId);
+    if (existing) {
+      return replayOperation(existing, fingerprint);
+    }
+
     if (projectId !== null) {
       await ensureProjectExists(db, projectId);
     }
@@ -284,25 +391,67 @@ export function registerTaskRoutes(
     const taskId = newId(timestampMs);
 
     if (scheduledDate === null) {
-      const created = await db
-        .prepare(
-          `INSERT INTO tasks (
-             id, owner_type, owner_member_id, project_id, title, description_md,
-             scheduled_date, sort_order, status, source_type, estimated_sec,
-             revision, created_at, updated_at
-           )
-           VALUES (?, 'user', NULL, ?, ?, ?, NULL, 0, 'todo', 'user_manual', ?, 1, ?, ?)
-           RETURNING *`,
-        )
-        .bind(taskId, projectId, title, descriptionMd, estimatedSec, nowIso, nowIso)
-        .first<TaskRow>();
-      if (!created) {
-        throw new Error("Task insert returned no row");
+      const responseJson = JSON.stringify({
+        task: buildCreatedTaskRow({
+          id: taskId,
+          projectId,
+          title,
+          descriptionMd,
+          scheduledDate: null,
+          sortOrder: 0,
+          estimatedSec,
+          nowIso,
+        }),
+        list_version: null,
+      });
+
+      try {
+        const results = await db.batch([
+          db
+            .prepare(
+              `INSERT INTO tasks (
+                 id, owner_type, owner_member_id, project_id, title, description_md,
+                 scheduled_date, sort_order, status, source_type, estimated_sec,
+                 revision, created_at, updated_at
+               )
+               VALUES (?, 'user', NULL, ?, ?, ?, NULL, 0, 'todo', 'user_manual', ?, 1, ?, ?)
+               RETURNING *`,
+            )
+            .bind(taskId, projectId, title, descriptionMd, estimatedSec, nowIso, nowIso),
+          db
+            .prepare(
+              `INSERT INTO operations (
+                 app_user_id, operation_id, command_type, request_fingerprint,
+                 response_json, created_at
+               )
+               VALUES (?, ?, 'create_task', ?, ?, ?)`,
+            )
+            .bind(appUserId, operationId, fingerprint, responseJson, nowIso),
+        ]);
+        const created = results[0]?.results[0] as TaskRow | undefined;
+        if (!created) {
+          throw new Error("Task insert returned no row");
+        }
+        return c.json({ task: created, list_version: null }, 201);
+      } catch (error) {
+        if (isUniqueConstraintError(error)) {
+          const winner = await getOperation(db, appUserId, operationId);
+          if (winner) {
+            return replayOperation(winner, fingerprint);
+          }
+        }
+        throw error;
       }
-      return c.json({ task: created, list_version: null }, 201);
     }
 
-    for (let attempt = 0; attempt < MAX_CREATE_RETRIES; attempt += 1) {
+    for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
+      if (attempt > 0) {
+        const winner = await getOperation(db, appUserId, operationId);
+        if (winner) {
+          return replayOperation(winner, fingerprint);
+        }
+      }
+
       const [tasksResult, versionResult] = await db.batch([
         selectUserTasksForDateStatement(db, scheduledDate),
         selectTaskListVersionStatement(db, "user", scheduledDate),
@@ -327,6 +476,21 @@ export function registerTaskRoutes(
 
       const plan = planInsertionSortOrder(dateTasks, insertIndex);
       const versionGuard = makeVersionGuard(scheduledDate, currentVersion);
+      const nextListVersion = currentVersion + 1;
+      const responseJson = JSON.stringify({
+        task: buildCreatedTaskRow({
+          id: taskId,
+          projectId,
+          title,
+          descriptionMd,
+          scheduledDate,
+          sortOrder: plan.sortOrder,
+          estimatedSec,
+          nowIso,
+        }),
+        list_version: nextListVersion,
+      });
+
       const statements: D1PreparedStatement[] = [
         ...plan.renumberUpdates.map((row) =>
           db
@@ -368,14 +532,36 @@ export function registerTaskRoutes(
             nowIso,
             ...versionGuard.binds,
           ),
+        db
+          .prepare(
+            `INSERT INTO operations (
+               app_user_id, operation_id, command_type, request_fingerprint,
+               response_json, created_at
+             )
+             SELECT ?, ?, 'create_task', ?, ?, ?
+             WHERE ${versionGuard.sql}`,
+          )
+          .bind(appUserId, operationId, fingerprint, responseJson, nowIso, ...versionGuard.binds),
         incrementTaskListVersionStatement(db, "user", scheduledDate, versionGuard),
       ];
 
-      const results = await db.batch(statements);
+      let results: D1Result[];
+      try {
+        results = await db.batch(statements);
+      } catch (error) {
+        if (isUniqueConstraintError(error)) {
+          const winner = await getOperation(db, appUserId, operationId);
+          if (winner) {
+            return replayOperation(winner, fingerprint);
+          }
+        }
+        throw error;
+      }
+
       const insertResult = results[plan.renumberUpdates.length];
       const created = insertResult?.results[0] as TaskRow | undefined;
       if (created) {
-        return c.json({ task: created, list_version: currentVersion + 1 }, 201);
+        return c.json({ task: created, list_version: nextListVersion }, 201);
       }
     }
 
@@ -398,10 +584,11 @@ export function registerTaskRoutes(
       await ensureProjectExists(db, projectId);
     }
 
-    const current = await getTaskById(db, id);
-    if (!current) {
+    const initial = await getTaskWithListVersion(db, id);
+    if (!initial) {
       return c.json({ error: "not_found" }, 404);
     }
+    const { task: current, listVersion: currentListVersion } = initial;
     if (current.owner_type !== "user") {
       return c.json({ error: "ai_task_not_editable" }, 409);
     }
@@ -409,7 +596,7 @@ export function registerTaskRoutes(
       return c.json({ error: "stale_state", current }, 409);
     }
 
-    const updates: [string, string | number | null][] = [];
+    const updates: PatchFieldUpdate[] = [];
     if (title !== undefined && title !== current.title) {
       updates.push(["title", title]);
     }
@@ -427,46 +614,32 @@ export function registerTaskRoutes(
     }
 
     if (updates.length === 0) {
-      const listVersion =
-        current.scheduled_date !== null
-          ? await getTaskListVersion(db, "user", current.scheduled_date)
-          : null;
-      return c.json({ task: current, list_version: listVersion });
+      return c.json({ task: current, list_version: currentListVersion });
     }
 
     const nowIso = toUtcIsoString(now());
-    const setSql = [
-      ...updates.map(([col]) => `${col} = ?`),
-      "revision = revision + 1",
-      "updated_at = ?",
-    ].join(", ");
-    const setBinds = [...updates.map(([, val]) => val), nowIso];
 
     if (current.scheduled_date !== null) {
-      const taskGuard: SqlGuard = {
-        sql: `EXISTS (
-          SELECT 1 FROM tasks
-          WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date = ?
-        )`,
-        binds: [id, expectedRevision, current.scheduled_date],
-      };
-      const results = await db.batch([
-        incrementTaskListVersionStatement(db, "user", current.scheduled_date, taskGuard),
-        db
-          .prepare(
-            `UPDATE tasks SET ${setSql}
-             WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date = ?
-             RETURNING *`,
-          )
-          .bind(...setBinds, id, expectedRevision, current.scheduled_date),
-        selectTaskListVersionStatement(db, "user", current.scheduled_date),
-      ]);
-      const updated = results[1]?.results[0] as TaskRow | undefined;
+      const batch = buildPatchWriteBatch(db, {
+        taskId: id,
+        scheduledDate: current.scheduled_date,
+        expectedRevision,
+        updates,
+        nowIso,
+      });
+      const results = await db.batch(batch.statements);
+      const updated = results[batch.taskResultIndex]?.results[0] as TaskRow | undefined;
       if (updated) {
-        const versionRow = results[2]?.results[0] as VersionRow | undefined;
+        const versionRow = results[batch.versionResultIndex]?.results[0] as VersionRow | undefined;
         return c.json({ task: updated, list_version: versionRow?.version ?? 0 });
       }
     } else {
+      const setSql = [
+        ...updates.map(([col]) => `${col} = ?`),
+        "revision = revision + 1",
+        "updated_at = ?",
+      ].join(", ");
+      const setBinds = [...updates.map(([, val]) => val), nowIso];
       const updated = await db
         .prepare(
           `UPDATE tasks SET ${setSql}
@@ -511,6 +684,9 @@ export function registerTaskRoutes(
 
     if (toDate === null && (typeof beforeTaskId === "string" || typeof afterTaskId === "string")) {
       return invalid("to_date", "position_requires_to_date");
+    }
+    if (fromDate === toDate && hasExplicitPosition) {
+      return invalid("to_date", "same_date_position_use_reorder");
     }
 
     const db = c.env.APP_DB;
@@ -601,69 +777,20 @@ export function registerTaskRoutes(
     }
 
     const nowIso = toUtcIsoString(now());
-    const versionGuards: SqlGuard[] = [];
-    const affectedDates: string[] = [];
-    if (fromDate !== null && actualFromVersion !== null) {
-      versionGuards.push(makeVersionGuard(fromDate, actualFromVersion));
-      affectedDates.push(fromDate);
-    }
-    if (toDate !== null && actualToVersion !== null) {
-      versionGuards.push(makeVersionGuard(toDate, actualToVersion));
-      affectedDates.push(toDate);
-    }
-    const combinedVersionGuard = combineGuards(versionGuards);
+    const batch = buildMoveDateWriteBatch(db, {
+      taskId: id,
+      expectedRevision,
+      fromDate,
+      toDate,
+      actualFromVersion,
+      actualToVersion,
+      sortOrder,
+      renumberUpdates,
+      nowIso,
+    });
 
-    const preTaskGuard: SqlGuard = {
-      sql: `EXISTS (
-        SELECT 1 FROM tasks
-        WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date IS ?
-      )`,
-      binds: [id, expectedRevision, fromDate],
-    };
-    const siblingGuard = combineGuards([preTaskGuard, combinedVersionGuard]);
-
-    const postTaskGuard: SqlGuard = {
-      sql: `EXISTS (
-        SELECT 1 FROM tasks
-        WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date IS ?
-      )`,
-      binds: [id, expectedRevision + 1, toDate],
-    };
-    const postGuard = combineGuards([postTaskGuard, combinedVersionGuard]);
-
-    const statements: D1PreparedStatement[] = [
-      ...renumberUpdates.map((row) =>
-        db
-          .prepare(
-            `UPDATE tasks
-             SET sort_order = ?, revision = revision + 1, updated_at = ?
-             WHERE id = ? AND owner_type = 'user' AND scheduled_date = ? AND revision = ?
-               AND (${siblingGuard.sql})`,
-          )
-          .bind(row.sort_order, nowIso, row.id, toDate, row.revision, ...siblingGuard.binds),
-      ),
-      db
-        .prepare(
-          `UPDATE tasks
-           SET scheduled_date = ?, sort_order = ?, revision = revision + 1, updated_at = ?
-           WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date IS ?
-             AND (${combinedVersionGuard.sql})
-           RETURNING *`,
-        )
-        .bind(
-          toDate,
-          sortOrder,
-          nowIso,
-          id,
-          expectedRevision,
-          fromDate,
-          ...combinedVersionGuard.binds,
-        ),
-      incrementTaskListVersionsGuardedStatement(db, "user", affectedDates, postGuard),
-    ];
-
-    const results = await db.batch(statements);
-    const updated = results[renumberUpdates.length]?.results[0] as TaskRow | undefined;
+    const results = await db.batch(batch.statements);
+    const updated = results[batch.taskResultIndex]?.results[0] as TaskRow | undefined;
     if (updated) {
       return c.json({
         task: updated,
@@ -761,51 +888,18 @@ export function registerTaskRoutes(
 
     const plan = planInsertionSortOrder(others, insertIndex);
     const nowIso = toUtcIsoString(now());
-    const versionGuard = makeVersionGuard(scheduledDate, actualVersion);
+    const batch = buildReorderWriteBatch(db, {
+      taskId: id,
+      scheduledDate,
+      expectedRevision,
+      actualVersion,
+      sortOrder: plan.sortOrder,
+      renumberUpdates: plan.renumberUpdates,
+      nowIso,
+    });
 
-    const preTaskGuard: SqlGuard = {
-      sql: `EXISTS (
-        SELECT 1 FROM tasks
-        WHERE id = ? AND owner_type = 'user' AND scheduled_date = ? AND revision = ?
-      )`,
-      binds: [id, scheduledDate, expectedRevision],
-    };
-    const siblingGuard = combineGuards([preTaskGuard, versionGuard]);
-
-    const postTaskGuard: SqlGuard = {
-      sql: `EXISTS (
-        SELECT 1 FROM tasks
-        WHERE id = ? AND owner_type = 'user' AND scheduled_date = ? AND revision = ?
-      )`,
-      binds: [id, scheduledDate, expectedRevision + 1],
-    };
-    const postGuard = combineGuards([postTaskGuard, versionGuard]);
-
-    const statements: D1PreparedStatement[] = [
-      ...plan.renumberUpdates.map((row) =>
-        db
-          .prepare(
-            `UPDATE tasks
-             SET sort_order = ?, revision = revision + 1, updated_at = ?
-             WHERE id = ? AND owner_type = 'user' AND scheduled_date = ? AND revision = ?
-               AND (${siblingGuard.sql})`,
-          )
-          .bind(row.sort_order, nowIso, row.id, scheduledDate, row.revision, ...siblingGuard.binds),
-      ),
-      db
-        .prepare(
-          `UPDATE tasks
-           SET sort_order = ?, revision = revision + 1, updated_at = ?
-           WHERE id = ? AND owner_type = 'user' AND scheduled_date = ? AND revision = ?
-             AND (${versionGuard.sql})
-           RETURNING *`,
-        )
-        .bind(plan.sortOrder, nowIso, id, scheduledDate, expectedRevision, ...versionGuard.binds),
-      incrementTaskListVersionStatement(db, "user", scheduledDate, postGuard),
-    ];
-
-    const results = await db.batch(statements);
-    const updated = results[plan.renumberUpdates.length]?.results[0] as TaskRow | undefined;
+    const results = await db.batch(batch.statements);
+    const updated = results[batch.taskResultIndex]?.results[0] as TaskRow | undefined;
     if (updated) {
       return c.json({ task: updated, list_version: actualVersion + 1 });
     }

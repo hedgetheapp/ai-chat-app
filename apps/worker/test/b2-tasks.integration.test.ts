@@ -5,8 +5,15 @@ import {
   bumpTaskRevisionStatement,
   getTaskListVersion,
   incrementTaskListVersionStatement,
+  incrementTaskListVersionsGuardedStatement,
 } from "../src/tasks/list-versions";
 import type { TaskRow } from "../src/tasks/routes";
+import { planInsertionSortOrder } from "../src/tasks/sort-order";
+import {
+  buildMoveDateWriteBatch,
+  buildPatchWriteBatch,
+  buildReorderWriteBatch,
+} from "../src/tasks/write-batches";
 import type { Harness } from "./harness";
 import { createHarness, PUBLIC_ORIGIN } from "./harness";
 
@@ -14,6 +21,12 @@ const tasksPath = "/api/v1/tasks";
 const seedTimestamp = "2026-12-13T00:00:00.000Z";
 let harness: Harness;
 let cookie: string;
+let opSeq = 0;
+
+function nextOpId(prefix = "op"): string {
+  opSeq += 1;
+  return `${prefix}-${opSeq}`;
+}
 
 beforeAll(async () => {
   harness = await createHarness();
@@ -105,6 +118,7 @@ test("初期状態：has_any_tasks は false、版行のない日付の list_ver
   expect(initialDate).toEqual({ date, list_version: 0, tasks: [] });
 
   const created = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "最初のタスク",
     scheduled_date: date,
   });
@@ -131,6 +145,7 @@ test("追加の並び順規則：空で 1・末尾は直前+1・先頭は直後-
   const date = "2026-12-02";
 
   const first = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "A",
     scheduled_date: date,
   });
@@ -138,6 +153,7 @@ test("追加の並び順規則：空で 1・末尾は直前+1・先頭は直後-
   expect(first.list_version).toBe(1);
 
   const tail = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "B",
     scheduled_date: date,
   });
@@ -145,6 +161,7 @@ test("追加の並び順規則：空で 1・末尾は直前+1・先頭は直後-
   expect(tail.list_version).toBe(2);
 
   const head = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "Head",
     scheduled_date: date,
     before_task_id: null,
@@ -154,6 +171,7 @@ test("追加の並び順規則：空で 1・末尾は直前+1・先頭は直後-
   expect(head.list_version).toBe(3);
 
   const middle = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "Middle",
     scheduled_date: date,
     before_task_id: first.task.id,
@@ -191,6 +209,7 @@ test("再採番：同値の sort_order の間へ挿入すると全件 1,2,… �
   ]);
 
   const inserted = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "Between",
     scheduled_date: date,
     before_task_id: "019b0000-0000-7000-8000-000000000001",
@@ -216,12 +235,14 @@ test("編集・プロジェクト検証・ステータス5値切替・revision �
   const date = "2026-12-04";
   // 存在しない project_id は 400
   await api(tasksPath, 400, "POST", {
+    operation_id: nextOpId(),
     title: "Invalid project",
     project_id: "non-existent-project",
     scheduled_date: date,
   });
 
   const created = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "編集対象",
     description_md: "初期本文",
     project_id: "proj-1",
@@ -312,14 +333,17 @@ test("日付移動：両日の版更新・日付未指定との往復・移動�
   const toDate = "2026-12-06";
 
   const t1 = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "Move me",
     scheduled_date: fromDate,
   });
   const t2 = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "Stay on fromDate",
     scheduled_date: fromDate,
   });
   const targetExisting = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "Existing on toDate",
     scheduled_date: toDate,
   });
@@ -443,14 +467,17 @@ test("日付移動：両日の版更新・日付未指定との往復・移動�
 test("並び替え：隣接不成立 409・版不一致 409・同位置確定は変更なし・正常移動で版と revision が進む", async () => {
   const date = "2026-12-07";
   const a = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "A",
     scheduled_date: date,
   });
   const b = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "B",
     scheduled_date: date,
   });
   const c = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "C",
     scheduled_date: date,
   });
@@ -583,6 +610,7 @@ test("共用ヘルパー（list-versions.ts）で版読み取り・版加算・r
   expect(await getTaskListVersion(db, "user", date)).toBe(0);
 
   const created = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId(),
     title: "Helper target",
     scheduled_date: date,
   });
@@ -606,4 +634,332 @@ test("共用ヘルパー（list-versions.ts）で版読み取り・版加算・r
     updatedAt: "2026-12-13T02:00:00.000Z",
   }).run();
   expect(staleRev.meta.changes).toBe(0);
+
+  // M-01: 重複日付を渡しても +1 のみ進む
+  await incrementTaskListVersionsGuardedStatement(db, "user", [date, date], {
+    sql: "1 = 1",
+    binds: [],
+  }).run();
+  expect(await getTaskListVersion(db, "user", date)).toBe(3);
+}, 60_000);
+
+test("I-01 追加の再送冪等性：同一 operation_id は 200 で保存応答を返し重複登録・版加算しない、異内容は 409、日付未指定も重複なし", async () => {
+  const date = "2026-12-11";
+
+  // operation_id 欠落・空は 400
+  await api(tasksPath, 400, "POST", { title: "No op id", scheduled_date: date });
+  await api(tasksPath, 400, "POST", {
+    operation_id: "   ",
+    title: "Blank op id",
+    scheduled_date: date,
+  });
+
+  // 日付指定：同一 operation_id で 2 回送信 -> 初回 201・再送 200、登録 1 件・版は 1 回だけ増加
+  const opId = nextOpId("idem-dated");
+  const payload = {
+    operation_id: opId,
+    title: "冪等タスク",
+    description_md: "詳細",
+    scheduled_date: date,
+    estimated_sec: 600,
+  };
+  const first = await api<TaskMutationResponse>(tasksPath, 201, "POST", payload);
+  expect(first.list_version).toBe(1);
+
+  const replay = await api<TaskMutationResponse>(tasksPath, 200, "POST", payload);
+  expect(replay).toEqual(first);
+
+  const afterReplay = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  expect(afterReplay.list_version).toBe(1);
+  expect(afterReplay.tasks).toHaveLength(1);
+  expect(afterReplay.tasks[0]?.id).toBe(first.task.id);
+
+  // 同一 operation_id で異内容 -> 409 fingerprint_mismatch、登録も版も増えない
+  const mismatch = await api<{ error: string }>(tasksPath, 409, "POST", {
+    ...payload,
+    title: "別のタイトル",
+  });
+  expect(mismatch).toEqual({ error: "fingerprint_mismatch" });
+  const afterMismatch = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  expect(afterMismatch.list_version).toBe(1);
+  expect(afterMismatch.tasks).toHaveLength(1);
+
+  // 異なる operation_id なら同一内容でも別タスクとして追加可能
+  const second = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    ...payload,
+    operation_id: nextOpId("idem-dated-2"),
+  });
+  expect(second.task.id).not.toBe(first.task.id);
+  expect(second.list_version).toBe(2);
+
+  // 日付未指定：同一 operation_id で 2 回送信 -> 初回 201・再送 200、重複登録なし
+  const undatedOpId = nextOpId("idem-undated");
+  const undatedPayload = {
+    operation_id: undatedOpId,
+    title: "日付未指定の冪等タスク",
+    scheduled_date: null,
+  };
+  const undatedFirst = await api<TaskMutationResponse>(tasksPath, 201, "POST", undatedPayload);
+  expect(undatedFirst.list_version).toBeNull();
+  const undatedReplay = await api<TaskMutationResponse>(tasksPath, 200, "POST", undatedPayload);
+  expect(undatedReplay).toEqual(undatedFirst);
+
+  const undatedList = await api<UndatedListResponse>(`${tasksPath}/undated`, 200);
+  expect(undatedList.tasks.filter((t) => t.title === "日付未指定の冪等タスク")).toHaveLength(1);
+}, 60_000);
+
+test("M-02 REAL 精度限界の再採番：1 と 1 + Number.EPSILON の間への挿入で 1,2,3 に再採番される", async () => {
+  const date = "2026-12-12";
+  await harness.appDb.batch([
+    harness.appDb
+      .prepare(
+        `INSERT INTO tasks (id, owner_type, title, scheduled_date, sort_order, status, source_type, revision, created_at, updated_at)
+         VALUES ('019b0000-0000-7000-8000-000000000011', 'user', 'Eps A', ?, ?, 'todo', 'user_manual', 1, ?, ?)`,
+      )
+      .bind(date, 1, seedTimestamp, seedTimestamp),
+    harness.appDb
+      .prepare(
+        `INSERT INTO tasks (id, owner_type, title, scheduled_date, sort_order, status, source_type, revision, created_at, updated_at)
+         VALUES ('019b0000-0000-7000-8000-000000000012', 'user', 'Eps B', ?, ?, 'todo', 'user_manual', 1, ?, ?)`,
+      )
+      .bind(date, 1 + Number.EPSILON, seedTimestamp, seedTimestamp),
+  ]);
+
+  const inserted = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("eps"),
+    title: "Eps Between",
+    scheduled_date: date,
+    before_task_id: "019b0000-0000-7000-8000-000000000011",
+    after_task_id: "019b0000-0000-7000-8000-000000000012",
+  });
+  expect(inserted.list_version).toBe(1);
+  expect(inserted.task.sort_order).toBe(2);
+
+  const listed = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  expect(
+    listed.tasks.map((t) => ({ title: t.title, sort_order: t.sort_order, revision: t.revision })),
+  ).toEqual([
+    { title: "Eps A", sort_order: 1, revision: 1 },
+    { title: "Eps Between", sort_order: 2, revision: 1 },
+    { title: "Eps B", sort_order: 3, revision: 2 },
+  ]);
+}, 60_000);
+
+test("C-02 同日 move-date に位置指定がある場合は 400 とし、位置指定なしは 200 変更なし", async () => {
+  const date = "2026-12-14";
+  const a = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("c02"),
+    title: "Same day A",
+    scheduled_date: date,
+  });
+  const b = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("c02"),
+    title: "Same day B",
+    scheduled_date: date,
+  });
+
+  // before_task_id / after_task_id のいずれかがあると 400
+  await api(`${tasksPath}/${b.task.id}/move-date`, 400, "POST", {
+    expected_revision: b.task.revision,
+    from_date: date,
+    from_list_version: 2,
+    to_date: date,
+    to_list_version: 2,
+    before_task_id: null,
+    after_task_id: a.task.id,
+  });
+  await api(`${tasksPath}/${b.task.id}/move-date`, 400, "POST", {
+    expected_revision: b.task.revision,
+    from_date: date,
+    from_list_version: 2,
+    to_date: date,
+    to_list_version: 2,
+    before_task_id: a.task.id,
+  });
+
+  // 位置指定なしなら 200 変更なし
+  const noop = await api<MoveDateResponse>(`${tasksPath}/${b.task.id}/move-date`, 200, "POST", {
+    expected_revision: b.task.revision,
+    from_date: date,
+    from_list_version: 2,
+    to_date: date,
+    to_list_version: 2,
+  });
+  expect(noop.task.revision).toBe(1);
+  expect(noop.from_list_version).toBe(2);
+  expect(noop.to_list_version).toBe(2);
+}, 60_000);
+
+test("I-03 書き込み時競合（reorder）：スナップショット後の別タスク追加で旧 batch は全 changes 0・版と並び順不変", async () => {
+  const date = "2026-12-15";
+  const db = harness.appDb;
+  // 再採番を伴う競合も同時に検証するため、同値 sort_order=1 の2行＋移動対象1行を準備
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO tasks (id, owner_type, title, scheduled_date, sort_order, status, source_type, revision, created_at, updated_at)
+         VALUES ('019b0000-0000-7000-8000-000000000021', 'user', 'R1', ?, 1, 'todo', 'user_manual', 1, ?, ?)`,
+      )
+      .bind(date, seedTimestamp, seedTimestamp),
+    db
+      .prepare(
+        `INSERT INTO tasks (id, owner_type, title, scheduled_date, sort_order, status, source_type, revision, created_at, updated_at)
+         VALUES ('019b0000-0000-7000-8000-000000000022', 'user', 'R2', ?, 1, 'todo', 'user_manual', 1, ?, ?)`,
+      )
+      .bind(date, seedTimestamp, seedTimestamp),
+    db
+      .prepare(
+        `INSERT INTO tasks (id, owner_type, title, scheduled_date, sort_order, status, source_type, revision, created_at, updated_at)
+         VALUES ('019b0000-0000-7000-8000-000000000023', 'user', 'R3', ?, 2, 'todo', 'user_manual', 1, ?, ?)`,
+      )
+      .bind(date, seedTimestamp, seedTimestamp),
+  ]);
+
+  // スナップショット取得（list_version = 0）し、R3 を R1 と R2 の間へ挿入する計画を作成（再採番あり）
+  const snapshot = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  expect(snapshot.list_version).toBe(0);
+  const target = snapshot.tasks[2];
+  if (!target) {
+    throw new Error("Expected 3rd task in snapshot");
+  }
+  const others = snapshot.tasks.filter((t) => t.id !== target.id);
+  const plan = planInsertionSortOrder(others, 1);
+  expect(plan.renumberUpdates.length).toBeGreaterThan(0);
+
+  const staleBatch = buildReorderWriteBatch(db, {
+    taskId: target.id,
+    scheduledDate: date,
+    expectedRevision: target.revision,
+    actualVersion: snapshot.list_version,
+    sortOrder: plan.sortOrder,
+    renumberUpdates: plan.renumberUpdates,
+    nowIso: "2026-12-13T03:00:00.000Z",
+  });
+
+  // 書き込み前に別タスクを API で追加（list_version が 0 -> 1 に進む）
+  const intruder = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("conflict-reorder"),
+    title: "Intruder",
+    scheduled_date: date,
+  });
+  expect(intruder.list_version).toBe(1);
+
+  // 旧スナップショットの batch を直接実行 -> 全 statement の meta.changes が 0
+  const results = await db.batch(staleBatch.statements);
+  for (const result of results) {
+    expect(result.meta.changes).toBe(0);
+  }
+  expect(results[staleBatch.taskResultIndex]?.results).toEqual([]);
+
+  // 一覧版は競合側の 1 のまま、並び順・兄弟行 revision ともに不変
+  const after = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  expect(after.list_version).toBe(1);
+  expect(
+    after.tasks.map((t) => ({ title: t.title, sort_order: t.sort_order, revision: t.revision })),
+  ).toEqual([
+    { title: "R1", sort_order: 1, revision: 1 },
+    { title: "R2", sort_order: 1, revision: 1 },
+    { title: "R3", sort_order: 2, revision: 1 },
+    { title: "Intruder", sort_order: 3, revision: 1 },
+  ]);
+}, 60_000);
+
+test("I-03 書き込み時競合（move-date）：スナップショット後の移動先追加で旧 batch は全 changes 0・両日版不変・未移動", async () => {
+  const fromDate = "2026-12-16";
+  const toDate = "2026-12-17";
+  const db = harness.appDb;
+
+  const mover = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("conflict-move"),
+    title: "Mover",
+    scheduled_date: fromDate,
+  });
+  expect(mover.list_version).toBe(1);
+
+  const fromSnap = await api<DateListResponse>(`${tasksPath}/dates/${fromDate}`, 200);
+  const toSnap = await api<DateListResponse>(`${tasksPath}/dates/${toDate}`, 200);
+  expect(fromSnap.list_version).toBe(1);
+  expect(toSnap.list_version).toBe(0);
+
+  const staleBatch = buildMoveDateWriteBatch(db, {
+    taskId: mover.task.id,
+    expectedRevision: mover.task.revision,
+    fromDate,
+    toDate,
+    actualFromVersion: fromSnap.list_version,
+    actualToVersion: toSnap.list_version,
+    sortOrder: 1,
+    renumberUpdates: [],
+    nowIso: "2026-12-13T03:00:00.000Z",
+  });
+
+  // 書き込み前に移動先へ別タスクを追加（toDate の list_version が 0 -> 1 に進む）
+  const intruder = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("conflict-move-to"),
+    title: "ToDate Intruder",
+    scheduled_date: toDate,
+  });
+  expect(intruder.list_version).toBe(1);
+
+  // 旧 batch を実行 -> 全 statement の meta.changes が 0
+  const results = await db.batch(staleBatch.statements);
+  for (const result of results) {
+    expect(result.meta.changes).toBe(0);
+  }
+  expect(results[staleBatch.taskResultIndex]?.results).toEqual([]);
+
+  // 移動元・移動先の版とも敗者による加算なし、対象タスクは移動していない
+  const fromAfter = await api<DateListResponse>(`${tasksPath}/dates/${fromDate}`, 200);
+  const toAfter = await api<DateListResponse>(`${tasksPath}/dates/${toDate}`, 200);
+  expect(fromAfter.list_version).toBe(1);
+  expect(fromAfter.tasks.map((t) => ({ id: t.id, revision: t.revision }))).toEqual([
+    { id: mover.task.id, revision: 1 },
+  ]);
+  expect(toAfter.list_version).toBe(1);
+  expect(toAfter.tasks.map((t) => t.id)).toEqual([intruder.task.id]);
+}, 60_000);
+
+test("I-03 書き込み時競合（PATCH）：スナップショット後の別編集で旧 batch は全 changes 0・版加算なし", async () => {
+  const date = "2026-12-18";
+  const db = harness.appDb;
+
+  const created = await api<TaskMutationResponse>(tasksPath, 201, "POST", {
+    operation_id: nextOpId("conflict-patch"),
+    title: "Original",
+    scheduled_date: date,
+  });
+  expect(created.list_version).toBe(1);
+
+  // スナップショット（revision=1）をもとに旧 PATCH batch を構築
+  const staleBatch = buildPatchWriteBatch(db, {
+    taskId: created.task.id,
+    scheduledDate: date,
+    expectedRevision: created.task.revision,
+    updates: [["title", "Loser Title"]],
+    nowIso: "2026-12-13T03:00:00.000Z",
+  });
+
+  // 書き込み前に同じタスクを API で編集（revision: 1 -> 2, list_version: 1 -> 2）
+  const winner = await api<TaskMutationResponse>(`${tasksPath}/${created.task.id}`, 200, "PATCH", {
+    expected_revision: 1,
+    title: "Winner Title",
+  });
+  expect(winner.task.revision).toBe(2);
+  expect(winner.list_version).toBe(2);
+
+  // 旧 batch を実行 -> 全 statement の meta.changes が 0
+  const results = await db.batch(staleBatch.statements);
+  for (const result of results) {
+    expect(result.meta.changes).toBe(0);
+  }
+  expect(results[staleBatch.taskResultIndex]?.results).toEqual([]);
+
+  // 版加算なし・勝者の編集内容が保持されている
+  const after = await api<DateListResponse>(`${tasksPath}/dates/${date}`, 200);
+  expect(after.list_version).toBe(2);
+  expect(after.tasks[0]).toMatchObject({
+    id: created.task.id,
+    title: "Winner Title",
+    revision: 2,
+  });
 }, 60_000);

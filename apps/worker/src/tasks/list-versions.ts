@@ -83,10 +83,11 @@ export function incrementTaskListVersionsGuardedStatement(
   scheduledDates: readonly string[],
   guard: SqlGuard,
 ): D1PreparedStatement {
-  if (scheduledDates.length === 0) {
+  const uniqueDates = [...new Set(scheduledDates)];
+  if (uniqueDates.length === 0) {
     throw new RangeError("scheduledDates must not be empty");
   }
-  const dateUnion = scheduledDates.map(() => "SELECT ? AS scheduled_date").join(" UNION ALL ");
+  const dateUnion = uniqueDates.map(() => "SELECT ? AS scheduled_date").join(" UNION ALL ");
   return db
     .prepare(
       `WITH guard AS MATERIALIZED (
@@ -99,7 +100,7 @@ export function incrementTaskListVersionsGuardedStatement(
        WHERE 1 = 1
        ON CONFLICT(owner_type, scheduled_date) DO UPDATE SET version = version + 1`,
     )
-    .bind(...guard.binds, ownerType, ...scheduledDates);
+    .bind(...guard.binds, ownerType, ...uniqueDates);
 }
 
 /**
