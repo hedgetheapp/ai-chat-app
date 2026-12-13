@@ -77,8 +77,12 @@ export type MuseGadgetAdapterOptions = {
   documents?: readonly SelectedDocument[];
   /** アダプタ側実行タイムアウトの上書き（テスト用。既定は総予算から逆算した値）。 */
   executionTimeoutMs?: number;
+  /** `musegadget info` 同期実行のタイムアウト上書き（テスト用。既定 10,000 ms）。 */
+  infoTimeoutMs?: number;
   /** 内部タイムアウト時の SIGTERM から SIGKILL までの猶予（ms、既定 5,000）。 */
   timeoutKillGraceMs?: number;
+  /** パス実体解決の差し替え（テスト用。既定は resolveCanonicalPath）。 */
+  resolveCanonicalPath?: (targetPath: string) => string | null;
 };
 
 export type ParsedMuseInfo = {
@@ -196,27 +200,36 @@ export function resolveCanonicalPath(targetPath: string): string | null {
   return null;
 }
 
-function isProductionOrUnresolvableMusePath(stateDir: string, socketPath: string): boolean {
+export function isProductionOrUnresolvableMusePath(
+  stateDir: string,
+  socketPath: string,
+  resolveCanonical: (targetPath: string) => string | null = resolveCanonicalPath,
+): boolean {
   const trimmedState = stateDir.trim();
   const trimmedSocket = socketPath.trim();
   const resolvedState = resolvePath(trimmedState);
   const resolvedSocket = resolvePath(trimmedSocket);
-  const canonicalState = resolveCanonicalPath(trimmedState);
-  const canonicalSocket = resolveCanonicalPath(trimmedSocket);
-  if (canonicalState === null || canonicalSocket === null) {
+  const canonicalState = resolveCanonical(trimmedState);
+  const canonicalSocket = resolveCanonical(trimmedSocket);
+  const canonicalProdState = resolveCanonical(MUSE_PRODUCTION_STATE_DIR);
+  const canonicalProdSocket = resolveCanonical(MUSE_PRODUCTION_SOCKET_PATH);
+  if (
+    canonicalState === null ||
+    canonicalSocket === null ||
+    canonicalProdState === null ||
+    canonicalProdSocket === null
+  ) {
     return true;
   }
 
-  const prodStateCandidates = new Set<string>([resolvePath(MUSE_PRODUCTION_STATE_DIR)]);
-  const canonicalProdState = resolveCanonicalPath(MUSE_PRODUCTION_STATE_DIR);
-  if (canonicalProdState !== null) {
-    prodStateCandidates.add(canonicalProdState);
-  }
-  const prodSocketCandidates = new Set<string>([resolvePath(MUSE_PRODUCTION_SOCKET_PATH)]);
-  const canonicalProdSocket = resolveCanonicalPath(MUSE_PRODUCTION_SOCKET_PATH);
-  if (canonicalProdSocket !== null) {
-    prodSocketCandidates.add(canonicalProdSocket);
-  }
+  const prodStateCandidates = new Set<string>([
+    resolvePath(MUSE_PRODUCTION_STATE_DIR),
+    canonicalProdState,
+  ]);
+  const prodSocketCandidates = new Set<string>([
+    resolvePath(MUSE_PRODUCTION_SOCKET_PATH),
+    canonicalProdSocket,
+  ]);
 
   return (
     prodStateCandidates.has(resolvedState) ||
@@ -304,7 +317,11 @@ export class MuseGadgetAdapter implements ProviderAdapter {
     if (
       !dedicatedStateDir ||
       !dedicatedSocketPath ||
-      isProductionOrUnresolvableMusePath(dedicatedStateDir, dedicatedSocketPath)
+      isProductionOrUnresolvableMusePath(
+        dedicatedStateDir,
+        dedicatedSocketPath,
+        this.options.resolveCanonicalPath,
+      )
     ) {
       return immediateFailureHandle(buildPreparationFailure("dedicated_daemon_not_configured"));
     }
@@ -404,11 +421,13 @@ export class MuseGadgetAdapter implements ProviderAdapter {
         return immediateFailureHandle(buildPreparationFailure("insufficient_time_budget"));
       }
 
+      const infoTimeoutLimitMs = this.options.infoTimeoutMs ?? MUSE_INFO_TIMEOUT_MS;
       const infoResult = spawnSync(this.options.binaryPath, ["info"], {
         cwd: workspace.trialCwd,
         env,
         encoding: "utf8",
-        timeout: Math.min(MUSE_INFO_TIMEOUT_MS, Math.max(1, deadlineMs - Date.now())),
+        timeout: Math.min(infoTimeoutLimitMs, Math.max(1, deadlineMs - Date.now())),
+        killSignal: "SIGKILL",
         stdio: ["ignore", "pipe", "pipe"],
       });
 
@@ -486,7 +505,9 @@ export class MuseGadgetAdapter implements ProviderAdapter {
         return text.length > 0 ? text : null;
       };
 
-      const executionTimeoutMs = this.options.executionTimeoutMs ?? timeBudget.executionTimeoutMs;
+      const executionTimeoutMs =
+        this.options.executionTimeoutMs ??
+        Math.max(1, Math.min(timeBudget.executionTimeoutMs, deadlineMs - Date.now()));
       const killGraceMs = this.options.timeoutKillGraceMs ?? DEFAULT_TIMEOUT_KILL_GRACE_MS;
 
       const sendSignal = (signal: NodeJS.Signals): void => {

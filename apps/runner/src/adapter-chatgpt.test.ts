@@ -493,6 +493,18 @@ describe("ChatGptPlanAdapter", () => {
         forbiddenText: "SECRET_BODY_400",
       },
       {
+        name: "http-400-body-mentions-oauth-token",
+        script: `console.error(JSON.stringify({ error: "HTTP 400 from /responses: prompt mentions oauth/token SECRET_BODY_OAUTH_400" })); process.exit(1);`,
+        expectedCode: "PROVIDER_CONFIG_INVALID",
+        forbiddenText: "SECRET_BODY_OAUTH_400",
+      },
+      {
+        name: "http-500-body-mentions-oauth-token",
+        script: `console.error(JSON.stringify({ error: "HTTP 500 from /responses: upstream saw https://auth.openai.com/oauth/token SECRET_BODY_OAUTH_500" })); process.exit(1);`,
+        expectedCode: "CLI_RESPONSE_INVALID",
+        forbiddenText: "SECRET_BODY_OAUTH_500",
+      },
+      {
         name: "http-400-oauth-token",
         script: `console.error(JSON.stringify({ error: "HTTP 400 from https://auth.openai.com/oauth/token: invalid_grant SECRET_OAUTH_400" })); process.exit(1);`,
         expectedCode: "PROVIDER_AUTH_REQUIRED",

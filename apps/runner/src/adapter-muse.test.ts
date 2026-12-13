@@ -20,6 +20,7 @@ import { createDefaultAdapters } from "./runner";
 import type { ClaimResponse } from "./worker-api";
 
 type CapturedMuseInvocation = {
+  pid: number;
   subcommand: string;
   argv: string[];
   cwd: string;
@@ -34,6 +35,7 @@ async function createStubMuse(
   options?: {
     infoStdout?: string;
     infoExitCode?: number;
+    infoScript?: string;
     sendScript?: string;
   },
 ): Promise<string> {
@@ -48,6 +50,9 @@ async function createStubMuse(
       "paired:    yes",
     ].join("\n");
   const infoExitCode = options?.infoExitCode ?? 0;
+  const infoScript =
+    options?.infoScript ??
+    `process.stdout.write(${JSON.stringify(infoStdout)} + "\\n"); process.exit(${infoExitCode});`;
   const sendScript =
     options?.sendScript ?? `process.stdout.write("Reply from dedicated Muse\\n"); process.exit(0);`;
 
@@ -58,6 +63,7 @@ const subcommand = argv[0] || "";
 const record = (stdinData) => {
   const cwd = process.cwd();
   const entry = {
+    pid: process.pid,
     subcommand,
     argv,
     cwd,
@@ -70,17 +76,16 @@ const record = (stdinData) => {
 
 if (subcommand === "info") {
   record("");
-  process.stdout.write(${JSON.stringify(infoStdout)} + "\\n");
-  process.exit(${infoExitCode});
+  ${infoScript}
+} else {
+  let stdinData = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => { stdinData += chunk; });
+  process.stdin.on("end", () => {
+    record(stdinData);
+    ${sendScript}
+  });
 }
-
-let stdinData = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => { stdinData += chunk; });
-process.stdin.on("end", () => {
-  record(stdinData);
-  ${sendScript}
-});
 `;
   await writeFile(binPath, script, { mode: 0o700 });
   await chmod(binPath, 0o700);
@@ -235,6 +240,140 @@ describe("MuseGadgetAdapter", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("fails before launch when any of the 4 canonical paths (dedicated/production state/socket) is unresolvable, and proceeds when all resolve to distinct paths", async () => {
+    const root = await mkdtemp(join(tmpdir(), "muse-unresolvable-path-test-"));
+    const captureLogPath = join(root, "capture.jsonl");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    const dedicatedStateDir = join(root, "dedicated-state");
+    const dedicatedSocketPath = join(root, "dedicated.sock");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubMuse(root, captureLogPath);
+      const unresolvableTargets = [
+        { name: "production-state", unresolvablePath: MUSE_PRODUCTION_STATE_DIR },
+        { name: "production-socket", unresolvablePath: MUSE_PRODUCTION_SOCKET_PATH },
+        { name: "dedicated-state", unresolvablePath: dedicatedStateDir },
+        { name: "dedicated-socket", unresolvablePath: dedicatedSocketPath },
+      ];
+
+      for (const tc of unresolvableTargets) {
+        const adapter = new MuseGadgetAdapter({
+          binaryPath: binPath,
+          providerHome,
+          trialRootDir,
+          timeoutMs: 60_000,
+          dedicatedStateDir,
+          dedicatedSocketPath,
+          expectedNodeId: "dedicated-node-01",
+          resolveCanonicalPath: (targetPath) =>
+            targetPath === tc.unresolvablePath ? null : resolve(targetPath),
+        });
+        const handle = adapter.start({
+          jobId: `job-m-unresolvable-${tc.name}`,
+          providerId: "muse_gadget",
+          claim: makeClaim(),
+        });
+        const outcome = await handle.completion;
+        expect(handle.pid).toBeUndefined();
+        expect(outcome.kind).toBe("failed");
+        if (outcome.kind === "failed") {
+          expect(outcome.errorCode).toBe("PROVIDER_CONFIG_INVALID");
+          expect(outcome.errorMessage).toContain("dedicated_daemon_not_configured");
+          expect(outcome.sessionDirty).toBe(false);
+          expect(outcome.outcomeUnknown).toBe(false);
+        }
+      }
+
+      expect(await readCapturedLog(captureLogPath)).toHaveLength(0);
+
+      // 全4経路が解決可能で専用経路が本番と異なる場合は後続（info → send-user-msg）へ進む
+      const okAdapter = new MuseGadgetAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+        dedicatedStateDir,
+        dedicatedSocketPath,
+        expectedNodeId: "dedicated-node-01",
+        resolveCanonicalPath: (targetPath) => resolve(targetPath),
+      });
+      const okOutcome = await okAdapter.start({
+        jobId: "job-m-resolvable-ok",
+        providerId: "muse_gadget",
+        claim: makeClaim(),
+      }).completion;
+      expect(okOutcome.kind).toBe("completed");
+      expect((await readCapturedLog(captureLogPath)).map((entry) => entry.subcommand)).toEqual([
+        "info",
+        "send-user-msg",
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("kills musegadget info with SIGKILL on timeout when it ignores SIGTERM, returns preparation failure, and leaves no lingering child", async () => {
+    const root = await mkdtemp(join(tmpdir(), "muse-info-sigkill-test-"));
+    const captureLogPath = join(root, "capture.jsonl");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubMuse(root, captureLogPath, {
+        infoScript: `process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`,
+      });
+      const adapter = new MuseGadgetAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+        infoTimeoutMs: 500,
+        dedicatedStateDir: join(root, "state"),
+        dedicatedSocketPath: join(root, "muse.sock"),
+        expectedNodeId: "dedicated-node-01",
+      });
+
+      const startedAt = Date.now();
+      const handle = adapter.start({
+        jobId: "job-m-info-sigkill",
+        providerId: "muse_gadget",
+        claim: makeClaim(),
+      });
+      const outcome = await handle.completion;
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(elapsedMs).toBeGreaterThanOrEqual(400);
+      expect(elapsedMs).toBeLessThan(5_000);
+      expect(handle.pid).toBeUndefined();
+      expect(outcome.kind).toBe("failed");
+      if (outcome.kind === "failed") {
+        expect(outcome.errorCode).toBe("PROVIDER_CONFIG_INVALID");
+        expect(outcome.errorMessage).toContain("dedicated_daemon_not_ready");
+        expect(outcome.sessionDirty).toBe(false);
+        expect(outcome.outcomeUnknown).toBe(false);
+      }
+
+      const log = await readCapturedLog(captureLogPath);
+      expect(log.map((entry) => entry.subcommand)).toEqual(["info"]);
+      const infoPid = log[0]?.pid;
+      expect(typeof infoPid).toBe("number");
+      if (infoPid !== undefined) {
+        let alive = true;
+        try {
+          process.kill(infoPid, 0);
+        } catch (err) {
+          alive = (err as NodeJS.ErrnoException).code !== "ESRCH";
+        }
+        expect(alive).toBe(false);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 10_000);
 
   it("fails before send when musegadget info cannot verify paired dedicated daemon identity", async () => {
     const root = await mkdtemp(join(tmpdir(), "muse-info-guard-test-"));

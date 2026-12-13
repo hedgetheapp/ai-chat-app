@@ -153,6 +153,15 @@ type StderrClassification = {
   providerStatus: string;
 };
 
+const HTTP_ERROR_TARGET_RE = /^HTTP\s+\d+\s+from\s+(\S+?)(?::(?:\s|$)|$)/;
+const OAUTH_TOKEN_TARGET_RE = /(?:^|\/)oauth\/token(?:$|[/?#])/;
+
+function isOAuthTokenHttpError(errorText: string): boolean {
+  const match = HTTP_ERROR_TARGET_RE.exec(errorText);
+  const target = match?.[1];
+  return target !== undefined && OAUTH_TOKEN_TARGET_RE.test(target);
+}
+
 /**
  * chatgpt_plan.py の stderr（`{"error": msg}`）を分類するための接頭辞・既知文言照合。
  * 本文は診断文字列へ一切転記しない。
@@ -174,7 +183,7 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
   if (!errorText) return null;
 
   if (
-    (errorText.startsWith("HTTP ") && errorText.includes("oauth/token")) ||
+    isOAuthTokenHttpError(errorText) ||
     errorText.startsWith("HTTP 401") ||
     errorText.includes("no refresh token stored") ||
     errorText.includes("re-authorization") ||
