@@ -13,10 +13,10 @@ type SettingsRouteOptions = RouteOptions & {
 
 export function registerSettingsRoutes(
   app: Hono<AppEnv>,
-  { now, connectionCheckPort }: SettingsRouteOptions = {},
+  { now, connectionCheckPort, budget }: SettingsRouteOptions = {},
 ): void {
-  registerProviderRoutes(app, { now, connectionCheck: connectionCheckPort });
-  registerMemberRoutes(app, { now });
-  registerProjectRoutes(app, { now });
-  registerAssignmentRoutes(app, { now });
+  registerProviderRoutes(app, { now, connectionCheck: connectionCheckPort, budget });
+  registerMemberRoutes(app, { now, budget });
+  registerProjectRoutes(app, { now, budget });
+  registerAssignmentRoutes(app, { now, budget });
 }

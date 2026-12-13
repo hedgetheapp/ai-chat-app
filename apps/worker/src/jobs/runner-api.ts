@@ -9,15 +9,16 @@ import {
 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import type { BudgetTracker } from "../observability/budget";
 import {
   asInput,
   invalid,
   newId,
   optionalString,
-  type RouteOptions,
   readInput,
   requiredString,
 } from "../settings/members";
+import type { RouteOptions } from "./acceptance";
 import { getJobCommitHandler, type JobCommitHandler } from "./registry";
 import {
   arrivalRecordStatement,
@@ -144,8 +145,12 @@ function readProvider(db: D1Database, id: string): Promise<Provider | null> {
     .first<Provider>();
 }
 
-async function readHistory(db: D1Database, job: JobRow): Promise<HistoryMessage[]> {
-  const { results } = await db
+async function readHistory(
+  db: D1Database,
+  job: JobRow,
+  onMeta?: (rowsRead: number, rowsWritten: number) => void,
+): Promise<HistoryMessage[]> {
+  const { results, meta } = await db
     .prepare(
       `SELECT id, turn_seq, server_seq, sender_type, sender_member_id, delivery_status, content_md
      FROM messages WHERE conversation_id = ? AND (turn_seq < ? OR id = ?)
@@ -153,7 +158,38 @@ async function readHistory(db: D1Database, job: JobRow): Promise<HistoryMessage[
     )
     .bind(job.conversation_id, job.history_cutoff_turn_seq ?? job.turn_seq, job.message_id)
     .all<HistoryMessage>();
+  onMeta?.(meta.rows_read ?? 0, meta.rows_written ?? 0);
   return results;
+}
+
+// complete の読み取りは result_commit の実績として計上する（.first() は meta を返さないため
+// batch 経由で読む）。budget がない場合は従来の読み取りと同一。
+async function countedJob(
+  db: D1Database,
+  id: string,
+  budget?: BudgetTracker,
+): Promise<JobRow | null> {
+  if (!budget) return getJob(db, id);
+  const [result] = await db.batch<JobRow>([
+    db.prepare("SELECT * FROM ai_jobs WHERE id = ?").bind(id),
+  ]);
+  budget.recordD1("result_commit", result?.meta.rows_read ?? 0, result?.meta.rows_written ?? 0);
+  return result?.results[0] ?? null;
+}
+
+async function countedProvider(
+  db: D1Database,
+  id: string,
+  budget?: BudgetTracker,
+): Promise<Provider | null> {
+  if (!budget) return readProvider(db, id);
+  const [result] = await db.batch<Provider>([
+    db
+      .prepare("SELECT provider_key, supports_server_session FROM ai_providers WHERE id = ?")
+      .bind(id),
+  ]);
+  budget.recordD1("result_commit", result?.meta.rows_read ?? 0, result?.meta.rows_written ?? 0);
+  return result?.results[0] ?? null;
 }
 
 // 候補取得と確定バッチで同じ条件を使用する。heartbeat や別候補の claim とも競合する。
@@ -609,11 +645,27 @@ export function buildCompleteBatch(
   ];
 }
 
-async function completeAck(db: D1Database, resultId: string, messageId: string): Promise<Response> {
-  const serverSeq = await db
-    .prepare("SELECT server_seq FROM messages WHERE id = ?")
-    .bind(messageId)
-    .first<number>("server_seq");
+async function completeAck(
+  db: D1Database,
+  resultId: string,
+  messageId: string,
+  budget?: BudgetTracker,
+): Promise<Response> {
+  // ACK 生成の SELECT も result_commit の実績に含める（budget がある場合は meta の取れる
+  // batch 経由で読む）。
+  let serverSeq: number | null;
+  if (budget) {
+    const [result] = await db.batch<{ server_seq: number }>([
+      db.prepare("SELECT server_seq FROM messages WHERE id = ?").bind(messageId),
+    ]);
+    budget.recordD1("result_commit", result?.meta.rows_read ?? 0, result?.meta.rows_written ?? 0);
+    serverSeq = result?.results[0]?.server_seq ?? null;
+  } else {
+    serverSeq = await db
+      .prepare("SELECT server_seq FROM messages WHERE id = ?")
+      .bind(messageId)
+      .first<number>("server_seq");
+  }
   if (serverSeq === null) throw new Error("Committed result message is missing");
   return Response.json({ result_id: resultId, server_seq: serverSeq, committed: true });
 }
@@ -677,7 +729,7 @@ function failReplay(
 
 export function registerRunnerJobRoutes(
   app: Hono<AppEnv>,
-  { now = Date.now }: RouteOptions = {},
+  { now = Date.now, budget }: RouteOptions = {},
 ): void {
   app.post(`${path}/claim`, async (c) => {
     const input = await readInput(c.req.raw);
@@ -793,65 +845,97 @@ export function registerRunnerJobRoutes(
       return conflict("result_mismatch");
     }
 
+    const replayOrConflict = (job: JobRow | null) => {
+      if (job?.status === "completed" && job.attempt_generation === ownership.generation) {
+        if (
+          job.result_id === resultId &&
+          job.result_payload_hash === payloadHash &&
+          job.result_message_id
+        ) {
+          return completeAck(db, resultId, job.result_message_id, budget);
+        }
+        if (job.lease_token === ownership.leaseToken) return conflict("result_mismatch");
+      }
+      return reportConflict(job, ownership);
+    };
+
     const nowIso = new Date(now()).toISOString();
-    let job = await getJob(db, id);
-    if (ownsRunning(job, ownership) && job.cancel_requested === 0) {
-      const provider = await readProvider(db, job.provider_id);
-      const handler = getJobCommitHandler(job.job_type);
-      if (!provider || !handler) throw new Error("Job provider or commit handler is missing");
-      if (job.history_cutoff_turn_seq === null || job.history_cutoff_server_seq === null) {
-        throw new Error("Claimed job history cutoff is missing");
-      }
-
-      const messageId = newId(Date.parse(nowIso));
-      const history = selectConfirmedHistoryMessages(
-        await readHistory(db, job),
-        job.history_cutoff_turn_seq,
-        job.history_cutoff_server_seq,
-        job.message_id,
-      );
-      // 応答はこのターンの最後尾。バッチで採番する server_seq は指紋入力に含まれない。
-      const fingerprint = await computeHistoryFingerprint([
-        ...history,
-        {
-          id: messageId,
-          turn_seq: job.turn_seq,
-          sender_type: "ai_member",
-          sender_member_id: job.target_member_id,
-          delivery_status: "completed",
-          content_md: content,
-        },
-      ]);
-      const statements = buildCompleteBatch(
-        db,
-        job,
-        { ownership, resultId, payloadHash, content, outcome, runtimeEnvId },
-        {
-          provider,
-          handler,
-          messageId,
-          newSessionId: newId(Date.parse(nowIso)),
-          fingerprint,
-          nowIso,
-        },
-      );
-      const results = await db.batch(statements);
-
-      if (results.at(-1)?.meta.changes === 1) return completeAck(db, resultId, messageId);
-      job = await getJob(db, id);
+    const job = await countedJob(db, id, budget);
+    if (!ownsRunning(job, ownership) || job.cancel_requested !== 0) {
+      return replayOrConflict(job);
     }
 
-    if (job?.status === "completed" && job.attempt_generation === ownership.generation) {
-      if (
-        job.result_id === resultId &&
-        job.result_payload_hash === payloadHash &&
-        job.result_message_id
-      ) {
-        return completeAck(db, resultId, job.result_message_id);
-      }
-      if (job.lease_token === ownership.leaseToken) return conflict("result_mismatch");
+    // 予算保留（D-06）は所有権と冪等 ACK の判定後、履歴読み取りと指紋計算の前に判定する。
+    // 保留時は D1 書き込みを行わず、ジョブは running のまま残る。
+    if (budget?.level("result_commit") === "exhausted") {
+      return c.json(
+        {
+          error: "budget_exhausted",
+          retry_after_sec: Math.ceil(budget.msUntilReset() / 1000),
+        },
+        503,
+      );
     }
-    return reportConflict(job, ownership);
+
+    const provider = await countedProvider(db, job.provider_id, budget);
+    const handler = getJobCommitHandler(job.job_type);
+    if (!provider || !handler) throw new Error("Job provider or commit handler is missing");
+    if (job.history_cutoff_turn_seq === null || job.history_cutoff_server_seq === null) {
+      throw new Error("Claimed job history cutoff is missing");
+    }
+
+    const messageId = newId(Date.parse(nowIso));
+    const history = selectConfirmedHistoryMessages(
+      await readHistory(db, job, (rowsRead, rowsWritten) =>
+        budget?.recordD1("result_commit", rowsRead, rowsWritten),
+      ),
+      job.history_cutoff_turn_seq,
+      job.history_cutoff_server_seq,
+      job.message_id,
+    );
+    // 応答はこのターンの最後尾。バッチで採番する server_seq は指紋入力に含まれない。
+    const fingerprint = await computeHistoryFingerprint([
+      ...history,
+      {
+        id: messageId,
+        turn_seq: job.turn_seq,
+        sender_type: "ai_member",
+        sender_member_id: job.target_member_id,
+        delivery_status: "completed",
+        content_md: content,
+      },
+    ]);
+    const statements = buildCompleteBatch(
+      db,
+      job,
+      { ownership, resultId, payloadHash, content, outcome, runtimeEnvId },
+      {
+        provider,
+        handler,
+        messageId,
+        newSessionId: newId(Date.parse(nowIso)),
+        fingerprint,
+        nowIso,
+      },
+    );
+    const results = await db.batch(statements);
+
+    // 実績計上は成否と分離する：競合で全更新が0件でも、実行したバッチの meta は計上する。
+    if (budget) {
+      let rowsRead = 0;
+      let rowsWritten = 0;
+      for (const { meta } of results) {
+        rowsRead += meta?.rows_read ?? 0;
+        rowsWritten += meta?.rows_written ?? 0;
+      }
+      budget.recordD1("result_commit", rowsRead, rowsWritten);
+    }
+
+    if (results.at(-1)?.meta.changes === 1) {
+      return completeAck(db, resultId, messageId, budget);
+    }
+
+    return replayOrConflict(await countedJob(db, id, budget));
   });
 
   app.post(`${path}/:id/fail`, async (c) => {
