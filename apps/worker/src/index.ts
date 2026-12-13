@@ -21,6 +21,7 @@ import { requireRunnerBearer } from "./security/runner-auth";
 import { requireSingleUser } from "./security/single-user";
 import type { ConnectionCheckPort } from "./settings/providers";
 import { registerSettingsRoutes } from "./settings/routes";
+import { registerTaskRoutes } from "./tasks/routes";
 
 export { RunnerHub } from "./runner-hub";
 
@@ -182,6 +183,7 @@ export function createApp({
   registerRunnerHubRoutes(worker);
   registerRunnerStatusRoutes(worker, { now: () => new Date(now()) });
   registerJobRoutes(worker, { now, budget });
+  registerTaskRoutes(worker, { now });
 
   return Object.assign(worker, { scheduled: createScheduledHandler({ budget, denials }) });
 }
