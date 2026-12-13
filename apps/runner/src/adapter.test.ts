@@ -92,8 +92,8 @@ it.skipIf(process.platform === "win32")(
         ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"],
         { stdio: "ignore" },
       );
-      process.stdout.write(String(grandchild.pid));
       process.once("SIGTERM", () => process.exit(0));
+      process.stdout.write(String(grandchild.pid));
       setInterval(() => {}, 1_000);
     `;
     await withChild(script, async (child, ready) => {

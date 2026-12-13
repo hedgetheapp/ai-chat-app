@@ -1,3 +1,6 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 export type RunnerConfig = {
   workerUrl: string;
   authToken: string;
@@ -16,7 +19,38 @@ export type RunnerConfig = {
   providerCooldownMs: number;
   reportRetryBaseMs: number;
   reportRetryMaxMs: number;
+  providerHomesRoot?: string;
+  agyBin?: string;
+  codexBin?: string;
+  adapterTimeoutMs?: number;
 };
+
+export type ResolvedAdapterConfig = {
+  providerHomesRoot: string;
+  trialRootDir: string;
+  agyBin: string;
+  codexBin: string;
+  adapterTimeoutMs: number;
+};
+
+const defaultAgyBin = () => join(homedir(), "workspace", "tools", "antigravity-cli", "bin", "agy");
+const defaultCodexBin = () => join(homedir(), "workspace", "tools", "codex", "codex");
+const defaultAdapterTimeoutMs = 300_000;
+
+export function resolveAdapterConfig(config: RunnerConfig): ResolvedAdapterConfig {
+  return {
+    providerHomesRoot: config.providerHomesRoot?.trim() || join(config.stateDir, "provider-homes"),
+    trialRootDir: join(config.tmpDir, "trials"),
+    agyBin: config.agyBin?.trim() || defaultAgyBin(),
+    codexBin: config.codexBin?.trim() || defaultCodexBin(),
+    adapterTimeoutMs:
+      config.adapterTimeoutMs &&
+      Number.isSafeInteger(config.adapterTimeoutMs) &&
+      config.adapterTimeoutMs > 0
+        ? config.adapterTimeoutMs
+        : defaultAdapterTimeoutMs,
+  };
+}
 
 const requiredKeys = [
   "WORKER_URL",
@@ -59,6 +93,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     providerCooldownMs: positiveInteger(env.RUNNER_PROVIDER_COOLDOWN_MS, 30_000),
     reportRetryBaseMs: positiveInteger(env.RUNNER_REPORT_RETRY_BASE_MS, 1_000),
     reportRetryMaxMs: positiveInteger(env.RUNNER_REPORT_RETRY_MAX_MS, 60_000),
+    providerHomesRoot:
+      env.RUNNER_PROVIDER_HOMES_ROOT?.trim() || join(required.RUNNER_STATE_DIR, "provider-homes"),
+    agyBin: env.AGY_BIN?.trim() || defaultAgyBin(),
+    codexBin: env.CODEX_BIN?.trim() || defaultCodexBin(),
+    adapterTimeoutMs: positiveInteger(env.RUNNER_ADAPTER_TIMEOUT_MS, defaultAdapterTimeoutMs),
   };
 }
 
