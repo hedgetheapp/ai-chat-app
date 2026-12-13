@@ -5,12 +5,20 @@ import {
   attachAuthor,
   type CompleteArtifact,
   type DocumentDetail,
+  type DocumentRow,
   type DocumentWithAuthor,
   type LinkedDocumentItem,
   type LinkedTaskItem,
   type TaskDocumentLinkRow,
 } from "../src/documents/types";
+import {
+  buildApproveRevisionWriteBatch,
+  buildCreateAndLinkWriteBatch,
+} from "../src/documents/write-batches";
 import { createApp } from "../src/index";
+import { getJobCommitHandler } from "../src/jobs/registry";
+import { buildCompleteBatch } from "../src/jobs/runner-api";
+import type { JobRow } from "../src/jobs/shared";
 import { AUDIT_EVENT_TYPES } from "../src/observability/audit";
 import { getTaskListVersion } from "../src/tasks/list-versions";
 import type { TaskRow } from "../src/tasks/routes";
@@ -226,6 +234,7 @@ async function completeJobRequest(
     contentMd: string;
     actualModel?: string | null;
     artifact?: CompleteArtifact;
+    rawArtifact?: Record<string, unknown>;
   },
   expectedStatus: number,
 ) {
@@ -246,10 +255,21 @@ async function completeJobRequest(
   };
   if (params.artifact !== undefined) {
     hashInput.artifact = params.artifact;
+  } else if (params.rawArtifact !== undefined) {
+    hashInput.artifact = {
+      title: typeof params.rawArtifact.title === "string" ? params.rawArtifact.title.trim() : "",
+      content_md:
+        typeof params.rawArtifact.content_md === "string" ? params.rawArtifact.content_md : "",
+      doc_status: params.rawArtifact.doc_status ?? "draft",
+      base_document_id: params.rawArtifact.base_document_id ?? null,
+      base_document_revision: params.rawArtifact.base_document_revision ?? null,
+    };
   }
   const payloadHash = await defaultWebCryptoSha256Hex(JSON.stringify(hashInput));
   const payload: Record<string, unknown> = { content_md: params.contentMd };
-  if (params.artifact !== undefined) {
+  if (params.rawArtifact !== undefined) {
+    payload.artifact = params.rawArtifact;
+  } else if (params.artifact !== undefined) {
     payload.artifact = params.artifact;
   }
   return api(
@@ -947,7 +967,7 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
   );
 
   test(
-    "AI 成果物フック: draft/proposal 保存・フォールバック基準版・不正元正本 409・再送重複なし・artifact 無し互換",
+    "AI 成果物フック: draft/proposal 保存・不正元正本 409・再送重複なし・artifact 無し互換",
     async () => {
       const db = harness.appDb;
 
@@ -1117,31 +1137,1077 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
         base_document_id: validBase.document.id,
         base_document_revision: 2,
       });
+    },
+    testTimeout,
+  );
 
-      // 4b. 宣言値なし（null）→ 保存時点の元正本 revision（2）がフォールバック記録される
-      const fallbackJob = await createAndClaimJob("proj-1");
+  test(
+    "S-01 回帰: 起案後に元正本が編集された場合、基準版未指定は 400 拒否・宣言値 5 のまま保存・現行 6 承認は base_revision_mismatch で無変更",
+    async () => {
+      const db = harness.appDb;
+
+      // 元正本を作成し、revision 5 まで編集する
+      const base = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", {
+        operation_id: nextOpId("s01-base"),
+        title: "S-01 元正本",
+        content_md: "rev 1",
+        project_id: "proj-1",
+        doc_status: "canonical",
+      });
+      for (let rev = 1; rev < 5; rev += 1) {
+        await api(`/api/v1/documents/${base.document.id}`, 200, "PATCH", {
+          expected_revision: rev,
+          content_md: `rev ${rev + 1}`,
+        });
+      }
+
+      // revision 5 の状態で改訂案の起案ジョブを開始
+      const job = await createAndClaimJob("proj-1");
+
+      // 起案中に利用者が元正本を revision 6 に編集
+      await api(`/api/v1/documents/${base.document.id}`, 200, "PATCH", {
+        expected_revision: 5,
+        content_md: "rev 6 by user",
+      });
+
+      // (a) base_document_revision 未指定 → 400 で拒否され、ジョブは完了しない・成果物も保存されない
+      const missingRevErr = (await completeJobRequest(
+        {
+          ...job,
+          contentMd: "基準版未指定の改訂案",
+          rawArtifact: {
+            title: "S-01 未指定案",
+            content_md: "stale draft",
+            doc_status: "proposal",
+            base_document_id: base.document.id,
+            base_document_revision: null,
+          },
+        },
+        400,
+      )) as { error: string };
+      expect(missingRevErr.error).toBe("validation_error");
+
+      const jobAfterReject = await db
+        .prepare("SELECT status FROM ai_jobs WHERE id = ?")
+        .bind(job.jobId)
+        .first<{ status: string }>();
+      expect(jobAfterReject?.status).toBe("running");
+
+      const rejectedDoc = await db
+        .prepare("SELECT id FROM documents WHERE title = 'S-01 未指定案'")
+        .first<{ id: string }>();
+      expect(rejectedDoc).toBeNull();
+
+      // (b) 基準版 5 を明示して complete → 5 のまま保存される（現行 6 で上書きされない）
       await completeJobRequest(
         {
-          ...fallbackJob,
-          contentMd: "改訂案を作成しました（フォールバック）",
+          ...job,
+          contentMd: "基準版 5 の改訂案を保存しました",
           artifact: {
-            title: "改訂案（フォールバック）",
-            content_md: "v3-fb",
+            title: "S-01 宣言版5案",
+            content_md: "based on rev 5",
             doc_status: "proposal",
-            base_document_id: validBase.document.id,
+            base_document_id: base.document.id,
+            base_document_revision: 5,
+          },
+        },
+        200,
+      );
+
+      const savedProposal = await db
+        .prepare(
+          "SELECT id, doc_status, revision, base_document_id, base_document_revision FROM documents WHERE title = 'S-01 宣言版5案'",
+        )
+        .first<{
+          id: string;
+          doc_status: string;
+          revision: number;
+          base_document_id: string;
+          base_document_revision: number;
+        }>();
+      expect(savedProposal).not.toBeNull();
+      expect(savedProposal?.base_document_id).toBe(base.document.id);
+      expect(savedProposal?.base_document_revision).toBe(5);
+
+      // (c) 現行 revision 6 を期待値として承認 → 409 base_revision_mismatch、両文書・監査記録とも無変更
+      const approveErr = await api<{
+        error: string;
+        base_document_revision: number;
+        current_base_revision: number;
+      }>(`/api/v1/documents/${savedProposal?.id}/approve-revision`, 409, "POST", {
+        expected_proposal_revision: 1,
+        expected_base_revision: 6,
+        approval_message_id: nextId(),
+      });
+      expect(approveErr.error).toBe("base_revision_mismatch");
+      expect(approveErr.base_document_revision).toBe(5);
+      expect(approveErr.current_base_revision).toBe(6);
+
+      const baseAfter = await db
+        .prepare("SELECT doc_status, revision, content_md FROM documents WHERE id = ?")
+        .bind(base.document.id)
+        .first<{ doc_status: string; revision: number; content_md: string }>();
+      expect(baseAfter).toEqual({
+        doc_status: "canonical",
+        revision: 6,
+        content_md: "rev 6 by user",
+      });
+
+      const proposalAfter = await db
+        .prepare("SELECT doc_status, revision, base_document_revision FROM documents WHERE id = ?")
+        .bind(savedProposal?.id)
+        .first<{ doc_status: string; revision: number; base_document_revision: number }>();
+      expect(proposalAfter).toEqual({
+        doc_status: "proposal",
+        revision: 1,
+        base_document_revision: 5,
+      });
+
+      const auditCount = await db
+        .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE event_type = ? AND target_id = ?")
+        .bind(AUDIT_EVENT_TYPES.documentRevisionApproved, savedProposal?.id)
+        .first<{ cnt: number }>();
+      expect(auditCount?.cnt).toBe(0);
+    },
+    testTimeout,
+  );
+
+  test(
+    "I-01: 成果物の doc_status × base 組み合わせ契約（独立提案・議事録・既定 draft 受理／不正組み合わせ 400 拒否）",
+    async () => {
+      const db = harness.appDb;
+
+      const base = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", {
+        operation_id: nextOpId("i01-base"),
+        title: "I-01 正本",
+        project_id: "proj-1",
+        doc_status: "canonical",
+      });
+
+      // 受理 1: doc_status 省略 → draft として受理
+      const defaultDraftJob = await createAndClaimJob("proj-1");
+      await completeJobRequest(
+        {
+          ...defaultDraftJob,
+          contentMd: "既定 draft 成果物",
+          rawArtifact: {
+            title: "I-01 既定draft",
+            content_md: "body",
+          },
+        },
+        200,
+      );
+      const savedDefault = await db
+        .prepare(
+          "SELECT doc_status, base_document_id, base_document_revision FROM documents WHERE title = 'I-01 既定draft'",
+        )
+        .first<{
+          doc_status: string;
+          base_document_id: string | null;
+          base_document_revision: number | null;
+        }>();
+      expect(savedDefault).toEqual({
+        doc_status: "draft",
+        base_document_id: null,
+        base_document_revision: null,
+      });
+
+      // 受理 2: 独立提案（proposal + base NULL）
+      const independentProposalJob = await createAndClaimJob("proj-1");
+      await completeJobRequest(
+        {
+          ...independentProposalJob,
+          contentMd: "独立提案",
+          artifact: {
+            title: "I-01 独立提案",
+            content_md: "proposal body",
+            doc_status: "proposal",
+            base_document_id: null,
             base_document_revision: null,
           },
         },
         200,
       );
-      const savedFallback = await db
-        .prepare("SELECT base_document_id, base_document_revision FROM documents WHERE title = ?")
-        .bind("改訂案（フォールバック）")
-        .first<{ base_document_id: string; base_document_revision: number }>();
-      expect(savedFallback).toEqual({
-        base_document_id: validBase.document.id,
-        base_document_revision: 2,
+      const savedProposal = await db
+        .prepare(
+          "SELECT doc_status, base_document_id, base_document_revision FROM documents WHERE title = 'I-01 独立提案'",
+        )
+        .first<{
+          doc_status: string;
+          base_document_id: string | null;
+          base_document_revision: number | null;
+        }>();
+      expect(savedProposal).toEqual({
+        doc_status: "proposal",
+        base_document_id: null,
+        base_document_revision: null,
       });
+
+      // 受理 3: 議事録（minutes + base NULL）
+      const minutesJob = await createAndClaimJob("proj-1");
+      await completeJobRequest(
+        {
+          ...minutesJob,
+          contentMd: "議事録",
+          artifact: {
+            title: "I-01 議事録",
+            content_md: "minutes body",
+            doc_status: "minutes",
+            base_document_id: null,
+            base_document_revision: null,
+          },
+        },
+        200,
+      );
+      const savedMinutes = await db
+        .prepare(
+          "SELECT doc_status, base_document_id, base_document_revision FROM documents WHERE title = 'I-01 議事録'",
+        )
+        .first<{
+          doc_status: string;
+          base_document_id: string | null;
+          base_document_revision: number | null;
+        }>();
+      expect(savedMinutes).toEqual({
+        doc_status: "minutes",
+        base_document_id: null,
+        base_document_revision: null,
+      });
+
+      // 拒否ケース（すべて 400 validation_error、ジョブは running のまま）
+      const rejectJob = await createAndClaimJob("proj-1");
+      const invalidCases: Array<{ label: string; rawArtifact: Record<string, unknown> }> = [
+        {
+          label: "draft + base_document_id",
+          rawArtifact: {
+            title: "I-01 不正1",
+            content_md: "body",
+            doc_status: "draft",
+            base_document_id: base.document.id,
+            base_document_revision: 1,
+          },
+        },
+        {
+          label: "minutes + base_document_id",
+          rawArtifact: {
+            title: "I-01 不正2",
+            content_md: "body",
+            doc_status: "minutes",
+            base_document_id: base.document.id,
+            base_document_revision: 1,
+          },
+        },
+        {
+          label: "base NULL + revision のみ",
+          rawArtifact: {
+            title: "I-01 不正3",
+            content_md: "body",
+            doc_status: "draft",
+            base_document_id: null,
+            base_document_revision: 1,
+          },
+        },
+        {
+          label: "proposal + base あり + revision なし",
+          rawArtifact: {
+            title: "I-01 不正4",
+            content_md: "body",
+            doc_status: "proposal",
+            base_document_id: base.document.id,
+            base_document_revision: null,
+          },
+        },
+      ];
+
+      for (const tc of invalidCases) {
+        const res = (await completeJobRequest(
+          {
+            ...rejectJob,
+            contentMd: tc.label,
+            rawArtifact: tc.rawArtifact,
+          },
+          400,
+        )) as { error: string };
+        expect(res.error, tc.label).toBe("validation_error");
+      }
+
+      const rejectJobStatus = await db
+        .prepare("SELECT status FROM ai_jobs WHERE id = ?")
+        .bind(rejectJob.jobId)
+        .first<{ status: string }>();
+      expect(rejectJobStatus?.status).toBe("running");
+    },
+    testTimeout,
+  );
+
+  test(
+    "S-02 決定的競合: create-and-link の4競合ケースで副作用ゼロ・DB 読み戻し検証",
+    async () => {
+      const db = harness.appDb;
+
+      const createTask = async (title: string, scheduledDate: string): Promise<TaskRow> => {
+        const res = await api<{ task: TaskRow }>("/api/v1/tasks", 201, "POST", {
+          operation_id: nextOpId("s02-task"),
+          title,
+          project_id: "proj-1",
+          scheduled_date: scheduledDate,
+        });
+        return res.task;
+      };
+
+      const readTaskRev = async (taskId: string) =>
+        (
+          await db
+            .prepare("SELECT revision FROM tasks WHERE id = ?")
+            .bind(taskId)
+            .first<{ revision: number }>()
+        )?.revision;
+
+      const readLinksForDoc = async (docId: string) =>
+        (
+          await db
+            .prepare(
+              "SELECT task_id, document_id FROM task_document_links WHERE document_id = ? ORDER BY task_id",
+            )
+            .bind(docId)
+            .all<{ task_id: string; document_id: string }>()
+        ).results ?? [];
+
+      // --- ケース 1: 同一 ID・異なるタスク・同一内容 ---
+      {
+        const dateA = "2026-12-21";
+        const dateB = "2026-12-22";
+        const taskA = await createTask("S02-1A", dateA);
+        const taskB = await createTask("S02-1B", dateB);
+        const sharedDocId = nextId();
+        const verBBefore = await getTaskListVersion(db, "user", dateB);
+
+        // タスク B の事前スナップショットでバッチを構築
+        const staleBatchB = buildCreateAndLinkWriteBatch(db, {
+          taskId: taskB.id,
+          documentId: sharedDocId,
+          projectId: taskB.project_id,
+          docKind: "project_note",
+          title: "共通タイトル",
+          contentMd: "共通本文",
+          expectedRevision: taskB.revision,
+          scheduledDate: dateB,
+          ownerType: "user",
+          nowIso: new Date(tick()).toISOString(),
+        });
+
+        // 先行してタスク A が同 ID・同内容で作成＋紐づけを確定
+        await api(`/api/v1/tasks/${taskA.id}/document-links/create-and-link`, 201, "POST", {
+          document_id: sharedDocId,
+          title: "共通タイトル",
+          content_md: "共通本文",
+          expected_revision: taskA.revision,
+        });
+
+        // 古いバッチ B を実行 → 主キー競合でバッチ全体がロールバックされる
+        await expect(db.batch(staleBatchB.statements)).rejects.toThrow(
+          /UNIQUE constraint failed|SQLITE_CONSTRAINT/i,
+        );
+
+        // HTTP 応答（B6 §7 規則：内容一致・リンク無し → 409 document_link_missing）
+        const httpErr = await api<{ error: string }>(
+          `/api/v1/tasks/${taskB.id}/document-links/create-and-link`,
+          409,
+          "POST",
+          {
+            document_id: sharedDocId,
+            title: "共通タイトル",
+            content_md: "共通本文",
+            expected_revision: taskB.revision,
+          },
+        );
+        expect(httpErr.error).toBe("document_link_missing");
+
+        // DB 読み戻し検証：文書は 1 行、リンクは A のみ、B の revision と一覧版は不変
+        const docRow = await db
+          .prepare("SELECT id, title, content_md, revision FROM documents WHERE id = ?")
+          .bind(sharedDocId)
+          .first<{ id: string; title: string; content_md: string; revision: number }>();
+        expect(docRow).toEqual({
+          id: sharedDocId,
+          title: "共通タイトル",
+          content_md: "共通本文",
+          revision: 1,
+        });
+        expect(await readLinksForDoc(sharedDocId)).toEqual([
+          { task_id: taskA.id, document_id: sharedDocId },
+        ]);
+        expect(await readTaskRev(taskA.id)).toBe(taskA.revision + 1);
+        expect(await readTaskRev(taskB.id)).toBe(taskB.revision);
+        expect(await getTaskListVersion(db, "user", dateB)).toBe(verBBefore);
+      }
+
+      // --- ケース 2: 同一 ID・異なるタスク・異内容 ---
+      {
+        const dateA = "2026-12-23";
+        const dateB = "2026-12-24";
+        const taskA = await createTask("S02-2A", dateA);
+        const taskB = await createTask("S02-2B", dateB);
+        const sharedDocId = nextId();
+        const verBBefore = await getTaskListVersion(db, "user", dateB);
+
+        const staleBatchB = buildCreateAndLinkWriteBatch(db, {
+          taskId: taskB.id,
+          documentId: sharedDocId,
+          projectId: taskB.project_id,
+          docKind: "project_note",
+          title: "Bのタイトル",
+          contentMd: "Bの本文",
+          expectedRevision: taskB.revision,
+          scheduledDate: dateB,
+          ownerType: "user",
+          nowIso: new Date(tick()).toISOString(),
+        });
+
+        await api(`/api/v1/tasks/${taskA.id}/document-links/create-and-link`, 201, "POST", {
+          document_id: sharedDocId,
+          title: "Aのタイトル",
+          content_md: "Aの本文",
+          expected_revision: taskA.revision,
+        });
+
+        await expect(db.batch(staleBatchB.statements)).rejects.toThrow(
+          /UNIQUE constraint failed|SQLITE_CONSTRAINT/i,
+        );
+
+        const httpErr = await api<{ error: string }>(
+          `/api/v1/tasks/${taskB.id}/document-links/create-and-link`,
+          409,
+          "POST",
+          {
+            document_id: sharedDocId,
+            title: "Bのタイトル",
+            content_md: "Bの本文",
+            expected_revision: taskB.revision,
+          },
+        );
+        expect(httpErr.error).toBe("document_content_mismatch");
+
+        const docRow = await db
+          .prepare("SELECT title, content_md, revision FROM documents WHERE id = ?")
+          .bind(sharedDocId)
+          .first<{ title: string; content_md: string; revision: number }>();
+        expect(docRow).toEqual({ title: "Aのタイトル", content_md: "Aの本文", revision: 1 });
+        expect(await readLinksForDoc(sharedDocId)).toEqual([
+          { task_id: taskA.id, document_id: sharedDocId },
+        ]);
+        expect(await readTaskRev(taskA.id)).toBe(taskA.revision + 1);
+        expect(await readTaskRev(taskB.id)).toBe(taskB.revision);
+        expect(await getTaskListVersion(db, "user", dateB)).toBe(verBBefore);
+      }
+
+      // --- ケース 3: 通常の POST /documents との同一 ID 競合 ---
+      {
+        const dateT = "2026-12-25";
+        const taskT = await createTask("S02-3T", dateT);
+        const sharedDocId = nextId();
+        const verBefore = await getTaskListVersion(db, "user", dateT);
+
+        const staleBatch = buildCreateAndLinkWriteBatch(db, {
+          taskId: taskT.id,
+          documentId: sharedDocId,
+          projectId: taskT.project_id,
+          docKind: "project_note",
+          title: "通常作成と同名",
+          contentMd: "通常作成と同本文",
+          expectedRevision: taskT.revision,
+          scheduledDate: dateT,
+          ownerType: "user",
+          nowIso: new Date(tick()).toISOString(),
+        });
+
+        await api("/api/v1/documents", 201, "POST", {
+          operation_id: nextOpId("s02-plain-doc"),
+          id: sharedDocId,
+          title: "通常作成と同名",
+          content_md: "通常作成と同本文",
+          project_id: "proj-1",
+          doc_status: "draft",
+        });
+
+        await expect(db.batch(staleBatch.statements)).rejects.toThrow(
+          /UNIQUE constraint failed|SQLITE_CONSTRAINT/i,
+        );
+
+        const httpErr = await api<{ error: string }>(
+          `/api/v1/tasks/${taskT.id}/document-links/create-and-link`,
+          409,
+          "POST",
+          {
+            document_id: sharedDocId,
+            title: "通常作成と同名",
+            content_md: "通常作成と同本文",
+            expected_revision: taskT.revision,
+          },
+        );
+        expect(httpErr.error).toBe("document_link_missing");
+
+        expect(await readLinksForDoc(sharedDocId)).toEqual([]);
+        expect(await readTaskRev(taskT.id)).toBe(taskT.revision);
+        expect(await getTaskListVersion(db, "user", dateT)).toBe(verBefore);
+      }
+
+      // --- ケース 4: 同一タスク・同一 ID の同時再送（成功扱いで重複なし） ---
+      {
+        const dateS = "2026-12-26";
+        const taskS = await createTask("S02-4S", dateS);
+        const sharedDocId = nextId();
+        const verBefore = await getTaskListVersion(db, "user", dateS);
+
+        // 2本目の同時リクエストが事前スナップショット（revision=1）でバッチを構築
+        const concurrentBatch = buildCreateAndLinkWriteBatch(db, {
+          taskId: taskS.id,
+          documentId: sharedDocId,
+          projectId: taskS.project_id,
+          docKind: "project_note",
+          title: "同時再送ノート",
+          contentMd: "同時再送本文",
+          expectedRevision: taskS.revision,
+          scheduledDate: dateS,
+          ownerType: "user",
+          nowIso: new Date(tick()).toISOString(),
+        });
+
+        // 1本目が先に確定（task revision: 1 -> 2, list_version: +1）
+        const firstRes = await api<{
+          document: DocumentWithAuthor;
+          task: TaskRow;
+          link: TaskDocumentLinkRow;
+          list_version: number;
+        }>(`/api/v1/tasks/${taskS.id}/document-links/create-and-link`, 201, "POST", {
+          document_id: sharedDocId,
+          title: "同時再送ノート",
+          content_md: "同時再送本文",
+          expected_revision: taskS.revision,
+        });
+        expect(firstRes.list_version).toBe(verBefore + 1);
+
+        // 2本目の旧バッチを実行 → タスク revision 不一致で全 statement が changes 0（副作用なし）
+        const staleResults = await db.batch(concurrentBatch.statements);
+        for (const r of staleResults) {
+          expect(r.meta.changes).toBe(0);
+        }
+
+        // HTTP 再送は 200 で既存結果を返し、重複や追加更新なし
+        const retryRes = await api<{
+          document: DocumentWithAuthor;
+          task: TaskRow;
+          link: TaskDocumentLinkRow;
+          list_version: number;
+        }>(`/api/v1/tasks/${taskS.id}/document-links/create-and-link`, 200, "POST", {
+          document_id: sharedDocId,
+          title: "同時再送ノート",
+          content_md: "同時再送本文",
+          expected_revision: taskS.revision,
+        });
+        expect(retryRes.document.id).toBe(sharedDocId);
+        expect(retryRes.task.revision).toBe(taskS.revision + 1);
+        expect(retryRes.list_version).toBe(verBefore + 1);
+
+        expect(await readLinksForDoc(sharedDocId)).toEqual([
+          { task_id: taskS.id, document_id: sharedDocId },
+        ]);
+        expect(await readTaskRev(taskS.id)).toBe(taskS.revision + 1);
+        expect(await getTaskListVersion(db, "user", dateS)).toBe(verBefore + 1);
+      }
+    },
+    testTimeout,
+  );
+
+  test(
+    "M-01 & M-03: 後継手動アーカイブ時の直接後継解決・未承認案の誤認防止・POST /documents 固定 ID 競合リプレイ",
+    async () => {
+      const db = harness.appDb;
+
+      // M-01: A -> B（承認）-> B を手動アーカイブ
+      const docA = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", {
+        operation_id: nextOpId("m01-a"),
+        title: "M01 A",
+        content_md: "A",
+        project_id: "proj-1",
+        doc_status: "canonical",
+      });
+
+      // 未承認の改訂案 P を作成して手動アーカイブしても、A の後継と誤認されない
+      const unapprovedPId = nextId();
+      const ts1 = new Date(tick()).toISOString();
+      await db
+        .prepare(
+          `INSERT INTO documents (
+             id, project_id, doc_kind, title, content_md,
+             author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
+             doc_status, base_document_id, base_document_revision,
+             is_pinned_context, revision, created_at, updated_at
+           )
+           VALUES (?, 'proj-1', 'ai_artifact', 'M01 未承認P', 'P',
+                   'ai_member', 'member-1', 'gpt-5-codex', 'medium',
+                   'proposal', ?, 1, 0, 1, ?, ?)`,
+        )
+        .bind(unapprovedPId, docA.document.id, ts1, ts1)
+        .run();
+      await api(`/api/v1/documents/${unapprovedPId}/archive`, 200, "POST", {
+        expected_revision: 1,
+      });
+
+      const aBeforeApproval = await api<{ document: DocumentDetail }>(
+        `/api/v1/documents/${docA.document.id}`,
+        200,
+      );
+      expect(aBeforeApproval.document.successor_document_id).toBeNull();
+      expect(aBeforeApproval.document.latest_canonical_document_id).toBeNull();
+
+      // 正式な改訂案 B を作成して承認
+      const docBId = nextId();
+      const ts2 = new Date(tick()).toISOString();
+      await db
+        .prepare(
+          `INSERT INTO documents (
+             id, project_id, doc_kind, title, content_md,
+             author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
+             doc_status, base_document_id, base_document_revision,
+             is_pinned_context, revision, created_at, updated_at
+           )
+           VALUES (?, 'proj-1', 'ai_artifact', 'M01 B', 'B',
+                   'ai_member', 'member-1', 'gpt-5-codex', 'medium',
+                   'proposal', ?, 1, 0, 1, ?, ?)`,
+        )
+        .bind(docBId, docA.document.id, ts2, ts2)
+        .run();
+
+      await api(`/api/v1/documents/${docBId}/approve-revision`, 200, "POST", {
+        expected_proposal_revision: 1,
+        expected_base_revision: 1,
+        approval_message_id: nextId(),
+      });
+
+      // B を後継なしで手動アーカイブ
+      await api(`/api/v1/documents/${docBId}/archive`, 200, "POST", {
+        expected_revision: 2,
+      });
+
+      // A の詳細では直接の後継 B が維持され、latest_canonical は null になる
+      const aAfterBArchived = await api<{ document: DocumentDetail }>(
+        `/api/v1/documents/${docA.document.id}`,
+        200,
+      );
+      expect(aAfterBArchived.document.successor_document_id).toBe(docBId);
+      expect(aAfterBArchived.document.latest_canonical_document_id).toBeNull();
+
+      // M-03: POST /documents 固定 ID 競合時、同一 operation_id + fingerprint はリプレイ、別 operation_id は 409
+      const fixedId = nextId();
+      const opId = nextOpId("m03-fixed");
+      const firstCreate = await api<{ document: DocumentWithAuthor }>(
+        "/api/v1/documents",
+        201,
+        "POST",
+        {
+          operation_id: opId,
+          id: fixedId,
+          title: "M03 固定ID文書",
+          content_md: "body",
+          project_id: "proj-1",
+          doc_status: "draft",
+        },
+      );
+      const replayCreate = await api<{ document: DocumentWithAuthor }>(
+        "/api/v1/documents",
+        200,
+        "POST",
+        {
+          operation_id: opId,
+          id: fixedId,
+          title: "M03 固定ID文書",
+          content_md: "body",
+          project_id: "proj-1",
+          doc_status: "draft",
+        },
+      );
+      expect(replayCreate.document.id).toBe(firstCreate.document.id);
+
+      const conflictCreate = await api<{ error: string }>("/api/v1/documents", 409, "POST", {
+        operation_id: nextOpId("m03-other-op"),
+        id: fixedId,
+        title: "M03 固定ID文書",
+        content_md: "body",
+        project_id: "proj-1",
+        doc_status: "draft",
+      });
+      expect(conflictCreate.error).toBe("document_id_conflict");
+    },
+    testTimeout,
+  );
+
+  test(
+    "Q-02(a)(b): 承認バッチの決定的競合（全 changes 0・監査なし）および監査 INSERT 故障注入時の全体ロールバック",
+    async () => {
+      const db = harness.appDb;
+
+      // (a) 決定的競合テスト：古いスナップショットで構築した承認バッチを競合コミット後に実行
+      {
+        const base = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", {
+          operation_id: nextOpId("q02a-base"),
+          title: "Q02a 元正本",
+          content_md: "v1",
+          project_id: "proj-1",
+          doc_status: "canonical",
+        });
+        const proposalId = nextId();
+        const ts = new Date(tick()).toISOString();
+        await db
+          .prepare(
+            `INSERT INTO documents (
+               id, project_id, doc_kind, title, content_md,
+               author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
+               doc_status, base_document_id, base_document_revision,
+               is_pinned_context, revision, created_at, updated_at
+             )
+             VALUES (?, 'proj-1', 'ai_artifact', 'Q02a 改訂案', 'v2',
+                     'ai_member', 'member-1', 'gpt-5-codex', 'medium',
+                     'proposal', ?, 1, 0, 1, ?, ?)`,
+          )
+          .bind(proposalId, base.document.id, ts, ts)
+          .run();
+
+        // 元正本 rev=1, 改訂案 rev=1 のスナップショットで承認バッチを構築
+        const staleBatch = buildApproveRevisionWriteBatch(db, {
+          appUserId: "owner",
+          proposalId,
+          baseId: base.document.id,
+          projectId: "proj-1",
+          baseDocumentRevision: 1,
+          expectedProposalRevision: 1,
+          expectedBaseRevision: 1,
+          inheritPinnedContext: true,
+          approvalMessageId: nextId(),
+          nowIso: new Date(tick()).toISOString(),
+        });
+
+        // 承認バッチ実行前に元正本が編集されて rev=2 に進む
+        await api(`/api/v1/documents/${base.document.id}`, 200, "PATCH", {
+          expected_revision: 1,
+          content_md: "v1-edited",
+        });
+
+        // 旧スナップショットの承認バッチを実行 → 全 statement が changes 0
+        const results = await db.batch(staleBatch.statements);
+        for (const r of results) {
+          expect(r.meta.changes).toBe(0);
+        }
+
+        // 監査記録なし・両文書不変
+        const auditRow = await db
+          .prepare("SELECT id FROM audit_logs WHERE event_type = ? AND target_id = ?")
+          .bind(AUDIT_EVENT_TYPES.documentRevisionApproved, proposalId)
+          .first<{ id: string }>();
+        expect(auditRow).toBeNull();
+
+        const baseAfter = await db
+          .prepare("SELECT doc_status, revision, content_md FROM documents WHERE id = ?")
+          .bind(base.document.id)
+          .first<{ doc_status: string; revision: number; content_md: string }>();
+        expect(baseAfter).toEqual({
+          doc_status: "canonical",
+          revision: 2,
+          content_md: "v1-edited",
+        });
+
+        const proposalAfter = await db
+          .prepare("SELECT doc_status, revision FROM documents WHERE id = ?")
+          .bind(proposalId)
+          .first<{ doc_status: string; revision: number }>();
+        expect(proposalAfter).toEqual({ doc_status: "proposal", revision: 1 });
+      }
+
+      // (b) 故障注入テスト：audit_logs への INSERT を失敗させるトリガーで全体ロールバックを検証
+      {
+        const base = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", {
+          operation_id: nextOpId("q02b-base"),
+          title: "Q02b 元正本",
+          content_md: "v1",
+          project_id: "proj-1",
+          doc_status: "canonical",
+        });
+        await api(`/api/v1/documents/${base.document.id}/pinned`, 200, "POST", {
+          is_pinned_context: true,
+          expected_revision: 1,
+        });
+
+        const proposalId = nextId();
+        const ts = new Date(tick()).toISOString();
+        await db
+          .prepare(
+            `INSERT INTO documents (
+               id, project_id, doc_kind, title, content_md,
+               author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
+               doc_status, base_document_id, base_document_revision,
+               is_pinned_context, revision, created_at, updated_at
+             )
+             VALUES (?, 'proj-1', 'ai_artifact', 'Q02b 改訂案', 'v2',
+                     'ai_member', 'member-1', 'gpt-5-codex', 'medium',
+                     'proposal', ?, 2, 0, 1, ?, ?)`,
+          )
+          .bind(proposalId, base.document.id, ts, ts)
+          .run();
+
+        await db
+          .prepare(
+            `CREATE TRIGGER test_fail_audit_insert
+             BEFORE INSERT ON audit_logs
+             WHEN NEW.event_type = '${AUDIT_EVENT_TYPES.documentRevisionApproved}'
+             BEGIN
+               SELECT RAISE(ABORT, 'injected_audit_failure');
+             END`,
+          )
+          .run();
+
+        try {
+          const batch = buildApproveRevisionWriteBatch(db, {
+            appUserId: "owner",
+            proposalId,
+            baseId: base.document.id,
+            projectId: "proj-1",
+            baseDocumentRevision: 2,
+            expectedProposalRevision: 1,
+            expectedBaseRevision: 2,
+            inheritPinnedContext: true,
+            approvalMessageId: nextId(),
+            nowIso: new Date(tick()).toISOString(),
+          });
+
+          await expect(db.batch(batch.statements)).rejects.toThrow(/injected_audit_failure/i);
+        } finally {
+          await db.prepare("DROP TRIGGER IF EXISTS test_fail_audit_insert").run();
+        }
+
+        // 両文書とも不変、監査記録 0 件
+        const baseAfter = await db
+          .prepare("SELECT doc_status, revision, is_pinned_context FROM documents WHERE id = ?")
+          .bind(base.document.id)
+          .first<{ doc_status: string; revision: number; is_pinned_context: number }>();
+        expect(baseAfter).toEqual({
+          doc_status: "canonical",
+          revision: 2,
+          is_pinned_context: 1,
+        });
+
+        const proposalAfter = await db
+          .prepare("SELECT doc_status, revision, is_pinned_context FROM documents WHERE id = ?")
+          .bind(proposalId)
+          .first<{ doc_status: string; revision: number; is_pinned_context: number }>();
+        expect(proposalAfter).toEqual({
+          doc_status: "proposal",
+          revision: 1,
+          is_pinned_context: 0,
+        });
+
+        const auditCount = await db
+          .prepare("SELECT COUNT(*) AS cnt FROM audit_logs WHERE event_type = ? AND target_id = ?")
+          .bind(AUDIT_EVENT_TYPES.documentRevisionApproved, proposalId)
+          .first<{ cnt: number }>();
+        expect(auditCount?.cnt).toBe(0);
+      }
+    },
+    testTimeout,
+  );
+
+  test(
+    "Q-04: 同一元正本への2改訂案の連続承認拒否／complete 事前検証後の元正本無効化で全体不変",
+    async () => {
+      const db = harness.appDb;
+
+      // (a) 同じ元正本に対する2つの改訂案（P1, P2）の連続承認は2件目で拒否
+      {
+        const base = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", {
+          operation_id: nextOpId("q04a-base"),
+          title: "Q04a 元正本",
+          content_md: "v1",
+          project_id: "proj-1",
+          doc_status: "canonical",
+        });
+
+        const p1Id = nextId();
+        const p2Id = nextId();
+        const ts = new Date(tick()).toISOString();
+        for (const [id, title] of [
+          [p1Id, "Q04a 改訂案1"],
+          [p2Id, "Q04a 改訂案2"],
+        ] as const) {
+          await db
+            .prepare(
+              `INSERT INTO documents (
+                 id, project_id, doc_kind, title, content_md,
+                 author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
+                 doc_status, base_document_id, base_document_revision,
+                 is_pinned_context, revision, created_at, updated_at
+               )
+               VALUES (?, 'proj-1', 'ai_artifact', ?, 'revised',
+                       'ai_member', 'member-1', 'gpt-5-codex', 'medium',
+                       'proposal', ?, 1, 0, 1, ?, ?)`,
+            )
+            .bind(id, title, base.document.id, ts, ts)
+            .run();
+        }
+
+        // 1件目 P1 の承認は成功
+        await api(`/api/v1/documents/${p1Id}/approve-revision`, 200, "POST", {
+          expected_proposal_revision: 1,
+          expected_base_revision: 1,
+          approval_message_id: nextId(),
+        });
+
+        // 2件目 P2 の承認は元正本が archived 済みのため 409 base_not_canonical で拒否
+        const err2 = await api<{ error: string }>(
+          `/api/v1/documents/${p2Id}/approve-revision`,
+          409,
+          "POST",
+          {
+            expected_proposal_revision: 1,
+            expected_base_revision: 1,
+            approval_message_id: nextId(),
+          },
+        );
+        expect(err2.error).toBe("base_not_canonical");
+
+        // DB 検証：P1 は canonical、P2 は proposal のまま、元正本は archived、監査は P1 の 1 件のみ
+        const rows = await db
+          .prepare("SELECT id, doc_status, revision FROM documents WHERE id IN (?, ?, ?)")
+          .bind(base.document.id, p1Id, p2Id)
+          .all<Pick<DocumentRow, "id" | "doc_status" | "revision">>();
+        const byId = new Map(rows.results.map((r) => [r.id, r]));
+        expect(byId.get(base.document.id)).toEqual({
+          id: base.document.id,
+          doc_status: "archived",
+          revision: 2,
+        });
+        expect(byId.get(p1Id)).toEqual({ id: p1Id, doc_status: "canonical", revision: 2 });
+        expect(byId.get(p2Id)).toEqual({ id: p2Id, doc_status: "proposal", revision: 1 });
+
+        const audits = await db
+          .prepare(
+            "SELECT target_id FROM audit_logs WHERE event_type = ? AND json_extract(summary_json, '$.base_document_id') = ?",
+          )
+          .bind(AUDIT_EVENT_TYPES.documentRevisionApproved, base.document.id)
+          .all<{ target_id: string }>();
+        expect(audits.results).toEqual([{ target_id: p1Id }]);
+      }
+
+      // (b) complete の事前検証後に元正本が無効化された場合、返信・セッション・ジョブ・成果物がすべて不変
+      {
+        const base = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", {
+          operation_id: nextOpId("q04b-base"),
+          title: "Q04b 元正本",
+          content_md: "v1",
+          project_id: "proj-1",
+          doc_status: "canonical",
+        });
+
+        const claimed = await createAndClaimJob("proj-1");
+        const jobRow = await db
+          .prepare("SELECT * FROM ai_jobs WHERE id = ?")
+          .bind(claimed.jobId)
+          .first<JobRow>();
+        if (!jobRow) {
+          throw new Error("Missing claimed jobRow");
+        }
+
+        const handler = getJobCommitHandler(jobRow.job_type);
+        if (!handler) {
+          throw new Error("Missing job commit handler");
+        }
+
+        const msgCountBefore = (
+          await db
+            .prepare("SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ?")
+            .bind(jobRow.conversation_id)
+            .first<{ cnt: number }>()
+        )?.cnt;
+        const sessionCountBefore = (
+          await db
+            .prepare("SELECT COUNT(*) AS cnt FROM ai_execution_sessions WHERE conversation_id = ?")
+            .bind(jobRow.conversation_id)
+            .first<{ cnt: number }>()
+        )?.cnt;
+
+        const nowIso = new Date(tick()).toISOString();
+        const artifact: CompleteArtifact = {
+          title: "Q04b 競合改訂案",
+          content_md: "revised",
+          doc_status: "proposal",
+          base_document_id: base.document.id,
+          base_document_revision: 1,
+        };
+        const statements = buildCompleteBatch(
+          db,
+          jobRow,
+          {
+            ownership: { leaseToken: claimed.leaseToken, generation: claimed.generation },
+            resultId: `${claimed.jobId}:${claimed.generation}`,
+            payloadHash: "dummy-hash",
+            content: "改訂案を作成しました",
+            outcome: {
+              mode: "server_managed_aux",
+              provider_session_id: "sess-q04b",
+              discard_session_id: null,
+              actual_model: "gpt-5-codex",
+              actual_effort: "medium",
+              observed_model: null,
+              usage: { input_tokens: 1, output_tokens: 1, thinking_tokens: 0, total_tokens: 2 },
+            },
+            runtimeEnvId: null,
+            artifact,
+          },
+          {
+            provider: { provider_key: "codex_exec", supports_server_session: 1 },
+            handler,
+            messageId: nextId(),
+            newSessionId: nextId(),
+            fingerprint: "fp-q04b",
+            nowIso,
+          },
+        );
+
+        // 事前検証通過後、バッチ実行前に元正本がアーカイブされて無効化される
+        await api(`/api/v1/documents/${base.document.id}/archive`, 200, "POST", {
+          expected_revision: 1,
+        });
+
+        // バッチ実行 → 全 statement の changes が 0
+        const results = await db.batch(statements);
+        for (const r of results) {
+          expect(r.meta.changes).toBe(0);
+        }
+
+        // 返信メッセージ・セッション・ジョブ・成果物すべて不変
+        const msgCountAfter = (
+          await db
+            .prepare("SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ?")
+            .bind(jobRow.conversation_id)
+            .first<{ cnt: number }>()
+        )?.cnt;
+        const sessionCountAfter = (
+          await db
+            .prepare("SELECT COUNT(*) AS cnt FROM ai_execution_sessions WHERE conversation_id = ?")
+            .bind(jobRow.conversation_id)
+            .first<{ cnt: number }>()
+        )?.cnt;
+        const jobAfter = await db
+          .prepare("SELECT status, result_message_id FROM ai_jobs WHERE id = ?")
+          .bind(claimed.jobId)
+          .first<{ status: string; result_message_id: string | null }>();
+        const artifactAfter = await db
+          .prepare("SELECT id FROM documents WHERE title = 'Q04b 競合改訂案'")
+          .first<{ id: string }>();
+
+        expect(msgCountAfter).toBe(msgCountBefore);
+        expect(sessionCountAfter).toBe(sessionCountBefore);
+        expect(jobAfter).toEqual({ status: "running", result_message_id: null });
+        expect(artifactAfter).toBeNull();
+      }
     },
     testTimeout,
   );

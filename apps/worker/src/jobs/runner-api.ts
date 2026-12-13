@@ -170,11 +170,15 @@ function readCompleteArtifact(raw: unknown): CompleteArtifact | null {
     return invalid("payload.artifact.content_md", "expected_string");
   }
   const rawStatus = input.doc_status;
-  if (
-    typeof rawStatus !== "string" ||
-    !(COMPLETE_ARTIFACT_DOC_STATUSES as readonly string[]).includes(rawStatus)
-  ) {
-    return invalid("payload.artifact.doc_status", "invalid_doc_status");
+  let docStatus: CompleteArtifactDocStatus = "draft";
+  if (rawStatus !== undefined) {
+    if (
+      typeof rawStatus !== "string" ||
+      !(COMPLETE_ARTIFACT_DOC_STATUSES as readonly string[]).includes(rawStatus)
+    ) {
+      return invalid("payload.artifact.doc_status", "invalid_doc_status");
+    }
+    docStatus = rawStatus as CompleteArtifactDocStatus;
   }
 
   const rawBaseId = input.base_document_id;
@@ -198,10 +202,23 @@ function readCompleteArtifact(raw: unknown): CompleteArtifact | null {
     baseDocumentRevision = rawBaseRev;
   }
 
+  if (baseDocumentId === null && baseDocumentRevision !== null) {
+    return invalid(
+      "payload.artifact.base_document_revision",
+      "base_document_revision_requires_base_document_id",
+    );
+  }
+  if (docStatus !== "proposal" && baseDocumentId !== null) {
+    return invalid("payload.artifact.base_document_id", "base_document_id_requires_proposal");
+  }
+  if (docStatus === "proposal" && baseDocumentId !== null && baseDocumentRevision === null) {
+    return invalid("payload.artifact.base_document_revision", "base_document_revision_required");
+  }
+
   return {
     title: rawTitle.trim(),
     content_md: rawContent,
-    doc_status: rawStatus as CompleteArtifactDocStatus,
+    doc_status: docStatus,
     base_document_id: baseDocumentId,
     base_document_revision: baseDocumentRevision,
   };

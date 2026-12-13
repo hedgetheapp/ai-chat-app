@@ -9,7 +9,7 @@ import {
 import type { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../env";
-import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
+import { AUDIT_EVENT_TYPES } from "../observability/audit";
 import {
   incrementTaskListVersionStatement,
   type SqlGuard,
@@ -27,6 +27,7 @@ import {
   type LinkedTaskItem,
   type TaskDocumentLinkRow,
 } from "./types";
+import { buildApproveRevisionWriteBatch, buildCreateAndLinkWriteBatch } from "./write-batches";
 
 export type DocumentRouteOptions = {
   now?: () => number;
@@ -47,6 +48,7 @@ const USER_CREATABLE_KINDS = new Set<DocumentKind>([
   "project_primary",
 ]);
 const USER_CREATABLE_STATUSES = new Set<DocumentStatus>(["draft", "canonical"]);
+// Phase 1 API 契約：後継連鎖の探索深さ上限は 64 世代までとする（循環・過大探索の防御）。
 const MAX_SUCCESSOR_DEPTH = 64;
 
 const SELECT_DOCUMENT_WITH_AUTHOR = `
@@ -242,11 +244,49 @@ type ChildSuccessorRow = {
   doc_status: DocumentStatus;
 };
 
+async function findDirectApprovedSuccessor(
+  db: D1Database,
+  documentId: string,
+): Promise<ChildSuccessorRow | null> {
+  const directCanonical = await db
+    .prepare(
+      `SELECT id, doc_status FROM documents
+       WHERE base_document_id = ? AND doc_status = 'canonical'
+       ORDER BY updated_at DESC, id ASC
+       LIMIT 1`,
+    )
+    .bind(documentId)
+    .first<ChildSuccessorRow>();
+
+  if (directCanonical) {
+    return directCanonical;
+  }
+
+  // canonical が無い場合は承認監査記録（document.revision_approved）から直接の後継を特定する。
+  // これにより手動アーカイブされた承認済み後継を拾いつつ、未承認の改訂案を誤認しない。
+  const approvedSuccessor = await db
+    .prepare(
+      `SELECT d.id, d.doc_status
+       FROM audit_logs a
+       JOIN documents d ON d.id = a.target_id
+       WHERE a.event_type = ?
+         AND a.target_type = 'document'
+         AND json_extract(a.summary_json, '$.base_document_id') = ?
+         AND d.base_document_id = ?
+       ORDER BY a.created_at DESC, a.id ASC
+       LIMIT 1`,
+    )
+    .bind(AUDIT_EVENT_TYPES.documentRevisionApproved, documentId, documentId)
+    .first<ChildSuccessorRow>();
+
+  return approvedSuccessor ?? null;
+}
+
 /**
- * 対象文書を元にする後継正本を解決する。
- * 直接の後継が現正本なら両方同じ ID を返す。
- * 直接の後継がさらに別正本へ差し替えられてアーカイブ済みなら、
- * 連鎖を辿って末端の現正本を見つけ、直接の後継 ID と末端の現正本 ID の両方を返す。
+ * 対象文書を承認で置き換えた後継を解決する。
+ * - successor_document_id: 承認によってこの文書を置き換えた直接の後継 ID（現在状態によらず返す）。
+ * - latest_canonical_document_id: 後継連鎖を辿った末端が現在 canonical の場合のみその ID、そうでなければ null。
+ * 探索深さは Phase 1 契約として MAX_SUCCESSOR_DEPTH (64) を上限とする。
  */
 async function resolveSuccessors(
   db: D1Database,
@@ -255,75 +295,42 @@ async function resolveSuccessors(
   successor_document_id: string | null;
   latest_canonical_document_id: string | null;
 }> {
-  const directCanonical = await db
-    .prepare(
-      `SELECT id FROM documents
-       WHERE base_document_id = ? AND doc_status = 'canonical'
-       ORDER BY updated_at DESC, id ASC
-       LIMIT 1`,
-    )
-    .bind(documentId)
-    .first<{ id: string }>();
-
-  if (directCanonical) {
+  const visited = new Set<string>([documentId]);
+  const firstHop = await findDirectApprovedSuccessor(db, documentId);
+  if (!firstHop || visited.has(firstHop.id)) {
     return {
-      successor_document_id: directCanonical.id,
-      latest_canonical_document_id: directCanonical.id,
+      successor_document_id: null,
+      latest_canonical_document_id: null,
     };
   }
 
-  // 直接の現正本がない場合、アーカイブされた後継経由で現正本へ至る連鎖を辿る。
-  const visited = new Set<string>([documentId]);
-  type QueueEntry = { id: string; firstHopId: string; depth: number };
-  const firstLevel = await db
-    .prepare(
-      `SELECT id, doc_status FROM documents
-       WHERE base_document_id = ? AND doc_status = 'archived'
-       ORDER BY updated_at DESC, id ASC`,
-    )
-    .bind(documentId)
-    .all<ChildSuccessorRow>();
-
-  const queue: QueueEntry[] = [];
-  for (const child of firstLevel.results ?? []) {
-    if (!visited.has(child.id)) {
-      visited.add(child.id);
-      queue.push({ id: child.id, firstHopId: child.id, depth: 1 });
-    }
+  visited.add(firstHop.id);
+  const successorDocumentId = firstHop.id;
+  if (firstHop.doc_status === "canonical") {
+    return {
+      successor_document_id: successorDocumentId,
+      latest_canonical_document_id: firstHop.id,
+    };
   }
 
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (!current || current.depth >= MAX_SUCCESSOR_DEPTH) {
-      continue;
+  let current = firstHop;
+  for (let depth = 1; depth < MAX_SUCCESSOR_DEPTH; depth += 1) {
+    const next = await findDirectApprovedSuccessor(db, current.id);
+    if (!next || visited.has(next.id)) {
+      break;
     }
-    const children = await db
-      .prepare(
-        `SELECT id, doc_status FROM documents
-         WHERE base_document_id = ? AND doc_status IN ('canonical', 'archived')
-         ORDER BY CASE WHEN doc_status = 'canonical' THEN 0 ELSE 1 END ASC,
-                  updated_at DESC, id ASC`,
-      )
-      .bind(current.id)
-      .all<ChildSuccessorRow>();
-
-    for (const child of children.results ?? []) {
-      if (visited.has(child.id)) {
-        continue;
-      }
-      visited.add(child.id);
-      if (child.doc_status === "canonical") {
-        return {
-          successor_document_id: current.firstHopId,
-          latest_canonical_document_id: child.id,
-        };
-      }
-      queue.push({ id: child.id, firstHopId: current.firstHopId, depth: current.depth + 1 });
+    visited.add(next.id);
+    if (next.doc_status === "canonical") {
+      return {
+        successor_document_id: successorDocumentId,
+        latest_canonical_document_id: next.id,
+      };
     }
+    current = next;
   }
 
   return {
-    successor_document_id: null,
+    successor_document_id: successorDocumentId,
     latest_canonical_document_id: null,
   };
 }
@@ -451,6 +458,10 @@ export function registerDocumentRoutes(
         .bind(requestedId)
         .first<{ id: string }>();
       if (existingDoc) {
+        const racedOp = await getOperation(db, appUserId, operationId);
+        if (racedOp && racedOp.request_fingerprint === fingerprint) {
+          return replayOperation(racedOp, fingerprint);
+        }
         return c.json({ error: "document_id_conflict" }, 409);
       }
     }
@@ -866,123 +877,23 @@ export function registerDocumentRoutes(
     }
 
     const nowIso = toUtcIsoString(now());
-    const inheritFlag = inheritPinnedContext ? 1 : 0;
+    const batch = buildApproveRevisionWriteBatch(db, {
+      appUserId,
+      proposalId: proposal.id,
+      baseId: base.id,
+      projectId: proposal.project_id,
+      baseDocumentRevision: proposal.base_document_revision,
+      expectedProposalRevision,
+      expectedBaseRevision,
+      inheritPinnedContext,
+      approvalMessageId,
+      nowIso,
+    });
 
-    // 監査挿入と両行更新を同一バッチに収める。
-    // 先頭の監査挿入と改訂案更新は両行の事前状態を完全検証し、
-    // 末尾の元文書更新は元文書の状態と改訂案が canonical になったことを検証する。
-    const preGuard = {
-      sql: `EXISTS (
-              SELECT 1 FROM documents
-              WHERE id = ?
-                AND doc_status = 'proposal'
-                AND base_document_id = ?
-                AND base_document_revision = ?
-                AND revision = ?
-            ) AND EXISTS (
-              SELECT 1 FROM documents
-              WHERE id = ?
-                AND doc_status = 'canonical'
-                AND project_id IS ?
-                AND revision = ?
-            )`,
-      binds: [
-        proposal.id,
-        base.id,
-        proposal.base_document_revision,
-        expectedProposalRevision,
-        base.id,
-        proposal.project_id,
-        expectedBaseRevision,
-      ],
-    };
-
-    const [auditResult, proposalResult, baseResult] = await db.batch([
-      auditInsertStatementGuarded(
-        db,
-        {
-          actorType: "user",
-          actorId: appUserId,
-          eventType: AUDIT_EVENT_TYPES.documentRevisionApproved,
-          targetType: "document",
-          targetId: proposal.id,
-          traceId: approvalMessageId,
-          summary: {
-            base_document_id: base.id,
-            approval_message_id: approvalMessageId,
-            approved_at: nowIso,
-            inherit_pinned_context: inheritPinnedContext,
-          },
-        },
-        nowIso,
-        preGuard,
-      ),
-      db
-        .prepare(
-          `UPDATE documents
-           SET doc_status = 'canonical',
-               is_pinned_context = CASE
-                 WHEN ? = 1 THEN (SELECT is_pinned_context FROM documents WHERE id = ?)
-                 ELSE 0
-               END,
-               revision = revision + 1,
-               updated_at = ?
-           WHERE id = ?
-             AND doc_status = 'proposal'
-             AND base_document_id = ?
-             AND base_document_revision = ?
-             AND revision = ?
-             AND EXISTS (
-               SELECT 1 FROM documents
-               WHERE id = ?
-                 AND doc_status = 'canonical'
-                 AND project_id IS ?
-                 AND revision = ?
-             )
-           RETURNING *`,
-        )
-        .bind(
-          inheritFlag,
-          base.id,
-          nowIso,
-          proposal.id,
-          base.id,
-          proposal.base_document_revision,
-          expectedProposalRevision,
-          base.id,
-          proposal.project_id,
-          expectedBaseRevision,
-        ),
-      db
-        .prepare(
-          `UPDATE documents
-           SET doc_status = 'archived',
-               is_pinned_context = 0,
-               revision = revision + 1,
-               updated_at = ?
-           WHERE id = ?
-             AND doc_status = 'canonical'
-             AND project_id IS ?
-             AND revision = ?
-             AND EXISTS (
-               SELECT 1 FROM documents
-               WHERE id = ?
-                 AND doc_status = 'canonical'
-                 AND base_document_id = ?
-                 AND revision = ?
-             )
-           RETURNING id, revision`,
-        )
-        .bind(
-          nowIso,
-          base.id,
-          proposal.project_id,
-          expectedBaseRevision,
-          proposal.id,
-          base.id,
-          expectedProposalRevision + 1,
-        ),
-    ]);
+    const results = await db.batch(batch.statements);
+    const auditResult = results[batch.auditResultIndex];
+    const proposalResult = results[batch.proposalResultIndex];
+    const baseResult = results[batch.baseResultIndex];
 
     const updatedProposal = proposalResult?.results[0] as DocumentRow | undefined;
     const updatedBase = baseResult?.results[0] as { id: string; revision: number } | undefined;
@@ -1406,111 +1317,20 @@ export function registerDocumentRoutes(
     const docKind: DocumentKind = projectId !== null ? "project_note" : "standalone";
     const nowIso = toUtcIsoString(now());
 
-    const preGuard: SqlGuard = {
-      sql: `EXISTS (
-              SELECT 1 FROM tasks
-              WHERE id = ? AND revision = ? AND scheduled_date IS ? AND owner_type = ?
-            ) AND NOT EXISTS (
-              SELECT 1 FROM documents WHERE id = ?
-            )`,
-      binds: [taskId, expectedRevision, task.scheduled_date, task.owner_type, documentId],
-    };
+    const batch = buildCreateAndLinkWriteBatch(db, {
+      taskId,
+      documentId,
+      projectId,
+      docKind,
+      title,
+      contentMd,
+      expectedRevision,
+      scheduledDate: task.scheduled_date,
+      ownerType: task.owner_type,
+      nowIso,
+    });
 
-    const statements: D1PreparedStatement[] = [];
-    if (task.scheduled_date !== null) {
-      statements.push(
-        incrementTaskListVersionStatement(db, task.owner_type, task.scheduled_date, preGuard),
-      );
-    }
-    const docInsertIndex = statements.length;
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO documents (
-             id, project_id, doc_kind, title, content_md,
-             author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
-             doc_status, base_document_id, base_document_revision,
-             is_pinned_context, revision, created_at, updated_at
-           )
-           SELECT ?, ?, ?, ?, ?,
-                  'user', NULL, NULL, NULL,
-                  'draft', NULL, NULL,
-                  0, 1, ?, ?
-           WHERE ${preGuard.sql}`,
-        )
-        .bind(documentId, projectId, docKind, title, contentMd, nowIso, nowIso, ...preGuard.binds),
-    );
-    const linkInsertIndex = statements.length;
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO task_document_links (
-             task_id, document_id, link_type, created_by_type, created_at
-           )
-           SELECT ?, ?, 'manual', 'user', ?
-           WHERE EXISTS (
-                   SELECT 1 FROM tasks
-                   WHERE id = ? AND revision = ? AND scheduled_date IS ? AND owner_type = ?
-                 )
-             AND EXISTS (SELECT 1 FROM documents WHERE id = ?)
-             AND NOT EXISTS (
-                   SELECT 1 FROM task_document_links WHERE task_id = ? AND document_id = ?
-                 )`,
-        )
-        .bind(
-          taskId,
-          documentId,
-          nowIso,
-          taskId,
-          expectedRevision,
-          task.scheduled_date,
-          task.owner_type,
-          documentId,
-          taskId,
-          documentId,
-        ),
-    );
-    const taskUpdateIndex = statements.length;
-    statements.push(
-      db
-        .prepare(
-          `UPDATE tasks
-           SET revision = revision + 1, updated_at = ?
-           WHERE id = ?
-             AND revision = ?
-             AND scheduled_date IS ?
-             AND owner_type = ?
-             AND EXISTS (SELECT 1 FROM documents WHERE id = ?)
-             AND EXISTS (
-                   SELECT 1 FROM task_document_links WHERE task_id = ? AND document_id = ?
-                 )
-           RETURNING *`,
-        )
-        .bind(
-          nowIso,
-          taskId,
-          expectedRevision,
-          task.scheduled_date,
-          task.owner_type,
-          documentId,
-          taskId,
-          documentId,
-        ),
-    );
-    let versionSelectIndex: number | null = null;
-    if (task.scheduled_date !== null) {
-      versionSelectIndex = statements.length;
-      statements.push(selectTaskListVersionStatement(db, task.owner_type, task.scheduled_date));
-    }
-
-    const results = await db.batch(statements);
-    const updatedTask = results[taskUpdateIndex]?.results[0] as TaskRow | undefined;
-
-    if (
-      results[docInsertIndex]?.meta.changes !== 1 ||
-      results[linkInsertIndex]?.meta.changes !== 1 ||
-      !updatedTask
-    ) {
+    const resolveAfterConflict = async () => {
       const [latestTask, latestDoc, latestLink] = await Promise.all([
         getTaskWithListVersion(db, taskId),
         getDocumentWithAuthor(db, documentId),
@@ -1536,11 +1356,31 @@ export function registerDocumentRoutes(
         { error: "revision_conflict", current_revision: latestTask?.task.revision },
         409,
       );
+    };
+
+    let results: D1Result[];
+    try {
+      results = await db.batch(batch.statements);
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        return resolveAfterConflict();
+      }
+      throw error;
+    }
+
+    const updatedTask = results[batch.taskUpdateIndex]?.results[0] as TaskRow | undefined;
+
+    if (
+      results[batch.docInsertIndex]?.meta.changes !== 1 ||
+      results[batch.linkInsertIndex]?.meta.changes !== 1 ||
+      !updatedTask
+    ) {
+      return resolveAfterConflict();
     }
 
     const listVersion =
-      versionSelectIndex !== null
-        ? ((results[versionSelectIndex]?.results[0] as VersionRow | undefined)?.version ?? 0)
+      batch.versionSelectIndex !== null
+        ? ((results[batch.versionSelectIndex]?.results[0] as VersionRow | undefined)?.version ?? 0)
         : null;
 
     const document: DocumentWithAuthor = attachAuthor({

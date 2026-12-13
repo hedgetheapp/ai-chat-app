@@ -17,8 +17,9 @@ export type ArtifactBaseValidationResult =
 
 /**
  * complete ハンドラでの事前検証：
- * - doc_status === 'proposal' なら base_document_id が必須。
- * - base_document_id が指定されている場合は元文書が存在し、
+ * - doc_status と base_document_id / base_document_revision の入力組み合わせ契約は
+ *   readCompleteArtifact で 400 検証済み。
+ * - base_document_id が指定されている場合（改訂案）は元文書が存在し、
  *   doc_status = 'canonical' かつ project_id がジョブと一致（NULL 同士も一致）すること。
  */
 export async function validateArtifactBase(
@@ -26,9 +27,6 @@ export async function validateArtifactBase(
   job: Pick<JobRow, "project_id">,
   artifact: CompleteArtifact,
 ): Promise<ArtifactBaseValidationResult> {
-  if (artifact.doc_status === "proposal" && artifact.base_document_id === null) {
-    return { ok: false, error: "artifact_base_invalid" };
-  }
   if (artifact.base_document_id === null) {
     return { ok: true };
   }
@@ -114,44 +112,14 @@ export function buildAiArtifactInsertStatements(
     ];
   }
 
-  const baseGuard = buildArtifactBaseGuard(job.project_id, artifact.base_document_id);
-
-  if (artifact.base_document_revision !== null) {
-    return [
-      db
-        .prepare(
-          `INSERT INTO documents (
-             id, project_id, doc_kind, title, content_md,
-             author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
-             doc_status, base_document_id, base_document_revision,
-             is_pinned_context, revision, created_at, updated_at
-           )
-           SELECT ?, ?, 'ai_artifact', ?, ?,
-                  'ai_member', ?, ?, ?,
-                  ?, ?, ?,
-                  0, 1, ?, ?
-           WHERE (${guard.sql}) AND (${baseGuard.sql})`,
-        )
-        .bind(
-          docId,
-          job.project_id,
-          artifact.title,
-          artifact.content_md,
-          job.target_member_id,
-          modelSnapshot,
-          effortSnapshot,
-          artifact.doc_status,
-          artifact.base_document_id,
-          artifact.base_document_revision,
-          nowIso,
-          nowIso,
-          ...guard.binds,
-          ...baseGuard.binds,
-        ),
-    ];
+  if (artifact.base_document_revision === null) {
+    throw new RangeError("base_document_revision is required when base_document_id is set");
   }
 
-  // base_document_revision が未宣言の場合は、保存時点の元正本 revision をフォールバックとして記録する。
+  const baseGuard = buildArtifactBaseGuard(job.project_id, artifact.base_document_id);
+
+  // 保存する base_document_revision は起案時の宣言値そのまま。
+  // 保存時点の元正本 revision でのフォールバック置換は行わない（D-2 競合検出のため）。
   return [
     db
       .prepare(
@@ -163,7 +131,7 @@ export function buildAiArtifactInsertStatements(
          )
          SELECT ?, ?, 'ai_artifact', ?, ?,
                 'ai_member', ?, ?, ?,
-                ?, ?, (SELECT revision FROM documents WHERE id = ?),
+                ?, ?, ?,
                 0, 1, ?, ?
          WHERE (${guard.sql}) AND (${baseGuard.sql})`,
       )
@@ -177,7 +145,7 @@ export function buildAiArtifactInsertStatements(
         effortSnapshot,
         artifact.doc_status,
         artifact.base_document_id,
-        artifact.base_document_id,
+        artifact.base_document_revision,
         nowIso,
         nowIso,
         ...guard.binds,
