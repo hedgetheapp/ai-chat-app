@@ -1,0 +1,88 @@
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+
+interface UnsavedChangesContextValue {
+  readonly hasUnsavedChanges: boolean;
+  readonly dirtyIds: ReadonlySet<string>;
+  setDirty(id: string, dirty: boolean): void;
+  register(id: string): () => void;
+}
+
+const UnsavedChangesContext = createContext<UnsavedChangesContextValue | null>(null);
+
+export interface UnsavedChangesProviderProps {
+  readonly children: ReactNode;
+}
+
+/**
+ * 未保存フォーム・編集内容の登録基盤（設計判断 7）。
+ * 認証停止帯の「再ログイン」押下時に未保存確認ダイアログを出すために使用する。
+ */
+export function UnsavedChangesProvider({ children }: UnsavedChangesProviderProps) {
+  const [dirtyIds, setDirtyIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  const setDirty = useCallback((id: string, dirty: boolean) => {
+    setDirtyIds((prev) => {
+      const exists = prev.has(id);
+      if (dirty === exists) return prev;
+      const next = new Set(prev);
+      if (dirty) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const register = useCallback(
+    (id: string) => {
+      setDirty(id, true);
+      return () => {
+        setDirty(id, false);
+      };
+    },
+    [setDirty],
+  );
+
+  const value = useMemo<UnsavedChangesContextValue>(
+    () => ({
+      hasUnsavedChanges: dirtyIds.size > 0,
+      dirtyIds,
+      setDirty,
+      register,
+    }),
+    [dirtyIds, setDirty, register],
+  );
+
+  return <UnsavedChangesContext.Provider value={value}>{children}</UnsavedChangesContext.Provider>;
+}
+
+export function useUnsavedChanges(): UnsavedChangesContextValue {
+  const ctx = useContext(UnsavedChangesContext);
+  if (!ctx) {
+    throw new Error("useUnsavedChanges must be used inside UnsavedChangesProvider.");
+  }
+  return ctx;
+}
+
+/**
+ * 各フォーム・編集画面が自身の未保存状態を C1 フレームへ登録するためのフック。
+ */
+export function useRegisterUnsavedChanges(id: string, isDirty: boolean): void {
+  const { setDirty } = useUnsavedChanges();
+
+  useEffect(() => {
+    setDirty(id, isDirty);
+    return () => {
+      setDirty(id, false);
+    };
+  }, [id, isDirty, setDirty]);
+}
