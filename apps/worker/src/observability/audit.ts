@@ -9,6 +9,7 @@ export const AUDIT_EVENT_TYPES = {
   deniedAggregated: "authz.denied_aggregated",
   adminOperation: "admin.operation",
   reconstructionFailed: "history.reconstruction_failed",
+  documentRevisionApproved: "document.revision_approved",
 } as const;
 
 export type AuditActorType = "user" | "runner" | "worker" | "watchdog";

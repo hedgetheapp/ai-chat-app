@@ -1,3 +1,4 @@
+import type { CompleteArtifact } from "../documents/types";
 import type { GenerationGuard, JobRow } from "./shared";
 
 export type JobTypeDefaults = {
@@ -10,6 +11,7 @@ export type CompleteContext = {
   job: JobRow;
   resultMessageId: string;
   nowIso: string;
+  artifact?: CompleteArtifact | null;
 };
 
 export interface JobCommitHandler {
