@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { processGroupHasLiveMembers } from "./state-files";
-import type { ClaimResponse, SessionOutcome } from "./worker-api";
+import type { ClaimResponse, LimitBreakdown, SessionOutcome } from "./worker-api";
 
 export type ExecutionInput = {
   jobId: string;
@@ -23,6 +23,7 @@ export type ExecutionOutcome =
       sessionDirty?: boolean;
       outcomeUnknown?: boolean;
       partialContentMd?: string | null;
+      limitBreakdown?: LimitBreakdown;
     };
 
 export interface ExecutionHandle {

@@ -9,6 +9,7 @@ import {
   MockAdapter,
   type ProviderAdapter,
 } from "./adapter";
+import { evaluatePreSendMeasurements } from "./adapter-runtime";
 import { ChildrenRegistry } from "./children";
 import { loadConfig } from "./config";
 import { JobExecutor, type OpsEvent } from "./executor";
@@ -139,7 +140,9 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function setup(options: { delayMs?: number; heartbeatMs?: number } = {}) {
+async function setup(
+  options: { delayMs?: number; heartbeatMs?: number; outcome?: ExecutionOutcome } = {},
+) {
   const stateDir = await mkdtemp(join(tmpdir(), "runner-executor-"));
   cleanups.push(() => rm(stateDir, { recursive: true, force: true }));
 
@@ -171,7 +174,7 @@ async function setup(options: { delayMs?: number; heartbeatMs?: number } = {}) {
     providerId: "provider",
     behavior: () => ({
       delayMs: options.delayMs ?? 0,
-      outcome: completed,
+      outcome: options.outcome ?? completed,
       partialContentMd: "途中",
     }),
   });
@@ -696,6 +699,86 @@ describe("JobExecutor", () => {
     });
     await vi.waitFor(async () => {
       expect(await readPending()).toEqual({ version: 1, reports: [] });
+    });
+  });
+
+  it("C-03: 計測で内訳が生成された fail outcome から fail 本体に limit_breakdown を載せる", async () => {
+    const measurement = evaluatePreSendMeasurements({
+      historyBytes: 40_000,
+      auxiliaryBytes: 30_000,
+      historyLimitBytes: 65_536,
+      checkHistory: true,
+      currentTurnBytes: 100,
+      currentTurnLimitBytes: 65_536,
+      totalBudgetBytes: 70_100,
+      totalBudgetLimitBytes: 262_144,
+      transportBytes: 70_100,
+      transportLimitBytes: 1_048_576,
+    });
+    expect(measurement.ok).toBe(false);
+    if (measurement.ok) return;
+
+    const { api, executor, enqueue } = await setup({ outcome: measurement.outcome });
+    enqueue("job-limit");
+    executor.requestClaim();
+
+    await vi.waitFor(() => expect(api.callsFor("fail")).toHaveLength(1));
+    expect(api.callsFor("fail")[0]?.body).toMatchObject({
+      error_code: "SESSION_UNRESUMABLE",
+      limit_breakdown: {
+        history: 40_000,
+        auxiliary: 30_000,
+        limit: 65_536,
+        unit: "utf8_bytes",
+      },
+    });
+  });
+
+  it("C-04: 補助あり claim の complete 本体では provider_session_id を null にし、補助なしでは送る", async () => {
+    const { api, executor, now } = await setup({
+      outcome: {
+        kind: "completed",
+        contentMd: "回答",
+        sessionOutcome: {
+          mode: "fresh",
+          provider_session_id: "sess-reuse-candidate",
+          actual_model: "model",
+          usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+        },
+      },
+    });
+
+    const auxClaim: ClaimResponse = {
+      ...claim("job-with-aux", now()),
+      auxiliary_context: {
+        root_message: {
+          id: "root-1",
+          sender_type: "user",
+          sender_member_id: null,
+          content_md: "分岐元",
+        },
+      },
+    };
+    const plainClaim = claim("job-plain", now());
+    api.enqueue(auxClaim);
+    api.enqueue(plainClaim);
+    executor.requestClaim();
+
+    await vi.waitFor(() => {
+      expect(api.callsFor("complete")).toHaveLength(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+    executor.requestClaim();
+
+    await vi.waitFor(() => expect(api.callsFor("complete")).toHaveLength(2));
+    const auxCall = api.callsFor("complete").find((call) => call.jobId === "job-with-aux");
+    const plainCall = api.callsFor("complete").find((call) => call.jobId === "job-plain");
+
+    expect(auxCall?.body.session_outcome).toMatchObject({
+      provider_session_id: null,
+    });
+    expect(plainCall?.body.session_outcome).toMatchObject({
+      provider_session_id: "sess-reuse-candidate",
     });
   });
 });

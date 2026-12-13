@@ -8,6 +8,8 @@ import {
   selectConfirmedHistoryMessages,
 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
+import { assembleAuxiliaryContext } from "../conversations/auxiliary-context";
+import { incrementThreadReplyCountStatement } from "../conversations/reply-count";
 import {
   buildAiArtifactInsertStatements,
   buildArtifactBaseGuard,
@@ -349,9 +351,62 @@ async function claimCandidate(
   runtimeEnvId: string | null,
   nowIso: string,
   expiresAt: string,
-): Promise<Response | null> {
+): Promise<Response | "unresumable" | null> {
   const provider = await readProvider(db, job.provider_id);
   if (!provider) return null;
+
+  const leaseMatch = job.lease_token === null ? "j.lease_token IS NULL" : "j.lease_token = ?";
+  const predicate = `
+    j.id = ? AND j.status = ? AND j.attempt_generation = ? AND ${leaseMatch} AND ${claimable}`;
+  const binds = [
+    job.id,
+    job.status,
+    job.attempt_generation,
+    ...(job.lease_token === null ? [] : [job.lease_token]),
+    nowIso,
+    nowIso,
+  ];
+  const guard = { sql: `EXISTS (SELECT 1 FROM ai_jobs j WHERE ${predicate})`, binds };
+
+  // 補助コンテキストの組み立て：DB 例外は上位へ伝播し claim を確定させない（再試行対象に残す）。
+  // 必須データの欠落は当該ジョブを unresumable へ遷移させ、次の候補の claim へ進む。
+  const auxResult = await assembleAuxiliaryContext(db, job);
+  if (auxResult.kind === "missing_required") {
+    const unresumableStmts: D1PreparedStatement[] = [
+      ...(job.status === "running"
+        ? [invalidateAttemptSessions(db, job, guard, nowIso, "unresumable", auxResult.reason, true)]
+        : []),
+      ...arrivalRecordStatement(db, {
+        conversationId: job.conversation_id,
+        job,
+        status: "unresumable",
+        errorCode: "SESSION_UNRESUMABLE",
+        nowIso,
+        newMessageId: newId(Date.parse(nowIso)),
+        guard,
+      }),
+      db
+        .prepare(
+          `UPDATE ai_jobs AS j
+           SET status = 'unresumable',
+               session_recovery_mode = 'unresumable',
+               error_code = 'SESSION_UNRESUMABLE',
+               error_message = ?,
+               ended_at = ?,
+               lease_token = NULL,
+               lease_expires_at = NULL,
+               claimed_by_runner_id = NULL,
+               execution_session_id = NULL,
+               updated_at = ${nextUpdatedAtSql}
+           WHERE ${predicate}`,
+        )
+        .bind(auxResult.reason, nowIso, nowIso, ...binds),
+    ];
+    await db.batch(unresumableStmts);
+    return "unresumable";
+  }
+  const auxiliaryContext = auxResult.context;
+  const hasAuxiliaryContext = auxiliaryContext !== null;
 
   const messages = await readHistory(db, job);
   const firstClaim = job.history_cutoff_turn_seq === null;
@@ -433,6 +488,7 @@ async function claimCandidate(
   ];
   const session =
     !replay &&
+    !hasAuxiliaryContext &&
     job.attempt_generation === 0 &&
     provider.supports_server_session === 1 &&
     runtimeEnvId !== null
@@ -446,25 +502,15 @@ async function claimCandidate(
 
   const mode = replay
     ? "client_history_replay"
-    : session
-      ? "reuse_provider_session"
-      : base.length > 0
-        ? "fresh_with_history"
-        : "fresh_initial";
+    : hasAuxiliaryContext
+      ? "fresh_with_history"
+      : session
+        ? "reuse_provider_session"
+        : base.length > 0
+          ? "fresh_with_history"
+          : "fresh_initial";
   const leaseToken = crypto.randomUUID();
   const generation = job.attempt_generation + 1;
-  const leaseMatch = job.lease_token === null ? "j.lease_token IS NULL" : "j.lease_token = ?";
-  const predicate = `
-    j.id = ? AND j.status = ? AND j.attempt_generation = ? AND ${leaseMatch} AND ${claimable}`;
-  const binds = [
-    job.id,
-    job.status,
-    job.attempt_generation,
-    ...(job.lease_token === null ? [] : [job.lease_token]),
-    nowIso,
-    nowIso,
-  ];
-  const guard = { sql: `EXISTS (SELECT 1 FROM ai_jobs j WHERE ${predicate})`, binds };
   const statements: D1PreparedStatement[] = [];
 
   if (session) {
@@ -590,6 +636,7 @@ async function claimCandidate(
       }),
     ),
     ...(organizeContext ? { organize_context: organizeContext } : {}),
+    ...(auxiliaryContext ? { auxiliary_context: auxiliaryContext } : {}),
   });
 }
 
@@ -632,6 +679,11 @@ function replyStatements(
         job.conversation_id,
         ...guard.binds,
       ),
+    incrementThreadReplyCountStatement(db, {
+      conversationId: job.conversation_id,
+      messageId: id,
+      guard,
+    }),
   ];
 }
 
@@ -929,6 +981,48 @@ function failurePrefix(code: string): string {
   return `[${JSON.stringify(code)}]`;
 }
 
+function extractLimitBreakdown(
+  input: Input,
+  message: string | null | undefined,
+): Record<string, unknown> | undefined {
+  const isBreakdown = (val: unknown): val is Record<string, unknown> => {
+    if (typeof val !== "object" || val === null || Array.isArray(val)) return false;
+    const obj = val as Record<string, unknown>;
+    return (
+      typeof obj.history === "number" &&
+      typeof obj.auxiliary === "number" &&
+      typeof obj.limit === "number" &&
+      typeof obj.unit === "string"
+    );
+  };
+
+  if (isBreakdown(input.limit_breakdown)) {
+    return {
+      history: input.limit_breakdown.history,
+      auxiliary: input.limit_breakdown.auxiliary,
+      limit: input.limit_breakdown.limit,
+      unit: input.limit_breakdown.unit,
+    };
+  }
+  if (typeof message === "string" && message.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(message) as Record<string, unknown>;
+      const measurement = parsed.measurement as Record<string, unknown> | undefined;
+      if (measurement && isBreakdown(measurement.breakdown)) {
+        return {
+          history: measurement.breakdown.history,
+          auxiliary: measurement.breakdown.auxiliary,
+          limit: measurement.breakdown.limit,
+          unit: measurement.breakdown.unit,
+        };
+      }
+    } catch {
+      // ignore non-JSON diagnostic strings
+    }
+  }
+  return undefined;
+}
+
 function failReplay(
   job: JobRow | null,
   generation: number,
@@ -985,11 +1079,13 @@ export function registerRunnerJobRoutes(
       .bind(nowIso, nowIso, ...(eligible === undefined ? [] : [JSON.stringify(eligible)]))
       .all<JobRow>();
 
+    let hadConflict = false;
     for (const job of results) {
       const response = await claimCandidate(db, job, runnerId, runtimeEnvId, nowIso, expiresAt);
-      if (response) return response;
+      if (response instanceof Response) return response;
+      if (response === null) hadConflict = true;
     }
-    return results.length === 0 ? c.body(null, 204) : c.json({ error: "conflict" }, 409);
+    return hadConflict ? c.json({ error: "conflict" }, 409) : c.body(null, 204);
   });
 
   app.post(`${path}/:id/started`, async (c) => {
@@ -1262,6 +1358,7 @@ export function registerRunnerJobRoutes(
         .filter((part) => part != null)
         .join(" ")
         .slice(0, 500);
+      const limitBreakdown = extractLimitBreakdown(input, message);
       const guard = generationGuardNoCancel(id, ownership.leaseToken, ownership.generation);
       const results = await db.batch([
         invalidateAttemptSessions(
@@ -1282,6 +1379,7 @@ export function registerRunnerJobRoutes(
               nowIso,
               newMessageId: newId(Date.parse(nowIso)),
               guard,
+              ...(limitBreakdown ? { extraActions: { limit_breakdown: limitBreakdown } } : {}),
             })),
         db
           .prepare(

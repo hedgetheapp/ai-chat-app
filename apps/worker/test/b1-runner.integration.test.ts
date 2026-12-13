@@ -472,7 +472,7 @@ describe("T-09 B1 Runner API", () => {
         { provider, handler, messageId, newSessionId: id(), fingerprint, nowIso: iso() },
       );
       const results = await db.batch(statements);
-      expect(results.map(({ meta }) => meta.changes)).toEqual([0, 0, 0, 0, 0]);
+      expect(results.map(({ meta }) => meta.changes)).toEqual([0, 0, 0, 0, 0, 0]);
       expect(await state(fixture)).toEqual(before);
     },
     testTimeout,

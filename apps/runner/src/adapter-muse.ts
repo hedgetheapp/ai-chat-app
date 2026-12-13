@@ -16,6 +16,7 @@ import {
   isExecutableFile,
   managedProcessHandle,
   type SelectedDocument,
+  serializeAuxiliaryContext,
   serializeCurrentTurn,
   serializeSelectedDocuments,
   serializeStructuredHistory,
@@ -358,24 +359,28 @@ export class MuseGadgetAdapter implements ProviderAdapter {
       const serializedHistory = includeHistory
         ? serializeStructuredHistory(extracted.priorHistory)
         : "";
+      const serializedAuxiliary = serializeAuxiliaryContext(claim.auxiliary_context);
       const serializedDocs = serializeSelectedDocuments(this.options.documents ?? []);
       const serializedCurrentTurn = serializeCurrentTurn(extracted.currentTurn);
 
       const sections = [
         promptContext,
         serializedHistory,
+        serializedAuxiliary,
         serializedDocs,
         serializedCurrentTurn,
       ].filter((section) => section.length > 0);
       const stdinPayload = sections.join("\n\n");
 
       const historyBytes = utf8ByteLength(serializedHistory);
+      const auxiliaryBytes = utf8ByteLength(serializedAuxiliary);
       const currentTurnBytes = utf8ByteLength(serializedCurrentTurn);
       const totalBudgetBytes = utf8ByteLength(stdinPayload);
       const transportBytes = totalBudgetBytes;
 
       const measurement = evaluatePreSendMeasurements({
         historyBytes,
+        auxiliaryBytes,
         historyLimitBytes: this.options.limits?.historyBytes ?? MUSE_MAX_PAYLOAD_BYTES,
         checkHistory: includeHistory,
         currentTurnBytes,

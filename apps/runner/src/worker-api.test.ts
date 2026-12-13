@@ -85,6 +85,22 @@ describe("WorkerApi", () => {
     });
   });
 
+  it("preserves auxiliary_context in claim response when provided", async () => {
+    const auxiliaryContext = {
+      root_message: {
+        id: "root-1",
+        sender_type: "user",
+        sender_member_id: null,
+        content_md: "Root prompt",
+      },
+    };
+    const { api } = mockWorker(Response.json({ ...claim, auxiliary_context: auxiliaryContext }));
+    await expect(api.claim(claimInput)).resolves.toEqual({
+      kind: "claimed",
+      claim: { ...claim, auxiliary_context: auxiliaryContext },
+    });
+  });
+
   it("returns none for claim 204", async () => {
     const { api } = mockWorker(new Response(null, { status: 204 }));
     await expect(api.claim(claimInput)).resolves.toEqual({ kind: "none" });
