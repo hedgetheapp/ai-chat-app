@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 export const PROXY_ENV_KEYS = [
   "HTTP_PROXY",
@@ -50,6 +50,7 @@ export type ResolvedAdapterConfig = {
 const defaultAgyBin = () => join(homedir(), "workspace", "tools", "antigravity-cli", "bin", "agy");
 const defaultCodexBin = () => join(homedir(), "workspace", "tools", "codex", "codex");
 const defaultAdapterTimeoutMs = 300_000;
+export const MIN_ADAPTER_TIMEOUT_MS = 1_000;
 
 function extractProxyEnv(raw?: Partial<Record<string, string>>): ProxyEnvConfig {
   const result: ProxyEnvConfig = {};
@@ -64,17 +65,18 @@ function extractProxyEnv(raw?: Partial<Record<string, string>>): ProxyEnvConfig 
 }
 
 export function resolveAdapterConfig(config: RunnerConfig): ResolvedAdapterConfig {
+  const adapterTimeoutMs = config.adapterTimeoutMs ?? defaultAdapterTimeoutMs;
+  if (!Number.isSafeInteger(adapterTimeoutMs) || adapterTimeoutMs < MIN_ADAPTER_TIMEOUT_MS) {
+    throw new Error(`Invalid adapterTimeoutMs: must be an integer >= ${MIN_ADAPTER_TIMEOUT_MS}`);
+  }
   return {
-    providerHomesRoot: config.providerHomesRoot?.trim() || join(config.stateDir, "provider-homes"),
-    trialRootDir: join(config.tmpDir, "trials"),
-    agyBin: config.agyBin?.trim() || defaultAgyBin(),
-    codexBin: config.codexBin?.trim() || defaultCodexBin(),
-    adapterTimeoutMs:
-      config.adapterTimeoutMs &&
-      Number.isSafeInteger(config.adapterTimeoutMs) &&
-      config.adapterTimeoutMs > 0
-        ? config.adapterTimeoutMs
-        : defaultAdapterTimeoutMs,
+    providerHomesRoot: resolve(
+      config.providerHomesRoot?.trim() || join(config.stateDir, "provider-homes"),
+    ),
+    trialRootDir: resolve(join(config.tmpDir, "trials")),
+    agyBin: resolve(config.agyBin?.trim() || defaultAgyBin()),
+    codexBin: resolve(config.codexBin?.trim() || defaultCodexBin()),
+    adapterTimeoutMs,
     proxyEnv: extractProxyEnv(config.proxyEnv),
   };
 }
@@ -101,6 +103,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
 
   const required = env as Record<(typeof requiredKeys)[number], string>;
   const heartbeatFileIntervalMs = positiveInteger(env.RUNNER_HEARTBEAT_FILE_INTERVAL_MS, 3_000);
+  const rawAdapterTimeout = env.RUNNER_ADAPTER_TIMEOUT_MS?.trim();
+  let adapterTimeoutMs = defaultAdapterTimeoutMs;
+  if (rawAdapterTimeout !== undefined && rawAdapterTimeout.length > 0) {
+    const parsed = Number(rawAdapterTimeout);
+    if (!Number.isSafeInteger(parsed) || parsed < MIN_ADAPTER_TIMEOUT_MS) {
+      throw new Error(
+        `Invalid RUNNER_ADAPTER_TIMEOUT_MS: must be an integer >= ${MIN_ADAPTER_TIMEOUT_MS}`,
+      );
+    }
+    adapterTimeoutMs = parsed;
+  }
 
   return {
     workerUrl: required.WORKER_URL.trim().replace(/\/+$/, ""),
@@ -124,7 +137,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
       env.RUNNER_PROVIDER_HOMES_ROOT?.trim() || join(required.RUNNER_STATE_DIR, "provider-homes"),
     agyBin: env.AGY_BIN?.trim() || defaultAgyBin(),
     codexBin: env.CODEX_BIN?.trim() || defaultCodexBin(),
-    adapterTimeoutMs: positiveInteger(env.RUNNER_ADAPTER_TIMEOUT_MS, defaultAdapterTimeoutMs),
+    adapterTimeoutMs,
     proxyEnv: extractProxyEnv(env),
   };
 }

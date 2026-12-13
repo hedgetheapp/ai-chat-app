@@ -54,6 +54,8 @@ function makeClaim(overrides?: {
   sessionPlan?: ClaimResponse["session_plan"];
   history?: ClaimResponse["confirmed_history"];
   customPrompt?: string | null;
+  effectiveModel?: string | null;
+  effectiveEffort?: string | null;
 }): ClaimResponse {
   return {
     job: {
@@ -64,8 +66,10 @@ function makeClaim(overrides?: {
       target_member_id: "member-c1",
       job_type: "reply",
       retry_policy: "at_least_once",
-      effective_model: "gpt-6.1-terra",
-      effective_effort: "high",
+      effective_model:
+        overrides?.effectiveModel !== undefined ? overrides.effectiveModel : "gpt-6.1-terra",
+      effective_effort:
+        overrides?.effectiveEffort !== undefined ? overrides.effectiveEffort : "high",
       effective_custom_prompt:
         overrides?.customPrompt !== undefined ? overrides.customPrompt : "Member prompt for Codex",
       effective_config_hash: "cfg-hash-c1",
@@ -110,8 +114,12 @@ describe("CodexExecAdapter", () => {
     await writeFile(join(providerHome, "auth-sentinel"), "keep-me");
 
     const prevToken = process.env.RUNNER_AUTH_TOKEN;
+    const prevCfId = process.env.CF_ACCESS_CLIENT_ID;
+    const prevCfSecret = process.env.CF_ACCESS_CLIENT_SECRET;
     const prevMarker = process.env.UNRELATED_CODEX_TEST_ENV;
     process.env.RUNNER_AUTH_TOKEN = "sentinel-runner-auth";
+    process.env.CF_ACCESS_CLIENT_ID = "sentinel-cf-id";
+    process.env.CF_ACCESS_CLIENT_SECRET = "sentinel-cf-secret";
     process.env.UNRELATED_CODEX_TEST_ENV = "should-not-leak";
 
     try {
@@ -181,6 +189,8 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 12, 
       // Env isolation
       expect(captured.env.HOME).toBe(providerHome);
       expect(captured.env.RUNNER_AUTH_TOKEN).toBeUndefined();
+      expect(captured.env.CF_ACCESS_CLIENT_ID).toBeUndefined();
+      expect(captured.env.CF_ACCESS_CLIENT_SECRET).toBeUndefined();
       expect(captured.env.UNRELATED_CODEX_TEST_ENV).toBeUndefined();
       expect(captured.env.CODEX_BIN).toBeUndefined();
 
@@ -190,6 +200,10 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 12, 
     } finally {
       if (prevToken === undefined) delete process.env.RUNNER_AUTH_TOKEN;
       else process.env.RUNNER_AUTH_TOKEN = prevToken;
+      if (prevCfId === undefined) delete process.env.CF_ACCESS_CLIENT_ID;
+      else process.env.CF_ACCESS_CLIENT_ID = prevCfId;
+      if (prevCfSecret === undefined) delete process.env.CF_ACCESS_CLIENT_SECRET;
+      else process.env.CF_ACCESS_CLIENT_SECRET = prevCfSecret;
       if (prevMarker === undefined) delete process.env.UNRELATED_CODEX_TEST_ENV;
       else process.env.UNRELATED_CODEX_TEST_ENV = prevMarker;
       await rm(root, { recursive: true, force: true });
@@ -280,6 +294,40 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 5, o
       ) as CapturedCodexInvocation;
       expect(missCapture.argv).not.toContain("resume");
       expect(missCapture.stdin).toContain("Prior codex message");
+
+      // Negative test (I-02): another session's session_meta + matching thread_id in unrelated record must NOT resume
+      await writeFile(
+        join(dateDir, "rollout-2026-12-12T10-05-00-thread-other.jsonl"),
+        `${JSON.stringify({
+          type: "session_meta",
+          payload: { id: "thread-other", session_id: "thread-spoofed-123" },
+        })}\n${JSON.stringify({
+          type: "event_msg",
+          thread_id: "thread-spoofed-123",
+          payload: { text: "unrelated record referencing another thread" },
+        })}\n`,
+      );
+      const spoofedClaim = makeClaim({
+        sessionPlan: {
+          mode: "reuse_provider_session",
+          provider_session_id: "thread-spoofed-123",
+          execution_session_id: "exec-c3",
+        },
+      });
+      const spoofedOutcome = await adapter.start({
+        jobId: spoofedClaim.job.id,
+        providerId: "codex_exec",
+        claim: spoofedClaim,
+      }).completion;
+      expect(spoofedOutcome.kind).toBe("completed");
+      if (spoofedOutcome.kind === "completed") {
+        expect(spoofedOutcome.sessionOutcome.mode).toBe("fresh_with_history");
+      }
+      const spoofedCapture = JSON.parse(
+        await readFile(capturePath, "utf8"),
+      ) as CapturedCodexInvocation;
+      expect(spoofedCapture.argv).not.toContain("resume");
+      expect(spoofedCapture.stdin).toContain("Prior codex message");
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -354,6 +402,37 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
       }
       const captured = JSON.parse(await readFile(capturePath, "utf8")) as CapturedCodexInvocation;
       expect(existsSync(captured.cwd)).toBe(false);
+
+      // Exit 0 + empty response alone (no error event) -> failed with empty_response (M-05)
+      const binEmptyResponse = await createStubCodex(
+        root,
+        capturePath,
+        `
+console.log(JSON.stringify({ type: "thread.started", thread_id: "thread-empty-1" }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "   " } }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 5, output_tokens: 0 } }));
+`,
+      );
+      const adapterEmptyResponse = new CodexExecAdapter({
+        binaryPath: binEmptyResponse,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+      });
+      const emptyOutcome = await adapterEmptyResponse.start({
+        jobId: claim.job.id,
+        providerId: "codex_exec",
+        claim,
+      }).completion;
+      expect(emptyOutcome.kind).toBe("failed");
+      if (emptyOutcome.kind === "failed") {
+        expect(emptyOutcome.errorCode).toBe("CLI_RESPONSE_INVALID");
+        expect(JSON.parse(emptyOutcome.errorMessage ?? "{}")).toMatchObject({
+          stage: "collect",
+          reason: "empty_response",
+          exit_code: 0,
+        });
+      }
 
       // Measurement limit: current turn exceeded -> INPUT_LIMIT_EXCEEDED
       const exactHistoryBytes = utf8ByteLength(
@@ -469,6 +548,121 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
       ) as CapturedCodexInvocation;
       for (const key of PROXY_ENV_KEYS) {
         expect(capturedWithoutProxy.env[key]).toBeUndefined();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails before launch with PROVIDER_CONFIG_INVALID when effective_model is null or blank (Q-01)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "codex-model-missing-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubCodex(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "ok" } }));`,
+      );
+      const adapter = new CodexExecAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+      });
+
+      for (const effectiveModel of [null, "   "]) {
+        const claim = makeClaim({ effectiveModel });
+        const handle = adapter.start({
+          jobId: claim.job.id,
+          providerId: "codex_exec",
+          claim,
+        });
+        expect(handle.pid).toBeUndefined();
+        const outcome = await handle.completion;
+        expect(outcome.kind).toBe("failed");
+        if (outcome.kind === "failed") {
+          expect(outcome.errorCode).toBe("PROVIDER_CONFIG_INVALID");
+          expect(outcome.outcomeUnknown).toBe(false);
+          expect(outcome.sessionDirty).toBe(false);
+          expect(JSON.parse(outcome.errorMessage ?? "{}")).toMatchObject({
+            stage: "prepare",
+            reason: "effective_model_missing",
+            side_effect: "confirmed_not_started",
+            child: "not_started",
+          });
+        }
+        expect(existsSync(capturePath)).toBe(false);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails with send/stdin_write_failed and outcomeUnknown=true when stdin write fails even if child exits 0 with output (Q-05)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "codex-stdin-fail-"));
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      // Child closes stdin immediately without reading, emits valid response, and exits 0.
+      const binPath = join(root, "stub-codex-epipe");
+      const script = `#!${process.execPath}
+process.stdin.destroy();
+console.log(JSON.stringify({ type: "thread.started", thread_id: "thread-epipe-1" }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Response despite EPIPE" } }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }));
+process.exit(0);
+`;
+      await writeFile(binPath, script, { mode: 0o700 });
+      await chmod(binPath, 0o700);
+
+      // Large payload (> pipe buffer) ensures parent stdin.end() observes EPIPE.
+      const largeContent = "x".repeat(256 * 1024);
+      const claim = makeClaim({
+        history: [
+          {
+            id: "msg-2",
+            turn_seq: 1,
+            server_seq: 1,
+            sender_type: "user",
+            sender_member_id: null,
+            content_md: largeContent,
+          },
+        ],
+      });
+
+      const adapter = new CodexExecAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+        limits: {
+          currentTurnBytes: 512 * 1024,
+          totalBudgetBytes: 512 * 1024,
+          transportBytes: 512 * 1024,
+        },
+      });
+
+      const outcome = await adapter.start({
+        jobId: claim.job.id,
+        providerId: "codex_exec",
+        claim,
+      }).completion;
+
+      expect(outcome.kind).toBe("failed");
+      if (outcome.kind === "failed") {
+        expect(outcome.outcomeUnknown).toBe(true);
+        expect(outcome.sessionDirty).toBe(true);
+        expect(JSON.parse(outcome.errorMessage ?? "{}")).toMatchObject({
+          stage: "send",
+          reason: "stdin_write_failed",
+          side_effect: "unknown",
+        });
       }
     } finally {
       await rm(root, { recursive: true, force: true });

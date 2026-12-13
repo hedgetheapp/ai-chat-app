@@ -60,6 +60,20 @@ export type GeminiAgyAdapterOptions = {
  */
 export const GEMINI_ENV_EXTRAS: readonly EnvExtraSpec[] = [];
 
+const KNOWN_GEMINI_PROVIDER_STATUSES = new Set([
+  "SUCCESS",
+  "ERROR",
+  "AUTH_REQUIRED",
+  "UNAUTHENTICATED",
+  "TIMEOUT",
+  "DEADLINE_EXCEEDED",
+]);
+
+function sanitizeGeminiProviderStatus(status: string | null): string | null {
+  if (status === null) return null;
+  return KNOWN_GEMINI_PROVIDER_STATUSES.has(status) ? status : "UNKNOWN";
+}
+
 type ParsedGeminiStream = {
   conversationId: string | null;
   actualModel: string | null;
@@ -213,7 +227,13 @@ export class GeminiAgyAdapter implements ProviderAdapter {
       return immediateFailureHandle(extracted.outcome);
     }
 
-    // 2. 実行ファイルの解決確認（未起動・未送信の準備失敗）
+    // 2. effective_model の必須確認（CLI 既定への黙示フォールバックを禁止）
+    const effectiveModel = job.effective_model?.trim() ?? "";
+    if (effectiveModel.length === 0) {
+      return immediateFailureHandle(buildPreparationFailure("effective_model_missing"));
+    }
+
+    // 3. 実行ファイルの解決確認（未起動・未送信の準備失敗）
     if (!this.options.binaryPath.trim() || !isExecutableFile(this.options.binaryPath)) {
       return immediateFailureHandle(buildPreparationFailure("binary_not_found"));
     }
@@ -321,10 +341,9 @@ export class GeminiAgyAdapter implements ProviderAdapter {
         settingsPath,
         "--print-timeout",
         `${printTimeoutSec}s`,
+        "--model",
+        effectiveModel,
       ];
-      if (job.effective_model && job.effective_model.trim().length > 0) {
-        args.push("--model", job.effective_model.trim());
-      }
       if (job.effective_effort && job.effective_effort.trim().length > 0) {
         args.push("--effort", job.effective_effort.trim());
       }
@@ -481,7 +500,7 @@ export class GeminiAgyAdapter implements ProviderAdapter {
               child: "exited",
               exit_code: code,
               signal,
-              provider_status: streamState.resultStatus,
+              provider_status: sanitizeGeminiProviderStatus(streamState.resultStatus),
             }),
             sessionDirty: true,
             outcomeUnknown: streamState.timedOut || signal !== null,

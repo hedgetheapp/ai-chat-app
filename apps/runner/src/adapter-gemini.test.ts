@@ -53,6 +53,8 @@ function makeClaim(overrides?: {
   sessionPlan?: ClaimResponse["session_plan"];
   history?: ClaimResponse["confirmed_history"];
   customPrompt?: string | null;
+  effectiveModel?: string | null;
+  effectiveEffort?: string | null;
 }): ClaimResponse {
   return {
     job: {
@@ -63,8 +65,10 @@ function makeClaim(overrides?: {
       target_member_id: "member-g1",
       job_type: "reply",
       retry_policy: "at_least_once",
-      effective_model: "gemini-4-neon",
-      effective_effort: "high",
+      effective_model:
+        overrides?.effectiveModel !== undefined ? overrides.effectiveModel : "gemini-4-neon",
+      effective_effort:
+        overrides?.effectiveEffort !== undefined ? overrides.effectiveEffort : "high",
       effective_custom_prompt:
         overrides?.customPrompt !== undefined ? overrides.customPrompt : "Member prompt for Gemini",
       effective_config_hash: "cfg-hash-1",
@@ -109,8 +113,12 @@ describe("GeminiAgyAdapter", () => {
     await writeFile(join(providerHome, "oauth-sentinel"), "keep-me");
 
     const prevToken = process.env.RUNNER_AUTH_TOKEN;
+    const prevCfId = process.env.CF_ACCESS_CLIENT_ID;
+    const prevCfSecret = process.env.CF_ACCESS_CLIENT_SECRET;
     const prevMarker = process.env.UNRELATED_RUNNER_ENV;
     process.env.RUNNER_AUTH_TOKEN = "sentinel-runner-auth";
+    process.env.CF_ACCESS_CLIENT_ID = "sentinel-cf-id";
+    process.env.CF_ACCESS_CLIENT_SECRET = "sentinel-cf-secret";
     process.env.UNRELATED_RUNNER_ENV = "should-not-leak";
 
     try {
@@ -206,6 +214,8 @@ console.log(JSON.stringify({
       // Environment isolation
       expect(captured.env.HOME).toBe(providerHome);
       expect(captured.env.RUNNER_AUTH_TOKEN).toBeUndefined();
+      expect(captured.env.CF_ACCESS_CLIENT_ID).toBeUndefined();
+      expect(captured.env.CF_ACCESS_CLIENT_SECRET).toBeUndefined();
       expect(captured.env.UNRELATED_RUNNER_ENV).toBeUndefined();
       expect(captured.env.TMPDIR).toBeTruthy();
 
@@ -215,6 +225,10 @@ console.log(JSON.stringify({
     } finally {
       if (prevToken === undefined) delete process.env.RUNNER_AUTH_TOKEN;
       else process.env.RUNNER_AUTH_TOKEN = prevToken;
+      if (prevCfId === undefined) delete process.env.CF_ACCESS_CLIENT_ID;
+      else process.env.CF_ACCESS_CLIENT_ID = prevCfId;
+      if (prevCfSecret === undefined) delete process.env.CF_ACCESS_CLIENT_SECRET;
+      else process.env.CF_ACCESS_CLIENT_SECRET = prevCfSecret;
       if (prevMarker === undefined) delete process.env.UNRELATED_RUNNER_ENV;
       else process.env.UNRELATED_RUNNER_ENV = prevMarker;
       await rm(root, { recursive: true, force: true });
@@ -445,6 +459,31 @@ console.log(JSON.stringify({ event: "result", result: { status: "ERROR" } }));
       if (existsSync(memberDir)) {
         expect(readdirSync(memberDir)).toEqual([]);
       }
+
+      // Current turn alone exceeding limit -> INPUT_LIMIT_EXCEEDED before launch (M-05)
+      await rm(capturePath, { force: true });
+      const adapterTurnOver = new GeminiAgyAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+        limits: { historyBytes: exactHistoryBytes, currentTurnBytes: 5 },
+      });
+      const turnOverHandle = adapterTurnOver.start({
+        jobId: claim.job.id,
+        providerId: "gemini_agy",
+        claim,
+      });
+      expect(turnOverHandle.pid).toBeUndefined();
+      const turnOverOutcome = await turnOverHandle.completion;
+      expect(turnOverOutcome.kind).toBe("failed");
+      if (turnOverOutcome.kind === "failed") {
+        expect(turnOverOutcome.errorCode).toBe("INPUT_LIMIT_EXCEEDED");
+        expect(JSON.parse(turnOverOutcome.errorMessage ?? "{}").measurement.category).toBe(
+          "current_turn",
+        );
+      }
+      expect(existsSync(capturePath)).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -617,6 +656,125 @@ console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS" } }));
       ) as CapturedInvocation;
       for (const key of PROXY_ENV_KEYS) {
         expect(capturedWithoutProxy.env[key]).toBeUndefined();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("sanitizes unknown provider status to UNKNOWN without leaking canary strings (I-03)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemini-status-sanitize-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const canary = "CANARY_SECRET_STATUS_LEAK_42";
+      const binPath = await createStubAgy(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ event: "result", result: { status: ${JSON.stringify(canary)} } }));`,
+      );
+      const claim = makeClaim();
+      const outcome = await new GeminiAgyAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+      }).start({ jobId: claim.job.id, providerId: "gemini_agy", claim }).completion;
+
+      expect(outcome.kind).toBe("failed");
+      if (outcome.kind === "failed") {
+        expect(outcome.errorCode).toBe("CLI_RESPONSE_INVALID");
+        expect(outcome.errorMessage).not.toContain(canary);
+        expect(JSON.parse(outcome.errorMessage ?? "{}")).toMatchObject({
+          stage: "collect",
+          reason: "status_not_success",
+          provider_status: "UNKNOWN",
+        });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps --print-timeout within total timeout budget at 1000ms and 1999ms boundaries (I-04)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemini-timeout-boundary-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubAgy(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok" } }));`,
+      );
+      const claim = makeClaim();
+
+      for (const timeoutMs of [1000, 1999]) {
+        const outcome = await new GeminiAgyAdapter({
+          binaryPath: binPath,
+          providerHome,
+          trialRootDir,
+          timeoutMs,
+        }).start({ jobId: claim.job.id, providerId: "gemini_agy", claim }).completion;
+        expect(outcome.kind).toBe("completed");
+
+        const captured = JSON.parse(await readFile(capturePath, "utf8")) as CapturedInvocation;
+        const idx = captured.argv.indexOf("--print-timeout");
+        expect(idx).toBeGreaterThan(-1);
+        expect(captured.argv[idx + 1]).toBe("1s");
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails before launch with PROVIDER_CONFIG_INVALID when effective_model is null or blank (Q-01)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gemini-model-missing-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubAgy(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "ok" } }));`,
+      );
+      const adapter = new GeminiAgyAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 60_000,
+      });
+
+      for (const effectiveModel of [null, "   "]) {
+        const claim = makeClaim({ effectiveModel });
+        const handle = adapter.start({
+          jobId: claim.job.id,
+          providerId: "gemini_agy",
+          claim,
+        });
+        expect(handle.pid).toBeUndefined();
+        const outcome = await handle.completion;
+        expect(outcome.kind).toBe("failed");
+        if (outcome.kind === "failed") {
+          expect(outcome.errorCode).toBe("PROVIDER_CONFIG_INVALID");
+          expect(outcome.outcomeUnknown).toBe(false);
+          expect(outcome.sessionDirty).toBe(false);
+          expect(JSON.parse(outcome.errorMessage ?? "{}")).toMatchObject({
+            stage: "prepare",
+            reason: "effective_model_missing",
+            side_effect: "confirmed_not_started",
+            child: "not_started",
+          });
+        }
+        expect(existsSync(capturePath)).toBe(false);
       }
     } finally {
       await rm(root, { recursive: true, force: true });

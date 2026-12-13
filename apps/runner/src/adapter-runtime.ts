@@ -8,6 +8,7 @@ import {
   mkdirSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { chmod, readdir, rm } from "node:fs/promises";
@@ -224,29 +225,53 @@ export function createTrialWorkspace(options: {
     }
   }
 
-  mkdirSync(trialCwd, { recursive: true, mode: 0o700 });
-  chmodSync(trialCwd, 0o700);
-  mkdirSync(trialTmpDir, { recursive: true, mode: 0o700 });
-  chmodSync(trialTmpDir, 0o700);
+  let createdCwd = false;
+  let createdTmp = false;
+  try {
+    mkdirSync(trialCwd, { recursive: true, mode: 0o700 });
+    createdCwd = true;
+    chmodSync(trialCwd, 0o700);
+    mkdirSync(trialTmpDir, { recursive: true, mode: 0o700 });
+    createdTmp = true;
+    chmodSync(trialTmpDir, 0o700);
+  } catch (error) {
+    if (createdCwd) {
+      try {
+        restoreDirPermissionsSync(trialCwd);
+        rmSync(trialCwd, { recursive: true, force: true });
+      } catch {
+        // 後片付け失敗時は元の例外を優先して伝播する。
+      }
+    }
+    if (createdTmp) {
+      try {
+        restoreDirPermissionsSync(trialTmpDir);
+        rmSync(trialTmpDir, { recursive: true, force: true });
+      } catch {
+        // 後片付け失敗時は元の例外を優先して伝播する。
+      }
+    }
+    throw error;
+  }
 
   let cleaned = false;
 
   const cleanupSync = (): void => {
     if (cleaned) return;
-    cleaned = true;
     restoreDirPermissionsSync(trialCwd);
     rmSync(trialCwd, { recursive: true, force: true });
     restoreDirPermissionsSync(trialTmpDir);
     rmSync(trialTmpDir, { recursive: true, force: true });
+    cleaned = true;
   };
 
   const cleanup = async (): Promise<void> => {
     if (cleaned) return;
-    cleaned = true;
     await restoreDirPermissions(trialCwd);
     await rm(trialCwd, { recursive: true, force: true });
     await restoreDirPermissions(trialTmpDir);
     await rm(trialTmpDir, { recursive: true, force: true });
+    cleaned = true;
   };
 
   return { trialCwd, trialTmpDir, cleanup, cleanupSync };
@@ -330,7 +355,8 @@ export function buildChildEnv(options: {
  * 本文中の区切り文字列で区画を閉じられないよう、開始・終了トークンをエスケープする。
  */
 export function escapeSectionContent(content: string, boundaryToken: string): string {
-  return content.replaceAll(boundaryToken, `[escaped:${boundaryToken}]`);
+  if (!boundaryToken) return content;
+  return content.replaceAll(boundaryToken, "[escaped-boundary-token]");
 }
 
 export function serializeStructuredHistory(entries: readonly HistoryEntry[]): string {
@@ -524,10 +550,21 @@ export function managedProcessHandle(
   cleanup: () => Promise<void>,
 ): ExecutionHandle {
   const base = processExecutionHandle(child, completion, partialContent);
-  let cleanupPromise: Promise<void> | undefined;
+  let cleaned = false;
+  let inFlightCleanup: Promise<void> | undefined;
   const runCleanup = (): Promise<void> => {
-    cleanupPromise ??= cleanup().catch(() => undefined);
-    return cleanupPromise;
+    if (cleaned) return Promise.resolve();
+    if (!inFlightCleanup) {
+      inFlightCleanup = cleanup()
+        .then(() => {
+          cleaned = true;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlightCleanup = undefined;
+        });
+    }
+    return inFlightCleanup;
   };
 
   return {
@@ -567,10 +604,12 @@ export function isReadableRegularFile(filePath: string): boolean {
 }
 
 /**
- * 実行ファイルが存在し実行可能かを検証する（シンボリックリンク先も許容）。
+ * 実行ファイルが通常ファイルとして存在し実行可能かを検証する（シンボリックリンク先も許容）。
  */
 export function isExecutableFile(filePath: string): boolean {
   try {
+    const stat = statSync(filePath);
+    if (!stat.isFile()) return false;
     accessSync(filePath, constants.X_OK);
     return true;
   } catch {

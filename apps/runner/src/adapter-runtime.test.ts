@@ -1,20 +1,24 @@
-import { existsSync, statSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildChildEnv,
   buildPreparationFailure,
   createTrialWorkspace,
   DEFAULT_CHILD_PATH,
+  escapeSectionContent,
   evaluatePreSendMeasurements,
   extractTurnInput,
+  isExecutableFile,
   isSafeInternalIdentifier,
+  managedProcessHandle,
   serializeStructuredHistory,
   utf8ByteLength,
 } from "./adapter-runtime";
-import { loadConfig } from "./config";
+import { loadConfig, resolveAdapterConfig } from "./config";
 import { createDefaultAdapters } from "./runner";
 import type { ClaimResponse } from "./worker-api";
 
@@ -257,7 +261,11 @@ describe("adapter-runtime", () => {
     }
   });
 
-  it("escapes delimiter tokens in serialized history and measures UTF-8 bytes accurately", () => {
+  it("escapes delimiter tokens without leaving the original token intact and measures UTF-8 bytes accurately", () => {
+    const token = "<<<END_AI_CHAT_HISTORY_ENTRY>>>";
+    const escaped = escapeSectionContent(`before ${token} after`, token);
+    expect(escaped).not.toContain(token);
+
     const serialized = serializeStructuredHistory([
       {
         id: "m1",
@@ -265,10 +273,11 @@ describe("adapter-runtime", () => {
         server_seq: 1,
         sender_type: "user",
         sender_member_id: null,
-        content_md: "日本語テスト <<<END_AI_CHAT_HISTORY_ENTRY>>>",
+        content_md: `日本語テスト ${token}`,
       },
     ]);
-    expect(serialized).toContain("[escaped:<<<END_AI_CHAT_HISTORY_ENTRY>>>]");
+    // The serialized output contains the structural closing delimiter once, not in the escaped body.
+    expect(serialized.split(token)).toHaveLength(2);
     expect(utf8ByteLength(serialized)).toBeGreaterThan(serialized.length);
   });
 
@@ -296,5 +305,152 @@ describe("adapter-runtime", () => {
     });
     const adapters = createDefaultAdapters(config);
     expect([...adapters.keys()].sort()).toEqual(["codex_exec", "gemini_agy"]);
+  });
+
+  it("normalizes relative adapter paths to absolute paths in resolveAdapterConfig (I-01)", () => {
+    const config = loadConfig({
+      WORKER_URL: "http://127.0.0.1:8787",
+      RUNNER_AUTH_TOKEN: "test-token",
+      RUNNER_ID: "runner-rel",
+      RUNTIME_ENV_ID: "env-1",
+      RUNNER_STATE_DIR: "./rel-state",
+      RUNNER_TMP_DIR: "./rel-tmp",
+      RUNNER_PROVIDER_HOMES_ROOT: "./rel-homes",
+      AGY_BIN: "./bin/agy",
+      CODEX_BIN: "./bin/codex",
+    });
+    const resolved = resolveAdapterConfig(config);
+    expect(isAbsolute(resolved.providerHomesRoot)).toBe(true);
+    expect(isAbsolute(resolved.trialRootDir)).toBe(true);
+    expect(isAbsolute(resolved.agyBin)).toBe(true);
+    expect(isAbsolute(resolved.codexBin)).toBe(true);
+  });
+
+  it("rejects adapter timeout below 1000ms and accepts 1000ms and 1999ms (I-04)", () => {
+    const baseEnv = {
+      WORKER_URL: "http://127.0.0.1:8787",
+      RUNNER_AUTH_TOKEN: "test-token",
+      RUNNER_ID: "runner-timeout",
+      RUNTIME_ENV_ID: "env-1",
+      RUNNER_STATE_DIR: "/tmp/state",
+      RUNNER_TMP_DIR: "/tmp/tmp",
+    };
+
+    expect(() => loadConfig({ ...baseEnv, RUNNER_ADAPTER_TIMEOUT_MS: "999" })).toThrow(
+      /RUNNER_ADAPTER_TIMEOUT_MS/,
+    );
+    expect(() => loadConfig({ ...baseEnv, RUNNER_ADAPTER_TIMEOUT_MS: "1" })).toThrow(
+      /RUNNER_ADAPTER_TIMEOUT_MS/,
+    );
+
+    const cfg1000 = loadConfig({ ...baseEnv, RUNNER_ADAPTER_TIMEOUT_MS: "1000" });
+    expect(resolveAdapterConfig(cfg1000).adapterTimeoutMs).toBe(1000);
+
+    const cfg1999 = loadConfig({ ...baseEnv, RUNNER_ADAPTER_TIMEOUT_MS: "1999" });
+    expect(resolveAdapterConfig(cfg1999).adapterTimeoutMs).toBe(1999);
+
+    expect(() => resolveAdapterConfig({ ...cfg1000, adapterTimeoutMs: 999 })).toThrow(
+      /adapterTimeoutMs/,
+    );
+  });
+
+  it("cleans up partially created trial workspace when creation fails mid-way (M-01)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "trial-ws-partial-"));
+    const trialRootDir = join(root, "trials");
+    await mkdir(trialRootDir, { recursive: true });
+    // Block trialTmpDir creation by placing a regular file at <trialRootDir>/.tmp
+    await writeFile(join(trialRootDir, ".tmp"), "blocker");
+
+    try {
+      expect(() =>
+        createTrialWorkspace({
+          trialRootDir,
+          connectionKey: "gemini_agy",
+          memberId: "member-1",
+          jobId: "job-partial",
+          attemptGeneration: 1,
+        }),
+      ).toThrow();
+
+      const memberDir = join(trialRootDir, "gemini_agy", "member-1");
+      if (existsSync(memberDir)) {
+        expect(readdirSync(memberDir)).toEqual([]);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retries cleanup after transient failure without affecting execution outcome (M-02)", async () => {
+    const child = spawn(process.execPath, ["-e", "process.exit(0)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    const completion = new Promise<{
+      kind: "completed";
+      contentMd: string;
+      sessionOutcome: {
+        mode: string;
+        provider_session_id: string | null;
+        actual_model: string | null;
+        usage: null;
+      };
+    }>((resolve) => {
+      child.once("close", () => {
+        resolve({
+          kind: "completed",
+          contentMd: "ok",
+          sessionOutcome: {
+            mode: "fresh_initial",
+            provider_session_id: null,
+            actual_model: null,
+            usage: null,
+          },
+        });
+      });
+    });
+
+    let cleanupAttempts = 0;
+    const handle = managedProcessHandle(
+      child,
+      completion,
+      () => null,
+      async () => {
+        cleanupAttempts += 1;
+        if (cleanupAttempts === 1) {
+          throw new Error("transient cleanup failure");
+        }
+      },
+    );
+
+    const outcome = await handle.completion;
+    expect(outcome.kind).toBe("completed");
+    expect(cleanupAttempts).toBe(1);
+
+    // Subsequent stop retries cleanup and succeeds; further stop does not re-run cleanup.
+    expect(await handle.stop(0, 0)).toBe("exited");
+    expect(cleanupAttempts).toBe(2);
+    expect(await handle.stop(0, 0)).toBe("exited");
+    expect(cleanupAttempts).toBe(2);
+  });
+
+  it("requires isExecutableFile to be a regular file (following symlinks) and rejects directories (M-03)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "exec-file-test-"));
+    try {
+      const dirPath = join(root, "exec-dir");
+      await mkdir(dirPath, { mode: 0o755 });
+      expect(isExecutableFile(dirPath)).toBe(false);
+
+      const filePath = join(root, "tool.sh");
+      await writeFile(filePath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      await chmod(filePath, 0o700);
+      expect(isExecutableFile(filePath)).toBe(true);
+
+      const linkPath = join(root, "tool-link");
+      await symlink(filePath, linkPath);
+      expect(isExecutableFile(linkPath)).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

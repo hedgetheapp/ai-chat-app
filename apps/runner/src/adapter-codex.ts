@@ -140,17 +140,9 @@ function rolloutFileMatchesThreadId(filePath: string, targetThreadId: string): b
       const record = asRecord(parsed);
       if (!record) continue;
 
-      if (record.thread_id === targetThreadId) return true;
       if (record.type === "session_meta") {
         const payload = asRecord(record.payload);
-        if (
-          payload &&
-          (payload.id === targetThreadId ||
-            payload.thread_id === targetThreadId ||
-            payload.session_id === targetThreadId)
-        ) {
-          return true;
-        }
+        return payload?.id === targetThreadId;
       }
     }
     return false;
@@ -282,7 +274,13 @@ export class CodexExecAdapter implements ProviderAdapter {
       return immediateFailureHandle(extracted.outcome);
     }
 
-    // 2. 実行ファイル解決確認（CODEX_BIN / 恒常配置が解決不能なら準備失敗）
+    // 2. effective_model の必須確認（CLI 既定への黙示フォールバックを禁止）
+    const effectiveModel = job.effective_model?.trim() ?? "";
+    if (effectiveModel.length === 0) {
+      return immediateFailureHandle(buildPreparationFailure("effective_model_missing"));
+    }
+
+    // 3. 実行ファイル解決確認（CODEX_BIN / 恒常配置が解決不能なら準備失敗）
     if (!this.options.binaryPath.trim() || !isExecutableFile(this.options.binaryPath)) {
       return immediateFailureHandle(buildPreparationFailure("binary_not_found"));
     }
@@ -370,10 +368,7 @@ export class CodexExecAdapter implements ProviderAdapter {
 
       // 実バイナリの `codex exec --help` / `codex exec resume --help` に準拠：
       // `--sandbox` は `codex exec` のオプションであり、`resume` サブコマンドより前に置く。
-      const modelAndEffortArgs: string[] = [];
-      if (job.effective_model && job.effective_model.trim().length > 0) {
-        modelAndEffortArgs.push("-m", job.effective_model.trim());
-      }
+      const modelAndEffortArgs: string[] = ["-m", effectiveModel];
       if (job.effective_effort && job.effective_effort.trim().length > 0) {
         modelAndEffortArgs.push(
           "-c",
@@ -509,6 +504,7 @@ export class CodexExecAdapter implements ProviderAdapter {
           const hasNonEmptyResponse = finalText.trim().length > 0;
           const succeeded =
             !timedOut &&
+            !stdinWriteFailed &&
             code === 0 &&
             signal === null &&
             !streamState.hasErrorEvent &&
@@ -541,19 +537,22 @@ export class CodexExecAdapter implements ProviderAdapter {
             ? "auth_required"
             : timedOut
               ? "execution_timeout"
-              : streamState.hasErrorEvent
-                ? "jsonl_error_item"
-                : code !== 0 || signal !== null
-                  ? "non_zero_exit"
-                  : stdinWriteFailed
-                    ? "stdin_write_failed"
+              : stdinWriteFailed
+                ? "stdin_write_failed"
+                : streamState.hasErrorEvent
+                  ? "jsonl_error_item"
+                  : code !== 0 || signal !== null
+                    ? "non_zero_exit"
                     : "empty_response";
+
+          const stage =
+            !streamState.authRequired && !timedOut && stdinWriteFailed ? "send" : "collect";
 
           finish({
             kind: "failed",
             errorCode,
             errorMessage: formatFailureDiagnostic({
-              stage: stdinWriteFailed && code !== 0 ? "send" : "collect",
+              stage,
               reason,
               side_effect: "unknown",
               child: "exited",
