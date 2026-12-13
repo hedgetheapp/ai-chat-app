@@ -1,0 +1,169 @@
+import type {
+  JobReportConflictReason,
+  JobStatus,
+  RetryPolicy,
+  SessionRecoveryMode,
+} from "@ai-chat-app/shared";
+import { isTerminalJobStatus } from "@ai-chat-app/shared";
+
+export type JobRow = {
+  id: string;
+  message_id: string;
+  project_id: string | null;
+  conversation_id: string;
+  turn_group_id: string;
+  turn_seq: number;
+  history_cutoff_turn_seq: number | null;
+  history_cutoff_server_seq: number | null;
+  base_history_fingerprint: string | null;
+  target_member_id: string;
+  provider_id: string;
+  effective_model: string | null;
+  effective_effort: string | null;
+  effective_custom_prompt: string | null;
+  effective_config_hash: string;
+  execution_session_id: string | null;
+  session_recovery_mode: SessionRecoveryMode;
+  job_type: string;
+  status: JobStatus;
+  retry_policy: RetryPolicy;
+  lease_token: string | null;
+  attempt_generation: number;
+  max_attempts: number;
+  lease_expires_at: string | null;
+  claimed_by_runner_id: string | null;
+  cancel_requested: 0 | 1;
+  baton_source_type: "user_instruction" | "user_approval" | "ai_handoff" | "routine";
+  baton_source_member_id: string | null;
+  baton_source_job_id: string | null;
+  baton_hop_count: number;
+  baton_max_hops: number;
+  estimated_sec: number | null;
+  started_at: string | null;
+  ended_at: string | null;
+  actual_sec: number | null;
+  result_id: string | null;
+  result_payload_hash: string | null;
+  result_message_id: string | null;
+  usage_input_tokens: number | null;
+  usage_output_tokens: number | null;
+  usage_thinking_tokens: number | null;
+  usage_total_tokens: number | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type GenerationGuard = {
+  sql: string;
+  binds: unknown[];
+};
+
+// settings の nextTimestamp と同じ規則を、書き込み時点の行に適用する。
+export const nextUpdatedAtSql =
+  "max(?, strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'))";
+
+export function getJob(db: D1Database, id: string): Promise<JobRow | null> {
+  return db.prepare("SELECT * FROM ai_jobs WHERE id = ?").bind(id).first<JobRow>();
+}
+
+const generationPredicate =
+  "id = ? AND status = 'running' AND lease_token = ? AND attempt_generation = ?";
+
+export function generationGuard(
+  jobId: string,
+  leaseToken: string,
+  generation: number,
+): GenerationGuard {
+  return {
+    sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE ${generationPredicate})`,
+    binds: [jobId, leaseToken, generation],
+  };
+}
+
+export function generationGuardNoCancel(
+  jobId: string,
+  leaseToken: string,
+  generation: number,
+): GenerationGuard {
+  return {
+    sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE ${generationPredicate} AND cancel_requested = 0)`,
+    binds: [jobId, leaseToken, generation],
+  };
+}
+
+type ArrivalRecord = {
+  conversationId: string;
+  job: JobRow;
+  status: JobStatus;
+  errorCode?: string | null;
+  nowIso: string;
+  newMessageId: string;
+  guard?: GenerationGuard;
+};
+
+// 返した順序で同じバッチに追加する。両文で成立するガードを渡す。
+export function arrivalRecordStatement(
+  db: D1Database,
+  { conversationId, job, status, errorCode, nowIso, newMessageId, guard }: ArrivalRecord,
+): [D1PreparedStatement, D1PreparedStatement] {
+  const condition = guard ? ` AND (${guard.sql})` : "";
+  const guardBinds = guard?.binds ?? [];
+  const actions = JSON.stringify({
+    type: "job_state",
+    job_id: job.id,
+    status,
+    error_code: errorCode ?? null,
+  });
+
+  return [
+    db
+      .prepare(
+        `UPDATE conversations
+         SET last_server_seq = last_server_seq + 1, updated_at = ${nextUpdatedAtSql}
+         WHERE id = ?${condition}`,
+      )
+      .bind(nowIso, conversationId, ...guardBinds),
+    db
+      .prepare(
+        `INSERT INTO messages (
+           id, conversation_id, project_id, server_seq, turn_seq, sender_type,
+           content_md, delivery_status, job_id, structured_actions_json, created_at, updated_at
+         )
+         SELECT ?, ?, ?, (SELECT last_server_seq FROM conversations WHERE id = ?),
+                ?, 'system', '', 'completed', ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?)${condition}`,
+      )
+      .bind(
+        newMessageId,
+        conversationId,
+        job.project_id,
+        conversationId,
+        job.turn_seq,
+        job.id,
+        actions,
+        nowIso,
+        nowIso,
+        conversationId,
+        ...guardBinds,
+      ),
+  ];
+}
+
+export function classifyReportConflict(
+  job: JobRow | null,
+  generation: number,
+  leaseToken: string,
+): Exclude<JobReportConflictReason, "result_mismatch"> | null {
+  if (job === null) {
+    return "already_disposed";
+  }
+  if (job.attempt_generation !== generation || job.lease_token !== leaseToken) {
+    return "generation_superseded";
+  }
+  if (job.cancel_requested === 1) {
+    return "cancel_requested";
+  }
+  return isTerminalJobStatus(job.status) ? "already_disposed" : null;
+}

@@ -1,0 +1,377 @@
+import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
+import type { Hono } from "hono";
+import type { AppEnv } from "../env";
+import type { AssignmentRow, RouteOptions as SettingsRouteOptions } from "../settings/members";
+import {
+  asInput,
+  newId as generateId,
+  getMember,
+  invalid,
+  optionalString,
+  readConnection,
+  readInput,
+} from "../settings/members";
+import { getProject } from "../settings/projects";
+import { resolveEffectiveSettings } from "../settings/resolve";
+import { getJobCommitHandler } from "./registry";
+import { nextUpdatedAtSql } from "./shared";
+
+export type RouteOptions = SettingsRouteOptions & {
+  newId?: (timestampMs: number) => string;
+};
+
+type SavedOperation = {
+  request_fingerprint: string;
+  response_json: string;
+};
+
+function nonemptyString(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return invalid(field, "expected_nonempty_string");
+  }
+  return value;
+}
+
+function getOperation(
+  db: D1Database,
+  appUserId: string,
+  messageId: string,
+): Promise<SavedOperation | null> {
+  return db
+    .prepare(
+      `SELECT request_fingerprint, response_json FROM operations
+       WHERE app_user_id = ? AND operation_id = ?`,
+    )
+    .bind(appUserId, messageId)
+    .first<SavedOperation>();
+}
+
+function replayOperation(operation: SavedOperation, fingerprint: string): Response {
+  if (operation.request_fingerprint !== fingerprint) {
+    return Response.json({ error: "fingerprint_mismatch" }, { status: 409 });
+  }
+  return new Response(operation.response_json, {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function isUniqueConstraintError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /UNIQUE constraint failed|SQLITE_CONSTRAINT_(?:UNIQUE|PRIMARYKEY)/i.test(error.message)
+  );
+}
+
+async function checkAcceptance(db: D1Database, conversationId: string, memberId: string) {
+  const conversation = await db
+    .prepare("SELECT project_id FROM conversations WHERE id = ?")
+    .bind(conversationId)
+    .first<{ project_id: string | null }>();
+  if (!conversation) {
+    return Response.json({ error: "not_found" }, { status: 404 });
+  }
+
+  const projectId = conversation.project_id;
+  const projectStatus =
+    projectId === null ? null : ((await getProject(db, projectId))?.status ?? null);
+  if (projectStatus === "archived") {
+    return Response.json({ error: "project_archived" }, { status: 409 });
+  }
+
+  const member = await getMember(db, memberId);
+  if (!member) {
+    return Response.json(
+      { error: "member_not_nominatable", reason: "member_not_found" },
+      { status: 409 },
+    );
+  }
+  if (member.is_archived !== 0) {
+    return Response.json(
+      { error: "member_not_nominatable", reason: "member_archived" },
+      { status: 409 },
+    );
+  }
+
+  let assignment: AssignmentRow | null = null;
+  if (projectId !== null) {
+    assignment = await db
+      .prepare(
+        `SELECT * FROM project_members
+         WHERE project_id = ? AND member_id = ? AND is_active = 1`,
+      )
+      .bind(projectId, memberId)
+      .first<AssignmentRow>();
+    if (!assignment) {
+      return Response.json(
+        { error: "member_not_nominatable", reason: "assignment_inactive" },
+        { status: 409 },
+      );
+    }
+  }
+
+  const connection = await readConnection(db, member.provider_id);
+  if (connection?.provider.is_enabled !== 1) {
+    return Response.json(
+      { error: "member_not_nominatable", reason: "provider_disabled" },
+      { status: 409 },
+    );
+  }
+  const { provider, models } = connection;
+  const effective = await resolveEffectiveSettings(provider, models, member, assignment);
+  if (effective.adjustments.length > 0) {
+    return Response.json(
+      { error: "settings_require_adjustment", adjustments: effective.adjustments },
+      { status: 409 },
+    );
+  }
+
+  const requestedModel = assignment?.override_model ?? member.default_model;
+  const model =
+    effective.model === null
+      ? null
+      : models.find((candidate) => candidate.model_slug === effective.model);
+  if (model === undefined) throw new Error("Resolved model is missing from the connection");
+
+  return {
+    projectId,
+    projectStatus,
+    member,
+    assignment,
+    provider,
+    effective,
+    model,
+    usesDefaultModel: model !== null && requestedModel === null,
+  };
+}
+
+type AcceptanceSnapshot = Exclude<Awaited<ReturnType<typeof checkAcceptance>>, Response>;
+
+function acceptanceGuard({
+  projectId,
+  projectStatus,
+  member,
+  assignment,
+  provider,
+  model,
+  usesDefaultModel,
+}: AcceptanceSnapshot) {
+  const activeProject =
+    projectId === null
+      ? ""
+      : `AND EXISTS (
+           SELECT 1 FROM projects AS p
+           WHERE p.id = ? AND p.status = ? AND p.status = 'active'
+         )`;
+  const activeAssignment = assignment
+    ? `AND EXISTS (
+         SELECT 1 FROM project_members AS a
+         WHERE a.id = ? AND a.project_id = ? AND a.member_id = member.id
+           AND a.is_active = 1
+           AND a.override_model IS ? AND a.override_effort IS ?
+           AND a.override_custom_prompt IS ? AND a.project_prompt_append IS ?
+       )`
+    : "";
+  const enabledModel = model
+    ? `AND EXISTS (
+         SELECT 1 FROM ai_provider_models AS m
+         WHERE m.provider_id = provider.id AND m.model_slug = ?
+           AND m.is_enabled = 1 AND m.allowed_efforts_json IS ?
+           ${usesDefaultModel ? "AND m.is_default = 1" : ""}
+       )`
+    : "";
+  const uniqueDefault = usesDefaultModel
+    ? `AND (
+         SELECT COUNT(*) FROM ai_provider_models AS m
+         WHERE m.provider_id = provider.id AND m.is_enabled = 1 AND m.is_default = 1
+       ) = 1`
+    : "";
+
+  return {
+    sql: `EXISTS (
+      SELECT 1 FROM ai_members AS member
+      JOIN ai_providers AS provider ON provider.id = member.provider_id
+      WHERE member.id = ? AND member.is_archived = 0
+        AND member.provider_id = ? AND provider.is_enabled = 1
+        AND member.default_model IS ? AND member.default_effort IS ?
+        AND member.default_custom_prompt IS ?
+        AND provider.supports_model_selection = ?
+        AND provider.supports_effort_selection = ?
+        AND provider.supports_custom_prompt = ?
+        ${activeProject}
+        ${activeAssignment}
+        ${enabledModel}
+        ${uniqueDefault}
+    )`,
+    binds: [
+      member.id,
+      member.provider_id,
+      member.default_model,
+      member.default_effort,
+      member.default_custom_prompt,
+      provider.supports_model_selection,
+      provider.supports_effort_selection,
+      provider.supports_custom_prompt,
+      ...(projectId === null ? [] : [projectId, projectStatus]),
+      ...(assignment
+        ? [
+            assignment.id,
+            assignment.project_id,
+            assignment.override_model,
+            assignment.override_effort,
+            assignment.override_custom_prompt,
+            assignment.project_prompt_append,
+          ]
+        : []),
+      ...(model ? [model.model_slug, model.allowed_efforts_json] : []),
+    ],
+  };
+}
+
+export function registerAcceptanceRoutes(
+  app: Hono<AppEnv>,
+  { now = Date.now, newId = generateId }: RouteOptions = {},
+): void {
+  app.post("/api/v1/conversations/:conversationId/messages", async (c) => {
+    const input = await readInput(c.req.raw);
+    const messageId = nonemptyString(input.message_id, "message_id");
+    const content = nonemptyString(input.content_md, "content_md");
+    const recipients = input.recipients;
+    if (!Array.isArray(recipients)) {
+      return invalid("recipients", "expected_array");
+    }
+    if (recipients.length !== 1) {
+      return invalid("recipients", "phase1_single_recipient");
+    }
+    const recipient = asInput(recipients[0], "recipients[0]");
+    const memberId = nonemptyString(recipient.member_id, "recipients[0].member_id");
+    const jobType = optionalString(input, "job_type") ?? "chat_reply";
+
+    const db = c.env.APP_DB;
+    const appUserId = c.get("appUserId");
+    const conversationId = c.req.param("conversationId");
+    const fingerprint = await defaultWebCryptoSha256Hex(
+      JSON.stringify({
+        conversation_id: conversationId,
+        content_md: content,
+        job_type: jobType,
+        recipients: [memberId],
+      }),
+    );
+
+    const existing = await getOperation(db, appUserId, messageId);
+    if (existing) {
+      return replayOperation(existing, fingerprint);
+    }
+
+    const handler = getJobCommitHandler(jobType);
+    if (!handler) {
+      return c.json({ error: "job_type_not_integrated" }, 400);
+    }
+
+    const checked = await checkAcceptance(db, conversationId, memberId);
+    if (checked instanceof Response) return checked;
+    const { projectId, member, effective } = checked;
+    const guard = acceptanceGuard(checked);
+
+    const timestampMs = now();
+    const nowIso = new Date(timestampMs).toISOString();
+    const jobId = newId(timestampMs);
+    const { retry_policy, max_attempts } = handler.defaults;
+
+    try {
+      await db.batch([
+        db
+          .prepare(
+            `UPDATE conversations
+             SET last_server_seq = last_server_seq + 1,
+                 last_turn_seq = last_turn_seq + 1,
+                 updated_at = ${nextUpdatedAtSql}
+             WHERE id = ? AND ${guard.sql}`,
+          )
+          .bind(nowIso, conversationId, ...guard.binds),
+        db
+          .prepare(
+            `INSERT INTO messages (
+               id, conversation_id, project_id, server_seq, turn_seq,
+               sender_type, content_md, delivery_status, created_at, updated_at
+             )
+             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?, ?
+             FROM conversations WHERE id = ? AND ${guard.sql}`,
+          )
+          .bind(
+            messageId,
+            conversationId,
+            projectId,
+            content,
+            nowIso,
+            nowIso,
+            conversationId,
+            ...guard.binds,
+          ),
+        db
+          .prepare(
+            `INSERT INTO ai_jobs (
+               id, message_id, project_id, conversation_id, turn_group_id, turn_seq,
+               target_member_id, provider_id, effective_model, effective_effort,
+               effective_custom_prompt, effective_config_hash, job_type, status,
+               retry_policy, max_attempts, created_at, updated_at
+             )
+             SELECT ?, ?, ?, ?, ?, last_turn_seq,
+                    ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?
+             FROM conversations WHERE id = ? AND ${guard.sql}`,
+          )
+          .bind(
+            jobId,
+            messageId,
+            projectId,
+            conversationId,
+            messageId,
+            memberId,
+            member.provider_id,
+            effective.model,
+            effective.effort,
+            effective.custom_prompt,
+            effective.config_hash,
+            jobType,
+            retry_policy,
+            max_attempts,
+            nowIso,
+            nowIso,
+            conversationId,
+            ...guard.binds,
+          ),
+        db
+          .prepare(
+            `INSERT INTO operations (
+               app_user_id, operation_id, command_type, request_fingerprint,
+               response_json, created_at
+             )
+             SELECT ?, m.id, 'post_message', ?,
+                    json_object(
+                      'ack', json('true'), 'message_id', m.id, 'job_ids', json_array(?),
+                      'server_seq', m.server_seq, 'turn_seq', m.turn_seq
+                    ),
+                    ?
+             FROM messages AS m WHERE m.id = ? AND ${guard.sql}`,
+          )
+          .bind(appUserId, fingerprint, jobId, nowIso, messageId, ...guard.binds),
+      ]);
+    } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        const winner = await getOperation(db, appUserId, messageId);
+        if (winner) {
+          return replayOperation(winner, fingerprint);
+        }
+      }
+      throw error;
+    }
+
+    const saved = await getOperation(db, appUserId, messageId);
+    if (saved) return replayOperation(saved, fingerprint);
+
+    const rechecked = await checkAcceptance(db, conversationId, memberId);
+    if (rechecked instanceof Response) return rechecked;
+    return c.json({ error: "acceptance_conditions_changed" }, 409);
+  });
+}

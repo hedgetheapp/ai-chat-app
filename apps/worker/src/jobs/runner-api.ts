@@ -1,0 +1,1006 @@
+import {
+  computeHistoryCutoffServerSeq,
+  computeHistoryFingerprint,
+  defaultWebCryptoSha256Hex,
+  type HistoryMessage,
+  isTerminalJobStatus,
+  type JobReportConflictReason,
+  selectConfirmedHistoryMessages,
+} from "@ai-chat-app/shared";
+import type { Hono } from "hono";
+import type { AppEnv } from "../env";
+import {
+  asInput,
+  invalid,
+  newId,
+  optionalString,
+  type RouteOptions,
+  readInput,
+  requiredString,
+} from "../settings/members";
+import { getJobCommitHandler, type JobCommitHandler } from "./registry";
+import {
+  arrivalRecordStatement,
+  classifyReportConflict,
+  type GenerationGuard,
+  generationGuard,
+  generationGuardNoCancel,
+  getJob,
+  type JobRow,
+  nextUpdatedAtSql,
+} from "./shared";
+
+type Input = Awaited<ReturnType<typeof readInput>>;
+
+type Ownership = {
+  leaseToken: string;
+  generation: number;
+};
+
+type Provider = {
+  provider_key: string;
+  supports_server_session: number;
+};
+
+type ReusableSession = {
+  id: string;
+  provider_session_id: string;
+};
+
+const path = "/api/v1/runner/jobs";
+const leaseMs = 60_000;
+const ownedRunning = "id = ? AND status = 'running' AND lease_token = ? AND attempt_generation = ?";
+
+function readOwnership(input: Input): Ownership {
+  const generation = input.attempt_generation;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) {
+    return invalid("attempt_generation", "expected_positive_integer");
+  }
+  return { leaseToken: requiredString(input, "lease_token"), generation };
+}
+
+function ownsRunning(job: JobRow | null, { leaseToken, generation }: Ownership): job is JobRow {
+  return (
+    job?.status === "running" &&
+    job.lease_token === leaseToken &&
+    job.attempt_generation === generation
+  );
+}
+
+function conflict(reason: JobReportConflictReason): Response {
+  return Response.json({ error: "conflict", reason }, { status: 409 });
+}
+
+function reportConflict(
+  job: JobRow | null,
+  { generation, leaseToken }: Ownership,
+  fallback: JobReportConflictReason = "already_disposed",
+): Response {
+  return conflict(classifyReportConflict(job, generation, leaseToken) ?? fallback);
+}
+
+function nullableString(input: Input, field: string): string | null | undefined {
+  return input[field] === null ? null : optionalString(input, field);
+}
+
+function optionalBoolean(input: Input, field: string): boolean | undefined {
+  const value = input[field];
+  if (value === undefined || typeof value === "boolean") return value;
+  return invalid(field, "expected_boolean");
+}
+
+function tokenCount(input: Input, field: string): number | null | undefined {
+  const value = input[field];
+  if (value === undefined || value === null) return value;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    return invalid(`session_outcome.usage.${field}`, "expected_nonnegative_integer");
+  }
+  return value;
+}
+
+function readSessionOutcome(raw: unknown) {
+  const input = asInput(raw, "session_outcome");
+  const usage = input.usage == null ? input.usage : asInput(input.usage, "session_outcome.usage");
+  if (usage) {
+    for (const key of Object.keys(usage)) {
+      if (!["input_tokens", "output_tokens", "thinking_tokens", "total_tokens"].includes(key)) {
+        return invalid(`session_outcome.usage.${key}`, "unknown_field");
+      }
+    }
+  }
+
+  // JSON.stringify は undefined を省略し、明示された null を保持する。
+  const outcome = {
+    mode: requiredString(input, "mode"),
+    provider_session_id: nullableString(input, "provider_session_id"),
+    discard_session_id: nullableString(input, "discard_session_id"),
+    actual_model: nullableString(input, "actual_model"),
+    actual_effort: nullableString(input, "actual_effort"),
+    observed_model: nullableString(input, "observed_model"),
+    usage:
+      usage == null
+        ? usage
+        : {
+            input_tokens: tokenCount(usage, "input_tokens"),
+            output_tokens: tokenCount(usage, "output_tokens"),
+            thinking_tokens: tokenCount(usage, "thinking_tokens"),
+            total_tokens: tokenCount(usage, "total_tokens"),
+          },
+  };
+  for (const key of Object.keys(input)) {
+    if (!Object.hasOwn(outcome, key)) {
+      return invalid(`session_outcome.${key}`, "unknown_field");
+    }
+  }
+  return outcome;
+}
+
+type SessionOutcome = ReturnType<typeof readSessionOutcome>;
+
+function readProvider(db: D1Database, id: string): Promise<Provider | null> {
+  return db
+    .prepare("SELECT provider_key, supports_server_session FROM ai_providers WHERE id = ?")
+    .bind(id)
+    .first<Provider>();
+}
+
+async function readHistory(db: D1Database, job: JobRow): Promise<HistoryMessage[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT id, turn_seq, server_seq, sender_type, sender_member_id, delivery_status, content_md
+     FROM messages WHERE conversation_id = ? AND (turn_seq < ? OR id = ?)
+     ORDER BY turn_seq, server_seq`,
+    )
+    .bind(job.conversation_id, job.history_cutoff_turn_seq ?? job.turn_seq, job.message_id)
+    .all<HistoryMessage>();
+  return results;
+}
+
+// 候補取得と確定バッチで同じ条件を使用する。heartbeat や別候補の claim とも競合する。
+const claimable = `
+  j.cancel_requested = 0
+  AND (j.status = 'queued' OR (
+    j.status = 'running' AND j.lease_expires_at <= ?
+    AND j.retry_policy = 'at_least_once' AND j.attempt_generation < j.max_attempts
+  ))
+  AND NOT EXISTS (
+    SELECT 1 FROM ai_jobs prior
+    WHERE prior.conversation_id = j.conversation_id AND prior.turn_seq < j.turn_seq
+      AND prior.status IN ('queued', 'running', 'handoff', 'waiting_approval', 'manual_review')
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM ai_jobs active
+    WHERE active.conversation_id = j.conversation_id
+      AND active.target_member_id = j.target_member_id AND active.id <> j.id
+      AND active.status = 'running' AND active.lease_expires_at > ?
+  )`;
+
+const latestSession = `
+  SELECT id FROM ai_execution_sessions
+  WHERE conversation_id = ? AND member_id = ?
+  ORDER BY updated_at DESC, id DESC LIMIT 1`;
+
+const reusableSession = `
+  id = (${latestSession})
+  AND continuity_state = 'clean' AND in_flight_job_id IS NULL
+  AND provider_session_id IS NOT NULL
+  AND synced_history_fingerprint = ? AND effective_config_hash = ? AND runtime_env_id = ?`;
+
+function invalidateAttemptSessions(
+  db: D1Database,
+  job: JobRow,
+  guard: GenerationGuard,
+  nowIso: string,
+  state: "dirty_uncommitted" | "unresumable",
+  reason: string,
+  includeLinkedSession = false,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE ai_execution_sessions
+     SET continuity_state = ?, invalidated_reason = ?, in_flight_job_id = NULL,
+         in_flight_generation = NULL, updated_at = ${nextUpdatedAtSql}
+     WHERE (in_flight_job_id = ? OR (? = 1 AND id = ?)) AND ${guard.sql}`,
+    )
+    .bind(
+      state,
+      reason,
+      nowIso,
+      job.id,
+      Number(includeLinkedSession),
+      job.execution_session_id,
+      ...guard.binds,
+    );
+}
+
+async function claimCandidate(
+  db: D1Database,
+  job: JobRow,
+  runnerId: string,
+  runtimeEnvId: string | null,
+  nowIso: string,
+  expiresAt: string,
+): Promise<Response | null> {
+  const provider = await readProvider(db, job.provider_id);
+  if (!provider) return null;
+
+  const messages = await readHistory(db, job);
+  const firstClaim = job.history_cutoff_turn_seq === null;
+  const cutoffTurn = job.history_cutoff_turn_seq ?? job.turn_seq;
+  const cutoffServer = firstClaim
+    ? computeHistoryCutoffServerSeq(messages, cutoffTurn)
+    : (job.history_cutoff_server_seq ?? 0);
+  const history = selectConfirmedHistoryMessages(
+    messages,
+    cutoffTurn,
+    cutoffServer,
+    job.message_id,
+  );
+  const base = history.filter((message) => message.id !== job.message_id);
+  const fingerprint = firstClaim
+    ? await computeHistoryFingerprint(base)
+    : job.base_history_fingerprint;
+  const replay = provider.provider_key === "chatgpt_plan";
+  const sessionBinds = [
+    job.conversation_id,
+    job.target_member_id,
+    fingerprint,
+    job.effective_config_hash,
+    runtimeEnvId,
+  ];
+  const session =
+    !replay &&
+    job.attempt_generation === 0 &&
+    provider.supports_server_session === 1 &&
+    runtimeEnvId !== null
+      ? await db
+          .prepare(
+            `SELECT id, provider_session_id FROM ai_execution_sessions WHERE ${reusableSession}`,
+          )
+          .bind(...sessionBinds)
+          .first<ReusableSession>()
+      : null;
+
+  const mode = replay
+    ? "client_history_replay"
+    : session
+      ? "reuse_provider_session"
+      : base.length > 0
+        ? "fresh_with_history"
+        : "fresh_initial";
+  const leaseToken = crypto.randomUUID();
+  const generation = job.attempt_generation + 1;
+  const leaseMatch = job.lease_token === null ? "j.lease_token IS NULL" : "j.lease_token = ?";
+  const predicate = `
+    j.id = ? AND j.status = ? AND j.attempt_generation = ? AND ${leaseMatch} AND ${claimable}`;
+  const binds = [
+    job.id,
+    job.status,
+    job.attempt_generation,
+    ...(job.lease_token === null ? [] : [job.lease_token]),
+    nowIso,
+    nowIso,
+  ];
+  const guard = { sql: `EXISTS (SELECT 1 FROM ai_jobs j WHERE ${predicate})`, binds };
+  const statements: D1PreparedStatement[] = [];
+
+  if (session) {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE ai_execution_sessions
+       SET in_flight_job_id = ?, in_flight_generation = ?, updated_at = ${nextUpdatedAtSql}
+       WHERE id = ? AND ${reusableSession} AND ${guard.sql}`,
+        )
+        .bind(job.id, generation, nowIso, session.id, ...sessionBinds, ...guard.binds),
+    );
+  }
+
+  const reserved = session
+    ? {
+        sql: `EXISTS (
+      SELECT 1 FROM ai_execution_sessions
+      WHERE id = ? AND in_flight_job_id = ? AND in_flight_generation = ?
+    )`,
+        binds: [session.id, job.id, generation],
+      }
+    : { sql: "1", binds: [] };
+
+  if (job.status === "running") {
+    // 再取得する試行にはすでに世代があるため、通常ここで再利用予約は存在しない。
+    statements.push(
+      invalidateAttemptSessions(
+        db,
+        job,
+        guard,
+        nowIso,
+        "dirty_uncommitted",
+        "lease_expired_before_commit",
+        true,
+      ),
+    );
+  }
+
+  statements.push(
+    db
+      .prepare(
+        `UPDATE ai_jobs AS j
+     SET status = 'running', lease_token = ?, attempt_generation = ?, lease_expires_at = ?,
+         claimed_by_runner_id = ?, session_recovery_mode = ?, execution_session_id = ?,
+         history_cutoff_turn_seq = CASE WHEN history_cutoff_turn_seq IS NULL
+           THEN ? ELSE history_cutoff_turn_seq END,
+         history_cutoff_server_seq = CASE WHEN history_cutoff_turn_seq IS NULL
+           THEN ? ELSE history_cutoff_server_seq END,
+         base_history_fingerprint = CASE WHEN history_cutoff_turn_seq IS NULL
+           THEN ? ELSE base_history_fingerprint END,
+         started_at = NULL, updated_at = ${nextUpdatedAtSql}
+     WHERE ${predicate} AND ${reserved.sql}
+     RETURNING *`,
+      )
+      .bind(
+        leaseToken,
+        generation,
+        expiresAt,
+        runnerId,
+        mode,
+        session?.id ?? null,
+        cutoffTurn,
+        cutoffServer,
+        fingerprint,
+        nowIso,
+        ...binds,
+        ...reserved.binds,
+      ),
+  );
+
+  const results = await db.batch<JobRow>(statements);
+  const last = results.at(-1);
+  if (last?.meta.changes !== 1) return null;
+
+  return Response.json({
+    job: last.results[0],
+    lease_token: leaseToken,
+    attempt_generation: generation,
+    lease_expires_at: expiresAt,
+    session_plan: {
+      mode,
+      provider_session_id: session?.provider_session_id ?? null,
+      execution_session_id: session?.id ?? null,
+    },
+    confirmed_history: history.map(
+      ({ id, turn_seq, server_seq, sender_type, sender_member_id, content_md }) => ({
+        id,
+        turn_seq,
+        server_seq,
+        sender_type,
+        sender_member_id,
+        content_md,
+      }),
+    ),
+  });
+}
+
+function replyStatements(
+  db: D1Database,
+  job: JobRow,
+  id: string,
+  content: string,
+  status: "completed" | "cancelled",
+  nowIso: string,
+  guard: GenerationGuard,
+): D1PreparedStatement[] {
+  return [
+    db
+      .prepare(
+        `UPDATE conversations
+       SET last_server_seq = last_server_seq + 1, updated_at = ${nextUpdatedAtSql}
+       WHERE id = ? AND ${guard.sql}`,
+      )
+      .bind(nowIso, job.conversation_id, ...guard.binds),
+    db
+      .prepare(
+        `INSERT INTO messages (
+         id, conversation_id, project_id, server_seq, turn_seq, sender_type, sender_member_id,
+         content_md, delivery_status, job_id, created_at, updated_at
+       )
+       SELECT ?, c.id, ?, c.last_server_seq, ?, 'ai_member', ?, ?, ?, ?, ?, ?
+       FROM conversations c WHERE c.id = ? AND ${guard.sql}`,
+      )
+      .bind(
+        id,
+        job.project_id,
+        job.turn_seq,
+        job.target_member_id,
+        content,
+        status,
+        job.id,
+        nowIso,
+        nowIso,
+        job.conversation_id,
+        ...guard.binds,
+      ),
+  ];
+}
+
+function usageValues(outcome: SessionOutcome) {
+  return {
+    usage_input_tokens: outcome.usage?.input_tokens ?? null,
+    usage_output_tokens: outcome.usage?.output_tokens ?? null,
+    usage_thinking_tokens: outcome.usage?.thinking_tokens ?? null,
+    usage_total_tokens: outcome.usage?.total_tokens ?? null,
+  };
+}
+
+function commitSession(
+  db: D1Database,
+  job: JobRow,
+  sessionId: string,
+  resultMessageId: string,
+  outcome: SessionOutcome,
+  provider: Provider,
+  fingerprint: string,
+  runtimeEnvId: string | null,
+  nowIso: string,
+  guard: GenerationGuard,
+): D1PreparedStatement[] {
+  const replay = provider.provider_key === "chatgpt_plan";
+  const values = {
+    provider_session_id: replay ? null : (outcome.provider_session_id ?? null),
+    session_mode: replay ? "client_history_replay" : "server_managed_aux",
+    continuity_state: "clean",
+    invalidated_reason: null,
+    synced_history_fingerprint: fingerprint,
+    synced_through_turn_seq: job.turn_seq,
+    last_committed_job_id: job.id,
+    in_flight_job_id: null,
+    in_flight_generation: null,
+    effective_config_hash: job.effective_config_hash,
+    requested_model: job.effective_model,
+    requested_effort: job.effective_effort,
+    actual_model: outcome.actual_model ?? null,
+    actual_effort: outcome.actual_effort ?? null,
+    observed_model: outcome.observed_model ?? null,
+    ...usageValues(outcome),
+    last_used_at: nowIso,
+  };
+  const serverSeq = "(SELECT server_seq FROM messages WHERE id = ?)";
+  const columns = Object.keys(values);
+  const statements: D1PreparedStatement[] = [];
+
+  if (outcome.discard_session_id) {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE ai_execution_sessions
+       SET continuity_state = 'expired', in_flight_job_id = NULL, in_flight_generation = NULL,
+           updated_at = ${nextUpdatedAtSql}
+       WHERE id = ? AND conversation_id = ? AND member_id = ?
+         AND (in_flight_job_id IS NULL OR in_flight_job_id = ?) AND ${guard.sql}`,
+        )
+        .bind(
+          nowIso,
+          outcome.discard_session_id,
+          job.conversation_id,
+          job.target_member_id,
+          job.id,
+          ...guard.binds,
+        ),
+    );
+  }
+
+  if (sessionId === job.execution_session_id) {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE ai_execution_sessions
+       SET ${columns.map((column) => `${column} = ?`).join(", ")},
+           synced_through_server_seq = ${serverSeq}, runtime_env_id = coalesce(?, runtime_env_id),
+           committed_turn_count = committed_turn_count + 1, updated_at = ${nextUpdatedAtSql}
+       WHERE id = ? AND ${guard.sql}`,
+        )
+        .bind(
+          ...Object.values(values),
+          resultMessageId,
+          runtimeEnvId,
+          nowIso,
+          sessionId,
+          ...guard.binds,
+        ),
+    );
+  } else {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO ai_execution_sessions (
+         ${columns.join(", ")}, synced_through_server_seq, runtime_env_id,
+         id, provider_id, member_id, project_id, conversation_id,
+         committed_turn_count, created_at, updated_at
+       )
+       SELECT ${columns.map(() => "?").join(", ")}, ${serverSeq}, ?, ?, ?, ?, ?, ?, 1, ?, ?
+       WHERE ${guard.sql}`,
+        )
+        .bind(
+          ...Object.values(values),
+          resultMessageId,
+          runtimeEnvId,
+          sessionId,
+          job.provider_id,
+          job.target_member_id,
+          job.project_id,
+          job.conversation_id,
+          nowIso,
+          nowIso,
+          ...guard.binds,
+        ),
+    );
+  }
+  return statements;
+}
+
+type CompleteInput = {
+  ownership: Ownership;
+  resultId: string;
+  payloadHash: string;
+  content: string;
+  outcome: SessionOutcome;
+  runtimeEnvId: string | null;
+};
+
+type PreparedCompletion = {
+  provider: Provider;
+  handler: JobCommitHandler;
+  messageId: string;
+  newSessionId: string;
+  fingerprint: string;
+  nowIso: string;
+};
+
+export function buildCompleteBatch(
+  db: D1Database,
+  job: JobRow,
+  { ownership, resultId, payloadHash, content, outcome, runtimeEnvId }: CompleteInput,
+  { provider, handler, messageId, newSessionId, fingerprint, nowIso }: PreparedCompletion,
+): D1PreparedStatement[] {
+  const reservedSessionId = job.execution_session_id;
+  const sessionId =
+    reservedSessionId === outcome.discard_session_id
+      ? newSessionId
+      : (reservedSessionId ?? newSessionId);
+  const guard = generationGuardNoCancel(job.id, ownership.leaseToken, ownership.generation);
+
+  return [
+    ...replyStatements(db, job, messageId, content, "completed", nowIso, guard),
+    ...commitSession(
+      db,
+      job,
+      sessionId,
+      messageId,
+      outcome,
+      provider,
+      fingerprint,
+      runtimeEnvId,
+      nowIso,
+      guard,
+    ),
+    ...handler.buildCompleteStatements({ db, job, resultMessageId: messageId, nowIso, guard }),
+    db
+      .prepare(
+        `UPDATE ai_jobs
+       SET status = 'completed', execution_session_id = ?, result_id = ?,
+           result_payload_hash = ?, result_message_id = ?, ended_at = ?,
+           actual_sec = CAST(max(0, round((julianday(?) - julianday(started_at)) * 86400000))
+                             / 1000 AS INTEGER),
+           usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
+           usage_total_tokens = ?, error_code = NULL, error_message = NULL,
+           updated_at = ${nextUpdatedAtSql}
+       WHERE ${ownedRunning} AND cancel_requested = 0`,
+      )
+      .bind(
+        sessionId,
+        resultId,
+        payloadHash,
+        messageId,
+        nowIso,
+        nowIso,
+        ...Object.values(usageValues(outcome)),
+        nowIso,
+        ...guard.binds,
+      ),
+  ];
+}
+
+async function completeAck(db: D1Database, resultId: string, messageId: string): Promise<Response> {
+  const serverSeq = await db
+    .prepare("SELECT server_seq FROM messages WHERE id = ?")
+    .bind(messageId)
+    .first<number>("server_seq");
+  if (serverSeq === null) throw new Error("Committed result message is missing");
+  return Response.json({ result_id: resultId, server_seq: serverSeq, committed: true });
+}
+
+const permanentErrors = new Set([
+  "INPUT_LIMIT_EXCEEDED",
+  "PROVIDER_CONFIG_INVALID",
+  "CLI_INCOMPATIBLE",
+  "PROVIDER_AUTH_REQUIRED",
+]);
+
+function classifyFailure(job: JobRow, code: string, outcomeUnknown: boolean) {
+  // 恒久系コードは副作用開始前、SESSION_UNRESUMABLE は再構成不能の分類。
+  // 実行結果が不明な場合は Runner が outcome_unknown で明示する。
+  // manual_review_on_unknown では、明示がなくても恒久系と再構成不能以外は結果不明とする。
+  if (code === "SESSION_UNRESUMABLE") {
+    return { status: "unresumable", code, prefix: null } as const;
+  }
+  const permanent = permanentErrors.has(code);
+  if (job.retry_policy === "manual_review_on_unknown" && (outcomeUnknown || !permanent)) {
+    return { status: "manual_review", code: "EXECUTION_OUTCOME_UNKNOWN", prefix: code } as const;
+  }
+  if (permanent) {
+    return { status: "failed", code, prefix: null } as const;
+  }
+  if (job.attempt_generation < job.max_attempts) {
+    return { status: "running", code, prefix: null } as const;
+  }
+  return { status: "failed", code: "ATTEMPTS_EXHAUSTED", prefix: code } as const;
+}
+
+function failurePrefix(code: string): string {
+  return `[${JSON.stringify(code)}]`;
+}
+
+function failReplay(
+  job: JobRow | null,
+  generation: number,
+  code: string,
+  outcomeUnknown: boolean,
+): Response | null {
+  if (!job || job.attempt_generation !== generation) return null;
+  const expected = classifyFailure(job, code, outcomeUnknown);
+  if (job.status !== expected.status || job.error_code !== expected.code) return null;
+
+  if (job.status === "running") {
+    return job.lease_token === null
+      ? Response.json({ status: job.status, retry_pending: true })
+      : null;
+  }
+  if (job.ended_at === null) return null;
+  if (
+    expected.prefix !== null &&
+    job.error_message !== failurePrefix(expected.prefix).slice(0, 500) &&
+    !job.error_message?.startsWith(`${failurePrefix(expected.prefix)} `)
+  ) {
+    return null;
+  }
+  return Response.json({ status: job.status, retry_pending: false });
+}
+
+export function registerRunnerJobRoutes(
+  app: Hono<AppEnv>,
+  { now = Date.now }: RouteOptions = {},
+): void {
+  app.post(`${path}/claim`, async (c) => {
+    const input = await readInput(c.req.raw);
+    const runnerId = requiredString(input, "runner_id");
+    const runtimeEnvId = nullableString(input, "runtime_env_id") ?? null;
+    const eligible = input.eligible_provider_ids;
+    if (
+      eligible !== undefined &&
+      (!Array.isArray(eligible) || eligible.some((id: unknown) => typeof id !== "string"))
+    ) {
+      return invalid("eligible_provider_ids", "expected_string_array");
+    }
+    if (Array.isArray(eligible) && eligible.length === 0) return c.body(null, 204);
+
+    const db = c.env.APP_DB;
+    const timestamp = now();
+    const nowIso = new Date(timestamp).toISOString();
+    const expiresAt = new Date(timestamp + leaseMs).toISOString();
+    const { results } = await db
+      .prepare(
+        `SELECT j.* FROM ai_jobs j WHERE ${claimable}
+       ${eligible === undefined ? "" : "AND j.provider_id IN (SELECT value FROM json_each(?))"}
+       ORDER BY j.turn_seq, j.created_at, j.id LIMIT 20`,
+      )
+      .bind(nowIso, nowIso, ...(eligible === undefined ? [] : [JSON.stringify(eligible)]))
+      .all<JobRow>();
+
+    for (const job of results) {
+      const response = await claimCandidate(db, job, runnerId, runtimeEnvId, nowIso, expiresAt);
+      if (response) return response;
+    }
+    return results.length === 0 ? c.body(null, 204) : c.json({ error: "conflict" }, 409);
+  });
+
+  app.post(`${path}/:id/started`, async (c) => {
+    const ownership = readOwnership(await readInput(c.req.raw));
+    const db = c.env.APP_DB;
+    const id = c.req.param("id");
+    const nowIso = new Date(now()).toISOString();
+    const [, snapshot] = await db.batch<JobRow>([
+      db
+        .prepare(
+          `UPDATE ai_jobs SET started_at = ?, updated_at = ${nextUpdatedAtSql}
+         WHERE ${ownedRunning} AND started_at IS NULL
+           AND cancel_requested = 0 AND lease_expires_at > ?`,
+        )
+        .bind(nowIso, nowIso, id, ownership.leaseToken, ownership.generation, nowIso),
+      db.prepare("SELECT * FROM ai_jobs WHERE id = ?").bind(id),
+    ]);
+
+    const job = snapshot?.results[0] ?? null;
+    const status = job?.status;
+    if (ownsRunning(job, ownership)) {
+      if (job.started_at !== null) return c.json({ started_at: job.started_at });
+      if (job.cancel_requested === 1) return conflict("cancel_requested");
+      return conflict("generation_superseded");
+    }
+    if (status !== undefined && isTerminalJobStatus(status)) return conflict("already_disposed");
+    return reportConflict(job, ownership);
+  });
+
+  // 単一 Runner 運用では、経路②の Bearer 認証（B7）に加え、試行ごとの
+  // lease_token の所持を現 Runner の証明とする。claimed_by_runner_id は
+  // claim 時の記録であり、報告系では token と世代を照合する。
+  app.post(`${path}/:id/heartbeat`, async (c) => {
+    const ownership = readOwnership(await readInput(c.req.raw));
+    const db = c.env.APP_DB;
+    const id = c.req.param("id");
+    const timestamp = now();
+    const nowIso = new Date(timestamp).toISOString();
+    const expiresAt = new Date(timestamp + leaseMs).toISOString();
+    const [, snapshot] = await db.batch<JobRow>([
+      db
+        .prepare(
+          `UPDATE ai_jobs SET lease_expires_at = max(lease_expires_at, ?), updated_at = ${nextUpdatedAtSql}
+         WHERE ${ownedRunning} AND cancel_requested = 0 AND lease_expires_at > ?`,
+        )
+        .bind(expiresAt, nowIso, id, ownership.leaseToken, ownership.generation, nowIso),
+      db.prepare("SELECT * FROM ai_jobs WHERE id = ?").bind(id),
+    ]);
+    const job = snapshot?.results[0] ?? null;
+    if (
+      ownsRunning(job, ownership) &&
+      job.lease_expires_at !== null &&
+      job.lease_expires_at > nowIso
+    ) {
+      return c.json({
+        cancel_requested: job.cancel_requested === 1,
+        lease_expires_at: job.lease_expires_at,
+      });
+    }
+    return reportConflict(job, ownership, "generation_superseded");
+  });
+
+  app.post(`${path}/:id/complete`, async (c) => {
+    const input = await readInput(c.req.raw);
+    const ownership = readOwnership(input);
+    const db = c.env.APP_DB;
+    const id = c.req.param("id");
+    const resultId = `${id}:${ownership.generation}`;
+    const content = asInput(input.payload, "payload").content_md;
+    if (typeof content !== "string") return invalid("payload.content_md", "expected_string");
+    const outcome = readSessionOutcome(input.session_outcome);
+    const runtimeEnvId = nullableString(input, "runtime_env_id") ?? null;
+    const payloadHash = await defaultWebCryptoSha256Hex(
+      JSON.stringify({
+        content_md: content,
+        runtime_env_id: runtimeEnvId,
+        session_outcome: outcome,
+      }),
+    );
+    if (input.result_id !== resultId || input.payload_hash !== payloadHash) {
+      return conflict("result_mismatch");
+    }
+
+    const nowIso = new Date(now()).toISOString();
+    let job = await getJob(db, id);
+    if (ownsRunning(job, ownership) && job.cancel_requested === 0) {
+      const provider = await readProvider(db, job.provider_id);
+      const handler = getJobCommitHandler(job.job_type);
+      if (!provider || !handler) throw new Error("Job provider or commit handler is missing");
+      if (job.history_cutoff_turn_seq === null || job.history_cutoff_server_seq === null) {
+        throw new Error("Claimed job history cutoff is missing");
+      }
+
+      const messageId = newId(Date.parse(nowIso));
+      const history = selectConfirmedHistoryMessages(
+        await readHistory(db, job),
+        job.history_cutoff_turn_seq,
+        job.history_cutoff_server_seq,
+        job.message_id,
+      );
+      // 応答はこのターンの最後尾。バッチで採番する server_seq は指紋入力に含まれない。
+      const fingerprint = await computeHistoryFingerprint([
+        ...history,
+        {
+          id: messageId,
+          turn_seq: job.turn_seq,
+          sender_type: "ai_member",
+          sender_member_id: job.target_member_id,
+          delivery_status: "completed",
+          content_md: content,
+        },
+      ]);
+      const statements = buildCompleteBatch(
+        db,
+        job,
+        { ownership, resultId, payloadHash, content, outcome, runtimeEnvId },
+        {
+          provider,
+          handler,
+          messageId,
+          newSessionId: newId(Date.parse(nowIso)),
+          fingerprint,
+          nowIso,
+        },
+      );
+      const results = await db.batch(statements);
+
+      if (results.at(-1)?.meta.changes === 1) return completeAck(db, resultId, messageId);
+      job = await getJob(db, id);
+    }
+
+    if (job?.status === "completed" && job.attempt_generation === ownership.generation) {
+      if (
+        job.result_id === resultId &&
+        job.result_payload_hash === payloadHash &&
+        job.result_message_id
+      ) {
+        return completeAck(db, resultId, job.result_message_id);
+      }
+      if (job.lease_token === ownership.leaseToken) return conflict("result_mismatch");
+    }
+    return reportConflict(job, ownership);
+  });
+
+  app.post(`${path}/:id/fail`, async (c) => {
+    const input = await readInput(c.req.raw);
+    const ownership = readOwnership(input);
+    const code = requiredString(input, "error_code");
+    const message = nullableString(input, "error_message");
+    optionalBoolean(input, "session_dirty");
+    const outcomeUnknown = optionalBoolean(input, "outcome_unknown") ?? false;
+    const db = c.env.APP_DB;
+    const id = c.req.param("id");
+    const nowIso = new Date(now()).toISOString();
+    let job = await getJob(db, id);
+    if (ownsRunning(job, ownership) && job.cancel_requested === 0) {
+      const disposition = classifyFailure(job, code, outcomeUnknown);
+      const retry = disposition.status === "running";
+      const unresumable = disposition.status === "unresumable";
+      const prefix = disposition.prefix === null ? null : failurePrefix(disposition.prefix);
+      const diagnostic = [prefix, message]
+        .filter((part) => part != null)
+        .join(" ")
+        .slice(0, 500);
+      const guard = generationGuardNoCancel(id, ownership.leaseToken, ownership.generation);
+      const results = await db.batch([
+        invalidateAttemptSessions(
+          db,
+          job,
+          guard,
+          nowIso,
+          unresumable ? "unresumable" : "dirty_uncommitted",
+          unresumable ? "local_state_missing" : "attempt_failed",
+        ),
+        ...(retry
+          ? []
+          : arrivalRecordStatement(db, {
+              conversationId: job.conversation_id,
+              job,
+              status: disposition.status,
+              errorCode: disposition.code,
+              nowIso,
+              newMessageId: newId(Date.parse(nowIso)),
+              guard,
+            })),
+        db
+          .prepare(
+            `UPDATE ai_jobs
+           SET status = ?, error_code = ?, error_message = ?, ended_at = ?,
+               session_recovery_mode = CASE WHEN ? = 1 THEN 'unresumable' ELSE session_recovery_mode END,
+               lease_token = CASE WHEN ? = 1 THEN NULL ELSE lease_token END,
+               lease_expires_at = CASE WHEN ? = 1 THEN ? ELSE lease_expires_at END,
+               claimed_by_runner_id = CASE WHEN ? = 1 THEN NULL ELSE claimed_by_runner_id END,
+               execution_session_id = CASE WHEN ? = 1 THEN NULL ELSE execution_session_id END,
+               updated_at = ${nextUpdatedAtSql}
+           WHERE ${ownedRunning} AND cancel_requested = 0`,
+          )
+          .bind(
+            disposition.status,
+            disposition.code,
+            diagnostic || null,
+            retry ? null : nowIso,
+            Number(unresumable),
+            Number(retry),
+            Number(retry),
+            nowIso,
+            Number(retry),
+            Number(retry),
+            nowIso,
+            ...guard.binds,
+          ),
+      ]);
+      if (results.at(-1)?.meta.changes === 1) {
+        return c.json({ status: disposition.status, retry_pending: retry });
+      }
+      job = await getJob(db, id);
+    }
+    return (
+      failReplay(job, ownership.generation, code, outcomeUnknown) ?? reportConflict(job, ownership)
+    );
+  });
+
+  app.post(`${path}/:id/cancelled`, async (c) => {
+    const input = await readInput(c.req.raw);
+    const ownership = readOwnership(input);
+    const partial = nullableString(input, "partial_content_md") ?? null;
+    const outcomeUnknown = optionalBoolean(input, "outcome_unknown") ?? false;
+    const db = c.env.APP_DB;
+    const id = c.req.param("id");
+    const resultId = `${id}:${ownership.generation}`;
+    const payloadHash = await defaultWebCryptoSha256Hex(
+      JSON.stringify({ outcome_unknown: outcomeUnknown, partial_content_md: partial }),
+    );
+    const nowIso = new Date(now()).toISOString();
+    let job = await getJob(db, id);
+
+    if (ownsRunning(job, ownership)) {
+      const manual = outcomeUnknown && job.retry_policy === "manual_review_on_unknown";
+      const status = manual ? "manual_review" : "cancelled";
+      const errorCode = manual ? "EXECUTION_OUTCOME_UNKNOWN" : null;
+      const guard = generationGuard(id, ownership.leaseToken, ownership.generation);
+      const messageId = partial !== null && partial.length > 0 ? newId(Date.parse(nowIso)) : null;
+      const results = await db.batch([
+        ...(messageId !== null && partial !== null
+          ? replyStatements(db, job, messageId, partial, "cancelled", nowIso, guard)
+          : []),
+        ...(manual || messageId === null
+          ? arrivalRecordStatement(db, {
+              conversationId: job.conversation_id,
+              job,
+              status,
+              errorCode,
+              nowIso,
+              newMessageId: newId(Date.parse(nowIso)),
+              guard,
+            })
+          : []),
+        invalidateAttemptSessions(db, job, guard, nowIso, "dirty_uncommitted", "cancelled"),
+        db
+          .prepare(
+            `UPDATE ai_jobs SET status = ?, error_code = ?, error_message = NULL, result_id = ?,
+             result_payload_hash = ?, result_message_id = ?, ended_at = ?, updated_at = ${nextUpdatedAtSql}
+           WHERE ${ownedRunning}`,
+          )
+          .bind(
+            status,
+            errorCode,
+            resultId,
+            payloadHash,
+            messageId,
+            nowIso,
+            nowIso,
+            ...guard.binds,
+          ),
+      ]);
+      if (results.at(-1)?.meta.changes === 1) return c.json({ status });
+      job = await getJob(db, id);
+    }
+
+    if (job?.status === "completed") return c.json({ status: job.status });
+    if (
+      job &&
+      (job.status === "cancelled" || job.status === "manual_review") &&
+      job.result_id === resultId
+    ) {
+      if (job.result_payload_hash !== payloadHash) return conflict("result_mismatch");
+      return c.json({ status: job.status });
+    }
+    if (job && (isTerminalJobStatus(job.status) || job.status === "manual_review")) {
+      return c.json({ status: job.status });
+    }
+    return reportConflict(job, ownership, "generation_superseded");
+  });
+}

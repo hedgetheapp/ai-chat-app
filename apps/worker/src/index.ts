@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import type { Auth } from "./auth";
 import { createAuth } from "./auth";
 import type { AppEnv, WorkerEnv } from "./env";
+import { registerJobRoutes } from "./jobs/routes";
 import type { UnauthFailureCounter } from "./observability/unauth-failures";
 import { createUnauthFailureCounter } from "./observability/unauth-failures";
 import { requirePublicHost } from "./security/host";
@@ -64,16 +65,31 @@ export function createApp({
     return c.req.raw.method === "GET" ? handleAuth(c, next) : c.notFound();
   });
 
-  // T-09/T-33 の Runner ハンドラーは、この認証を通るように追加する。
-  worker.all("/api/v1/runner/*", requireRunnerBearer(failures), (c) => c.notFound());
+  worker.use("/api/v1/runner/*", requireRunnerBearer(failures));
 
   worker.use("/api/v1/*", async (c, next) => {
+    if (c.req.path === "/api/v1/runner" || c.req.path.startsWith("/api/v1/runner/")) {
+      return next();
+    }
     await next();
     c.header("Cache-Control", "private, no-store");
   });
-  worker.use("/api/v1/*", verifyOrigin, requireSingleUser(failures, authFor));
+  const verifySingleUser = requireSingleUser(failures, authFor);
+  worker.use("/api/v1/*", async (c, next) => {
+    if (c.req.path === "/api/v1/runner" || c.req.path.startsWith("/api/v1/runner/")) {
+      return next();
+    }
+    // 手動で連鎖させる場合、内側ハンドラが返す Response はディスパッチャに届かないため、
+    // 捕捉してこのミドルウェアの戻り値として返す（401 等の応答と Cookie を落とさない）。
+    let downstream: Response | void = undefined;
+    const originResult = await verifyOrigin(c, async () => {
+      downstream = await verifySingleUser(c, next);
+    });
+    return originResult ?? downstream;
+  });
   worker.get("/api/v1/me", (c) => c.json({ appUserId: c.get("appUserId") }));
   registerSettingsRoutes(worker, { now, connectionCheckPort });
+  registerJobRoutes(worker, { now });
 
   return worker;
 }
