@@ -213,10 +213,13 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
   }
 
   function sumMeta(results: D1Result[], key: "rows_read" | "rows_written") {
-    return results.reduce(
-      (acc, r) => acc + ((r.meta as unknown as Record<string, number>)[key] ?? 0),
-      0,
-    );
+    return results.reduce((acc, r) => {
+      const value = (r.meta as unknown as Record<string, unknown>)[key];
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        throw new Error(`Missing or invalid D1 meta: ${key}`);
+      }
+      return acc + value;
+    }, 0);
   }
 
   beforeAll(async () => {
@@ -312,7 +315,14 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
           },
         ]),
       );
-      expect(await memberState(m1)).toMatchObject({ rpg_exp: 120, completed_tasks_count: 1 });
+      expect(await memberState(m1)).toEqual({
+        rpg_exp: 120,
+        rpg_level: 2,
+        rpg_frame_tier: "bronze",
+        completed_tasks_count: 1,
+        created_docs_count: 0,
+      });
+      expect(await eventCount(m1)).toBe(2);
 
       // task 計上済み → job+task の入力では job 分だけが加算され、カウンタは再加算されない
       const m2 = nextId("member-a");
@@ -340,7 +350,13 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
           },
         ]),
       );
-      expect(await memberState(m2)).toMatchObject({ rpg_exp: 120, completed_tasks_count: 1 });
+      expect(await memberState(m2)).toEqual({
+        rpg_exp: 120,
+        rpg_level: 2,
+        rpg_frame_tier: "bronze",
+        completed_tasks_count: 1,
+        created_docs_count: 0,
+      });
       expect(await eventCount(m2)).toBe(2);
     }, 60_000);
 
@@ -356,10 +372,17 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
       expect(await eventCount(member)).toBe(1);
     }, 60_000);
 
-    test("mid-batch failure rolls back event, balance, level and counter; retry credits exactly once", async () => {
+    test("mid-batch failure rolls back event, balance, level, tier and counter; retry credits exactly once", async () => {
       const member = nextId("member-a");
-      await createMember(member, 90);
+      await createMember(member, 900);
       const before = await memberState(member);
+      expect(before).toEqual({
+        rpg_exp: 900,
+        rpg_level: 4,
+        rpg_frame_tier: "bronze",
+        completed_tasks_count: 0,
+        created_docs_count: 0,
+      });
       const statements = creditBatchA(member, [
         { rowId: nextId("ev"), eventType: "job_completed", delta: 100, sourceRefId: "job-1" },
         {
@@ -373,10 +396,12 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
       // 先行文が実行された後に失敗する文（主キー競合）を末尾に置く
       statements.push(
         db.prepare(
-          "INSERT INTO ai_providers (id, provider_key, display_name, adapter_type, created_at, updated_at) VALUES ('provider-q06', 'dup', 'dup', 'x', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+          "INSERT INTO ai_providers (id, provider_key, display_name, adapter_type, created_at, updated_at) VALUES ('provider-q06', 'dup', 'dup', 'gemini_agy', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
         ),
       );
-      await expect(db.batch(statements)).rejects.toThrow();
+      await expect(db.batch(statements)).rejects.toThrow(
+        /UNIQUE constraint failed: ai_providers\.id/,
+      );
       expect(await memberState(member)).toEqual(before);
       expect(await eventCount(member)).toBe(0);
       await db.batch(
@@ -392,12 +417,13 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
         ]),
       );
       expect(await memberState(member)).toEqual({
-        rpg_exp: 210,
-        rpg_level: 2,
-        rpg_frame_tier: "bronze",
+        rpg_exp: 1020,
+        rpg_level: 5,
+        rpg_frame_tier: "silver",
         completed_tasks_count: 1,
         created_docs_count: 0,
       });
+      expect(await eventCount(member)).toBe(2);
     }, 60_000);
 
     test("re-executing the identical batch arguments is the known hazard (same row id re-recognized)", async () => {
@@ -459,17 +485,49 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
           { rowId: nextId("ev"), eventType: "task_completed", delta: 20, sourceRefId: "task-1" },
         ]),
       );
-      expect(await memberState(member)).toMatchObject({ rpg_exp: 120, completed_tasks_count: 1 });
+      expect(await memberState(member)).toEqual({
+        rpg_exp: 120,
+        rpg_level: 2,
+        rpg_frame_tier: "bronze",
+        completed_tasks_count: 1,
+        created_docs_count: 0,
+      });
+      expect(await eventCount(member)).toBe(2);
       // 全件競合：差分0
-      const before = await memberState(member);
+      const beforeB = await memberState(member);
       await db.batch(
         creditBatchB(member, [
           { rowId: nextId("ev"), eventType: "job_completed", delta: 100, sourceRefId: "job-1" },
           { rowId: nextId("ev"), eventType: "task_completed", delta: 20, sourceRefId: "task-1" },
         ]),
       );
-      expect(await memberState(member)).toEqual(before);
+      expect(await memberState(member)).toEqual(beforeB);
       expect(await eventCount(member)).toBe(2);
+
+      // task 計上済み → job+task の入力では job 分だけが加算され、カウンタは再加算されない
+      const member2 = nextId("member-b");
+      await createMember(member2);
+      await db.batch(
+        creditBatchB(member2, [
+          { rowId: nextId("ev"), eventType: "task_completed", delta: 20, sourceRefId: "task-1" },
+        ]),
+      );
+      expect(await memberState(member2)).toMatchObject({ rpg_exp: 20, completed_tasks_count: 1 });
+      expect(await eventCount(member2)).toBe(1);
+      await db.batch(
+        creditBatchB(member2, [
+          { rowId: nextId("ev"), eventType: "job_completed", delta: 100, sourceRefId: "job-1" },
+          { rowId: nextId("ev"), eventType: "task_completed", delta: 20, sourceRefId: "task-1" },
+        ]),
+      );
+      expect(await memberState(member2)).toEqual({
+        rpg_exp: 120,
+        rpg_level: 2,
+        rpg_frame_tier: "bronze",
+        completed_tasks_count: 1,
+        created_docs_count: 0,
+      });
+      expect(await eventCount(member2)).toBe(2);
     }, 60_000);
 
     test("concurrent duplicates credit exactly once; identical-batch re-execution is safe", async () => {
@@ -488,18 +546,27 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
 
     test("mid-batch failure rolls back trigger effects too; retry credits exactly once", async () => {
       const member = nextId("member-b");
-      await createMember(member, 90);
+      await createMember(member, 900);
       const before = await memberState(member);
+      expect(before).toEqual({
+        rpg_exp: 900,
+        rpg_level: 4,
+        rpg_frame_tier: "bronze",
+        completed_tasks_count: 0,
+        created_docs_count: 0,
+      });
       const statements = creditBatchB(member, [
         { rowId: nextId("ev"), eventType: "job_completed", delta: 100, sourceRefId: "job-1" },
         { rowId: nextId("ev"), eventType: "task_completed", delta: 20, sourceRefId: "task-1" },
       ]);
       statements.push(
         db.prepare(
-          "INSERT INTO ai_providers (id, provider_key, display_name, adapter_type, created_at, updated_at) VALUES ('provider-q06', 'dup', 'dup', 'x', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+          "INSERT INTO ai_providers (id, provider_key, display_name, adapter_type, created_at, updated_at) VALUES ('provider-q06', 'dup', 'dup', 'gemini_agy', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
         ),
       );
-      await expect(db.batch(statements)).rejects.toThrow();
+      await expect(db.batch(statements)).rejects.toThrow(
+        /UNIQUE constraint failed: ai_providers\.id/,
+      );
       expect(await memberState(member)).toEqual(before);
       expect(await eventCount(member)).toBe(0);
       await db.batch(
@@ -509,12 +576,13 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
         ]),
       );
       expect(await memberState(member)).toEqual({
-        rpg_exp: 210,
-        rpg_level: 2,
-        rpg_frame_tier: "bronze",
+        rpg_exp: 1020,
+        rpg_level: 5,
+        rpg_frame_tier: "silver",
         completed_tasks_count: 1,
         created_docs_count: 0,
       });
+      expect(await eventCount(member)).toBe(2);
     }, 60_000);
 
     test("trigger scope: user-target events do not touch member balances", async () => {
@@ -559,25 +627,36 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
       rowsWritten: sumMeta(aConflict, "rows_written"),
     };
     expect(aConflictMeta.rowsWritten).toBe(0);
+    expect(aNewMeta.statements).toBe(7);
+    expect(aNewMeta.rowsRead).toBeGreaterThan(0);
+    expect(aNewMeta.rowsWritten).toBeGreaterThan(0);
 
-    // 方式B：新規・競合（トリガーはこのテスト内だけ設置する）
+    // 方式B：新規・競合（トリガーはこのテスト内だけ設置し、失敗時も必ず外す）
     await installTriggerB();
-    const mB = nextId("member-m");
-    await createMember(mB);
-    const bNew = await db.batch(creditBatchB(mB, events("b")));
-    const bConflict = await db.batch(creditBatchB(mB, events("b")));
-    const bNewMeta = {
-      statements: bNew.length,
-      rowsRead: sumMeta(bNew, "rows_read"),
-      rowsWritten: sumMeta(bNew, "rows_written"),
-    };
-    const bConflictMeta = {
-      statements: bConflict.length,
-      rowsRead: sumMeta(bConflict, "rows_read"),
-      rowsWritten: sumMeta(bConflict, "rows_written"),
-    };
+    let bNewMeta: { statements: number; rowsRead: number; rowsWritten: number };
+    let bConflictMeta: { statements: number; rowsRead: number; rowsWritten: number };
+    try {
+      const mB = nextId("member-m");
+      await createMember(mB);
+      const bNew = await db.batch(creditBatchB(mB, events("b")));
+      const bConflict = await db.batch(creditBatchB(mB, events("b")));
+      bNewMeta = {
+        statements: bNew.length,
+        rowsRead: sumMeta(bNew, "rows_read"),
+        rowsWritten: sumMeta(bNew, "rows_written"),
+      };
+      bConflictMeta = {
+        statements: bConflict.length,
+        rowsRead: sumMeta(bConflict, "rows_read"),
+        rowsWritten: sumMeta(bConflict, "rows_written"),
+      };
+    } finally {
+      await db.prepare("DROP TRIGGER IF EXISTS exp_events_after_insert").run();
+    }
     expect(bConflictMeta.rowsWritten).toBe(0);
-    await db.prepare("DROP TRIGGER IF EXISTS exp_events_after_insert").run();
+    expect(bNewMeta.statements).toBe(2);
+    expect(bNewMeta.rowsRead).toBeGreaterThan(0);
+    expect(bNewMeta.rowsWritten).toBeGreaterThan(0);
 
     console.log(
       `Q-06 measurement: A new=${JSON.stringify(aNewMeta)} A conflict=${JSON.stringify(aConflictMeta)} B new=${JSON.stringify(bNewMeta)} B conflict=${JSON.stringify(bConflictMeta)}`,
@@ -608,6 +687,9 @@ describe("T-17 Q-06 EXP mechanism comparison", () => {
       .all<{ detail: string }>();
     const gatedText = planGated.results.map((r) => r.detail).join(" | ");
     expect(gatedText).toContain("SEARCH ai_members USING INDEX sqlite_autoindex_ai_members_1");
+    expect(gatedText).toContain("SEARCH exp_events USING INDEX sqlite_autoindex_exp_events_1");
+    expect(gatedText).not.toContain("SCAN exp_events");
+    expect(gatedText).not.toContain("SCAN ai_members");
     console.log(`Q-06 plans: insert: ${insertText} || gated update: ${gatedText}`);
   }, 60_000);
 });
