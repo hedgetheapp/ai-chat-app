@@ -174,6 +174,71 @@ describe("WorkerApi", () => {
     });
   });
 
+  it("posts the status report with a snake_case body and resolves on 200", async () => {
+    const { api, fetchFn } = mockWorker(
+      Response.json({ accepted: true, last_heartbeat_at: "2026-12-09T00:00:00.000Z" }),
+    );
+    await expect(
+      api.reportStatus({
+        runnerId: "runner-1",
+        hostLabel: "runner-host",
+        bootId: "boot-1",
+        wsConnected: true,
+        activeJobsCount: 2,
+        providerHealth: { "provider-1": { healthy: true } },
+      }),
+    ).resolves.toBeUndefined();
+    expect(fetchFn).toHaveBeenCalledExactlyOnceWith(
+      `${baseUrl}/api/v1/runner/heartbeat`,
+      expect.objectContaining({ method: "POST" }),
+    );
+    const request = fetchFn.mock.calls[0]?.[1];
+    expect(JSON.parse(String(request?.body))).toEqual({
+      runner_id: "runner-1",
+      host_label: "runner-host",
+      boot_id: "boot-1",
+      ws_connected: true,
+      active_jobs_count: 2,
+      provider_health_json: { "provider-1": { healthy: true } },
+    });
+  });
+
+  it("omits provider_health_json from the status report when absent", async () => {
+    const { api, fetchFn } = mockWorker(
+      Response.json({ accepted: true, last_heartbeat_at: "2026-12-09T00:00:00.000Z" }),
+    );
+    await expect(
+      api.reportStatus({
+        runnerId: "runner-1",
+        hostLabel: "runner-host",
+        bootId: "boot-1",
+        wsConnected: false,
+        activeJobsCount: 0,
+      }),
+    ).resolves.toBeUndefined();
+    const request = fetchFn.mock.calls[0]?.[1];
+    expect(JSON.parse(String(request?.body))).toEqual({
+      runner_id: "runner-1",
+      host_label: "runner-host",
+      boot_id: "boot-1",
+      ws_connected: false,
+      active_jobs_count: 0,
+    });
+  });
+
+  it("throws WorkerApiServerError for a status report 503", async () => {
+    const { api } = mockWorker(new Response("service unavailable", { status: 503 }));
+    await expect(
+      api.reportStatus({
+        runnerId: "runner-1",
+        hostLabel: "runner-host",
+        bootId: "boot-1",
+        wsConnected: false,
+        activeJobsCount: 0,
+      }),
+    ).rejects.toBeInstanceOf(WorkerApiServerError);
+  });
+
   it("times out a hung request as a network error", async () => {
     const fetchFn = vi.fn<typeof fetch>(
       (_input, init) =>
