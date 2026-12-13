@@ -18,6 +18,7 @@ export type ConversationRouteOptions = {
 };
 
 const SYNC_PAGE_LIMIT = 200;
+const SYNC_VISIBLE_TURNS_MAX = 200;
 const MESSAGES_DEFAULT_LIMIT = 50;
 const MESSAGES_MAX_LIMIT = 200;
 const AROUND_DEFAULT_RADIUS = 25;
@@ -91,6 +92,20 @@ function parseBoundedIntParam(
   return value;
 }
 
+function parseVisibleTurnSeqs(raw: string | undefined): number[] {
+  if (!raw) return [];
+  const seen = new Set<number>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!/^\d+$/.test(trimmed)) continue;
+    const num = Number(trimmed);
+    if (!Number.isSafeInteger(num) || num < 0) continue;
+    seen.add(num);
+    if (seen.size >= SYNC_VISIBLE_TURNS_MAX) break;
+  }
+  return [...seen];
+}
+
 function encodeBase64Url(value: unknown): string {
   const bytes = new TextEncoder().encode(JSON.stringify(value));
   let binary = "";
@@ -119,11 +134,13 @@ function decodeBase64Url(token: string): unknown {
 
 type ThreadRepliesBoundaryToken = {
   v: 1;
+  boundary_id: string;
   project_id: string;
   threads: Record<string, number>;
 };
 
 type ThreadRepliesCursor = {
+  boundary_id: string;
   created_at: string;
   conversation_id: string;
   server_seq: number;
@@ -135,7 +152,12 @@ function parseBoundaryToken(raw: string, expectedProjectId: string): ThreadRepli
     return invalid("boundary_token", "invalid_boundary_token");
   }
   const obj = decoded as Record<string, unknown>;
-  if (obj.v !== 1 || obj.project_id !== expectedProjectId) {
+  if (
+    obj.v !== 1 ||
+    typeof obj.boundary_id !== "string" ||
+    obj.boundary_id.length === 0 ||
+    obj.project_id !== expectedProjectId
+  ) {
     return invalid("boundary_token", "invalid_boundary_token");
   }
   const threads = obj.threads;
@@ -149,7 +171,12 @@ function parseBoundaryToken(raw: string, expectedProjectId: string): ThreadRepli
     }
     validatedThreads[key] = val;
   }
-  return { v: 1, project_id: expectedProjectId, threads: validatedThreads };
+  return {
+    v: 1,
+    boundary_id: obj.boundary_id,
+    project_id: expectedProjectId,
+    threads: validatedThreads,
+  };
 }
 
 function parseRepliesCursor(raw: string): ThreadRepliesCursor {
@@ -159,6 +186,8 @@ function parseRepliesCursor(raw: string): ThreadRepliesCursor {
   }
   const obj = decoded as Record<string, unknown>;
   if (
+    typeof obj.boundary_id !== "string" ||
+    obj.boundary_id.length === 0 ||
     typeof obj.created_at !== "string" ||
     obj.created_at.length === 0 ||
     typeof obj.conversation_id !== "string" ||
@@ -170,6 +199,7 @@ function parseRepliesCursor(raw: string): ThreadRepliesCursor {
     return invalid("cursor", "invalid_cursor");
   }
   return {
+    boundary_id: obj.boundary_id,
     created_at: obj.created_at,
     conversation_id: obj.conversation_id,
     server_seq: obj.server_seq,
@@ -485,6 +515,10 @@ export function registerConversationRoutes(
   app.get("/api/v1/conversations/:id/sync", async (c) => {
     const id = c.req.param("id");
     const afterSeq = parseNonNegativeIntParam(c.req.query("after_seq"), "after_seq", 0);
+    const visibleTurnSeqs = parseVisibleTurnSeqs(c.req.query("visible_turn_seqs"));
+    const visibleTurnsClause =
+      visibleTurnSeqs.length > 0 ? "OR turn_seq IN (SELECT value FROM json_each(?))" : "";
+    const visibleTurnsBinds = visibleTurnSeqs.length > 0 ? [JSON.stringify(visibleTurnSeqs)] : [];
     const db = c.env.APP_DB;
 
     const [convRes, msgRes, jobsRes, threadCountsRes] = await db.batch([
@@ -523,10 +557,11 @@ export function registerConversationRoutes(
                    LIMIT ?
                  )
                )
+               ${visibleTurnsClause}
              )
            ORDER BY turn_seq ASC, created_at ASC, id ASC`,
         )
-        .bind(id, id, afterSeq, id, SYNC_PAGE_LIMIT),
+        .bind(id, id, afterSeq, id, SYNC_PAGE_LIMIT, ...visibleTurnsBinds),
       db
         .prepare(
           `SELECT id AS conversation_id, root_message_id, reply_count
@@ -711,6 +746,147 @@ export function registerConversationRoutes(
     return c.json(row);
   });
 
+  async function queryThreadRepliesSubsequentPage(
+    db: D1Database,
+    {
+      projectId,
+      rawBoundaryToken,
+      rawCursor,
+      limit,
+    }: {
+      projectId: string;
+      rawBoundaryToken: string;
+      rawCursor?: string;
+      limit: number;
+    },
+  ): Promise<Response> {
+    const boundary = parseBoundaryToken(rawBoundaryToken, projectId);
+    const cursor = rawCursor ? parseRepliesCursor(rawCursor) : null;
+    if (cursor && cursor.boundary_id !== boundary.boundary_id) {
+      return Response.json({ error: "cursor_boundary_mismatch" }, { status: 400 });
+    }
+
+    const projRow = await db
+      .prepare("SELECT id FROM projects WHERE id = ?")
+      .bind(projectId)
+      .first<{ id: string }>();
+    if (!projRow) {
+      return Response.json({ error: "not_found" }, { status: 404 });
+    }
+
+    if (Object.keys(boundary.threads).length === 0) {
+      return Response.json({
+        project_id: projectId,
+        items: [],
+        boundary_token: rawBoundaryToken,
+        next_cursor: null,
+        has_more: false,
+      });
+    }
+
+    const cursorClause = cursor
+      ? `AND (
+           m.created_at < ?
+           OR (m.created_at = ? AND m.conversation_id > ?)
+           OR (m.created_at = ? AND m.conversation_id = ? AND m.server_seq < ?)
+         )`
+      : "";
+    const cursorBinds = cursor
+      ? [
+          cursor.created_at,
+          cursor.created_at,
+          cursor.conversation_id,
+          cursor.created_at,
+          cursor.conversation_id,
+          cursor.server_seq,
+        ]
+      : [];
+
+    const { results } = await db
+      .prepare(
+        `SELECT m.id, m.conversation_id, m.project_id, m.server_seq, m.turn_seq,
+                m.sender_type, m.sender_member_id, m.content_md, m.delivery_status,
+                m.job_id, m.created_at, m.updated_at,
+                c.title AS thread_title, c.is_archived AS thread_is_archived,
+                c.root_message_id
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         JOIN json_each(?) AS b ON b.key = m.conversation_id AND m.server_seq <= b.value
+         WHERE m.project_id = ?
+           AND c.scope_type = 'thread'
+           AND (
+             (m.sender_type = 'user' AND m.delivery_status = 'accepted')
+             OR (m.sender_type = 'ai_member' AND m.delivery_status IN ('completed', 'cancelled'))
+           )
+           ${cursorClause}
+         ORDER BY m.created_at DESC, m.conversation_id ASC, m.server_seq DESC
+         LIMIT ?`,
+      )
+      .bind(JSON.stringify(boundary.threads), projectId, ...cursorBinds, limit + 1)
+      .all<ThreadReplyListRow>();
+
+    const hasMore = results.length > limit;
+    const items = hasMore ? results.slice(0, limit) : results;
+    const lastItem = items[items.length - 1];
+    const nextCursor =
+      hasMore && lastItem
+        ? encodeBase64Url({
+            boundary_id: boundary.boundary_id,
+            created_at: lastItem.created_at,
+            conversation_id: lastItem.conversation_id,
+            server_seq: lastItem.server_seq,
+          } satisfies ThreadRepliesCursor)
+        : null;
+
+    return Response.json({
+      project_id: projectId,
+      items,
+      boundary_token: rawBoundaryToken,
+      next_cursor: nextCursor,
+      has_more: hasMore,
+    });
+  }
+
+  // POST /api/v1/projects/:projectId/thread-replies/query — S11 後続ページ取得（正規経路）
+  app.post("/api/v1/projects/:projectId/thread-replies/query", async (c) => {
+    const projectId = c.req.param("projectId");
+    const input = await readInput(c.req.raw);
+    const rawBoundaryToken = input.boundary_token;
+    if (typeof rawBoundaryToken !== "string" || rawBoundaryToken.trim().length === 0) {
+      return invalid("boundary_token", "expected_nonempty_string");
+    }
+
+    const rawCursorValue = input.cursor;
+    let rawCursor: string | undefined;
+    if (rawCursorValue !== undefined && rawCursorValue !== null && rawCursorValue !== "") {
+      if (typeof rawCursorValue !== "string") {
+        return invalid("cursor", "expected_string");
+      }
+      rawCursor = rawCursorValue;
+    }
+
+    const rawLimitValue = input.limit;
+    let limit = THREAD_REPLIES_DEFAULT_LIMIT;
+    if (rawLimitValue !== undefined && rawLimitValue !== null) {
+      if (
+        typeof rawLimitValue !== "number" ||
+        !Number.isSafeInteger(rawLimitValue) ||
+        rawLimitValue < 1 ||
+        rawLimitValue > THREAD_REPLIES_MAX_LIMIT
+      ) {
+        return invalid("limit", `expected_integer_between_1_and_${THREAD_REPLIES_MAX_LIMIT}`);
+      }
+      limit = rawLimitValue;
+    }
+
+    return queryThreadRepliesSubsequentPage(c.env.APP_DB, {
+      projectId,
+      rawBoundaryToken,
+      rawCursor,
+      limit,
+    });
+  });
+
   // GET /api/v1/projects/:projectId/thread-replies — S11 プロジェクト内スレッド返信一覧
   app.get("/api/v1/projects/:projectId/thread-replies", async (c) => {
     const projectId = c.req.param("projectId");
@@ -777,8 +953,10 @@ export function registerConversationRoutes(
       for (const t of threads) {
         threadMap[t.id] = t.last_server_seq;
       }
+      const boundaryId = crypto.randomUUID();
       const boundaryToken = encodeBase64Url({
         v: 1,
+        boundary_id: boundaryId,
         project_id: projectId,
         threads: threadMap,
       } satisfies ThreadRepliesBoundaryToken);
@@ -790,6 +968,7 @@ export function registerConversationRoutes(
       const nextCursor =
         hasMore && lastItem
           ? encodeBase64Url({
+              boundary_id: boundaryId,
               created_at: lastItem.created_at,
               conversation_id: lastItem.conversation_id,
               server_seq: lastItem.server_seq,
@@ -805,87 +984,12 @@ export function registerConversationRoutes(
       });
     }
 
-    // 後続ページ：境界トークン＋キーセットカーソル
-    const boundary = parseBoundaryToken(rawBoundaryToken, projectId);
-    const cursor = rawCursor ? parseRepliesCursor(rawCursor) : null;
-
-    const projRow = await db
-      .prepare("SELECT id FROM projects WHERE id = ?")
-      .bind(projectId)
-      .first<{ id: string }>();
-    if (!projRow) {
-      return c.json({ error: "not_found" }, 404);
-    }
-
-    if (Object.keys(boundary.threads).length === 0) {
-      return c.json({
-        project_id: projectId,
-        items: [],
-        boundary_token: rawBoundaryToken,
-        next_cursor: null,
-        has_more: false,
-      });
-    }
-
-    const cursorClause = cursor
-      ? `AND (
-           m.created_at < ?
-           OR (m.created_at = ? AND m.conversation_id > ?)
-           OR (m.created_at = ? AND m.conversation_id = ? AND m.server_seq < ?)
-         )`
-      : "";
-    const cursorBinds = cursor
-      ? [
-          cursor.created_at,
-          cursor.created_at,
-          cursor.conversation_id,
-          cursor.created_at,
-          cursor.conversation_id,
-          cursor.server_seq,
-        ]
-      : [];
-
-    const { results } = await db
-      .prepare(
-        `SELECT m.id, m.conversation_id, m.project_id, m.server_seq, m.turn_seq,
-                m.sender_type, m.sender_member_id, m.content_md, m.delivery_status,
-                m.job_id, m.created_at, m.updated_at,
-                c.title AS thread_title, c.is_archived AS thread_is_archived,
-                c.root_message_id
-         FROM messages m
-         JOIN conversations c ON c.id = m.conversation_id
-         JOIN json_each(?) AS b ON b.key = m.conversation_id AND m.server_seq <= b.value
-         WHERE m.project_id = ?
-           AND c.scope_type = 'thread'
-           AND (
-             (m.sender_type = 'user' AND m.delivery_status = 'accepted')
-             OR (m.sender_type = 'ai_member' AND m.delivery_status IN ('completed', 'cancelled'))
-           )
-           ${cursorClause}
-         ORDER BY m.created_at DESC, m.conversation_id ASC, m.server_seq DESC
-         LIMIT ?`,
-      )
-      .bind(JSON.stringify(boundary.threads), projectId, ...cursorBinds, limit + 1)
-      .all<ThreadReplyListRow>();
-
-    const hasMore = results.length > limit;
-    const items = hasMore ? results.slice(0, limit) : results;
-    const lastItem = items[items.length - 1];
-    const nextCursor =
-      hasMore && lastItem
-        ? encodeBase64Url({
-            created_at: lastItem.created_at,
-            conversation_id: lastItem.conversation_id,
-            server_seq: lastItem.server_seq,
-          } satisfies ThreadRepliesCursor)
-        : null;
-
-    return c.json({
-      project_id: projectId,
-      items,
-      boundary_token: rawBoundaryToken,
-      next_cursor: nextCursor,
-      has_more: hasMore,
+    // 後続ページ（互換経路）：境界トークン＋キーセットカーソル
+    return queryThreadRepliesSubsequentPage(db, {
+      projectId,
+      rawBoundaryToken,
+      rawCursor: rawCursor && rawCursor !== "" ? rawCursor : undefined,
+      limit,
     });
   });
 }

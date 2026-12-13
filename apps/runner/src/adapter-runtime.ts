@@ -433,7 +433,7 @@ export function serializeAuxiliaryContext(aux: AuxiliaryContext | undefined): st
   if (aux.project_documents && aux.project_documents.length > 0) {
     const docBlocks = aux.project_documents.map(
       (doc) =>
-        `### Document id=${doc.id} title=${JSON.stringify(doc.title)} updated_at=${doc.updated_at}\n${escapeAux(doc.content_md)}`,
+        `### Document id=${doc.id} title=${JSON.stringify(escapeAux(doc.title))} updated_at=${doc.updated_at}\n${escapeAux(doc.content_md)}`,
     );
     blocks.push(`## Project Reference Documents\n\n${docBlocks.join("\n\n")}`);
   }
@@ -441,7 +441,7 @@ export function serializeAuxiliaryContext(aux: AuxiliaryContext | undefined): st
   if (aux.cross_reference_pack && aux.cross_reference_pack.length > 0) {
     const projBlocks = aux.cross_reference_pack.map((entry) => {
       const lines: string[] = [
-        `### Project id=${entry.project.id} name=${JSON.stringify(entry.project.name)}`,
+        `### Project id=${entry.project.id} name=${JSON.stringify(escapeAux(entry.project.name))}`,
       ];
       if (entry.project.description) {
         lines.push(`Description: ${escapeAux(entry.project.description)}`);
@@ -556,39 +556,39 @@ export function evaluatePreSendMeasurements(
     entry: MeasurementEntry,
     errorCode: string,
     reason: string,
-  ): PreSendMeasurementResult => ({
-    ok: false,
-    measurements,
-    outcome: {
-      kind: "failed",
-      errorCode,
-      errorMessage: formatFailureDiagnostic({
-        stage: "prepare",
-        reason,
-        side_effect: "confirmed_not_started",
-        child: "not_started",
-        measurement: {
-          category: entry.category,
-          measured: entry.measured,
-          limit: entry.limit,
-          unit: entry.unit,
-          ...(auxiliaryBytes > 0
-            ? {
-                breakdown: {
-                  history: input.historyBytes,
-                  auxiliary: auxiliaryBytes,
-                  limit: entry.limit,
-                  unit: entry.unit,
-                },
-              }
-            : {}),
-        },
-      }),
-      sessionDirty: false,
-      outcomeUnknown: false,
-      partialContentMd: null,
-    },
-  });
+  ): PreSendMeasurementResult => {
+    const breakdown: MeasurementBreakdown = {
+      history: input.historyBytes,
+      auxiliary: auxiliaryBytes,
+      limit: entry.limit,
+      unit: entry.unit,
+    };
+    return {
+      ok: false,
+      measurements,
+      outcome: {
+        kind: "failed",
+        errorCode,
+        errorMessage: formatFailureDiagnostic({
+          stage: "prepare",
+          reason,
+          side_effect: "confirmed_not_started",
+          child: "not_started",
+          measurement: {
+            category: entry.category,
+            measured: entry.measured,
+            limit: entry.limit,
+            unit: entry.unit,
+            breakdown,
+          },
+        }),
+        sessionDirty: false,
+        outcomeUnknown: false,
+        partialContentMd: null,
+        limitBreakdown: breakdown,
+      },
+    };
+  };
 
   if (historyEntry.exceeded) {
     return makeFailure(historyEntry, "SESSION_UNRESUMABLE", "history_limit_exceeded");

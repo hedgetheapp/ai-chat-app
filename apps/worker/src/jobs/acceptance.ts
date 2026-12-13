@@ -376,7 +376,13 @@ export function registerAcceptanceRoutes(
     }
 
     const checked = await checkAcceptance(db, conversationId, memberId, crossReferenceProjectId);
-    if (checked instanceof Response) return checked;
+    if (checked instanceof Response) {
+      const recheckedOp = await getOperation(db, appUserId, messageId);
+      if (recheckedOp) {
+        return replayOperation(recheckedOp, fingerprint);
+      }
+      return checked;
+    }
     const { projectId, member, effective } = checked;
     const baseGuard = acceptanceGuard(checked);
     const guard = {
@@ -518,7 +524,13 @@ export function registerAcceptanceRoutes(
     }
 
     const rechecked = await checkAcceptance(db, conversationId, memberId, crossReferenceProjectId);
-    if (rechecked instanceof Response) return rechecked;
+    if (rechecked instanceof Response) {
+      const recheckedOp = await getOperation(db, appUserId, messageId);
+      if (recheckedOp) {
+        return replayOperation(recheckedOp, fingerprint);
+      }
+      return rechecked;
+    }
     return c.json({ error: "acceptance_conditions_changed" }, 409);
   });
 }

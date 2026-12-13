@@ -184,9 +184,11 @@ function buildProjectAutoRefStatements(
 }
 
 /**
- * claim 時点で会話の scope_type に応じた補助コンテキストを単一の読み取り境界で組み立てる。
+ * claim 時点で会話の scope_type に応じた補助コンテキストを二段階の読み取りバッチ
+ * （1段目: 会話・起源メッセージ、2段目: スコープ別の補助データ）で組み立てる。
  * - DB 読み取り例外はそのまま上位へ伝播し、claim を確定させない（再試行対象に残す）。
- * - 必須データの欠落（thread の分岐元欠落、絞り込み指定プロジェクトの不在・非 active 等）は
+ * - 必須データの欠落（会話・起源メッセージ欠落、thread の分岐元欠落、
+ *   絞り込み指定プロジェクトの不在・非 active 等）は
  *   `{ kind: "missing_required", reason }` を返す。
  * - 補助コンテキストが空の場合は `{ kind: "ok", context: null }` を返す。
  */
@@ -215,9 +217,10 @@ export async function assembleAuxiliaryContext(
   const originRow = (originRes?.results[0] ?? null) as {
     structured_actions_json: string | null;
   } | null;
-  const crossRefProjectId = parseCrossReferenceProjectId(
-    originRow?.structured_actions_json ?? null,
-  );
+  if (!originRow) {
+    return { kind: "missing_required", reason: "origin_message_not_found" };
+  }
+  const crossRefProjectId = parseCrossReferenceProjectId(originRow.structured_actions_json);
 
   if (conversation.scope_type === "project_stream") {
     const projectId = job.project_id ?? conversation.project_id;

@@ -102,11 +102,19 @@ export type CompleteBody = Ownership & {
   runtime_env_id: string | null;
 };
 
+export type LimitBreakdown = {
+  history: number;
+  auxiliary: number;
+  limit: number;
+  unit: string;
+};
+
 export type FailBody = Ownership & {
   error_code: string;
   error_message?: string | null;
   session_dirty?: boolean;
   outcome_unknown?: boolean;
+  limit_breakdown?: LimitBreakdown;
 };
 
 export type CancelledBody = Ownership & {

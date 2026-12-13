@@ -1,7 +1,9 @@
 import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createAuth } from "../src/auth";
+import { assembleAuxiliaryContext } from "../src/conversations/auxiliary-context";
 import { deriveThreadTitle } from "../src/conversations/routes";
+import type { JobRow } from "../src/jobs/shared";
 import * as members from "../src/settings/members";
 import type { Harness } from "./harness";
 import { createHarness, PUBLIC_ORIGIN, RUNNER_AUTH_TOKEN } from "./harness";
@@ -1542,6 +1544,1314 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
         status: "unresumable",
         error_code: "SESSION_UNRESUMABLE",
       });
+    },
+    testTimeout,
+  );
+
+  test(
+    "I-01: sync visible_turn_seqs includes completed/past-page jobs without changing applied_last_seq",
+    async () => {
+      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const projRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({ name: "I01 Sync Project" }),
+      });
+      expect(projRes.status).toBe(201);
+      const proj = (await projRes.json()) as { id: string; conversation_id: string };
+      await assignMemberToProject(harness.appDb, proj.id, memberId);
+      const convId = proj.conversation_id;
+
+      // 3ターン分のメッセージと完了ジョブを作成
+      const jobIds: string[] = [];
+      for (let i = 1; i <= 3; i += 1) {
+        const msgId = nextId();
+        const postRes = await harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/messages`,
+          {
+            method: "POST",
+            headers: uiHeaders(cookie),
+            body: JSON.stringify({
+              message_id: msgId,
+              content_md: `turn ${i}`,
+              recipients: [{ member_id: memberId }],
+            }),
+          },
+        );
+        expect(postRes.status).toBe(200);
+        const ack = (await postRes.json()) as { job_ids: string[] };
+        const jid = ack.job_ids[0]!;
+        jobIds.push(jid);
+
+        const claimRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`, {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            runner_id: "r-i01",
+            runtime_env_id: "env-i01",
+            eligible_provider_ids: [providerId],
+          }),
+        });
+        expect(claimRes.status).toBe(200);
+        const claimed = (await claimRes.json()) as {
+          job: { id: string };
+          lease_token: string;
+          attempt_generation: number;
+        };
+        expect(claimed.job.id).toBe(jid);
+
+        await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/${jid}/started`, {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            lease_token: claimed.lease_token,
+            attempt_generation: claimed.attempt_generation,
+          }),
+        });
+        const outcome = {
+          mode: "fresh",
+          provider_session_id: null,
+          actual_model: "model-a",
+          usage: null,
+        };
+        const hash = await completePayloadHash(`reply ${i}`, outcome, "env-i01");
+        const compRes = await harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${jid}/complete`,
+          {
+            method: "POST",
+            headers: runnerHeaders(),
+            body: JSON.stringify({
+              lease_token: claimed.lease_token,
+              attempt_generation: claimed.attempt_generation,
+              result_id: `${jid}:${claimed.attempt_generation}`,
+              payload_hash: hash,
+              payload: { content_md: `reply ${i}` },
+              session_outcome: outcome,
+              runtime_env_id: "env-i01",
+            }),
+          },
+        );
+        expect(compRes.status).toBe(200);
+      }
+
+      // 現在の boundary_seq を取得（3ターン × 2メッセージ = 6）
+      const fullSync = (await (
+        await harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/sync?after_seq=0`,
+          { headers: uiHeaders(cookie, false) },
+        )
+      ).json()) as { boundary_seq: number; applied_last_seq: number };
+      expect(fullSync.boundary_seq).toBe(6);
+
+      // 1. 差分ゼロ・visible_turn_seqs なし -> 終端 completed ジョブは返らない
+      const zeroNoVisible = (await (
+        await harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/sync?after_seq=6`,
+          { headers: uiHeaders(cookie, false) },
+        )
+      ).json()) as {
+        messages: unknown[];
+        applied_last_seq: number;
+        job_snapshot: Array<{ job_id: string; turn_seq: number; status: string }>;
+      };
+      expect(zeroNoVisible.messages).toHaveLength(0);
+      expect(zeroNoVisible.applied_last_seq).toBe(6);
+      expect(zeroNoVisible.job_snapshot).toHaveLength(0);
+
+      // 2. 差分ゼロ・visible_turn_seqs=1,3,invalid,-1,abc -> turn 1, 3 の completed ジョブが返り、turn 2 は返らない
+      const zeroWithVisible = (await (
+        await harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/sync?after_seq=6&visible_turn_seqs=1,3,invalid,-1,abc`,
+          { headers: uiHeaders(cookie, false) },
+        )
+      ).json()) as {
+        messages: unknown[];
+        applied_last_seq: number;
+        job_snapshot: Array<{ job_id: string; turn_seq: number; status: string }>;
+      };
+      expect(zeroWithVisible.messages).toHaveLength(0);
+      expect(zeroWithVisible.applied_last_seq).toBe(6);
+      expect(zeroWithVisible.job_snapshot.map((j) => j.turn_seq)).toEqual([1, 3]);
+      expect(zeroWithVisible.job_snapshot.map((j) => j.status)).toEqual(["completed", "completed"]);
+
+      // 3. 過去ページにある表示中ターン（after_seq=4 の差分は turn 3 のみだが、visible_turn_seqs=1 で過去ページの turn 1 も返る）
+      const pastPageVisible = (await (
+        await harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/sync?after_seq=4&visible_turn_seqs=1`,
+          { headers: uiHeaders(cookie, false) },
+        )
+      ).json()) as {
+        applied_last_seq: number;
+        job_snapshot: Array<{ job_id: string; turn_seq: number }>;
+      };
+      expect(pastPageVisible.applied_last_seq).toBe(6);
+      expect(pastPageVisible.job_snapshot.map((j) => j.turn_seq)).toEqual([1, 3]);
+    },
+    testTimeout,
+  );
+
+  test(
+    "I-02: acceptance replays saved operation after conversation archive, rejects fingerprint mismatch and new posts",
+    async () => {
+      const { memberId } = await seedProviderAndMember(harness.appDb);
+      const projRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({ name: "I02 Archive Project" }),
+      });
+      expect(projRes.status).toBe(201);
+      const proj = (await projRes.json()) as { id: string; conversation_id: string };
+      await assignMemberToProject(harness.appDb, proj.id, memberId);
+
+      // 分岐元メッセージを作成してスレッド分岐
+      const rootMsgId = nextId();
+      const rootPost = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${proj.conversation_id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: rootMsgId,
+            content_md: "ルートメッセージ",
+            recipients: [{ member_id: memberId }],
+          }),
+        },
+      );
+      expect(rootPost.status).toBe(200);
+
+      const branchRes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${proj.conversation_id}/threads`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({ root_message_id: rootMsgId }),
+        },
+      );
+      expect(branchRes.status).toBe(201);
+      const thread = (await branchRes.json()) as { id: string };
+
+      // スレッドへ通常投稿（成立済み操作）
+      const committedMsgId = nextId();
+      const firstPost = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${thread.id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: committedMsgId,
+            content_md: "成立済み投稿",
+            recipients: [{ member_id: memberId }],
+          }),
+        },
+      );
+      expect(firstPost.status).toBe(200);
+      const firstAck = (await firstPost.json()) as {
+        ack: boolean;
+        message_id: string;
+        job_ids: string[];
+      };
+
+      // スレッドをアーカイブ
+      const archRes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${thread.id}/archive`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({ is_archived: true }),
+        },
+      );
+      expect(archRes.status).toBe(200);
+
+      // 1. 成立済み操作の再送はアーカイブ後でも保存 ACK が返る
+      const replayRes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${thread.id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: committedMsgId,
+            content_md: "成立済み投稿",
+            recipients: [{ member_id: memberId }],
+          }),
+        },
+      );
+      expect(replayRes.status).toBe(200);
+      expect(await replayRes.json()).toEqual(firstAck);
+
+      // 2. 同じ ID で異なる指紋なら fingerprint_mismatch (409)
+      const mismatchRes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${thread.id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: committedMsgId,
+            content_md: "異なる本文",
+            recipients: [{ member_id: memberId }],
+          }),
+        },
+      );
+      expect(mismatchRes.status).toBe(409);
+      expect(await mismatchRes.json()).toMatchObject({ error: "fingerprint_mismatch" });
+
+      // 3. 未成立の新規操作はアーカイブ後に 409 conversation_archived で拒否される
+      const newPostRes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${thread.id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: nextId(),
+            content_md: "新規投稿",
+            recipients: [{ member_id: memberId }],
+          }),
+        },
+      );
+      expect(newPostRes.status).toBe(409);
+      expect(await newPostRes.json()).toMatchObject({ error: "conversation_archived" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "I-03, L-03, T11, T12: S11 POST query handles 60 threads, same created_at, post-snapshot additions, and boundary_id mismatch",
+    async () => {
+      const projRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({ name: "S11 Large Project" }),
+      });
+      expect(projRes.status).toBe(201);
+      const proj = (await projRes.json()) as { id: string; conversation_id: string };
+      const projectId = proj.id;
+      const streamId = proj.conversation_id;
+
+      // 60 スレッドを作成し、一部は同一 created_at（T11）を持つ計 65 件の返信を投入
+      const expectedIds = new Set<string>();
+      const threadIds: string[] = [];
+      const sameTimestamp = "2026-01-05T12:00:00.000Z";
+      const setupStmts: D1PreparedStatement[] = [];
+      for (let i = 0; i < 60; i += 1) {
+        const rootMsgId = nextId();
+        const threadId = nextId();
+        threadIds.push(threadId);
+        const createdAt =
+          i < 10 ? sameTimestamp : new Date(initialTimeMs + (i + 1) * 1_000).toISOString();
+        setupStmts.push(
+          harness.appDb
+            .prepare(
+              `INSERT INTO messages (
+                 id, conversation_id, project_id, server_seq, turn_seq,
+                 sender_type, content_md, delivery_status, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, 'user', ?, 'accepted', ?, ?)`,
+            )
+            .bind(rootMsgId, streamId, projectId, i + 1, i + 1, `root ${i}`, createdAt, createdAt),
+          harness.appDb
+            .prepare(
+              `INSERT INTO conversations (
+                 id, scope_type, project_id, parent_conversation_id, root_message_id,
+                 title, reply_count, last_server_seq, last_turn_seq, created_at, updated_at
+               ) VALUES (?, 'thread', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .bind(
+              threadId,
+              projectId,
+              streamId,
+              rootMsgId,
+              `thread ${i}`,
+              i < 5 ? 2 : 1,
+              i < 5 ? 2 : 1,
+              i < 5 ? 2 : 1,
+              createdAt,
+              createdAt,
+            ),
+        );
+        const reply1Id = nextId();
+        expectedIds.add(reply1Id);
+        setupStmts.push(
+          harness.appDb
+            .prepare(
+              `INSERT INTO messages (
+                 id, conversation_id, project_id, server_seq, turn_seq,
+                 sender_type, content_md, delivery_status, created_at, updated_at
+               ) VALUES (?, ?, ?, 1, 1, 'user', ?, 'accepted', ?, ?)`,
+            )
+            .bind(reply1Id, threadId, projectId, `reply ${i}-1`, createdAt, createdAt),
+        );
+        if (i < 5) {
+          const reply2Id = nextId();
+          expectedIds.add(reply2Id);
+          setupStmts.push(
+            harness.appDb
+              .prepare(
+                `INSERT INTO messages (
+                   id, conversation_id, project_id, server_seq, turn_seq,
+                   sender_type, content_md, delivery_status, created_at, updated_at
+                 ) VALUES (?, ?, ?, 2, 2, 'user', ?, 'accepted', ?, ?)`,
+              )
+              .bind(reply2Id, threadId, projectId, `reply ${i}-2`, sameTimestamp, sameTimestamp),
+          );
+        }
+      }
+      await harness.appDb.batch(setupStmts);
+      expect(expectedIds.size).toBe(65);
+
+      // 初回 GET（limit=20）
+      const page1Res = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/projects/${projectId}/thread-replies?limit=20`,
+        { headers: uiHeaders(cookie, false) },
+      );
+      expect(page1Res.status).toBe(200);
+      const page1 = (await page1Res.json()) as {
+        items: Array<{ id: string }>;
+        boundary_token: string;
+        next_cursor: string | null;
+        has_more: boolean;
+      };
+      expect(page1.items).toHaveLength(20);
+      expect(page1.has_more).toBe(true);
+      expect(page1.next_cursor).toBeTruthy();
+
+      // T12: 初回取得後に既存スレッドへ返信追加 & 新規スレッド＋返信を追加
+      const lateReplyId = nextId();
+      const newRootId = nextId();
+      const newThreadId = nextId();
+      const newThreadReplyId = nextId();
+      const oldTs = "2025-12-31T00:00:00.000Z";
+      await harness.appDb.batch([
+        harness.appDb
+          .prepare(
+            `UPDATE conversations SET last_server_seq = last_server_seq + 1, reply_count = reply_count + 1 WHERE id = ?`,
+          )
+          .bind(threadIds[59]!),
+        harness.appDb
+          .prepare(
+            `INSERT INTO messages (
+               id, conversation_id, project_id, server_seq, turn_seq,
+               sender_type, content_md, delivery_status, created_at, updated_at
+             ) VALUES (?, ?, ?, 2, 2, 'user', 'late reply', 'accepted', ?, ?)`,
+          )
+          .bind(lateReplyId, threadIds[59]!, projectId, oldTs, oldTs),
+        harness.appDb
+          .prepare(
+            `INSERT INTO messages (
+               id, conversation_id, project_id, server_seq, turn_seq,
+               sender_type, content_md, delivery_status, created_at, updated_at
+             ) VALUES (?, ?, ?, 61, 61, 'user', 'new root', 'accepted', ?, ?)`,
+          )
+          .bind(newRootId, streamId, projectId, oldTs, oldTs),
+        harness.appDb
+          .prepare(
+            `INSERT INTO conversations (
+               id, scope_type, project_id, parent_conversation_id, root_message_id,
+               title, reply_count, last_server_seq, last_turn_seq, created_at, updated_at
+             ) VALUES (?, 'thread', ?, ?, ?, 'new thread', 1, 1, 1, ?, ?)`,
+          )
+          .bind(newThreadId, projectId, streamId, newRootId, oldTs, oldTs),
+        harness.appDb
+          .prepare(
+            `INSERT INTO messages (
+               id, conversation_id, project_id, server_seq, turn_seq,
+               sender_type, content_md, delivery_status, created_at, updated_at
+             ) VALUES (?, ?, ?, 1, 1, 'user', 'new thread reply', 'accepted', ?, ?)`,
+          )
+          .bind(newThreadReplyId, newThreadId, projectId, oldTs, oldTs),
+      ]);
+
+      // I-03: POST /thread-replies/query で全後続ページを取得し連結
+      const collected: string[] = page1.items.map((item) => item.id);
+      let cursor = page1.next_cursor;
+      let hasMore = page1.has_more;
+      while (hasMore && cursor) {
+        const nextRes = await harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/projects/${projectId}/thread-replies/query`,
+          {
+            method: "POST",
+            headers: uiHeaders(cookie),
+            body: JSON.stringify({
+              boundary_token: page1.boundary_token,
+              cursor,
+              limit: 20,
+            }),
+          },
+        );
+        expect(nextRes.status).toBe(200);
+        const nextPage = (await nextRes.json()) as {
+          items: Array<{ id: string }>;
+          next_cursor: string | null;
+          has_more: boolean;
+        };
+        collected.push(...nextPage.items.map((item) => item.id));
+        cursor = nextPage.next_cursor;
+        hasMore = nextPage.has_more;
+      }
+
+      // 重複なし・欠落なし・境界外追加行が含まれない
+      expect(collected).toHaveLength(65);
+      expect(new Set(collected)).toEqual(expectedIds);
+      expect(collected).not.toContain(lateReplyId);
+      expect(collected).not.toContain(newThreadReplyId);
+
+      // L-03: 別スナップショットの cursor と boundary_token を混ぜると 400 cursor_boundary_mismatch
+      const secondInitRes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/projects/${projectId}/thread-replies?limit=20`,
+        { headers: uiHeaders(cookie, false) },
+      );
+      expect(secondInitRes.status).toBe(200);
+      const secondInit = (await secondInitRes.json()) as {
+        boundary_token: string;
+        next_cursor: string | null;
+      };
+      expect(secondInit.next_cursor).toBeTruthy();
+
+      const mismatchPost = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/projects/${projectId}/thread-replies/query`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            boundary_token: page1.boundary_token,
+            cursor: secondInit.next_cursor,
+            limit: 20,
+          }),
+        },
+      );
+      expect(mismatchPost.status).toBe(400);
+      expect(await mismatchPost.json()).toMatchObject({ error: "cursor_boundary_mismatch" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "C-03 & C-06: Runner fail with top-level limit_breakdown persists breakdown; missing origin message becomes unresumable",
+    async () => {
+      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const projRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({ name: "C03 C06 Project" }),
+      });
+      expect(projRes.status).toBe(201);
+      const proj = (await projRes.json()) as { id: string; conversation_id: string };
+      await assignMemberToProject(harness.appDb, proj.id, memberId);
+      const convId = proj.conversation_id;
+
+      // C-03: Runner が送る形の fail（limit_breakdown を独立フィールドに含む）
+      const msgId = nextId();
+      const postAck = (await (
+        await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/messages`, {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: msgId,
+            content_md: "limit test",
+            recipients: [{ member_id: memberId }],
+          }),
+        })
+      ).json()) as { job_ids: string[] };
+      const jobId = postAck.job_ids[0]!;
+
+      const claimRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`, {
+        method: "POST",
+        headers: runnerHeaders(),
+        body: JSON.stringify({
+          runner_id: "r-c03",
+          runtime_env_id: "env-c03",
+          eligible_provider_ids: [providerId],
+        }),
+      });
+      expect(claimRes.status).toBe(200);
+      const claimed = (await claimRes.json()) as {
+        job: { id: string };
+        lease_token: string;
+        attempt_generation: number;
+      };
+      expect(claimed.job.id).toBe(jobId);
+
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/${jobId}/started`, {
+        method: "POST",
+        headers: runnerHeaders(),
+        body: JSON.stringify({
+          lease_token: claimed.lease_token,
+          attempt_generation: claimed.attempt_generation,
+        }),
+      });
+
+      const breakdown = { history: 50_000, auxiliary: 20_000, limit: 65_536, unit: "utf8_bytes" };
+      const failRes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${jobId}/fail`,
+        {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            lease_token: claimed.lease_token,
+            attempt_generation: claimed.attempt_generation,
+            error_code: "SESSION_UNRESUMABLE",
+            error_message: "plain message without embedded json",
+            session_dirty: false,
+            outcome_unknown: false,
+            limit_breakdown: breakdown,
+          }),
+        },
+      );
+      expect(failRes.status).toBe(200);
+      const failBody = (await failRes.json()) as { status: string };
+      expect(failBody.status).toBe("unresumable");
+
+      const arrivalRow = await harness.appDb
+        .prepare(
+          `SELECT structured_actions_json FROM messages
+           WHERE conversation_id = ? AND sender_type = 'system' AND job_id = ?`,
+        )
+        .bind(convId, jobId)
+        .first<{ structured_actions_json: string | null }>();
+      expect(arrivalRow).toBeTruthy();
+      expect(JSON.parse(arrivalRow!.structured_actions_json ?? "{}")).toMatchObject({
+        type: "job_state",
+        job_id: jobId,
+        status: "unresumable",
+        error_code: "SESSION_UNRESUMABLE",
+        limit_breakdown: breakdown,
+      });
+
+      // C-06: 起源メッセージ行が欠落しているジョブは missing_required（unresumable 経路）を返す
+      const mainRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/main`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+      });
+      const mainConv = (await mainRes.json()) as { id: string };
+      // 先行テストが main に残した未完了ジョブで FIFO が詰まらないよう整理する
+      await harness.appDb
+        .prepare(
+          `UPDATE ai_jobs SET status = 'cancelled'
+           WHERE conversation_id = ?
+             AND status IN ('queued', 'running', 'handoff', 'waiting_approval', 'manual_review')`,
+        )
+        .bind(mainConv.id)
+        .run();
+
+      const missingOriginResult = await assembleAuxiliaryContext(harness.appDb, {
+        id: nextId(),
+        message_id: nextId(),
+        project_id: null,
+        conversation_id: mainConv.id,
+        turn_group_id: nextId(),
+        turn_seq: 999,
+        target_member_id: memberId,
+        provider_id: providerId,
+      } as JobRow);
+      expect(missingOriginResult).toEqual({
+        kind: "missing_required",
+        reason: "origin_message_not_found",
+      });
+    },
+    testTimeout,
+  );
+
+  test(
+    "T01-T06: concurrent main ensure, concurrent thread branch (201+200), and reply_count exactness across resend/complete/cancelled/arrival",
+    async () => {
+      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+
+      // T01: main ensure の並行実行で main は1件になり、同じ ID が返る
+      const mainResults = await Promise.all([
+        harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/main`, {
+          method: "POST",
+          headers: uiHeaders(cookie),
+        }),
+        harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/main`, {
+          method: "POST",
+          headers: uiHeaders(cookie),
+        }),
+        harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/main`, {
+          method: "POST",
+          headers: uiHeaders(cookie),
+        }),
+      ]);
+      const mainIds = await Promise.all(
+        mainResults.map(async (r) => {
+          expect(r.status).toBe(200);
+          return ((await r.json()) as { id: string }).id;
+        }),
+      );
+      expect(new Set(mainIds).size).toBe(1);
+      const mainCount = await harness.appDb
+        .prepare("SELECT COUNT(*) AS cnt FROM conversations WHERE scope_type = 'main'")
+        .first<{ cnt: number }>();
+      expect(mainCount?.cnt).toBe(1);
+
+      const projRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({ name: "T02-T06 Project" }),
+      });
+      const proj = (await projRes.json()) as { id: string; conversation_id: string };
+      await assignMemberToProject(harness.appDb, proj.id, memberId);
+
+      // 分岐元メッセージ作成
+      const rootMsgId = nextId();
+      await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${proj.conversation_id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: rootMsgId,
+            content_md: "並行分岐元",
+            recipients: [{ member_id: memberId }],
+          }),
+        },
+      );
+      // 分岐元のジョブを掃除（以降の claim で邪魔にならないよう cancelled にする）
+      await harness.appDb
+        .prepare("UPDATE ai_jobs SET status = 'cancelled' WHERE message_id = ?")
+        .bind(rootMsgId)
+        .run();
+
+      // T02: 同じ分岐元への並行分岐で thread は1件（201 と 200 が返る）
+      const [b1, b2] = await Promise.all([
+        harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${proj.conversation_id}/threads`,
+          {
+            method: "POST",
+            headers: uiHeaders(cookie),
+            body: JSON.stringify({ root_message_id: rootMsgId }),
+          },
+        ),
+        harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${proj.conversation_id}/threads`,
+          {
+            method: "POST",
+            headers: uiHeaders(cookie),
+            body: JSON.stringify({ root_message_id: rootMsgId }),
+          },
+        ),
+      ]);
+      expect([b1.status, b2.status].sort()).toEqual([200, 201]);
+      const t1 = (await b1.json()) as { id: string };
+      const t2 = (await b2.json()) as { id: string };
+      expect(t1.id).toBe(t2.id);
+      const threadId = t1.id;
+
+      const getReplyCount = async () => {
+        const row = await harness.appDb
+          .prepare("SELECT reply_count FROM conversations WHERE id = ?")
+          .bind(threadId)
+          .first<{ reply_count: number }>();
+        return row?.reply_count ?? -1;
+      };
+
+      // T03: 受付の再送で reply_count は1回だけ加算される
+      const msg1Id = nextId();
+      const post1Body = JSON.stringify({
+        message_id: msg1Id,
+        content_md: "返信1",
+        recipients: [{ member_id: memberId }],
+      });
+      const p1a = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${threadId}/messages`,
+        { method: "POST", headers: uiHeaders(cookie), body: post1Body },
+      );
+      expect(p1a.status).toBe(200);
+      expect(await getReplyCount()).toBe(1);
+      const p1b = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${threadId}/messages`,
+        { method: "POST", headers: uiHeaders(cookie), body: post1Body },
+      );
+      expect(p1b.status).toBe(200);
+      expect(await getReplyCount()).toBe(1);
+
+      // T04: complete の再適用（同一世代の再送）で reply_count は加算されない
+      const claim1 = (await (
+        await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`, {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            runner_id: "r-rc",
+            runtime_env_id: "env-rc",
+            eligible_provider_ids: [providerId],
+          }),
+        })
+      ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim1.job.id}/started`, {
+        method: "POST",
+        headers: runnerHeaders(),
+        body: JSON.stringify({
+          lease_token: claim1.lease_token,
+          attempt_generation: claim1.attempt_generation,
+        }),
+      });
+      const outcome1 = {
+        mode: "fresh",
+        provider_session_id: null,
+        actual_model: "model-a",
+        usage: null,
+      };
+      const hash1 = await completePayloadHash("AI応答1", outcome1, "env-rc");
+      const completeReqBody = JSON.stringify({
+        lease_token: claim1.lease_token,
+        attempt_generation: claim1.attempt_generation,
+        result_id: `${claim1.job.id}:${claim1.attempt_generation}`,
+        payload_hash: hash1,
+        payload: { content_md: "AI応答1" },
+        session_outcome: outcome1,
+        runtime_env_id: "env-rc",
+      });
+      const c1a = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim1.job.id}/complete`,
+        { method: "POST", headers: runnerHeaders(), body: completeReqBody },
+      );
+      expect(c1a.status).toBe(200);
+      expect(await getReplyCount()).toBe(2);
+      const c1b = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim1.job.id}/complete`,
+        { method: "POST", headers: runnerHeaders(), body: completeReqBody },
+      );
+      expect(c1b.status).toBe(200);
+      expect(await getReplyCount()).toBe(2);
+
+      // T05: 途中本文つき cancelled の再適用で reply_count は加算されない
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/${threadId}/messages`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({
+          message_id: nextId(),
+          content_md: "返信2（途中中断）",
+          recipients: [{ member_id: memberId }],
+        }),
+      });
+      expect(await getReplyCount()).toBe(3);
+
+      const claim2 = (await (
+        await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`, {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            runner_id: "r-rc",
+            runtime_env_id: "env-rc",
+            eligible_provider_ids: [providerId],
+          }),
+        })
+      ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim2.job.id}/started`, {
+        method: "POST",
+        headers: runnerHeaders(),
+        body: JSON.stringify({
+          lease_token: claim2.lease_token,
+          attempt_generation: claim2.attempt_generation,
+        }),
+      });
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/jobs/${claim2.job.id}/cancel`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+      });
+      const cancelWithPartialBody = JSON.stringify({
+        lease_token: claim2.lease_token,
+        attempt_generation: claim2.attempt_generation,
+        partial_content_md: "途中まで生成した本文",
+        outcome_unknown: false,
+      });
+      const can1a = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim2.job.id}/cancelled`,
+        { method: "POST", headers: runnerHeaders(), body: cancelWithPartialBody },
+      );
+      expect(can1a.status).toBe(200);
+      expect(await getReplyCount()).toBe(4);
+      const can1b = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim2.job.id}/cancelled`,
+        { method: "POST", headers: runnerHeaders(), body: cancelWithPartialBody },
+      );
+      expect(can1b.status).toBe(200);
+      expect(await getReplyCount()).toBe(4);
+
+      // T06: 途中本文なし cancelled と状態到達記録では reply_count が加算されない
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/${threadId}/messages`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({
+          message_id: nextId(),
+          content_md: "返信3（本文なし中断）",
+          recipients: [{ member_id: memberId }],
+        }),
+      });
+      expect(await getReplyCount()).toBe(5);
+      const claim3 = (await (
+        await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`, {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            runner_id: "r-rc",
+            runtime_env_id: "env-rc",
+            eligible_provider_ids: [providerId],
+          }),
+        })
+      ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim3.job.id}/started`, {
+        method: "POST",
+        headers: runnerHeaders(),
+        body: JSON.stringify({
+          lease_token: claim3.lease_token,
+          attempt_generation: claim3.attempt_generation,
+        }),
+      });
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/jobs/${claim3.job.id}/cancel`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+      });
+      const can2 = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim3.job.id}/cancelled`,
+        {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            lease_token: claim3.lease_token,
+            attempt_generation: claim3.attempt_generation,
+            partial_content_md: null,
+            outcome_unknown: false,
+          }),
+        },
+      );
+      expect(can2.status).toBe(200);
+      expect(await getReplyCount()).toBe(5);
+
+      // 状態到達記録（system）でも加算されない
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/${threadId}/messages`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({
+          message_id: nextId(),
+          content_md: "返信4（失敗で到達記録）",
+          recipients: [{ member_id: memberId }],
+        }),
+      });
+      expect(await getReplyCount()).toBe(6);
+      const claim4 = (await (
+        await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`, {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            runner_id: "r-rc",
+            runtime_env_id: "env-rc",
+            eligible_provider_ids: [providerId],
+          }),
+        })
+      ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim4.job.id}/started`, {
+        method: "POST",
+        headers: runnerHeaders(),
+        body: JSON.stringify({
+          lease_token: claim4.lease_token,
+          attempt_generation: claim4.attempt_generation,
+        }),
+      });
+      const fail4 = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim4.job.id}/fail`,
+        {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            lease_token: claim4.lease_token,
+            attempt_generation: claim4.attempt_generation,
+            error_code: "SESSION_UNRESUMABLE",
+            error_message: "unresumable",
+          }),
+        },
+      );
+      expect(fail4.status).toBe(200);
+      expect(await getReplyCount()).toBe(6);
+    },
+    testTimeout,
+  );
+
+  test(
+    "T09: sync paginates 201 and 450 message diffs without skipping seqs",
+    async () => {
+      const projRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({ name: "T09 Pagination Project" }),
+      });
+      const proj = (await projRes.json()) as { id: string; conversation_id: string };
+      const convId = proj.conversation_id;
+      const projectId = proj.id;
+
+      const insertRange = async (fromSeq: number, toSeq: number) => {
+        const stmts: D1PreparedStatement[] = [];
+        for (let seq = fromSeq; seq <= toSeq; seq += 1) {
+          stmts.push(
+            harness.appDb
+              .prepare(
+                `INSERT INTO messages (
+                   id, conversation_id, project_id, server_seq, turn_seq,
+                   sender_type, content_md, delivery_status, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, 'user', ?, 'accepted', ?, ?)`,
+              )
+              .bind(nextId(), convId, projectId, seq, seq, `msg ${seq}`, initialTime, initialTime),
+          );
+        }
+        stmts.push(
+          harness.appDb
+            .prepare("UPDATE conversations SET last_server_seq = ?, last_turn_seq = ? WHERE id = ?")
+            .bind(toSeq, toSeq, convId),
+        );
+        await harness.appDb.batch(stmts);
+      };
+
+      // 201 件の差分をページ取得
+      await insertRange(1, 201);
+      const p1 = (await (
+        await harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/sync?after_seq=0`,
+          { headers: uiHeaders(cookie, false) },
+        )
+      ).json()) as {
+        boundary_seq: number;
+        applied_last_seq: number;
+        has_more: boolean;
+        messages: Array<{ server_seq: number }>;
+      };
+      expect(p1.boundary_seq).toBe(201);
+      expect(p1.has_more).toBe(true);
+      expect(p1.messages).toHaveLength(200);
+      expect(p1.applied_last_seq).toBe(200);
+
+      const p2 = (await (
+        await harness.dispatchFetch(
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/sync?after_seq=${p1.applied_last_seq}`,
+          { headers: uiHeaders(cookie, false) },
+        )
+      ).json()) as {
+        boundary_seq: number;
+        applied_last_seq: number;
+        has_more: boolean;
+        messages: Array<{ server_seq: number }>;
+      };
+      expect(p2.boundary_seq).toBe(201);
+      expect(p2.has_more).toBe(false);
+      expect(p2.messages).toHaveLength(1);
+      expect(p2.messages[0]?.server_seq).toBe(201);
+      expect(p2.applied_last_seq).toBe(201);
+
+      // 450 件の差分をページ取得
+      await insertRange(202, 450);
+      const seenSeqs: number[] = [];
+      let afterSeq = 0;
+      const appliedHistory: number[] = [];
+      for (;;) {
+        const page = (await (
+          await harness.dispatchFetch(
+            `${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/sync?after_seq=${afterSeq}`,
+            { headers: uiHeaders(cookie, false) },
+          )
+        ).json()) as {
+          boundary_seq: number;
+          applied_last_seq: number;
+          has_more: boolean;
+          messages: Array<{ server_seq: number }>;
+        };
+        seenSeqs.push(...page.messages.map((m) => m.server_seq));
+        appliedHistory.push(page.applied_last_seq);
+        afterSeq = page.applied_last_seq;
+        if (!page.has_more) break;
+      }
+      expect(appliedHistory).toEqual([200, 400, 450]);
+      expect(seenSeqs).toHaveLength(450);
+      expect(seenSeqs[0]).toBe(1);
+      expect(seenSeqs[449]).toBe(450);
+      expect(new Set(seenSeqs).size).toBe(450);
+    },
+    testTimeout,
+  );
+
+  test(
+    "T15, T20, T21, T24 & C-01: auxiliary missing skip, archived cross-ref, pinned doc refresh on reclaim, cross-ref fingerprint mismatch, and chatgpt_plan replay",
+    async () => {
+      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const mainRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/main`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+      });
+      const mainConv = (await mainRes.json()) as { id: string };
+      // 先行テストが main に残した未完了ジョブで FIFO が詰まらないよう整理する
+      await harness.appDb
+        .prepare(
+          `UPDATE ai_jobs SET status = 'cancelled'
+           WHERE conversation_id = ?
+             AND status IN ('queued', 'running', 'handoff', 'waiting_approval', 'manual_review')`,
+        )
+        .bind(mainConv.id)
+        .run();
+
+      const projARes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({ name: "Proj A" }),
+      });
+      const projA = (await projARes.json()) as { id: string; conversation_id: string };
+      const projBRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({ name: "Proj B" }),
+      });
+      const projB = (await projBRes.json()) as { id: string; conversation_id: string };
+      await assignMemberToProject(harness.appDb, projB.id, memberId);
+
+      // main 配下に新規スレッドを作成（turn_seq = 1 にするため）
+      const mainRootId = nextId();
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/${mainConv.id}/messages`, {
+        method: "POST",
+        headers: uiHeaders(cookie),
+        body: JSON.stringify({
+          message_id: mainRootId,
+          content_md: "main スレッド分岐元",
+          recipients: [{ member_id: memberId }],
+        }),
+      });
+      await harness.appDb
+        .prepare("UPDATE ai_jobs SET status = 'cancelled' WHERE message_id = ?")
+        .bind(mainRootId)
+        .run();
+      const mainThreadRes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${mainConv.id}/threads`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({ root_message_id: mainRootId }),
+        },
+      );
+      expect(mainThreadRes.status).toBe(201);
+      const mainThread = (await mainThreadRes.json()) as { id: string };
+
+      // T24: 絞り込み先だけを変更した同一操作 ID の再送は指紋不一致になる
+      const t24MsgId = nextId();
+      const t24First = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${mainThread.id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: t24MsgId,
+            content_md: "横断質問",
+            recipients: [{ member_id: memberId }],
+            cross_reference_project_id: projA.id,
+          }),
+        },
+      );
+      expect(t24First.status).toBe(200);
+      const t24JobId = ((await t24First.json()) as { job_ids: string[] }).job_ids[0]!;
+
+      const t24Mismatch = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${mainThread.id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: t24MsgId,
+            content_md: "横断質問",
+            recipients: [{ member_id: memberId }],
+            cross_reference_project_id: projB.id,
+          }),
+        },
+      );
+      expect(t24Mismatch.status).toBe(409);
+      expect(await t24Mismatch.json()).toMatchObject({ error: "fingerprint_mismatch" });
+
+      // T20 + T15: 絞り込み先プロジェクト A をアーカイブし、別会話（projB）に有効なジョブを積むと、
+      // 同じ claim 呼び出しで A 絞り込みジョブが unresumable になり、次の有効なジョブが claim される
+      const archARes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/projects/${projA.id}/archive`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({ status: "archived" }),
+        },
+      );
+      expect(archARes.status).toBe(200);
+
+      // T21 用のピン留め文書を Proj B に用意し、有効なジョブを投入
+      const docId = nextId();
+      await harness.appDb
+        .prepare(
+          `INSERT INTO documents (
+             id, project_id, doc_kind, title, content_md, author_type, doc_status,
+             is_pinned_context, created_at, updated_at
+           ) VALUES (?, ?, 'project_note', 'Pinned Spec', 'v1 body', 'user', 'canonical', 1, ?, ?)`,
+        )
+        .bind(docId, projB.id, initialTime, initialTime)
+        .run();
+
+      const t21Post = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${projB.conversation_id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: nextId(),
+            content_md: "文書参照テスト",
+            recipients: [{ member_id: memberId }],
+          }),
+        },
+      );
+      expect(t21Post.status).toBe(200);
+      const t21JobId = ((await t21Post.json()) as { job_ids: string[] }).job_ids[0]!;
+
+      const claimCombined = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`,
+        {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            runner_id: "r-t21",
+            runtime_env_id: "env-t21",
+            eligible_provider_ids: [providerId],
+          }),
+        },
+      );
+      expect(claimCombined.status).toBe(200);
+      const firstClaim = (await claimCombined.json()) as {
+        job: { id: string };
+        lease_token: string;
+        attempt_generation: number;
+        auxiliary_context?: { project_documents?: Array<{ content_md: string }> };
+      };
+      expect(firstClaim.job.id).toBe(t21JobId);
+      expect(firstClaim.auxiliary_context?.project_documents?.[0]?.content_md).toBe("v1 body");
+
+      // T20 のジョブが unresumable になっていることを確認
+      const t24JobRow = await harness.appDb
+        .prepare("SELECT status, error_code FROM ai_jobs WHERE id = ?")
+        .bind(t24JobId)
+        .first<{ status: string; error_code: string | null }>();
+      expect(t24JobRow?.status).toBe("unresumable");
+      expect(t24JobRow?.error_code).toBe("SESSION_UNRESUMABLE");
+
+      // T21: 再 claim 前に履歴境界と指紋を記録し、一度再試行可能エラーで戻してから正本文書を更新
+      const boundaryBefore = await harness.appDb
+        .prepare(
+          `SELECT history_cutoff_turn_seq, history_cutoff_server_seq, base_history_fingerprint
+           FROM ai_jobs WHERE id = ?`,
+        )
+        .bind(t21JobId)
+        .first<{
+          history_cutoff_turn_seq: number | null;
+          history_cutoff_server_seq: number | null;
+          base_history_fingerprint: string | null;
+        }>();
+      expect(boundaryBefore?.history_cutoff_turn_seq).toBe(1);
+      expect(boundaryBefore?.base_history_fingerprint).not.toBeNull();
+
+      await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/${t21JobId}/started`, {
+        method: "POST",
+        headers: runnerHeaders(),
+        body: JSON.stringify({
+          lease_token: firstClaim.lease_token,
+          attempt_generation: firstClaim.attempt_generation,
+        }),
+      });
+      const retryFail = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${t21JobId}/fail`,
+        {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            lease_token: firstClaim.lease_token,
+            attempt_generation: firstClaim.attempt_generation,
+            error_code: "PROVIDER_UNAVAILABLE",
+            error_message: "temporary",
+          }),
+        },
+      );
+      expect(retryFail.status).toBe(200);
+      expect(((await retryFail.json()) as { retry_pending: boolean }).retry_pending).toBe(true);
+
+      // 正本文書の内容を更新（& バックオフ待ちを避けるため next_attempt_at / lease_expires_at を過去化）
+      await harness.appDb.batch([
+        harness.appDb
+          .prepare("UPDATE documents SET content_md = 'v2 updated body' WHERE id = ?")
+          .bind(docId),
+        harness.appDb
+          .prepare("UPDATE ai_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+          .bind(t21JobId),
+      ]);
+
+      const reclaimRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`, {
+        method: "POST",
+        headers: runnerHeaders(),
+        body: JSON.stringify({
+          runner_id: "r-t20",
+          runtime_env_id: "env-t20",
+          eligible_provider_ids: [providerId],
+        }),
+      });
+      expect(reclaimRes.status).toBe(200);
+      const secondClaim = (await reclaimRes.json()) as {
+        job: { id: string };
+        auxiliary_context?: { project_documents?: Array<{ content_md: string }> };
+      };
+      expect(secondClaim.job.id).toBe(t21JobId);
+      expect(secondClaim.auxiliary_context?.project_documents?.[0]?.content_md).toBe(
+        "v2 updated body",
+      );
+
+      const boundaryAfter = await harness.appDb
+        .prepare(
+          `SELECT history_cutoff_turn_seq, history_cutoff_server_seq, base_history_fingerprint
+           FROM ai_jobs WHERE id = ?`,
+        )
+        .bind(t21JobId)
+        .first<{
+          history_cutoff_turn_seq: number | null;
+          history_cutoff_server_seq: number | null;
+          base_history_fingerprint: string | null;
+        }>();
+      expect(boundaryAfter).toEqual(boundaryBefore);
+
+      // C-01 の前に t21JobId を終端にして同一会話の FIFO を解放する
+      await harness.appDb
+        .prepare("UPDATE ai_jobs SET status = 'cancelled' WHERE id = ?")
+        .bind(t21JobId)
+        .run();
+
+      // C-01 の固定: chatgpt_plan の claim で補助がある場合、mode が client_history_replay で、かつ auxiliary_context が応答に含まれる
+      const { providerId: chatgptProviderId, memberId: chatgptMemberId } =
+        await seedProviderAndMember(harness.appDb, {
+          providerKey: "chatgpt_plan",
+          supportsServerSession: 0,
+        });
+      await assignMemberToProject(harness.appDb, projB.id, chatgptMemberId);
+      const chatgptPost = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${projB.conversation_id}/messages`,
+        {
+          method: "POST",
+          headers: uiHeaders(cookie),
+          body: JSON.stringify({
+            message_id: nextId(),
+            content_md: "chatgpt_plan aux test",
+            recipients: [{ member_id: chatgptMemberId }],
+          }),
+        },
+      );
+      expect(chatgptPost.status).toBe(200);
+
+      const chatgptClaimRes = await harness.dispatchFetch(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`,
+        {
+          method: "POST",
+          headers: runnerHeaders(),
+          body: JSON.stringify({
+            runner_id: "r-chatgpt",
+            runtime_env_id: "env-chatgpt",
+            eligible_provider_ids: [chatgptProviderId],
+          }),
+        },
+      );
+      expect(chatgptClaimRes.status).toBe(200);
+      const chatgptClaim = (await chatgptClaimRes.json()) as {
+        session_plan: { mode: string };
+        auxiliary_context?: { project_documents?: Array<{ id: string }> };
+      };
+      expect(chatgptClaim.session_plan.mode).toBe("client_history_replay");
+      expect(chatgptClaim.auxiliary_context?.project_documents?.[0]?.id).toBe(docId);
     },
     testTimeout,
   );

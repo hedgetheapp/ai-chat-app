@@ -398,6 +398,12 @@ describe("ChatGptPlanAdapter", () => {
           unit: "input_tokens",
           measured: CHATGPT_HISTORY_LIMIT_TOKENS + 1,
           limit: CHATGPT_HISTORY_LIMIT_TOKENS,
+          breakdown: {
+            history: CHATGPT_HISTORY_LIMIT_TOKENS + 1,
+            auxiliary: 0,
+            limit: CHATGPT_HISTORY_LIMIT_TOKENS,
+            unit: "input_tokens",
+          },
         });
       }
 
@@ -472,6 +478,12 @@ describe("ChatGptPlanAdapter", () => {
           unit: "input_tokens",
           measured: CHATGPT_TOTAL_BUDGET_TOKENS + 1,
           limit: CHATGPT_TOTAL_BUDGET_TOKENS,
+          breakdown: {
+            history: 10_000,
+            auxiliary: 0,
+            limit: CHATGPT_TOTAL_BUDGET_TOKENS,
+            unit: "input_tokens",
+          },
         });
       }
     } finally {

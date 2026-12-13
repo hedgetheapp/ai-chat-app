@@ -12,6 +12,7 @@ import {
   type ClaimResponse,
   type CompleteBody,
   type FailBody,
+  type LimitBreakdown,
   type Ownership,
   type WorkerApi,
   WorkerApiError,
@@ -113,6 +114,44 @@ function pendingKey(report: PendingReport): string {
   return report.body.result_id;
 }
 
+function extractLimitBreakdown(
+  outcome: Extract<ExecutionOutcome, { kind: "failed" }>,
+): LimitBreakdown | undefined {
+  if (outcome.limitBreakdown) {
+    const b = outcome.limitBreakdown;
+    return { history: b.history, auxiliary: b.auxiliary, limit: b.limit, unit: b.unit };
+  }
+  const message = outcome.errorMessage;
+  if (typeof message === "string" && message.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(message) as Record<string, unknown>;
+      const measurement = parsed.measurement;
+      if (typeof measurement === "object" && measurement !== null && !Array.isArray(measurement)) {
+        const b = (measurement as Record<string, unknown>).breakdown;
+        if (typeof b === "object" && b !== null && !Array.isArray(b)) {
+          const obj = b as Record<string, unknown>;
+          if (
+            typeof obj.history === "number" &&
+            typeof obj.auxiliary === "number" &&
+            typeof obj.limit === "number" &&
+            typeof obj.unit === "string"
+          ) {
+            return {
+              history: obj.history,
+              auxiliary: obj.auxiliary,
+              limit: obj.limit,
+              unit: obj.unit,
+            };
+          }
+        }
+      }
+    } catch {
+      // 構造化 JSON でない場合は無視する。
+    }
+  }
+  return undefined;
+}
+
 function completeBody(
   job: ActiveJob,
   outcome: Extract<ExecutionOutcome, { kind: "completed" }>,
@@ -120,10 +159,12 @@ function completeBody(
 ): CompleteBody {
   const session = outcome.sessionOutcome;
   const usage = session.usage;
+  // 補助コンテキストを取り込んだ実行のプロバイダセッションは再利用候補にしない。
+  const hasAuxiliaryContext = job.claim.auxiliary_context != null;
   // Worker の readSessionOutcome が構築するキー順序に揃える。
   const sessionOutcome = {
     mode: session.mode.trim(),
-    provider_session_id: session.provider_session_id,
+    provider_session_id: hasAuxiliaryContext ? null : session.provider_session_id,
     actual_model: session.actual_model,
     usage:
       usage == null
@@ -581,6 +622,7 @@ export class JobExecutor {
     job: ActiveJob,
     outcome: Extract<ExecutionOutcome, { kind: "failed" }>,
   ): Promise<void> {
+    const limitBreakdown = extractLimitBreakdown(outcome);
     const body: FailBody = {
       ...job.ownership,
       error_code: outcome.errorCode,
@@ -590,6 +632,7 @@ export class JobExecutor {
           : Array.from(outcome.errorMessage).slice(0, 500).join(""),
       session_dirty: outcome.sessionDirty,
       outcome_unknown: outcome.outcomeUnknown,
+      ...(limitBreakdown ? { limit_breakdown: limitBreakdown } : {}),
     };
     const reply = await this.retryReport(
       () => this.deps.api.fail(job.claim.job.id, body),
