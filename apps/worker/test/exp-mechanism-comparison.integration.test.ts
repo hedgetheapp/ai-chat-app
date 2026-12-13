@@ -1,0 +1,441 @@
+import { beforeAll, describe, expect, test } from "vitest";
+import { createHarness, type Harness } from "./harness";
+
+/**
+ * T-17 / B12 Q-06: EXP 計上方式の比較検証（検証用 D1）
+ *
+ * 方式A「行 ID バインド」: 挿入試行ごとに新規発行した行 ID を条件付き INSERT に使い、
+ *   後続の残高・Lv・戦歴更新を「その行 ID のイベント行が存在すること」でゲートする。
+ * 方式B「トリガー」: exp_events への INSERT トリガーで残高・Lv・戦歴を更新する。
+ *
+ * 両方式で B10 後半 §6／B8 §7.2 の不変条件を確認する：
+ * - 新規計上時に結果確定の db.batch() 内でイベント・残高・Lv・戦歴が一貫して更新される
+ * - 同一キーの順次再送・並行実行で、一意キー競合側の差分がすべて0になる
+ * - バッチ途中の失敗で部分更新が残らず、再試行が成立する
+ * - 方式Aでは同一バッチの後続処理が実際に挿入された行を識別できる
+ * - 方式Bでは新規挿入時と一意キー競合時の発火・更新範囲を確認する
+ */
+
+const hookTimeout = 120_000;
+
+type MemberState = {
+  rpg_exp: number;
+  rpg_level: number;
+  rpg_frame_tier: string;
+  completed_tasks_count: number;
+  created_docs_count: number;
+};
+
+describe("T-17 Q-06 EXP mechanism comparison", () => {
+  let harness: Harness;
+  let db: D1Database;
+  let seq = 0;
+
+  const nextId = (prefix: string) => `${prefix}-${++seq}`;
+
+  async function resetMember(memberId: string) {
+    await db
+      .prepare(
+        `INSERT INTO ai_providers (id, provider_key, display_name, adapter_type, created_at, updated_at)
+         VALUES ('provider-q06', 'gemini_agy', 'Q06', 'gemini_agy', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+         ON CONFLICT(id) DO NOTHING`,
+      )
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO ai_members (id, name, provider_id, created_at, updated_at)
+         VALUES (?, ?, 'provider-q06', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+         ON CONFLICT(id) DO UPDATE SET rpg_exp = 0, rpg_level = 1, rpg_frame_tier = 'bronze',
+           completed_tasks_count = 0, created_docs_count = 0`,
+      )
+      .bind(memberId, memberId)
+      .run();
+    await db.prepare("DELETE FROM exp_events WHERE target_id = ?").bind(memberId).run();
+  }
+
+  async function memberState(memberId: string): Promise<MemberState> {
+    const row = await db
+      .prepare(
+        "SELECT rpg_exp, rpg_level, rpg_frame_tier, completed_tasks_count, created_docs_count FROM ai_members WHERE id = ?",
+      )
+      .bind(memberId)
+      .first<MemberState>();
+    if (!row) throw new Error("member not found");
+    return row;
+  }
+
+  async function eventCount(memberId: string): Promise<number> {
+    const row = await db
+      .prepare("SELECT COUNT(*) AS n FROM exp_events WHERE target_id = ?")
+      .bind(memberId)
+      .first<{ n: number }>();
+    return row?.n ?? 0;
+  }
+
+  // レベル曲線 50*L*(L-1) の閾値（L2=100, L3=300, L4=600, L5=1000, L6=1500）による換算
+  const levelSql = `(CASE WHEN rpg_exp >= 1500 THEN 6 WHEN rpg_exp >= 1000 THEN 5 WHEN rpg_exp >= 600 THEN 4 WHEN rpg_exp >= 300 THEN 3 WHEN rpg_exp >= 100 THEN 2 ELSE 1 END)`;
+  const tierSql = `(CASE WHEN rpg_level >= 20 THEN 'epic' WHEN rpg_level >= 10 THEN 'gold' WHEN rpg_level >= 5 THEN 'silver' ELSE 'bronze' END)`;
+
+  // ---- 方式A: 行 ID バインド ----
+  function creditBatchA(
+    memberId: string,
+    events: {
+      rowId: string;
+      eventType: string;
+      delta: number;
+      sourceRefId: string;
+      counter: "completed_tasks_count" | "created_docs_count" | null;
+    }[],
+  ) {
+    const statements: D1PreparedStatement[] = [];
+    for (const ev of events) {
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO exp_events (id, target_type, target_id, event_type, exp_delta, source_ref_type, source_ref_id, created_at)
+             SELECT ?, 'ai_member', ?, ?, ?, 'ai_job', ?, '2026-01-01T00:00:00.000Z'
+             WHERE NOT EXISTS (
+               SELECT 1 FROM exp_events
+               WHERE target_type = 'ai_member' AND target_id = ? AND event_type = ? AND source_ref_id = ?
+             )`,
+          )
+          .bind(
+            ev.rowId,
+            memberId,
+            ev.eventType,
+            ev.delta,
+            ev.sourceRefId,
+            memberId,
+            ev.eventType,
+            ev.sourceRefId,
+          ),
+      );
+    }
+    for (const ev of events) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE ai_members
+             SET rpg_exp = rpg_exp + ?
+             WHERE id = ?
+               AND EXISTS (
+                 SELECT 1 FROM exp_events
+                 WHERE id = ? AND target_id = ai_members.id AND event_type = ?
+               )`,
+          )
+          .bind(ev.delta, memberId, ev.rowId, ev.eventType),
+      );
+      if (ev.counter) {
+        statements.push(
+          db
+            .prepare(
+              `UPDATE ai_members
+               SET ${ev.counter} = ${ev.counter} + 1
+               WHERE id = ?
+                 AND EXISTS (
+                   SELECT 1 FROM exp_events
+                   WHERE id = ? AND target_id = ai_members.id AND event_type = ?
+                 )`,
+            )
+            .bind(memberId, ev.rowId, ev.eventType),
+        );
+      }
+    }
+    statements.push(
+      db
+        .prepare(
+          `UPDATE ai_members SET rpg_level = ${levelSql}
+           WHERE id = ? AND EXISTS (SELECT 1 FROM exp_events WHERE id IN (${events.map(() => "?").join(",")}) AND target_id = ai_members.id)`,
+        )
+        .bind(memberId, ...events.map((e) => e.rowId)),
+    );
+    statements.push(
+      db.prepare(`UPDATE ai_members SET rpg_frame_tier = ${tierSql} WHERE id = ?`).bind(memberId),
+    );
+    return statements;
+  }
+
+  // ---- 方式B: トリガー ----
+  async function installTriggerB() {
+    await db
+      .prepare(
+        `CREATE TRIGGER IF NOT EXISTS exp_events_after_insert AFTER INSERT ON exp_events BEGIN
+           UPDATE ai_members SET rpg_exp = rpg_exp + NEW.exp_delta WHERE id = NEW.target_id AND NEW.target_type = 'ai_member';
+           UPDATE ai_members SET completed_tasks_count = completed_tasks_count + 1 WHERE id = NEW.target_id AND NEW.target_type = 'ai_member' AND NEW.event_type = 'task_completed';
+           UPDATE ai_members SET created_docs_count = created_docs_count + 1 WHERE id = NEW.target_id AND NEW.target_type = 'ai_member' AND NEW.event_type = 'doc_created';
+           UPDATE ai_members SET rpg_level = ${levelSql} WHERE id = NEW.target_id AND NEW.target_type = 'ai_member';
+           UPDATE ai_members SET rpg_frame_tier = ${tierSql} WHERE id = NEW.target_id AND NEW.target_type = 'ai_member';
+         END`,
+      )
+      .run();
+  }
+
+  async function dropTriggerB() {
+    await db.prepare("DROP TRIGGER IF EXISTS exp_events_after_insert").run();
+  }
+
+  function creditBatchB(
+    memberId: string,
+    events: { rowId: string; eventType: string; delta: number; source_refId: string }[],
+  ) {
+    return events.map((ev) =>
+      db
+        .prepare(
+          `INSERT INTO exp_events (id, target_type, target_id, event_type, exp_delta, source_ref_type, source_ref_id, created_at)
+           SELECT ?, 'ai_member', ?, ?, ?, 'ai_job', ?, '2026-01-01T00:00:00.000Z'
+           WHERE NOT EXISTS (
+             SELECT 1 FROM exp_events
+             WHERE target_type = 'ai_member' AND target_id = ? AND event_type = ? AND source_ref_id = ?
+           )`,
+        )
+        .bind(
+          ev.rowId,
+          memberId,
+          ev.eventType,
+          ev.delta,
+          ev.sourceRefId,
+          memberId,
+          ev.eventType,
+          ev.sourceRefId,
+        ),
+    );
+  }
+
+  beforeAll(async () => {
+    harness = await createHarness();
+    db = harness.appDb;
+  }, hookTimeout);
+
+  test("A: new credit updates event, balance, level and counter consistently in one batch", async () => {
+    const member = "member-a1";
+    await resetMember(member);
+    const rowId1 = nextId("ev");
+    const rowId2 = nextId("ev");
+    const results = await db.batch(
+      creditBatchA(member, [
+        {
+          rowId: rowId1,
+          eventType: "job_completed",
+          delta: 100,
+          sourceRefId: "job-a1",
+          counter: null,
+        },
+        {
+          rowId: rowId2,
+          eventType: "task_completed",
+          delta: 20,
+          sourceRefId: "task-a1",
+          counter: "completed_tasks_count",
+        },
+      ]),
+    );
+    // 挿入された行はバインドした ID で識別できる
+    const inserted = await db
+      .prepare("SELECT id FROM exp_events WHERE id IN (?, ?)")
+      .bind(rowId1, rowId2)
+      .all();
+    expect(inserted.results).toHaveLength(2);
+    expect(results[0]?.meta.changes).toBe(1);
+    const state = await memberState(member);
+    expect(state).toEqual({
+      rpg_exp: 120,
+      rpg_level: 2,
+      rpg_frame_tier: "bronze",
+      completed_tasks_count: 1,
+      created_docs_count: 0,
+    });
+  }, 60_000);
+
+  test("A: sequential resend with a fresh row id contributes zero diff", async () => {
+    const member = "member-a1";
+    const before = await memberState(member);
+    const results = await db.batch(
+      creditBatchA(member, [
+        {
+          rowId: nextId("ev"),
+          eventType: "job_completed",
+          delta: 100,
+          sourceRefId: "job-a1",
+          counter: null,
+        },
+      ]),
+    );
+    expect(results[0]?.meta.changes).toBe(0);
+    expect(await memberState(member)).toEqual(before);
+    expect(await eventCount(member)).toBe(2);
+  }, 60_000);
+
+  test("A: concurrent duplicate batches credit exactly once", async () => {
+    const member = "member-a2";
+    await resetMember(member);
+    const build = () =>
+      creditBatchA(member, [
+        {
+          rowId: nextId("ev"),
+          eventType: "job_completed",
+          delta: 10,
+          sourceRefId: "job-a2",
+          counter: null,
+        },
+      ]);
+    await Promise.all([db.batch(build()), db.batch(build())]);
+    const state = await memberState(member);
+    expect(state.rpg_exp).toBe(10);
+    expect(await eventCount(member)).toBe(1);
+  }, 60_000);
+
+  test("A: mid-batch failure rolls back everything and a retry succeeds", async () => {
+    const member = "member-a3";
+    await resetMember(member);
+    const statements = creditBatchA(member, [
+      {
+        rowId: nextId("ev"),
+        eventType: "job_completed",
+        delta: 10,
+        sourceRefId: "job-a3",
+        counter: null,
+      },
+    ]);
+    statements.push(db.prepare("INSERT INTO no_such_table (x) VALUES (1)"));
+    await expect(db.batch(statements)).rejects.toThrow();
+    expect(await memberState(member)).toMatchObject({ rpg_exp: 0 });
+    expect(await eventCount(member)).toBe(0);
+    await db.batch(
+      creditBatchA(member, [
+        {
+          rowId: nextId("ev"),
+          eventType: "job_completed",
+          delta: 10,
+          sourceRefId: "job-a3",
+          counter: null,
+        },
+      ]),
+    );
+    expect((await memberState(member)).rpg_exp).toBe(10);
+  }, 60_000);
+
+  test("A: re-executing the identical batch arguments is the known hazard (same row id re-recognized)", async () => {
+    const member = "member-a4";
+    await resetMember(member);
+    const rowId = nextId("ev");
+    const build = () =>
+      creditBatchA(member, [
+        { rowId, eventType: "job_completed", delta: 10, sourceRefId: "job-a4", counter: null },
+      ]);
+    await db.batch(build());
+    // 同一引数（同一行 ID）のバッチをそのまま再実行すると、既存行を今回の挿入と誤認して二重加算する。
+    // B8 §7.2 の成立条件「行 ID は挿入試行ごとに新規発行し、再実行され得るバッチで流用しない」が必須であることの実証。
+    await db.batch(build());
+    expect((await memberState(member)).rpg_exp).toBe(20);
+    expect(await eventCount(member)).toBe(1);
+  }, 60_000);
+
+  test("B: new credit updates event, balance, level and counter via trigger", async () => {
+    await installTriggerB();
+    const member = "member-b1";
+    await resetMember(member);
+    await db.batch(
+      creditBatchB(member, [
+        { rowId: nextId("ev"), eventType: "job_completed", delta: 100, sourceRefId: "job-b1" },
+        { rowId: nextId("ev"), eventType: "task_completed", delta: 20, sourceRefId: "task-b1" },
+      ]),
+    );
+    const state = await memberState(member);
+    expect(state).toEqual({
+      rpg_exp: 120,
+      rpg_level: 2,
+      rpg_frame_tier: "bronze",
+      completed_tasks_count: 1,
+      created_docs_count: 0,
+    });
+  }, 60_000);
+
+  test("B: sequential resend and concurrent duplicates contribute zero diff; identical-batch re-execution is safe", async () => {
+    const member = "member-b1";
+    const before = await memberState(member);
+    await db.batch(
+      creditBatchB(member, [
+        { rowId: nextId("ev"), eventType: "job_completed", delta: 100, sourceRefId: "job-b1" },
+      ]),
+    );
+    expect(await memberState(member)).toEqual(before);
+
+    const member2 = "member-b2";
+    await resetMember(member2);
+    const rowId = nextId("ev");
+    const build = () =>
+      creditBatchB(member2, [
+        { rowId, eventType: "job_completed", delta: 10, sourceRefId: "job-b2" },
+      ]);
+    await Promise.all([db.batch(build()), db.batch(build())]);
+    // 同一引数の再実行でも、挿入が起きなければトリガーは発火しない
+    await db.batch(build());
+    expect((await memberState(member2)).rpg_exp).toBe(10);
+    expect(await eventCount(member2)).toBe(1);
+  }, 60_000);
+
+  test("B: trigger scope — user-target events and failed batches do not touch member balances", async () => {
+    const member = "member-b3";
+    await resetMember(member);
+    // target_type='user' のイベントでは ai_members は更新されない
+    await db
+      .prepare(
+        `INSERT INTO exp_events (id, target_type, target_id, event_type, exp_delta, source_ref_type, source_ref_id, created_at)
+           VALUES (?, 'user', ?, 'approval_granted', 10, 'approval', 'job-b3', '2026-01-01T00:00:00.000Z')`,
+      )
+      .bind(nextId("ev"), member)
+      .run();
+    expect((await memberState(member)).rpg_exp).toBe(0);
+    // バッチ途中失敗ではトリガー分の更新もロールバックされる
+    const statements = creditBatchB(member, [
+      { rowId: nextId("ev"), eventType: "job_completed", delta: 10, sourceRefId: "job-b3" },
+    ]);
+    statements.push(db.prepare("INSERT INTO no_such_table (x) VALUES (1)"));
+    await expect(db.batch(statements)).rejects.toThrow();
+    expect((await memberState(member)).rpg_exp).toBe(0);
+    await dropTriggerB();
+  }, 60_000);
+
+  test("measurement: statement counts and explain plans for both mechanisms", async () => {
+    const member = "member-m1";
+    await resetMember(member);
+    const batchA = creditBatchA(member, [
+      {
+        rowId: nextId("ev"),
+        eventType: "job_completed",
+        delta: 10,
+        sourceRefId: "job-m1",
+        counter: null,
+      },
+      {
+        rowId: nextId("ev"),
+        eventType: "task_completed",
+        delta: 20,
+        sourceRefId: "task-m1",
+        counter: "completed_tasks_count",
+      },
+    ]);
+    const batchB = creditBatchB(member, [
+      { rowId: nextId("ev"), eventType: "job_completed", delta: 10, sourceRefId: "job-m1" },
+      { rowId: nextId("ev"), eventType: "task_completed", delta: 20, sourceRefId: "task-m1" },
+    ]);
+    // 結果確定バッチの文数（2イベント分）：A は挿入2＋残高2＋カウンタ1＋Lv1＋帯1 = 7文、B は挿入2文（トリガー内部の更新は文数に現れない）
+    expect(batchA.length).toBe(7);
+    expect(batchB.length).toBe(2);
+
+    const planA = await db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+           INSERT INTO exp_events (id, target_type, target_id, event_type, exp_delta, source_ref_type, source_ref_id, created_at)
+           SELECT 'x', 'ai_member', 'm', 'job_completed', 10, 'ai_job', 'j', '2026-01-01T00:00:00.000Z'
+           WHERE NOT EXISTS (SELECT 1 FROM exp_events WHERE target_type = 'ai_member' AND target_id = 'm' AND event_type = 'job_completed' AND source_ref_id = 'j')`,
+      )
+      .all<{ detail: string }>();
+    const planText = planA.results.map((r) => r.detail).join(" | ");
+    // 一意キー照合は UNIQUE インデックスの SEARCH で処理される（全表スキャンにならない）
+    expect(planText).toContain("SEARCH");
+    console.log(
+      `Q-06 measurement: statements A=${batchA.length} B=${batchB.length}; insert plan: ${planText}`,
+    );
+  }, 60_000);
+});
