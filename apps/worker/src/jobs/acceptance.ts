@@ -1,4 +1,8 @@
-import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
+import {
+  defaultWebCryptoSha256Hex,
+  resolveTokyoDate,
+  ScheduledDateSchema,
+} from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import type { BudgetTracker } from "../observability/budget";
@@ -15,6 +19,7 @@ import {
 } from "../settings/members";
 import { getProject } from "../settings/projects";
 import { resolveEffectiveSettings } from "../settings/resolve";
+import { parseTaskOrganizeRequest } from "../tasks/organize-proposal";
 import { getJobCommitHandler } from "./registry";
 import { nextUpdatedAtSql } from "./shared";
 
@@ -66,20 +71,21 @@ function isUniqueConstraintError(error: unknown): boolean {
   );
 }
 
-async function checkAcceptance(db: D1Database, conversationId: string, memberId: string) {
-  const conversation = await db
-    .prepare("SELECT project_id FROM conversations WHERE id = ?")
-    .bind(conversationId)
-    .first<{ project_id: string | null }>();
-  if (!conversation) {
-    return Response.json({ error: "not_found" }, { status: 404 });
-  }
-
-  const projectId = conversation.project_id;
-  const projectStatus =
-    projectId === null ? null : ((await getProject(db, projectId))?.status ?? null);
-  if (projectStatus === "archived") {
-    return Response.json({ error: "project_archived" }, { status: 409 });
+export async function checkMemberAcceptance(
+  db: D1Database,
+  projectId: string | null,
+  memberId: string,
+) {
+  let projectStatus: string | null = null;
+  if (projectId !== null) {
+    const project = await getProject(db, projectId);
+    if (!project) {
+      return Response.json({ error: "project_not_found" }, { status: 404 });
+    }
+    projectStatus = project.status;
+    if (projectStatus === "archived") {
+      return Response.json({ error: "project_archived" }, { status: 409 });
+    }
   }
 
   const member = await getMember(db, memberId);
@@ -148,9 +154,23 @@ async function checkAcceptance(db: D1Database, conversationId: string, memberId:
   };
 }
 
-type AcceptanceSnapshot = Exclude<Awaited<ReturnType<typeof checkAcceptance>>, Response>;
+async function checkAcceptance(db: D1Database, conversationId: string, memberId: string) {
+  const conversation = await db
+    .prepare("SELECT project_id FROM conversations WHERE id = ?")
+    .bind(conversationId)
+    .first<{ project_id: string | null }>();
+  if (!conversation) {
+    return Response.json({ error: "not_found" }, { status: 404 });
+  }
+  return checkMemberAcceptance(db, conversation.project_id, memberId);
+}
 
-function acceptanceGuard({
+export type AcceptanceSnapshot = Exclude<
+  Awaited<ReturnType<typeof checkMemberAcceptance>>,
+  Response
+>;
+
+export function acceptanceGuard({
   projectId,
   projectStatus,
   member,
@@ -249,20 +269,62 @@ export function registerAcceptanceRoutes(
     const recipient = asInput(recipients[0], "recipients[0]");
     const memberId = nonemptyString(recipient.member_id, "recipients[0].member_id");
     const jobType = optionalString(input, "job_type") ?? "chat_reply";
+    const rawTargetDate = input.target_date;
+    let explicitTargetDate: string | undefined;
+    if (jobType !== "task_organize") {
+      if (rawTargetDate !== undefined) {
+        return invalid("target_date", "only_allowed_for_task_organize");
+      }
+    } else if (rawTargetDate !== undefined) {
+      if (
+        typeof rawTargetDate !== "string" ||
+        !ScheduledDateSchema.safeParse(rawTargetDate).success
+      ) {
+        return invalid("target_date", "invalid_scheduled_date");
+      }
+      explicitTargetDate = rawTargetDate;
+    }
 
     const db = c.env.APP_DB;
     const appUserId = c.get("appUserId");
     const conversationId = c.req.param("conversationId");
-    const fingerprint = await defaultWebCryptoSha256Hex(
-      JSON.stringify({
-        conversation_id: conversationId,
-        content_md: content,
-        job_type: jobType,
-        recipients: [memberId],
-      }),
-    );
+    const timestampMs = now();
 
     const existing = await getOperation(db, appUserId, messageId);
+    let resolvedTargetDate: string | undefined;
+    if (jobType === "task_organize") {
+      if (explicitTargetDate !== undefined) {
+        resolvedTargetDate = explicitTargetDate;
+      } else if (existing) {
+        // 再送で target_date が省略された場合は、初回受付時に固定した暦日を使って指紋を照合する。
+        const savedMsg = await db
+          .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+          .bind(messageId)
+          .first<{ structured_actions_json: string | null }>();
+        const savedRequest = parseTaskOrganizeRequest(savedMsg?.structured_actions_json ?? null);
+        resolvedTargetDate = savedRequest?.target_date ?? resolveTokyoDate(timestampMs);
+      } else {
+        resolvedTargetDate = resolveTokyoDate(timestampMs);
+      }
+    }
+
+    const fingerprintInput =
+      jobType === "task_organize"
+        ? {
+            conversation_id: conversationId,
+            content_md: content,
+            job_type: jobType,
+            recipients: [memberId],
+            target_date: resolvedTargetDate,
+          }
+        : {
+            conversation_id: conversationId,
+            content_md: content,
+            job_type: jobType,
+            recipients: [memberId],
+          };
+    const fingerprint = await defaultWebCryptoSha256Hex(JSON.stringify(fingerprintInput));
+
     if (existing) {
       return replayOperation(existing, fingerprint);
     }
@@ -277,10 +339,16 @@ export function registerAcceptanceRoutes(
     const { projectId, member, effective } = checked;
     const guard = acceptanceGuard(checked);
 
-    const timestampMs = now();
     const nowIso = new Date(timestampMs).toISOString();
     const jobId = newId(timestampMs);
     const { retry_policy, max_attempts } = handler.defaults;
+    const structuredActionsJson =
+      jobType === "task_organize"
+        ? JSON.stringify({
+            kind: "task_organize_request",
+            target_date: resolvedTargetDate,
+          })
+        : null;
 
     let insertedOperation: boolean;
     try {
@@ -298,9 +366,10 @@ export function registerAcceptanceRoutes(
           .prepare(
             `INSERT INTO messages (
                id, conversation_id, project_id, server_seq, turn_seq,
-               sender_type, content_md, delivery_status, created_at, updated_at
+               sender_type, content_md, delivery_status, structured_actions_json,
+               created_at, updated_at
              )
-             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?, ?
+             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?, ?, ?
              FROM conversations WHERE id = ? AND ${guard.sql}`,
           )
           .bind(
@@ -308,6 +377,7 @@ export function registerAcceptanceRoutes(
             conversationId,
             projectId,
             content,
+            structuredActionsJson,
             nowIso,
             nowIso,
             conversationId,

@@ -10,6 +10,7 @@ export const AUDIT_EVENT_TYPES = {
   adminOperation: "admin.operation",
   reconstructionFailed: "history.reconstruction_failed",
   documentRevisionApproved: "document.revision_approved",
+  taskOrganizationApplied: "task.organization_applied",
 } as const;
 
 export type AuditActorType = "user" | "runner" | "worker" | "watchdog";

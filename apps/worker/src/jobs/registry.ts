@@ -1,5 +1,5 @@
 import type { CompleteArtifact } from "../documents/types";
-import type { GenerationGuard, JobRow } from "./shared";
+import { type GenerationGuard, type JobRow, nextUpdatedAtSql } from "./shared";
 
 export type JobTypeDefaults = {
   retry_policy: "at_least_once" | "manual_review_on_unknown";
@@ -12,6 +12,7 @@ export type CompleteContext = {
   resultMessageId: string;
   nowIso: string;
   artifact?: CompleteArtifact | null;
+  structuredActionsJson?: string | null;
 };
 
 export interface JobCommitHandler {
@@ -35,4 +36,20 @@ export function getJobCommitHandler(jobType: string): JobCommitHandler | undefin
 registerJobCommitHandler("chat_reply", {
   defaults: { retry_policy: "at_least_once", max_attempts: 3 },
   buildCompleteStatements: () => [],
+});
+
+registerJobCommitHandler("task_organize", {
+  defaults: { retry_policy: "at_least_once", max_attempts: 3 },
+  buildCompleteStatements: ({ db, resultMessageId, nowIso, guard, structuredActionsJson }) => {
+    if (!structuredActionsJson) return [];
+    return [
+      db
+        .prepare(
+          `UPDATE messages
+           SET structured_actions_json = ?, updated_at = ${nextUpdatedAtSql}
+           WHERE id = ? AND ${guard.sql}`,
+        )
+        .bind(structuredActionsJson, nowIso, resultMessageId, ...guard.binds),
+    ];
+  },
 });

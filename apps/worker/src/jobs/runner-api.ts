@@ -25,6 +25,13 @@ import {
   readInput,
   requiredString,
 } from "../settings/members";
+import { selectTaskListVersionStatement } from "../tasks/list-versions";
+import {
+  type OrganizeContextTask,
+  parseTaskOrganizeRequest,
+  type TaskOrganizeContext,
+  validateAndNormalizeProposal,
+} from "../tasks/organize-proposal";
 import type { RouteOptions } from "./acceptance";
 import { getJobCommitHandler, type JobCommitHandler } from "./registry";
 import {
@@ -348,6 +355,78 @@ async function claimCandidate(
 
   const messages = await readHistory(db, job);
   const firstClaim = job.history_cutoff_turn_seq === null;
+
+  let organizeContext: TaskOrganizeContext | null = null;
+  let organizeSnapshotActionsJson: string | null = null;
+  if (job.job_type === "task_organize") {
+    const originMsg = await db
+      .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+      .bind(job.message_id)
+      .first<{ structured_actions_json: string | null }>();
+    const requestActions = parseTaskOrganizeRequest(originMsg?.structured_actions_json ?? null);
+    if (!requestActions) {
+      return Response.json({ error: "invalid_task_organize_request" }, { status: 500 });
+    }
+
+    if (firstClaim) {
+      const [versionRes, tasksRes] = await db.batch([
+        selectTaskListVersionStatement(db, "user", requestActions.target_date),
+        db
+          .prepare(
+            `SELECT id, title, description_md, project_id, status, sort_order, revision
+             FROM tasks
+             WHERE owner_type = 'user' AND scheduled_date = ?
+             ORDER BY sort_order ASC, id ASC`,
+          )
+          .bind(requestActions.target_date),
+      ]);
+      const baseListVersion =
+        (versionRes?.results[0] as { version: number } | undefined)?.version ?? 0;
+      const contextTasks = (tasksRes?.results ?? []) as OrganizeContextTask[];
+      const snapshot = {
+        base_list_version: baseListVersion,
+        tasks: contextTasks.map(({ id, revision }) => ({ id, revision })),
+      };
+      organizeSnapshotActionsJson = JSON.stringify({
+        ...requestActions,
+        snapshot,
+      });
+      organizeContext = {
+        target_date: requestActions.target_date,
+        base_list_version: baseListVersion,
+        tasks: contextTasks,
+      };
+    } else {
+      const snapshot = requestActions.snapshot;
+      if (!snapshot) {
+        return Response.json({ error: "invalid_task_organize_snapshot" }, { status: 500 });
+      }
+      let contextTasks: OrganizeContextTask[] = [];
+      if (snapshot.tasks.length > 0) {
+        const ids = snapshot.tasks.map((task) => task.id);
+        const { results: currentRows } = await db
+          .prepare(
+            `SELECT id, title, description_md, project_id, status, sort_order, revision
+             FROM tasks
+             WHERE id IN (SELECT value FROM json_each(?))`,
+          )
+          .bind(JSON.stringify(ids))
+          .all<OrganizeContextTask>();
+        const rowMap = new Map(currentRows.map((row) => [row.id, row]));
+        contextTasks = snapshot.tasks.flatMap((snapTask) => {
+          const row = rowMap.get(snapTask.id);
+          if (!row) return [];
+          return [{ ...row, revision: snapTask.revision }];
+        });
+      }
+      organizeContext = {
+        target_date: requestActions.target_date,
+        base_list_version: snapshot.base_list_version,
+        tasks: contextTasks,
+      };
+    }
+  }
+
   const cutoffTurn = job.history_cutoff_turn_seq ?? job.turn_seq;
   const cutoffServer = firstClaim
     ? computeHistoryCutoffServerSeq(messages, cutoffTurn)
@@ -443,6 +522,35 @@ async function claimCandidate(
     );
   }
 
+  if (organizeSnapshotActionsJson !== null) {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE messages
+           SET structured_actions_json = ?, updated_at = ${nextUpdatedAtSql}
+           WHERE id = ? AND (${guard.sql}) AND (${reserved.sql})`,
+        )
+        .bind(
+          organizeSnapshotActionsJson,
+          nowIso,
+          job.message_id,
+          ...guard.binds,
+          ...reserved.binds,
+        ),
+    );
+  }
+
+  statements.push(
+    db
+      .prepare(
+        `UPDATE tasks
+         SET status = 'in_progress', revision = revision + 1, updated_at = ${nextUpdatedAtSql}
+         WHERE linked_job_id = ? AND owner_type = 'ai_member' AND status = 'todo'
+           AND (${guard.sql}) AND (${reserved.sql})`,
+      )
+      .bind(nowIso, job.id, ...guard.binds, ...reserved.binds),
+  );
+
   statements.push(
     db
       .prepare(
@@ -499,6 +607,7 @@ async function claimCandidate(
         content_md,
       }),
     ),
+    ...(organizeContext ? { organize_context: organizeContext } : {}),
   });
 }
 
@@ -667,6 +776,7 @@ type CompleteInput = {
   outcome: SessionOutcome;
   runtimeEnvId: string | null;
   artifact?: CompleteArtifact | null;
+  structuredActionsJson?: string | null;
 };
 
 type PreparedCompletion = {
@@ -689,6 +799,7 @@ export function buildCompleteBatch(
     outcome,
     runtimeEnvId,
     artifact = null,
+    structuredActionsJson = null,
   }: CompleteInput,
   { provider, handler, messageId, newSessionId, fingerprint, nowIso }: PreparedCompletion,
 ): D1PreparedStatement[] {
@@ -730,6 +841,7 @@ export function buildCompleteBatch(
       nowIso,
       guard: effectiveGuard,
       artifact,
+      structuredActionsJson,
     }),
     ...(artifact !== null
       ? buildAiArtifactInsertStatements(db, {
@@ -739,6 +851,18 @@ export function buildCompleteBatch(
           nowIso,
           guard,
         })
+      : []),
+    ...(job.baton_source_type !== "user_instruction"
+      ? [
+          db
+            .prepare(
+              `UPDATE tasks
+               SET status = 'done', revision = revision + 1, updated_at = ${nextUpdatedAtSql}
+               WHERE linked_job_id = ? AND owner_type = 'ai_member' AND status IN ('todo', 'in_progress')
+                 AND (${effectiveGuard.sql})`,
+            )
+            .bind(nowIso, job.id, ...effectiveGuard.binds),
+        ]
       : []),
     db
       .prepare(
@@ -956,6 +1080,7 @@ export function registerRunnerJobRoutes(
     const content = payloadObj.content_md;
     if (typeof content !== "string") return invalid("payload.content_md", "expected_string");
     const artifact = readCompleteArtifact(payloadObj.artifact);
+    const rawStructuredActions = payloadObj.structured_actions;
     const outcome = readSessionOutcome(input.session_outcome);
     const runtimeEnvId = nullableString(input, "runtime_env_id") ?? null;
     const hashInput: Record<string, unknown> = {
@@ -965,6 +1090,9 @@ export function registerRunnerJobRoutes(
     };
     if (artifact !== null) {
       hashInput.artifact = artifact;
+    }
+    if (rawStructuredActions !== undefined && rawStructuredActions !== null) {
+      hashInput.structured_actions = rawStructuredActions;
     }
     const payloadHash = await defaultWebCryptoSha256Hex(JSON.stringify(hashInput));
     if (input.result_id !== resultId || input.payload_hash !== payloadHash) {
@@ -1010,6 +1138,50 @@ export function registerRunnerJobRoutes(
       }
     }
 
+    let structuredActionsJson: string | null = null;
+    if (job.job_type === "task_organize") {
+      if (rawStructuredActions === undefined || rawStructuredActions === null) {
+        return c.json(
+          {
+            error: "validation_error",
+            details: [
+              { field: "payload.structured_actions", reason: "required_for_task_organize" },
+            ],
+          },
+          400,
+        );
+      }
+      let originActionsRaw: string | null;
+      if (budget) {
+        const [res] = await db.batch<{ structured_actions_json: string | null }>([
+          db
+            .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+            .bind(job.message_id),
+        ]);
+        budget.recordD1("result_commit", res?.meta.rows_read ?? 0, res?.meta.rows_written ?? 0);
+        originActionsRaw = res?.results[0]?.structured_actions_json ?? null;
+      } else {
+        const originMsg = await db
+          .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+          .bind(job.message_id)
+          .first<{ structured_actions_json: string | null }>();
+        originActionsRaw = originMsg?.structured_actions_json ?? null;
+      }
+      const requestActions = parseTaskOrganizeRequest(originActionsRaw);
+      if (!requestActions?.snapshot) {
+        return c.json({ error: "invalid_task_organize_snapshot" }, 409);
+      }
+      const validated = validateAndNormalizeProposal(
+        rawStructuredActions,
+        requestActions.target_date,
+        requestActions.snapshot,
+      );
+      if (!validated.ok) {
+        return c.json({ error: "validation_error", details: validated.details }, 400);
+      }
+      structuredActionsJson = JSON.stringify(validated.proposal);
+    }
+
     const provider = await countedProvider(db, job.provider_id, budget);
     const handler = getJobCommitHandler(job.job_type);
     if (!provider || !handler) throw new Error("Job provider or commit handler is missing");
@@ -1041,7 +1213,16 @@ export function registerRunnerJobRoutes(
     const statements = buildCompleteBatch(
       db,
       job,
-      { ownership, resultId, payloadHash, content, outcome, runtimeEnvId, artifact },
+      {
+        ownership,
+        resultId,
+        payloadHash,
+        content,
+        outcome,
+        runtimeEnvId,
+        artifact,
+        structuredActionsJson,
+      },
       {
         provider,
         handler,
@@ -1193,6 +1374,18 @@ export function registerRunnerJobRoutes(
             })
           : []),
         invalidateAttemptSessions(db, job, guard, nowIso, "dirty_uncommitted", "cancelled"),
+        ...(status === "cancelled"
+          ? [
+              db
+                .prepare(
+                  `UPDATE tasks
+                   SET status = 'cancelled', revision = revision + 1, updated_at = ${nextUpdatedAtSql}
+                   WHERE linked_job_id = ? AND owner_type = 'ai_member'
+                     AND status IN ('todo', 'in_progress') AND (${guard.sql})`,
+                )
+                .bind(nowIso, job.id, ...guard.binds),
+            ]
+          : []),
         db
           .prepare(
             `UPDATE ai_jobs SET status = ?, error_code = ?, error_message = NULL, result_id = ?,
