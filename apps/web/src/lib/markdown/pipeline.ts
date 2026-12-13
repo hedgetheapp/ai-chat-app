@@ -1,6 +1,12 @@
 import type { Root as HastRoot, Properties } from "hast";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
-import type { Nodes as MdastNode, Parent as MdastParent, Root as MdastRoot } from "mdast";
+import type {
+  Definition,
+  Link,
+  Nodes as MdastNode,
+  Parent as MdastParent,
+  Root as MdastRoot,
+} from "mdast";
 import type { ReactNode } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import rehypeSanitize, { type Options as SanitizeSchema } from "rehype-sanitize";
@@ -97,10 +103,70 @@ function isParentNode(node: MdastNode): node is Extract<MdastNode, MdastParent> 
   return "children" in node && Array.isArray(node.children);
 }
 
-function sanitizeMdastTree(node: MdastParent, baseUrl: string): void {
+function collectDefinitions(node: MdastParent, definitions: Map<string, Definition>): void {
+  for (const child of node.children) {
+    if (child.type === "definition") {
+      if (!definitions.has(child.identifier)) {
+        definitions.set(child.identifier, child);
+      }
+      continue;
+    }
+
+    if (isParentNode(child)) {
+      collectDefinitions(child, definitions);
+    }
+  }
+}
+
+function createValidatedLinkNode(
+  rawUrl: string,
+  title: string | null | undefined,
+  children: Link["children"],
+  baseUrl: string,
+  existingData?: Link["data"],
+): Link | null {
+  const validated = validateAndResolveLinkUrl(rawUrl, baseUrl);
+  if (!validated) {
+    return null;
+  }
+
+  const normalizedTitle = typeof title === "string" && title.length > 0 ? title : null;
+  const hProperties: Properties = {
+    href: validated.href,
+  };
+  if (normalizedTitle !== null) {
+    hProperties.title = normalizedTitle;
+  }
+  if (validated.isExternal) {
+    hProperties.target = "_blank";
+    hProperties.rel = ["noopener", "noreferrer"];
+  }
+
+  return {
+    type: "link",
+    url: validated.href,
+    title: normalizedTitle,
+    children,
+    data: {
+      ...existingData,
+      hProperties,
+    },
+  };
+}
+
+function sanitizeMdastTree(
+  node: MdastParent,
+  baseUrl: string,
+  definitions: ReadonlyMap<string, Definition>,
+): void {
   const nextChildren: MdastNode[] = [];
 
   for (const child of node.children) {
+    // 0. 参照リンク定義ノードは収集済みのためツリーから取り除く
+    if (child.type === "definition") {
+      continue;
+    }
+
     // 1. 生 HTML ノードは DOM 解釈せずテキストとしてエスケープ表示する
     if (child.type === "html") {
       nextChildren.push({
@@ -121,33 +187,35 @@ function sanitizeMdastTree(node: MdastParent, baseUrl: string): void {
       continue;
     }
 
-    // 3. リンクノードは URL を検証・解決し、拒否時はラベルをテキスト（子要素）として残す
-    if (child.type === "link") {
-      sanitizeMdastTree(child, baseUrl);
-      const validated = validateAndResolveLinkUrl(child.url, baseUrl);
-      if (!validated) {
+    // 3. リンク・参照式リンクノードは共通ヘルパーで URL を検証・解決し、拒否時はラベルをテキスト（子要素）として残す
+    if (child.type === "link" || child.type === "linkReference") {
+      sanitizeMdastTree(child, baseUrl, definitions);
+
+      const validatedLink =
+        child.type === "link"
+          ? createValidatedLinkNode(child.url, child.title, child.children, baseUrl, child.data)
+          : (() => {
+              const definition = definitions.get(child.identifier);
+              if (!definition) {
+                return null;
+              }
+              return createValidatedLinkNode(
+                definition.url,
+                definition.title,
+                child.children,
+                baseUrl,
+                child.data,
+              );
+            })();
+
+      if (!validatedLink) {
         for (const inner of child.children) {
           nextChildren.push(inner);
         }
         continue;
       }
 
-      child.url = validated.href;
-      const hProperties: Properties = {
-        href: validated.href,
-      };
-      if (typeof child.title === "string" && child.title.length > 0) {
-        hProperties.title = child.title;
-      }
-      if (validated.isExternal) {
-        hProperties.target = "_blank";
-        hProperties.rel = ["noopener", "noreferrer"];
-      }
-      child.data = {
-        ...child.data,
-        hProperties,
-      };
-      nextChildren.push(child);
+      nextChildren.push(validatedLink);
       continue;
     }
 
@@ -171,7 +239,7 @@ function sanitizeMdastTree(node: MdastParent, baseUrl: string): void {
       } else {
         child.start = null;
       }
-      sanitizeMdastTree(child, baseUrl);
+      sanitizeMdastTree(child, baseUrl, definitions);
       nextChildren.push(child);
       continue;
     }
@@ -179,13 +247,13 @@ function sanitizeMdastTree(node: MdastParent, baseUrl: string): void {
     // 6. GFM タスクリストのチェックボックス（<input> フォーム要素）を抑止する
     if (child.type === "listItem") {
       child.checked = null;
-      sanitizeMdastTree(child, baseUrl);
+      sanitizeMdastTree(child, baseUrl, definitions);
       nextChildren.push(child);
       continue;
     }
 
     if (isParentNode(child)) {
-      sanitizeMdastTree(child, baseUrl);
+      sanitizeMdastTree(child, baseUrl, definitions);
     }
     nextChildren.push(child);
   }
@@ -195,7 +263,9 @@ function sanitizeMdastTree(node: MdastParent, baseUrl: string): void {
 
 function remarkEnforceMarkdownPolicy(options: { readonly baseUrl: string }) {
   return (tree: MdastRoot) => {
-    sanitizeMdastTree(tree, options.baseUrl);
+    const definitions = new Map<string, Definition>();
+    collectDefinitions(tree, definitions);
+    sanitizeMdastTree(tree, options.baseUrl, definitions);
   };
 }
 

@@ -177,4 +177,99 @@ describe("Markdown sanitizer (B4s1 §1.6 / B12 S-06)", () => {
     expect(container.textContent).toContain("完了タスク");
     expect(container.textContent).toContain("未完了タスク");
   });
+
+  it("applies URL validation and link attributes to full, collapsed, and shortcut reference links", () => {
+    const payload = [
+      "[完全参照][ext-full]",
+      "",
+      "[省略参照][]",
+      "",
+      "[短縮参照]",
+      "",
+      "[同一オリジン参照][same-origin]",
+      "",
+      '[ext-full]: https://example.org/full "完全タイトル"',
+      '[省略参照]: https://example.org/collapsed "省略タイトル"',
+      '[短縮参照]: https://example.org/shortcut "短縮タイトル"',
+      "[same-origin]: /projects/456",
+    ].join("\n");
+
+    const { container } = render(<Markdown content={payload} baseUrl={TEST_BASE_URL} />);
+
+    const links = container.querySelectorAll("a");
+    expect(links).toHaveLength(4);
+
+    expect(links[0]?.textContent).toBe("完全参照");
+    expect(links[0]?.getAttribute("href")).toBe("https://example.org/full");
+    expect(links[0]?.getAttribute("title")).toBe("完全タイトル");
+    expect(links[0]?.getAttribute("target")).toBe("_blank");
+    expect(links[0]?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    expect(links[1]?.textContent).toBe("省略参照");
+    expect(links[1]?.getAttribute("href")).toBe("https://example.org/collapsed");
+    expect(links[1]?.getAttribute("title")).toBe("省略タイトル");
+    expect(links[1]?.getAttribute("target")).toBe("_blank");
+    expect(links[1]?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    expect(links[2]?.textContent).toBe("短縮参照");
+    expect(links[2]?.getAttribute("href")).toBe("https://example.org/shortcut");
+    expect(links[2]?.getAttribute("title")).toBe("短縮タイトル");
+    expect(links[2]?.getAttribute("target")).toBe("_blank");
+    expect(links[2]?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    expect(links[3]?.textContent).toBe("同一オリジン参照");
+    expect(links[3]?.getAttribute("href")).toBe("https://app.example.com/projects/456");
+    expect(links[3]?.getAttribute("target")).toBeNull();
+    expect(links[3]?.getAttribute("rel")).toBeNull();
+  });
+
+  it("rejects dangerous schemes, scheme-relative hosts, and missing definitions in reference links", () => {
+    const payload = [
+      "[危険JS][bad-js]",
+      "",
+      "[危険DATA][bad-data]",
+      "",
+      "[別ホスト省略][bad-rel]",
+      "",
+      "[未定義参照][no-def]",
+      "",
+      "[bad-js]: javascript:alert(1)",
+      "[bad-data]: data:text/html,<script>alert(2)</script>",
+      "[bad-rel]: //evil.example/phish",
+    ].join("\n");
+
+    const { container } = render(<Markdown content={payload} baseUrl={TEST_BASE_URL} />);
+
+    expect(container.querySelectorAll("a")).toHaveLength(0);
+    expect(container.textContent).toContain("危険JS");
+    expect(container.textContent).toContain("危険DATA");
+    expect(container.textContent).toContain("別ホスト省略");
+    expect(container.textContent).toContain("未定義参照");
+  });
+
+  it("restores list markers and nested list styles on the Markdown wrapper while preserving start attribute", () => {
+    const payload = [
+      "3. 親番号1",
+      "   1. 子番号a",
+      "   2. 子番号b",
+      "4. 親番号2",
+      "   - 子箇条書き1",
+      "     - 孫箇条書き1",
+    ].join("\n");
+
+    const { container } = render(<Markdown content={payload} baseUrl={TEST_BASE_URL} />);
+
+    const wrapper = container.firstElementChild;
+    expect(wrapper).not.toBeNull();
+    const className = wrapper?.getAttribute("class") ?? "";
+    expect(className).toContain("[&_ol]:list-decimal");
+    expect(className).toContain("[&_ul]:list-disc");
+    expect(className).toContain("[&_ol_ol]:list-[lower-alpha]");
+    expect(className).toContain("[&_ul_ul]:list-[circle]");
+
+    const topOl = container.querySelector("ol");
+    expect(topOl?.getAttribute("start")).toBe("3");
+    expect(container.querySelector("ol ol")).not.toBeNull();
+    expect(container.querySelector("ol ul ul")).not.toBeNull();
+  });
 });
