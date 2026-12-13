@@ -33,6 +33,8 @@ type SavedOperation = {
   response_json: string;
 };
 
+export const HANDOFF_CONFIRM_RETRY_DELAY_MS = 300_000;
+
 const runnerJobsPath = "/api/v1/runner/jobs";
 const ownedRunning = "id = ? AND status = 'running' AND lease_token = ? AND attempt_generation = ?";
 
@@ -272,7 +274,10 @@ export async function confirmHandoffJob(
     db
       .prepare(
         `UPDATE ai_jobs
-         SET status = 'completed', updated_at = ${nextUpdatedAtSql}
+         SET status = 'completed',
+             error_code = NULL,
+             error_message = NULL,
+             updated_at = ${nextUpdatedAtSql}
          WHERE id = ? AND status = 'handoff' AND (${accGuard.sql})`,
       )
       .bind(nowIso, id, ...accGuard.binds),
@@ -295,9 +300,82 @@ export async function confirmHandoffJob(
   return { kind: "acceptance_changed" };
 }
 
+type HandoffDeferReasonCode =
+  | "HANDOFF_PAYLOAD_MISSING"
+  | "HANDOFF_ACCEPTANCE_FAILED"
+  | "HANDOFF_ACCEPTANCE_CHANGED"
+  | "HANDOFF_CONFIRM_ERROR";
+
+async function readAcceptanceFailureDetail(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as Record<string, unknown>;
+    if (typeof body.error === "string" && body.error.length > 0) {
+      if (typeof body.reason === "string" && body.reason.length > 0) {
+        return `${body.error} (${body.reason})`;
+      }
+      return body.error;
+    }
+  } catch {
+    // ignore parse failure
+  }
+  return "acceptance_failed";
+}
+
+async function recordHandoffConfirmDeferred(
+  db: D1Database,
+  job: JobRow,
+  timestampMs: number,
+  reasonCode: HandoffDeferReasonCode,
+  reasonDetail: string,
+): Promise<void> {
+  try {
+    const nowIso = new Date(timestampMs).toISOString();
+    const prevMs = Date.parse(job.updated_at);
+    const deferredAtMs = Number.isFinite(prevMs) ? Math.max(timestampMs, prevMs + 1) : timestampMs;
+    const deferredAtIso = new Date(deferredAtMs).toISOString();
+    const nextRetryAtIso = new Date(deferredAtMs + HANDOFF_CONFIRM_RETRY_DELAY_MS).toISOString();
+    const guard = {
+      sql: "EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'handoff')",
+      binds: [job.id],
+    };
+    await db.batch([
+      auditInsertStatementGuarded(
+        db,
+        {
+          actorType: "worker",
+          actorId: "worker",
+          eventType: AUDIT_EVENT_TYPES.handoffConfirmDeferred,
+          targetType: "ai_job",
+          targetId: job.id,
+          summary: {
+            reason_code: reasonCode,
+            reason_detail: reasonDetail,
+            deferred_at: deferredAtIso,
+            next_retry_at: nextRetryAtIso,
+          },
+        },
+        nowIso,
+        guard,
+      ),
+      db
+        .prepare(
+          `UPDATE ai_jobs
+           SET error_code = ?,
+               error_message = ?,
+               updated_at = ${nextUpdatedAtSql}
+           WHERE id = ? AND status = 'handoff'`,
+        )
+        .bind(reasonCode, reasonDetail, nowIso, job.id),
+    ]);
+  } catch {
+    // 記録の書き込み自体が失敗しても claim 全体は失敗させない。
+  }
+}
+
 /**
- * claim ハンドラの先頭から呼び出され、handoff 状態のジョブ（古い順に最大5件）について
- * confirm-handoff と同一の確定処理を試行する。1件の失敗で claim 全体を失敗させない。
+ * claim ハンドラの先頭から呼び出され、handoff 状態のジョブ（未記録を優先して最大5件）について
+ * confirm-handoff と同一の確定処理を試行する。確定不能は理由付きで記録して再試行間隔を空け、
+ * 1件の失敗で claim 全体を失敗させない。
  */
 export async function processPendingHandoffs(
   env: AppEnv["Bindings"],
@@ -305,27 +383,73 @@ export async function processPendingHandoffs(
   newId: (timestampMs: number) => string = generateId,
 ): Promise<void> {
   const db = env.APP_DB;
+  const retryCutoffIso = new Date(timestampMs - HANDOFF_CONFIRM_RETRY_DELAY_MS).toISOString();
   const { results: handoffJobs } = await db
     .prepare(
       `SELECT * FROM ai_jobs
        WHERE status = 'handoff'
-       ORDER BY created_at ASC, id ASC
+         AND (error_code IS NULL OR updated_at <= ?)
+       ORDER BY CASE WHEN error_code IS NULL THEN 0 ELSE 1 END ASC, created_at ASC, id ASC
        LIMIT 5`,
     )
+    .bind(retryCutoffIso)
     .all<JobRow>();
 
   for (const job of handoffJobs) {
+    let outcome: ConfirmHandoffResult;
     try {
-      const outcome = await confirmHandoffJob(db, job, timestampMs, newId);
-      if (outcome.kind === "completed") {
-        await notifyJobQueued(env, {
-          job_id: outcome.successorJobId,
-          provider_id: outcome.providerId,
-          queued_at: outcome.nowIso,
-        });
+      outcome = await confirmHandoffJob(db, job, timestampMs, newId);
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const detail = (raw.trim() || "handoff_confirm_error").slice(0, 200);
+      await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_CONFIRM_ERROR", detail);
+      continue;
+    }
+
+    switch (outcome.kind) {
+      case "completed":
+        try {
+          await notifyJobQueued(env, {
+            job_id: outcome.successorJobId,
+            provider_id: outcome.providerId,
+            queued_at: outcome.nowIso,
+          });
+        } catch {
+          // 通知失敗はジョブ単位で隔離する（後継は確定済み、Runner はポーリング回復で拾う）。
+        }
+        break;
+      case "payload_missing":
+        await recordHandoffConfirmDeferred(
+          db,
+          job,
+          timestampMs,
+          "HANDOFF_PAYLOAD_MISSING",
+          "引き継ぎペイロードが結果メッセージにありません",
+        );
+        break;
+      case "acceptance_failed": {
+        const detail = await readAcceptanceFailureDetail(outcome.response);
+        await recordHandoffConfirmDeferred(
+          db,
+          job,
+          timestampMs,
+          "HANDOFF_ACCEPTANCE_FAILED",
+          detail,
+        );
+        break;
       }
-    } catch {
-      // 1件の失敗で claim 全体を失敗させず、当該ジョブは handoff のまま残す。
+      case "acceptance_changed":
+        await recordHandoffConfirmDeferred(
+          db,
+          job,
+          timestampMs,
+          "HANDOFF_ACCEPTANCE_CHANGED",
+          "受付条件が確定処理中に変わりました",
+        );
+        break;
+      case "hop_limit_exceeded":
+      case "invalid_state":
+        break;
     }
   }
 }

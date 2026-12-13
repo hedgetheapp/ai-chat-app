@@ -457,7 +457,10 @@ async function buildProjectCards(
     }
 
     const showError =
-      job.status === "failed" || job.status === "manual_review" || job.status === "unresumable";
+      job.status === "failed" ||
+      job.status === "manual_review" ||
+      job.status === "unresumable" ||
+      (job.status === "handoff" && job.error_code !== null);
 
     cards.push({
       card_type: "job",

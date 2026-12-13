@@ -426,7 +426,10 @@ export function registerJobDetailRoutes(
         ? Math.max(0, Math.floor((nowMs - Date.parse(job.started_at)) / 1000))
         : null;
     const showError =
-      job.status === "failed" || job.status === "manual_review" || job.status === "unresumable";
+      job.status === "failed" ||
+      job.status === "manual_review" ||
+      job.status === "unresumable" ||
+      (job.status === "handoff" && job.error_code !== null);
 
     const approvalAuditSummary = parseJsonObject(approvalAuditRow?.summary_json ?? null);
     const jobUsage = buildUsageObject({

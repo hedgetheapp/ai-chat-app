@@ -1948,4 +1948,592 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
     },
     testTimeout,
   );
+
+  test(
+    "T1 (I-04 残件): 受付不可5件の先頭滞留でも健全な6件目・通常queuedが進み、理由記録と5分バックオフが機能する",
+    async () => {
+      const db = harness.appDb;
+      // 他テストが残した handoff があれば干渉を避ける
+      await db.prepare("UPDATE ai_jobs SET status = 'cancelled' WHERE status = 'handoff'").run();
+
+      const fixture = await seedFixture();
+      const [memberA, memberB] = fixture.members;
+
+      // 引き継ぎ先がアーカイブ済みのメンバーを用意（acceptance_failed 用）
+      const archivedMember = id();
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO ai_members (
+               id, name, role_title, provider_id, default_model, default_effort,
+               is_archived, created_at, updated_at
+             ) VALUES (?, 'Archived', 'Worker', ?, 'gpt-5-codex', 'medium', 1, ?, ?)`,
+          )
+          .bind(archivedMember, fixture.providerId, iso(), iso()),
+        db
+          .prepare(
+            `INSERT INTO project_members (
+               id, project_id, member_id, is_active, sort_order, created_at, updated_at
+             ) VALUES (?, ?, ?, 1, 30, ?, ?)`,
+          )
+          .bind(id(), fixture.projectId, archivedMember, iso(), iso()),
+      ]);
+
+      async function insertDirectHandoff(options: {
+        createdAtMs: number;
+        sourceMemberId: string;
+        targetMemberId?: string;
+        withPayload: boolean;
+        prompt?: string;
+      }) {
+        const convId = id();
+        const originMsgId = id();
+        const jobId = id();
+        const createdIso = new Date(options.createdAtMs).toISOString();
+        let resultMsgId: string | null = null;
+
+        await db.batch([
+          db
+            .prepare(
+              `INSERT INTO conversations (
+                 id, scope_type, project_id, title, last_server_seq, last_turn_seq, created_at, updated_at
+               ) VALUES (?, 'project', ?, 'Handoff Conv', 1, 1, ?, ?)`,
+            )
+            .bind(convId, fixture.projectId, createdIso, createdIso),
+          db
+            .prepare(
+              `INSERT INTO messages (
+                 id, conversation_id, project_id, server_seq, turn_seq, sender_type,
+                 content_md, delivery_status, created_at, updated_at
+               ) VALUES (?, ?, ?, 1, 1, 'user', '依頼', 'completed', ?, ?)`,
+            )
+            .bind(originMsgId, convId, fixture.projectId, createdIso, createdIso),
+        ]);
+
+        if (options.withPayload && options.targetMemberId) {
+          resultMsgId = id();
+          const actionsJson = JSON.stringify({
+            kind: "handoff_request",
+            target_member_id: options.targetMemberId,
+            successor_prompt: options.prompt ?? "引き継ぎ指示",
+          });
+          await db.batch([
+            db.prepare("UPDATE conversations SET last_server_seq = 2 WHERE id = ?").bind(convId),
+            db
+              .prepare(
+                `INSERT INTO messages (
+                   id, conversation_id, project_id, server_seq, turn_seq, sender_type,
+                   sender_member_id, content_md, delivery_status, structured_actions_json,
+                   created_at, updated_at
+                 ) VALUES (?, ?, ?, 2, 1, 'ai_member', ?, '引き継ぎます', 'completed', ?, ?, ?)`,
+              )
+              .bind(
+                resultMsgId,
+                convId,
+                fixture.projectId,
+                options.sourceMemberId,
+                actionsJson,
+                createdIso,
+                createdIso,
+              ),
+          ]);
+        }
+
+        await db
+          .prepare(
+            `INSERT INTO ai_jobs (
+               id, message_id, project_id, conversation_id, turn_group_id, turn_seq,
+               target_member_id, provider_id, effective_model, effective_effort,
+               effective_config_hash, job_type, status, actual_sec, result_message_id,
+               created_at, updated_at
+             ) VALUES (
+               ?, ?, ?, ?, ?, 1,
+               ?, ?, 'gpt-5-codex', 'medium',
+               'hash-t1', 'chat_reply', 'handoff', 30, ?,
+               ?, ?
+             )`,
+          )
+          .bind(
+            jobId,
+            originMsgId,
+            fixture.projectId,
+            convId,
+            originMsgId,
+            options.sourceMemberId,
+            fixture.providerId,
+            resultMsgId,
+            createdIso,
+            createdIso,
+          )
+          .run();
+
+        return jobId;
+      }
+
+      // 受付不可5件（created_at を最も古くする）: payload_missing ×3 + acceptance_failed ×2
+      const payloadMissingIds = [
+        await insertDirectHandoff({
+          createdAtMs: clock - 60_000,
+          sourceMemberId: memberA,
+          withPayload: false,
+        }),
+        await insertDirectHandoff({
+          createdAtMs: clock - 50_000,
+          sourceMemberId: memberA,
+          withPayload: false,
+        }),
+        await insertDirectHandoff({
+          createdAtMs: clock - 40_000,
+          sourceMemberId: memberA,
+          withPayload: false,
+        }),
+      ];
+      const acceptanceFailedIds = [
+        await insertDirectHandoff({
+          createdAtMs: clock - 30_000,
+          sourceMemberId: memberA,
+          targetMemberId: archivedMember,
+          withPayload: true,
+        }),
+        await insertDirectHandoff({
+          createdAtMs: clock - 20_000,
+          sourceMemberId: memberA,
+          targetMemberId: archivedMember,
+          withPayload: true,
+        }),
+      ];
+      const unconfirmableIds = [...payloadMissingIds, ...acceptanceFailedIds];
+
+      // 健全な6件目（有効なペイロード + 受付可能な引き継ぎ先 memberB）
+      const healthyHandoffId = await insertDirectHandoff({
+        createdAtMs: clock - 10_000,
+        sourceMemberId: memberA,
+        targetMemberId: memberB,
+        withPayload: true,
+        prompt: "健全な6件目の引き継ぎ",
+      });
+
+      // 通常 queued ×1（acceptJob で作成）
+      const { jobId: normalQueuedJobId } = await acceptJob(fixture, memberA, "通常queuedジョブ");
+
+      // 1回目 claim: 先頭5件の受付不可が記録され、通常 queued が claim される
+      const claim1 = await claimJob(fixture);
+      expect(claim1.job.id).toBe(normalQueuedJobId);
+
+      // 2回目 claim: 受付不可5件はバックオフ中のためスキップされ、健全な6件目が自動確定→後継が claim される
+      const claim2 = await claimJob(fixture);
+      expect(claim2.job.baton_source_job_id).toBe(healthyHandoffId);
+
+      // 健全な6件目だけが completed、後継はちょうど1件、元メンバーへの EXP（job_completed + handoff）各1回
+      const healthyJob = await getJob(db, healthyHandoffId);
+      expect(healthyJob?.status).toBe("completed");
+      expect(healthyJob?.error_code).toBeNull();
+      expect(healthyJob?.error_message).toBeNull();
+
+      const { results: successors } = await db
+        .prepare("SELECT id FROM ai_jobs WHERE baton_source_job_id = ?")
+        .bind(healthyHandoffId)
+        .all<{ id: string }>();
+      expect(successors).toHaveLength(1);
+
+      const memberAEvents = await getExpEvents(memberA);
+      expect(memberAEvents.filter((e) => e.event_type === "job_completed")).toHaveLength(1);
+      expect(memberAEvents.filter((e) => e.event_type === "handoff")).toHaveLength(1);
+
+      // 受付不可5件は handoff のままで、理由別に error_code と監査が残る
+      const updatedAtBeforeImmediateRetry = new Map<string, string>();
+      for (const jobId of payloadMissingIds) {
+        const row = await getJob(db, jobId);
+        expect(row?.status).toBe("handoff");
+        expect(row?.error_code).toBe("HANDOFF_PAYLOAD_MISSING");
+        expect(row?.error_message).toBeTruthy();
+        updatedAtBeforeImmediateRetry.set(jobId, row?.updated_at ?? "");
+      }
+      for (const jobId of acceptanceFailedIds) {
+        const row = await getJob(db, jobId);
+        expect(row?.status).toBe("handoff");
+        expect(row?.error_code).toBe("HANDOFF_ACCEPTANCE_FAILED");
+        expect(row?.error_message).toBe("member_not_nominatable (member_archived)");
+        updatedAtBeforeImmediateRetry.set(jobId, row?.updated_at ?? "");
+      }
+
+      const fetchDeferredAudits = async () => {
+        const { results } = await db
+          .prepare(
+            `SELECT target_id, summary_json FROM audit_logs
+             WHERE event_type = 'job.handoff_confirm_deferred'
+               AND target_id IN (SELECT value FROM json_each(?))`,
+          )
+          .bind(JSON.stringify(unconfirmableIds))
+          .all<{ target_id: string; summary_json: string }>();
+        return results;
+      };
+
+      const auditsInitial = await fetchDeferredAudits();
+      expect(auditsInitial).toHaveLength(5);
+      for (const audit of auditsInitial) {
+        const summary = JSON.parse(audit.summary_json) as {
+          reason_code: string;
+          reason_detail: string;
+          deferred_at: string;
+          next_retry_at: string;
+        };
+        expect(summary.reason_code).toBeTruthy();
+        expect(summary.reason_detail).toBeTruthy();
+        expect(Date.parse(summary.next_retry_at) - Date.parse(summary.deferred_at)).toBe(300_000);
+      }
+
+      // ジョブ詳細 API で受付不可1件の error に code / message が返る
+      const detailRes = await userReq(`/api/v1/jobs/${acceptanceFailedIds[0]}`, "GET");
+      expect(detailRes.status).toBe(200);
+      const detailBody = (await detailRes.json()) as {
+        job: { status: string; error: { code: string | null; message: string | null } | null };
+      };
+      expect(detailBody.job.status).toBe("handoff");
+      expect(detailBody.job.error).toEqual({
+        code: "HANDOFF_ACCEPTANCE_FAILED",
+        message: "member_not_nominatable (member_archived)",
+      });
+
+      // 直後にもう一度 claim しても受付不可5件は再試行されない（updated_at と監査件数が変わらない）
+      const claim3Res = await runnerPost("/api/v1/runner/jobs/claim", {
+        runner_id: "runner-b8",
+        runtime_env_id: "vm-b8",
+        eligible_provider_ids: [fixture.providerId],
+      });
+      expect(claim3Res.status).toBe(204);
+      for (const jobId of unconfirmableIds) {
+        const row = await getJob(db, jobId);
+        expect(row?.updated_at).toBe(updatedAtBeforeImmediateRetry.get(jobId));
+      }
+      expect(await fetchDeferredAudits()).toHaveLength(5);
+
+      // 時計を6分進めて claim すると、受付不可5件が再試行される（updated_at が進み、監査が増える）
+      clock += 6 * 60 * 1000;
+      const claim4Res = await runnerPost("/api/v1/runner/jobs/claim", {
+        runner_id: "runner-b8",
+        runtime_env_id: "vm-b8",
+        eligible_provider_ids: ["unused-provider"],
+      });
+      expect(claim4Res.status).toBe(204);
+      for (const jobId of unconfirmableIds) {
+        const row = await getJob(db, jobId);
+        expect(row?.status).toBe("handoff");
+        expect((row?.updated_at ?? "") > (updatedAtBeforeImmediateRetry.get(jobId) ?? "")).toBe(
+          true,
+        );
+      }
+      expect(await fetchDeferredAudits()).toHaveLength(10);
+
+      // 後続テストへの干渉を防ぐ
+      await db
+        .prepare(
+          `UPDATE ai_jobs SET status = 'cancelled'
+           WHERE id IN (SELECT value FROM json_each(?))`,
+        )
+        .bind(JSON.stringify(unconfirmableIds))
+        .run();
+    },
+    testTimeout,
+  );
+
+  test(
+    "T2 (I-04 残件): 手動 confirm-handoff と自動 claim が重なっても後継・EXP は各1回（手動確定時のエラークリアも確認）",
+    async () => {
+      const db = harness.appDb;
+      await db.prepare("UPDATE ai_jobs SET status = 'cancelled' WHERE status = 'handoff'").run();
+
+      // ケース A: 先に手動 confirm-handoff (200) -> 後から claim しても後継・EXP は増えない
+      const fixtureA = await seedFixture();
+      const [memberA1, memberA2] = fixtureA.members;
+      const { jobId: jobA } = await acceptJob(fixtureA, memberA1, "手動先行テスト");
+      const claimA = await claimJob(fixtureA);
+      const handoffARes = await runnerPost(`/api/v1/runner/jobs/${jobA}/handoff`, {
+        lease_token: claimA.lease_token,
+        attempt_generation: claimA.attempt_generation,
+        target_member_id: memberA2,
+        content_md: "手動先行で引き継ぎます",
+        successor_prompt: "A を引き継いでください",
+      });
+      expect(handoffARes.status).toBe(200);
+
+      // 事前にエラー記録が残っていた場合でも、手動確定成功でクリアされることを確認
+      await db
+        .prepare(
+          `UPDATE ai_jobs
+           SET error_code = 'HANDOFF_ACCEPTANCE_FAILED', error_message = 'member_archived'
+           WHERE id = ?`,
+        )
+        .bind(jobA)
+        .run();
+
+      const manualA = await userReq(`/api/v1/jobs/${jobA}/confirm-handoff`, "POST");
+      expect(manualA.status).toBe(200);
+      const jobARow = await getJob(db, jobA);
+      expect(jobARow?.status).toBe("completed");
+      expect(jobARow?.error_code).toBeNull();
+      expect(jobARow?.error_message).toBeNull();
+
+      // 続けて claim しても後継が増えず、EXP も各1回
+      const claimASuccessor = await claimJob(fixtureA);
+      expect(claimASuccessor.job.baton_source_job_id).toBe(jobA);
+
+      const { results: successorsA } = await db
+        .prepare("SELECT id FROM ai_jobs WHERE baton_source_job_id = ?")
+        .bind(jobA)
+        .all<{ id: string }>();
+      expect(successorsA).toHaveLength(1);
+
+      const eventsA = await getExpEvents(memberA1);
+      expect(eventsA.filter((e) => e.event_type === "job_completed")).toHaveLength(1);
+      expect(eventsA.filter((e) => e.event_type === "handoff")).toHaveLength(1);
+
+      // ケース B: 先に claim（自動確定）-> 後から手動 confirm-handoff は 409、後継・EXP は各1回
+      const fixtureB = await seedFixture();
+      const [memberB1, memberB2] = fixtureB.members;
+      const { jobId: jobB } = await acceptJob(fixtureB, memberB1, "自動先行テスト");
+      const claimB = await claimJob(fixtureB);
+      const handoffBRes = await runnerPost(`/api/v1/runner/jobs/${jobB}/handoff`, {
+        lease_token: claimB.lease_token,
+        attempt_generation: claimB.attempt_generation,
+        target_member_id: memberB2,
+        content_md: "自動先行で引き継ぎます",
+        successor_prompt: "B を引き継いでください",
+      });
+      expect(handoffBRes.status).toBe(200);
+
+      const claimBSuccessor = await claimJob(fixtureB);
+      expect(claimBSuccessor.job.baton_source_job_id).toBe(jobB);
+
+      const manualB = await userReq(`/api/v1/jobs/${jobB}/confirm-handoff`, "POST");
+      expect(manualB.status).toBe(409);
+
+      const { results: successorsB } = await db
+        .prepare("SELECT id FROM ai_jobs WHERE baton_source_job_id = ?")
+        .bind(jobB)
+        .all<{ id: string }>();
+      expect(successorsB).toHaveLength(1);
+
+      const eventsB = await getExpEvents(memberB1);
+      expect(eventsB.filter((e) => e.event_type === "job_completed")).toHaveLength(1);
+      expect(eventsB.filter((e) => e.event_type === "handoff")).toHaveLength(1);
+    },
+    testTimeout,
+  );
+
+  test(
+    "T3 (確認事項1): handoff 候補 SELECT が例外を投げても claim 本体は継続し通常 queued を取得できる",
+    async () => {
+      const fixture = await seedFixture();
+      const [memberA] = fixture.members;
+      const { jobId: queuedJobId } = await acceptJob(fixture, memberA, "前処理失敗隔離テスト");
+
+      const baseDb = harness.appDb;
+      let injected = false;
+      const wrappedDb = new Proxy(baseDb, {
+        get(target, prop, receiver) {
+          if (prop === "prepare") {
+            return (query: string) => {
+              if (query.includes("status = 'handoff'")) {
+                injected = true;
+                throw new Error("simulated handoff select failure");
+              }
+              return target.prepare(query);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+
+      const res = await app.request(
+        `${PUBLIC_ORIGIN}/api/v1/runner/jobs/claim`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${RUNNER_AUTH_TOKEN}`,
+          },
+          body: JSON.stringify({
+            runner_id: "runner-b8",
+            runtime_env_id: "vm-b8",
+            eligible_provider_ids: [fixture.providerId],
+          }),
+        },
+        { ...harness.env, APP_DB: wrappedDb },
+      );
+
+      expect(injected).toBe(true);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as ClaimResponse;
+      expect(body.job.id).toBe(queuedJobId);
+    },
+    testTimeout,
+  );
+
+  test(
+    "T4 (確認事項2): complete 前に done 化していた未計上リンクタスクが完了時点の所有者へ1回だけ計上される",
+    async () => {
+      const fixture = await seedFixture();
+      const [memberA, memberB] = fixture.members;
+      const db = harness.appDb;
+
+      const { jobId } = await acceptJob(fixture, memberA, "事前doneタスク計上確認");
+      await db
+        .prepare("UPDATE ai_jobs SET baton_source_type = 'routine' WHERE id = ?")
+        .bind(jobId)
+        .run();
+      const claim = await claimJob(fixture);
+
+      // complete 実行前に done かつ task_completed 未計上のリンクタスク（所有者 memberB）を用意
+      const taskId = id();
+      await db
+        .prepare(
+          `INSERT INTO tasks (
+             id, owner_type, owner_member_id, project_id, title, status,
+             linked_job_id, created_at, updated_at
+           ) VALUES (?, 'ai_member', ?, ?, '事前doneリンクタスク', 'done', ?, ?, ?)`,
+        )
+        .bind(taskId, memberB, fixture.projectId, jobId, iso(), iso())
+        .run();
+
+      const completeBody = await makeCompleteBody(claim, { content_md: "完了しました" });
+      const compRes = await runnerPost(`/api/v1/runner/jobs/${jobId}/complete`, completeBody);
+      expect(compRes.status).toBe(200);
+
+      // 完了時点の所有者（memberB）へ task_completed (+20) が1回だけ計上される
+      expect(await getMemberStats(memberB)).toMatchObject({
+        rpg_exp: 20,
+        completed_tasks_count: 1,
+      });
+      const { results: taskEvents } = await db
+        .prepare(
+          "SELECT target_id, exp_delta FROM exp_events WHERE event_type = 'task_completed' AND source_ref_id = ?",
+        )
+        .bind(taskId)
+        .all<{ target_id: string; exp_delta: number }>();
+      expect(taskEvents).toEqual([{ target_id: memberB, exp_delta: 20 }]);
+
+      // 同一 result_id での再送でも二重計上されない
+      const replayRes = await runnerPost(`/api/v1/runner/jobs/${jobId}/complete`, completeBody);
+      expect(replayRes.status).toBe(200);
+      expect(await getMemberStats(memberB)).toMatchObject({
+        rpg_exp: 20,
+        completed_tasks_count: 1,
+      });
+      const { results: taskEventsAfterReplay } = await db
+        .prepare(
+          "SELECT id FROM exp_events WHERE event_type = 'task_completed' AND source_ref_id = ?",
+        )
+        .bind(taskId)
+        .all();
+      expect(taskEventsAfterReplay).toHaveLength(1);
+    },
+    testTimeout,
+  );
+
+  test(
+    "T5 (確認事項4): 期間外完了カードのみで同一 updated_at が複数あっても初回 next_cursor から limit 指定で全件を重複・漏れなく取得できる",
+    async () => {
+      const fixture = await seedFixture();
+      const [memberA] = fixture.members;
+      const db = harness.appDb;
+
+      const sameOldIso1 = new Date(clock - 10 * 24 * 60 * 60 * 1000).toISOString();
+      const sameOldIso2 = new Date(clock - 12 * 24 * 60 * 60 * 1000).toISOString();
+      const expectedKeys = ["t5-card-1", "t5-card-2", "t5-card-3", "t5-card-4", "t5-card-5"];
+
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO tasks (
+               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
+             ) VALUES ('t5-card-1', 'ai_member', ?, ?, '同一時刻A-1', 'done', ?, ?)`,
+          )
+          .bind(memberA, fixture.projectId, sameOldIso1, sameOldIso1),
+        db
+          .prepare(
+            `INSERT INTO tasks (
+               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
+             ) VALUES ('t5-card-2', 'ai_member', ?, ?, '同一時刻A-2', 'done', ?, ?)`,
+          )
+          .bind(memberA, fixture.projectId, sameOldIso1, sameOldIso1),
+        db
+          .prepare(
+            `INSERT INTO tasks (
+               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
+             ) VALUES ('t5-card-3', 'ai_member', ?, ?, '同一時刻A-3', 'done', ?, ?)`,
+          )
+          .bind(memberA, fixture.projectId, sameOldIso1, sameOldIso1),
+        db
+          .prepare(
+            `INSERT INTO tasks (
+               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
+             ) VALUES ('t5-card-4', 'ai_member', ?, ?, '同一時刻B-1', 'done', ?, ?)`,
+          )
+          .bind(memberA, fixture.projectId, sameOldIso2, sameOldIso2),
+        db
+          .prepare(
+            `INSERT INTO tasks (
+               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
+             ) VALUES ('t5-card-5', 'ai_member', ?, ?, '同一時刻B-2', 'done', ?, ?)`,
+          )
+          .bind(memberA, fixture.projectId, sameOldIso2, sameOldIso2),
+      ]);
+
+      const boardRes = await userReq(`/api/v1/projects/${fixture.projectId}/board`, "GET");
+      expect(boardRes.status).toBe(200);
+      const board = (await boardRes.json()) as {
+        columns: Array<{
+          member_id: string;
+          groups: {
+            completed: {
+              cards: Array<{ card_key: string }>;
+              total_count: number;
+              older_count: number;
+              has_more: boolean;
+              next_cursor: string | null;
+            };
+          };
+        }>;
+      };
+      const completed = board.columns.find((c) => c.member_id === memberA)?.groups.completed;
+      expect(completed?.cards).toHaveLength(0);
+      expect(completed?.total_count).toBe(5);
+      expect(completed?.older_count).toBe(5);
+      expect(completed?.has_more).toBe(true);
+      expect(completed?.next_cursor).toBeTruthy();
+
+      const collected: string[] = [];
+      let cursor: string | null = completed?.next_cursor ?? null;
+      let pages = 0;
+      while (cursor !== null) {
+        pages += 1;
+        expect(pages).toBeLessThanOrEqual(10);
+        const pageRes = await userReq(
+          `/api/v1/projects/${fixture.projectId}/board/cards?member_id=${memberA}&group=completed&limit=2&cursor=${encodeURIComponent(cursor)}`,
+          "GET",
+        );
+        expect(pageRes.status).toBe(200);
+        const page = (await pageRes.json()) as {
+          cards: Array<{ card_key: string }>;
+          has_more: boolean;
+          next_cursor: string | null;
+        };
+        collected.push(...page.cards.map((c) => c.card_key));
+        if (page.has_more) {
+          expect(page.next_cursor).toBeTruthy();
+          cursor = page.next_cursor;
+        } else {
+          expect(page.next_cursor).toBeNull();
+          cursor = null;
+        }
+      }
+
+      expect(pages).toBe(3);
+      expect(collected).toEqual(expectedKeys);
+      expect(new Set(collected).size).toBe(expectedKeys.length);
+    },
+    testTimeout,
+  );
 });

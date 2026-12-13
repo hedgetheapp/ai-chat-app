@@ -1180,12 +1180,18 @@ export function registerRunnerJobRoutes(
     if (Array.isArray(eligible) && eligible.length === 0) return c.body(null, 204);
 
     const db = c.env.APP_DB;
+
+    // I-04: handoff 状態のジョブ（未記録を優先して最大5件）を自動確定してから claim 候補を探索する。
+    // リース期限の計算前に実行して前処理時間でリースを消費させず、前処理の例外は claim 本体から隔離する。
+    try {
+      await processPendingHandoffs(c.env, now());
+    } catch {
+      // 前処理の失敗で claim 全体を失敗させない（handoff は次回 claim で再試行される）。
+    }
+
     const timestamp = now();
     const nowIso = new Date(timestamp).toISOString();
     const expiresAt = new Date(timestamp + leaseMs).toISOString();
-
-    // I-04: handoff 状態のジョブ（古い順に最大5件）を自動確定してから claim 候補を探索する。
-    await processPendingHandoffs(c.env, timestamp);
 
     const { results } = await db
       .prepare(
