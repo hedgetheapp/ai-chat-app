@@ -4,6 +4,7 @@ import {
   type ConversationDisplayState,
   type DisplayRowCategory,
   isPendingOutboxState,
+  type OutboxDeletionTombstone,
   type OutboxEntry,
   type OutboxSnapshot,
   type OutboxStorageStatus,
@@ -16,6 +17,7 @@ const UNREADABLE_STORAGE_STATUSES: ReadonlySet<OutboxStorageStatus> = new Set([
   "read_error",
   "migration_failed",
   "upgrade_blocked",
+  "storage_evicted",
 ]);
 
 export function computePendingCount(snapshot: OutboxSnapshot): PendingCountState {
@@ -201,12 +203,11 @@ export class OutboxDisplayModel {
 
   /**
    * スナップショットを直列に適用する。古い snapshotSeq で新しい状態を上書きしない（B3 §4）。
-   * 他タブで削除された行を検出した場合は、確定行を適用できるまで「同期中」として保持する（B3 §8）。
+   * 他タブで削除された行を検出した場合は、tombstone と message_id 単位の取り消し記録を参照して理由を区別し、
+   * 取り消し以外なら確定行を適用できるまで「同期中」として保持する（I-03 / I-04 / B3 §8）。
+   * 戻り値には今回または継続して「同期中」行を保持している会話 ID 一覧を返す。
    */
-  applySnapshot(
-    next: OutboxSnapshot,
-    options?: { readonly wasExplicitCancel?: boolean },
-  ): string[] {
+  applySnapshot(next: OutboxSnapshot): string[] {
     if (next.snapshotSeq < this.snapshot.snapshotSeq) {
       return [];
     }
@@ -214,7 +215,31 @@ export class OutboxDisplayModel {
     const affectedConversations = new Set<string>();
     const conversationsNeedingSync = new Set<string>();
 
-    if (!UNREADABLE_STORAGE_STATUSES.has(next.storageStatus) && next.meta !== null) {
+    const canReadEntries =
+      next.meta !== null &&
+      (next.storageStatus === "storage_evicted" ||
+        !UNREADABLE_STORAGE_STATUSES.has(next.storageStatus));
+
+    if (canReadEntries) {
+      const tombstoneById = new Map<string, OutboxDeletionTombstone>();
+      for (const tombstone of next.deletionTombstones ?? []) {
+        tombstoneById.set(tombstone.message_id, tombstone);
+      }
+
+      // 既に「同期中」に保持している行のうち、tombstone または明示取り消しで cancelled が確定したものは確定行を待たずに除去（I-04）
+      for (const [convId, store] of this.conversations.entries()) {
+        for (const syncingId of [...store.syncingDeletedById.keys()]) {
+          if (
+            this.explicitlyCancelledIds.has(syncingId) ||
+            tombstoneById.get(syncingId)?.reason === "cancelled"
+          ) {
+            store.syncingDeletedById.delete(syncingId);
+            this.explicitlyCancelledIds.delete(syncingId);
+            affectedConversations.add(convId);
+          }
+        }
+      }
+
       const nextById = new Map<string, OutboxEntry>();
       for (const entry of next.entries) {
         nextById.set(entry.message_id, entry);
@@ -225,7 +250,8 @@ export class OutboxDisplayModel {
         if (!nextById.has(prevId)) {
           affectedConversations.add(prevEntry.conversation_id);
           const wasCancelled =
-            options?.wasExplicitCancel === true || this.explicitlyCancelledIds.has(prevId);
+            this.explicitlyCancelledIds.has(prevId) ||
+            tombstoneById.get(prevId)?.reason === "cancelled";
           this.explicitlyCancelledIds.delete(prevId);
 
           if (!wasCancelled && prevEntry.state !== "failed_permanent") {
@@ -236,6 +262,13 @@ export class OutboxDisplayModel {
               conversationsNeedingSync.add(prevEntry.conversation_id);
             }
           }
+        }
+      }
+
+      // 継続して「同期中」行を保持している会話も再同期対象に含める（I-04）
+      for (const [convId, store] of this.conversations.entries()) {
+        if (store.syncingDeletedById.size > 0) {
+          conversationsNeedingSync.add(convId);
         }
       }
 
@@ -258,6 +291,16 @@ export class OutboxDisplayModel {
       this.emitConversation(convId);
     }
     return [...conversationsNeedingSync];
+  }
+
+  getConversationsWithSyncingDeleted(): string[] {
+    const result: string[] = [];
+    for (const [convId, store] of this.conversations.entries()) {
+      if (store.syncingDeletedById.size > 0) {
+        result.push(convId);
+      }
+    }
+    return result;
   }
 
   getConversationDisplay(conversationId: string): ConversationDisplayState {
@@ -294,7 +337,24 @@ export class OutboxDisplayModel {
   }
 
   /**
-   * 確定メッセージを直接適用する（テストまたは上位同期からの投入用）。
+   * 個別取得（fetchMessageById）など非連続に取得した確定行を表示モデルへ追加する（I-05）。
+   * 連続差分の完了根拠ではないため、会話カーソルは前進させない。
+   */
+  addConfirmedMessagesWithoutCursor(
+    conversationId: string,
+    messages: readonly ConfirmedMessage[],
+  ): void {
+    const store = this.getOrCreateConversation(conversationId);
+    for (const msg of messages) {
+      if (msg.conversation_id !== conversationId) continue;
+      store.confirmedById.set(msg.id, msg);
+      store.syncingDeletedById.delete(msg.id);
+    }
+    this.emitConversation(conversationId);
+  }
+
+  /**
+   * 確定メッセージを直接適用する（連続差分またはテストからの投入用）。
    */
   applyConfirmedMessages(
     conversationId: string,
@@ -322,11 +382,11 @@ export class OutboxDisplayModel {
 
   /**
    * 会話の確定差分を取得し、会話単位で直列に適用する（B3 §8・§9）。
-   * 適用に成功した連番までカーソルを進め、取得失敗時は前のカーソルを保持する。
+   * 適用に成功した連続範囲までカーソルを進め、取得失敗や安全上限未完了時は失敗（false）を返す。
    */
   syncConversation(
     conversationId: string,
-    options?: { readonly fromSeq?: number },
+    options?: { readonly fromSeq?: number; readonly signal?: AbortSignal },
   ): Promise<boolean> {
     const client = this.syncClient;
     if (!client) {
@@ -342,8 +402,15 @@ export class OutboxDisplayModel {
         let guard = 0;
 
         while (hasMore && guard < 100) {
+          if (options?.signal?.aborted) {
+            throw new DOMException("Sync aborted", "AbortError");
+          }
           guard += 1;
-          const diff = await client.fetchMessagesAfter(conversationId, afterSeq);
+          const diff = await client.fetchMessagesAfter(
+            conversationId,
+            afterSeq,
+            options?.signal ? { signal: options.signal } : undefined,
+          );
 
           if (diff.reset_required) {
             store.cursorSeq = 0;
@@ -372,11 +439,17 @@ export class OutboxDisplayModel {
           hasMore = diff.has_more && diff.messages.length > 0;
         }
 
-        store.lastSyncError = null;
-        succeeded = true;
+        if (hasMore) {
+          // ページ安全上限（100ページ）に hasMore のまま到達した場合は未完了扱い（I-05）
+          store.lastSyncError = "確定一覧の取得が上限に達したため未完了です";
+          succeeded = false;
+        } else {
+          store.lastSyncError = null;
+          succeeded = true;
+        }
         this.emitConversation(conversationId);
       } catch (err) {
-        // 取得失敗時は前のカーソルを保持（B3 §9）
+        // 取得失敗・中断時は前のカーソルを保持（B3 §9）
         store.lastSyncError = err instanceof Error ? err.message : "確定一覧の取得に失敗しました";
         succeeded = false;
         this.emitConversation(conversationId);

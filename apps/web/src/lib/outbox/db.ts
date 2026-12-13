@@ -1,13 +1,18 @@
 import {
   createInitialMetaRecord,
+  DEFAULT_TOMBSTONE_MAX_ENTRIES,
+  DEFAULT_TOMBSTONE_TTL_MS,
   OUTBOX_DB_NAME,
   OUTBOX_DB_VERSION,
   OUTBOX_META_KEY,
   OUTBOX_STORE_ENTRIES,
   OUTBOX_STORE_META,
+  OUTBOX_TOMBSTONES_KEY,
+  type OutboxDeletionTombstone,
   type OutboxEntry,
   type OutboxMetaRecord,
   type OutboxStorageStatus,
+  type OutboxTombstonesRecord,
 } from "./types";
 
 export class OutboxDbError extends Error {
@@ -64,6 +69,45 @@ export function idbRequestToPromise<T>(request: IDBRequest<T>): Promise<T> {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"));
   });
+}
+
+export function pruneDeletionTombstones(
+  tombstones: readonly OutboxDeletionTombstone[],
+  nowMs: number,
+  ttlMs = DEFAULT_TOMBSTONE_TTL_MS,
+  maxEntries = DEFAULT_TOMBSTONE_MAX_ENTRIES,
+): OutboxDeletionTombstone[] {
+  const cutoff = nowMs - ttlMs;
+  const byId = new Map<string, OutboxDeletionTombstone>();
+  for (const item of tombstones) {
+    if (item.deleted_at < cutoff) continue;
+    const prev = byId.get(item.message_id);
+    if (!prev || item.deleted_at >= prev.deleted_at) {
+      byId.set(item.message_id, item);
+    }
+  }
+  const sorted = [...byId.values()].sort((a, b) => a.deleted_at - b.deleted_at);
+  if (sorted.length > maxEntries) {
+    return sorted.slice(sorted.length - maxEntries);
+  }
+  return sorted;
+}
+
+export async function appendDeletionTombstones(
+  metaStore: IDBObjectStore,
+  additions: readonly OutboxDeletionTombstone[],
+  nowMs: number,
+): Promise<void> {
+  if (additions.length === 0) return;
+  const existing = (await idbRequestToPromise(metaStore.get(OUTBOX_TOMBSTONES_KEY))) as
+    | OutboxTombstonesRecord
+    | undefined;
+  const merged = pruneDeletionTombstones([...(existing?.entries ?? []), ...additions], nowMs);
+  const record: OutboxTombstonesRecord = {
+    key: OUTBOX_TOMBSTONES_KEY,
+    entries: merged,
+  };
+  await idbRequestToPromise(metaStore.put(record));
 }
 
 export function waitForTransaction(tx: IDBTransaction): Promise<void> {
@@ -233,7 +277,11 @@ export class OutboxDb {
           this.db = null;
           this.closed = true;
         };
-        if (this.status !== "storage_evicted") {
+        if (
+          this.status !== "storage_evicted" &&
+          this.status !== "write_error" &&
+          this.status !== "quota_exceeded"
+        ) {
           this.setStatus("ready");
         }
         resolve(db);
@@ -310,7 +358,12 @@ export class OutboxDb {
     try {
       const result = await fn(stores);
       await txDone;
-      if (
+      // L-02: write_error / quota_exceeded は読み取り成功では解除せず、書き込み成功時のみ解除する
+      if (mode === "readonly") {
+        if (this.status === "read_error") {
+          this.setStatus("ready");
+        }
+      } else if (
         this.status === "read_error" ||
         this.status === "write_error" ||
         this.status === "quota_exceeded"
@@ -334,7 +387,11 @@ export class OutboxDb {
     }
   }
 
-  async readAll(): Promise<{ entries: OutboxEntry[]; meta: OutboxMetaRecord }> {
+  async readAll(): Promise<{
+    entries: OutboxEntry[];
+    meta: OutboxMetaRecord;
+    deletionTombstones: OutboxDeletionTombstone[];
+  }> {
     const result = await this.runTransaction(
       [OUTBOX_STORE_ENTRIES, OUTBOX_STORE_META],
       "readonly",
@@ -342,40 +399,60 @@ export class OutboxDb {
         if (!outbox || !meta) {
           throw new OutboxDbError("read_error", "Missing object stores");
         }
-        const [rawEntries, rawMeta] = await Promise.all([
+        const [rawEntries, rawMeta, rawTombstones] = await Promise.all([
           idbRequestToPromise(outbox.getAll()) as Promise<OutboxEntry[]>,
           idbRequestToPromise(meta.get(OUTBOX_META_KEY)) as Promise<OutboxMetaRecord | undefined>,
+          idbRequestToPromise(meta.get(OUTBOX_TOMBSTONES_KEY)) as Promise<
+            OutboxTombstonesRecord | undefined
+          >,
         ]);
-        return { rawEntries, rawMeta };
+        return { rawEntries, rawMeta, rawTombstones };
       },
     );
 
     const entries = [...result.rawEntries].sort((a, b) => a.enqueue_seq - b.enqueue_seq);
+    const deletionTombstones = pruneDeletionTombstones(
+      result.rawTombstones?.entries ?? [],
+      this.now(),
+    );
     let meta = result.rawMeta;
     if (!meta) {
-      // meta が消失している場合は保存領域の追い出しを検出
-      if (this.knownInitializedAt !== null) {
+      // meta が消失している場合は保存領域の追い出しを検出し、消失状態を meta にも保持する（Q-03）
+      const evicted = this.knownInitializedAt !== null;
+      if (evicted) {
         this.setStatus("storage_evicted");
       }
-      meta = await this.ensureMetaInitialized();
+      meta = await this.ensureMetaInitialized(evicted);
     } else if (
       this.knownInitializedAt !== null &&
       meta.initialized_at !== this.knownInitializedAt &&
       entries.length === 0 &&
       meta.next_enqueue_seq === 1
     ) {
-      // 既知の初期化時刻から作り直されており未達も空なら保存領域消失を検出
+      // 既知の初期化時刻から作り直されており未達も空なら保存領域消失を検出（Q-03）
       this.setStatus("storage_evicted");
       this.knownInitializedAt = meta.initialized_at;
-    } else if (this.knownInitializedAt === null) {
-      this.knownInitializedAt = meta.initialized_at;
+      if (!meta.storage_evicted) {
+        meta = await this.persistStorageEvictedFlag(meta);
+      }
+    } else {
+      if (meta.storage_evicted) {
+        this.setStatus("storage_evicted");
+      }
+      if (this.knownInitializedAt === null) {
+        this.knownInitializedAt = meta.initialized_at;
+      }
     }
 
-    return { entries, meta };
+    return { entries, meta, deletionTombstones };
   }
 
-  private async ensureMetaInitialized(): Promise<OutboxMetaRecord> {
-    const initialized = createInitialMetaRecord(this.now(), this.version);
+  private async ensureMetaInitialized(evicted = false): Promise<OutboxMetaRecord> {
+    const initialized: OutboxMetaRecord = {
+      ...createInitialMetaRecord(this.now(), this.version),
+      storage_evicted: evicted,
+    };
+    let saved = initialized;
     await this.runTransaction([OUTBOX_STORE_META], "readwrite", async ({ meta }) => {
       if (!meta) return;
       const existing = (await idbRequestToPromise(meta.get(OUTBOX_META_KEY))) as
@@ -383,10 +460,32 @@ export class OutboxDb {
         | undefined;
       if (!existing) {
         await idbRequestToPromise(meta.put(initialized));
+        saved = initialized;
+      } else if (evicted && !existing.storage_evicted) {
+        saved = { ...existing, storage_evicted: true };
+        await idbRequestToPromise(meta.put(saved));
+      } else {
+        saved = existing;
       }
     });
-    this.knownInitializedAt = initialized.initialized_at;
-    return initialized;
+    this.knownInitializedAt = saved.initialized_at;
+    return saved;
+  }
+
+  private async persistStorageEvictedFlag(current: OutboxMetaRecord): Promise<OutboxMetaRecord> {
+    const updated: OutboxMetaRecord = { ...current, storage_evicted: true };
+    try {
+      await this.runTransaction([OUTBOX_STORE_META], "readwrite", async ({ meta }) => {
+        if (!meta) return;
+        const existing = (await idbRequestToPromise(meta.get(OUTBOX_META_KEY))) as
+          | OutboxMetaRecord
+          | undefined;
+        await idbRequestToPromise(meta.put({ ...(existing ?? current), storage_evicted: true }));
+      });
+    } catch {
+      // 書き込み失敗時もメモリ上の storage_evicted 状態は維持する
+    }
+    return updated;
   }
 
   /**

@@ -1,5 +1,5 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
-import { idbRequestToPromise, type OutboxDb, OutboxDbError } from "./db";
+import { appendDeletionTombstones, idbRequestToPromise, type OutboxDb, OutboxDbError } from "./db";
 import {
   type CancelResult,
   createInitialMetaRecord,
@@ -23,7 +23,11 @@ export interface OutboxRecorderOptions {
   readonly now?: () => number;
   readonly getRandomBytes?: (length: number) => Uint8Array;
   readonly requestPersistentStorage?: () => Promise<boolean>;
-  readonly onCommitted?: (reason: OutboxBroadcastMessage["reason"], conversationId: string) => void;
+  readonly onCommitted?: (
+    reason: OutboxBroadcastMessage["reason"],
+    conversationId: string,
+    messageId?: string,
+  ) => void;
 }
 
 function defaultRandomBytes(length: number): Uint8Array {
@@ -47,6 +51,20 @@ async function defaultRequestPersistentStorage(): Promise<boolean> {
     return navigator.storage.persist();
   }
   return false;
+}
+
+function isValidMessageInput(input: OutboxReplaceInput): boolean {
+  if (!input.content_md || input.content_md.trim().length === 0) {
+    return false;
+  }
+  if (!Array.isArray(input.recipients) || input.recipients.length !== 1) {
+    return false;
+  }
+  const memberId = input.recipients[0]?.member_id;
+  if (!memberId || memberId.trim().length === 0) {
+    return false;
+  }
+  return true;
 }
 
 function buildFixedRequestPayload(
@@ -91,6 +109,7 @@ export class OutboxRecorder {
   private readonly onCommitted?: (
     reason: OutboxBroadcastMessage["reason"],
     conversationId: string,
+    messageId?: string,
   ) => void;
   private persistRequested = false;
 
@@ -134,10 +153,7 @@ export class OutboxRecorder {
     if (
       !draft.conversation_id ||
       draft.conversation_id.trim().length === 0 ||
-      !draft.content_md ||
-      draft.content_md.trim().length === 0 ||
-      draft.recipients.length !== 1 ||
-      !draft.recipients[0]?.member_id
+      !isValidMessageInput(draft)
     ) {
       return {
         ok: false,
@@ -244,6 +260,15 @@ export class OutboxRecorder {
       };
     }
 
+    // L-01: 元の行に触れる前に enqueue() と同等の入力検証を行う
+    if (!isValidMessageInput(input)) {
+      return {
+        ok: false,
+        error: "invalid_input",
+        message: "送信内容または宛先が不正です",
+      };
+    }
+
     const newMessageId = this.generateId();
     const nowMs = this.now();
     const request = buildFixedRequestPayload(newMessageId, input);
@@ -343,12 +368,13 @@ export class OutboxRecorder {
 
     try {
       let deletedConversationId: string | null = null;
+      const nowMs = this.now();
       const outcome = await this.db.runTransaction(
-        [OUTBOX_STORE_ENTRIES],
+        [OUTBOX_STORE_ENTRIES, OUTBOX_STORE_META],
         "readwrite",
-        async ({ outbox }): Promise<CancelResult> => {
-          if (!outbox) {
-            throw new OutboxDbError("write_error", "Missing outbox store");
+        async ({ outbox, meta }): Promise<CancelResult> => {
+          if (!outbox || !meta) {
+            throw new OutboxDbError("write_error", "Missing object stores");
           }
           const existing = (await idbRequestToPromise(outbox.get(messageId))) as
             | OutboxEntry
@@ -396,12 +422,17 @@ export class OutboxRecorder {
           // 試行開始前の queued または failed_permanent
           deletedConversationId = existing.conversation_id;
           await idbRequestToPromise(outbox.delete(existing.message_id));
+          await appendDeletionTombstones(
+            meta,
+            [{ message_id: existing.message_id, reason: "cancelled", deleted_at: nowMs }],
+            nowMs,
+          );
           return { ok: true, message_id: existing.message_id };
         },
       );
 
       if (outcome.ok && deletedConversationId !== null) {
-        this.onCommitted?.("cancelled", deletedConversationId);
+        this.onCommitted?.("cancelled", deletedConversationId, outcome.message_id);
       }
       return outcome;
     } catch (err) {

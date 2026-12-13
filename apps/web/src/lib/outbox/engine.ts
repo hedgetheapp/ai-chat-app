@@ -1,4 +1,4 @@
-import { idbRequestToPromise, OutboxDb, OutboxDbError } from "./db";
+import { appendDeletionTombstones, idbRequestToPromise, OutboxDb, OutboxDbError } from "./db";
 import { OutboxDisplayModel } from "./display";
 import { createWebLockManager, type OutboxLockManager } from "./locks";
 import { OutboxRecorder } from "./recorder";
@@ -162,6 +162,7 @@ export class OutboxEngine {
   private readonly now: () => number;
   private readonly pollIntervalMs: number;
   private readonly visibilitySource?: VisibilitySource;
+  private readonly onlineSource?: OnlineSource;
 
   private started = false;
   private stopped = false;
@@ -173,6 +174,7 @@ export class OutboxEngine {
   private displayPollTimer: ReturnType<typeof setInterval> | null = null;
   private unsubChannel: (() => void) | null = null;
   private unsubVisibility: (() => void) | null = null;
+  private unsubOnline: (() => void) | null = null;
   private refreshChain: Promise<void> = Promise.resolve();
 
   constructor(options: OutboxEngineOptions) {
@@ -183,6 +185,7 @@ export class OutboxEngine {
     this.lockManager = options.lockManager ?? createWebLockManager();
     this.lockStatus = this.lockManager.isAvailable ? "available" : "unavailable";
     this.visibilitySource = options.visibilitySource;
+    this.onlineSource = options.onlineSource;
     this.channel =
       options.broadcastChannel !== undefined
         ? options.broadcastChannel
@@ -229,9 +232,12 @@ export class OutboxEngine {
       now: this.now,
       getRandomBytes: options.getRandomBytes,
       requestPersistentStorage: options.requestPersistentStorage,
-      onCommitted: (reason, conversationId) => {
-        this.broadcastChange(reason, conversationId);
-        void this.refreshSnapshot({ wasExplicitCancel: reason === "cancelled" });
+      onCommitted: (reason, conversationId, messageId) => {
+        if (reason === "cancelled" && messageId) {
+          this.display.markExplicitlyCancelled(messageId);
+        }
+        this.broadcastChange(reason, conversationId, messageId);
+        void this.refreshSnapshot();
         this.sender.wake();
       },
     });
@@ -262,8 +268,8 @@ export class OutboxEngine {
         this.broadcastChange(reason, conversationId);
         void this.refreshSnapshot();
       },
-      onReconcileAcked: async (ackedEntries) => {
-        await this.reconcileAckedEntries(ackedEntries);
+      onReconcileAcked: async (ackedEntries, signal) => {
+        await this.reconcileAckedEntries(ackedEntries, signal);
       },
     });
   }
@@ -276,6 +282,13 @@ export class OutboxEngine {
     );
   }
 
+  /**
+   * 閲覧専用（Web Locks 不可・スキーマ旧版・IDB 不可）の共通更新ガード（I-07）。
+   */
+  private canMutate(): boolean {
+    return !this.isReadOnly() && !this.db.isOutdated();
+  }
+
   async start(): Promise<void> {
     if (this.started || this.stopped) return;
     this.started = true;
@@ -283,7 +296,10 @@ export class OutboxEngine {
     if (this.channel) {
       this.unsubChannel = this.channel.addMessageListener((msg) => {
         if (msg.sender_tab_id === this.tabId) return;
-        void this.refreshSnapshot({ wasExplicitCancel: msg.reason === "cancelled" });
+        if (msg.reason === "cancelled" && msg.message_id) {
+          this.display.markExplicitlyCancelled(msg.message_id);
+        }
+        void this.refreshSnapshot();
         this.sender.wake();
       });
     }
@@ -302,6 +318,18 @@ export class OutboxEngine {
       };
       document.addEventListener("visibilitychange", onVis);
       this.unsubVisibility = () => document.removeEventListener("visibilitychange", onVis);
+    }
+
+    if (this.onlineSource) {
+      this.unsubOnline = this.onlineSource.addOnlineListener(() => {
+        void this.refreshSnapshot();
+      });
+    } else if (typeof window !== "undefined") {
+      const onOnline = () => {
+        void this.refreshSnapshot();
+      };
+      window.addEventListener("online", onOnline);
+      this.unsubOnline = () => window.removeEventListener("online", onOnline);
     }
 
     await this.refreshSnapshot();
@@ -327,6 +355,8 @@ export class OutboxEngine {
     this.unsubChannel = null;
     this.unsubVisibility?.();
     this.unsubVisibility = null;
+    this.unsubOnline?.();
+    this.unsubOnline = null;
     this.sender.stop();
     this.channel?.close();
     this.db.close();
@@ -368,7 +398,7 @@ export class OutboxEngine {
   }
 
   async cancel(messageId: string): Promise<CancelResult> {
-    this.display.markExplicitlyCancelled(messageId);
+    // 取り消し済みの印は recorder.cancel() のトランザクション成功後（onCommitted）にだけ付ける（I-03）
     return this.recorder.cancel(messageId);
   }
 
@@ -378,7 +408,7 @@ export class OutboxEngine {
    * 長期障害一時停止や 429 停止期限は越えない（仕上げ §1 停止合成規則）。
    */
   async notifyReloginSuccess(): Promise<boolean> {
-    if (this.db.isOutdated()) return false;
+    if (!this.canMutate()) return false;
     try {
       await this.db.runTransaction(
         [OUTBOX_STORE_ENTRIES, OUTBOX_STORE_META],
@@ -430,7 +460,7 @@ export class OutboxEngine {
    * 未達エントリは IDB に保持したまま送信だけを止める。
    */
   async notifyLogout(): Promise<boolean> {
-    if (this.db.isOutdated()) return false;
+    if (!this.canMutate()) return false;
     try {
       await this.db.runTransaction([OUTBOX_STORE_META], "readwrite", async ({ meta }) => {
         if (!meta) throw new OutboxDbError("write_error", "Missing meta store");
@@ -455,7 +485,7 @@ export class OutboxEngine {
    * 停止と失敗継続記録を解除する（認証停止や 429 期限は越えない）。
    */
   async resumeProlongedFailure(): Promise<boolean> {
-    if (this.db.isOutdated()) return false;
+    if (!this.canMutate()) return false;
     try {
       await this.db.runTransaction(
         [OUTBOX_STORE_ENTRIES, OUTBOX_STORE_META],
@@ -544,8 +574,11 @@ export class OutboxEngine {
    * - 一覧を取り直しても見つからない場合は照合未完了（reconcile_failed = true）として保持する
    * - ACK 未記録の行は削除しない
    */
-  async reconcileAckedEntries(ackedEntries: readonly OutboxEntry[]): Promise<void> {
-    if (!this.syncClient || this.db.isOutdated()) return;
+  async reconcileAckedEntries(
+    ackedEntries: readonly OutboxEntry[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.syncClient || !this.canMutate() || signal?.aborted || this.stopped) return;
 
     const byConversation = new Map<string, OutboxEntry[]>();
     for (const entry of ackedEntries) {
@@ -559,6 +592,8 @@ export class OutboxEngine {
     }
 
     for (const [conversationId, entries] of byConversation.entries()) {
+      if (signal?.aborted || this.stopped || !this.canMutate()) return;
+
       const toDelete: string[] = [];
       const toMarkFailed: string[] = [];
 
@@ -569,10 +604,13 @@ export class OutboxEngine {
       );
       let syncSucceeded = true;
       if (missingBeforeSync.length > 0) {
-        syncSucceeded = await this.display.syncConversation(conversationId);
+        syncSucceeded = await this.display.syncConversation(
+          conversationId,
+          signal ? { signal } : undefined,
+        );
       }
 
-      if (!syncSucceeded) {
+      if (!syncSucceeded || signal?.aborted || this.stopped || !this.canMutate()) {
         continue;
       }
 
@@ -582,13 +620,20 @@ export class OutboxEngine {
           !this.display.hasConfirmedMatch(conversationId, e.message_id, e.save_ack?.server_seq),
       );
       if (missingAfterDiff.length > 0) {
-        const fullSyncOk = await this.display.syncConversation(conversationId, { fromSeq: 0 });
-        if (!fullSyncOk) {
+        const fullSyncOk = await this.display.syncConversation(
+          conversationId,
+          signal ? { fromSeq: 0, signal } : { fromSeq: 0 },
+        );
+        if (!fullSyncOk || signal?.aborted || this.stopped || !this.canMutate()) {
           continue;
         }
-        // 個別取得 API があれば念のため確認
+        // 個別取得 API があれば念のため確認（I-05：個別取得では会話カーソルを進めない）
         if (this.syncClient.fetchMessageById) {
           for (const entry of missingAfterDiff) {
+            if (signal?.aborted || this.stopped || !this.canMutate()) {
+              syncSucceeded = false;
+              break;
+            }
             if (
               !this.display.hasConfirmedMatch(
                 conversationId,
@@ -600,9 +645,10 @@ export class OutboxEngine {
                 const found = await this.syncClient.fetchMessageById(
                   conversationId,
                   entry.message_id,
+                  signal ? { signal } : undefined,
                 );
                 if (found) {
-                  this.display.applyConfirmedMessages(conversationId, [found]);
+                  this.display.addConfirmedMessagesWithoutCursor(conversationId, [found]);
                 }
               } catch {
                 // 取得失敗時は照合未完了扱いへ進めない
@@ -613,7 +659,7 @@ export class OutboxEngine {
         }
       }
 
-      if (!syncSucceeded) {
+      if (!syncSucceeded || signal?.aborted || this.stopped || !this.canMutate()) {
         continue;
       }
 
@@ -634,26 +680,44 @@ export class OutboxEngine {
       if (toDelete.length === 0 && toMarkFailed.length === 0) continue;
 
       try {
-        await this.db.runTransaction([OUTBOX_STORE_ENTRIES], "readwrite", async ({ outbox }) => {
-          if (!outbox) return;
-          for (const id of toDelete) {
-            const latest = (await idbRequestToPromise(outbox.get(id))) as OutboxEntry | undefined;
-            if (latest && latest.state === "acked" && latest.save_ack !== null) {
-              await idbRequestToPromise(outbox.delete(id));
+        const nowMs = this.now();
+        await this.db.runTransaction(
+          [OUTBOX_STORE_ENTRIES, OUTBOX_STORE_META],
+          "readwrite",
+          async ({ outbox, meta }) => {
+            if (!outbox || !meta) return;
+            const deletedIds: string[] = [];
+            for (const id of toDelete) {
+              const latest = (await idbRequestToPromise(outbox.get(id))) as OutboxEntry | undefined;
+              if (latest && latest.state === "acked" && latest.save_ack !== null) {
+                await idbRequestToPromise(outbox.delete(id));
+                deletedIds.push(id);
+              }
             }
-          }
-          for (const id of toMarkFailed) {
-            const latest = (await idbRequestToPromise(outbox.get(id))) as OutboxEntry | undefined;
-            if (
-              latest &&
-              latest.state === "acked" &&
-              latest.save_ack !== null &&
-              !latest.reconcile_failed
-            ) {
-              await idbRequestToPromise(outbox.put({ ...latest, reconcile_failed: true }));
+            if (deletedIds.length > 0) {
+              await appendDeletionTombstones(
+                meta,
+                deletedIds.map((id) => ({
+                  message_id: id,
+                  reason: "acked_reconciled" as const,
+                  deleted_at: nowMs,
+                })),
+                nowMs,
+              );
             }
-          }
-        });
+            for (const id of toMarkFailed) {
+              const latest = (await idbRequestToPromise(outbox.get(id))) as OutboxEntry | undefined;
+              if (
+                latest &&
+                latest.state === "acked" &&
+                latest.save_ack !== null &&
+                !latest.reconcile_failed
+              ) {
+                await idbRequestToPromise(outbox.put({ ...latest, reconcile_failed: true }));
+              }
+            }
+          },
+        );
         this.broadcastChange("reconciled", conversationId);
         await this.refreshSnapshot();
       } catch {
@@ -662,8 +726,7 @@ export class OutboxEngine {
     }
   }
 
-  refreshSnapshot(options?: { readonly wasExplicitCancel?: boolean }): Promise<void> {
-    const seq = ++this.snapshotSeq;
+  refreshSnapshot(): Promise<void> {
     const run = async () => {
       if (this.db.isOutdated()) {
         this.storageStatus = "version_outdated";
@@ -671,11 +734,14 @@ export class OutboxEngine {
         return;
       }
       try {
-        const { entries, meta } = await this.db.readAll();
+        const { entries, meta, deletionTombstones } = await this.db.readAll();
         this.storageStatus = this.db.getStatus();
+        // 読み取り完了後に番号を採番し、最新の状態通知と組み合わせて適用する（I-06）
+        const seq = ++this.snapshotSeq;
         const snapshot: OutboxSnapshot = {
           entries,
           meta,
+          deletionTombstones,
           storageStatus: this.storageStatus,
           lockStatus: this.lockStatus,
           isLeader: this.isLeader,
@@ -684,16 +750,18 @@ export class OutboxEngine {
           snapshotSeq: seq,
           updatedAt: this.now(),
         };
-        const convsToSync = this.display.applySnapshot(snapshot, options);
+        const convsToSync = this.display.applySnapshot(snapshot);
         for (const convId of convsToSync) {
           void this.display.syncConversation(convId);
         }
       } catch (err) {
         this.storageStatus =
           err instanceof OutboxDbError ? err.status : this.db.getStatus() || "read_error";
+        const seq = ++this.snapshotSeq;
         const snapshot: OutboxSnapshot = {
           entries: [],
           meta: null,
+          deletionTombstones: [],
           storageStatus: this.storageStatus,
           lockStatus: this.lockStatus,
           isLeader: this.isLeader,
@@ -702,7 +770,7 @@ export class OutboxEngine {
           snapshotSeq: seq,
           updatedAt: this.now(),
         };
-        this.display.applySnapshot(snapshot, options);
+        this.display.applySnapshot(snapshot);
       }
     };
     this.refreshChain = this.refreshChain.then(run, run);
@@ -726,14 +794,19 @@ export class OutboxEngine {
     this.display.applySnapshot(next);
   }
 
-  private broadcastChange(reason: OutboxBroadcastMessage["reason"], conversationId?: string): void {
+  private broadcastChange(
+    reason: OutboxBroadcastMessage["reason"],
+    conversationId?: string,
+    messageId?: string,
+  ): void {
     if (!this.channel) return;
-    // 本文・認証情報を含めない（B3 §4）
+    // 本文・認証情報を含めない（B3 §4・I-03）
     const message: OutboxBroadcastMessage = {
       type: "outbox_changed",
       reason,
       sender_tab_id: this.tabId,
       ...(conversationId !== undefined ? { conversation_id: conversationId } : {}),
+      ...(messageId !== undefined ? { message_id: messageId } : {}),
       timestamp: this.now(),
     };
     try {
@@ -789,17 +862,39 @@ export function createFetchOutboxTransport(options?: {
 export function createFetchOutboxSyncClient(options?: {
   readonly baseUrl?: string;
   readonly fetchFn?: typeof fetch;
+  readonly httpTimeoutMs?: number;
 }): OutboxSyncClient {
   const baseUrl = options?.baseUrl ?? "";
   const fetchFn = options?.fetchFn ?? fetch;
+  const httpTimeoutMs = options?.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
 
-  return {
-    async fetchMessagesAfter(conversationId, afterSeq) {
-      const url = `${baseUrl}/api/v1/conversations/${encodeURIComponent(conversationId)}/sync?after_seq=${encodeURIComponent(String(afterSeq))}`;
-      const res = await fetchFn(url, {
+  async function fetchWithTimeout(url: string, externalSignal?: AbortSignal): Promise<Response> {
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => controller.abort(), httpTimeoutMs);
+    try {
+      return await fetchFn(url, {
         method: "GET",
         credentials: "same-origin",
+        signal: controller.signal,
       });
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  return {
+    async fetchMessagesAfter(conversationId, afterSeq, reqOptions) {
+      const url = `${baseUrl}/api/v1/conversations/${encodeURIComponent(conversationId)}/sync?after_seq=${encodeURIComponent(String(afterSeq))}`;
+      const res = await fetchWithTimeout(url, reqOptions?.signal);
       if (!res.ok) {
         throw new Error(`Sync failed with status ${res.status}`);
       }
@@ -812,12 +907,9 @@ export function createFetchOutboxSyncClient(options?: {
         messages: ConfirmedMessage[];
       };
     },
-    async fetchMessageById(conversationId, messageId) {
+    async fetchMessageById(conversationId, messageId, reqOptions) {
       const url = `${baseUrl}/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`;
-      const res = await fetchFn(url, {
-        method: "GET",
-        credentials: "same-origin",
-      });
+      const res = await fetchWithTimeout(url, reqOptions?.signal);
       if (res.status === 404) {
         return null;
       }

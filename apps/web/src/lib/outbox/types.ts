@@ -3,6 +3,7 @@ export const OUTBOX_DB_VERSION = 1;
 export const OUTBOX_STORE_ENTRIES = "outbox";
 export const OUTBOX_STORE_META = "meta";
 export const OUTBOX_META_KEY = "state";
+export const OUTBOX_TOMBSTONES_KEY = "tombstones";
 export const OUTBOX_LOCK_NAME = "ai_chat_app_outbox_sender";
 export const OUTBOX_CHANNEL_NAME = "ai_chat_app_outbox_events";
 
@@ -11,6 +12,21 @@ export const DEFAULT_IDB_POLL_INTERVAL_MS = 5_000;
 export const DEFAULT_PROLONGED_FAILURE_THRESHOLD_MS = 10 * 60 * 1000;
 export const DEFAULT_BACKOFF_BASE_MS = 1_000;
 export const DEFAULT_BACKOFF_MAX_MS = 30_000;
+export const DEFAULT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_TOMBSTONE_MAX_ENTRIES = 200;
+
+export type OutboxDeletionReason = "cancelled" | "acked_reconciled";
+
+export interface OutboxDeletionTombstone {
+  readonly message_id: string;
+  readonly reason: OutboxDeletionReason;
+  readonly deleted_at: number;
+}
+
+export interface OutboxTombstonesRecord {
+  readonly key: typeof OUTBOX_TOMBSTONES_KEY;
+  readonly entries: readonly OutboxDeletionTombstone[];
+}
 
 export type OutboxEntryState = "queued" | "sending" | "paused_auth" | "failed_permanent" | "acked";
 
@@ -100,6 +116,7 @@ export interface OutboxMetaRecord {
   readonly prolonged_failure_entry_id: string | null;
   readonly schema_version: number;
   readonly initialized_at: number;
+  readonly storage_evicted?: boolean;
 }
 
 export type OutboxStorageStatus =
@@ -118,6 +135,7 @@ export type OutboxLockStatus = "available" | "unavailable";
 export interface OutboxSnapshot {
   readonly entries: readonly OutboxEntry[];
   readonly meta: OutboxMetaRecord | null;
+  readonly deletionTombstones?: readonly OutboxDeletionTombstone[];
   readonly storageStatus: OutboxStorageStatus;
   readonly lockStatus: OutboxLockStatus;
   readonly isLeader: boolean;
@@ -145,6 +163,7 @@ export interface OutboxBroadcastMessage {
     | "meta_changed";
   readonly sender_tab_id: string;
   readonly conversation_id?: string;
+  readonly message_id?: string;
   readonly timestamp: number;
 }
 
@@ -190,9 +209,21 @@ export interface ConfirmedDiffResult {
   readonly messages: readonly ConfirmedMessage[];
 }
 
+export interface OutboxSyncRequestOptions {
+  readonly signal?: AbortSignal;
+}
+
 export interface OutboxSyncClient {
-  fetchMessagesAfter(conversationId: string, afterSeq: number): Promise<ConfirmedDiffResult>;
-  fetchMessageById?(conversationId: string, messageId: string): Promise<ConfirmedMessage | null>;
+  fetchMessagesAfter(
+    conversationId: string,
+    afterSeq: number,
+    options?: OutboxSyncRequestOptions,
+  ): Promise<ConfirmedDiffResult>;
+  fetchMessageById?(
+    conversationId: string,
+    messageId: string,
+    options?: OutboxSyncRequestOptions,
+  ): Promise<ConfirmedMessage | null>;
 }
 
 export type DisplayRowCategory = "normal" | "partial_cancelled" | "system_status_notice";
@@ -239,6 +270,7 @@ export type ReplaceResult =
         | "not_found"
         | "not_failed_permanent"
         | "lock_unavailable"
+        | "invalid_input"
         | OutboxStorageStatus;
       readonly message: string;
     };
@@ -296,6 +328,7 @@ export function createInitialMetaRecord(
     prolonged_failure_entry_id: null,
     schema_version: version,
     initialized_at: now,
+    storage_evicted: false,
   };
 }
 

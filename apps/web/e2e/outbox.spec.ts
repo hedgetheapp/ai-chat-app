@@ -376,4 +376,151 @@ test.describe("OutboxEngine E2E in real Chromium (Web Locks, multi-tab, browser 
       rmSync(userDataDir, { recursive: true, force: true });
     }
   });
+
+  test("does not block other conversations or real Web Locks handover while ACK reconciliation GET is pending (I-01, I-02)", async ({
+    context,
+  }) => {
+    const api = createMockApiRouter();
+    await api.install(context);
+
+    // conv-slow-sync の sync GET だけを保留するルートを上書き登録
+    let releaseSlowSync: (() => void) | null = null;
+    let slowSyncStarted = false;
+    await context.route("**/api/v1/conversations/conv-slow-sync/sync*", async (route) => {
+      slowSyncStarted = true;
+      await new Promise<void>((resolve) => {
+        releaseSlowSync = resolve;
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          conversation_id: "conv-slow-sync",
+          boundary_seq: 1,
+          applied_last_seq: 1,
+          has_more: false,
+          reset_required: false,
+          messages: api.messagesByConv.get("conv-slow-sync") ?? [],
+        }),
+      });
+    });
+
+    const dbName = `e2e_i01_handover_${Date.now()}`;
+    const lockName = `e2e_i01_lock_${Date.now()}`;
+
+    const page1 = await context.newPage();
+    const page2 = await context.newPage();
+    await page1.goto(BASE_URL);
+    await page2.goto(BASE_URL);
+
+    // page1 はテストから可視状態を切り替えられる visibilitySource を注入して起動
+    await page1.evaluate(
+      async ({ dbName: name, lockName: lock }) => {
+        const mod = await import("/src/lib/outbox/index.ts");
+        let visState: DocumentVisibilityState = "visible";
+        const listeners = new Set<() => void>();
+        const engine = new mod.OutboxEngine({
+          dbName: name,
+          lockName: lock,
+          channelName: `${name}_ch`,
+          transport: mod.createFetchOutboxTransport(),
+          syncClient: mod.createFetchOutboxSyncClient({ httpTimeoutMs: 15_000 }),
+          pollIntervalMs: 100,
+          backoffBaseMs: 100,
+          visibilitySource: {
+            get visibilityState() {
+              return visState;
+            },
+            addVisibilityListener(cb) {
+              listeners.add(cb);
+              return () => listeners.delete(cb);
+            },
+          },
+        });
+        await engine.start();
+        (window as unknown as Record<string, unknown>).__outboxEngine = engine;
+        (window as unknown as Record<string, unknown>).__setVis = (
+          next: DocumentVisibilityState,
+        ) => {
+          visState = next;
+          for (const cb of listeners) cb();
+        };
+      },
+      { dbName, lockName },
+    );
+
+    await expect
+      .poll(async () =>
+        page1.evaluate(() => {
+          const eng = (
+            window as unknown as Record<string, { getSnapshot: () => { isLeader: boolean } }>
+          ).__outboxEngine!;
+          return eng.getSnapshot().isLeader;
+        }),
+      )
+      .toBe(true);
+
+    await startBrowserOutboxEngine(page2, dbName, lockName);
+
+    // 1. conv-slow-sync を送信 → POST ACK 後、sync GET が保留中になる
+    await page1.evaluate(async () => {
+      const eng = (
+        window as unknown as Record<string, { enqueue: (d: unknown) => Promise<{ ok: boolean }> }>
+      ).__outboxEngine!;
+      await eng.enqueue({
+        conversation_id: "conv-slow-sync",
+        content_md: "slow sync msg",
+        recipients: [{ member_id: "m-1" }],
+      });
+    });
+    await expect.poll(() => slowSyncStarted).toBe(true);
+
+    // 2. sync GET 保留中でも別会話 conv-fast が送信完了する（I-01）
+    await page1.evaluate(async () => {
+      const eng = (
+        window as unknown as Record<string, { enqueue: (d: unknown) => Promise<{ ok: boolean }> }>
+      ).__outboxEngine!;
+      await eng.enqueue({
+        conversation_id: "conv-fast",
+        content_md: "fast other conv",
+        recipients: [{ member_id: "m-1" }],
+      });
+    });
+    await expect
+      .poll(() => api.messagesByConv.get("conv-fast")?.map((m) => m.content_md))
+      .toEqual(["fast other conv"]);
+
+    // 3. sync GET 保留中のまま page1 を非表示にすると、実 Web Locks を解放して page2 がリーダーになる（I-01・I-02）
+    await page1.evaluate(() => {
+      const setVis = (window as unknown as Record<string, (s: DocumentVisibilityState) => void>)
+        .__setVis!;
+      setVis("hidden");
+    });
+
+    await expect
+      .poll(async () => {
+        const [l1, l2] = await Promise.all([
+          page1.evaluate(() => {
+            const eng = (
+              window as unknown as Record<string, { getSnapshot: () => { isLeader: boolean } }>
+            ).__outboxEngine!;
+            return eng.getSnapshot().isLeader;
+          }),
+          page2.evaluate(() => {
+            const eng = (
+              window as unknown as Record<string, { getSnapshot: () => { isLeader: boolean } }>
+            ).__outboxEngine!;
+            return eng.getSnapshot().isLeader;
+          }),
+        ]);
+        return !l1 && l2;
+      })
+      .toBe(true);
+
+    if (releaseSlowSync) {
+      (releaseSlowSync as () => void)();
+    }
+    await page1.close();
+    await page2.close();
+  });
 });

@@ -22,11 +22,27 @@ import {
   type OutboxTransport,
 } from "./types";
 
+// RFC 9110 §5.6.7 HTTP-date の 3 形式（IMF-fixdate / obsolete RFC 850 / asctime）
+const HTTP_DATE_IMF_FIXDATE_RE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+const HTTP_DATE_RFC850_RE =
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+const HTTP_DATE_ASCTIME_RE =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+
+function isHttpDateFormat(value: string): boolean {
+  return (
+    HTTP_DATE_IMF_FIXDATE_RE.test(value) ||
+    HTTP_DATE_RFC850_RE.test(value) ||
+    HTTP_DATE_ASCTIME_RE.test(value)
+  );
+}
+
 /**
- * Retry-After ヘッダを解釈して解除時刻（Unix ms）を返す（B3 §6.1）。
+ * Retry-After ヘッダを解釈して解除時刻（Unix ms）を返す（B3 §6.1・L-03）。
  * - 非負の整数秒 → nowMs + seconds * 1000
- * - 有効な HTTP 日付 → 未来ならその時刻、過去なら nowMs（経過済み）
- * - 欠落・不正値 → null（呼び出し側は通常バックオフのみ適用）
+ * - 有効な HTTP-date（IMF-fixdate 等）→ 未来ならその時刻、過去なら nowMs（経過済み）
+ * - 欠落・不正値（ISO 日付文字列等を含む）→ null（呼び出し側は通常バックオフのみ適用）
  */
 export function parseRetryAfter(
   rawHeader: string | null | undefined,
@@ -42,12 +58,14 @@ export function parseRetryAfter(
     return nowMs + seconds * 1000;
   }
 
-  // 負数や小数などの純粋数値文字列は HTTP 日付として誤解釈させない
-  if (/^[+-]?\d+(\.\d+)?$/.test(trimmed)) {
+  // HTTP-date 形式に限定して受理する（L-03）
+  if (!isHttpDateFormat(trimmed)) {
     return null;
   }
 
-  const parsedMs = Date.parse(trimmed);
+  // asctime() 形式はタイムゾーン省略時に GMT として解釈する（RFC 9110 §5.6.7）
+  const dateInput = HTTP_DATE_ASCTIME_RE.test(trimmed) ? `${trimmed} GMT` : trimmed;
+  const parsedMs = Date.parse(dateInput);
   if (!Number.isFinite(parsedMs)) {
     return null;
   }
@@ -250,6 +268,8 @@ export function selectNextSendableEntry(
 interface PendingPostSendCommit {
   readonly messageId: string;
   readonly conversationId: string;
+  readonly attemptCount: number;
+  readonly lastAttemptAt: number | null;
   readonly attemptAuthGeneration: number;
   readonly classified: ClassifiedResponse;
   readonly observedAt: number;
@@ -283,7 +303,10 @@ export interface OutboxSenderOptions {
     reason: OutboxBroadcastMessage["reason"],
     conversationId?: string,
   ) => void;
-  readonly onReconcileAcked?: (ackedEntries: readonly OutboxEntry[]) => Promise<void>;
+  readonly onReconcileAcked?: (
+    ackedEntries: readonly OutboxEntry[],
+    signal: AbortSignal,
+  ) => Promise<void>;
 }
 
 function createDefaultVisibilitySource(): VisibilitySource {
@@ -334,7 +357,10 @@ export class OutboxSender {
     reason: OutboxBroadcastMessage["reason"],
     conversationId?: string,
   ) => void;
-  private readonly onReconcileAcked?: (ackedEntries: readonly OutboxEntry[]) => Promise<void>;
+  private readonly onReconcileAcked?: (
+    ackedEntries: readonly OutboxEntry[],
+    signal: AbortSignal,
+  ) => Promise<void>;
 
   private started = false;
   private stopped = false;
@@ -344,6 +370,8 @@ export class OutboxSender {
   private releaseAfterSend = false;
   private lockAbortController: AbortController | null = null;
   private activeSendAbortController: AbortController | null = null;
+  private reconcileInFlight = false;
+  private reconcileAbortController: AbortController | null = null;
   private wakeResolvers: Array<() => void> = [];
   private pendingCommit: PendingPostSendCommit | null = null;
   private unsubVisibility: (() => void) | null = null;
@@ -406,6 +434,7 @@ export class OutboxSender {
     this.unsubOnline = null;
     this.activeSendAbortController?.abort();
     this.activeSendAbortController = null;
+    this.abortReconcile();
     this.lockAbortController?.abort();
     this.lockAbortController = null;
     this.wake();
@@ -430,6 +459,45 @@ export class OutboxSender {
     return this.visibilitySource.visibilityState === "hidden";
   }
 
+  private shouldYieldLeadership(releaseSignal: AbortSignal): boolean {
+    return (
+      this.stopped ||
+      releaseSignal.aborted ||
+      this.db.isOutdated() ||
+      this.releaseAfterSend ||
+      this.isHidden()
+    );
+  }
+
+  private abortReconcile(): void {
+    this.reconcileAbortController?.abort();
+    this.reconcileAbortController = null;
+  }
+
+  private triggerReconcileAcked(ackedEntries: readonly OutboxEntry[]): void {
+    if (!this.onReconcileAcked || ackedEntries.length === 0 || this.reconcileInFlight) {
+      return;
+    }
+    this.reconcileInFlight = true;
+    const controller = new AbortController();
+    this.reconcileAbortController = controller;
+    const entriesCopy = [...ackedEntries];
+    void Promise.resolve()
+      .then(() => this.onReconcileAcked?.(entriesCopy, controller.signal))
+      .catch(() => {
+        // 照合失敗・中断時は acked 行を保持し、次回再試行する
+      })
+      .finally(() => {
+        if (this.reconcileAbortController === controller) {
+          this.reconcileAbortController = null;
+        }
+        this.reconcileInFlight = false;
+        if (!this.stopped && this.isLeader && !this.isHidden() && !this.releaseAfterSend) {
+          this.wake();
+        }
+      });
+  }
+
   private setLeader(next: boolean): void {
     if (this.isLeader === next) return;
     this.isLeader = next;
@@ -445,6 +513,8 @@ export class OutboxSender {
     if (this.stopped || !this.lockManager.isAvailable) return;
     const isHidden = this.visibilitySource.visibilityState === "hidden";
     if (isHidden) {
+      // 進行中の ACK 照合は非表示化時に中断し、ロック解放を阻害しない（I-01）
+      this.abortReconcile();
       // 送信中でないリーダーはタブ非表示でロックを手放す（B3 §12 本人決定）
       if (this.isLeader) {
         if (!this.inFlightSend) {
@@ -573,18 +643,26 @@ export class OutboxSender {
     releaseSignal.addEventListener("abort", onRelease, { once: true });
 
     try {
-      // リーダー取得直後に IDB を読み直し、残存 sending を受付不明の一時失敗として回復（B3 §4）
-      await this.recoverDanglingSendingEntries();
+      let recoveryCompleted = false;
 
       while (!this.stopped && !releaseSignal.aborted && !this.db.isOutdated()) {
         if (this.releaseAfterSend || this.isHidden()) {
           break;
         }
 
-        // 送信後の IDB 記録失敗が残っている場合、再 POST より記録の再試行を優先（B3 §6.2）
+        // 送信後の IDB 記録失敗が残っている場合、残存 sending 回復や再 POST より先に記録（または stale 破棄）を試みる（B-01 / B3 §6.2）
         if (this.pendingCommit) {
           const committed = await this.flushPendingCommit();
           if (!committed) {
+            await this.waitUntilWakeOrTimeout(this.pollIntervalMs, releaseSignal);
+            continue;
+          }
+        }
+
+        // リーダー取得直後の残存 sending 回復が成功するまで通常送信へ進まない（B-02 / B3 §4）
+        if (!recoveryCompleted) {
+          recoveryCompleted = await this.recoverDanglingSendingEntries();
+          if (!recoveryCompleted) {
             await this.waitUntilWakeOrTimeout(this.pollIntervalMs, releaseSignal);
             continue;
           }
@@ -599,19 +677,16 @@ export class OutboxSender {
           continue;
         }
 
-        // acked エントリの確定一覧照合（B3 §8）
+        // acked エントリの確定一覧照合は送信ループから切り離して並行起動する（I-01 / B3 §8）
         const ackedEntries = snapshot.entries.filter(
           (e) => e.state === "acked" && e.save_ack !== null && !e.reconcile_failed,
         );
         if (ackedEntries.length > 0 && this.onReconcileAcked) {
-          try {
-            await this.onReconcileAcked(ackedEntries);
-          } catch {
-            // 照合失敗時は保持し、次回再試行する
-          }
+          this.triggerReconcileAcked(ackedEntries);
         }
 
-        if (this.stopped || releaseSignal.aborted || this.db.isOutdated()) {
+        // スナップショット取得・照合起動後に停止・非表示・ロック解放要求を再確認（I-02 (a)）
+        if (this.shouldYieldLeadership(releaseSignal)) {
           break;
         }
 
@@ -637,6 +712,7 @@ export class OutboxSender {
         await this.processEntry(entry, releaseSignal);
       }
     } finally {
+      this.abortReconcile();
       releaseSignal.removeEventListener("abort", onRelease);
     }
   }
@@ -645,13 +721,15 @@ export class OutboxSender {
    * リーダー引き継ぎ時、残存 sending を受付不明の一時失敗として queued に戻す（B3 §4）。
    * 連続一時失敗回数と next_attempt_at を last_attempt_at から進めてから再送する。
    */
-  private async recoverDanglingSendingEntries(): Promise<void> {
+  private async recoverDanglingSendingEntries(): Promise<boolean> {
     try {
       const recovered = await this.db.runTransaction(
         [OUTBOX_STORE_ENTRIES, OUTBOX_STORE_META],
         "readwrite",
         async ({ outbox, meta }) => {
-          if (!outbox || !meta) return false;
+          if (!outbox || !meta) {
+            throw new OutboxDbError("write_error", "Missing object stores");
+          }
           const entries = (await idbRequestToPromise(outbox.getAll())) as OutboxEntry[];
           const sendingEntries = entries.filter((e) => e.state === "sending");
           if (sendingEntries.length === 0) return false;
@@ -708,16 +786,21 @@ export class OutboxSender {
       if (recovered) {
         this.onCommitted?.("state_changed");
       }
+      return true;
     } catch {
-      // 読み書き失敗時はループ側で再試行する
+      return false;
     }
   }
 
   private async processEntry(candidate: OutboxEntry, releaseSignal: AbortSignal): Promise<void> {
     // 1. 試行開始を IDB にコミット（HTTP 送信直前）。失敗したらリクエストを開始しない（B3 §6.2）
-    let startedEntry: OutboxEntry | null = null;
+    let started: {
+      entry: OutboxEntry;
+      previousAttemptCount: number;
+      previousLastAttemptAt: number | null;
+    } | null = null;
     try {
-      startedEntry = await this.db.runTransaction(
+      started = await this.db.runTransaction(
         [OUTBOX_STORE_ENTRIES, OUTBOX_STORE_META],
         "readwrite",
         async ({ outbox, meta }) => {
@@ -753,7 +836,11 @@ export class OutboxSender {
             attempt_auth_generation: currentMeta.auth_generation,
           };
           await idbRequestToPromise(outbox.put(sending));
-          return sending;
+          return {
+            entry: sending,
+            previousAttemptCount: latest.attempt_count,
+            previousLastAttemptAt: latest.last_attempt_at,
+          };
         },
       );
     } catch {
@@ -762,7 +849,19 @@ export class OutboxSender {
       return;
     }
 
-    if (!startedEntry) {
+    if (!started) {
+      return;
+    }
+    const startedEntry = started.entry;
+
+    // 試行開始コミット後・HTTP 送信開始直前の再確認（I-02 (b)）
+    // 中止時は HTTP 未開始として queued へ回復し、acceptance_unknown・失敗回数・バックオフを進めない
+    if (this.shouldYieldLeadership(releaseSignal)) {
+      await this.revertUnstartedSending(
+        startedEntry,
+        started.previousAttemptCount,
+        started.previousLastAttemptAt,
+      );
       return;
     }
 
@@ -817,6 +916,8 @@ export class OutboxSender {
     const commitPayload: PendingPostSendCommit = {
       messageId: startedEntry.message_id,
       conversationId: startedEntry.conversation_id,
+      attemptCount: startedEntry.attempt_count,
+      lastAttemptAt: startedEntry.last_attempt_at,
       attemptAuthGeneration: startedEntry.attempt_auth_generation ?? 1,
       classified,
       observedAt: this.now(),
@@ -826,6 +927,54 @@ export class OutboxSender {
     if (!committed) {
       // 送信後の IDB 更新失敗：同一リーダーが応答を保持できる間は記録の再試行を優先（B3 §6.2）
       this.setPendingCommit(commitPayload);
+    }
+  }
+
+  /**
+   * 試行開始を IDB に記録した直後、HTTP 送信開始前に停止・非表示・ロック解放要求で中止した場合の回復（I-02 (b)）。
+   * HTTP 未開始なので queued に戻し、acceptance_unknown・連続失敗回数・バックオフは進めない。
+   */
+  private async revertUnstartedSending(
+    startedEntry: OutboxEntry,
+    previousAttemptCount: number,
+    previousLastAttemptAt: number | null,
+  ): Promise<void> {
+    if (this.db.isOutdated()) return;
+    try {
+      const reverted = await this.db.runTransaction(
+        [OUTBOX_STORE_ENTRIES],
+        "readwrite",
+        async ({ outbox }) => {
+          if (!outbox) return false;
+          const current = (await idbRequestToPromise(outbox.get(startedEntry.message_id))) as
+            | OutboxEntry
+            | undefined;
+          if (
+            !current ||
+            current.state !== "sending" ||
+            current.attempt_count !== startedEntry.attempt_count ||
+            current.last_attempt_at !== startedEntry.last_attempt_at
+          ) {
+            return false;
+          }
+          await idbRequestToPromise(
+            outbox.put({
+              ...current,
+              state: "queued",
+              attempt_count: previousAttemptCount,
+              last_attempt_at: previousLastAttemptAt,
+              next_attempt_at: null,
+              attempt_auth_generation: null,
+            }),
+          );
+          return true;
+        },
+      );
+      if (reverted) {
+        this.onCommitted?.("state_changed", startedEntry.conversation_id);
+      }
+    } catch {
+      // IDB 書き込み失敗時は次リーダーの引き継ぎ回復に委ねる
     }
   }
 
@@ -850,7 +999,13 @@ export class OutboxSender {
           const currentEntry = (await idbRequestToPromise(outbox.get(commit.messageId))) as
             | OutboxEntry
             | undefined;
-          if (!currentEntry) {
+          // 試行照合（B-01）：現在の行が sending かつ当該試行と一致する場合だけ適用する
+          if (
+            !currentEntry ||
+            currentEntry.state !== "sending" ||
+            currentEntry.attempt_count !== commit.attemptCount ||
+            currentEntry.last_attempt_at !== commit.lastAttemptAt
+          ) {
             return { updated: false };
           }
           let currentMeta =
