@@ -802,7 +802,6 @@ export function registerTaskOrganizeRoutes(
         if (entry.currentSortOrder !== newSortOrder) {
           updates.push({
             taskId: entry.taskId,
-            expectedRevision: entry.currentRevision,
             newSortOrder,
           });
         }

@@ -80,6 +80,10 @@ export function auditInsertStatementGuarded(
   return buildAuditInsert(db, entry, nowIso, guard);
 }
 
+/**
+ * summarySql.sql はアプリケーション内部で構築した信頼済みの SQL 式に限定する。
+ * リクエスト値等の可変データは必ず binds で渡す。
+ */
 export function auditInsertStatementSqlSummary(
   db: D1Database,
   entry: Omit<AuditEntry, "summary">,

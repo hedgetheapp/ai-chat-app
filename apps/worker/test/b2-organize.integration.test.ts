@@ -1676,8 +1676,8 @@ describe("B2 task organization & conditional approval apply integration", () => 
             { taskId: addedTaskId, expectedRevision: 1 },
           ],
           updates: [
-            { taskId: t2, expectedRevision: 1, newSortOrder: 1 },
-            { taskId: t1, expectedRevision: 1, newSortOrder: 2 },
+            { taskId: t2, newSortOrder: 1 },
+            { taskId: t1, newSortOrder: 2 },
           ],
         },
         links: [],
@@ -1804,9 +1804,9 @@ describe("B2 task organization & conditional approval apply integration", () => 
             { taskId: t1, expectedRevision: 1 },
           ],
           updates: [
-            { taskId: t2, expectedRevision: 1, newSortOrder: 1 },
-            { taskId: addedTaskId, expectedRevision: 1, newSortOrder: 2 },
-            { taskId: t1, expectedRevision: 1, newSortOrder: 3 },
+            { taskId: t2, newSortOrder: 1 },
+            { taskId: addedTaskId, newSortOrder: 2 },
+            { taskId: t1, newSortOrder: 3 },
           ],
         },
         links: [
@@ -2081,8 +2081,8 @@ describe("B2 task organization & conditional approval apply integration", () => 
             { taskId: t1, expectedRevision: 5 },
           ],
           updates: [
-            { taskId: t2, expectedRevision: 1, newSortOrder: 1 },
-            { taskId: t1, expectedRevision: 5, newSortOrder: 2 },
+            { taskId: t2, newSortOrder: 1 },
+            { taskId: t1, newSortOrder: 2 },
           ],
         },
         links: [
@@ -2901,8 +2901,8 @@ describe("B2 task organization & conditional approval apply integration", () => 
             { taskId: addedTaskId, expectedRevision: 1 },
           ],
           updates: [
-            { taskId: t2, expectedRevision: 1, newSortOrder: 1 },
-            { taskId: t1, expectedRevision: 1, newSortOrder: 2 },
+            { taskId: t2, newSortOrder: 1 },
+            { taskId: t1, newSortOrder: 2 },
           ],
         },
         links: [
@@ -2998,6 +2998,389 @@ describe("B2 task organization & conditional approval apply integration", () => 
           .bind(appUserId, opId)
           .first(),
       ).toBeNull();
+    },
+    testTimeout,
+  );
+
+  test(
+    "R-14: reorder 計画後に外部操作が更新後期待値と同一の sort_order・revision を成立させても（一覧版不変）、当該 UPDATE が0件なら反映済み記録を作成しない",
+    async () => {
+      currentNowMs = Date.parse("2026-06-20T03:00:00.000Z");
+      const nowIso = new Date(currentNowMs).toISOString();
+      const db = harness.appDb;
+      const fixtures = await seedFixtures(db);
+      const targetDate = "2026-06-20";
+      const t1 = await insertUserTask(db, {
+        title: "Task A",
+        scheduledDate: targetDate,
+        sortOrder: 1,
+        revision: 5,
+      });
+      const t2 = await insertUserTask(db, {
+        title: "Task B",
+        scheduledDate: targetDate,
+        sortOrder: 2,
+        revision: 8,
+      });
+      await db
+        .prepare(
+          "INSERT INTO task_list_versions (owner_type, scheduled_date, version) VALUES ('user', ?, 10)",
+        )
+        .bind(targetDate)
+        .run();
+      const doc1 = await insertDocument(db, { title: "Doc R14" });
+
+      const { proposalMessageId } = await runOrganizeRoundTrip(fixtures, {
+        targetDate,
+        structuredActions: {
+          add_user_tasks: [],
+          reorder_user_tasks: [
+            {
+              item_key: "re-1",
+              ordered_tasks: [
+                { task_id: t2, expected_revision: 8 },
+                { task_id: t1, expected_revision: 5 },
+              ],
+            },
+          ],
+          delegate_ai_tasks: [],
+          link_documents: [
+            { item_key: "link-1", task: { task_id: t1, expected_revision: 5 }, document_id: doc1 },
+          ],
+        },
+      });
+
+      const opId = fixtureId();
+      const fingerprint = await defaultWebCryptoSha256Hex(
+        JSON.stringify({
+          proposal_id: proposalMessageId,
+          expected_list_version: 10,
+          selection: { mode: "all" },
+          approval_basis: { kind: "card" },
+        }),
+      );
+
+      const staleBatch = buildApplyOrganizationWriteBatch(db, {
+        appUserId,
+        operationId: opId,
+        fingerprint,
+        proposalId: proposalMessageId,
+        targetDate,
+        approvalBasisKind: "card",
+        approvalRef: proposalMessageId,
+        nowIso,
+        adds: [],
+        delegations: [],
+        reorder: {
+          itemKey: "re-1",
+          scheduledDate: targetDate,
+          baseListVersion: 10,
+          dependentAddItemKeys: [],
+          expectedTasks: [
+            { taskId: t2, expectedRevision: 8 },
+            { taskId: t1, expectedRevision: 5 },
+          ],
+          updates: [
+            { taskId: t2, newSortOrder: 1 },
+            { taskId: t1, newSortOrder: 2 },
+          ],
+        },
+        links: [
+          {
+            itemKey: "link-1",
+            taskId: t1,
+            documentId: doc1,
+            projectId: null,
+            baseExpectedRevision: 5,
+            dependentItemKey: null,
+            alreadyLinked: false,
+            affectedUserDate: targetDate,
+          },
+        ],
+        plannedOutcomes: [
+          { seq: 0, item_key: "re-1", planned_status: "applied" },
+          { seq: 1, item_key: "link-1", planned_status: "applied", document_id: doc1 },
+        ],
+      });
+
+      // 計画後、バッチ実行前に外部書き込みが reorder の更新後期待値と同一の sort_order・revision を成立させる（一覧版は 10 のまま不変）
+      await db.batch([
+        db.prepare("UPDATE tasks SET sort_order = 2, revision = 6 WHERE id = ?").bind(t1),
+        db.prepare("UPDATE tasks SET sort_order = 1, revision = 9 WHERE id = ?").bind(t2),
+      ]);
+
+      await db.batch(staleBatch.statements);
+
+      // reorder・後続リンクともに反映済み記録なし
+      const appliedRows = await db
+        .prepare(
+          "SELECT item_key FROM task_organization_applied_items WHERE proposal_message_id = ?",
+        )
+        .bind(proposalMessageId)
+        .all<{ item_key: string }>();
+      expect(appliedRows.results).toEqual([]);
+
+      // 外部加算を利用した後続リンクが成立しない
+      const linkRow = await db
+        .prepare("SELECT task_id FROM task_document_links WHERE task_id = ? AND document_id = ?")
+        .bind(t1, doc1)
+        .first();
+      expect(linkRow).toBeNull();
+
+      // タスク状態と一覧版は当該操作によって変化しない
+      const t1After = await db
+        .prepare("SELECT sort_order, revision FROM tasks WHERE id = ?")
+        .bind(t1)
+        .first<{ sort_order: number; revision: number }>();
+      expect(t1After).toEqual({ sort_order: 2, revision: 6 });
+
+      const t2After = await db
+        .prepare("SELECT sort_order, revision FROM tasks WHERE id = ?")
+        .bind(t2)
+        .first<{ sort_order: number; revision: number }>();
+      expect(t2After).toEqual({ sort_order: 1, revision: 9 });
+
+      const verAfter = await db
+        .prepare(
+          "SELECT version FROM task_list_versions WHERE owner_type = 'user' AND scheduled_date = ?",
+        )
+        .bind(targetDate)
+        .first<{ version: number }>();
+      expect(verAfter?.version).toBe(10);
+
+      // 監査の applied_item_keys に reorder を含まない
+      const auditRows = await db
+        .prepare("SELECT summary_json FROM audit_logs WHERE target_id = ?")
+        .bind(proposalMessageId)
+        .all<{ summary_json: string }>();
+      expect(auditRows.results).toHaveLength(1);
+      expect(
+        JSON.parse(must(auditRows.results[0], "audit").summary_json).applied_item_keys,
+      ).toEqual([]);
+
+      // 保存応答は reorder・link ともに conflict（write_condition_not_met）
+      const expectedResponse = {
+        proposal_id: proposalMessageId,
+        operation_id: opId,
+        target_date: targetDate,
+        list_version: 10,
+        results: [
+          { item_key: "re-1", status: "conflict", reason: "write_condition_not_met" },
+          { item_key: "link-1", status: "conflict", reason: "write_condition_not_met" },
+        ],
+      };
+      const opRow = await db
+        .prepare("SELECT response_json FROM operations WHERE app_user_id = ? AND operation_id = ?")
+        .bind(appUserId, opId)
+        .first<{ response_json: string }>();
+      expect(JSON.parse(must(opRow, "opRow").response_json)).toEqual(expectedResponse);
+
+      // 再送応答が保存応答と一致する
+      const replayRes = await userRequest("/api/v1/tasks/apply-organization", {
+        proposal_id: proposalMessageId,
+        expected_list_version: 10,
+        operation_id: opId,
+        selection: { mode: "all" },
+        approval_basis: { kind: "card" },
+      });
+      expect(replayRes.status).toBe(200);
+      expect(await replayRes.json()).toEqual(expectedResponse);
+    },
+    testTimeout,
+  );
+
+  test(
+    "同一タスクへの複数リンク（新規成功・既存成功・書き込み不成立の混在）で新規成功件数分だけ revision が加算され、一覧版が +1 になる",
+    async () => {
+      currentNowMs = Date.parse("2026-06-21T03:00:00.000Z");
+      const nowIso = new Date(currentNowMs).toISOString();
+      const db = harness.appDb;
+      const fixtures = await seedFixtures(db);
+      const targetDate = "2026-06-21";
+      const t1 = await insertUserTask(db, {
+        title: "Multi-Link Task",
+        scheduledDate: targetDate,
+        sortOrder: 1,
+        revision: 1,
+      });
+      const docA = await insertDocument(db, { title: "Doc A" });
+      const docB = await insertDocument(db, { title: "Doc B" });
+      const docC = await insertDocument(db, { title: "Doc C" });
+      const docD = await insertDocument(db, { title: "Doc D" });
+
+      const { proposalMessageId } = await runOrganizeRoundTrip(fixtures, {
+        targetDate,
+        structuredActions: {
+          add_user_tasks: [],
+          reorder_user_tasks: [],
+          delegate_ai_tasks: [],
+          link_documents: [
+            { item_key: "link-a", task: { task_id: t1, expected_revision: 1 }, document_id: docA },
+            { item_key: "link-b", task: { task_id: t1, expected_revision: 1 }, document_id: docB },
+            { item_key: "link-c", task: { task_id: t1, expected_revision: 1 }, document_id: docC },
+            { item_key: "link-d", task: { task_id: t1, expected_revision: 1 }, document_id: docD },
+          ],
+        },
+      });
+
+      const opId = fixtureId();
+      const fingerprint = await defaultWebCryptoSha256Hex(
+        JSON.stringify({
+          proposal_id: proposalMessageId,
+          expected_list_version: 0,
+          selection: { mode: "all" },
+          approval_basis: { kind: "card" },
+        }),
+      );
+
+      // 計画時点では 4 件とも新規作成予定としてバッチを構築
+      const batch = buildApplyOrganizationWriteBatch(db, {
+        appUserId,
+        operationId: opId,
+        fingerprint,
+        proposalId: proposalMessageId,
+        targetDate,
+        approvalBasisKind: "card",
+        approvalRef: proposalMessageId,
+        nowIso,
+        adds: [],
+        delegations: [],
+        reorder: null,
+        links: [
+          {
+            itemKey: "link-a",
+            taskId: t1,
+            documentId: docA,
+            projectId: null,
+            baseExpectedRevision: 1,
+            dependentItemKey: null,
+            alreadyLinked: false,
+            affectedUserDate: targetDate,
+          },
+          {
+            itemKey: "link-b",
+            taskId: t1,
+            documentId: docB,
+            projectId: null,
+            baseExpectedRevision: 1,
+            dependentItemKey: null,
+            alreadyLinked: false,
+            affectedUserDate: targetDate,
+          },
+          {
+            itemKey: "link-c",
+            taskId: t1,
+            documentId: docC,
+            projectId: null,
+            baseExpectedRevision: 1,
+            dependentItemKey: null,
+            alreadyLinked: false,
+            affectedUserDate: targetDate,
+          },
+          {
+            itemKey: "link-d",
+            taskId: t1,
+            documentId: docD,
+            projectId: null,
+            baseExpectedRevision: 1,
+            dependentItemKey: null,
+            alreadyLinked: false,
+            affectedUserDate: targetDate,
+          },
+        ],
+        plannedOutcomes: [
+          { seq: 0, item_key: "link-a", planned_status: "applied", document_id: docA },
+          { seq: 1, item_key: "link-b", planned_status: "applied", document_id: docB },
+          { seq: 2, item_key: "link-c", planned_status: "applied", document_id: docC },
+          { seq: 3, item_key: "link-d", planned_status: "applied", document_id: docD },
+        ],
+      });
+
+      // バッチ実行前に Link B を既存リンク化（revision は変えない）、Doc C をアーカイブ化して Link C を不成立にする
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO task_document_links (task_id, document_id, link_type, created_by_type, created_at)
+             VALUES (?, ?, 'manual', 'user', ?)`,
+          )
+          .bind(t1, docB, nowIso),
+        db.prepare("UPDATE documents SET doc_status = 'archived' WHERE id = ?").bind(docC),
+      ]);
+
+      await db.batch(batch.statements);
+
+      // タスク revision は新規成功 2 件（Link A, Link D）分だけ +2（1 -> 3）
+      const t1After = await db
+        .prepare("SELECT revision FROM tasks WHERE id = ?")
+        .bind(t1)
+        .first<{ revision: number }>();
+      expect(t1After?.revision).toBe(3);
+
+      // 一覧版は +1（0 -> 1）
+      const verAfter = await db
+        .prepare(
+          "SELECT version FROM task_list_versions WHERE owner_type = 'user' AND scheduled_date = ?",
+        )
+        .bind(targetDate)
+        .first<{ version: number }>();
+      expect(verAfter?.version).toBe(1);
+
+      // 実リンクは A, B, D が存在し、C は存在しない
+      const linkedDocs = await db
+        .prepare("SELECT document_id FROM task_document_links WHERE task_id = ?")
+        .bind(t1)
+        .all<{ document_id: string }>();
+      expect(new Set(linkedDocs.results.map((r) => r.document_id))).toEqual(
+        new Set([docA, docB, docD]),
+      );
+
+      // 反映済み記録：Link B は changed=0、Link A/D は changed=1、Link C は記録なし
+      const appliedRows = await db
+        .prepare(
+          `SELECT item_key, result_json FROM task_organization_applied_items
+           WHERE proposal_message_id = ? ORDER BY item_key ASC`,
+        )
+        .bind(proposalMessageId)
+        .all<{ item_key: string; result_json: string }>();
+      expect(
+        appliedRows.results.map((r) => ({
+          item_key: r.item_key,
+          changed: JSON.parse(r.result_json).changed,
+          already_linked: JSON.parse(r.result_json).already_linked ?? false,
+        })),
+      ).toEqual([
+        { item_key: "link-a", changed: 1, already_linked: false },
+        { item_key: "link-b", changed: 0, already_linked: true },
+        { item_key: "link-d", changed: 1, already_linked: false },
+      ]);
+
+      // 監査の applied_item_keys には A, B, D が含まれ、不成立の C は含まれない
+      const auditRows = await db
+        .prepare("SELECT summary_json FROM audit_logs WHERE target_id = ?")
+        .bind(proposalMessageId)
+        .all<{ summary_json: string }>();
+      expect(auditRows.results).toHaveLength(1);
+      expect(
+        JSON.parse(must(auditRows.results[0], "audit").summary_json).applied_item_keys,
+      ).toEqual(["link-a", "link-b", "link-d"]);
+
+      // 保存応答の確認
+      const opRow = await db
+        .prepare("SELECT response_json FROM operations WHERE app_user_id = ? AND operation_id = ?")
+        .bind(appUserId, opId)
+        .first<{ response_json: string }>();
+      expect(JSON.parse(must(opRow, "opRow").response_json)).toEqual({
+        proposal_id: proposalMessageId,
+        operation_id: opId,
+        target_date: targetDate,
+        list_version: 1,
+        results: [
+          { item_key: "link-a", status: "applied", task_id: t1, document_id: docA },
+          { item_key: "link-b", status: "applied", task_id: t1, document_id: docB },
+          { item_key: "link-c", status: "conflict", reason: "write_condition_not_met" },
+          { item_key: "link-d", status: "applied", task_id: t1, document_id: docD },
+        ],
+      });
     },
     testTimeout,
   );

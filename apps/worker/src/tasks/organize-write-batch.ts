@@ -65,7 +65,6 @@ export type PlannedReorderExpectedTask = {
 
 export type PlannedReorderUpdate = {
   taskId: string;
-  expectedRevision: number;
   newSortOrder: number;
 };
 
@@ -554,6 +553,7 @@ export function buildApplyOrganizationWriteBatch(
         changed: 1,
         renumbered_task_ids: renumberedTaskIds,
       });
+      // 直前の reorder UPDATE が計画対象件数どおり実更新した場合にのみ反映済み記録を作成する
       statements.push(
         db
           .prepare(
@@ -561,7 +561,8 @@ export function buildApplyOrganizationWriteBatch(
                proposal_message_id, item_key, operation_id, result_json, applied_at
              )
              SELECT ?, ?, ?, ?, ?
-             WHERE (${versionGuard.sql})
+             WHERE changes() = ?
+               AND (${versionGuard.sql})
                AND (${notApplied.sql})
                AND (${depAddsGuard.sql})
                AND (${postTasksGuard.sql})`,
@@ -572,6 +573,7 @@ export function buildApplyOrganizationWriteBatch(
             operationId,
             appliedResultJson,
             nowIso,
+            reorder.updates.length,
             ...versionGuard.binds,
             ...notApplied.binds,
             ...depAddsGuard.binds,
