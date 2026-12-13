@@ -1,20 +1,7 @@
-import { ScheduledDateSchema, type TaskStatus } from "@ai-chat-app/shared";
+import { ScheduledDateSchema, type TaskStatus, TaskStatusSchema } from "@ai-chat-app/shared";
 
-export type SnapshotTaskRef = {
-  id: string;
-  revision: number;
-};
-
-export type TaskOrganizeSnapshot = {
-  base_list_version: number;
-  tasks: SnapshotTaskRef[];
-};
-
-export type TaskOrganizeRequestActions = {
-  kind: "task_organize_request";
-  target_date: string;
-  snapshot?: TaskOrganizeSnapshot;
-};
+export const SERVER_GENERATED_MESSAGE_KINDS = ["delegation_instruction"] as const;
+const SERVER_GENERATED_KIND_SET: ReadonlySet<string> = new Set(SERVER_GENERATED_MESSAGE_KINDS);
 
 export type OrganizeContextTask = {
   id: string;
@@ -24,6 +11,18 @@ export type OrganizeContextTask = {
   status: TaskStatus;
   sort_order: number;
   revision: number;
+  scheduled_date: string;
+};
+
+export type TaskOrganizeSnapshot = {
+  base_list_version: number;
+  tasks: OrganizeContextTask[];
+};
+
+export type TaskOrganizeRequestActions = {
+  kind: "task_organize_request";
+  target_date: string;
+  snapshot?: TaskOrganizeSnapshot;
 };
 
 export type TaskOrganizeContext = {
@@ -105,6 +104,18 @@ export function isExistingTaskRef(ref: ProposalTaskRef): ref is ExistingTaskRef 
   return "task_id" in ref;
 }
 
+export function isServerGeneratedMessage(structuredActionsJson: string | null): boolean {
+  if (!structuredActionsJson) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(structuredActionsJson);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(parsed)) return false;
+  return typeof parsed.kind === "string" && SERVER_GENERATED_KIND_SET.has(parsed.kind);
+}
+
 export function parseTaskOrganizeRequest(
   rawJson: string | null,
 ): TaskOrganizeRequestActions | null {
@@ -129,12 +140,33 @@ export function parseTaskOrganizeRequest(
     if (!isPlainObject(parsed.snapshot)) return null;
     if (!isNonNegativeInt(parsed.snapshot.base_list_version)) return null;
     if (!Array.isArray(parsed.snapshot.tasks)) return null;
-    const tasks: SnapshotTaskRef[] = [];
+    const tasks: OrganizeContextTask[] = [];
     for (const entry of parsed.snapshot.tasks) {
-      if (!isPlainObject(entry) || !isNonEmptyString(entry.id) || !isPositiveInt(entry.revision)) {
+      if (
+        !isPlainObject(entry) ||
+        !isNonEmptyString(entry.id) ||
+        typeof entry.title !== "string" ||
+        typeof entry.description_md !== "string" ||
+        !(entry.project_id === null || isNonEmptyString(entry.project_id)) ||
+        !TaskStatusSchema.safeParse(entry.status).success ||
+        typeof entry.sort_order !== "number" ||
+        !Number.isFinite(entry.sort_order) ||
+        !isPositiveInt(entry.revision) ||
+        typeof entry.scheduled_date !== "string" ||
+        !ScheduledDateSchema.safeParse(entry.scheduled_date).success
+      ) {
         return null;
       }
-      tasks.push({ id: entry.id, revision: entry.revision });
+      tasks.push({
+        id: entry.id,
+        title: entry.title,
+        description_md: entry.description_md,
+        project_id: entry.project_id,
+        status: entry.status as TaskStatus,
+        sort_order: entry.sort_order,
+        revision: entry.revision,
+        scheduled_date: entry.scheduled_date,
+      });
     }
     snapshot = {
       base_list_version: parsed.snapshot.base_list_version,
@@ -193,15 +225,16 @@ function parseTaskRef(
     errors.push({ field: `${field}.item_key`, reason: "expected_nonempty_string" });
     return null;
   }
-  if (disallowedNewKeys?.has(raw.item_key)) {
+  const trimmedKey = raw.item_key.trim();
+  if (disallowedNewKeys?.has(trimmedKey)) {
     errors.push({ field: `${field}.item_key`, reason: "delegated_task_not_allowed_in_reorder" });
     return null;
   }
-  if (!allowedNewKeys.has(raw.item_key)) {
+  if (!allowedNewKeys.has(trimmedKey)) {
     errors.push({ field: `${field}.item_key`, reason: "unknown_new_task_item_key" });
     return null;
   }
-  return { item_key: raw.item_key };
+  return { item_key: trimmedKey };
 }
 
 function validateOptionalTaskFields(
@@ -286,11 +319,10 @@ export function validateAndNormalizeProposal(
   };
 
   for (const key of arrayKeys) {
-    const value = raw[key];
-    if (value === undefined) {
-      rawArrays[key] = [];
-    } else if (Array.isArray(value)) {
-      rawArrays[key] = value;
+    if (!Object.hasOwn(raw, key) || raw[key] === undefined) {
+      errors.push({ field: `payload.structured_actions.${key}`, reason: "required_array" });
+    } else if (Array.isArray(raw[key])) {
+      rawArrays[key] = raw[key];
     } else {
       errors.push({ field: `payload.structured_actions.${key}`, reason: "expected_array" });
     }
@@ -402,6 +434,7 @@ export function validateAndNormalizeProposal(
     }
     const orderedTasks: ProposalTaskRef[] = [];
     const seenReorderRefs = new Set<string>();
+    const seenExistingTaskIds = new Set<string>();
     for (let j = 0; j < entry.ordered_tasks.length; j++) {
       const ref = parseTaskRef(
         entry.ordered_tasks[j],
@@ -420,9 +453,18 @@ export function validateAndNormalizeProposal(
           });
         } else {
           seenReorderRefs.add(refId);
+          if (isExistingTaskRef(ref)) {
+            seenExistingTaskIds.add(ref.task_id);
+          }
           orderedTasks.push(ref);
         }
       }
+    }
+    if (seenExistingTaskIds.size !== snapshotMap.size) {
+      errors.push({
+        field: `${prefix}.ordered_tasks`,
+        reason: "missing_snapshot_tasks",
+      });
     }
     if (itemKey !== null) {
       reorderUserTasks.push({

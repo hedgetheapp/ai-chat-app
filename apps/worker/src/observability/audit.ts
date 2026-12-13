@@ -80,6 +80,36 @@ export function auditInsertStatementGuarded(
   return buildAuditInsert(db, entry, nowIso, guard);
 }
 
+export function auditInsertStatementSqlSummary(
+  db: D1Database,
+  entry: Omit<AuditEntry, "summary">,
+  summarySql: { sql: string; binds: readonly unknown[] },
+  nowIso: string,
+): D1PreparedStatement {
+  const id = generateUuidV7({
+    timestampMs: Date.parse(nowIso),
+    randomBytes: crypto.getRandomValues(new Uint8Array(10)),
+  });
+  return db
+    .prepare(
+      `INSERT INTO audit_logs (
+        id, actor_type, actor_id, event_type, target_type, target_id,
+        trace_id, summary_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ${summarySql.sql}, ?)`,
+    )
+    .bind(
+      id,
+      entry.actorType,
+      entry.actorId,
+      entry.eventType,
+      entry.targetType ?? null,
+      entry.targetId ?? null,
+      entry.traceId ?? null,
+      ...summarySql.binds,
+      nowIso,
+    );
+}
+
 export async function recordAudit(
   db: D1Database,
   entry: AuditEntry,

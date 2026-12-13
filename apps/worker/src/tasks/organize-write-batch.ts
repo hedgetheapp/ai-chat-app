@@ -1,6 +1,6 @@
 import { type AcceptanceSnapshot, acceptanceGuard } from "../jobs/acceptance";
 import { nextUpdatedAtSql } from "../jobs/shared";
-import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
+import { AUDIT_EVENT_TYPES, auditInsertStatementSqlSummary } from "../observability/audit";
 import { incrementTaskListVersionStatement, type SqlGuard } from "./list-versions";
 import { makeVersionGuard } from "./write-batches";
 
@@ -19,6 +19,14 @@ export type OrganizeItemResult = {
   job_id?: string;
   document_id?: string;
   reason?: string;
+};
+
+export type PlannedItemOutcome = {
+  seq: number;
+  item_key: string;
+  planned_status: OrganizeItemStatus;
+  planned_reason?: string;
+  document_id?: string;
 };
 
 export type PlannedAddUserTask = {
@@ -50,6 +58,11 @@ export type PlannedDelegateAiTask = {
   maxAttempts: number;
 };
 
+export type PlannedReorderExpectedTask = {
+  taskId: string;
+  expectedRevision: number;
+};
+
 export type PlannedReorderUpdate = {
   taskId: string;
   expectedRevision: number;
@@ -60,6 +73,8 @@ export type PlannedReorderUserTasks = {
   itemKey: string;
   scheduledDate: string;
   baseListVersion: number;
+  dependentAddItemKeys: string[];
+  expectedTasks: PlannedReorderExpectedTask[];
   updates: PlannedReorderUpdate[];
 };
 
@@ -68,7 +83,8 @@ export type PlannedLinkDocument = {
   taskId: string;
   documentId: string;
   projectId: string | null;
-  expectedRevision: number;
+  baseExpectedRevision: number;
+  dependentItemKey: string | null;
   alreadyLinked: boolean;
   affectedUserDate: string | null;
 };
@@ -86,7 +102,7 @@ export type ApplyOrganizationWriteBatchParams = {
   delegations: PlannedDelegateAiTask[];
   reorder: PlannedReorderUserTasks | null;
   links: PlannedLinkDocument[];
-  results: OrganizeItemResult[];
+  plannedOutcomes: PlannedItemOutcome[];
 };
 
 export type DelegatedJobNotification = {
@@ -98,7 +114,6 @@ export type DelegatedJobNotification = {
 export type ApplyOrganizationWriteBatch = {
   statements: D1PreparedStatement[];
   delegatedNotifications: DelegatedJobNotification[];
-  operationStatementIndex: number;
 };
 
 function notYetAppliedGuard(proposalId: string, itemKey: string): SqlGuard {
@@ -111,10 +126,69 @@ function notYetAppliedGuard(proposalId: string, itemKey: string): SqlGuard {
   };
 }
 
+function buildDependentAddsGuard(proposalId: string, dependentAddItemKeys: string[]): SqlGuard {
+  if (dependentAddItemKeys.length === 0) {
+    return { sql: "1 = 1", binds: [] };
+  }
+  return {
+    sql: `(
+      SELECT COUNT(*)
+      FROM json_each(?) AS dep
+      JOIN task_organization_applied_items AS a
+        ON a.proposal_message_id = ?
+       AND a.item_key = dep.value
+    ) = ?`,
+    binds: [JSON.stringify(dependentAddItemKeys), proposalId, dependentAddItemKeys.length],
+  };
+}
+
+function buildLinkExpectedRevisionExpr(params: {
+  proposalId: string;
+  operationId: string;
+  link: PlannedLinkDocument;
+  reorderItemKey: string | null;
+  reorderRenumbersTask: boolean;
+  priorLinkKeys: readonly string[];
+}): { sql: string; binds: unknown[] } {
+  const parts: string[] = ["?"];
+  const binds: unknown[] = [params.link.baseExpectedRevision];
+
+  if (params.reorderItemKey !== null && params.reorderRenumbersTask) {
+    parts.push(
+      `(CASE WHEN EXISTS (
+        SELECT 1 FROM task_organization_applied_items AS r
+        WHERE r.proposal_message_id = ?
+          AND r.operation_id = ?
+          AND r.item_key = ?
+          AND EXISTS (
+            SELECT 1 FROM json_each(r.result_json, '$.renumbered_task_ids')
+            WHERE value = ?
+          )
+      ) THEN 1 ELSE 0 END)`,
+    );
+    binds.push(params.proposalId, params.operationId, params.reorderItemKey, params.link.taskId);
+  }
+
+  if (params.priorLinkKeys.length > 0) {
+    parts.push(
+      `(SELECT COUNT(*)
+        FROM task_organization_applied_items AS pl
+        WHERE pl.proposal_message_id = ?
+          AND pl.operation_id = ?
+          AND pl.item_key IN (SELECT value FROM json_each(?))
+          AND json_extract(pl.result_json, '$.changed') = 1)`,
+    );
+    binds.push(params.proposalId, params.operationId, JSON.stringify(params.priorLinkKeys));
+  }
+
+  return { sql: `(${parts.join(" + ")})`, binds };
+}
+
 /**
  * B2 整理案反映（apply-organization）の単一書き込みバッチを構築する。
  * 追加 -> 委任 -> 並び替え -> リンク -> 影響日付別一覧版加算 -> D-5b 監査 -> operations 保存
- * の順で全書き込みを単一 db.batch に収める。
+ * の順で全書き込みを単一 db.batch に収め、一覧版・監査・operations の応答 JSON を
+ * バッチ内で確定した task_organization_applied_items から SQL で導出する。
  */
 export function buildApplyOrganizationWriteBatch(
   db: D1Database,
@@ -133,21 +207,12 @@ export function buildApplyOrganizationWriteBatch(
     delegations,
     reorder,
     links,
-    results,
+    plannedOutcomes,
   } = params;
 
   const statements: D1PreparedStatement[] = [];
   const delegatedNotifications: DelegatedJobNotification[] = [];
-  const affectedDateKeys = new Map<string, string[]>();
-
-  const registerAffectedDate = (date: string, itemKey: string) => {
-    const keys = affectedDateKeys.get(date);
-    if (keys) {
-      keys.push(itemKey);
-    } else {
-      affectedDateKeys.set(date, [itemKey]);
-    }
-  };
+  const candidateAffectedDates = new Set<string>();
 
   // 1. add_user_tasks
   for (const add of adds) {
@@ -191,7 +256,8 @@ export function buildApplyOrganizationWriteBatch(
 
     const appliedResultJson = JSON.stringify({
       task_id: add.taskId,
-      affected_date: add.scheduledDate,
+      affects_date: add.scheduledDate,
+      changed: 1,
     });
     statements.push(
       db
@@ -213,7 +279,7 @@ export function buildApplyOrganizationWriteBatch(
           ...notApplied.binds,
         ),
     );
-    registerAffectedDate(add.scheduledDate, add.itemKey);
+    candidateAffectedDates.add(add.scheduledDate);
   }
 
   // 2. delegate_ai_tasks
@@ -341,10 +407,12 @@ export function buildApplyOrganizationWriteBatch(
         ),
     );
 
-    // (e) 反映済み記録
+    // (e) 反映済み記録（AI 担当タスクは本人一覧版に影響しないため affects_date=null, changed=0）
     const appliedResultJson = JSON.stringify({
       task_id: del.taskId,
       job_id: del.jobId,
+      affects_date: null,
+      changed: 0,
     });
     const appliedItemStatementIndex = statements.length;
     statements.push(
@@ -375,70 +443,116 @@ export function buildApplyOrganizationWriteBatch(
     });
   }
 
-  // 3. reorder_user_tasks
+  // 3. reorder_user_tasks（項目全体共通ガードで全件成功または全件停止）
+  const reorderRenumberedTaskIdSet = new Set<string>();
   if (reorder !== null) {
     const versionGuard = makeVersionGuard(reorder.scheduledDate, reorder.baseListVersion);
     const notApplied = notYetAppliedGuard(proposalId, reorder.itemKey);
+    const depAddsGuard = buildDependentAddsGuard(proposalId, reorder.dependentAddItemKeys);
 
-    for (const upd of reorder.updates) {
+    const preExpectedJson = JSON.stringify(
+      reorder.expectedTasks.map((t) => ({ id: t.taskId, rev: t.expectedRevision })),
+    );
+    const preTasksGuard: SqlGuard = {
+      sql: `(
+        SELECT COUNT(*)
+        FROM json_each(?) AS exp
+        JOIN tasks AS t
+          ON t.id = json_extract(exp.value, '$.id')
+         AND t.owner_type = 'user'
+         AND t.scheduled_date = ?
+         AND t.revision = json_extract(exp.value, '$.rev')
+      ) = ?
+      AND (SELECT COUNT(*) FROM tasks WHERE owner_type = 'user' AND scheduled_date = ?) = ?`,
+      binds: [
+        preExpectedJson,
+        reorder.scheduledDate,
+        reorder.expectedTasks.length,
+        reorder.scheduledDate,
+        reorder.expectedTasks.length,
+      ],
+    };
+
+    const renumberedTaskIds = reorder.updates.map((u) => u.taskId);
+    for (const id of renumberedTaskIds) {
+      reorderRenumberedTaskIdSet.add(id);
+    }
+
+    if (reorder.updates.length > 0) {
+      const updatesJson = JSON.stringify(
+        reorder.updates.map((u) => ({ id: u.taskId, sort_order: u.newSortOrder })),
+      );
       statements.push(
         db
           .prepare(
-            `UPDATE tasks
-             SET sort_order = ?, revision = revision + 1, updated_at = ?
-             WHERE id = ? AND owner_type = 'user' AND scheduled_date = ? AND revision = ?
-               AND (${versionGuard.sql})
-               AND (${notApplied.sql})`,
+            `WITH guard AS MATERIALIZED (
+               SELECT 1 AS ok
+               WHERE (${versionGuard.sql})
+                 AND (${notApplied.sql})
+                 AND (${depAddsGuard.sql})
+                 AND (${preTasksGuard.sql})
+             ),
+             updates(id, new_sort_order) AS (
+               SELECT json_extract(value, '$.id'), json_extract(value, '$.sort_order')
+               FROM json_each(?)
+             )
+             UPDATE tasks
+             SET sort_order = (SELECT u.new_sort_order FROM updates AS u WHERE u.id = tasks.id),
+                 revision = revision + 1,
+                 updated_at = ?
+             WHERE owner_type = 'user'
+               AND scheduled_date = ?
+               AND id IN (SELECT id FROM updates)
+               AND EXISTS (SELECT 1 FROM guard)`,
           )
           .bind(
-            upd.newSortOrder,
-            nowIso,
-            upd.taskId,
-            reorder.scheduledDate,
-            upd.expectedRevision,
             ...versionGuard.binds,
             ...notApplied.binds,
+            ...depAddsGuard.binds,
+            ...preTasksGuard.binds,
+            updatesJson,
+            nowIso,
+            reorder.scheduledDate,
           ),
       );
-    }
 
-    const appliedResultJson = JSON.stringify({
-      affected_date: reorder.scheduledDate,
-    });
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO task_organization_applied_items (
-             proposal_message_id, item_key, operation_id, result_json, applied_at
+      const updateMap = new Map(reorder.updates.map((u) => [u.taskId, u]));
+      const postExpectedJson = JSON.stringify(
+        reorder.expectedTasks.map((t) => {
+          const upd = updateMap.get(t.taskId);
+          return upd
+            ? { id: t.taskId, rev: t.expectedRevision + 1, sort_order: upd.newSortOrder }
+            : { id: t.taskId, rev: t.expectedRevision, sort_order: null };
+        }),
+      );
+      const postTasksGuard: SqlGuard = {
+        sql: `(
+          SELECT COUNT(*)
+          FROM json_each(?) AS exp
+          JOIN tasks AS t
+            ON t.id = json_extract(exp.value, '$.id')
+           AND t.owner_type = 'user'
+           AND t.scheduled_date = ?
+           AND t.revision = json_extract(exp.value, '$.rev')
+           AND (
+             json_extract(exp.value, '$.sort_order') IS NULL
+             OR t.sort_order = json_extract(exp.value, '$.sort_order')
            )
-           SELECT ?, ?, ?, ?, ?
-           WHERE (${versionGuard.sql})
-             AND (${notApplied.sql})`,
-        )
-        .bind(
-          proposalId,
-          reorder.itemKey,
-          operationId,
-          appliedResultJson,
-          nowIso,
-          ...versionGuard.binds,
-          ...notApplied.binds,
-        ),
-    );
-    if (reorder.updates.length > 0) {
-      registerAffectedDate(reorder.scheduledDate, reorder.itemKey);
-    }
-  }
+        ) = ?
+        AND (SELECT COUNT(*) FROM tasks WHERE owner_type = 'user' AND scheduled_date = ?) = ?`,
+        binds: [
+          postExpectedJson,
+          reorder.scheduledDate,
+          reorder.expectedTasks.length,
+          reorder.scheduledDate,
+          reorder.expectedTasks.length,
+        ],
+      };
 
-  // 4. link_documents
-  for (const link of links) {
-    const notApplied = notYetAppliedGuard(proposalId, link.itemKey);
-
-    if (link.alreadyLinked) {
       const appliedResultJson = JSON.stringify({
-        task_id: link.taskId,
-        document_id: link.documentId,
-        already_linked: true,
+        affects_date: reorder.scheduledDate,
+        changed: 1,
+        renumbered_task_ids: renumberedTaskIds,
       });
       statements.push(
         db
@@ -447,83 +561,79 @@ export function buildApplyOrganizationWriteBatch(
                proposal_message_id, item_key, operation_id, result_json, applied_at
              )
              SELECT ?, ?, ?, ?, ?
-             WHERE EXISTS (
-               SELECT 1 FROM task_document_links WHERE task_id = ? AND document_id = ?
-             )
-               AND (${notApplied.sql})`,
+             WHERE (${versionGuard.sql})
+               AND (${notApplied.sql})
+               AND (${depAddsGuard.sql})
+               AND (${postTasksGuard.sql})`,
           )
           .bind(
             proposalId,
-            link.itemKey,
+            reorder.itemKey,
             operationId,
             appliedResultJson,
             nowIso,
-            link.taskId,
-            link.documentId,
+            ...versionGuard.binds,
             ...notApplied.binds,
+            ...depAddsGuard.binds,
+            ...postTasksGuard.binds,
           ),
       );
-      continue;
+      candidateAffectedDates.add(reorder.scheduledDate);
+    } else {
+      const appliedResultJson = JSON.stringify({
+        affects_date: reorder.scheduledDate,
+        changed: 0,
+        renumbered_task_ids: [],
+      });
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO task_organization_applied_items (
+               proposal_message_id, item_key, operation_id, result_json, applied_at
+             )
+             SELECT ?, ?, ?, ?, ?
+             WHERE (${versionGuard.sql})
+               AND (${notApplied.sql})
+               AND (${depAddsGuard.sql})
+               AND (${preTasksGuard.sql})`,
+          )
+          .bind(
+            proposalId,
+            reorder.itemKey,
+            operationId,
+            appliedResultJson,
+            nowIso,
+            ...versionGuard.binds,
+            ...notApplied.binds,
+            ...depAddsGuard.binds,
+            ...preTasksGuard.binds,
+          ),
+      );
     }
+  }
 
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO task_document_links (
-             task_id, document_id, link_type, created_by_type, created_at
-           )
-           SELECT ?, ?, 'manual', 'user', ?
-           WHERE EXISTS (
-             SELECT 1 FROM tasks WHERE id = ? AND revision = ? AND project_id IS ?
-           )
-             AND EXISTS (
-               SELECT 1 FROM documents WHERE id = ? AND doc_status <> 'archived' AND project_id IS ?
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM task_document_links WHERE task_id = ? AND document_id = ?
-             )
-             AND (${notApplied.sql})`,
-        )
-        .bind(
-          link.taskId,
-          link.documentId,
-          nowIso,
-          link.taskId,
-          link.expectedRevision,
-          link.projectId,
-          link.documentId,
-          link.projectId,
-          link.taskId,
-          link.documentId,
-          ...notApplied.binds,
-        ),
-    );
+  // 4. link_documents
+  const priorLinkKeysByTask = new Map<string, string[]>();
+  for (const link of links) {
+    const notApplied = notYetAppliedGuard(proposalId, link.itemKey);
+    const depGuard: SqlGuard =
+      link.dependentItemKey !== null
+        ? {
+            sql: `EXISTS (
+              SELECT 1 FROM task_organization_applied_items
+              WHERE proposal_message_id = ? AND item_key = ?
+            )`,
+            binds: [proposalId, link.dependentItemKey],
+          }
+        : { sql: "1 = 1", binds: [] };
 
-    statements.push(
-      db
-        .prepare(
-          `UPDATE tasks
-           SET revision = revision + 1, updated_at = ?
-           WHERE id = ? AND revision = ?
-             AND EXISTS (
-               SELECT 1 FROM task_document_links WHERE task_id = ? AND document_id = ?
-             )
-             AND (${notApplied.sql})`,
-        )
-        .bind(
-          nowIso,
-          link.taskId,
-          link.expectedRevision,
-          link.taskId,
-          link.documentId,
-          ...notApplied.binds,
-        ),
-    );
-
-    const appliedResultJson = JSON.stringify({
+    // (a) 既存リンク優先（既にペアが存在する場合は変更なし・changed=0 で成功記録）
+    const existingLinkResultJson = JSON.stringify({
       task_id: link.taskId,
       document_id: link.documentId,
-      ...(link.affectedUserDate !== null ? { affected_date: link.affectedUserDate } : {}),
+      affects_date: null,
+      changed: 0,
+      already_linked: true,
     });
     statements.push(
       db
@@ -535,52 +645,166 @@ export function buildApplyOrganizationWriteBatch(
            WHERE EXISTS (
              SELECT 1 FROM task_document_links WHERE task_id = ? AND document_id = ?
            )
+             AND (${depGuard.sql})
              AND (${notApplied.sql})`,
         )
         .bind(
           proposalId,
           link.itemKey,
           operationId,
-          appliedResultJson,
+          existingLinkResultJson,
           nowIso,
           link.taskId,
           link.documentId,
+          ...depGuard.binds,
           ...notApplied.binds,
         ),
     );
 
+    if (link.alreadyLinked) {
+      continue;
+    }
+
+    const priorLinkKeys = priorLinkKeysByTask.get(link.taskId) ?? [];
+    const expectedRev = buildLinkExpectedRevisionExpr({
+      proposalId,
+      operationId,
+      link,
+      reorderItemKey: reorder?.itemKey ?? null,
+      reorderRenumbersTask: reorderRenumberedTaskIdSet.has(link.taskId),
+      priorLinkKeys,
+    });
+
+    // (b) 新規リンク作成
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO task_document_links (
+             task_id, document_id, link_type, created_by_type, created_at
+           )
+           SELECT ?, ?, 'manual', 'user', ?
+           WHERE EXISTS (
+             SELECT 1 FROM tasks WHERE id = ? AND revision = ${expectedRev.sql} AND project_id IS ?
+           )
+             AND EXISTS (
+               SELECT 1 FROM documents WHERE id = ? AND doc_status <> 'archived' AND project_id IS ?
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM task_document_links WHERE task_id = ? AND document_id = ?
+             )
+             AND (${depGuard.sql})
+             AND (${notApplied.sql})`,
+        )
+        .bind(
+          link.taskId,
+          link.documentId,
+          nowIso,
+          link.taskId,
+          ...expectedRev.binds,
+          link.projectId,
+          link.documentId,
+          link.projectId,
+          link.taskId,
+          link.documentId,
+          ...depGuard.binds,
+          ...notApplied.binds,
+        ),
+    );
+
+    // (c) タスク revision 加算
+    statements.push(
+      db
+        .prepare(
+          `UPDATE tasks
+           SET revision = revision + 1, updated_at = ?
+           WHERE id = ? AND revision = ${expectedRev.sql}
+             AND EXISTS (
+               SELECT 1 FROM task_document_links WHERE task_id = ? AND document_id = ?
+             )
+             AND (${depGuard.sql})
+             AND (${notApplied.sql})`,
+        )
+        .bind(
+          nowIso,
+          link.taskId,
+          ...expectedRev.binds,
+          link.taskId,
+          link.documentId,
+          ...depGuard.binds,
+          ...notApplied.binds,
+        ),
+    );
+
+    // (d) 新規リンクの反映済み記録（リンク存在＋タスク revision 更新後値と連鎖）
+    const createdLinkResultJson = JSON.stringify({
+      task_id: link.taskId,
+      document_id: link.documentId,
+      affects_date: link.affectedUserDate,
+      changed: 1,
+    });
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO task_organization_applied_items (
+             proposal_message_id, item_key, operation_id, result_json, applied_at
+           )
+           SELECT ?, ?, ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM task_document_links WHERE task_id = ? AND document_id = ?
+           )
+             AND EXISTS (
+               SELECT 1 FROM tasks WHERE id = ? AND revision = (${expectedRev.sql}) + 1
+             )
+             AND (${depGuard.sql})
+             AND (${notApplied.sql})`,
+        )
+        .bind(
+          proposalId,
+          link.itemKey,
+          operationId,
+          createdLinkResultJson,
+          nowIso,
+          link.taskId,
+          link.documentId,
+          link.taskId,
+          ...expectedRev.binds,
+          ...depGuard.binds,
+          ...notApplied.binds,
+        ),
+    );
+
+    const existingPrior = priorLinkKeysByTask.get(link.taskId);
+    if (existingPrior) {
+      existingPrior.push(link.itemKey);
+    } else {
+      priorLinkKeysByTask.set(link.taskId, [link.itemKey]);
+    }
+
     if (link.affectedUserDate !== null) {
-      registerAffectedDate(link.affectedUserDate, link.itemKey);
+      candidateAffectedDates.add(link.affectedUserDate);
     }
   }
 
-  // 5. 影響日付ごとの一覧版加算（1コミット・1日付につき最大1回、全項目書き込みの後）
-  for (const [date, itemKeys] of affectedDateKeys) {
-    const placeholders = itemKeys.map(() => "?").join(", ");
+  // 5. 影響日付ごとの一覧版加算（この operation_id で affects_date=date かつ changed=1 の記録がある場合のみ）
+  for (const date of candidateAffectedDates) {
     const dateGuard: SqlGuard = {
       sql: `EXISTS (
         SELECT 1 FROM task_organization_applied_items
-        WHERE proposal_message_id = ? AND operation_id = ?
-          AND item_key IN (${placeholders})
+        WHERE proposal_message_id = ?
+          AND operation_id = ?
+          AND json_extract(result_json, '$.affects_date') = ?
+          AND json_extract(result_json, '$.changed') = 1
       )`,
-      binds: [proposalId, operationId, ...itemKeys],
+      binds: [proposalId, operationId, date],
     };
     statements.push(incrementTaskListVersionStatement(db, "user", date, dateGuard));
   }
 
-  // 6. D-5b 監査記録（operations 挿入と同じ条件に連動）
-  const opNotExistsGuard: SqlGuard = {
-    sql: `NOT EXISTS (
-      SELECT 1 FROM operations WHERE app_user_id = ? AND operation_id = ?
-    )`,
-    binds: [appUserId, operationId],
-  };
-  const appliedItemKeys = results
-    .filter((entry) => entry.status === "applied")
-    .map((entry) => entry.item_key);
+  const plannedOutcomesJson = JSON.stringify(plannedOutcomes);
 
+  // 6. D-5b 監査記録（applied_item_keys をこの operation_id の反映済み記録から SQL で導出）
   statements.push(
-    auditInsertStatementGuarded(
+    auditInsertStatementSqlSummary(
       db,
       {
         actorType: "user",
@@ -589,21 +813,44 @@ export function buildApplyOrganizationWriteBatch(
         targetType: "message",
         targetId: proposalId,
         traceId: approvalRef,
-        summary: {
-          operation_id: operationId,
-          target_date: targetDate,
-          approval_basis_kind: approvalBasisKind,
-          applied_item_keys: appliedItemKeys,
-          approved_at: nowIso,
-        },
+      },
+      {
+        sql: `json_object(
+          'operation_id', ?,
+          'target_date', ?,
+          'approval_basis_kind', ?,
+          'applied_item_keys', json(COALESCE(
+            (
+              SELECT json_group_array(item_key)
+              FROM (
+                SELECT json_extract(p.value, '$.item_key') AS item_key
+                FROM json_each(?) AS p
+                JOIN task_organization_applied_items AS a
+                  ON a.proposal_message_id = ?
+                 AND a.operation_id = ?
+                 AND a.item_key = json_extract(p.value, '$.item_key')
+                ORDER BY CAST(json_extract(p.value, '$.seq') AS INTEGER) ASC
+              )
+            ),
+            '[]'
+          )),
+          'approved_at', ?
+        )`,
+        binds: [
+          operationId,
+          targetDate,
+          approvalBasisKind,
+          plannedOutcomesJson,
+          proposalId,
+          operationId,
+          nowIso,
+        ],
       },
       nowIso,
-      { sql: opNotExistsGuard.sql, binds: [...opNotExistsGuard.binds] },
     ),
   );
 
-  // 7. operations 保存（コミット後の対象日一覧版を SQL で取得して応答 JSON を確定）
-  const operationStatementIndex = statements.length;
+  // 7. operations 保存（一意制約付き通常 INSERT。応答 JSON をバッチ内確定事実から SQL で導出）
   statements.push(
     db
       .prepare(
@@ -611,19 +858,65 @@ export function buildApplyOrganizationWriteBatch(
            app_user_id, operation_id, command_type, request_fingerprint,
            response_json, created_at
          )
-         SELECT ?, ?, 'apply_organization', ?,
-                json_object(
-                  'proposal_id', ?,
-                  'operation_id', ?,
-                  'target_date', ?,
-                  'list_version', COALESCE(
-                    (SELECT version FROM task_list_versions WHERE owner_type = 'user' AND scheduled_date = ?),
-                    0
-                  ),
-                  'results', json(?)
-                ),
-                ?
-         WHERE ${opNotExistsGuard.sql}`,
+         VALUES (
+           ?, ?, 'apply_organization', ?,
+           json_object(
+             'proposal_id', ?,
+             'operation_id', ?,
+             'target_date', ?,
+             'list_version', COALESCE(
+               (SELECT version FROM task_list_versions WHERE owner_type = 'user' AND scheduled_date = ?),
+               0
+             ),
+             'results', json(COALESCE(
+               (
+                 SELECT json_group_array(json(item_obj))
+                 FROM (
+                   SELECT json_patch(
+                     '{}',
+                     json_object(
+                       'item_key', json_extract(p.value, '$.item_key'),
+                       'status', CASE
+                         WHEN a.operation_id = ? THEN 'applied'
+                         WHEN a.operation_id IS NOT NULL THEN 'already_applied'
+                         WHEN json_extract(p.value, '$.planned_status') = 'applied' THEN 'conflict'
+                         ELSE json_extract(p.value, '$.planned_status')
+                       END,
+                       'task_id', CASE
+                         WHEN a.operation_id IS NOT NULL THEN json_extract(a.result_json, '$.task_id')
+                         ELSE NULL
+                       END,
+                       'job_id', CASE
+                         WHEN a.operation_id IS NOT NULL THEN json_extract(a.result_json, '$.job_id')
+                         ELSE NULL
+                       END,
+                       'document_id', CASE
+                         WHEN a.operation_id = ? THEN json_extract(a.result_json, '$.document_id')
+                         WHEN a.operation_id IS NOT NULL THEN COALESCE(
+                           json_extract(a.result_json, '$.document_id'),
+                           json_extract(p.value, '$.document_id')
+                         )
+                         ELSE NULL
+                       END,
+                       'reason', CASE
+                         WHEN a.operation_id IS NOT NULL THEN NULL
+                         WHEN json_extract(p.value, '$.planned_status') = 'applied' THEN 'write_condition_not_met'
+                         ELSE json_extract(p.value, '$.planned_reason')
+                       END
+                     )
+                   ) AS item_obj
+                   FROM json_each(?) AS p
+                   LEFT JOIN task_organization_applied_items AS a
+                     ON a.proposal_message_id = ?
+                    AND a.item_key = json_extract(p.value, '$.item_key')
+                   ORDER BY CAST(json_extract(p.value, '$.seq') AS INTEGER) ASC
+                 )
+               ),
+               '[]'
+             ))
+           ),
+           ?
+         )`,
       )
       .bind(
         appUserId,
@@ -633,15 +926,16 @@ export function buildApplyOrganizationWriteBatch(
         operationId,
         targetDate,
         targetDate,
-        JSON.stringify(results),
+        operationId,
+        operationId,
+        plannedOutcomesJson,
+        proposalId,
         nowIso,
-        ...opNotExistsGuard.binds,
       ),
   );
 
   return {
     statements,
     delegatedNotifications,
-    operationStatementIndex,
   };
 }

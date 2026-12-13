@@ -9,15 +9,18 @@ import { newId } from "../settings/members";
 import { selectTaskListVersionStatement, type TaskOwnerType } from "./list-versions";
 import {
   isExistingTaskRef,
+  isServerGeneratedMessage,
   type NormalizedTaskOrganizeProposal,
   parseNormalizedProposal,
 } from "./organize-proposal";
 import {
   buildApplyOrganizationWriteBatch,
-  type OrganizeItemResult,
+  type OrganizeItemStatus,
   type PlannedAddUserTask,
   type PlannedDelegateAiTask,
+  type PlannedItemOutcome,
   type PlannedLinkDocument,
+  type PlannedReorderExpectedTask,
   type PlannedReorderUpdate,
   type PlannedReorderUserTasks,
 } from "./organize-write-batch";
@@ -25,11 +28,13 @@ import type { TaskRouteOptions } from "./routes";
 
 const MAX_APPLY_ITEMS = 40;
 const MAX_BATCH_STATEMENTS = 100;
+const COMMAND_TYPE_APPLY_ORGANIZATION = "apply_organization";
 
 type Input = Record<string, unknown>;
 type Detail = { field: string; reason: string };
 
 type SavedOperation = {
+  command_type: string;
   request_fingerprint: string;
   response_json: string;
 };
@@ -37,11 +42,10 @@ type SavedOperation = {
 type ProposalMessageRow = {
   id: string;
   conversation_id: string;
-  project_id: string | null;
+  conversation_project_id: string | null;
   server_seq: number;
   created_at: string;
   structured_actions_json: string | null;
-  job_id: string;
   job_project_id: string | null;
 };
 
@@ -51,6 +55,7 @@ type ApprovalMessageRow = {
   sender_type: string;
   server_seq: number;
   created_at: string;
+  structured_actions_json: string | null;
 };
 
 type AppliedItemRow = {
@@ -131,6 +136,13 @@ function requiredNonNegativeInt(input: Input, field: string): number {
   return value;
 }
 
+function resolveItemProjectId(
+  itemProjectId: string | null | undefined,
+  defaultProjectId: string | null,
+): string | null {
+  return itemProjectId === undefined ? defaultProjectId : itemProjectId;
+}
+
 function parseSelection(raw: unknown): SelectionInput {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return invalid("selection", "expected_object");
@@ -195,7 +207,7 @@ function getOperation(
 ): Promise<SavedOperation | null> {
   return db
     .prepare(
-      `SELECT request_fingerprint, response_json FROM operations
+      `SELECT command_type, request_fingerprint, response_json FROM operations
        WHERE app_user_id = ? AND operation_id = ?`,
     )
     .bind(appUserId, operationId)
@@ -203,7 +215,10 @@ function getOperation(
 }
 
 function replayOperation(operation: SavedOperation, fingerprint: string): Response {
-  if (operation.request_fingerprint !== fingerprint) {
+  if (
+    operation.command_type !== COMMAND_TYPE_APPLY_ORGANIZATION ||
+    operation.request_fingerprint !== fingerprint
+  ) {
     return Response.json({ error: "fingerprint_mismatch" }, { status: 409 });
   }
   return new Response(operation.response_json, {
@@ -282,9 +297,11 @@ export function registerTaskOrganizeRoutes(
     // 2. 提案の特定
     const proposalMsg = await db
       .prepare(
-        `SELECT m.id, m.conversation_id, m.project_id, m.server_seq, m.created_at,
-                m.structured_actions_json, j.id AS job_id, j.project_id AS job_project_id
+        `SELECT m.id, m.conversation_id, c.project_id AS conversation_project_id,
+                m.server_seq, m.created_at, m.structured_actions_json,
+                j.project_id AS job_project_id
          FROM messages AS m
+         JOIN conversations AS c ON c.id = m.conversation_id
          JOIN ai_jobs AS j ON j.result_message_id = m.id
          WHERE m.id = ? AND j.job_type = 'task_organize' AND j.status = 'completed'`,
       )
@@ -324,14 +341,15 @@ export function registerTaskOrganizeRoutes(
       selectedKeys = new Set(selection.item_keys);
     }
 
-    // 5. 承認の根拠検証
+    // 5. 承認の根拠検証（サーバー生成メッセージは除外）
     let approvalRef: string;
     if (approvalBasis.kind === "card") {
       approvalRef = proposalId;
     } else {
       const approvalMsg = await db
         .prepare(
-          `SELECT id, conversation_id, sender_type, server_seq, created_at
+          `SELECT id, conversation_id, sender_type, server_seq, created_at,
+                  structured_actions_json
            FROM messages WHERE id = ?`,
         )
         .bind(approvalBasis.approval_message_id)
@@ -341,7 +359,8 @@ export function registerTaskOrganizeRoutes(
         approvalMsg.sender_type !== "user" ||
         approvalMsg.conversation_id !== proposalMsg.conversation_id ||
         approvalMsg.server_seq <= proposalMsg.server_seq ||
-        approvalMsg.created_at < proposalMsg.created_at
+        approvalMsg.created_at < proposalMsg.created_at ||
+        isServerGeneratedMessage(approvalMsg.structured_actions_json)
       ) {
         return c.json({ error: "approval_basis_invalid" }, 409);
       }
@@ -399,11 +418,7 @@ export function registerTaskOrganizeRoutes(
     const referencedDocIds = new Set<string>();
 
     for (const add of selectedAdds) {
-      const pid = add.project_id ?? proposalMsg.job_project_id;
-      if (pid !== null) referencedProjectIds.add(pid);
-    }
-    for (const del of selectedDelegations) {
-      const pid = del.project_id ?? proposalMsg.job_project_id;
+      const pid = resolveItemProjectId(add.project_id, proposalMsg.job_project_id);
       if (pid !== null) referencedProjectIds.add(pid);
     }
     for (const row of appliedItemsMap.values()) {
@@ -502,7 +517,21 @@ export function registerTaskOrganizeRoutes(
     const timestampMs = now();
     const nowIso = toUtcIsoString(timestampMs);
 
-    const results: OrganizeItemResult[] = [];
+    const plannedOutcomes: PlannedItemOutcome[] = [];
+    const pushOutcome = (
+      itemKey: string,
+      status: OrganizeItemStatus,
+      options?: { reason?: string; documentId?: string },
+    ) => {
+      plannedOutcomes.push({
+        seq: plannedOutcomes.length,
+        item_key: itemKey,
+        planned_status: status,
+        ...(options?.reason !== undefined ? { planned_reason: options.reason } : {}),
+        ...(options?.documentId !== undefined ? { document_id: options.documentId } : {}),
+      });
+    };
+
     const plannedAdds: PlannedAddUserTask[] = [];
     const plannedDelegations: PlannedDelegateAiTask[] = [];
     let plannedReorder: PlannedReorderUserTasks | null = null;
@@ -510,7 +539,6 @@ export function registerTaskOrganizeRoutes(
 
     // 仮キー解決マップ（今回追加・委任したタスク、または既に反映済みのタスク）
     const resolvedNewTasks = new Map<string, ResolvedNewTask>();
-    // 既存の反映済み記録から、未選択でも依存解決に使える仮キーを先行登録する
     for (const addItem of proposal.add_user_tasks) {
       const applied = appliedItemsMap.get(addItem.item_key);
       if (applied) {
@@ -544,11 +572,6 @@ export function registerTaskOrganizeRoutes(
       }
     }
 
-    // バッチ内での各タスクの期待 revision と sort_order を追跡
-    const batchRevision = new Map<string, number>();
-    for (const task of tasksMap.values()) {
-      batchRevision.set(task.id, task.revision);
-    }
     let currentMaxSortOrder = 0;
     for (const task of currentTargetDateTasks) {
       if (task.sort_order > currentMaxSortOrder) {
@@ -559,34 +582,20 @@ export function registerTaskOrganizeRoutes(
 
     // (1) add_user_tasks
     for (const item of selectedAdds) {
-      const applied = appliedItemsMap.get(item.item_key);
-      if (applied) {
-        const parsed = parseAppliedResultJson(applied.result_json);
-        results.push({
-          item_key: item.item_key,
-          status: "already_applied",
-          ...(parsed.task_id ? { task_id: parsed.task_id } : {}),
-        });
+      if (appliedItemsMap.has(item.item_key)) {
+        pushOutcome(item.item_key, "already_applied");
         continue;
       }
 
-      const projectId = item.project_id ?? proposalMsg.job_project_id;
+      const projectId = resolveItemProjectId(item.project_id, proposalMsg.job_project_id);
       if (projectId !== null) {
         const proj = projectsMap.get(projectId);
         if (!proj) {
-          results.push({
-            item_key: item.item_key,
-            status: "invalid_item",
-            reason: "project_not_found",
-          });
+          pushOutcome(item.item_key, "invalid_item", { reason: "project_not_found" });
           continue;
         }
         if (proj.status === "archived") {
-          results.push({
-            item_key: item.item_key,
-            status: "invalid_item",
-            reason: "project_archived",
-          });
+          pushOutcome(item.item_key, "invalid_item", { reason: "project_archived" });
           continue;
         }
       }
@@ -611,41 +620,30 @@ export function registerTaskOrganizeRoutes(
         scheduledDate: proposal.target_date,
         ownerType: "user",
       });
-      batchRevision.set(taskId, 1);
-      results.push({
-        item_key: item.item_key,
-        status: "applied",
-        task_id: taskId,
-      });
+      pushOutcome(item.item_key, "applied");
     }
 
-    // (2) delegate_ai_tasks
+    // (2) delegate_ai_tasks（実行所属は会話の project_id に統一。不一致は project_mismatch で未反映）
     const chatReplyHandler = getJobCommitHandler("chat_reply");
     if (!chatReplyHandler) {
       throw new Error("chat_reply commit handler is missing");
     }
 
     for (const item of selectedDelegations) {
-      const applied = appliedItemsMap.get(item.item_key);
-      if (applied) {
-        const parsed = parseAppliedResultJson(applied.result_json);
-        results.push({
-          item_key: item.item_key,
-          status: "already_applied",
-          ...(parsed.task_id ? { task_id: parsed.task_id } : {}),
-          ...(parsed.job_id ? { job_id: parsed.job_id } : {}),
-        });
+      if (appliedItemsMap.has(item.item_key)) {
+        pushOutcome(item.item_key, "already_applied");
         continue;
       }
 
-      const projectId = item.project_id ?? proposalMsg.job_project_id;
+      const projectId = resolveItemProjectId(item.project_id, proposalMsg.conversation_project_id);
+      if (projectId !== proposalMsg.conversation_project_id) {
+        pushOutcome(item.item_key, "invalid_item", { reason: "project_mismatch" });
+        continue;
+      }
+
       const checked = await checkMemberAcceptance(db, projectId, item.owner_member_id);
       if (checked instanceof Response) {
-        results.push({
-          item_key: item.item_key,
-          status: "conflict",
-          reason: "member_not_available",
-        });
+        pushOutcome(item.item_key, "conflict", { reason: "member_not_available" });
         continue;
       }
 
@@ -664,7 +662,7 @@ export function registerTaskOrganizeRoutes(
         estimatedSec: item.estimated_sec ?? null,
         scheduledDate: proposal.target_date,
         conversationId: proposalMsg.conversation_id,
-        conversationProjectId: proposalMsg.project_id,
+        conversationProjectId: proposalMsg.conversation_project_id,
         acceptance: checked,
         retryPolicy: chatReplyHandler.defaults.retry_policy,
         maxAttempts: chatReplyHandler.defaults.max_attempts,
@@ -676,50 +674,36 @@ export function registerTaskOrganizeRoutes(
         scheduledDate: proposal.target_date,
         ownerType: "ai_member",
       });
-      batchRevision.set(taskId, 1);
-      results.push({
-        item_key: item.item_key,
-        status: "applied",
-        task_id: taskId,
-        job_id: jobId,
-      });
+      pushOutcome(item.item_key, "applied");
     }
 
     // (3) reorder_user_tasks
     for (const item of selectedReorders) {
-      const applied = appliedItemsMap.get(item.item_key);
-      if (applied) {
-        results.push({
-          item_key: item.item_key,
-          status: "already_applied",
-        });
+      if (appliedItemsMap.has(item.item_key)) {
+        pushOutcome(item.item_key, "already_applied");
         continue;
       }
 
       // 依存チェック（ordered_tasks 内の追加項目仮キーがすべて解決済みであること）
       let unmetDependency = false;
+      const dependentAddItemKeys: string[] = [];
       for (const ref of item.ordered_tasks) {
-        if (!isExistingTaskRef(ref) && !resolvedNewTasks.has(ref.item_key)) {
-          unmetDependency = true;
-          break;
+        if (!isExistingTaskRef(ref)) {
+          if (!resolvedNewTasks.has(ref.item_key)) {
+            unmetDependency = true;
+            break;
+          }
+          dependentAddItemKeys.push(ref.item_key);
         }
       }
       if (unmetDependency) {
-        results.push({
-          item_key: item.item_key,
-          status: "dependency_unmet",
-          reason: "dependency_not_applied",
-        });
+        pushOutcome(item.item_key, "dependency_unmet", { reason: "dependency_not_applied" });
         continue;
       }
 
       // 一覧版照合
       if (currentListVersion !== proposal.base_list_version) {
-        results.push({
-          item_key: item.item_key,
-          status: "conflict",
-          reason: "list_version_changed",
-        });
+        pushOutcome(item.item_key, "conflict", { reason: "list_version_changed" });
         continue;
       }
 
@@ -760,7 +744,7 @@ export function registerTaskOrganizeRoutes(
           resolvedOrder.push({
             taskId: existing.id,
             currentSortOrder: existing.sort_order,
-            currentRevision: batchRevision.get(existing.id) ?? existing.revision,
+            currentRevision: ref.expected_revision,
           });
         } else {
           const addedInBatch = addedUserTasksInBatch.get(ref.item_key);
@@ -773,10 +757,9 @@ export function registerTaskOrganizeRoutes(
             resolvedOrder.push({
               taskId: addedInBatch.taskId,
               currentSortOrder: addedInBatch.insertedSortOrder,
-              currentRevision: batchRevision.get(addedInBatch.taskId) ?? 1,
+              currentRevision: 1,
             });
           } else {
-            // 既に反映済みの追加タスク
             const resolved = resolvedNewTasks.get(ref.item_key);
             const existing = resolved ? currentTargetDateMap.get(resolved.taskId) : undefined;
             if (!existing) {
@@ -791,7 +774,7 @@ export function registerTaskOrganizeRoutes(
             resolvedOrder.push({
               taskId: existing.id,
               currentSortOrder: existing.sort_order,
-              currentRevision: batchRevision.get(existing.id) ?? existing.revision,
+              currentRevision: existing.revision,
             });
           }
         }
@@ -802,18 +785,19 @@ export function registerTaskOrganizeRoutes(
       }
 
       if (conflictReason !== null) {
-        results.push({
-          item_key: item.item_key,
-          status: "conflict",
-          reason: conflictReason,
-        });
+        pushOutcome(item.item_key, "conflict", { reason: conflictReason });
         continue;
       }
 
+      const expectedTasks: PlannedReorderExpectedTask[] = [];
       const updates: PlannedReorderUpdate[] = [];
       for (let i = 0; i < resolvedOrder.length; i++) {
         const entry = resolvedOrder[i];
         if (!entry) continue;
+        expectedTasks.push({
+          taskId: entry.taskId,
+          expectedRevision: entry.currentRevision,
+        });
         const newSortOrder = i + 1;
         if (entry.currentSortOrder !== newSortOrder) {
           updates.push({
@@ -821,7 +805,6 @@ export function registerTaskOrganizeRoutes(
             expectedRevision: entry.currentRevision,
             newSortOrder,
           });
-          batchRevision.set(entry.taskId, entry.currentRevision + 1);
         }
       }
 
@@ -829,26 +812,18 @@ export function registerTaskOrganizeRoutes(
         itemKey: item.item_key,
         scheduledDate: proposal.target_date,
         baseListVersion: proposal.base_list_version,
+        dependentAddItemKeys,
+        expectedTasks,
         updates,
       };
-      results.push({
-        item_key: item.item_key,
-        status: "applied",
-      });
+      pushOutcome(item.item_key, "applied");
     }
 
     // (4) link_documents
     const plannedLinkKeys = new Set<string>(existingLinkSet);
     for (const item of selectedLinks) {
-      const applied = appliedItemsMap.get(item.item_key);
-      if (applied) {
-        const parsed = parseAppliedResultJson(applied.result_json);
-        results.push({
-          item_key: item.item_key,
-          status: "already_applied",
-          ...(parsed.task_id ? { task_id: parsed.task_id } : {}),
-          document_id: parsed.document_id ?? item.document_id,
-        });
+      if (appliedItemsMap.has(item.item_key)) {
+        pushOutcome(item.item_key, "already_applied", { documentId: item.document_id });
         continue;
       }
 
@@ -859,16 +834,14 @@ export function registerTaskOrganizeRoutes(
       let taskScheduledDate: string | null;
       let isExistingRef = false;
       let readTimeRevision: number;
+      let baseExpectedRevision: number;
+      let dependentItemKey: string | null = null;
 
       if (isExistingTaskRef(item.task)) {
         isExistingRef = true;
         const existing = tasksMap.get(item.task.task_id);
         if (!existing) {
-          results.push({
-            item_key: item.item_key,
-            status: "conflict",
-            reason: "task_not_found",
-          });
+          pushOutcome(item.item_key, "conflict", { reason: "task_not_found" });
           continue;
         }
         taskId = existing.id;
@@ -876,31 +849,25 @@ export function registerTaskOrganizeRoutes(
         taskOwnerType = existing.owner_type;
         taskScheduledDate = existing.scheduled_date;
         readTimeRevision = existing.revision;
+        baseExpectedRevision = item.task.expected_revision;
       } else {
         const resolved = resolvedNewTasks.get(item.task.item_key);
         if (!resolved) {
-          results.push({
-            item_key: item.item_key,
-            status: "dependency_unmet",
-            reason: "dependency_not_applied",
-          });
+          pushOutcome(item.item_key, "dependency_unmet", { reason: "dependency_not_applied" });
           continue;
         }
+        dependentItemKey = item.task.item_key;
         if (resolved.isNewThisBatch) {
           taskId = resolved.taskId;
           taskProjectId = resolved.projectId;
           taskOwnerType = resolved.ownerType;
           taskScheduledDate = resolved.scheduledDate;
           readTimeRevision = 1;
+          baseExpectedRevision = 1;
         } else {
-          // 反映済み記録から解決した場合は、実在と現在状態を再検証する
           const existing = tasksMap.get(resolved.taskId);
           if (!existing) {
-            results.push({
-              item_key: item.item_key,
-              status: "invalid_item",
-              reason: "task_not_found",
-            });
+            pushOutcome(item.item_key, "invalid_item", { reason: "task_not_found" });
             continue;
           }
           taskId = existing.id;
@@ -908,37 +875,11 @@ export function registerTaskOrganizeRoutes(
           taskOwnerType = existing.owner_type;
           taskScheduledDate = existing.scheduled_date;
           readTimeRevision = existing.revision;
+          baseExpectedRevision = existing.revision;
         }
       }
 
-      // 文書の実在・アーカイブ・所属検証
-      const doc = docsMap.get(item.document_id);
-      if (!doc) {
-        results.push({
-          item_key: item.item_key,
-          status: "invalid_item",
-          reason: "document_not_found",
-        });
-        continue;
-      }
-      if (doc.doc_status === "archived") {
-        results.push({
-          item_key: item.item_key,
-          status: "invalid_item",
-          reason: "document_archived",
-        });
-        continue;
-      }
-      if (doc.project_id !== taskProjectId) {
-        results.push({
-          item_key: item.item_key,
-          status: "invalid_item",
-          reason: "project_mismatch",
-        });
-        continue;
-      }
-
-      // B6 / B2 §3.3: 同じリンクが既に存在する場合は revision 照合より先に成功として記録する
+      // Q-02: 既存リンクの優先は最優先（アーカイブ・所属・revision 判定より先に成功として記録）
       const linkPairKey = `${taskId}:${item.document_id}`;
       if (plannedLinkKeys.has(linkPairKey)) {
         plannedLinks.push({
@@ -946,32 +887,40 @@ export function registerTaskOrganizeRoutes(
           taskId,
           documentId: item.document_id,
           projectId: taskProjectId,
-          expectedRevision: batchRevision.get(taskId) ?? readTimeRevision,
+          baseExpectedRevision,
+          dependentItemKey,
           alreadyLinked: true,
           affectedUserDate: null,
         });
-        results.push({
-          item_key: item.item_key,
-          status: "applied",
-          task_id: taskId,
-          document_id: item.document_id,
-        });
+        pushOutcome(item.item_key, "applied", { documentId: item.document_id });
+        continue;
+      }
+
+      // 新規リンクの場合のみ、文書の実在・アーカイブ・同一所属・revision を検証する
+      const doc = docsMap.get(item.document_id);
+      if (!doc) {
+        pushOutcome(item.item_key, "invalid_item", { reason: "document_not_found" });
+        continue;
+      }
+      if (doc.doc_status === "archived") {
+        pushOutcome(item.item_key, "invalid_item", { reason: "document_archived" });
+        continue;
+      }
+      if (doc.project_id !== taskProjectId) {
+        pushOutcome(item.item_key, "invalid_item", { reason: "project_mismatch" });
         continue;
       }
 
       // 既存タスク参照の revision 照合
       if (isExistingRef && isExistingTaskRef(item.task)) {
         if (readTimeRevision !== item.task.expected_revision) {
-          results.push({
-            item_key: item.item_key,
-            status: "requires_reconfirmation",
+          pushOutcome(item.item_key, "requires_reconfirmation", {
             reason: "task_revision_mismatch",
           });
           continue;
         }
       }
 
-      const currentExpectedRev = batchRevision.get(taskId) ?? readTimeRevision;
       const affectedUserDate =
         taskOwnerType === "user" && taskScheduledDate !== null ? taskScheduledDate : null;
 
@@ -980,18 +929,13 @@ export function registerTaskOrganizeRoutes(
         taskId,
         documentId: item.document_id,
         projectId: taskProjectId,
-        expectedRevision: currentExpectedRev,
+        baseExpectedRevision,
+        dependentItemKey,
         alreadyLinked: false,
         affectedUserDate,
       });
       plannedLinkKeys.add(linkPairKey);
-      batchRevision.set(taskId, currentExpectedRev + 1);
-      results.push({
-        item_key: item.item_key,
-        status: "applied",
-        task_id: taskId,
-        document_id: item.document_id,
-      });
+      pushOutcome(item.item_key, "applied", { documentId: item.document_id });
     }
 
     // バッチ構築と文数上限チェック（100文超は書き込み前に 400 で拒否）
@@ -1008,7 +952,7 @@ export function registerTaskOrganizeRoutes(
       delegations: plannedDelegations,
       reorder: plannedReorder,
       links: plannedLinks,
-      results,
+      plannedOutcomes,
     });
 
     if (batch.statements.length > MAX_BATCH_STATEMENTS) {

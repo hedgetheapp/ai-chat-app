@@ -373,7 +373,7 @@ async function claimCandidate(
         selectTaskListVersionStatement(db, "user", requestActions.target_date),
         db
           .prepare(
-            `SELECT id, title, description_md, project_id, status, sort_order, revision
+            `SELECT id, title, description_md, project_id, status, sort_order, revision, scheduled_date
              FROM tasks
              WHERE owner_type = 'user' AND scheduled_date = ?
              ORDER BY sort_order ASC, id ASC`,
@@ -385,7 +385,7 @@ async function claimCandidate(
       const contextTasks = (tasksRes?.results ?? []) as OrganizeContextTask[];
       const snapshot = {
         base_list_version: baseListVersion,
-        tasks: contextTasks.map(({ id, revision }) => ({ id, revision })),
+        tasks: contextTasks,
       };
       organizeSnapshotActionsJson = JSON.stringify({
         ...requestActions,
@@ -401,28 +401,10 @@ async function claimCandidate(
       if (!snapshot) {
         return Response.json({ error: "invalid_task_organize_snapshot" }, { status: 500 });
       }
-      let contextTasks: OrganizeContextTask[] = [];
-      if (snapshot.tasks.length > 0) {
-        const ids = snapshot.tasks.map((task) => task.id);
-        const { results: currentRows } = await db
-          .prepare(
-            `SELECT id, title, description_md, project_id, status, sort_order, revision
-             FROM tasks
-             WHERE id IN (SELECT value FROM json_each(?))`,
-          )
-          .bind(JSON.stringify(ids))
-          .all<OrganizeContextTask>();
-        const rowMap = new Map(currentRows.map((row) => [row.id, row]));
-        contextTasks = snapshot.tasks.flatMap((snapTask) => {
-          const row = rowMap.get(snapTask.id);
-          if (!row) return [];
-          return [{ ...row, revision: snapTask.revision }];
-        });
-      }
       organizeContext = {
         target_date: requestActions.target_date,
         base_list_version: snapshot.base_list_version,
-        tasks: contextTasks,
+        tasks: snapshot.tasks,
       };
     }
   }
