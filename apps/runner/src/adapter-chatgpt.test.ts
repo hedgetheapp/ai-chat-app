@@ -638,34 +638,37 @@ describe("ChatGptPlanAdapter", () => {
     expect(adapters.get("chatgpt_plan")?.providerId).toBe("chatgpt_plan");
   });
 
-  it("verifies chatgpt_plan.py --messages-file parsing and flock serialization without real tokens", async () => {
-    const root = await mkdtemp(join(tmpdir(), "chatgpt-wrapper-dry-test-"));
-    const wrapperPath = process.env.CHATGPT_PLAN_BIN?.trim()
-      ? resolve(process.env.CHATGPT_PLAN_BIN.trim())
-      : resolve(
-          process.env.HOME ?? "",
-          "workspace",
-          "custom-connectors",
-          "custom.chatgpt-plan",
-          "bin",
-          "chatgpt_plan.py",
-        );
-
-    try {
-      const messagesFile = join(root, "messages.json");
-      await writeFile(
-        messagesFile,
-        JSON.stringify([
-          { role: "system", content: "System note" },
-          { role: "user", content: "Hello" },
-          { role: "assistant", content: "Hi there" },
-          { role: "user", content: "Follow-up" },
-        ]),
+  const wrapperPath = process.env.CHATGPT_PLAN_BIN?.trim()
+    ? resolve(process.env.CHATGPT_PLAN_BIN.trim())
+    : resolve(
+        process.env.HOME ?? "",
+        "workspace",
+        "custom-connectors",
+        "custom.chatgpt-plan",
+        "bin",
+        "chatgpt_plan.py",
       );
 
-      // Python のドライテスト：実トークン・実ネットワークは一切使わず、
-      // load_messages_file / build_input_messages と token_write_lock + 同時 refresh の直列化を検証する。
-      const pyTest = `
+  it.skipIf(!existsSync(wrapperPath))(
+    "verifies chatgpt_plan.py --messages-file parsing and flock serialization without real tokens",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "chatgpt-wrapper-dry-test-"));
+
+      try {
+        const messagesFile = join(root, "messages.json");
+        await writeFile(
+          messagesFile,
+          JSON.stringify([
+            { role: "system", content: "System note" },
+            { role: "user", content: "Hello" },
+            { role: "assistant", content: "Hi there" },
+            { role: "user", content: "Follow-up" },
+          ]),
+        );
+
+        // Python のドライテスト：実トークン・実ネットワークは一切使わず、
+        // load_messages_file / build_input_messages と token_write_lock + 同時 refresh の直列化を検証する。
+        const pyTest = `
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
@@ -728,13 +731,14 @@ assert os.path.getsize(mod.LOCK_PATH) == 0
 print(json.dumps({"ok": True, "http_calls": len(http_calls)}))
 `;
 
-      const out = execFileSync("python3", ["-c", pyTest], { encoding: "utf8" });
-      expect(JSON.parse(out)).toEqual({ ok: true, http_calls: 1 });
+        const out = execFileSync("python3", ["-c", pyTest], { encoding: "utf8" });
+        expect(JSON.parse(out)).toEqual({ ok: true, http_calls: 1 });
 
-      const lockStat = await stat(join(root, "state", "chatgpt-auth.lock"));
-      expect(lockStat.size).toBe(0);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+        const lockStat = await stat(join(root, "state", "chatgpt-auth.lock"));
+        expect(lockStat.size).toBe(0);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
