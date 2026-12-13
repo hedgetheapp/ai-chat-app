@@ -1,7 +1,9 @@
 import {
+  calculateJobCompletedExp,
   computeHistoryCutoffServerSeq,
   computeHistoryFingerprint,
   defaultWebCryptoSha256Hex,
+  EXP_REWARDS,
   type HistoryMessage,
   isTerminalJobStatus,
   type JobReportConflictReason,
@@ -18,6 +20,11 @@ import {
 } from "../documents/artifact";
 import type { CompleteArtifact, CompleteArtifactDocStatus } from "../documents/types";
 import type { AppEnv } from "../env";
+import {
+  buildExpCreditStatements,
+  buildLinkedTaskCompletedExpStatements,
+  type ExpCredit,
+} from "../exp";
 import type { BudgetTracker } from "../observability/budget";
 import {
   asInput,
@@ -35,10 +42,14 @@ import {
   validateAndNormalizeProposal,
 } from "../tasks/organize-proposal";
 import type { RouteOptions } from "./acceptance";
+import { processPendingHandoffs } from "./baton";
 import { getJobCommitHandler, type JobCommitHandler } from "./registry";
 import {
+  actualSecExprSql,
+  addTotalActiveSecStatement,
   arrivalRecordStatement,
   classifyReportConflict,
+  computeActualSec,
   type GenerationGuard,
   generationGuard,
   generationGuardNoCancel,
@@ -385,6 +396,7 @@ async function claimCandidate(
         newMessageId: newId(Date.parse(nowIso)),
         guard,
       }),
+      ...(job.status === "running" ? [addTotalActiveSecStatement(db, job, nowIso, guard)] : []),
       db
         .prepare(
           `UPDATE ai_jobs AS j
@@ -393,6 +405,7 @@ async function claimCandidate(
                error_code = 'SESSION_UNRESUMABLE',
                error_message = ?,
                ended_at = ?,
+               actual_sec = ${actualSecExprSql},
                lease_token = NULL,
                lease_expires_at = NULL,
                claimed_by_runner_id = NULL,
@@ -400,7 +413,7 @@ async function claimCandidate(
                updated_at = ${nextUpdatedAtSql}
            WHERE ${predicate}`,
         )
-        .bind(auxResult.reason, nowIso, nowIso, ...binds),
+        .bind(auxResult.reason, nowIso, nowIso, nowIso, ...binds),
     ];
     await db.batch(unresumableStmts);
     return "unresumable";
@@ -591,7 +604,7 @@ async function claimCandidate(
            THEN ? ELSE history_cutoff_server_seq END,
          base_history_fingerprint = CASE WHEN history_cutoff_turn_seq IS NULL
            THEN ? ELSE base_history_fingerprint END,
-         started_at = NULL, updated_at = ${nextUpdatedAtSql}
+         updated_at = ${nextUpdatedAtSql}
      WHERE ${predicate} AND ${reserved.sql}
      RETURNING *`,
       )
@@ -615,6 +628,46 @@ async function claimCandidate(
   const last = results.at(-1);
   if (last?.meta.changes !== 1) return null;
 
+  // C-04: バトン後継ジョブ（ai_handoff / user_approval）では、応答上の現在ターン（起点メッセージ）
+  // について successor_prompt 置換・approval_payload 付記を行う（DB 上の保存済みメッセージは変更しない）。
+  let originDisplayContentOverride: string | null = null;
+  if (job.baton_source_type === "ai_handoff" || job.baton_source_type === "user_approval") {
+    const originActionsRow = await db
+      .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+      .bind(job.message_id)
+      .first<{ structured_actions_json: string | null }>();
+    const originHistoryMsg = history.find((m) => m.id === job.message_id);
+    if (originActionsRow?.structured_actions_json && originHistoryMsg) {
+      try {
+        const parsed = JSON.parse(originActionsRow.structured_actions_json) as Record<
+          string,
+          unknown
+        >;
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          let displayContent = originHistoryMsg.content_md;
+          let changed = false;
+          if (typeof parsed.successor_prompt === "string" && parsed.successor_prompt.length > 0) {
+            displayContent = parsed.successor_prompt;
+            changed = true;
+          }
+          if (parsed.approval_payload !== undefined) {
+            const payloadJson = JSON.stringify(parsed.approval_payload);
+            displayContent =
+              displayContent.length > 0
+                ? `${displayContent}\n\n[approval_payload]\n${payloadJson}`
+                : `[approval_payload]\n${payloadJson}`;
+            changed = true;
+          }
+          if (changed) {
+            originDisplayContentOverride = displayContent;
+          }
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    }
+  }
+
   return Response.json({
     job: last.results[0],
     lease_token: leaseToken,
@@ -632,7 +685,10 @@ async function claimCandidate(
         server_seq,
         sender_type,
         sender_member_id,
-        content_md,
+        content_md:
+          id === job.message_id && originDisplayContentOverride !== null
+            ? originDisplayContentOverride
+            : content_md,
       }),
     ),
     ...(organizeContext ? { organize_context: organizeContext } : {}),
@@ -640,7 +696,7 @@ async function claimCandidate(
   });
 }
 
-function replyStatements(
+export function replyStatements(
   db: D1Database,
   job: JobRow,
   id: string,
@@ -648,6 +704,7 @@ function replyStatements(
   status: "completed" | "cancelled",
   nowIso: string,
   guard: GenerationGuard,
+  structuredActionsJson: string | null = null,
 ): D1PreparedStatement[] {
   return [
     db
@@ -661,9 +718,9 @@ function replyStatements(
       .prepare(
         `INSERT INTO messages (
          id, conversation_id, project_id, server_seq, turn_seq, sender_type, sender_member_id,
-         content_md, delivery_status, job_id, created_at, updated_at
+         content_md, delivery_status, job_id, structured_actions_json, created_at, updated_at
        )
-       SELECT ?, c.id, ?, c.last_server_seq, ?, 'ai_member', ?, ?, ?, ?, ?, ?
+       SELECT ?, c.id, ?, c.last_server_seq, ?, 'ai_member', ?, ?, ?, ?, ?, ?, ?
        FROM conversations c WHERE c.id = ? AND ${guard.sql}`,
       )
       .bind(
@@ -674,6 +731,7 @@ function replyStatements(
         content,
         status,
         job.id,
+        structuredActionsJson,
         nowIso,
         nowIso,
         job.conversation_id,
@@ -820,6 +878,7 @@ type PreparedCompletion = {
   newSessionId: string;
   fingerprint: string;
   nowIso: string;
+  artifactDocumentId?: string | null;
 };
 
 export function buildCompleteBatch(
@@ -835,7 +894,15 @@ export function buildCompleteBatch(
     artifact = null,
     structuredActionsJson = null,
   }: CompleteInput,
-  { provider, handler, messageId, newSessionId, fingerprint, nowIso }: PreparedCompletion,
+  {
+    provider,
+    handler,
+    messageId,
+    newSessionId,
+    fingerprint,
+    nowIso,
+    artifactDocumentId,
+  }: PreparedCompletion,
 ): D1PreparedStatement[] {
   const reservedSessionId = job.execution_session_id;
   const sessionId =
@@ -854,8 +921,45 @@ export function buildCompleteBatch(
       }
     : guard;
 
+  const docId = artifact !== null ? (artifactDocumentId ?? newId(Date.parse(nowIso))) : null;
+  const replyActionsJson =
+    docId !== null && structuredActionsJson === null
+      ? JSON.stringify({ kind: "ai_artifact", document_id: docId })
+      : null;
+
+  const expCredits: ExpCredit[] = [
+    {
+      target_type: "ai_member",
+      target_id: job.target_member_id,
+      event_type: "job_completed",
+      exp_delta: calculateJobCompletedExp(computeActualSec(job.started_at, nowIso)),
+      source_ref_type: "ai_job",
+      source_ref_id: job.id,
+    },
+  ];
+  if (artifact !== null && artifact.base_document_id === null && docId !== null) {
+    expCredits.push({
+      target_type: "ai_member",
+      target_id: job.target_member_id,
+      event_type: "doc_created",
+      exp_delta: EXP_REWARDS.docCreated,
+      source_ref_type: "document",
+      source_ref_id: docId,
+      counter: "created_docs_count",
+    });
+  }
+
   return [
-    ...replyStatements(db, job, messageId, content, "completed", nowIso, effectiveGuard),
+    ...replyStatements(
+      db,
+      job,
+      messageId,
+      content,
+      "completed",
+      nowIso,
+      effectiveGuard,
+      replyActionsJson,
+    ),
     ...commitSession(
       db,
       job,
@@ -877,13 +981,14 @@ export function buildCompleteBatch(
       artifact,
       structuredActionsJson,
     }),
-    ...(artifact !== null
+    ...(artifact !== null && docId !== null
       ? buildAiArtifactInsertStatements(db, {
           job,
           artifact,
           actualModel: outcome.actual_model ?? null,
           nowIso,
           guard,
+          documentId: docId,
         })
       : []),
     ...(job.baton_source_type !== "user_instruction"
@@ -896,15 +1001,23 @@ export function buildCompleteBatch(
                  AND (${effectiveGuard.sql})`,
             )
             .bind(nowIso, job.id, ...effectiveGuard.binds),
+          ...buildLinkedTaskCompletedExpStatements(
+            db,
+            job.id,
+            EXP_REWARDS.taskCompleted,
+            nowIso,
+            effectiveGuard,
+          ),
         ]
       : []),
+    ...buildExpCreditStatements(db, expCredits, nowIso, effectiveGuard),
+    addTotalActiveSecStatement(db, job, nowIso, effectiveGuard),
     db
       .prepare(
         `UPDATE ai_jobs
        SET status = 'completed', execution_session_id = ?, result_id = ?,
            result_payload_hash = ?, result_message_id = ?, ended_at = ?,
-           actual_sec = CAST(max(0, round((julianday(?) - julianday(started_at)) * 86400000))
-                             / 1000 AS INTEGER),
+           actual_sec = ${actualSecExprSql},
            usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
            usage_total_tokens = ?, error_code = NULL, error_message = NULL,
            updated_at = ${nextUpdatedAtSql}
@@ -1067,9 +1180,19 @@ export function registerRunnerJobRoutes(
     if (Array.isArray(eligible) && eligible.length === 0) return c.body(null, 204);
 
     const db = c.env.APP_DB;
+
+    // I-04: handoff 状態のジョブ（未記録を優先して最大5件）を自動確定してから claim 候補を探索する。
+    // リース期限の計算前に実行して前処理時間でリースを消費させず、前処理の例外は claim 本体から隔離する。
+    try {
+      await processPendingHandoffs(c.env, now());
+    } catch {
+      // 前処理の失敗で claim 全体を失敗させない（handoff は次回 claim で再試行される）。
+    }
+
     const timestamp = now();
     const nowIso = new Date(timestamp).toISOString();
     const expiresAt = new Date(timestamp + leaseMs).toISOString();
+
     const { results } = await db
       .prepare(
         `SELECT j.* FROM ai_jobs j WHERE ${claimable}
@@ -1268,6 +1391,7 @@ export function registerRunnerJobRoutes(
     }
 
     const messageId = newId(Date.parse(nowIso));
+    const artifactDocumentId = artifact !== null ? newId(Date.parse(nowIso)) : null;
     const history = selectConfirmedHistoryMessages(
       await readHistory(db, job, (rowsRead, rowsWritten) =>
         budget?.recordD1("result_commit", rowsRead, rowsWritten),
@@ -1308,6 +1432,7 @@ export function registerRunnerJobRoutes(
         newSessionId: newId(Date.parse(nowIso)),
         fingerprint,
         nowIso,
+        artifactDocumentId,
       },
     );
     const results = await db.batch(statements);
@@ -1371,20 +1496,24 @@ export function registerRunnerJobRoutes(
         ),
         ...(retry
           ? []
-          : arrivalRecordStatement(db, {
-              conversationId: job.conversation_id,
-              job,
-              status: disposition.status,
-              errorCode: disposition.code,
-              nowIso,
-              newMessageId: newId(Date.parse(nowIso)),
-              guard,
-              ...(limitBreakdown ? { extraActions: { limit_breakdown: limitBreakdown } } : {}),
-            })),
+          : [
+              ...arrivalRecordStatement(db, {
+                conversationId: job.conversation_id,
+                job,
+                status: disposition.status,
+                errorCode: disposition.code,
+                nowIso,
+                newMessageId: newId(Date.parse(nowIso)),
+                guard,
+                ...(limitBreakdown ? { extraActions: { limit_breakdown: limitBreakdown } } : {}),
+              }),
+              addTotalActiveSecStatement(db, job, nowIso, guard),
+            ]),
         db
           .prepare(
             `UPDATE ai_jobs
            SET status = ?, error_code = ?, error_message = ?, ended_at = ?,
+               actual_sec = CASE WHEN ? = 1 THEN actual_sec ELSE ${actualSecExprSql} END,
                session_recovery_mode = CASE WHEN ? = 1 THEN 'unresumable' ELSE session_recovery_mode END,
                lease_token = CASE WHEN ? = 1 THEN NULL ELSE lease_token END,
                lease_expires_at = CASE WHEN ? = 1 THEN ? ELSE lease_expires_at END,
@@ -1398,6 +1527,8 @@ export function registerRunnerJobRoutes(
             disposition.code,
             diagnostic || null,
             retry ? null : nowIso,
+            Number(retry),
+            nowIso,
             Number(unresumable),
             Number(retry),
             Number(retry),
@@ -1466,10 +1597,12 @@ export function registerRunnerJobRoutes(
                 .bind(nowIso, job.id, ...guard.binds),
             ]
           : []),
+        addTotalActiveSecStatement(db, job, nowIso, guard),
         db
           .prepare(
             `UPDATE ai_jobs SET status = ?, error_code = ?, error_message = NULL, result_id = ?,
-             result_payload_hash = ?, result_message_id = ?, ended_at = ?, updated_at = ${nextUpdatedAtSql}
+             result_payload_hash = ?, result_message_id = ?, ended_at = ?,
+             actual_sec = ${actualSecExprSql}, updated_at = ${nextUpdatedAtSql}
            WHERE ${ownedRunning}`,
           )
           .bind(
@@ -1478,6 +1611,7 @@ export function registerRunnerJobRoutes(
             resultId,
             payloadHash,
             messageId,
+            nowIso,
             nowIso,
             nowIso,
             ...guard.binds,

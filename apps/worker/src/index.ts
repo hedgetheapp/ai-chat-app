@@ -3,6 +3,8 @@ import type { Handler } from "hono";
 import { Hono } from "hono";
 import type { Auth } from "./auth";
 import { createAuth } from "./auth";
+import { registerJobDetailRoutes } from "./board/job-detail";
+import { registerBoardRoutes } from "./board/routes";
 import { registerConversationRoutes } from "./conversations/routes";
 import { registerDocumentRoutes } from "./documents/routes";
 import type { AppEnv, WorkerEnv } from "./env";
@@ -186,6 +188,8 @@ export function createApp({
   registerRunnerHubRoutes(worker);
   registerRunnerStatusRoutes(worker, { now: () => new Date(now()) });
   registerJobRoutes(worker, { now, budget });
+  registerBoardRoutes(worker, { now });
+  registerJobDetailRoutes(worker, { now });
   registerTaskRoutes(worker, { now });
   registerTaskOrganizeRoutes(worker, { now });
   registerDocumentRoutes(worker, { now });

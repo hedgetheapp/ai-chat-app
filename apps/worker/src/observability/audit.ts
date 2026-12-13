@@ -11,6 +11,8 @@ export const AUDIT_EVENT_TYPES = {
   reconstructionFailed: "history.reconstruction_failed",
   documentRevisionApproved: "document.revision_approved",
   taskOrganizationApplied: "task.organization_applied",
+  approvalGranted: "job.approval_granted",
+  handoffConfirmDeferred: "job.handoff_confirm_deferred",
 } as const;
 
 export type AuditActorType = "user" | "runner" | "worker" | "watchdog";

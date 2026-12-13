@@ -1,5 +1,6 @@
 import {
   defaultWebCryptoSha256Hex,
+  EXP_REWARDS,
   generateUuidV7,
   ScheduledDateSchema,
   type TaskStatus,
@@ -9,6 +10,7 @@ import {
 import type { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../env";
+import { buildExpCreditStatements } from "../exp";
 import {
   incrementTaskListVersionStatement,
   selectTaskListVersionStatement,
@@ -626,6 +628,8 @@ export function registerTaskRoutes(
     }
 
     const nowIso = toUtcIsoString(now());
+    const transitionsToDone = status === "done" && current.status !== "done";
+    const doneTransitionUserId = transitionsToDone ? c.get("appUserId") : undefined;
 
     if (current.scheduled_date !== null) {
       const batch = buildPatchWriteBatch(db, {
@@ -634,6 +638,7 @@ export function registerTaskRoutes(
         expectedRevision,
         updates,
         nowIso,
+        doneTransitionUserId,
       });
       const results = await db.batch(batch.statements);
       const updated = results[batch.taskResultIndex]?.results[0] as TaskRow | undefined;
@@ -648,14 +653,41 @@ export function registerTaskRoutes(
         "updated_at = ?",
       ].join(", ");
       const setBinds = [...updates.map(([, val]) => val), nowIso];
-      const updated = await db
-        .prepare(
-          `UPDATE tasks SET ${setSql}
-           WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date IS NULL
-           RETURNING *`,
-        )
-        .bind(...setBinds, id, expectedRevision)
-        .first<TaskRow>();
+      const taskGuard = {
+        sql: `EXISTS (
+          SELECT 1 FROM tasks
+          WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date IS NULL
+        )`,
+        binds: [id, expectedRevision],
+      };
+      const expStatements = doneTransitionUserId
+        ? buildExpCreditStatements(
+            db,
+            [
+              {
+                target_type: "user",
+                target_id: doneTransitionUserId,
+                event_type: "task_completed",
+                exp_delta: EXP_REWARDS.taskCompleted,
+                source_ref_type: "task",
+                source_ref_id: id,
+              },
+            ],
+            nowIso,
+            taskGuard,
+          )
+        : [];
+      const results = await db.batch([
+        ...expStatements,
+        db
+          .prepare(
+            `UPDATE tasks SET ${setSql}
+             WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date IS NULL
+             RETURNING *`,
+          )
+          .bind(...setBinds, id, expectedRevision),
+      ]);
+      const updated = results.at(-1)?.results[0] as TaskRow | undefined;
       if (updated) {
         return c.json({ task: updated, list_version: null });
       }

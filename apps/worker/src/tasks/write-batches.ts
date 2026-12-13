@@ -1,3 +1,5 @@
+import { EXP_REWARDS } from "@ai-chat-app/shared";
+import { buildExpCreditStatements } from "../exp";
 import {
   incrementTaskListVersionStatement,
   incrementTaskListVersionsGuardedStatement,
@@ -31,6 +33,7 @@ export type PatchWriteBatchParams = {
   expectedRevision: number;
   updates: readonly PatchFieldUpdate[];
   nowIso: string;
+  doneTransitionUserId?: string;
 };
 
 export type PatchWriteBatch = {
@@ -47,7 +50,7 @@ export function buildPatchWriteBatch(
   db: D1Database,
   params: PatchWriteBatchParams,
 ): PatchWriteBatch {
-  const { taskId, scheduledDate, expectedRevision, updates, nowIso } = params;
+  const { taskId, scheduledDate, expectedRevision, updates, nowIso, doneTransitionUserId } = params;
   if (updates.length === 0) {
     throw new RangeError("updates must not be empty");
   }
@@ -66,20 +69,41 @@ export function buildPatchWriteBatch(
     binds: [taskId, expectedRevision, scheduledDate],
   };
 
+  const expStatements = doneTransitionUserId
+    ? buildExpCreditStatements(
+        db,
+        [
+          {
+            target_type: "user",
+            target_id: doneTransitionUserId,
+            event_type: "task_completed",
+            exp_delta: EXP_REWARDS.taskCompleted,
+            source_ref_type: "task",
+            source_ref_id: taskId,
+          },
+        ],
+        nowIso,
+        taskGuard,
+      )
+    : [];
+
+  const statements: D1PreparedStatement[] = [
+    incrementTaskListVersionStatement(db, "user", scheduledDate, taskGuard),
+    ...expStatements,
+    db
+      .prepare(
+        `UPDATE tasks SET ${setSql}
+         WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date = ?
+         RETURNING *`,
+      )
+      .bind(...setBinds, taskId, expectedRevision, scheduledDate),
+    selectTaskListVersionStatement(db, "user", scheduledDate),
+  ];
+
   return {
-    statements: [
-      incrementTaskListVersionStatement(db, "user", scheduledDate, taskGuard),
-      db
-        .prepare(
-          `UPDATE tasks SET ${setSql}
-           WHERE id = ? AND owner_type = 'user' AND revision = ? AND scheduled_date = ?
-           RETURNING *`,
-        )
-        .bind(...setBinds, taskId, expectedRevision, scheduledDate),
-      selectTaskListVersionStatement(db, "user", scheduledDate),
-    ],
-    taskResultIndex: 1,
-    versionResultIndex: 2,
+    statements,
+    taskResultIndex: 1 + expStatements.length,
+    versionResultIndex: 2 + expStatements.length,
   };
 }
 
