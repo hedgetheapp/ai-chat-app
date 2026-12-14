@@ -1,0 +1,498 @@
+import type { ProjectSummary } from "../frame";
+import {
+  isPendingOutboxState,
+  type OutboxEntry,
+  type OutboxSnapshot,
+  type OutboxStorageStatus,
+} from "../lib/outbox";
+import type { OutboxConversationSummary, OutboxMemberSummary } from "./api";
+
+export type ConversationRouteTarget =
+  | { readonly to: "/" }
+  | { readonly to: "/projects/$projectId"; readonly params: { readonly projectId: string } };
+
+export interface ResolvedConversationInfo {
+  readonly label: string;
+  readonly target: ConversationRouteTarget | null;
+}
+
+export interface ResolvedMemberInfo {
+  readonly label: string;
+  readonly isArchived: boolean;
+  readonly found: boolean;
+}
+
+export interface PendingSummaryBreakdown {
+  readonly total: number;
+  readonly failedPermanent: number;
+  readonly retryWaiting: number;
+  readonly pausedAuth: number;
+  readonly sending: number;
+  readonly untried: number;
+}
+
+export interface OutboxConversationGroup {
+  readonly conversationId: string;
+  readonly entries: readonly OutboxEntry[];
+  readonly hasFailedPermanent: boolean;
+  readonly headFailedPermanent: boolean;
+  readonly headBackoffWaiting: boolean;
+  readonly headEnqueueSeq: number;
+}
+
+export interface OutboxGlobalPauseState {
+  readonly isAuthPaused: boolean;
+  readonly isRateLimited: boolean;
+  readonly rateLimitUntil: number | null;
+  readonly isProlongedPaused: boolean;
+  readonly hasAnyGlobalPause: boolean;
+}
+
+const UNREADABLE_STORAGE_STATUSES: ReadonlySet<OutboxStorageStatus> = new Set([
+  "unavailable",
+  "read_error",
+  "migration_failed",
+  "upgrade_blocked",
+]);
+
+/**
+ * IDB が読み取り不可（一覧を表示できない状態）かどうか。
+ */
+export function isStorageUnreadable(status: OutboxStorageStatus): boolean {
+  return UNREADABLE_STORAGE_STATUSES.has(status);
+}
+
+/**
+ * 変更系操作（取り消し・修正して再送・再開）が実行可能か（判断9）。
+ */
+export function canMutateOutbox(snapshot: OutboxSnapshot): boolean {
+  if (snapshot.readOnly) return false;
+  if (snapshot.lockStatus === "unavailable") return false;
+  if (snapshot.storageStatus === "version_outdated") return false;
+  if (isStorageUnreadable(snapshot.storageStatus)) return false;
+  return true;
+}
+
+/**
+ * 全体停止状態（認証停止・429・長期停止）をスナップショットと現在時刻から判定する。
+ */
+export function getGlobalPauseState(
+  snapshot: OutboxSnapshot,
+  nowMs: number,
+): OutboxGlobalPauseState {
+  const isAuthPaused = snapshot.meta?.auth_paused === true;
+  const rawRateLimitUntil = snapshot.meta?.rate_limit_until ?? null;
+  const isRateLimited = rawRateLimitUntil !== null && rawRateLimitUntil > nowMs;
+  const isProlongedPaused = snapshot.meta?.prolonged_failure_paused === true;
+  return {
+    isAuthPaused,
+    isRateLimited,
+    rateLimitUntil: isRateLimited ? rawRateLimitUntil : null,
+    isProlongedPaused,
+    hasAnyGlobalPause: isAuthPaused || isRateLimited || isProlongedPaused,
+  };
+}
+
+/**
+ * 未試行 queued かどうか（attempt_count === 0 かつ acceptance_unknown === false）。
+ */
+export function isUntriedQueued(entry: OutboxEntry): boolean {
+  return entry.state === "queued" && entry.attempt_count === 0 && !entry.acceptance_unknown;
+}
+
+/**
+ * 一時失敗によるバックオフ待機中（または再試行待ち）の queued かどうか。
+ */
+export function isRetryWaitingQueued(entry: OutboxEntry): boolean {
+  return entry.state === "queued" && !isUntriedQueued(entry);
+}
+
+/**
+ * ヘッダ要約の内訳を算出する（判断6）。
+ */
+export function computePendingSummary(entries: readonly OutboxEntry[]): PendingSummaryBreakdown {
+  let failedPermanent = 0;
+  let retryWaiting = 0;
+  let pausedAuth = 0;
+  let sending = 0;
+  let untried = 0;
+
+  for (const entry of entries) {
+    if (!isPendingOutboxState(entry.state)) continue;
+    switch (entry.state) {
+      case "failed_permanent":
+        failedPermanent += 1;
+        break;
+      case "paused_auth":
+        pausedAuth += 1;
+        break;
+      case "sending":
+        sending += 1;
+        break;
+      case "queued":
+        if (isUntriedQueued(entry)) {
+          untried += 1;
+        } else {
+          retryWaiting += 1;
+        }
+        break;
+    }
+  }
+
+  return {
+    total: failedPermanent + retryWaiting + pausedAuth + sending + untried,
+    failedPermanent,
+    retryWaiting,
+    pausedAuth,
+    sending,
+    untried,
+  };
+}
+
+/**
+ * ヘッダ要約文字列を整形する（判断6）。
+ * 例: `未達 3件（要対応 1件・再試行待ち 2件）` / `未達 0件`
+ */
+export function formatPendingSummaryText(summary: PendingSummaryBreakdown): string {
+  if (summary.total === 0) {
+    return "未達 0件";
+  }
+
+  const parts: string[] = [];
+  if (summary.failedPermanent > 0) parts.push(`要対応 ${summary.failedPermanent}件`);
+  if (summary.retryWaiting > 0) parts.push(`再試行待ち ${summary.retryWaiting}件`);
+  if (summary.pausedAuth > 0) parts.push(`再ログイン待ち ${summary.pausedAuth}件`);
+  if (summary.sending > 0) parts.push(`送信中 ${summary.sending}件`);
+  if (summary.untried > 0) parts.push(`未試行 ${summary.untried}件`);
+
+  return `未達 ${summary.total}件（${parts.join("・")}）`;
+}
+
+/**
+ * 保証範囲文言を返す（判断6・仕上げ §1）。
+ * 未達 0 件のときは null。
+ */
+export function getGuaranteeNoticeText(
+  pendingTotal: number,
+  globalPause: OutboxGlobalPauseState,
+): string | null {
+  if (pendingTotal <= 0) {
+    return null;
+  }
+
+  if (globalPause.isProlongedPaused) {
+    const extras: string[] = [];
+    if (globalPause.isAuthPaused) extras.push("再ログイン");
+    if (globalPause.isRateLimited) extras.push("送信制限の解除");
+    if (extras.length > 0) {
+      return `送信箱に保存済み。自動再送は一時停止中です（再開は手動操作および${extras.join("・")}が必要）`;
+    }
+    return "送信箱に保存済み。自動再送は一時停止中です（再開は手動操作）";
+  }
+
+  if (globalPause.isAuthPaused && globalPause.isRateLimited) {
+    return "送信箱に保存済み。再ログインおよび送信制限の解除後に自動再開します";
+  }
+
+  if (globalPause.isAuthPaused) {
+    return "送信箱に保存済み。再ログイン後に投入順で自動再開します";
+  }
+
+  if (globalPause.isRateLimited) {
+    return "送信箱に保存済み。送信制限の解除後に自動再開します";
+  }
+
+  return "送信箱に保存済み。アプリを開いたときに再開";
+}
+
+/**
+ * 未達エントリを会話別にグループ化し、仕様順でソートする（判断3・仕上げ §1）。
+ * - 同一会話内：enqueue_seq 昇順
+ * - グループ順：(1) failed_permanent を含む会話、(2) その他（先頭行の enqueue_seq 昇順）
+ */
+export function groupPendingEntries(
+  entries: readonly OutboxEntry[],
+): readonly OutboxConversationGroup[] {
+  const byConversation = new Map<string, OutboxEntry[]>();
+
+  for (const entry of entries) {
+    if (!isPendingOutboxState(entry.state)) continue;
+    let list = byConversation.get(entry.conversation_id);
+    if (!list) {
+      list = [];
+      byConversation.set(entry.conversation_id, list);
+    }
+    list.push(entry);
+  }
+
+  const groups: OutboxConversationGroup[] = [];
+  for (const [conversationId, list] of byConversation) {
+    list.sort((a, b) => a.enqueue_seq - b.enqueue_seq);
+    const head = list[0];
+    if (!head) continue;
+    const hasFailedPermanent = list.some((item) => item.state === "failed_permanent");
+    const headFailedPermanent = head.state === "failed_permanent";
+    const headBackoffWaiting = isRetryWaitingQueued(head);
+    groups.push({
+      conversationId,
+      entries: list,
+      hasFailedPermanent,
+      headFailedPermanent,
+      headBackoffWaiting,
+      headEnqueueSeq: head.enqueue_seq,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.hasFailedPermanent !== b.hasFailedPermanent) {
+      return a.hasFailedPermanent ? -1 : 1;
+    }
+    return a.headEnqueueSeq - b.headEnqueueSeq || a.conversationId.localeCompare(b.conversationId);
+  });
+
+  return groups;
+}
+
+/**
+ * acked 行を enqueue_seq 昇順で抽出する（判断10）。
+ */
+export function getAckedEntries(entries: readonly OutboxEntry[]): readonly OutboxEntry[] {
+  return entries
+    .filter((entry) => entry.state === "acked")
+    .sort((a, b) => a.enqueue_seq - b.enqueue_seq);
+}
+
+/**
+ * 会話 ID から表示名とリンク先を解決する（判断3）。
+ */
+export function resolveConversationInfo(
+  conversationId: string,
+  conversationsById: ReadonlyMap<string, OutboxConversationSummary>,
+  projectsById: ReadonlyMap<string, ProjectSummary>,
+  visited: Set<string> = new Set(),
+): ResolvedConversationInfo {
+  const fallbackLabel = `会話 ${conversationId.slice(0, 8)}`;
+  if (visited.has(conversationId)) {
+    return { label: fallbackLabel, target: null };
+  }
+  visited.add(conversationId);
+
+  const conv = conversationsById.get(conversationId);
+  if (!conv) {
+    return { label: fallbackLabel, target: null };
+  }
+
+  if (conv.scope_type === "main") {
+    return {
+      label: "メイン会話",
+      target: { to: "/" },
+    };
+  }
+
+  if (conv.scope_type === "project_stream") {
+    const projectName = conv.project_id
+      ? (projectsById.get(conv.project_id)?.name ?? `プロジェクト ${conv.project_id.slice(0, 8)}`)
+      : fallbackLabel;
+    const trimmedTitle = conv.title?.trim() ?? "";
+    const label = trimmedTitle.length > 0 ? `${projectName}／${trimmedTitle}` : projectName;
+    const target: ConversationRouteTarget | null = conv.project_id
+      ? { to: "/projects/$projectId", params: { projectId: conv.project_id } }
+      : null;
+    return { label, target };
+  }
+
+  // thread
+  const parentInfo = conv.parent_conversation_id
+    ? resolveConversationInfo(conv.parent_conversation_id, conversationsById, projectsById, visited)
+    : null;
+  const threadTitle = conv.title?.trim() ? conv.title.trim() : "スレッド";
+  const label = parentInfo ? `${parentInfo.label}／${threadTitle}` : threadTitle;
+  const target: ConversationRouteTarget | null =
+    parentInfo?.target ??
+    (conv.project_id
+      ? { to: "/projects/$projectId", params: { projectId: conv.project_id } }
+      : null);
+
+  return { label, target };
+}
+
+/**
+ * メンバー ID から現在名とアーカイブ状態を解決する（判断4）。
+ */
+export function resolveMemberInfo(
+  memberId: string,
+  membersById: ReadonlyMap<string, OutboxMemberSummary>,
+): ResolvedMemberInfo {
+  const member = membersById.get(memberId);
+  if (!member) {
+    return {
+      label: memberId.slice(0, 8),
+      isArchived: false,
+      found: false,
+    };
+  }
+  return {
+    label: member.name,
+    isArchived: member.is_archived,
+    found: true,
+  };
+}
+
+export type EntryStateTone = "default" | "working" | "awaiting" | "failed";
+
+export interface EntryStatusDisplay {
+  readonly label: string;
+  readonly tone: EntryStateTone;
+  readonly reason: string | null;
+  readonly nextAttemptAt: number | null;
+}
+
+/**
+ * 行の状態文言・理由・次回試行時刻を B3 §3・仕上げ §1 に従って算出する。
+ */
+export function getEntryStatusDisplay(
+  entry: OutboxEntry,
+  globalPause: OutboxGlobalPauseState,
+): EntryStatusDisplay {
+  if (entry.state === "sending") {
+    return {
+      label: "送信中／未確認",
+      tone: "working",
+      reason: null,
+      nextAttemptAt: null,
+    };
+  }
+
+  if (entry.state === "paused_auth") {
+    return {
+      label: "未確認・再ログインが必要",
+      tone: "awaiting",
+      reason: "セッションの有効期限が切れました",
+      nextAttemptAt: null,
+    };
+  }
+
+  if (entry.state === "failed_permanent") {
+    return {
+      label: "未確認・要対応",
+      tone: "failed",
+      reason: formatErrorReason(entry),
+      nextAttemptAt: null,
+    };
+  }
+
+  if (entry.state === "acked") {
+    return {
+      label: entry.reconcile_failed ? "同期異常" : "サーバー受付済み（同期中）",
+      tone: entry.reconcile_failed ? "failed" : "default",
+      reason: entry.reconcile_failed
+        ? "サーバーで受付済みですが、確定一覧との照合が完了していません"
+        : null,
+      nextAttemptAt: null,
+    };
+  }
+
+  // queued
+  if (globalPause.isProlongedPaused && !isUntriedQueued(entry)) {
+    return {
+      label: "未確認・自動再送を一時停止中",
+      tone: "failed",
+      reason: formatErrorReason(entry),
+      nextAttemptAt: null,
+    };
+  }
+
+  if (
+    entry.last_error_class === "http_429" ||
+    (globalPause.isRateLimited && !isUntriedQueued(entry))
+  ) {
+    const nextAttempt = computeEffectiveNextAttemptAt(
+      entry.next_attempt_at,
+      globalPause.rateLimitUntil,
+    );
+    return {
+      label: "未確認・送信制限待ち",
+      tone: "awaiting",
+      reason: formatErrorReason(entry) ?? "送信制限により一時停止中",
+      nextAttemptAt: nextAttempt,
+    };
+  }
+
+  if (isRetryWaitingQueued(entry)) {
+    const nextAttempt = computeEffectiveNextAttemptAt(
+      entry.next_attempt_at,
+      globalPause.rateLimitUntil,
+    );
+    return {
+      label: "未確認・再試行待ち",
+      tone: "awaiting",
+      reason: formatErrorReason(entry),
+      nextAttemptAt: nextAttempt,
+    };
+  }
+
+  return {
+    label: "未確認（送信箱保持）",
+    tone: "default",
+    reason: null,
+    nextAttemptAt: null,
+  };
+}
+
+function computeEffectiveNextAttemptAt(
+  entryNextAttemptAt: number | null,
+  rateLimitUntil: number | null,
+): number | null {
+  if (entryNextAttemptAt !== null && rateLimitUntil !== null) {
+    return Math.max(entryNextAttemptAt, rateLimitUntil);
+  }
+  return entryNextAttemptAt ?? rateLimitUntil;
+}
+
+/**
+ * `last_error_class` と `last_error_message` を日本語の理由文言へ変換する。
+ */
+export function formatErrorReason(entry: OutboxEntry): string | null {
+  const errorClass = entry.last_error_class;
+  const publicMessage = entry.last_error_message?.trim() || null;
+
+  switch (errorClass) {
+    case "network":
+      return "通信エラー";
+    case "timeout":
+      return "タイムアウト";
+    case "http_5xx":
+      return "サーバーの一時障害";
+    case "invalid_ack":
+    case "leader_takeover":
+      return "前回の送信結果を確認中";
+    case "http_429":
+      return "送信制限により一時停止中";
+    case "http_401":
+      return "セッションの有効期限が切れました";
+    case "http_403":
+      return `送信が拒否されました（${publicMessage ?? "認可または検証エラー"}）`;
+    case "http_409":
+      return "同じメッセージ ID で別の内容がすでにサーバーで受付済みです";
+    case "http_400":
+    case "http_422":
+      return publicMessage ?? "送信内容に問題があるため受け付けられませんでした";
+    case "http_4xx_other":
+      return publicMessage
+        ? `送信要求が拒否されました（${publicMessage}）`
+        : "送信要求が拒否されました";
+    case null:
+      return publicMessage;
+  }
+}
+
+/**
+ * TanStack Router の履歴状態から「元の画面に戻る」が可能か判定する（判断2）。
+ */
+export function canNavigateBackInApp(): boolean {
+  if (typeof window === "undefined") return false;
+  const state: unknown = window.history.state;
+  if (typeof state !== "object" || state === null) return false;
+  const index = (state as Record<string, unknown>).__TSR_index;
+  return typeof index === "number" && Number.isFinite(index) && index >= 1;
+}
