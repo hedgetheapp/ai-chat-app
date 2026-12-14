@@ -186,11 +186,16 @@ export function resizeGeometry(
     top = clamp(top + deltaY, marginY, bottom - WINDOW_FLOATING_MIN_HEIGHT);
   }
 
+  const roundedLeft = Math.round(left);
+  const roundedRight = Math.round(right);
+  const roundedTop = Math.round(top);
+  const roundedBottom = Math.round(bottom);
+
   return {
-    x: Math.round(left),
-    y: Math.round(top),
-    width: Math.round(right - left),
-    height: Math.round(bottom - top),
+    x: roundedLeft,
+    y: roundedTop,
+    width: roundedRight - roundedLeft,
+    height: roundedBottom - roundedTop,
   };
 }
 

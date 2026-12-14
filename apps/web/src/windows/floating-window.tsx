@@ -2,6 +2,7 @@ import { type CSSProperties, type PointerEvent as ReactPointerEvent, useRef } fr
 import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
 import {
+  clampGeometry,
   getInitialMinimizedPosition,
   getMaximizedGeometry,
   getMinimizedRect,
@@ -49,9 +50,7 @@ export function getFloatingPanelStyle(win: WindowInstance, hostSize: HostSize): 
     };
   }
 
-  const rect = isHostSmallerThanMin(effectiveHost)
-    ? { x: 0, y: 0, width: effectiveHost.width, height: effectiveHost.height }
-    : win.geometry;
+  const rect = clampGeometry(win.geometry, effectiveHost);
 
   return {
     left: `${rect.x}px`,
@@ -118,8 +117,11 @@ export function FloatingWindowHeader({
     readonly startClientY: number;
     readonly startGeometry: WindowGeometry;
     readonly startMinimizedPos: WindowPosition;
+    readonly startedOnTitleButton: boolean;
+    readonly captureTarget: Element;
     moved: boolean;
   } | null>(null);
+  const suppressNextTitleClickRef = useRef(false);
 
   const isMinimized = win.displayState === "minimized";
   const isMaximized = win.displayState === "maximized";
@@ -131,7 +133,11 @@ export function FloatingWindowHeader({
     onBringToFront();
 
     const targetEl = event.target instanceof Element ? event.target : null;
-    if (targetEl?.closest("button")) {
+    if (isMinimized) {
+      if (targetEl?.closest("[data-drag-exclude]")) {
+        return;
+      }
+    } else if (targetEl?.closest("button")) {
       return;
     }
 
@@ -141,6 +147,13 @@ export function FloatingWindowHeader({
 
     const initialMinPos =
       win.minimizedPosition ?? getInitialMinimizedPosition(win.geometry, effectiveHost);
+    const titleButtonEl = isMinimized
+      ? (targetEl?.closest("[data-minimized-title-button]") ?? null)
+      : null;
+    const startedOnTitleButton = titleButtonEl !== null;
+    const captureTarget = titleButtonEl ?? event.currentTarget;
+
+    suppressNextTitleClickRef.current = false;
 
     dragRef.current = {
       pointerId: event.pointerId,
@@ -148,10 +161,12 @@ export function FloatingWindowHeader({
       startClientY: event.clientY,
       startGeometry: win.geometry,
       startMinimizedPos: initialMinPos,
+      startedOnTitleButton,
+      captureTarget,
       moved: false,
     };
 
-    trySetPointerCapture(event.currentTarget, event.pointerId);
+    trySetPointerCapture(captureTarget, event.pointerId);
   };
 
   const handleTitlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -182,20 +197,36 @@ export function FloatingWindowHeader({
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
 
-    tryReleasePointerCapture(event.currentTarget, event.pointerId);
+    tryReleasePointerCapture(drag.captureTarget, event.pointerId);
     const wasMoved = drag.moved;
+    const startedOnTitleButton = drag.startedOnTitleButton;
     dragRef.current = null;
 
-    if (isMinimized && !wasMoved) {
-      onRestore();
+    if (isMinimized) {
+      if (wasMoved && startedOnTitleButton) {
+        suppressNextTitleClickRef.current = true;
+        setTimeout(() => {
+          suppressNextTitleClickRef.current = false;
+        }, 0);
+      } else if (!wasMoved && !startedOnTitleButton) {
+        onRestore();
+      }
     }
   };
 
   const handleTitlePointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-    tryReleasePointerCapture(event.currentTarget, event.pointerId);
+    tryReleasePointerCapture(drag.captureTarget, event.pointerId);
     dragRef.current = null;
+  };
+
+  const handleMinimizedTitleClick = () => {
+    if (suppressNextTitleClickRef.current) {
+      suppressNextTitleClickRef.current = false;
+      return;
+    }
+    onRestore();
   };
 
   if (isMinimized) {
@@ -211,7 +242,8 @@ export function FloatingWindowHeader({
         <button
           type="button"
           data-testid={`window-restore-${win.key}`}
-          onClick={onRestore}
+          data-minimized-title-button="true"
+          onClick={handleMinimizedTitleClick}
           className="min-w-0 flex-1 truncate text-left text-sm font-semibold text-foreground"
         >
           {win.title}
@@ -221,6 +253,7 @@ export function FloatingWindowHeader({
           size="sm"
           aria-label="閉じる"
           data-testid={`window-close-${win.key}`}
+          data-drag-exclude="true"
           onClick={onRequestClose}
           className="shrink-0 px-2"
         >

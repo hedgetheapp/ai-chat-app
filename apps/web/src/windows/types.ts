@@ -103,3 +103,29 @@ export function toWindowKey(target: WindowTarget): WindowKey {
 export function toWindowDirtyId(key: WindowKey): string {
   return `window:${key}`;
 }
+
+/**
+ * ウィンドウ集合から最前面の1件を返す。
+ * ドロワー形がフローティング形より上（モーダル優先）、同形同士は zIndex の大きい方が上。
+ */
+export function findFrontmostWindow(windows: readonly WindowInstance[]): WindowInstance | null {
+  let front: WindowInstance | null = null;
+  for (const win of windows) {
+    if (!front) {
+      front = win;
+      continue;
+    }
+    const winIsDrawer = win.form === "drawer";
+    const frontIsDrawer = front.form === "drawer";
+    if (winIsDrawer !== frontIsDrawer) {
+      if (winIsDrawer) {
+        front = win;
+      }
+      continue;
+    }
+    if (win.zIndex > front.zIndex) {
+      front = win;
+    }
+  }
+  return front;
+}

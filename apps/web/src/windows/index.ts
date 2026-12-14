@@ -42,6 +42,7 @@ export {
 } from "./storage";
 export {
   type EffectiveWindowForm,
+  findFrontmostWindow,
   type HostSize,
   type OpenWindowOptions,
   type PendingCloseRequest,

@@ -17,6 +17,7 @@ import {
 } from "./geometry";
 import { loadPersistedWindow, savePersistedWindow } from "./storage";
 import {
+  findFrontmostWindow,
   type HostSize,
   type OpenWindowOptions,
   type PendingCloseRequest,
@@ -49,16 +50,6 @@ function toPersistedState(win: WindowInstance): PersistedWindowState {
     restoreDisplayState: win.restoreDisplayState,
     ...(win.minimizedPosition ? { minimizedPosition: win.minimizedPosition } : {}),
   };
-}
-
-function findTopmostWindow(windows: readonly WindowInstance[]): WindowInstance | null {
-  let top: WindowInstance | null = null;
-  for (const win of windows) {
-    if (!top || win.zIndex > top.zIndex) {
-      top = win;
-    }
-  }
-  return top;
 }
 
 export interface CloseWindowOptions {
@@ -103,8 +94,19 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
   dirtyIdsRef.current = dirtyIds;
 
   const [windows, setWindows] = useState<readonly WindowInstance[]>([]);
-  const windowsRef = useRef<readonly WindowInstance[]>(windows);
-  windowsRef.current = windows;
+  const windowsRef = useRef<readonly WindowInstance[]>([]);
+
+  const applyWindows = useCallback(
+    (updater: (prev: readonly WindowInstance[]) => readonly WindowInstance[]) => {
+      const next = updater(windowsRef.current);
+      if (next === windowsRef.current) {
+        return;
+      }
+      windowsRef.current = next;
+      setWindows(next);
+    },
+    [],
+  );
 
   const [isNarrow, setIsNarrow] = useState<boolean>(getInitialIsNarrow);
   const isNarrowRef = useRef<boolean>(isNarrow);
@@ -151,29 +153,32 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
     return FALLBACK_HOST_SIZE;
   }, []);
 
-  const close = useCallback((key: WindowKey, options?: CloseWindowOptions) => {
-    const target = windowsRef.current.find((w) => w.key === key);
-    if (!target) return;
+  const close = useCallback(
+    (key: WindowKey, options?: CloseWindowOptions) => {
+      const target = windowsRef.current.find((w) => w.key === key);
+      if (!target) return;
 
-    const shouldRestoreFocus = options?.restoreFocus !== false;
-    const opener = target.openerElement;
+      const shouldRestoreFocus = options?.restoreFocus !== false;
+      const opener = target.openerElement;
 
-    setWindows((prev) => prev.filter((w) => w.key !== key));
-    saveHandlersRef.current.delete(key);
+      applyWindows((prev) => prev.filter((w) => w.key !== key));
+      saveHandlersRef.current.delete(key);
 
-    if (shouldRestoreFocus && opener) {
-      const focusOpener = () => {
-        if (document.contains(opener)) {
-          opener.focus();
+      if (shouldRestoreFocus && opener) {
+        const focusOpener = () => {
+          if (document.contains(opener)) {
+            opener.focus();
+          }
+        };
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(focusOpener);
+        } else {
+          setTimeout(focusOpener, 0);
         }
-      };
-      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(focusOpener);
-      } else {
-        setTimeout(focusOpener, 0);
       }
-    }
-  }, []);
+    },
+    [applyWindows],
+  );
 
   const requestClose = useCallback(
     (key: WindowKey, onAfterClose?: () => void) => {
@@ -204,14 +209,14 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
 
   const bringToFront = useCallback(
     (key: WindowKey) => {
-      setWindows((prev) => {
+      applyWindows((prev) => {
         const target = prev.find((w) => w.key === key);
         if (!target) return prev;
         const nextZ = allocateZIndex();
         return prev.map((w) => (w.key === key ? { ...w, zIndex: nextZ } : w));
       });
     },
-    [allocateZIndex],
+    [allocateZIndex, applyWindows],
   );
 
   const open = useCallback(
@@ -228,7 +233,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       if (existing) {
         const focusAndRestoreExisting = () => {
           const nextZ = allocateZIndex();
-          setWindows((prev) =>
+          applyWindows((prev) =>
             prev.map((w) => {
               if (w.key !== key) return w;
               const nextDisplayState =
@@ -249,7 +254,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         };
 
         if (isNarrowRef.current) {
-          const top = findTopmostWindow(windowsRef.current);
+          const top = findFrontmostWindow(windowsRef.current);
           if (top && top.key !== key) {
             requestClose(top.key, focusAndRestoreExisting);
             return key;
@@ -267,18 +272,8 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       const restoreDisplayState =
         persisted?.restoreDisplayState ?? (displayState === "maximized" ? "maximized" : "normal");
 
-      const baseGeometry = persisted?.geometry
-        ? hostSizeRef.current.width > 0 && hostSizeRef.current.height > 0
-          ? clampGeometry(persisted.geometry, hostSizeRef.current)
-          : persisted.geometry
-        : getInitialFloatingGeometry(effectiveHost);
-
-      const minimizedPosition = persisted?.minimizedPosition
-        ? (() => {
-            const rect = getMinimizedRect(persisted.minimizedPosition, effectiveHost);
-            return { x: rect.x, y: rect.y };
-          })()
-        : null;
+      const baseGeometry = persisted?.geometry ?? getInitialFloatingGeometry(effectiveHost);
+      const minimizedPosition = persisted?.minimizedPosition ?? null;
 
       const insertWindow = () => {
         const nextZ = allocateZIndex();
@@ -295,7 +290,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
           renderContent: options.renderContent,
           openerElement,
         };
-        setWindows((prev) => {
+        applyWindows((prev) => {
           if (prev.some((w) => w.key === key)) {
             return prev.map((w) => (w.key === key ? instance : w));
           }
@@ -305,7 +300,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       };
 
       if (isNarrowRef.current) {
-        const top = findTopmostWindow(windowsRef.current);
+        const top = findFrontmostWindow(windowsRef.current);
         if (top && top.key !== key) {
           requestClose(top.key, insertWindow);
           return key;
@@ -325,7 +320,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       insertWindow();
       return key;
     },
-    [allocateZIndex, getEffectiveHostSize, requestClose],
+    [allocateZIndex, applyWindows, getEffectiveHostSize, requestClose],
   );
 
   const switchForm = useCallback(
@@ -335,14 +330,9 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
 
       const applySwitch = () => {
         const nextZ = allocateZIndex();
-        const currentHost = hostSizeRef.current;
-        setWindows((prev) =>
+        applyWindows((prev) =>
           prev.map((w) => {
             if (w.key !== key) return w;
-            const clampedGeometry =
-              currentHost.width > 0 && currentHost.height > 0
-                ? clampGeometry(w.geometry, currentHost)
-                : w.geometry;
             const nextDisplayState =
               nextForm === "floating" && w.displayState === "minimized"
                 ? w.restoreDisplayState
@@ -350,7 +340,6 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
             const updated: WindowInstance = {
               ...w,
               form: nextForm,
-              geometry: clampedGeometry,
               displayState: nextDisplayState,
               zIndex: nextZ,
             };
@@ -370,13 +359,13 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
 
       applySwitch();
     },
-    [allocateZIndex, requestClose],
+    [allocateZIndex, applyWindows, requestClose],
   );
 
   const minimize = useCallback(
     (key: WindowKey) => {
       const effectiveHost = getEffectiveHostSize();
-      setWindows((prev) =>
+      applyWindows((prev) =>
         prev.map((w) => {
           if (w.key !== key || w.displayState === "minimized") return w;
           const restoreDisplayState = w.displayState === "maximized" ? "maximized" : "normal";
@@ -394,13 +383,13 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         }),
       );
     },
-    [getEffectiveHostSize],
+    [applyWindows, getEffectiveHostSize],
   );
 
   const restore = useCallback(
     (key: WindowKey) => {
       const nextZ = allocateZIndex();
-      setWindows((prev) =>
+      applyWindows((prev) =>
         prev.map((w) => {
           if (w.key !== key) return w;
           const nextDisplayState =
@@ -415,13 +404,13 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         }),
       );
     },
-    [allocateZIndex],
+    [allocateZIndex, applyWindows],
   );
 
   const toggleMaximize = useCallback(
     (key: WindowKey) => {
       const nextZ = allocateZIndex();
-      setWindows((prev) =>
+      applyWindows((prev) =>
         prev.map((w) => {
           if (w.key !== key) return w;
           const nextDisplayState = w.displayState === "maximized" ? "normal" : "maximized";
@@ -436,28 +425,31 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         }),
       );
     },
-    [allocateZIndex],
+    [allocateZIndex, applyWindows],
   );
 
-  const setGeometry = useCallback((key: WindowKey, geometry: WindowGeometry) => {
-    const currentHost = hostSizeRef.current;
-    const clamped =
-      currentHost.width > 0 && currentHost.height > 0
-        ? clampGeometry(geometry, currentHost)
-        : geometry;
+  const setGeometry = useCallback(
+    (key: WindowKey, geometry: WindowGeometry) => {
+      const currentHost = hostSizeRef.current;
+      const clamped =
+        currentHost.width > 0 && currentHost.height > 0
+          ? clampGeometry(geometry, currentHost)
+          : geometry;
 
-    setWindows((prev) =>
-      prev.map((w) => {
-        if (w.key !== key) return w;
-        const updated: WindowInstance = {
-          ...w,
-          geometry: clamped,
-        };
-        savePersistedWindow(key, toPersistedState(updated));
-        return updated;
-      }),
-    );
-  }, []);
+      applyWindows((prev) =>
+        prev.map((w) => {
+          if (w.key !== key) return w;
+          const updated: WindowInstance = {
+            ...w,
+            geometry: clamped,
+          };
+          savePersistedWindow(key, toPersistedState(updated));
+          return updated;
+        }),
+      );
+    },
+    [applyWindows],
+  );
 
   const setMinimizedPosition = useCallback(
     (key: WindowKey, position: WindowPosition) => {
@@ -465,7 +457,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       const rect = getMinimizedRect(position, effectiveHost);
       const nextPos: WindowPosition = { x: rect.x, y: rect.y };
 
-      setWindows((prev) =>
+      applyWindows((prev) =>
         prev.map((w) => {
           if (w.key !== key) return w;
           const updated: WindowInstance = {
@@ -477,7 +469,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         }),
       );
     },
-    [getEffectiveHostSize],
+    [applyWindows, getEffectiveHostSize],
   );
 
   const registerSaveHandler = useCallback(
@@ -510,46 +502,8 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       return;
     }
 
+    hostSizeRef.current = rounded;
     setHostSizeState(rounded);
-
-    if (rounded.width <= 0 || rounded.height <= 0) {
-      return;
-    }
-
-    setWindows((prev) => {
-      if (prev.length === 0) return prev;
-      let changed = false;
-      const next = prev.map((w) => {
-        const clampedGeo = clampGeometry(w.geometry, rounded);
-        const nextMinPos = w.minimizedPosition
-          ? (() => {
-              const r = getMinimizedRect(w.minimizedPosition, rounded);
-              return { x: r.x, y: r.y };
-            })()
-          : null;
-
-        const geoChanged =
-          clampedGeo.x !== w.geometry.x ||
-          clampedGeo.y !== w.geometry.y ||
-          clampedGeo.width !== w.geometry.width ||
-          clampedGeo.height !== w.geometry.height;
-        const minChanged =
-          nextMinPos !== null &&
-          w.minimizedPosition !== null &&
-          (nextMinPos.x !== w.minimizedPosition.x || nextMinPos.y !== w.minimizedPosition.y);
-
-        if (!geoChanged && !minChanged) {
-          return w;
-        }
-        changed = true;
-        return {
-          ...w,
-          geometry: clampedGeo,
-          minimizedPosition: nextMinPos,
-        };
-      });
-      return changed ? next : prev;
-    });
   }, []);
 
   const cancelPendingClose = useCallback(() => {

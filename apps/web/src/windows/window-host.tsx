@@ -17,6 +17,7 @@ import {
 } from "./floating-window";
 import {
   type EffectiveWindowForm,
+  findFrontmostWindow,
   type HostSize,
   toWindowDirtyId,
   type WindowContentProps,
@@ -375,14 +376,7 @@ export function WindowHost() {
     };
   }, [windows, isNarrow, pendingClose, requestClose]);
 
-  let topWindowKey: WindowKey | null = null;
-  let topZ = -1;
-  for (const win of windows) {
-    if (win.zIndex > topZ) {
-      topZ = win.zIndex;
-      topWindowKey = win.key;
-    }
-  }
+  const topWindowKey = findFrontmostWindow(windows)?.key ?? null;
 
   return (
     <>
