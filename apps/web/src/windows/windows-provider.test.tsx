@@ -5,7 +5,7 @@ import {
   UnsavedChangesProvider,
   useRegisterUnsavedChanges,
 } from "../frame/unsaved-changes-context";
-import { WINDOWS_STORAGE_KEY } from "./storage";
+import { loadPersistedWindow, WINDOWS_STORAGE_KEY } from "./storage";
 import type { WindowContentProps, WindowSaveHandler } from "./types";
 import { WindowHost } from "./window-host";
 import { useWindows, WindowsProvider } from "./windows-context";
@@ -668,6 +668,560 @@ describe("WindowsProvider + WindowHost", () => {
       expect((screen.getByTestId("probe-input-wa") as HTMLInputElement).value).toBe("Aの下書き");
       expect(mountA).toBe(1);
       expect(mountB).toBe(1);
+    });
+  });
+
+  describe("review round 1 regressions", () => {
+    it("P-01a: preserves user floating geometry across wide -> narrow -> wide host size round-trip", () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+      const userGeometry = { x: 400, y: 100, width: 500, height: 400 };
+
+      const { media } = renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return (
+            <button
+              type="button"
+              data-testid="open-p01a"
+              onClick={() =>
+                api.open({
+                  target: { kind: "job", id: "p01a" },
+                  title: "P01a",
+                  initialForm: "floating",
+                  renderContent: (props) => <ProbeContent contentProps={props} />,
+                })
+              }
+            >
+              開く
+            </button>
+          );
+        },
+        { initialWide: true },
+      );
+
+      act(() => {
+        latestApi.setHostSize({ width: 1040, height: 800 });
+      });
+
+      fireEvent.click(screen.getByTestId("open-p01a"));
+      act(() => {
+        latestApi.setGeometry("job:p01a", userGeometry);
+      });
+      expect(latestApi.windows.find((w) => w.key === "job:p01a")?.geometry).toEqual(userGeometry);
+
+      act(() => {
+        media.setWide(false);
+        latestApi.setHostSize({ width: 390, height: 844 });
+      });
+
+      act(() => {
+        media.setWide(true);
+        latestApi.setHostSize({ width: 1040, height: 800 });
+      });
+
+      expect(latestApi.windows.find((w) => w.key === "job:p01a")?.geometry).toEqual(userGeometry);
+    });
+
+    it("P-01b: does not overwrite persisted wide geometry when re-opening target in narrow viewport", () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+      const userGeometry = { x: 400, y: 100, width: 500, height: 400 };
+
+      const { media } = renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return (
+            <button
+              type="button"
+              data-testid="open-p01b"
+              onClick={() =>
+                api.open({
+                  target: { kind: "job", id: "p01b" },
+                  title: "P01b",
+                  initialForm: "floating",
+                  renderContent: (props) => <ProbeContent contentProps={props} />,
+                })
+              }
+            >
+              開く
+            </button>
+          );
+        },
+        { initialWide: true },
+      );
+
+      act(() => {
+        latestApi.setHostSize({ width: 1040, height: 800 });
+      });
+
+      fireEvent.click(screen.getByTestId("open-p01b"));
+      act(() => {
+        latestApi.setGeometry("job:p01b", userGeometry);
+      });
+      act(() => {
+        latestApi.close("job:p01b");
+      });
+      expect(loadPersistedWindow("job:p01b")?.geometry).toEqual(userGeometry);
+
+      act(() => {
+        media.setWide(false);
+        latestApi.setHostSize({ width: 390, height: 844 });
+      });
+
+      fireEvent.click(screen.getByTestId("open-p01b"));
+
+      expect(latestApi.windows.find((w) => w.key === "job:p01b")?.geometry).toEqual(userGeometry);
+      expect(loadPersistedWindow("job:p01b")?.geometry).toEqual(userGeometry);
+    });
+
+    it("P-01c: renders newly opened floating panel within current host bounds when host resizes during close confirmation", () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+
+      const { media } = renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return (
+            <>
+              <button
+                type="button"
+                data-testid="open-a"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "note", id: "p01c-a" },
+                    title: "シートA",
+                    initialForm: "drawer",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                A
+              </button>
+              <button
+                type="button"
+                data-testid="open-b"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "job", id: "p01c-b" },
+                    title: "フローティングB",
+                    initialForm: "floating",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                B
+              </button>
+            </>
+          );
+        },
+        { initialWide: false },
+      );
+
+      act(() => {
+        latestApi.setHostSize({ width: 390, height: 844 });
+      });
+
+      fireEvent.click(screen.getByTestId("open-a"));
+      fireEvent.change(screen.getByTestId("probe-input-p01c-a"), {
+        target: { value: "未保存内容" },
+      });
+
+      fireEvent.click(screen.getByTestId("open-b"));
+      expect(screen.getByTestId("window-close-confirm-dialog")).toBeInTheDocument();
+
+      act(() => {
+        media.setWide(true);
+        latestApi.setHostSize({ width: 1040, height: 500 });
+      });
+
+      fireEvent.click(screen.getByTestId("window-close-confirm-discard"));
+      expect(screen.queryByTestId("window-close-confirm-dialog")).not.toBeInTheDocument();
+
+      const panelB = screen.getByTestId("window-panel-job:p01c-b");
+      const top = Number.parseFloat(panelB.style.top);
+      const height = Number.parseFloat(panelB.style.height);
+      const left = Number.parseFloat(panelB.style.left);
+      const width = Number.parseFloat(panelB.style.width);
+
+      expect(Number.isFinite(top)).toBe(true);
+      expect(Number.isFinite(height)).toBe(true);
+      expect(height).toBeLessThanOrEqual(476);
+      expect(top + height).toBeLessThanOrEqual(500);
+      expect(left).toBeGreaterThanOrEqual(0);
+      expect(left + width).toBeLessThanOrEqual(1040);
+    });
+
+    it("P-02a: selects visible frontmost drawer A (not higher-zIndex floating B) as narrow sheet", () => {
+      const { media } = renderWindowsApp(
+        (api) => (
+          <>
+            <button
+              type="button"
+              data-testid="open-a"
+              onClick={() =>
+                api.open({
+                  target: { kind: "job", id: "p02a-a" },
+                  title: "ドロワーA",
+                  initialForm: "drawer",
+                  renderContent: (props) => <ProbeContent contentProps={props} />,
+                })
+              }
+            >
+              A
+            </button>
+            <button
+              type="button"
+              data-testid="open-b"
+              onClick={() =>
+                api.open({
+                  target: { kind: "job", id: "p02a-b" },
+                  title: "フローティングB",
+                  initialForm: "floating",
+                  renderContent: (props) => <ProbeContent contentProps={props} />,
+                })
+              }
+            >
+              B
+            </button>
+          </>
+        ),
+        { initialWide: true },
+      );
+
+      fireEvent.click(screen.getByTestId("open-a"));
+      fireEvent.click(screen.getByTestId("open-b"));
+
+      act(() => {
+        media.setWide(false);
+      });
+
+      expect(screen.getByTestId("window-sheet-header-job:p02a-a")).toBeInTheDocument();
+      expect(screen.queryByTestId("window-sheet-header-job:p02a-b")).not.toBeInTheDocument();
+    });
+
+    it("P-02b: replaces drawer A (keeping floating B) when opening default drawer C in narrow mode and returning to wide", () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+
+      const { media } = renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return (
+            <>
+              <button
+                type="button"
+                data-testid="open-a"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "job", id: "p02b-a" },
+                    title: "ドロワーA",
+                    initialForm: "drawer",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                A
+              </button>
+              <button
+                type="button"
+                data-testid="open-b"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "job", id: "p02b-b" },
+                    title: "フローティングB",
+                    initialForm: "floating",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                B
+              </button>
+              <button
+                type="button"
+                data-testid="open-c"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "job", id: "p02b-c" },
+                    title: "ドロワーC",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                C
+              </button>
+            </>
+          );
+        },
+        { initialWide: true },
+      );
+
+      fireEvent.click(screen.getByTestId("open-a"));
+      fireEvent.click(screen.getByTestId("open-b"));
+
+      act(() => {
+        media.setWide(false);
+      });
+
+      fireEvent.click(screen.getByTestId("open-c"));
+
+      expect(latestApi.windows.map((w) => w.key).sort()).toEqual(["job:p02b-b", "job:p02b-c"]);
+      expect(latestApi.windows.filter((w) => w.form === "drawer").map((w) => w.key)).toEqual([
+        "job:p02b-c",
+      ]);
+
+      act(() => {
+        media.setWide(true);
+      });
+
+      expect(latestApi.windows.filter((w) => w.form === "drawer").map((w) => w.key)).toEqual([
+        "job:p02b-c",
+      ]);
+      expect(screen.getByTestId("window-drawer-header-job:p02b-c")).toBeInTheDocument();
+      expect(screen.queryByTestId("window-panel-job:p02b-a")).not.toBeInTheDocument();
+      expect(screen.getByTestId("window-titlebar-job:p02b-b")).toBeInTheDocument();
+    });
+
+    it("P-02c: confirms unsaved drawer A when opening C in narrow mode, preserves A on cancel, and replaces with C on discard", () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+
+      const { media } = renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return (
+            <>
+              <button
+                type="button"
+                data-testid="open-a"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "note", id: "p02c-a" },
+                    title: "ノートA",
+                    initialForm: "drawer",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                A
+              </button>
+              <button
+                type="button"
+                data-testid="open-b"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "job", id: "p02c-b" },
+                    title: "フローティングB",
+                    initialForm: "floating",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                B
+              </button>
+              <button
+                type="button"
+                data-testid="open-c"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "job", id: "p02c-c" },
+                    title: "ドロワーC",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                C
+              </button>
+            </>
+          );
+        },
+        { initialWide: true },
+      );
+
+      fireEvent.click(screen.getByTestId("open-a"));
+      fireEvent.change(screen.getByTestId("probe-input-p02c-a"), {
+        target: { value: "Aの未保存入力" },
+      });
+      fireEvent.click(screen.getByTestId("open-b"));
+
+      act(() => {
+        media.setWide(false);
+      });
+
+      fireEvent.click(screen.getByTestId("open-c"));
+      const confirmDialog = screen.getByTestId("window-close-confirm-dialog");
+      expect(confirmDialog).toBeInTheDocument();
+      expect(latestApi.pendingClose?.key).toBe("note:p02c-a");
+      expect(confirmDialog).toHaveTextContent("ノートA");
+      expect((screen.getByTestId("probe-input-p02c-a") as HTMLInputElement).value).toBe(
+        "Aの未保存入力",
+      );
+
+      // キャンセルで A がシートのまま残り C は開かない
+      fireEvent.click(screen.getByTestId("window-close-confirm-cancel"));
+      expect(screen.queryByTestId("window-close-confirm-dialog")).not.toBeInTheDocument();
+      expect(screen.getByTestId("window-sheet-header-note:p02c-a")).toBeInTheDocument();
+      expect((screen.getByTestId("probe-input-p02c-a") as HTMLInputElement).value).toBe(
+        "Aの未保存入力",
+      );
+      expect(screen.queryByTestId("window-panel-job:p02c-c")).not.toBeInTheDocument();
+
+      // 再度 C を開いて破棄すると A が閉じ C が開く
+      fireEvent.click(screen.getByTestId("open-c"));
+      expect(screen.getByTestId("window-close-confirm-dialog")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("window-close-confirm-discard"));
+      expect(screen.queryByTestId("window-panel-note:p02c-a")).not.toBeInTheDocument();
+      expect(screen.getByTestId("window-sheet-header-job:p02c-c")).toBeInTheDocument();
+
+      // 広幅へ戻すとドロワーは C の1つで B が残る
+      act(() => {
+        media.setWide(true);
+      });
+      expect(latestApi.windows.filter((w) => w.form === "drawer").map((w) => w.key)).toEqual([
+        "job:p02c-c",
+      ]);
+      expect(screen.getByTestId("window-drawer-header-job:p02c-c")).toBeInTheDocument();
+      expect(screen.getByTestId("window-titlebar-job:p02c-b")).toBeInTheDocument();
+    });
+
+    it("P-03: keeps at most one drawer on sequential open calls within the same event and prevents same-key duplicates", () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+
+      renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return (
+            <>
+              <button
+                type="button"
+                data-testid="open-ab-same-event"
+                onClick={() => {
+                  api.open({
+                    target: { kind: "job", id: "p03-a" },
+                    title: "ドロワーA",
+                    initialForm: "drawer",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  });
+                  api.open({
+                    target: { kind: "job", id: "p03-b" },
+                    title: "ドロワーB",
+                    initialForm: "drawer",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  });
+                }}
+              >
+                A→B連続オープン
+              </button>
+              <button
+                type="button"
+                data-testid="open-same-key-twice"
+                onClick={() => {
+                  api.open({
+                    target: { kind: "job", id: "p03-c" },
+                    title: "ドロワーC",
+                    initialForm: "drawer",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  });
+                  api.open({
+                    target: { kind: "job", id: "p03-c" },
+                    title: "ドロワーC",
+                    initialForm: "drawer",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  });
+                }}
+              >
+                同一キー連続オープン
+              </button>
+            </>
+          );
+        },
+        { initialWide: true },
+      );
+
+      fireEvent.click(screen.getByTestId("open-ab-same-event"));
+
+      const drawersAfterAB = latestApi.windows.filter((w) => w.form === "drawer");
+      expect(drawersAfterAB.length).toBeLessThanOrEqual(1);
+      expect(drawersAfterAB.map((w) => w.key)).toEqual(["job:p03-b"]);
+      expect(screen.queryByTestId("window-panel-job:p03-a")).not.toBeInTheDocument();
+      expect(screen.getByTestId("window-drawer-header-job:p03-b")).toBeInTheDocument();
+
+      act(() => {
+        latestApi.close("job:p03-b");
+      });
+
+      fireEvent.click(screen.getByTestId("open-same-key-twice"));
+
+      expect(latestApi.windows.filter((w) => w.key === "job:p03-c")).toHaveLength(1);
+      expect(latestApi.windows.filter((w) => w.form === "drawer").map((w) => w.key)).toEqual([
+        "job:p03-c",
+      ]);
+    });
+
+    it("P-04: preserves and restores scrollTop without remounting across wide -> narrow -> wide", () => {
+      let mountA = 0;
+
+      const { media } = renderWindowsApp(
+        (api) => (
+          <>
+            <button
+              type="button"
+              data-testid="open-a"
+              onClick={() =>
+                api.open({
+                  target: { kind: "job", id: "p04-a" },
+                  title: "フローティングA",
+                  initialForm: "floating",
+                  renderContent: (props) => (
+                    <ProbeContent
+                      contentProps={props}
+                      onMount={() => {
+                        mountA += 1;
+                      }}
+                    />
+                  ),
+                })
+              }
+            >
+              A
+            </button>
+            <button
+              type="button"
+              data-testid="open-b"
+              onClick={() =>
+                api.open({
+                  target: { kind: "job", id: "p04-b" },
+                  title: "フローティングB",
+                  initialForm: "floating",
+                  renderContent: (props) => <ProbeContent contentProps={props} />,
+                })
+              }
+            >
+              B
+            </button>
+          </>
+        ),
+        { initialWide: true },
+      );
+
+      fireEvent.click(screen.getByTestId("open-a"));
+      fireEvent.click(screen.getByTestId("open-b"));
+      expect(mountA).toBe(1);
+
+      const contentA = screen.getByTestId("window-content-job:p04-a");
+      contentA.scrollTop = 120;
+      fireEvent.scroll(contentA);
+
+      act(() => {
+        media.setWide(false);
+      });
+      expect(screen.getByTestId("window-sheet-header-job:p04-b")).toBeInTheDocument();
+      expect(screen.queryByTestId("window-sheet-header-job:p04-a")).not.toBeInTheDocument();
+
+      // ブラウザの display:none による scrollTop リセットを模擬
+      contentA.scrollTop = 0;
+
+      act(() => {
+        media.setWide(true);
+      });
+
+      expect(mountA).toBe(1);
+      expect(screen.getByTestId("window-content-job:p04-a").scrollTop).toBe(120);
     });
   });
 });

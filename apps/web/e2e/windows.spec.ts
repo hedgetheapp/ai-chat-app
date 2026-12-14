@@ -255,6 +255,81 @@ test.describe("T-37 Dual-Form Windows (PC viewport 1280x800)", () => {
     expect(Math.round(restored.height)).toBe(Math.round(beforeMin.height));
   });
 
+  test("E-04: moves minimized bar by dragging from title center, clamps at host edges, and restores on normal click", async ({
+    page,
+  }) => {
+    await page.getByTestId("open-demo-job-1").click();
+    await page.getByTestId("window-switch-floating-job:demo-1").click();
+    await page.getByTestId("window-minimize-job:demo-1").click();
+
+    const host = page.getByTestId("window-host");
+    const panel = page.getByTestId("window-panel-job:demo-1");
+    const minBar = page.getByTestId("window-minimized-bar-job:demo-1");
+    const titleButton = page.getByTestId("window-restore-job:demo-1");
+    const content = page.getByTestId("window-content-job:demo-1");
+
+    await expect(minBar).toBeVisible();
+    await expect(content).toBeHidden();
+
+    const hostBox = await getBoundingBoxOrThrow(host);
+    const beforeDrag = await getBoundingBoxOrThrow(panel);
+    const titleBox = await getBoundingBoxOrThrow(titleButton);
+
+    // 最小化バーのタイトル中央から 4px を超えるドラッグ（+80, +40）→ 位置が変わり、最小化のまま
+    await dragFromPoint(
+      page,
+      titleBox.x + titleBox.width / 2,
+      titleBox.y + titleBox.height / 2,
+      80,
+      40,
+    );
+    await expect(minBar).toBeVisible();
+    await expect(content).toBeHidden();
+
+    const afterDrag = await getBoundingBoxOrThrow(panel);
+    expect(Math.abs(afterDrag.x - (beforeDrag.x + 80))).toBeLessThanOrEqual(2);
+    expect(Math.abs(afterDrag.y - (beforeDrag.y + 40))).toBeLessThanOrEqual(2);
+
+    // 左上端方向へ大きくドラッグしてもホスト内（12px 余白）に収まる
+    const titleBoxForTopLeft = await getBoundingBoxOrThrow(titleButton);
+    await dragFromPoint(
+      page,
+      titleBoxForTopLeft.x + titleBoxForTopLeft.width / 2,
+      titleBoxForTopLeft.y + titleBoxForTopLeft.height / 2,
+      -2000,
+      -2000,
+    );
+    await expect(minBar).toBeVisible();
+    await expect(content).toBeHidden();
+    const topLeftClamped = await getBoundingBoxOrThrow(panel);
+    expect(Math.round(topLeftClamped.x - hostBox.x)).toBe(12);
+    expect(Math.round(topLeftClamped.y - hostBox.y)).toBe(12);
+
+    // 右下端方向へ大きくドラッグしてもホスト内（12px 余白）に収まる
+    const titleBoxForBottomRight = await getBoundingBoxOrThrow(titleButton);
+    await dragFromPoint(
+      page,
+      titleBoxForBottomRight.x + titleBoxForBottomRight.width / 2,
+      titleBoxForBottomRight.y + titleBoxForBottomRight.height / 2,
+      2000,
+      2000,
+    );
+    await expect(minBar).toBeVisible();
+    await expect(content).toBeHidden();
+    const bottomRightClamped = await getBoundingBoxOrThrow(panel);
+    expect(
+      Math.round(hostBox.x + hostBox.width - (bottomRightClamped.x + bottomRightClamped.width)),
+    ).toBe(12);
+    expect(
+      Math.round(hostBox.y + hostBox.height - (bottomRightClamped.y + bottomRightClamped.height)),
+    ).toBe(12);
+
+    // 通常のタイトルクリックでは復元される
+    await titleButton.click();
+    await expect(content).toBeVisible();
+    await expect(minBar).toHaveCount(0);
+  });
+
   test("maximizes to host minus 12px margins and restores original geometry", async ({ page }) => {
     await page.getByTestId("open-demo-job-1").click();
     await page.getByTestId("window-switch-floating-job:demo-1").click();

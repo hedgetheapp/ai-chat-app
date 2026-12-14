@@ -434,6 +434,32 @@ describe("windows/geometry", () => {
         });
       }
     });
+
+    it("G-L1a: keeps opposite right edge fixed at 660 when resizing west edge by +0.5px", () => {
+      const result = resizeGeometry(
+        { x: 200, y: 100, width: 460, height: 300 },
+        "w",
+        0.5,
+        0,
+        STANDARD_HOST,
+      );
+      expect(result.x).toBe(201);
+      expect(result.x + result.width).toBe(660);
+      expect(result).toEqual({ x: 201, y: 100, width: 459, height: 300 });
+    });
+
+    it("G-L1b: keeps opposite bottom edge fixed at 400 when resizing north edge by +0.5px", () => {
+      const result = resizeGeometry(
+        { x: 200, y: 100, width: 460, height: 300 },
+        "n",
+        0,
+        0.5,
+        STANDARD_HOST,
+      );
+      expect(result.y).toBe(101);
+      expect(result.y + result.height).toBe(400);
+      expect(result).toEqual({ x: 200, y: 101, width: 460, height: 299 });
+    });
   });
 
   describe("getMaximizedGeometry", () => {
