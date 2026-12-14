@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { OfflineNotice, StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
+import { WindowHost } from "../windows";
 import { AuthPausedBanner } from "./auth-paused-banner";
 import {
   ChatBubbleIcon,
@@ -201,7 +202,7 @@ export function CommonFrame() {
       </aside>
 
       {/* 右側：上部バー＋帯＋メイン作業領域 */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="relative flex min-w-0 flex-1 flex-col" data-testid="c1-work-area">
         <header
           data-testid="c1-topbar"
           className="border-b border-border bg-surface px-[var(--density-frame-padding)]"
@@ -297,6 +298,9 @@ export function CommonFrame() {
         <main className="min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)] pb-[calc(var(--size-bottomnav)+var(--density-frame-padding))] md:pb-[var(--density-frame-padding)]">
           <Outlet />
         </main>
+
+        {/* §9 両形ウィンドウ共通基盤（右カラムを操作領域として重ねる） */}
+        <WindowHost />
       </div>
 
       {/* Android 下部ナビ（--size-bottomnav: 56px + セーフエリア） */}

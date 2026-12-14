@@ -1,0 +1,432 @@
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from "react";
+import { useModalDialog } from "../components/ui/use-modal-dialog";
+import { cn } from "../lib/utils";
+import { CloseConfirmDialog } from "./close-confirm-dialog";
+import {
+  FLOATING_PANEL_CLASS,
+  FloatingResizeHandles,
+  FloatingWindowHeader,
+  getFloatingPanelStyle,
+} from "./floating-window";
+import {
+  type EffectiveWindowForm,
+  type HostSize,
+  toWindowDirtyId,
+  type WindowContentProps,
+  type WindowInstance,
+  type WindowKey,
+  type WindowSaveHandler,
+} from "./types";
+import {
+  DRAWER_PANEL_CLASS,
+  DRAWER_PANEL_Z_INDEX,
+  WindowDrawerBackdrop,
+  WindowDrawerHeader,
+} from "./window-drawer";
+import { SHEET_PANEL_CLASS, SHEET_PANEL_Z_INDEX, WindowSheetHeader } from "./window-sheet";
+import { useWindows } from "./windows-context";
+
+type ShellForm = EffectiveWindowForm | "hidden";
+
+interface WindowShellProps {
+  readonly win: WindowInstance;
+  readonly shellForm: ShellForm;
+  readonly hostSize: HostSize;
+  readonly isConfirmOpen: boolean;
+  readonly isEscapeBlockedByIme: () => boolean;
+  readonly registerPanelRef: (key: WindowKey, el: HTMLDivElement | null) => void;
+  readonly onSwitchForm: (key: WindowKey, form: "drawer" | "floating") => void;
+  readonly onBringToFront: (key: WindowKey) => void;
+  readonly onMinimize: (key: WindowKey) => void;
+  readonly onRestore: (key: WindowKey) => void;
+  readonly onToggleMaximize: (key: WindowKey) => void;
+  readonly onRequestClose: (key: WindowKey) => void;
+  readonly onChangeGeometry: (key: WindowKey, geometry: WindowInstance["geometry"]) => void;
+  readonly onChangeMinimizedPosition: (
+    key: WindowKey,
+    position: NonNullable<WindowInstance["minimizedPosition"]>,
+  ) => void;
+  readonly onRegisterSaveHandler: (key: WindowKey, handler: WindowSaveHandler | null) => () => void;
+}
+
+/**
+ * 1対象につき1つだけマウントされる共通シェル。
+ * drawer / floating / sheet / minimized / hidden の切替でコンテンツ側 DOM と React 状態を維持する。
+ */
+function WindowShell({
+  win,
+  shellForm,
+  hostSize,
+  isConfirmOpen,
+  isEscapeBlockedByIme,
+  registerPanelRef,
+  onSwitchForm,
+  onBringToFront,
+  onMinimize,
+  onRestore,
+  onToggleMaximize,
+  onRequestClose,
+  onChangeGeometry,
+  onChangeMinimizedPosition,
+  onRegisterSaveHandler,
+}: WindowShellProps) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollTopRef = useRef<number>(0);
+
+  const isModal = shellForm === "drawer" || shellForm === "sheet";
+  const isFloating = shellForm === "floating";
+  const isHidden = shellForm === "hidden";
+  const isMinimized = isFloating && win.displayState === "minimized";
+  const isContentHidden = isHidden || isMinimized;
+
+  const setPanelElement = useCallback(
+    (el: HTMLDivElement | null) => {
+      panelRef.current = el;
+      registerPanelRef(win.key, el);
+    },
+    [registerPanelRef, win.key],
+  );
+
+  // 最小化・狭幅非表示の前後でスクロール位置を保持する
+  useLayoutEffect(() => {
+    const el = contentScrollRef.current;
+    if (!el) return;
+    if (!isContentHidden) {
+      el.scrollTop = savedScrollTopRef.current;
+    }
+  }, [isContentHidden]);
+
+  const handleContentScroll = useCallback(() => {
+    if (!isContentHidden && contentScrollRef.current) {
+      savedScrollTopRef.current = contentScrollRef.current.scrollTop;
+    }
+  }, [isContentHidden]);
+
+  const handleModalClose = useCallback(() => {
+    if (isConfirmOpen || isEscapeBlockedByIme()) {
+      return;
+    }
+    onRequestClose(win.key);
+  }, [isConfirmOpen, isEscapeBlockedByIme, onRequestClose, win.key]);
+
+  useModalDialog({
+    open: isModal && !isConfirmOpen,
+    containerRef: panelRef,
+    onClose: handleModalClose,
+  });
+
+  const handleRequestClose = useCallback(() => {
+    onRequestClose(win.key);
+  }, [onRequestClose, win.key]);
+
+  const handleRegisterSaveHandler = useCallback(
+    (handler: WindowSaveHandler | null) => onRegisterSaveHandler(win.key, handler),
+    [onRegisterSaveHandler, win.key],
+  );
+
+  const effectiveFormForContent: EffectiveWindowForm =
+    shellForm === "hidden" ? win.form : shellForm;
+
+  const contentProps = useMemo<WindowContentProps>(
+    () => ({
+      windowKey: win.key,
+      target: win.target,
+      dirtyId: toWindowDirtyId(win.key),
+      form: effectiveFormForContent,
+      requestClose: handleRequestClose,
+      registerSaveHandler: handleRegisterSaveHandler,
+    }),
+    [win.key, win.target, effectiveFormForContent, handleRequestClose, handleRegisterSaveHandler],
+  );
+
+  let panelClassName: string;
+  let panelStyle: CSSProperties | undefined;
+
+  if (shellForm === "hidden") {
+    panelClassName = "hidden";
+    panelStyle = undefined;
+  } else if (shellForm === "drawer") {
+    panelClassName = DRAWER_PANEL_CLASS;
+    panelStyle = { zIndex: DRAWER_PANEL_Z_INDEX };
+  } else if (shellForm === "sheet") {
+    panelClassName = SHEET_PANEL_CLASS;
+    panelStyle = { zIndex: SHEET_PANEL_Z_INDEX };
+  } else {
+    panelClassName = FLOATING_PANEL_CLASS;
+    panelStyle = getFloatingPanelStyle(win, hostSize);
+  }
+
+  return (
+    <div
+      data-window-key={win.key}
+      data-window-form={shellForm}
+      data-window-display-state={win.displayState}
+      aria-hidden={isHidden ? "true" : undefined}
+      className={isHidden ? "hidden" : "contents"}
+    >
+      {shellForm === "drawer" ? <WindowDrawerBackdrop key="backdrop" /> : null}
+      <div
+        key="panel"
+        ref={setPanelElement}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal={isModal ? "true" : "false"}
+        aria-label={win.title}
+        data-testid={`window-panel-${win.key}`}
+        style={panelStyle}
+        onPointerDown={() => {
+          if (isFloating) {
+            onBringToFront(win.key);
+          }
+        }}
+        onFocus={() => {
+          if (isFloating) {
+            onBringToFront(win.key);
+          }
+        }}
+        className={panelClassName}
+      >
+        {shellForm === "drawer" ? (
+          <WindowDrawerHeader
+            win={win}
+            onSwitchToFloating={() => onSwitchForm(win.key, "floating")}
+            onRequestClose={handleRequestClose}
+          />
+        ) : shellForm === "sheet" ? (
+          <WindowSheetHeader win={win} onRequestClose={handleRequestClose} />
+        ) : shellForm === "floating" ? (
+          <FloatingWindowHeader
+            win={win}
+            hostSize={hostSize}
+            onSwitchToDrawer={() => onSwitchForm(win.key, "drawer")}
+            onMinimize={() => onMinimize(win.key)}
+            onRestore={() => onRestore(win.key)}
+            onToggleMaximize={() => onToggleMaximize(win.key)}
+            onRequestClose={handleRequestClose}
+            onBringToFront={() => onBringToFront(win.key)}
+            onChangeGeometry={(geo) => onChangeGeometry(win.key, geo)}
+            onChangeMinimizedPosition={(pos) => onChangeMinimizedPosition(win.key, pos)}
+          />
+        ) : null}
+
+        <div
+          key="content"
+          ref={contentScrollRef}
+          onScroll={handleContentScroll}
+          data-testid={`window-content-${win.key}`}
+          className={cn(isContentHidden ? "hidden" : "min-h-0 flex-1 overflow-auto")}
+        >
+          {win.renderContent(contentProps)}
+        </div>
+
+        {shellForm === "floating" ? (
+          <FloatingResizeHandles
+            win={win}
+            hostSize={hostSize}
+            onBringToFront={() => onBringToFront(win.key)}
+            onChangeGeometry={(geo) => onChangeGeometry(win.key, geo)}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * CommonFrame 右カラム（操作領域）内に絶対配置するウィンドウ層。
+ * ホストのリサイズ監視、IME/フォーカス連動 Esc、未保存閉鎖確認ダイアログを束ねる。
+ */
+export function WindowHost() {
+  const {
+    windows,
+    isNarrow,
+    hostSize,
+    pendingClose,
+    requestClose,
+    switchForm,
+    bringToFront,
+    minimize,
+    restore,
+    toggleMaximize,
+    setGeometry,
+    setMinimizedPosition,
+    registerSaveHandler,
+    setHostSize,
+    cancelPendingClose,
+    discardAndClosePending,
+    saveAndClosePending,
+  } = useWindows();
+
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const panelRefsMap = useRef<Map<WindowKey, HTMLDivElement>>(new Map());
+  const isComposingRef = useRef(false);
+  const lastEscapeWasComposingRef = useRef(false);
+
+  const registerPanelRef = useCallback((key: WindowKey, el: HTMLDivElement | null) => {
+    if (el) {
+      panelRefsMap.current.set(key, el);
+    } else {
+      panelRefsMap.current.delete(key);
+    }
+  }, []);
+
+  // 操作領域のサイズ監視（ResizeObserver）
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      setHostSize({ width: rect.width, height: rect.height });
+    };
+
+    updateSize();
+
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      setHostSize({
+        width: entry.contentRect.width,
+        height: entry.contentRect.height,
+      });
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [setHostSize]);
+
+  // IME 変換状態の監視（capture 段階で Escape の変換中フラグを捕捉）
+  useEffect(() => {
+    const handleCompositionStart = () => {
+      isComposingRef.current = true;
+    };
+    const handleCompositionEnd = () => {
+      isComposingRef.current = false;
+    };
+    const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        lastEscapeWasComposingRef.current =
+          event.isComposing || event.keyCode === 229 || isComposingRef.current;
+      } else {
+        lastEscapeWasComposingRef.current = false;
+      }
+    };
+
+    document.addEventListener("compositionstart", handleCompositionStart, true);
+    document.addEventListener("compositionend", handleCompositionEnd, true);
+    document.addEventListener("keydown", handleCaptureKeyDown, true);
+    return () => {
+      document.removeEventListener("compositionstart", handleCompositionStart, true);
+      document.removeEventListener("compositionend", handleCompositionEnd, true);
+      document.removeEventListener("keydown", handleCaptureKeyDown, true);
+    };
+  }, []);
+
+  const isEscapeBlockedByIme = useCallback(() => {
+    return isComposingRef.current || lastEscapeWasComposingRef.current;
+  }, []);
+
+  // フローティングウィンドウ向け Esc ハンドラ（ドロワー／シート／確認ダイアログ／IME を優先）
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (event.isComposing || event.keyCode === 229 || isComposingRef.current) return;
+      if (pendingClose !== null) return;
+      if (isNarrow) return;
+
+      const hasDrawer = windows.some((w) => w.form === "drawer");
+      if (hasDrawer) return;
+
+      let topFloating: WindowInstance | null = null;
+      for (const win of windows) {
+        if (win.form !== "floating") continue;
+        if (!topFloating || win.zIndex > topFloating.zIndex) {
+          topFloating = win;
+        }
+      }
+      if (!topFloating) return;
+
+      const panelEl = panelRefsMap.current.get(topFloating.key);
+      const active = document.activeElement;
+      if (!panelEl || !active || !panelEl.contains(active)) {
+        return;
+      }
+
+      event.preventDefault();
+      requestClose(topFloating.key);
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [windows, isNarrow, pendingClose, requestClose]);
+
+  let topWindowKey: WindowKey | null = null;
+  let topZ = -1;
+  for (const win of windows) {
+    if (win.zIndex > topZ) {
+      topZ = win.zIndex;
+      topWindowKey = win.key;
+    }
+  }
+
+  return (
+    <>
+      <div
+        ref={hostRef}
+        data-testid="window-host"
+        className="pointer-events-none absolute inset-0 z-40 overflow-hidden"
+      >
+        {windows.map((win) => {
+          const shellForm: ShellForm = isNarrow
+            ? win.key === topWindowKey
+              ? "sheet"
+              : "hidden"
+            : win.form;
+
+          return (
+            <WindowShell
+              key={win.key}
+              win={win}
+              shellForm={shellForm}
+              hostSize={hostSize}
+              isConfirmOpen={pendingClose !== null}
+              isEscapeBlockedByIme={isEscapeBlockedByIme}
+              registerPanelRef={registerPanelRef}
+              onSwitchForm={switchForm}
+              onBringToFront={bringToFront}
+              onMinimize={minimize}
+              onRestore={restore}
+              onToggleMaximize={toggleMaximize}
+              onRequestClose={requestClose}
+              onChangeGeometry={setGeometry}
+              onChangeMinimizedPosition={setMinimizedPosition}
+              onRegisterSaveHandler={registerSaveHandler}
+            />
+          );
+        })}
+      </div>
+
+      <CloseConfirmDialog
+        request={pendingClose}
+        onCancel={cancelPendingClose}
+        onDiscard={discardAndClosePending}
+        onSaveAndClose={saveAndClosePending}
+      />
+    </>
+  );
+}

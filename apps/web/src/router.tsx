@@ -14,6 +14,7 @@ import {
   SettingsPlaceholder,
   TasksPlaceholder,
 } from "./routes/placeholders";
+import { WindowsProvider } from "./windows";
 
 export interface AppRouterOptions {
   readonly history?: RouterHistory;
@@ -25,9 +26,11 @@ function buildRouteTree(options?: AppRouterOptions) {
     component: () => (
       <OutboxProvider engine={options?.outboxEngine}>
         <UnsavedChangesProvider>
-          <ProjectsProvider>
-            <CommonFrame />
-          </ProjectsProvider>
+          <WindowsProvider>
+            <ProjectsProvider>
+              <CommonFrame />
+            </ProjectsProvider>
+          </WindowsProvider>
         </UnsavedChangesProvider>
       </OutboxProvider>
     ),
