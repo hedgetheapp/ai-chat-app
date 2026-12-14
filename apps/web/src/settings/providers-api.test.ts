@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  compareUpdatedAt,
   fetchProvidersList,
   parseConnectionCheckResponse,
   parseEnableProviderResponse,
@@ -335,6 +336,53 @@ describe("parseConnectionCheckResponse", () => {
       }),
     ).toBeNull();
   });
+
+  it("returns null for date-only or zone-less checked_at that cannot serve as a check time (R2-4)", () => {
+    // 日付だけの値は Date.parse では解釈できてしまうが、確認時刻としては使えない。
+    // worker の checked_at は toISOString()（時刻＋タイムゾーン付き）が実契約
+    expect(
+      parseConnectionCheckResponse({
+        provider_id: "prov-1",
+        outcome: "ok",
+        reason: "ok",
+        checked_at: "2026-12-14",
+      }),
+    ).toBeNull();
+    expect(
+      parseConnectionCheckResponse({
+        provider_id: "prov-1",
+        outcome: "ok",
+        reason: "ok",
+        checked_at: "2026-12-14T10:10:00",
+      }),
+    ).toBeNull();
+    expect(
+      parseConnectionCheckResponse({
+        provider_id: "prov-1",
+        outcome: "failed",
+        reason: "internal_error",
+        checked_at: "2026-12-14 10:10:00",
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("compareUpdatedAt", () => {
+  it("compares versions by parsed time value, not string order (R2-1)", () => {
+    expect(compareUpdatedAt("2026-12-14T10:06:00Z", "2026-12-14T10:00:00Z")).toBe("newer");
+    expect(compareUpdatedAt("2026-12-14T09:55:00Z", "2026-12-14T10:00:00Z")).toBe("older");
+    expect(compareUpdatedAt("2026-12-14T10:00:00Z", "2026-12-14T10:00:00Z")).toBe("equal");
+    // 表記が違っても時刻値が同じなら同版として扱う
+    expect(compareUpdatedAt("2026-12-14T10:00:00.000Z", "2026-12-14T10:00:00Z")).toBe("equal");
+    expect(compareUpdatedAt("2026-12-14T19:00:00+09:00", "2026-12-14T10:00:00Z")).toBe("equal");
+  });
+
+  it("returns incomparable for values that are not full date-times (R2-1)", () => {
+    expect(compareUpdatedAt("2026-12-14", "2026-12-14T10:00:00Z")).toBe("incomparable");
+    expect(compareUpdatedAt("2026-12-14T10:06:00Z", "2026-12-14 10:00:00")).toBe("incomparable");
+    expect(compareUpdatedAt("not-a-date", "2026-12-14T10:00:00Z")).toBe("incomparable");
+    expect(compareUpdatedAt("", "")).toBe("incomparable");
+  });
 });
 
 describe("postEnableProvider", () => {
@@ -430,6 +478,36 @@ describe("postEnableProvider", () => {
         createdFetch,
       ),
     ).toEqual({ kind: "unknown" });
+  });
+
+  it("maps 401/403 to auth and 400/404 to rejected, distinct from unknown (R2-3)", async () => {
+    const provider = { id: "prov-1", updated_at: "2026-12-14T10:00:00Z" };
+    const withStatus = (status: number) =>
+      vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(JSON.stringify({ error: "some_error" }), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+    // 認証切れ・認可拒否は、成否不明（unknown）と混同しない
+    expect(await postEnableProvider(provider, undefined, withStatus(401))).toEqual({
+      kind: "auth",
+      status: 401,
+    });
+    expect(await postEnableProvider(provider, undefined, withStatus(403))).toEqual({
+      kind: "auth",
+      status: 403,
+    });
+    // 入力・対象に対する確定拒否も、成否不明と分ける
+    expect(await postEnableProvider(provider, undefined, withStatus(400))).toEqual({
+      kind: "rejected",
+      status: 400,
+    });
+    expect(await postEnableProvider(provider, undefined, withStatus(404))).toEqual({
+      kind: "rejected",
+      status: 404,
+    });
   });
 
   it("maps 5xx, malformed 200 body, and network errors to unknown", async () => {

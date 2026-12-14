@@ -167,14 +167,25 @@ describe("S2 SetupScreen review fixes (round 2)", () => {
   // 完了は一覧の状態から示し、POST は 1 回だけ
   it("does not mistake a 409 (another operation's result) for its own success (required test 1-B)", async () => {
     let serverProviders: ProviderItem[] = [makeProvider({ id: "prov-a", is_enabled: 0 })];
+    let conflicted = false;
     const enableSpy = vi.fn(async () => {
-      // 他の操作で既に有効化された状態を模擬
+      // 実契約の時系列（R2-5）：409 は「対象はまだ無効だが版が進んだ」場合にだけ返る
+      // （既に有効な行への冪等 POST は worker が 200 で現状態を返す）。
+      // 競合時点ではまだ無効で版だけが変わっている
       serverProviders = [
-        makeProvider({ id: "prov-a", is_enabled: 1, updated_at: "2026-12-14T10:05:00Z" }),
+        makeProvider({ id: "prov-a", is_enabled: 0, updated_at: "2026-12-14T10:05:00Z" }),
       ];
+      conflicted = true;
       return jsonResponse({ error: "stale_state", current: serverProviders[0] }, 409);
     });
-    const listSpy = vi.fn(async () => jsonResponse({ providers: serverProviders }));
+    const listSpy = vi.fn(async () =>
+      // 409 後の再取得では、他の操作で有効化が完了した最新状態が返る
+      jsonResponse({
+        providers: conflicted
+          ? [makeProvider({ id: "prov-a", is_enabled: 1, updated_at: "2026-12-14T10:06:00Z" })]
+          : serverProviders,
+      }),
+    );
 
     mockSetupApis({ getProviders: listSpy, enableProvider: enableSpy });
     renderSetup();
@@ -197,71 +208,93 @@ describe("S2 SetupScreen review fixes (round 2)", () => {
   });
 
   // レビュアー指定の追加テスト②：更新失敗バナーの共通表形式シナリオ（S3 と同じフェーズ表）
+  // S2 には失敗前は最終取得時刻の表示がないため、成功時刻を既知の値に固定して
+  // 比較できるよう、Date だけを偽装して時刻を制御する（R2-5）。
+  // 失敗のたびに誤って時刻が進めば、既知の成功時刻との不一致で検出できる
   it("preserves list, check results, and last-fetched time across failed reloads, then updates on success (refresh-failure table, S2)", async () => {
-    let mode: "ok" | "fail" = "ok";
-    let currentProviders: ProviderItem[] = [makeProvider({ id: "prov-a", is_enabled: 0 })];
-    const listSpy = vi.fn(async () => {
-      if (mode === "fail") {
-        return jsonResponse({ error: "internal" }, 500);
-      }
-      return jsonResponse({ providers: currentProviders });
-    });
-    mockSetupApis({
-      getProviders: listSpy,
-      connectionCheck: async () =>
-        jsonResponse({
-          provider_id: "prov-a",
-          outcome: "ok",
-          reason: "ok",
-          checked_at: "2026-12-14T10:15:00Z",
-        }),
-    });
-    renderSetup();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      let mode: "ok" | "fail" = "ok";
+      let currentProviders: ProviderItem[] = [makeProvider({ id: "prov-a", is_enabled: 0 })];
+      const listSpy = vi.fn(async () => {
+        if (mode === "fail") {
+          return jsonResponse({ error: "internal" }, 500);
+        }
+        return jsonResponse({ providers: currentProviders });
+      });
+      mockSetupApis({
+        getProviders: listSpy,
+        connectionCheck: async () =>
+          jsonResponse({
+            provider_id: "prov-a",
+            outcome: "ok",
+            reason: "ok",
+            checked_at: "2026-12-14T10:15:00Z",
+          }),
+      });
 
-    await screen.findByTestId("setup-provider-row-prov-a");
-    fireEvent.click(screen.getByTestId("setup-check-button-prov-a"));
-    await waitFor(() => {
+      // 初回取得の成功時刻は 10:00 に固定する（既知の成功時刻）
+      vi.setSystemTime(new Date("2026-12-14T10:00:00Z"));
+      renderSetup();
+
+      await screen.findByTestId("setup-provider-row-prov-a");
+      fireEvent.click(screen.getByTestId("setup-check-button-prov-a"));
+      await waitFor(() => {
+        expect(screen.getByTestId("setup-connection-check-prov-a")).toHaveTextContent(
+          "接続確認済み",
+        );
+      });
+
+      const bannerTime = () =>
+        screen.getByTestId("setup-refresh-error").querySelector("time")?.getAttribute("dateTime");
+      const firstFetchedAt = "2026-12-14T10:00:00.000Z";
+
+      // フェーズ1：10:30 に再読込失敗 → 一覧・確認結果を保持し、警告には
+      // 既知の最終成功時刻（10:00）が出る。初回失敗表示には戻らない
+      vi.setSystemTime(new Date("2026-12-14T10:30:00Z"));
+      mode = "fail";
+      fireEvent.click(screen.getByRole("button", { name: "一覧を再読み込み" }));
+      const banner = await screen.findByTestId("setup-refresh-error");
+      expect(screen.getByTestId("setup-provider-row-prov-a")).toBeInTheDocument();
       expect(screen.getByTestId("setup-connection-check-prov-a")).toHaveTextContent("接続確認済み");
-    });
+      expect(screen.queryByTestId("setup-initial-error")).not.toBeInTheDocument();
+      expect(bannerTime()).toBe(firstFetchedAt);
 
-    const bannerTime = () =>
-      screen.getByTestId("setup-refresh-error").querySelector("time")?.getAttribute("dateTime");
+      // フェーズ2：10:45 に再び失敗 → 最終成功時刻は保持されたまま。
+      // 当該 GET の完了（呼び出し回数の増加＋ボタンの再有効化）まで確かめる
+      vi.setSystemTime(new Date("2026-12-14T10:45:00Z"));
+      const listCallsBeforePhase2 = listSpy.mock.calls.length;
+      fireEvent.click(within(banner).getByRole("button", { name: "再取得" }));
+      await waitFor(() => {
+        expect(listSpy.mock.calls.length).toBe(listCallsBeforePhase2 + 1);
+      });
+      await waitFor(() => {
+        expect(within(banner).getByRole("button", { name: "再取得" })).toBeEnabled();
+      });
+      expect(bannerTime()).toBe(firstFetchedAt);
+      expect(screen.getByTestId("setup-connection-check-prov-a")).toHaveTextContent("接続確認済み");
 
-    // フェーズ1：再読込失敗 → 一覧・確認結果を保持し、警告に最終成功時刻が出る。
-    // 初回失敗表示には戻らない
-    mode = "fail";
-    fireEvent.click(screen.getByRole("button", { name: "一覧を再読み込み" }));
-    const banner = await screen.findByTestId("setup-refresh-error");
-    expect(screen.getByTestId("setup-provider-row-prov-a")).toBeInTheDocument();
-    expect(screen.getByTestId("setup-connection-check-prov-a")).toHaveTextContent("接続確認済み");
-    expect(screen.queryByTestId("setup-initial-error")).not.toBeInTheDocument();
-    const firstFetchedAt = bannerTime();
-    expect(firstFetchedAt).toBeTruthy();
+      // フェーズ3：11:00 に再取得成功 → 警告が解除され、一覧が更新される
+      vi.setSystemTime(new Date("2026-12-14T11:00:00Z"));
+      mode = "ok";
+      currentProviders = [
+        makeProvider({ id: "prov-a", is_enabled: 0 }),
+        makeProvider({ id: "prov-b", is_enabled: 1 }),
+      ];
+      fireEvent.click(within(banner).getByRole("button", { name: "再取得" }));
+      await waitFor(() => {
+        expect(screen.queryByTestId("setup-refresh-error")).not.toBeInTheDocument();
+      });
+      expect(screen.getByTestId("setup-provider-row-prov-b")).toBeInTheDocument();
 
-    // フェーズ2：再び失敗 → 最終成功時刻は保持されたまま
-    fireEvent.click(within(banner).getByRole("button", { name: "再取得" }));
-    await waitFor(() => {
-      expect(within(banner).getByRole("button", { name: "再取得" })).toBeEnabled();
-    });
-    expect(bannerTime()).toBe(firstFetchedAt);
-    expect(screen.getByTestId("setup-connection-check-prov-a")).toHaveTextContent("接続確認済み");
-
-    // フェーズ3：再取得成功 → 警告が解除され、一覧が更新される
-    mode = "ok";
-    currentProviders = [
-      makeProvider({ id: "prov-a", is_enabled: 0 }),
-      makeProvider({ id: "prov-b", is_enabled: 1 }),
-    ];
-    fireEvent.click(within(banner).getByRole("button", { name: "再取得" }));
-    await waitFor(() => {
-      expect(screen.queryByTestId("setup-refresh-error")).not.toBeInTheDocument();
-    });
-    expect(screen.getByTestId("setup-provider-row-prov-b")).toBeInTheDocument();
-
-    // フェーズ4：成功後に失敗 → 最終成功時刻はフェーズ3 の取得時刻に更新されている
-    mode = "fail";
-    fireEvent.click(screen.getByRole("button", { name: "一覧を再読み込み" }));
-    await screen.findByTestId("setup-refresh-error");
-    expect(bannerTime()).not.toBe(firstFetchedAt);
+      // フェーズ4：11:30 に成功後失敗 → 最終成功時刻はフェーズ3 の取得時刻（11:00）
+      vi.setSystemTime(new Date("2026-12-14T11:30:00Z"));
+      mode = "fail";
+      fireEvent.click(screen.getByRole("button", { name: "一覧を再読み込み" }));
+      await screen.findByTestId("setup-refresh-error");
+      expect(bannerTime()).toBe("2026-12-14T11:00:00.000Z");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

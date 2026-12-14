@@ -1,5 +1,5 @@
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OutboxEngine, OutboxSnapshot, PendingCountState } from "../lib/outbox";
 import { createAppRouter } from "../router";
@@ -145,8 +145,8 @@ function renderSettings(pendingState?: PendingCountState) {
     history: createMemoryHistory({ initialEntries: ["/settings"] }),
     outboxEngine: outboxDouble.engine,
   });
-  render(<RouterProvider router={router} />);
-  return { router, outboxDouble };
+  const { unmount } = render(<RouterProvider router={router} />);
+  return { router, outboxDouble, unmount };
 }
 
 describe("S3 ProvidersScreen key branches", () => {
@@ -161,16 +161,29 @@ describe("S3 ProvidersScreen key branches", () => {
       is_enabled: 0,
       updated_at: "2026-12-14T10:00:00Z",
     });
+    let conflicted = false;
     const enableSpy = vi.fn(async () => {
-      // 他操作で既に有効化済みになった状況を模擬
+      // 実契約の時系列（R2-5）：409 は「対象はまだ無効だが版が進んだ」場合にだけ返る
+      // （既に有効な行への冪等 POST は worker が 200 で現状態を返す）。
+      // 競合時点ではまだ無効で版だけが変わっている
       providerState = makeProvider({
         id: "prov-1",
-        is_enabled: 1,
+        is_enabled: 0,
         updated_at: "2026-12-14T10:05:00Z",
       });
+      conflicted = true;
       return jsonResponse({ error: "stale_state" }, 409);
     });
-    const listSpy = vi.fn(async () => jsonResponse({ providers: [providerState] }));
+    const listSpy = vi.fn(async () =>
+      // 409 後の再取得では、他の操作で有効化が完了した最新状態が返る
+      jsonResponse({
+        providers: [
+          conflicted
+            ? makeProvider({ id: "prov-1", is_enabled: 1, updated_at: "2026-12-14T10:06:00Z" })
+            : providerState,
+        ],
+      }),
+    );
 
     mockSettingsApis({
       getProviders: listSpy,
@@ -414,11 +427,12 @@ describe("S3 ProvidersScreen review fixes (round 2)", () => {
     fireEvent.click(screen.getByTestId("provider-enable-button-prov-1"));
     expect(enableSpy).toHaveBeenCalledTimes(1);
 
-    // 再取得で「サーバー側では有効化されていた」最新状態が届く
+    // 再取得で「なお無効だが版が新しい」最新状態が届く（実契約の時系列。R2-5）。
+    // 既に有効な行が返るケースは、別テスト（round 3 の R2-5）で送出不要を確認する
     listResolvers[0]?.(
       jsonResponse({
         providers: [
-          makeProvider({ id: "prov-1", is_enabled: 1, updated_at: "2026-12-14T10:06:00Z" }),
+          makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T10:06:00Z" }),
         ],
       }),
     );
@@ -573,8 +587,14 @@ describe("S3 ProvidersScreen review fixes (round 2)", () => {
     expect(banner.querySelector("time")?.getAttribute("dateTime")).toBe(firstFetchedAt);
     expect(screen.queryByTestId("providers-initial-error")).not.toBeInTheDocument();
 
-    // フェーズ2：再び失敗 → 時刻は保持されたまま
+    // フェーズ2：再び失敗 → 時刻は保持されたまま。
+    // 押下前から有効なボタンの有効化だけを待つのではなく、当該 GET の完了
+    // （呼び出し回数の増加＋再び有効化）まで確かめてから比較する（R2-5）
+    const listCallsBeforePhase2 = listSpy.mock.calls.length;
     fireEvent.click(within(banner).getByRole("button", { name: "再取得" }));
+    await waitFor(() => {
+      expect(listSpy.mock.calls.length).toBe(listCallsBeforePhase2 + 1);
+    });
     await waitFor(() => {
       expect(within(banner).getByRole("button", { name: "再取得" })).toBeEnabled();
     });
@@ -599,6 +619,432 @@ describe("S3 ProvidersScreen review fixes (round 2)", () => {
     fireEvent.click(screen.getByTestId("providers-reload-button"));
     const banner2 = await screen.findByTestId("providers-refresh-error");
     expect(banner2.querySelector("time")?.getAttribute("dateTime")).toBe(secondFetchedAt);
+  });
+});
+
+describe("S3 ProvidersScreen review fixes (round 3)", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("does not resolve an unknown outcome with an older row version, and keeps the last-fetched time (R2-1)", async () => {
+    let serverProviders: ProviderItem[] = [
+      makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+    ];
+    const enableSpy = vi.fn(async () => jsonResponse({ error: "internal" }, 500));
+    const listSpy = vi.fn(async () => jsonResponse({ providers: serverProviders }));
+    mockSettingsApis({ getProviders: listSpy, enableProvider: enableSpy });
+    renderSettings();
+
+    const row = () => screen.getByTestId("provider-row-prov-1");
+    const headerTime = () =>
+      screen.getByTestId("providers-last-fetched").querySelector("time")?.getAttribute("dateTime");
+
+    fireEvent.click(await screen.findByTestId("provider-enable-button-prov-1"));
+    await waitFor(() => {
+      expect(within(row()).getByRole("alert")).toHaveTextContent(
+        "変更が反映されたか確認できません。最新の状態を確認してください",
+      );
+    });
+    const firstFetchedAt = headerTime();
+    expect(firstFetchedAt).toBeTruthy();
+
+    // 手動再読込で、保存前に把握していた版より古い行しか返らない
+    serverProviders = [
+      makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T09:55:00Z" }),
+    ];
+    fireEvent.click(screen.getByTestId("providers-reload-button"));
+    // 取得結果の処理完了は、再取得案内バナーの出現で確かめる
+    await screen.findByTestId("providers-refresh-error");
+    // 古い行では新しい情報を得たことにならない：警告は消えず、最終取得時刻も進まない
+    expect(within(row()).getByRole("alert")).toHaveTextContent(
+      "変更が反映されたか確認できません。最新の状態を確認してください",
+    );
+    expect(headerTime()).toBe(firstFetchedAt);
+    expect(enableSpy).toHaveBeenCalledTimes(1);
+
+    // 採用可能な新しい版が返れば、警告は解消され、時刻も進み、案内も消える
+    serverProviders = [
+      makeProvider({ id: "prov-1", is_enabled: 1, updated_at: "2026-12-14T10:06:00Z" }),
+    ];
+    fireEvent.click(
+      within(screen.getByTestId("providers-refresh-error")).getByRole("button", {
+        name: "再取得",
+      }),
+    );
+    await waitFor(() => {
+      expect(within(row()).queryByRole("alert")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("provider-disable-link-prov-1")).toBeInTheDocument();
+    expect(screen.queryByTestId("providers-refresh-error")).not.toBeInTheDocument();
+    expect(headerTime()).not.toBe(firstFetchedAt);
+    expect(enableSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not resolve another row's unknown outcome when a 409-triggered refetch returns its older version (R2-1)", async () => {
+    let phase: "initial" | "conflicted" | "resolved" = "initial";
+    const listSpy = vi.fn(async () => {
+      if (phase === "initial") {
+        return jsonResponse({
+          providers: [
+            makeProvider({ id: "prov-a", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+            makeProvider({ id: "prov-b", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+          ],
+        });
+      }
+      if (phase === "conflicted") {
+        // B の 409 が起こす再取得：A は古い版のまま、B は有効化済みの最新版
+        return jsonResponse({
+          providers: [
+            makeProvider({ id: "prov-a", is_enabled: 0, updated_at: "2026-12-14T09:55:00Z" }),
+            makeProvider({ id: "prov-b", is_enabled: 1, updated_at: "2026-12-14T10:05:00Z" }),
+          ],
+        });
+      }
+      return jsonResponse({
+        providers: [
+          makeProvider({ id: "prov-a", is_enabled: 1, updated_at: "2026-12-14T10:07:00Z" }),
+          makeProvider({ id: "prov-b", is_enabled: 1, updated_at: "2026-12-14T10:05:00Z" }),
+        ],
+      });
+    });
+    const enableSpy = vi.fn(async (providerId: string) => {
+      if (providerId === "prov-a") {
+        return jsonResponse({ error: "internal" }, 500);
+      }
+      phase = "conflicted";
+      return jsonResponse({ error: "stale_state" }, 409);
+    });
+    mockSettingsApis({ getProviders: listSpy, enableProvider: enableSpy });
+    renderSettings();
+
+    const rowA = () => screen.getByTestId("provider-row-prov-a");
+    const rowB = () => screen.getByTestId("provider-row-prov-b");
+
+    // A の保存は結果不明になる
+    fireEvent.click(await screen.findByTestId("provider-enable-button-prov-a"));
+    await waitFor(() => {
+      expect(within(rowA()).getByRole("alert")).toHaveTextContent(
+        "変更が反映されたか確認できません。最新の状態を確認してください",
+      );
+    });
+
+    // B の保存は 409 になり、内部で再取得が走る
+    fireEvent.click(screen.getByTestId("provider-enable-button-prov-b"));
+    await waitFor(() => {
+      expect(within(rowB()).getByRole("alert")).toHaveTextContent(
+        "別の操作で状態が変更されました。最新の内容を確認してください",
+      );
+    });
+    // 再取得の処理完了（B が最新状態に更新される）まで進んだ時点で判定する
+    await waitFor(() => {
+      expect(screen.getByTestId("provider-disable-link-prov-b")).toBeInTheDocument();
+    });
+    // A の古い版しか返っていないので、A の警告は消えない
+    expect(within(rowA()).getByRole("alert")).toHaveTextContent(
+      "変更が反映されたか確認できません。最新の状態を確認してください",
+    );
+    expect(enableSpy).toHaveBeenCalledTimes(2);
+
+    // 手動再読込で A の採用可能な版が返れば解消する（POST は再送されない）
+    phase = "resolved";
+    fireEvent.click(screen.getByTestId("providers-reload-button"));
+    await waitFor(() => {
+      expect(within(rowA()).queryByRole("alert")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("provider-disable-link-prov-a")).toBeInTheDocument();
+    expect(enableSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not resolve an unknown outcome when the refetched row has the same version but a conflicting state (R2-1)", async () => {
+    let serverProviders: ProviderItem[] = [
+      makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+    ];
+    const enableSpy = vi.fn(async () => jsonResponse({ error: "internal" }, 500));
+    const listSpy = vi.fn(async () => jsonResponse({ providers: serverProviders }));
+    mockSettingsApis({ getProviders: listSpy, enableProvider: enableSpy });
+    renderSettings();
+
+    const row = () => screen.getByTestId("provider-row-prov-1");
+    fireEvent.click(await screen.findByTestId("provider-enable-button-prov-1"));
+    await waitFor(() => {
+      expect(within(row()).getByRole("alert")).toHaveTextContent(
+        "変更が反映されたか確認できません。最新の状態を確認してください",
+      );
+    });
+
+    // 同じ版なのに状態が食い違う行は、確定材料にしない
+    serverProviders = [
+      makeProvider({ id: "prov-1", is_enabled: 1, updated_at: "2026-12-14T10:00:00Z" }),
+    ];
+    fireEvent.click(screen.getByTestId("providers-reload-button"));
+    await screen.findByTestId("providers-refresh-error");
+    expect(within(row()).getByRole("alert")).toHaveTextContent(
+      "変更が反映されたか確認できません。最新の状態を確認してください",
+    );
+    // 手元の状態（無効・有効化ボタン）も維持される
+    expect(screen.getByTestId("provider-enable-button-prov-1")).toBeInTheDocument();
+
+    // 新しい版が返れば解消する
+    serverProviders = [
+      makeProvider({ id: "prov-1", is_enabled: 1, updated_at: "2026-12-14T10:06:00Z" }),
+    ];
+    fireEvent.click(screen.getByTestId("providers-reload-button"));
+    await waitFor(() => {
+      expect(within(row()).queryByRole("alert")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("provider-disable-link-prov-1")).toBeInTheDocument();
+    expect(enableSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not resolve an unknown outcome when the refetched row version cannot be compared (R2-1)", async () => {
+    let serverProviders: ProviderItem[] = [
+      makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+    ];
+    const enableSpy = vi.fn(async () => jsonResponse({ error: "internal" }, 500));
+    const listSpy = vi.fn(async () => jsonResponse({ providers: serverProviders }));
+    mockSettingsApis({ getProviders: listSpy, enableProvider: enableSpy });
+    renderSettings();
+
+    const row = () => screen.getByTestId("provider-row-prov-1");
+    fireEvent.click(await screen.findByTestId("provider-enable-button-prov-1"));
+    await waitFor(() => {
+      expect(within(row()).getByRole("alert")).toHaveTextContent(
+        "変更が反映されたか確認できません。最新の状態を確認してください",
+      );
+    });
+
+    // 版として解釈できない updated_at の行は、比較不能として確定材料にしない
+    serverProviders = [
+      makeProvider({ id: "prov-1", is_enabled: 1, updated_at: "2026-12-14 10:06:00" }),
+    ];
+    fireEvent.click(screen.getByTestId("providers-reload-button"));
+    await screen.findByTestId("providers-refresh-error");
+    expect(within(row()).getByRole("alert")).toHaveTextContent(
+      "変更が反映されたか確認できません。最新の状態を確認してください",
+    );
+    expect(screen.getByTestId("provider-enable-button-prov-1")).toBeInTheDocument();
+
+    // 解釈できる新しい版が返れば解消する
+    serverProviders = [
+      makeProvider({ id: "prov-1", is_enabled: 1, updated_at: "2026-12-14T10:06:00Z" }),
+    ];
+    fireEvent.click(screen.getByTestId("providers-reload-button"));
+    await waitFor(() => {
+      expect(within(row()).queryByRole("alert")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("provider-disable-link-prov-1")).toBeInTheDocument();
+    expect(enableSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("never sends a queued enable POST after the screen is left (R2-2)", async () => {
+    let deferLists = false;
+    const listResolvers: Array<(response: Response) => void> = [];
+    const listSpy = vi.fn(() => {
+      if (!deferLists) {
+        return Promise.resolve(
+          jsonResponse({
+            providers: [
+              makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+            ],
+          }),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        listResolvers.push(resolve);
+      });
+    });
+    const enableSpy = vi.fn(async () =>
+      jsonResponse({ is_enabled: 1, updated_at: "2026-12-14T10:07:00Z" }),
+    );
+    mockSettingsApis({ getProviders: listSpy, enableProvider: enableSpy });
+    const { unmount } = renderSettings();
+
+    await screen.findByTestId("provider-enable-button-prov-1");
+
+    // 一覧取得を開始し、応答を保留する
+    deferLists = true;
+    fireEvent.click(screen.getByTestId("providers-reload-button"));
+    await waitFor(() => {
+      expect(listResolvers).toHaveLength(1);
+    });
+
+    // 保留中の一覧取得に続けて保存を予約する（直列化キューの後ろで待機する）
+    fireEvent.click(screen.getByTestId("provider-enable-button-prov-1"));
+    expect(enableSpy).not.toHaveBeenCalled();
+
+    // 画面を離れてから先行処理を完了させる。待機していた保存は送出前に無効化される
+    const listCallsBeforeUnmount = listSpy.mock.calls.length;
+    unmount();
+    listResolvers[0]?.(
+      jsonResponse({
+        providers: [
+          makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+        ],
+      }),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(enableSpy).not.toHaveBeenCalled();
+    // 待機していた保存に続く処理も含め、離脱後に新たな送信は起きない
+    expect(listSpy.mock.calls.length).toBe(listCallsBeforeUnmount);
+  });
+
+  it("does not send a queued save when the preceding refresh shows the provider already enabled (R2-5)", async () => {
+    let deferLists = false;
+    const listResolvers: Array<(response: Response) => void> = [];
+    const listSpy = vi.fn(() => {
+      if (!deferLists) {
+        return Promise.resolve(
+          jsonResponse({
+            providers: [
+              makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+            ],
+          }),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        listResolvers.push(resolve);
+      });
+    });
+    const enableSpy = vi.fn(async () => jsonResponse({ error: "internal" }, 500));
+    mockSettingsApis({ getProviders: listSpy, enableProvider: enableSpy });
+    renderSettings();
+
+    const row = () => screen.getByTestId("provider-row-prov-1");
+
+    // 1 回目の保存は結果不明になる
+    fireEvent.click(await screen.findByTestId("provider-enable-button-prov-1"));
+    await waitFor(() => {
+      expect(within(row()).getByRole("alert")).toHaveTextContent(
+        "変更が反映されたか確認できません。最新の状態を確認してください",
+      );
+    });
+    expect(enableSpy).toHaveBeenCalledTimes(1);
+
+    // 「最新状態を確認する」で再取得を開始し、応答を保留する
+    deferLists = true;
+    fireEvent.click(within(row()).getByRole("button", { name: "最新状態を確認する" }));
+    await waitFor(() => {
+      expect(listResolvers).toHaveLength(1);
+    });
+
+    // 再取得の完了前に 2 回目の保存を予約する
+    fireEvent.click(screen.getByTestId("provider-enable-button-prov-1"));
+    expect(enableSpy).toHaveBeenCalledTimes(1);
+
+    // 再取得で「既に有効」な最新状態が届く。目標状態に到達済みなので、
+    // 待機していた保存は POST を送らずに完了扱いになる
+    listResolvers[0]?.(
+      jsonResponse({
+        providers: [
+          makeProvider({ id: "prov-1", is_enabled: 1, updated_at: "2026-12-14T10:06:00Z" }),
+        ],
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("provider-disable-link-prov-1")).toBeInTheDocument();
+    });
+    expect(within(row()).queryByRole("alert")).not.toBeInTheDocument();
+    expect(enableSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows re-login guidance on 401 instead of the unknown-outcome message (R2-3)", async () => {
+    const enableSpy = vi.fn(async () => jsonResponse({ error: "unauthorized" }, 401));
+    mockSettingsApis({
+      getProviders: async () =>
+        jsonResponse({
+          providers: [
+            makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+          ],
+        }),
+      enableProvider: enableSpy,
+    });
+    renderSettings();
+
+    const row = () => screen.getByTestId("provider-row-prov-1");
+    fireEvent.click(await screen.findByTestId("provider-enable-button-prov-1"));
+
+    await waitFor(() => {
+      expect(within(row()).getByRole("alert")).toHaveTextContent(
+        "ログインの有効期限が切れています。再度ログインしてください",
+      );
+    });
+    // 成否不明の案内とは分け、状態確認ボタンも出さない。自動再送もしない
+    expect(within(row()).getByRole("alert")).not.toHaveTextContent(
+      "変更が反映されたか確認できません",
+    );
+    expect(
+      within(row()).queryByRole("button", { name: "最新状態を確認する" }),
+    ).not.toBeInTheDocument();
+    expect(enableSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a definitive-refusal message on 404 instead of the unknown-outcome message (R2-3)", async () => {
+    const enableSpy = vi.fn(async () => jsonResponse({ error: "not_found" }, 404));
+    mockSettingsApis({
+      getProviders: async () =>
+        jsonResponse({
+          providers: [
+            makeProvider({ id: "prov-1", is_enabled: 0, updated_at: "2026-12-14T10:00:00Z" }),
+          ],
+        }),
+      enableProvider: enableSpy,
+    });
+    renderSettings();
+
+    const row = () => screen.getByTestId("provider-row-prov-1");
+    fireEvent.click(await screen.findByTestId("provider-enable-button-prov-1"));
+
+    await waitFor(() => {
+      expect(within(row()).getByRole("alert")).toHaveTextContent(
+        "対象の接続が見つからないため、変更は受け付けられませんでした",
+      );
+    });
+    expect(within(row()).getByRole("alert")).not.toHaveTextContent(
+      "変更が反映されたか確認できません",
+    );
+    expect(enableSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("separates a network failure from a regular failed check result with reason and time (R2-4)", async () => {
+    let checkCalls = 0;
+    mockSettingsApis({
+      getProviders: async () =>
+        jsonResponse({ providers: [makeProvider({ id: "prov-1", is_enabled: 1 })] }),
+      connectionCheck: async () => {
+        checkCalls += 1;
+        if (checkCalls === 1) {
+          // 通信断：応答自体が届かない
+          throw new TypeError("Failed to fetch");
+        }
+        // 正規の確認失敗：200 で outcome=failed／internal_error が返る
+        return jsonResponse({
+          provider_id: "prov-1",
+          outcome: "failed",
+          reason: "internal_error",
+          checked_at: "2026-12-14T10:20:00Z",
+        });
+      },
+    });
+    renderSettings();
+
+    const check = await screen.findByTestId("provider-connection-check-prov-1");
+    fireEvent.click(screen.getByTestId("provider-check-button-prov-1"));
+    await waitFor(() => {
+      expect(check).toHaveTextContent("接続確認の結果を取得できませんでした");
+    });
+    expect(check).not.toHaveTextContent("確認失敗");
+
+    fireEvent.click(screen.getByTestId("provider-check-button-prov-1"));
+    await waitFor(() => {
+      expect(check).toHaveTextContent("確認失敗");
+    });
+    // 正規の失敗には今回の理由と確認時刻が出る
+    expect(check).toHaveTextContent("接続確認でエラーが発生しました");
+    expect(check.querySelector("time")?.getAttribute("dateTime")).toBe("2026-12-14T10:20:00.000Z");
   });
 });
 
