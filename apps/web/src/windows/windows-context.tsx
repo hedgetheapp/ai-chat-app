@@ -120,6 +120,11 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
   const pendingCloseRef = useRef<PendingCloseRequest | null>(pendingClose);
   pendingCloseRef.current = pendingClose;
 
+  const updatePendingClose = useCallback((next: PendingCloseRequest | null) => {
+    pendingCloseRef.current = next;
+    setPendingClose(next);
+  }, []);
+
   const zCounterRef = useRef(1);
   const saveHandlersRef = useRef<Map<WindowKey, WindowSaveHandler>>(new Map());
 
@@ -197,14 +202,14 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         return;
       }
 
-      setPendingClose({
+      updatePendingClose({
         key,
         title: target.title,
         hasSaveHandler: saveHandlersRef.current.has(key),
         onAfterClose,
       });
     },
-    [close],
+    [close, updatePendingClose],
   );
 
   const bringToFront = useCallback(
@@ -299,10 +304,46 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         savePersistedWindow(key, toPersistedState(instance));
       };
 
+      const tryInsertWindow = (backgroundKeys: ReadonlySet<WindowKey>) => {
+        if (isNarrowRef.current) {
+          const top = findFrontmostWindow(windowsRef.current);
+          if (top && top.key !== key && !backgroundKeys.has(top.key)) {
+            requestClose(top.key, () => tryInsertWindow(backgroundKeys));
+            return;
+          }
+          if (form === "drawer") {
+            const existingDrawer = windowsRef.current.find(
+              (w) => w.form === "drawer" && w.key !== key,
+            );
+            if (existingDrawer) {
+              requestClose(existingDrawer.key, () => tryInsertWindow(backgroundKeys));
+              return;
+            }
+          }
+          insertWindow();
+          return;
+        }
+
+        if (form === "drawer") {
+          const existingDrawer = windowsRef.current.find(
+            (w) => w.form === "drawer" && w.key !== key,
+          );
+          if (existingDrawer) {
+            requestClose(existingDrawer.key, () => tryInsertWindow(backgroundKeys));
+            return;
+          }
+        }
+
+        insertWindow();
+      };
+
       if (isNarrowRef.current) {
         const top = findFrontmostWindow(windowsRef.current);
         if (top && top.key !== key) {
-          requestClose(top.key, insertWindow);
+          const backgroundKeys = new Set(
+            windowsRef.current.filter((w) => w.key !== top.key).map((w) => w.key),
+          );
+          requestClose(top.key, () => tryInsertWindow(backgroundKeys));
           return key;
         }
         insertWindow();
@@ -312,7 +353,10 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       if (form === "drawer") {
         const existingDrawer = windowsRef.current.find((w) => w.form === "drawer" && w.key !== key);
         if (existingDrawer) {
-          requestClose(existingDrawer.key, insertWindow);
+          const backgroundKeys = new Set(
+            windowsRef.current.filter((w) => w.key !== existingDrawer.key).map((w) => w.key),
+          );
+          requestClose(existingDrawer.key, () => tryInsertWindow(backgroundKeys));
           return key;
         }
       }
@@ -349,10 +393,38 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         );
       };
 
+      const tryApplySwitch = (backgroundKeys: ReadonlySet<WindowKey>) => {
+        const currentTarget = windowsRef.current.find((w) => w.key === key);
+        if (!currentTarget || currentTarget.form === nextForm) return;
+
+        if (isNarrowRef.current) {
+          const top = findFrontmostWindow(windowsRef.current);
+          if (top && top.key !== key && !backgroundKeys.has(top.key)) {
+            requestClose(top.key, () => tryApplySwitch(backgroundKeys));
+            return;
+          }
+        }
+
+        if (nextForm === "drawer") {
+          const existingDrawer = windowsRef.current.find(
+            (w) => w.form === "drawer" && w.key !== key,
+          );
+          if (existingDrawer) {
+            requestClose(existingDrawer.key, () => tryApplySwitch(backgroundKeys));
+            return;
+          }
+        }
+
+        applySwitch();
+      };
+
       if (nextForm === "drawer") {
         const existingDrawer = windowsRef.current.find((w) => w.form === "drawer" && w.key !== key);
         if (existingDrawer) {
-          requestClose(existingDrawer.key, applySwitch);
+          const backgroundKeys = new Set(
+            windowsRef.current.filter((w) => w.key !== existingDrawer.key).map((w) => w.key),
+          );
+          requestClose(existingDrawer.key, () => tryApplySwitch(backgroundKeys));
           return;
         }
       }
@@ -507,16 +579,16 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
   }, []);
 
   const cancelPendingClose = useCallback(() => {
-    setPendingClose(null);
-  }, []);
+    updatePendingClose(null);
+  }, [updatePendingClose]);
 
   const discardAndClosePending = useCallback(() => {
     const pending = pendingCloseRef.current;
     if (!pending) return;
-    setPendingClose(null);
+    updatePendingClose(null);
     close(pending.key, { restoreFocus: !pending.onAfterClose });
     pending.onAfterClose?.();
-  }, [close]);
+  }, [close, updatePendingClose]);
 
   const saveAndClosePending = useCallback(async (): Promise<boolean> => {
     const pending = pendingCloseRef.current;
@@ -529,14 +601,14 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       if (result === false) {
         return false;
       }
-      setPendingClose(null);
+      updatePendingClose(null);
       close(pending.key, { restoreFocus: !pending.onAfterClose });
       pending.onAfterClose?.();
       return true;
     } catch {
       return false;
     }
-  }, [close]);
+  }, [close, updatePendingClose]);
 
   const value = useMemo<WindowsContextValue>(
     () => ({

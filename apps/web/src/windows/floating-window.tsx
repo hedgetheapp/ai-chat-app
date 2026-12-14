@@ -147,6 +147,7 @@ export function FloatingWindowHeader({
 
     const initialMinPos =
       win.minimizedPosition ?? getInitialMinimizedPosition(win.geometry, effectiveHost);
+    const visualMinRect = getMinimizedRect(initialMinPos, effectiveHost);
     const titleButtonEl = isMinimized
       ? (targetEl?.closest("[data-minimized-title-button]") ?? null)
       : null;
@@ -159,8 +160,8 @@ export function FloatingWindowHeader({
       pointerId: event.pointerId,
       startClientX: event.clientX,
       startClientY: event.clientY,
-      startGeometry: win.geometry,
-      startMinimizedPos: initialMinPos,
+      startGeometry: clampGeometry(win.geometry, effectiveHost),
+      startMinimizedPos: { x: visualMinRect.x, y: visualMinRect.y },
       startedOnTitleButton,
       captureTarget,
       moved: false,
