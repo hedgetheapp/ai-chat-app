@@ -6,14 +6,20 @@ import {
 } from "@tanstack/react-router";
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
 import type { OutboxEngine } from "./lib/outbox";
+import { sanitizeRelativeRedirect } from "./lib/redirect";
 import {
-  LoginPlaceholder,
   MainConversationPlaceholder,
   OutboxPlaceholder,
   ProjectConversationPlaceholder,
-  SettingsPlaceholder,
   TasksPlaceholder,
 } from "./routes/placeholders";
+import {
+  DisableProviderPlaceholderScreen,
+  LoginScreen,
+  MembersPlaceholderScreen,
+  ProvidersScreen,
+  SetupScreen,
+} from "./settings";
 import { WindowsProvider } from "./windows";
 
 export interface AppRouterOptions {
@@ -57,7 +63,29 @@ function buildRouteTree(options?: AppRouterOptions) {
   const settingsRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/settings",
-    component: SettingsPlaceholder,
+    component: ProvidersScreen,
+  });
+
+  const settingsSetupRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings/setup",
+    component: SetupScreen,
+  });
+
+  const settingsMembersRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings/members",
+    component: MembersPlaceholderScreen,
+  });
+
+  const settingsProviderDisableRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings/providers/$providerId/disable",
+    validateSearch: (search: Record<string, unknown>): { returnTo?: string } => {
+      const returnTo = sanitizeRelativeRedirect(search.returnTo);
+      return returnTo ? { returnTo } : {};
+    },
+    component: DisableProviderPlaceholderScreen,
   });
 
   const outboxRoute = createRoute({
@@ -70,13 +98,10 @@ function buildRouteTree(options?: AppRouterOptions) {
     getParentRoute: () => rootRoute,
     path: "/login",
     validateSearch: (search: Record<string, unknown>): { redirect?: string } => {
-      const raw = search.redirect;
-      if (typeof raw === "string" && raw.startsWith("/") && !raw.startsWith("//")) {
-        return { redirect: raw };
-      }
-      return {};
+      const redirect = sanitizeRelativeRedirect(search.redirect);
+      return redirect ? { redirect } : {};
     },
-    component: LoginPlaceholder,
+    component: LoginScreen,
   });
 
   return rootRoute.addChildren([
@@ -84,6 +109,9 @@ function buildRouteTree(options?: AppRouterOptions) {
     projectRoute,
     tasksRoute,
     settingsRoute,
+    settingsSetupRoute,
+    settingsMembersRoute,
+    settingsProviderDisableRoute,
     outboxRoute,
     loginRoute,
   ]);

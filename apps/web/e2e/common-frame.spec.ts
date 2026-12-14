@@ -240,7 +240,7 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
 
     await mainNav.getByRole("link", { name: "設定" }).click();
     await expect(page).toHaveURL(/\/settings$/);
-    await expect(page.getByTestId("placeholder-settings")).toBeVisible();
+    await expect(page.getByTestId("screen-s3")).toBeVisible();
 
     const pcTopbar = page.getByTestId("c1-topbar");
     const outboxLink = pcTopbar.getByTestId("outbox-status-link").first();
@@ -327,7 +327,7 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     // 再ログイン押下で /login へ遷移（C1 外枠なし）
     await bannerPending.getByRole("button", { name: "再ログイン" }).click();
     await expect(page).toHaveURL(/\/login\?redirect=/);
-    await expect(page.getByTestId("placeholder-s1")).toBeVisible();
+    await expect(page.getByTestId("screen-s1")).toBeVisible();
     await expect(page.getByTestId("c1-common-frame")).toHaveCount(0);
   });
 });
