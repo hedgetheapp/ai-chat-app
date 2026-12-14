@@ -31,6 +31,33 @@ describe("sanitizeRelativeRedirect", () => {
     expect(sanitizeRelativeRedirect("/redirect?next=https://evil.example")).toBeUndefined();
   });
 
+  it("rejects control characters and whitespace anywhere in the value (I-5)", () => {
+    expect(sanitizeRelativeRedirect("/ta\tsks")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/tasks\n")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/tasks\r\n")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/\u0007tasks")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/tasks path")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/tasks\u007f")).toBeUndefined();
+  });
+
+  it("rejects inputs whose meaning changes under URL normalization (I-5)", () => {
+    expect(sanitizeRelativeRedirect("/a/../b")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/a/./b")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/%2e%2e/evil")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/%2E/evil")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/tasks?")).toBeUndefined();
+    expect(sanitizeRelativeRedirect("/tasks#")).toBeUndefined();
+  });
+
+  it("keeps percent-encoded path segments and normal queries intact (I-5)", () => {
+    expect(sanitizeRelativeRedirect("/tasks/%E3%82%BF%E3%82%B9%E3%82%AF")).toBe(
+      "/tasks/%E3%82%BF%E3%82%B9%E3%82%AF",
+    );
+    expect(sanitizeRelativeRedirect("/settings?tab=providers&mode=full")).toBe(
+      "/settings?tab=providers&mode=full",
+    );
+  });
+
   it("rejects non-leading-slash paths, empty strings, and non-string values", () => {
     expect(sanitizeRelativeRedirect("")).toBeUndefined();
     expect(sanitizeRelativeRedirect("tasks")).toBeUndefined();

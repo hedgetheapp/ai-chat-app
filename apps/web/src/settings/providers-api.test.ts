@@ -129,6 +129,31 @@ describe("parseProvidersListResponse", () => {
     ).toBeNull();
   });
 
+  it("returns null for empty or duplicate ids, empty updated_at, and non-integer counts (N-2)", () => {
+    expect(parseProvidersListResponse({ providers: [makeRawProvider({ id: "" })] })).toBeNull();
+    expect(
+      parseProvidersListResponse({
+        providers: [makeRawProvider(), makeRawProvider({ provider_key: "other" })],
+      }),
+    ).toBeNull();
+    expect(
+      parseProvidersListResponse({ providers: [makeRawProvider({ updated_at: "" })] }),
+    ).toBeNull();
+    expect(
+      parseProvidersListResponse({ providers: [makeRawProvider({ member_count: 1.5 })] }),
+    ).toBeNull();
+    expect(
+      parseProvidersListResponse({
+        providers: [makeRawProvider({ jobs: { queued: 0.5, running: 0 } })],
+      }),
+    ).toBeNull();
+    expect(
+      parseProvidersListResponse({
+        providers: [makeRawProvider({ jobs: { queued: 0, running: 2.5 } })],
+      }),
+    ).toBeNull();
+  });
+
   it("returns null when a nested model entry is invalid", () => {
     expect(
       parseProvidersListResponse({
@@ -187,6 +212,8 @@ describe("parseEnableProviderResponse", () => {
     ).toBeNull();
     expect(parseEnableProviderResponse({ is_enabled: 1 })).toBeNull();
     expect(parseEnableProviderResponse({ is_enabled: 1, updated_at: 12345 })).toBeNull();
+    // 空の updated_at は次回の期待値として使えないため成功応答として認めない（I-6）
+    expect(parseEnableProviderResponse({ is_enabled: 1, updated_at: "" })).toBeNull();
   });
 });
 
@@ -281,6 +308,33 @@ describe("parseConnectionCheckResponse", () => {
       }),
     ).toBeNull();
   });
+
+  it("returns null for empty provider_id or unparseable checked_at (I-2)", () => {
+    expect(
+      parseConnectionCheckResponse({
+        provider_id: "",
+        outcome: "ok",
+        reason: "ok",
+        checked_at: "2026-12-14T10:10:00Z",
+      }),
+    ).toBeNull();
+    expect(
+      parseConnectionCheckResponse({
+        provider_id: "prov-1",
+        outcome: "ok",
+        reason: "ok",
+        checked_at: "not-a-date",
+      }),
+    ).toBeNull();
+    expect(
+      parseConnectionCheckResponse({
+        provider_id: "prov-1",
+        outcome: "failed",
+        reason: "timeout",
+        checked_at: "",
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("postEnableProvider", () => {
@@ -329,6 +383,53 @@ describe("postEnableProvider", () => {
     );
 
     expect(result).toEqual({ kind: "stale" });
+  });
+
+  it("maps target-mismatched 200 bodies and non-200 2xx to unknown (I-6)", async () => {
+    // 目標（is_enabled: 1）と一致しない 200 応答は成功として確定しない
+    const mismatchFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ is_enabled: 0, updated_at: "2026-12-14T10:20:00Z" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(
+      await postEnableProvider(
+        { id: "prov-1", updated_at: "2026-12-14T10:00:00Z" },
+        undefined,
+        mismatchFetch,
+      ),
+    ).toEqual({ kind: "unknown" });
+
+    // 更新値が空の 200 応答も成功として確定しない
+    const emptyUpdatedFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ is_enabled: 1, updated_at: "" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(
+      await postEnableProvider(
+        { id: "prov-1", updated_at: "2026-12-14T10:00:00Z" },
+        undefined,
+        emptyUpdatedFetch,
+      ),
+    ).toEqual({ kind: "unknown" });
+
+    // 200 以外の 2xx は、形が合っていても成功として扱わない
+    const createdFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ is_enabled: 1, updated_at: "2026-12-14T10:20:00Z" }), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(
+      await postEnableProvider(
+        { id: "prov-1", updated_at: "2026-12-14T10:00:00Z" },
+        undefined,
+        createdFetch,
+      ),
+    ).toEqual({ kind: "unknown" });
   });
 
   it("maps 5xx, malformed 200 body, and network errors to unknown", async () => {
@@ -391,6 +492,19 @@ describe("fetchProvidersList and postConnectionCheck", () => {
       providers: [],
       status: 200,
     });
+
+    // 200 以外の 2xx は成功として扱わない（I-6）
+    const createdFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ providers: [] }), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(await fetchProvidersList(controller.signal, createdFetch)).toEqual({
+      ok: false,
+      providers: [],
+      status: 201,
+    });
   });
 
   it("posts to connection-check endpoint and returns null on failure", async () => {
@@ -414,5 +528,19 @@ describe("fetchProvidersList and postConnectionCheck", () => {
 
     const errFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response("err", { status: 500 }));
     expect(await postConnectionCheck("prov-1", undefined, errFetch)).toBeNull();
+
+    // 200 以外の 2xx は確定結果として扱わない（I-6）
+    const createdFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          provider_id: "prov-1",
+          outcome: "ok",
+          reason: "ok",
+          checked_at: "2026-12-14T10:30:00Z",
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    expect(await postConnectionCheck("prov-1", undefined, createdFetch)).toBeNull();
   });
 });

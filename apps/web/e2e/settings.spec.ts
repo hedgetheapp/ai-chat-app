@@ -117,7 +117,7 @@ function createCodexProvider(isEnabled: 0 | 1): MockProvider {
         sort_order: 1,
       },
     ],
-    jobs: { queued: 0, running: 0 },
+    jobs: { queued: 3, running: 2 },
   };
 }
 
@@ -632,6 +632,15 @@ function defineSettingsSuite(variant: "pc" | "android") {
     await page.goto("/settings");
     await expect(page.getByTestId("screen-s3")).toBeVisible();
 
+    // ジョブ実行状況（取得時点）の独立表示（I-3）：運用状態・接続確認とは別行で、
+    // 実行あり・待機のみ・両方ゼロを区別できる
+    await expect(page.getByTestId("provider-jobs-prov-codex")).toContainText(
+      "ジョブ実行状況（取得時点）：実行中 2 件／待機中 3 件",
+    );
+    await expect(page.getByTestId("provider-jobs-prov-claude")).toContainText(
+      "ジョブ実行状況（取得時点）：実行中 0 件／待機中 0 件",
+    );
+
     // 接続確認の分離表示（成功＋時刻／失敗＋理由）と確認失敗からの有効化
     await page.getByTestId("provider-check-button-prov-claude").click();
     const claudeCheck = page.getByTestId("provider-connection-check-prov-claude");
@@ -695,7 +704,7 @@ function defineSettingsSuite(variant: "pc" | "android") {
     const museDetails = page.getByTestId("provider-details-prov-muse");
     await expect(museDetails).toBeVisible();
     await expect(page.getByTestId("provider-observed-only-note-prov-muse")).toContainText(
-      "モデル一覧・推論レベル・カスタムプロンプト・使用量：この接続は非対応",
+      "モデル一覧・推論レベル・カスタムプロンプト：この接続は非対応",
     );
     await expect(page.getByTestId("provider-models-prov-muse")).toHaveCount(0);
   });

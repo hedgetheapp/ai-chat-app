@@ -172,13 +172,17 @@ describe("formatAllowedEfforts", () => {
     expect(formatAllowedEfforts(provider, model)).toBe("非対応");
   });
 
-  it("returns 候補は未定義 when allowed_efforts_json is null or empty", () => {
+  it("returns 候補は未定義 when allowed_efforts_json is null", () => {
     const provider = makeProvider({ supports_effort_selection: 1 });
     expect(formatAllowedEfforts(provider, makeModel({ allowed_efforts_json: null }))).toBe(
       "候補は未定義",
     );
+  });
+
+  it("returns 候補なし when allowed_efforts_json is an empty array (N-1)", () => {
+    const provider = makeProvider({ supports_effort_selection: 1 });
     expect(formatAllowedEfforts(provider, makeModel({ allowed_efforts_json: [] }))).toBe(
-      "候補は未定義",
+      "候補なし",
     );
   });
 

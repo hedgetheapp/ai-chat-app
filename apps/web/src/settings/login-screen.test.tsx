@@ -1,5 +1,5 @@
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OutboxEngine, OutboxSnapshot, PendingCountState } from "../lib/outbox";
 import { createAppRouter } from "../router";
@@ -349,6 +349,116 @@ describe("S1 LoginScreen", () => {
     });
     expect(outboxDouble.notifyReloginSuccess).toHaveBeenCalledTimes(1);
     expect(await screen.findByTestId("placeholder-s15")).toBeInTheDocument();
+  });
+
+  it("does not resubmit the form while retrying the providers lookup, and recovers the retry button after another failure (I-4)", async () => {
+    const signInSpy = vi.fn(async () => jsonResponse({ user: { id: "u-1" } }));
+    // 照会の振る舞いはモードで切り替える（外枠側の取得と競合しないよう回数では数えない）
+    let providersMode: "fail" | "defer" | "ok" = "fail";
+    const retryResolvers: Array<(response: Response) => void> = [];
+    const providersSpy = vi.fn(async () => {
+      if (providersMode === "fail") {
+        return jsonResponse({ error: "internal" }, 500);
+      }
+      if (providersMode === "defer") {
+        return new Promise<Response>((resolve) => {
+          retryResolvers.push(resolve);
+        });
+      }
+      return jsonResponse({ providers: [makeProvider("p-1", 1)] });
+    });
+    mockLoginApis({
+      signIn: signInSpy,
+      providers: providersSpy,
+    });
+    const { router } = renderLogin();
+
+    fireEvent.change(await screen.findByLabelText("メールアドレス"), {
+      target: { value: "user@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("パスワード"), {
+      target: { value: "valid-pass" },
+    });
+    fireEvent.click(screen.getByTestId("login-submit-button"));
+
+    const errorBox = await screen.findByTestId("login-providers-error");
+    expect(signInSpy).toHaveBeenCalledTimes(1);
+    const providersCallsAfterLogin = providersSpy.mock.calls.length;
+
+    // 再取得を開始し、応答が返るまで保留する
+    providersMode = "defer";
+    fireEvent.click(within(errorBox).getByRole("button", { name: "再取得" }));
+    await waitFor(() => {
+      expect(providersSpy.mock.calls.length).toBe(providersCallsAfterLogin + 1);
+    });
+    expect(within(errorBox).getByRole("button", { name: "取得中…" })).toBeDisabled();
+
+    // 再取得中にフォーム送信を試みても、認証 POST は再送されず照会も中断されない
+    const form = document.querySelector("form");
+    expect(form).not.toBeNull();
+    fireEvent.submit(form as HTMLFormElement);
+    expect(signInSpy).toHaveBeenCalledTimes(1);
+    expect(providersSpy.mock.calls.length).toBe(providersCallsAfterLogin + 1);
+
+    // 再取得が再び失敗したら、ボタンは「取得中…」に固定されず押せる状態に戻る
+    retryResolvers[0]?.(jsonResponse({ error: "internal" }, 500));
+    await waitFor(() => {
+      expect(within(errorBox).getByRole("button", { name: "再取得" })).toBeEnabled();
+    });
+    expect(router.state.location.pathname).toBe("/login");
+    expect(signInSpy).toHaveBeenCalledTimes(1);
+
+    // 次の再取得で成功したら遷移する（認証 POST は通算 1 回のまま）
+    providersMode = "ok";
+    fireEvent.click(within(errorBox).getByRole("button", { name: "再取得" }));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/");
+    });
+    expect(signInSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats non-200 2xx from /api/v1/me as an authorization failure (I-6)", async () => {
+    mockLoginApis({
+      me: async () => jsonResponse({ appUserId: "app-user-1" }, 201),
+    });
+    const { router, outboxDouble } = renderLogin("/login?redirect=/tasks");
+
+    fireEvent.change(await screen.findByLabelText("メールアドレス"), {
+      target: { value: "user@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("パスワード"), {
+      target: { value: "valid-pass" },
+    });
+    fireEvent.click(screen.getByTestId("login-submit-button"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("login-form-error")).toHaveTextContent(
+        "一時的なエラーが発生しました。時間をおいて再度お試しください",
+      );
+    });
+    expect(router.state.location.pathname).toBe("/login");
+    expect(outboxDouble.notifyReloginSuccess).not.toHaveBeenCalled();
+  });
+
+  it("still navigates to the redirect target when the relogin notification rejects (C-1)", async () => {
+    mockLoginApis();
+    const { router, outboxDouble } = renderLogin("/login?redirect=/tasks");
+    outboxDouble.notifyReloginSuccess.mockRejectedValue(new Error("notify failed"));
+
+    fireEvent.change(await screen.findByLabelText("メールアドレス"), {
+      target: { value: "user@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("パスワード"), {
+      target: { value: "valid-pass" },
+    });
+    fireEvent.click(screen.getByTestId("login-submit-button"));
+
+    // 通知の失敗を認証の通信失敗と誤表示せず、遷移する
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/tasks");
+    });
+    expect(screen.queryByTestId("login-form-error")).not.toBeInTheDocument();
+    expect(outboxDouble.notifyReloginSuccess).toHaveBeenCalledTimes(1);
   });
 
   it("ignores unsafe external redirect and toggles password visibility without signup/reset links", async () => {
