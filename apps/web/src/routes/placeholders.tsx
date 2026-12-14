@@ -1,14 +1,17 @@
 import { Link, useParams, useSearch } from "@tanstack/react-router";
+import type { ReactNode } from "react";
 import { Button } from "../components/ui/button";
 import { useProjects } from "../frame";
+import { DemoJobContent, DemoNoteContent, useWindows } from "../windows";
 
 interface PlaceholderCardProps {
   readonly screenId: string;
   readonly title: string;
   readonly detail?: string;
+  readonly children?: ReactNode;
 }
 
-function PlaceholderCard({ screenId, title, detail }: PlaceholderCardProps) {
+function PlaceholderCard({ screenId, title, detail, children }: PlaceholderCardProps) {
   return (
     <section
       data-testid={`placeholder-${screenId}`}
@@ -17,12 +20,73 @@ function PlaceholderCard({ screenId, title, detail }: PlaceholderCardProps) {
       <h2 className="text-lg font-semibold text-foreground">{title}</h2>
       {detail ? <p className="mt-1 text-sm text-foreground">{detail}</p> : null}
       <p className="mt-2 text-sm text-muted-foreground">後続タスクで実装予定です。</p>
+      {children}
     </section>
   );
 }
 
 export function MainConversationPlaceholder() {
-  return <PlaceholderCard screenId="s8" title="メイン会話（S8）" />;
+  const { open } = useWindows();
+
+  return (
+    <PlaceholderCard screenId="s8" title="メイン会話（S8）">
+      {/* T-37 検証用の仮導線（実画面は T-24／T-27・T-28 で置き換える） */}
+      <div
+        data-testid="window-demo-triggers"
+        className="mt-4 flex flex-wrap gap-2 border-t border-border pt-4"
+      >
+        <Button
+          variant="outline"
+          size="sm"
+          data-testid="open-demo-job-1"
+          onClick={(event) =>
+            open({
+              target: { kind: "job", id: "demo-1" },
+              title: "ジョブ詳細（仮）#1",
+              triggerElement: event.currentTarget,
+              renderContent: (props) => (
+                <DemoJobContent contentProps={props} jobLabel="ジョブ詳細（仮）#1" />
+              ),
+            })
+          }
+        >
+          ジョブ詳細（仮）を開く
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          data-testid="open-demo-job-2"
+          onClick={(event) =>
+            open({
+              target: { kind: "job", id: "demo-2" },
+              title: "ジョブ詳細（仮）#2",
+              triggerElement: event.currentTarget,
+              renderContent: (props) => (
+                <DemoJobContent contentProps={props} jobLabel="ジョブ詳細（仮）#2" />
+              ),
+            })
+          }
+        >
+          別のジョブ詳細（仮）を開く
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          data-testid="open-demo-note-1"
+          onClick={(event) =>
+            open({
+              target: { kind: "note", id: "demo-1" },
+              title: "ノート（仮）",
+              triggerElement: event.currentTarget,
+              renderContent: (props) => <DemoNoteContent contentProps={props} />,
+            })
+          }
+        >
+          ノート（仮）を開く
+        </Button>
+      </div>
+    </PlaceholderCard>
+  );
 }
 
 export function ProjectConversationPlaceholder() {
