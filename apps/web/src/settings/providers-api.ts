@@ -32,11 +32,52 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 /**
- * 日時文字列として解釈できるか（I-2：checked_at の検証）。
- * worker は `Date#toISOString()` 形式で返す。解釈できない文字列は確定結果として扱わない。
+ * 完全な日時文字列（日付＋時刻＋タイムゾーン）だけを受け付ける形。
+ * worker は `updated_at` を `nextTimestamp`（`Date#toISOString()`）で、
+ * `checked_at` を `toISOString()` で生成するのが実契約で、どちらもこの形になる。
+ * 日付だけ・タイムゾーンなしの値は、解釈できても版の比較や確認時刻には使わない（R2-1／R2-4）。
+ */
+const ISO_DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * 日時文字列を時刻値（epoch ミリ秒）として解釈する。完全な日時でない場合は null。
+ */
+export function parseIsoDateTimeMs(value: unknown): number | null {
+  if (!isNonEmptyString(value) || !ISO_DATE_TIME_PATTERN.test(value)) {
+    return null;
+  }
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * 確認時刻として使える日時文字列か（I-2／R2-4：checked_at の検証）。
+ * 日付だけなど確認時刻に使えない値は確定結果として扱わない。
  */
 function isValidDateTimeString(value: unknown): value is string {
-  return isNonEmptyString(value) && !Number.isNaN(Date.parse(value));
+  return parseIsoDateTimeMs(value) !== null;
+}
+
+export type UpdatedAtComparison = "newer" | "older" | "equal" | "incomparable";
+
+/**
+ * 行の版（updated_at）同士の比較（R2-1）。
+ * 文字列の辞書順ではなく、解釈した時刻値で比較する。どちらかが完全な日時として
+ * 解釈できない場合は "incomparable" とし、呼び出し側はその行を確定材料にしない。
+ */
+export function compareUpdatedAt(fetched: string, local: string): UpdatedAtComparison {
+  const fetchedMs = parseIsoDateTimeMs(fetched);
+  const localMs = parseIsoDateTimeMs(local);
+  if (fetchedMs === null || localMs === null) {
+    return "incomparable";
+  }
+  if (fetchedMs > localMs) {
+    return "newer";
+  }
+  if (fetchedMs < localMs) {
+    return "older";
+  }
+  return "equal";
 }
 
 function parseProviderModel(raw: unknown): ProviderModelItem | null {
@@ -258,6 +299,8 @@ export async function fetchProvidersList(
 export type EnableProviderApiResult =
   | { readonly kind: "ok"; readonly data: EnableProviderResponse }
   | { readonly kind: "stale" }
+  | { readonly kind: "auth"; readonly status: 401 | 403 }
+  | { readonly kind: "rejected"; readonly status: 400 | 404 }
   | { readonly kind: "unknown" };
 
 export async function postEnableProvider(
@@ -282,9 +325,18 @@ export async function postEnableProvider(
     });
 
     // worker の本エンドポイントで 409 は stale_state のみ（実物確認済み）。
-    // 400 validation_error／404 not_found／401・403（認証層）は stale と混同せず unknown とする
     if (response.status === 409) {
       return { kind: "stale" };
+    }
+
+    // 認証切れ（401）・認可拒否（403）と、入力・対象に対する確定拒否
+    // （400 validation_error／404 not_found）は、成否不明（unknown）と区別する（R2-3）。
+    // 届いた拒否応答に対して「反映されたか確認できない」という案内は誤りになる
+    if (response.status === 401 || response.status === 403) {
+      return { kind: "auth", status: response.status };
+    }
+    if (response.status === 400 || response.status === 404) {
+      return { kind: "rejected", status: response.status };
     }
 
     // 成功条件は 200 のみ（I-6）。他の 2xx は成功として扱わない

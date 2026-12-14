@@ -85,14 +85,22 @@ export interface ProviderEnableFeedbackProps {
 }
 
 /**
- * 有効化操作の結果表示（409 陳腐化・通信失敗／5xx 結果不明）（判断 7・設定 §9）。
+ * 有効化操作の結果表示（409 陳腐化・通信失敗／5xx 結果不明・認証／確定拒否）
+ * （判断 7・設定 §9・R2-3）。
+ * 状態確認ボタンは「成否不明」の場合だけ出す。認証切れ・認可拒否は再ログイン、
+ * 確定拒否は受け付けられなかった旨を、それぞれ成否不明と分けて案内する。
  */
 export function ProviderEnableFeedback({
   feedback,
   refreshing,
   onRefresh,
 }: ProviderEnableFeedbackProps) {
-  if (feedback.status !== "stale" && feedback.status !== "unknown") {
+  if (
+    feedback.status !== "stale" &&
+    feedback.status !== "unknown" &&
+    feedback.status !== "auth" &&
+    feedback.status !== "rejected"
+  ) {
     return null;
   }
 

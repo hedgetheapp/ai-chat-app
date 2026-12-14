@@ -91,4 +91,14 @@ export type EnableActionFeedback =
   | { readonly status: "idle" }
   | { readonly status: "submitting" }
   | { readonly status: "stale"; readonly message: string }
-  | { readonly status: "unknown"; readonly message: string };
+  | { readonly status: "unknown"; readonly message: string }
+  /**
+   * 認証切れ・認可拒否（401／403）への案内（R2-3）。
+   * 成否不明とは分け、状態確認ではなく再ログインを案内する。
+   */
+  | { readonly status: "auth"; readonly message: string }
+  /**
+   * 入力・対象に対する確定拒否（400／404）への案内（R2-3）。
+   * 変更は受け付けられていないことが確定しているため、成否不明とは分ける。
+   */
+  | { readonly status: "rejected"; readonly message: string };
