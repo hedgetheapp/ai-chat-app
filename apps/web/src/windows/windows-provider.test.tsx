@@ -4,9 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   UnsavedChangesProvider,
   useRegisterUnsavedChanges,
+  useUnsavedChanges,
 } from "../frame/unsaved-changes-context";
 import { loadPersistedWindow, WINDOWS_STORAGE_KEY } from "./storage";
-import type { WindowContentProps, WindowSaveHandler } from "./types";
+import { toWindowDirtyId, type WindowContentProps, type WindowSaveHandler } from "./types";
 import { WindowHost } from "./window-host";
 import { useWindows, WindowsProvider } from "./windows-context";
 
@@ -99,22 +100,46 @@ function ProbeContent({
   );
 }
 
+function installPointerEventPolyfillIfNeeded(): void {
+  if (typeof window.PointerEvent !== "undefined") {
+    return;
+  }
+
+  class MockPointerEvent extends MouseEvent {
+    readonly pointerId: number;
+
+    constructor(type: string, params: PointerEventInit = {}) {
+      super(type, params);
+      this.pointerId = params.pointerId ?? 0;
+    }
+  }
+
+  vi.stubGlobal("PointerEvent", MockPointerEvent);
+}
+
 interface TestHarnessProps {
-  readonly controls: (api: ReturnType<typeof useWindows>) => React.ReactNode;
+  readonly controls: (
+    api: ReturnType<typeof useWindows>,
+    unsaved: ReturnType<typeof useUnsavedChanges>,
+  ) => React.ReactNode;
 }
 
 function TestHarness({ controls }: TestHarnessProps) {
   const api = useWindows();
+  const unsaved = useUnsavedChanges();
   return (
     <div>
-      <div data-testid="controls">{controls(api)}</div>
+      <div data-testid="controls">{controls(api, unsaved)}</div>
       <WindowHost />
     </div>
   );
 }
 
 function renderWindowsApp(
-  controls: (api: ReturnType<typeof useWindows>) => React.ReactNode,
+  controls: (
+    api: ReturnType<typeof useWindows>,
+    unsaved: ReturnType<typeof useUnsavedChanges>,
+  ) => React.ReactNode,
   options?: { readonly initialWide?: boolean },
 ) {
   const media = installMatchMediaMock(options?.initialWide ?? true);
@@ -1222,6 +1247,485 @@ describe("WindowsProvider + WindowHost", () => {
 
       expect(mountA).toBe(1);
       expect(screen.getByTestId("window-content-job:p04-a").scrollTop).toBe(120);
+    });
+  });
+
+  describe("review round 2 regressions", () => {
+    it("T-R2-01a: drags normal floating window from clamped visual position after host shrinks", () => {
+      installPointerEventPolyfillIfNeeded();
+      let latestApi!: ReturnType<typeof useWindows>;
+
+      renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return (
+            <button
+              type="button"
+              data-testid="open-r2-01a"
+              onClick={() =>
+                api.open({
+                  target: { kind: "job", id: "r2-01a" },
+                  title: "R2-01a",
+                  initialForm: "floating",
+                  renderContent: (props) => <ProbeContent contentProps={props} />,
+                })
+              }
+            >
+              開く
+            </button>
+          );
+        },
+        { initialWide: true },
+      );
+
+      act(() => {
+        latestApi.setHostSize({ width: 1040, height: 800 });
+      });
+
+      fireEvent.click(screen.getByTestId("open-r2-01a"));
+      act(() => {
+        latestApi.setGeometry("job:r2-01a", { x: 400, y: 100, width: 500, height: 400 });
+      });
+
+      // ホストだけ 640×800 へ縮小（表示 x=128、保存 x=400 のまま）
+      act(() => {
+        latestApi.setHostSize({ width: 640, height: 800 });
+      });
+
+      const panel = screen.getByTestId("window-panel-job:r2-01a");
+      expect(panel.style.left).toBe("128px");
+      expect(latestApi.windows.find((w) => w.key === "job:r2-01a")?.geometry.x).toBe(400);
+
+      // タイトルバーを左へ 40px ドラッグ（押下だけでは保存値を変えない）
+      const titlebar = screen.getByTestId("window-titlebar-job:r2-01a");
+      fireEvent.pointerDown(titlebar, { pointerId: 1, button: 0, clientX: 300, clientY: 120 });
+      expect(latestApi.windows.find((w) => w.key === "job:r2-01a")?.geometry.x).toBe(400);
+
+      fireEvent.pointerMove(titlebar, { pointerId: 1, button: 0, clientX: 260, clientY: 120 });
+      fireEvent.pointerUp(titlebar, { pointerId: 1, button: 0, clientX: 260, clientY: 120 });
+
+      const updated = latestApi.windows.find((w) => w.key === "job:r2-01a");
+      expect(updated?.geometry).toEqual({ x: 88, y: 100, width: 500, height: 400 });
+      expect(loadPersistedWindow("job:r2-01a")?.geometry.x).toBe(88);
+      expect(panel.style.left).toBe("88px");
+    });
+
+    it("T-R2-01b: drags minimized bar from clamped visual position after host shrinks, keeps minimized, and restores on next click", () => {
+      installPointerEventPolyfillIfNeeded();
+      let latestApi!: ReturnType<typeof useWindows>;
+
+      renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return (
+            <button
+              type="button"
+              data-testid="open-r2-01b"
+              onClick={() =>
+                api.open({
+                  target: { kind: "job", id: "r2-01b" },
+                  title: "R2-01b",
+                  initialForm: "floating",
+                  renderContent: (props) => <ProbeContent contentProps={props} />,
+                })
+              }
+            >
+              開く
+            </button>
+          );
+        },
+        { initialWide: true },
+      );
+
+      act(() => {
+        latestApi.setHostSize({ width: 1040, height: 800 });
+      });
+
+      fireEvent.click(screen.getByTestId("open-r2-01b"));
+      act(() => {
+        latestApi.minimize("job:r2-01b");
+        latestApi.setMinimizedPosition("job:r2-01b", { x: 400, y: 100 });
+      });
+
+      // ホストだけ 640×800 へ縮小（表示 x=308、保存 x=400 のまま）
+      act(() => {
+        latestApi.setHostSize({ width: 640, height: 800 });
+      });
+
+      const panel = screen.getByTestId("window-panel-job:r2-01b");
+      expect(panel.style.left).toBe("308px");
+      expect(latestApi.windows.find((w) => w.key === "job:r2-01b")?.minimizedPosition).toEqual({
+        x: 400,
+        y: 100,
+      });
+
+      // バーのタイトルボタンを左へ 40px ドラッグ
+      const titleButton = screen.getByTestId("window-restore-job:r2-01b");
+      fireEvent.pointerDown(titleButton, { pointerId: 1, button: 0, clientX: 350, clientY: 120 });
+      expect(latestApi.windows.find((w) => w.key === "job:r2-01b")?.minimizedPosition?.x).toBe(400);
+
+      fireEvent.pointerMove(titleButton, { pointerId: 1, button: 0, clientX: 310, clientY: 120 });
+      fireEvent.pointerUp(titleButton, { pointerId: 1, button: 0, clientX: 310, clientY: 120 });
+      // ドラッグ直後にブラウザが送る click は抑止され、最小化が維持される
+      fireEvent.click(titleButton);
+
+      const dragged = latestApi.windows.find((w) => w.key === "job:r2-01b");
+      expect(dragged?.minimizedPosition).toEqual({ x: 268, y: 100 });
+      expect(loadPersistedWindow("job:r2-01b")?.minimizedPosition).toEqual({ x: 268, y: 100 });
+      expect(panel.style.left).toBe("268px");
+      expect(dragged?.displayState).toBe("minimized");
+      expect(screen.getByTestId("window-minimized-bar-job:r2-01b")).toBeInTheDocument();
+
+      // その後のクリックで復元する
+      fireEvent.click(screen.getByTestId("window-restore-job:r2-01b"));
+      expect(latestApi.windows.find((w) => w.key === "job:r2-01b")?.displayState).toBe("normal");
+      expect(screen.getByTestId("window-titlebar-job:r2-01b")).toBeInTheDocument();
+      expect(screen.queryByTestId("window-minimized-bar-job:r2-01b")).not.toBeInTheDocument();
+    });
+
+    it("T-R2-01c: preserves saved floating geometry and minimized position across host width round-trip without drag", () => {
+      installPointerEventPolyfillIfNeeded();
+      let latestApi!: ReturnType<typeof useWindows>;
+      const initialGeometry = { x: 400, y: 100, width: 500, height: 400 };
+      const initialMinimizedPos = { x: 400, y: 100 };
+
+      renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return (
+            <>
+              <button
+                type="button"
+                data-testid="open-r2-01c-normal"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "job", id: "r2-01c-normal" },
+                    title: "R2-01c通常",
+                    initialForm: "floating",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                通常
+              </button>
+              <button
+                type="button"
+                data-testid="open-r2-01c-min"
+                onClick={() =>
+                  api.open({
+                    target: { kind: "job", id: "r2-01c-min" },
+                    title: "R2-01c最小化",
+                    initialForm: "floating",
+                    renderContent: (props) => <ProbeContent contentProps={props} />,
+                  })
+                }
+              >
+                最小化
+              </button>
+            </>
+          );
+        },
+        { initialWide: true },
+      );
+
+      act(() => {
+        latestApi.setHostSize({ width: 1040, height: 800 });
+      });
+
+      fireEvent.click(screen.getByTestId("open-r2-01c-normal"));
+      fireEvent.click(screen.getByTestId("open-r2-01c-min"));
+
+      act(() => {
+        latestApi.setGeometry("job:r2-01c-normal", initialGeometry);
+        latestApi.minimize("job:r2-01c-min");
+        latestApi.setMinimizedPosition("job:r2-01c-min", initialMinimizedPos);
+      });
+
+      // 操作なしで幅を縮小（1040×800 -> 640×800）
+      act(() => {
+        latestApi.setHostSize({ width: 640, height: 800 });
+      });
+
+      expect(screen.getByTestId("window-panel-job:r2-01c-normal").style.left).toBe("128px");
+      expect(screen.getByTestId("window-panel-job:r2-01c-min").style.left).toBe("308px");
+
+      // 移動なし押下でも保存値は変わらない
+      const normalTitlebar = screen.getByTestId("window-titlebar-job:r2-01c-normal");
+      fireEvent.pointerDown(normalTitlebar, {
+        pointerId: 1,
+        button: 0,
+        clientX: 200,
+        clientY: 120,
+      });
+      fireEvent.pointerUp(normalTitlebar, {
+        pointerId: 1,
+        button: 0,
+        clientX: 200,
+        clientY: 120,
+      });
+
+      // 幅を元へ戻す（640×800 -> 1040×800）
+      act(() => {
+        latestApi.setHostSize({ width: 1040, height: 800 });
+      });
+
+      expect(latestApi.windows.find((w) => w.key === "job:r2-01c-normal")?.geometry).toEqual(
+        initialGeometry,
+      );
+      expect(loadPersistedWindow("job:r2-01c-normal")?.geometry).toEqual(initialGeometry);
+      expect(screen.getByTestId("window-panel-job:r2-01c-normal").style.left).toBe("400px");
+
+      expect(latestApi.windows.find((w) => w.key === "job:r2-01c-min")?.minimizedPosition).toEqual(
+        initialMinimizedPos,
+      );
+      expect(loadPersistedWindow("job:r2-01c-min")?.minimizedPosition).toEqual(initialMinimizedPos);
+      expect(screen.getByTestId("window-panel-job:r2-01c-min").style.left).toBe("400px");
+    });
+
+    it("T-R2-02a: re-checks latest drawers on discard after sequential open(B) -> switchForm(A, floating) -> open(C) within one act", () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+
+      renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return null;
+        },
+        { initialWide: true },
+      );
+
+      act(() => {
+        latestApi.open({
+          target: { kind: "note", id: "r2-02a-a" },
+          title: "ノートA",
+          initialForm: "drawer",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+      });
+
+      fireEvent.change(screen.getByTestId("probe-input-r2-02a-a"), {
+        target: { value: "Aの未保存内容" },
+      });
+
+      act(() => {
+        latestApi.open({
+          target: { kind: "note", id: "r2-02a-b" },
+          title: "ノートB",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+        latestApi.switchForm("note:r2-02a-a", "floating");
+        latestApi.open({
+          target: { kind: "note", id: "r2-02a-c" },
+          title: "ノートC",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+      });
+
+      expect(latestApi.pendingClose?.key).toBe("note:r2-02a-a");
+      expect(screen.getByTestId("window-close-confirm-dialog")).toBeInTheDocument();
+
+      // A の確認を「破棄して閉じる」
+      fireEvent.click(screen.getByTestId("window-close-confirm-discard"));
+
+      expect(latestApi.pendingClose).toBeNull();
+      expect(screen.queryByTestId("window-close-confirm-dialog")).not.toBeInTheDocument();
+
+      const drawers = latestApi.windows.filter((w) => w.form === "drawer");
+      expect(drawers.map((w) => w.key)).toEqual(["note:r2-02a-b"]);
+      expect(latestApi.windows.some((w) => w.key === "note:r2-02a-a")).toBe(false);
+      expect(latestApi.windows.some((w) => w.key === "note:r2-02a-c")).toBe(false);
+      expect(screen.queryByTestId("window-panel-note:r2-02a-a")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("window-panel-note:r2-02a-c")).not.toBeInTheDocument();
+      expect(screen.getByTestId("window-drawer-header-note:r2-02a-b")).toBeInTheDocument();
+    });
+
+    it("T-R2-02b: preserves dirty A and leaves only C as drawer on cancel after sequential open(B) -> switchForm(A, floating) -> open(C)", () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+      let latestUnsaved!: ReturnType<typeof useUnsavedChanges>;
+
+      renderWindowsApp(
+        (api, unsaved) => {
+          latestApi = api;
+          latestUnsaved = unsaved;
+          return null;
+        },
+        { initialWide: true },
+      );
+
+      act(() => {
+        latestApi.open({
+          target: { kind: "note", id: "r2-02b-a" },
+          title: "ノートA",
+          initialForm: "drawer",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+      });
+
+      fireEvent.change(screen.getByTestId("probe-input-r2-02b-a"), {
+        target: { value: "Aの未保存入力" },
+      });
+
+      act(() => {
+        latestApi.open({
+          target: { kind: "note", id: "r2-02b-b" },
+          title: "ノートB",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+        latestApi.switchForm("note:r2-02b-a", "floating");
+        latestApi.open({
+          target: { kind: "note", id: "r2-02b-c" },
+          title: "ノートC",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+      });
+
+      expect(latestApi.pendingClose?.key).toBe("note:r2-02b-a");
+
+      // A の確認をキャンセル
+      fireEvent.click(screen.getByTestId("window-close-confirm-cancel"));
+
+      expect(latestApi.pendingClose).toBeNull();
+      expect(screen.queryByTestId("window-close-confirm-dialog")).not.toBeInTheDocument();
+      expect(latestApi.windows.some((w) => w.key === "note:r2-02b-a")).toBe(true);
+      expect(latestUnsaved.dirtyIds.has(toWindowDirtyId("note:r2-02b-a"))).toBe(true);
+      expect((screen.getByTestId("probe-input-r2-02b-a") as HTMLInputElement).value).toBe(
+        "Aの未保存入力",
+      );
+      expect(latestApi.windows.some((w) => w.key === "note:r2-02b-b")).toBe(false);
+      expect(screen.queryByTestId("window-panel-note:r2-02b-b")).not.toBeInTheDocument();
+      expect(latestApi.windows.filter((w) => w.form === "drawer").map((w) => w.key)).toEqual([
+        "note:r2-02b-c",
+      ]);
+      expect(screen.getByTestId("window-drawer-header-note:r2-02b-c")).toBeInTheDocument();
+    });
+
+    it("T-R2-02c: re-checks latest drawers on save-and-close after sequential open(B) -> switchForm(A, floating) -> open(C)", async () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+      const saveSpy = vi.fn(async () => true);
+
+      renderWindowsApp(
+        (api) => {
+          latestApi = api;
+          return null;
+        },
+        { initialWide: true },
+      );
+
+      act(() => {
+        latestApi.open({
+          target: { kind: "note", id: "r2-02c-a" },
+          title: "ノートA",
+          initialForm: "drawer",
+          renderContent: (props) => <ProbeContent contentProps={props} saveHandler={saveSpy} />,
+        });
+      });
+
+      fireEvent.change(screen.getByTestId("probe-input-r2-02c-a"), {
+        target: { value: "Aの保存対象" },
+      });
+
+      act(() => {
+        latestApi.open({
+          target: { kind: "note", id: "r2-02c-b" },
+          title: "ノートB",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+        latestApi.switchForm("note:r2-02c-a", "floating");
+        latestApi.open({
+          target: { kind: "note", id: "r2-02c-c" },
+          title: "ノートC",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+      });
+
+      expect(latestApi.pendingClose?.key).toBe("note:r2-02c-a");
+      expect(screen.getByTestId("window-close-confirm-save")).toBeInTheDocument();
+
+      // A の確認を「保存して閉じる」
+      fireEvent.click(screen.getByTestId("window-close-confirm-save"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("window-close-confirm-dialog")).not.toBeInTheDocument();
+      });
+
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(latestApi.pendingClose).toBeNull();
+      expect(latestApi.windows.filter((w) => w.form === "drawer").map((w) => w.key)).toEqual([
+        "note:r2-02c-b",
+      ]);
+      expect(latestApi.windows.some((w) => w.key === "note:r2-02c-a")).toBe(false);
+      expect(latestApi.windows.some((w) => w.key === "note:r2-02c-c")).toBe(false);
+      expect(screen.queryByTestId("window-panel-note:r2-02c-a")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("window-panel-note:r2-02c-c")).not.toBeInTheDocument();
+      expect(screen.getByTestId("window-drawer-header-note:r2-02c-b")).toBeInTheDocument();
+    });
+
+    it("T-R2-02d: prompts confirmation for dirty C after discarding A, then opens B as sole drawer after discarding C", () => {
+      let latestApi!: ReturnType<typeof useWindows>;
+      let latestUnsaved!: ReturnType<typeof useUnsavedChanges>;
+
+      renderWindowsApp(
+        (api, unsaved) => {
+          latestApi = api;
+          latestUnsaved = unsaved;
+          return null;
+        },
+        { initialWide: true },
+      );
+
+      act(() => {
+        latestApi.open({
+          target: { kind: "note", id: "r2-02d-a" },
+          title: "ノートA",
+          initialForm: "drawer",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+      });
+
+      fireEvent.change(screen.getByTestId("probe-input-r2-02d-a"), {
+        target: { value: "Aの未保存内容" },
+      });
+
+      act(() => {
+        latestApi.open({
+          target: { kind: "note", id: "r2-02d-b" },
+          title: "ノートB",
+          renderContent: (props) => <ProbeContent contentProps={props} />,
+        });
+        latestApi.switchForm("note:r2-02d-a", "floating");
+        latestApi.open({
+          target: { kind: "note", id: "r2-02d-c" },
+          title: "ノートC",
+          renderContent: (props) => <ProbeContent contentProps={props} initialDirty />,
+        });
+      });
+
+      expect(latestApi.pendingClose?.key).toBe("note:r2-02d-a");
+      expect(latestUnsaved.dirtyIds.has(toWindowDirtyId("note:r2-02d-c"))).toBe(true);
+
+      // A を破棄すると、未保存の C 自身の確認が新たに提示され、B はまだ入らない
+      fireEvent.click(screen.getByTestId("window-close-confirm-discard"));
+
+      expect(latestApi.windows.some((w) => w.key === "note:r2-02d-a")).toBe(false);
+      expect(latestApi.pendingClose?.key).toBe("note:r2-02d-c");
+      const confirmForC = screen.getByTestId("window-close-confirm-dialog");
+      expect(confirmForC).toBeInTheDocument();
+      expect(confirmForC).toHaveTextContent("ノートC");
+      expect(latestApi.windows.some((w) => w.key === "note:r2-02d-b")).toBe(false);
+      expect(screen.queryByTestId("window-panel-note:r2-02d-b")).not.toBeInTheDocument();
+      expect(latestApi.windows.filter((w) => w.form === "drawer").map((w) => w.key)).toEqual([
+        "note:r2-02d-c",
+      ]);
+
+      // 続けて C を破棄すると B が入り、ドロワーは B のみ 1 つになる
+      fireEvent.click(screen.getByTestId("window-close-confirm-discard"));
+
+      expect(latestApi.pendingClose).toBeNull();
+      expect(screen.queryByTestId("window-close-confirm-dialog")).not.toBeInTheDocument();
+      expect(latestApi.windows.some((w) => w.key === "note:r2-02d-c")).toBe(false);
+      expect(latestApi.windows.filter((w) => w.form === "drawer").map((w) => w.key)).toEqual([
+        "note:r2-02d-b",
+      ]);
+      expect(screen.getByTestId("window-drawer-header-note:r2-02d-b")).toBeInTheDocument();
     });
   });
 });
