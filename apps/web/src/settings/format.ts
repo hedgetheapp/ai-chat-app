@@ -96,13 +96,18 @@ export function buildProviderCapabilitySummary(provider: ProviderItem): Provider
 
 /**
  * S3 モデル一覧の許容推論レベル表記（T-21 設計判断 10、設定 §4）。
+ * worker は DB の JSON をそのまま返すため、NULL（未定義）と空配列（定義済みで候補なし）は
+ * 契約上区別できる。表示も分ける（N-1）。
  */
 export function formatAllowedEfforts(provider: ProviderItem, model: ProviderModelItem): string {
   if (provider.supports_effort_selection === 0) {
     return "非対応";
   }
-  if (model.allowed_efforts_json === null || model.allowed_efforts_json.length === 0) {
+  if (model.allowed_efforts_json === null) {
     return "候補は未定義";
+  }
+  if (model.allowed_efforts_json.length === 0) {
+    return "候補なし";
   }
   return model.allowed_efforts_json.join(" / ");
 }

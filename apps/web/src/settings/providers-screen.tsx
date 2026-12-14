@@ -68,108 +68,105 @@ function ProviderDetailPanel({ provider }: ProviderDetailPanelProps) {
         </div>
       ) : null}
 
-      {/* 使用量・観測専用モデルの扱い */}
+      {/* 使用量・観測専用モデルの扱い。使用量は観測専用かどうかと独立に、
+          supports_usage_reporting のフラグだけで決める（N-1） */}
       {isObservedOnly ? (
         <div
           data-testid={`provider-observed-only-note-${provider.id}`}
           className="space-y-1 rounded-[var(--radius-md)] border border-border bg-background px-3 py-2 text-xs text-muted-foreground"
         >
           <p className="font-medium text-foreground">
-            モデル一覧・推論レベル・カスタムプロンプト・使用量：この接続は非対応
+            モデル一覧・推論レベル・カスタムプロンプト：この接続は非対応
           </p>
           <p>役割や前提を本文に含める場合は『プロンプト文脈の補助』として扱われます</p>
         </div>
-      ) : (
-        <>
-          {provider.supports_usage_reporting === 1 ? (
-            <p className="text-xs text-muted-foreground">
-              使用量は実行ごとに取得できた項目をジョブ詳細（S13）で表示します
-            </p>
-          ) : null}
+      ) : null}
 
-          {provider.supports_model_selection === 1 ? (
-            <div data-testid={`provider-models-${provider.id}`}>
-              <h3 className="text-xs font-semibold text-muted-foreground">
-                モデル一覧と推論レベル候補（読み取り専用）
-              </h3>
-              {provider.models.length === 0 ? (
-                <p className="mt-1.5 text-xs text-muted-foreground">
-                  登録されているモデルはありません
-                </p>
-              ) : (
-                <>
-                  {/* PC：簡潔な表 */}
-                  <div className="mt-2 hidden overflow-x-auto md:block">
-                    <table className="w-full border-collapse text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-border text-muted-foreground">
-                          <th className="py-1.5 pr-3 font-medium">モデル</th>
-                          <th className="py-1.5 pr-3 font-medium">状態</th>
-                          <th className="py-1.5 font-medium">許容推論レベル</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border/60">
-                        {provider.models.map((model) => {
-                          const isDisabled = model.is_enabled === 0;
-                          return (
-                            <tr
-                              key={model.model_slug}
-                              className={isDisabled ? "text-muted-foreground" : "text-foreground"}
-                            >
-                              <td className="py-2 pr-3">
-                                <div className="font-medium">{model.display_name}</div>
-                                <div className="font-mono text-[11px] text-muted-foreground">
-                                  {model.model_slug}
-                                </div>
-                              </td>
-                              <td className="py-2 pr-3 whitespace-nowrap">
-                                {isDisabled ? "無効（定義から除外）" : "有効"}
-                              </td>
-                              <td className="py-2">{formatAllowedEfforts(provider, model)}</td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+      {provider.supports_usage_reporting === 1 ? (
+        <p className="text-xs text-muted-foreground">
+          使用量は実行ごとに取得できた項目をジョブ詳細（S13）で表示します
+        </p>
+      ) : null}
 
-                  {/* Android：モデルごとの 2 行リスト */}
-                  <ul className="mt-2 divide-y divide-border/60 md:hidden">
+      {!isObservedOnly && provider.supports_model_selection === 1 ? (
+        <div data-testid={`provider-models-${provider.id}`}>
+          <h3 className="text-xs font-semibold text-muted-foreground">
+            モデル一覧と推論レベル候補（読み取り専用）
+          </h3>
+          {provider.models.length === 0 ? (
+            <p className="mt-1.5 text-xs text-muted-foreground">登録されているモデルはありません</p>
+          ) : (
+            <>
+              {/* PC：簡潔な表 */}
+              <div className="mt-2 hidden overflow-x-auto md:block">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-border text-muted-foreground">
+                      <th className="py-1.5 pr-3 font-medium">モデル</th>
+                      <th className="py-1.5 pr-3 font-medium">状態</th>
+                      <th className="py-1.5 font-medium">許容推論レベル</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/60">
                     {provider.models.map((model) => {
                       const isDisabled = model.is_enabled === 0;
                       return (
-                        <li
+                        <tr
                           key={model.model_slug}
-                          className={
-                            isDisabled
-                              ? "space-y-1 py-2 text-xs text-muted-foreground"
-                              : "space-y-1 py-2 text-xs text-foreground"
-                          }
+                          className={isDisabled ? "text-muted-foreground" : "text-foreground"}
                         >
-                          <div className="flex flex-wrap items-baseline justify-between gap-2">
-                            <span className="font-medium">
-                              {model.display_name}{" "}
-                              <span className="font-mono text-[11px] font-normal text-muted-foreground">
-                                ({model.model_slug})
-                              </span>
-                            </span>
-                            <span className="shrink-0">
-                              {isDisabled ? "無効（定義から除外）" : "有効"}
-                            </span>
-                          </div>
-                          <div className="text-muted-foreground">
-                            許容推論レベル：{formatAllowedEfforts(provider, model)}
-                          </div>
-                        </li>
+                          <td className="py-2 pr-3">
+                            <div className="font-medium">{model.display_name}</div>
+                            <div className="font-mono text-[11px] text-muted-foreground">
+                              {model.model_slug}
+                            </div>
+                          </td>
+                          <td className="py-2 pr-3 whitespace-nowrap">
+                            {isDisabled ? "無効（定義から除外）" : "有効"}
+                          </td>
+                          <td className="py-2">{formatAllowedEfforts(provider, model)}</td>
+                        </tr>
                       );
                     })}
-                  </ul>
-                </>
-              )}
-            </div>
-          ) : null}
-        </>
-      )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Android：モデルごとの 2 行リスト */}
+              <ul className="mt-2 divide-y divide-border/60 md:hidden">
+                {provider.models.map((model) => {
+                  const isDisabled = model.is_enabled === 0;
+                  return (
+                    <li
+                      key={model.model_slug}
+                      className={
+                        isDisabled
+                          ? "space-y-1 py-2 text-xs text-muted-foreground"
+                          : "space-y-1 py-2 text-xs text-foreground"
+                      }
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="font-medium">
+                          {model.display_name}{" "}
+                          <span className="font-mono text-[11px] font-normal text-muted-foreground">
+                            ({model.model_slug})
+                          </span>
+                        </span>
+                        <span className="shrink-0">
+                          {isDisabled ? "無効（定義から除外）" : "有効"}
+                        </span>
+                      </div>
+                      <div className="text-muted-foreground">
+                        許容推論レベル：{formatAllowedEfforts(provider, model)}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -353,6 +350,16 @@ export function ProvidersScreen() {
 
                           <p className="text-xs text-muted-foreground">
                             この接続を使用中のメンバー：{provider.member_count}名
+                          </p>
+
+                          {/* ジョブ実行状況は運用状態・接続確認とは別の表示にする（I-3）。
+                              一覧取得時点の値であり、常時ポーリングはしない */}
+                          <p
+                            data-testid={`provider-jobs-${provider.id}`}
+                            className="text-xs text-muted-foreground"
+                          >
+                            ジョブ実行状況（取得時点）：実行中 {provider.jobs.running} 件／待機中{" "}
+                            {provider.jobs.queued} 件
                           </p>
 
                           <ProviderConnectionCheckStatus

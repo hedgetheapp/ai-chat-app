@@ -44,11 +44,34 @@ export function ProviderConnectionCheckStatus({
           接続確認済み（
           <StandardDateTime value={state.checkedAt} />）
         </span>
-      ) : (
+      ) : state.status === "failed" ? (
         <span className="text-[var(--color-state-failed-foreground)]">
           確認失敗（
           <StandardDateTime value={state.checkedAt} />
           ）— {CONNECTION_CHECK_FAILURE_LABELS[state.reason]}
+        </span>
+      ) : (
+        // 結果を取得できなかった状態は、サーバー側の確認失敗と分けて表示する（I-2）
+        <span className="text-muted-foreground">
+          接続確認の結果を取得できませんでした
+          {state.previous ? (
+            <>
+              （前回：
+              {state.previous.status === "ok" ? (
+                <>
+                  接続確認済み（
+                  <StandardDateTime value={state.previous.checkedAt} />）
+                </>
+              ) : (
+                <>
+                  確認失敗（
+                  <StandardDateTime value={state.previous.checkedAt} />
+                  ）— {CONNECTION_CHECK_FAILURE_LABELS[state.previous.reason]}
+                </>
+              )}
+              ）
+            </>
+          ) : null}
         </span>
       )}
     </div>

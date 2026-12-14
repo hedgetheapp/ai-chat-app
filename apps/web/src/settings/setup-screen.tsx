@@ -119,8 +119,11 @@ export function SetupScreen() {
                 }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
+                  {/* 完了は「有効な接続がある」という状態で示す（I-1）。
+                      初回から有効な場合や他の操作で有効化された場合に、
+                      自分の保存成功と誤認させない */}
                   <p className="text-sm font-medium">
-                    接続を有効にしました。セットアップは完了です
+                    有効な接続があります。セットアップは完了です
                   </p>
                   <Button
                     variant="default"

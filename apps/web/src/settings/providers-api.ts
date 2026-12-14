@@ -23,8 +23,20 @@ function isBinaryFlag(value: unknown): value is BinaryFlag {
   return value === 0 || value === 1;
 }
 
-function isFiniteNonNegativeNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+/**
+ * 日時文字列として解釈できるか（I-2：checked_at の検証）。
+ * worker は `Date#toISOString()` 形式で返す。解釈できない文字列は確定結果として扱わない。
+ */
+function isValidDateTimeString(value: unknown): value is string {
+  return isNonEmptyString(value) && !Number.isNaN(Date.parse(value));
 }
 
 function parseProviderModel(raw: unknown): ProviderModelItem | null {
@@ -70,7 +82,7 @@ function parseProviderItem(raw: unknown): ProviderItem | null {
   }
 
   if (
-    typeof raw.id !== "string" ||
+    !isNonEmptyString(raw.id) ||
     typeof raw.provider_key !== "string" ||
     typeof raw.display_name !== "string" ||
     typeof raw.adapter_type !== "string" ||
@@ -83,12 +95,12 @@ function parseProviderItem(raw: unknown): ProviderItem | null {
     !isBinaryFlag(raw.supports_file_injection) ||
     !isBinaryFlag(raw.supports_streaming) ||
     !isBinaryFlag(raw.observed_model_only) ||
-    typeof raw.updated_at !== "string" ||
-    !isFiniteNonNegativeNumber(raw.member_count) ||
+    !isNonEmptyString(raw.updated_at) ||
+    !isNonNegativeInteger(raw.member_count) ||
     !Array.isArray(raw.models) ||
     !isRecord(raw.jobs) ||
-    !isFiniteNonNegativeNumber(raw.jobs.queued) ||
-    !isFiniteNonNegativeNumber(raw.jobs.running)
+    !isNonNegativeInteger(raw.jobs.queued) ||
+    !isNonNegativeInteger(raw.jobs.running)
   ) {
     return null;
   }
@@ -135,11 +147,17 @@ export function parseProvidersListResponse(raw: unknown): ProviderItem[] | null 
     return null;
   }
   const providers: ProviderItem[] = [];
+  const seenIds = new Set<string>();
   for (const item of raw.providers) {
     const parsed = parseProviderItem(item);
     if (!parsed) {
       return null;
     }
+    // 行のキーと操作先の一意性（N-2）：重複 ID は形式不正として扱う
+    if (seenIds.has(parsed.id)) {
+      return null;
+    }
+    seenIds.add(parsed.id);
     providers.push(parsed);
   }
   return providers;
@@ -152,7 +170,8 @@ export function parseEnableProviderResponse(raw: unknown): EnableProviderRespons
   if (!isRecord(raw)) {
     return null;
   }
-  if (!isBinaryFlag(raw.is_enabled) || typeof raw.updated_at !== "string") {
+  // updated_at は次回の期待値として使うため、空文字列は成功応答として認めない（I-6／N-2）
+  if (!isBinaryFlag(raw.is_enabled) || !isNonEmptyString(raw.updated_at)) {
     return null;
   }
   return {
@@ -168,7 +187,8 @@ export function parseConnectionCheckResponse(raw: unknown): ConnectionCheckRespo
   if (!isRecord(raw)) {
     return null;
   }
-  if (typeof raw.provider_id !== "string" || typeof raw.checked_at !== "string") {
+  // 対象 ID が空、または確認時刻として解釈できない応答は確定結果として扱わない（I-2）
+  if (!isNonEmptyString(raw.provider_id) || !isValidDateTimeString(raw.checked_at)) {
     return null;
   }
   if (raw.outcome === "ok") {
@@ -217,7 +237,8 @@ export async function fetchProvidersList(
     if (signal.aborted) {
       return { ok: false, providers: [] };
     }
-    if (!response.ok) {
+    // 成功条件は 200 のみ（I-6）。他の 2xx は成功として扱わない
+    if (response.status !== 200) {
       return { ok: false, providers: [], status: response.status };
     }
     const json: unknown = await response.json();
@@ -260,17 +281,25 @@ export async function postEnableProvider(
       signal,
     });
 
+    // worker の本エンドポイントで 409 は stale_state のみ（実物確認済み）。
+    // 400 validation_error／404 not_found／401・403（認証層）は stale と混同せず unknown とする
     if (response.status === 409) {
       return { kind: "stale" };
     }
 
-    if (!response.ok) {
+    // 成功条件は 200 のみ（I-6）。他の 2xx は成功として扱わない
+    if (response.status !== 200) {
       return { kind: "unknown" };
     }
 
     const json: unknown = await response.json();
     const parsed = parseEnableProviderResponse(json);
     if (!parsed) {
+      return { kind: "unknown" };
+    }
+    // 目標状態（is_enabled: 1）と一致しない応答は成功として確定しない（I-6）。
+    // 汎用パーサーが 0 を読めることと、目標 1 の操作成功を認めることは別。
+    if (parsed.is_enabled !== 1) {
       return { kind: "unknown" };
     }
     return { kind: "ok", data: parsed };
@@ -296,7 +325,8 @@ export async function postConnectionCheck(
         signal,
       },
     );
-    if (!response.ok) {
+    // 成功条件は 200 のみ（I-6）。それ以外は「結果を取得できなかった」として null
+    if (response.status !== 200) {
       return null;
     }
     const json: unknown = await response.json();

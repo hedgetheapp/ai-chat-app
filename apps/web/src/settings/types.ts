@@ -52,14 +52,27 @@ export type ConnectionCheckFailureReason =
   | "timeout"
   | "internal_error";
 
-export type ConnectionCheckState =
-  | { readonly status: "unchecked" }
-  | { readonly status: "checking" }
+/** サーバーが実際に検査して確定した接続確認結果（成功／失敗） */
+export type ConnectionCheckConfirmedState =
   | { readonly status: "ok"; readonly checkedAt: string }
   | {
       readonly status: "failed";
       readonly reason: ConnectionCheckFailureReason;
       readonly checkedAt: string;
+    };
+
+export type ConnectionCheckState =
+  | { readonly status: "unchecked" }
+  | { readonly status: "checking" }
+  | ConnectionCheckConfirmedState
+  | {
+      /**
+       * 応答を取得できなかった／対象 ID 不一致などで結果を確定できない状態（I-2）。
+       * サーバー側の確認失敗とは表示を分け、端末時刻を確認時刻にしない。
+       * 前回の確定結果があれば previous として「前回」と明示して併記する。
+       */
+      readonly status: "unavailable";
+      readonly previous?: ConnectionCheckConfirmedState;
     };
 
 export interface ConnectionCheckResponse {

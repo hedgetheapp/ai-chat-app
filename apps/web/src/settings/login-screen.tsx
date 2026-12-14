@@ -13,9 +13,18 @@ import {
   NETWORK_ERROR_PRESENTATION,
 } from "./login-api";
 
+type PostAuthDestination = "home" | "setup";
+
 /**
  * S1 ログイン画面（設定 §2・T-21 設計判断 3・4）。
  * C1 外枠なしで単独描画する。サインアップ導線・パスワード再設定導線は置かない。
+ *
+ * 認証フォームと、本人認可後の行き先照会は別の段階として扱う（I-4）。
+ * 認証が成立した後はフォーム送信を受け付けず、照会の再取得は専用の
+ * コントローラと世代番号で管理する（中断・再開時に最新操作だけが
+ * 状態を確定し遷移できる）。
+ * 成功条件は各エンドポイントとも 200 のみ（I-6）。
+ * 送信箱への再開通知は認証通信と失敗を分離する（C-1）。
  */
 export function LoginScreen() {
   const search = useSearch({ strict: false }) as { redirect?: unknown };
@@ -38,11 +47,20 @@ export function LoginScreen() {
 
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  // 認証フォーム用と行き先照会用でコントローラを分ける（I-4）
   const abortRef = useRef<AbortController | null>(null);
+  const resolveAbortRef = useRef<AbortController | null>(null);
+  const resolveGenRef = useRef(0);
+  // 認証成立後は true。以後フォーム送信は受け付けない（I-4）
+  const authenticatedRef = useRef(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       abortRef.current?.abort();
+      resolveAbortRef.current?.abort();
     };
   }, []);
 
@@ -56,7 +74,9 @@ export function LoginScreen() {
     }
   };
 
-  const resolvePostAuthDestination = async (signal: AbortSignal): Promise<boolean> => {
+  const fetchPostAuthDestination = async (
+    signal: AbortSignal,
+  ): Promise<PostAuthDestination | null> => {
     try {
       const response = await fetch("/api/v1/providers", {
         method: "GET",
@@ -64,45 +84,73 @@ export function LoginScreen() {
         headers: { Accept: "application/json" },
         signal,
       });
-      if (signal.aborted) return false;
-      if (!response.ok) {
-        return false;
+      if (signal.aborted) return null;
+      // 成功条件は 200 のみ（I-6）
+      if (response.status !== 200) {
+        return null;
       }
       const rawJson: unknown = await response.json();
-      if (signal.aborted) return false;
+      if (signal.aborted) return null;
       const enabledCount = parseEnabledProvidersCount(rawJson);
       if (enabledCount === null) {
-        return false;
+        return null;
       }
-      if (enabledCount >= 1) {
-        void navigate({ to: "/" });
-      } else {
-        void navigate({ to: "/settings/setup" });
-      }
-      return true;
+      return enabledCount >= 1 ? "home" : "setup";
     } catch {
+      return null;
+    }
+  };
+
+  /**
+   * 行き先照会の1回分。世代が最新の場合だけ遷移し、成否を返す。
+   * 中断された・世代が古い場合は false を返し、呼び出し側は状態を確定しない。
+   */
+  const resolveDestination = async (): Promise<boolean> => {
+    resolveAbortRef.current?.abort();
+    const controller = new AbortController();
+    resolveAbortRef.current = controller;
+    resolveGenRef.current += 1;
+    const gen = resolveGenRef.current;
+
+    const destination = await fetchPostAuthDestination(controller.signal);
+    if (!mountedRef.current || controller.signal.aborted || gen !== resolveGenRef.current) {
       return false;
     }
+    if (destination === null) {
+      return false;
+    }
+    if (destination === "home") {
+      void navigate({ to: "/" });
+    } else {
+      void navigate({ to: "/settings/setup" });
+    }
+    return true;
   };
 
   const handleRetryProvidersCheck = async () => {
     if (retryingProviders) return;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
     setRetryingProviders(true);
-    const resolved = await resolvePostAuthDestination(controller.signal);
-    if (controller.signal.aborted) return;
-    setRetryingProviders(false);
-    if (!resolved) {
-      setProvidersCheckFailed(true);
+    try {
+      const resolved = await resolveDestination();
+      if (!mountedRef.current) return;
+      // 中断・世代交代で未確定の場合は失敗表示を維持する
+      if (resolved) {
+        setProvidersCheckFailed(false);
+      } else if (!resolveAbortRef.current?.signal.aborted) {
+        setProvidersCheckFailed(true);
+      }
+    } finally {
+      // 再取得中表示は必ず戻す（「取得中…」への固定を防ぐ。I-4）
+      if (mountedRef.current) {
+        setRetryingProviders(false);
+      }
     }
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (submitting) return;
+    // 認証成立後は別の段階（行き先照会）に入っているため、フォーム送信は受け付けない（I-4）
+    if (submitting || authenticatedRef.current) return;
 
     const trimmedEmail = email.trim();
     const nextEmailError = trimmedEmail.length === 0 ? "メールアドレスを入力してください" : null;
@@ -111,7 +159,6 @@ export function LoginScreen() {
     setEmailError(nextEmailError);
     setPasswordError(nextPasswordError);
     setFormError(null);
-    setProvidersCheckFailed(false);
 
     if (nextEmailError) {
       emailInputRef.current?.focus();
@@ -128,7 +175,7 @@ export function LoginScreen() {
     setSubmitting(true);
 
     try {
-      // 1. Better Auth サインイン
+      // 1. Better Auth サインイン（成功条件は 200 のみ。I-6）
       const signInResponse = await fetch("/api/auth/sign-in/email", {
         method: "POST",
         credentials: "same-origin",
@@ -145,13 +192,13 @@ export function LoginScreen() {
 
       if (controller.signal.aborted) return;
 
-      if (!signInResponse.ok) {
+      if (signInResponse.status !== 200) {
         applyErrorPresentation(mapSignInHttpStatusToError(signInResponse.status));
         setSubmitting(false);
         return;
       }
 
-      // 2. 本人認可確認（GET /api/v1/me）
+      // 2. 本人認可確認（GET /api/v1/me、成功条件は 200 のみ。I-6）
       const meResponse = await fetch("/api/v1/me", {
         method: "GET",
         credentials: "same-origin",
@@ -161,7 +208,7 @@ export function LoginScreen() {
 
       if (controller.signal.aborted) return;
 
-      if (!meResponse.ok) {
+      if (meResponse.status !== 200) {
         applyErrorPresentation(mapMeHttpStatusToError(meResponse.status));
         setSubmitting(false);
         return;
@@ -181,16 +228,25 @@ export function LoginScreen() {
         return;
       }
 
-      // 3. 認可成功後の遷移
+      // 3. 認可成功後の遷移。ここから先は認証フォームと別の段階（I-4）
+      authenticatedRef.current = true;
+
       if (redirect) {
-        await outboxEngine.notifyReloginSuccess();
+        // 再開通知の失敗と認証の失敗は分ける（C-1）。通知が失敗しても
+        // 認証は成立済みであり、遷移は行う（通知自体はエンジン側の契約でも
+        // 例外を投げず boolean を返すが、画面側でも分離しておく）
+        try {
+          await outboxEngine.notifyReloginSuccess();
+        } catch {
+          // 通知失敗は認証結果に影響しない
+        }
         if (controller.signal.aborted) return;
         void navigate({ href: redirect });
         return;
       }
 
-      const resolved = await resolvePostAuthDestination(controller.signal);
-      if (controller.signal.aborted) return;
+      const resolved = await resolveDestination();
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (!resolved) {
         setProvidersCheckFailed(true);
         setSubmitting(false);
@@ -201,6 +257,9 @@ export function LoginScreen() {
       setSubmitting(false);
     }
   };
+
+  // 認証成立後（行き先照会の失敗表示中）はフォームをロックする（I-4）
+  const formLocked = submitting || providersCheckFailed;
 
   return (
     <main
@@ -280,7 +339,7 @@ export function LoginScreen() {
               autoComplete="email"
               inputMode="email"
               required
-              disabled={submitting}
+              disabled={formLocked}
               value={email}
               onChange={(event) => {
                 setEmail(event.target.value);
@@ -313,7 +372,7 @@ export function LoginScreen() {
                 type={showPassword ? "text" : "password"}
                 autoComplete="current-password"
                 required
-                disabled={submitting}
+                disabled={formLocked}
                 value={password}
                 onChange={(event) => {
                   setPassword(event.target.value);
@@ -349,7 +408,7 @@ export function LoginScreen() {
           <Button
             type="submit"
             variant="default"
-            disabled={submitting}
+            disabled={formLocked}
             data-testid="login-submit-button"
             className="min-h-[var(--size-touch-target-min)] w-full"
           >

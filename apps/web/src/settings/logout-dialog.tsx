@@ -47,6 +47,7 @@ export function LogoutSection() {
     setSubmitting(true);
     setErrorMessage(null);
 
+    let signOutSucceeded = false;
     try {
       const response = await fetch("/api/auth/sign-out", {
         method: "POST",
@@ -58,18 +59,31 @@ export function LogoutSection() {
         body: JSON.stringify({}),
       });
 
-      if (!response.ok) {
+      // 成功条件は 200 のみ（I-6 と同方針）
+      if (response.status !== 200) {
         setErrorMessage("ログアウトに失敗しました。時間をおいて再度お試しください");
         setSubmitting(false);
         return;
       }
-
-      await outboxEngine.notifyLogout();
-      setOpen(false);
-      void navigate({ to: "/login" });
+      signOutSucceeded = true;
     } catch {
       setErrorMessage("ネットワークに接続できません。通信状況を確認して再度お試しください");
       setSubmitting(false);
+      return;
+    }
+
+    if (signOutSucceeded) {
+      // 送信箱への通知の失敗と認証（サインアウト）の失敗は分ける（C-1）。
+      // サインアウトは確定済みなので、通知が失敗しても保護画面に残さず遷移する
+      // （通知自体はエンジン側の契約でも例外を投げず boolean を返すが、
+      // 画面側でも分離しておく）
+      try {
+        await outboxEngine.notifyLogout();
+      } catch {
+        // 通知失敗はログアウト結果に影響しない
+      }
+      setOpen(false);
+      void navigate({ to: "/login" });
     }
   };
 
