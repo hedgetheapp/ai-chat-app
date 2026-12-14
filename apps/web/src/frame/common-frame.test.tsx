@@ -181,7 +181,7 @@ describe("C1 CommonFrame integration (banners, nav, S12 preservation, unsaved di
     );
     expect(screen.getByRole("link", { name: "接続を設定する" })).toHaveAttribute(
       "href",
-      "/settings",
+      "/settings/setup",
     );
 
     // Check A2 nav order in sidebar
@@ -242,7 +242,7 @@ describe("C1 CommonFrame integration (banners, nav, S12 preservation, unsaved di
     fireEvent.click(screen.getByRole("button", { name: "再ログイン" }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("placeholder-s1")).toBeInTheDocument();
+      expect(screen.getByTestId("screen-s1")).toBeInTheDocument();
     });
     // S1 login screen must not show C1 sidebar
     expect(screen.queryByTestId("c1-sidebar")).not.toBeInTheDocument();

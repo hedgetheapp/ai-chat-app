@@ -281,7 +281,7 @@ export function CommonFrame() {
               className="border-x-0 border-t-0"
               actions={
                 <Button variant="outline" size="sm" asChild>
-                  <Link to="/settings">接続を設定する</Link>
+                  <Link to="/settings/setup">接続を設定する</Link>
                 </Button>
               }
             >
