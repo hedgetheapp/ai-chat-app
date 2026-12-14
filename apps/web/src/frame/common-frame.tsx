@@ -127,7 +127,7 @@ export function CommonFrame() {
 
         <nav
           aria-label="主ナビゲーション"
-          className="flex flex-1 flex-col gap-1 overflow-y-auto p-3"
+          className="flex flex-1 flex-col gap-1 overflow-y-auto p-[var(--density-frame-padding)]"
         >
           {/* 1. メイン会話 */}
           <Link
