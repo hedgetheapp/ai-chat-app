@@ -28,6 +28,11 @@ export interface RunnerFetchState {
   readonly lastFetchedAtMs: number | null;
   readonly lastConfirmedHeartbeatAt: string | null;
   readonly lastConfirmedHostLabel: string | null;
+  readonly reportDeadline: {
+    readonly runnerId: string;
+    readonly heartbeatAt: string;
+    readonly deadlineMs: number;
+  } | null;
 }
 
 export type RunnerStatusKind =
@@ -60,6 +65,7 @@ export const INITIAL_RUNNER_FETCH_STATE: RunnerFetchState = {
   lastFetchedAtMs: null,
   lastConfirmedHeartbeatAt: null,
   lastConfirmedHostLabel: null,
+  reportDeadline: null,
 };
 
 function isFiniteTimestamp(value: unknown): value is string {
@@ -199,12 +205,22 @@ export function evaluateRunnerStatus(
 
   const heartbeatMs = Date.parse(state.representativeRunner.last_heartbeat_at);
   const windowMs = state.onlineWindowSec * 1000;
+  const matchedDeadline =
+    state.reportDeadline !== null &&
+    state.reportDeadline !== undefined &&
+    state.reportDeadline.runnerId === state.representativeRunner.runner_id &&
+    state.reportDeadline.heartbeatAt === state.representativeRunner.last_heartbeat_at
+      ? state.reportDeadline
+      : null;
   const judgedMs = state.lastJudgedAt !== null ? Date.parse(state.lastJudgedAt) : Number.NaN;
   const hasOffsetFreeAnchor = Number.isFinite(judgedMs) && state.lastFetchedAtMs !== null;
 
   let elapsedMs: number;
   let onlineBoundaryMs: number;
-  if (hasOffsetFreeAnchor && state.lastFetchedAtMs !== null) {
+  if (matchedDeadline !== null) {
+    onlineBoundaryMs = matchedDeadline.deadlineMs;
+    elapsedMs = nowMs - matchedDeadline.deadlineMs + windowMs;
+  } else if (hasOffsetFreeAnchor && state.lastFetchedAtMs !== null) {
     const serverAgeMs = Math.max(0, judgedMs - heartbeatMs);
     const sinceFetchMs = Math.max(0, nowMs - state.lastFetchedAtMs);
     elapsedMs = serverAgeMs + sinceFetchMs;
@@ -338,16 +354,40 @@ export function useRunnerStatus(options?: UseRunnerStatusOptions): UseRunnerStat
 
       const latestRunner = pickLatestRunner(parsed.runners);
       const fetchedIso = new Date(currentNow).toISOString();
-      setFetchState((prev) => ({
-        phase: "ok",
-        onlineWindowSec: parsed.online_window_sec,
-        representativeRunner: latestRunner,
-        lastFetchedAt: fetchedIso,
-        lastJudgedAt: parsed.judged_at,
-        lastFetchedAtMs: currentNow,
-        lastConfirmedHeartbeatAt: latestRunner?.last_heartbeat_at ?? prev.lastConfirmedHeartbeatAt,
-        lastConfirmedHostLabel: latestRunner?.host_label ?? prev.lastConfirmedHostLabel,
-      }));
+      const judgedMs = Date.parse(parsed.judged_at);
+      const windowMs = parsed.online_window_sec * 1000;
+      setFetchState((prev) => {
+        let nextReportDeadline = prev.reportDeadline;
+        if (latestRunner) {
+          const heartbeatMs = Date.parse(latestRunner.last_heartbeat_at);
+          const serverAgeMs = Math.max(0, judgedMs - heartbeatMs);
+          const candidateDeadlineMs = currentNow + (windowMs - serverAgeMs);
+          const isSameReport =
+            prev.reportDeadline !== null &&
+            prev.reportDeadline.runnerId === latestRunner.runner_id &&
+            prev.reportDeadline.heartbeatAt === latestRunner.last_heartbeat_at;
+          const deadlineMs = isSameReport
+            ? Math.min(candidateDeadlineMs, prev.reportDeadline.deadlineMs)
+            : candidateDeadlineMs;
+          nextReportDeadline = {
+            runnerId: latestRunner.runner_id,
+            heartbeatAt: latestRunner.last_heartbeat_at,
+            deadlineMs,
+          };
+        }
+        return {
+          phase: "ok",
+          onlineWindowSec: parsed.online_window_sec,
+          representativeRunner: latestRunner,
+          lastFetchedAt: fetchedIso,
+          lastJudgedAt: parsed.judged_at,
+          lastFetchedAtMs: currentNow,
+          lastConfirmedHeartbeatAt:
+            latestRunner?.last_heartbeat_at ?? prev.lastConfirmedHeartbeatAt,
+          lastConfirmedHostLabel: latestRunner?.host_label ?? prev.lastConfirmedHostLabel,
+          reportDeadline: nextReportDeadline,
+        };
+      });
     } catch {
       if (controller.signal.aborted) return;
       setNowMs(nowFn());

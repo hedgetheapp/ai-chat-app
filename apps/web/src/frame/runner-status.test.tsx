@@ -62,6 +62,7 @@ describe("runner-status classification and boundary re-evaluation", () => {
       lastFetchedAtMs: baseMs + 149_000,
       lastConfirmedHeartbeatAt: heartbeat,
       lastConfirmedHostLabel: "vm-1",
+      reportDeadline: null,
     };
 
     const online = evaluateRunnerStatus(state, baseMs + 149_999);
@@ -92,6 +93,7 @@ describe("runner-status classification and boundary re-evaluation", () => {
         lastFetchedAtMs: null,
         lastConfirmedHeartbeatAt: null,
         lastConfirmedHostLabel: null,
+        reportDeadline: null,
       },
       nowMs,
     );
@@ -109,6 +111,7 @@ describe("runner-status classification and boundary re-evaluation", () => {
         lastFetchedAtMs: null,
         lastConfirmedHeartbeatAt: null,
         lastConfirmedHostLabel: null,
+        reportDeadline: null,
       },
       nowMs,
     );
@@ -126,6 +129,7 @@ describe("runner-status classification and boundary re-evaluation", () => {
         lastFetchedAtMs: null,
         lastConfirmedHeartbeatAt: "2026-12-13T10:02:00.000Z",
         lastConfirmedHostLabel: "vm-1",
+        reportDeadline: null,
       },
       nowMs,
     );
@@ -244,6 +248,7 @@ describe("runner-status classification and boundary re-evaluation", () => {
         lastFetchedAtMs: Date.parse("2026-12-13T10:00:10.000Z"),
         lastConfirmedHeartbeatAt: "2026-12-13T10:00:00.000Z",
         lastConfirmedHostLabel: "home-vm",
+        reportDeadline: null,
       },
       Date.parse("2026-12-13T10:00:10.000Z"),
     );
@@ -681,5 +686,225 @@ describe("runner-status classification and boundary re-evaluation", () => {
       await Promise.resolve();
     });
     expect(screen.getByTestId("runner-status-trigger")).toHaveTextContent("取得不可");
+  });
+
+  it("R2-I-1: delayed response for same heartbeat does not extend deadline or revert offline to online", async () => {
+    vi.useFakeTimers();
+    const heartbeatH = "2026-12-13T10:00:00.000Z";
+    const baseMs = Date.parse(heartbeatH);
+    // Initial fetch at H+119s (relative t=0s) -> online, deadline at H+150s (relative t=31s)
+    vi.setSystemTime(baseMs + 119_000);
+
+    let callCount = 0;
+    let resolveDelayedFetch!: (res: Response) => void;
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              judged_at: new Date(baseMs + 119_000).toISOString(),
+              online_window_sec: 150,
+              runners: [
+                {
+                  runner_id: "runner-1",
+                  host_label: "home-vm",
+                  last_heartbeat_at: heartbeatH,
+                  age_sec: 119,
+                  status: "online",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (callCount === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveDelayedFetch = resolve;
+        });
+      }
+      const nowIso = new Date(Date.now()).toISOString();
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            judged_at: nowIso,
+            online_window_sec: 150,
+            runners: [
+              {
+                runner_id: "runner-1",
+                host_label: "home-vm",
+                last_heartbeat_at: nowIso,
+                age_sec: 0,
+                status: "online",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+
+    render(<RunnerHookHarness fetchFn={fetchMock} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const trigger = screen.getByTestId("runner-status-trigger");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(trigger).toHaveTextContent("オンライン");
+
+    // Relative t=30s (H+149s): 30s poll starts 2nd fetch (kept pending)
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(trigger).toHaveTextContent("オンライン");
+
+    // Relative t=31s (H+150s): boundary timer switches to offline while 2nd fetch is still pending
+    await act(async () => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(trigger).toHaveTextContent("オフライン");
+
+    // Relative t=32s (H+151s): delayed 2nd response (judged at H+149s, age 149s, same heartbeat H) arrives
+    await act(async () => {
+      vi.advanceTimersByTime(1_000);
+      resolveDelayedFetch(
+        new Response(
+          JSON.stringify({
+            judged_at: new Date(baseMs + 149_000).toISOString(),
+            online_window_sec: 150,
+            runners: [
+              {
+                runner_id: "runner-1",
+                host_label: "home-vm",
+                last_heartbeat_at: heartbeatH,
+                age_sec: 149,
+                status: "online",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(trigger).toHaveTextContent("オフライン");
+
+    // Relative t=33s (H+152s): remains offline
+    await act(async () => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(trigger).toHaveTextContent("オフライン");
+
+    // Retry returns a fresh heartbeat H2 -> returns to online
+    fireEvent.click(trigger);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "再取得" }));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(trigger).toHaveTextContent("オンライン");
+  });
+
+  it("R2-I-1: evaluateRunnerStatus prioritizes matching reportDeadline over anchor calculation", () => {
+    const heartbeat = "2026-12-13T10:00:00.000Z";
+    const baseMs = Date.parse(heartbeat);
+
+    // 1. Anchor would be online (serverAge 149s, sinceFetch 0s), but matching past reportDeadline forces offline
+    const nowPastMs = baseMs + 151_000;
+    const pastDeadlineMs = baseMs + 146_000;
+    const pastDeadlineState = {
+      phase: "ok" as const,
+      onlineWindowSec: 150,
+      representativeRunner: {
+        runner_id: "r-1",
+        host_label: "vm-1",
+        last_heartbeat_at: heartbeat,
+        age_sec: 149,
+        status: "online",
+      },
+      lastFetchedAt: new Date(nowPastMs).toISOString(),
+      lastJudgedAt: new Date(baseMs + 149_000).toISOString(),
+      lastFetchedAtMs: nowPastMs,
+      lastConfirmedHeartbeatAt: heartbeat,
+      lastConfirmedHostLabel: "vm-1",
+      reportDeadline: {
+        runnerId: "r-1",
+        heartbeatAt: heartbeat,
+        deadlineMs: pastDeadlineMs,
+      },
+    } as RunnerFetchState;
+
+    const pastEvaluated = evaluateRunnerStatus(pastDeadlineState, nowPastMs);
+    expect(pastEvaluated.kind).toBe("offline");
+    expect(pastEvaluated.nextBoundaryMs).toBeNull();
+    // elapsedSeconds based on deadline: (now - deadline) + 150s = 5s + 150s = 155s
+    expect(pastEvaluated.elapsedSeconds).toBe(155);
+
+    // 2. Anchor would be offline (serverAge 155s, sinceFetch 0s), but matching future reportDeadline keeps online
+    const nowFutureMs = baseMs + 160_000;
+    const futureDeadlineMs = baseMs + 165_000;
+    const futureDeadlineState = {
+      phase: "ok" as const,
+      onlineWindowSec: 150,
+      representativeRunner: {
+        runner_id: "r-1",
+        host_label: "vm-1",
+        last_heartbeat_at: heartbeat,
+        age_sec: 155,
+        status: "offline",
+      },
+      lastFetchedAt: new Date(nowFutureMs).toISOString(),
+      lastJudgedAt: new Date(baseMs + 155_000).toISOString(),
+      lastFetchedAtMs: nowFutureMs,
+      lastConfirmedHeartbeatAt: heartbeat,
+      lastConfirmedHostLabel: "vm-1",
+      reportDeadline: {
+        runnerId: "r-1",
+        heartbeatAt: heartbeat,
+        deadlineMs: futureDeadlineMs,
+      },
+    } as RunnerFetchState;
+
+    const futureEvaluated = evaluateRunnerStatus(futureDeadlineState, nowFutureMs);
+    expect(futureEvaluated.kind).toBe("online");
+    expect(futureEvaluated.nextBoundaryMs).toBe(futureDeadlineMs);
+    expect(futureEvaluated.elapsedSeconds).toBe(145);
+
+    // 3. Mismatched runnerId / heartbeatAt falls back to anchor calculation (online, 149s)
+    const mismatchedRunnerState = {
+      ...pastDeadlineState,
+      reportDeadline: {
+        runnerId: "r-other",
+        heartbeatAt: heartbeat,
+        deadlineMs: pastDeadlineMs,
+      },
+    } as RunnerFetchState;
+    const mismatchedRunnerEvaluated = evaluateRunnerStatus(mismatchedRunnerState, nowPastMs);
+    expect(mismatchedRunnerEvaluated.kind).toBe("online");
+    expect(mismatchedRunnerEvaluated.elapsedSeconds).toBe(149);
+    expect(mismatchedRunnerEvaluated.nextBoundaryMs).toBe(nowPastMs + 1_000);
+
+    const mismatchedHeartbeatState = {
+      ...pastDeadlineState,
+      reportDeadline: {
+        runnerId: "r-1",
+        heartbeatAt: "2026-12-13T09:59:00.000Z",
+        deadlineMs: pastDeadlineMs,
+      },
+    } as RunnerFetchState;
+    const mismatchedHeartbeatEvaluated = evaluateRunnerStatus(mismatchedHeartbeatState, nowPastMs);
+    expect(mismatchedHeartbeatEvaluated.kind).toBe("online");
+    expect(mismatchedHeartbeatEvaluated.elapsedSeconds).toBe(149);
+    expect(mismatchedHeartbeatEvaluated.nextBoundaryMs).toBe(nowPastMs + 1_000);
   });
 });

@@ -1,10 +1,17 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
+
+type RunnerMockMode = "ok" | "empty" | "fail";
 
 interface MockApiOptions {
   readonly runnerHeartbeatOffsetSec?: number;
   readonly onlineWindowSec?: number;
   readonly enabledProvidersCount?: number;
-  readonly runnerMode?: "ok" | "empty" | "fail";
+  readonly runnerMode?: RunnerMockMode;
+}
+
+interface FrameApiMockControls {
+  setRunnerMode(mode: RunnerMockMode): void;
+  getRunnerRequestCount(): number;
 }
 
 const MOCK_PROJECTS = [
@@ -13,13 +20,18 @@ const MOCK_PROJECTS = [
   { id: "proj-archived", name: "旧プロジェクト", status: "archived", sort_order: 3 },
 ] as const;
 
-async function installFrameApiMocks(page: Page, options: MockApiOptions = {}) {
+async function installFrameApiMocks(
+  page: Page,
+  options: MockApiOptions = {},
+): Promise<FrameApiMockControls> {
   const offsetSec = options.runnerHeartbeatOffsetSec ?? 10;
   const onlineWindowSec = options.onlineWindowSec ?? 150;
   const enabledProvidersCount = options.enabledProvidersCount ?? 1;
-  const runnerMode = options.runnerMode ?? "ok";
+  let runnerMode: RunnerMockMode = options.runnerMode ?? "ok";
+  let runnerRequestCount = 0;
 
   await page.route("**/api/v1/runner/status", async (route) => {
+    runnerRequestCount += 1;
     if (runnerMode === "fail") {
       await route.fulfill({
         status: 500,
@@ -72,6 +84,72 @@ async function installFrameApiMocks(page: Page, options: MockApiOptions = {}) {
       body: JSON.stringify({ providers }),
     });
   });
+
+  return {
+    setRunnerMode(nextMode: RunnerMockMode) {
+      runnerMode = nextMode;
+    },
+    getRunnerRequestCount() {
+      return runnerRequestCount;
+    },
+  };
+}
+
+function getDetailRowValue(detail: Locator, label: string): Locator {
+  return detail
+    .locator("dt")
+    .filter({ hasText: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) })
+    .locator("xpath=following-sibling::dd[1]");
+}
+
+async function verifyAndroidRunnerDetailPopover(
+  page: Page,
+  params: { readonly viewportWidth: number; readonly initialMode: "empty" | "fail" },
+): Promise<void> {
+  const { viewportWidth, initialMode } = params;
+  const expectedLabel = initialMode === "empty" ? "報告未受信" : "接続状態を取得できません";
+
+  const mocks = await installFrameApiMocks(page, { runnerMode: initialMode });
+  await page.goto("/");
+
+  const statusRow = page.getByTestId("android-status-row");
+  const trigger = statusRow.getByTestId("runner-status-trigger");
+  await expect(trigger).toContainText(expectedLabel);
+  await trigger.click();
+
+  const detail = statusRow.getByTestId("runner-status-detail");
+  await expect(detail).toBeVisible();
+
+  const box = await detail.boundingBox();
+  expect(box).not.toBeNull();
+  if (box) {
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(viewportWidth);
+  }
+
+  await expect(getDetailRowValue(detail, "状態")).toHaveText(expectedLabel);
+  if (initialMode === "empty") {
+    await expect(getDetailRowValue(detail, "最終応答")).toHaveText("—");
+    const lastFetched = getDetailRowValue(detail, "最終取得");
+    await expect(lastFetched.locator("time")).toHaveCount(1);
+    await expect(lastFetched).toHaveText(/^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}:\d{2}$/);
+  } else {
+    await expect(getDetailRowValue(detail, "最終応答（履歴）")).toHaveText("—");
+    await expect(getDetailRowValue(detail, "最終取得")).toHaveText("—");
+  }
+
+  // モックを成功へ切り替えて再取得し、新しい照会と状態変化を確認
+  const requestsBeforeRetry = mocks.getRunnerRequestCount();
+  mocks.setRunnerMode("ok");
+  await detail.getByRole("button", { name: "再取得" }).click();
+  await expect.poll(() => mocks.getRunnerRequestCount()).toBeGreaterThan(requestsBeforeRetry);
+
+  await expect(trigger).toContainText("オンライン");
+  await expect(getDetailRowValue(detail, "状態")).toHaveText("オンライン");
+  await expect(getDetailRowValue(detail, "実行環境")).toHaveText("vm-e2e-01");
+
+  await detail.getByRole("button", { name: "閉じる" }).click();
+  await expect(detail).toHaveCount(0);
 }
 
 async function seedAuthPausedState(page: Page, pendingEntryCount: number): Promise<void> {
@@ -302,78 +380,79 @@ test.describe("T-20 Common Frame (Android viewport)", () => {
     );
   });
 
-  test("I-4: runner detail popover stays within 390px viewport for empty and fail labels", async ({
+  for (const mode of ["empty", "fail"] as const) {
+    test(`R2-I-2: runner detail popover stays within 390px viewport and refetches (${mode})`, async ({
+      page,
+    }) => {
+      await verifyAndroidRunnerDetailPopover(page, {
+        viewportWidth: 390,
+        initialMode: mode,
+      });
+    });
+  }
+
+  test("R2-Q-1: closes project switcher sheet when resizing to desktop width so Tab navigation stays intact", async ({
     page,
   }) => {
-    await installFrameApiMocks(page, { runnerMode: "empty" });
+    await installFrameApiMocks(page);
     await page.goto("/");
 
-    const statusRow = page.getByTestId("android-status-row");
-    const trigger = statusRow.getByTestId("runner-status-trigger");
-    await expect(trigger).toContainText("報告未受信");
-    await trigger.click();
+    const bottomNav = page.getByTestId("c1-bottomnav");
+    await expect(bottomNav).toBeVisible();
+    await bottomNav.getByRole("button", { name: "プロジェクト" }).click();
 
-    const detail = statusRow.getByTestId("runner-status-detail");
-    await expect(detail).toBeVisible();
-    const box = await detail.boundingBox();
-    expect(box).not.toBeNull();
-    if (box) {
-      expect(box.x).toBeGreaterThanOrEqual(0);
-      expect(box.x + box.width).toBeLessThanOrEqual(390);
-    }
-    await expect(detail).toContainText("最終応答");
-    await expect(detail).toContainText("最終取得");
-    await expect(detail.getByRole("button", { name: "再取得" })).toBeVisible();
-    await detail.getByRole("button", { name: "閉じる" }).click();
-    await expect(detail).toHaveCount(0);
+    const sheet = page.getByTestId("android-project-sheet");
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByRole("button", { name: "閉じる" })).toBeFocused();
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    await expect(sheet).toHaveCount(0);
+
+    const sidebar = page.getByTestId("c1-sidebar");
+    await expect(sidebar).toBeVisible();
+    const mainNav = sidebar.getByRole("navigation", { name: "主ナビゲーション" });
+    const mainChatLink = mainNav.getByRole("link", { name: "メイン会話" });
+    await mainChatLink.focus();
+    await expect(mainChatLink).toBeFocused();
+
+    await page.keyboard.press("Tab");
+
+    const focusInfo = await page.evaluate(() => {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement)) {
+        return { insideSheet: false, visible: false, text: "" };
+      }
+      const rect = active.getBoundingClientRect();
+      const style = window.getComputedStyle(active);
+      return {
+        insideSheet: active.closest('[data-testid="android-project-sheet"]') !== null,
+        visible:
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          rect.width > 0 &&
+          rect.height > 0,
+        text: active.textContent?.trim() ?? "",
+      };
+    });
+    expect(focusInfo.insideSheet).toBe(false);
+    expect(focusInfo.visible).toBe(true);
+    expect(focusInfo.text).toBe("プロジェクト");
+    await expect(mainNav.getByRole("button", { name: "プロジェクト", exact: true })).toBeFocused();
   });
 });
 
 test.describe("T-20 Common Frame (Android 360px viewport)", () => {
   test.use({ viewport: { width: 360, height: 800 } });
 
-  test("I-4: runner detail popover stays within 360px viewport for short and long labels", async ({
-    page,
-  }) => {
-    // 短い表示「報告未受信」
-    await installFrameApiMocks(page, { runnerMode: "empty" });
-    await page.goto("/");
-
-    const statusRow = page.getByTestId("android-status-row");
-    const trigger = statusRow.getByTestId("runner-status-trigger");
-    await expect(trigger).toContainText("報告未受信");
-    await trigger.click();
-
-    const detail = statusRow.getByTestId("runner-status-detail");
-    await expect(detail).toBeVisible();
-    const emptyBox = await detail.boundingBox();
-    expect(emptyBox).not.toBeNull();
-    if (emptyBox) {
-      expect(emptyBox.x).toBeGreaterThanOrEqual(0);
-      expect(emptyBox.x + emptyBox.width).toBeLessThanOrEqual(360);
-    }
-    await expect(detail).toContainText("最終応答");
-    await expect(detail).toContainText("最終取得");
-    await expect(detail.getByRole("button", { name: "再取得" })).toBeVisible();
-    await detail.getByRole("button", { name: "閉じる" }).click();
-    await expect(detail).toHaveCount(0);
-
-    // 長い表示「接続状態を取得できません」
-    await page.unrouteAll();
-    await installFrameApiMocks(page, { runnerMode: "fail" });
-    await page.reload();
-
-    await expect(trigger).toContainText("接続状態を取得できません");
-    await trigger.click();
-    await expect(detail).toBeVisible();
-    const failBox = await detail.boundingBox();
-    expect(failBox).not.toBeNull();
-    if (failBox) {
-      expect(failBox.x).toBeGreaterThanOrEqual(0);
-      expect(failBox.x + failBox.width).toBeLessThanOrEqual(360);
-    }
-    await detail.getByRole("button", { name: "再取得" }).click();
-    await detail.getByRole("button", { name: "閉じる" }).click();
-    await expect(detail).toHaveCount(0);
-  });
+  for (const mode of ["empty", "fail"] as const) {
+    test(`R2-I-2: runner detail popover stays within 360px viewport and refetches (${mode})`, async ({
+      page,
+    }) => {
+      await verifyAndroidRunnerDetailPopover(page, {
+        viewportWidth: 360,
+        initialMode: mode,
+      });
+    });
+  }
 });
