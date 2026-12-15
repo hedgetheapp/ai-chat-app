@@ -9,19 +9,31 @@ import {
 } from "../lib/outbox";
 import type { OutboxConversationSummary, OutboxMemberSummary } from "./api";
 import {
+  canCancelOutboxEntry,
   canMutateOutbox,
   canNavigateBackInApp,
+  canOtherConversationsContinue,
+  canReplaceOutboxEntry,
   computePendingSummary,
+  formatAttemptCountText,
   formatErrorReason,
   formatPendingSummaryText,
   getAckedEntries,
   getEntryStatusDisplay,
   getGlobalPauseState,
   getGuaranteeNoticeText,
+  getMutateBlockedReason,
+  getNonRateLimitPauseReasons,
   groupPendingEntries,
+  isEditDraftMatchingEntry,
+  isEntryCancelable,
+  isEntryReplaceable,
+  isPendingCountAvailable,
   isRetryWaitingQueued,
+  isStorageEvicted,
   isStorageUnreadable,
   isUntriedQueued,
+  type OutboxEditDraft,
   type OutboxGlobalPauseState,
   resolveConversationInfo,
   resolveMemberInfo,
@@ -688,7 +700,7 @@ describe("outbox/model pure functions", () => {
       );
     });
 
-    it("returns auth / rate limit release conditions when not prolonged paused", () => {
+    it("returns auth / rate limit release conditions without claiming auto-resume when auth and 429 coexist (I-6)", () => {
       expect(
         getGuaranteeNoticeText(1, {
           ...NO_PAUSE,
@@ -714,7 +726,35 @@ describe("outbox/model pure functions", () => {
           isProlongedPaused: false,
           hasAnyGlobalPause: true,
         }),
-      ).toBe("送信箱に保存済み。再ログインおよび送信制限の解除後に自動再開します");
+      ).toBe(
+        "送信箱に保存済み。再ログインと送信制限の解除の両方が完了するまで送信は停止しています",
+      );
+    });
+
+    it("conditions guarantee notice when snapshot has tab/storage stop (I-6 / 判断変更5)", () => {
+      const expectedStopped =
+        "送信箱に保存済み。現在のタブ・保存状態が復旧するまで自動再開されません";
+      expect(getGuaranteeNoticeText(1, NO_PAUSE, makeSnapshot({ lockStatus: "unavailable" }))).toBe(
+        expectedStopped,
+      );
+      expect(
+        getGuaranteeNoticeText(1, NO_PAUSE, makeSnapshot({ storageStatus: "version_outdated" })),
+      ).toBe(expectedStopped);
+      expect(getGuaranteeNoticeText(1, NO_PAUSE, makeSnapshot({ readOnly: true }))).toBe(
+        expectedStopped,
+      );
+      expect(
+        getGuaranteeNoticeText(1, NO_PAUSE, makeSnapshot({ storageStatus: "write_error" })),
+      ).toBe(expectedStopped);
+      expect(getGuaranteeNoticeText(1, NO_PAUSE, makeSnapshot({ meta: null }))).toBe(
+        expectedStopped,
+      );
+      expect(getGuaranteeNoticeText(1, NO_PAUSE, makeSnapshot({}, { storage_evicted: true }))).toBe(
+        expectedStopped,
+      );
+      expect(getGuaranteeNoticeText(1, NO_PAUSE, makeSnapshot())).toBe(
+        "送信箱に保存済み。アプリを開いたときに再開",
+      );
     });
   });
 
@@ -889,6 +929,282 @@ describe("outbox/model pure functions", () => {
 
       window.history.replaceState({ __TSR_index: 1 }, "");
       expect(canNavigateBackInApp()).toBe(true);
+    });
+  });
+
+  describe("I-1 row mutation eligibility helpers", () => {
+    it("isEntryCancelable / canCancelOutboxEntry allows only untried queued and failed_permanent when mutable", () => {
+      const untried = makeEntry({ state: "queued", attempt_count: 0, acceptance_unknown: false });
+      const retryWaiting = makeEntry({ state: "queued", attempt_count: 1 });
+      const unknownUntried = makeEntry({
+        state: "queued",
+        attempt_count: 0,
+        acceptance_unknown: true,
+      });
+      const sending = makeEntry({ state: "sending", attempt_count: 1 });
+      const pausedAuth = makeEntry({ state: "paused_auth", attempt_count: 1 });
+      const failed400 = makeEntry({ state: "failed_permanent", last_error_class: "http_400" });
+      const failed403 = makeEntry({ state: "failed_permanent", last_error_class: "http_403" });
+      const failed409 = makeEntry({ state: "failed_permanent", last_error_class: "http_409" });
+      const acked = makeEntry({ state: "acked", attempt_count: 1 });
+
+      for (const entry of [untried, failed400, failed403, failed409]) {
+        expect(isEntryCancelable(entry)).toBe(true);
+        expect(canCancelOutboxEntry(entry, true)).toBe(true);
+        expect(canCancelOutboxEntry(entry, false)).toBe(false);
+      }
+
+      for (const entry of [retryWaiting, unknownUntried, sending, pausedAuth, acked]) {
+        expect(isEntryCancelable(entry)).toBe(false);
+        expect(canCancelOutboxEntry(entry, true)).toBe(false);
+        expect(canCancelOutboxEntry(entry, false)).toBe(false);
+      }
+    });
+
+    it("isEntryReplaceable / canReplaceOutboxEntry allows failed_permanent except 403 when mutable", () => {
+      const failed400 = makeEntry({ state: "failed_permanent", last_error_class: "http_400" });
+      const failed422 = makeEntry({ state: "failed_permanent", last_error_class: "http_422" });
+      const failed409 = makeEntry({ state: "failed_permanent", last_error_class: "http_409" });
+      const failedOther = makeEntry({
+        state: "failed_permanent",
+        last_error_class: "http_4xx_other",
+      });
+      const failed403 = makeEntry({ state: "failed_permanent", last_error_class: "http_403" });
+      const queued = makeEntry({ state: "queued" });
+      const sending = makeEntry({ state: "sending" });
+      const acked = makeEntry({ state: "acked" });
+
+      for (const entry of [failed400, failed422, failed409, failedOther]) {
+        expect(isEntryReplaceable(entry)).toBe(true);
+        expect(canReplaceOutboxEntry(entry, true)).toBe(true);
+        expect(canReplaceOutboxEntry(entry, false)).toBe(false);
+      }
+
+      for (const entry of [failed403, queued, sending, acked]) {
+        expect(isEntryReplaceable(entry)).toBe(false);
+        expect(canReplaceOutboxEntry(entry, true)).toBe(false);
+      }
+    });
+  });
+
+  describe("I-5 storage evicted / pending count availability / mutate blocked reason", () => {
+    it("isStorageEvicted detects both storageStatus and meta.storage_evicted", () => {
+      expect(isStorageEvicted(makeSnapshot({ storageStatus: "storage_evicted" }))).toBe(true);
+      expect(
+        isStorageEvicted(makeSnapshot({ storageStatus: "ready" }, { storage_evicted: true })),
+      ).toBe(true);
+      expect(
+        isStorageEvicted(makeSnapshot({ storageStatus: "ready" }, { storage_evicted: false })),
+      ).toBe(false);
+      expect(isStorageEvicted(makeSnapshot({ storageStatus: "ready", meta: null }))).toBe(false);
+    });
+
+    it("isPendingCountAvailable matches engine conditions (unreadable, evicted, meta=null are unavailable)", () => {
+      const unreadableStatuses: readonly OutboxStorageStatus[] = [
+        "unavailable",
+        "read_error",
+        "migration_failed",
+        "upgrade_blocked",
+      ];
+      for (const status of unreadableStatuses) {
+        expect(isPendingCountAvailable(makeSnapshot({ storageStatus: status }))).toBe(false);
+      }
+      expect(isPendingCountAvailable(makeSnapshot({ storageStatus: "storage_evicted" }))).toBe(
+        false,
+      );
+      expect(isPendingCountAvailable(makeSnapshot({}, { storage_evicted: true }))).toBe(false);
+      expect(isPendingCountAvailable(makeSnapshot({ meta: null }))).toBe(false);
+
+      expect(isPendingCountAvailable(makeSnapshot({ storageStatus: "ready" }))).toBe(true);
+      expect(isPendingCountAvailable(makeSnapshot({ storageStatus: "version_outdated" }))).toBe(
+        true,
+      );
+      expect(isPendingCountAvailable(makeSnapshot({ storageStatus: "write_error" }))).toBe(true);
+      expect(isPendingCountAvailable(makeSnapshot({ lockStatus: "unavailable" }))).toBe(true);
+    });
+
+    it("getMutateBlockedReason explains why mutation is blocked and returns null when mutable", () => {
+      expect(getMutateBlockedReason(makeSnapshot())).toBeNull();
+      expect(getMutateBlockedReason(makeSnapshot({ storageStatus: "version_outdated" }))).toContain(
+        "再読み込み",
+      );
+      expect(getMutateBlockedReason(makeSnapshot({ lockStatus: "unavailable" }))).toContain(
+        "Web Locks",
+      );
+      expect(getMutateBlockedReason(makeSnapshot({ storageStatus: "read_error" }))).toContain(
+        "読み取れない",
+      );
+      expect(getMutateBlockedReason(makeSnapshot({ readOnly: true }))).toContain("読み取り専用");
+    });
+  });
+
+  describe("I-6 canOtherConversationsContinue / getNonRateLimitPauseReasons / post-429 entry display", () => {
+    it("canOtherConversationsContinue is true only when leader, Web Locks available, writable, ready, non-evicted, and no global pause", () => {
+      expect(canOtherConversationsContinue(makeSnapshot(), NO_PAUSE)).toBe(true);
+      expect(canOtherConversationsContinue(makeSnapshot({ isLeader: false }), NO_PAUSE)).toBe(
+        false,
+      );
+      expect(
+        canOtherConversationsContinue(makeSnapshot({ lockStatus: "unavailable" }), NO_PAUSE),
+      ).toBe(false);
+      expect(canOtherConversationsContinue(makeSnapshot({ readOnly: true }), NO_PAUSE)).toBe(false);
+      expect(
+        canOtherConversationsContinue(
+          makeSnapshot({ storageStatus: "version_outdated" }),
+          NO_PAUSE,
+        ),
+      ).toBe(false);
+      expect(
+        canOtherConversationsContinue(makeSnapshot({ storageStatus: "write_error" }), NO_PAUSE),
+      ).toBe(false);
+      expect(canOtherConversationsContinue(makeSnapshot({ meta: null }), NO_PAUSE)).toBe(false);
+      expect(
+        canOtherConversationsContinue(makeSnapshot({}, { storage_evicted: true }), NO_PAUSE),
+      ).toBe(false);
+      expect(
+        canOtherConversationsContinue(makeSnapshot(), {
+          ...NO_PAUSE,
+          isRateLimited: true,
+          rateLimitUntil: 1_700_000_099_000,
+          hasAnyGlobalPause: true,
+        }),
+      ).toBe(false);
+    });
+
+    it("getNonRateLimitPauseReasons lists only non-429 coexisting pause conditions", () => {
+      const only429: OutboxGlobalPauseState = {
+        ...NO_PAUSE,
+        isRateLimited: true,
+        rateLimitUntil: 1_700_000_099_000,
+        hasAnyGlobalPause: true,
+      };
+      expect(getNonRateLimitPauseReasons(makeSnapshot(), only429)).toEqual([]);
+
+      expect(
+        getNonRateLimitPauseReasons(
+          makeSnapshot({
+            lockStatus: "unavailable",
+            storageStatus: "version_outdated",
+          }),
+          {
+            isAuthPaused: true,
+            isRateLimited: true,
+            rateLimitUntil: 1_700_000_099_000,
+            isProlongedPaused: true,
+            hasAnyGlobalPause: true,
+          },
+        ),
+      ).toEqual([
+        "再ログイン",
+        "長期停止の手動再開",
+        "Web Locks 利用可能環境での再開",
+        "ページの再読み込み",
+      ]);
+
+      expect(
+        getNonRateLimitPauseReasons(makeSnapshot({ storageStatus: "write_error" }), only429),
+      ).toEqual(["保存領域の復旧"]);
+      expect(getNonRateLimitPauseReasons(makeSnapshot({ readOnly: true }), only429)).toEqual([
+        "読み取り専用状態の解消",
+      ]);
+    });
+
+    it("treats queued entry with last_error_class=http_429 after 429 expiry as retry-waiting with past reason", () => {
+      const nextAt = 1_700_000_050_000;
+      const entry = makeEntry({
+        state: "queued",
+        attempt_count: 1,
+        last_error_class: "http_429",
+        next_attempt_at: nextAt,
+      });
+
+      expect(getEntryStatusDisplay(entry, NO_PAUSE)).toEqual({
+        label: "未確認・再試行待ち",
+        tone: "awaiting",
+        reason: "前回の送信制限",
+        nextAttemptAt: nextAt,
+      });
+
+      // Even under prolonged pause after 429 expired, reason distinguishes past rate limit
+      expect(
+        getEntryStatusDisplay(entry, {
+          ...NO_PAUSE,
+          isProlongedPaused: true,
+          hasAnyGlobalPause: true,
+        }),
+      ).toEqual({
+        label: "未確認・自動再送を一時停止中",
+        tone: "failed",
+        reason: "前回の送信制限",
+        nextAttemptAt: null,
+      });
+    });
+  });
+
+  describe("I-7 isEditDraftMatchingEntry", () => {
+    const baseEntry = makeEntry({
+      message_id: "m-edit-1",
+      conversation_id: "conv-main",
+      enqueue_seq: 5,
+      state: "failed_permanent",
+      last_error_class: "http_400",
+      request: {
+        message_id: "m-edit-1",
+        content_md: "元の本文",
+        recipients: [{ member_id: "mem-1" }],
+      },
+    });
+    const draft: OutboxEditDraft = {
+      messageId: "m-edit-1",
+      conversationId: "conv-main",
+      enqueueSeq: 5,
+      originalContent: "元の本文",
+      originalRecipientId: "mem-1",
+      draftContent: "編集中の本文",
+      draftRecipientId: "mem-2",
+      feedback: null,
+    };
+
+    it("matches only the exact same replaceable entry", () => {
+      expect(isEditDraftMatchingEntry(draft, baseEntry)).toBe(true);
+      expect(isEditDraftMatchingEntry(draft, { ...baseEntry, message_id: "m-other" })).toBe(false);
+      expect(isEditDraftMatchingEntry(draft, { ...baseEntry, conversation_id: "conv-other" })).toBe(
+        false,
+      );
+      expect(isEditDraftMatchingEntry(draft, { ...baseEntry, enqueue_seq: 6 })).toBe(false);
+      expect(
+        isEditDraftMatchingEntry(draft, {
+          ...baseEntry,
+          request: { ...baseEntry.request, content_md: "別の原文" },
+        }),
+      ).toBe(false);
+      expect(
+        isEditDraftMatchingEntry(draft, {
+          ...baseEntry,
+          request: { ...baseEntry.request, recipients: [{ member_id: "mem-other" }] },
+        }),
+      ).toBe(false);
+      expect(isEditDraftMatchingEntry(draft, { ...baseEntry, state: "queued" })).toBe(false);
+      expect(isEditDraftMatchingEntry(draft, { ...baseEntry, last_error_class: "http_403" })).toBe(
+        false,
+      );
+    });
+  });
+
+  describe("N-1 formatAttemptCountText", () => {
+    it("distinguishes untried, unrecorded (attempt_count=0 & acceptance_unknown=true), and attempted counts", () => {
+      expect(
+        formatAttemptCountText(makeEntry({ attempt_count: 0, acceptance_unknown: false })),
+      ).toBe("未試行");
+      expect(
+        formatAttemptCountText(makeEntry({ attempt_count: 0, acceptance_unknown: true })),
+      ).toBe("試行回数未記録");
+      expect(
+        formatAttemptCountText(makeEntry({ attempt_count: 1, acceptance_unknown: false })),
+      ).toBe("試行 1回");
+      expect(
+        formatAttemptCountText(makeEntry({ attempt_count: 3, acceptance_unknown: true })),
+      ).toBe("試行 3回");
     });
   });
 });

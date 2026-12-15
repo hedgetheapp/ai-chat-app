@@ -1,5 +1,5 @@
 /**
- * T-22 S21 送信箱専用画面 Playwright E2E テスト（B12 O-01〜O-06 の S21 UI 操作・表示）。
+ * T-22 S21 送信箱専用画面 Playwright E2E テスト（B12 O-01〜O-08 の S21 UI 操作・表示）。
  *
  * 範囲の分担：
  * - エンジン本体の順序保証・複数タブ Web Locks 排他・ブラウザ再起動収束は T-19 の `e2e/outbox.spec.ts` が担保済み。
@@ -47,6 +47,10 @@ interface OutboxMockApi {
   setDefaultPostBehavior(behavior: PostBehavior): void;
   setSyncBehavior(conversationId: string, behavior: SyncBehavior): void;
   setDefaultSyncBehavior(behavior: SyncBehavior): void;
+  seedConfirmedMessage(
+    conversationId: string,
+    message: { readonly id: string; readonly content_md: string },
+  ): void;
   getMessages(conversationId: string): readonly MockConfirmedMessage[];
 }
 
@@ -287,6 +291,26 @@ function createOutboxScreenMockApi(): OutboxMockApi {
     setDefaultSyncBehavior(behavior) {
       defaultSync = behavior;
     },
+    seedConfirmedMessage(conversationId, message) {
+      const seq = (seqByConv.get(conversationId) ?? 0) + 1;
+      seqByConv.set(conversationId, seq);
+      const list = messagesByConv.get(conversationId) ?? [];
+      list.push({
+        id: message.id,
+        conversation_id: conversationId,
+        project_id: conversationId === "conv-proj-1" ? "proj-alpha" : null,
+        server_seq: seq,
+        turn_seq: seq,
+        sender_type: "user",
+        sender_member_id: null,
+        content_md: message.content_md,
+        delivery_status: "accepted",
+        job_id: `job-seeded-${conversationId}-${seq}`,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+      messagesByConv.set(conversationId, list);
+    },
     getMessages(conversationId) {
       return messagesByConv.get(conversationId) ?? [];
     },
@@ -360,6 +384,8 @@ async function enqueueOnSeedEngine(
   return messageId;
 }
 
+const UUID_V7_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 async function readSeedSnapshot(helperPage: Page) {
   return helperPage.evaluate(() => {
     const eng = (
@@ -370,12 +396,17 @@ async function readSeedSnapshot(helperPage: Page) {
             meta: {
               auth_paused: boolean;
               rate_limit_until: number | null;
+              prolonged_failure_paused: boolean;
             } | null;
             entries: Array<{
               message_id: string;
+              conversation_id: string;
+              enqueue_seq: number;
+              replaces_message_id: string | null;
               state: string;
               attempt_count: number;
               last_error_class: string | null;
+              request: { content_md: string };
             }>;
           };
         }
@@ -385,6 +416,59 @@ async function readSeedSnapshot(helperPage: Page) {
       throw new Error("seed engine not initialized");
     }
     return eng.getSnapshot();
+  });
+}
+
+async function patchOutboxIdbMeta(page: Page, patch: Record<string, unknown>): Promise<void> {
+  await page.evaluate(async (metaPatch) => {
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open("ai_chat_app_outbox", 1);
+      req.onerror = () => reject(req.error ?? new Error("open idb failed"));
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction("meta", "readwrite");
+        const store = tx.objectStore("meta");
+        const getReq = store.get("state");
+        getReq.onerror = () => reject(getReq.error ?? new Error("get meta failed"));
+        getReq.onsuccess = () => {
+          const current = (getReq.result ?? { key: "state" }) as Record<string, unknown>;
+          store.put({ ...current, ...metaPatch, key: "state" });
+        };
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error ?? new Error("tx meta failed"));
+        };
+      };
+    });
+  }, patch);
+}
+
+async function readOutboxIdbMeta(
+  page: Page,
+): Promise<{ prolonged_failure_paused?: boolean } | null> {
+  return page.evaluate(async () => {
+    return new Promise<{ prolonged_failure_paused?: boolean } | null>((resolve, reject) => {
+      const req = indexedDB.open("ai_chat_app_outbox", 1);
+      req.onerror = () => reject(req.error ?? new Error("open idb failed"));
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction("meta", "readonly");
+        const getReq = tx.objectStore("meta").get("state");
+        getReq.onerror = () => {
+          db.close();
+          reject(getReq.error ?? new Error("get meta failed"));
+        };
+        getReq.onsuccess = () => {
+          const val = (getReq.result ?? null) as { prolonged_failure_paused?: boolean } | null;
+          db.close();
+          resolve(val);
+        };
+      };
+    });
   });
 }
 
@@ -418,10 +502,16 @@ function defineOutboxScreenSuite(label: string) {
       content_md: "要対応メッセージ（400）",
       member_id: "mem-1",
     });
-    // seq 3: conv-proj-1 (untried queued, blocked behind seq 2)
-    const projTrailingId = await enqueueOnSeedEngine(seedPage, {
+    // seq 3: conv-proj-1 (untried queued, canceled in S21)
+    const projCancelId = await enqueueOnSeedEngine(seedPage, {
       conversation_id: "conv-proj-1",
-      content_md: "後続の未試行メッセージ",
+      content_md: "取り消す後続メッセージ",
+      member_id: "mem-1",
+    });
+    // seq 4: conv-proj-1 (untried queued, kept to verify replaced row preserves order ahead of it)
+    const projKeptTrailingId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-proj-1",
+      content_md: "後続の保持メッセージ",
       member_id: "mem-1",
     });
 
@@ -437,6 +527,20 @@ function defineOutboxScreenSuite(label: string) {
         );
       })
       .toBe(true);
+
+    // 置換前に元行の message_id / enqueue_seq / conversation_id を観測（I-8）
+    const preReplaceSnap = await readSeedSnapshot(seedPage);
+    const originalFailedEntry = preReplaceSnap.entries.find((e) => e.message_id === projFailedId);
+    const originalKeptEntry = preReplaceSnap.entries.find(
+      (e) => e.message_id === projKeptTrailingId,
+    );
+    if (!originalFailedEntry || !originalKeptEntry) {
+      throw new Error("expected original entries before replace");
+    }
+    const originalConversationId = originalFailedEntry.conversation_id;
+    const originalEnqueueSeq = originalFailedEntry.enqueue_seq;
+    expect(originalConversationId).toBe("conv-proj-1");
+    expect(originalKeptEntry.enqueue_seq).toBeGreaterThan(originalEnqueueSeq);
 
     await stopDefaultSeedEngine(seedPage);
     await seedPage.close();
@@ -454,27 +558,34 @@ function defineOutboxScreenSuite(label: string) {
       .evaluateAll((els) => els.map((el) => el.getAttribute("data-testid")));
     expect(groupTestIds).toEqual(["outbox-group-conv-proj-1", "outbox-group-conv-main"]);
 
-    // 同一会話内：enqueue_seq 昇順（seq 2 -> seq 3）
+    // 同一会話内：enqueue_seq 昇順（seq 2 -> seq 3 -> seq 4）
     const projRowIds = await page
       .locator('[data-testid="outbox-group-conv-proj-1"] > ul > li')
       .evaluateAll((els) => els.map((el) => el.getAttribute("data-testid")));
-    expect(projRowIds).toEqual([`outbox-row-${projFailedId}`, `outbox-row-${projTrailingId}`]);
+    expect(projRowIds).toEqual([
+      `outbox-row-${projFailedId}`,
+      `outbox-row-${projCancelId}`,
+      `outbox-row-${projKeptTrailingId}`,
+    ]);
 
     // 先頭恒久失敗による後続停止案内（「他の会話の送信は継続されます」付き）
+    await expect(page.getByTestId("outbox-group-blocked-conv-proj-1")).toHaveText(
+      "先頭の未確認行が要対応のため、この会話の後続 2件 は順序を保って停止中です。他の会話の送信は継続されます。",
+    );
+
+    // 後続の未試行行の1件を取り消し
+    const cancelRow = page.getByTestId(`outbox-row-${projCancelId}`);
+    await cancelRow.getByRole("button", { name: "取り消し" }).click();
+    const cancelDialog = page.getByTestId(`outbox-cancel-dialog-${projCancelId}`);
+    await expect(cancelDialog).toBeVisible();
+    await cancelDialog.getByRole("button", { name: "取り消す" }).click();
+    await expect(page.getByTestId(`outbox-row-${projCancelId}`)).toHaveCount(0);
     await expect(page.getByTestId("outbox-group-blocked-conv-proj-1")).toHaveText(
       "先頭の未確認行が要対応のため、この会話の後続 1件 は順序を保って停止中です。他の会話の送信は継続されます。",
     );
 
-    // 後続の未試行行を取り消し
-    const trailingRow = page.getByTestId(`outbox-row-${projTrailingId}`);
-    await trailingRow.getByRole("button", { name: "取り消し" }).click();
-    const cancelDialog = page.getByTestId(`outbox-cancel-dialog-${projTrailingId}`);
-    await expect(cancelDialog).toBeVisible();
-    await cancelDialog.getByRole("button", { name: "取り消す" }).click();
-    await expect(page.getByTestId(`outbox-row-${projTrailingId}`)).toHaveCount(0);
-
-    // 400 行を「修正して再送」→ サーバーを 200 に切り替えて送信完了まで確認
-    api.setPostBehavior("conv-proj-1", { kind: "ok" });
+    // 400 行を「修正して再送」→ 送信を 503 で止めた状態で IDB 上の新行契約を直接検証（I-8）
+    api.setPostBehavior("conv-proj-1", { kind: "status", status: 503 });
     const failedRow = page.getByTestId(`outbox-row-${projFailedId}`);
     await failedRow.getByRole("button", { name: "修正して再送" }).click();
     const editForm = page.getByTestId(`outbox-edit-form-${projFailedId}`);
@@ -482,10 +593,60 @@ function defineOutboxScreenSuite(label: string) {
     await editForm.getByLabel("本文").fill("修正後の送信メッセージ");
     await editForm.getByRole("button", { name: "修正して再送を確定" }).click();
 
+    await expect(page.getByTestId(`outbox-row-${projFailedId}`)).toHaveCount(0);
+    await expect(page.locator('[data-testid="outbox-group-conv-proj-1"] > ul > li')).toHaveCount(2);
+
+    // 別ページから OutboxEngine を起動して IDB スナップショットを読み直し、置換後行を検証
+    const inspectPage = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(inspectPage);
+    let replacedEntryId = "";
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(inspectPage);
+        const found = snap.entries.find((e) => e.replaces_message_id === projFailedId);
+        if (found) {
+          replacedEntryId = found.message_id;
+        }
+        return Boolean(found);
+      })
+      .toBe(true);
+
+    const postReplaceSnap = await readSeedSnapshot(inspectPage);
+    const replacedEntry = postReplaceSnap.entries.find(
+      (e) => e.replaces_message_id === projFailedId,
+    );
+    const keptTrailingEntry = postReplaceSnap.entries.find(
+      (e) => e.message_id === projKeptTrailingId,
+    );
+    if (!replacedEntry || !keptTrailingEntry) {
+      throw new Error("expected replaced and kept trailing entries after replace");
+    }
+    expect(replacedEntry.message_id).not.toBe(projFailedId);
+    expect(replacedEntry.message_id).toMatch(UUID_V7_REGEX);
+    expect(replacedEntry.replaces_message_id).toBe(projFailedId);
+    expect(replacedEntry.conversation_id).toBe(originalConversationId);
+    expect(replacedEntry.enqueue_seq).toBe(originalEnqueueSeq);
+    expect(replacedEntry.enqueue_seq).toBeLessThan(keptTrailingEntry.enqueue_seq);
+    expect(replacedEntry.request.content_md).toBe("修正後の送信メッセージ");
+
+    await stopDefaultSeedEngine(inspectPage);
+    await inspectPage.close();
+
+    // S21 画面上でも置換後行が残った後続行より前に並んでいることを確認
+    const afterReplaceRowIds = await page
+      .locator('[data-testid="outbox-group-conv-proj-1"] > ul > li')
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-testid")));
+    expect(afterReplaceRowIds).toEqual([
+      `outbox-row-${replacedEntryId}`,
+      `outbox-row-${projKeptTrailingId}`,
+    ]);
+
+    // サーバーを 200 に切り替えて、置換行→後続保持行の順に送信完了することを確認
+    api.setPostBehavior("conv-proj-1", { kind: "ok" });
     await expect(page.getByTestId("outbox-group-conv-proj-1")).toHaveCount(0);
     await expect
       .poll(() => api.getMessages("conv-proj-1").map((m) => m.content_md))
-      .toEqual(["修正後の送信メッセージ"]);
+      .toEqual(["修正後の送信メッセージ", "後続の保持メッセージ"]);
   });
 
   // O-02 (UI): 401 -> paused_auth 行表示＋再ログイン導線＋C1 帯のみ（S21 内に複製しない）
@@ -629,8 +790,8 @@ function defineOutboxScreenSuite(label: string) {
     await expect(row.getByRole("button", { name: "取り消し" })).toBeDisabled();
   });
 
-  // O-05 (UI): 429 応答で送信制限帯（次回試行可能時刻）と「未確認・送信制限待ち」が表示される
-  test(`[${label}] O-05: shows rate-limit banner with next retry time and rate-limited row state on 429`, async ({
+  // O-05 (UI): 429 応答で送信制限帯（送信制限の解除時刻）と「未確認・送信制限待ち」が表示される（I-6）
+  test(`[${label}] O-05: shows rate-limit banner with release time wording and rate-limited row state on 429`, async ({
     context,
     page,
   }) => {
@@ -671,7 +832,7 @@ function defineOutboxScreenSuite(label: string) {
     const banner = page.getByTestId("outbox-banner-rate-limit");
     await expect(banner).toBeVisible();
     await expect(banner).toContainText("送信制限中");
-    await expect(banner).toContainText("次回試行可能");
+    await expect(banner).toContainText("送信制限の解除時刻");
     await expect(banner).toContainText("滞留 1件");
     await expect(banner.locator("time")).toHaveCount(1);
 
@@ -735,6 +896,112 @@ function defineOutboxScreenSuite(label: string) {
     await expect(page.getByTestId("outbox-empty-state")).toContainText(
       "未達のメッセージはありません",
     );
+  });
+
+  // O-07 (UI): 409 競合行で「既存の受付メッセージを確認する」→ confirmed 一致＋対象会話リンク表示（I-8）
+  test(`[${label}] O-07: verifies 409 conflict check finds seeded confirmed message and shows target conversation link`, async ({
+    context,
+    page,
+  }) => {
+    const api = createOutboxScreenMockApi();
+    await api.install(context);
+    api.setPostBehavior("conv-proj-1", {
+      kind: "status",
+      status: 409,
+      body: { error: { code: "conflict", message: "duplicate message_id" } },
+    });
+
+    const seedPage = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(seedPage);
+    const conflictMsgId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-proj-1",
+      content_md: "ローカルで競合した送信本文",
+      member_id: "mem-1",
+    });
+
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(seedPage);
+        const entry = snap.entries.find((e) => e.message_id === conflictMsgId);
+        return entry?.state === "failed_permanent" && entry.last_error_class === "http_409";
+      })
+      .toBe(true);
+
+    await stopDefaultSeedEngine(seedPage);
+    await seedPage.close();
+
+    // 同じ message_id で別内容の confirmed メッセージをサーバー側へ直接 seed
+    api.seedConfirmedMessage("conv-proj-1", {
+      id: conflictMsgId,
+      content_md: "サーバー側で先に受付済みの別内容",
+    });
+
+    await page.goto("/outbox");
+    const row = page.getByTestId(`outbox-row-${conflictMsgId}`);
+    await expect(row).toBeVisible();
+    await expect(page.getByTestId(`outbox-row-state-${conflictMsgId}`)).toHaveText(
+      "未確認・要対応",
+    );
+
+    await row.getByRole("button", { name: "既存の受付メッセージを確認する" }).click();
+
+    const checkBox = page.getByTestId(`outbox-row-conflict-check-${conflictMsgId}`);
+    await expect(checkBox).toBeVisible();
+    await expect(checkBox).toContainText("サーバーで受付済みのメッセージがあります");
+    const convLink = checkBox.getByRole("link", { name: "対象会話を開く" });
+    await expect(convLink).toBeVisible();
+    await expect(convLink).toHaveAttribute("href", "/projects/proj-alpha");
+  });
+
+  // O-08 (UI): 長期停止帯の「送信を再開する」で帯が消え、IDB meta.prolonged_failure_paused が false に戻る（I-8）
+  test(`[${label}] O-08: resumes prolonged failure pause from banner and clears prolonged_failure_paused in IDB meta`, async ({
+    context,
+    page,
+  }) => {
+    const api = createOutboxScreenMockApi();
+    await api.install(context);
+    api.setPostBehavior("conv-main", { kind: "status", status: 503 });
+
+    const seedPage = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(seedPage);
+    const msgId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-main",
+      content_md: "長期停止再開の検証メッセージ",
+      member_id: "mem-1",
+    });
+
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(seedPage);
+        const entry = snap.entries.find((e) => e.message_id === msgId);
+        return entry?.state === "queued" && entry.attempt_count >= 1;
+      })
+      .toBe(true);
+
+    await stopDefaultSeedEngine(seedPage);
+    await patchOutboxIdbMeta(seedPage, {
+      prolonged_failure_paused: true,
+      prolonged_failure_paused_at: Date.now(),
+    });
+    await seedPage.close();
+
+    await page.goto("/outbox");
+    const banner = page.getByTestId("outbox-banner-prolonged-failure");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("この操作で解除できるのは長期停止のみです");
+    await expect(page.getByTestId(`outbox-row-state-${msgId}`)).toHaveText(
+      "未確認・自動再送を一時停止中",
+    );
+
+    await banner.getByRole("button", { name: "送信を再開する" }).click();
+
+    await expect(page.getByTestId("outbox-banner-prolonged-failure")).toHaveCount(0);
+    await expect
+      .poll(async () => {
+        const meta = await readOutboxIdbMeta(page);
+        return meta?.prolonged_failure_paused;
+      })
+      .toBe(false);
   });
 }
 
