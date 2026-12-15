@@ -93,6 +93,7 @@ export function ThreadRepliesView({
     const requestGen = generationRef.current + 1;
     generationRef.current = requestGen;
 
+    setIsLoadingMore(false);
     setIsRefreshing(true);
     setRefreshError(null);
 
@@ -144,6 +145,7 @@ export function ThreadRepliesView({
     setHasLoadedOnce(false);
     setLastFetchedAt(null);
     setRefreshError(null);
+    setIsLoadingMore(false);
     setLoadMoreError(null);
     setFailedOpenItem(null);
 
