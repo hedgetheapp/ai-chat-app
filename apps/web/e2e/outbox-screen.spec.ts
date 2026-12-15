@@ -1,0 +1,749 @@
+/**
+ * T-22 S21 送信箱専用画面 Playwright E2E テスト（B12 O-01〜O-06 の S21 UI 操作・表示）。
+ *
+ * 範囲の分担：
+ * - エンジン本体の順序保証・複数タブ Web Locks 排他・ブラウザ再起動収束は T-19 の `e2e/outbox.spec.ts` が担保済み。
+ * - 本ファイルは S21 画面（`/outbox`）の UI 表示・操作および実 IDB / BroadcastChannel / Web Locks 連携を検証する。
+ * - O-04（IDB 異常表示）のうち、実ブラウザで再現可能な `versionchange`（旧タブ停止帯＋操作無効化）を本 e2e で検証する。
+ *   実 Chromium で決定的に起こしにくい IDB 障害（`read_error`、`unavailable`、`quota_exceeded`、`storage_evicted`、
+ *   `pendingAckCommitCount`、`migration_failed`、`upgrade_blocked`）および Web Locks 利用不可は
+ *   Vitest 側（`apps/web/src/outbox/outbox-screen.test.tsx`・`model.test.ts`）で担保する。
+ */
+
+import { type BrowserContext, expect, type Page, test } from "@playwright/test";
+
+interface MockConfirmedMessage {
+  readonly id: string;
+  readonly conversation_id: string;
+  readonly project_id: string | null;
+  readonly server_seq: number;
+  readonly turn_seq: number;
+  readonly sender_type: "user";
+  readonly sender_member_id: null;
+  readonly content_md: string;
+  readonly delivery_status: "accepted";
+  readonly job_id: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+type PostBehavior =
+  | { readonly kind: "ok" }
+  | {
+      readonly kind: "status";
+      readonly status: number;
+      readonly body?: unknown;
+      readonly headers?: Record<string, string>;
+    };
+
+type SyncBehavior =
+  | { readonly kind: "ok" }
+  | { readonly kind: "status"; readonly status: number }
+  | { readonly kind: "hold"; readonly gate: Promise<void> };
+
+interface OutboxMockApi {
+  install(context: BrowserContext): Promise<void>;
+  setPostBehavior(conversationId: string, behavior: PostBehavior): void;
+  setDefaultPostBehavior(behavior: PostBehavior): void;
+  setSyncBehavior(conversationId: string, behavior: SyncBehavior): void;
+  setDefaultSyncBehavior(behavior: SyncBehavior): void;
+  getMessages(conversationId: string): readonly MockConfirmedMessage[];
+}
+
+function createOutboxScreenMockApi(): OutboxMockApi {
+  let defaultPost: PostBehavior = { kind: "ok" };
+  let defaultSync: SyncBehavior = { kind: "ok" };
+  const postByConv = new Map<string, PostBehavior>();
+  const syncByConv = new Map<string, SyncBehavior>();
+  const seqByConv = new Map<string, number>();
+  const messagesByConv = new Map<string, MockConfirmedMessage[]>();
+  const acceptedByOp = new Map<
+    string,
+    { ack: true; message_id: string; job_ids: string[]; server_seq: number; turn_seq: number }
+  >();
+
+  async function install(context: BrowserContext) {
+    await context.route("**/api/v1/runner/status", async (route) => {
+      const now = Date.now();
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          judged_at: new Date(now).toISOString(),
+          online_window_sec: 150,
+          runners: [
+            {
+              runner_id: "runner-e2e-1",
+              host_label: "vm-e2e-01",
+              last_heartbeat_at: new Date(now - 5_000).toISOString(),
+              age_sec: 5,
+              status: "online",
+            },
+          ],
+        }),
+      });
+    });
+
+    await context.route("**/api/v1/providers*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          providers: [
+            {
+              id: "prov-claude",
+              provider_key: "claude-code",
+              display_name: "Claude Code",
+              adapter_type: "claude_code_cli",
+              is_enabled: 1,
+            },
+          ],
+        }),
+      });
+    });
+
+    await context.route("**/api/v1/projects*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          projects: [
+            {
+              id: "proj-alpha",
+              name: "Alpha プロジェクト",
+              status: "active",
+              sort_order: 1,
+            },
+          ],
+        }),
+      });
+    });
+
+    await context.route("**/api/v1/conversations", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          conversations: [
+            {
+              id: "conv-main",
+              scope_type: "main",
+              project_id: null,
+              parent_conversation_id: null,
+              title: null,
+            },
+            {
+              id: "conv-proj-1",
+              scope_type: "project_stream",
+              project_id: "proj-alpha",
+              parent_conversation_id: null,
+              title: "開発ストリーム",
+            },
+          ],
+        }),
+      });
+    });
+
+    await context.route("**/api/v1/members*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          members: [
+            { id: "mem-1", name: "司会 AI", is_archived: 0 },
+            { id: "mem-2", name: "設計 AI", is_archived: 0 },
+          ],
+        }),
+      });
+    });
+
+    await context.route("**/api/v1/auth/me", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ authenticated: true }),
+      });
+    });
+
+    await context.route("**/api/v1/conversations/*/messages", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      const url = new URL(route.request().url());
+      const parts = url.pathname.split("/");
+      const conversationId = decodeURIComponent(parts[4] ?? "");
+      const body = route.request().postDataJSON() as {
+        message_id: string;
+        content_md: string;
+      };
+
+      const behavior = postByConv.get(conversationId) ?? defaultPost;
+      if (behavior.kind === "status") {
+        await route.fulfill({
+          status: behavior.status,
+          contentType: "application/json",
+          headers: behavior.headers,
+          body: JSON.stringify(behavior.body ?? { error: `http_${behavior.status}` }),
+        });
+        return;
+      }
+
+      const existing = acceptedByOp.get(body.message_id);
+      if (existing) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(existing),
+        });
+        return;
+      }
+
+      const seq = (seqByConv.get(conversationId) ?? 0) + 1;
+      seqByConv.set(conversationId, seq);
+      const ack = {
+        ack: true as const,
+        message_id: body.message_id,
+        job_ids: [`job-${conversationId}-${seq}`],
+        server_seq: seq,
+        turn_seq: seq,
+      };
+      acceptedByOp.set(body.message_id, ack);
+
+      const list = messagesByConv.get(conversationId) ?? [];
+      list.push({
+        id: body.message_id,
+        conversation_id: conversationId,
+        project_id: conversationId === "conv-proj-1" ? "proj-alpha" : null,
+        server_seq: seq,
+        turn_seq: seq,
+        sender_type: "user",
+        sender_member_id: null,
+        content_md: body.content_md,
+        delivery_status: "accepted",
+        job_id: `job-${conversationId}-${seq}`,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+      messagesByConv.set(conversationId, list);
+
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(ack),
+      });
+    });
+
+    await context.route("**/api/v1/conversations/*/sync*", async (route) => {
+      const url = new URL(route.request().url());
+      const parts = url.pathname.split("/");
+      const conversationId = decodeURIComponent(parts[4] ?? "");
+      const behavior = syncByConv.get(conversationId) ?? defaultSync;
+
+      if (behavior.kind === "status") {
+        await route.fulfill({
+          status: behavior.status,
+          contentType: "application/json",
+          body: JSON.stringify({ error: `sync_${behavior.status}` }),
+        });
+        return;
+      }
+
+      if (behavior.kind === "hold") {
+        await behavior.gate;
+      }
+
+      const afterSeq = Number(url.searchParams.get("after_seq") ?? "0");
+      const all = messagesByConv.get(conversationId) ?? [];
+      const lastMessage = all[all.length - 1];
+      const boundarySeq = lastMessage ? lastMessage.server_seq : 0;
+      const filtered = all.filter((m) => m.server_seq > afterSeq);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          conversation_id: conversationId,
+          boundary_seq: boundarySeq,
+          applied_last_seq: boundarySeq,
+          has_more: false,
+          reset_required: afterSeq > boundarySeq,
+          messages: filtered,
+        }),
+      });
+    });
+  }
+
+  return {
+    install,
+    setPostBehavior(conversationId, behavior) {
+      postByConv.set(conversationId, behavior);
+    },
+    setDefaultPostBehavior(behavior) {
+      defaultPost = behavior;
+    },
+    setSyncBehavior(conversationId, behavior) {
+      syncByConv.set(conversationId, behavior);
+    },
+    setDefaultSyncBehavior(behavior) {
+      defaultSync = behavior;
+    },
+    getMessages(conversationId) {
+      return messagesByConv.get(conversationId) ?? [];
+    },
+  };
+}
+
+/**
+ * アプリ側の React / OutboxProvider をマウントせず、同一オリジン上で既定 DB・ロック・チャンネル名の
+ * OutboxEngine だけを動かしてテスト状態を作るヘルパーページを開く。
+ */
+async function openHeadlessEnginePage(context: BrowserContext): Promise<Page> {
+  const helperPage = await context.newPage();
+  await helperPage.route("**/src/main.tsx*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/javascript",
+      body: "export {};",
+    });
+  });
+  await helperPage.goto("/");
+  return helperPage;
+}
+
+async function startDefaultSeedEngine(helperPage: Page): Promise<void> {
+  await helperPage.evaluate(async () => {
+    const mod = await import("/src/lib/outbox/index.ts");
+    const engine = new mod.OutboxEngine({
+      transport: mod.createFetchOutboxTransport(),
+      syncClient: mod.createFetchOutboxSyncClient(),
+      pollIntervalMs: 80,
+      backoffBaseMs: 80,
+    });
+    await engine.start();
+    (window as unknown as Record<string, unknown>).__seedEngine = engine;
+  });
+}
+
+async function stopDefaultSeedEngine(helperPage: Page): Promise<void> {
+  await helperPage.evaluate(() => {
+    const eng = (window as unknown as Record<string, { stop?: () => void }>).__seedEngine;
+    eng?.stop?.();
+  });
+}
+
+async function enqueueOnSeedEngine(
+  helperPage: Page,
+  draft: { conversation_id: string; content_md: string; member_id: string },
+): Promise<string> {
+  const messageId = await helperPage.evaluate(async (input) => {
+    const eng = (
+      window as unknown as Record<
+        string,
+        {
+          enqueue: (d: unknown) => Promise<{ ok: boolean; entry?: { message_id: string } }>;
+        }
+      >
+    ).__seedEngine;
+    if (!eng) {
+      throw new Error("seed engine not initialized");
+    }
+    const res = await eng.enqueue({
+      conversation_id: input.conversation_id,
+      content_md: input.content_md,
+      recipients: [{ member_id: input.member_id }],
+    });
+    if (!res.ok || !res.entry) {
+      throw new Error("enqueue failed");
+    }
+    return res.entry.message_id;
+  }, draft);
+  return messageId;
+}
+
+async function readSeedSnapshot(helperPage: Page) {
+  return helperPage.evaluate(() => {
+    const eng = (
+      window as unknown as Record<
+        string,
+        {
+          getSnapshot: () => {
+            meta: {
+              auth_paused: boolean;
+              rate_limit_until: number | null;
+            } | null;
+            entries: Array<{
+              message_id: string;
+              state: string;
+              attempt_count: number;
+              last_error_class: string | null;
+            }>;
+          };
+        }
+      >
+    ).__seedEngine;
+    if (!eng) {
+      throw new Error("seed engine not initialized");
+    }
+    return eng.getSnapshot();
+  });
+}
+
+function defineOutboxScreenSuite(label: string) {
+  // O-01 (UI): 複数会話のグループ順（要対応優先）、会話内投入順、先頭恒久失敗の後続停止案内、取消・修正再送操作
+  test(`[${label}] O-01: displays groups in priority/enqueue_seq order with blocked notice and supports cancel/replace actions`, async ({
+    context,
+    page,
+  }) => {
+    const api = createOutboxScreenMockApi();
+    await api.install(context);
+    api.setPostBehavior("conv-main", { kind: "status", status: 503 });
+    api.setPostBehavior("conv-proj-1", {
+      kind: "status",
+      status: 400,
+      body: { error: { code: "invalid_request", message: "本文の形式が不正です" } },
+    });
+
+    const seedPage = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(seedPage);
+
+    // seq 1: conv-main (503 -> retry waiting)
+    const mainMsgId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-main",
+      content_md: "メイン会話の再試行待ちメッセージ",
+      member_id: "mem-1",
+    });
+    // seq 2: conv-proj-1 (400 -> failed_permanent)
+    const projFailedId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-proj-1",
+      content_md: "要対応メッセージ（400）",
+      member_id: "mem-1",
+    });
+    // seq 3: conv-proj-1 (untried queued, blocked behind seq 2)
+    const projTrailingId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-proj-1",
+      content_md: "後続の未試行メッセージ",
+      member_id: "mem-1",
+    });
+
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(seedPage);
+        const mainEntry = snap.entries.find((e) => e.message_id === mainMsgId);
+        const failedEntry = snap.entries.find((e) => e.message_id === projFailedId);
+        return (
+          mainEntry?.state === "queued" &&
+          mainEntry.attempt_count >= 1 &&
+          failedEntry?.state === "failed_permanent"
+        );
+      })
+      .toBe(true);
+
+    await stopDefaultSeedEngine(seedPage);
+    await seedPage.close();
+
+    // S21 へ遷移して表示を検証
+    await page.goto("/outbox");
+    await expect(page.getByTestId("outbox-screen")).toBeVisible();
+    await expect(page.getByTestId("outbox-group-conv-proj-1")).toContainText(
+      "Alpha プロジェクト／開発ストリーム",
+    );
+
+    // グループ順：要対応を含む conv-proj-1 が、投入順が早い conv-main より先
+    const groupTestIds = await page
+      .locator('[data-testid="outbox-conversation-groups"] > section')
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-testid")));
+    expect(groupTestIds).toEqual(["outbox-group-conv-proj-1", "outbox-group-conv-main"]);
+
+    // 同一会話内：enqueue_seq 昇順（seq 2 -> seq 3）
+    const projRowIds = await page
+      .locator('[data-testid="outbox-group-conv-proj-1"] > ul > li')
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-testid")));
+    expect(projRowIds).toEqual([`outbox-row-${projFailedId}`, `outbox-row-${projTrailingId}`]);
+
+    // 先頭恒久失敗による後続停止案内（「他の会話の送信は継続されます」付き）
+    await expect(page.getByTestId("outbox-group-blocked-conv-proj-1")).toHaveText(
+      "先頭の未確認行が要対応のため、この会話の後続 1件 は順序を保って停止中です。他の会話の送信は継続されます。",
+    );
+
+    // 後続の未試行行を取り消し
+    const trailingRow = page.getByTestId(`outbox-row-${projTrailingId}`);
+    await trailingRow.getByRole("button", { name: "取り消し" }).click();
+    const cancelDialog = page.getByTestId(`outbox-cancel-dialog-${projTrailingId}`);
+    await expect(cancelDialog).toBeVisible();
+    await cancelDialog.getByRole("button", { name: "取り消す" }).click();
+    await expect(page.getByTestId(`outbox-row-${projTrailingId}`)).toHaveCount(0);
+
+    // 400 行を「修正して再送」→ サーバーを 200 に切り替えて送信完了まで確認
+    api.setPostBehavior("conv-proj-1", { kind: "ok" });
+    const failedRow = page.getByTestId(`outbox-row-${projFailedId}`);
+    await failedRow.getByRole("button", { name: "修正して再送" }).click();
+    const editForm = page.getByTestId(`outbox-edit-form-${projFailedId}`);
+    await expect(editForm).toBeVisible();
+    await editForm.getByLabel("本文").fill("修正後の送信メッセージ");
+    await editForm.getByRole("button", { name: "修正して再送を確定" }).click();
+
+    await expect(page.getByTestId("outbox-group-conv-proj-1")).toHaveCount(0);
+    await expect
+      .poll(() => api.getMessages("conv-proj-1").map((m) => m.content_md))
+      .toEqual(["修正後の送信メッセージ"]);
+  });
+
+  // O-02 (UI): 401 -> paused_auth 行表示＋再ログイン導線＋C1 帯のみ（S21 内に複製しない）
+  test(`[${label}] O-02: displays paused_auth row with relogin action and shows auth banner only in C1`, async ({
+    context,
+    page,
+  }) => {
+    const api = createOutboxScreenMockApi();
+    await api.install(context);
+    api.setDefaultPostBehavior({ kind: "status", status: 401 });
+
+    const seedPage = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(seedPage);
+    const msgId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-main",
+      content_md: "セッション切れ時のメッセージ",
+      member_id: "mem-1",
+    });
+
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(seedPage);
+        const entry = snap.entries.find((e) => e.message_id === msgId);
+        return snap.meta?.auth_paused === true && entry?.state === "paused_auth";
+      })
+      .toBe(true);
+
+    await stopDefaultSeedEngine(seedPage);
+    await seedPage.close();
+
+    await page.goto("/outbox");
+    await expect(page.getByTestId("outbox-screen")).toBeVisible();
+    await expect(page.getByTestId(`outbox-row-state-${msgId}`)).toHaveText(
+      "未確認・再ログインが必要",
+    );
+
+    // C1 認証停止帯は表示されるが、S21 内の outbox-banners に認証停止帯は複製されない
+    await expect(page.getByTestId("auth-paused-banner")).toBeVisible();
+    await expect(page.getByTestId("outbox-banners")).toHaveCount(0);
+
+    // 行の「再ログイン」ボタンで /login?redirect=/outbox へ遷移
+    await page
+      .getByTestId(`outbox-row-${msgId}`)
+      .getByRole("button", { name: "再ログイン" })
+      .click();
+    await expect(page).toHaveURL(/\/login\?redirect=%2Foutbox|\/login\?redirect=\/outbox/);
+  });
+
+  // O-03 (UI): 別タブで enqueue した未達が開いている S21 に再読み込みなしで反映される
+  test(`[${label}] O-03: reflects cross-tab enqueue live in open S21 without reload`, async ({
+    context,
+    page,
+  }) => {
+    const api = createOutboxScreenMockApi();
+    await api.install(context);
+    api.setDefaultPostBehavior({ kind: "status", status: 503 });
+
+    await page.goto("/outbox");
+    await expect(page.getByTestId("outbox-empty-state")).toBeVisible();
+
+    // 別タブから同じ既定 DB/ロック/チャンネルでエンジンを起動して enqueue
+    const otherTab = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(otherTab);
+    const crossTabMsgId = await enqueueOnSeedEngine(otherTab, {
+      conversation_id: "conv-main",
+      content_md: "別タブからの投入メッセージ",
+      member_id: "mem-1",
+    });
+
+    // 再読み込みなしで S21 に即時反映される
+    await expect(page.getByTestId(`outbox-row-${crossTabMsgId}`)).toBeVisible();
+    await expect(page.getByTestId(`outbox-row-body-${crossTabMsgId}`)).toHaveText(
+      "別タブからの投入メッセージ",
+    );
+    await expect(page.getByTestId("outbox-summary")).toContainText("未達 1件");
+
+    await stopDefaultSeedEngine(otherTab);
+    await otherTab.close();
+  });
+
+  // O-04 (UI): 別接続からの DB バージョンアップによる versionchange -> version_outdated 帯＋操作無効化
+  test(`[${label}] O-04: shows version_outdated banner and disables row mutations on IDB versionchange`, async ({
+    context,
+    page,
+  }) => {
+    const api = createOutboxScreenMockApi();
+    await api.install(context);
+    api.setDefaultPostBehavior({
+      kind: "status",
+      status: 400,
+      body: { error: { code: "bad_request", message: "不正な入力" } },
+    });
+
+    const seedPage = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(seedPage);
+    const failedId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-main",
+      content_md: "versionchange 検証用メッセージ",
+      member_id: "mem-1",
+    });
+
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(seedPage);
+        return snap.entries.find((e) => e.message_id === failedId)?.state === "failed_permanent";
+      })
+      .toBe(true);
+
+    await stopDefaultSeedEngine(seedPage);
+    await seedPage.close();
+
+    await page.goto("/outbox");
+    const row = page.getByTestId(`outbox-row-${failedId}`);
+    await expect(row).toBeVisible();
+    await expect(row.getByRole("button", { name: "修正して再送" })).toBeEnabled();
+    await expect(row.getByRole("button", { name: "取り消し" })).toBeEnabled();
+
+    // 別ページから ai_chat_app_outbox のスキーマバージョンを 2 に上げて versionchange を発生させる
+    const upgradePage = await openHeadlessEnginePage(context);
+    await upgradePage.evaluate(async () => {
+      await new Promise<void>((resolve, reject) => {
+        const req = indexedDB.open("ai_chat_app_outbox", 2);
+        req.onupgradeneeded = () => {
+          // バージョン 2 へのアップグレードで旧タブへ versionchange が飛ぶ
+        };
+        req.onsuccess = () => {
+          req.result.close();
+          resolve();
+        };
+        req.onerror = () => reject(req.error ?? new Error("upgrade open failed"));
+      });
+    });
+    await upgradePage.close();
+
+    // 旧タブ停止帯と再読み込みボタンが表示され、行の書込系ボタンが無効化される
+    const banner = page.getByTestId("outbox-banner-version-outdated");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("このタブでの送信を停止しました");
+    await expect(banner.getByRole("button", { name: "再読み込み" })).toBeVisible();
+    await expect(row.getByRole("button", { name: "修正して再送" })).toBeDisabled();
+    await expect(row.getByRole("button", { name: "取り消し" })).toBeDisabled();
+  });
+
+  // O-05 (UI): 429 応答で送信制限帯（次回試行可能時刻）と「未確認・送信制限待ち」が表示される
+  test(`[${label}] O-05: shows rate-limit banner with next retry time and rate-limited row state on 429`, async ({
+    context,
+    page,
+  }) => {
+    const api = createOutboxScreenMockApi();
+    await api.install(context);
+    api.setDefaultPostBehavior({
+      kind: "status",
+      status: 429,
+      headers: { "Retry-After": "120" },
+      body: { error: "rate_limited" },
+    });
+
+    const seedPage = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(seedPage);
+    const msgId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-main",
+      content_md: "送信制限検証メッセージ",
+      member_id: "mem-1",
+    });
+
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(seedPage);
+        const entry = snap.entries.find((e) => e.message_id === msgId);
+        return (
+          entry?.state === "queued" &&
+          entry.last_error_class === "http_429" &&
+          snap.meta?.rate_limit_until !== null &&
+          snap.meta.rate_limit_until > Date.now()
+        );
+      })
+      .toBe(true);
+
+    await stopDefaultSeedEngine(seedPage);
+    await seedPage.close();
+
+    await page.goto("/outbox");
+    const banner = page.getByTestId("outbox-banner-rate-limit");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("送信制限中");
+    await expect(banner).toContainText("次回試行可能");
+    await expect(banner).toContainText("滞留 1件");
+    await expect(banner.locator("time")).toHaveCount(1);
+
+    await expect(page.getByTestId(`outbox-row-state-${msgId}`)).toHaveText("未確認・送信制限待ち");
+  });
+
+  // O-06 (UI): acked 行が「受付済み・同期確認中」に出て未達件数に含まれず、確定一覧同期で消える
+  test(`[${label}] O-06: displays acked row in separate section excluded from pending count, then clears after reconciliation sync`, async ({
+    context,
+    page,
+  }) => {
+    const api = createOutboxScreenMockApi();
+    await api.install(context);
+    api.setDefaultPostBehavior({ kind: "ok" });
+    // シード中は sync を 503 にして acked 状態（reconcile_failed=false）で止める
+    api.setDefaultSyncBehavior({ kind: "status", status: 503 });
+
+    const seedPage = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(seedPage);
+    const ackedMsgId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-main",
+      content_md: "受付済み・同期確認中メッセージ",
+      member_id: "mem-1",
+    });
+
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(seedPage);
+        return snap.entries.find((e) => e.message_id === ackedMsgId)?.state === "acked";
+      })
+      .toBe(true);
+
+    await stopDefaultSeedEngine(seedPage);
+    await seedPage.close();
+
+    // S21 閲覧中は sync 応答をゲートで保留して acked 表示を確認
+    let releaseSync: (() => void) | null = null;
+    const syncGate = new Promise<void>((resolve) => {
+      releaseSync = resolve;
+    });
+    api.setDefaultSyncBehavior({ kind: "hold", gate: syncGate });
+
+    await page.goto("/outbox");
+    await expect(page.getByTestId("outbox-screen")).toBeVisible();
+    await expect(page.getByTestId("outbox-summary")).toHaveText("未達 0件");
+    await expect(page.getByTestId("outbox-empty-state")).toHaveCount(0);
+
+    const ackedSection = page.getByTestId("outbox-acked-section");
+    await expect(ackedSection).toBeVisible();
+    await expect(ackedSection).toContainText("受付済み・同期確認中");
+    const ackedRow = page.getByTestId(`outbox-acked-row-${ackedMsgId}`);
+    await expect(ackedRow).toContainText("サーバー受付済み（同期中）");
+    await expect(ackedRow).toContainText("受付済み・同期確認中メッセージ");
+
+    // 確定一覧の同期を解放 → 照合完了でセクションが消え、空状態になる
+    api.setDefaultSyncBehavior({ kind: "ok" });
+    releaseSync?.();
+
+    await expect(page.getByTestId("outbox-acked-section")).toHaveCount(0);
+    await expect(page.getByTestId("outbox-empty-state")).toBeVisible();
+    await expect(page.getByTestId("outbox-empty-state")).toContainText(
+      "未達のメッセージはありません",
+    );
+  });
+}
+
+test.describe("T-22 Outbox S21 UI (PC viewport)", () => {
+  test.use({ viewport: { width: 1280, height: 800 } });
+  defineOutboxScreenSuite("pc");
+});
+
+test.describe("T-22 Outbox S21 UI (Android 360x740 viewport)", () => {
+  test.use({ viewport: { width: 360, height: 740 } });
+  defineOutboxScreenSuite("android");
+});

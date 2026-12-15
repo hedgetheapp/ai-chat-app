@@ -247,7 +247,7 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     await expect(outboxLink).toContainText("送信箱 未達 0件");
     await outboxLink.click();
     await expect(page).toHaveURL(/\/outbox$/);
-    await expect(page.getByTestId("placeholder-s21")).toBeVisible();
+    await expect(page.getByTestId("outbox-screen")).toBeVisible();
 
     // S12 プロジェクト選択で S9 プレースホルダへ遷移
     await sidebar.getByTestId("project-item-proj-alpha").click();
