@@ -1563,7 +1563,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       fireEvent.change(composerInput, { target: { value: "タブ切替で消えない下書き" } });
 
       fireEvent.click(screen.getByTestId("project-tab-board"));
-      expect(screen.getByTestId("placeholder-s14-board")).toBeInTheDocument();
+      expect(screen.getByTestId("s14-board")).toBeInTheDocument();
       // 会話ペインは hidden だがアンマウントされない
       expect(screen.getByTestId("s9-conversation-pane").className).toContain("hidden");
 
@@ -2385,7 +2385,11 @@ describe("Conversation screen & component tests (T-23)", () => {
         return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
       });
       const { router } = renderWithRouter("/projects/proj-alpha", engine);
-      fireEvent.click(await screen.findByRole("button", { name: /再試行|再取得/ }));
+      fireEvent.click(
+        await within(await screen.findByTestId("s9-conversation-pane")).findByRole("button", {
+          name: /再試行|再取得/,
+        }),
+      );
       await waitFor(() => expect(a).toBe(2));
       await act(async () => {
         await router.navigate({ to: "/projects/$projectId", params: { projectId: "proj-beta" } });
