@@ -8,7 +8,7 @@ import { StateBadge } from "../components/ui/state-badge";
 import type { ProjectSummary } from "../frame";
 import type { ConversationDisplayRow } from "../lib/outbox";
 import { cn } from "../lib/utils";
-import { DemoJobContent, useWindows } from "../windows";
+import { useOpenJobDetail } from "../board";
 import { JobStatusBar } from "./job-status-bar";
 import {
   getJobStatusPresentation,
@@ -88,7 +88,7 @@ export function MessageRow({
   onOpenThreadForOrigin,
   threadSlot,
 }: MessageRowProps) {
-  const { open: openWindow } = useWindows();
+  const openJob = useOpenJobDetail();
 
   if (row.kind === "local") {
     const status = getLocalOutboxRowLabel(row.entry, row.syncing_after_remote_delete);
@@ -189,17 +189,7 @@ export function MessageRow({
             variant="ghost"
             size="sm"
             onClick={(event) =>
-              openWindow({
-                target: { kind: "job", id: payload.job_id },
-                title: `ジョブ詳細（${pres?.label ?? payload.status}）`,
-                triggerElement: event.currentTarget,
-                renderContent: (props) => (
-                  <DemoJobContent
-                    contentProps={props}
-                    jobLabel={`ジョブ ${payload.job_id.slice(0, 8)}（${pres?.label ?? payload.status}）`}
-                  />
-                ),
-              })
+              openJob(payload.job_id, "", event.currentTarget)
             }
           >
             ジョブ詳細

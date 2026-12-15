@@ -5,7 +5,7 @@ import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { type ProjectSummary, useOutboxEngine } from "../frame";
 import type { ConfirmedMessage, ConversationDisplayRow } from "../lib/outbox";
-import { DemoJobContent, useWindows } from "../windows";
+import { useOpenJobDetail } from "../board";
 import { cancelJobApi, confirmHandoffJobApi, isExplicitJobRefusal, rejectJobApi } from "./api";
 import {
   evaluateReplyBodySyncState,
@@ -84,7 +84,7 @@ export function JobStatusBar({
   onRerunWithProject,
   onOpenThreadForOrigin,
 }: JobStatusBarProps) {
-  const { open: openWindow } = useWindows();
+  const openJob = useOpenJobDetail();
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   const channel = conversationSession(useOutboxEngine(), originMessage.conversation_id);
   const { pendingOperations, jobRefusals, isSyncing } = useSyncExternalStore(
@@ -297,8 +297,15 @@ export function JobStatusBar({
             <li
               key={job.job_id}
               data-testid={`job-status-item-${job.job_id}`}
+              tabIndex={-1}
+              data-board-job={job.job_id}
+              data-board-origin={originMessage.id}
+              data-board-conversation={originMessage.conversation_id}
+              data-current-label={pres.label}
+              data-stale={hasSyncError}
               className="flex flex-col gap-1.5 border-t border-border pt-1.5 first:border-t-0 first:pt-0"
             >
+              <span data-board-notice="" className="empty:hidden" />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   {jobs.length > 1 || canApproveReject ? (
@@ -390,17 +397,11 @@ export function JobStatusBar({
                     size="sm"
                     data-testid={`job-detail-open-${job.job_id}`}
                     onClick={(event) =>
-                      openWindow({
-                        target: { kind: "job", id: job.job_id },
-                        title: `ジョブ詳細（${job.job_id}／${pres.label}）`,
-                        triggerElement: event.currentTarget,
-                        renderContent: (props) => (
-                          <DemoJobContent
-                            contentProps={props}
-                            jobLabel={`ジョブ ${job.job_id}（${pres.label}）`}
-                          />
-                        ),
-                      })
+                      openJob(
+                        job.job_id,
+                        Array.from(originMessage.content_md.trim()).slice(0, 64).join(""),
+                        event.currentTarget,
+                      )
                     }
                   >
                     ジョブ詳細
