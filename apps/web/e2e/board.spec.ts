@@ -9,70 +9,151 @@ import { expect, type Page, test } from "@playwright/test";
 
 const now = "2026-12-16T00:00:00.000Z";
 const project = { id: "p", name: "制作", status: "active", sort_order: 1 };
-const member = { id: "alice", name: "アリス", role_title: "設計", icon_preset_id: null, is_archived: 0 };
+const member = {
+  id: "alice",
+  name: "アリス",
+  role_title: "設計",
+  icon_preset_id: null,
+  is_archived: 0,
+};
 const conversation = {
-  id: "c", scope_type: "project_stream", project_id: "p", parent_conversation_id: null,
-  root_message_id: null, title: "設計会議", reply_count: 0, last_server_seq: 1,
-  last_turn_seq: 1, last_message_at: now, is_archived: 0, created_at: now, updated_at: now,
-  project_status: "active", project_is_archived: false,
+  id: "c",
+  scope_type: "project_stream",
+  project_id: "p",
+  parent_conversation_id: null,
+  root_message_id: null,
+  title: "設計会議",
+  reply_count: 0,
+  last_server_seq: 1,
+  last_turn_seq: 1,
+  last_message_at: now,
+  is_archived: 0,
+  created_at: now,
+  updated_at: now,
+  project_status: "active",
+  project_is_archived: false,
 };
 const timing = {
-  estimated_sec: 60, started_at: now, ended_at: now, actual_sec: 0, elapsed_sec: null,
+  estimated_sec: 60,
+  started_at: now,
+  ended_at: now,
+  actual_sec: 0,
+  elapsed_sec: null,
 };
 const card = {
-  card_type: "job", card_key: "j", member_id: member.id, group: "awaiting_action",
-  title: "承認対象", status: "waiting_approval", canonical_status: "waiting_approval",
-  status_label: "承認待ち", conversation_id: "c", message_id: "m", created_at: now, updated_at: now,
+  card_type: "job",
+  card_key: "j",
+  member_id: member.id,
+  group: "awaiting_action",
+  title: "承認対象",
+  status: "waiting_approval",
+  canonical_status: "waiting_approval",
+  status_label: "承認待ち",
+  conversation_id: "c",
+  message_id: "m",
+  created_at: now,
+  updated_at: now,
   baton: { source_type: "user_instruction", hop_count: 0, max_hops: 5 },
-  linked_tasks: [], related_notes: [], error: null, ...timing,
+  linked_tasks: [],
+  related_notes: [],
+  error: null,
+  ...timing,
   accepted_settings: { effective_model: "design-model", effective_effort: "high" },
   execution_session: {
-    id: "session", provider_session_id: "provider-record", has_session: true,
-    session_state_label: "待機中", actual_model: "actual-model",
+    id: "session",
+    provider_session_id: "provider-record",
+    has_session: true,
+    session_state_label: "待機中",
+    actual_model: "actual-model",
   },
 };
 const empty = { cards: [], total_count: 0, omitted_count: 0, has_more: false, next_cursor: null };
 const column = {
-  member_id: member.id, name: member.name, is_history_column: false, is_active_assignment: true,
-  is_archived: false, effective_settings: { model: "model-x" }, action_required_count: 3,
+  member_id: member.id,
+  name: member.name,
+  is_history_column: false,
+  is_active_assignment: true,
+  is_archived: false,
+  effective_settings: { model: "model-x" },
+  action_required_count: 3,
   growth: {
-    rpg_level: 1, rpg_exp: 0, rpg_frame_tier: "bronze", total_active_sec: 0,
-    completed_tasks_count: 0, created_docs_count: 0,
+    rpg_level: 1,
+    rpg_exp: 0,
+    rpg_frame_tier: "bronze",
+    total_active_sec: 0,
+    completed_tasks_count: 0,
+    created_docs_count: 0,
   },
   groups: {
     awaiting_action: { ...empty, cards: [card], total_count: 1 },
-    failed: empty, working: empty, waiting: empty,
+    failed: empty,
+    working: empty,
+    waiting: empty,
     completed: {
-      ...empty, window_days: 7, older_count: 3, omitted_count: 4, total_count: 5,
-      has_more: true, next_cursor: "opaque#1",
-      cards: [{ ...card, group: "completed", card_key: "finished", message_id: "old",
-        status: "completed", status_label: "完了", title: "完了済み" }],
+      ...empty,
+      window_days: 7,
+      older_count: 3,
+      omitted_count: 4,
+      total_count: 5,
+      has_more: true,
+      next_cursor: "opaque#1",
+      cards: [
+        {
+          ...card,
+          group: "completed",
+          card_key: "finished",
+          message_id: "old",
+          status: "completed",
+          status_label: "完了",
+          title: "完了済み",
+        },
+      ],
     },
   },
 };
 const board = {
-  project, generated_at: now, action_required_total: 7, columns: [column],
+  project,
+  generated_at: now,
+  action_required_total: 7,
+  columns: [column],
   commander: { app_user_id: "u", display_name: "清志", commander_level: 1, commander_exp: 0 },
 };
 const detail = {
   job: {
-    ...card, id: "j", job_type: "chat", project_id: "p", target_member_name: member.name,
-    status: "completed", status_label: "完了", timing, cancel_requested: false,
+    ...card,
+    id: "j",
+    job_type: "chat",
+    project_id: "p",
+    target_member_name: member.name,
+    status: "completed",
+    status_label: "完了",
+    timing,
+    cancel_requested: false,
     usage: { input_tokens: 0 },
   },
   conversation,
   execution_session: {
-    ...card.execution_session, session_state_label: "継続可能",
-    committed_turn_count: 0, app_measured_total_sec: 91,
+    ...card.execution_session,
+    session_state_label: "継続可能",
+    committed_turn_count: 0,
+    app_measured_total_sec: 91,
   },
-  arrival_history: [], related_notes: [], related_tasks: [],
-  predecessor_job: { id: "prev", status: "completed" }, successor_jobs: [],
+  arrival_history: [],
+  related_notes: [],
+  related_tasks: [],
+  predecessor_job: { id: "prev", status: "completed" },
+  successor_jobs: [],
 };
 
 const other = {
-  ...column, member_id: "bob", name: "ボブ", action_required_count: 0,
+  ...column,
+  member_id: "bob",
+  name: "ボブ",
+  action_required_count: 0,
   groups: {
-    ...column.groups, awaiting_action: empty, completed: { ...empty, window_days: 7, older_count: 0 },
+    ...column.groups,
+    awaiting_action: empty,
+    completed: { ...empty, window_days: 7, older_count: 0 },
   },
 };
 
@@ -85,11 +166,17 @@ async function mount(page: Page) {
   let pending = "";
   let accepted = "";
   let release: () => void = () => undefined;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
-      value: { writeText: async (text: string) => { document.documentElement.dataset.copied = text; } },
+      value: {
+        writeText: async (text: string) => {
+          document.documentElement.dataset.copied = text;
+        },
+      },
     });
   });
   await page.route("**/api/v1/**", async (route) => {
@@ -97,87 +184,185 @@ async function mount(page: Page) {
     const url = new URL(req.url());
     const path = url.pathname.slice("/api/v1".length);
     const ok = (json: unknown, status = 200) => route.fulfill({ status, json });
-    if (path === "/runner/status") return ok({
-      judged_at: new Date().toISOString(), online_window_sec: 150, runners: [{
-        runner_id: "runner-e2e", host_label: "mock", last_heartbeat_at: new Date().toISOString(),
-        age_sec: 0, status: "online",
-      }],
-    });
-    if (path === "/providers") return ok({ providers: [{
-      id: "prov", provider_key: "claude-code", display_name: "Claude Code",
-      adapter_type: "claude_code_cli", is_enabled: 1,
-    }] });
+    if (path === "/runner/status")
+      return ok({
+        judged_at: new Date().toISOString(),
+        online_window_sec: 150,
+        runners: [
+          {
+            runner_id: "runner-e2e",
+            host_label: "mock",
+            last_heartbeat_at: new Date().toISOString(),
+            age_sec: 0,
+            status: "online",
+          },
+        ],
+      });
+    if (path === "/providers")
+      return ok({
+        providers: [
+          {
+            id: "prov",
+            provider_key: "claude-code",
+            display_name: "Claude Code",
+            adapter_type: "claude_code_cli",
+            is_enabled: 1,
+          },
+        ],
+      });
     if (path === "/projects") return ok({ projects: [project] });
     if (path === "/members") return ok({ members: [member] });
-    if (path === "/projects/p/members") return ok({ assignments: [
-      { id: "a", project_id: "p", member_id: "alice", is_active: 1, member },
-    ] });
+    if (path === "/projects/p/members")
+      return ok({
+        assignments: [{ id: "a", project_id: "p", member_id: "alice", is_active: 1, member }],
+      });
     if (path === "/conversations") return ok({ conversations: [conversation] });
     if (path === "/conversations/c") return ok(conversation);
-    if (path === "/conversations/main") return ok({
-      ...conversation, id: "main", scope_type: "main", project_id: null, project_status: null,
-    });
+    if (path === "/conversations/main")
+      return ok({
+        ...conversation,
+        id: "main",
+        scope_type: "main",
+        project_id: null,
+        project_status: null,
+      });
     if (path === "/conversations/c/messages" && req.method() === "POST") {
       pending = req.postDataJSON().message_id;
       await gate;
       accepted = pending;
-      return ok({ ack: true, message_id: accepted, job_ids: ["saved"], server_seq: 2, turn_seq: 2 }, 201);
+      return ok(
+        { ack: true, message_id: accepted, job_ids: ["saved"], server_seq: 2, turn_seq: 2 },
+        201,
+      );
     }
     if (path === "/conversations/c/sync") {
       const after = Number(url.searchParams.get("after_seq"));
       const msg = {
-        id: "m", conversation_id: "c", project_id: "p", server_seq: 1, turn_seq: 1, sender_type: "user",
-        sender_member_id: null, content_md: "起点本文", delivery_status: "accepted", job_id: null,
-        structured_actions_json: null, created_at: now, updated_at: now,
+        id: "m",
+        conversation_id: "c",
+        project_id: "p",
+        server_seq: 1,
+        turn_seq: 1,
+        sender_type: "user",
+        sender_member_id: null,
+        content_md: "起点本文",
+        delivery_status: "accepted",
+        job_id: null,
+        structured_actions_json: null,
+        created_at: now,
+        updated_at: now,
       };
-      const all = accepted ? [msg, { ...msg, id: accepted, turn_seq: 2, server_seq: 2, content_md: "新しい依頼" }] : [msg];
+      const all = accepted
+        ? [msg, { ...msg, id: accepted, turn_seq: 2, server_seq: 2, content_md: "新しい依頼" }]
+        : [msg];
       return ok({
-        conversation_id: "c", boundary_seq: all.length, applied_last_seq: all.length,
-        has_more: false, reset_required: false,
+        conversation_id: "c",
+        boundary_seq: all.length,
+        applied_last_seq: all.length,
+        has_more: false,
+        reset_required: false,
         messages: all.filter((message) => message.server_seq > after),
-        job_snapshot: [{
-          job_id: "j", message_id: "m", turn_seq: 1, status: "completed", cancel_requested: false,
-          baton_source_type: "user_instruction", baton_source_member_id: null, baton_source_job_id: null,
-          result_message_id: null, error_code: null, error_message: null,
-          started_at: now, ended_at: now, updated_at: now,
-        }],
-        summary: { needs_attention: false, auto_progressing: false }, thread_reply_counts: [],
+        job_snapshot: [
+          {
+            job_id: "j",
+            message_id: "m",
+            turn_seq: 1,
+            status: "completed",
+            cancel_requested: false,
+            baton_source_type: "user_instruction",
+            baton_source_member_id: null,
+            baton_source_job_id: null,
+            result_message_id: null,
+            error_code: null,
+            error_message: null,
+            started_at: now,
+            ended_at: now,
+            updated_at: now,
+          },
+        ],
+        summary: { needs_attention: false, auto_progressing: false },
+        thread_reply_counts: [],
       });
     }
     if (path === "/projects/p/board") {
       reads++;
-      const waiting = accepted ? {
-        ...empty, total_count: 1, cards: [{
-          ...card, title: "新しい依頼", card_key: "saved", status: "queued", status_label: "待機中",
-          group: "waiting", message_id: accepted,
-        }],
-      } : empty;
+      const waiting = accepted
+        ? {
+            ...empty,
+            total_count: 1,
+            cards: [
+              {
+                ...card,
+                title: "新しい依頼",
+                card_key: "saved",
+                status: "queued",
+                status_label: "待機中",
+                group: "waiting",
+                message_id: accepted,
+              },
+            ],
+          }
+        : empty;
       const awaiting = broken ? { ...card, conversation_id: "missing" } : card;
-      const working = running ? {
-        ...empty, total_count: 1, cards: [{
-          ...card, group: "working", title: "進行中", card_key: "active", status: "running",
-          message_id: "run-message", status_label: "実行中", ended_at: null, actual_sec: null,
-          elapsed_sec: 45,
-        }],
-      } : empty;
+      const working = running
+        ? {
+            ...empty,
+            total_count: 1,
+            cards: [
+              {
+                ...card,
+                group: "working",
+                title: "進行中",
+                card_key: "active",
+                status: "running",
+                message_id: "run-message",
+                status_label: "実行中",
+                ended_at: null,
+                actual_sec: null,
+                elapsed_sec: 45,
+              },
+            ],
+          }
+        : empty;
       return ok({
-        ...board, columns: [{
-          ...column,
-          groups: {
-            ...column.groups, waiting, working, awaiting_action: { ...column.groups.awaiting_action, cards: [awaiting] },
+        ...board,
+        columns: [
+          {
+            ...column,
+            groups: {
+              ...column.groups,
+              waiting,
+              working,
+              awaiting_action: { ...column.groups.awaiting_action, cards: [awaiting] },
+            },
           },
-        }, other],
+          other,
+        ],
       });
     }
     if (path === "/projects/p/board/cards") {
       const extra = { ...card, group: "completed", status: "completed", status_label: "完了" };
-      if (url.searchParams.get("cursor") === "opaque#1") return ok({
-        member_id: "alice", group: "completed", has_more: false, next_cursor: null,
-        cards: [{ ...extra, card_key: "extra", title: "続きの一件" }],
-      });
+      if (url.searchParams.get("cursor") === "opaque#1")
+        return ok({
+          member_id: "alice",
+          group: "completed",
+          has_more: false,
+          next_cursor: null,
+          cards: [{ ...extra, card_key: "extra", title: "続きの一件" }],
+        });
       return ok({
-        member_id: "alice", group: "completed", has_more: false, next_cursor: null,
-        cards: [{ ...extra, card_key: "old-history", updated_at: "2026-11-01T00:00:00Z", title: "過去の記録" }],
+        member_id: "alice",
+        group: "completed",
+        has_more: false,
+        next_cursor: null,
+        cards: [
+          {
+            ...extra,
+            card_key: "old-history",
+            updated_at: "2026-11-01T00:00:00Z",
+            title: "過去の記録",
+          },
+        ],
       });
     }
     if (path === "/jobs/active/cancel" && req.method() === "POST") {
@@ -185,13 +370,19 @@ async function mount(page: Page) {
       requested = true;
       return ok({ status: "running", cancel_requested: true });
     }
-    if (path === "/jobs/active") return ok({
-      ...detail, job: {
-        ...detail.job, id: "active", status: "running", status_label: "実行中",
-        cancel_requested: requested, message_id: "run-message",
-        timing: { ...timing, ended_at: null, actual_sec: null, elapsed_sec: 45 },
-      },
-    });
+    if (path === "/jobs/active")
+      return ok({
+        ...detail,
+        job: {
+          ...detail.job,
+          id: "active",
+          status: "running",
+          status_label: "実行中",
+          cancel_requested: requested,
+          message_id: "run-message",
+          timing: { ...timing, ended_at: null, actual_sec: null, elapsed_sec: 45 },
+        },
+      });
     if (path === "/jobs/j" || path === "/jobs/prev") {
       const previous = path.endsWith("/prev");
       return ok({
@@ -200,7 +391,11 @@ async function mount(page: Page) {
         predecessor_job: previous ? null : detail.predecessor_job,
         successor_jobs: previous ? [{ id: "j", status: "completed" }] : [],
         arrival_history: Array.from({ length: 40 }, (_, i) => ({
-          id: `record-${i}`, status: "completed", server_seq: i + 1, turn_seq: 1, created_at: now,
+          id: `record-${i}`,
+          status: "completed",
+          server_seq: i + 1,
+          turn_seq: 1,
+          created_at: now,
         })),
       });
     }
@@ -211,13 +406,23 @@ async function mount(page: Page) {
   await page.getByTestId("project-tab-board").click();
   await expect(page.getByTestId("board-card-j")).toBeVisible();
   return {
-    reads: () => reads, pending: () => pending, release,
-    breakOrigin: () => { broken = true; },
-    start: () => { running = true; }, posts: () => posts,
+    reads: () => reads,
+    pending: () => pending,
+    release,
+    breakOrigin: () => {
+      broken = true;
+    },
+    start: () => {
+      running = true;
+    },
+    posts: () => posts,
   };
 }
 
-for (const vp of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+for (const vp of [
+  { width: 1280, height: 800 },
+  { width: 390, height: 844 },
+]) {
   test.describe(`T-24 ${vp.width}`, () => {
     test.use({ viewport: vp });
 
@@ -271,13 +476,29 @@ for (const vp of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
     test("P-02/C-04 scope, elapsed, zero vs omission, copy, forms and links", async ({ page }) => {
       await mount(page);
       const origin = page.getByTestId("board-card-j");
-      for (const value of ["清志の指示", "設計会議", "provider-record", "見積", "開始", "終了", "実績（経過）"]) {
+      for (const value of [
+        "清志の指示",
+        "設計会議",
+        "provider-record",
+        "見積",
+        "開始",
+        "終了",
+        "実績（経過）",
+      ]) {
         await expect(origin).toContainText(value);
       }
       await origin.getByRole("button", { name: "ジョブ詳細" }).click();
       const panel = page.getByTestId("s13-job-j");
-      for (const value of ["design-model", "actual-model", "継続可能", "アプリ計測", "入力 0 トークン",
-        "会話名：設計会議", "実績（経過）", "清志の指示"]) {
+      for (const value of [
+        "design-model",
+        "actual-model",
+        "継続可能",
+        "アプリ計測",
+        "入力 0 トークン",
+        "会話名：設計会議",
+        "実績（経過）",
+        "清志の指示",
+      ]) {
         await expect(panel).toContainText(value);
       }
       await expect(panel).not.toContainText("出力 0 トークン");
@@ -331,7 +552,9 @@ for (const vp of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
       await expect(page.getByTestId("s13-job-j")).toContainText("継続可能");
     });
 
-    test("A5 unresolved thread: retry same target then return without losing board", async ({ page }) => {
+    test("A5 unresolved thread: retry same target then return without losing board", async ({
+      page,
+    }) => {
       const mock = await mount(page);
       mock.breakOrigin();
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));

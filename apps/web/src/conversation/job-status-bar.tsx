@@ -1,11 +1,11 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { useOpenJobDetail } from "../board";
 import { ActualDuration, OngoingElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { type ProjectSummary, useOutboxEngine } from "../frame";
 import type { ConfirmedMessage, ConversationDisplayRow } from "../lib/outbox";
-import { useOpenJobDetail } from "../board";
 import { cancelJobApi, confirmHandoffJobApi, isExplicitJobRefusal, rejectJobApi } from "./api";
 import {
   evaluateReplyBodySyncState,

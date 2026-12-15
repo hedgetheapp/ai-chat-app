@@ -1,22 +1,37 @@
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 import {
-  ActualDuration, EstimatedDuration, FullDateTime, OngoingElapsed, StandardDateTime,
+  ActualDuration,
+  EstimatedDuration,
+  FullDateTime,
+  OngoingElapsed,
+  StandardDateTime,
 } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { getJobStatusPresentation } from "../conversation/labels";
 import { useWindows } from "../windows";
 import { DemoNoteContent } from "../windows/demo-content";
-import { cancel, elapsed, isMoving, operationFor, subscribeOperation, verifyOperation } from "./store";
+import {
+  cancel,
+  elapsed,
+  isMoving,
+  operationFor,
+  subscribeOperation,
+  verifyOperation,
+} from "./store";
 import type { Baton, Card, Job, Timing } from "./types";
 
 export function FetchFailure({ received, retry }: { received: number; retry: () => void }) {
   return (
     <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
       {!navigator.onLine ? "オフライン。前回取得した情報を表示中" : "最新の状態を取得できません"}
-      <span>最終取得 <StandardDateTime value={received} /></span>
-      <Button variant="outline" size="sm" onClick={retry}>再取得</Button>
+      <span>
+        最終取得 <StandardDateTime value={received} />
+      </span>
+      <Button variant="outline" size="sm" onClick={retry}>
+        再取得
+      </Button>
     </div>
   );
 }
@@ -35,23 +50,35 @@ export function Status({ item }: { item: Card | Job }) {
     return (
       <StateBadge
         label={item.status === "deferred" ? "延期" : item.status_label}
-        state={item.status === "in_progress" ? "working"
-          : item.status === "done" || item.status === "cancelled" ? "complete" : "idle"}
+        state={
+          item.status === "in_progress"
+            ? "working"
+            : item.status === "done" || item.status === "cancelled"
+              ? "complete"
+              : "idle"
+        }
       />
     );
   }
   const pres = getJobStatusPresentation(item.status);
-  const internal = item.status === "waiting_approval" ? "承認待ち"
-    : item.status === "manual_review" ? "要確認停止"
-    : item.status === "unresumable" ? "再開不能"
-    : item.status === "handoff" ? "AI 間連携中" : null;
-  const help = item.status === "manual_review"
-    ? "会話で外部の結果を確認し、破棄または再実行を判断してください。"
-    : item.status === "unresumable"
-      ? "会話で同一実行セッションへの追加指示、または新規セッションでの再実行を確認してください。"
-      : item.status === "failed"
-        ? "会話と公開された理由を確認し、原因を解消してから再実行してください。"
-        : null;
+  const internal =
+    item.status === "waiting_approval"
+      ? "承認待ち"
+      : item.status === "manual_review"
+        ? "要確認停止"
+        : item.status === "unresumable"
+          ? "再開不能"
+          : item.status === "handoff"
+            ? "AI 間連携中"
+            : null;
+  const help =
+    item.status === "manual_review"
+      ? "会話で外部の結果を確認し、破棄または再実行を判断してください。"
+      : item.status === "unresumable"
+        ? "会話で同一実行セッションへの追加指示、または新規セッションでの再実行を確認してください。"
+        : item.status === "failed"
+          ? "会話と公開された理由を確認し、原因を解消してから再実行してください。"
+          : null;
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
@@ -72,9 +99,18 @@ export function actionLabel(status: string, origin: string | null) {
 
 export function CancelControl({ project, item }: { project: string | null; item: Job | Card }) {
   const id = "card_key" in item ? item.card_key : item.id;
-  const operation = useSyncExternalStore(subscribeOperation, () => operationFor(id), () => undefined);
+  const operation = useSyncExternalStore(
+    subscribeOperation,
+    () => operationFor(id),
+    () => undefined,
+  );
   if (!isMoving(item.status)) return null;
-  if (operation?.state === "sending") return <Button size="sm" disabled>送信中…</Button>;
+  if (operation?.state === "sending")
+    return (
+      <Button size="sm" disabled>
+        送信中…
+      </Button>
+    );
   if (operation?.state === "requested" || ("cancel_requested" in item && item.cancel_requested)) {
     return <p role="status">停止を要求しました</p>;
   }
@@ -84,18 +120,16 @@ export function CancelControl({ project, item }: { project: string | null; item:
         {operation.state === "unknown"
           ? "応答が不明です。状態を再確認してください。"
           : `現在の状態：${getJobStatusPresentation(operation.status).label}。最新の状態を確認中`}
-        <Button variant="outline" size="sm" onClick={() => void verifyOperation(project, id)}>状態を再確認</Button>
+        <Button variant="outline" size="sm" onClick={() => void verifyOperation(project, id)}>
+          状態を再確認
+        </Button>
       </div>
     );
   }
   return (
     <>
       {operation?.state === "refused" && <p role="alert">操作は受け付けられませんでした</p>}
-      <Button
-        variant="outline"
-        size="sm"
-        onClick={() => void cancel(project, id, item.status)}
-      >
+      <Button variant="outline" size="sm" onClick={() => void cancel(project, id, item.status)}>
         {item.status === "queued" ? "取消" : "停止"}
       </Button>
     </>
@@ -112,7 +146,14 @@ function Clock({ base, received, ticking }: { base: number; received: number; ti
   return <OngoingElapsed seconds={elapsed(base, received, now, !ticking)} />;
 }
 
-export function Times({ timing, running, received, held, measured, detail = false }: {
+export function Times({
+  timing,
+  running,
+  received,
+  held,
+  measured,
+  detail = false,
+}: {
   timing: Timing;
   running: boolean;
   received: number;
@@ -121,42 +162,83 @@ export function Times({ timing, running, received, held, measured, detail = fals
   detail?: boolean;
 }) {
   const { estimated_sec, started_at, ended_at, actual_sec, elapsed_sec } = timing;
-  if (estimated_sec == null && started_at == null && ended_at == null &&
-      actual_sec == null && measured == null && (!running || elapsed_sec == null)) return null;
+  if (
+    estimated_sec == null &&
+    started_at == null &&
+    ended_at == null &&
+    actual_sec == null &&
+    measured == null &&
+    (!running || elapsed_sec == null)
+  )
+    return null;
   const content = (
     <div className="space-y-1">
-      {estimated_sec !== null && <p>見積 <EstimatedDuration seconds={estimated_sec} /></p>}
-      {started_at && <p>開始 <FullDateTime value={started_at} /></p>}
-      {ended_at && <p>終了 <FullDateTime value={ended_at} /></p>}
-      {running && elapsed_sec !== null && (
-        <p>経過 <Clock
-          base={elapsed_sec}
-          received={received}
-          ticking={!held && !!started_at && !ended_at}
-        /></p>
+      {estimated_sec !== null && (
+        <p>
+          見積 <EstimatedDuration seconds={estimated_sec} />
+        </p>
       )}
-      {actual_sec !== null && <p>実績（経過） <ActualDuration seconds={actual_sec} /></p>}
-      {measured != null && <p>アプリ計測 <ActualDuration seconds={measured} /></p>}
+      {started_at && (
+        <p>
+          開始 <FullDateTime value={started_at} />
+        </p>
+      )}
+      {ended_at && (
+        <p>
+          終了 <FullDateTime value={ended_at} />
+        </p>
+      )}
+      {running && elapsed_sec !== null && (
+        <p>
+          経過{" "}
+          <Clock
+            base={elapsed_sec}
+            received={received}
+            ticking={!held && !!started_at && !ended_at}
+          />
+        </p>
+      )}
+      {actual_sec !== null && (
+        <p>
+          実績（経過） <ActualDuration seconds={actual_sec} />
+        </p>
+      )}
+      {measured != null && (
+        <p>
+          アプリ計測 <ActualDuration seconds={measured} />
+        </p>
+      )}
     </div>
   );
   return detail ? <Section title="時間">{content}</Section> : content;
 }
 
-export function BatonView({ baton, name, onOpen }: {
+export function BatonView({
+  baton,
+  name,
+  onOpen,
+}: {
   baton: Baton;
   name: string | undefined;
   onOpen: (id: string, el: HTMLElement) => void;
 }) {
   if (!baton) return null;
-  const source = baton.source_type === "user_instruction" ? "清志の指示"
-    : baton.source_type === "user_approval" ? "清志の承認"
-    : baton.source_type === "routine" ? "ルーチン" : name;
+  const source =
+    baton.source_type === "user_instruction"
+      ? "清志の指示"
+      : baton.source_type === "user_approval"
+        ? "清志の承認"
+        : baton.source_type === "routine"
+          ? "ルーチン"
+          : name;
   const previous = baton.source_job_id;
   return (
     <div className="flex flex-wrap items-center gap-1">
       {source && <span>バトン：{source}</span>}
       {baton.hop_count != null && baton.max_hops != null && (
-        <span>ホップ {baton.hop_count} / {baton.max_hops}</span>
+        <span>
+          ホップ {baton.hop_count} / {baton.max_hops}
+        </span>
       )}
       {previous && (
         <Button variant="ghost" size="sm" onClick={(e) => onOpen(previous, e.currentTarget)}>
@@ -167,14 +249,24 @@ export function BatonView({ baton, name, onOpen }: {
   );
 }
 
-export function Settings({ item }: { item: Card | {
-  accepted_settings: Job["accepted_settings"];
-  execution_session: Pick<NonNullable<Card["execution_session"]>,
-    "actual_model" | "actual_effort" | "observed_model"> | null;
-} }) {
+export function Settings({
+  item,
+}: {
+  item:
+    | Card
+    | {
+        accepted_settings: Job["accepted_settings"];
+        execution_session: Pick<
+          NonNullable<Card["execution_session"]>,
+          "actual_model" | "actual_effort" | "observed_model"
+        > | null;
+      };
+}) {
   const accepted = item.accepted_settings;
   const session = item.execution_session;
-  const requested = [accepted?.effective_model, accepted?.effective_effort].filter(Boolean).join(" / ");
+  const requested = [accepted?.effective_model, accepted?.effective_effort]
+    .filter(Boolean)
+    .join(" / ");
   const actual = [session?.actual_model, session?.actual_effort].filter(Boolean).join(" / ");
   return (
     <>
@@ -185,7 +277,10 @@ export function Settings({ item }: { item: Card | {
   );
 }
 
-export function Records({ tasks, notes }: {
+export function Records({
+  tasks,
+  notes,
+}: {
   tasks: Card["linked_tasks"];
   notes: Card["related_notes"];
 }) {
@@ -195,7 +290,9 @@ export function Records({ tasks, notes }: {
       {!!tasks.length && (
         <Section title="関連タスク">
           {tasks.map((task) => (
-            <Link key={task.id} to="/tasks" className="block underline">{task.title}</Link>
+            <Link key={task.id} to="/tasks" className="block underline">
+              {task.title}
+            </Link>
           ))}
         </Section>
       )}
@@ -206,11 +303,14 @@ export function Records({ tasks, notes }: {
               key={note.id}
               type="button"
               className="block text-left underline"
-              onClick={(event) => open({
-                target: { kind: "note", id: note.id }, title: note.title,
-                triggerElement: event.currentTarget,
-                renderContent: (props) => <DemoNoteContent contentProps={props} />,
-              })}
+              onClick={(event) =>
+                open({
+                  target: { kind: "note", id: note.id },
+                  title: note.title,
+                  triggerElement: event.currentTarget,
+                  renderContent: (props) => <DemoNoteContent contentProps={props} />,
+                })
+              }
             >
               {note.title}
             </button>

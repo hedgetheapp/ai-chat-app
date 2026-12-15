@@ -1,4 +1,4 @@
-import { cancelJobApi, ConversationApiError, fetchConversations } from "../conversation/api";
+import { ConversationApiError, cancelJobApi, fetchConversations } from "../conversation/api";
 import { type Card, type Group, groups, parseBoard, parseDetail, parsePage } from "./types";
 
 export const cancelJob = cancelJobApi;
@@ -61,9 +61,11 @@ export async function fetchBoardCards(
 export async function fetchJobDetail(jobId: string, signal: AbortSignal) {
   const data = await get(`jobs/${encodeURIComponent(jobId)}`, signal, parseDetail);
   if (data.job.id !== jobId) invalid();
-  if (data.conversation && (
-    data.conversation.id !== data.job.conversation_id ||
-    data.conversation.project_id !== data.job.project_id
-  )) invalid();
+  if (
+    data.conversation &&
+    (data.conversation.id !== data.job.conversation_id ||
+      data.conversation.project_id !== data.job.project_id)
+  )
+    invalid();
   return data;
 }

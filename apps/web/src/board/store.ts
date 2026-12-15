@@ -2,14 +2,7 @@ import { fetchMembers, fetchProjectMembers, isExplicitJobRefusal } from "../conv
 import type { ConversationDetail, ConversationMember } from "../conversation/types";
 import type { OutboxEntry } from "../lib/outbox/types";
 import { cancelJob, fetchBoard, fetchBoardCards, fetchJobDetail, listConversations } from "./api";
-import {
-  type Board,
-  type Card,
-  type Column,
-  type Group,
-  groups,
-  type Page,
-} from "./types";
+import { type Board, type Card, type Column, type Group, groups, type Page } from "./types";
 
 export const POLL_MS = 5_000;
 export const isMoving = (status: string) =>
@@ -26,9 +19,11 @@ export function shouldPoll(board: Board, visible: boolean) {
   const blockers = jobs.filter((job) => job.group === "awaiting_action");
   return jobs.some((job) =>
     job.status === "queued"
-      ? !blockers.some((other) =>
-          other.conversation_id && other.conversation_id === job.conversation_id &&
-          Date.parse(other.created_at) < Date.parse(job.created_at),
+      ? !blockers.some(
+          (other) =>
+            other.conversation_id &&
+            other.conversation_id === job.conversation_id &&
+            Date.parse(other.created_at) < Date.parse(job.created_at),
         )
       : isMoving(job.status),
   );
@@ -39,8 +34,10 @@ export function elapsed(base: number, received: number, now: number, held: boole
 }
 
 export function omitted(col: Column, key: Group) {
-  return Math.max(0, col.groups[key].omitted_count -
-    (key === "completed" ? col.groups.completed.older_count : 0));
+  return Math.max(
+    0,
+    col.groups[key].omitted_count - (key === "completed" ? col.groups.completed.older_count : 0),
+  );
 }
 
 export function cutoff(board: Board, member: string) {
@@ -64,9 +61,12 @@ function pageKey(member: string, group: Group) {
 export function appendPage(board: Board, page: Page): Board {
   const { group, member_id: member } = page;
   const seen = new Set(cardsOf(board).map((card) => card.card_key));
-  const extra = distinct(page.cards.filter((card) =>
-    group !== "completed" || Date.parse(card.updated_at) >= cutoff(board, member),
-  ), seen);
+  const extra = distinct(
+    page.cards.filter(
+      (card) => group !== "completed" || Date.parse(card.updated_at) >= cutoff(board, member),
+    ),
+    seen,
+  );
   return {
     ...board,
     columns: board.columns.map((column) => {
@@ -103,11 +103,12 @@ export function pending(
   member: string,
   seen: ReadonlySet<string>,
 ) {
-  return entries.filter((entry) =>
-    (entry.state === "queued" || entry.state === "sending" || entry.state === "paused_auth") &&
-    conversations.get(entry.conversation_id)?.project_id === projectId &&
-    entry.request.recipients[0]?.member_id === member &&
-    !seen.has(entry.message_id),
+  return entries.filter(
+    (entry) =>
+      (entry.state === "queued" || entry.state === "sending" || entry.state === "paused_auth") &&
+      conversations.get(entry.conversation_id)?.project_id === projectId &&
+      entry.request.recipients[0]?.member_id === member &&
+      !seen.has(entry.message_id),
   );
 }
 
@@ -116,9 +117,10 @@ export function mergeWaiting(cards: Card[], entries: OutboxEntry[]) {
   const result: (Card | OutboxEntry)[] = [...cards];
   for (const entry of entries) {
     const index = result.findIndex((item) => {
-      const [time, key] = "card_key" in item
-        ? [Date.parse(item.created_at), item.card_key] as const
-        : [item.enqueued_at, item.message_id] as const;
+      const [time, key] =
+        "card_key" in item
+          ? ([Date.parse(item.created_at), item.card_key] as const)
+          : ([item.enqueued_at, item.message_id] as const);
       return time > entry.enqueued_at || (time === entry.enqueued_at && key > entry.message_id);
     });
     result.splice(index < 0 ? result.length : index, 0, entry);
@@ -144,12 +146,16 @@ const observers = new Set<Refresh>();
 
 export function subscribeOperation(listener: Listener) {
   listeners.add(listener);
-  return () => { listeners.delete(listener); };
+  return () => {
+    listeners.delete(listener);
+  };
 }
 
 export function observeResults(refresh: Refresh) {
   observers.add(refresh);
-  return () => { observers.delete(refresh); };
+  return () => {
+    observers.delete(refresh);
+  };
 }
 
 export function recheck(project: string | null, id: string) {
@@ -243,8 +249,15 @@ export class BoardStore {
   readonly project: string;
   readonly position: Position;
   private state: BoardState = {
-    data: null, received: 0, error: false, loading: false, pages: new Map(),
-    conversations: new Map(), members: new Map(), assignments: [], missingDirectory: false,
+    data: null,
+    received: 0,
+    error: false,
+    loading: false,
+    pages: new Map(),
+    conversations: new Map(),
+    members: new Map(),
+    assignments: [],
+    missingDirectory: false,
   };
   private readonly subscribers = new Set<Listener>();
   private generation = new AbortController();
@@ -256,7 +269,11 @@ export class BoardStore {
   constructor(projectId: string) {
     this.project = projectId;
     this.position = positions.get(projectId) ?? {
-      id: null, index: 0, left: 0, tops: new Map(), seen: new Set(),
+      id: null,
+      index: 0,
+      left: 0,
+      tops: new Map(),
+      seen: new Set(),
     };
     positions.set(projectId, this.position);
   }
@@ -264,7 +281,9 @@ export class BoardStore {
   snapshot = () => this.state;
   subscribe = (listener: Listener) => {
     this.subscribers.add(listener);
-    return () => { this.subscribers.delete(listener); };
+    return () => {
+      this.subscribers.delete(listener);
+    };
   };
   private update(patch: Partial<BoardState>) {
     this.state = { ...this.state, ...patch };
@@ -320,9 +339,10 @@ export class BoardStore {
       for (const member of members.value) people.set(member.id, member);
     }
     this.update({
-      conversations: convs.status === "fulfilled"
-        ? new Map(convs.value.filter((c) => c.project_id === this.project).map((c) => [c.id, c]))
-        : new Map(),
+      conversations:
+        convs.status === "fulfilled"
+          ? new Map(convs.value.filter((c) => c.project_id === this.project).map((c) => [c.id, c]))
+          : new Map(),
       members: people,
       assignments: assigned,
       missingDirectory: [convs, members, assignments].some((v) => v.status === "rejected"),
@@ -391,7 +411,8 @@ export class BoardStore {
   async more(member: string, group: Group) {
     const key = pageKey(member, group);
     const col = this.state.data?.columns.find((c) => c.member_id === member);
-    if (!col || this.state.loading || !omitted(col, group) || this.state.pages.get(key) === "busy") return;
+    if (!col || this.state.loading || !omitted(col, group) || this.state.pages.get(key) === "busy")
+      return;
     const { signal } = this.generation;
     clearTimeout(this.timer);
     this.update({ pages: new Map(this.state.pages).set(key, "busy") });

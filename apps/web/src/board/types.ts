@@ -46,8 +46,7 @@ const date = (raw: unknown) => {
 const tier = (raw: unknown): RpgFrameTier =>
   raw === "bronze" || raw === "silver" || raw === "gold" || raw === "epic" ? raw : invalid();
 const group = (raw: unknown) => groups.find((key) => key === raw) ?? invalid();
-const kind = (raw: unknown): "job" | "task" =>
-  raw === "job" || raw === "task" ? raw : invalid();
+const kind = (raw: unknown): "job" | "task" => (raw === "job" || raw === "task" ? raw : invalid());
 
 const text = nullable(string);
 const seconds = nullable(count);
@@ -58,13 +57,15 @@ const timing = {
   actual_sec: seconds,
   elapsed_sec: seconds,
 };
-const baton = nullable(shape({
-  source_type: id,
-  source_member_id: text,
-  source_job_id: text,
-  hop_count: seconds,
-  max_hops: seconds,
-}));
+const baton = nullable(
+  shape({
+    source_type: id,
+    source_member_id: text,
+    source_job_id: text,
+    hop_count: seconds,
+    max_hops: seconds,
+  }),
+);
 const reason = nullable(shape({ code: text, message: text }));
 const task = shape({ id, title: string, status: id });
 const note = shape({ id, title: string, doc_status: text });
@@ -144,12 +145,14 @@ export const parseBoard = shape({
   project: shape({ id, name: string, status: id }),
   generated_at: date,
   action_required_total: count,
-  commander: nullable(shape({
-    app_user_id: id,
-    display_name: string,
-    commander_level: seconds,
-    commander_exp: seconds,
-  })),
+  commander: nullable(
+    shape({
+      app_user_id: id,
+      display_name: string,
+      commander_level: seconds,
+      commander_exp: seconds,
+    }),
+  ),
   columns: list(column),
 });
 export type Board = ReturnType<typeof parseBoard>;
@@ -157,12 +160,14 @@ export type Board = ReturnType<typeof parseBoard>;
 export const parsePage = shape({ member_id: id, group, ...page });
 export type Page = ReturnType<typeof parsePage>;
 
-const usage = nullable(shape({
-  input_tokens: seconds,
-  output_tokens: seconds,
-  thinking_tokens: seconds,
-  total_tokens: seconds,
-}));
+const usage = nullable(
+  shape({
+    input_tokens: seconds,
+    output_tokens: seconds,
+    thinking_tokens: seconds,
+    total_tokens: seconds,
+  }),
+);
 const related = shape({ id, status: id });
 export const parseDetail = shape({
   job: shape({
@@ -179,33 +184,39 @@ export const parseDetail = shape({
     usage,
     result_message_id: text,
   }),
-  conversation: nullable(shape({
-    id,
-    scope_type: id,
-    project_id: text,
-    parent_conversation_id: text,
-    root_message_id: text,
-    title: string,
-  })),
-  execution_session: nullable(shape({
-    id: text,
-    ...reported,
-    session_state: text,
-    committed_turn_count: seconds,
-    provider_reported_turns: seconds,
-    app_measured_total_sec: seconds,
-    usage,
-  })),
+  conversation: nullable(
+    shape({
+      id,
+      scope_type: id,
+      project_id: text,
+      parent_conversation_id: text,
+      root_message_id: text,
+      title: string,
+    }),
+  ),
+  execution_session: nullable(
+    shape({
+      id: text,
+      ...reported,
+      session_state: text,
+      committed_turn_count: seconds,
+      provider_reported_turns: seconds,
+      app_measured_total_sec: seconds,
+      usage,
+    }),
+  ),
   related_tasks: list(task),
   related_notes: list(note),
-  arrival_history: list(shape({
-    id,
-    server_seq: count,
-    turn_seq: seconds,
-    status: id,
-    error_code: text,
-    created_at: date,
-  })),
+  arrival_history: list(
+    shape({
+      id,
+      server_seq: count,
+      turn_seq: seconds,
+      status: id,
+      error_code: text,
+      created_at: date,
+    }),
+  ),
   predecessor_job: nullable(related),
   successor_jobs: list(related),
 });

@@ -5,7 +5,14 @@ import { fetchBoardCards } from "./api";
 import { type BoardState, cutoff, distinct, rememberServer } from "./store";
 import type { Board, Card } from "./types";
 
-export function BoardHistory({ board, state, initial, back, render, remember }: {
+export function BoardHistory({
+  board,
+  state,
+  initial,
+  back,
+  render,
+  remember,
+}: {
   board: Board;
   state: BoardState;
   initial: string;
@@ -26,7 +33,9 @@ export function BoardHistory({ board, state, initial, back, render, remember }: 
     <section className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-semibold">完了履歴（直近7日より前）</h3>
-        <Button size="sm" variant="outline" onClick={back}>ボードに戻る</Button>
+        <Button size="sm" variant="outline" onClick={back}>
+          ボードに戻る
+        </Button>
       </div>
       <div className="flex flex-wrap gap-2">
         {choices.map(([id, name]) => (
@@ -37,7 +46,11 @@ export function BoardHistory({ board, state, initial, back, render, remember }: 
             aria-pressed={member === id}
             onClick={() => setSelected(id)}
           >
-            <MemberIcon name={name} size="sm" iconPresetId={state.members.get(id)?.icon_preset_id ?? null} />
+            <MemberIcon
+              name={name}
+              size="sm"
+              iconPresetId={state.members.get(id)?.icon_preset_id ?? null}
+            />
             {name}
           </Button>
         ))}
@@ -51,12 +64,20 @@ export function BoardHistory({ board, state, initial, back, render, remember }: 
           render={render}
           remember={remember}
         />
-      ) : <p>表示できるメンバー列はありません</p>}
+      ) : (
+        <p>表示できるメンバー列はありません</p>
+      )}
     </section>
   );
 }
 
-function HistoryPages({ project, member, boundary, render, remember }: {
+function HistoryPages({
+  project,
+  member,
+  boundary,
+  render,
+  remember,
+}: {
   project: string;
   member: string;
   boundary: number;
@@ -72,7 +93,9 @@ function HistoryPages({ project, member, boundary, render, remember }: {
   const used = useRef(new Set<string>());
   // 更新中に7日境界が動いた分も落とさないよう、読み飛ばしたページも保持して再抽出。
   const edge = useRef(boundary);
-  useEffect(() => { edge.current = boundary; }, [boundary]);
+  useEffect(() => {
+    edge.current = boundary;
+  }, [boundary]);
 
   const next = useCallback(async () => {
     if (request.current) return;
@@ -93,7 +116,8 @@ function HistoryPages({ project, member, boundary, render, remember }: {
         rememberServer(remember, page.cards);
         setCards((prev) => distinct([...prev, ...page.cards]));
         setMore(page.has_more);
-        if (!page.has_more || page.cards.some((c) => Date.parse(c.updated_at) < edge.current)) break;
+        if (!page.has_more || page.cards.some((c) => Date.parse(c.updated_at) < edge.current))
+          break;
       }
     } catch {
       if (!signal.aborted) setFailed(true);
@@ -121,7 +145,9 @@ function HistoryPages({ project, member, boundary, render, remember }: {
       {failed && <p role="alert">続きを取得できませんでした</p>}
       {!busy && !failed && !older.length && <p>完了履歴はありません</p>}
       {!busy && (more || failed) && (
-        <Button size="sm" onClick={() => void next()}>{failed ? "再取得" : "続きを取得"}</Button>
+        <Button size="sm" onClick={() => void next()}>
+          {failed ? "再取得" : "続きを取得"}
+        </Button>
       )}
     </div>
   );

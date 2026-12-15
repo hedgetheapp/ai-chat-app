@@ -1,5 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useState } from "react";
+import { useOpenJobDetail } from "../board";
 import { Markdown } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
 import { ContextualDateTime, FullDateTime } from "../components/time";
@@ -8,7 +9,6 @@ import { StateBadge } from "../components/ui/state-badge";
 import type { ProjectSummary } from "../frame";
 import type { ConversationDisplayRow } from "../lib/outbox";
 import { cn } from "../lib/utils";
-import { useOpenJobDetail } from "../board";
 import { JobStatusBar } from "./job-status-bar";
 import {
   getJobStatusPresentation,
@@ -188,9 +188,7 @@ export function MessageRow({
           <Button
             variant="ghost"
             size="sm"
-            onClick={(event) =>
-              openJob(payload.job_id, "", event.currentTarget)
-            }
+            onClick={(event) => openJob(payload.job_id, "", event.currentTarget)}
           >
             ジョブ詳細
           </Button>

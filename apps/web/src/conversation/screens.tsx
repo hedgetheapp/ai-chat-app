@@ -9,7 +9,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { badge, BoardStore, BoardView, useBoardLanding } from "../board";
+import { BoardStore, BoardView, badge, useBoardLanding } from "../board";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useProjects } from "../frame";
@@ -543,9 +543,13 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
                 {tab.label}
                 {tab.id === "board" && total !== undefined && (
                   <span
-                    data-testid="board-total" aria-label={`要対応 ${total} 件`}
+                    data-testid="board-total"
                     className="ml-2 rounded-full border px-2 text-xs tabular-nums"
-                  >{total}</span>
+                  >
+                    <span className="sr-only">要対応 </span>
+                    {total}
+                    <span className="sr-only"> 件</span>
+                  </span>
                 )}
               </button>
             );
@@ -661,26 +665,20 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 
         {/* ボードペイン（左右ペインまたはボードタブ時） */}
         <div
-            hidden={!showBoard}
-            data-testid="s9-board-pane"
-            onPointerDownCapture={() =>
-              conversationSessionStore.recordPaneInteraction(projectId, "board")
-            }
-            onClickCapture={() =>
-              conversationSessionStore.recordPaneInteraction(projectId, "board")
-            }
-            onKeyDownCapture={() =>
-              conversationSessionStore.recordPaneInteraction(projectId, "board")
-            }
-            onWheelCapture={() =>
-              conversationSessionStore.recordPaneInteraction(projectId, "board")
-            }
-            style={
-              isPanesLayout ? { flex: "1 1 0%", minWidth: `${PANE_BOARD_MIN_PX}px` } : undefined
-            }
-            className={cn("min-h-0 flex-1", !isPanesLayout && "w-full")}
-          >
-            <BoardView store={board} visible={showBoard} />
+          hidden={!showBoard}
+          data-testid="s9-board-pane"
+          onPointerDownCapture={() =>
+            conversationSessionStore.recordPaneInteraction(projectId, "board")
+          }
+          onClickCapture={() => conversationSessionStore.recordPaneInteraction(projectId, "board")}
+          onKeyDownCapture={() =>
+            conversationSessionStore.recordPaneInteraction(projectId, "board")
+          }
+          onWheelCapture={() => conversationSessionStore.recordPaneInteraction(projectId, "board")}
+          style={isPanesLayout ? { flex: "1 1 0%", minWidth: `${PANE_BOARD_MIN_PX}px` } : undefined}
+          className={cn("min-h-0 flex-1", !isPanesLayout && "w-full")}
+        >
+          <BoardView store={board} visible={showBoard} />
         </div>
 
         {/* S11 スレッド返信一覧 */}

@@ -7,7 +7,15 @@ import type { WindowContentProps, WindowInstance, WindowKey } from "../windows/t
 import { fetchJobDetail } from "./api";
 import { useGoToConversation } from "./landing";
 import {
-  actionLabel, BatonView, CancelControl, FetchFailure, Records, Section, Settings, Status, Times,
+  actionLabel,
+  BatonView,
+  CancelControl,
+  FetchFailure,
+  Records,
+  Section,
+  Settings,
+  Status,
+  Times,
 } from "./parts";
 import { isMoving, observeResults, POLL_MS, reconcile } from "./store";
 import type { Detail, Job } from "./types";
@@ -17,14 +25,11 @@ type Screen = { id: string; home: () => void };
 const screens = new Map<WindowKey, Screen>();
 
 // 基盤の target は開いたときの ID のまま。辿った先の表示中 ID も検索対象にする。
-export function frontJob(
-  manager: ReturnType<typeof useWindows>,
-  id: string,
-  except?: WindowKey,
-) {
+export function frontJob(manager: ReturnType<typeof useWindows>, id: string, except?: WindowKey) {
   const canUse = (win: WindowInstance) => win.target.kind === "job" && win.key !== except;
-  const existing = manager.windows.find((win) => canUse(win) && screens.get(win.key)?.id === id)
-    ?? manager.windows.find((win) => canUse(win) && win.target.id === id);
+  const existing =
+    manager.windows.find((win) => canUse(win) && screens.get(win.key)?.id === id) ??
+    manager.windows.find((win) => canUse(win) && win.target.id === id);
   if (!existing) return false;
   const screen = screens.get(existing.key);
   if (screen && screen.id !== id) screen.home();
@@ -43,16 +48,16 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
   const key = content.windowKey;
   useLayoutEffect(() => {
     screens.set(key, { id: current, home: () => setStack((prev) => prev.slice(0, 1)) });
-    return () => { screens.delete(key); };
+    return () => {
+      screens.delete(key);
+    };
   }, [key, current]);
   if (!route) return null;
 
   const follow = (id: string) => {
     if (id === current || frontJob(manager, id, key)) return;
     const top = scroller.current?.scrollTop ?? 0;
-    setStack((prev) => [
-      ...prev.slice(0, -1), { ...route, top }, { id, title: "", top: 0 },
-    ]);
+    setStack((prev) => [...prev.slice(0, -1), { ...route, top }, { id, title: "", top: 0 }]);
   };
   return (
     <div
@@ -60,17 +65,23 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
       data-testid={`s13-job-${current}`}
       className="h-full min-h-0 space-y-3 overflow-y-auto overscroll-contain p-[var(--job-detail-padding)] text-sm [overflow-wrap:anywhere]"
     >
-      <Button size="sm" variant="ghost" onClick={() => {
-        if (stack.length === 1) content.requestClose();
-        else setStack((prev) => prev.slice(0, -1));
-      }}>
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() => {
+          if (stack.length === 1) content.requestClose();
+          else setStack((prev) => prev.slice(0, -1));
+        }}
+      >
         {stack.length === 1 ? "遷移元へ戻る" : "前のジョブに戻る"}
       </Button>
       <JobBody
         key={current}
         route={route}
         follow={follow}
-        restore={() => { if (scroller.current) scroller.current.scrollTop = route.top; }}
+        restore={() => {
+          if (scroller.current) scroller.current.scrollTop = route.top;
+        }}
         visit={(target) => {
           manager.requestClose(key, () => go(target));
         }}
@@ -83,7 +94,10 @@ type Loaded = { detail: Detail | null; received: number; error: boolean; changed
 
 function useDetail(id: string) {
   const [state, setState] = useState<Loaded>({
-    detail: null, received: 0, error: false, changed: false,
+    detail: null,
+    received: 0,
+    error: false,
+    changed: false,
   });
   const refreshRef = useRef<() => void>(() => undefined);
   useEffect(() => {
@@ -104,7 +118,9 @@ function useDetail(id: string) {
         previous = detail;
         const received = Date.now();
         setState((prev) => ({
-          detail, received, error: false,
+          detail,
+          received,
+          error: false,
           changed: !!prev.detail && prev.detail.job.status !== status,
         }));
       } catch {
@@ -141,11 +157,18 @@ function useDetail(id: string) {
 }
 
 export function representative(detail: Detail, title: string) {
-  const first = [...detail.related_tasks].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)[0];
+  const first = [...detail.related_tasks].sort((a, b) =>
+    a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+  )[0];
   return first?.title || title || detail.job.job_type;
 }
 
-function JobBody({ route, follow, visit, restore }: {
+function JobBody({
+  route,
+  follow,
+  visit,
+  restore,
+}: {
   route: Route;
   follow: (id: string) => void;
   visit: ReturnType<typeof useGoToConversation>;
@@ -170,11 +193,13 @@ function JobBody({ route, follow, visit, restore }: {
     setParentName("");
     if (!parentId) return;
     const owner = new AbortController();
-    void fetchConversationDetail(parentId, owner.signal).then((result) => {
-      if (!owner.signal.aborted && result.id === parentId && result.project_id === projectId) {
-        setParentName(result.title);
-      }
-    }).catch(() => undefined);
+    void fetchConversationDetail(parentId, owner.signal)
+      .then((result) => {
+        if (!owner.signal.aborted && result.id === parentId && result.project_id === projectId) {
+          setParentName(result.title);
+        }
+      })
+      .catch(() => undefined);
     return () => owner.abort();
   }, [parentId, projectId]);
   const source = detail?.job.baton?.source_member_id;
@@ -182,9 +207,11 @@ function JobBody({ route, follow, visit, restore }: {
     setSourceName(undefined);
     if (!source) return;
     const owner = new AbortController();
-    void fetchMembers(true, owner.signal).then((rows) => {
-      if (!owner.signal.aborted) setSourceName(rows.find((row) => row.id === source)?.name);
-    }).catch(() => undefined);
+    void fetchMembers(true, owner.signal)
+      .then((rows) => {
+        if (!owner.signal.aborted) setSourceName(rows.find((row) => row.id === source)?.name);
+      })
+      .catch(() => undefined);
     return () => owner.abort();
   }, [source]);
   useLayoutEffect(() => {
@@ -203,27 +230,42 @@ function JobBody({ route, follow, visit, restore }: {
     return error ? (
       <div role="alert">
         ジョブ詳細を取得できませんでした
-        <Button size="sm" onClick={retry}>再取得</Button>
+        <Button size="sm" onClick={retry}>
+          再取得
+        </Button>
       </div>
-    ) : <p role="status">ジョブ詳細を取得中</p>;
+    ) : (
+      <p role="status">ジョブ詳細を取得中</p>
+    );
   }
   const { job, conversation, execution_session: session, predecessor_job: prior } = detail;
   const conv = job.conversation_id;
   const open = (messageId: string | null, origin = false) => {
-    if (conv) visit({
-      projectId: job.project_id, conversationId: conv, messageId,
-      ...(origin && messageId ? { jobId: job.id, statusLabel: job.status_label } : {}),
-    });
+    if (conv)
+      visit({
+        projectId: job.project_id,
+        conversationId: conv,
+        messageId,
+        ...(origin && messageId ? { jobId: job.id, statusLabel: job.status_label } : {}),
+      });
   };
   const label = actionLabel(job.status, job.message_id);
-  const hasSession = session?.provider_session_id || session?.session_state_label ||
-    session?.session_state_reason || session?.actual_model || session?.actual_effort ||
-    session?.observed_model || job.accepted_settings?.effective_model ||
+  const hasSession =
+    session?.provider_session_id ||
+    session?.session_state_label ||
+    session?.session_state_reason ||
+    session?.actual_model ||
+    session?.actual_effort ||
+    session?.observed_model ||
+    job.accepted_settings?.effective_model ||
     job.accepted_settings?.effective_effort;
   return (
-    <div className="space-y-4" onFocusCapture={(event) => {
-      focusedAction.current = event.target.closest<HTMLElement>("button,a");
-    }}>
+    <div
+      className="space-y-4"
+      onFocusCapture={(event) => {
+        focusedAction.current = event.target.closest<HTMLElement>("button,a");
+      }}
+    >
       {error && <FetchFailure received={received} retry={retry} />}
       <div className="space-y-2">
         <h3 className="text-base font-semibold">{representative(detail, route.title)}</h3>
@@ -237,10 +279,14 @@ function JobBody({ route, follow, visit, restore }: {
         <div className="flex flex-wrap items-center gap-2">
           <CancelControl key={job.status} project={job.project_id} item={job} />
           {conv && (
-            <Button size="sm" onClick={() => open(job.message_id, true)}>{label}</Button>
+            <Button size="sm" onClick={() => open(job.message_id, true)}>
+              {label}
+            </Button>
           )}
           {prior && job.baton?.source_job_id !== prior.id && (
-            <Button variant="outline" size="sm" onClick={() => follow(prior.id)}>前任ジョブを開く</Button>
+            <Button variant="outline" size="sm" onClick={() => follow(prior.id)}>
+              前任ジョブを開く
+            </Button>
           )}
           {detail.successor_jobs.map((next) => (
             <Button key={next.id} variant="outline" size="sm" onClick={() => follow(next.id)}>
@@ -253,7 +299,9 @@ function JobBody({ route, follow, visit, restore }: {
         <Section title="会話セッション">
           {parentName && <p>会話名：{parentName}</p>}
           {conversation?.title && (
-            <p>{conversation.scope_type === "thread" ? "スレッド名" : "会話名"}：{conversation.title}</p>
+            <p>
+              {conversation.scope_type === "thread" ? "スレッド名" : "会話名"}：{conversation.title}
+            </p>
           )}
           {job.message_id && (
             <Button size="sm" variant="outline" onClick={() => open(job.message_id, true)}>
@@ -277,9 +325,12 @@ function JobBody({ route, follow, visit, restore }: {
         </Section>
       )}
       <Times
-        timing={job.timing} measured={session?.app_measured_total_sec}
+        timing={job.timing}
+        measured={session?.app_measured_total_sec}
         running={job.status === "running" || job.status === "handoff"}
-        detail received={received} held={error}
+        detail
+        received={received}
+        held={error}
       />
       <Consumption detail={detail} />
       <Records tasks={detail.related_tasks} notes={detail.related_notes} />
@@ -323,22 +374,32 @@ function SessionId({ value }: { value: string }) {
     <div className="space-y-1">
       <p>実行セッション ID</p>
       <code className="block select-text break-all font-mono">{value}</code>
-      <Button size="sm" variant="outline" onClick={() => void copy()}>IDをコピー</Button>
+      <Button size="sm" variant="outline" onClick={() => void copy()}>
+        IDをコピー
+      </Button>
       {message && <p role="status">{message}</p>}
     </div>
   );
 }
 
 const metrics = [
-  ["input_tokens", "入力"], ["output_tokens", "出力"],
-  ["thinking_tokens", "思考"], ["total_tokens", "合計"],
+  ["input_tokens", "入力"],
+  ["output_tokens", "出力"],
+  ["thinking_tokens", "思考"],
+  ["total_tokens", "合計"],
 ] as const;
 
 function measurements(value: Job["usage"]) {
   if (!value) return [];
   return metrics.flatMap(([key, name]) => {
     const count = value[key];
-    return count == null ? [] : [<p key={key}>{name} {count} トークン</p>];
+    return count == null
+      ? []
+      : [
+          <p key={key}>
+            {name} {count} トークン
+          </p>,
+        ];
   });
 }
 
@@ -353,8 +414,18 @@ export function Consumption({ detail }: { detail: Detail }) {
     <Section title="ターン数と消費量">
       {reported != null && <p>接続報告ターン数 {reported} 回</p>}
       {committed != null && <p>アプリ確定ターン数 {committed} 回</p>}
-      {!!totals.length && <div><h5>セッション報告値</h5>{totals}</div>}
-      {!!job.length && <div><h5>このジョブ</h5>{job}</div>}
+      {!!totals.length && (
+        <div>
+          <h5>セッション報告値</h5>
+          {totals}
+        </div>
+      )}
+      {!!job.length && (
+        <div>
+          <h5>このジョブ</h5>
+          {job}
+        </div>
+      )}
     </Section>
   );
 }
