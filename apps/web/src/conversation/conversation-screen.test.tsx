@@ -1444,6 +1444,176 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(screen.getByTestId("thread-reply-row-r-new-1")).toBeInTheDocument();
     });
 
+    it("re-enables the load-more button when refresh supersedes an in-flight load-more", async () => {
+      let resolveDelayedLoadMore!: (res: Response) => void;
+      let initialFetchCount = 0;
+
+      const pageInitial: ThreadRepliesPageResponse = {
+        project_id: "proj-alpha",
+        boundary_token: "b-1",
+        next_cursor: "c-1",
+        has_more: true,
+        items: [makeThreadReplyItem({ id: "r-a-1", content_md: "初回の返信" })],
+      };
+      const pageRefreshed: ThreadRepliesPageResponse = {
+        project_id: "proj-alpha",
+        boundary_token: "b-2",
+        next_cursor: "c-2",
+        has_more: true,
+        items: [makeThreadReplyItem({ id: "r-a-2", content_md: "更新後の返信" })],
+      };
+
+      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/members")) {
+          return Promise.resolve(jsonResponse({ members: MEMBERS }));
+        }
+        if (url.includes("/thread-replies/query")) {
+          return new Promise<Response>((resolve) => {
+            resolveDelayedLoadMore = resolve;
+          });
+        }
+        if (url.includes("/thread-replies?")) {
+          initialFetchCount += 1;
+          return Promise.resolve(
+            jsonResponse(initialFetchCount === 1 ? pageInitial : pageRefreshed),
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      });
+
+      render(
+        <ThreadRepliesView
+          projectId="proj-alpha"
+          projectName="Alpha プロジェクト"
+          onOpenThreadReply={async () => true}
+        />,
+      );
+
+      await screen.findByTestId("thread-reply-row-r-a-1");
+
+      // 「さらに読み込む」開始 → ボタンは「読み込み中…」で無効化される
+      fireEvent.click(screen.getByTestId("thread-replies-load-more"));
+      const loadingButton = screen.getByTestId("thread-replies-load-more");
+      expect(loadingButton).toBeDisabled();
+      expect(loadingButton).toHaveTextContent("読み込み中…");
+
+      // 応答前に「最新を取得」を実行 → 世代が進み、旧 load-more は破棄される
+      fireEvent.click(screen.getByTestId("thread-replies-refresh"));
+      await screen.findByTestId("thread-reply-row-r-a-2");
+
+      // 回帰確認：ボタンが有効に戻り、通常ラベルになること（残留すると永久に無効のまま）
+      await waitFor(() => {
+        const button = screen.getByTestId("thread-replies-load-more");
+        expect(button).not.toBeDisabled();
+        expect(button).toHaveTextContent("さらに読み込む");
+      });
+
+      // 遅延した旧境界の応答を解決しても一覧に混入せず、ボタン状態も維持される
+      await act(async () => {
+        resolveDelayedLoadMore(
+          jsonResponse({
+            project_id: "proj-alpha",
+            boundary_token: "b-1",
+            next_cursor: null,
+            has_more: false,
+            items: [makeThreadReplyItem({ id: "r-a-stale", content_md: "旧境界の返信" })],
+          }),
+        );
+        await Promise.resolve();
+      });
+      expect(screen.queryByTestId("thread-reply-row-r-a-stale")).not.toBeInTheDocument();
+      expect(screen.getByTestId("thread-replies-load-more")).not.toBeDisabled();
+    });
+
+    it("re-enables the load-more button after a project switch during an in-flight load-more", async () => {
+      let resolveDelayedLoadMore!: (res: Response) => void;
+
+      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/members")) {
+          return Promise.resolve(jsonResponse({ members: MEMBERS }));
+        }
+        if (url.includes("/thread-replies/query")) {
+          return new Promise<Response>((resolve) => {
+            resolveDelayedLoadMore = resolve;
+          });
+        }
+        if (url.includes("/projects/proj-alpha/thread-replies?")) {
+          return Promise.resolve(
+            jsonResponse({
+              project_id: "proj-alpha",
+              boundary_token: "b-a",
+              next_cursor: "c-a",
+              has_more: true,
+              items: [makeThreadReplyItem({ id: "r-alpha-1", content_md: "Alpha の返信" })],
+            } satisfies ThreadRepliesPageResponse),
+          );
+        }
+        if (url.includes("/projects/proj-beta/thread-replies?")) {
+          return Promise.resolve(
+            jsonResponse({
+              project_id: "proj-beta",
+              boundary_token: "b-b",
+              next_cursor: "c-b",
+              has_more: true,
+              items: [makeThreadReplyItem({ id: "r-beta-1", content_md: "Beta の返信" })],
+            } satisfies ThreadRepliesPageResponse),
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      });
+
+      const { rerender } = render(
+        <ThreadRepliesView
+          projectId="proj-alpha"
+          projectName="Alpha プロジェクト"
+          onOpenThreadReply={async () => true}
+        />,
+      );
+
+      await screen.findByTestId("thread-reply-row-r-alpha-1");
+
+      // 「さらに読み込む」開始（応答は保留したまま）
+      fireEvent.click(screen.getByTestId("thread-replies-load-more"));
+      expect(screen.getByTestId("thread-replies-load-more")).toBeDisabled();
+
+      // 応答前にプロジェクトを切り替える
+      rerender(
+        <ThreadRepliesView
+          projectId="proj-beta"
+          projectName="Beta プロジェクト"
+          onOpenThreadReply={async () => true}
+        />,
+      );
+      await screen.findByTestId("thread-reply-row-r-beta-1");
+
+      // 回帰確認：切替先でもボタンが有効に戻り、通常ラベルになること
+      await waitFor(() => {
+        const button = screen.getByTestId("thread-replies-load-more");
+        expect(button).not.toBeDisabled();
+        expect(button).toHaveTextContent("さらに読み込む");
+      });
+
+      // 旧プロジェクトの遅延応答を解決しても影響しない
+      await act(async () => {
+        resolveDelayedLoadMore(
+          jsonResponse({
+            project_id: "proj-alpha",
+            boundary_token: "b-a",
+            next_cursor: null,
+            has_more: false,
+            items: [],
+          }),
+        );
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId("thread-reply-row-r-beta-1")).toBeInTheDocument();
+      expect(screen.getByTestId("thread-replies-load-more")).not.toBeDisabled();
+    });
+
     it("preserves existing list on next-page failure and on open-thread-reply failure", async () => {
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
         const url =
