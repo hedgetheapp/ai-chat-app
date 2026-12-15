@@ -406,6 +406,7 @@ async function readSeedSnapshot(helperPage: Page) {
               state: string;
               attempt_count: number;
               last_error_class: string | null;
+              acceptance_unknown: boolean;
               request: { content_md: string };
             }>;
           };
@@ -466,6 +467,45 @@ async function readOutboxIdbMeta(
           const val = (getReq.result ?? null) as { prolonged_failure_paused?: boolean } | null;
           db.close();
           resolve(val);
+        };
+      };
+    });
+  });
+}
+
+interface OutboxIdbEntryRecord {
+  readonly message_id: string;
+  readonly conversation_id: string;
+  readonly enqueue_seq: number;
+  readonly replaces_message_id: string | null;
+  readonly state: string;
+  readonly attempt_count: number;
+  readonly last_error_class: string | null;
+  readonly acceptance_unknown: boolean;
+  readonly request: {
+    readonly message_id: string;
+    readonly content_md: string;
+    readonly recipients: ReadonlyArray<{ readonly member_id: string }>;
+  };
+}
+
+async function readOutboxIdbEntries(page: Page): Promise<readonly OutboxIdbEntryRecord[]> {
+  return page.evaluate(async () => {
+    return new Promise<OutboxIdbEntryRecord[]>((resolve, reject) => {
+      const req = indexedDB.open("ai_chat_app_outbox", 1);
+      req.onerror = () => reject(req.error ?? new Error("open idb failed"));
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction("outbox", "readonly");
+        const getAllReq = tx.objectStore("outbox").getAll();
+        getAllReq.onerror = () => {
+          db.close();
+          reject(getAllReq.error ?? new Error("getAll outbox failed"));
+        };
+        getAllReq.onsuccess = () => {
+          const rows = (getAllReq.result ?? []) as OutboxIdbEntryRecord[];
+          db.close();
+          resolve(rows);
         };
       };
     });
@@ -570,7 +610,7 @@ function defineOutboxScreenSuite(label: string) {
 
     // 先頭恒久失敗による後続停止案内（「他の会話の送信は継続されます」付き）
     await expect(page.getByTestId("outbox-group-blocked-conv-proj-1")).toHaveText(
-      "先頭の未確認行が要対応のため、この会話の後続 2件 は順序を保って停止中です。他の会話の送信は継続されます。",
+      "先頭の未確認行が要対応のため、この会話の後続 2件は順序を保って停止中です。他の会話の送信は継続されます。",
     );
 
     // 後続の未試行行の1件を取り消し
@@ -581,10 +621,11 @@ function defineOutboxScreenSuite(label: string) {
     await cancelDialog.getByRole("button", { name: "取り消す" }).click();
     await expect(page.getByTestId(`outbox-row-${projCancelId}`)).toHaveCount(0);
     await expect(page.getByTestId("outbox-group-blocked-conv-proj-1")).toHaveText(
-      "先頭の未確認行が要対応のため、この会話の後続 1件 は順序を保って停止中です。他の会話の送信は継続されます。",
+      "先頭の未確認行が要対応のため、この会話の後続 1件は順序を保って停止中です。他の会話の送信は継続されます。",
     );
 
     // 400 行を「修正して再送」→ 送信を 503 で止めた状態で IDB 上の新行契約を直接検証（I-8）
+    // acceptance_unknown=false の 400 恒久失敗では警告確認ダイアログが出ずに直接実行される（重要3① 警告要否の対照）
     api.setPostBehavior("conv-proj-1", { kind: "status", status: 503 });
     const failedRow = page.getByTestId(`outbox-row-${projFailedId}`);
     await failedRow.getByRole("button", { name: "修正して再送" }).click();
@@ -593,6 +634,7 @@ function defineOutboxScreenSuite(label: string) {
     await editForm.getByLabel("本文").fill("修正後の送信メッセージ");
     await editForm.getByRole("button", { name: "修正して再送を確定" }).click();
 
+    await expect(page.getByTestId(`outbox-replace-confirm-dialog-${projFailedId}`)).toHaveCount(0);
     await expect(page.getByTestId(`outbox-row-${projFailedId}`)).toHaveCount(0);
     await expect(page.locator('[data-testid="outbox-group-conv-proj-1"] > ul > li')).toHaveCount(2);
 
@@ -951,6 +993,179 @@ function defineOutboxScreenSuite(label: string) {
     const convLink = checkBox.getByRole("link", { name: "対象会話を開く" });
     await expect(convLink).toBeVisible();
     await expect(convLink).toHaveAttribute("href", "/projects/proj-alpha");
+  });
+
+  // O-07b (UI・重要3①): 409 行のローカル取消（戻る=0回／確定=削除）と別送信（acceptance_unknown 警告確認の戻る=0回／確定=置換）
+  // ※ acceptance_unknown=false の 400 行で警告確認が出ずに直接実行される対照は O-01 で確認済み
+  test(`[${label}] O-07b: supports 409 local cancel and 409 separate resend with acceptance_unknown warning confirmation`, async ({
+    context,
+    page,
+  }) => {
+    const api = createOutboxScreenMockApi();
+    await api.install(context);
+    // conv-main: 409 行（ローカル取消対象）
+    api.setPostBehavior("conv-main", {
+      kind: "status",
+      status: 409,
+      body: { error: { code: "conflict", message: "duplicate message_id" } },
+    });
+    // conv-proj-1: 1回目 503（acceptance_unknown=true）→ 2回目 409（failed_permanent + acceptance_unknown=true）
+    api.setPostBehavior("conv-proj-1", { kind: "status", status: 503 });
+
+    const seedPage = await openHeadlessEnginePage(context);
+    await startDefaultSeedEngine(seedPage);
+    const conflictCancelId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-main",
+      content_md: "409でローカル取消する本文",
+      member_id: "mem-1",
+    });
+    const conflictReplaceId = await enqueueOnSeedEngine(seedPage, {
+      conversation_id: "conv-proj-1",
+      content_md: "409で別送信する元の本文",
+      member_id: "mem-1",
+    });
+
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(seedPage);
+        const cancelEntry = snap.entries.find((e) => e.message_id === conflictCancelId);
+        const replaceEntry = snap.entries.find((e) => e.message_id === conflictReplaceId);
+        return (
+          cancelEntry?.state === "failed_permanent" &&
+          cancelEntry.last_error_class === "http_409" &&
+          replaceEntry?.state === "queued" &&
+          (replaceEntry?.attempt_count ?? 0) >= 1 &&
+          replaceEntry?.acceptance_unknown === true
+        );
+      })
+      .toBe(true);
+
+    // conv-proj-1 を 409 に切り替え、acceptance_unknown=true のまま 409 failed_permanent へ遷移させる
+    api.setPostBehavior("conv-proj-1", {
+      kind: "status",
+      status: 409,
+      body: { error: { code: "conflict", message: "duplicate message_id" } },
+    });
+    await expect
+      .poll(async () => {
+        const snap = await readSeedSnapshot(seedPage);
+        const replaceEntry = snap.entries.find((e) => e.message_id === conflictReplaceId);
+        return (
+          replaceEntry?.state === "failed_permanent" &&
+          replaceEntry.last_error_class === "http_409" &&
+          replaceEntry.acceptance_unknown === true
+        );
+      })
+      .toBe(true);
+
+    await stopDefaultSeedEngine(seedPage);
+    await seedPage.close();
+
+    // 置換後の新エントリを IDB / S21 で確実に観測できるよう、再送先は 503 で保留する
+    api.setPostBehavior("conv-proj-1", { kind: "status", status: 503 });
+
+    await page.goto("/outbox");
+    const cancelRow = page.getByTestId(`outbox-row-${conflictCancelId}`);
+    const replaceRow = page.getByTestId(`outbox-row-${conflictReplaceId}`);
+    await expect(cancelRow).toBeVisible();
+    await expect(replaceRow).toBeVisible();
+
+    // (1) 409 行のローカル取消：戻る→呼出し0（S21 と IDB に残る）、確定→削除（S21 と IDB から消える）
+    await cancelRow.getByRole("button", { name: "このローカル行を取り消す" }).click();
+    const cancelDialog = page.getByTestId(`outbox-cancel-dialog-${conflictCancelId}`);
+    await expect(cancelDialog).toBeVisible();
+    await cancelDialog.getByRole("button", { name: "キャンセル" }).click();
+    await expect(cancelDialog).toHaveCount(0);
+    await expect(cancelRow).toBeVisible();
+    const entriesAfterCancelBack = await readOutboxIdbEntries(page);
+    expect(entriesAfterCancelBack.some((e) => e.message_id === conflictCancelId)).toBe(true);
+
+    await cancelRow.getByRole("button", { name: "このローカル行を取り消す" }).click();
+    await expect(cancelDialog).toBeVisible();
+    await cancelDialog.getByRole("button", { name: "取り消す" }).click();
+    await expect(page.getByTestId(`outbox-row-${conflictCancelId}`)).toHaveCount(0);
+    await expect
+      .poll(async () => {
+        const rows = await readOutboxIdbEntries(page);
+        return rows.some((e) => e.message_id === conflictCancelId);
+      })
+      .toBe(false);
+
+    // (2) 409 行の別送信（acceptance_unknown=true）：警告確認が出る→戻るで呼出し0・元行不変、確定で新エントリ1件作成＋S21更新
+    await replaceRow.getByRole("button", { name: "新しいメッセージとして別に送信する" }).click();
+    const editForm = page.getByTestId(`outbox-edit-form-${conflictReplaceId}`);
+    await expect(editForm).toBeVisible();
+
+    const recipientSelect = editForm.getByLabel("指名先メンバー");
+    await expect(recipientSelect).toBeEnabled();
+    await recipientSelect.selectOption("mem-2");
+    await editForm.getByLabel("本文").fill("409後に宛先と本文を変えて別送信する本文");
+    await editForm.getByRole("button", { name: "新しいメッセージとして送信" }).click();
+
+    // acceptance_unknown の警告確認ダイアログが出ることを観測する
+    const replaceConfirm = page.getByTestId(`outbox-replace-confirm-dialog-${conflictReplaceId}`);
+    await expect(replaceConfirm).toBeVisible();
+    await expect(replaceConfirm).toContainText(
+      "過去の試行がすでにサーバーで受付済みである可能性があります",
+    );
+
+    // 戻る→呼出し0（新エントリなし・元行不変）
+    await replaceConfirm.getByRole("button", { name: "キャンセル" }).click();
+    await expect(replaceConfirm).toHaveCount(0);
+    await expect(replaceRow).toBeVisible();
+    const entriesAfterReplaceBack = await readOutboxIdbEntries(page);
+    expect(
+      entriesAfterReplaceBack.filter((e) => e.replaces_message_id === conflictReplaceId),
+    ).toHaveLength(0);
+    const untouchedOriginal = entriesAfterReplaceBack.find(
+      (e) => e.message_id === conflictReplaceId,
+    );
+    expect(untouchedOriginal?.state).toBe("failed_permanent");
+    expect(untouchedOriginal?.request.content_md).toBe("409で別送信する元の本文");
+    expect(untouchedOriginal?.request.recipients).toEqual([{ member_id: "mem-1" }]);
+
+    // 再度送信して警告確認を確定→1回だけ置換され新エントリ作成・S21 が処理後表示になる
+    await editForm.getByRole("button", { name: "新しいメッセージとして送信" }).click();
+    await expect(replaceConfirm).toBeVisible();
+    await replaceConfirm.getByRole("button", { name: "続ける" }).click();
+
+    await expect(page.getByTestId(`outbox-row-${conflictReplaceId}`)).toHaveCount(0);
+
+    let replacedId = "";
+    await expect
+      .poll(async () => {
+        const rows = await readOutboxIdbEntries(page);
+        const origExists = rows.some((e) => e.message_id === conflictReplaceId);
+        const created = rows.filter((e) => e.replaces_message_id === conflictReplaceId);
+        if (!origExists && created.length === 1 && created[0]) {
+          replacedId = created[0].message_id;
+          return true;
+        }
+        return false;
+      })
+      .toBe(true);
+
+    const postReplaceEntries = await readOutboxIdbEntries(page);
+    const createdEntries = postReplaceEntries.filter(
+      (e) => e.replaces_message_id === conflictReplaceId,
+    );
+    expect(createdEntries).toHaveLength(1);
+    const createdEntry = createdEntries[0];
+    if (!createdEntry) {
+      throw new Error("expected replaced entry in IDB");
+    }
+    expect(createdEntry.message_id).not.toBe(conflictReplaceId);
+    expect(createdEntry.message_id).toMatch(UUID_V7_REGEX);
+    expect(createdEntry.replaces_message_id).toBe(conflictReplaceId);
+    expect(createdEntry.conversation_id).toBe("conv-proj-1");
+    expect(createdEntry.request.content_md).toBe("409後に宛先と本文を変えて別送信する本文");
+    expect(createdEntry.request.recipients).toEqual([{ member_id: "mem-2" }]);
+
+    // S21 の表示が処理後（元行が消え新行が入力した本文・新宛先で表示）になること
+    const newRow = page.getByTestId(`outbox-row-${replacedId}`);
+    await expect(newRow).toBeVisible();
+    await expect(newRow).toContainText("409後に宛先と本文を変えて別送信する本文");
+    await expect(newRow).toContainText("設計 AI");
   });
 
   // O-08 (UI): 長期停止帯の「送信を再開する」で帯が消え、IDB meta.prolonged_failure_paused が false に戻る（I-8）

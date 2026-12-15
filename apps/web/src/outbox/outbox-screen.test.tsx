@@ -1,5 +1,6 @@
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type CancelResult,
@@ -15,7 +16,16 @@ import {
   type ReplaceResult,
 } from "../lib/outbox";
 import { createAppRouter } from "../router";
-import { isStorageUnreadable } from "./model";
+import type { OutboxMemberSummary } from "./api";
+import {
+  isStorageUnreadable,
+  type OutboxEditDraft,
+  type OutboxEntryOperation,
+  type OutboxEntryOperationKind,
+  type ResolvedMemberInfo,
+} from "./model";
+import { OutboxEntryRow } from "./outbox-entry-row";
+import type { OutboxLookupStatus } from "./use-outbox-lookups";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -272,6 +282,224 @@ function renderOutboxScreen(stub: StubOutboxEngine) {
   return { router, history };
 }
 
+interface RowEligibilityHarnessProps {
+  readonly entry: OutboxEntry;
+  readonly membersStatus: OutboxLookupStatus;
+  readonly activeMembers: readonly OutboxMemberSummary[];
+  readonly memberInfo: ResolvedMemberInfo;
+  readonly onReplaceEntry: (messageId: string, input: OutboxReplaceInput) => Promise<ReplaceResult>;
+}
+
+function RowEligibilityHarness({
+  entry,
+  membersStatus,
+  activeMembers,
+  memberInfo,
+  onReplaceEntry,
+}: RowEligibilityHarnessProps) {
+  const [editDraft, setEditDraft] = useState<OutboxEditDraft | null>(null);
+  const snapRef = useRef<OutboxSnapshot>(makeSnapshot({ entries: [entry] }));
+  snapRef.current = makeSnapshot({ entries: [entry] });
+
+  return (
+    <ul>
+      <OutboxEntryRow
+        entry={entry}
+        conversationInfo={{ label: "メイン会話", target: null }}
+        memberInfo={memberInfo}
+        activeMembers={activeMembers}
+        membersStatus={membersStatus}
+        conversationsStatus="success"
+        globalPause={{
+          isRateLimited: false,
+          rateLimitUntil: null,
+          isAuthPaused: false,
+          isProlongedPaused: false,
+          hasAnyGlobalPause: false,
+        }}
+        precedingHint={null}
+        canMutate={true}
+        nowMs={Date.now()}
+        isResumingProlonged={false}
+        conflictCheckState="idle"
+        editDraft={editDraft}
+        operation={null}
+        getLatestSnapshot={() => snapRef.current}
+        getEntryOperation={() => null}
+        onBeginEntryOperation={() => 1}
+        onEndEntryOperation={() => {}}
+        onOpenEditDraft={(targetEntry, initialRecipientId) => {
+          setEditDraft({
+            messageId: targetEntry.message_id,
+            conversationId: targetEntry.conversation_id,
+            enqueueSeq: targetEntry.enqueue_seq,
+            originalContent: targetEntry.request.content_md,
+            originalRecipientId: targetEntry.request.recipients[0]?.member_id ?? "",
+            draftContent: targetEntry.request.content_md,
+            draftRecipientId: initialRecipientId,
+            feedback: null,
+            generation: 1,
+          });
+        }}
+        onUpdateEditDraft={(_messageId, patch) => {
+          setEditDraft((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  draftContent: patch.draftContent ?? prev.draftContent,
+                  draftRecipientId: patch.draftRecipientId ?? prev.draftRecipientId,
+                  feedback: patch.feedback !== undefined ? patch.feedback : prev.feedback,
+                }
+              : null,
+          );
+        }}
+        onCloseEditDraft={() => setEditDraft(null)}
+        onCancelEntry={async (id) => ({ ok: true, message_id: id })}
+        onReplaceEntry={onReplaceEntry}
+        onCheckConflict={async () => {}}
+        onRefetchConversations={async () => {}}
+        onRefetchMembers={async () => {}}
+        onRelogin={() => {}}
+        onResumeProlongedFailure={() => {}}
+      />
+    </ul>
+  );
+}
+
+interface GenerationGuardHarnessProps {
+  readonly entry: OutboxEntry;
+  readonly activeMembers: readonly OutboxMemberSummary[];
+  readonly onReplaceEntry: (messageId: string, input: OutboxReplaceInput) => Promise<ReplaceResult>;
+  readonly onExposePromoteDraft: (promote: () => void) => void;
+  readonly onRecordClose: (call: {
+    readonly messageId: string;
+    readonly expectedGeneration: number | undefined;
+  }) => void;
+  readonly onRecordFeedback: (call: {
+    readonly messageId: string;
+    readonly feedback: string | null | undefined;
+    readonly expectedGeneration: number | undefined;
+  }) => void;
+}
+
+function GenerationGuardHarness({
+  entry,
+  activeMembers,
+  onReplaceEntry,
+  onExposePromoteDraft,
+  onRecordClose,
+  onRecordFeedback,
+}: GenerationGuardHarnessProps) {
+  const [draft, setDraft] = useState<OutboxEditDraft | null>({
+    messageId: entry.message_id,
+    conversationId: entry.conversation_id,
+    enqueueSeq: entry.enqueue_seq,
+    originalContent: entry.request.content_md,
+    originalRecipientId: entry.request.recipients[0]?.member_id ?? "",
+    draftContent: "世代1の下書き",
+    draftRecipientId: entry.request.recipients[0]?.member_id ?? "",
+    feedback: null,
+    generation: 1,
+  });
+  const opRef = useRef<OutboxEntryOperation | null>(null);
+  const [operation, setOperation] = useState<OutboxEntryOperation | null>(null);
+  const snapRef = useRef<OutboxSnapshot>(makeSnapshot({ entries: [entry] }));
+
+  onExposePromoteDraft(() => {
+    setDraft({
+      messageId: entry.message_id,
+      conversationId: entry.conversation_id,
+      enqueueSeq: entry.enqueue_seq,
+      originalContent: entry.request.content_md,
+      originalRecipientId: entry.request.recipients[0]?.member_id ?? "",
+      draftContent: "世代2の新しい下書き",
+      draftRecipientId: entry.request.recipients[0]?.member_id ?? "",
+      feedback: null,
+      generation: 2,
+    });
+  });
+
+  return (
+    <ul>
+      <OutboxEntryRow
+        entry={entry}
+        conversationInfo={{ label: "メイン会話", target: null }}
+        memberInfo={{ label: "司会 AI", isArchived: false, found: true }}
+        activeMembers={activeMembers}
+        membersStatus="success"
+        conversationsStatus="success"
+        globalPause={{
+          isRateLimited: false,
+          rateLimitUntil: null,
+          isAuthPaused: false,
+          isProlongedPaused: false,
+          hasAnyGlobalPause: false,
+        }}
+        precedingHint={null}
+        canMutate={true}
+        nowMs={Date.now()}
+        isResumingProlonged={false}
+        conflictCheckState="idle"
+        editDraft={draft}
+        operation={operation}
+        getLatestSnapshot={() => snapRef.current}
+        getEntryOperation={() => opRef.current}
+        onBeginEntryOperation={(
+          _id: string,
+          kind: OutboxEntryOperationKind,
+          draftGeneration: number | null,
+        ) => {
+          if (opRef.current !== null) return null;
+          const op: OutboxEntryOperation = { kind, token: 1, draftGeneration };
+          opRef.current = op;
+          setOperation(op);
+          return 1;
+        }}
+        onEndEntryOperation={(_id: string, token: number) => {
+          if (opRef.current?.token !== token) return;
+          opRef.current = null;
+          setOperation(null);
+        }}
+        onOpenEditDraft={() => {}}
+        onUpdateEditDraft={(messageId, patch, expectedGeneration) => {
+          if (patch.feedback !== undefined) {
+            onRecordFeedback({ messageId, feedback: patch.feedback, expectedGeneration });
+          }
+          setDraft((prev) => {
+            if (!prev) return prev;
+            if (expectedGeneration !== undefined && prev.generation !== expectedGeneration) {
+              return prev;
+            }
+            return {
+              ...prev,
+              draftContent: patch.draftContent ?? prev.draftContent,
+              draftRecipientId: patch.draftRecipientId ?? prev.draftRecipientId,
+              feedback: patch.feedback !== undefined ? patch.feedback : prev.feedback,
+            };
+          });
+        }}
+        onCloseEditDraft={(messageId, expectedGeneration) => {
+          onRecordClose({ messageId, expectedGeneration });
+          setDraft((prev) => {
+            if (!prev) return prev;
+            if (expectedGeneration !== undefined && prev.generation !== expectedGeneration) {
+              return prev;
+            }
+            return null;
+          });
+        }}
+        onCancelEntry={async (id) => ({ ok: true, message_id: id })}
+        onReplaceEntry={onReplaceEntry}
+        onCheckConflict={async () => {}}
+        onRefetchConversations={async () => {}}
+        onRefetchMembers={async () => {}}
+        onRelogin={() => {}}
+        onResumeProlongedFailure={() => {}}
+      />
+    </ul>
+  );
+}
+
 describe("S21 OutboxScreen", () => {
   afterEach(() => {
     cleanup();
@@ -413,7 +641,7 @@ describe("S21 OutboxScreen", () => {
     // Head failed_permanent blocked notice WITH "他の会話の送信は継続されます" when no global pause
     const blockedNotice = screen.getByTestId("outbox-group-blocked-conv-proj-1");
     expect(blockedNotice).toHaveTextContent(
-      "先頭の未確認行が要対応のため、この会話の後続 2件 は順序を保って停止中です。他の会話の送信は継続されます。",
+      "先頭の未確認行が要対応のため、この会話の後続 2件は順序を保って停止中です。他の会話の送信は継続されます。",
     );
 
     // Activate global pause (rate limit) -> "他の会話の送信は継続されます" must disappear
@@ -426,7 +654,7 @@ describe("S21 OutboxScreen", () => {
     await waitFor(() => {
       const updated = screen.getByTestId("outbox-group-blocked-conv-proj-1");
       expect(updated).toHaveTextContent(
-        "先頭の未確認行が要対応のため、この会話の後続 2件 は順序を保って停止中です",
+        "先頭の未確認行が要対応のため、この会話の後続 2件は順序を保って停止中です",
       );
       expect(updated.textContent).not.toContain("他の会話の送信は継続されます");
     });
@@ -905,13 +1133,17 @@ describe("S21 OutboxScreen", () => {
     expect(screen.getByTestId("outbox-summary").textContent).not.toContain("0件");
     expect(screen.queryByTestId("outbox-empty-state")).toBeNull();
 
-    // Transition to unavailable
+    // Transition to unavailable (軽微1: 下書き保持の文言を復元可能な範囲に限定)
     act(() => {
       stub.emitSnapshot(makeSnapshot({ storageStatus: "unavailable", snapshotSeq: 2 }));
     });
     await waitFor(() => {
       const updated = screen.getByTestId("outbox-storage-unreadable");
       expect(updated).toHaveTextContent("送信機能を停止しています");
+      expect(updated).toHaveTextContent(
+        "編集中の内容は、一時的に読み取れなくなっても、同じ送信待ちの行に戻れた場合に復元されます",
+      );
+      expect(updated.textContent).not.toContain("画面を閉じるまで保持されます");
       expect(updated).toHaveTextContent("メモリのみでの送信は行いません");
       expect(screen.queryByTestId("outbox-empty-state")).toBeNull();
     });
@@ -1594,6 +1826,158 @@ describe("S21 OutboxScreen", () => {
         });
       });
     });
+
+    it("I-2d (重要3③・props更新による同等対照): closes replace confirmation dialog with 0 calls and preserves draft when original recipient becomes archived or missing after confirm opens", async () => {
+      // OutboxScreen では membersStatus === "success" 後に確認ダイアログ表示中のまま /api/v1/members を
+      // 再取得する UI 経路がないため、OutboxEntryRow の props（membersStatus / activeMembers / memberInfo）更新で
+      // 一覧更新と同等の資格喪失遷移を再現する同等対照として検証する。
+      const initialActiveMembers: readonly OutboxMemberSummary[] = [
+        { id: "mem-1", name: "司会 AI", is_archived: false },
+        { id: "mem-2", name: "設計 AI", is_archived: false },
+      ];
+      const updatedActiveMembers: readonly OutboxMemberSummary[] = [
+        { id: "mem-2", name: "設計 AI", is_archived: false },
+      ];
+
+      // (1) 有資格で確認ダイアログ表示後、元宛先がアーカイブになるケース
+      const archivedTarget = makeEntry({
+        message_id: "m-i2-lost-archived",
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 2,
+        acceptance_unknown: true,
+        request: {
+          message_id: "m-i2-lost-archived",
+          content_md: "元の本文（アーカイブ対照）",
+          recipients: [{ member_id: "mem-1" }],
+        },
+      });
+      const onReplaceArchived = vi.fn(
+        async (messageId: string, input: OutboxReplaceInput): Promise<ReplaceResult> => ({
+          ok: true,
+          entry: makeEntry({
+            message_id: `${messageId}-replaced`,
+            replaces_message_id: messageId,
+            request: {
+              message_id: `${messageId}-replaced`,
+              content_md: input.content_md,
+              recipients: input.recipients,
+            },
+          }),
+        }),
+      );
+
+      const { rerender: rerenderArchived, unmount: unmountArchived } = render(
+        <RowEligibilityHarness
+          entry={archivedTarget}
+          membersStatus="success"
+          activeMembers={initialActiveMembers}
+          memberInfo={{ label: "司会 AI", isArchived: false, found: true }}
+          onReplaceEntry={onReplaceArchived}
+        />,
+      );
+
+      const rowArchived = screen.getByTestId("outbox-row-m-i2-lost-archived");
+      fireEvent.click(within(rowArchived).getByRole("button", { name: "修正して再送" }));
+      const formArchived = screen.getByTestId("outbox-edit-form-m-i2-lost-archived");
+      fireEvent.change(within(formArchived).getByLabelText("本文"), {
+        target: { value: "確認後にアーカイブ化される下書き" },
+      });
+      fireEvent.click(within(formArchived).getByRole("button", { name: "修正して再送を確定" }));
+
+      // 置換確認ダイアログが表示されたことを必ず観測する
+      expect(screen.getByTestId("outbox-replace-confirm-dialog-m-i2-lost-archived")).toBeTruthy();
+
+      // 一覧更新（props 更新）で mem-1 がアーカイブになる
+      rerenderArchived(
+        <RowEligibilityHarness
+          entry={archivedTarget}
+          membersStatus="success"
+          activeMembers={updatedActiveMembers}
+          memberInfo={{ label: "司会 AI", isArchived: true, found: true }}
+          onReplaceEntry={onReplaceArchived}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("outbox-replace-confirm-dialog-m-i2-lost-archived")).toBeNull();
+      });
+      expect(onReplaceArchived).toHaveBeenCalledTimes(0);
+      expect(formArchived).toHaveTextContent("アーカイブ済みのため選択できません");
+      expect((within(formArchived).getByLabelText("本文") as HTMLTextAreaElement).value).toBe(
+        "確認後にアーカイブ化される下書き",
+      );
+      unmountArchived();
+
+      // (2) 有資格で確認ダイアログ表示後、元宛先が一覧から不在になるケース
+      const missingTarget = makeEntry({
+        message_id: "m-i2-lost-missing",
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 2,
+        acceptance_unknown: true,
+        request: {
+          message_id: "m-i2-lost-missing",
+          content_md: "元の本文（不在対照）",
+          recipients: [{ member_id: "mem-1" }],
+        },
+      });
+      const onReplaceMissing = vi.fn(
+        async (messageId: string, input: OutboxReplaceInput): Promise<ReplaceResult> => ({
+          ok: true,
+          entry: makeEntry({
+            message_id: `${messageId}-replaced`,
+            replaces_message_id: messageId,
+            request: {
+              message_id: `${messageId}-replaced`,
+              content_md: input.content_md,
+              recipients: input.recipients,
+            },
+          }),
+        }),
+      );
+
+      const { rerender: rerenderMissing } = render(
+        <RowEligibilityHarness
+          entry={missingTarget}
+          membersStatus="success"
+          activeMembers={initialActiveMembers}
+          memberInfo={{ label: "司会 AI", isArchived: false, found: true }}
+          onReplaceEntry={onReplaceMissing}
+        />,
+      );
+
+      const rowMissing = screen.getByTestId("outbox-row-m-i2-lost-missing");
+      fireEvent.click(within(rowMissing).getByRole("button", { name: "修正して再送" }));
+      const formMissing = screen.getByTestId("outbox-edit-form-m-i2-lost-missing");
+      fireEvent.change(within(formMissing).getByLabelText("本文"), {
+        target: { value: "確認後に不在になる下書き" },
+      });
+      fireEvent.click(within(formMissing).getByRole("button", { name: "修正して再送を確定" }));
+
+      // 置換確認ダイアログが表示されたことを必ず観測する
+      expect(screen.getByTestId("outbox-replace-confirm-dialog-m-i2-lost-missing")).toBeTruthy();
+
+      // 一覧更新（props 更新）で mem-1 が一覧から不在になる
+      rerenderMissing(
+        <RowEligibilityHarness
+          entry={missingTarget}
+          membersStatus="success"
+          activeMembers={updatedActiveMembers}
+          memberInfo={{ label: "mem-1", isArchived: false, found: false }}
+          onReplaceEntry={onReplaceMissing}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("outbox-replace-confirm-dialog-m-i2-lost-missing")).toBeNull();
+      });
+      expect(onReplaceMissing).toHaveBeenCalledTimes(0);
+      expect(screen.getByTestId("outbox-recipient-not-found-m-i2-lost-missing")).toBeTruthy();
+      expect((within(formMissing).getByLabelText("本文") as HTMLTextAreaElement).value).toBe(
+        "確認後に不在になる下書き",
+      );
+    });
   });
 
   describe("I-3: 409 check states and conversation link recovery across 409 / acked / 403", () => {
@@ -2018,6 +2402,248 @@ describe("S21 OutboxScreen", () => {
         expect(screen.queryByTestId("outbox-evicted-resync-result")).toBeNull();
       });
     });
+
+    it("I-4d (重要2): invalidates server_unconfirmed result display when a new storage_evicted snapshot arrives", async () => {
+      mockOutboxApis();
+      const stub = new StubOutboxEngine(
+        makeSnapshot({ storageStatus: "storage_evicted" }, { storage_evicted: true }),
+      );
+      stub.retryStorageAndSync.mockImplementationOnce(async () => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "ready", snapshotSeq: 2 }, { storage_evicted: false }),
+        );
+      });
+      stub.syncConversation.mockResolvedValueOnce(false);
+
+      renderOutboxScreen(stub);
+      const evictedBanner = await screen.findByTestId("outbox-banner-storage-evicted");
+      fireEvent.click(within(evictedBanner).getByRole("button", { name: "再取得" }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("outbox-evicted-resync-result")).toHaveTextContent(
+          "端末の保存状態は復旧しましたが、サーバーの確定一覧は未確認です",
+        );
+      });
+
+      // 新しい消失 snapshot が到来したら、旧世代の server_unconfirmed 表示も失効して消えること
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot(
+            { storageStatus: "storage_evicted", snapshotSeq: 3 },
+            { storage_evicted: true },
+          ),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("outbox-banner-storage-evicted")).toBeTruthy();
+        expect(screen.queryByTestId("outbox-evicted-resync-result")).toBeNull();
+      });
+    });
+
+    it("I-4e (重要2): ignores stale syncConversation responses across re-eviction and re-recovery, and allows a fresh resync to succeed normally", async () => {
+      mockOutboxApis();
+      const stub = new StubOutboxEngine(
+        makeSnapshot({ storageStatus: "storage_evicted" }, { storage_evicted: true }),
+      );
+
+      let resolveStaleSync: ((ok: boolean) => void) | null = null;
+      stub.retryStorageAndSync
+        .mockImplementationOnce(async () => {
+          stub.emitSnapshot(
+            makeSnapshot({ storageStatus: "ready", snapshotSeq: 2 }, { storage_evicted: false }),
+          );
+        })
+        .mockImplementationOnce(async () => {
+          stub.emitSnapshot(
+            makeSnapshot({ storageStatus: "ready", snapshotSeq: 6 }, { storage_evicted: false }),
+          );
+        });
+      stub.syncConversation.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveStaleSync = resolve;
+          }),
+      );
+
+      renderOutboxScreen(stub);
+      const evictedBanner = await screen.findByTestId("outbox-banner-storage-evicted");
+      fireEvent.click(within(evictedBanner).getByRole("button", { name: "再取得" }));
+
+      await waitFor(() => {
+        expect(stub.syncConversation).toHaveBeenCalledTimes(1);
+        expect(stub.syncConversation).toHaveBeenCalledWith("conv-main");
+      });
+
+      // 同期保留中に再消失 → 再回復を挟む
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot(
+            { storageStatus: "storage_evicted", snapshotSeq: 3 },
+            { storage_evicted: true },
+          ),
+        );
+      });
+      expect(await screen.findByTestId("outbox-banner-storage-evicted")).toBeTruthy();
+
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "ready", snapshotSeq: 4 }, { storage_evicted: false }),
+        );
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("outbox-banner-storage-evicted")).toBeNull();
+      });
+
+      // 旧世代の syncConversation 応答（全件 true）が返っても、成功表示も旧結果の未確認表示も出ない
+      stub.syncConversation.mockResolvedValue(true);
+      await act(async () => {
+        resolveStaleSync?.(true);
+        await Promise.resolve();
+      });
+
+      expect(screen.queryByTestId("outbox-evicted-resync-result")).toBeNull();
+      // 旧世代のループは打ち切られており 2 件目の会話へは進んでいない
+      expect(stub.syncConversation).toHaveBeenCalledTimes(1);
+
+      // 新しい消失→再取得では通常どおり成功判定できる
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot(
+            { storageStatus: "storage_evicted", snapshotSeq: 5 },
+            { storage_evicted: true },
+          ),
+        );
+      });
+      const freshBanner = await screen.findByTestId("outbox-banner-storage-evicted");
+      fireEvent.click(within(freshBanner).getByRole("button", { name: "再取得" }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("outbox-evicted-resync-result")).toHaveTextContent(
+          "サーバーの確定一覧を再取得しました",
+        );
+      });
+      expect(stub.syncConversation).toHaveBeenCalledWith("conv-proj-1");
+    });
+
+    it("I-4f (重要2): syncs only adopted newer conversations when an older conversations refetch resolves late", async () => {
+      let conversationsCallCount = 0;
+      let resolveStaleListFetch: ((res: Response) => void) | null = null;
+
+      mockOutboxApis({
+        conversationsHandler: () => {
+          conversationsCallCount += 1;
+          if (conversationsCallCount === 1) {
+            // 初回マウントの一覧取得
+            return jsonResponse({
+              conversations: [
+                {
+                  id: "conv-conflict",
+                  scope_type: "main",
+                  project_id: null,
+                  parent_conversation_id: null,
+                  title: null,
+                },
+              ],
+            });
+          }
+          if (conversationsCallCount === 2) {
+            // evicted 再取得から呼ばれた古い一覧取得（後着させる）
+            return new Promise<Response>((resolve) => {
+              resolveStaleListFetch = resolve;
+            });
+          }
+          // 後から開始され先に採用される新しい一覧取得（409 確認経由）
+          return jsonResponse({
+            conversations: [
+              {
+                id: "conv-adopted-new",
+                scope_type: "project_stream",
+                project_id: "proj-1",
+                parent_conversation_id: null,
+                title: "採用済み新会話",
+              },
+            ],
+          });
+        },
+      });
+
+      const conflictEntry = makeEntry({
+        message_id: "m-i4-race-409",
+        conversation_id: "conv-conflict",
+        state: "failed_permanent",
+        last_error_class: "http_409",
+        attempt_count: 1,
+        acceptance_unknown: true,
+      });
+
+      const stub = new StubOutboxEngine(
+        makeSnapshot(
+          { storageStatus: "storage_evicted", entries: [conflictEntry] },
+          { storage_evicted: true },
+        ),
+      );
+      stub.retryStorageAndSync.mockImplementationOnce(async () => {
+        stub.emitSnapshot(
+          makeSnapshot(
+            { storageStatus: "ready", entries: [conflictEntry], snapshotSeq: 2 },
+            { storage_evicted: false },
+          ),
+        );
+      });
+      stub.syncConversation.mockResolvedValue(true);
+
+      renderOutboxScreen(stub);
+
+      // 初回一覧取得の完了を待ってから evicted 再取得を開始
+      await waitFor(() => {
+        expect(conversationsCallCount).toBe(1);
+      });
+      const evictedBanner = await screen.findByTestId("outbox-banner-storage-evicted");
+      fireEvent.click(within(evictedBanner).getByRole("button", { name: "再取得" }));
+
+      // evicted 再取得による 2 回目の会話一覧取得が保留中であることを確認
+      await waitFor(() => {
+        expect(conversationsCallCount).toBe(2);
+      });
+
+      // 409 行の「既存の受付メッセージを確認する」で 3 回目の会話一覧取得を起こし、先に採用させる
+      const row = screen.getByTestId("outbox-row-m-i4-race-409");
+      fireEvent.click(within(row).getByRole("button", { name: "既存の受付メッセージを確認する" }));
+      await waitFor(() => {
+        expect(conversationsCallCount).toBe(3);
+        expect(screen.getByTestId("outbox-row-conflict-check-m-i4-race-409")).toHaveTextContent(
+          "同じメッセージ ID の受付済み行は確認できませんでした",
+        );
+      });
+
+      // 古い一覧取得（conv-stale-only のみ含む）が後着する
+      await act(async () => {
+        resolveStaleListFetch?.(
+          jsonResponse({
+            conversations: [
+              {
+                id: "conv-stale-only",
+                scope_type: "project_stream",
+                project_id: "proj-1",
+                parent_conversation_id: null,
+                title: "古い一覧にだけある会話",
+              },
+            ],
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("outbox-evicted-resync-result")).toHaveTextContent(
+          "サーバーの確定一覧を再取得しました",
+        );
+      });
+
+      // syncConversation の対象は採用済みの新しい一覧の会話だけで、古い一覧にだけある会話へは呼ばれない
+      expect(stub.syncConversation).toHaveBeenCalledWith("conv-adopted-new");
+      expect(stub.syncConversation).not.toHaveBeenCalledWith("conv-stale-only");
+    });
   });
 
   describe("I-5: count availability, independent pendingAckCommit notice, unavailable retry, and no empty state on eviction", () => {
@@ -2111,6 +2737,62 @@ describe("S21 OutboxScreen", () => {
       expect(await screen.findByTestId("outbox-banner-storage-evicted")).toBeTruthy();
       expect(screen.getByTestId("outbox-summary")).toHaveTextContent("取得不可");
       expect(screen.queryByTestId("outbox-empty-state")).toBeNull();
+    });
+
+    it("I-5e (軽微2): scopes group and blocked-trailing counts to （表示できる範囲） when meta is null, and keeps standard wording when meta is present (固定)", async () => {
+      mockOutboxApis();
+      const entries: OutboxEntry[] = [
+        makeEntry({
+          message_id: "m-i5-head",
+          conversation_id: "conv-main",
+          enqueue_seq: 1,
+          state: "failed_permanent",
+          last_error_class: "http_400",
+          attempt_count: 1,
+        }),
+        makeEntry({
+          message_id: "m-i5-tail",
+          conversation_id: "conv-main",
+          enqueue_seq: 2,
+          state: "queued",
+          attempt_count: 0,
+        }),
+      ];
+
+      const stub = new StubOutboxEngine(
+        makeSnapshot({ storageStatus: "ready", meta: null, entries }),
+      );
+      renderOutboxScreen(stub);
+
+      const group = await screen.findByTestId("outbox-group-conv-main");
+      expect(screen.getByTestId("outbox-summary")).toHaveTextContent("取得不可");
+      expect(group).toHaveTextContent("未達 2件（表示できる範囲）");
+      expect(screen.getByTestId("outbox-group-blocked-conv-main")).toHaveTextContent(
+        "後続 1件（表示できる範囲）",
+      );
+
+      // meta あり（全体件数が利用可能）では従来表記であること（固定）
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({
+            storageStatus: "ready",
+            meta: createInitialMetaRecord(Date.now() - 60_000),
+            entries,
+            snapshotSeq: 2,
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("outbox-group-conv-main")).toHaveTextContent("未達 2件");
+        expect(screen.getByTestId("outbox-group-conv-main").textContent).not.toContain(
+          "表示できる範囲",
+        );
+        expect(screen.getByTestId("outbox-group-blocked-conv-main")).toHaveTextContent("後続 1件");
+        expect(screen.getByTestId("outbox-group-blocked-conv-main").textContent).not.toContain(
+          "表示できる範囲",
+        );
+      });
     });
   });
 
@@ -2570,6 +3252,643 @@ describe("S21 OutboxScreen", () => {
 
       const freshRow = await screen.findByTestId("outbox-row-m-n2-fresh");
       expect(freshRow).toHaveTextContent("5秒");
+    });
+  });
+
+  describe("重要1 (I-1/I-7): screen-owned per-entry operation mutex across unmount/remount and draft generation guard", () => {
+    it("1a: keeps cancel and replace buttons disabled (0 extra calls) across read_error unmount -> ready remount while cancel is pending, then re-evaluates after settle", async () => {
+      mockOutboxApis();
+      const entry = makeEntry({
+        message_id: "m-r3-cancel-remount",
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 1,
+        acceptance_unknown: false,
+      });
+      const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+
+      let resolveCancel: ((res: CancelResult) => void) | null = null;
+      stub.cancel.mockImplementationOnce(
+        () =>
+          new Promise<CancelResult>((resolve) => {
+            resolveCancel = resolve;
+          }),
+      );
+
+      renderOutboxScreen(stub);
+
+      const row = await screen.findByTestId("outbox-row-m-r3-cancel-remount");
+      fireEvent.click(within(row).getByRole("button", { name: "取り消し" }));
+      const dialog = screen.getByTestId("outbox-cancel-dialog-m-r3-cancel-remount");
+      fireEvent.click(within(dialog).getByRole("button", { name: "取り消す" }));
+
+      await waitFor(() => {
+        expect(stub.cancel).toHaveBeenCalledTimes(1);
+      });
+
+      // 読取不可にして行をアンマウント
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "read_error", entries: [entry], snapshotSeq: 2 }),
+        );
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("outbox-row-m-r3-cancel-remount")).toBeNull();
+      });
+
+      // 同じ行を含む ready snapshot で再表示
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "ready", entries: [entry], snapshotSeq: 3 }),
+        );
+      });
+      const remountedRow = await screen.findByTestId("outbox-row-m-r3-cancel-remount");
+
+      // 旧取消が未決着の間は取消・置換ボタンともに無効で追加呼出し 0
+      const cancelBtn = within(remountedRow).getByRole("button", {
+        name: "取り消し",
+      }) as HTMLButtonElement;
+      const replaceBtn = within(remountedRow).getByRole("button", {
+        name: "修正して再送",
+      }) as HTMLButtonElement;
+      expect(cancelBtn.disabled).toBe(true);
+      expect(replaceBtn.disabled).toBe(true);
+
+      fireEvent.click(cancelBtn);
+      fireEvent.click(replaceBtn);
+      expect(screen.queryByTestId("outbox-cancel-dialog-m-r3-cancel-remount")).toBeNull();
+      expect(screen.queryByTestId("outbox-edit-form-m-r3-cancel-remount")).toBeNull();
+      expect(stub.cancel).toHaveBeenCalledTimes(1);
+      expect(stub.replaceFailed).toHaveBeenCalledTimes(0);
+
+      // 旧取消を決着させた後にボタンが再評価され操作可能に戻る
+      await act(async () => {
+        resolveCancel?.({ ok: false, error: "write_error", message: "retry" });
+      });
+
+      await waitFor(() => {
+        expect(
+          (within(remountedRow).getByRole("button", { name: "取り消し" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+        expect(
+          (within(remountedRow).getByRole("button", { name: "修正して再送" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+      });
+
+      fireEvent.click(within(remountedRow).getByRole("button", { name: "取り消し" }));
+      expect(screen.getByTestId("outbox-cancel-dialog-m-r3-cancel-remount")).toBeTruthy();
+    });
+
+    it("1b: keeps cancel and replace disabled (0 extra calls) across read_error unmount -> ready remount while replaceFailed is pending, then re-evaluates after settle", async () => {
+      mockOutboxApis();
+      const entry = makeEntry({
+        message_id: "m-r3-replace-remount",
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 1,
+        acceptance_unknown: false,
+      });
+      const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+
+      let resolveReplace: ((res: ReplaceResult) => void) | null = null;
+      stub.replaceFailed.mockImplementationOnce(
+        () =>
+          new Promise<ReplaceResult>((resolve) => {
+            resolveReplace = resolve;
+          }),
+      );
+
+      renderOutboxScreen(stub);
+
+      const row = await screen.findByTestId("outbox-row-m-r3-replace-remount");
+      fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
+      const form = screen.getByTestId("outbox-edit-form-m-r3-replace-remount");
+      await waitFor(() => {
+        expect(
+          (within(form).getByRole("button", { name: "修正して再送を確定" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+      });
+      fireEvent.change(within(form).getByLabelText("本文"), {
+        target: { value: "置換保留中の下書き" },
+      });
+      fireEvent.click(within(form).getByRole("button", { name: "修正して再送を確定" }));
+
+      await waitFor(() => {
+        expect(stub.replaceFailed).toHaveBeenCalledTimes(1);
+      });
+
+      // 読取不可で行をアンマウント → ready で同じ行を再表示
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "read_error", entries: [entry], snapshotSeq: 2 }),
+        );
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("outbox-row-m-r3-replace-remount")).toBeNull();
+      });
+
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "ready", entries: [entry], snapshotSeq: 3 }),
+        );
+      });
+      const remountedRow = await screen.findByTestId("outbox-row-m-r3-replace-remount");
+      const remountedForm = screen.getByTestId("outbox-edit-form-m-r3-replace-remount");
+
+      // 再表示後の行で取消・置換とも開始できず、追加呼出し 0
+      const cancelBtn = within(remountedRow).getByRole("button", {
+        name: "取り消し",
+      }) as HTMLButtonElement;
+      const replaceBtn = within(remountedRow).getByRole("button", {
+        name: "修正して再送",
+      }) as HTMLButtonElement;
+      const submitBtn = within(remountedForm).getByRole("button", {
+        name: "修正して再送を確定",
+      }) as HTMLButtonElement;
+      expect(cancelBtn.disabled).toBe(true);
+      expect(replaceBtn.disabled).toBe(true);
+      expect(submitBtn.disabled).toBe(true);
+
+      fireEvent.click(cancelBtn);
+      fireEvent.submit(remountedForm);
+      expect(screen.queryByTestId("outbox-cancel-dialog-m-r3-replace-remount")).toBeNull();
+      expect(stub.cancel).toHaveBeenCalledTimes(0);
+      expect(stub.replaceFailed).toHaveBeenCalledTimes(1);
+
+      // 旧置換の決着後に再評価され操作可能に戻る
+      await act(async () => {
+        resolveReplace?.({ ok: false, error: "write_error", message: "retry" });
+      });
+
+      await waitFor(() => {
+        expect(
+          (within(remountedRow).getByRole("button", { name: "取り消し" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+        expect(
+          (within(remountedRow).getByRole("button", { name: "修正して再送" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+        expect(
+          (
+            within(remountedForm).getByRole("button", {
+              name: "修正して再送を確定",
+            }) as HTMLButtonElement
+          ).disabled,
+        ).toBe(false);
+      });
+    });
+
+    it("1c: isolates operation mutex per message_id so row B remains operable while row A has pending cancel or replace across remount", async () => {
+      mockOutboxApis();
+      const entryA = makeEntry({
+        message_id: "m-r3-row-a",
+        enqueue_seq: 1,
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 1,
+        acceptance_unknown: false,
+      });
+      const entryB = makeEntry({
+        message_id: "m-r3-row-b",
+        enqueue_seq: 2,
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 1,
+        acceptance_unknown: false,
+      });
+      const stub = new StubOutboxEngine(makeSnapshot({ entries: [entryA, entryB] }));
+
+      let resolveCancelA: ((res: CancelResult) => void) | null = null;
+      stub.cancel.mockImplementationOnce(
+        () =>
+          new Promise<CancelResult>((resolve) => {
+            resolveCancelA = resolve;
+          }),
+      );
+
+      renderOutboxScreen(stub);
+      const rowA = await screen.findByTestId("outbox-row-m-r3-row-a");
+
+      // 行 A の取消を保留し、読取不可→回復を挟む
+      fireEvent.click(within(rowA).getByRole("button", { name: "取り消し" }));
+      fireEvent.click(
+        within(screen.getByTestId("outbox-cancel-dialog-m-r3-row-a")).getByRole("button", {
+          name: "取り消す",
+        }),
+      );
+      await waitFor(() => {
+        expect(stub.cancel).toHaveBeenCalledTimes(1);
+      });
+
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "read_error", entries: [entryA, entryB], snapshotSeq: 2 }),
+        );
+      });
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "ready", entries: [entryA, entryB], snapshotSeq: 3 }),
+        );
+      });
+
+      const remountedA = await screen.findByTestId("outbox-row-m-r3-row-a");
+      const remountedB = screen.getByTestId("outbox-row-m-r3-row-b");
+
+      // 行 A は無効だが、行 B は通常どおり操作できる
+      expect(
+        (within(remountedA).getByRole("button", { name: "取り消し" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+      expect(
+        (within(remountedB).getByRole("button", { name: "修正して再送" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+      expect(
+        (within(remountedB).getByRole("button", { name: "取り消し" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+
+      // 行 A 保留中に行 B の置換を実行できる
+      fireEvent.click(within(remountedB).getByRole("button", { name: "修正して再送" }));
+      const formB = screen.getByTestId("outbox-edit-form-m-r3-row-b");
+      await waitFor(() => {
+        expect(
+          (within(formB).getByRole("button", { name: "修正して再送を確定" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+      });
+      fireEvent.click(within(formB).getByRole("button", { name: "修正して再送を確定" }));
+      await waitFor(() => {
+        expect(stub.replaceFailed).toHaveBeenCalledTimes(1);
+        expect(stub.replaceFailed).toHaveBeenCalledWith(
+          "m-r3-row-b",
+          expect.objectContaining({ content_md: "テストメッセージ" }),
+        );
+      });
+
+      // 行 A の取消を決着後、今度は行 A の置換保留中に行 B の取消が通ることも確認
+      await act(async () => {
+        resolveCancelA?.({ ok: false, error: "write_error", message: "retry" });
+      });
+      await waitFor(() => {
+        expect(
+          (within(remountedA).getByRole("button", { name: "修正して再送" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+      });
+
+      let resolveReplaceA: ((res: ReplaceResult) => void) | null = null;
+      stub.replaceFailed.mockImplementationOnce(
+        () =>
+          new Promise<ReplaceResult>((resolve) => {
+            resolveReplaceA = resolve;
+          }),
+      );
+      fireEvent.click(within(remountedA).getByRole("button", { name: "修正して再送" }));
+      const formA = screen.getByTestId("outbox-edit-form-m-r3-row-a");
+      fireEvent.click(within(formA).getByRole("button", { name: "修正して再送を確定" }));
+      await waitFor(() => {
+        expect(stub.replaceFailed).toHaveBeenCalledTimes(2);
+      });
+
+      fireEvent.click(within(remountedB).getByRole("button", { name: "取り消し" }));
+      fireEvent.click(
+        within(screen.getByTestId("outbox-cancel-dialog-m-r3-row-b")).getByRole("button", {
+          name: "取り消す",
+        }),
+      );
+      await waitFor(() => {
+        expect(stub.cancel).toHaveBeenCalledWith("m-r3-row-b");
+      });
+
+      await act(async () => {
+        resolveReplaceA?.({ ok: true, entry: makeEntry({ message_id: "m-r3-row-a-replaced" }) });
+      });
+    });
+
+    it("1d: prevents stale replace completion from closing or writing feedback onto a newer draft generation (with screen mutex boundary note + OutboxEntryRow generation-guard contrast)", async () => {
+      // 画面操作経路での制約理由：
+      // OutboxScreen では message_id 単位の処理中排他（entryOperationsRef）により、旧置換が未決着の間は
+      // 読取失敗→元行変化で旧下書きが失効しても「修正して再送」入口が無効化・ガードされるため、
+      // 画面操作だけでは旧置換の決着前に同一行へ新世代の下書きを作成できない。
+      // そのため本テストでは (1) 画面上で旧置換保留中は旧下書き失効後も新編集を開始できない境界を確認し、
+      // (2) OutboxEntryRow に OutboxScreen と同一の世代ガード付きクローズ／feedback 書込みを接続して、
+      // 旧世代の成功・失敗結果が新世代下書きへ適用されない対照を検証する。
+
+      // (1) OutboxScreen の境界確認
+      mockOutboxApis();
+      const entryV1 = makeEntry({
+        message_id: "m-r3-gen-screen",
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 1,
+        acceptance_unknown: false,
+        request: {
+          message_id: "m-r3-gen-screen",
+          content_md: "旧原文",
+          recipients: [{ member_id: "mem-1" }],
+        },
+      });
+      const entryV2 = makeEntry({
+        ...entryV1,
+        request: {
+          message_id: "m-r3-gen-screen",
+          content_md: "差し替え後の原文",
+          recipients: [{ member_id: "mem-1" }],
+        },
+      });
+      const stub = new StubOutboxEngine(makeSnapshot({ entries: [entryV1] }));
+      let resolveScreenReplace: ((res: ReplaceResult) => void) | null = null;
+      stub.replaceFailed.mockImplementationOnce(
+        () =>
+          new Promise<ReplaceResult>((resolve) => {
+            resolveScreenReplace = resolve;
+          }),
+      );
+
+      renderOutboxScreen(stub);
+      const screenRow = await screen.findByTestId("outbox-row-m-r3-gen-screen");
+      fireEvent.click(within(screenRow).getByRole("button", { name: "修正して再送" }));
+      const screenForm = screen.getByTestId("outbox-edit-form-m-r3-gen-screen");
+      await waitFor(() => {
+        expect(
+          (
+            within(screenForm).getByRole("button", {
+              name: "修正して再送を確定",
+            }) as HTMLButtonElement
+          ).disabled,
+        ).toBe(false);
+      });
+      fireEvent.click(within(screenForm).getByRole("button", { name: "修正して再送を確定" }));
+      await waitFor(() => {
+        expect(stub.replaceFailed).toHaveBeenCalledTimes(1);
+      });
+
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "read_error", entries: [entryV1], snapshotSeq: 2 }),
+        );
+      });
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "ready", entries: [entryV2], snapshotSeq: 3 }),
+        );
+      });
+
+      const remountedScreenRow = await screen.findByTestId("outbox-row-m-r3-gen-screen");
+      // 元行変化で旧下書きは失効したが、旧置換が未決着のため「修正して再送」は無効のまま
+      expect(screen.queryByTestId("outbox-edit-form-m-r3-gen-screen")).toBeNull();
+      expect(
+        (
+          within(remountedScreenRow).getByRole("button", {
+            name: "修正して再送",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+
+      await act(async () => {
+        resolveScreenReplace?.({ ok: true, entry: makeEntry({ message_id: "m-r3-gen-replaced" }) });
+      });
+      cleanup();
+
+      // (2) 世代ガードの対照（旧世代の成功クローズ／失敗 feedback が新世代下書きへ適用されないこと）
+      const targetEntry = makeEntry({
+        message_id: "m-r3-gen-row",
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 1,
+        acceptance_unknown: false,
+        request: {
+          message_id: "m-r3-gen-row",
+          content_md: "元の本文",
+          recipients: [{ member_id: "mem-1" }],
+        },
+      });
+      const activeMembers: readonly OutboxMemberSummary[] = [
+        { id: "mem-1", name: "司会 AI", is_archived: false },
+      ];
+      const closedCalls: Array<{ messageId: string; expectedGeneration: number | undefined }> = [];
+      const feedbackCalls: Array<{
+        messageId: string;
+        feedback: string | null | undefined;
+        expectedGeneration: number | undefined;
+      }> = [];
+
+      // (2a) 旧置換の成功結果が届いても世代2下書きは閉じられず内容が保持される
+      let resolveOldSuccess: ((res: ReplaceResult) => void) | null = null;
+      let promoteToGen2: (() => void) | null = null;
+      const onReplaceSuccess = vi.fn(
+        () =>
+          new Promise<ReplaceResult>((resolve) => {
+            resolveOldSuccess = resolve;
+          }),
+      );
+      const { unmount: unmountSuccess } = render(
+        <GenerationGuardHarness
+          entry={targetEntry}
+          activeMembers={activeMembers}
+          onReplaceEntry={onReplaceSuccess}
+          onExposePromoteDraft={(fn) => {
+            promoteToGen2 = fn;
+          }}
+          onRecordClose={(call) => {
+            closedCalls.push(call);
+          }}
+          onRecordFeedback={(call) => {
+            feedbackCalls.push(call);
+          }}
+        />,
+      );
+
+      const formGen = screen.getByTestId("outbox-edit-form-m-r3-gen-row");
+      fireEvent.click(within(formGen).getByRole("button", { name: "修正して再送を確定" }));
+      await waitFor(() => {
+        expect(onReplaceSuccess).toHaveBeenCalledTimes(1);
+      });
+
+      act(() => {
+        promoteToGen2?.();
+      });
+      expect((within(formGen).getByLabelText("本文") as HTMLTextAreaElement).value).toBe(
+        "世代2の新しい下書き",
+      );
+
+      await act(async () => {
+        resolveOldSuccess?.({
+          ok: true,
+          entry: makeEntry({ message_id: "m-r3-gen-row-replaced" }),
+        });
+      });
+
+      expect(closedCalls).toEqual([{ messageId: "m-r3-gen-row", expectedGeneration: 1 }]);
+      expect(screen.getByTestId("outbox-edit-form-m-r3-gen-row")).toBeTruthy();
+      expect(
+        (
+          within(screen.getByTestId("outbox-edit-form-m-r3-gen-row")).getByLabelText(
+            "本文",
+          ) as HTMLTextAreaElement
+        ).value,
+      ).toBe("世代2の新しい下書き");
+      unmountSuccess();
+
+      // (2b) 旧置換の失敗結果が届いても世代2下書きへの feedback 書込みと行エラー表示は適用されない
+      feedbackCalls.length = 0;
+      let resolveOldFailure: ((res: ReplaceResult) => void) | null = null;
+      let promoteToGen2Fail: (() => void) | null = null;
+      const onReplaceFail = vi.fn(
+        () =>
+          new Promise<ReplaceResult>((resolve) => {
+            resolveOldFailure = resolve;
+          }),
+      );
+      render(
+        <GenerationGuardHarness
+          entry={targetEntry}
+          activeMembers={activeMembers}
+          onReplaceEntry={onReplaceFail}
+          onExposePromoteDraft={(fn) => {
+            promoteToGen2Fail = fn;
+          }}
+          onRecordClose={(call) => {
+            closedCalls.push(call);
+          }}
+          onRecordFeedback={(call) => {
+            feedbackCalls.push(call);
+          }}
+        />,
+      );
+
+      const formGenFail = screen.getByTestId("outbox-edit-form-m-r3-gen-row");
+      fireEvent.click(within(formGenFail).getByRole("button", { name: "修正して再送を確定" }));
+      await waitFor(() => {
+        expect(onReplaceFail).toHaveBeenCalledTimes(1);
+      });
+
+      act(() => {
+        promoteToGen2Fail?.();
+      });
+      await act(async () => {
+        resolveOldFailure?.({ ok: false, error: "write_error", message: "stale failure" });
+      });
+
+      expect(feedbackCalls).toContainEqual({
+        messageId: "m-r3-gen-row",
+        feedback: "変更は反映されていません",
+        expectedGeneration: 1,
+      });
+      expect(screen.queryByTestId("outbox-row-feedback-m-r3-gen-row")).toBeNull();
+      expect((within(formGenFail).getByLabelText("本文") as HTMLTextAreaElement).value).toBe(
+        "世代2の新しい下書き",
+      );
+    });
+  });
+
+  describe("重要3②: 確認表示中の読取不能化", () => {
+    it("3②-a: clears open cancel confirmation dialog across read_error unmount -> ready recovery with 0 cancel calls", async () => {
+      mockOutboxApis();
+      const entry = makeEntry({
+        message_id: "m-r3-confirm-cancel-unreadable",
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 1,
+        acceptance_unknown: false,
+      });
+      const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+      renderOutboxScreen(stub);
+
+      const row = await screen.findByTestId("outbox-row-m-r3-confirm-cancel-unreadable");
+      fireEvent.click(within(row).getByRole("button", { name: "取り消し" }));
+
+      // 取消確認ダイアログの表示を必ず観測する
+      expect(
+        screen.getByTestId("outbox-cancel-dialog-m-r3-confirm-cancel-unreadable"),
+      ).toBeTruthy();
+
+      // 読取不能化で行を外す
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "read_error", entries: [entry], snapshotSeq: 2 }),
+        );
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("outbox-row-m-r3-confirm-cancel-unreadable")).toBeNull();
+        expect(
+          screen.queryByTestId("outbox-cancel-dialog-m-r3-confirm-cancel-unreadable"),
+        ).toBeNull();
+      });
+
+      // 回復後も旧確認ダイアログが残らず cancel 呼出し 0
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "ready", entries: [entry], snapshotSeq: 3 }),
+        );
+      });
+      expect(await screen.findByTestId("outbox-row-m-r3-confirm-cancel-unreadable")).toBeTruthy();
+      expect(
+        screen.queryByTestId("outbox-cancel-dialog-m-r3-confirm-cancel-unreadable"),
+      ).toBeNull();
+      expect(stub.cancel).toHaveBeenCalledTimes(0);
+    });
+
+    it("3②-b: clears open acceptance_unknown replace confirmation dialog across read_error unmount -> ready recovery with 0 replaceFailed calls", async () => {
+      mockOutboxApis();
+      const entry = makeEntry({
+        message_id: "m-r3-confirm-replace-unreadable",
+        state: "failed_permanent",
+        last_error_class: "http_400",
+        attempt_count: 2,
+        acceptance_unknown: true,
+      });
+      const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+      renderOutboxScreen(stub);
+
+      const row = await screen.findByTestId("outbox-row-m-r3-confirm-replace-unreadable");
+      fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
+      const form = screen.getByTestId("outbox-edit-form-m-r3-confirm-replace-unreadable");
+      await waitFor(() => {
+        expect(
+          (within(form).getByRole("button", { name: "修正して再送を確定" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false);
+      });
+      fireEvent.change(within(form).getByLabelText("本文"), {
+        target: { value: "確認ダイアログ表示中の下書き" },
+      });
+      fireEvent.click(within(form).getByRole("button", { name: "修正して再送を確定" }));
+
+      // 置換確認ダイアログ（acceptance_unknown）の表示を必ず観測する
+      expect(
+        await screen.findByTestId("outbox-replace-confirm-dialog-m-r3-confirm-replace-unreadable"),
+      ).toBeTruthy();
+
+      // 読取不能化で行を外す
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "read_error", entries: [entry], snapshotSeq: 2 }),
+        );
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("outbox-row-m-r3-confirm-replace-unreadable")).toBeNull();
+        expect(
+          screen.queryByTestId("outbox-replace-confirm-dialog-m-r3-confirm-replace-unreadable"),
+        ).toBeNull();
+      });
+
+      // 回復後も旧確認ダイアログが残らず replaceFailed 呼出し 0（編集下書き自体は I-7 で復元される）
+      act(() => {
+        stub.emitSnapshot(
+          makeSnapshot({ storageStatus: "ready", entries: [entry], snapshotSeq: 3 }),
+        );
+      });
+      expect(await screen.findByTestId("outbox-row-m-r3-confirm-replace-unreadable")).toBeTruthy();
+      expect(
+        screen.queryByTestId("outbox-replace-confirm-dialog-m-r3-confirm-replace-unreadable"),
+      ).toBeNull();
+      expect(stub.replaceFailed).toHaveBeenCalledTimes(0);
     });
   });
 });

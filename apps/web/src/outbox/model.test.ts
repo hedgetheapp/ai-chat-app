@@ -1163,6 +1163,7 @@ describe("outbox/model pure functions", () => {
       draftContent: "編集中の本文",
       draftRecipientId: "mem-2",
       feedback: null,
+      generation: 1,
     };
 
     it("matches only the exact same replaceable entry", () => {
