@@ -837,7 +837,9 @@ describe("S21 OutboxScreen", () => {
     const row = await screen.findByTestId("outbox-row-m-403");
     await waitFor(() => {
       const checkLink = within(row).getByRole("link", { name: "原因を確認（対象会話へ）" });
-      expect(checkLink.getAttribute("href")).toBe("/projects/proj-1");
+      expect(checkLink.getAttribute("href")).toBe(
+        "/projects/proj-1?message=m-403#outbox:403:conv-proj-1",
+      );
     });
     expect(within(row).getByRole("button", { name: "取り消し" })).toBeTruthy();
     expect(within(row).queryByRole("button", { name: "再ログイン" })).toBeNull();
@@ -932,7 +934,7 @@ describe("S21 OutboxScreen", () => {
       const checkBox = screen.getByTestId("outbox-row-conflict-check-m-409");
       expect(checkBox).toHaveTextContent("サーバーで受付済みのメッセージがあります");
       const openLink = within(checkBox).getByRole("link", { name: "対象会話を開く" });
-      expect(openLink.getAttribute("href")).toBe("/");
+      expect(openLink.getAttribute("href")).toBe("/?message=m-409#outbox:409:conv-main");
     });
     // acceptance_unknown still preserved
     expect(screen.getByTestId("outbox-row-acceptance-unknown-m-409")).toBeTruthy();
@@ -1221,7 +1223,7 @@ describe("S21 OutboxScreen", () => {
     const ngRow = screen.getByTestId("outbox-acked-row-ack-ng");
     expect(ngRow).toHaveTextContent("サーバーで受付済みですが、確定一覧との照合が完了していません");
     expect(within(ngRow).getByRole("link", { name: "対象会話を開く" }).getAttribute("href")).toBe(
-      "/projects/proj-1",
+      "/projects/proj-1?message=ack-ng#outbox:acked:conv-proj-1",
     );
     fireEvent.click(within(ngRow).getByRole("button", { name: "確定一覧を再取得" }));
     await waitFor(() => {
@@ -2118,7 +2120,7 @@ describe("S21 OutboxScreen", () => {
         const box = screen.getByTestId("outbox-row-conflict-check-m-i3-409");
         expect(box).toHaveTextContent("サーバーで受付済みのメッセージがあります");
         expect(within(box).getByRole("link", { name: "対象会話を開く" }).getAttribute("href")).toBe(
-          "/",
+          "/?message=m-i3-409#outbox:409:conv-main",
         );
       });
     });
@@ -2202,7 +2204,9 @@ describe("S21 OutboxScreen", () => {
         const box = screen.getByTestId("outbox-row-conflict-check-m-i3-link");
         expect(box).toHaveTextContent("サーバーで受付済みのメッセージがあります");
         const link = within(box).getByRole("link", { name: "対象会話を開く" });
-        expect(link.getAttribute("href")).toBe("/projects/proj-1");
+        expect(link.getAttribute("href")).toBe(
+          "/projects/proj-1?message=m-i3-link#outbox:409:conv-proj-1",
+        );
       });
     });
 
@@ -2262,12 +2266,12 @@ describe("S21 OutboxScreen", () => {
           within(row403)
             .getByRole("link", { name: "原因を確認（対象会話へ）" })
             .getAttribute("href"),
-        ).toBe("/projects/proj-1");
+        ).toBe("/projects/proj-1?message=m-i3-403#outbox:403:conv-proj-1");
 
         const rowAcked = screen.getByTestId("outbox-acked-row-m-i3-acked");
         expect(
           within(rowAcked).getByRole("link", { name: "対象会話を開く" }).getAttribute("href"),
-        ).toBe("/projects/proj-1");
+        ).toBe("/projects/proj-1?message=m-i3-acked#outbox:acked:conv-proj-1");
       });
     });
   });

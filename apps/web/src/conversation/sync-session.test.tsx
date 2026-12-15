@@ -1,0 +1,1025 @@
+/**
+ * T-23 会話同期セッション（`useConversationSyncSession`）の単体・結合テスト（Vitest）。
+ *
+ * 分担：
+ * - 会話単位の直列化、適応型ポーリング（自動進行中のみ 5 秒間隔・判断待ち停止・非表示停止＋復帰即時同期）、
+ *   `reset_required` 全件再取得とスナップショット置換、通信失敗時のカーソル保持、完了遷移の 1 回だけ通知
+ *   （初回復元での非通知・スナップショット更新と本文到着の非二重通知）を fake timers とモック fetch で決定的に担保する。
+ * - 実ブラウザ上のリロード復元・ページ境界・画面復帰（F-02 / O-06 / J-06）は `apps/web/e2e/conversation.spec.ts` で担保する。
+ */
+
+import "fake-indexeddb/auto";
+import { act, cleanup, renderHook } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { OutboxProvider } from "../frame";
+import {
+  type ConfirmedMessage,
+  InMemoryBroadcastBus,
+  InMemoryLockManager,
+  OutboxEngine,
+} from "../lib/outbox";
+import { conversationSessionStore } from "./store";
+import {
+  ACTIVE_SYNC_POLL_INTERVAL_MS,
+  conversationSession,
+  useConversationSyncSession,
+} from "./sync-session";
+import type { ConversationSyncResponse, SyncJobSnapshot } from "./types";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeMessage(overrides: Partial<ConfirmedMessage> = {}): ConfirmedMessage {
+  return {
+    id: "msg-1",
+    conversation_id: "conv-1",
+    project_id: null,
+    server_seq: 1,
+    turn_seq: 1,
+    sender_type: "user",
+    sender_member_id: null,
+    content_md: "こんにちは",
+    delivery_status: "accepted",
+    job_id: null,
+    structured_actions_json: null,
+    created_at: "2026-12-15T00:00:00.000Z",
+    updated_at: "2026-12-15T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeJob(overrides: Partial<SyncJobSnapshot> = {}): SyncJobSnapshot {
+  return {
+    job_id: "job-1",
+    message_id: "msg-1",
+    turn_seq: 1,
+    status: "running",
+    cancel_requested: false,
+    baton_source_type: "user_instruction",
+    baton_source_member_id: null,
+    baton_source_job_id: null,
+    result_message_id: null,
+    error_code: null,
+    error_message: null,
+    started_at: "2026-12-15T00:00:00.000Z",
+    ended_at: null,
+    updated_at: "2026-12-15T00:00:05.000Z",
+    ...overrides,
+  };
+}
+
+function makeSyncResponse(
+  overrides: Partial<ConversationSyncResponse> = {},
+): ConversationSyncResponse {
+  return {
+    conversation_id: "conv-1",
+    boundary_seq: 0,
+    applied_last_seq: null,
+    has_more: false,
+    reset_required: false,
+    messages: [],
+    job_snapshot: [],
+    summary: { needs_attention: false, auto_progressing: false },
+    thread_reply_counts: [],
+    ...overrides,
+  };
+}
+
+function createTestEngine(suffix: string): OutboxEngine {
+  const bus = new InMemoryBroadcastBus();
+  return new OutboxEngine({
+    dbName: `t23_sync_${suffix}_${Math.random().toString(36).slice(2)}`,
+    lockManager: new InMemoryLockManager(),
+    broadcastChannel: bus.createChannel(),
+    transport: {
+      sendMessage: async () => ({ status: 503, body: { error: "unavailable" } }),
+    },
+    pollIntervalMs: 600_000,
+  });
+}
+
+function setDocumentVisibility(state: "visible" | "hidden") {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: state,
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+async function flushMicrotasks(rounds = 6): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function OutboxTestWrapper({
+  engine,
+  children,
+}: {
+  readonly engine: OutboxEngine;
+  readonly children: ReactNode;
+}) {
+  return <OutboxProvider engine={engine}>{children}</OutboxProvider>;
+}
+
+describe("useConversationSyncSession (判断2・4)", () => {
+  const enginesToStop: OutboxEngine[] = [];
+
+  afterEach(() => {
+    cleanup();
+    for (const engine of enginesToStop.splice(0)) {
+      engine.stop();
+    }
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+  });
+
+  function renderSyncHook(
+    engine: OutboxEngine,
+    conversationId: string | null,
+    options?: { readonly enabled?: boolean; readonly visibleTurnSeqs?: readonly number[] },
+  ) {
+    enginesToStop.push(engine);
+    return renderHook(() => useConversationSyncSession(conversationId, options), {
+      wrapper: ({ children }) => <OutboxTestWrapper engine={engine}>{children}</OutboxTestWrapper>,
+    });
+  }
+
+  function localFixture(messageId: string, separate: boolean, seq: number) {
+    const id = "conv-1";
+    return {
+      kind: "local" as const,
+      message_id: messageId,
+      enqueue_seq: seq,
+      is_conflict_separate: separate,
+      syncing_after_remote_delete: false,
+      entry: {
+        message_id: messageId,
+        conversation_id: id,
+        request: {
+          message_id: messageId,
+          content_md: "本文",
+          recipients: [{ member_id: "mem-ai-1" }] as const,
+        },
+        enqueue_seq: seq,
+        enqueued_at: 0,
+        state:
+          separate || messageId === "late" ? ("failed_permanent" as const) : ("queued" as const),
+        attempt_count: 1,
+        last_attempt_at: null,
+        last_error_class: null,
+        last_error_code: null,
+        last_error_message: null,
+        acceptance_unknown: false,
+        consecutive_temp_failures: 0,
+        temp_failure_started_at: null,
+        next_attempt_at: null,
+        save_ack: null,
+        replaces_message_id: null,
+        attempt_auth_generation: null,
+        reconcile_failed: false,
+      },
+    };
+  }
+
+  it.each([true, false])(
+    "checks a late local row only after a read; appears %s",
+    async (appears) => {
+      const engine = createTestEngine("late-local");
+      const id = "conv-1";
+      const raw = engine.getConversationDisplay.bind(engine);
+      let reads = 0;
+      const local = localFixture("late", false, 1);
+      vi.spyOn(engine, "getConversationDisplay").mockImplementation((key) => {
+        const display = raw(key);
+        return appears && reads >= 2 ? { ...display, rows: [local] } : display;
+      });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        reads++;
+        return reads > 2 ? jsonResponse({}, 503) : jsonResponse(makeSyncResponse());
+      });
+      renderSyncHook(engine, id);
+      await act(async () => {
+        await flushMicrotasks();
+      });
+      const session = conversationSession(engine, id);
+      const signal = new AbortController().signal;
+      await act(async () => {
+        expect(await session.probe("late", "local", signal)).toBe(appears);
+        expect(reads).toBe(2);
+        expect(await session.probe("late", "confirmed", signal)).toBe(false);
+        expect(await session.probe("late", "local", signal)).toBe(appears);
+      });
+      expect(reads).toBe(appears ? 3 : 4);
+    },
+  );
+
+  it("serializes concurrent sync triggers per conversation and runs at most one follow-up sync", async () => {
+    const engine = createTestEngine("serial");
+    let resolveFirst!: (res: Response) => void;
+    let callCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return Promise.resolve(jsonResponse({}, 404));
+      }
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve(
+        jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 2,
+            applied_last_seq: 2,
+            messages: [makeMessage({ id: "msg-2", server_seq: 2, turn_seq: 2 })],
+          }),
+        ),
+      );
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(callCount).toBe(1);
+    expect(result.current.isSyncing).toBe(true);
+
+    // 並行して複数回 syncNow を呼んでも、進行中は二重に fetch が走らない
+    await act(async () => {
+      const p1 = result.current.syncNow();
+      const p2 = result.current.syncNow();
+      const p3 = result.current.syncNow();
+      expect(callCount).toBe(1);
+
+      resolveFirst(
+        jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 1,
+            applied_last_seq: 1,
+            messages: [makeMessage({ id: "msg-1", server_seq: 1, turn_seq: 1 })],
+          }),
+        ),
+      );
+      await Promise.all([p1, p2, p3]);
+      await flushMicrotasks();
+    });
+
+    // 保留されていた追同期が 1 回だけ直列実行され、合計 2 回に収束する
+    expect(callCount).toBe(2);
+    expect(result.current.displayState.cursor_seq).toBe(2);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["msg-1", "msg-2"]);
+  });
+
+  it("polls at 5s only while auto_progressing & visible, stops when blocked/hidden, and syncs immediately on visibility/online return", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("adaptive-poll");
+    let syncCalls = 0;
+    let autoProgressing = true;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      syncCalls += 1;
+      return jsonResponse(
+        makeSyncResponse({
+          summary: { needs_attention: !autoProgressing, auto_progressing: autoProgressing },
+        }),
+      );
+    });
+
+    renderSyncHook(engine, "conv-1");
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(1);
+
+    // 自動進行中かつ可視中 → 5 秒ごとにポール
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_INTERVAL_MS);
+    });
+    expect(syncCalls).toBe(2);
+
+    // タブ非表示中はポール停止
+    await act(async () => {
+      setDocumentVisibility("hidden");
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_INTERVAL_MS * 3);
+    });
+    expect(syncCalls).toBe(2);
+
+    // 可視復帰で即時同期
+    await act(async () => {
+      setDocumentVisibility("visible");
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(3);
+
+    // オンライン復帰で即時同期
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(4);
+
+    // 判断待ちで全て塞がれた（auto_progressing: false）状態に遷移 → ポール停止
+    autoProgressing = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_INTERVAL_MS);
+    });
+    expect(syncCalls).toBe(5);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_INTERVAL_MS * 4);
+    });
+    expect(syncCalls).toBe(5);
+  });
+
+  it("re-fetches from after_seq=0 and replaces job_snapshot on reset_required", async () => {
+    const engine = createTestEngine("reset-required");
+    // 事前にカーソルと古い確定行・ジョブ状態を積んでおく
+    engine.applyConfirmedMessages(
+      "conv-1",
+      [makeMessage({ id: "msg-1", server_seq: 10, turn_seq: 1 })],
+      10,
+    );
+
+    const requestedAfterSeqs: number[] = [];
+    let callIndex = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      const parsed = new URL(url, "http://127.0.0.1");
+      requestedAfterSeqs.push(Number(parsed.searchParams.get("after_seq")));
+      callIndex += 1;
+
+      if (callIndex === 1) {
+        // 初回正常同期：古いジョブスナップショットを保持
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 10,
+            applied_last_seq: 10,
+            job_snapshot: [makeJob({ job_id: "job-old", status: "running" })],
+          }),
+        );
+      }
+      if (callIndex === 2) {
+        // 2 回目で reset_required が返る（空ページ）→ after_seq=0 で即座に全件再取得
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 12,
+            applied_last_seq: null,
+            has_more: false,
+            reset_required: true,
+            messages: [],
+            job_snapshot: [makeJob({ job_id: "job-stale", status: "queued" })],
+          }),
+        );
+      }
+      // 3 回目：after_seq=0 からの全件再取得＋新しいスナップショットで完全置換
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: 12,
+          applied_last_seq: 12,
+          has_more: false,
+          reset_required: false,
+          messages: [
+            makeMessage({ id: "msg-1", server_seq: 10, turn_seq: 1 }),
+            makeMessage({
+              id: "msg-2",
+              server_seq: 12,
+              turn_seq: 1,
+              sender_type: "ai_member",
+              sender_member_id: "mem-1",
+              content_md: "再取得後の返答",
+              delivery_status: "completed",
+              job_id: "job-new",
+            }),
+          ],
+          job_snapshot: [
+            makeJob({ job_id: "job-new", status: "completed", result_message_id: "msg-2" }),
+          ],
+        }),
+      );
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots.map((j) => j.job_id)).toEqual(["job-old"]);
+
+    await act(async () => {
+      await result.current.syncNow();
+    });
+
+    expect(requestedAfterSeqs).toEqual([10, 10, 0]);
+    expect(result.current.jobSnapshots.map((j) => j.job_id)).toEqual(["job-new"]);
+    expect(result.current.displayState.cursor_seq).toBe(12);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["msg-1", "msg-2"]);
+  });
+
+  it("preserves applied cursor and previous snapshot when sync fails", async () => {
+    const engine = createTestEngine("preserve-cursor");
+    let shouldFail = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      if (shouldFail) {
+        return jsonResponse({ error: "upstream_error", message: "一時障害" }, 503);
+      }
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: 5,
+          applied_last_seq: 5,
+          messages: [makeMessage({ id: "msg-5", server_seq: 5, turn_seq: 2 })],
+          job_snapshot: [makeJob({ job_id: "job-5", message_id: "msg-5", status: "running" })],
+        }),
+      );
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.displayState.cursor_seq).toBe(5);
+    expect(result.current.jobSnapshots).toHaveLength(1);
+    expect(result.current.syncError).toBeNull();
+
+    // 通信失敗時はカーソル・既存行・スナップショットを保持し syncError を記録
+    shouldFail = true;
+    await act(async () => {
+      const ok = await result.current.syncNow();
+      expect(ok).toBe(false);
+    });
+
+    expect(result.current.displayState.cursor_seq).toBe(5);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["msg-5"]);
+    expect(result.current.jobSnapshots.map((j) => j.job_id)).toEqual(["job-5"]);
+    expect(result.current.syncError).toBe("一時障害");
+  });
+
+  it("emits completion notice once per job only after observing it working (no notice on initial restore, no duplicate on body arrival)", async () => {
+    const engine = createTestEngine("completion-notice");
+    let phase = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      phase += 1;
+      if (phase === 1) {
+        // 初回復元：job-already-done は既に完了、job-active は作業中
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 2,
+            applied_last_seq: 2,
+            messages: [
+              makeMessage({ id: "msg-old", server_seq: 1, turn_seq: 1 }),
+              makeMessage({ id: "msg-active", server_seq: 2, turn_seq: 2 }),
+            ],
+            job_snapshot: [
+              makeJob({
+                job_id: "job-already-done",
+                message_id: "msg-old",
+                turn_seq: 1,
+                status: "completed",
+                result_message_id: "msg-old-reply",
+              }),
+              makeJob({
+                job_id: "job-active",
+                message_id: "msg-active",
+                turn_seq: 2,
+                status: "running",
+                result_message_id: null,
+              }),
+            ],
+            summary: { needs_attention: false, auto_progressing: false },
+          }),
+        );
+      }
+      if (phase === 2) {
+        // スナップショットのみ完了へ遷移（本文はまだ未着）
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 2,
+            applied_last_seq: 2,
+            messages: [],
+            job_snapshot: [
+              makeJob({
+                job_id: "job-already-done",
+                message_id: "msg-old",
+                turn_seq: 1,
+                status: "completed",
+                result_message_id: "msg-old-reply",
+              }),
+              makeJob({
+                job_id: "job-active",
+                message_id: "msg-active",
+                turn_seq: 2,
+                status: "completed",
+                result_message_id: "msg-active-reply",
+              }),
+            ],
+          }),
+        );
+      }
+      // 3 回目：本文が到着。完了通知は 1 回だけで重複しない
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: 3,
+          applied_last_seq: 3,
+          messages: [
+            makeMessage({
+              id: "msg-active-reply",
+              server_seq: 3,
+              turn_seq: 2,
+              sender_type: "ai_member",
+              sender_member_id: "mem-1",
+              content_md: "完了本文",
+              delivery_status: "completed",
+              job_id: "job-active",
+            }),
+          ],
+          job_snapshot: [
+            makeJob({
+              job_id: "job-already-done",
+              message_id: "msg-old",
+              turn_seq: 1,
+              status: "completed",
+              result_message_id: "msg-old-reply",
+            }),
+            makeJob({
+              job_id: "job-active",
+              message_id: "msg-active",
+              turn_seq: 2,
+              status: "completed",
+              result_message_id: "msg-active-reply",
+            }),
+          ],
+        }),
+      );
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    // 初回復元で既に完了していた job-already-done は通知しない
+    expect(result.current.completedNotices).toHaveLength(0);
+
+    // 作業中 → 完了遷移で 1 回だけ通知
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(result.current.completedNotices).toHaveLength(1);
+    expect(result.current.completedNotices[0]?.jobId).toBe("job-active");
+    expect(result.current.completedNotices[0]?.resultMessageId).toBe("msg-active-reply");
+
+    // 後続の本文到着同期で二重通知しない
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(result.current.completedNotices).toHaveLength(1);
+
+    // 通知を閉じても再同期で再通知されない
+    act(() => {
+      result.current.dismissCompletedNotice("job-active");
+    });
+    expect(result.current.completedNotices).toHaveLength(0);
+
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(result.current.completedNotices).toHaveLength(0);
+  });
+
+  it("catches up across has_more pages in a single sync cycle and forwards visible_turn_seqs", async () => {
+    const engine = createTestEngine("catchup");
+    const requestedUrls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      requestedUrls.push(url);
+      const afterSeq = Number(new URL(url, "http://127.0.0.1").searchParams.get("after_seq"));
+      if (afterSeq === 0) {
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 2,
+            applied_last_seq: 1,
+            has_more: true,
+            messages: [makeMessage({ id: "msg-1", server_seq: 1, turn_seq: 1 })],
+          }),
+        );
+      }
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: 2,
+          applied_last_seq: 2,
+          has_more: false,
+          messages: [makeMessage({ id: "msg-2", server_seq: 2, turn_seq: 2 })],
+        }),
+      );
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1", { visibleTurnSeqs: [1, 2] });
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    expect(requestedUrls).toHaveLength(2);
+    expect(requestedUrls[0]).toContain("after_seq=0");
+    expect(requestedUrls[0]).toContain("visible_turn_seqs=1%2C2");
+    expect(requestedUrls[1]).toContain("after_seq=1");
+    expect(result.current.hasCaughtUpToBoundary).toBe(true);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["msg-1", "msg-2"]);
+  });
+
+  it.each([0, 1])("rebuilds only the new boundary after reset (%i confirmed)", async (size) => {
+    const engine = createTestEngine("shrink");
+    const after: number[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      after.push(Number(url.searchParams.get("after_seq")));
+      if (after.length === 1)
+        return jsonResponse(
+          makeSyncResponse({
+            messages: [makeMessage({ id: "old", server_seq: 99 })],
+            applied_last_seq: 99,
+            boundary_seq: 99,
+            thread_reply_counts: [
+              { conversation_id: "child", root_message_id: "old", reply_count: 1 },
+            ],
+            job_snapshot: [makeJob({ job_id: "old-job", status: "completed" })],
+          }),
+        );
+      return jsonResponse(
+        makeSyncResponse({
+          reset_required: after.length === 2,
+          messages: size && after.length === 2 ? [makeMessage({ id: "new" })] : [],
+          applied_last_seq: size || null,
+          boundary_seq: size,
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    for (let i = 0; i < 2; i++) {
+      await act(async () => {
+        expect(await result.current.syncNow()).toBe(true);
+      });
+      expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(
+        size ? ["new"] : [],
+      );
+      expect(result.current.displayState.cursor_seq).toBe(size);
+      expect(result.current.jobSnapshots).toEqual([]);
+      expect(result.current.threadReplyCounts).toEqual({});
+    }
+    expect(after).toEqual([0, 99, size]);
+  });
+
+  it.each([null, 0, 1])("rechecks external confirmations once; reset size %s", async (size) => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("external");
+    const id = "conv-1";
+    const old = makeMessage({ id: "obsolete", server_seq: 99, turn_seq: 99 });
+    const fresh = makeMessage({ id: "fresh", server_seq: (size ?? 99) + 1, turn_seq: 7 });
+    const read = engine.getConversationDisplay.bind(engine);
+    vi.spyOn(engine, "getConversationDisplay").mockImplementation((key) => {
+      const raw = read(key);
+      return {
+        ...raw,
+        rows: [...raw.rows, localFixture("optimistic", false, 1), localFixture("fresh", true, 2)],
+      };
+    });
+    let emit!: () => void;
+    vi.spyOn(engine, "subscribeConversation").mockImplementation((conversationId, listener) => {
+      emit = () => listener(engine.getConversationDisplay(conversationId));
+      return () => {};
+    });
+    const urls: URL[] = [];
+    let changed = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      urls.push(url);
+      const initial = urls.length === 1;
+      const boundary = changed ? fresh.server_seq : initial ? 99 : (size ?? 99);
+      const asked = url.searchParams.get("visible_turn_seqs")?.split(",").includes("7");
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: boundary,
+          applied_last_seq: boundary || null,
+          reset_required: size !== null && urls.length === 2,
+          messages: initial
+            ? [old]
+            : changed
+              ? size === null
+                ? []
+                : [fresh]
+              : size === 1
+                ? [makeMessage()]
+                : [],
+          job_snapshot:
+            changed && asked
+              ? [makeJob({ message_id: "fresh", turn_seq: 7, status: "completed" })]
+              : [],
+          thread_reply_counts: changed
+            ? [{ root_message_id: "fresh", conversation_id: "child", reply_count: 4 }]
+            : [],
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, id);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    const saved = { key: "same", offset: -42 };
+    conversationSessionStore.setThreadPosition(id, saved);
+    if (size !== null) {
+      await act(async () => {
+        await result.current.syncNow();
+      });
+      expect(conversationSessionStore.getThreadPosition(id)).toBeUndefined();
+    }
+    const count = urls.length;
+    await act(async () => {
+      emit();
+      emit();
+      await flushMicrotasks();
+    });
+    expect(urls).toHaveLength(count);
+    changed = true;
+    await act(async () => {
+      engine.applyConfirmedMessages(id, [fresh], fresh.server_seq);
+      emit();
+      emit();
+      await flushMicrotasks();
+    });
+    const state = result.current;
+    expect(urls).toHaveLength(count + 1);
+    expect(urls.at(-1)?.searchParams.get("after_seq")).toBe(String(size ?? fresh.server_seq));
+    expect(
+      state.displayState.rows
+        .filter((row) => row.kind === "confirmed")
+        .map((row) => row.message_id),
+    ).toEqual([...(size === null ? ["obsolete"] : size === 1 ? ["msg-1"] : []), "fresh"]);
+    expect(
+      state.displayState.rows
+        .filter((row) => row.kind === "local")
+        .map((row) => [row.message_id, row.kind === "local" && row.is_conflict_separate]),
+    ).toEqual([
+      ["optimistic", false],
+      ["fresh", true],
+    ]);
+    expect(state.displayState.cursor_seq).toBe(fresh.server_seq);
+    expect(state.jobSnapshots[0]?.message_id).toBe("fresh");
+    expect(state.threadReplyCounts.fresh?.reply_count).toBe(4);
+    if (size === null) expect(conversationSessionStore.getThreadPosition(id)).toEqual(saved);
+    conversationSessionStore.clearThreadPosition(id);
+    await act(async () => {
+      emit();
+      await vi.advanceTimersByTimeAsync(10000);
+    });
+    expect(urls).toHaveLength(count + 1);
+  });
+
+  it("does not publish a partial page or report success for stalled paging; continues after 50", async () => {
+    const engine = createTestEngine("paging");
+    let mode = "base";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const after = Number(
+        new URL(String(input), "http://localhost").searchParams.get("after_seq"),
+      );
+      if (mode === "stall")
+        return jsonResponse(makeSyncResponse({ has_more: true, applied_last_seq: after }));
+      if (mode === "fault" && after === 2) return jsonResponse({}, 503);
+      const next = after + 1;
+      const end = mode === "base" ? 1 : 52;
+      return jsonResponse(
+        makeSyncResponse({
+          messages: [makeMessage({ id: String(next), server_seq: next })],
+          job_snapshot: [makeJob({ job_id: String(next) })],
+          applied_last_seq: next,
+          boundary_seq: end,
+          has_more: next < end,
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    for (mode of ["fault", "stall"]) {
+      await act(async () => {
+        expect(await result.current.syncNow()).toBe(false);
+      });
+      expect(result.current.hasCaughtUpToBoundary).toBe(false);
+      expect(result.current.displayState.cursor_seq).toBe(1);
+      expect(result.current.jobSnapshots[0]?.job_id).toBe("1");
+    }
+    mode = "ok";
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(result.current.displayState.rows).toHaveLength(52);
+    expect(result.current.displayState.cursor_seq).toBe(52);
+    expect(result.current.hasCaughtUpToBoundary).toBe(true);
+  });
+
+  it("uses a single flight and a single completion owner across simultaneous displays", async () => {
+    const engine = createTestEngine("parallel");
+    let resolve!: (value: Response) => void;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((done) => {
+          resolve = done;
+        }),
+    );
+    const main = renderSyncHook(engine, "conv-1");
+    const mini = renderSyncHook(engine, "conv-1");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolve(jsonResponse(makeSyncResponse({ job_snapshot: [makeJob({ status: "running" })] })));
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      const done = mini.result.current.syncNow();
+      resolve(jsonResponse(makeSyncResponse({ job_snapshot: [makeJob({ status: "completed" })] })));
+      await done;
+    });
+    expect(main.result.current.completedNotices).toHaveLength(1);
+    expect(mini.result.current.completedNotices).toHaveLength(0);
+    act(() => main.result.current.dismissCompletedNotice("job-1"));
+    main.unmount();
+    expect(mini.result.current.completedNotices).toHaveLength(0);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("an aborted owner cannot erase or overlap the next owner after reopening", async () => {
+    const engine = createTestEngine("late");
+    let release!: (value: Response) => void;
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            release = resolve;
+          }),
+      )
+      .mockImplementation(async () => jsonResponse(makeSyncResponse()));
+    const first = renderSyncHook(engine, "conv-1");
+    first.unmount();
+    const second = renderSyncHook(engine, "conv-1");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      release(
+        jsonResponse(
+          makeSyncResponse({ messages: [makeMessage()], applied_last_seq: 1, boundary_seq: 1 }),
+        ),
+      );
+      await flushMicrotasks(30);
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(second.result.current.displayState.rows).toEqual([]);
+    expect(second.result.current.isSyncing).toBe(false);
+  });
+
+  it("keeps retrying a delayed body without online, then stops when the body arrives", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("late-body");
+    let reads = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      reads++;
+      const arrived = reads === 4;
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: arrived ? 1 : 0,
+          applied_last_seq: arrived ? 1 : null,
+          messages: arrived
+            ? [makeMessage({ id: "body", sender_type: "ai_member", delivery_status: "completed" })]
+            : [],
+          job_snapshot: [makeJob({ status: "completed", result_message_id: "body" })],
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(reads).toBe(4);
+    expect(result.current.displayState.rows[0]?.message_id).toBe("body");
+    expect(result.current.pendingBodies).toBe(false);
+  });
+
+  it("does not use reads started before a job mutation, unchanged or absent snapshots as proof", async () => {
+    const engine = createTestEngine("mutation");
+    let releases!: () => void;
+    let phase = 0;
+    const before = makeJob({ status: "waiting_approval" });
+    const after = makeJob({ status: "cancelled", updated_at: "2026-12-15T23:59:00.000Z" });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const capture = ++phase;
+      if (capture === 2)
+        await new Promise<void>((resolve) => {
+          releases = resolve;
+        });
+      return jsonResponse(
+        makeSyncResponse({
+          job_snapshot: capture === 3 ? [] : [capture === 2 || capture > 4 ? after : before],
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    const channel = conversationSession(engine, "conv-1");
+    await act(async () => {
+      const stale = result.current.syncNow();
+      const mountedJob = result.current.jobSnapshots[0];
+      if (!mountedJob) throw new Error("対象ジョブなし");
+      const operation = channel.beginOperation(mountedJob, "reject");
+      if (!operation) throw new Error("操作取得失敗");
+      operation.finish({ kind: "unknown" });
+      const recheck = result.current.syncNow();
+      releases();
+      await stale;
+      expect(channel.snapshot().pendingOperations.has(before.job_id)).toBe(true);
+      await recheck;
+    });
+    expect(result.current.pendingOperations.get(before.job_id)?.outcome).toEqual({
+      kind: "unknown",
+    });
+    expect(result.current.jobSnapshots.find((job) => job.job_id === before.job_id)).toBeDefined();
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(channel.beginOperation(before, "reject")).toBeNull();
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(result.current.pendingOperations.size).toBe(0);
+  });
+
+  it("limits automatic body retries, makes unresolved state visible, and permits manual recovery", async () => {
+    vi.useFakeTimers();
+    let reads = 0,
+      arrived = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      reads++;
+      return jsonResponse(
+        makeSyncResponse({
+          job_snapshot: [makeJob({ status: "completed", result_message_id: "pending" })],
+          messages: arrived ? [makeMessage({ id: "pending" })] : [],
+          boundary_seq: arrived ? 1 : 0,
+          applied_last_seq: arrived ? 1 : null,
+        }),
+      );
+    });
+    const { result } = renderSyncHook(createTestEngine("limit"), "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(60000);
+    });
+    expect(reads).toBe(7);
+    expect(result.current.pendingBodies).toBe(true);
+    expect(result.current.bodyReadActive).toBe(false);
+    arrived = true;
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(result.current.pendingBodies).toBe(false);
+  });
+});

@@ -1,0 +1,794 @@
+import {
+  type RefObject,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
+import { useOutboxEngine } from "../frame";
+import type { ConfirmedMessage, ConversationDisplayState, OutboxEngine } from "../lib/outbox";
+import { type CancelJobReceipt, ConversationApiError, syncConversationApi } from "./api";
+import { getJobStatusPresentation } from "./labels";
+import { conversationSessionStore } from "./store";
+import type {
+  CompletedJobNotice,
+  ConversationSyncResponse,
+  SyncJobSnapshot,
+  SyncSummary,
+  ThreadReplyCountEntry,
+} from "./types";
+
+/** 画面側の短間隔ポーリング値（判断2：実環境での確定は T-32 の範囲） */
+export const ACTIVE_SYNC_POLL_INTERVAL_MS = 5_000;
+const MAX_CATCHUP_PAGES = 50;
+
+const WORKING_STATUSES = new Set(["queued", "running", "handoff"]);
+
+export interface ConversationSyncSessionState {
+  readonly displayState: ConversationDisplayState;
+  readonly jobSnapshots: readonly SyncJobSnapshot[];
+  readonly summary: SyncSummary;
+  readonly threadReplyCounts: Readonly<Record<string, ThreadReplyCountEntry>>;
+  readonly hasLoadedOnce: boolean;
+  readonly isSyncing: boolean;
+  readonly syncError: string | null;
+  readonly lastFetchedAt: string | null;
+  readonly lastFetchedAtMs: number | null;
+  readonly hasCaughtUpToBoundary: boolean;
+  readonly completedNotices: readonly CompletedJobNotice[];
+  readonly pendingBodies: boolean;
+  readonly bodyReadActive: boolean;
+  readonly pendingOperations: ReadonlyMap<string, JobOperationFeedback>;
+  readonly jobRefusals: ReadonlyMap<string, string>;
+  readonly dismissCompletedNotice: (jobId: string) => void;
+  readonly syncNow: (options?: SyncOptions) => Promise<boolean>;
+  readonly onViewportScroll: () => void;
+}
+
+interface SyncOptions {
+  readonly forceReset?: boolean;
+  readonly targetTurn?: number;
+}
+type Snapshot = Omit<
+  ConversationSyncSessionState,
+  "syncNow" | "dismissCompletedNotice" | "onViewportScroll"
+>;
+type Observer = { turns: () => readonly number[]; visible: () => boolean };
+type Batch = {
+  reset: boolean;
+  turns: Set<number>;
+  waiters: Array<(ok: boolean) => void>;
+};
+export type JobOperationOutcome =
+  | { readonly kind: "accepted"; readonly cancellation?: CancelJobReceipt }
+  | { readonly kind: "refused"; readonly reason: string }
+  | { readonly kind: "unknown" };
+
+export type JobOperationFeedback = {
+  readonly outcome: JobOperationOutcome | null;
+  readonly syncFailed: boolean;
+};
+
+type Operation = {
+  before: SyncJobSnapshot;
+  readAfter: number;
+  feedback: JobOperationFeedback;
+  action: "cancel" | "reject" | "confirm-handoff";
+};
+
+function operationReflected(op: Operation, job: SyncJobSnapshot) {
+  if (job.message_id !== op.before.message_id || job.turn_seq !== op.before.turn_seq) return false;
+  // 同じ秒の状態変更はあり得る。一方、同一状態・時刻だけでは結果喪失の証拠にならない。
+  if (!(Date.parse(job.updated_at) >= Date.parse(op.before.updated_at))) return false;
+  if (op.feedback.outcome?.kind === "refused") return true;
+  switch (op.action) {
+    case "cancel":
+      return job.cancel_requested || getJobStatusPresentation(job.status).isTerminal;
+    case "reject":
+      // completed は承認先行。却下成功とは表示せず、再送不能な記録だけを終了する。
+      return (
+        op.before.status === "waiting_approval" &&
+        (job.status === "cancelled" || job.status === "completed")
+      );
+    case "confirm-handoff":
+      return (
+        op.before.status === "handoff" &&
+        (job.status === "completed" ||
+          (job.status === "failed" && job.error_code === "BATON_HOP_LIMIT"))
+      );
+  }
+}
+
+const EMPTY: Snapshot = {
+  displayState: { conversation_id: "", cursor_seq: 0, rows: [], last_sync_error: null },
+  jobSnapshots: [],
+  summary: { needs_attention: false, auto_progressing: false },
+  threadReplyCounts: {},
+  hasLoadedOnce: false,
+  isSyncing: false,
+  syncError: null,
+  lastFetchedAt: null,
+  lastFetchedAtMs: null,
+  hasCaughtUpToBoundary: false,
+  completedNotices: [],
+  pendingBodies: false,
+  bodyReadActive: false,
+  pendingOperations: new Map(),
+  jobRefusals: new Map(),
+};
+
+const sessions = new WeakMap<OutboxEngine, Map<string, Session>>();
+
+export function conversationSession(engine: OutboxEngine, id: string): Session {
+  let pool = sessions.get(engine);
+  if (!pool) {
+    pool = new Map();
+    sessions.set(engine, pool);
+  }
+  let session = pool.get(id);
+  if (!session) {
+    session = new Session(engine, id);
+    pool.set(id, session);
+  }
+  return session;
+}
+
+const MAX_BODY_RETRIES = 6;
+const BODY_INTERVAL = 1500;
+
+// API と永続化層でキー順が異なっても、同じ実体なら更新と数えない。
+function messageStamp(m: ConfirmedMessage) {
+  return JSON.stringify([
+    m.id,
+    m.conversation_id,
+    m.project_id,
+    m.server_seq,
+    m.turn_seq,
+    m.sender_type,
+    m.sender_member_id,
+    m.content_md,
+    m.delivery_status,
+    m.job_id,
+    m.structured_actions_json,
+    m.created_at,
+    m.updated_at,
+  ]);
+}
+
+function unresolved(state: Snapshot) {
+  const found = new Set<string>();
+  const waiting: string[] = [];
+  for (const row of state.displayState.rows) {
+    if (row.kind === "confirmed") {
+      if (row.has_body && row.display_category !== "system_status_notice")
+        found.add(row.message_id);
+    } else if (row.entry.state === "acked" || row.syncing_after_remote_delete) {
+      waiting.push(row.message_id);
+    }
+  }
+  for (const job of state.jobSnapshots) {
+    if (
+      (job.status === "completed" || job.status === "cancelled") &&
+      job.result_message_id &&
+      !found.has(job.result_message_id)
+    ) {
+      waiting.push(job.result_message_id);
+    }
+  }
+  return waiting.length ? JSON.stringify(waiting.sort()) : "";
+}
+
+// 読取所有者は画面ではなく (engine, conversationId) に一つ。
+// 探索もこの入口を通る。旧世代の通信が中断を無視しても finally まで次を始めない。
+class Session {
+  private readonly engine: OutboxEngine;
+  private readonly id: string;
+  private state: Snapshot;
+  private readonly listeners = new Set<() => void>();
+  private readonly observers = new Set<Observer>();
+  private readonly observed = new Set<string>();
+  private readonly notified = new Set<string>();
+  private readonly operations = new Map<string, Operation>();
+  private readonly receipts = new Map<string, string>();
+  private subscription: (() => void) | null = null;
+  private users = 0;
+  private generation = 0;
+  private sequence = 0;
+  private running: AbortController | null = null;
+  private queued: Batch | null = null;
+  private committing = false;
+  private poll: number | undefined;
+  private timer: number | undefined;
+  private deferredReceipt = false;
+  private retryCount = 0;
+  private missing = "";
+  // エンジンの公開 API は merge。reset 後は会話側の確定集合・カーソルを正とする。
+  private rebuilt: Map<string, ConfirmedMessage> | null = null;
+  private resetNeeded = false;
+  private rawBaseline = new Map<string, string>();
+  private readonly queriedTurns = new Set<number>();
+  private readonly incomingTurns = new Set<number>();
+  private scrollTimer: number | undefined;
+  private scrollDue = false;
+
+  constructor(engine: OutboxEngine, id: string) {
+    this.engine = engine;
+    this.id = id;
+    this.state = id ? { ...EMPTY, displayState: engine.getConversationDisplay(id) } : EMPTY;
+    this.trackConfirmed(this.state.displayState, false);
+  }
+
+  snapshot = () => this.state;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  private visible = () =>
+    document.visibilityState === "visible" && [...this.observers].some((o) => o.visible());
+
+  private update(patch: Partial<Snapshot>) {
+    const next = { ...this.state, ...patch };
+    const missing = unresolved(next);
+    if (this.missing !== missing) {
+      this.retryCount = 0;
+      this.missing = missing;
+    }
+    this.state = { ...next, pendingBodies: !!missing, bodyReadActive: !!missing && next.isSyncing };
+    for (const notify of this.listeners) notify();
+    this.schedule();
+  }
+
+  private schedule() {
+    window.clearTimeout(this.timer);
+    if (
+      !this.observers.size ||
+      this.running ||
+      !this.missing ||
+      this.retryCount >= MAX_BODY_RETRIES
+    )
+      return;
+    this.timer = window.setTimeout(() => {
+      if (!this.visible()) {
+        this.schedule();
+        return;
+      }
+      this.retryCount++;
+      void this.request();
+    }, BODY_INTERVAL);
+  }
+
+  dismiss = (jobId: string) => {
+    this.update({ completedNotices: this.state.completedNotices.filter((n) => n.jobId !== jobId) });
+  };
+
+  private operationFeedback() {
+    return new Map([...this.operations].map(([id, op]) => [id, op.feedback] as const));
+  }
+
+  // POST の前から占有し、応答（または通信断）の後で開始した GET だけを証拠にする。
+  beginOperation(before: SyncJobSnapshot, action: Operation["action"]) {
+    if (this.operations.has(before.job_id)) return null;
+    const latest = this.state.jobSnapshots.find((job) => job.job_id === before.job_id);
+    if (this.state.hasLoadedOnce && latest !== before) return null;
+    const refusals = new Map(this.state.jobRefusals);
+    refusals.delete(before.job_id);
+    const op: Operation = {
+      before,
+      readAfter: Infinity,
+      feedback: { outcome: null, syncFailed: false },
+      action,
+    };
+    this.operations.set(before.job_id, op);
+    this.update({ jobRefusals: refusals, pendingOperations: this.operationFeedback() });
+    return {
+      finish: (outcome: JobOperationOutcome) => {
+        if (this.operations.get(before.job_id) !== op) return;
+        op.feedback = { outcome, syncFailed: false };
+        op.readAfter = this.sequence;
+        this.update({
+          jobRefusals:
+            outcome.kind === "refused"
+              ? new Map(this.state.jobRefusals).set(before.job_id, outcome.reason)
+              : this.state.jobRefusals,
+          pendingOperations: this.operationFeedback(),
+        });
+      },
+      syncFailed: () => {
+        if (this.operations.get(before.job_id) !== op) return;
+        op.feedback = { ...op.feedback, syncFailed: true };
+        this.update({ pendingOperations: this.operationFeedback() });
+      },
+    };
+  }
+
+  // merge の既存行を復活させず、外から届いた新規・更新・同一IDの照合だけを検出する。
+  private trackConfirmed(raw: ConversationDisplayState, notify: boolean) {
+    const baseline = new Map<string, string>();
+    let changed = false;
+    for (const row of raw.rows) {
+      if (row.kind !== "confirmed") continue;
+      const stamp = messageStamp(row.message) + JSON.stringify(row.local_outbox);
+      baseline.set(row.message_id, stamp);
+      if (notify && this.rawBaseline.get(row.message_id) !== stamp) {
+        changed = true;
+        if (row.message.turn_seq > 0) this.incomingTurns.add(row.message.turn_seq);
+      }
+    }
+    this.rawBaseline = baseline;
+    return changed;
+  }
+
+  private project(raw: ConversationDisplayState, cursor = this.state.displayState.cursor_seq) {
+    if (!this.rebuilt) return raw;
+    const confirmed = [...this.rebuilt.values()].sort((a, b) => a.server_seq - b.server_seq);
+    const canonical = new Map(
+      raw.rows.flatMap((row) => (row.kind === "confirmed" ? [[row.message_id, row] as const] : [])),
+    );
+    const rows: ConversationDisplayState["rows"][number][] = confirmed.map((message) => {
+      const row = canonical.get(message.id);
+      // 同じIDでも旧世代の本文は採用しない。内容が一致すれば表示分類もエンジンのまま。
+      if (row && (row.message === message || messageStamp(row.message) === messageStamp(message)))
+        return row;
+      return {
+        kind: "confirmed",
+        message_id: message.id,
+        message,
+        server_seq: message.server_seq,
+        local_outbox: null,
+        display_category:
+          message.sender_type === "system"
+            ? "system_status_notice"
+            : message.sender_type === "ai_member" &&
+                message.delivery_status === "cancelled" &&
+                message.content_md.length > 0
+              ? "partial_cancelled"
+              : "normal",
+        has_body: message.sender_type !== "system" && message.content_md.length > 0,
+      };
+    });
+    for (const row of raw.rows) {
+      if (row.kind === "local" && (row.is_conflict_separate || !this.rebuilt.has(row.message_id))) {
+        rows.push(row);
+      }
+    }
+    return { ...raw, cursor_seq: cursor, rows };
+  }
+
+  private onDisplay = (raw: ConversationDisplayState) => {
+    if (this.committing || !this.users || raw.conversation_id !== this.id) return;
+    const displayState = this.project(raw);
+    let wake = this.trackConfirmed(raw, true);
+    for (const row of raw.rows) {
+      if (row.kind !== "local") continue;
+      const entry = row.entry;
+      if (entry.state !== "acked" && !row.syncing_after_remote_delete && !entry.save_ack) continue;
+      const key = JSON.stringify([
+        entry.state,
+        entry.reconcile_failed,
+        row.syncing_after_remote_delete,
+      ]);
+      if (this.receipts.get(row.message_id) !== key) {
+        this.receipts.set(row.message_id, key);
+        wake = true;
+      }
+    }
+    this.update({ displayState });
+    if (wake) {
+      if (this.visible()) void this.request();
+      else this.deferredReceipt = true;
+    }
+  };
+
+  private retain() {
+    if (this.users++ !== 0) return;
+    this.generation++;
+    this.subscription = this.engine.subscribeConversation(this.id, this.onDisplay);
+    this.onDisplay(this.engine.getConversationDisplay(this.id));
+  }
+
+  private release() {
+    if (--this.users !== 0) return;
+    this.generation++;
+    this.subscription?.();
+    this.subscription = null;
+    this.running?.abort();
+    const pending = this.queued;
+    this.queued = null;
+    pending?.waiters.forEach((resolve) => {
+      resolve(false);
+    });
+    this.update({ isSyncing: false });
+  }
+
+  private resume = () => {
+    if (this.visible()) {
+      this.deferredReceipt = false;
+      void this.request();
+    }
+  };
+
+  attach(observer: Observer) {
+    this.retain();
+    this.observers.add(observer);
+    if (this.observers.size === 1) {
+      document.addEventListener("visibilitychange", this.resume);
+      window.addEventListener("online", this.resume);
+      this.poll = window.setInterval(() => {
+        if (this.visible() && this.state.summary.auto_progressing && !this.running) {
+          void this.request();
+        }
+      }, ACTIVE_SYNC_POLL_INTERVAL_MS);
+      this.deferredReceipt = false;
+      void this.request();
+    }
+    this.update({});
+    return () => {
+      this.observers.delete(observer);
+      if (!this.observers.size) {
+        document.removeEventListener("visibilitychange", this.resume);
+        window.removeEventListener("online", this.resume);
+        window.clearInterval(this.poll);
+        window.clearTimeout(this.scrollTimer);
+        this.scrollDue = false;
+        window.clearTimeout(this.timer);
+      }
+      this.release();
+      this.update({});
+    };
+  }
+
+  viewChanged() {
+    if (this.visible() && this.deferredReceipt) {
+      this.deferredReceipt = false;
+      void this.request();
+    }
+    this.update({});
+  }
+
+  // スクロール中は最後の位置に集約。読取と重なったら成功した範囲を差し引いてから再判定。
+  onViewportScroll = () => {
+    window.clearTimeout(this.scrollTimer);
+    this.scrollTimer = window.setTimeout(this.readVisible, 120);
+  };
+
+  private readVisible = () => {
+    this.scrollDue = false;
+    if (!this.visible()) return;
+    for (const observer of this.observers) {
+      if (!observer.visible()) continue;
+      const missing = observer.turns().find((turn) => turn > 0 && !this.queriedTurns.has(turn));
+      if (missing === undefined) continue;
+      if (this.running) this.scrollDue = true;
+      else void this.request({ targetTurn: missing });
+      return;
+    }
+  };
+
+  noticeOwner(observer: Observer) {
+    return ([...this.observers].find((o) => o.visible()) ?? [...this.observers][0]) === observer;
+  }
+
+  // 非展開の子は閲覧専用で照合。メッセージを確認するまで展開しない。
+  async probe(messageId: string, kind: "confirmed" | "local", signal: AbortSignal) {
+    if (signal.aborted) return false;
+    this.retain();
+    let released = false;
+    const release = () => {
+      if (!released) this.release();
+      released = true;
+    };
+    signal.addEventListener("abort", release, { once: true });
+    try {
+      const findRow = () =>
+        this.state.displayState.rows.find((r) => r.kind === kind && r.message_id === messageId);
+      // 表示許可を確認した会話内の403はローカルだけでも到達できる。
+      if (kind === "local" && findRow()) return true;
+      const ok = await this.request();
+      if (signal.aborted || (!ok && kind === "confirmed")) return false;
+      const row = findRow();
+      if (row?.kind === "confirmed" && row.message.turn_seq > 0) {
+        if (!(await this.request({ targetTurn: row.message.turn_seq })) || signal.aborted)
+          return false;
+      }
+      return !!findRow();
+    } finally {
+      signal.removeEventListener("abort", release);
+      release();
+    }
+  }
+
+  request = (options: SyncOptions = {}): Promise<boolean> => {
+    if (!this.id || !this.users) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const batch: Batch = this.queued ?? { reset: false, turns: new Set<number>(), waiters: [] };
+      this.queued = batch;
+      batch.waiters.push(resolve);
+      if (options.forceReset) batch.reset = true;
+      if (options.targetTurn) batch.turns.add(options.targetTurn);
+      if (!this.running) this.start();
+    });
+  };
+
+  private start() {
+    const batch = this.queued;
+    if (!batch || !this.users || this.running) return;
+    this.queued = null;
+    const owner = new AbortController();
+    const epoch = this.generation;
+    this.running = owner;
+    const valid = () =>
+      this.running === owner && this.generation === epoch && !owner.signal.aborted;
+    this.update({ isSyncing: true });
+    void this.read(batch, owner.signal, ++this.sequence)
+      .then(
+        (ok) => {
+          for (const resolve of batch.waiters) resolve(ok && valid());
+        },
+        (error: unknown) => {
+          if (valid()) {
+            this.update({
+              syncError:
+                error instanceof ConversationApiError
+                  ? error.message
+                  : "最新の状態を取得できませんでした",
+              hasCaughtUpToBoundary: false,
+            });
+          }
+          for (const resolve of batch.waiters) resolve(false);
+        },
+      )
+      .finally(() => {
+        if (this.running !== owner) return;
+        this.running = null;
+        if (this.queued) this.start();
+        else {
+          this.update({ isSyncing: false });
+          if (this.scrollDue) this.readVisible();
+        }
+      });
+  }
+
+  private async read(batch: Batch, signal: AbortSignal, readNumber: number): Promise<boolean> {
+    const requested = new Set(batch.turns);
+    for (const { before } of this.operations.values()) requested.add(before.turn_seq);
+    for (const turn of this.incomingTurns) requested.add(turn);
+    this.incomingTurns.clear();
+    for (const observer of this.observers) {
+      if (observer.visible()) for (const turn of observer.turns()) requested.add(turn);
+    }
+    const display = this.state.displayState;
+    for (const job of this.state.jobSnapshots) {
+      if (
+        job.result_message_id &&
+        !display.rows.some(
+          (row) =>
+            row.kind === "confirmed" && row.has_body && row.message_id === job.result_message_id,
+        )
+      ) {
+        requested.add(job.turn_seq);
+      }
+    }
+    for (const turn of collectTurnSeqsFromDisplay(display)) requested.add(turn);
+    const turns = [...requested].filter((turn) => turn > 0).slice(0, 50);
+    const staged: ConfirmedMessage[] = [];
+    let reset = batch.reset || this.resetNeeded;
+    let afterSeq = reset ? 0 : display.cursor_seq;
+    let pages = 0;
+    let restarted = false;
+    while (!signal.aborted) {
+      const res = await syncConversationApi(
+        this.id,
+        {
+          afterSeq,
+          visibleTurnSeqs: turns.length ? turns : undefined,
+        },
+        signal,
+      );
+      if (signal.aborted) return false;
+      if (
+        res.conversation_id !== this.id ||
+        res.messages.some((m) => m.conversation_id !== this.id)
+      ) {
+        throw new Error("異なる会話");
+      }
+      if (res.reset_required) {
+        if (restarted) throw new Error("再構成不能");
+        reset = this.resetNeeded = restarted = true;
+        afterSeq = 0;
+        staged.length = 0;
+        if (!res.messages.length && res.boundary_seq > 0) continue;
+      }
+      const next = res.applied_last_seq ?? afterSeq;
+      if (
+        next < afterSeq ||
+        (res.has_more && next === afterSeq) ||
+        (!res.has_more && next < res.boundary_seq)
+      )
+        throw new Error("同期が未完了です");
+      for (const message of res.messages) staged.push(message);
+      if (!res.has_more) {
+        this.commit(res, staged, next, reset, readNumber);
+        if (reset) this.queriedTurns.clear();
+        // 空結果も照会済み。未完・中断・失敗・50件超の切捨て分は含めない。
+        for (const turn of turns) this.queriedTurns.add(turn);
+        return true;
+      }
+      afterSeq = next;
+      // 50 ページで一度 UI へ制御を戻す。未完の集合・カーソルは公開しない。
+      if (++pages % MAX_CATCHUP_PAGES === 0) {
+        await new Promise<void>((resume) => window.setTimeout(resume, 0));
+      }
+    }
+    return false;
+  }
+
+  private commit(
+    res: ConversationSyncResponse,
+    messages: ConfirmedMessage[],
+    next: number,
+    reset: boolean,
+    readNumber: number,
+  ) {
+    this.committing = true;
+    try {
+      if (messages.length || res.applied_last_seq !== null || reset) {
+        this.engine.applyConfirmedMessages(this.id, messages, next);
+      }
+    } finally {
+      this.committing = false;
+    }
+    const now = Date.now();
+    const snapshots = new Map<string, SyncJobSnapshot>();
+    if (!reset) {
+      for (const job of this.state.jobSnapshots) {
+        if (getJobStatusPresentation(job.status).isTerminal) snapshots.set(job.job_id, job);
+      }
+    }
+    const notices = reset ? [] : [...this.state.completedNotices];
+    if (reset) this.observed.clear();
+    for (const job of res.job_snapshot) {
+      const op = this.operations.get(job.job_id);
+      if (op && (job.message_id !== op.before.message_id || job.turn_seq !== op.before.turn_seq)) {
+        continue;
+      }
+      snapshots.set(job.job_id, job);
+      if (op && readNumber > op.readAfter && operationReflected(op, job)) {
+        this.operations.delete(job.job_id);
+      }
+      if (WORKING_STATUSES.has(job.status)) this.observed.add(job.job_id);
+      if (
+        job.status === "completed" &&
+        this.observed.has(job.job_id) &&
+        !this.notified.has(job.job_id)
+      ) {
+        this.notified.add(job.job_id);
+        notices.push({
+          jobId: job.job_id,
+          messageId: job.message_id,
+          resultMessageId: job.result_message_id,
+          conversationId: this.id,
+          detectedAt: now,
+        });
+      }
+    }
+    // 対象ターンが今回の応答に無くても、以前の表示と照会手段を保持する。
+    for (const [id, op] of this.operations) {
+      if (!snapshots.has(id)) snapshots.set(id, op.before);
+    }
+    const counts: Record<string, ThreadReplyCountEntry> = reset
+      ? {}
+      : { ...this.state.threadReplyCounts };
+    for (const entry of res.thread_reply_counts) {
+      if (entry.root_message_id) counts[entry.root_message_id] = entry;
+    }
+    if (reset) this.rebuilt = new Map();
+    for (const message of messages) this.rebuilt?.set(message.id, message);
+    this.resetNeeded = false;
+    const raw = this.engine.getConversationDisplay(this.id);
+    this.trackConfirmed(raw, false);
+    const displayState = this.project(raw, next);
+    if (reset) {
+      conversationSessionStore.clearThreadPosition(this.id);
+      conversationSessionStore.updateViewState(this.id, (view) => ({
+        ...view,
+        anchorMessageId: null,
+        anchorOffsetPx: 0,
+        followTail: true,
+        expandedThreads: Object.fromEntries(
+          Object.entries(view.expandedThreads).filter(
+            ([root, thread]) =>
+              this.rebuilt?.has(root) &&
+              counts[root]?.conversation_id === thread.threadConversationId,
+          ),
+        ),
+      }));
+    }
+    this.update({
+      displayState,
+      jobSnapshots: [...snapshots.values()],
+      summary: res.summary,
+      threadReplyCounts: counts,
+      hasLoadedOnce: true,
+      syncError: null,
+      lastFetchedAt: new Date(now).toISOString(),
+      lastFetchedAtMs: now,
+      hasCaughtUpToBoundary: true,
+      completedNotices: notices,
+      pendingOperations: this.operationFeedback(),
+    });
+  }
+}
+
+export function useConversationSyncSession(
+  conversationId: string | null,
+  options?: {
+    readonly enabled?: boolean;
+    readonly visibleTurnSeqs?: readonly number[];
+    readonly list?: RefObject<HTMLElement | null>;
+    readonly visible?: boolean;
+  },
+): ConversationSyncSessionState {
+  const engine = useOutboxEngine();
+  const session = conversationSession(engine, conversationId ?? "");
+  const state = useSyncExternalStore(session.subscribe, session.snapshot);
+  const enabled = !!conversationId && options?.enabled !== false;
+  const latest = useRef(options);
+  const observer = useMemo<Observer>(
+    () => ({
+      visible: () => latest.current?.visible !== false,
+      turns: () => {
+        const list = latest.current?.list?.current;
+        if (!list) return latest.current?.visibleTurnSeqs ?? [];
+        const viewport = list.closest("[data-sync-viewport]") ?? list;
+        const bounds = viewport.getBoundingClientRect();
+        const visible: number[] = [];
+        for (const row of list.querySelectorAll<HTMLElement>("[data-turn]")) {
+          if (row.dataset.conversation !== conversationId) continue;
+          const rect = row.getBoundingClientRect();
+          if (rect.bottom > bounds.top && rect.top < bounds.bottom)
+            visible.push(Number(row.dataset.turn));
+        }
+        return visible;
+      },
+    }),
+    [conversationId],
+  );
+  useLayoutEffect(() => {
+    latest.current = options;
+  });
+  const visible = options?.visible !== false;
+  useLayoutEffect(() => {
+    void visible;
+    if (enabled) session.viewChanged();
+  }, [enabled, visible, session]);
+  useLayoutEffect(() => {
+    if (enabled) return session.attach(observer);
+  }, [session, enabled, observer]);
+  const syncNow = useCallback(
+    (opts?: SyncOptions) => (enabled ? session.request(opts) : Promise.resolve(false)),
+    [enabled, session],
+  );
+  return {
+    ...state,
+    syncNow,
+    dismissCompletedNotice: session.dismiss,
+    onViewportScroll: session.onViewportScroll,
+    completedNotices: session.noticeOwner(observer) ? state.completedNotices : [],
+  };
+}
+
+function collectTurnSeqsFromDisplay(display: ConversationDisplayState): number[] {
+  const set = new Set<number>();
+  for (const row of display.rows) {
+    if (row.kind === "confirmed" && row.message.turn_seq > 0) {
+      set.add(row.message.turn_seq);
+    }
+  }
+  const sorted = Array.from(set).sort((a, b) => b - a);
+  return sorted.slice(0, 50);
+}

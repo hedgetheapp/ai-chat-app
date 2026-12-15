@@ -1,0 +1,1017 @@
+import { Link } from "@tanstack/react-router";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { FetchErrorView, StatusBanner } from "../components/anomaly";
+import { Button } from "../components/ui/button";
+import { useOutboxEngine, useProjects, useProvidersStatus } from "../frame";
+import { cn } from "../lib/utils";
+import { useWindows } from "../windows";
+import {
+  ConversationApiError,
+  createOrOpenThread,
+  fetchConversationDetail,
+  fetchConversations,
+  fetchMainConversation,
+  fetchMembers,
+  fetchProjectMembers,
+} from "./api";
+import { ConversationComposer } from "./composer";
+import { InlineThread } from "./inline-thread";
+import { originalRecipient } from "./job-status-bar";
+import { locate, matchesThread, reach } from "./landing";
+import { MessageRow } from "./message-row";
+import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
+import { conversationSessionStore } from "./store";
+import { conversationSession, useConversationSyncSession } from "./sync-session";
+import { SyncTools, useNoticeJump } from "./sync-tools";
+import type {
+  ConversationDetail,
+  ConversationMember,
+  LandingRequest,
+  SyncJobSnapshot,
+} from "./types";
+
+// 小窓は開いた時点の詳細を引き継ぐ。一覧と詳細が矛盾した場合だけ、同じ会話を再照合する。
+function MiniConversation({
+  initial,
+  title,
+}: {
+  readonly initial: ConversationDetail;
+  readonly title: string;
+}) {
+  const { projects } = useProjects();
+  const status = projects.find((p) => p.id === initial.project_id)?.status;
+  const [checked, setChecked] = useState<{
+    source: ConversationDetail;
+    detail: ConversationDetail;
+  } | null>(null);
+  const detail = checked?.source === initial ? checked.detail : initial;
+  const archivedProject = detail.project_is_archived || detail.project_status === "archived";
+  useEffect(() => {
+    if (!initial.project_id || !status || (status === "archived") === archivedProject) return;
+    const owner = new AbortController();
+    void fetchConversationDetail(initial.id, owner.signal).then(
+      (next) => {
+        if (
+          owner.signal.aborted ||
+          next.id !== initial.id ||
+          next.scope_type !== "project_stream" ||
+          next.project_id !== initial.project_id
+        )
+          return;
+        setChecked({ source: initial, detail: next });
+      },
+      () => {
+        /* 不明なら肯定情報を捨てず、読み取りのまま。 */
+      },
+    );
+    return () => owner.abort();
+  }, [initial, status, archivedProject]);
+
+  return (
+    <ConversationView
+      conversationId={detail.id}
+      displayTitle={title}
+      isMainConversation={detail.scope_type === "main"}
+      projectId={detail.project_id}
+      isArchived={detail.is_archived === 1 || archivedProject}
+      isInWindow={true}
+      className="h-full border-0 rounded-none"
+    />
+  );
+}
+
+export interface ConversationViewProps {
+  readonly conversationId: string;
+  readonly displayTitle: string;
+  readonly isMainConversation: boolean;
+  readonly projectId: string | null;
+  readonly isArchived: boolean;
+  /** 小窓内で描画されている場合は true（ヘッダの未所属ノート導線等を調整） */
+  readonly isInWindow?: boolean;
+  readonly landingRequest?: LandingRequest | null;
+  readonly visible?: boolean;
+  readonly onKnownThreadJobs?: (threadId: string, jobs: readonly SyncJobSnapshot[] | null) => void;
+  readonly onLandingHandled?: (request: LandingRequest) => void;
+  readonly onLandingFailed?: (request: LandingRequest) => void;
+  readonly className?: string;
+}
+
+/**
+ * S8・S9・会話小窓で共用する会話本体コンポーネント（判断1・3・4・5・6・7・9・12）。
+ */
+export function ConversationView({
+  conversationId,
+  displayTitle,
+  isMainConversation,
+  projectId,
+  isArchived: archived,
+  visible = true,
+  isInWindow = false,
+  landingRequest = null,
+  onKnownThreadJobs,
+  onLandingHandled,
+  onLandingFailed,
+  className,
+}: ConversationViewProps) {
+  const engine = useOutboxEngine();
+  const { projects } = useProjects();
+  const { hasZeroEnabledProviders } = useProvidersStatus(conversationId);
+  const { open: openWindow } = useWindows();
+
+  const currentProject = projects.find((p) => p.id === projectId);
+  const isArchived = archived || (!!projectId && currentProject?.status !== "active");
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const session = useConversationSyncSession(conversationId, {
+    visible,
+    list: scrollContainerRef,
+  });
+  const jump = useNoticeJump(session, scrollContainerRef);
+  const { syncNow, onViewportScroll } = session;
+  // 同じ描画バッチで複数の子が開いても親への要求は一つ。
+  const refreshScheduled = useRef<number | null>(null);
+  const refreshCount = useCallback(() => {
+    if (refreshScheduled.current !== null) return;
+    refreshScheduled.current = window.requestAnimationFrame(() => {
+      refreshScheduled.current = null;
+      void syncNow();
+    });
+  }, [syncNow]);
+  useLayoutEffect(
+    () => () => {
+      if (refreshScheduled.current !== null) window.cancelAnimationFrame(refreshScheduled.current);
+      refreshScheduled.current = null;
+    },
+    [],
+  );
+
+  const viewState = useSyncExternalStore(
+    (onStoreChange) => conversationSessionStore.subscribeView(conversationId, onStoreChange),
+    () => conversationSessionStore.getViewState(conversationId),
+  );
+
+  // メンバー一覧取得（名前解決用の全メンバー＋指名先候補）
+  const [allMembers, setAllMembers] = useState<readonly ConversationMember[]>([]);
+  const [projectCandidates, setProjectCandidates] = useState<readonly ConversationMember[]>([]);
+  const [membersLoading, setMembersLoading] = useState(true);
+  const [membersError, setMembersError] = useState<string | null>(null);
+
+  const memberOwner = useRef<AbortController | null>(null);
+  const loadMembers = useCallback(async () => {
+    memberOwner.current?.abort();
+    const owner = new AbortController();
+    memberOwner.current = owner;
+    const { signal } = owner;
+    setProjectCandidates([]);
+    setMembersLoading(true);
+    setMembersError(null);
+    try {
+      const members = await fetchMembers(true, signal);
+      if (signal?.aborted) return;
+      setAllMembers(members);
+      if (projectId) {
+        const assignments = await fetchProjectMembers(projectId, signal);
+        if (signal?.aborted) return;
+        setProjectCandidates(
+          assignments
+            .filter(
+              (a) =>
+                a.project_id === projectId &&
+                a.is_active &&
+                a.member_id === a.member.id &&
+                !a.member.is_archived,
+            )
+            .map((a) => a.member),
+        );
+      } else {
+        setProjectCandidates(members.filter((m) => !m.is_archived));
+      }
+    } catch (err) {
+      if (signal?.aborted) return;
+      setMembersError(
+        err instanceof ConversationApiError ? err.message : "メンバー一覧を取得できませんでした",
+      );
+    } finally {
+      if (!signal?.aborted) {
+        setMembersLoading(false);
+      }
+    }
+  }, [projectId]);
+
+  useLayoutEffect(() => {
+    void loadMembers();
+    return () => memberOwner.current?.abort();
+  }, [loadMembers]);
+
+  // 開いた会話を記録（メイン面表示時のみ・判断7）
+  useEffect(() => {
+    if (!isInWindow) {
+      conversationSessionStore.recordOpenedConversation(conversationId);
+    }
+  }, [conversationId, isInWindow]);
+
+  const membersById = useMemo(() => {
+    const map = new Map<string, ConversationMember>();
+    for (const m of allMembers) {
+      map.set(m.id, m);
+    }
+    return map;
+  }, [allMembers]);
+
+  const candidateMembers = useMemo(
+    () => (membersLoading || membersError ? [] : projectCandidates),
+    [membersLoading, membersError, projectCandidates],
+  );
+
+  const jobsByOrigin = useMemo(() => {
+    const map = new Map<string, SyncJobSnapshot[]>();
+    for (const job of session.jobSnapshots) {
+      let list = map.get(job.message_id);
+      if (!list) {
+        list = [];
+        map.set(job.message_id, list);
+      }
+      list.push(job);
+    }
+    return map;
+  }, [session.jobSnapshots]);
+
+  // スクロール位置管理（末尾追従・過去ログ閲覧時の基準メッセージ保持・新着案内）
+  const prevRowCountRef = useRef<number>(session.displayState.rows.length);
+  const [hasUnreadNew, setHasUnreadNew] = useState(false);
+  const [retryLanding, setRetryLanding] = useState(0);
+  const [failedRequest, setFailedRequest] = useState<LandingRequest | null>(null);
+  const landingError =
+    landingRequest && failedRequest === landingRequest
+      ? "指定されたメッセージを取得できませんでした"
+      : null;
+  const positioning = useRef(false);
+  const landingChild = useRef<string | null>(null);
+  const initialPositionedRef = useRef(false);
+  const restore = useRef<number | null>(null);
+  const cancelRestore = useCallback(() => {
+    if (restore.current !== null) window.cancelAnimationFrame(restore.current);
+    restore.current = null;
+  }, []);
+  useLayoutEffect(() => cancelRestore, [cancelRestore]);
+  const callbacks = useRef({ onLandingHandled, onLandingFailed });
+  useLayoutEffect(() => {
+    callbacks.current = { onLandingHandled, onLandingFailed };
+  });
+
+  useLayoutEffect(() => {
+    void retryLanding;
+    setFailedRequest(null);
+    if (!landingRequest || !visible) return;
+    const owner = new AbortController();
+    const { signal } = owner;
+    positioning.current = true;
+    landingChild.current =
+      landingRequest.threadConversationId ?? landingRequest.targetConversationId ?? null;
+    cancelRestore();
+    initialPositionedRef.current = true;
+    const run = async () => {
+      try {
+        const target = await locate(
+          engine,
+          conversationId,
+          projectId,
+          landingRequest,
+          signal,
+          (id) => {
+            landingChild.current = id;
+          },
+        );
+        if (signal.aborted) return;
+        if (
+          target &&
+          (await reach(scrollContainerRef.current, target, signal)) &&
+          !signal.aborted
+        ) {
+          landingChild.current = null;
+          positioning.current = false;
+          callbacks.current.onLandingHandled?.(landingRequest);
+          return;
+        }
+      } catch {
+        // 照合失敗も未着地。別会話の同じ ID へは移動しない。
+      }
+      if (signal.aborted) return;
+      landingChild.current = null;
+      positioning.current = false;
+      if (landingRequest.threadDetail) callbacks.current.onLandingFailed?.(landingRequest);
+      else setFailedRequest(landingRequest);
+    };
+    void run();
+    return () => {
+      owner.abort();
+      landingChild.current = null;
+      positioning.current = false;
+    };
+  }, [landingRequest, retryLanding, visible, cancelRestore, engine, conversationId, projectId]);
+
+  const [threadActionError, setThreadActionError] = useState<string | null>(null);
+  const [threadComposerRequest, setThreadComposerRequest] = useState<{
+    rootId: string;
+  } | null>(null);
+  const threadComposerOwner = useRef(0);
+  const continuing = useRef(new Set<string>());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 会話・可視の切替時にも cleanup で継続要求を無効化する必要があるため、依存に意図的に含める
+  useLayoutEffect(
+    () => () => {
+      threadComposerOwner.current++;
+    },
+    [conversationId, visible],
+  );
+
+  // 「別の会話を小窓で開く」メニュー（判断12）
+  const [miniWindowMenuOpen, setMiniWindowMenuOpen] = useState(false);
+  const [miniWindowBusy, setMiniWindowBusy] = useState(false);
+  const [miniWindowError, setMiniWindowError] = useState<string | null>(null);
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    setHasUnreadNew(false);
+    conversationSessionStore.updateViewState(conversationId, (prev) => ({
+      ...prev,
+      followTail: true,
+      anchorMessageId: null,
+      anchorOffsetPx: 0,
+    }));
+  }, [conversationId]);
+
+  // 行数増加時の末尾追従／新着案内
+  useEffect(() => {
+    const currentCount = session.displayState.rows.length;
+    const prevCount = prevRowCountRef.current;
+    prevRowCountRef.current = currentCount;
+
+    if (positioning.current) return;
+
+    if (currentCount > prevCount) {
+      if (viewState.followTail) {
+        cancelRestore();
+        restore.current = window.requestAnimationFrame(() => {
+          restore.current = null;
+          if (positioning.current) return;
+          const el = scrollContainerRef.current;
+          if (el) {
+            el.scrollTop = el.scrollHeight;
+          }
+        });
+      } else {
+        setHasUnreadNew(true);
+      }
+    }
+  }, [session.displayState.rows.length, viewState.followTail, cancelRestore]);
+
+  // 初回の位置復元は明示的な移動を追い越さない。
+  useEffect(() => {
+    if (!session.hasLoadedOnce || initialPositionedRef.current || positioning.current) return;
+    initialPositionedRef.current = true;
+
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    if (viewState.followTail || !viewState.anchorMessageId) {
+      cancelRestore();
+      restore.current = window.requestAnimationFrame(() => {
+        restore.current = null;
+        if (!positioning.current && scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+        }
+      });
+    } else {
+      restoreScrollPosition(el, {
+        key: viewState.anchorMessageId,
+        offset: viewState.anchorOffsetPx,
+      });
+    }
+  }, [
+    session.hasLoadedOnce,
+    cancelRestore,
+    viewState.followTail,
+    viewState.anchorMessageId,
+    viewState.anchorOffsetPx,
+  ]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 行・同期状態の変化でも位置復元を再実行する起動条件として依存に意図的に含める
+  useLayoutEffect(() => {
+    const viewport = scrollContainerRef.current;
+    if (!viewport || !visible || viewState.followTail || !viewState.anchorMessageId) return;
+    const key = viewState.anchorMessageId;
+    const restoreAnchor = () => {
+      if (!positioning.current) {
+        restoreScrollPosition(viewport, {
+          key,
+          offset: viewState.anchorOffsetPx,
+        });
+      }
+    };
+    restoreAnchor();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(restoreAnchor);
+    observer.observe(viewport);
+    if (viewport.firstElementChild) observer.observe(viewport.firstElementChild);
+    return () => observer.disconnect();
+  }, [
+    session.displayState.rows,
+    session.syncError,
+    viewState.followTail,
+    viewState.anchorMessageId,
+    viewState.anchorOffsetPx,
+    visible,
+  ]);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    onViewportScroll();
+    cancelRestore();
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= 36;
+
+    if (nearBottom) {
+      setHasUnreadNew(false);
+      if (!viewState.followTail) {
+        conversationSessionStore.updateViewState(conversationId, (prev) => ({
+          ...prev,
+          followTail: true,
+          anchorMessageId: null,
+          anchorOffsetPx: 0,
+        }));
+      }
+      return;
+    }
+
+    const position = captureScrollPosition(el);
+    conversationSessionStore.updateViewState(conversationId, (prev) => ({
+      ...prev,
+      followTail: false,
+      anchorMessageId: position?.key ?? prev.anchorMessageId,
+      anchorOffsetPx: position?.offset ?? prev.anchorOffsetPx,
+    }));
+  }, [conversationId, viewState.followTail, cancelRestore, onViewportScroll]);
+
+  // スレッド展開／作成（判断6）
+  const handleToggleThread = useCallback(
+    async (rootMessageId: string, openOnly = false): Promise<string | null> => {
+      setThreadActionError(null);
+      if (conversationSessionStore.getViewState(conversationId).expandedThreads[rootMessageId]) {
+        if (openOnly) return null;
+        threadComposerOwner.current++;
+        setThreadComposerRequest(null);
+        conversationSessionStore.collapseThread(conversationId, rootMessageId);
+        return null;
+      }
+
+      const known = session.threadReplyCounts[rootMessageId];
+      if (known) {
+        conversationSessionStore.expandThread(conversationId, {
+          threadConversationId: known.conversation_id,
+          rootMessageId,
+          title: "スレッド",
+          isArchived: false,
+        });
+        return null;
+      }
+
+      if (isArchived) {
+        const msg = "アーカイブ済みのためスレッドを作成できません";
+        setThreadActionError(msg);
+        return msg;
+      }
+
+      try {
+        const threadDetail = await createOrOpenThread(conversationId, rootMessageId);
+        if (!matchesThread(threadDetail, conversationId, projectId, rootMessageId)) {
+          setThreadActionError("スレッドの分岐元を確認できません");
+          return "スレッドの分岐元を確認できません";
+        }
+        conversationSessionStore.expandThread(conversationId, {
+          verifiedParent: true,
+          threadConversationId: threadDetail.id,
+          rootMessageId,
+          title: threadDetail.title,
+          isArchived: threadDetail.is_archived === 1,
+        });
+        return null;
+      } catch (err) {
+        const msg =
+          err instanceof ConversationApiError
+            ? err.code === "root_not_branchable"
+              ? "この発言からはスレッドを作成できません"
+              : err.code === "conversation_archived"
+                ? "アーカイブ済みのためスレッドを作成できません"
+                : err.message
+            : "スレッドを開けませんでした";
+        setThreadActionError(msg);
+        return msg;
+      }
+    },
+    [conversationId, isArchived, projectId, session.threadReplyCounts],
+  );
+  const handleContinueThread = async (rootId: string) => {
+    if (continuing.current.has(rootId)) return null;
+    continuing.current.add(rootId);
+    const owner = ++threadComposerOwner.current;
+    try {
+      const error = await handleToggleThread(rootId, true);
+      if (!error && owner === threadComposerOwner.current) setThreadComposerRequest({ rootId });
+      return error;
+    } finally {
+      continuing.current.delete(rootId);
+    }
+  };
+
+  // S8 unresumable 絞り込み再実行（判断13）
+  const rerunRead = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => rerunRead.current?.abort(), []);
+  const rerunState = useRef({
+    projects,
+    candidateMembers,
+    isArchived,
+    hasZeroEnabledProviders,
+  });
+  useLayoutEffect(() => {
+    rerunState.current = {
+      projects,
+      candidateMembers,
+      isArchived,
+      hasZeroEnabledProviders,
+    };
+  });
+  const handleRerunWithProject = useCallback(
+    async (params: {
+      readonly originId: string;
+      readonly contentMd: string;
+      readonly recipientMemberId: string;
+      readonly projectId: string;
+    }): Promise<string | null> => {
+      if (
+        !isMainConversation ||
+        projectId !== null ||
+        isArchived ||
+        hasZeroEnabledProviders ||
+        !projects.some((p) => p.id === params.projectId && p.status === "active") ||
+        !candidateMembers.some((m) => m.id === params.recipientMemberId && !m.is_archived) ||
+        !session.displayState.rows.some(
+          (row) =>
+            row.kind === "confirmed" &&
+            row.message_id === params.originId &&
+            row.message.sender_type === "user" &&
+            row.message.content_md === params.contentMd &&
+            originalRecipient(row.message.structured_actions_json) === params.recipientMemberId,
+        )
+      ) {
+        return "元の指名先または対象プロジェクトが無効です";
+      }
+      const release = conversationSessionStore.beginSend(conversationId);
+      if (!release) return "送信中です";
+      try {
+        const controller = new AbortController();
+        rerunRead.current = controller;
+        const members = await fetchMembers(true, controller.signal);
+        const current = rerunState.current;
+        const recipient = members.filter((m) => m.id === params.recipientMemberId);
+        const latest = conversationSession(engine, conversationId).snapshot();
+        if (
+          controller.signal.aborted ||
+          current.isArchived ||
+          current.hasZeroEnabledProviders ||
+          !latest.displayState.rows.some(
+            (row) =>
+              row.kind === "confirmed" &&
+              row.message_id === params.originId &&
+              row.message.sender_type === "user" &&
+              row.message.content_md === params.contentMd &&
+              originalRecipient(row.message.structured_actions_json) === params.recipientMemberId,
+          ) ||
+          !latest.jobSnapshots.some(
+            (job) => job.message_id === params.originId && job.status === "unresumable",
+          ) ||
+          recipient.length !== 1 ||
+          recipient[0]?.is_archived !== false ||
+          !current.candidateMembers.some((m) => m.id === params.recipientMemberId) ||
+          !current.projects.some((p) => p.id === params.projectId && p.status === "active")
+        ) {
+          return "元の指名先または対象プロジェクトが無効です";
+        }
+        const result = await engine.enqueue({
+          conversation_id: conversationId,
+          content_md: params.contentMd,
+          recipients: [{ member_id: params.recipientMemberId }],
+          cross_reference_project_id: params.projectId,
+        });
+        if (!result.ok) {
+          return result.message || "再実行の送信に失敗しました";
+        }
+        return null;
+      } finally {
+        rerunRead.current = null;
+        release();
+      }
+    },
+    [
+      conversationId,
+      engine,
+      session.displayState.rows,
+      projects,
+      candidateMembers,
+      isArchived,
+      hasZeroEnabledProviders,
+      isMainConversation,
+      projectId,
+    ],
+  );
+
+  // 別の会話を小窓で開く（判断12）
+  const openConversationInMiniWindow = async (
+    target:
+      | { readonly kind: "main" }
+      | {
+          readonly kind: "project";
+          readonly projectId: string;
+          readonly name: string;
+        },
+    triggerElement: HTMLElement | null,
+  ) => {
+    if (miniWindowBusy) return;
+    setMiniWindowBusy(true);
+    setMiniWindowError(null);
+    try {
+      let targetDetail: ConversationDetail | null = null;
+      let title = "メイン会話";
+      if (target.kind === "main") {
+        const main = await fetchMainConversation();
+        if (main.scope_type === "main" && main.project_id === null) targetDetail = main;
+        title = "メイン会話";
+      } else {
+        const list = await fetchConversations({ projectId: target.projectId });
+        targetDetail =
+          list.find(
+            (c) => c.scope_type === "project_stream" && c.project_id === target.projectId,
+          ) ?? null;
+        title = target.name;
+      }
+      if (!targetDetail) {
+        setMiniWindowError("対象の会話が見つかりませんでした");
+        return;
+      }
+      const resolvedDetail = targetDetail;
+      const resolvedTitle = title;
+      setMiniWindowMenuOpen(false);
+      openWindow({
+        target: { kind: "conversation", id: resolvedDetail.id },
+        title: resolvedTitle,
+        triggerElement,
+        renderContent: () => <MiniConversation initial={resolvedDetail} title={resolvedTitle} />,
+      });
+    } catch {
+      setMiniWindowError("会話を開けませんでした");
+    } finally {
+      setMiniWindowBusy(false);
+    }
+  };
+
+  const miniWindowTargets = useMemo(() => {
+    const items: Array<
+      | { readonly key: string; readonly kind: "main"; readonly label: string }
+      | {
+          readonly key: string;
+          readonly kind: "project";
+          readonly projectId: string;
+          readonly label: string;
+        }
+    > = [];
+    if (!isMainConversation) {
+      items.push({ key: "main", kind: "main", label: "メイン会話" });
+    }
+    for (const p of projects) {
+      if (p.id === projectId) continue;
+      items.push({
+        key: `project:${p.id}`,
+        kind: "project",
+        projectId: p.id,
+        label: p.status === "archived" ? `${p.name}（アーカイブ済み）` : p.name,
+      });
+    }
+    return items;
+  }, [isMainConversation, projects, projectId]);
+
+  return (
+    <section
+      data-testid={`conversation-view-${conversationId}`}
+      className={cn(
+        "flex h-full min-h-0 min-w-0 flex-col rounded-[var(--radius-lg)] border border-border bg-surface",
+        isInWindow ? "overflow-x-hidden overflow-y-auto" : "overflow-hidden",
+        className,
+      )}
+    >
+      {/* 会話ヘッダ */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <h2 className="truncate text-base font-semibold text-foreground">{displayTitle}</h2>
+          {isArchived ? (
+            <span className="text-xs font-medium text-muted-foreground">アーカイブ済み</span>
+          ) : null}
+          {session.isSyncing && session.hasLoadedOnce ? (
+            <span className="text-xs text-muted-foreground">同期中…</span>
+          ) : null}
+        </div>
+
+        <div className="relative flex flex-wrap items-center gap-2">
+          {isMainConversation && !isInWindow ? (
+            <Button variant="ghost" size="sm" asChild>
+              <Link to="/documents/unaffiliated" data-testid="s8-unaffiliated-notes-link">
+                未所属ノート
+              </Link>
+            </Button>
+          ) : null}
+
+          {miniWindowTargets.length > 0 ? (
+            <div className="relative">
+              <Button
+                variant="outline"
+                size="sm"
+                aria-expanded={miniWindowMenuOpen}
+                data-testid={`open-mini-window-menu-${conversationId}`}
+                onClick={() => {
+                  setMiniWindowMenuOpen((prev) => !prev);
+                  setMiniWindowError(null);
+                }}
+              >
+                別の会話を小窓で開く
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      </header>
+
+      {miniWindowMenuOpen ? (
+        <div
+          role="menu"
+          data-testid="mini-window-menu"
+          aria-label="小窓で開く会話"
+          className="mx-3 mt-1 max-h-[min(7rem,30dvh)] shrink-0 overflow-y-auto overscroll-contain rounded-[var(--radius-md)] border border-border-strong bg-surface p-1 shadow-sm"
+        >
+          {miniWindowTargets.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="menuitem"
+              disabled={miniWindowBusy}
+              onClick={(event) =>
+                void openConversationInMiniWindow(
+                  item.kind === "main"
+                    ? { kind: "main" }
+                    : {
+                        kind: "project",
+                        projectId: item.projectId,
+                        name: item.label,
+                      },
+                  event.currentTarget,
+                )
+              }
+              className="flex min-h-9 w-full items-center rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-background disabled:opacity-50"
+            >
+              <span className="truncate">{item.label}</span>
+            </button>
+          ))}
+          {miniWindowError ? (
+            <p role="alert" className="px-2.5 py-1 text-xs text-state-failed-foreground">
+              {miniWindowError}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 完了通知領域（判断4：aria-live＋対象行へ移動） */}
+      <div
+        aria-live="polite"
+        data-testid={`completed-notices-${conversationId}`}
+        className={cn(
+          "shrink-0 space-y-1.5 px-4 pt-2 empty:hidden",
+          isInWindow && "max-h-[min(6rem,24dvh)] overflow-y-auto overscroll-contain",
+        )}
+      >
+        {session.completedNotices.map((notice) => (
+          <StatusBanner
+            key={notice.jobId}
+            role="status"
+            title="返答が完了しました"
+            className="rounded-[var(--radius-md)]"
+            actions={
+              <>
+                <Button variant="outline" size="sm" onClick={() => void jump(notice)}>
+                  対象行へ移動
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => session.dismissCompletedNotice(notice.jobId)}
+                >
+                  閉じる
+                </Button>
+              </>
+            }
+          />
+        ))}
+      </div>
+
+      <SyncTools session={session} />
+
+      {/* 着地失敗・スレッド操作エラー */}
+      {landingError ? (
+        <div className="shrink-0 px-4 pt-2">
+          <StatusBanner
+            role="alert"
+            title={landingError}
+            titleTone="failed"
+            className="rounded-[var(--radius-md)]"
+            actions={
+              <Button variant="outline" size="sm" onClick={() => setRetryLanding((n) => n + 1)}>
+                再試行
+              </Button>
+            }
+          />
+        </div>
+      ) : null}
+
+      {threadActionError ? (
+        <div className="shrink-0 px-4 pt-2">
+          <StatusBanner
+            role="alert"
+            title={threadActionError}
+            titleTone="failed"
+            className="rounded-[var(--radius-md)]"
+            actions={
+              <Button variant="ghost" size="sm" onClick={() => setThreadActionError(null)}>
+                閉じる
+              </Button>
+            }
+          />
+        </div>
+      ) : null}
+
+      {/* メッセージ列 */}
+      <div
+        data-sync-viewport=""
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        data-testid={`message-list-${conversationId}`}
+        className={cn(
+          "flex-1 overflow-y-auto px-4 py-4 [overflow-anchor:none]",
+          isInWindow ? "min-h-16" : "min-h-0",
+        )}
+      >
+        {session.syncError && !session.hasLoadedOnce && session.displayState.rows.length === 0 ? (
+          <FetchErrorView
+            variant="initial"
+            target="会話"
+            detail={session.syncError}
+            retrying={session.isSyncing}
+            onRetry={() => void session.syncNow()}
+          />
+        ) : (
+          <div className="flex flex-col gap-[var(--density-message-gap)]">
+            {session.syncError ? (
+              <FetchErrorView
+                variant={session.hasLoadedOnce ? "update" : "initial"}
+                target="会話"
+                lastFetchedAt={session.lastFetchedAt}
+                detail={session.syncError}
+                retrying={session.isSyncing}
+                onRetry={() => void session.syncNow()}
+              />
+            ) : null}
+
+            {session.displayState.rows.length === 0 ? (
+              <p
+                data-testid={`conversation-empty-${conversationId}`}
+                className="py-8 text-center text-sm text-muted-foreground"
+              >
+                {session.hasLoadedOnce ? "まだ発言はありません。" : "会話を読み込み中…"}
+              </p>
+            ) : (
+              session.displayState.rows.map((row) => {
+                const expandedThread =
+                  row.kind === "confirmed"
+                    ? (viewState.expandedThreads[row.message_id] ?? null)
+                    : null;
+                const threadInfo =
+                  row.kind === "confirmed"
+                    ? (session.threadReplyCounts[row.message_id] ?? null)
+                    : null;
+
+                return (
+                  <MessageRow
+                    key={`${row.kind}:${row.message_id}`}
+                    row={row}
+                    allRows={session.displayState.rows}
+                    jobsForOrigin={
+                      row.kind === "confirmed" ? (jobsByOrigin.get(row.message_id) ?? []) : []
+                    }
+                    membersById={membersById}
+                    projects={projects}
+                    isMainConversation={isMainConversation}
+                    isThread={false}
+                    isArchived={isArchived}
+                    hasZeroEnabledProviders={hasZeroEnabledProviders}
+                    hasCaughtUpToBoundary={session.hasCaughtUpToBoundary}
+                    hasSyncError={session.syncError !== null}
+                    frozenNowMs={session.lastFetchedAtMs}
+                    threadInfo={threadInfo}
+                    isThreadExpanded={expandedThread !== null}
+                    onToggleThread={(rootId) => void handleToggleThread(rootId)}
+                    onSyncNow={session.syncNow}
+                    onRerunWithProject={isMainConversation ? handleRerunWithProject : undefined}
+                    onOpenThreadForOrigin={handleContinueThread}
+                    threadSlot={
+                      row.kind === "confirmed" && expandedThread ? (
+                        <InlineThread
+                          key={expandedThread.threadConversationId}
+                          landingChild={landingChild}
+                          verifiedParent={
+                            threadInfo?.conversation_id === expandedThread.threadConversationId ||
+                            expandedThread.verifiedParent === true
+                          }
+                          visible={visible}
+                          threadConversationId={expandedThread.threadConversationId}
+                          title={expandedThread.title}
+                          threadIsArchived={expandedThread.isArchived}
+                          parentIsArchived={isArchived}
+                          isMainConversation={isMainConversation}
+                          rootMessage={row.message}
+                          membersById={membersById}
+                          candidateMembers={candidateMembers}
+                          projects={projects}
+                          hasZeroEnabledProviders={hasZeroEnabledProviders}
+                          onClose={() =>
+                            conversationSessionStore.collapseThread(conversationId, row.message_id)
+                          }
+                          onReplyCountSync={refreshCount}
+                          onKnownJobs={onKnownThreadJobs}
+                          composerRequest={
+                            threadComposerRequest?.rootId === row.message_id
+                              ? threadComposerRequest
+                              : null
+                          }
+                          onComposerRequestHandled={(request) =>
+                            setThreadComposerRequest((pending) =>
+                              pending === request ? null : pending,
+                            )
+                          }
+                        />
+                      ) : null
+                    }
+                  />
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 新着案内（メッセージ列の下端、コンポーザの直上・骨格 §3） */}
+      {hasUnreadNew ? (
+        <div className="flex shrink-0 justify-center border-t border-border bg-background py-1.5">
+          <Button
+            variant="outline"
+            size="sm"
+            data-testid={`jump-to-latest-${conversationId}`}
+            onClick={scrollToBottom}
+          >
+            新着へ移動
+          </Button>
+        </div>
+      ) : null}
+
+      {/* コンポーザ */}
+      <ConversationComposer
+        conversationId={conversationId}
+        targetLabel={displayTitle}
+        candidateMembers={candidateMembers}
+        membersLoading={membersLoading}
+        membersError={membersError}
+        onRetryMembers={() => void loadMembers()}
+        isArchived={isArchived}
+        hasZeroEnabledProviders={hasZeroEnabledProviders}
+        onEnqueued={() => {
+          if (viewState.followTail) {
+            scrollToBottom();
+          }
+        }}
+      />
+    </section>
+  );
+}

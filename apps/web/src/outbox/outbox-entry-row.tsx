@@ -29,6 +29,7 @@ import {
   type ResolvedMemberInfo,
 } from "./model";
 import { OutboxConfirmDialog } from "./outbox-confirm-dialog";
+import { outboxMessageLink } from "./outbox-message-link";
 import type { OutboxLookupStatus } from "./use-outbox-lookups";
 
 export type ConflictCheckState = "idle" | "checking" | "found" | "sync_failed" | "not_confirmed";
@@ -200,31 +201,20 @@ export interface OutboxEntryRowProps {
 
 function ConversationLink({
   info,
-  label,
   className,
 }: {
   readonly info: ResolvedConversationInfo;
-  readonly label?: string;
   readonly className?: string;
 }) {
-  const text = label ?? info.label;
-  if (!info.target) {
-    return <span className={className}>{text}</span>;
-  }
-  if (info.target.to === "/") {
-    return (
-      <Link to="/" className={cn("underline underline-offset-2 hover:text-accent", className)}>
-        {text}
-      </Link>
-    );
-  }
-  return (
-    <Link
-      to="/projects/$projectId"
-      params={info.target.params}
-      className={cn("underline underline-offset-2 hover:text-accent", className)}
-    >
-      {text}
+  if (!info.target) return <span className={className}>{info.label}</span>;
+  const style = cn("underline underline-offset-2 hover:text-accent", className);
+  return info.target.to === "/" ? (
+    <Link to="/" className={style}>
+      {info.label}
+    </Link>
+  ) : (
+    <Link to="/projects/$projectId" params={info.target.params} className={style}>
+      {info.label}
     </Link>
   );
 }
@@ -693,11 +683,12 @@ export function OutboxEntryRow({
                   : ""}
               </span>
               {conversationInfo.target ? (
-                <ConversationLink
-                  info={conversationInfo}
-                  label="対象会話を開く"
-                  className="inline-flex min-h-[var(--size-touch-target-min)] items-center font-medium text-accent"
-                />
+                outboxMessageLink(
+                  conversationInfo.target,
+                  entry,
+                  "409",
+                  "inline-flex min-h-[var(--size-touch-target-min)] items-center font-medium text-accent underline underline-offset-2 hover:text-accent",
+                )
               ) : (
                 <Button
                   variant="outline"
@@ -836,13 +827,7 @@ export function OutboxEntryRow({
                 className="min-h-[var(--size-touch-target-min)]"
                 asChild
               >
-                {conversationInfo.target.to === "/" ? (
-                  <Link to="/">原因を確認（対象会話へ）</Link>
-                ) : (
-                  <Link to="/projects/$projectId" params={conversationInfo.target.params}>
-                    原因を確認（対象会話へ）
-                  </Link>
-                )}
+                {outboxMessageLink(conversationInfo.target, entry, "403")}
               </Button>
             ) : (
               <>

@@ -1,0 +1,172 @@
+import type {
+  ConversationScopeType,
+  JobStatus,
+  MessageDeliveryStatus,
+  MessageSenderType,
+} from "@ai-chat-app/shared";
+import type { ConfirmedMessage } from "../lib/outbox";
+
+export interface ConversationDetail {
+  readonly id: string;
+  readonly scope_type: ConversationScopeType;
+  readonly project_id: string | null;
+  readonly parent_conversation_id: string | null;
+  readonly root_message_id: string | null;
+  readonly title: string;
+  readonly reply_count: number;
+  readonly last_server_seq: number;
+  readonly last_turn_seq: number;
+  readonly last_message_at: string | null;
+  readonly is_archived: 0 | 1;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly project_status: "active" | "archived" | null;
+  readonly project_is_archived: boolean;
+}
+
+export type BatonSourceType = "user_instruction" | "user_approval" | "ai_handoff" | "routine";
+
+export interface SyncJobSnapshot {
+  readonly job_id: string;
+  readonly message_id: string;
+  readonly turn_seq: number;
+  readonly status: JobStatus;
+  readonly cancel_requested: boolean;
+  readonly baton_source_type: BatonSourceType;
+  readonly baton_source_member_id: string | null;
+  readonly baton_source_job_id: string | null;
+  readonly result_message_id: string | null;
+  readonly error_code: string | null;
+  readonly error_message: string | null;
+  readonly started_at: string | null;
+  readonly ended_at: string | null;
+  readonly updated_at: string;
+}
+
+export interface SyncSummary {
+  readonly needs_attention: boolean;
+  readonly auto_progressing: boolean;
+}
+
+export interface ThreadReplyCountEntry {
+  readonly conversation_id: string;
+  readonly root_message_id: string | null;
+  readonly reply_count: number;
+}
+
+export interface ConversationSyncResponse {
+  readonly conversation_id: string;
+  readonly boundary_seq: number;
+  readonly applied_last_seq: number | null;
+  readonly has_more: boolean;
+  readonly reset_required: boolean;
+  readonly messages: readonly ConfirmedMessage[];
+  readonly job_snapshot: readonly SyncJobSnapshot[];
+  readonly summary: SyncSummary;
+  readonly thread_reply_counts: readonly ThreadReplyCountEntry[];
+}
+
+export interface ThreadReplyListItem {
+  readonly id: string;
+  readonly conversation_id: string;
+  readonly project_id: string | null;
+  readonly server_seq: number;
+  readonly turn_seq: number;
+  readonly sender_type: MessageSenderType;
+  readonly sender_member_id: string | null;
+  readonly content_md: string;
+  readonly delivery_status: MessageDeliveryStatus;
+  readonly job_id: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly thread_title: string;
+  readonly thread_is_archived: 0 | 1;
+  readonly root_message_id: string | null;
+}
+
+export interface ThreadRepliesPageResponse {
+  readonly project_id: string;
+  readonly items: readonly ThreadReplyListItem[];
+  readonly boundary_token: string;
+  readonly next_cursor: string | null;
+  readonly has_more: boolean;
+}
+
+export interface ConversationMember {
+  readonly id: string;
+  readonly name: string;
+  readonly role_title: string;
+  readonly icon_preset_id: string | null;
+  readonly is_archived: boolean;
+}
+
+export interface ProjectMemberAssignment {
+  readonly id: string;
+  readonly project_id: string;
+  readonly member_id: string;
+  readonly is_active: boolean;
+  readonly member: ConversationMember;
+}
+
+export interface SystemStatusNoticePayload {
+  readonly type: "job_state";
+  readonly job_id: string;
+  readonly status: JobStatus | string;
+  readonly error_code: string | null;
+  readonly error_message: string | null;
+}
+
+export interface ExpandedThreadEntry {
+  readonly verifiedParent?: boolean;
+  readonly threadConversationId: string;
+  readonly rootMessageId: string;
+  readonly title: string;
+  readonly isArchived: boolean;
+}
+
+export interface ComposerDraftState {
+  readonly content: string;
+  readonly recipientMemberId: string;
+  readonly saveError: string | null;
+}
+
+export interface ConversationViewState {
+  readonly followTail: boolean;
+  readonly anchorMessageId: string | null;
+  readonly anchorOffsetPx: number;
+  readonly expandedThreads: Readonly<Record<string, ExpandedThreadEntry>>;
+  readonly composerDraft: ComposerDraftState;
+}
+
+export type ProjectLayoutMode = "auto" | "panes" | "tabs";
+
+export type ProjectViewTab = "conversation" | "board" | "replies" | "documents" | "members";
+
+export interface ProjectWorkspaceState {
+  readonly layoutMode: ProjectLayoutMode;
+  readonly activeTab: ProjectViewTab;
+  readonly lastOperatedPane: "conversation" | "board";
+  readonly conversationPaneWidthPx: number | null;
+  readonly boardScrollLeft: number;
+  readonly boardScrollTop: number;
+}
+
+export interface CompletedJobNotice {
+  readonly jobId: string;
+  readonly messageId: string;
+  readonly resultMessageId: string | null;
+  readonly conversationId: string;
+  readonly detectedAt: number;
+}
+
+export interface LandingRequest {
+  readonly messageId: string;
+  /** S11 から遷移した場合など、対象メッセージが属するスレッド会話 ID が既知のとき指定 */
+  readonly targetConversationId?: string;
+  readonly purpose?: "409" | "403" | "acked";
+  readonly threadDetail?: ConversationDetail;
+  readonly archivedHint?: boolean;
+  readonly titleHint?: string;
+  readonly threadConversationId?: string;
+  readonly rootMessageId?: string;
+}

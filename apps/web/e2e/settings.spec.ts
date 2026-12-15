@@ -207,6 +207,56 @@ async function installSettingsMocks(
     });
   });
 
+  await page.route("**/api/v1/members*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ members: [] }),
+    });
+  });
+
+  await page.route("**/api/v1/conversations/main", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: "conv-main",
+        scope_type: "main",
+        project_id: null,
+        parent_conversation_id: null,
+        root_message_id: null,
+        title: "メイン会話",
+        reply_count: 0,
+        last_server_seq: 0,
+        last_turn_seq: 0,
+        last_message_at: null,
+        is_archived: 0,
+        created_at: "2026-12-15T00:00:00.000Z",
+        updated_at: "2026-12-15T00:00:00.000Z",
+        project_status: null,
+        project_is_archived: false,
+      }),
+    });
+  });
+
+  await page.route("**/api/v1/conversations/*/sync*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        conversation_id: "conv-main",
+        boundary_seq: 0,
+        applied_last_seq: null,
+        has_more: false,
+        reset_required: false,
+        messages: [],
+        job_snapshot: [],
+        summary: { needs_attention: false, auto_progressing: false },
+        thread_reply_counts: [],
+      }),
+    });
+  });
+
   await page.route("**/api/auth/sign-in/email", async (route) => {
     if (signInMode === "network_error") {
       await route.abort("failed");
@@ -417,7 +467,7 @@ function defineSettingsSuite(variant: "pc" | "android") {
     await expect(page.getByTestId("screen-s1")).toBeVisible();
     await submitLoginForm(page, "owner@example.com", "secret-pass");
     await expect(page).toHaveURL(/\/$/);
-    await expect(page.getByTestId("placeholder-s8")).toBeVisible();
+    await expect(page.getByTestId("screen-s8-main-conversation")).toBeVisible();
 
     mocks.setProviders([createClaudeProvider(0)]);
     await page.goto("/login");
@@ -445,7 +495,7 @@ function defineSettingsSuite(variant: "pc" | "android") {
     mocks.setProvidersMode("ok");
     await errorArea.getByRole("button", { name: "再取得" }).click();
     await expect(page).toHaveURL(/\/$/);
-    await expect(page.getByTestId("placeholder-s8")).toBeVisible();
+    await expect(page.getByTestId("screen-s8-main-conversation")).toBeVisible();
   });
 
   test("A-01: maps 401/429/me-403/5xx/network errors, toggles password visibility, and omits signup/reset links", async ({
@@ -533,7 +583,7 @@ function defineSettingsSuite(variant: "pc" | "android") {
     await expect(page.getByTestId("login-relogin-notice")).toHaveCount(0);
     await submitLoginForm(page, "owner@example.com", "secret-pass");
     await expect(page).toHaveURL(/^http:\/\/127\.0\.0\.1:4173\/$/);
-    await expect(page.getByTestId("placeholder-s8")).toBeVisible();
+    await expect(page.getByTestId("screen-s8-main-conversation")).toBeVisible();
   });
 
   test("M-04 (S2): starts with no selection, completes on enable without check, and separates check failure from enablement", async ({
