@@ -271,7 +271,7 @@ describe("S1 LoginScreen", () => {
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/");
     });
-    expect(await screen.findByTestId("placeholder-s8")).toBeInTheDocument();
+    expect(await screen.findByTestId("screen-s8-main-conversation")).toBeInTheDocument();
   });
 
   it("navigates to /settings/setup when 0 enabled providers exist", async () => {

@@ -1,0 +1,1506 @@
+/**
+ * T-23 会話画面・コンポーネント単体／結合テスト（Vitest）。
+ *
+ * 分担：
+ * - 発言行・送信箱統合＆409別枠・過去ログ位置保持＆新着導線・コンポーザ（送信固定／部分クリア／保存失敗／有効接続0件／アーカイブ）・
+ *   スレッド展開・ジョブ状態欄操作＆経過時計停止・着地・A1 レイアウト＆ペイン境界リサイズ・S11（競合破棄／失敗保持）・小窓を
+ *   JSDOM + Testing Library で決定的に担保する。
+ * - 実ブラウザ上の PC／Android リロード復元・実 IDB 統合・ページ境界（B12 F-02 / F-03 / O-06 / J-06）および
+ *   ウィンドウ操作は `apps/web/e2e/conversation.spec.ts` と `apps/web/e2e/windows.spec.ts` で担保する。
+ */
+
+import "fake-indexeddb/auto";
+import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "../frame";
+import {
+  type ConfirmedMessage,
+  type ConversationDisplayRow,
+  InMemoryBroadcastBus,
+  InMemoryLockManager,
+  OutboxEngine,
+  type OutboxEntry,
+  type OutboxTransport,
+} from "../lib/outbox";
+import { createAppRouter } from "../router";
+import { WindowHost, WindowsProvider } from "../windows";
+import { ConversationComposer } from "./composer";
+import { JobStatusBar } from "./job-status-bar";
+import { MessageRow } from "./message-row";
+import { conversationSessionStore } from "./store";
+import { ThreadRepliesView } from "./thread-replies-view";
+import type {
+  ConversationDetail,
+  ConversationMember,
+  ConversationSyncResponse,
+  SyncJobSnapshot,
+  ThreadRepliesPageResponse,
+  ThreadReplyListItem,
+} from "./types";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function createTestEngine(suffix: string, transport?: OutboxTransport): OutboxEngine {
+  const bus = new InMemoryBroadcastBus();
+  return new OutboxEngine({
+    dbName: `t23_screen_${suffix}_${Math.random().toString(36).slice(2)}`,
+    lockManager: new InMemoryLockManager(),
+    broadcastChannel: bus.createChannel(),
+    transport: transport ?? {
+      sendMessage: async () => ({ status: 503, body: { error: "unavailable" } }),
+    },
+    pollIntervalMs: 600_000,
+  });
+}
+
+const MEMBERS: readonly ConversationMember[] = [
+  {
+    id: "mem-ai-1",
+    name: "アリス **強調なし**",
+    role_title: "設計担当",
+    icon_preset_id: "preset-01",
+    is_archived: false,
+  },
+  {
+    id: "mem-ai-2",
+    name: "ボブ",
+    role_title: "実装担当",
+    icon_preset_id: "preset-02",
+    is_archived: false,
+  },
+  {
+    id: "mem-archived",
+    name: "退職メンバー",
+    role_title: "旧担当",
+    icon_preset_id: "preset-03",
+    is_archived: true,
+  },
+];
+
+const PROJECTS = [
+  { id: "proj-alpha", name: "Alpha プロジェクト", status: "active" as const, sort_order: 1 },
+  { id: "proj-beta", name: "Beta プロジェクト", status: "active" as const, sort_order: 2 },
+  { id: "proj-old", name: "旧プロジェクト", status: "archived" as const, sort_order: 3 },
+];
+
+function makeConversationDetail(overrides: Partial<ConversationDetail> = {}): ConversationDetail {
+  return {
+    id: "conv-main",
+    scope_type: "main",
+    project_id: null,
+    parent_conversation_id: null,
+    root_message_id: null,
+    title: "メイン会話",
+    reply_count: 0,
+    last_server_seq: 0,
+    last_turn_seq: 0,
+    last_message_at: null,
+    is_archived: 0,
+    created_at: "2026-12-15T00:00:00.000Z",
+    updated_at: "2026-12-15T00:00:00.000Z",
+    project_status: null,
+    project_is_archived: false,
+    ...overrides,
+  };
+}
+
+function makeMessage(overrides: Partial<ConfirmedMessage> = {}): ConfirmedMessage {
+  return {
+    id: "msg-1",
+    conversation_id: "conv-main",
+    project_id: null,
+    server_seq: 1,
+    turn_seq: 1,
+    sender_type: "user",
+    sender_member_id: null,
+    content_md: "ユーザー発言",
+    delivery_status: "accepted",
+    job_id: null,
+    structured_actions_json: null,
+    created_at: "2026-12-15T01:02:03.000Z",
+    updated_at: "2026-12-15T01:02:03.000Z",
+    ...overrides,
+  };
+}
+
+function makeJob(overrides: Partial<SyncJobSnapshot> = {}): SyncJobSnapshot {
+  return {
+    job_id: "job-1",
+    message_id: "msg-1",
+    turn_seq: 1,
+    status: "running",
+    cancel_requested: false,
+    baton_source_type: "user_instruction",
+    baton_source_member_id: null,
+    baton_source_job_id: null,
+    result_message_id: null,
+    error_code: null,
+    error_message: null,
+    started_at: "2026-12-15T01:02:00.000Z",
+    ended_at: null,
+    updated_at: "2026-12-15T01:02:10.000Z",
+    ...overrides,
+  };
+}
+
+function makeSyncResponse(
+  overrides: Partial<ConversationSyncResponse> = {},
+): ConversationSyncResponse {
+  return {
+    conversation_id: "conv-main",
+    boundary_seq: 0,
+    applied_last_seq: null,
+    has_more: false,
+    reset_required: false,
+    messages: [],
+    job_snapshot: [],
+    summary: { needs_attention: false, auto_progressing: false },
+    thread_reply_counts: [],
+    ...overrides,
+  };
+}
+
+function makeLocalEntry(overrides: Partial<OutboxEntry> = {}): OutboxEntry {
+  const messageId = overrides.message_id ?? "local-1";
+  return {
+    message_id: messageId,
+    conversation_id: "conv-main",
+    request: {
+      message_id: messageId,
+      content_md: "ローカル送信本文",
+      recipients: [{ member_id: "mem-ai-1" }],
+    },
+    enqueue_seq: 1,
+    enqueued_at: Date.parse("2026-12-15T01:00:00.000Z"),
+    state: "queued",
+    attempt_count: 0,
+    last_attempt_at: null,
+    last_error_class: null,
+    last_error_code: null,
+    last_error_message: null,
+    acceptance_unknown: false,
+    consecutive_temp_failures: 0,
+    temp_failure_started_at: null,
+    next_attempt_at: null,
+    save_ack: null,
+    replaces_message_id: null,
+    attempt_auth_generation: null,
+    reconcile_failed: false,
+    ...overrides,
+  };
+}
+
+function makeThreadReplyItem(overrides: Partial<ThreadReplyListItem> = {}): ThreadReplyListItem {
+  return {
+    id: "reply-1",
+    conversation_id: "thread-1",
+    project_id: "proj-alpha",
+    server_seq: 1,
+    turn_seq: 1,
+    sender_type: "ai_member",
+    sender_member_id: "mem-ai-2",
+    content_md: "**Markdown見出し** の抜粋",
+    delivery_status: "completed",
+    job_id: "job-reply-1",
+    created_at: "2026-12-15T02:00:00.000Z",
+    updated_at: "2026-12-15T02:00:00.000Z",
+    thread_title: "設計検討スレッド",
+    thread_is_archived: 0,
+    root_message_id: "msg-root-1",
+    ...overrides,
+  };
+}
+
+function renderWithRouter(
+  initialPath: string,
+  engine: OutboxEngine,
+): { readonly router: ReturnType<typeof createAppRouter> } {
+  const history = createMemoryHistory({ initialEntries: [initialPath] });
+  const router = createAppRouter({ history, outboxEngine: engine });
+  render(<RouterProvider router={router} />);
+  return { router };
+}
+
+/** テスト用の ResizeObserver 制御ヘルパ */
+class MockResizeObserver {
+  static instances: MockResizeObserver[] = [];
+  private readonly callback: ResizeObserverCallback;
+  private readonly targets = new Set<Element>();
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    MockResizeObserver.instances.push(this);
+  }
+
+  observe(target: Element): void {
+    this.targets.add(target);
+  }
+
+  unobserve(target: Element): void {
+    this.targets.delete(target);
+  }
+
+  disconnect(): void {
+    this.targets.clear();
+  }
+
+  triggerWidth(width: number): void {
+    const entries: ResizeObserverEntry[] = [];
+    for (const target of this.targets) {
+      entries.push({
+        target,
+        contentRect: {
+          width,
+          height: 600,
+          top: 0,
+          left: 0,
+          right: width,
+          bottom: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        },
+        borderBoxSize: [],
+        contentBoxSize: [],
+        devicePixelContentBoxSize: [],
+      });
+    }
+    if (entries.length > 0) {
+      this.callback(entries, this as unknown as ResizeObserver);
+    }
+  }
+}
+
+describe("Conversation screen & component tests (T-23)", () => {
+  const enginesToStop: OutboxEngine[] = [];
+  const originalResizeObserver = globalThis.ResizeObserver;
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    conversationSessionStore.resetForTest();
+    MockResizeObserver.instances = [];
+    // JSDOM には scrollIntoView / scrollTo がない場合がある
+    Element.prototype.scrollIntoView = vi.fn();
+    window.scrollTo = vi.fn();
+  });
+
+  afterEach(() => {
+    cleanup();
+    for (const engine of enginesToStop.splice(0)) {
+      engine.stop();
+    }
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    globalThis.ResizeObserver = originalResizeObserver;
+  });
+
+  function renderInProviders(ui: ReactNode, engine: OutboxEngine) {
+    enginesToStop.push(engine);
+    return render(
+      <OutboxProvider engine={engine}>
+        <UnsavedChangesProvider>
+          <WindowsProvider>
+            <ProjectsProvider>{ui}</ProjectsProvider>
+            <WindowHost />
+          </WindowsProvider>
+        </UnsavedChangesProvider>
+      </OutboxProvider>,
+    );
+  }
+
+  describe("MessageRow (発言行・Markdown限定・中断本文・到達通知・送信箱統合＆409別枠)", () => {
+    it("renders AI row with 24px icon, current name (plain text), toggleable timestamp, Markdown body only, and partial cancelled badge", async () => {
+      const engine = createTestEngine("msg-row-ai");
+      enginesToStop.push(engine);
+      const membersMap = new Map(MEMBERS.map((m) => [m.id, m]));
+
+      const aiRow: ConversationDisplayRow = {
+        kind: "confirmed",
+        message_id: "msg-ai-1",
+        server_seq: 1,
+        message: makeMessage({
+          id: "msg-ai-1",
+          server_seq: 1,
+          sender_type: "ai_member",
+          sender_member_id: "mem-ai-1",
+          content_md:
+            "**本文の強調** と [安全リンク](https://example.com) <script>alert(1)</script>",
+          delivery_status: "cancelled",
+          job_id: "job-ai-1",
+        }),
+        display_category: "partial_cancelled",
+        has_body: true,
+        local_outbox: null,
+      };
+
+      const userRow: ConversationDisplayRow = {
+        kind: "confirmed",
+        message_id: "msg-user-1",
+        server_seq: 2,
+        message: makeMessage({
+          id: "msg-user-1",
+          server_seq: 2,
+          sender_type: "user",
+          sender_member_id: null,
+          content_md: "本人の投稿",
+          delivery_status: "accepted",
+        }),
+        display_category: "normal",
+        has_body: true,
+        local_outbox: null,
+      };
+
+      const noticeRow: ConversationDisplayRow = {
+        kind: "confirmed",
+        message_id: "msg-sys-1",
+        server_seq: 3,
+        message: makeMessage({
+          id: "msg-sys-1",
+          server_seq: 3,
+          sender_type: "system",
+          sender_member_id: null,
+          content_md: "この本文は描画されてはいけない",
+          delivery_status: "completed",
+          structured_actions_json: JSON.stringify({
+            job_id: "job-sys-1",
+            status: "failed",
+            error_code: "runner_down",
+            error_message: "**VM停止** により中断",
+          }),
+        }),
+        display_category: "system_status_notice",
+        has_body: false,
+        local_outbox: null,
+      };
+
+      // RouterProvider なしで Link を描かない行のみなので最小プロバイダで描画
+      renderInProviders(
+        <div>
+          <MessageRow
+            row={aiRow}
+            allRows={[userRow, aiRow, noticeRow]}
+            jobsForOrigin={[]}
+            membersById={membersMap}
+            projects={PROJECTS}
+            isMainConversation={true}
+            isThread={false}
+            isArchived={false}
+            hasZeroEnabledProviders={false}
+            hasCaughtUpToBoundary={true}
+            hasSyncError={false}
+            frozenNowMs={null}
+            onSyncNow={async () => true}
+          />
+          <MessageRow
+            row={userRow}
+            allRows={[userRow, aiRow, noticeRow]}
+            jobsForOrigin={[]}
+            membersById={membersMap}
+            projects={PROJECTS}
+            isMainConversation={true}
+            isThread={false}
+            isArchived={false}
+            hasZeroEnabledProviders={false}
+            hasCaughtUpToBoundary={true}
+            hasSyncError={false}
+            frozenNowMs={null}
+            onSyncNow={async () => true}
+          />
+          <MessageRow
+            row={noticeRow}
+            allRows={[userRow, aiRow, noticeRow]}
+            jobsForOrigin={[]}
+            membersById={membersMap}
+            projects={PROJECTS}
+            isMainConversation={true}
+            isThread={false}
+            isArchived={false}
+            hasZeroEnabledProviders={false}
+            hasCaughtUpToBoundary={true}
+            hasSyncError={false}
+            frozenNowMs={null}
+            onSyncNow={async () => true}
+          />
+        </div>,
+        engine,
+      );
+
+      // AI 行：24px アイコン（size="sm" / --member-icon-size-sm）・現在名はプレーンテキスト（**強調なし** が <strong> にならない）
+      const aiEl = screen.getByTestId("message-row-msg-ai-1");
+      const memberIconEl = aiEl.querySelector<HTMLElement>("[data-icon-kind][data-size='sm']");
+      expect(memberIconEl).not.toBeNull();
+      expect(memberIconEl?.style.width).toBe("var(--member-icon-size-sm)");
+      expect(within(aiEl).getByText("アリス **強調なし**")).toBeInTheDocument();
+      expect(within(aiEl).getByText("中断済み（途中まで）")).toBeInTheDocument();
+      // 本文のみ Markdown（<strong> あり・<script> サニタイズ済み）
+      const strongEl = within(aiEl).getByText("本文の強調");
+      expect(strongEl.tagName.toLowerCase()).toBe("strong");
+      expect(aiEl.querySelector("script")).toBeNull();
+
+      // 日時ボタン：文脈短縮からクリックで完全日時（秒あり）に切替
+      const timeBtn = within(aiEl).getByRole("button", { expanded: false });
+      fireEvent.click(timeBtn);
+      expect(timeBtn).toHaveAttribute("aria-expanded", "true");
+      expect(timeBtn.textContent).toMatch(/2026年12月15日.*\d{2}:\d{2}:\d{2}/);
+
+      // 本人行：アイコンなし、「清志」表示
+      const userEl = screen.getByTestId("message-row-msg-user-1");
+      expect(within(userEl).getByText("清志")).toBeInTheDocument();
+      expect(userEl.querySelector("[data-icon-kind]")).toBeNull();
+
+      // 到達通知行：ラベル・公開用理由（プレーンテキスト）・ジョブ詳細ボタンあり、content_md は描画しない
+      const noticeEl = screen.getByTestId("message-row-system-msg-sys-1");
+      expect(within(noticeEl).getByText("失敗")).toBeInTheDocument();
+      expect(within(noticeEl).getByText("**VM停止** により中断")).toBeInTheDocument();
+      expect(noticeEl.querySelector("strong")).toBeNull();
+      expect(noticeEl.textContent).not.toContain("この本文は描画されてはいけない");
+      expect(within(noticeEl).getByRole("button", { name: "ジョブ詳細" })).toBeInTheDocument();
+    });
+
+    it("renders local outbox rows, merges on confirmed arrival, and keeps 409 conflict separate", async () => {
+      const releaseRef: {
+        current: ((res: { readonly status: number; readonly body: unknown }) => void) | null;
+      } = { current: null };
+
+      const conflictEngine = createTestEngine("conflict-409", {
+        sendMessage: async (_convId, req) => {
+          if (req.content_md === "統合テスト通常本文") {
+            return new Promise((resolve) => {
+              releaseRef.current = resolve;
+            });
+          }
+          if (req.content_md === "競合ローカル本文") {
+            return {
+              status: 409,
+              body: { error: "idempotency_conflict", message: "別の内容で受付済み" },
+            };
+          }
+          return { status: 503, body: { error: "temp" } };
+        },
+      });
+      enginesToStop.push(conflictEngine);
+
+      let syncMessages: ConfirmedMessage[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/runner/status")) {
+          return jsonResponse({
+            judged_at: new Date().toISOString(),
+            online_window_sec: 150,
+            runners: [],
+          });
+        }
+        if (url.includes("/api/v1/providers")) {
+          return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+        }
+        if (url.includes("/api/v1/projects")) {
+          return jsonResponse({ projects: PROJECTS });
+        }
+        if (url.includes("/api/v1/members")) {
+          return jsonResponse({ members: MEMBERS });
+        }
+        if (url.includes("/api/v1/conversations/main")) {
+          return jsonResponse(makeConversationDetail());
+        }
+        if (url.includes("/api/v1/conversations/conv-main/sync")) {
+          return jsonResponse(
+            makeSyncResponse({
+              boundary_seq: syncMessages.length,
+              applied_last_seq: syncMessages.length > 0 ? syncMessages.length : null,
+              messages: syncMessages,
+            }),
+          );
+        }
+        return jsonResponse({}, 404);
+      });
+
+      renderWithRouter("/", conflictEngine);
+      await waitFor(() => {
+        expect(screen.getByTestId("conversation-view-conv-main")).toBeInTheDocument();
+      });
+
+      // 1) 通常送信 → まず local 行（送信中）で表示される
+      const r1 = await conflictEngine.enqueue({
+        conversation_id: "conv-main",
+        content_md: "統合テスト通常本文",
+        recipients: [{ member_id: "mem-ai-1" }],
+      });
+      expect(r1.ok).toBe(true);
+      const id1 = r1.ok ? r1.entry.message_id : "";
+
+      await waitFor(() => {
+        expect(screen.getByTestId(`message-row-local-${id1}`)).toBeInTheDocument();
+        expect(releaseRef.current).not.toBeNull();
+      });
+
+      // 送信応答 201 ack を返し、確定行として同一 message_id を適用 → local 行は統合され confirmed 行になる
+      releaseRef.current?.({
+        status: 201,
+        body: { ack: true, message_id: id1, job_ids: ["j-1"], server_seq: 1, turn_seq: 1 },
+      });
+      syncMessages = [
+        makeMessage({ id: id1, server_seq: 1, turn_seq: 1, content_md: "統合テスト通常本文" }),
+      ];
+      act(() => {
+        conflictEngine.applyConfirmedMessages("conv-main", syncMessages, 1);
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId(`message-row-local-${id1}`)).not.toBeInTheDocument();
+        expect(screen.getByTestId(`message-row-${id1}`)).toBeInTheDocument();
+      });
+
+      // 2) 409 重複競合エントリ：サーバー確定行が同一 message_id で存在しても別枠として残る
+      const rConflict = await conflictEngine.enqueue({
+        conversation_id: "conv-main",
+        content_md: "競合ローカル本文",
+        recipients: [{ member_id: "mem-ai-1" }],
+      });
+      expect(rConflict.ok).toBe(true);
+      const conflictId = rConflict.ok ? rConflict.entry.message_id : "";
+
+      await waitFor(() => {
+        const localRow = screen.getByTestId(`message-row-local-${conflictId}`);
+        expect(localRow).toHaveTextContent("重複競合（別枠保持）");
+        expect(within(localRow).getByRole("link", { name: "送信箱で対応する" })).toHaveAttribute(
+          "href",
+          "/outbox",
+        );
+      });
+
+      syncMessages = [
+        makeMessage({ id: id1, server_seq: 1, turn_seq: 1, content_md: "統合テスト通常本文" }),
+        makeMessage({
+          id: conflictId,
+          server_seq: 2,
+          turn_seq: 2,
+          content_md: "サーバー受付済みの別本文",
+        }),
+      ];
+      act(() => {
+        conflictEngine.applyConfirmedMessages("conv-main", syncMessages, 2);
+      });
+
+      // 確定行と 409 別枠ローカル行の両方が同時に存在する（統合されない）
+      await waitFor(() => {
+        expect(screen.getByTestId(`message-row-${conflictId}`)).toHaveTextContent(
+          "サーバー受付済みの別本文",
+        );
+        expect(screen.getByTestId(`message-row-local-${conflictId}`)).toHaveTextContent(
+          "競合ローカル本文",
+        );
+        expect(screen.getByTestId(`message-row-local-${conflictId}`)).toHaveTextContent(
+          "重複競合（別枠保持）",
+        );
+      });
+    });
+  });
+
+  describe("ConversationComposer (送信固定・部分クリア・保存失敗元会話保持・有効接続0件・アーカイブ)", () => {
+    it("locks submit during enqueue, clears only submitted prefix while keeping newly typed text", async () => {
+      const engine = createTestEngine("composer-lock");
+      enginesToStop.push(engine);
+
+      let resolveEnqueue!: (val: { ok: true; entry: OutboxEntry }) => void;
+      const enqueueSpy = vi.spyOn(engine, "enqueue").mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveEnqueue = resolve;
+          }),
+      );
+
+      renderInProviders(
+        <ConversationComposer
+          conversationId="conv-main"
+          targetLabel="メイン会話"
+          candidateMembers={MEMBERS}
+          isArchived={false}
+          hasZeroEnabledProviders={false}
+        />,
+        engine,
+      );
+
+      const select = screen.getByTestId("composer-recipient-conv-main");
+      const input = screen.getByTestId("composer-input-conv-main") as HTMLTextAreaElement;
+      const submitBtn = screen.getByTestId("composer-submit-conv-main");
+
+      // アーカイブ済みメンバーは指名候補に出ない
+      expect(within(select).queryByText("退職メンバー")).not.toBeInTheDocument();
+
+      fireEvent.change(select, { target: { value: "mem-ai-2" } });
+      fireEvent.change(input, { target: { value: "最初の送信" } });
+
+      // 送信クリック＋重ねクリック（二重送信防止）
+      fireEvent.click(submitBtn);
+      fireEvent.click(submitBtn);
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
+      expect(enqueueSpy).toHaveBeenCalledWith({
+        conversation_id: "conv-main",
+        content_md: "最初の送信",
+        recipients: [{ member_id: "mem-ai-2" }],
+      });
+
+      // 保存完了待ちの間に書き足された入力
+      fireEvent.change(input, { target: { value: "最初の送信の続き" } });
+
+      await act(async () => {
+        resolveEnqueue({ ok: true, entry: makeLocalEntry() });
+        await Promise.resolve();
+      });
+
+      // 保存した部分のみクリアされ、書き足された「の続き」が残る
+      expect(input.value).toBe("の続き");
+    });
+
+    it("keeps draft & error in the original conversation on save failure and does not leak to another conversation", async () => {
+      const engine = createTestEngine("composer-fail");
+      enginesToStop.push(engine);
+
+      vi.spyOn(engine, "enqueue").mockResolvedValue({
+        ok: false,
+        error: "quota_exceeded",
+        message: "端末容量が不足しています",
+      });
+
+      const { rerender } = render(
+        <OutboxProvider engine={engine}>
+          <ConversationComposer
+            conversationId="conv-a"
+            targetLabel="会話A"
+            candidateMembers={MEMBERS}
+            isArchived={false}
+            hasZeroEnabledProviders={false}
+          />
+        </OutboxProvider>,
+      );
+
+      fireEvent.change(screen.getByTestId("composer-recipient-conv-a"), {
+        target: { value: "mem-ai-2" },
+      });
+      fireEvent.change(screen.getByTestId("composer-input-conv-a"), {
+        target: { value: "失敗する下書き" },
+      });
+      fireEvent.click(screen.getByTestId("composer-submit-conv-a"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("composer-save-error-conv-a")).toHaveTextContent(
+          "保存できませんでした：端末容量が不足しています",
+        );
+      });
+      // 本文と宛先が元会話に残る
+      expect((screen.getByTestId("composer-input-conv-a") as HTMLTextAreaElement).value).toBe(
+        "失敗する下書き",
+      );
+      expect((screen.getByTestId("composer-recipient-conv-a") as HTMLSelectElement).value).toBe(
+        "mem-ai-2",
+      );
+
+      // 別会話へ切り替えてもエラーも本文も出ない
+      rerender(
+        <OutboxProvider engine={engine}>
+          <ConversationComposer
+            conversationId="conv-b"
+            targetLabel="会話B"
+            candidateMembers={MEMBERS}
+            isArchived={false}
+            hasZeroEnabledProviders={false}
+          />
+        </OutboxProvider>,
+      );
+      expect(screen.queryByTestId("composer-save-error-conv-b")).not.toBeInTheDocument();
+      expect((screen.getByTestId("composer-input-conv-b") as HTMLTextAreaElement).value).toBe("");
+    });
+
+    it("disables submission when 0 enabled providers and renders read-only notice when archived", () => {
+      const engine = createTestEngine("composer-disabled");
+      enginesToStop.push(engine);
+
+      const { rerender } = render(
+        <OutboxProvider engine={engine}>
+          <ConversationComposer
+            conversationId="conv-zero"
+            targetLabel="メイン会話"
+            candidateMembers={MEMBERS}
+            isArchived={false}
+            hasZeroEnabledProviders={true}
+          />
+        </OutboxProvider>,
+      );
+
+      fireEvent.change(screen.getByTestId("composer-recipient-conv-zero"), {
+        target: { value: "mem-ai-2" },
+      });
+      fireEvent.change(screen.getByTestId("composer-input-conv-zero"), {
+        target: { value: "送信できない文" },
+      });
+      expect(screen.getByText("有効な AI 接続先がないため送信できません。")).toBeInTheDocument();
+      expect(screen.getByTestId("composer-submit-conv-zero")).toBeDisabled();
+
+      rerender(
+        <OutboxProvider engine={engine}>
+          <ConversationComposer
+            conversationId="conv-zero"
+            targetLabel="メイン会話"
+            candidateMembers={MEMBERS}
+            isArchived={true}
+            hasZeroEnabledProviders={false}
+          />
+        </OutboxProvider>,
+      );
+      expect(screen.getByTestId("conversation-readonly-conv-zero")).toHaveTextContent(
+        "閲覧専用。新規投稿とスレッド分岐はできません",
+      );
+      expect(screen.queryByTestId("composer-input-conv-zero")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("JobStatusBar (状態別操作・結果不明の非完了扱い・経過時計の整形と保持停止・S8 unresumable)", () => {
+    it("shows state-specific action buttons, handles uncertain action errors without completing, and manages elapsed clock", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-15T01:02:30.000Z"));
+
+      const engine = createTestEngine("job-status-bar");
+      enginesToStop.push(engine);
+      const membersMap = new Map(MEMBERS.map((m) => [m.id, m]));
+      const onSyncNow = vi.fn(async () => true);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/jobs/job-wait/approve")) {
+          return Promise.reject(new TypeError("network failed"));
+        }
+        if (url.includes("/api/v1/jobs/job-run/cancel")) {
+          return jsonResponse({ status: "running", cancel_requested: true });
+        }
+        return jsonResponse({}, 200);
+      });
+
+      const origin = makeMessage({ id: "msg-origin" });
+      const jobs: SyncJobSnapshot[] = [
+        makeJob({
+          job_id: "job-no-start",
+          message_id: "msg-origin",
+          status: "queued",
+          started_at: null,
+        }),
+        makeJob({
+          job_id: "job-run",
+          message_id: "msg-origin",
+          status: "running",
+          started_at: "2026-12-15T01:02:00.000Z", // 30s elapsed
+        }),
+        makeJob({
+          job_id: "job-handoff",
+          message_id: "msg-origin",
+          status: "handoff",
+          started_at: "2026-12-15T01:00:00.000Z",
+          ended_at: "2026-12-15T01:01:05.000Z", // 65s fixed duration
+        }),
+        makeJob({
+          job_id: "job-wait",
+          message_id: "msg-origin",
+          status: "waiting_approval",
+          error_message: "外部プロジェクト書き込みの承認が必要です",
+        }),
+        makeJob({
+          job_id: "job-review",
+          message_id: "msg-origin",
+          status: "manual_review",
+        }),
+      ];
+
+      const { rerender } = render(
+        <OutboxProvider engine={engine}>
+          <UnsavedChangesProvider>
+            <WindowsProvider>
+              <JobStatusBar
+                originMessage={origin}
+                jobs={jobs}
+                confirmedRows={[]}
+                membersById={membersMap}
+                projects={PROJECTS}
+                isMainConversation={true}
+                isArchived={false}
+                hasZeroEnabledProviders={false}
+                hasCaughtUpToBoundary={true}
+                hasSyncError={false}
+                frozenNowMs={null}
+                onSyncNow={onSyncNow}
+              />
+            </WindowsProvider>
+          </UnsavedChangesProvider>
+        </OutboxProvider>,
+      );
+
+      // 状態別ボタン表示
+      expect(screen.getByTestId("job-cancel-job-no-start")).toBeInTheDocument();
+      expect(screen.getByTestId("job-cancel-job-run")).toBeInTheDocument();
+      expect(screen.getByTestId("job-confirm-handoff-job-handoff")).toBeInTheDocument();
+      expect(screen.getByTestId("job-cancel-job-handoff")).toBeInTheDocument();
+      expect(screen.getByTestId("job-approve-job-wait")).toBeInTheDocument();
+      expect(screen.getByTestId("job-reject-job-wait")).toBeInTheDocument();
+      expect(screen.getByTestId("job-confirm-handoff-job-review")).toBeInTheDocument();
+
+      // 経過時間：started_at が null のジョブには経過欄を出さない
+      expect(screen.queryByTestId("job-elapsed-job-no-start")).not.toBeInTheDocument();
+      // handoff 確定実績は固定値表示（1分5秒）
+      expect(screen.getByTestId("job-status-item-job-handoff")).toHaveTextContent("実績 1分5秒");
+      // running は 30 秒 → 5 秒経過で 35 秒へ進む
+      expect(screen.getByTestId("job-elapsed-job-run")).toHaveTextContent("30秒");
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(screen.getByTestId("job-elapsed-job-run")).toHaveTextContent("35秒");
+
+      // 更新失敗で保持表示中（hasSyncError=true, frozenNowMs）→ 時計停止
+      const frozenAt = Date.parse("2026-12-15T01:02:35.000Z");
+      rerender(
+        <OutboxProvider engine={engine}>
+          <UnsavedChangesProvider>
+            <WindowsProvider>
+              <JobStatusBar
+                originMessage={origin}
+                jobs={jobs}
+                confirmedRows={[]}
+                membersById={membersMap}
+                projects={PROJECTS}
+                isMainConversation={true}
+                isArchived={false}
+                hasZeroEnabledProviders={false}
+                hasCaughtUpToBoundary={true}
+                hasSyncError={true}
+                frozenNowMs={frozenAt}
+                onSyncNow={onSyncNow}
+              />
+            </WindowsProvider>
+          </UnsavedChangesProvider>
+        </OutboxProvider>,
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(screen.getByTestId("job-elapsed-job-run")).toHaveTextContent("35秒");
+
+      // 承認操作が通信失敗（結果不明）→ 完了扱いにせず alert で再同期確認を促し、onSyncNow を呼ぶ
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("job-approve-job-wait"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByTestId("job-status-item-job-wait")).toHaveTextContent(
+        "承認結果を確認できませんでした（最新の状態を再同期して確認してください）",
+      );
+      expect(onSyncNow).toHaveBeenCalled();
+    });
+  });
+
+  describe("ConversationView integration (末尾追従／新着・スレッド展開・着地・小窓・未所属ノート)", () => {
+    it("supports tail follow / past scroll + jump-to-latest, inline thread expansion, reply_count sync, mini-window deduplication, and unaffiliated notes link", async () => {
+      const engine = createTestEngine("conv-view-full");
+      enginesToStop.push(engine);
+
+      const mainMessages: ConfirmedMessage[] = [
+        makeMessage({ id: "msg-1", server_seq: 1, turn_seq: 1, content_md: "最初の投稿" }),
+        makeMessage({
+          id: "msg-2",
+          server_seq: 2,
+          turn_seq: 1,
+          sender_type: "ai_member",
+          sender_member_id: "mem-ai-2",
+          content_md: "最初の AI 返答 **強調**",
+          delivery_status: "completed",
+        }),
+      ];
+      let replyCounts = [{ conversation_id: "thread-1", root_message_id: "msg-2", reply_count: 1 }];
+      const threadMessages: ConfirmedMessage[] = [
+        makeMessage({
+          id: "th-msg-1",
+          conversation_id: "thread-1",
+          server_seq: 1,
+          turn_seq: 1,
+          content_md: "スレッド内の返信",
+        }),
+      ];
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/runner/status")) {
+          return jsonResponse({
+            judged_at: new Date().toISOString(),
+            online_window_sec: 150,
+            runners: [],
+          });
+        }
+        if (url.includes("/api/v1/providers")) {
+          return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+        }
+        if (url.includes("/api/v1/projects/proj-alpha/members")) {
+          return jsonResponse({
+            assignments: [
+              {
+                id: "a1",
+                project_id: "proj-alpha",
+                member_id: "mem-ai-2",
+                is_active: true,
+                member: MEMBERS[1],
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/v1/projects")) {
+          return jsonResponse({ projects: PROJECTS });
+        }
+        if (url.includes("/api/v1/members")) {
+          return jsonResponse({ members: MEMBERS });
+        }
+        if (url.includes("/api/v1/conversations/main")) {
+          return jsonResponse(makeConversationDetail());
+        }
+        if (url.includes("/api/v1/conversations?project_id=proj-alpha")) {
+          return jsonResponse({
+            conversations: [
+              makeConversationDetail({
+                id: "conv-proj-alpha",
+                scope_type: "project_stream",
+                project_id: "proj-alpha",
+                title: "Alpha プロジェクト",
+              }),
+            ],
+          });
+        }
+        if (url.includes("/api/v1/conversations/conv-main/sync")) {
+          return jsonResponse(
+            makeSyncResponse({
+              conversation_id: "conv-main",
+              boundary_seq: mainMessages.length,
+              applied_last_seq: mainMessages.length,
+              messages: mainMessages,
+              thread_reply_counts: replyCounts,
+            }),
+          );
+        }
+        if (url.includes("/api/v1/conversations/thread-1/sync")) {
+          return jsonResponse(
+            makeSyncResponse({
+              conversation_id: "thread-1",
+              boundary_seq: threadMessages.length,
+              applied_last_seq: threadMessages.length,
+              messages: threadMessages,
+            }),
+          );
+        }
+        if (url.includes("/api/v1/conversations/conv-proj-alpha/sync")) {
+          return jsonResponse(makeSyncResponse({ conversation_id: "conv-proj-alpha" }));
+        }
+        return jsonResponse({}, 404);
+      });
+
+      const { router } = renderWithRouter("/", engine);
+      await waitFor(() => {
+        expect(screen.getByTestId("message-row-msg-2")).toBeInTheDocument();
+      });
+
+      // 過去ログ位置へスクロール → followTail=false → 新着到着で「新着へ移動」表示
+      const listEl = screen.getByTestId("message-list-conv-main");
+      Object.defineProperty(listEl, "scrollHeight", { configurable: true, value: 1000 });
+      Object.defineProperty(listEl, "clientHeight", { configurable: true, value: 400 });
+      Object.defineProperty(listEl, "scrollTop", {
+        configurable: true,
+        writable: true,
+        value: 100,
+      });
+      fireEvent.scroll(listEl);
+      expect(conversationSessionStore.getViewState("conv-main").followTail).toBe(false);
+
+      act(() => {
+        engine.applyConfirmedMessages(
+          "conv-main",
+          [makeMessage({ id: "msg-3", server_seq: 3, turn_seq: 2, content_md: "新着メッセージ" })],
+          3,
+        );
+      });
+
+      const jumpBtn = await screen.findByTestId("jump-to-latest-conv-main");
+      expect(jumpBtn).toHaveTextContent("新着へ移動");
+      fireEvent.click(jumpBtn);
+      expect(screen.queryByTestId("jump-to-latest-conv-main")).not.toBeInTheDocument();
+      expect(conversationSessionStore.getViewState("conv-main").followTail).toBe(true);
+
+      // スレッド展開：reply_count 表示 → クリックで分岐元出典＋独立コンポーザ＋返信を表示、小窓導線なし
+      const threadToggle = screen.getByTestId("thread-toggle-msg-2");
+      expect(threadToggle).toHaveTextContent("返信 1件");
+      replyCounts = [{ conversation_id: "thread-1", root_message_id: "msg-2", reply_count: 2 }];
+      fireEvent.click(threadToggle);
+
+      const inlineThread = await screen.findByTestId("inline-thread-thread-1");
+      expect(within(inlineThread).getByTestId("thread-origin-msg-2")).toHaveTextContent("分岐元：");
+      expect(
+        within(inlineThread).getByTestId("thread-origin-msg-2").querySelector("strong"),
+      ).toHaveTextContent("強調");
+      expect(
+        within(inlineThread).getByTestId("conversation-composer-thread-1"),
+      ).toBeInTheDocument();
+      await waitFor(() => {
+        expect(within(inlineThread).getByTestId("message-row-th-msg-1")).toBeInTheDocument();
+      });
+      // スレッドは小窓化対象外
+      expect(within(inlineThread).queryByText("別の会話を小窓で開く")).not.toBeInTheDocument();
+      // 親会話の reply_count が再同期で更新される
+      await waitFor(() => {
+        expect(screen.getByTestId("thread-toggle-msg-2")).toHaveTextContent("返信 2件（閉じる）");
+      });
+
+      // 小窓：自会話（メイン会話）は候補に出ず、他プロジェクトを開くと同一対象 1 ウィンドウ
+      fireEvent.click(screen.getByTestId("open-mini-window-menu-conv-main"));
+      const menu = screen.getByTestId("mini-window-menu");
+      expect(within(menu).queryByRole("menuitem", { name: "メイン会話" })).not.toBeInTheDocument();
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "Alpha プロジェクト" }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("window-panel-conversation:conv-proj-alpha")).toBeInTheDocument();
+      });
+
+      // 同じ対象をもう一度開いても複製されない（1 ウィンドウのみ）
+      fireEvent.click(screen.getByTestId("open-mini-window-menu-conv-main"));
+      fireEvent.click(
+        within(screen.getByTestId("mini-window-menu")).getByRole("menuitem", {
+          name: "Alpha プロジェクト",
+        }),
+      );
+      await waitFor(() => {
+        expect(screen.getAllByTestId("window-panel-conversation:conv-proj-alpha")).toHaveLength(1);
+      });
+
+      // 未所属ノート仮画面への遷移
+      fireEvent.click(screen.getByTestId("s8-unaffiliated-notes-link"));
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe("/documents/unaffiliated");
+        expect(screen.getByTestId("placeholder-unaffiliated-notes")).toBeInTheDocument();
+      });
+    });
+
+    it("lands on message parameter directly (focusing job status bar when origin) and expands thread when target is inside a thread", async () => {
+      const engine = createTestEngine("landing");
+      enginesToStop.push(engine);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/runner/status")) {
+          return jsonResponse({
+            judged_at: new Date().toISOString(),
+            online_window_sec: 150,
+            runners: [],
+          });
+        }
+        if (url.includes("/api/v1/providers")) {
+          return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+        }
+        if (url.includes("/api/v1/projects")) {
+          return jsonResponse({ projects: PROJECTS });
+        }
+        if (url.includes("/api/v1/members")) {
+          return jsonResponse({ members: MEMBERS });
+        }
+        if (url.includes("/api/v1/conversations/main")) {
+          return jsonResponse(makeConversationDetail());
+        }
+        if (url.includes("/api/v1/conversations?parent_conversation_id=conv-main")) {
+          return jsonResponse({
+            conversations: [
+              makeConversationDetail({
+                id: "thread-99",
+                scope_type: "thread",
+                parent_conversation_id: "conv-main",
+                root_message_id: "msg-root",
+                title: "着地先スレッド",
+              }),
+            ],
+          });
+        }
+        if (url.includes("/api/v1/conversations/conv-main/sync")) {
+          return jsonResponse(
+            makeSyncResponse({
+              conversation_id: "conv-main",
+              boundary_seq: 1,
+              applied_last_seq: 1,
+              messages: [
+                makeMessage({
+                  id: "msg-root",
+                  server_seq: 1,
+                  turn_seq: 1,
+                  content_md: "ルート投稿",
+                }),
+              ],
+              job_snapshot: [
+                makeJob({ job_id: "job-root", message_id: "msg-root", status: "completed" }),
+              ],
+            }),
+          );
+        }
+        if (url.includes("/api/v1/conversations/thread-99/sync")) {
+          return jsonResponse(
+            makeSyncResponse({
+              conversation_id: "thread-99",
+              boundary_seq: 1,
+              applied_last_seq: 1,
+              messages: [
+                makeMessage({
+                  id: "msg-in-thread",
+                  conversation_id: "thread-99",
+                  server_seq: 1,
+                  turn_seq: 1,
+                  content_md: "スレッド内の着地対象",
+                }),
+              ],
+            }),
+          );
+        }
+        return jsonResponse({}, 404);
+      });
+
+      // 1) スレッド内のメッセージ ID を ?message= で指定 → スレッドを自動展開して対象行を強調
+      renderWithRouter("/?message=msg-in-thread", engine);
+      const threadSection = await screen.findByTestId("inline-thread-thread-99");
+      await waitFor(() => {
+        const targetRow = within(threadSection).getByTestId("message-row-msg-in-thread");
+        expect(targetRow.className).toContain("ring-2");
+      });
+
+      // 2) ジョブ起点行を直接 ?message= で指定 → 状態欄にフォーカス用 tabIndex=-1 が付く
+      cleanup();
+      conversationSessionStore.resetForTest();
+      const engine2 = createTestEngine("landing-job-origin");
+      enginesToStop.push(engine2);
+      renderWithRouter("/?message=msg-root", engine2);
+      await waitFor(() => {
+        expect(screen.getByTestId("job-status-bar-msg-root")).toHaveAttribute("tabindex", "-1");
+      });
+    });
+  });
+
+  describe("A1 ProjectWorkspaceScreen (929px 境界・手動切替・退避＆復帰・ペイン境界・状態保持)", () => {
+    it("switches layout at 929px boundary, evacuates/restores manual panes mode, clamps divider drag, resets on double-click, and preserves conversation state across tabs", async () => {
+      globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+      const engine = createTestEngine("a1-workspace");
+      enginesToStop.push(engine);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/runner/status")) {
+          return jsonResponse({
+            judged_at: new Date().toISOString(),
+            online_window_sec: 150,
+            runners: [],
+          });
+        }
+        if (url.includes("/api/v1/providers")) {
+          return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+        }
+        if (url.includes("/api/v1/projects/proj-alpha/members")) {
+          return jsonResponse({
+            assignments: [
+              {
+                id: "a1",
+                project_id: "proj-alpha",
+                member_id: "mem-ai-2",
+                is_active: true,
+                member: MEMBERS[1],
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/v1/projects")) {
+          return jsonResponse({ projects: PROJECTS });
+        }
+        if (url.includes("/api/v1/members")) {
+          return jsonResponse({ members: MEMBERS });
+        }
+        if (url.includes("/api/v1/conversations?project_id=proj-alpha")) {
+          return jsonResponse({
+            conversations: [
+              makeConversationDetail({
+                id: "conv-proj-alpha",
+                scope_type: "project_stream",
+                project_id: "proj-alpha",
+                title: "Alpha プロジェクト",
+              }),
+            ],
+          });
+        }
+        if (url.includes("/api/v1/conversations/conv-proj-alpha/sync")) {
+          return jsonResponse(makeSyncResponse({ conversation_id: "conv-proj-alpha" }));
+        }
+        return jsonResponse({}, 404);
+      });
+
+      renderWithRouter("/projects/proj-alpha", engine);
+      await waitFor(() => {
+        expect(screen.getByTestId("conversation-view-conv-proj-alpha")).toBeInTheDocument();
+      });
+
+      const workspaceEl = screen.getByTestId("screen-s9-project-workspace");
+      vi.spyOn(workspaceEl, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 1100,
+        height: 700,
+        right: 1100,
+        bottom: 700,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+
+      // 929px 以上 → 自動モードで左右ペイン表示
+      const observer = MockResizeObserver.instances[0];
+      expect(observer).toBeDefined();
+      act(() => {
+        observer?.triggerWidth(1100);
+      });
+      expect(screen.getByTestId("a1-pane-divider")).toBeInTheDocument();
+      expect(screen.getByTestId("s9-board-pane")).toBeInTheDocument();
+
+      // 手動「左右ペイン」を選択し、ペイン境界ドラッグの下限・上限・ダブルクリック復帰を検証
+      fireEvent.click(screen.getByTestId("layout-mode-panes"));
+      const divider = screen.getByTestId("a1-pane-divider");
+      fireEvent.pointerDown(divider, { clientX: 500 });
+      // 下限未満（200px）へドラッグ → 会話下限 340px でクランプ
+      fireEvent(window, new PointerEvent("pointermove", { clientX: 200 }));
+      expect(conversationSessionStore.getWorkspaceState("proj-alpha").conversationPaneWidthPx).toBe(
+        340,
+      );
+      // ボード下限 588px + 1px を圧迫する値（800px）→ 1100 - 588 - 1 = 511px でクランプ
+      fireEvent(window, new PointerEvent("pointermove", { clientX: 800 }));
+      expect(conversationSessionStore.getWorkspaceState("proj-alpha").conversationPaneWidthPx).toBe(
+        511,
+      );
+      fireEvent(window, new PointerEvent("pointerup"));
+
+      // ダブルクリックで既定配分（null）へ復帰
+      fireEvent.doubleClick(divider);
+      expect(
+        conversationSessionStore.getWorkspaceState("proj-alpha").conversationPaneWidthPx,
+      ).toBeNull();
+
+      // 手動「ビュー切替」で単独表示に切替、コンポーザに入力して別タブ移動→復帰で状態保持を確認
+      fireEvent.click(screen.getByTestId("layout-mode-tabs"));
+      expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
+
+      const composerInput = screen.getByTestId(
+        "composer-input-conv-proj-alpha",
+      ) as HTMLTextAreaElement;
+      fireEvent.change(composerInput, { target: { value: "タブ切替で消えない下書き" } });
+
+      fireEvent.click(screen.getByTestId("project-tab-board"));
+      expect(screen.getByTestId("placeholder-s14-board")).toBeInTheDocument();
+      // 会話ペインは hidden だがアンマウントされない
+      expect(screen.getByTestId("s9-conversation-pane").className).toContain("hidden");
+
+      fireEvent.click(screen.getByTestId("project-tab-conversation"));
+      expect(
+        (screen.getByTestId("composer-input-conv-proj-alpha") as HTMLTextAreaElement).value,
+      ).toBe("タブ切替で消えない下書き");
+
+      // 手動「左右ペイン」にして、幅を 928px へ縮小 → ビュー切替へ退避（左右ペインボタン無効化）
+      fireEvent.click(screen.getByTestId("layout-mode-panes"));
+      expect(screen.getByTestId("a1-pane-divider")).toBeInTheDocument();
+
+      act(() => {
+        observer?.triggerWidth(928);
+      });
+      expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
+      expect(screen.getByTestId("layout-mode-panes")).toBeDisabled();
+
+      // 幅が 929px 以上に戻ると左右ペインへ自動復帰
+      act(() => {
+        observer?.triggerWidth(929);
+      });
+      expect(screen.getByTestId("layout-mode-panes")).not.toBeDisabled();
+      expect(screen.getByTestId("a1-pane-divider")).toBeInTheDocument();
+    });
+  });
+
+  describe("S11 ThreadRepliesView (表示項目・最新を取得競合破棄・次ページ失敗保持・スレッドを開く失敗保持)", () => {
+    it("renders row fields (plain-text excerpt, archived badge, partial badge, known job state) and discards stale load-more after refresh", async () => {
+      let resolveDelayedLoadMore!: (res: Response) => void;
+      let initialFetchCount = 0;
+
+      const page1Initial: ThreadRepliesPageResponse = {
+        project_id: "proj-alpha",
+        boundary_token: "b-1",
+        next_cursor: "c-1",
+        has_more: true,
+        items: [
+          makeThreadReplyItem({
+            id: "r-old-1",
+            thread_title: "アーカイブ議論",
+            thread_is_archived: 1,
+            delivery_status: "cancelled",
+            content_md: "# Markdown見出し\n**太字** テキスト",
+            job_id: "job-r1",
+          }),
+        ],
+      };
+
+      const page1Refreshed: ThreadRepliesPageResponse = {
+        project_id: "proj-alpha",
+        boundary_token: "b-2",
+        next_cursor: "c-2",
+        has_more: true,
+        items: [
+          makeThreadReplyItem({
+            id: "r-new-1",
+            thread_title: "最新スレッド",
+            sender_type: "user",
+            sender_member_id: null,
+            delivery_status: "accepted",
+            content_md: "最新の返信内容",
+            job_id: null,
+          }),
+        ],
+      };
+
+      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/members")) {
+          return Promise.resolve(jsonResponse({ members: MEMBERS }));
+        }
+        if (url.includes("/thread-replies/query")) {
+          return new Promise<Response>((resolve) => {
+            resolveDelayedLoadMore = resolve;
+          });
+        }
+        if (url.includes("/thread-replies?")) {
+          initialFetchCount += 1;
+          return Promise.resolve(
+            jsonResponse(initialFetchCount === 1 ? page1Initial : page1Refreshed),
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      });
+
+      const knownJobs = new Map<string, SyncJobSnapshot>([
+        ["job-r1", makeJob({ job_id: "job-r1", status: "cancelled" })],
+      ]);
+
+      render(
+        <ThreadRepliesView
+          projectId="proj-alpha"
+          projectName="Alpha プロジェクト"
+          knownJobSnapshotsById={knownJobs}
+          onOpenThreadReply={async () => true}
+        />,
+      );
+
+      // 初期表示の行項目検証
+      const firstRow = await screen.findByTestId("thread-reply-row-r-old-1");
+      expect(firstRow).toHaveTextContent("アーカイブ議論");
+      expect(firstRow).toHaveTextContent("アーカイブ済みスレッド");
+      expect(firstRow).toHaveTextContent("ボブ");
+      expect(firstRow).toHaveTextContent("中断済み（途中まで）");
+      // プレーンテキスト抜粋（Markdown 描画されない）
+      expect(firstRow).toHaveTextContent("# Markdown見出し **太字** テキスト");
+      expect(firstRow.querySelector("strong")).toBeNull();
+      expect(firstRow.querySelector("h1")).toBeNull();
+
+      // 「さらに読み込む」を開始し、応答前に「最新を取得」を実行 → 旧境界の遅延応答は破棄される
+      fireEvent.click(screen.getByTestId("thread-replies-load-more"));
+      fireEvent.click(screen.getByTestId("thread-replies-refresh"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("thread-reply-row-r-new-1")).toBeInTheDocument();
+      });
+
+      // 旧境界の遅延応答を返しても一覧に混入しない
+      await act(async () => {
+        resolveDelayedLoadMore(
+          jsonResponse({
+            project_id: "proj-alpha",
+            boundary_token: "b-1",
+            next_cursor: null,
+            has_more: false,
+            items: [makeThreadReplyItem({ id: "r-stale-page2", content_md: "旧境界の2ページ目" })],
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      expect(screen.queryByTestId("thread-reply-row-r-stale-page2")).not.toBeInTheDocument();
+      expect(screen.getByTestId("thread-reply-row-r-new-1")).toBeInTheDocument();
+    });
+
+    it("preserves existing list on next-page failure and on open-thread-reply failure", async () => {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/members")) {
+          return jsonResponse({ members: MEMBERS });
+        }
+        if (url.includes("/thread-replies/query")) {
+          return jsonResponse({ error: "db_error" }, 500);
+        }
+        if (url.includes("/thread-replies?")) {
+          return jsonResponse({
+            project_id: "proj-alpha",
+            boundary_token: "b-1",
+            next_cursor: "c-1",
+            has_more: true,
+            items: [
+              makeThreadReplyItem({
+                id: "r-keep-1",
+                thread_title: "保持対象スレッド",
+                sender_type: "user",
+                sender_member_id: null,
+                delivery_status: "accepted",
+                content_md: "保持される返信内容",
+                job_id: null,
+              }),
+            ],
+          } satisfies ThreadRepliesPageResponse);
+        }
+        return jsonResponse({}, 404);
+      });
+
+      const onOpenThreadReply = vi.fn(async () => false);
+      render(
+        <ThreadRepliesView
+          projectId="proj-alpha"
+          projectName="Alpha プロジェクト"
+          onOpenThreadReply={onOpenThreadReply}
+        />,
+      );
+
+      await screen.findByTestId("thread-reply-row-r-keep-1");
+
+      // 次ページ失敗：既存一覧（r-keep-1）を保持しエラーと再試行を出す
+      fireEvent.click(screen.getByTestId("thread-replies-load-more"));
+      await waitFor(() => {
+        expect(screen.getByText("続きを読み込めませんでした")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("thread-reply-row-r-keep-1")).toBeInTheDocument();
+
+      // 「スレッドを開く」失敗：一覧保持＋「該当するスレッドを取得できませんでした」＋再試行／一覧に戻る
+      fireEvent.click(screen.getByTestId("open-thread-reply-r-keep-1"));
+      const openErr = await screen.findByTestId("thread-reply-open-error");
+      expect(openErr).toHaveTextContent("該当するスレッドを取得できませんでした");
+      expect(within(openErr).getByRole("button", { name: "同じ対象で再試行" })).toBeInTheDocument();
+      expect(within(openErr).getByRole("button", { name: "一覧に戻る" })).toBeInTheDocument();
+      expect(screen.getByTestId("thread-reply-row-r-keep-1")).toBeInTheDocument();
+    });
+  });
+});

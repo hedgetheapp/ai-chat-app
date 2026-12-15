@@ -992,7 +992,7 @@ function defineOutboxScreenSuite(label: string) {
     await expect(checkBox).toContainText("サーバーで受付済みのメッセージがあります");
     const convLink = checkBox.getByRole("link", { name: "対象会話を開く" });
     await expect(convLink).toBeVisible();
-    await expect(convLink).toHaveAttribute("href", "/projects/proj-alpha");
+    await expect(convLink).toHaveAttribute("href", `/projects/proj-alpha?message=${conflictMsgId}`);
   });
 
   // O-07b (UI・重要3①): 409 行のローカル取消（戻る=0回／確定=削除）と別送信（acceptance_unknown 警告確認の戻る=0回／確定=置換）

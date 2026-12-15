@@ -1,0 +1,1434 @@
+/**
+ * T-23 会話画面（S8・S9・S10 インラインスレッド・S11 スレッド返信一覧・会話小窓）Playwright E2E テスト。
+ *
+ * B12 受入ケースとの分担表：
+ * | ケース | 本ファイル（Playwright E2E・PC 1280x800 / Android 390x844）で担保する範囲 | Vitest（`apps/web/src/conversation/`）へ分担する範囲 |
+ * | --- | --- | --- |
+ * | F-02 | 画面切替・リロード後の再購読（開いている会話と展開中スレッドの復元、同期位置からの差分取得）、送信箱統合（楽観行→確定行、409 別枠非統合）、過去ログ位置維持と「新着へ移動」、正常中断本文（中断済み（途中まで））と到達記録の表示 | 同期直列化・適応型ポーリング・完了遷移 1 回通知・コンポーザ送信固定／部分クリア／保存失敗元会話保持・A1 リサイズ境界 |
+ * | F-03 | S8 メイン会話の横断参照つき実行表示（公開用理由・対象プロジェクト表示）、`unresumable` からの対象プロジェクト絞り込み再実行（`cross_reference_project_id` 付与の POST 検証）および S9 移動導線 | 状態ラベル・優先順・内訳保持（`labels.test.ts`）。※実バックエンドのパック計測数値内訳は判断13のとおり未担保 |
+ * | O-06 | 正常中断で回収した本文、本文なしの到達通知（`本文なし`）、VM 停止で本文未回収のケースを、ページ境界（`has_more`）・差分再取得・画面復帰（`online`／`visibilitychange`）・未達送信箱行との混在で欠落・重複・順序逆転なく表示 | 3 区分解除の詳細条件（境界未到達・同期エラー・`result_message_id` 未着で経過時間切替しないこと） |
+ * | J-06 | ページ境界をまたぐ同期（Page 1→Page 2 の間に状態到達記録が確定する順序）で到達記録の集合が欠落せず取得され、再構築したカーソル（`after_seq`）から後続差分を取得できること | `reset_required` 全件再取得とスナップショット置換、通信失敗時のカーソル保持（`sync-session.test.tsx`） |
+ * | S11 / 小窓 | S11「さらに読み込む」「最新を取得」「スレッドを開く」（会話復帰＋スレッド展開＋対象行強調）および会話小窓の開閉・並行やり取り | S11 競合破棄・次ページ失敗保持・「スレッドを開く」失敗保持（`conversation-screen.test.tsx`）、ウィンドウ機構全般（`e2e/windows.spec.ts`） |
+ *
+ * 実バックエンド・LLM 実行（D1 再構築・書き込み振り分けの実反映）はモック API（`context.route`）＋実 IDB で UI 契約範囲を担保する。
+ */
+
+import { type BrowserContext, expect, type Page, test } from "@playwright/test";
+
+interface MockMessage {
+  readonly id: string;
+  readonly conversation_id: string;
+  readonly project_id: string | null;
+  readonly server_seq: number;
+  readonly turn_seq: number;
+  readonly sender_type: "user" | "ai_member" | "system";
+  readonly sender_member_id: string | null;
+  readonly content_md: string;
+  readonly delivery_status: "accepted" | "completed" | "cancelled" | "failed";
+  readonly job_id: string | null;
+  readonly structured_actions_json: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface MockJobSnapshot {
+  readonly job_id: string;
+  readonly message_id: string;
+  readonly turn_seq: number;
+  readonly status:
+    | "queued"
+    | "running"
+    | "handoff"
+    | "waiting_approval"
+    | "manual_review"
+    | "unresumable"
+    | "failed"
+    | "completed"
+    | "cancelled";
+  readonly cancel_requested: boolean;
+  readonly baton_source_type: "user_instruction" | "user_approval" | "ai_handoff" | "routine";
+  readonly baton_source_member_id: string | null;
+  readonly baton_source_job_id: string | null;
+  readonly result_message_id: string | null;
+  readonly error_code: string | null;
+  readonly error_message: string | null;
+  readonly started_at: string | null;
+  readonly ended_at: string | null;
+  readonly updated_at: string;
+}
+
+interface MockThreadReply {
+  readonly id: string;
+  readonly conversation_id: string;
+  readonly project_id: string | null;
+  readonly server_seq: number;
+  readonly turn_seq: number;
+  readonly sender_type: "user" | "ai_member" | "system";
+  readonly sender_member_id: string | null;
+  readonly content_md: string;
+  readonly delivery_status: "accepted" | "completed" | "cancelled" | "failed";
+  readonly job_id: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly thread_title: string;
+  readonly thread_is_archived: 0 | 1;
+  readonly root_message_id: string | null;
+}
+
+interface RecordedPostPayload {
+  readonly conversationId: string;
+  readonly message_id: string;
+  readonly content_md: string;
+  readonly recipients: ReadonlyArray<{ readonly member_id: string }>;
+  readonly cross_reference_project_id?: string;
+}
+
+const MOCK_PROJECTS = [
+  { id: "proj-alpha", name: "Alpha プロジェクト", status: "active", sort_order: 1 },
+  { id: "proj-beta", name: "Beta プロジェクト", status: "active", sort_order: 2 },
+] as const;
+
+const MOCK_MEMBERS = [
+  {
+    id: "mem-alice",
+    name: "アリス",
+    role_title: "設計担当",
+    icon_preset_id: "preset-01",
+    is_archived: 0,
+  },
+  {
+    id: "mem-bob",
+    name: "ボブ",
+    role_title: "実装担当",
+    icon_preset_id: "preset-02",
+    is_archived: 0,
+  },
+] as const;
+
+function makeMessage(overrides: Partial<MockMessage> & { readonly id: string }): MockMessage {
+  return {
+    conversation_id: "conv-main",
+    project_id: null,
+    server_seq: 1,
+    turn_seq: 1,
+    sender_type: "user",
+    sender_member_id: null,
+    content_md: "メッセージ本文",
+    delivery_status: "accepted",
+    job_id: null,
+    structured_actions_json: null,
+    created_at: "2026-12-15T01:00:00.000Z",
+    updated_at: "2026-12-15T01:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeJob(
+  overrides: Partial<MockJobSnapshot> & { readonly job_id: string; readonly message_id: string },
+): MockJobSnapshot {
+  return {
+    turn_seq: 1,
+    status: "completed",
+    cancel_requested: false,
+    baton_source_type: "user_instruction",
+    baton_source_member_id: null,
+    baton_source_job_id: null,
+    result_message_id: null,
+    error_code: null,
+    error_message: null,
+    started_at: "2026-12-15T01:00:00.000Z",
+    ended_at: "2026-12-15T01:00:10.000Z",
+    updated_at: "2026-12-15T01:00:10.000Z",
+    ...overrides,
+  };
+}
+
+interface ConversationMockController {
+  readonly postedMessages: RecordedPostPayload[];
+  readonly syncRequests: Array<{ readonly conversationId: string; readonly afterSeq: number }>;
+  setMessages(conversationId: string, messages: MockMessage[]): void;
+  appendMessage(conversationId: string, message: MockMessage): void;
+  setJobs(conversationId: string, jobs: MockJobSnapshot[]): void;
+  setThreadReplyCounts(
+    conversationId: string,
+    counts: Array<{ conversation_id: string; root_message_id: string; reply_count: number }>,
+  ): void;
+  setPageSize(conversationId: string, size: number | null): void;
+  setOnSyncHook(
+    fn: ((info: { conversationId: string; afterSeq: number; callIndex: number }) => void) | null,
+  ): void;
+  setPostRule(
+    fn:
+      | ((
+          conversationId: string,
+          payload: RecordedPostPayload,
+        ) =>
+          | { readonly kind: "ok" }
+          | { readonly kind: "hold"; readonly gate: Promise<void> }
+          | { readonly kind: "conflict_with_server_body"; readonly serverBody: string }
+          | { readonly kind: "status"; readonly status: number; readonly body: unknown })
+      | null,
+  ): void;
+  setThreadReplies(params: {
+    readonly initialPages: readonly (readonly MockThreadReply[])[];
+    readonly refreshedPage?: readonly MockThreadReply[];
+  }): void;
+  enableRefreshedThreadReplies(): void;
+}
+
+async function installConversationMockApi(
+  context: BrowserContext,
+): Promise<ConversationMockController> {
+  const messagesByConv = new Map<string, MockMessage[]>();
+  const jobsByConv = new Map<string, MockJobSnapshot[]>();
+  const replyCountsByConv = new Map<
+    string,
+    Array<{ conversation_id: string; root_message_id: string; reply_count: number }>
+  >();
+  const pageSizeByConv = new Map<string, number>();
+  const syncCallCountByConv = new Map<string, number>();
+  const postedMessages: RecordedPostPayload[] = [];
+  const syncRequests: Array<{ readonly conversationId: string; readonly afterSeq: number }> = [];
+
+  let onSyncHook:
+    | ((info: { conversationId: string; afterSeq: number; callIndex: number }) => void)
+    | null = null;
+  let postRule:
+    | ((
+        conversationId: string,
+        payload: RecordedPostPayload,
+      ) =>
+        | { readonly kind: "ok" }
+        | { readonly kind: "hold"; readonly gate: Promise<void> }
+        | { readonly kind: "conflict_with_server_body"; readonly serverBody: string }
+        | { readonly kind: "status"; readonly status: number; readonly body: unknown })
+    | null = null;
+
+  let threadRepliesConfig: {
+    readonly initialPages: readonly (readonly MockThreadReply[])[];
+    readonly refreshedPage?: readonly MockThreadReply[];
+  } = { initialPages: [[]] };
+  let useRefreshedThreadReplies = false;
+
+  const conversationDetails = new Map<string, Record<string, unknown>>([
+    [
+      "conv-main",
+      {
+        id: "conv-main",
+        scope_type: "main",
+        project_id: null,
+        parent_conversation_id: null,
+        root_message_id: null,
+        title: "メイン会話",
+        reply_count: 0,
+        last_server_seq: 0,
+        last_turn_seq: 0,
+        last_message_at: null,
+        is_archived: 0,
+        created_at: "2026-12-15T00:00:00.000Z",
+        updated_at: "2026-12-15T00:00:00.000Z",
+        project_status: null,
+        project_is_archived: false,
+      },
+    ],
+    [
+      "conv-proj-alpha",
+      {
+        id: "conv-proj-alpha",
+        scope_type: "project_stream",
+        project_id: "proj-alpha",
+        parent_conversation_id: null,
+        root_message_id: null,
+        title: "Alpha プロジェクト",
+        reply_count: 0,
+        last_server_seq: 0,
+        last_turn_seq: 0,
+        last_message_at: null,
+        is_archived: 0,
+        created_at: "2026-12-15T00:00:00.000Z",
+        updated_at: "2026-12-15T00:00:00.000Z",
+        project_status: "active",
+        project_is_archived: false,
+      },
+    ],
+    [
+      "conv-proj-beta",
+      {
+        id: "conv-proj-beta",
+        scope_type: "project_stream",
+        project_id: "proj-beta",
+        parent_conversation_id: null,
+        root_message_id: null,
+        title: "Beta プロジェクト",
+        reply_count: 0,
+        last_server_seq: 0,
+        last_turn_seq: 0,
+        last_message_at: null,
+        is_archived: 0,
+        created_at: "2026-12-15T00:00:00.000Z",
+        updated_at: "2026-12-15T00:00:00.000Z",
+        project_status: "active",
+        project_is_archived: false,
+      },
+    ],
+    [
+      "thread-main-1",
+      {
+        id: "thread-main-1",
+        scope_type: "thread",
+        project_id: null,
+        parent_conversation_id: "conv-main",
+        root_message_id: "msg-main-root",
+        title: "検証スレッド",
+        reply_count: 1,
+        last_server_seq: 1,
+        last_turn_seq: 1,
+        last_message_at: "2026-12-15T01:05:00.000Z",
+        is_archived: 0,
+        created_at: "2026-12-15T01:01:00.000Z",
+        updated_at: "2026-12-15T01:05:00.000Z",
+        project_status: null,
+        project_is_archived: false,
+      },
+    ],
+    [
+      "thread-alpha-1",
+      {
+        id: "thread-alpha-1",
+        scope_type: "thread",
+        project_id: "proj-alpha",
+        parent_conversation_id: "conv-proj-alpha",
+        root_message_id: "msg-alpha-root",
+        title: "設計レビュー",
+        reply_count: 2,
+        last_server_seq: 2,
+        last_turn_seq: 2,
+        last_message_at: "2026-12-15T02:00:00.000Z",
+        is_archived: 0,
+        created_at: "2026-12-15T01:00:00.000Z",
+        updated_at: "2026-12-15T02:00:00.000Z",
+        project_status: "active",
+        project_is_archived: false,
+      },
+    ],
+  ]);
+
+  await context.route("**/api/v1/runner/status", async (route) => {
+    const now = Date.now();
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        judged_at: new Date(now).toISOString(),
+        online_window_sec: 150,
+        runners: [
+          {
+            runner_id: "runner-e2e-1",
+            host_label: "vm-e2e-01",
+            last_heartbeat_at: new Date(now - 5_000).toISOString(),
+            age_sec: 5,
+            status: "online",
+          },
+        ],
+      }),
+    });
+  });
+
+  await context.route("**/api/v1/providers*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        providers: [
+          {
+            id: "prov-claude",
+            provider_key: "claude-code",
+            display_name: "Claude Code",
+            adapter_type: "claude_code_cli",
+            is_enabled: 1,
+          },
+        ],
+      }),
+    });
+  });
+
+  await context.route("**/api/v1/projects**", async (route) => {
+    const url = new URL(route.request().url());
+    const pathname = url.pathname;
+
+    // GET /api/v1/projects/:projectId/members
+    const membersMatch = pathname.match(/^\/api\/v1\/projects\/([^/]+)\/members$/);
+    if (membersMatch) {
+      const projectId = decodeURIComponent(membersMatch[1] ?? "proj-alpha");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          assignments: MOCK_MEMBERS.map((member, idx) => ({
+            id: `assign-${projectId}-${idx}`,
+            project_id: projectId,
+            member_id: member.id,
+            is_active: 1,
+            member,
+          })),
+        }),
+      });
+      return;
+    }
+
+    // POST /api/v1/projects/:projectId/thread-replies/query
+    const repliesQueryMatch = pathname.match(
+      /^\/api\/v1\/projects\/([^/]+)\/thread-replies\/query$/,
+    );
+    if (repliesQueryMatch) {
+      const projectId = decodeURIComponent(repliesQueryMatch[1] ?? "proj-alpha");
+      const body = route.request().postDataJSON() as { cursor?: string; boundary_token?: string };
+      const pageIdx = Number(body.cursor?.replace("cursor-page-", "") ?? "1");
+      const items = threadRepliesConfig.initialPages[pageIdx] ?? [];
+      const hasMore = pageIdx + 1 < threadRepliesConfig.initialPages.length;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          project_id: projectId,
+          items,
+          boundary_token: body.boundary_token ?? "b-1",
+          next_cursor: hasMore ? `cursor-page-${pageIdx + 1}` : null,
+          has_more: hasMore,
+        }),
+      });
+      return;
+    }
+
+    // GET /api/v1/projects/:projectId/thread-replies
+    const repliesMatch = pathname.match(/^\/api\/v1\/projects\/([^/]+)\/thread-replies$/);
+    if (repliesMatch) {
+      const projectId = decodeURIComponent(repliesMatch[1] ?? "proj-alpha");
+      const useRefreshed = useRefreshedThreadReplies && Boolean(threadRepliesConfig.refreshedPage);
+      const items = useRefreshed
+        ? (threadRepliesConfig.refreshedPage ?? [])
+        : (threadRepliesConfig.initialPages[0] ?? []);
+      const hasMore = !useRefreshed && threadRepliesConfig.initialPages.length > 1;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          project_id: projectId,
+          items,
+          boundary_token: useRefreshed ? "b-refreshed" : "b-1",
+          next_cursor: hasMore ? "cursor-page-1" : null,
+          has_more: hasMore,
+        }),
+      });
+      return;
+    }
+
+    // GET /api/v1/projects
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ projects: MOCK_PROJECTS }),
+    });
+  });
+
+  await context.route("**/api/v1/members*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ members: MOCK_MEMBERS }),
+    });
+  });
+
+  await context.route("**/api/v1/conversations**", async (route) => {
+    const url = new URL(route.request().url());
+    const pathname = url.pathname;
+    const method = route.request().method();
+
+    // GET/POST /api/v1/conversations/main
+    if (pathname === "/api/v1/conversations/main") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(conversationDetails.get("conv-main")),
+      });
+      return;
+    }
+
+    // POST /api/v1/conversations/:id/messages
+    const messagesMatch = pathname.match(/^\/api\/v1\/conversations\/([^/]+)\/messages$/);
+    if (messagesMatch && method === "POST") {
+      const convId = decodeURIComponent(messagesMatch[1] ?? "");
+      const raw = route.request().postDataJSON() as {
+        message_id: string;
+        content_md: string;
+        recipients: Array<{ member_id: string }>;
+        cross_reference_project_id?: string;
+      };
+      const payload: RecordedPostPayload = {
+        conversationId: convId,
+        message_id: raw.message_id,
+        content_md: raw.content_md,
+        recipients: raw.recipients,
+        ...(raw.cross_reference_project_id
+          ? { cross_reference_project_id: raw.cross_reference_project_id }
+          : {}),
+      };
+      postedMessages.push(payload);
+
+      const rule = postRule ? postRule(convId, payload) : { kind: "ok" as const };
+      if (rule.kind === "hold") {
+        await rule.gate;
+      } else if (rule.kind === "status") {
+        await route.fulfill({
+          status: rule.status,
+          contentType: "application/json",
+          body: JSON.stringify(rule.body),
+        });
+        return;
+      } else if (rule.kind === "conflict_with_server_body") {
+        const list = messagesByConv.get(convId) ?? [];
+        if (!list.some((m) => m.id === raw.message_id)) {
+          const nextSeq = list.reduce((max, m) => Math.max(max, m.server_seq), 0) + 1;
+          list.push(
+            makeMessage({
+              id: raw.message_id,
+              conversation_id: convId,
+              server_seq: nextSeq,
+              turn_seq: nextSeq,
+              content_md: rule.serverBody,
+            }),
+          );
+          messagesByConv.set(convId, list);
+        }
+        await route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: "idempotency_conflict",
+            message: "同じメッセージ ID で別の内容が受付済みです",
+          }),
+        });
+        return;
+      }
+
+      const list = messagesByConv.get(convId) ?? [];
+      const existing = list.find((m) => m.id === raw.message_id);
+      const seq = existing
+        ? existing.server_seq
+        : list.reduce((max, m) => Math.max(max, m.server_seq), 0) + 1;
+      if (!existing) {
+        list.push(
+          makeMessage({
+            id: raw.message_id,
+            conversation_id: convId,
+            server_seq: seq,
+            turn_seq: seq,
+            content_md: raw.content_md,
+            structured_actions_json: raw.cross_reference_project_id
+              ? JSON.stringify({
+                  cross_reference_project_id: raw.cross_reference_project_id,
+                  recipients: raw.recipients,
+                })
+              : null,
+          }),
+        );
+        messagesByConv.set(convId, list);
+      }
+
+      await route.fulfill({
+        status: 201,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ack: true,
+          message_id: raw.message_id,
+          job_ids: [`job-${convId}-${seq}`],
+          server_seq: seq,
+          turn_seq: seq,
+        }),
+      });
+      return;
+    }
+
+    // POST /api/v1/conversations/:id/threads
+    const threadsMatch = pathname.match(/^\/api\/v1\/conversations\/([^/]+)\/threads$/);
+    if (threadsMatch && method === "POST") {
+      const parentId = decodeURIComponent(threadsMatch[1] ?? "");
+      const body = route.request().postDataJSON() as { root_message_id: string };
+      const found = Array.from(conversationDetails.values()).find(
+        (c) => c.parent_conversation_id === parentId && c.root_message_id === body.root_message_id,
+      );
+      const detail = found ?? {
+        id: `thread-${body.root_message_id}`,
+        scope_type: "thread",
+        project_id: parentId === "conv-proj-alpha" ? "proj-alpha" : null,
+        parent_conversation_id: parentId,
+        root_message_id: body.root_message_id,
+        title: "新規スレッド",
+        reply_count: 0,
+        last_server_seq: 0,
+        last_turn_seq: 0,
+        last_message_at: null,
+        is_archived: 0,
+        created_at: "2026-12-15T01:00:00.000Z",
+        updated_at: "2026-12-15T01:00:00.000Z",
+        project_status: parentId === "conv-proj-alpha" ? "active" : null,
+        project_is_archived: false,
+      };
+      await route.fulfill({
+        status: found ? 200 : 201,
+        contentType: "application/json",
+        body: JSON.stringify(detail),
+      });
+      return;
+    }
+
+    // GET /api/v1/conversations/:id/sync
+    const syncMatch = pathname.match(/^\/api\/v1\/conversations\/([^/]+)\/sync$/);
+    if (syncMatch) {
+      const convId = decodeURIComponent(syncMatch[1] ?? "conv-main");
+      const afterSeq = Number(url.searchParams.get("after_seq") ?? "0");
+      const callIndex = (syncCallCountByConv.get(convId) ?? 0) + 1;
+      syncCallCountByConv.set(convId, callIndex);
+      syncRequests.push({ conversationId: convId, afterSeq });
+
+      onSyncHook?.({ conversationId: convId, afterSeq, callIndex });
+
+      const allMessages = [...(messagesByConv.get(convId) ?? [])].sort(
+        (a, b) => a.server_seq - b.server_seq,
+      );
+      const boundarySeq = allMessages.reduce((max, m) => Math.max(max, m.server_seq), 0);
+      const delta = allMessages.filter((m) => m.server_seq > afterSeq);
+      const pageSize = pageSizeByConv.get(convId);
+      const pageMessages = pageSize ? delta.slice(0, pageSize) : delta;
+      const hasMore = pageSize ? delta.length > pageSize : false;
+      const appliedLastSeq =
+        pageMessages.length > 0
+          ? (pageMessages[pageMessages.length - 1]?.server_seq ?? afterSeq)
+          : afterSeq > 0
+            ? afterSeq
+            : null;
+
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          conversation_id: convId,
+          boundary_seq: boundarySeq,
+          applied_last_seq: appliedLastSeq,
+          has_more: hasMore,
+          reset_required: false,
+          messages: pageMessages,
+          job_snapshot: jobsByConv.get(convId) ?? [],
+          summary: { needs_attention: false, auto_progressing: false },
+          thread_reply_counts: replyCountsByConv.get(convId) ?? [],
+        }),
+      });
+      return;
+    }
+
+    // GET /api/v1/conversations
+    if (pathname === "/api/v1/conversations") {
+      const projectId = url.searchParams.get("project_id");
+      const parentId = url.searchParams.get("parent_conversation_id");
+      const list = Array.from(conversationDetails.values()).filter((c) => {
+        if (projectId && c.project_id !== projectId) return false;
+        if (parentId && c.parent_conversation_id !== parentId) return false;
+        if (projectId && !parentId && c.scope_type !== "project_stream") return false;
+        return true;
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ conversations: list }),
+      });
+      return;
+    }
+
+    // GET /api/v1/conversations/:id
+    const detailMatch = pathname.match(/^\/api\/v1\/conversations\/([^/]+)$/);
+    if (detailMatch) {
+      const convId = decodeURIComponent(detailMatch[1] ?? "");
+      const detail = conversationDetails.get(convId);
+      if (!detail) {
+        await route.fulfill({
+          status: 404,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "not_found" }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(detail),
+      });
+      return;
+    }
+
+    await route.fulfill({
+      status: 404,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "not_found" }),
+    });
+  });
+
+  return {
+    postedMessages,
+    syncRequests,
+    setMessages(conversationId, messages) {
+      messagesByConv.set(conversationId, [...messages]);
+    },
+    appendMessage(conversationId, message) {
+      const list = messagesByConv.get(conversationId) ?? [];
+      list.push(message);
+      messagesByConv.set(conversationId, list);
+    },
+    setJobs(conversationId, jobs) {
+      jobsByConv.set(conversationId, [...jobs]);
+    },
+    setThreadReplyCounts(conversationId, counts) {
+      replyCountsByConv.set(conversationId, [...counts]);
+    },
+    setPageSize(conversationId, size) {
+      if (size === null) {
+        pageSizeByConv.delete(conversationId);
+      } else {
+        pageSizeByConv.set(conversationId, size);
+      }
+    },
+    setOnSyncHook(fn) {
+      onSyncHook = fn;
+    },
+    setPostRule(fn) {
+      postRule = fn;
+    },
+    setThreadReplies(config) {
+      threadRepliesConfig = config;
+      useRefreshedThreadReplies = false;
+    },
+    enableRefreshedThreadReplies() {
+      useRefreshedThreadReplies = true;
+    },
+  };
+}
+
+async function triggerOnlineSync(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("online"));
+  });
+}
+
+const VIEWPORTS = [
+  { name: "PC 1280x800", width: 1280, height: 800, isAndroid: false },
+  { name: "Android 390x844", width: 390, height: 844, isAndroid: true },
+] as const;
+
+for (const vp of VIEWPORTS) {
+  test.describe(`T-23 Conversation E2E (${vp.name})`, () => {
+    test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    test("F-02: reload/navigation resubscription, thread restore, outbox merge & 409 separate, past-log scroll & jump-to-latest, partial cancelled & notice", async ({
+      context,
+      page,
+    }) => {
+      test.setTimeout(60_000);
+      const mock = await installConversationMockApi(context);
+
+      // 過去ログスクロールが確実にオーバーフローするよう複数発言＋中断本文＋到達通知を投入
+      const seededMessages: MockMessage[] = [
+        ...Array.from({ length: 10 }, (_, i) =>
+          makeMessage({
+            id: `msg-hist-${i + 1}`,
+            server_seq: i + 1,
+            turn_seq: i + 1,
+            content_md: `過去ログメッセージ ${i + 1}\n\nスクロール高さを確保するための複数行本文です。`,
+          }),
+        ),
+        makeMessage({
+          id: "msg-main-root",
+          server_seq: 11,
+          turn_seq: 11,
+          sender_type: "ai_member",
+          sender_member_id: "mem-alice",
+          content_md: "分岐元の **完了済み** 返答",
+          delivery_status: "completed",
+        }),
+        makeMessage({
+          id: "msg-partial-1",
+          server_seq: 12,
+          turn_seq: 12,
+          sender_type: "ai_member",
+          sender_member_id: "mem-bob",
+          content_md: "途中で停止された回収本文",
+          delivery_status: "cancelled",
+          job_id: "job-partial-1",
+        }),
+        makeMessage({
+          id: "msg-notice-1",
+          server_seq: 13,
+          turn_seq: 12,
+          sender_type: "system",
+          sender_member_id: null,
+          content_md: "",
+          delivery_status: "completed",
+          job_id: "job-partial-1",
+          structured_actions_json: JSON.stringify({
+            job_id: "job-partial-1",
+            status: "cancelled",
+            error_code: "user_cancelled",
+            error_message: "停止要求により中断しました",
+          }),
+        }),
+      ];
+      mock.setMessages("conv-main", seededMessages);
+      mock.setThreadReplyCounts("conv-main", [
+        { conversation_id: "thread-main-1", root_message_id: "msg-main-root", reply_count: 1 },
+      ]);
+      mock.setMessages("thread-main-1", [
+        makeMessage({
+          id: "th-reply-1",
+          conversation_id: "thread-main-1",
+          server_seq: 1,
+          turn_seq: 1,
+          sender_type: "ai_member",
+          sender_member_id: "mem-alice",
+          content_md: "スレッド内の初回返信",
+          delivery_status: "completed",
+        }),
+      ]);
+
+      let releaseNormalPost!: () => void;
+      const normalPostGate = new Promise<void>((resolve) => {
+        releaseNormalPost = resolve;
+      });
+      mock.setPostRule((_convId, payload) => {
+        if (payload.content_md === "楽観統合メッセージ") {
+          return { kind: "hold", gate: normalPostGate };
+        }
+        if (payload.content_md === "409競合ローカル本文") {
+          return { kind: "conflict_with_server_body", serverBody: "サーバー受付済みの別内容" };
+        }
+        return { kind: "ok" };
+      });
+
+      await page.goto("/");
+      await expect(page.getByTestId("conversation-view-conv-main")).toBeVisible();
+
+      // 正常中断本文と到達記録の表示
+      await expect(page.getByTestId("message-row-msg-partial-1")).toContainText(
+        "中断済み（途中まで）",
+      );
+      await expect(page.getByTestId("message-row-msg-partial-1")).toContainText(
+        "途中で停止された回収本文",
+      );
+      await expect(page.getByTestId("message-row-system-msg-notice-1")).toContainText("中断済み");
+      await expect(page.getByTestId("message-row-system-msg-notice-1")).toContainText(
+        "停止要求により中断しました",
+      );
+
+      // スレッドを展開
+      await page.getByTestId("thread-toggle-msg-main-root").click();
+      await expect(page.getByTestId("inline-thread-thread-main-1")).toBeVisible();
+      await expect(page.getByTestId("message-row-th-reply-1")).toContainText(
+        "スレッド内の初回返信",
+      );
+
+      // 1) 楽観行 → 確定行への統合
+      await page.getByTestId("composer-recipient-conv-main").selectOption("mem-alice");
+      await page.getByTestId("composer-input-conv-main").fill("楽観統合メッセージ");
+      await page.getByTestId("composer-submit-conv-main").click();
+
+      const optimisticRow = page
+        .locator('[data-testid^="message-row-local-"]')
+        .filter({ hasText: "楽観統合メッセージ" });
+      await expect(optimisticRow).toBeVisible();
+
+      releaseNormalPost();
+      // 確定行へ統合され、ローカル行は消える（POST 完了を待ってから即時同期で照合）
+      await expect
+        .poll(() => mock.postedMessages.some((p) => p.content_md === "楽観統合メッセージ"))
+        .toBe(true);
+      await triggerOnlineSync(page);
+      await expect(
+        page
+          .locator('[data-testid^="message-row-"]:not([data-testid^="message-row-local-"])')
+          .filter({
+            hasText: "楽観統合メッセージ",
+          }),
+      ).toBeVisible();
+      await expect(optimisticRow).toHaveCount(0);
+
+      // 2) 409 重複競合行は確定行と統合されず別枠のまま残る
+      await page.getByTestId("composer-input-conv-main").fill("409競合ローカル本文");
+      await page.getByTestId("composer-submit-conv-main").click();
+
+      const conflictLocalRow = page
+        .locator('[data-testid^="message-row-local-"]')
+        .filter({ hasText: "409競合ローカル本文" });
+      await expect(conflictLocalRow).toContainText("重複競合（別枠保持）", { timeout: 10_000 });
+
+      await triggerOnlineSync(page);
+      await expect(
+        page
+          .locator('[data-testid^="message-row-"]:not([data-testid^="message-row-local-"])')
+          .filter({
+            hasText: "サーバー受付済みの別内容",
+          }),
+      ).toBeVisible();
+      await expect(conflictLocalRow).toBeVisible();
+
+      // 3) 過去ログ閲覧位置の維持と「新着へ移動」導線
+      const listEl = page.getByTestId("message-list-conv-main");
+      await listEl.evaluate((el) => {
+        el.scrollTop = 20;
+        el.dispatchEvent(new Event("scroll"));
+      });
+      const scrollBefore = await listEl.evaluate((el) => el.scrollTop);
+      expect(scrollBefore).toBeLessThan(100);
+
+      mock.appendMessage(
+        "conv-main",
+        makeMessage({
+          id: "msg-new-arrival",
+          server_seq: 99,
+          turn_seq: 99,
+          sender_type: "ai_member",
+          sender_member_id: "mem-alice",
+          content_md: "過去ログ閲覧中に届いた新着",
+          delivery_status: "completed",
+        }),
+      );
+      await triggerOnlineSync(page);
+
+      await expect(page.getByTestId("message-row-msg-new-arrival")).toBeAttached();
+      const jumpBtn = page.getByTestId("jump-to-latest-conv-main");
+      await expect(jumpBtn).toBeVisible();
+      const scrollAfterNew = await listEl.evaluate((el) => el.scrollTop);
+      expect(Math.abs(scrollAfterNew - scrollBefore)).toBeLessThan(50);
+
+      await jumpBtn.click();
+      await expect(jumpBtn).toHaveCount(0);
+
+      // 4) 画面切替（タスク → メイン会話）で同期位置から差分取得される
+      const syncCountBeforeNav = mock.syncRequests.filter(
+        (r) => r.conversationId === "conv-main",
+      ).length;
+      if (vp.isAndroid) {
+        await page.getByTestId("c1-bottomnav").getByRole("link", { name: "タスク" }).click();
+        await expect(page).toHaveURL(/\/tasks$/);
+        await page.getByTestId("c1-bottomnav").getByRole("link", { name: "メイン会話" }).click();
+      } else {
+        await page.getByTestId("c1-sidebar").getByRole("link", { name: "タスク" }).click();
+        await expect(page).toHaveURL(/\/tasks$/);
+        await page.getByTestId("c1-sidebar").getByRole("link", { name: "メイン会話" }).click();
+      }
+      await expect(page.getByTestId("conversation-view-conv-main")).toBeVisible();
+      await expect
+        .poll(() =>
+          mock.syncRequests
+            .filter((r) => r.conversationId === "conv-main")
+            .slice(syncCountBeforeNav)
+            .some((r) => r.afterSeq >= 99),
+        )
+        .toBe(true);
+
+      // 5) リロード後の再購読：メイン会話・展開中スレッド・409 ローカル行（実 IDB）が復元される
+      await page.reload();
+      await expect(page.getByTestId("conversation-view-conv-main")).toBeVisible();
+      await expect(page.getByTestId("inline-thread-thread-main-1")).toBeVisible();
+      await expect(page.getByTestId("message-row-th-reply-1")).toContainText(
+        "スレッド内の初回返信",
+      );
+      await expect(page.getByTestId("message-row-msg-new-arrival")).toBeAttached();
+      await expect(
+        page
+          .locator('[data-testid^="message-row-local-"]')
+          .filter({ hasText: "409競合ローカル本文" }),
+      ).toContainText("重複競合（別枠保持）");
+    });
+
+    test("F-03: displays main cross-reference job reason, reruns with cross_reference_project_id, and navigates to S9", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+
+      mock.setMessages("conv-main", [
+        makeMessage({
+          id: "msg-xref-origin",
+          server_seq: 1,
+          turn_seq: 1,
+          content_md: "全プロジェクトの進捗を横断確認してください",
+          structured_actions_json: JSON.stringify({
+            cross_reference_project_id: "proj-beta",
+            recipients: [{ member_id: "mem-alice" }],
+          }),
+        }),
+      ]);
+      mock.setJobs("conv-main", [
+        makeJob({
+          job_id: "job-xref-unresumable",
+          message_id: "msg-xref-origin",
+          turn_seq: 1,
+          status: "unresumable",
+          error_code: "context_limit_exceeded",
+          error_message: "横断参照パックが上限を超過したため対象プロジェクトを絞ってください",
+        }),
+      ]);
+
+      await page.goto("/");
+      await expect(page.getByTestId("conversation-view-conv-main")).toBeVisible();
+
+      const statusBar = page.getByTestId("job-status-bar-msg-xref-origin");
+      await expect(statusBar).toContainText("再開不能");
+      await expect(statusBar).toContainText("横断参照対象：Beta プロジェクト");
+      await expect(statusBar).toContainText(
+        "理由：横断参照パックが上限を超過したため対象プロジェクトを絞ってください",
+      );
+
+      // 対象プロジェクトを Alpha に絞って再実行 → POST に cross_reference_project_id が付与される
+      const actionsBox = page.getByTestId("s8-unresumable-actions-job-xref-unresumable");
+      await actionsBox.getByLabel("絞り込み対象プロジェクト").selectOption("proj-alpha");
+      await actionsBox.getByRole("button", { name: "対象を絞って再実行" }).click();
+
+      await expect
+        .poll(() =>
+          mock.postedMessages.find(
+            (p) =>
+              p.conversationId === "conv-main" &&
+              p.cross_reference_project_id === "proj-alpha" &&
+              p.content_md === "全プロジェクトの進捗を横断確認してください",
+          ),
+        )
+        .toBeDefined();
+
+      // S9 への移動導線（「対象プロジェクトを開く」）
+      await actionsBox.getByRole("link", { name: "対象プロジェクトを開く" }).click();
+      await expect(page).toHaveURL(/\/projects\/proj-alpha$/);
+      await expect(page.getByTestId("screen-s9-project-workspace")).toBeVisible();
+      await expect(page.getByTestId("conversation-view-conv-proj-alpha")).toBeVisible();
+    });
+
+    test("O-06: displays partial cancelled body, body-less notice, and VM-stopped unrecovered job across pagination, visibility return, and pending outbox without loss/duplication/inversion", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      mock.setPageSize("conv-main", 2);
+
+      mock.setMessages("conv-main", [
+        makeMessage({ id: "m-1", server_seq: 1, turn_seq: 1, content_md: "起点1（正常中断）" }),
+        makeMessage({
+          id: "m-2-partial",
+          server_seq: 2,
+          turn_seq: 1,
+          sender_type: "ai_member",
+          sender_member_id: "mem-alice",
+          content_md: "正常中断で回収した途中本文",
+          delivery_status: "cancelled",
+          job_id: "job-1",
+        }),
+        makeMessage({ id: "m-3", server_seq: 3, turn_seq: 2, content_md: "起点2（本文なし終端）" }),
+        makeMessage({
+          id: "m-4-notice-nobody",
+          server_seq: 4,
+          turn_seq: 2,
+          sender_type: "system",
+          sender_member_id: null,
+          content_md: "",
+          delivery_status: "completed",
+          job_id: "job-2",
+          structured_actions_json: JSON.stringify({
+            job_id: "job-2",
+            status: "cancelled",
+            error_code: "cancelled_before_output",
+            error_message: "出力開始前に中断されました",
+          }),
+        }),
+        makeMessage({ id: "m-5", server_seq: 5, turn_seq: 3, content_md: "起点3（VM停止未回収）" }),
+        makeMessage({
+          id: "m-6-notice-vmstop",
+          server_seq: 6,
+          turn_seq: 3,
+          sender_type: "system",
+          sender_member_id: null,
+          content_md: "",
+          delivery_status: "completed",
+          job_id: "job-3",
+          structured_actions_json: JSON.stringify({
+            job_id: "job-3",
+            status: "failed",
+            error_code: "runner_down",
+            error_message: "VM 停止のため本文を回収できませんでした",
+          }),
+        }),
+      ]);
+
+      mock.setJobs("conv-main", [
+        makeJob({ job_id: "job-1", message_id: "m-1", turn_seq: 1, status: "cancelled" }),
+        makeJob({
+          job_id: "job-2",
+          message_id: "m-3",
+          turn_seq: 2,
+          status: "cancelled",
+          result_message_id: null,
+        }),
+        makeJob({
+          job_id: "job-3",
+          message_id: "m-5",
+          turn_seq: 3,
+          status: "failed",
+          result_message_id: null,
+          error_code: "runner_down",
+          error_message: "VM 停止のため本文を回収できませんでした",
+        }),
+      ]);
+
+      // 未達行を混在させるため POST は一時失敗（503）
+      mock.setPostRule(() => ({
+        kind: "status",
+        status: 503,
+        body: { error: "service_unavailable" },
+      }));
+
+      await page.goto("/");
+      await expect(page.getByTestId("message-row-system-m-6-notice-vmstop")).toBeVisible();
+
+      // 未達ローカル行を混在投入
+      await page.getByTestId("composer-recipient-conv-main").selectOption("mem-alice");
+      await page.getByTestId("composer-input-conv-main").fill("未達混在メッセージ");
+      await page.getByTestId("composer-submit-conv-main").click();
+      await expect(
+        page
+          .locator('[data-testid^="message-row-local-"]')
+          .filter({ hasText: "未達混在メッセージ" }),
+      ).toBeVisible();
+
+      // 画面復帰＋差分追加（server_seq=7）
+      mock.appendMessage(
+        "conv-main",
+        makeMessage({
+          id: "m-7-after-return",
+          server_seq: 7,
+          turn_seq: 4,
+          sender_type: "ai_member",
+          sender_member_id: "mem-bob",
+          content_md: "画面復帰後の差分返答",
+          delivery_status: "completed",
+        }),
+      );
+      await triggerOnlineSync(page);
+      await expect(page.getByTestId("message-row-m-7-after-return")).toBeVisible();
+
+      // 3ケースの表示確認
+      await expect(page.getByTestId("message-row-m-2-partial")).toContainText(
+        "中断済み（途中まで）",
+      );
+      await expect(page.getByTestId("job-status-bar-m-3")).toContainText("本文なし");
+      await expect(page.getByTestId("message-row-system-m-4-notice-nobody")).toContainText(
+        "出力開始前に中断されました",
+      );
+      await expect(page.getByTestId("message-row-system-m-6-notice-vmstop")).toContainText(
+        "VM 停止のため本文を回収できませんでした",
+      );
+
+      // 欠落・重複・順序逆転がないこと（確定 7 件が昇順＋末尾に未達 1 件）
+      const renderedIds = await page
+        .locator('[data-testid="message-list-conv-main"] [data-message-id]')
+        .evaluateAll((els) => els.map((el) => el.getAttribute("data-message-id")));
+      const expectedConfirmed = [
+        "m-1",
+        "m-2-partial",
+        "m-3",
+        "m-4-notice-nobody",
+        "m-5",
+        "m-6-notice-vmstop",
+        "m-7-after-return",
+      ];
+      expect(renderedIds.slice(0, expectedConfirmed.length)).toEqual(expectedConfirmed);
+      expect(renderedIds).toHaveLength(expectedConfirmed.length + 1);
+      expect(new Set(renderedIds).size).toBe(renderedIds.length);
+    });
+
+    test("J-06: collects every status arrival record committed across page boundaries without omission and fetches delta from reconstructed cursor", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      mock.setPageSize("conv-main", 2);
+
+      // 初期状態は seq 1〜3（1 ページ 2 件なので Page 1 は seq 1,2 を返し has_more: true）
+      mock.setMessages("conv-main", [
+        makeMessage({ id: "j06-m1", server_seq: 1, turn_seq: 1, content_md: "ジョブ起点1" }),
+        makeMessage({
+          id: "j06-notice-1",
+          server_seq: 2,
+          turn_seq: 1,
+          sender_type: "system",
+          content_md: "",
+          delivery_status: "completed",
+          structured_actions_json: JSON.stringify({
+            job_id: "j06-job-1",
+            status: "completed",
+            error_message: "到達記録1",
+          }),
+        }),
+        makeMessage({ id: "j06-m3", server_seq: 3, turn_seq: 2, content_md: "ジョブ起点2" }),
+      ]);
+
+      let injectedBetweenPages = false;
+      mock.setOnSyncHook(({ conversationId, afterSeq }) => {
+        // Page 1（after_seq=0）取得後、Page 2（after_seq=2）取得のタイミングで新たな状態到達記録（seq 4）が確定する順序を作る
+        if (conversationId === "conv-main" && afterSeq === 2 && !injectedBetweenPages) {
+          injectedBetweenPages = true;
+          mock.appendMessage(
+            "conv-main",
+            makeMessage({
+              id: "j06-notice-2",
+              server_seq: 4,
+              turn_seq: 2,
+              sender_type: "system",
+              content_md: "",
+              delivery_status: "completed",
+              structured_actions_json: JSON.stringify({
+                job_id: "j06-job-2",
+                status: "failed",
+                error_message: "ページ境界間で確定した到達記録2",
+              }),
+            }),
+          );
+        }
+      });
+
+      await page.goto("/");
+      await expect(page.getByTestId("message-row-system-j06-notice-2")).toBeVisible();
+
+      // 期待する到達記録の集合と比較（欠落なし）
+      const noticeIds = await page
+        .locator('[data-testid^="message-row-system-"]')
+        .evaluateAll((els) => els.map((el) => el.getAttribute("data-message-id")));
+      expect(noticeIds.sort()).toEqual(["j06-notice-1", "j06-notice-2"]);
+
+      // 再構築したカーソル（after_seq=4）から後続差分（seq=5）を取得できること
+      mock.appendMessage(
+        "conv-main",
+        makeMessage({
+          id: "j06-notice-3",
+          server_seq: 5,
+          turn_seq: 3,
+          sender_type: "system",
+          content_md: "",
+          delivery_status: "completed",
+          structured_actions_json: JSON.stringify({
+            job_id: "j06-job-3",
+            status: "cancelled",
+            error_message: "カーソル復帰後の差分到達記録3",
+          }),
+        }),
+      );
+      await triggerOnlineSync(page);
+
+      await expect(page.getByTestId("message-row-system-j06-notice-3")).toBeVisible();
+      const afterSeqs = mock.syncRequests
+        .filter((r) => r.conversationId === "conv-main")
+        .map((r) => r.afterSeq);
+      expect(afterSeqs).toContain(4);
+
+      const finalNoticeIds = await page
+        .locator('[data-testid^="message-row-system-"]')
+        .evaluateAll((els) => els.map((el) => el.getAttribute("data-message-id")));
+      expect(finalNoticeIds.sort()).toEqual(["j06-notice-1", "j06-notice-2", "j06-notice-3"]);
+    });
+
+    test("S11 thread replies (load more, refresh, open thread) and conversation mini-window parallel exchange", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+
+      mock.setMessages("conv-proj-alpha", [
+        makeMessage({
+          id: "msg-alpha-root",
+          conversation_id: "conv-proj-alpha",
+          project_id: "proj-alpha",
+          server_seq: 1,
+          turn_seq: 1,
+          content_md: "Alpha プロジェクトの分岐元メッセージ",
+        }),
+      ]);
+      mock.setMessages("thread-alpha-1", [
+        makeMessage({
+          id: "reply-p1",
+          conversation_id: "thread-alpha-1",
+          project_id: "proj-alpha",
+          server_seq: 1,
+          turn_seq: 1,
+          sender_type: "ai_member",
+          sender_member_id: "mem-alice",
+          content_md: "1ページ目の返信本文",
+          delivery_status: "completed",
+        }),
+        makeMessage({
+          id: "reply-p2",
+          conversation_id: "thread-alpha-1",
+          project_id: "proj-alpha",
+          server_seq: 2,
+          turn_seq: 2,
+          sender_type: "ai_member",
+          sender_member_id: "mem-bob",
+          content_md: "2ページ目の返信本文",
+          delivery_status: "completed",
+        }),
+        makeMessage({
+          id: "reply-fresh",
+          conversation_id: "thread-alpha-1",
+          project_id: "proj-alpha",
+          server_seq: 3,
+          turn_seq: 3,
+          sender_type: "user",
+          sender_member_id: null,
+          content_md: "最新取得で見える返信",
+          delivery_status: "accepted",
+        }),
+      ]);
+
+      mock.setThreadReplies({
+        initialPages: [
+          [
+            {
+              id: "reply-p1",
+              conversation_id: "thread-alpha-1",
+              project_id: "proj-alpha",
+              server_seq: 1,
+              turn_seq: 1,
+              sender_type: "ai_member",
+              sender_member_id: "mem-alice",
+              content_md: "1ページ目の返信本文",
+              delivery_status: "completed",
+              job_id: null,
+              created_at: "2026-12-15T01:10:00.000Z",
+              updated_at: "2026-12-15T01:10:00.000Z",
+              thread_title: "設計レビュー",
+              thread_is_archived: 0,
+              root_message_id: "msg-alpha-root",
+            },
+          ],
+          [
+            {
+              id: "reply-p2",
+              conversation_id: "thread-alpha-1",
+              project_id: "proj-alpha",
+              server_seq: 2,
+              turn_seq: 2,
+              sender_type: "ai_member",
+              sender_member_id: "mem-bob",
+              content_md: "2ページ目の返信本文",
+              delivery_status: "completed",
+              job_id: null,
+              created_at: "2026-12-15T01:05:00.000Z",
+              updated_at: "2026-12-15T01:05:00.000Z",
+              thread_title: "設計レビュー",
+              thread_is_archived: 0,
+              root_message_id: "msg-alpha-root",
+            },
+          ],
+        ],
+        refreshedPage: [
+          {
+            id: "reply-fresh",
+            conversation_id: "thread-alpha-1",
+            project_id: "proj-alpha",
+            server_seq: 3,
+            turn_seq: 3,
+            sender_type: "user",
+            sender_member_id: null,
+            content_md: "最新取得で見える返信",
+            delivery_status: "accepted",
+            job_id: null,
+            created_at: "2026-12-15T01:20:00.000Z",
+            updated_at: "2026-12-15T01:20:00.000Z",
+            thread_title: "設計レビュー",
+            thread_is_archived: 0,
+            root_message_id: "msg-alpha-root",
+          },
+        ],
+      });
+
+      await page.goto("/projects/proj-alpha");
+      await expect(page.getByTestId("screen-s9-project-workspace")).toBeVisible();
+
+      // S11 タブへ切替 → 1 ページ目 → さらに読み込む → 最新を取得 → スレッドを開く
+      await page.getByTestId("project-tab-replies").click();
+      await expect(page.getByTestId("thread-reply-row-reply-p1")).toBeVisible();
+
+      await page.getByTestId("thread-replies-load-more").click();
+      await expect(page.getByTestId("thread-reply-row-reply-p2")).toBeVisible();
+
+      mock.enableRefreshedThreadReplies();
+      await page.getByTestId("thread-replies-refresh").click();
+      await expect(page.getByTestId("thread-reply-row-reply-fresh")).toBeVisible();
+
+      await page.getByTestId("open-thread-reply-reply-fresh").click();
+      const expandedThread = page.getByTestId("inline-thread-thread-alpha-1");
+      await expect(expandedThread).toBeVisible();
+      await expect(expandedThread.getByTestId("message-row-reply-fresh")).toHaveClass(/ring-2/);
+
+      // 会話小窓：メイン会話を小窓で開き、並行やり取りして閉じる
+      await page.getByTestId("open-mini-window-menu-conv-proj-alpha").click();
+      await page
+        .getByTestId("mini-window-menu")
+        .getByRole("menuitem", { name: "メイン会話" })
+        .click();
+
+      const miniPanel = page.getByTestId("window-panel-conversation:conv-main");
+      await expect(miniPanel).toBeVisible();
+
+      // 小窓側で送信
+      await miniPanel.getByTestId("composer-recipient-conv-main").selectOption("mem-alice");
+      await miniPanel.getByTestId("composer-input-conv-main").fill("小窓からの送信");
+      await miniPanel.getByTestId("composer-submit-conv-main").click();
+      await expect(
+        miniPanel
+          .locator('[data-testid^="message-row-"]:not([data-testid^="message-row-local-"])')
+          .filter({ hasText: "小窓からの送信" }),
+      ).toBeVisible();
+
+      if (vp.isAndroid) {
+        // Android は全画面シートのため戻ってからプロジェクト会話側へ送信
+        await page.getByTestId("window-sheet-back-conversation:conv-main").click();
+        await expect(miniPanel).toHaveCount(0);
+      } else {
+        // PC はフローティング小窓へ切替えた状態で背面のプロジェクト会話側でも並行送信し、その後閉じる
+        await page.getByTestId("window-switch-floating-conversation:conv-main").click();
+        const projPane = page.getByTestId("s9-conversation-pane");
+        await projPane.getByTestId("composer-recipient-conv-proj-alpha").selectOption("mem-bob");
+        await projPane
+          .getByTestId("composer-input-conv-proj-alpha")
+          .fill("背面プロジェクト会話への並行送信");
+        await projPane.getByTestId("composer-submit-conv-proj-alpha").click();
+        await expect(
+          projPane
+            .locator('[data-testid^="message-row-"]:not([data-testid^="message-row-local-"])')
+            .filter({ hasText: "背面プロジェクト会話への並行送信" }),
+        ).toBeVisible();
+
+        await page.getByTestId("window-close-conversation:conv-main").click();
+        await expect(miniPanel).toHaveCount(0);
+      }
+
+      if (vp.isAndroid) {
+        const projPane = page.getByTestId("s9-conversation-pane");
+        await projPane.getByTestId("composer-recipient-conv-proj-alpha").selectOption("mem-bob");
+        await projPane
+          .getByTestId("composer-input-conv-proj-alpha")
+          .fill("プロジェクト会話への送信");
+        await projPane.getByTestId("composer-submit-conv-proj-alpha").click();
+        await expect(
+          projPane
+            .locator('[data-testid^="message-row-"]:not([data-testid^="message-row-local-"])')
+            .filter({ hasText: "プロジェクト会話への送信" }),
+        ).toBeVisible();
+      }
+    });
+  });
+}

@@ -85,6 +85,99 @@ async function installFrameApiMocks(
     });
   });
 
+  await page.route("**/api/v1/members*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ members: [] }),
+    });
+  });
+
+  await page.route("**/api/v1/projects/*/members", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ assignments: [] }),
+    });
+  });
+
+  await page.route("**/api/v1/conversations/main", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: "conv-main",
+        scope_type: "main",
+        project_id: null,
+        parent_conversation_id: null,
+        root_message_id: null,
+        title: "メイン会話",
+        reply_count: 0,
+        last_server_seq: 0,
+        last_turn_seq: 0,
+        last_message_at: null,
+        is_archived: 0,
+        created_at: "2026-12-15T00:00:00.000Z",
+        updated_at: "2026-12-15T00:00:00.000Z",
+        project_status: null,
+        project_is_archived: false,
+      }),
+    });
+  });
+
+  await page.route("**/api/v1/conversations/*/sync*", async (route) => {
+    const url = new URL(route.request().url());
+    const match = url.pathname.match(/\/api\/v1\/conversations\/([^/]+)\/sync/);
+    const convId = decodeURIComponent(match?.[1] ?? "conv-main");
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        conversation_id: convId,
+        boundary_seq: 0,
+        applied_last_seq: null,
+        has_more: false,
+        reset_required: false,
+        messages: [],
+        job_snapshot: [],
+        summary: { needs_attention: false, auto_progressing: false },
+        thread_reply_counts: [],
+      }),
+    });
+  });
+
+  await page.route("**/api/v1/conversations?*", async (route) => {
+    const url = new URL(route.request().url());
+    const projectId = url.searchParams.get("project_id");
+    const project = MOCK_PROJECTS.find((p) => p.id === projectId);
+    const list = project
+      ? [
+          {
+            id: `conv-${project.id}`,
+            scope_type: "project_stream",
+            project_id: project.id,
+            parent_conversation_id: null,
+            root_message_id: null,
+            title: project.name,
+            reply_count: 0,
+            last_server_seq: 0,
+            last_turn_seq: 0,
+            last_message_at: null,
+            is_archived: 0,
+            created_at: "2026-12-15T00:00:00.000Z",
+            updated_at: "2026-12-15T00:00:00.000Z",
+            project_status: project.status,
+            project_is_archived: project.status === "archived",
+          },
+        ]
+      : [];
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ conversations: list }),
+    });
+  });
+
   return {
     setRunnerMode(nextMode: RunnerMockMode) {
       runnerMode = nextMode;
@@ -180,22 +273,31 @@ async function seedAuthPausedState(page: Page, pendingEntryCount: number): Promi
         outboxStore.clear();
         const now = Date.now();
         for (let i = 0; i < entryCount; i += 1) {
+          const msgId = `msg-e2e-${i + 1}`;
           outboxStore.put({
-            message_id: `msg-e2e-${i + 1}`,
-            order: i + 1,
+            message_id: msgId,
             conversation_id: "conv-main",
-            project_id: null,
-            content_md: `保留メッセージ ${i + 1}`,
+            request: {
+              message_id: msgId,
+              content_md: `保留メッセージ ${i + 1}`,
+              recipients: [{ member_id: "mem-1" }],
+            },
+            enqueue_seq: i + 1,
+            enqueued_at: now - 5_000,
             state: "paused_auth",
             attempt_count: 1,
-            first_enqueued_at: now - 5_000,
             last_attempt_at: now - 1_000,
-            next_retry_at: null,
-            last_error_class: "auth",
+            last_error_class: "http_401",
+            last_error_code: "unauthorized",
             last_error_message: "401 Unauthorized",
-            acked_server_seq: null,
-            acked_turn_seq: null,
-            acked_job_ids: null,
+            acceptance_unknown: false,
+            consecutive_temp_failures: 0,
+            temp_failure_started_at: null,
+            next_attempt_at: null,
+            save_ack: null,
+            replaces_message_id: null,
+            attempt_auth_generation: 0,
+            reconcile_failed: false,
           });
         }
 
@@ -220,7 +322,7 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     const sidebar = page.getByTestId("c1-sidebar");
     await expect(sidebar).toBeVisible();
     await expect(page.getByTestId("c1-bottomnav")).toBeHidden();
-    await expect(page.getByTestId("placeholder-s8")).toBeVisible();
+    await expect(page.getByTestId("screen-s8-main-conversation")).toBeVisible();
 
     // 主ナビ順：メイン会話 → プロジェクト → タスク → 設定
     const mainNav = sidebar.getByRole("navigation", { name: "主ナビゲーション" });
@@ -249,12 +351,15 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     await expect(page).toHaveURL(/\/outbox$/);
     await expect(page.getByTestId("outbox-screen")).toBeVisible();
 
-    // S12 プロジェクト選択で S9 プレースホルダへ遷移
+    // S12 プロジェクト選択で S9 実画面へ遷移
     await sidebar.getByTestId("project-item-proj-alpha").click();
     await expect(page).toHaveURL(/\/projects\/proj-alpha$/);
-    await expect(page.getByTestId("placeholder-s9")).toContainText(
-      "選択中のプロジェクト：プロジェクトAlpha",
-    );
+    await expect(page.getByTestId("screen-s9-project-workspace")).toBeVisible();
+    await expect(
+      page
+        .getByTestId("screen-s9-project-workspace")
+        .getByRole("heading", { name: "プロジェクトAlpha" }),
+    ).toBeVisible();
     await expect(pcTopbar.getByRole("heading", { level: 1 })).toHaveText("プロジェクトAlpha");
 
     // アーカイブ済み区分を展開して選択（閲覧専用併記）
@@ -264,9 +369,8 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     await expect(archivedItem).toContainText("閲覧専用");
     await archivedItem.click();
     await expect(page).toHaveURL(/\/projects\/proj-archived$/);
-    await expect(page.getByTestId("placeholder-s9")).toContainText(
-      "選択中のプロジェクト：旧プロジェクト（閲覧専用）",
-    );
+    await expect(page.getByTestId("screen-s9-project-workspace")).toContainText("旧プロジェクト");
+    await expect(page.getByTestId("screen-s9-project-workspace")).toContainText("閲覧専用");
   });
 
   test("transitions runner indicator from online to offline at the 150s boundary without waiting for next poll", async ({
@@ -363,8 +467,8 @@ test.describe("T-20 Common Frame (Android viewport)", () => {
 
     await expect(sheet).toHaveCount(0);
     await expect(page).toHaveURL(/\/projects\/proj-alpha$/);
-    await expect(page.getByTestId("placeholder-s9")).toContainText(
-      "選択中のプロジェクト：プロジェクトAlpha",
+    await expect(page.getByTestId("screen-s9-project-workspace")).toContainText(
+      "プロジェクトAlpha",
     );
 
     // 上部バーのプロジェクト名ボタンから再度シートを開きアーカイブ済みを選択
@@ -375,9 +479,8 @@ test.describe("T-20 Common Frame (Android viewport)", () => {
     await reopenedSheet.getByTestId("project-item-proj-archived").click();
 
     await expect(page).toHaveURL(/\/projects\/proj-archived$/);
-    await expect(page.getByTestId("placeholder-s9")).toContainText(
-      "選択中のプロジェクト：旧プロジェクト（閲覧専用）",
-    );
+    await expect(page.getByTestId("screen-s9-project-workspace")).toContainText("旧プロジェクト");
+    await expect(page.getByTestId("screen-s9-project-workspace")).toContainText("閲覧専用");
   });
 
   for (const mode of ["empty", "fail"] as const) {

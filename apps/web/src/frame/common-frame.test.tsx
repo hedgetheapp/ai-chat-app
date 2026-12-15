@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   InMemoryBroadcastBus,
@@ -207,7 +207,7 @@ describe("C1 CommonFrame integration (banners, nav, S12 preservation, unsaved di
     render(<RouterProvider router={router} />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("placeholder-s8")).toBeInTheDocument();
+      expect(screen.getByTestId("screen-s8-main-conversation")).toBeInTheDocument();
     });
     expect(screen.queryByTestId("zero-providers-banner")).not.toBeInTheDocument();
   });
@@ -296,7 +296,10 @@ describe("C1 CommonFrame integration (banners, nav, S12 preservation, unsaved di
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("最新のプロジェクトを取得できません。");
+      const sidebar = screen.getByTestId("c1-sidebar");
+      expect(within(sidebar).getByRole("alert")).toHaveTextContent(
+        "最新のプロジェクトを取得できません。",
+      );
     });
     // Preserved project item must still be rendered!
     expect(screen.getByTestId("project-item-proj-1")).toHaveTextContent("議場コア");
