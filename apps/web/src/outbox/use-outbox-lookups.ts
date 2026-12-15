@@ -1,54 +1,100 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useProjects } from "../frame";
 import {
+  type FetchConversationsResult,
+  type FetchMembersResult,
   fetchConversationsList,
   fetchMembersList,
   type OutboxConversationSummary,
   type OutboxMemberSummary,
 } from "./api";
 
+export type OutboxLookupStatus = "loading" | "success" | "error";
+
 export interface OutboxLookupsState {
+  readonly conversations: readonly OutboxConversationSummary[];
   readonly conversationsById: ReadonlyMap<string, OutboxConversationSummary>;
+  readonly conversationsStatus: OutboxLookupStatus;
   readonly membersById: ReadonlyMap<string, OutboxMemberSummary>;
   readonly activeMembers: readonly OutboxMemberSummary[];
+  readonly membersStatus: OutboxLookupStatus;
   readonly projectsById: ReadonlyMap<string, ReturnType<typeof useProjects>["projects"][number]>;
   readonly membersLoaded: boolean;
+  readonly refetchConversations: () => Promise<FetchConversationsResult>;
+  readonly refetchMembers: () => Promise<FetchMembersResult>;
 }
 
 /**
- * 会話一覧とメンバー一覧を取得するフック（判断3・4）。
- * 取得に失敗しても S21 本体（IDB スナップショットに基づく一覧・操作）は止めない。
+ * 会話一覧とメンバー一覧を独立に取得・再取得するフック（判断変更1・I-2・I-3・I-4）。
+ * 一方の遅延・失敗を他方へ波及させず、取得に失敗しても S21 本体は止めない。
  */
 export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): OutboxLookupsState {
   const { projects } = useProjects();
   const [conversations, setConversations] = useState<readonly OutboxConversationSummary[]>([]);
+  const [conversationsStatus, setConversationsStatus] = useState<OutboxLookupStatus>("loading");
   const [members, setMembers] = useState<readonly OutboxMemberSummary[]>([]);
-  const [membersLoaded, setMembersLoaded] = useState(false);
-  const controllerRef = useRef<AbortController | null>(null);
+  const [membersStatus, setMembersStatus] = useState<OutboxLookupStatus>("loading");
+
+  const convControllerRef = useRef<AbortController | null>(null);
+  const convRequestIdRef = useRef(0);
+  const membersControllerRef = useRef<AbortController | null>(null);
+  const membersRequestIdRef = useRef(0);
+
+  const refetchConversations = useCallback(async (): Promise<FetchConversationsResult> => {
+    convControllerRef.current?.abort();
+    const controller = new AbortController();
+    convControllerRef.current = controller;
+    const requestId = convRequestIdRef.current + 1;
+    convRequestIdRef.current = requestId;
+
+    setConversationsStatus("loading");
+    const result = await fetchConversationsList(controller.signal, fetchFn);
+    if (controller.signal.aborted || convRequestIdRef.current !== requestId) {
+      return result;
+    }
+    if (result.ok) {
+      setConversations(result.conversations);
+      setConversationsStatus("success");
+    } else {
+      setConversationsStatus("error");
+    }
+    return result;
+  }, [fetchFn]);
+
+  const refetchMembers = useCallback(async (): Promise<FetchMembersResult> => {
+    membersControllerRef.current?.abort();
+    const controller = new AbortController();
+    membersControllerRef.current = controller;
+    const requestId = membersRequestIdRef.current + 1;
+    membersRequestIdRef.current = requestId;
+
+    setMembersStatus("loading");
+    const result = await fetchMembersList(controller.signal, fetchFn);
+    if (controller.signal.aborted || membersRequestIdRef.current !== requestId) {
+      return result;
+    }
+    if (result.ok) {
+      setMembers(result.members);
+      setMembersStatus("success");
+    } else {
+      setMembersStatus("error");
+    }
+    return result;
+  }, [fetchFn]);
 
   useEffect(() => {
-    controllerRef.current?.abort();
-    const controller = new AbortController();
-    controllerRef.current = controller;
-
-    void Promise.all([
-      fetchConversationsList(controller.signal, fetchFn),
-      fetchMembersList(controller.signal, fetchFn),
-    ]).then(([convResult, membersResult]) => {
-      if (controller.signal.aborted) return;
-      if (convResult.ok) {
-        setConversations(convResult.conversations);
-      }
-      if (membersResult.ok) {
-        setMembers(membersResult.members);
-        setMembersLoaded(true);
-      }
-    });
-
+    void refetchConversations();
     return () => {
-      controller.abort();
+      convControllerRef.current?.abort();
     };
-  }, [fetchFn]);
+  }, [refetchConversations]);
+
+  useEffect(() => {
+    void refetchMembers();
+    return () => {
+      membersControllerRef.current?.abort();
+    };
+  }, [refetchMembers]);
 
   const conversationsById = useMemo(() => {
     const map = new Map<string, OutboxConversationSummary>();
@@ -66,7 +112,10 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
     return map;
   }, [members]);
 
-  const activeMembers = useMemo(() => members.filter((member) => !member.is_archived), [members]);
+  const activeMembers = useMemo(
+    () => (membersStatus === "success" ? members.filter((member) => !member.is_archived) : []),
+    [members, membersStatus],
+  );
 
   const projectsById = useMemo(() => {
     const map = new Map<string, (typeof projects)[number]>();
@@ -77,10 +126,15 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
   }, [projects]);
 
   return {
+    conversations,
     conversationsById,
+    conversationsStatus,
     membersById,
     activeMembers,
+    membersStatus,
     projectsById,
-    membersLoaded,
+    membersLoaded: membersStatus === "success",
+    refetchConversations,
+    refetchMembers,
   };
 }

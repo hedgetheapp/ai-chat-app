@@ -6,19 +6,26 @@ import type {
   CancelResult,
   OutboxEntry,
   OutboxReplaceInput,
+  OutboxSnapshot,
   OutboxStorageStatus,
   ReplaceResult,
 } from "../lib/outbox";
 import {
   canMutateOutbox,
   canNavigateBackInApp,
+  canOtherConversationsContinue,
   computePendingSummary,
   formatPendingSummaryText,
   getAckedEntries,
   getGlobalPauseState,
   getGuaranteeNoticeText,
+  getMutateBlockedReason,
   groupPendingEntries,
+  isEditDraftMatchingEntry,
+  isPendingCountAvailable,
+  isStorageEvicted,
   isStorageUnreadable,
+  type OutboxEditDraft,
   resolveConversationInfo,
   resolveMemberInfo,
 } from "./model";
@@ -41,13 +48,32 @@ function getUnreadableReasonText(status: OutboxStorageStatus): string {
 }
 
 /**
- * 表示中で値が変化する項目がある間だけ現在時刻を更新する（仕上げ §3 P8）。
+ * 表示中で値が変化する項目がある間だけ現在時刻を更新する（仕上げ §3 P8・判断変更6・N-2）。
+ * - 新しいスナップショット受領時点で時計基準を最新化し、空状態後の古い nowMs を使わない
  * - 1 分未満の滞留行または 429 制限中がある場合は 1 秒間隔
  * - それ以外の行がある場合は 15 秒間隔
  * - 非表示中または対象なしの場合は更新しない
  */
-function useOutboxClock(hasEntries: boolean, needsSecondTick: boolean): number {
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+function useOutboxClock(snapshot: OutboxSnapshot, unreadable: boolean): number {
+  const [clockState, setClockState] = useState<{
+    readonly snapshot: OutboxSnapshot;
+    readonly nowMs: number;
+  }>(() => ({ snapshot, nowMs: Date.now() }));
+
+  let currentNowMs = clockState.nowMs;
+  if (clockState.snapshot !== snapshot) {
+    currentNowMs = Date.now();
+    setClockState({ snapshot, nowMs: currentNowMs });
+  }
+
+  const hasEntries = !unreadable && snapshot.entries.length > 0;
+  const hasSubMinuteEntry =
+    hasEntries && snapshot.entries.some((entry) => currentNowMs - entry.enqueued_at < 60_000);
+  const hasFutureRateLimit =
+    snapshot.meta?.rate_limit_until !== null &&
+    snapshot.meta?.rate_limit_until !== undefined &&
+    snapshot.meta.rate_limit_until > currentNowMs;
+  const needsSecondTick = hasSubMinuteEntry || hasFutureRateLimit;
 
   useEffect(() => {
     if (!hasEntries && !needsSecondTick) {
@@ -57,14 +83,17 @@ function useOutboxClock(hasEntries: boolean, needsSecondTick: boolean): number {
     const intervalMs = needsSecondTick ? 1_000 : 15_000;
     let timer: ReturnType<typeof setInterval> | null = null;
 
+    const updateNow = () => {
+      const now = Date.now();
+      setClockState((prev) => ({ snapshot: prev.snapshot, nowMs: now }));
+    };
+
     const startTimer = () => {
       if (timer !== null) return;
       if (typeof document !== "undefined" && document.visibilityState !== "visible") {
         return;
       }
-      timer = setInterval(() => {
-        setNowMs(Date.now());
-      }, intervalMs);
+      timer = setInterval(updateNow, intervalMs);
     };
 
     const stopTimer = () => {
@@ -77,7 +106,7 @@ function useOutboxClock(hasEntries: boolean, needsSecondTick: boolean): number {
     const handleVisibilityChange = () => {
       if (typeof document === "undefined") return;
       if (document.visibilityState === "visible") {
-        setNowMs(Date.now());
+        updateNow();
         startTimer();
       } else {
         stopTimer();
@@ -97,7 +126,7 @@ function useOutboxClock(hasEntries: boolean, needsSecondTick: boolean): number {
     };
   }, [hasEntries, needsSecondTick]);
 
-  return nowMs;
+  return currentNowMs;
 }
 
 /**
@@ -113,25 +142,31 @@ export function OutboxScreen() {
   const [isResumingProlonged, setIsResumingProlonged] = useState(false);
   const [prolongedResumeError, setProlongedResumeError] = useState<string | null>(null);
   const [isRetryingStorage, setIsRetryingStorage] = useState(false);
+  const [isRetryingAckCommit, setIsRetryingAckCommit] = useState(false);
   const [evictedResyncStatus, setEvictedResyncStatus] = useState<EvictedResyncStatus>("idle");
   const [conflictCheckById, setConflictCheckById] = useState<
     Readonly<Record<string, ConflictCheckState>>
   >({});
+  const [editDraftsById, setEditDraftsById] = useState<Readonly<Record<string, OutboxEditDraft>>>(
+    {},
+  );
 
   const unreadable = isStorageUnreadable(snapshot.storageStatus);
-  const hasEntries = !unreadable && snapshot.entries.length > 0;
-  const nowSnapshotHint = Date.now();
-  const hasSubMinuteEntry =
-    hasEntries && snapshot.entries.some((entry) => nowSnapshotHint - entry.enqueued_at < 60_000);
-  const hasFutureRateLimit =
-    snapshot.meta?.rate_limit_until !== null &&
-    snapshot.meta?.rate_limit_until !== undefined &&
-    snapshot.meta.rate_limit_until > nowSnapshotHint;
+  const isEvicted = isStorageEvicted(snapshot);
+  const pendingCountAvailable = useMemo(() => isPendingCountAvailable(snapshot), [snapshot]);
 
-  const nowMs = useOutboxClock(hasEntries, hasSubMinuteEntry || hasFutureRateLimit);
+  const nowMs = useOutboxClock(snapshot, unreadable);
 
   const globalPause = useMemo(() => getGlobalPauseState(snapshot, nowMs), [snapshot, nowMs]);
   const canMutate = useMemo(() => canMutateOutbox(snapshot), [snapshot]);
+  const mutateBlockedReason = useMemo(
+    () => (canMutate ? null : getMutateBlockedReason(snapshot)),
+    [canMutate, snapshot],
+  );
+  const otherConversationsContinue = useMemo(
+    () => canOtherConversationsContinue(snapshot, globalPause),
+    [snapshot, globalPause],
+  );
 
   const pendingSummary = useMemo(() => computePendingSummary(snapshot.entries), [snapshot.entries]);
   const conversationGroups = useMemo(
@@ -140,9 +175,45 @@ export function OutboxScreen() {
   );
   const ackedEntries = useMemo(() => getAckedEntries(snapshot.entries), [snapshot.entries]);
   const guaranteeNotice = useMemo(
-    () => (unreadable ? null : getGuaranteeNoticeText(pendingSummary.total, globalPause)),
-    [unreadable, pendingSummary.total, globalPause],
+    () =>
+      pendingCountAvailable
+        ? getGuaranteeNoticeText(pendingSummary.total, globalPause, snapshot)
+        : null,
+    [pendingCountAvailable, pendingSummary.total, globalPause, snapshot],
   );
+
+  // 新しい消失を検出したら、前回の再取得成功表示を失効させる（判断変更3・I-4）
+  const effectiveEvictedResyncStatus: EvictedResyncStatus =
+    evictedResyncStatus === "succeeded" && isEvicted ? "idle" : evictedResyncStatus;
+
+  useEffect(() => {
+    if (evictedResyncStatus === "succeeded" && isEvicted) {
+      setEvictedResyncStatus("idle");
+    }
+  }, [evictedResyncStatus, isEvicted]);
+
+  // 読み取り可能な間だけ、消滅・置換・状態変化した行の編集下書きを失効させる（I-7）
+  // 読み取り不可の間はアンマウントを跨いで下書きを保持する
+  useEffect(() => {
+    if (unreadable) return;
+    setEditDraftsById((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, OutboxEditDraft> = {};
+      for (const messageId of keys) {
+        const draft = prev[messageId];
+        if (!draft) continue;
+        const entry = snapshot.entries.find((item) => item.message_id === messageId);
+        if (entry && isEditDraftMatchingEntry(draft, entry)) {
+          next[messageId] = draft;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [unreadable, snapshot.entries]);
 
   const resolveConversation = useCallback(
     (conversationId: string) =>
@@ -155,7 +226,69 @@ export function OutboxScreen() {
     [lookups.membersById],
   );
 
+  const getLatestSnapshot = useCallback(() => engine.getSnapshot(), [engine]);
+
+  const handleOpenEditDraft = useCallback((entry: OutboxEntry, initialRecipientId: string) => {
+    setEditDraftsById((prev) => {
+      const existing = prev[entry.message_id];
+      if (existing && isEditDraftMatchingEntry(existing, entry)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        [entry.message_id]: {
+          messageId: entry.message_id,
+          conversationId: entry.conversation_id,
+          enqueueSeq: entry.enqueue_seq,
+          originalContent: entry.request.content_md,
+          originalRecipientId: entry.request.recipients[0]?.member_id ?? "",
+          draftContent: entry.request.content_md,
+          draftRecipientId: initialRecipientId,
+          feedback: null,
+        },
+      };
+    });
+  }, []);
+
+  const handleUpdateEditDraft = useCallback(
+    (
+      messageId: string,
+      patch: {
+        readonly draftContent?: string;
+        readonly draftRecipientId?: string;
+        readonly feedback?: string | null;
+      },
+    ) => {
+      setEditDraftsById((prev) => {
+        const current = prev[messageId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [messageId]: {
+            ...current,
+            ...(patch.draftContent !== undefined ? { draftContent: patch.draftContent } : {}),
+            ...(patch.draftRecipientId !== undefined
+              ? { draftRecipientId: patch.draftRecipientId }
+              : {}),
+            ...(patch.feedback !== undefined ? { feedback: patch.feedback } : {}),
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const handleCloseEditDraft = useCallback((messageId: string) => {
+    setEditDraftsById((prev) => {
+      if (!(messageId in prev)) return prev;
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+  }, []);
+
   const handleResumeProlongedFailure = useCallback(async () => {
+    if (!canMutateOutbox(engine.getSnapshot())) return;
     setIsResumingProlonged(true);
     setProlongedResumeError(null);
     try {
@@ -177,20 +310,67 @@ export function OutboxScreen() {
     }
   }, [engine]);
 
+  const handleRetryAckCommit = useCallback(async () => {
+    if (!canMutateOutbox(engine.getSnapshot())) return;
+    setIsRetryingAckCommit(true);
+    try {
+      await engine.retryStorageAndSync();
+    } finally {
+      setIsRetryingAckCommit(false);
+    }
+  }, [engine]);
+
+  // 判断変更3・I-4：端末回復＋会話一覧成功＋全会話 syncConversation 成功でのみ成功とする
   const handleEvictedResync = useCallback(async () => {
     setEvictedResyncStatus("running");
     try {
       await engine.retryStorageAndSync();
-      const next = engine.getSnapshot();
-      if (next.storageStatus === "ready" && !next.meta?.storage_evicted) {
-        setEvictedResyncStatus("succeeded");
-      } else {
-        setEvictedResyncStatus("failed");
-      }
     } catch {
-      setEvictedResyncStatus("failed");
+      setEvictedResyncStatus("storage_failed");
+      return;
     }
-  }, [engine]);
+
+    const afterStorage = engine.getSnapshot();
+    if (
+      afterStorage.storageStatus !== "ready" ||
+      afterStorage.meta === null ||
+      afterStorage.meta.storage_evicted === true
+    ) {
+      setEvictedResyncStatus("storage_failed");
+      return;
+    }
+
+    const convResult = await lookups.refetchConversations();
+    if (!convResult.ok) {
+      setEvictedResyncStatus("server_unconfirmed");
+      return;
+    }
+
+    for (const conv of convResult.conversations) {
+      try {
+        const synced = await engine.syncConversation(conv.id);
+        if (!synced) {
+          setEvictedResyncStatus("server_unconfirmed");
+          return;
+        }
+      } catch {
+        setEvictedResyncStatus("server_unconfirmed");
+        return;
+      }
+    }
+
+    const finalSnapshot = engine.getSnapshot();
+    if (
+      finalSnapshot.storageStatus !== "ready" ||
+      finalSnapshot.meta === null ||
+      finalSnapshot.meta.storage_evicted === true
+    ) {
+      setEvictedResyncStatus("storage_failed");
+      return;
+    }
+
+    setEvictedResyncStatus("succeeded");
+  }, [engine, lookups.refetchConversations]);
 
   const handleReloadPage = useCallback(() => {
     if (typeof window !== "undefined") {
@@ -216,24 +396,30 @@ export function OutboxScreen() {
     [engine],
   );
 
+  // 判断変更2・I-3：sync_failed / not_confirmed 分離＋会話一覧再取得の並行促進
   const handleCheckConflict = useCallback(
     async (entry: OutboxEntry) => {
       setConflictCheckById((prev) => ({ ...prev, [entry.message_id]: "checking" }));
-      const ok = await engine.syncConversation(entry.conversation_id);
-      if (!ok) {
-        setConflictCheckById((prev) => ({ ...prev, [entry.message_id]: "not_found" }));
-        return;
+      void lookups.refetchConversations();
+      try {
+        const ok = await engine.syncConversation(entry.conversation_id);
+        if (!ok) {
+          setConflictCheckById((prev) => ({ ...prev, [entry.message_id]: "sync_failed" }));
+          return;
+        }
+        const displayState = engine.getConversationDisplay(entry.conversation_id);
+        const found = displayState.rows.some(
+          (row) => row.kind === "confirmed" && row.message_id === entry.message_id,
+        );
+        setConflictCheckById((prev) => ({
+          ...prev,
+          [entry.message_id]: found ? "found" : "not_confirmed",
+        }));
+      } catch {
+        setConflictCheckById((prev) => ({ ...prev, [entry.message_id]: "sync_failed" }));
       }
-      const displayState = engine.getConversationDisplay(entry.conversation_id);
-      const found = displayState.rows.some(
-        (row) => row.kind === "confirmed" && row.message_id === entry.message_id,
-      );
-      setConflictCheckById((prev) => ({
-        ...prev,
-        [entry.message_id]: found ? "found" : "not_found",
-      }));
     },
-    [engine],
+    [engine, lookups.refetchConversations],
   );
 
   const handleResyncConversation = useCallback(
@@ -242,7 +428,7 @@ export function OutboxScreen() {
   );
 
   const isEmpty =
-    !unreadable &&
+    pendingCountAvailable &&
     pendingSummary.total === 0 &&
     ackedEntries.length === 0 &&
     snapshot.pendingAckCommitCount === 0;
@@ -252,7 +438,7 @@ export function OutboxScreen() {
       data-testid="outbox-screen"
       className="mx-auto flex w-full max-w-[var(--outbox-content-max-width)] flex-col gap-5 text-foreground"
     >
-      {/* 1. 画面ヘッダ（判断2・6） */}
+      {/* 1. 画面ヘッダ（判断2・6・判断変更4） */}
       <header className="flex flex-col gap-2" data-testid="outbox-header">
         <div>
           {canGoBack ? (
@@ -284,7 +470,7 @@ export function OutboxScreen() {
             data-testid="outbox-summary"
             className="text-sm font-medium text-foreground tabular-nums"
           >
-            {unreadable ? "取得不可" : formatPendingSummaryText(pendingSummary)}
+            {pendingCountAvailable ? formatPendingSummaryText(pendingSummary) : "取得不可"}
           </p>
         </div>
 
@@ -295,24 +481,25 @@ export function OutboxScreen() {
         ) : null}
       </header>
 
-      {/* 2. 全体停止・異常帯（判断7・8） */}
+      {/* 2. 全体停止・異常帯（判断7・8・判断変更3・4・5） */}
       <OutboxBanners
         snapshot={snapshot}
         globalPause={globalPause}
         pendingCount={pendingSummary.total}
+        pendingCountAvailable={pendingCountAvailable}
         nowMs={nowMs}
         canMutate={canMutate}
         isResumingProlonged={isResumingProlonged}
         prolongedResumeError={prolongedResumeError}
         isRetryingStorage={isRetryingStorage}
-        evictedResyncStatus={evictedResyncStatus}
+        evictedResyncStatus={effectiveEvictedResyncStatus}
         onResumeProlongedFailure={() => void handleResumeProlongedFailure()}
         onRetryStorage={() => void handleRetryStorage()}
         onEvictedResync={() => void handleEvictedResync()}
         onReloadPage={handleReloadPage}
       />
 
-      {/* 取得不可 / IDB 利用不可表示（0 件に置き換えない） */}
+      {/* 取得不可 / IDB 利用不可表示（0 件に置き換えない・I-5・I-7） */}
       {unreadable ? (
         <section
           role="alert"
@@ -325,8 +512,19 @@ export function OutboxScreen() {
                 送信機能を停止しています
               </h2>
               <p>
-                この端末では保存領域（IndexedDB）を利用できないため、送信機能を停止しています。入力中の内容は各画面に残っています（メモリのみでの送信は行いません）
+                この端末では保存領域（IndexedDB）を利用できないため、送信機能を停止しています。この画面で編集中の内容は、画面を閉じるまで保持されます（メモリのみでの送信は行いません）。
               </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="min-h-[var(--size-touch-target-min)]"
+                  disabled={isRetryingStorage}
+                  onClick={() => void handleRetryStorage()}
+                >
+                  再試行
+                </Button>
+              </div>
             </>
           ) : (
             <>
@@ -361,7 +559,7 @@ export function OutboxScreen() {
         </section>
       ) : null}
 
-      {/* 空状態（未達 0 件かつ acked 0 件かつ pendingAckCommitCount 0 件・IDB 正常） */}
+      {/* 空状態（件数利用可能かつ未達 0 件かつ acked 0 件かつ pendingAckCommitCount 0 件） */}
       {isEmpty ? (
         <section
           data-testid="outbox-empty-state"
@@ -419,7 +617,9 @@ export function OutboxScreen() {
                       )}
                     </h2>
                     <span className="text-xs text-muted-foreground tabular-nums">
-                      未達 {group.entries.length}件
+                      {isEvicted
+                        ? `端末から読める未達 ${group.entries.length}件`
+                        : `未達 ${group.entries.length}件`}
                     </span>
                   </div>
                   {groupPauseLabel ? (
@@ -435,7 +635,7 @@ export function OutboxScreen() {
                   ) : null}
                 </div>
 
-                {/* 先頭行 failed_permanent で後続がある場合の案内行 */}
+                {/* 先頭行 failed_permanent で後続がある場合の案内行（判断変更5・I-6） */}
                 {group.headFailedPermanent && trailingCount > 0 ? (
                   <p
                     data-testid={`outbox-group-blocked-${group.conversationId}`}
@@ -443,7 +643,7 @@ export function OutboxScreen() {
                   >
                     先頭の未確認行が要対応のため、この会話の後続 {trailingCount}件
                     は順序を保って停止中です
-                    {!globalPause.hasAnyGlobalPause ? "。他の会話の送信は継続されます。" : ""}
+                    {otherConversationsContinue ? "。他の会話の送信は継続されます。" : "。"}
                   </p>
                 ) : null}
 
@@ -457,6 +657,9 @@ export function OutboxScreen() {
                         ? "先行メッセージの対応待ち"
                         : "先行メッセージの受付完了待ち（投入順を保持）";
                     }
+                    const rawDraft = editDraftsById[entry.message_id] ?? null;
+                    const matchedDraft =
+                      rawDraft && isEditDraftMatchingEntry(rawDraft, entry) ? rawDraft : null;
 
                     return (
                       <OutboxEntryRow
@@ -465,16 +668,24 @@ export function OutboxScreen() {
                         conversationInfo={convInfo}
                         memberInfo={memberInfo}
                         activeMembers={lookups.activeMembers}
-                        membersLoaded={lookups.membersLoaded}
+                        membersStatus={lookups.membersStatus}
+                        conversationsStatus={lookups.conversationsStatus}
                         globalPause={globalPause}
                         precedingHint={precedingHint}
                         canMutate={canMutate}
                         nowMs={nowMs}
                         isResumingProlonged={isResumingProlonged}
                         conflictCheckState={conflictCheckById[entry.message_id] ?? "idle"}
+                        editDraft={matchedDraft}
+                        getLatestSnapshot={getLatestSnapshot}
+                        onOpenEditDraft={handleOpenEditDraft}
+                        onUpdateEditDraft={handleUpdateEditDraft}
+                        onCloseEditDraft={handleCloseEditDraft}
                         onCancelEntry={handleCancelEntry}
                         onReplaceEntry={handleReplaceEntry}
                         onCheckConflict={handleCheckConflict}
+                        onRefetchConversations={lookups.refetchConversations}
+                        onRefetchMembers={lookups.refetchMembers}
                         onRelogin={handleRelogin}
                         onResumeProlongedFailure={() => void handleResumeProlongedFailure()}
                       />
@@ -487,19 +698,21 @@ export function OutboxScreen() {
         </div>
       ) : null}
 
-      {/* 4. 受付済み・同期確認中セクション（判断10） */}
-      {!unreadable ? (
-        <OutboxAckedSection
-          ackedEntries={ackedEntries}
-          pendingAckCommitCount={snapshot.pendingAckCommitCount}
-          nowMs={nowMs}
-          isRetryingStorage={isRetryingStorage}
-          resolveConversation={resolveConversation}
-          resolveMember={resolveMember}
-          onRetryStorage={() => void handleRetryStorage()}
-          onResyncConversation={handleResyncConversation}
-        />
-      ) : null}
+      {/* 4. 受付済み・同期確認中セクション（判断10・判断変更4・I-5：読取不可でも pendingAckCommitCount を独立表示） */}
+      <OutboxAckedSection
+        ackedEntries={unreadable ? [] : ackedEntries}
+        pendingAckCommitCount={snapshot.pendingAckCommitCount}
+        nowMs={nowMs}
+        canCommitAck={canMutate}
+        commitAckBlockedReason={mutateBlockedReason}
+        isRetryingAckCommit={isRetryingAckCommit}
+        conversationsStatus={lookups.conversationsStatus}
+        resolveConversation={resolveConversation}
+        resolveMember={resolveMember}
+        onRetryAckCommit={() => void handleRetryAckCommit()}
+        onResyncConversation={handleResyncConversation}
+        onRefetchConversations={lookups.refetchConversations}
+      />
     </div>
   );
 }

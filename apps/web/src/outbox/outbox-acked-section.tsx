@@ -5,16 +5,21 @@ import { FullDateTime, OngoingElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import type { OutboxEntry } from "../lib/outbox";
 import type { ResolvedConversationInfo, ResolvedMemberInfo } from "./model";
+import type { OutboxLookupStatus } from "./use-outbox-lookups";
 
 export interface OutboxAckedSectionProps {
   readonly ackedEntries: readonly OutboxEntry[];
   readonly pendingAckCommitCount: number;
   readonly nowMs: number;
-  readonly isRetryingStorage: boolean;
+  readonly canCommitAck: boolean;
+  readonly commitAckBlockedReason: string | null;
+  readonly isRetryingAckCommit: boolean;
+  readonly conversationsStatus: OutboxLookupStatus;
   readonly resolveConversation: (conversationId: string) => ResolvedConversationInfo;
   readonly resolveMember: (memberId: string) => ResolvedMemberInfo;
-  readonly onRetryStorage: () => void;
+  readonly onRetryAckCommit: () => void;
   readonly onResyncConversation: (conversationId: string) => Promise<boolean>;
+  readonly onRefetchConversations: () => Promise<unknown>;
 }
 
 /**
@@ -29,11 +34,15 @@ export function OutboxAckedSection({
   ackedEntries,
   pendingAckCommitCount,
   nowMs,
-  isRetryingStorage,
+  canCommitAck,
+  commitAckBlockedReason,
+  isRetryingAckCommit,
+  conversationsStatus,
   resolveConversation,
   resolveMember,
-  onRetryStorage,
+  onRetryAckCommit,
   onResyncConversation,
+  onRefetchConversations,
 }: OutboxAckedSectionProps) {
   const [resyncStateById, setResyncStateById] = useState<
     Readonly<Record<string, "running" | "failed">>
@@ -45,7 +54,15 @@ export function OutboxAckedSection({
 
   const handleResync = async (entry: OutboxEntry) => {
     setResyncStateById((prev) => ({ ...prev, [entry.message_id]: "running" }));
-    const ok = await onResyncConversation(entry.conversation_id);
+    if (!resolveConversation(entry.conversation_id).target) {
+      void onRefetchConversations();
+    }
+    let ok = false;
+    try {
+      ok = await onResyncConversation(entry.conversation_id);
+    } catch {
+      ok = false;
+    }
     setResyncStateById((prev) => {
       const next = { ...prev };
       if (ok) {
@@ -82,8 +99,8 @@ export function OutboxAckedSection({
               variant="outline"
               size="sm"
               className="min-h-[var(--size-touch-target-min)]"
-              disabled={isRetryingStorage}
-              onClick={onRetryStorage}
+              disabled={!canCommitAck || isRetryingAckCommit}
+              onClick={onRetryAckCommit}
             >
               記録の再試行
             </Button>
@@ -93,6 +110,14 @@ export function OutboxAckedSection({
             サーバーで受付済みの応答を端末の保存領域へ記録できていません（{pendingAckCommitCount}
             件）。再送はせず、記録の再試行を行ってください。
           </p>
+          {!canCommitAck && commitAckBlockedReason ? (
+            <p
+              data-testid="outbox-pending-ack-commit-blocked-reason"
+              className="mt-1 text-xs text-muted-foreground"
+            >
+              {commitAckBlockedReason}
+            </p>
+          ) : null}
         </StatusBanner>
       ) : null}
 
@@ -176,7 +201,23 @@ export function OutboxAckedSection({
                           </Link>
                         )}
                       </Button>
-                    ) : null}
+                    ) : (
+                      <>
+                        <span className="text-xs text-muted-foreground">
+                          対象会話を解決できません
+                        </span>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          data-testid={`outbox-acked-refetch-conv-${entry.message_id}`}
+                          className="min-h-[var(--size-touch-target-min)]"
+                          disabled={conversationsStatus === "loading"}
+                          onClick={() => void onRefetchConversations()}
+                        >
+                          会話情報を再取得
+                        </Button>
+                      </>
+                    )}
                   </div>
                 ) : null}
               </li>

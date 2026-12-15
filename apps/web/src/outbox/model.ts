@@ -48,6 +48,17 @@ export interface OutboxGlobalPauseState {
   readonly hasAnyGlobalPause: boolean;
 }
 
+export interface OutboxEditDraft {
+  readonly messageId: string;
+  readonly conversationId: string;
+  readonly enqueueSeq: number;
+  readonly originalContent: string;
+  readonly originalRecipientId: string;
+  readonly draftContent: string;
+  readonly draftRecipientId: string;
+  readonly feedback: string | null;
+}
+
 const UNREADABLE_STORAGE_STATUSES: ReadonlySet<OutboxStorageStatus> = new Set([
   "unavailable",
   "read_error",
@@ -63,6 +74,23 @@ export function isStorageUnreadable(status: OutboxStorageStatus): boolean {
 }
 
 /**
+ * 保存領域の消失状態かどうか。
+ */
+export function isStorageEvicted(snapshot: OutboxSnapshot): boolean {
+  return snapshot.storageStatus === "storage_evicted" || snapshot.meta?.storage_evicted === true;
+}
+
+/**
+ * 未達件数が利用可能かどうか（エンジンの computePendingCount と同条件＋meta.storage_evicted・判断変更4）。
+ */
+export function isPendingCountAvailable(snapshot: OutboxSnapshot): boolean {
+  if (isStorageUnreadable(snapshot.storageStatus)) return false;
+  if (isStorageEvicted(snapshot)) return false;
+  if (snapshot.meta === null) return false;
+  return true;
+}
+
+/**
  * 変更系操作（取り消し・修正して再送・再開）が実行可能か（判断9）。
  */
 export function canMutateOutbox(snapshot: OutboxSnapshot): boolean {
@@ -70,6 +98,120 @@ export function canMutateOutbox(snapshot: OutboxSnapshot): boolean {
   if (snapshot.lockStatus === "unavailable") return false;
   if (snapshot.storageStatus === "version_outdated") return false;
   if (isStorageUnreadable(snapshot.storageStatus)) return false;
+  return true;
+}
+
+/**
+ * 書込不可の理由を返す。書込可能な場合は null。
+ */
+export function getMutateBlockedReason(snapshot: OutboxSnapshot): string | null {
+  if (snapshot.storageStatus === "version_outdated") {
+    return "アプリの更新により、このタブでの書き込みを停止しています。ページを再読み込みしてください。";
+  }
+  if (snapshot.lockStatus === "unavailable") {
+    return "このブラウザ環境では複数タブ間の送信調停（Web Locks）を利用できないため、書き込みを実行できません。";
+  }
+  if (isStorageUnreadable(snapshot.storageStatus)) {
+    return "保存領域を読み取れないため、書き込みを実行できません。保存領域を復旧してから再試行してください。";
+  }
+  if (snapshot.readOnly) {
+    return "このタブは読み取り専用のため、書き込みを実行できません。";
+  }
+  return null;
+}
+
+/**
+ * 行の状態だけで取り消し可能かどうか（I-1）。
+ */
+export function isEntryCancelable(entry: OutboxEntry): boolean {
+  return isUntriedQueued(entry) || entry.state === "failed_permanent";
+}
+
+/**
+ * 画面全体の書込可否を含めて行を取り消し可能かどうか（I-1）。
+ */
+export function canCancelOutboxEntry(entry: OutboxEntry, canMutate: boolean): boolean {
+  return canMutate && isEntryCancelable(entry);
+}
+
+/**
+ * 行の状態だけで修正して再送（409 別送信含む）可能かどうか（I-1）。
+ */
+export function isEntryReplaceable(entry: OutboxEntry): boolean {
+  return entry.state === "failed_permanent" && entry.last_error_class !== "http_403";
+}
+
+/**
+ * 画面全体の書込可否を含めて行を修正して再送可能かどうか（I-1）。
+ */
+export function canReplaceOutboxEntry(entry: OutboxEntry, canMutate: boolean): boolean {
+  return canMutate && isEntryReplaceable(entry);
+}
+
+/**
+ * 退避した編集下書きが現在の行と同一の編集対象であるか判定する（I-7）。
+ */
+export function isEditDraftMatchingEntry(draft: OutboxEditDraft, entry: OutboxEntry): boolean {
+  const currentRecipientId = entry.request.recipients[0]?.member_id ?? "";
+  return (
+    draft.messageId === entry.message_id &&
+    draft.conversationId === entry.conversation_id &&
+    draft.enqueueSeq === entry.enqueue_seq &&
+    draft.originalContent === entry.request.content_md &&
+    draft.originalRecipientId === currentRecipientId &&
+    isEntryReplaceable(entry)
+  );
+}
+
+/**
+ * 429 送信制限以外に併存している停止要因の解除条件を列挙する（I-6・判断変更5）。
+ */
+export function getNonRateLimitPauseReasons(
+  snapshot: OutboxSnapshot,
+  globalPause: OutboxGlobalPauseState,
+): readonly string[] {
+  const reasons: string[] = [];
+  if (globalPause.isAuthPaused) {
+    reasons.push("再ログイン");
+  }
+  if (globalPause.isProlongedPaused) {
+    reasons.push("長期停止の手動再開");
+  }
+  if (snapshot.lockStatus === "unavailable") {
+    reasons.push("Web Locks 利用可能環境での再開");
+  }
+  if (snapshot.storageStatus === "version_outdated") {
+    reasons.push("ページの再読み込み");
+  }
+  if (
+    (snapshot.storageStatus !== "ready" && snapshot.storageStatus !== "version_outdated") ||
+    snapshot.meta?.storage_evicted === true
+  ) {
+    reasons.push("保存領域の復旧");
+  }
+  if (
+    snapshot.readOnly &&
+    snapshot.lockStatus !== "unavailable" &&
+    snapshot.storageStatus === "ready"
+  ) {
+    reasons.push("読み取り専用状態の解消");
+  }
+  return reasons;
+}
+
+/**
+ * 先頭行停止時に「他の会話の送信は継続されます」と明言できるか（判断変更5・I-6）。
+ */
+export function canOtherConversationsContinue(
+  snapshot: OutboxSnapshot,
+  globalPause: OutboxGlobalPauseState,
+): boolean {
+  if (!snapshot.isLeader) return false;
+  if (snapshot.lockStatus !== "available") return false;
+  if (snapshot.readOnly) return false;
+  if (snapshot.storageStatus !== "ready") return false;
+  if (snapshot.meta === null || snapshot.meta.storage_evicted === true) return false;
+  if (globalPause.hasAnyGlobalPause) return false;
   return true;
 }
 
@@ -169,15 +311,28 @@ export function formatPendingSummaryText(summary: PendingSummaryBreakdown): stri
 }
 
 /**
- * 保証範囲文言を返す（判断6・仕上げ §1）。
+ * 保証範囲文言を返す（判断6・判断変更5・仕上げ §1）。
  * 未達 0 件のときは null。
  */
 export function getGuaranteeNoticeText(
   pendingTotal: number,
   globalPause: OutboxGlobalPauseState,
+  snapshot?: OutboxSnapshot,
 ): string | null {
   if (pendingTotal <= 0) {
     return null;
+  }
+
+  if (
+    snapshot &&
+    (snapshot.lockStatus === "unavailable" ||
+      snapshot.storageStatus === "version_outdated" ||
+      snapshot.readOnly ||
+      snapshot.storageStatus !== "ready" ||
+      snapshot.meta === null ||
+      snapshot.meta.storage_evicted === true)
+  ) {
+    return "送信箱に保存済み。現在のタブ・保存状態が復旧するまで自動再開されません";
   }
 
   if (globalPause.isProlongedPaused) {
@@ -191,7 +346,7 @@ export function getGuaranteeNoticeText(
   }
 
   if (globalPause.isAuthPaused && globalPause.isRateLimited) {
-    return "送信箱に保存済み。再ログインおよび送信制限の解除後に自動再開します";
+    return "送信箱に保存済み。再ログインと送信制限の解除の両方が完了するまで送信は停止しています";
   }
 
   if (globalPause.isAuthPaused) {
@@ -393,18 +548,23 @@ export function getEntryStatusDisplay(
   }
 
   // queued
+  const reasonForEntry =
+    entry.last_error_class === "http_429" && !globalPause.isRateLimited
+      ? "前回の送信制限"
+      : formatErrorReason(entry);
+
   if (globalPause.isProlongedPaused && !isUntriedQueued(entry)) {
     return {
       label: "未確認・自動再送を一時停止中",
       tone: "failed",
-      reason: formatErrorReason(entry),
+      reason: reasonForEntry,
       nextAttemptAt: null,
     };
   }
 
   if (
-    entry.last_error_class === "http_429" ||
-    (globalPause.isRateLimited && !isUntriedQueued(entry))
+    globalPause.isRateLimited &&
+    (!isUntriedQueued(entry) || entry.last_error_class === "http_429")
   ) {
     const nextAttempt = computeEffectiveNextAttemptAt(
       entry.next_attempt_at,
@@ -413,12 +573,12 @@ export function getEntryStatusDisplay(
     return {
       label: "未確認・送信制限待ち",
       tone: "awaiting",
-      reason: formatErrorReason(entry) ?? "送信制限により一時停止中",
+      reason: reasonForEntry ?? "送信制限により一時停止中",
       nextAttemptAt: nextAttempt,
     };
   }
 
-  if (isRetryWaitingQueued(entry)) {
+  if (isRetryWaitingQueued(entry) || entry.last_error_class === "http_429") {
     const nextAttempt = computeEffectiveNextAttemptAt(
       entry.next_attempt_at,
       globalPause.rateLimitUntil,
@@ -426,7 +586,7 @@ export function getEntryStatusDisplay(
     return {
       label: "未確認・再試行待ち",
       tone: "awaiting",
-      reason: formatErrorReason(entry),
+      reason: reasonForEntry,
       nextAttemptAt: nextAttempt,
     };
   }
@@ -437,6 +597,20 @@ export function getEntryStatusDisplay(
     reason: null,
     nextAttemptAt: null,
   };
+}
+
+/**
+ * 行メタ情報の試行回数表示を返す（N-1）。
+ * attempt_count === 0 でも acceptance_unknown === true の場合は「未試行」と断定しない。
+ */
+export function formatAttemptCountText(entry: OutboxEntry): string {
+  if (entry.attempt_count > 0) {
+    return `試行 ${entry.attempt_count}回`;
+  }
+  if (entry.acceptance_unknown) {
+    return "試行回数未記録";
+  }
+  return "未試行";
 }
 
 function computeEffectiveNextAttemptAt(

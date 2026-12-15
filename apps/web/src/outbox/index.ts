@@ -11,22 +11,34 @@ export {
 } from "./api";
 export {
   type ConversationRouteTarget,
+  canCancelOutboxEntry,
   canMutateOutbox,
   canNavigateBackInApp,
+  canOtherConversationsContinue,
+  canReplaceOutboxEntry,
   computePendingSummary,
   type EntryStateTone,
   type EntryStatusDisplay,
+  formatAttemptCountText,
   formatErrorReason,
   formatPendingSummaryText,
   getAckedEntries,
   getEntryStatusDisplay,
   getGlobalPauseState,
   getGuaranteeNoticeText,
+  getMutateBlockedReason,
+  getNonRateLimitPauseReasons,
   groupPendingEntries,
+  isEditDraftMatchingEntry,
+  isEntryCancelable,
+  isEntryReplaceable,
+  isPendingCountAvailable,
   isRetryWaitingQueued,
+  isStorageEvicted,
   isStorageUnreadable,
   isUntriedQueued,
   type OutboxConversationGroup,
+  type OutboxEditDraft,
   type OutboxGlobalPauseState,
   type PendingSummaryBreakdown,
   type ResolvedConversationInfo,
@@ -47,4 +59,8 @@ export {
   type OutboxEntryRowProps,
 } from "./outbox-entry-row";
 export { OutboxScreen } from "./outbox-screen";
-export { type OutboxLookupsState, useOutboxLookups } from "./use-outbox-lookups";
+export {
+  type OutboxLookupStatus,
+  type OutboxLookupsState,
+  useOutboxLookups,
+} from "./use-outbox-lookups";

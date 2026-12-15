@@ -10,6 +10,7 @@ export interface OutboxConfirmDialogProps {
   readonly confirmLabel: string;
   readonly cancelLabel?: string;
   readonly busy?: boolean;
+  readonly confirmDisabled?: boolean;
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
   readonly testId?: string;
@@ -27,6 +28,7 @@ export function OutboxConfirmDialog({
   confirmLabel,
   cancelLabel = "キャンセル",
   busy = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
   testId = "outbox-confirm-dialog",
@@ -80,7 +82,7 @@ export function OutboxConfirmDialog({
             variant="default"
             size="sm"
             className="min-h-[var(--size-touch-target-min)]"
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             onClick={onConfirm}
           >
             {confirmLabel}

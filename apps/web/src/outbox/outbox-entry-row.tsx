@@ -1,21 +1,45 @@
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FullDateTime, OngoingElapsed, TimeWithSeconds } from "../components/time";
 import { Button } from "../components/ui/button";
-import type { CancelResult, OutboxEntry, OutboxReplaceInput, ReplaceResult } from "../lib/outbox";
+import type {
+  CancelResult,
+  OutboxEntry,
+  OutboxReplaceInput,
+  OutboxSnapshot,
+  ReplaceResult,
+} from "../lib/outbox";
 import { cn } from "../lib/utils";
 import type { OutboxMemberSummary } from "./api";
 import {
+  canCancelOutboxEntry,
+  canMutateOutbox,
+  canReplaceOutboxEntry,
   type EntryStateTone,
+  formatAttemptCountText,
   getEntryStatusDisplay,
+  isEntryCancelable,
+  isEntryReplaceable,
   isUntriedQueued,
+  type OutboxEditDraft,
   type OutboxGlobalPauseState,
   type ResolvedConversationInfo,
   type ResolvedMemberInfo,
 } from "./model";
 import { OutboxConfirmDialog } from "./outbox-confirm-dialog";
+import type { OutboxLookupStatus } from "./use-outbox-lookups";
 
-export type ConflictCheckState = "idle" | "checking" | "found" | "not_found";
+export type ConflictCheckState = "idle" | "checking" | "found" | "sync_failed" | "not_confirmed";
+
+interface CancelDialogContext {
+  readonly messageId: string;
+  readonly openedAcceptanceUnknown: boolean;
+  readonly openedUntriedQueued: boolean;
+}
+
+interface ReplaceConfirmContext {
+  readonly messageId: string;
+}
 
 const ACCEPTANCE_UNKNOWN_NOTICE = "過去の試行がすでにサーバーで受付済みである可能性があります";
 
@@ -46,21 +70,119 @@ function isLongBody(content: string): boolean {
   return false;
 }
 
+function getCancelInvalidReason(
+  ctx: CancelDialogContext,
+  latestEntry: OutboxEntry | undefined,
+  latestCanMutate: boolean,
+  isReplacingNow: boolean,
+): string | null {
+  if (!latestEntry || latestEntry.message_id !== ctx.messageId) {
+    return "対象メッセージが見つからないため、取り消し確認を終了しました";
+  }
+  if (!latestCanMutate) {
+    return "現在の状態では書き込みできないため、取り消しを実行できません";
+  }
+  if (!isEntryCancelable(latestEntry)) {
+    return "メッセージの状態が変わったため、取り消しできなくなりました";
+  }
+  if (latestEntry.acceptance_unknown !== ctx.openedAcceptanceUnknown) {
+    return "メッセージの確認前提が変わったため、取り消し確認をやり直してください";
+  }
+  if (isUntriedQueued(latestEntry) !== ctx.openedUntriedQueued) {
+    return "メッセージの状態が変わったため、取り消し確認をやり直してください";
+  }
+  if (isReplacingNow) {
+    return "修正して再送の処理中のため、取り消しを実行できません";
+  }
+  return null;
+}
+
+function getReplaceInvalidReason(params: {
+  readonly targetMessageId: string;
+  readonly latestEntry: OutboxEntry | undefined;
+  readonly latestCanMutate: boolean;
+  readonly isCancellingNow: boolean;
+  readonly membersStatus: OutboxLookupStatus;
+  readonly activeMembers: readonly OutboxMemberSummary[];
+  readonly draftRecipientId: string;
+  readonly draftContent: string;
+  readonly requireAcceptanceUnknown: boolean;
+}): string | null {
+  const {
+    targetMessageId,
+    latestEntry,
+    latestCanMutate,
+    isCancellingNow,
+    membersStatus,
+    activeMembers,
+    draftRecipientId,
+    draftContent,
+    requireAcceptanceUnknown,
+  } = params;
+
+  if (!latestEntry || latestEntry.message_id !== targetMessageId) {
+    return "対象メッセージが見つからないため、修正して再送を実行できません";
+  }
+  if (!latestCanMutate) {
+    return "現在の状態では書き込みできないため、修正して再送を実行できません";
+  }
+  if (!isEntryReplaceable(latestEntry)) {
+    return "メッセージの状態が変わったため、修正して再送できなくなりました";
+  }
+  if (isCancellingNow) {
+    return "取り消し処理中のため、修正して再送を実行できません";
+  }
+  if (requireAcceptanceUnknown && !latestEntry.acceptance_unknown) {
+    return "メッセージの確認前提が変わったため、修正して再送の確認をやり直してください";
+  }
+  if (membersStatus === "loading") {
+    return "メンバー一覧の取得完了まで送信先を確定できません";
+  }
+  if (membersStatus === "error") {
+    return "メンバー一覧を取得できないため、送信先を確認できません";
+  }
+  const recipientValid =
+    draftRecipientId.length > 0 &&
+    activeMembers.some((member) => member.id === draftRecipientId && !member.is_archived);
+  if (!recipientValid) {
+    return "選択中の指名先メンバーは現在選択できません。有効なメンバーを選択してください";
+  }
+  if (!draftContent.trim()) {
+    return "本文と指名先メンバーを入力してください";
+  }
+  return null;
+}
+
 export interface OutboxEntryRowProps {
   readonly entry: OutboxEntry;
   readonly conversationInfo: ResolvedConversationInfo;
   readonly memberInfo: ResolvedMemberInfo;
   readonly activeMembers: readonly OutboxMemberSummary[];
-  readonly membersLoaded: boolean;
+  readonly membersStatus: OutboxLookupStatus;
+  readonly conversationsStatus: OutboxLookupStatus;
   readonly globalPause: OutboxGlobalPauseState;
   readonly precedingHint: string | null;
   readonly canMutate: boolean;
   readonly nowMs: number;
   readonly isResumingProlonged: boolean;
   readonly conflictCheckState: ConflictCheckState;
+  readonly editDraft: OutboxEditDraft | null;
+  readonly getLatestSnapshot: () => OutboxSnapshot;
+  readonly onOpenEditDraft: (entry: OutboxEntry, initialRecipientId: string) => void;
+  readonly onUpdateEditDraft: (
+    messageId: string,
+    patch: {
+      readonly draftContent?: string;
+      readonly draftRecipientId?: string;
+      readonly feedback?: string | null;
+    },
+  ) => void;
+  readonly onCloseEditDraft: (messageId: string) => void;
   readonly onCancelEntry: (messageId: string) => Promise<CancelResult>;
   readonly onReplaceEntry: (messageId: string, input: OutboxReplaceInput) => Promise<ReplaceResult>;
   readonly onCheckConflict: (entry: OutboxEntry) => Promise<void>;
+  readonly onRefetchConversations: () => Promise<unknown>;
+  readonly onRefetchMembers: () => Promise<unknown>;
   readonly onRelogin: () => void;
   readonly onResumeProlongedFailure: () => void;
 }
@@ -104,16 +226,24 @@ export function OutboxEntryRow({
   conversationInfo,
   memberInfo,
   activeMembers,
-  membersLoaded,
+  membersStatus,
+  conversationsStatus,
   globalPause,
   precedingHint,
   canMutate,
   nowMs,
   isResumingProlonged,
   conflictCheckState,
+  editDraft,
+  getLatestSnapshot,
+  onOpenEditDraft,
+  onUpdateEditDraft,
+  onCloseEditDraft,
   onCancelEntry,
   onReplaceEntry,
   onCheckConflict,
+  onRefetchConversations,
+  onRefetchMembers,
   onRelogin,
   onResumeProlongedFailure,
 }: OutboxEntryRowProps) {
@@ -127,35 +257,141 @@ export function OutboxEntryRow({
   const isProlongedQueuedRow =
     entry.state === "queued" && !untriedQueued && globalPause.isProlongedPaused;
 
+  const canCancel = canCancelOutboxEntry(entry, canMutate);
+  const canReplace = canReplaceOutboxEntry(entry, canMutate);
+
   const [bodyExpanded, setBodyExpanded] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
-  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+  const [cancelDialog, setCancelDialog] = useState<CancelDialogContext | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
 
-  // 修正して再送（または 409 別送信）の行内フォーム状態
-  const [editOpen, setEditOpen] = useState(false);
-  const [draftContent, setDraftContent] = useState(entry.request.content_md);
-  const [draftRecipientId, setDraftRecipientId] = useState(() =>
-    memberInfo.isArchived ? "" : originalMemberId,
-  );
-  const [replaceConfirmOpen, setReplaceConfirmOpen] = useState(false);
+  const [replaceConfirm, setReplaceConfirm] = useState<ReplaceConfirmContext | null>(null);
   const [isReplacing, setIsReplacing] = useState(false);
+
+  const isCancellingRef = useRef(false);
+  const isReplacingRef = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // 最新 lookup / draft を非同期・同期直前チェックで参照するための ref
+  const latestLookupRef = useRef({ membersStatus, activeMembers, editDraft });
+  latestLookupRef.current = { membersStatus, activeMembers, editDraft };
+
+  const editOpen = editDraft !== null && (isEditableFailed || isConflict409);
+  const draftContent = editDraft?.draftContent ?? entry.request.content_md;
+  const draftRecipientId = editDraft?.draftRecipientId ?? "";
+
+  // 指名先セレクトの選択肢はメンバー取得成功時の非アーカイブメンバーのみ（判断変更1・I-2）
+  const recipientOptions: readonly { readonly id: string; readonly label: string }[] =
+    membersStatus === "success"
+      ? activeMembers.map((member) => ({ id: member.id, label: member.name }))
+      : [];
+
+  const isSelectedRecipientValid =
+    membersStatus === "success" &&
+    draftRecipientId.length > 0 &&
+    activeMembers.some((member) => member.id === draftRecipientId && !member.is_archived);
+
+  const cancelInvalidReason = cancelDialog
+    ? getCancelInvalidReason(cancelDialog, entry, canMutate, isReplacing)
+    : null;
+
+  const replaceConfirmInvalidReason = replaceConfirm
+    ? getReplaceInvalidReason({
+        targetMessageId: replaceConfirm.messageId,
+        latestEntry: entry,
+        latestCanMutate: canMutate,
+        isCancellingNow: isCancelling,
+        membersStatus,
+        activeMembers,
+        draftRecipientId,
+        draftContent,
+        requireAcceptanceUnknown: true,
+      })
+    : null;
+
+  // 表示中の確認ダイアログの前提が崩れたら即座に失効させる（I-1・I-2）
+  useEffect(() => {
+    if (cancelDialog && !isCancelling && cancelInvalidReason !== null) {
+      setCancelDialog(null);
+      setActionFeedback(cancelInvalidReason);
+    }
+  }, [cancelDialog, isCancelling, cancelInvalidReason]);
+
+  useEffect(() => {
+    if (replaceConfirm && !isReplacing && replaceConfirmInvalidReason !== null) {
+      setReplaceConfirm(null);
+      setActionFeedback(replaceConfirmInvalidReason);
+      if (editDraft) {
+        onUpdateEditDraft(entry.message_id, { feedback: replaceConfirmInvalidReason });
+      }
+    }
+  }, [
+    replaceConfirm,
+    isReplacing,
+    replaceConfirmInvalidReason,
+    editDraft,
+    entry.message_id,
+    onUpdateEditDraft,
+  ]);
 
   const longBody = isLongBody(entry.request.content_md);
 
-  const openEditForm = () => {
+  const readLatestEntryAndMutate = (): {
+    readonly latestEntry: OutboxEntry | undefined;
+    readonly latestCanMutate: boolean;
+  } => {
+    const latestSnapshot = getLatestSnapshot();
+    const latestEntry = latestSnapshot.entries.find((item) => item.message_id === entry.message_id);
+    const latestCanMutate = canMutateOutbox(latestSnapshot);
+    return { latestEntry, latestCanMutate };
+  };
+
+  const openCancelDialog = () => {
+    if (!canCancel || isCancelling || isReplacing) return;
     setActionFeedback(null);
-    setDraftContent(entry.request.content_md);
-    setDraftRecipientId(memberInfo.isArchived ? "" : originalMemberId);
-    setEditOpen(true);
+    setCancelDialog({
+      messageId: entry.message_id,
+      openedAcceptanceUnknown: entry.acceptance_unknown,
+      openedUntriedQueued: untriedQueued,
+    });
+  };
+
+  const openEditForm = () => {
+    if (!canReplace || isReplacing || isCancelling) return;
+    if (editOpen) {
+      // 編集中に再押下しても下書きを初期化せず、フォームへフォーカスを移す（I-7）
+      textareaRef.current?.focus();
+      return;
+    }
+    setActionFeedback(null);
+    const initialRecipientId =
+      membersStatus === "success" && memberInfo.isArchived ? "" : originalMemberId;
+    onOpenEditDraft(entry, initialRecipientId);
   };
 
   const handleConfirmCancel = async () => {
+    if (isCancellingRef.current || isReplacingRef.current || !cancelDialog) {
+      return;
+    }
+    const { latestEntry, latestCanMutate } = readLatestEntryAndMutate();
+    const invalidReason = getCancelInvalidReason(
+      cancelDialog,
+      latestEntry,
+      latestCanMutate,
+      isReplacingRef.current,
+    );
+    if (invalidReason !== null) {
+      setCancelDialog(null);
+      setActionFeedback(invalidReason);
+      return;
+    }
+
+    isCancellingRef.current = true;
     setIsCancelling(true);
     setActionFeedback(null);
     try {
-      const result = await onCancelEntry(entry.message_id);
-      setCancelDialogOpen(false);
+      const result = await onCancelEntry(cancelDialog.messageId);
+      setCancelDialog(null);
       if (!result.ok) {
         if (result.error === "already_started") {
           setActionFeedback("送信が開始されたため取り消せませんでした");
@@ -164,68 +400,120 @@ export function OutboxEntryRow({
         }
       }
     } finally {
+      isCancellingRef.current = false;
       setIsCancelling(false);
     }
   };
 
-  const executeReplace = async () => {
-    const trimmedContent = draftContent.trim();
-    if (!trimmedContent || !draftRecipientId) {
-      setActionFeedback("本文と指名先メンバーを入力してください");
+  const executeReplace = async (requireAcceptanceUnknown: boolean) => {
+    if (isReplacingRef.current || isCancellingRef.current) {
       return;
     }
+    const { latestEntry, latestCanMutate } = readLatestEntryAndMutate();
+    const {
+      membersStatus: latestMembersStatus,
+      activeMembers: latestActiveMembers,
+      editDraft: latestDraft,
+    } = latestLookupRef.current;
+
+    const currentContent = latestDraft?.draftContent ?? "";
+    const currentRecipientId = latestDraft?.draftRecipientId ?? "";
+
+    const invalidReason = getReplaceInvalidReason({
+      targetMessageId: entry.message_id,
+      latestEntry,
+      latestCanMutate,
+      isCancellingNow: isCancellingRef.current,
+      membersStatus: latestMembersStatus,
+      activeMembers: latestActiveMembers,
+      draftRecipientId: currentRecipientId,
+      draftContent: currentContent,
+      requireAcceptanceUnknown,
+    });
+    if (invalidReason !== null) {
+      setReplaceConfirm(null);
+      setActionFeedback(invalidReason);
+      if (latestDraft) {
+        onUpdateEditDraft(entry.message_id, { feedback: invalidReason });
+      }
+      return;
+    }
+
+    if (!latestEntry) return;
+
+    if (!requireAcceptanceUnknown && latestEntry.acceptance_unknown) {
+      setReplaceConfirm({ messageId: latestEntry.message_id });
+      return;
+    }
+
+    isReplacingRef.current = true;
     setIsReplacing(true);
     setActionFeedback(null);
+    if (latestDraft) {
+      onUpdateEditDraft(entry.message_id, { feedback: null });
+    }
     try {
-      const result = await onReplaceEntry(entry.message_id, {
-        content_md: draftContent,
-        recipients: [{ member_id: draftRecipientId }],
-        ...(entry.request.job_type !== undefined ? { job_type: entry.request.job_type } : {}),
-        ...(entry.request.target_date !== undefined
-          ? { target_date: entry.request.target_date }
+      const result = await onReplaceEntry(latestEntry.message_id, {
+        content_md: currentContent,
+        recipients: [{ member_id: currentRecipientId }],
+        ...(latestEntry.request.job_type !== undefined
+          ? { job_type: latestEntry.request.job_type }
           : {}),
-        ...(entry.request.cross_reference_project_id !== undefined
-          ? { cross_reference_project_id: entry.request.cross_reference_project_id }
+        ...(latestEntry.request.target_date !== undefined
+          ? { target_date: latestEntry.request.target_date }
+          : {}),
+        ...(latestEntry.request.cross_reference_project_id !== undefined
+          ? { cross_reference_project_id: latestEntry.request.cross_reference_project_id }
           : {}),
       });
-      setReplaceConfirmOpen(false);
+      setReplaceConfirm(null);
       if (result.ok) {
-        setEditOpen(false);
+        onCloseEditDraft(latestEntry.message_id);
       } else {
-        setActionFeedback("変更は反映されていません");
+        const msg = "変更は反映されていません";
+        setActionFeedback(msg);
+        if (latestDraft) {
+          onUpdateEditDraft(latestEntry.message_id, { feedback: msg });
+        }
       }
     } finally {
+      isReplacingRef.current = false;
       setIsReplacing(false);
     }
   };
 
   const handleSubmitEditForm = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!canMutate || isReplacing) return;
-    if (!draftContent.trim() || !draftRecipientId) {
-      setActionFeedback("本文と指名先メンバーを入力してください");
+    if (isReplacingRef.current || isCancellingRef.current) return;
+
+    const { latestEntry, latestCanMutate } = readLatestEntryAndMutate();
+    const invalidReason = getReplaceInvalidReason({
+      targetMessageId: entry.message_id,
+      latestEntry,
+      latestCanMutate,
+      isCancellingNow: isCancellingRef.current,
+      membersStatus,
+      activeMembers,
+      draftRecipientId,
+      draftContent,
+      requireAcceptanceUnknown: false,
+    });
+    if (invalidReason !== null) {
+      setActionFeedback(invalidReason);
+      if (editDraft) {
+        onUpdateEditDraft(entry.message_id, { feedback: invalidReason });
+      }
       return;
     }
-    if (entry.acceptance_unknown) {
-      setReplaceConfirmOpen(true);
+
+    if (latestEntry?.acceptance_unknown) {
+      setReplaceConfirm({ messageId: latestEntry.message_id });
       return;
     }
-    void executeReplace();
+    void executeReplace(false);
   };
 
-  // 指名先セレクトの選択肢を構築（判断4）
-  const recipientOptions: readonly { readonly id: string; readonly label: string }[] = (() => {
-    if (activeMembers.length > 0) {
-      return activeMembers.map((m) => ({ id: m.id, label: m.name }));
-    }
-    if (!membersLoaded && originalMemberId) {
-      return [{ id: originalMemberId, label: `${memberInfo.label}（現在の宛先）` }];
-    }
-    return [];
-  })();
-
-  const isSelectedRecipientValid =
-    draftRecipientId.length > 0 && recipientOptions.some((opt) => opt.id === draftRecipientId);
+  const visibleFeedback = actionFeedback ?? editDraft?.feedback ?? null;
 
   return (
     <li
@@ -309,7 +597,9 @@ export function OutboxEntryRow({
         <span>
           滞留 <OngoingElapsed startedAt={entry.enqueued_at} now={nowMs} />
         </span>
-        <span>{entry.attempt_count === 0 ? "未試行" : `試行 ${entry.attempt_count}回`}</span>
+        <span data-testid={`outbox-row-attempt-count-${entry.message_id}`}>
+          {formatAttemptCountText(entry)}
+        </span>
         <span>
           投入 <FullDateTime value={entry.enqueued_at} />
         </span>
@@ -350,7 +640,7 @@ export function OutboxEntryRow({
         </p>
       ) : null}
 
-      {/* 409 既存受付確認の結果表示（判断5） */}
+      {/* 409 既存受付確認の結果表示（判断5・判断変更2・I-3） */}
       {isConflict409 && conflictCheckState !== "idle" ? (
         <div
           role="status"
@@ -361,18 +651,46 @@ export function OutboxEntryRow({
             <span>確認中</span>
           ) : conflictCheckState === "found" ? (
             <>
-              <span>サーバーで受付済みのメッセージがあります</span>
+              <span>
+                サーバーで受付済みのメッセージがあります
+                {!conversationInfo.target
+                  ? "（対象会話を解決できないためリンクを表示できません）"
+                  : ""}
+              </span>
               {conversationInfo.target ? (
                 <ConversationLink
                   info={conversationInfo}
                   label="対象会話を開く"
                   className="inline-flex min-h-[var(--size-touch-target-min)] items-center font-medium text-accent"
                 />
-              ) : null}
+              ) : (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  data-testid={`outbox-row-conflict-refetch-conv-${entry.message_id}`}
+                  className="min-h-[var(--size-touch-target-min)]"
+                  disabled={conversationsStatus === "loading"}
+                  onClick={() => void onRefetchConversations()}
+                >
+                  会話情報を再取得
+                </Button>
+              )}
+            </>
+          ) : conflictCheckState === "sync_failed" ? (
+            <>
+              <span>確定一覧の同期に失敗しました</span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="min-h-[var(--size-touch-target-min)]"
+                onClick={() => void onCheckConflict(entry)}
+              >
+                再取得
+              </Button>
             </>
           ) : (
             <>
-              <span>既存の受付を確認できませんでした</span>
+              <span>同じメッセージ ID の受付済み行は確認できませんでした</span>
               <Button
                 variant="outline"
                 size="sm"
@@ -394,13 +712,13 @@ export function OutboxEntryRow({
       ) : null}
 
       {/* 操作結果のエラー通知 */}
-      {actionFeedback ? (
+      {visibleFeedback ? (
         <p
           role="alert"
           data-testid={`outbox-row-feedback-${entry.message_id}`}
           className="text-xs font-medium text-state-failed-foreground"
         >
-          {actionFeedback}
+          {visibleFeedback}
         </p>
       ) : null}
 
@@ -412,11 +730,8 @@ export function OutboxEntryRow({
             variant="outline"
             size="sm"
             className="min-h-[var(--size-touch-target-min)]"
-            disabled={!canMutate || isCancelling}
-            onClick={() => {
-              setActionFeedback(null);
-              setCancelDialogOpen(true);
-            }}
+            disabled={!canCancel || isCancelling || isReplacing}
+            onClick={openCancelDialog}
           >
             取り消し
           </Button>
@@ -435,16 +750,21 @@ export function OutboxEntryRow({
           </Button>
         ) : null}
 
-        {/* paused_auth：再ログイン */}
+        {/* paused_auth：再ログイン（認証停止の解除のみを行う旨を明記・I-6） */}
         {entry.state === "paused_auth" ? (
-          <Button
-            variant="default"
-            size="sm"
-            className="min-h-[var(--size-touch-target-min)]"
-            onClick={onRelogin}
-          >
-            再ログイン
-          </Button>
+          <>
+            <Button
+              variant="default"
+              size="sm"
+              className="min-h-[var(--size-touch-target-min)]"
+              onClick={onRelogin}
+            >
+              再ログイン
+            </Button>
+            <span className="text-xs text-muted-foreground">
+              この操作で解除できるのは認証停止のみです
+            </span>
+          </>
         ) : null}
 
         {/* failed_permanent (400/422・未分類 4xx)：修正して再送・取り消し */}
@@ -454,7 +774,7 @@ export function OutboxEntryRow({
               variant="default"
               size="sm"
               className="min-h-[var(--size-touch-target-min)]"
-              disabled={!canMutate || isReplacing}
+              disabled={!canReplace || isReplacing || isCancelling}
               onClick={openEditForm}
             >
               修正して再送
@@ -463,18 +783,15 @@ export function OutboxEntryRow({
               variant="outline"
               size="sm"
               className="min-h-[var(--size-touch-target-min)]"
-              disabled={!canMutate || isCancelling}
-              onClick={() => {
-                setActionFeedback(null);
-                setCancelDialogOpen(true);
-              }}
+              disabled={!canCancel || isCancelling || isReplacing}
+              onClick={openCancelDialog}
             >
               取り消し
             </Button>
           </>
         ) : null}
 
-        {/* failed_permanent (403)：原因を確認（対象会話へ）・取り消し（再ログインは案内しない） */}
+        {/* failed_permanent (403)：原因を確認（対象会話へ）・取り消し（再ログインは案内しない・I-3） */}
         {isForbidden403 ? (
           <>
             {conversationInfo.target ? (
@@ -493,24 +810,26 @@ export function OutboxEntryRow({
                 )}
               </Button>
             ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                className="min-h-[var(--size-touch-target-min)]"
-                disabled
-              >
-                原因を確認（対象会話へ）
-              </Button>
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  data-testid={`outbox-403-refetch-conv-${entry.message_id}`}
+                  className="min-h-[var(--size-touch-target-min)]"
+                  disabled={conversationsStatus === "loading"}
+                  onClick={() => void onRefetchConversations()}
+                >
+                  会話情報を再取得
+                </Button>
+                <span className="text-xs text-muted-foreground">対象会話を解決できません</span>
+              </>
             )}
             <Button
               variant="outline"
               size="sm"
               className="min-h-[var(--size-touch-target-min)]"
-              disabled={!canMutate || isCancelling}
-              onClick={() => {
-                setActionFeedback(null);
-                setCancelDialogOpen(true);
-              }}
+              disabled={!canCancel || isCancelling || isReplacing}
+              onClick={openCancelDialog}
             >
               取り消し
             </Button>
@@ -533,11 +852,8 @@ export function OutboxEntryRow({
               variant="outline"
               size="sm"
               className="min-h-[var(--size-touch-target-min)]"
-              disabled={!canMutate || isCancelling}
-              onClick={() => {
-                setActionFeedback(null);
-                setCancelDialogOpen(true);
-              }}
+              disabled={!canCancel || isCancelling || isReplacing}
+              onClick={openCancelDialog}
             >
               このローカル行を取り消す
             </Button>
@@ -545,7 +861,7 @@ export function OutboxEntryRow({
               variant="outline"
               size="sm"
               className="min-h-[var(--size-touch-target-min)]"
-              disabled={!canMutate || isReplacing}
+              disabled={!canReplace || isReplacing || isCancelling}
               onClick={openEditForm}
             >
               新しいメッセージとして別に送信する
@@ -555,7 +871,7 @@ export function OutboxEntryRow({
       </div>
 
       {/* 修正して再送／409 別送信の行内展開フォーム */}
-      {editOpen && (isEditableFailed || isConflict409) ? (
+      {editOpen ? (
         <form
           onSubmit={handleSubmitEditForm}
           data-testid={`outbox-edit-form-${entry.message_id}`}
@@ -578,20 +894,73 @@ export function OutboxEntryRow({
             >
               指名先メンバー
             </label>
-            {memberInfo.isArchived ? (
+
+            {membersStatus === "loading" ? (
+              <p
+                data-testid={`outbox-recipient-loading-${entry.message_id}`}
+                className="text-xs text-muted-foreground"
+              >
+                メンバー一覧を取得中です。取得完了まで送信先を確定できません。
+              </p>
+            ) : null}
+
+            {membersStatus === "error" ? (
+              <div
+                data-testid={`outbox-recipient-error-${entry.message_id}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-border-strong bg-surface px-2.5 py-2 text-xs text-state-failed-foreground"
+                role="alert"
+              >
+                <span>メンバー一覧を取得できないため、送信先を確認できません。</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid={`outbox-recipient-refetch-${entry.message_id}`}
+                  className="min-h-[var(--size-touch-target-min)]"
+                  onClick={() => void onRefetchMembers()}
+                >
+                  メンバー一覧を再取得
+                </Button>
+              </div>
+            ) : null}
+
+            {membersStatus === "success" && memberInfo.isArchived && !isSelectedRecipientValid ? (
               <p className="text-xs text-state-failed-foreground" role="alert">
                 元の指名先「{memberInfo.label}
                 」はアーカイブ済みのため選択できません。別のメンバーを選択してください。
               </p>
             ) : null}
+
+            {membersStatus === "success" && !memberInfo.found && !isSelectedRecipientValid ? (
+              <p
+                data-testid={`outbox-recipient-not-found-${entry.message_id}`}
+                className="text-xs text-state-failed-foreground"
+                role="alert"
+              >
+                元の指名先（{memberInfo.label}
+                ）がメンバー一覧に見つかりません。別の有効なメンバーを選択してください。
+              </p>
+            ) : null}
+
             <select
               id={`outbox-recipient-${entry.message_id}`}
-              value={draftRecipientId}
-              onChange={(event) => setDraftRecipientId(event.target.value)}
-              disabled={!canMutate || isReplacing || recipientOptions.length === 0}
+              value={isSelectedRecipientValid ? draftRecipientId : ""}
+              onChange={(event) =>
+                onUpdateEditDraft(entry.message_id, {
+                  draftRecipientId: event.target.value,
+                  feedback: null,
+                })
+              }
+              disabled={
+                !canReplace ||
+                isReplacing ||
+                isCancelling ||
+                membersStatus !== "success" ||
+                recipientOptions.length === 0
+              }
               className="min-h-[var(--size-touch-target-min)] rounded-[var(--radius-md)] border border-input bg-surface px-3 py-2 text-sm text-foreground"
             >
-              {memberInfo.isArchived || !isSelectedRecipientValid ? (
+              {!isSelectedRecipientValid ? (
                 <option value="">メンバーを選択してください</option>
               ) : null}
               {recipientOptions.map((opt) => (
@@ -600,7 +969,8 @@ export function OutboxEntryRow({
                 </option>
               ))}
             </select>
-            {membersLoaded && activeMembers.length === 0 ? (
+
+            {membersStatus === "success" && activeMembers.length === 0 ? (
               <p className="text-xs text-state-failed-foreground">
                 選択可能な有効メンバーがありません。
               </p>
@@ -615,22 +985,32 @@ export function OutboxEntryRow({
               本文
             </label>
             <textarea
+              ref={textareaRef}
               id={`outbox-content-${entry.message_id}`}
               rows={4}
               value={draftContent}
-              onChange={(event) => setDraftContent(event.target.value)}
-              disabled={!canMutate || isReplacing}
+              onChange={(event) =>
+                onUpdateEditDraft(entry.message_id, {
+                  draftContent: event.target.value,
+                  feedback: null,
+                })
+              }
+              disabled={!canReplace || isReplacing || isCancelling}
               className="w-full rounded-[var(--radius-md)] border border-input bg-surface px-3 py-2 text-sm text-foreground"
             />
           </div>
 
           <div className="flex flex-wrap justify-end gap-2">
             <Button
+              type="button"
               variant="outline"
               size="sm"
               className="min-h-[var(--size-touch-target-min)]"
               disabled={isReplacing}
-              onClick={() => setEditOpen(false)}
+              onClick={() => {
+                setReplaceConfirm(null);
+                onCloseEditDraft(entry.message_id);
+              }}
             >
               閉じる
             </Button>
@@ -640,8 +1020,9 @@ export function OutboxEntryRow({
               size="sm"
               className="min-h-[var(--size-touch-target-min)]"
               disabled={
-                !canMutate ||
+                !canReplace ||
                 isReplacing ||
+                isCancelling ||
                 draftContent.trim().length === 0 ||
                 !isSelectedRecipientValid
               }
@@ -654,30 +1035,32 @@ export function OutboxEntryRow({
 
       {/* 取り消し確認ダイアログ */}
       <OutboxConfirmDialog
-        open={cancelDialogOpen}
+        open={cancelDialog !== null}
         title="メッセージの取り消し"
-        message={untriedQueued ? CANCEL_UNTIED_MESSAGE : CANCEL_FAILED_MESSAGE}
+        message={cancelDialog?.openedUntriedQueued ? CANCEL_UNTIED_MESSAGE : CANCEL_FAILED_MESSAGE}
         extraNotice={
-          entry.state === "failed_permanent" && entry.acceptance_unknown
+          entry.state === "failed_permanent" && cancelDialog?.openedAcceptanceUnknown
             ? CANCEL_ACCEPTANCE_UNKNOWN_EXTRA
             : null
         }
         confirmLabel="取り消す"
         busy={isCancelling}
+        confirmDisabled={cancelInvalidReason !== null}
         onConfirm={() => void handleConfirmCancel()}
-        onCancel={() => setCancelDialogOpen(false)}
+        onCancel={() => setCancelDialog(null)}
         testId={`outbox-cancel-dialog-${entry.message_id}`}
       />
 
       {/* acceptance_unknown 時の修正再送確認ダイアログ */}
       <OutboxConfirmDialog
-        open={replaceConfirmOpen}
+        open={replaceConfirm !== null}
         title="修正して再送の確認"
         message={REPLACE_ACCEPTANCE_UNKNOWN_MESSAGE}
         confirmLabel="続ける"
         busy={isReplacing}
-        onConfirm={() => void executeReplace()}
-        onCancel={() => setReplaceConfirmOpen(false)}
+        confirmDisabled={replaceConfirmInvalidReason !== null}
+        onConfirm={() => void executeReplace(true)}
+        onCancel={() => setReplaceConfirm(null)}
         testId={`outbox-replace-confirm-dialog-${entry.message_id}`}
       />
     </li>

@@ -2,14 +2,24 @@ import { StatusBanner } from "../components/anomaly";
 import { TimeWithSeconds } from "../components/time";
 import { Button } from "../components/ui/button";
 import type { OutboxSnapshot } from "../lib/outbox";
-import type { OutboxGlobalPauseState } from "./model";
+import {
+  getNonRateLimitPauseReasons,
+  isStorageEvicted,
+  type OutboxGlobalPauseState,
+} from "./model";
 
-export type EvictedResyncStatus = "idle" | "running" | "succeeded" | "failed";
+export type EvictedResyncStatus =
+  | "idle"
+  | "running"
+  | "storage_failed"
+  | "server_unconfirmed"
+  | "succeeded";
 
 export interface OutboxBannersProps {
   readonly snapshot: OutboxSnapshot;
   readonly globalPause: OutboxGlobalPauseState;
   readonly pendingCount: number;
+  readonly pendingCountAvailable: boolean;
   readonly nowMs: number;
   readonly canMutate: boolean;
   readonly isResumingProlonged: boolean;
@@ -30,6 +40,7 @@ export function OutboxBanners({
   snapshot,
   globalPause,
   pendingCount,
+  pendingCountAvailable,
   nowMs,
   canMutate,
   isResumingProlonged,
@@ -47,10 +58,16 @@ export function OutboxBanners({
   const showVersionOutdated = snapshot.storageStatus === "version_outdated";
   const showQuotaExceeded = snapshot.storageStatus === "quota_exceeded";
   const showWriteError = snapshot.storageStatus === "write_error";
-  const showStorageEvicted =
-    snapshot.storageStatus === "storage_evicted" || snapshot.meta?.storage_evicted === true;
-  const showEvictedResyncResult =
-    evictedResyncStatus === "succeeded" || evictedResyncStatus === "failed";
+  const showStorageEvicted = isStorageEvicted(snapshot);
+  const isEvictedResyncError =
+    evictedResyncStatus === "storage_failed" || evictedResyncStatus === "server_unconfirmed";
+  const showEvictedResyncResult = evictedResyncStatus === "succeeded" || isEvictedResyncError;
+  const nonRateLimitStopReasons = showRateLimit
+    ? getNonRateLimitPauseReasons(snapshot, globalPause)
+    : [];
+  const prolongedCoexistingStops: string[] = [];
+  if (globalPause.isAuthPaused) prolongedCoexistingStops.push("再ログイン");
+  if (globalPause.isRateLimited) prolongedCoexistingStops.push("送信制限の解除");
 
   if (
     !showRateLimit &&
@@ -77,12 +94,14 @@ export function OutboxBanners({
           className="rounded-[var(--radius-md)]"
         >
           <p>
-            送信制限のため、全会話の送信を一時停止しています。次回試行可能：
+            送信制限のため、全会話の送信を一時停止しています。送信制限の解除時刻：
             <TimeWithSeconds value={globalPause.rateLimitUntil} now={nowMs} />
-            （滞留 {pendingCount}件）
+            {pendingCountAvailable ? `（滞留 ${pendingCount}件）` : "（件数利用不可）"}
           </p>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            回数による自動打ち切りはありません。期限到達後に自動で再開します。
+            {nonRateLimitStopReasons.length === 0
+              ? "回数による自動打ち切りはありません。送信制限の解除時刻の到達後に自動で再開します。"
+              : `回数による自動打ち切りはありません。送信制限の解除だけでは再開されません（別途、${nonRateLimitStopReasons.join("・")}が必要です）。`}
           </p>
         </StatusBanner>
       ) : null}
@@ -108,8 +127,14 @@ export function OutboxBanners({
           }
         >
           <p>
-            障害が続いたため、自動再送を一時停止しています。通信やサーバーの復旧を確認してから再開してください。
+            障害が続いたため、自動再送を一時停止しています。通信やサーバーの復旧を確認してから再開してください。この操作で解除できるのは長期停止のみです。
           </p>
+          {prolongedCoexistingStops.length > 0 ? (
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              他の停止が併存しているため、再開には別途、{prolongedCoexistingStops.join("・")}
+              も必要です。
+            </p>
+          ) : null}
           {prolongedResumeError ? (
             <p className="mt-1 text-xs font-medium text-state-failed-foreground" role="alert">
               {prolongedResumeError}
@@ -236,14 +261,14 @@ export function OutboxBanners({
         </StatusBanner>
       ) : null}
 
-      {/* 消失時の確定一覧再取得結果（帯とは独立して別行表示・判断8） */}
+      {/* 消失時の確定一覧再取得結果（帯とは独立して別行表示・判断8・判断変更3） */}
       {showEvictedResyncResult ? (
         <StatusBanner
-          role={evictedResyncStatus === "failed" ? "alert" : "status"}
+          role={isEvictedResyncError ? "alert" : "status"}
           data-testid="outbox-evicted-resync-result"
           className="rounded-[var(--radius-md)]"
           actions={
-            evictedResyncStatus === "failed" ? (
+            isEvictedResyncError ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -258,7 +283,9 @@ export function OutboxBanners({
           <p>
             {evictedResyncStatus === "succeeded"
               ? "サーバーの確定一覧を再取得しました"
-              : "サーバーの確定一覧を再取得できませんでした"}
+              : evictedResyncStatus === "server_unconfirmed"
+                ? "端末の保存状態は復旧しましたが、サーバーの確定一覧は未確認です"
+                : "端末の保存状態を復旧できなかったため、サーバーの確定一覧を再取得できませんでした"}
           </p>
         </StatusBanner>
       ) : null}
