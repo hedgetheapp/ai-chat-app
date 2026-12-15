@@ -544,11 +544,11 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
                 {tab.id === "board" && total !== undefined && (
                   <span
                     data-testid="board-total"
+                    role="status"
+                    aria-label={`要対応 ${total} 件`}
                     className="ml-2 rounded-full border px-2 text-xs tabular-nums"
                   >
-                    <span className="sr-only">要対応 </span>
                     {total}
-                    <span className="sr-only"> 件</span>
                   </span>
                 )}
               </button>
