@@ -1,5 +1,6 @@
 import type { OutboxEngine } from "../lib/outbox";
 import { fetchConversationDetail, fetchConversations } from "./api";
+import { captureScrollPosition } from "./scroll-position";
 import { conversationSessionStore } from "./store";
 import { conversationSession } from "./sync-session";
 import type { ConversationDetail, LandingRequest } from "./types";
@@ -32,7 +33,9 @@ export async function locate(
   project: string | null,
   request: LandingRequest,
   signal: AbortSignal,
+  beforeExpand?: (id: string) => void,
 ): Promise<Destination | null> {
+  if (signal.aborted) return null;
   const { messageId, rootMessageId } = request;
   const target = request.threadConversationId ?? request.targetConversationId;
   const kind = request.purpose === "403" ? "local" : "confirmed";
@@ -40,8 +43,31 @@ export async function locate(
   if (!target || target === parent) {
     if (await session.probe(messageId, kind, signal)) return { id: parent, kind, messageId };
     if (target || signal.aborted || session.snapshot().syncError) return null;
-  } else if (!(await session.request()) || signal.aborted) {
+  } else if (kind === "confirmed" && (!(await session.request()) || signal.aborted)) {
     return null;
+  }
+  if (kind === "local" && target && target !== parent && !request.threadDetail) {
+    // 既にこの親で照合済みの子に限る。永続化された展開ヒントだけでは不十分。
+    const view = conversationSessionStore.getViewState(parent);
+    const root = Object.entries(view.expandedThreads).find(
+      ([id, entry]) =>
+        entry.threadConversationId === target &&
+        (!rootMessageId || rootMessageId === id) &&
+        (entry.verifiedParent ||
+          session.snapshot().threadReplyCounts[id]?.conversation_id === target) &&
+        session
+          .snapshot()
+          .displayState.rows.some((r) => r.kind === "confirmed" && r.message_id === id),
+    )?.[0];
+    if (
+      root &&
+      conversationSession(engine, target)
+        .snapshot()
+        .displayState.rows.some((row) => row.kind === "local" && row.message_id === messageId)
+    ) {
+      beforeExpand?.(target);
+      return { id: target, kind, messageId };
+    }
   }
   const threads = request.threadDetail
     ? [request.threadDetail]
@@ -61,10 +87,14 @@ export async function locate(
       session
         .snapshot()
         .displayState.rows.some((r) => r.kind === "confirmed" && r.message_id === root);
+    if (kind === "local" && !hasRoot()) {
+      if (!(await session.request()) || signal.aborted) return null;
+    }
     if (!hasRoot()) continue;
     const child = conversationSession(engine, thread.id);
     if (!(await child.probe(messageId, kind, signal))) continue;
     if (signal.aborted || !hasRoot()) return null;
+    beforeExpand?.(thread.id);
     conversationSessionStore.expandThread(parent, {
       verifiedParent: true,
       threadConversationId: thread.id,
@@ -125,22 +155,35 @@ export async function reach(
   await frame();
   if (highlights.get(viewport) !== clear) return false;
   const rect = target.getBoundingClientRect();
+  const nearest = target.closest<HTMLElement>("[data-sync-viewport]") ?? viewport;
+  let left = Math.max(0, rect.left);
+  let right = Math.min(window.innerWidth, rect.right);
   let top = Math.max(0, rect.top);
   let bottom = Math.min(window.innerHeight, rect.bottom);
   // A child can be in its own scroll frame and clipped by the parent conversation.
   for (
-    let frame: HTMLElement | null = viewport;
+    let frame: HTMLElement | null = nearest;
     frame;
     frame = frame.parentElement?.closest<HTMLElement>("[data-sync-viewport]") ?? null
   ) {
     const bounds = frame.getBoundingClientRect();
-    top = Math.max(top, bounds.top);
-    bottom = Math.min(bottom, bounds.bottom);
+    const innerTop = bounds.top + frame.clientTop;
+    const innerLeft = bounds.left + frame.clientLeft;
+    left = Math.max(left, innerLeft);
+    right = Math.min(right, frame.clientWidth ? innerLeft + frame.clientWidth : bounds.right);
+    top = Math.max(top, innerTop);
+    bottom = Math.min(bottom, frame.clientHeight ? innerTop + frame.clientHeight : bounds.bottom);
   }
-  const visible = bottom > top;
+  const visible = bottom > top && right > left;
   if (signal.aborted || !visible || current() !== row || document.activeElement !== target) {
     clear();
     return false;
+  }
+  // scrollIntoView が移動不要でも旧アンカーに戻らないように現在位置で引き継ぐ。
+  if (nearest !== viewport || nearest.parentElement?.closest("[data-sync-viewport]")) {
+    const position = captureScrollPosition(nearest);
+    if (position) conversationSessionStore.setThreadPosition(destination.id, position);
+    else conversationSessionStore.clearThreadPosition(destination.id);
   }
   signal.removeEventListener("abort", clear);
   timer = window.setTimeout(clear, 2200);

@@ -19,6 +19,7 @@ import {
   InMemoryLockManager,
   OutboxEngine,
 } from "../lib/outbox";
+import { conversationSessionStore } from "./store";
 import {
   ACTIVE_SYNC_POLL_INTERVAL_MS,
   conversationSession,
@@ -152,6 +153,75 @@ describe("useConversationSyncSession (判断2・4)", () => {
       wrapper: ({ children }) => <OutboxTestWrapper engine={engine}>{children}</OutboxTestWrapper>,
     });
   }
+
+  function localFixture(messageId: string, separate: boolean, seq: number) {
+    const id = "conv-1";
+    return {
+      kind: "local" as const,
+      message_id: messageId,
+      enqueue_seq: seq,
+      is_conflict_separate: separate,
+      syncing_after_remote_delete: false,
+      entry: {
+        message_id: messageId,
+        conversation_id: id,
+        request: {
+          message_id: messageId,
+          content_md: "本文",
+          recipients: [{ member_id: "mem-ai-1" }] as const,
+        },
+        enqueue_seq: seq,
+        enqueued_at: 0,
+        state:
+          separate || messageId === "late" ? ("failed_permanent" as const) : ("queued" as const),
+        attempt_count: 1,
+        last_attempt_at: null,
+        last_error_class: null,
+        last_error_code: null,
+        last_error_message: null,
+        acceptance_unknown: false,
+        consecutive_temp_failures: 0,
+        temp_failure_started_at: null,
+        next_attempt_at: null,
+        save_ack: null,
+        replaces_message_id: null,
+        attempt_auth_generation: null,
+        reconcile_failed: false,
+      },
+    };
+  }
+
+  it.each([true, false])(
+    "checks a late local row only after a read; appears %s",
+    async (appears) => {
+      const engine = createTestEngine("late-local");
+      const id = "conv-1";
+      const raw = engine.getConversationDisplay.bind(engine);
+      let reads = 0;
+      const local = localFixture("late", false, 1);
+      vi.spyOn(engine, "getConversationDisplay").mockImplementation((key) => {
+        const display = raw(key);
+        return appears && reads >= 2 ? { ...display, rows: [local] } : display;
+      });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        reads++;
+        return reads > 2 ? jsonResponse({}, 503) : jsonResponse(makeSyncResponse());
+      });
+      renderSyncHook(engine, id);
+      await act(async () => {
+        await flushMicrotasks();
+      });
+      const session = conversationSession(engine, id);
+      const signal = new AbortController().signal;
+      await act(async () => {
+        expect(await session.probe("late", "local", signal)).toBe(appears);
+        expect(reads).toBe(2);
+        expect(await session.probe("late", "confirmed", signal)).toBe(false);
+        expect(await session.probe("late", "local", signal)).toBe(appears);
+      });
+      expect(reads).toBe(appears ? 3 : 4);
+    },
+  );
 
   it("serializes concurrent sync triggers per conversation and runs at most one follow-up sync", async () => {
     const engine = createTestEngine("serial");
@@ -639,6 +709,111 @@ describe("useConversationSyncSession (判断2・4)", () => {
     expect(after).toEqual([0, 99, size]);
   });
 
+  it.each([null, 0, 1])("rechecks external confirmations once; reset size %s", async (size) => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("external");
+    const id = "conv-1";
+    const old = makeMessage({ id: "obsolete", server_seq: 99, turn_seq: 99 });
+    const fresh = makeMessage({ id: "fresh", server_seq: (size ?? 99) + 1, turn_seq: 7 });
+    const read = engine.getConversationDisplay.bind(engine);
+    vi.spyOn(engine, "getConversationDisplay").mockImplementation((key) => {
+      const raw = read(key);
+      return {
+        ...raw,
+        rows: [...raw.rows, localFixture("optimistic", false, 1), localFixture("fresh", true, 2)],
+      };
+    });
+    let emit!: () => void;
+    vi.spyOn(engine, "subscribeConversation").mockImplementation((conversationId, listener) => {
+      emit = () => listener(engine.getConversationDisplay(conversationId));
+      return () => {};
+    });
+    const urls: URL[] = [];
+    let changed = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      urls.push(url);
+      const initial = urls.length === 1;
+      const boundary = changed ? fresh.server_seq : initial ? 99 : (size ?? 99);
+      const asked = url.searchParams.get("visible_turn_seqs")?.split(",").includes("7");
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: boundary,
+          applied_last_seq: boundary || null,
+          reset_required: size !== null && urls.length === 2,
+          messages: initial
+            ? [old]
+            : changed
+              ? size === null
+                ? []
+                : [fresh]
+              : size === 1
+                ? [makeMessage()]
+                : [],
+          job_snapshot:
+            changed && asked
+              ? [makeJob({ message_id: "fresh", turn_seq: 7, status: "completed" })]
+              : [],
+          thread_reply_counts: changed
+            ? [{ root_message_id: "fresh", conversation_id: "child", reply_count: 4 }]
+            : [],
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, id);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    const saved = { key: "same", offset: -42 };
+    conversationSessionStore.setThreadPosition(id, saved);
+    if (size !== null) {
+      await act(async () => {
+        await result.current.syncNow();
+      });
+      expect(conversationSessionStore.getThreadPosition(id)).toBeUndefined();
+    }
+    const count = urls.length;
+    await act(async () => {
+      emit();
+      emit();
+      await flushMicrotasks();
+    });
+    expect(urls).toHaveLength(count);
+    changed = true;
+    await act(async () => {
+      engine.applyConfirmedMessages(id, [fresh], fresh.server_seq);
+      emit();
+      emit();
+      await flushMicrotasks();
+    });
+    const state = result.current;
+    expect(urls).toHaveLength(count + 1);
+    expect(urls.at(-1)?.searchParams.get("after_seq")).toBe(String(size ?? fresh.server_seq));
+    expect(
+      state.displayState.rows
+        .filter((row) => row.kind === "confirmed")
+        .map((row) => row.message_id),
+    ).toEqual([...(size === null ? ["obsolete"] : size === 1 ? ["msg-1"] : []), "fresh"]);
+    expect(
+      state.displayState.rows
+        .filter((row) => row.kind === "local")
+        .map((row) => [row.message_id, row.kind === "local" && row.is_conflict_separate]),
+    ).toEqual([
+      ["optimistic", false],
+      ["fresh", true],
+    ]);
+    expect(state.displayState.cursor_seq).toBe(fresh.server_seq);
+    expect(state.jobSnapshots[0]?.message_id).toBe("fresh");
+    expect(state.threadReplyCounts.fresh?.reply_count).toBe(4);
+    if (size === null) expect(conversationSessionStore.getThreadPosition(id)).toEqual(saved);
+    conversationSessionStore.clearThreadPosition(id);
+    await act(async () => {
+      emit();
+      await vi.advanceTimersByTimeAsync(10000);
+    });
+    expect(urls).toHaveLength(count + 1);
+  });
+
   it("does not publish a partial page or report success for stalled paging; continues after 50", async () => {
     const engine = createTestEngine("paging");
     let mode = "base";
@@ -773,7 +948,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
     let releases!: () => void;
     let phase = 0;
     const before = makeJob({ status: "waiting_approval" });
-    const after = makeJob({ status: "running", updated_at: "2026-12-15T23:59:00.000Z" });
+    const after = makeJob({ status: "cancelled", updated_at: "2026-12-15T23:59:00.000Z" });
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
       const capture = ++phase;
       if (capture === 2)
@@ -795,7 +970,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
       const stale = result.current.syncNow();
       const mountedJob = result.current.jobSnapshots[0];
       if (!mountedJob) throw new Error("対象ジョブなし");
-      const operation = channel.beginOperation(mountedJob, false);
+      const operation = channel.beginOperation(mountedJob, "reject");
       if (!operation) throw new Error("操作取得失敗");
       operation.finish({ kind: "unknown" });
       const recheck = result.current.syncNow();
@@ -811,7 +986,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
     await act(async () => {
       await result.current.syncNow();
     });
-    expect(channel.beginOperation(before, false)).toBeNull();
+    expect(channel.beginOperation(before, "reject")).toBeNull();
     await act(async () => {
       await result.current.syncNow();
     });
@@ -840,6 +1015,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
     });
     expect(reads).toBe(7);
     expect(result.current.pendingBodies).toBe(true);
+    expect(result.current.bodyReadActive).toBe(false);
     arrived = true;
     await act(async () => {
       await result.current.syncNow();

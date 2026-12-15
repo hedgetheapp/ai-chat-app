@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FetchErrorView } from "../components/anomaly";
 import { Markdown } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
@@ -29,6 +29,7 @@ export interface InlineThreadProps {
   readonly hasZeroEnabledProviders: boolean;
   readonly visible?: boolean;
   readonly verifiedParent?: boolean;
+  readonly landingChild?: RefObject<string | null>;
   readonly onClose: () => void;
   readonly onReplyCountSync?: () => void;
   readonly onKnownJobs?: (threadId: string, jobs: readonly SyncJobSnapshot[] | null) => void;
@@ -54,6 +55,7 @@ export function InlineThread({
   hasZeroEnabledProviders,
   visible = true,
   verifiedParent = false,
+  landingChild,
   onClose,
   onReplyCountSync,
   onKnownJobs,
@@ -117,6 +119,7 @@ export function InlineThread({
     const content = contentRef.current;
     if (!visible || !viewport || !content) return;
     const restore = () => {
+      if (landingChild?.current === threadConversationId) return;
       const saved = conversationSessionStore.getThreadPosition(threadConversationId);
       if (saved) restoreScrollPosition(viewport, saved);
     };
@@ -127,7 +130,7 @@ export function InlineThread({
     observer.observe(content);
     for (const row of content.querySelectorAll("[data-row-kind]")) observer.observe(row);
     return () => observer.disconnect();
-  }, [session.displayState.rows, session.syncError, threadConversationId, visible]);
+  }, [session.displayState.rows, session.syncError, threadConversationId, visible, landingChild]);
 
   useLayoutEffect(() => {
     if (!composerRequest || !visible || (!detail && !failed)) return;
@@ -262,6 +265,7 @@ export function InlineThread({
         data-testid={`thread-message-list-${threadConversationId}`}
         className="max-h-[min(20rem,45dvh)] overflow-y-auto [overflow-anchor:none]"
         onScroll={(event) => {
+          session.onViewportScroll();
           const position = captureScrollPosition(event.currentTarget);
           if (position) conversationSessionStore.setThreadPosition(threadConversationId, position);
         }}

@@ -17,6 +17,7 @@ import {
   isMessageBranchable,
   parseCrossReferenceProjectId,
   parseSystemStatusNotice,
+  publicJobReason,
   summarizeJobsForOrigin,
   toPlainTextExcerpt,
 } from "./labels";
@@ -454,6 +455,37 @@ describe("evaluateReplyBodySyncState (返答待ち／本文を同期中の 3 区
         }),
       ).toBe("none");
     }
+  });
+});
+
+describe("publicJobReason", () => {
+  it("names all eleven shared codes without displaying raw values", () => {
+    const codes = [
+      "PROVIDER_TEMPORARILY_UNAVAILABLE",
+      "CLI_TIMEOUT",
+      "CLI_RESPONSE_INVALID",
+      "CLI_INCOMPATIBLE",
+      "PROVIDER_CONFIG_INVALID",
+      "PROVIDER_AUTH_REQUIRED",
+      "INPUT_LIMIT_EXCEEDED",
+      "ATTEMPTS_EXHAUSTED",
+      "EXECUTION_OUTCOME_UNKNOWN",
+      "SESSION_UNRESUMABLE",
+      "BATON_HOP_LIMIT",
+    ];
+    const reasons = codes.map((error_code) => publicJobReason({ error_code, error_message: null }));
+    expect(new Set(reasons).size).toBe(11);
+    for (const reason of reasons) {
+      expect(reason).not.toBeNull();
+      expect(reason).not.toMatch(/[A-Z_]|詳しい理由を取得できませんでした/);
+    }
+    expect(publicJobReason({ error_message: "詳しい説明", error_code: "E_TEST" })).toBe(
+      "詳しい説明",
+    );
+    expect(publicJobReason({ error_message: " ", error_code: "E_TEST" })).toBe(
+      "詳しい理由を取得できませんでした。",
+    );
+    expect(publicJobReason({ error_message: null, error_code: null })).toBeNull();
   });
 });
 

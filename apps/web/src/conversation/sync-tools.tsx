@@ -40,7 +40,7 @@ export function SyncTools({ session }: { readonly session: ConversationSyncSessi
   if (!session.pendingBodies && !session.pendingOperations.size) return null;
   return (
     <div className="flex items-center gap-2 px-3 py-1 text-xs">
-      {session.pendingBodies ? "本文を同期中" : null}
+      {session.pendingBodies ? (session.bodyReadActive ? "本文を同期中" : "本文未取得") : null}
       {session.pendingOperations.size ? "操作結果が未確認です" : null}
       <Button
         variant="outline"

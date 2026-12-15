@@ -3,6 +3,28 @@ import type { BadgeState } from "../components/ui/state-badge";
 import type { ConversationDisplayRow, OutboxEntry } from "../lib/outbox";
 import type { SyncJobSnapshot, SystemStatusNoticePayload } from "./types";
 
+const PUBLIC_REASONS = new Map<string, string>([
+  ["PROVIDER_TEMPORARILY_UNAVAILABLE", "接続先のサービスが一時的に利用できません。"],
+  ["CLI_TIMEOUT", "処理が制限時間内に完了しませんでした。"],
+  ["CLI_RESPONSE_INVALID", "実行ツールの応答を読み取れませんでした。"],
+  ["CLI_INCOMPATIBLE", "実行ツールのバージョンが対応していません。"],
+  ["PROVIDER_CONFIG_INVALID", "接続先の設定を確認してください。"],
+  ["PROVIDER_AUTH_REQUIRED", "接続先の認証が必要です。"],
+  ["INPUT_LIMIT_EXCEEDED", "入力が上限を超えています。"],
+  ["ATTEMPTS_EXHAUSTED", "再試行回数が上限に達しました。"],
+  ["EXECUTION_OUTCOME_UNKNOWN", "処理の成否を確認できませんでした。"],
+  ["SESSION_UNRESUMABLE", "前回のセッションを再開できません。"],
+  ["BATON_HOP_LIMIT", "連携回数が上限に達しました。"],
+]);
+
+export function publicJobReason(
+  source: Pick<SyncJobSnapshot, "error_message" | "error_code"> | null,
+) {
+  if (source?.error_message?.trim()) return source.error_message;
+  if (!source?.error_code) return null;
+  return PUBLIC_REASONS.get(source.error_code) ?? "詳しい理由を取得できませんでした。";
+}
+
 export interface JobStatusPresentation {
   readonly badgeState: BadgeState;
   readonly label: string;
@@ -202,7 +224,7 @@ export function evaluateReplyBodySyncState(params: {
 
   const hasAppliedBody = confirmedRows.some((row) => {
     if (row.kind !== "confirmed") return false;
-    if (row.display_category === "system_status_notice") return false;
+    if (!row.has_body || row.display_category === "system_status_notice") return false;
     if (job.result_message_id && row.message.id === job.result_message_id) {
       return true;
     }

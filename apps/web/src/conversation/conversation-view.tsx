@@ -16,6 +16,7 @@ import { useWindows } from "../windows";
 import {
   ConversationApiError,
   createOrOpenThread,
+  fetchConversationDetail,
   fetchConversations,
   fetchMainConversation,
   fetchMembers,
@@ -36,6 +37,56 @@ import type {
   LandingRequest,
   SyncJobSnapshot,
 } from "./types";
+
+// 小窓は開いた時点の詳細を引き継ぐ。一覧と詳細が矛盾した場合だけ、同じ会話を再照合する。
+function MiniConversation({
+  initial,
+  title,
+}: {
+  readonly initial: ConversationDetail;
+  readonly title: string;
+}) {
+  const { projects } = useProjects();
+  const status = projects.find((p) => p.id === initial.project_id)?.status;
+  const [checked, setChecked] = useState<{
+    source: ConversationDetail;
+    detail: ConversationDetail;
+  } | null>(null);
+  const detail = checked?.source === initial ? checked.detail : initial;
+  const archivedProject = detail.project_is_archived || detail.project_status === "archived";
+  useEffect(() => {
+    if (!initial.project_id || !status || (status === "archived") === archivedProject) return;
+    const owner = new AbortController();
+    void fetchConversationDetail(initial.id, owner.signal).then(
+      (next) => {
+        if (
+          owner.signal.aborted ||
+          next.id !== initial.id ||
+          next.scope_type !== "project_stream" ||
+          next.project_id !== initial.project_id
+        )
+          return;
+        setChecked({ source: initial, detail: next });
+      },
+      () => {
+        /* 不明なら肯定情報を捨てず、読み取りのまま。 */
+      },
+    );
+    return () => owner.abort();
+  }, [initial, status, archivedProject]);
+
+  return (
+    <ConversationView
+      conversationId={detail.id}
+      displayTitle={title}
+      isMainConversation={detail.scope_type === "main"}
+      projectId={detail.project_id}
+      isArchived={detail.is_archived === 1 || archivedProject}
+      isInWindow={true}
+      className="h-full border-0 rounded-none"
+    />
+  );
+}
 
 export interface ConversationViewProps {
   readonly conversationId: string;
@@ -83,7 +134,7 @@ export function ConversationView({
     list: scrollContainerRef,
   });
   const jump = useNoticeJump(session, scrollContainerRef);
-  const { syncNow } = session;
+  const { syncNow, onViewportScroll } = session;
   // 同じ描画バッチで複数の子が開いても親への要求は一つ。
   const refreshScheduled = useRef<number | null>(null);
   const refreshCount = useCallback(() => {
@@ -202,6 +253,7 @@ export function ConversationView({
       ? "指定されたメッセージを取得できませんでした"
       : null;
   const positioning = useRef(false);
+  const landingChild = useRef<string | null>(null);
   const initialPositionedRef = useRef(false);
   const restore = useRef<number | null>(null);
   const cancelRestore = useCallback(() => {
@@ -221,17 +273,29 @@ export function ConversationView({
     const owner = new AbortController();
     const { signal } = owner;
     positioning.current = true;
+    landingChild.current =
+      landingRequest.threadConversationId ?? landingRequest.targetConversationId ?? null;
     cancelRestore();
     initialPositionedRef.current = true;
     const run = async () => {
       try {
-        const target = await locate(engine, conversationId, projectId, landingRequest, signal);
+        const target = await locate(
+          engine,
+          conversationId,
+          projectId,
+          landingRequest,
+          signal,
+          (id) => {
+            landingChild.current = id;
+          },
+        );
         if (signal.aborted) return;
         if (
           target &&
           (await reach(scrollContainerRef.current, target, signal)) &&
           !signal.aborted
         ) {
+          landingChild.current = null;
           positioning.current = false;
           callbacks.current.onLandingHandled?.(landingRequest);
           return;
@@ -240,6 +304,7 @@ export function ConversationView({
         // 照合失敗も未着地。別会話の同じ ID へは移動しない。
       }
       if (signal.aborted) return;
+      landingChild.current = null;
       positioning.current = false;
       if (landingRequest.threadDetail) callbacks.current.onLandingFailed?.(landingRequest);
       else setFailedRequest(landingRequest);
@@ -247,6 +312,7 @@ export function ConversationView({
     void run();
     return () => {
       owner.abort();
+      landingChild.current = null;
       positioning.current = false;
     };
   }, [landingRequest, retryLanding, visible, cancelRestore, engine, conversationId, projectId]);
@@ -369,6 +435,7 @@ export function ConversationView({
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
+    onViewportScroll();
     cancelRestore();
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom <= 36;
@@ -393,7 +460,7 @@ export function ConversationView({
       anchorMessageId: position?.key ?? prev.anchorMessageId,
       anchorOffsetPx: position?.offset ?? prev.anchorOffsetPx,
     }));
-  }, [conversationId, viewState.followTail, cancelRestore]);
+  }, [conversationId, viewState.followTail, cancelRestore, onViewportScroll]);
 
   // スレッド展開／作成（判断6）
   const handleToggleThread = useCallback(
@@ -607,17 +674,7 @@ export function ConversationView({
         target: { kind: "conversation", id: resolvedDetail.id },
         title: resolvedTitle,
         triggerElement,
-        renderContent: () => (
-          <ConversationView
-            conversationId={resolvedDetail.id}
-            displayTitle={resolvedTitle}
-            isMainConversation={resolvedDetail.scope_type === "main"}
-            projectId={resolvedDetail.project_id}
-            isArchived={resolvedDetail.is_archived === 1}
-            isInWindow={true}
-            className="h-full border-0 rounded-none"
-          />
-        ),
+        renderContent: () => <MiniConversation initial={resolvedDetail} title={resolvedTitle} />,
       });
     } catch {
       setMiniWindowError("会話を開けませんでした");
@@ -883,6 +940,7 @@ export function ConversationView({
                       row.kind === "confirmed" && expandedThread ? (
                         <InlineThread
                           key={expandedThread.threadConversationId}
+                          landingChild={landingChild}
                           verifiedParent={
                             threadInfo?.conversation_id === expandedThread.threadConversationId ||
                             expandedThread.verifiedParent === true

@@ -126,6 +126,10 @@ class ConversationSessionStore {
     return this.threadPositions.get(threadId);
   }
 
+  clearThreadPosition(threadId: string) {
+    this.threadPositions.delete(threadId);
+  }
+
   setThreadPosition(threadId: string, position: ScrollPosition) {
     this.threadPositions.set(threadId, position);
   }

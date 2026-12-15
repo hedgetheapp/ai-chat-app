@@ -11,6 +11,7 @@ import {
   evaluateReplyBodySyncState,
   getJobStatusPresentation,
   parseCrossReferenceProjectId,
+  publicJobReason,
   summarizeJobsForOrigin,
 } from "./labels";
 import { conversationSession, type JobOperationOutcome } from "./sync-session";
@@ -86,7 +87,7 @@ export function JobStatusBar({
   const { open: openWindow } = useWindows();
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   const channel = conversationSession(useOutboxEngine(), originMessage.conversation_id);
-  const { pendingOperations, jobRefusals } = useSyncExternalStore(
+  const { pendingOperations, jobRefusals, isSyncing } = useSyncExternalStore(
     channel.subscribe,
     channel.snapshot,
   );
@@ -161,7 +162,7 @@ export function JobStatusBar({
   const runJobAction = async (jobId: string, action: "cancel" | "reject" | "confirm-handoff") => {
     const job = jobs.find((j) => j.job_id === jobId);
     if (!job) return;
-    const operation = channel.beginOperation(job, action === "cancel");
+    const operation = channel.beginOperation(job, action);
     if (!operation) return;
 
     let outcome: JobOperationOutcome;
@@ -284,6 +285,7 @@ export function JobStatusBar({
             (job.status === "queued" || job.status === "running" || job.status === "handoff");
           const canApproveReject = job.status === "waiting_approval";
           const canConfirmHandoff = job.status === "handoff" || job.status === "manual_review";
+          const jobReason = publicJobReason(job);
           const jobFeedback = pendingOperations.get(job.job_id);
           const outcome = jobFeedback?.outcome;
           const refusal = jobRefusals.get(job.job_id);
@@ -327,7 +329,9 @@ export function JobStatusBar({
                   {bodySyncState === "waiting_reply" ? (
                     <span className="text-muted-foreground">返答待ち</span>
                   ) : bodySyncState === "syncing_body" ? (
-                    <span className="text-muted-foreground">返答待ち（本文を同期中）</span>
+                    <span className="text-muted-foreground">
+                      {isSyncing ? "返答待ち（本文を同期中）" : "本文未取得"}
+                    </span>
                   ) : bodySyncState === "confirmed_no_body" ? (
                     <span className="text-muted-foreground">本文なし</span>
                   ) : null}
@@ -404,13 +408,7 @@ export function JobStatusBar({
                 </div>
               </div>
 
-              {job.error_message || job.error_code ? (
-                <p className="text-foreground">
-                  {job.error_message?.trim()
-                    ? `理由：${job.error_message}`
-                    : `エラーコード：${job.error_code}`}
-                </p>
-              ) : null}
+              {jobReason ? <p className="text-foreground">理由：{jobReason}</p> : null}
 
               {canApproveReject ? (
                 // 横断参照先や自由文から、書込の対象・理由を推定しない。

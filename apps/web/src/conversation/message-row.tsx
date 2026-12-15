@@ -15,6 +15,7 @@ import {
   getLocalOutboxRowLabel,
   isMessageBranchable,
   parseSystemStatusNotice,
+  publicJobReason,
 } from "./labels";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
 
@@ -159,11 +160,7 @@ export function MessageRow({
   if (row.display_category === "system_status_notice") {
     const payload = parseSystemStatusNotice(row.message.structured_actions_json);
     const pres = payload ? getJobStatusPresentation(payload.status) : null;
-    const reason = payload?.error_message?.trim()
-      ? payload.error_message
-      : payload?.error_code
-        ? `エラーコード：${payload.error_code}`
-        : null;
+    const reason = publicJobReason(payload);
 
     return (
       <div

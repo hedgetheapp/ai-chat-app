@@ -38,10 +38,11 @@ import { ConversationComposer } from "./composer";
 import { ConversationView } from "./conversation-view";
 import { InlineThread } from "./inline-thread";
 import { JobStatusBar } from "./job-status-bar";
+import { reach } from "./landing";
 import { MessageRow } from "./message-row";
 import { MainConversationScreen } from "./screens";
 import { conversationSessionStore } from "./store";
-import { useConversationSyncSession } from "./sync-session";
+import { conversationSession, useConversationSyncSession } from "./sync-session";
 import { ThreadRepliesView } from "./thread-replies-view";
 import type {
   ConversationDetail,
@@ -1035,6 +1036,35 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(operationIds[0]).toMatch(/^[0-9a-f-]{36}$/i);
     },
   );
+
+  it("R3 B: both parent links and child notices require the same inner and outer intersection", async () => {
+    const { getByTestId } = render(
+      <div data-testid="outer" data-sync-viewport="">
+        <div data-testid="inner" data-sync-viewport="">
+          <div data-row-kind="confirmed" data-message-id="m" data-conversation="thread">
+            <div data-testid="job-status-bar-m">状態</div>
+          </div>
+        </div>
+      </div>,
+    );
+    const outer = getByTestId("outer");
+    const inner = getByTestId("inner");
+    const bar = getByTestId("job-status-bar-m");
+    const target = { id: "thread", kind: "confirmed" as const, messageId: "m" };
+    const signal = new AbortController().signal;
+    vi.spyOn(outer, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 100));
+    vi.spyOn(inner, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 50, 320, 80));
+    const bounds = vi.spyOn(bar, "getBoundingClientRect");
+    for (const list of [outer, inner]) {
+      bounds.mockReturnValue(new DOMRect(0, 10, 320, 10));
+      expect(await reach(list, target, signal)).toBe(false);
+      bounds.mockReturnValue(new DOMRect(0, 110, 320, 10));
+      expect(await reach(list, target, signal)).toBe(false);
+      bounds.mockReturnValue(new DOMRect(0, 65, 320, 10));
+      expect(await reach(list, target, signal)).toBe(true);
+      expect(bar).toHaveFocus();
+    }
+  });
 
   it("keeps both local rows visible on a failed first sync", async () => {
     const engine = createTestEngine("first-error-with-local-rows");
@@ -2124,10 +2154,18 @@ describe("Conversation screen & component tests (T-23)", () => {
   it("keeps the S11 list through missing target, communication failure, tab departure and retry", async () => {
     const engine = createTestEngine("s11-real");
     enginesToStop.push(engine);
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
-      new DOMRect(0, 0, 320, 80),
-    );
     let mode = "missing";
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      // 親の中(0..80)でも子枠(0..20)から外れる配置。
+      if (mode === "clipped") {
+        if (this.dataset.testid === "thread-message-list-thread-1")
+          return new DOMRect(0, 0, 320, 20);
+        if (this.dataset.testid === "job-status-bar-reply-1") return new DOMRect(0, 40, 320, 20);
+      }
+      return new DOMRect(0, 0, 320, 80);
+    });
     let detailCount = 0,
       pageCount = 0;
     let release!: () => void;
@@ -2186,7 +2224,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       }
       if (url.includes("/thread-1/sync")) {
         if (mode === "offline") return jsonResponse({}, 503);
-        const ok = mode === "found";
+        const ok = mode === "found" || mode === "clipped";
         return jsonResponse(
           makeSyncResponse({
             conversation_id: "thread-1",
@@ -2229,9 +2267,14 @@ describe("Conversation screen & component tests (T-23)", () => {
     await act(async () => release());
     expect(screen.getByTestId("project-tab-documents")).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByTestId("project-tab-replies"));
-    mode = "found";
+    mode = "clipped";
     await waitFor(() => expect(open).toBeEnabled());
     fireEvent.click(open);
+    await screen.findByTestId("thread-reply-open-error");
+    await waitFor(() => expect(pane.scrollTop).toBe(125));
+    expect(screen.getByTestId("project-tab-replies")).toHaveAttribute("aria-selected", "true");
+    mode = "found";
+    fireEvent.click(screen.getByRole("button", { name: "同じ対象で再試行" }));
     await waitFor(() => expect(screen.getByTestId("job-status-bar-reply-1")).toHaveFocus());
     expect(screen.getByTestId("inline-thread-thread-1")).toHaveTextContent("正しい題名");
     expect(screen.getByTestId("conversation-readonly-thread-1")).toBeInTheDocument();
@@ -2371,6 +2414,512 @@ describe("Conversation screen & component tests (T-23)", () => {
     },
   );
 
+  function installMainRead(
+    read: () => Promise<Response> | Response,
+    post?: (path: string) => Promise<Response>,
+  ) {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.endsWith("/conversations/main")) return jsonResponse(makeConversationDetail());
+      if (url.includes("/conv-main/sync")) return read();
+      if (url.includes("/jobs/") && init?.method === "POST" && post) return post(url);
+      return jsonResponse({ providers: [] });
+    });
+  }
+
+  it.each([
+    ["confirm-handoff", "handoff", "manual_review", "completed"],
+    ["confirm-handoff", "handoff", "manual_review", "failed"],
+    ["confirm-handoff", "manual_review", "handoff", "completed"],
+    ["reject", "waiting_approval", "waiting_approval", "cancelled"],
+    ["reject", "waiting_approval", "waiting_approval", "completed"],
+    ["cancel", "running", "running", "cancelled"],
+    ["cancel", "running", "running", "running"],
+  ] as const)("R3 F: %s lost, %s → %s → %s", async (action, start, middle, end) => {
+    const engine = createTestEngine("operations");
+    enginesToStop.push(engine);
+    const posts: string[] = [];
+    let reads = 0;
+    let stale!: () => void;
+    let recheck!: () => void;
+    const command = makeMessage({
+      id: "proposal",
+      server_seq: 2,
+      sender_type: "ai_member",
+      delivery_status: "completed",
+      structured_actions_json: JSON.stringify({
+        kind: "approval_request",
+        approval_payload: { action: "deploy", target: "staging" },
+      }),
+    });
+    const final = makeJob({
+      status: end,
+      cancel_requested: end === "running",
+      error_code: end === "failed" ? "BATON_HOP_LIMIT" : null,
+    });
+    installMainRead(
+      async () => {
+        const n = ++reads;
+        if (n === 2)
+          await new Promise<void>((resolve) => {
+            stale = resolve;
+          });
+        if (n === 3)
+          await new Promise<void>((resolve) => {
+            recheck = resolve;
+          });
+        const job =
+          n === 1
+            ? makeJob({ status: start, result_message_id: action === "reject" ? "proposal" : null })
+            : n === 3
+              ? makeJob({ status: middle })
+              : n === 4 && end === "failed"
+                ? { ...final, error_code: "CLI_TIMEOUT" }
+                : final;
+        return jsonResponse(
+          makeSyncResponse({
+            messages: n === 1 ? [makeMessage(), command] : [],
+            boundary_seq: 2,
+            applied_last_seq: 2,
+            job_snapshot: [job],
+          }),
+        );
+      },
+      async (path) => {
+        posts.push(path);
+        throw new TypeError("response lost");
+      },
+    );
+    renderWithRouter("/", engine);
+    const buttonId = `job-${action}-job-1`;
+    const button = await screen.findByTestId(buttonId);
+    const item = screen.getByTestId("job-status-item-job-1");
+    if (action === "reject") {
+      expect(screen.getByTestId("message-row-proposal")).toBeInTheDocument();
+      const approve = screen.getByTestId("job-approve-job-1");
+      expect(approve).toBeDisabled();
+      fireEvent.click(approve);
+      expect(posts).toHaveLength(0);
+    }
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() => expect(reads).toBe(2));
+    fireEvent.click(button);
+    await waitFor(() => expect(item).toHaveTextContent("結果不明です"));
+    expect(button).toBeDisabled();
+    await act(async () => {
+      stale();
+    });
+    await waitFor(() => expect(reads).toBe(3));
+    expect(item).toHaveTextContent("操作結果を再照会");
+    await act(async () => {
+      recheck();
+    });
+    const locked = await screen.findByTestId(buttonId);
+    expect(locked).toBeDisabled();
+    fireEvent.click(locked);
+    const query = () =>
+      fireEvent.click(within(item).getByRole("button", { name: "操作結果を再照会" }));
+    if (end === "failed") {
+      await act(async () => {
+        query();
+      });
+      expect(item).toHaveTextContent("操作結果を再照会");
+    }
+    query();
+    if (start === "manual_review") {
+      await waitFor(() => expect(reads).toBe(4));
+      await waitFor(() => expect(screen.queryByTestId(buttonId)).toBeNull());
+      expect(item).toHaveTextContent("操作結果を再照会");
+    } else await waitFor(() => expect(item).not.toHaveTextContent("操作結果を再照会"));
+    expect(item).not.toHaveTextContent("却下が反映");
+    expect(screen.queryByTestId(buttonId)).toBeNull();
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toContain(`/jobs/job-1/${action}`);
+    expect(posts.filter((p) => p.endsWith("/approve"))).toEqual([]);
+  });
+
+  it.each([
+    ["BATON_HOP_LIMIT", "連携回数が上限に達しました。"],
+    ["EXECUTION_OUTCOME_UNKNOWN", "処理の成否を確認できませんでした。"],
+    ["E_TEST", "詳しい理由を取得できませんでした。"],
+    ["__proto__", "詳しい理由を取得できませんでした。"],
+  ] as const)("R3 G: same public reason for %s in the job and the notice", async (code, reason) => {
+    const engine = createTestEngine("reasons");
+    enginesToStop.push(engine);
+    const job = makeJob({ status: "failed", error_code: code });
+    installMainRead(() =>
+      jsonResponse(
+        makeSyncResponse({
+          boundary_seq: 2,
+          applied_last_seq: 2,
+          job_snapshot: [job],
+          messages: [
+            makeMessage(),
+            makeMessage({
+              server_seq: 2,
+              id: "notice",
+              sender_type: "system",
+              delivery_status: "failed",
+              structured_actions_json: JSON.stringify({ type: "job_state", ...job }),
+            }),
+          ],
+        }),
+      ),
+    );
+    renderWithRouter("/", engine);
+    for (const id of ["job-status-item-job-1", "message-row-system-notice"]) {
+      const node = await screen.findByTestId(id);
+      expect(node).toHaveTextContent(reason);
+      expect(node).not.toHaveTextContent(code);
+    }
+  });
+
+  it.each([true, false])(
+    "R3 C: mini window keeps archive evidence until rechecked (archived=%s)",
+    async (archived) => {
+      const engine = createTestEngine("mini-conflict");
+      enginesToStop.push(engine);
+      const enqueue = vi.spyOn(engine, "enqueue");
+      const id = "conv-proj-alpha";
+      const detail = makeConversationDetail({
+        id,
+        scope_type: "project_stream",
+        project_id: "proj-alpha",
+        project_is_archived: true,
+        project_status: "archived",
+      });
+      let release!: () => void;
+      let rechecks = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/projects/proj-alpha/members"))
+          return jsonResponse({
+            assignments: [
+              {
+                id: "a1",
+                project_id: "proj-alpha",
+                member_id: "mem-ai-1",
+                is_active: true,
+                member: MEMBERS[0],
+              },
+            ],
+          });
+        if (url.includes("/providers"))
+          return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+        if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+        if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+        if (url.endsWith("/conversations/main")) return jsonResponse(makeConversationDetail());
+        if (url.includes("/conversations?project_id="))
+          return jsonResponse({ conversations: [detail] });
+        if (url.endsWith(`/conversations/${id}`)) {
+          rechecks++;
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          return jsonResponse({
+            ...detail,
+            project_is_archived: archived,
+            project_status: archived ? "archived" : "active",
+          });
+        }
+        if (url.includes("/conv-main/sync")) return jsonResponse(makeSyncResponse());
+        if (url.includes(`/${id}/sync`))
+          return jsonResponse(
+            makeSyncResponse({
+              conversation_id: id,
+              boundary_seq: 1,
+              applied_last_seq: 1,
+              messages: [makeMessage({ conversation_id: id, project_id: "proj-alpha" })],
+              job_snapshot: [makeJob()],
+            }),
+          );
+        if (url.endsWith("/jobs/job-1/cancel")) throw new TypeError("lost");
+        return jsonResponse({ providers: [] });
+      });
+      renderWithRouter("/", engine);
+      fireEvent.click(await screen.findByTestId("open-mini-window-menu-conv-main"));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Alpha プロジェクト" }));
+      const windowView = within(await screen.findByTestId(`conversation-view-${id}`));
+      expect(await windowView.findByTestId(`conversation-readonly-${id}`)).toBeVisible();
+      expect(windowView.queryByTestId(`composer-submit-${id}`)).toBeNull();
+      expect(await windowView.findByTestId("message-row-msg-1")).toBeVisible();
+      const cancel = windowView.getByTestId("job-cancel-job-1");
+      expect(cancel).toBeEnabled();
+      fireEvent.click(cancel);
+      expect(await windowView.findByRole("button", { name: "操作結果を再照会" })).toBeEnabled();
+      await act(async () => {
+        release();
+      });
+      expect(rechecks).toBe(1);
+      if (archived) {
+        expect(windowView.getByTestId(`conversation-readonly-${id}`)).toBeVisible();
+        expect(windowView.queryByTestId(`composer-input-${id}`)).toBeNull();
+      } else {
+        const input = await windowView.findByTestId(`composer-input-${id}`);
+        expect(input).toBeVisible();
+        expect(input).toBeEnabled();
+      }
+      expect(enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it("R3 I: retries settle as missing and manual recovery clears both labels", async () => {
+    const engine = createTestEngine("limited-body");
+    enginesToStop.push(engine);
+    let reads = 0;
+    let release!: () => void;
+    installMainRead(async () => {
+      const n = ++reads;
+      if (n === 9)
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: n === 9 ? 2 : 1,
+          applied_last_seq: n === 9 ? 2 : 1,
+          job_snapshot: [
+            makeJob(n === 1 ? {} : { status: "completed", result_message_id: "answer" }),
+          ],
+          messages:
+            n === 1
+              ? [makeMessage()]
+              : n === 9
+                ? [
+                    makeMessage({
+                      id: "answer",
+                      server_seq: 2,
+                      delivery_status: "completed",
+                      sender_type: "ai_member",
+                    }),
+                  ]
+                : [],
+        }),
+      );
+    });
+    renderWithRouter("/", engine);
+    const item = await screen.findByTestId("job-status-item-job-1");
+    vi.useFakeTimers();
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(60000);
+    });
+    expect(reads).toBe(8);
+    expect(item).toHaveTextContent("本文未取得");
+    expect(screen.getAllByText("本文未取得")).toHaveLength(2);
+    expect(screen.queryByText(/本文を同期中/)).toBeNull();
+    const retry = screen.getByRole("button", { name: "最新の状態を再取得" });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    expect(retry).toBeDisabled();
+    expect(screen.getAllByText(/本文を同期中/)).toHaveLength(2);
+    await act(async () => {
+      release();
+    });
+    expect(screen.getByTestId("message-row-answer")).toBeVisible();
+    expect(screen.queryByText(/本文を同期中|本文未取得/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "最新の状態を再取得" })).toBeNull();
+  });
+
+  it("R3 E: parent and child coalesce scroll and remember empty visible turns", async () => {
+    const engine = createTestEngine("scroll");
+    enginesToStop.push(engine);
+    const ids = ["conv-main", "child"];
+    let visible = 80;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return new DOMRect(
+        0,
+        !this.dataset.turn || Number(this.dataset.turn) === visible ? 0 : 900,
+        320,
+        80,
+      );
+    });
+    const reads: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/members")) return jsonResponse({ members: MEMBERS });
+      if (url.pathname.endsWith("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.pathname.endsWith("/conversations/main"))
+        return jsonResponse(makeConversationDetail());
+      if (url.pathname.endsWith("/conversations/child"))
+        return jsonResponse(
+          makeConversationDetail({
+            id: "child",
+            scope_type: "thread",
+            parent_conversation_id: "conv-main",
+            root_message_id: "conv-main-80",
+          }),
+        );
+      const id = ids.find((key) => url.pathname.endsWith(`/${key}/sync`));
+      if (!id) return jsonResponse({ providers: [] });
+      const turns = (url.searchParams.get("visible_turn_seqs") ?? "").split(",").map(Number);
+      reads.push(id);
+      return jsonResponse(
+        makeSyncResponse({
+          conversation_id: id,
+          boundary_seq: 80,
+          applied_last_seq: 80,
+          messages: Number(url.searchParams.get("after_seq"))
+            ? []
+            : Array.from({ length: 80 }, (_, i) =>
+                makeMessage({
+                  conversation_id: id,
+                  id: `${id}-${i + 1}`,
+                  turn_seq: i + 1,
+                  server_seq: i + 1,
+                }),
+              ),
+          job_snapshot: turns.includes(1)
+            ? [makeJob({ job_id: `${id}-old`, message_id: `${id}-1`, status: "completed" })]
+            : [],
+          thread_reply_counts:
+            id === "conv-main"
+              ? [{ root_message_id: "conv-main-80", conversation_id: "child", reply_count: 80 }]
+              : [],
+        }),
+      );
+    });
+    renderWithRouter("/", engine);
+    fireEvent.click(await screen.findByTestId("thread-toggle-conv-main-80"));
+    await screen.findByTestId("message-row-child-80");
+    await act(async () => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+    // 既知範囲を明示してからアイドルにする。追加読取は可視ターンの変更だけで起こす。
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    for (const id of ids) expect(screen.queryByTestId(`job-status-item-${id}-old`)).toBeNull();
+    vi.useFakeTimers();
+    const scroll = async (turn: number) => {
+      visible = turn;
+      await act(async () => {
+        for (const id of ["message-list-conv-main", "thread-message-list-child"]) {
+          const list = screen.getByTestId(id);
+          for (let i = 0; i < 5; i++) fireEvent.scroll(list);
+        }
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      return reads.splice(0).sort();
+    };
+    reads.length = 0;
+    expect(await scroll(80)).toEqual([]);
+    expect(await scroll(1)).toEqual(["child", "conv-main"]);
+    for (const id of ids)
+      expect(screen.getByTestId(`job-status-item-${id}-old`)).toBeInTheDocument();
+    expect(await scroll(2)).toEqual(["child", "conv-main"]);
+    expect(await scroll(1)).toEqual([]);
+    expect(await scroll(2)).toEqual([]);
+  });
+
+  it.each(["empty", "partial", "system", "normal", "conflict"] as const)(
+    "R3 D: normal vs reset classification, body wake and notice jump (%s)",
+    async (kind) => {
+      const inspect = async (reset: boolean) => {
+        const engine = createTestEngine("display-contract");
+        enginesToStop.push(engine);
+        const raw = engine.getConversationDisplay.bind(engine);
+        const entry = makeLocalEntry({ message_id: "answer", state: "failed_permanent" });
+        const queued = makeLocalEntry({ message_id: "optimistic" });
+        vi.spyOn(engine, "getConversationDisplay").mockImplementation((id) => {
+          const view = raw(id);
+          const local = (value: OutboxEntry, separate: boolean) => ({
+            kind: "local" as const,
+            message_id: value.message_id,
+            enqueue_seq: value.enqueue_seq,
+            entry: value,
+            is_conflict_separate: separate,
+            syncing_after_remote_delete: false,
+          });
+          return {
+            ...view,
+            rows: [
+              ...view.rows,
+              local(queued, false),
+              ...(kind === "conflict" ? [local(entry, true)] : []),
+            ],
+          };
+        });
+        const answer = makeMessage({
+          id: "answer",
+          server_seq: 2,
+          sender_type: kind === "system" ? "system" : "ai_member",
+          delivery_status: kind === "partial" ? "cancelled" : "completed",
+          content_md: kind === "empty" ? "" : "返答",
+          job_id: "job-1",
+        });
+        vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+          new DOMRect(0, 0, 320, 80),
+        );
+        let reads = 0;
+        installMainRead(() => {
+          const n = ++reads;
+          return jsonResponse(
+            makeSyncResponse({
+              reset_required: reset && n === 1,
+              boundary_seq: n === 1 ? 1 : 2,
+              applied_last_seq: n === 1 ? 1 : 2,
+              messages: n === 1 ? [makeMessage()] : n === 2 ? [answer] : [],
+              job_snapshot: [
+                makeJob(n === 1 ? {} : { status: "completed", result_message_id: "answer" }),
+              ],
+            }),
+          );
+        });
+        renderWithRouter("/", engine);
+        await screen.findByTestId("job-status-item-job-1");
+        vi.useFakeTimers();
+        await act(async () => {
+          window.dispatchEvent(new Event("online"));
+          await vi.advanceTimersByTimeAsync(1700);
+        });
+        const snapshot = conversationSession(engine, "conv-main").snapshot();
+        const confirmed = snapshot.displayState.rows.find(
+          (row) => row.kind === "confirmed" && row.message_id === "answer",
+        );
+        if (confirmed?.kind !== "confirmed") throw new Error("確定行なし");
+        const available =
+          confirmed.has_body && confirmed.display_category !== "system_status_notice";
+        expect(snapshot.pendingBodies).toBe(!available);
+        expect(reads).toBe(available ? 2 : 3);
+        expect(screen.getByTestId("message-row-local-optimistic")).toBeVisible();
+        if (kind === "conflict")
+          expect(screen.getByTestId("message-row-local-answer")).toBeVisible();
+        const jump = within(screen.getByTestId("completed-notices-conv-main")).getByRole("button", {
+          name: "対象行へ移動",
+        });
+        await act(async () => {
+          fireEvent.click(jump);
+          await vi.advanceTimersByTimeAsync(100);
+        });
+        const target = document.activeElement?.getAttribute("data-testid");
+        expect(target).toBe(available ? "message-row-answer" : "job-status-bar-msg-1");
+        const result = [
+          confirmed.display_category,
+          confirmed.has_body,
+          snapshot.pendingBodies,
+          target,
+          reads,
+        ];
+        cleanup();
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        conversationSessionStore.resetForTest();
+        return result;
+      };
+      const normal = await inspect(false);
+      expect(await inspect(true)).toEqual(normal);
+    },
+  );
+
   it("keeps parent-archived threads readable with accepted job actions and code-only notices", async () => {
     const engine = createTestEngine("parent-archive");
     enginesToStop.push(engine);
@@ -2433,8 +2982,9 @@ describe("Conversation screen & component tests (T-23)", () => {
     await screen.findByText("継続ログ");
     expect(await screen.findByTestId("message-row-old")).toBeVisible();
     expect(screen.getByTestId("message-row-system-notice")).toHaveTextContent(
-      "エラーコード：E_TEST",
+      "詳しい理由を取得できませんでした。",
     );
+    expect(screen.getByTestId("message-row-system-notice")).not.toHaveTextContent("E_TEST");
     expect(screen.getByTestId("job-cancel-job-1")).toBeEnabled();
     expect(screen.getByTestId("conversation-readonly-child")).toBeVisible();
     expect(screen.queryByTestId("composer-submit-child")).toBeNull();
@@ -2526,7 +3076,9 @@ describe("Conversation screen & component tests (T-23)", () => {
     );
     await advance(150);
     expect(screen.getByTestId("thread-toggle-a")).toHaveTextContent("返信 2件");
-    expect(calls).toHaveLength(both + 1);
+    // 往復2残件Dで、エンジン側に新しい確定行が現れた子は所有者として一度だけ再照会する。
+    // そのため増加は「子の再照会1回＋親の集約リフレッシュ1回」の2回（意図的な変更）。
+    expect(calls).toHaveLength(both + 2);
     auto = true;
     await act(async () => {
       window.dispatchEvent(new Event("online"));
