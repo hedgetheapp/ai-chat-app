@@ -19,7 +19,11 @@ import {
   InMemoryLockManager,
   OutboxEngine,
 } from "../lib/outbox";
-import { ACTIVE_SYNC_POLL_INTERVAL_MS, useConversationSyncSession } from "./sync-session";
+import {
+  ACTIVE_SYNC_POLL_INTERVAL_MS,
+  conversationSession,
+  useConversationSyncSession,
+} from "./sync-session";
 import type { ConversationSyncResponse, SyncJobSnapshot } from "./types";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -588,5 +592,253 @@ describe("useConversationSyncSession (判断2・4)", () => {
     expect(requestedUrls[1]).toContain("after_seq=1");
     expect(result.current.hasCaughtUpToBoundary).toBe(true);
     expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["msg-1", "msg-2"]);
+  });
+
+  it.each([0, 1])("rebuilds only the new boundary after reset (%i confirmed)", async (size) => {
+    const engine = createTestEngine("shrink");
+    const after: number[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      after.push(Number(url.searchParams.get("after_seq")));
+      if (after.length === 1)
+        return jsonResponse(
+          makeSyncResponse({
+            messages: [makeMessage({ id: "old", server_seq: 99 })],
+            applied_last_seq: 99,
+            boundary_seq: 99,
+            thread_reply_counts: [
+              { conversation_id: "child", root_message_id: "old", reply_count: 1 },
+            ],
+            job_snapshot: [makeJob({ job_id: "old-job", status: "completed" })],
+          }),
+        );
+      return jsonResponse(
+        makeSyncResponse({
+          reset_required: after.length === 2,
+          messages: size && after.length === 2 ? [makeMessage({ id: "new" })] : [],
+          applied_last_seq: size || null,
+          boundary_seq: size,
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    for (let i = 0; i < 2; i++) {
+      await act(async () => {
+        expect(await result.current.syncNow()).toBe(true);
+      });
+      expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(
+        size ? ["new"] : [],
+      );
+      expect(result.current.displayState.cursor_seq).toBe(size);
+      expect(result.current.jobSnapshots).toEqual([]);
+      expect(result.current.threadReplyCounts).toEqual({});
+    }
+    expect(after).toEqual([0, 99, size]);
+  });
+
+  it("does not publish a partial page or report success for stalled paging; continues after 50", async () => {
+    const engine = createTestEngine("paging");
+    let mode = "base";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const after = Number(
+        new URL(String(input), "http://localhost").searchParams.get("after_seq"),
+      );
+      if (mode === "stall")
+        return jsonResponse(makeSyncResponse({ has_more: true, applied_last_seq: after }));
+      if (mode === "fault" && after === 2) return jsonResponse({}, 503);
+      const next = after + 1;
+      const end = mode === "base" ? 1 : 52;
+      return jsonResponse(
+        makeSyncResponse({
+          messages: [makeMessage({ id: String(next), server_seq: next })],
+          job_snapshot: [makeJob({ job_id: String(next) })],
+          applied_last_seq: next,
+          boundary_seq: end,
+          has_more: next < end,
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    for (mode of ["fault", "stall"]) {
+      await act(async () => {
+        expect(await result.current.syncNow()).toBe(false);
+      });
+      expect(result.current.hasCaughtUpToBoundary).toBe(false);
+      expect(result.current.displayState.cursor_seq).toBe(1);
+      expect(result.current.jobSnapshots[0]?.job_id).toBe("1");
+    }
+    mode = "ok";
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(result.current.displayState.rows).toHaveLength(52);
+    expect(result.current.displayState.cursor_seq).toBe(52);
+    expect(result.current.hasCaughtUpToBoundary).toBe(true);
+  });
+
+  it("uses a single flight and a single completion owner across simultaneous displays", async () => {
+    const engine = createTestEngine("parallel");
+    let resolve!: (value: Response) => void;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((done) => {
+          resolve = done;
+        }),
+    );
+    const main = renderSyncHook(engine, "conv-1");
+    const mini = renderSyncHook(engine, "conv-1");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolve(jsonResponse(makeSyncResponse({ job_snapshot: [makeJob({ status: "running" })] })));
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      const done = mini.result.current.syncNow();
+      resolve(jsonResponse(makeSyncResponse({ job_snapshot: [makeJob({ status: "completed" })] })));
+      await done;
+    });
+    expect(main.result.current.completedNotices).toHaveLength(1);
+    expect(mini.result.current.completedNotices).toHaveLength(0);
+    act(() => main.result.current.dismissCompletedNotice("job-1"));
+    main.unmount();
+    expect(mini.result.current.completedNotices).toHaveLength(0);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("an aborted owner cannot erase or overlap the next owner after reopening", async () => {
+    const engine = createTestEngine("late");
+    let release!: (value: Response) => void;
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            release = resolve;
+          }),
+      )
+      .mockImplementation(async () => jsonResponse(makeSyncResponse()));
+    const first = renderSyncHook(engine, "conv-1");
+    first.unmount();
+    const second = renderSyncHook(engine, "conv-1");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      release(
+        jsonResponse(
+          makeSyncResponse({ messages: [makeMessage()], applied_last_seq: 1, boundary_seq: 1 }),
+        ),
+      );
+      await flushMicrotasks(30);
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(second.result.current.displayState.rows).toEqual([]);
+    expect(second.result.current.isSyncing).toBe(false);
+  });
+
+  it("keeps retrying a delayed body without online, then stops when the body arrives", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("late-body");
+    let reads = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      reads++;
+      const arrived = reads === 4;
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: arrived ? 1 : 0,
+          applied_last_seq: arrived ? 1 : null,
+          messages: arrived
+            ? [makeMessage({ id: "body", sender_type: "ai_member", delivery_status: "completed" })]
+            : [],
+          job_snapshot: [makeJob({ status: "completed", result_message_id: "body" })],
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(reads).toBe(4);
+    expect(result.current.displayState.rows[0]?.message_id).toBe("body");
+    expect(result.current.pendingBodies).toBe(false);
+  });
+
+  it("does not use reads started before a job mutation, unchanged or absent snapshots as proof", async () => {
+    const engine = createTestEngine("mutation");
+    let releases!: () => void;
+    let phase = 0;
+    const before = makeJob({ status: "waiting_approval" });
+    const after = makeJob({ status: "running", updated_at: "2026-12-15T23:59:00.000Z" });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const capture = ++phase;
+      if (capture === 2)
+        await new Promise<void>((resolve) => {
+          releases = resolve;
+        });
+      return jsonResponse(
+        makeSyncResponse({
+          job_snapshot: capture === 3 ? [] : [capture === 2 || capture > 4 ? after : before],
+        }),
+      );
+    });
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    const channel = conversationSession(engine, "conv-1");
+    await act(async () => {
+      const stale = result.current.syncNow();
+      const finish = channel.beginOperation(before, false);
+      if (!finish) throw new Error("操作取得失敗");
+      finish("結果不明");
+      const recheck = result.current.syncNow();
+      releases();
+      await stale;
+      expect(channel.snapshot().pendingOperations.has(before.job_id)).toBe(true);
+      await recheck;
+    });
+    expect(result.current.pendingOperations.get(before.job_id)).toBe("結果不明");
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(channel.beginOperation(before, false)).toBeNull();
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(result.current.pendingOperations.size).toBe(0);
+  });
+
+  it("limits automatic body retries, makes unresolved state visible, and permits manual recovery", async () => {
+    vi.useFakeTimers();
+    let reads = 0,
+      arrived = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      reads++;
+      return jsonResponse(
+        makeSyncResponse({
+          job_snapshot: [makeJob({ status: "completed", result_message_id: "pending" })],
+          messages: arrived ? [makeMessage({ id: "pending" })] : [],
+          boundary_seq: arrived ? 1 : 0,
+          applied_last_seq: arrived ? 1 : null,
+        }),
+      );
+    });
+    const { result } = renderSyncHook(createTestEngine("limit"), "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(60000);
+    });
+    expect(reads).toBe(7);
+    expect(result.current.pendingBodies).toBe(true);
+    arrived = true;
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(result.current.pendingBodies).toBe(false);
   });
 });

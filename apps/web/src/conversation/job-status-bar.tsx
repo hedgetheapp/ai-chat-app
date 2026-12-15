@@ -1,9 +1,9 @@
 import { Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { ActualDuration, OngoingElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
-import type { ProjectSummary } from "../frame";
+import { type ProjectSummary, useOutboxEngine } from "../frame";
 import type { ConfirmedMessage, ConversationDisplayRow } from "../lib/outbox";
 import { DemoJobContent, useWindows } from "../windows";
 import {
@@ -19,6 +19,7 @@ import {
   parseCrossReferenceProjectId,
   summarizeJobsForOrigin,
 } from "./labels";
+import { conversationSession } from "./sync-session";
 import type { ConversationMember, SyncJobSnapshot } from "./types";
 
 export interface JobStatusBarProps {
@@ -37,6 +38,7 @@ export interface JobStatusBarProps {
   readonly focused?: boolean;
   readonly onSyncNow: () => Promise<boolean>;
   readonly onRerunWithProject?: (params: {
+    readonly originId: string;
     readonly contentMd: string;
     readonly recipientMemberId: string;
     readonly projectId: string;
@@ -58,31 +60,20 @@ function computeFixedDurationSeconds(startedAt: string, endedAt: string): number
   return Math.max(0, Math.floor((endMs - startMs) / 1000));
 }
 
-function resolveJobRecipientMemberId(
-  originMessage: ConfirmedMessage,
-  membersById: ReadonlyMap<string, ConversationMember>,
-): string {
-  if (originMessage.structured_actions_json) {
-    try {
-      const parsed: unknown = JSON.parse(originMessage.structured_actions_json);
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        const obj = parsed as Record<string, unknown>;
-        if (Array.isArray(obj.recipients) && obj.recipients.length > 0) {
-          const first = obj.recipients[0];
-          if (typeof first === "object" && first !== null && "member_id" in first) {
-            const id = (first as { member_id?: unknown }).member_id;
-            if (typeof id === "string" && id.length > 0) return id;
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
+export function originalRecipient(raw: string | null | undefined) {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !("recipients" in parsed)) return null;
+    const rows = parsed.recipients;
+    if (!Array.isArray(rows) || rows.length !== 1) return null;
+    const only: unknown = rows[0];
+    if (!only || typeof only !== "object" || !("member_id" in only)) return null;
+    const id = only.member_id;
+    return typeof id === "string" && id.length > 0 && id.trim() === id ? id : null;
+  } catch {
+    return null;
   }
-  for (const member of membersById.values()) {
-    if (!member.is_archived) return member.id;
-  }
-  return "";
 }
 
 /**
@@ -107,10 +98,8 @@ export function JobStatusBar({
 }: JobStatusBarProps) {
   const { open: openWindow } = useWindows();
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
-  const [busyJobId, setBusyJobId] = useState<string | null>(null);
-  const [actionFeedbackByJob, setActionFeedbackByJob] = useState<Readonly<Record<string, string>>>(
-    {},
-  );
+  const channel = conversationSession(useOutboxEngine(), originMessage.conversation_id);
+  const { pendingOperations } = useSyncExternalStore(channel.subscribe, channel.snapshot);
   const [selectedRerunProjectId, setSelectedRerunProjectId] = useState<string>("");
   const [rerunBusy, setRerunBusy] = useState(false);
   const [rerunFeedback, setRerunFeedback] = useState<string | null>(null);
@@ -156,44 +145,46 @@ export function JobStatusBar({
     : null;
   const activeProjects = projects.filter((p) => p.status === "active");
 
+  const recipient = originalRecipient(originMessage.structured_actions_json);
+  const member = recipient ? membersById.get(recipient) : undefined;
+  const selectedIsActive = activeProjects.some((p) => p.id === selectedRerunProjectId);
+  const reason = !recipient
+    ? "元の指名が1件に確定しないため再実行できません"
+    : !member || member.is_archived
+      ? "元の指名先が現在有効と確認できないため再実行できません"
+      : selectedRerunProjectId && !selectedIsActive
+        ? "対象プロジェクトが無効です。選び直してください"
+        : null;
+
   const runJobAction = async (
     jobId: string,
     fn: () => Promise<unknown>,
     uncertainMessage: string,
+    cancel = false,
   ) => {
-    if (busyJobId !== null) return;
-    setBusyJobId(jobId);
-    setActionFeedbackByJob((prev) => {
-      const next = { ...prev };
-      delete next[jobId];
-      return next;
-    });
+    const job = jobs.find((j) => j.job_id === jobId);
+    if (!job) return;
+    const finish = channel.beginOperation(job, cancel);
+    if (!finish) return;
+    let feedback = "操作結果を確認中です";
     try {
       await fn();
-      await onSyncNow();
     } catch (err) {
-      const detail = err instanceof ConversationApiError ? err.message : uncertainMessage;
-      setActionFeedbackByJob((prev) => ({
-        ...prev,
-        [jobId]: `${detail}（最新の状態を再同期して確認してください）`,
-      }));
-      void onSyncNow();
-    } finally {
-      setBusyJobId(null);
+      feedback = err instanceof ConversationApiError ? err.message : uncertainMessage;
     }
+    finish(`${feedback}（最新の状態を再同期して確認してください）`);
+    await onSyncNow();
   };
 
   const handleRerun = async () => {
     if (!onRerunWithProject || !selectedRerunProjectId || rerunBusy) return;
-    const recipientMemberId = resolveJobRecipientMemberId(originMessage, membersById);
-    if (!recipientMemberId) {
-      setRerunFeedback("指名先メンバーを特定できないため再実行できませんでした");
-      return;
-    }
+    if (!recipient || reason || !selectedIsActive || isArchived || hasZeroEnabledProviders) return;
+    const recipientMemberId = recipient;
     setRerunBusy(true);
     setRerunFeedback(null);
     try {
       const errMsg = await onRerunWithProject({
+        originId: originMessage.id,
         contentMd: originMessage.content_md,
         recipientMemberId,
         projectId: selectedRerunProjectId,
@@ -201,6 +192,8 @@ export function JobStatusBar({
       if (errMsg) {
         setRerunFeedback(errMsg);
       }
+    } catch {
+      setRerunFeedback("再実行の送信に失敗しました");
     } finally {
       setRerunBusy(false);
     }
@@ -276,7 +269,7 @@ export function JobStatusBar({
             (job.status === "queued" || job.status === "running" || job.status === "handoff");
           const canApproveReject = job.status === "waiting_approval";
           const canConfirmHandoff = job.status === "handoff" || job.status === "manual_review";
-          const jobFeedback = actionFeedbackByJob[job.job_id] ?? null;
+          const jobFeedback = pendingOperations.get(job.job_id);
 
           return (
             <li
@@ -320,7 +313,7 @@ export function JobStatusBar({
                       <Button
                         variant="default"
                         size="sm"
-                        disabled={busyJobId !== null}
+                        disabled={!!jobFeedback}
                         data-testid={`job-approve-${job.job_id}`}
                         onClick={() =>
                           void runJobAction(
@@ -339,7 +332,7 @@ export function JobStatusBar({
                       <Button
                         variant="outline"
                         size="sm"
-                        disabled={busyJobId !== null}
+                        disabled={!!jobFeedback}
                         data-testid={`job-reject-${job.job_id}`}
                         onClick={() =>
                           void runJobAction(
@@ -361,7 +354,7 @@ export function JobStatusBar({
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={busyJobId !== null}
+                      disabled={!!jobFeedback}
                       data-testid={`job-confirm-handoff-${job.job_id}`}
                       onClick={() =>
                         void runJobAction(
@@ -379,13 +372,14 @@ export function JobStatusBar({
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={busyJobId !== null}
+                      disabled={!!jobFeedback}
                       data-testid={`job-cancel-${job.job_id}`}
                       onClick={() =>
                         void runJobAction(
                           job.job_id,
                           () => cancelJobApi(job.job_id),
                           "停止要求の結果を確認できませんでした",
+                          true,
                         )
                       }
                     >
@@ -417,12 +411,19 @@ export function JobStatusBar({
               </div>
 
               {job.error_message || job.error_code ? (
-                <p className="text-foreground">理由：{job.error_message ?? job.error_code}</p>
+                <p className="text-foreground">
+                  {job.error_message?.trim()
+                    ? `理由：${job.error_message}`
+                    : `エラーコード：${job.error_code}`}
+                </p>
               ) : null}
 
               {jobFeedback ? (
                 <p role="alert" className="font-medium text-state-failed-foreground">
                   {jobFeedback}
+                  <Button variant="outline" size="sm" onClick={() => void onSyncNow()}>
+                    操作結果を再照会
+                  </Button>
                 </p>
               ) : null}
 
@@ -433,13 +434,15 @@ export function JobStatusBar({
                   className="mt-1 space-y-2 rounded-[var(--radius-sm)] border border-border bg-surface p-2"
                 >
                   <p className="text-muted-foreground">
-                    対象プロジェクトを絞って再実行するか、該当プロジェクトの会話・スレッドで続けられます。
+                    横断参照パックの内訳は取得できません。対象を絞った再実行は元の指名先への新規投稿です。
                   </p>
+                  {reason ? <p role="alert">{reason}</p> : <p>元の指名先：{member?.name}</p>}
                   {activeProjects.length > 0 ? (
                     <div className="flex flex-wrap items-center gap-2">
                       <select
+                        disabled={rerunBusy}
                         aria-label="絞り込み対象プロジェクト"
-                        value={selectedRerunProjectId}
+                        value={selectedIsActive ? selectedRerunProjectId : ""}
                         onChange={(e) => setSelectedRerunProjectId(e.target.value)}
                         className="min-h-8 rounded-[var(--radius-md)] border border-input bg-surface px-2 py-1 text-xs text-foreground"
                       >
@@ -454,7 +457,8 @@ export function JobStatusBar({
                         variant="outline"
                         size="sm"
                         disabled={
-                          !selectedRerunProjectId ||
+                          reason !== null ||
+                          !selectedIsActive ||
                           rerunBusy ||
                           isArchived ||
                           hasZeroEnabledProviders ||
@@ -464,7 +468,7 @@ export function JobStatusBar({
                       >
                         {rerunBusy ? "送信中…" : "対象を絞って再実行"}
                       </Button>
-                      {selectedRerunProjectId ? (
+                      {selectedIsActive ? (
                         <Button variant="ghost" size="sm" asChild>
                           <Link
                             to="/projects/$projectId"

@@ -10,7 +10,14 @@
  */
 
 import "fake-indexeddb/auto";
-import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterContextProvider,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,11 +31,13 @@ import {
   type OutboxEntry,
   type OutboxTransport,
 } from "../lib/outbox";
+import { outboxMessageLink } from "../outbox/outbox-message-link";
 import { createAppRouter } from "../router";
 import { WindowHost, WindowsProvider } from "../windows";
 import { ConversationComposer } from "./composer";
 import { JobStatusBar } from "./job-status-bar";
 import { MessageRow } from "./message-row";
+import { MainConversationScreen } from "./screens";
 import { conversationSessionStore } from "./store";
 import { ThreadRepliesView } from "./thread-replies-view";
 import type {
@@ -902,6 +911,11 @@ describe("Conversation screen & component tests (T-23)", () => {
         "承認結果を確認できませんでした（最新の状態を再同期して確認してください）",
       );
       expect(onSyncNow).toHaveBeenCalled();
+      expect(screen.getByTestId("job-reject-job-wait")).toBeDisabled();
+      expect(screen.getByTestId("job-approve-job-wait")).toBeDisabled();
+      expect(screen.getByTestId("job-cancel-job-run")).toBeEnabled();
+      fireEvent.click(screen.getByText("操作結果を再照会"));
+      expect(onSyncNow).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -991,6 +1005,17 @@ describe("Conversation screen & component tests (T-23)", () => {
             }),
           );
         }
+        if (url.endsWith("/api/v1/conversations/thread-1")) {
+          return jsonResponse(
+            makeConversationDetail({
+              id: "thread-1",
+              scope_type: "thread",
+              parent_conversation_id: "conv-main",
+              root_message_id: "msg-2",
+              title: "展開したスレッド",
+            }),
+          );
+        }
         if (url.includes("/api/v1/conversations/thread-1/sync")) {
           return jsonResponse(
             makeSyncResponse({
@@ -1025,11 +1050,14 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(conversationSessionStore.getViewState("conv-main").followTail).toBe(false);
 
       act(() => {
-        engine.applyConfirmedMessages(
-          "conv-main",
-          [makeMessage({ id: "msg-3", server_seq: 3, turn_seq: 2, content_md: "新着メッセージ" })],
-          3,
-        );
+        const incoming = makeMessage({
+          id: "msg-3",
+          server_seq: 3,
+          turn_seq: 2,
+          content_md: "新着メッセージ",
+        });
+        mainMessages.push(incoming);
+        engine.applyConfirmedMessages("conv-main", [incoming], 3);
       });
 
       const jumpBtn = await screen.findByTestId("jump-to-latest-conv-main");
@@ -1050,7 +1078,7 @@ describe("Conversation screen & component tests (T-23)", () => {
         within(inlineThread).getByTestId("thread-origin-msg-2").querySelector("strong"),
       ).toHaveTextContent("強調");
       expect(
-        within(inlineThread).getByTestId("conversation-composer-thread-1"),
+        await within(inlineThread).findByTestId("conversation-composer-thread-1"),
       ).toBeInTheDocument();
       await waitFor(() => {
         expect(within(inlineThread).getByTestId("message-row-th-msg-1")).toBeInTheDocument();
@@ -1092,6 +1120,9 @@ describe("Conversation screen & component tests (T-23)", () => {
     });
 
     it("lands on message parameter directly (focusing job status bar when origin) and expands thread when target is inside a thread", async () => {
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 320, 80),
+      );
       const engine = createTestEngine("landing");
       enginesToStop.push(engine);
 
@@ -1184,9 +1215,16 @@ describe("Conversation screen & component tests (T-23)", () => {
       conversationSessionStore.resetForTest();
       const engine2 = createTestEngine("landing-job-origin");
       enginesToStop.push(engine2);
+      conversationSessionStore.updateViewState("conv-main", (view) => ({
+        ...view,
+        followTail: false,
+        anchorMessageId: "msg-root",
+        anchorOffsetPx: -900,
+      }));
       renderWithRouter("/?message=msg-root", engine2);
       await waitFor(() => {
         expect(screen.getByTestId("job-status-bar-msg-root")).toHaveAttribute("tabindex", "-1");
+        expect(screen.getByTestId("job-status-bar-msg-root")).toHaveFocus();
       });
     });
   });
@@ -1672,5 +1710,634 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(within(openErr).getByRole("button", { name: "一覧に戻る" })).toBeInTheDocument();
       expect(screen.getByTestId("thread-reply-row-r-keep-1")).toBeInTheDocument();
     });
+  });
+
+  it.each([true, false])(
+    "blocks old next/retry while latest is pending, success=%s",
+    async (ok) => {
+      let latest = 0;
+      let more = 0;
+      let release!: (value: Response) => void;
+      const page = (boundary: string) =>
+        jsonResponse({
+          project_id: "proj-alpha",
+          boundary_token: boundary,
+          next_cursor: boundary,
+          has_more: true,
+          items: [makeThreadReplyItem({ id: boundary })],
+        });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+        if (url.includes("/thread-replies/query")) {
+          more++;
+          return jsonResponse({}, 503);
+        }
+        if (++latest === 1) return page("old");
+        return new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+      });
+      render(
+        <ThreadRepliesView
+          projectId="proj-alpha"
+          projectName="Alpha"
+          onOpenThreadReply={async () => true}
+        />,
+      );
+      const button = await screen.findByTestId("thread-replies-load-more");
+      fireEvent.click(button);
+      const retry = await screen.findByRole("button", { name: "再試行" });
+      fireEvent.click(screen.getByTestId("thread-replies-refresh"));
+      expect(button).toBeDisabled();
+      expect(retry).toBeDisabled();
+      fireEvent.click(retry);
+      fireEvent.click(button);
+      expect(more).toBe(1);
+      await act(async () => release(ok ? page("new") : jsonResponse({}, 503)));
+      expect(
+        await screen.findByTestId(ok ? "thread-reply-row-new" : "thread-reply-row-old"),
+      ).toBeVisible();
+      expect(button).toBeEnabled();
+      fireEvent.click(button);
+      await waitFor(() => expect(more).toBe(2));
+    },
+  );
+
+  it("keeps one send lock after closing and reopening a second composer", async () => {
+    const engine = createTestEngine("lock");
+    enginesToStop.push(engine);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const send = vi.spyOn(engine, "enqueue").mockImplementation(async () => {
+      await gate;
+      return { ok: true as const, entry: makeLocalEntry() };
+    });
+    const composer = (key: string) => (
+      <ConversationComposer
+        key={key}
+        conversationId="conv-main"
+        targetLabel="M"
+        candidateMembers={MEMBERS}
+        isArchived={false}
+        hasZeroEnabledProviders={false}
+      />
+    );
+    const view = (open: boolean) => (
+      <OutboxProvider engine={engine}>
+        {composer("main")}
+        {open ? composer("mini") : null}
+      </OutboxProvider>
+    );
+    const { rerender } = render(view(true));
+    const [recipient] = screen.getAllByLabelText("指名先メンバー");
+    const [text] = screen.getAllByLabelText("Mへのメッセージ");
+    const [, second] = screen.getAllByTestId("composer-submit-conv-main");
+    if (!recipient || !text || !second) throw new Error("両表示が必要です");
+    fireEvent.change(recipient, { target: { value: "mem-ai-2" } });
+    fireEvent.change(text, { target: { value: "先頭" } });
+    fireEvent.click(second);
+    rerender(view(false));
+    rerender(view(true));
+    fireEvent.change(text, { target: { value: "先頭追記" } });
+    for (const form of screen.getAllByTestId("conversation-composer-conv-main"))
+      fireEvent.submit(form);
+    expect(send).toHaveBeenCalledTimes(1);
+    await act(async () => release());
+    for (const input of screen.getAllByLabelText("Mへのメッセージ"))
+      expect(input).toHaveValue("追記");
+  });
+
+  it.each(["409", "403", "acked"] as const)(
+    "lands from the %s outbox Link on only the requested kind",
+    async (purpose) => {
+      const engine = createTestEngine("real-link");
+      enginesToStop.push(engine);
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 320, 80),
+      );
+      let present = false;
+      const entry = makeLocalEntry({ message_id: "same", state: "failed_permanent" });
+      const read = engine.getConversationDisplay.bind(engine);
+      vi.spyOn(engine, "getConversationDisplay").mockImplementation((id) => {
+        const state = read(id);
+        return {
+          ...state,
+          rows: [
+            {
+              kind: "local" as const,
+              message_id: "same",
+              entry,
+              enqueue_seq: 1,
+              is_conflict_separate: purpose === "409",
+              syncing_after_remote_delete: false,
+            },
+            ...state.rows.filter((r) => r.kind === "confirmed"),
+          ],
+        };
+      });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+        if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+        if (url.endsWith("/conversations/main")) return jsonResponse(makeConversationDetail());
+        if (url.includes("/conv-main/sync"))
+          return jsonResponse(
+            makeSyncResponse({
+              boundary_seq: present ? 1 : 0,
+              applied_last_seq: present ? 1 : null,
+              messages: present ? [makeMessage({ id: "same" })] : [],
+            }),
+          );
+        return jsonResponse({ providers: [] });
+      });
+      const root = createRootRoute();
+      const link = createRoute({
+        getParentRoute: () => root,
+        path: "/outbox",
+        component: () => outboxMessageLink({ to: "/" }, entry, purpose),
+      });
+      const home = createRoute({
+        getParentRoute: () => root,
+        path: "/",
+        component: MainConversationScreen,
+      });
+      const history = createMemoryHistory({ initialEntries: ["/outbox"] });
+      const router = createRouter({ history, routeTree: root.addChildren([link, home]) });
+      renderInProviders(<RouterProvider router={router} />, engine);
+      const anchor = await screen.findByRole("link");
+      expect(anchor.getAttribute("href")).toContain(`#outbox:${purpose}:conv-main`);
+      fireEvent.click(anchor);
+      if (purpose !== "403") {
+        await screen.findByText("指定されたメッセージを取得できませんでした");
+        expect(screen.getByTestId("message-row-local-same")).not.toHaveFocus();
+        present = true;
+        fireEvent.click(screen.getByRole("button", { name: "再試行" }));
+      }
+      const target = await screen.findByTestId(
+        purpose === "403" ? "message-row-local-same" : "message-row-same",
+      );
+      await waitFor(() => expect(target).toHaveFocus());
+      expect(target).toHaveClass("ring-2");
+      if (purpose === "409")
+        expect(screen.getByTestId("message-row-local-same")).not.toHaveClass("ring-2");
+    },
+  );
+
+  it.each([
+    null,
+    "{",
+    "{}",
+    '{"recipients":[]}',
+    '{"recipients":[{"member_id":"mem-ai-1"},{"member_id":"mem-ai-2"}]}',
+    '{"recipients":[{"member_id":"mem-archived"}]}',
+    '{"recipients":[{"member_id":9}]}',
+  ])("never substitutes the first member for uncertain recipients: %s", async (raw) => {
+    const engine = createTestEngine("recipient");
+    enginesToStop.push(engine);
+    const send = vi.spyOn(engine, "enqueue");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.endsWith("/conversations/main")) return jsonResponse(makeConversationDetail());
+      if (url.includes("/conv-main/sync"))
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 1,
+            applied_last_seq: 1,
+            messages: [makeMessage({ structured_actions_json: raw })],
+            job_snapshot: [makeJob({ status: "unresumable" })],
+          }),
+        );
+      return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+    });
+    renderWithRouter("/", engine);
+    const select = await screen.findByLabelText("絞り込み対象プロジェクト");
+    fireEvent.change(select, { target: { value: "proj-alpha" } });
+    const rerun = screen.getByRole("button", { name: "対象を絞って再実行" });
+    expect(rerun).toBeDisabled();
+    fireEvent.click(rerun);
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.getByText(/元の指名.*できません/)).toBeInTheDocument();
+  });
+
+  it("keeps the S11 list through missing target, communication failure, tab departure and retry", async () => {
+    const engine = createTestEngine("s11-real");
+    enginesToStop.push(engine);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 320, 80),
+    );
+    let mode = "missing";
+    let detailCount = 0,
+      pageCount = 0;
+    let release!: () => void;
+    const parent = makeConversationDetail({
+      id: "stream",
+      scope_type: "project_stream",
+      project_id: "proj-alpha",
+    });
+    const thread = makeConversationDetail({
+      id: "thread-1",
+      scope_type: "thread",
+      project_id: "proj-alpha",
+      parent_conversation_id: "stream",
+      root_message_id: "msg-root-1",
+      title: "正しい題名",
+      is_archived: 1,
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/thread-replies?")) {
+        pageCount++;
+        return jsonResponse({
+          project_id: "proj-alpha",
+          boundary_token: "one",
+          next_cursor: null,
+          has_more: false,
+          items: [makeThreadReplyItem()],
+        });
+      }
+      if (url.includes("/members")) return jsonResponse({ members: MEMBERS, assignments: [] });
+      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.includes("conversations?project_id="))
+        return jsonResponse({ conversations: [parent] });
+      if (url.includes("/stream/sync"))
+        return jsonResponse(
+          makeSyncResponse({
+            conversation_id: "stream",
+            boundary_seq: 1,
+            applied_last_seq: 1,
+            messages: [
+              makeMessage({
+                id: "msg-root-1",
+                conversation_id: "stream",
+                project_id: "proj-alpha",
+              }),
+            ],
+          }),
+        );
+      if (url.endsWith("/conversations/thread-1")) {
+        detailCount++;
+        if (mode === "delay")
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        return jsonResponse(thread);
+      }
+      if (url.includes("/thread-1/sync")) {
+        if (mode === "offline") return jsonResponse({}, 503);
+        const ok = mode === "found";
+        return jsonResponse(
+          makeSyncResponse({
+            conversation_id: "thread-1",
+            boundary_seq: ok ? 1 : 0,
+            applied_last_seq: ok ? 1 : null,
+            messages: ok
+              ? [
+                  makeMessage({
+                    id: "reply-1",
+                    conversation_id: "thread-1",
+                    project_id: "proj-alpha",
+                  }),
+                ]
+              : [],
+            job_snapshot: ok ? [makeJob({ message_id: "reply-1", status: "running" })] : [],
+          }),
+        );
+      }
+      return jsonResponse({ providers: [] });
+    });
+    renderWithRouter("/projects/proj-alpha", engine);
+    await screen.findByTestId("message-row-msg-root-1");
+    fireEvent.click(screen.getByTestId("project-tab-replies"));
+    const open = await screen.findByTestId("open-thread-reply-reply-1");
+    const pane = screen.getByTestId("thread-replies-view-proj-alpha").parentElement;
+    if (!pane) throw new Error("一覧が必要です");
+    pane.scrollTop = 125;
+    fireEvent.click(open);
+    await screen.findByTestId("thread-reply-open-error");
+    expect(pane.scrollTop).toBe(125);
+    mode = "offline";
+    fireEvent.click(screen.getByRole("button", { name: "同じ対象で再試行" }));
+    await waitFor(() => expect(detailCount).toBe(2));
+    await screen.findByTestId("thread-reply-open-error");
+    fireEvent.click(screen.getByRole("button", { name: "一覧に戻る" }));
+    mode = "delay";
+    fireEvent.click(open);
+    await waitFor(() => expect(detailCount).toBe(3));
+    fireEvent.click(screen.getByTestId("project-tab-documents"));
+    await act(async () => release());
+    expect(screen.getByTestId("project-tab-documents")).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByTestId("project-tab-replies"));
+    mode = "found";
+    await waitFor(() => expect(open).toBeEnabled());
+    fireEvent.click(open);
+    await waitFor(() => expect(screen.getByTestId("job-status-bar-reply-1")).toHaveFocus());
+    expect(screen.getByTestId("inline-thread-thread-1")).toHaveTextContent("正しい題名");
+    expect(screen.getByTestId("conversation-readonly-thread-1")).toBeInTheDocument();
+    expect(screen.queryByTestId("composer-submit-thread-1")).toBeNull();
+    expect(screen.getByTestId("job-cancel-job-1")).toBeEnabled();
+    expect(pageCount).toBe(1);
+  });
+
+  it("revalidates the chosen project and original recipient before submission", async () => {
+    const engine = createTestEngine("rerun-active");
+    enginesToStop.push(engine);
+    const rerun = vi.fn(async () => null);
+    const origin = makeMessage({
+      structured_actions_json: JSON.stringify({ recipients: [{ member_id: "mem-ai-2" }] }),
+    });
+    const view = (active: boolean) => (
+      <OutboxProvider engine={engine}>
+        <UnsavedChangesProvider>
+          <WindowsProvider>
+            <JobStatusBar
+              originMessage={origin}
+              jobs={[makeJob({ status: "unresumable" })]}
+              confirmedRows={[]}
+              membersById={new Map(MEMBERS.map((m) => [m.id, m]))}
+              projects={PROJECTS.map((p) =>
+                p.id === "proj-alpha" && !active ? { ...p, status: "archived" as const } : p,
+              )}
+              isMainConversation={true}
+              isArchived={false}
+              hasZeroEnabledProviders={false}
+              hasCaughtUpToBoundary={true}
+              hasSyncError={false}
+              frozenNowMs={null}
+              onSyncNow={async () => true}
+              onRerunWithProject={rerun}
+            />
+          </WindowsProvider>
+        </UnsavedChangesProvider>
+      </OutboxProvider>
+    );
+    const root = createRootRoute({ component: () => view(true) });
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+      routeTree: root,
+    });
+    const { rerender } = render(
+      <RouterContextProvider router={router}>{view(true)}</RouterContextProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("絞り込み対象プロジェクト"), {
+      target: { value: "proj-alpha" },
+    });
+    const button = screen.getByRole("button", { name: "対象を絞って再実行" });
+    expect(button).toBeEnabled();
+    rerender(<RouterContextProvider router={router}>{view(false)}</RouterContextProvider>);
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(rerun).not.toHaveBeenCalled();
+    expect(screen.getByText(/対象プロジェクトが無効/)).toBeInTheDocument();
+  });
+
+  it.each([true, false])(
+    "rejects A's late re-fetch (success=%s) after navigation to B",
+    async (ok) => {
+      const engine = createTestEngine("wrong-project");
+      enginesToStop.push(engine);
+      const enqueue = vi
+        .spyOn(engine, "enqueue")
+        .mockResolvedValue({ ok: true, entry: makeLocalEntry() });
+      let release!: () => void;
+      let a = 0;
+      const stream = (id: string) =>
+        makeConversationDetail({
+          id: `stream-${id}`,
+          scope_type: "project_stream",
+          project_id: id,
+        });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("conversations?project_id=proj-alpha")) {
+          if (++a === 1)
+            return jsonResponse({ conversations: [stream("wrong"), makeConversationDetail()] });
+          await new Promise<void>((done) => {
+            release = done;
+          });
+          return ok
+            ? jsonResponse({ conversations: [stream("proj-alpha")] })
+            : jsonResponse({}, 503);
+        }
+        if (url.includes("conversations?project_id=proj-beta")) {
+          return jsonResponse({ conversations: [stream("proj-alpha"), stream("proj-beta")] });
+        }
+        if (url.includes("/proj-beta/members"))
+          return jsonResponse({
+            assignments: [
+              {
+                id: "one",
+                project_id: "proj-beta",
+                member_id: "mem-ai-2",
+                is_active: 1,
+                member: MEMBERS[1],
+              },
+            ],
+          });
+        if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+        if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+        if (url.includes("/stream-proj-beta/sync"))
+          return jsonResponse(makeSyncResponse({ conversation_id: "stream-proj-beta" }));
+        return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+      });
+      const { router } = renderWithRouter("/projects/proj-alpha", engine);
+      fireEvent.click(await screen.findByRole("button", { name: /再試行|再取得/ }));
+      await waitFor(() => expect(a).toBe(2));
+      await act(async () => {
+        await router.navigate({ to: "/projects/$projectId", params: { projectId: "proj-beta" } });
+      });
+      const view = await screen.findByTestId("conversation-view-stream-proj-beta");
+      await act(async () => release());
+      expect(view).toHaveTextContent("Beta プロジェクト");
+      expect(screen.queryByTestId("conversation-view-stream-proj-alpha")).toBeNull();
+      const member = await within(view).findByRole("option", { name: "ボブ" });
+      fireEvent.change(within(view).getByLabelText("指名先メンバー"), {
+        target: { value: member.getAttribute("value") },
+      });
+      fireEvent.change(within(view).getByTestId("composer-input-stream-proj-beta"), {
+        target: { value: "B宛" },
+      });
+      const submit = within(view).getByTestId("composer-submit-stream-proj-beta");
+      await waitFor(() => expect(submit).toBeEnabled());
+      fireEvent.click(submit);
+      await waitFor(() =>
+        expect(enqueue).toHaveBeenCalledWith({
+          conversation_id: "stream-proj-beta",
+          content_md: "B宛",
+          recipients: [{ member_id: "mem-ai-2" }],
+        }),
+      );
+    },
+  );
+
+  it("keeps parent-archived threads readable with accepted job actions and code-only notices", async () => {
+    const engine = createTestEngine("parent-archive");
+    enginesToStop.push(engine);
+    const enqueue = vi.spyOn(engine, "enqueue");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.endsWith("/conversations/main"))
+        return jsonResponse(makeConversationDetail({ is_archived: 1 }));
+      if (url.includes("/conv-main/sync"))
+        return jsonResponse(
+          makeSyncResponse({
+            messages: [makeMessage()],
+            boundary_seq: 1,
+            applied_last_seq: 1,
+            thread_reply_counts: [
+              { root_message_id: "msg-1", conversation_id: "child", reply_count: 1 },
+            ],
+          }),
+        );
+      if (url.endsWith("/conversations/child"))
+        return jsonResponse(
+          makeConversationDetail({
+            id: "child",
+            scope_type: "thread",
+            parent_conversation_id: "conv-main",
+            root_message_id: "msg-1",
+            title: "継続ログ",
+          }),
+        );
+      if (url.includes("/child/sync"))
+        return jsonResponse(
+          makeSyncResponse({
+            conversation_id: "child",
+            boundary_seq: 2,
+            applied_last_seq: 2,
+            messages: [
+              makeMessage({ conversation_id: "child", id: "old" }),
+              makeMessage({
+                conversation_id: "child",
+                id: "notice",
+                server_seq: 2,
+                sender_type: "system",
+                delivery_status: "failed",
+                structured_actions_json: JSON.stringify({
+                  job_id: "old-job",
+                  status: "failed",
+                  error_code: "E_TEST",
+                }),
+              }),
+            ],
+            job_snapshot: [makeJob({ message_id: "old", status: "running" })],
+          }),
+        );
+      return jsonResponse({ providers: [] });
+    });
+    renderWithRouter("/", engine);
+    fireEvent.click(await screen.findByTestId("thread-toggle-msg-1"));
+    await screen.findByText("継続ログ");
+    expect(await screen.findByTestId("message-row-old")).toBeVisible();
+    expect(screen.getByTestId("message-row-system-notice")).toHaveTextContent(
+      "エラーコード：E_TEST",
+    );
+    expect(screen.getByTestId("job-cancel-job-1")).toBeEnabled();
+    expect(screen.getByTestId("conversation-readonly-child")).toBeVisible();
+    expect(screen.queryByTestId("composer-submit-child")).toBeNull();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it("settles the integrated parent with multiple children; never polls in a hidden tab", async () => {
+    const engine = createTestEngine("parent-bounded");
+    enginesToStop.push(engine);
+    const calls: string[] = [];
+    const roots = ["a", "b"];
+    let replies = 1;
+    let auto = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.endsWith("/conversations/main")) return jsonResponse(makeConversationDetail());
+      const match = /conversations\/(conv-main|child-a|child-b)(\/sync)?/.exec(url);
+      const id = match?.[1];
+      if (!id) return jsonResponse({ providers: [] });
+      if (!match?.[2])
+        return jsonResponse(
+          makeConversationDetail({
+            id,
+            scope_type: "thread",
+            root_message_id: id.at(-1),
+            parent_conversation_id: "conv-main",
+          }),
+        );
+      calls.push(id);
+      if (calls.length > 24) return jsonResponse({}, 503);
+      const parent = id === "conv-main";
+      const size = parent ? 2 : id === "child-a" ? replies : 1;
+      return jsonResponse(
+        makeSyncResponse({
+          conversation_id: id,
+          boundary_seq: size,
+          applied_last_seq: size,
+          messages: Array.from({ length: size }, (_, i) =>
+            makeMessage({
+              id: parent ? (roots[i] ?? "x") : `${id}-${i}`,
+              conversation_id: id,
+              server_seq: i + 1,
+              turn_seq: i + 1,
+            }),
+          ),
+          thread_reply_counts: parent
+            ? roots.map((root) => ({
+                conversation_id: `child-${root}`,
+                root_message_id: root,
+                reply_count: root === "a" ? replies : 1,
+              }))
+            : [],
+          summary: { auto_progressing: auto, needs_attention: false },
+        }),
+      );
+    });
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    renderWithRouter("/", engine);
+    await screen.findByTestId("thread-toggle-b");
+    vi.useFakeTimers();
+    const advance = async (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    fireEvent.click(screen.getByTestId("thread-toggle-a"));
+    await advance(100);
+    const single = calls.length;
+    await advance(6000);
+    expect(calls).toHaveLength(single);
+    expect(single).toBeLessThan(6);
+    fireEvent.click(screen.getByTestId("thread-toggle-b"));
+    await advance(200);
+    const both = calls.length;
+    fireEvent.change(screen.getByTestId("composer-input-conv-main"), { target: { value: "文字" } });
+    fireEvent.scroll(screen.getByTestId("message-list-conv-main"));
+    await advance(6000);
+    expect(calls).toHaveLength(both);
+    expect(both).toBeLessThan(10);
+    expect(screen.getByTestId("message-row-child-b-0")).toBeInTheDocument();
+    replies = 2;
+    act(() =>
+      engine.applyConfirmedMessages(
+        "child-a",
+        [makeMessage({ id: "child-a-1", server_seq: 2, conversation_id: "child-a" })],
+        2,
+      ),
+    );
+    await advance(150);
+    expect(screen.getByTestId("thread-toggle-a")).toHaveTextContent("返信 2件");
+    expect(calls).toHaveLength(both + 1);
+    auto = true;
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    visibility.mockReturnValue("hidden");
+    const hidden = calls.length;
+    await advance(16000);
+    expect(calls).toHaveLength(hidden);
   });
 });

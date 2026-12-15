@@ -1,8 +1,10 @@
-import { Link, useParams, useSearch } from "@tanstack/react-router";
+import { Link, useLocation, useParams, useSearch } from "@tanstack/react-router";
 import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -28,6 +30,28 @@ import type {
   ThreadReplyListItem,
 } from "./types";
 
+// message は既存のルート検索仕様のまま。追加の宛先と目的は hash に閉じ込める。
+function useRouteLanding() {
+  const { message } = useSearch({ strict: false }) as { message?: string };
+  const location = useLocation();
+  return useMemo<LandingRequest | null>(() => {
+    if (typeof message !== "string" || !message) return null;
+    const hash = location.hash.replace(/^#/, "");
+    if (!hash.startsWith("outbox:")) return { messageId: message };
+    const match = /^outbox:(409|403|acked):(.+)$/.exec(hash);
+    if (!match?.[2]) return null;
+    try {
+      return {
+        messageId: message,
+        purpose: match[1] as "409" | "403" | "acked",
+        targetConversationId: decodeURIComponent(match[2]),
+      };
+    } catch {
+      return null;
+    }
+  }, [message, location]);
+}
+
 const PANE_CONVERSATION_MIN_PX = 340;
 const PANE_BOARD_MIN_PX = 588;
 const LAYOUT_PANES_MIN_CONTENT_PX = 929;
@@ -37,19 +61,15 @@ const PANE_DIVIDER_PX = 1;
  * S8 メイン会話画面（ルート `/`、判断1・9・13）。
  */
 export function MainConversationScreen() {
-  const search = useSearch({ strict: false }) as { message?: string };
+  const route = useRouteLanding();
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [landingRequest, setLandingRequest] = useState<LandingRequest | null>(() =>
-    search.message ? { messageId: search.message } : null,
-  );
+  const [landingRequest, setLandingRequest] = useState<LandingRequest | null>(route);
 
-  useEffect(() => {
-    if (search.message) {
-      setLandingRequest({ messageId: search.message });
-    }
-  }, [search.message]);
+  useLayoutEffect(() => {
+    setLandingRequest(route);
+  }, [route]);
 
   const loadMain = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -57,6 +77,10 @@ export function MainConversationScreen() {
     try {
       const conv = await fetchMainConversation(signal);
       if (signal?.aborted) return;
+      if (conv.scope_type !== "main" || conv.project_id !== null) {
+        setError("メイン会話を確認できませんでした");
+        return;
+      }
       setDetail(conv);
     } catch (err) {
       if (signal?.aborted) return;
@@ -116,7 +140,9 @@ export function MainConversationScreen() {
         projectId={null}
         isArchived={detail.is_archived === 1}
         landingRequest={landingRequest}
-        onLandingHandled={() => setLandingRequest(null)}
+        onLandingHandled={(request) =>
+          setLandingRequest((prev) => (prev === request ? null : prev))
+        }
         className="flex-1"
       />
     </div>
@@ -189,7 +215,11 @@ function ProjectPlaceholderPane({
  */
 export function ProjectWorkspaceScreen() {
   const { projectId = "" } = useParams({ strict: false }) as { projectId?: string };
-  const search = useSearch({ strict: false }) as { message?: string };
+  return <ProjectWorkspace key={projectId} projectId={projectId} />;
+}
+
+function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
+  const route = useRouteLanding();
   const { projects } = useProjects();
 
   const workspace = useSyncExternalStore(
@@ -203,9 +233,7 @@ export function ProjectWorkspaceScreen() {
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [landingRequest, setLandingRequest] = useState<LandingRequest | null>(() =>
-    search.message ? { messageId: search.message } : null,
-  );
+  const [landingRequest, setLandingRequest] = useState<LandingRequest | null>(route);
 
   // 作業領域の実効幅（ResizeObserver で計測・判断8）
   const workspaceRef = useRef<HTMLDivElement | null>(null);
@@ -234,49 +262,65 @@ export function ProjectWorkspaceScreen() {
     return () => observer.disconnect();
   }, []);
 
-  useEffect(() => {
-    if (search.message) {
-      setLandingRequest({ messageId: search.message });
-      conversationSessionStore.setActiveTab(projectId, "conversation");
-    }
-  }, [search.message, projectId]);
+  const [openGeneration, setOpenGeneration] = useState(0);
+  const opening = useRef<{
+    controller: AbortController;
+    request?: LandingRequest;
+    resolve?: (value: boolean | null) => void;
+  } | null>(null);
+  const cancelOpen = useCallback(() => {
+    const op = opening.current;
+    opening.current = null;
+    op?.controller.abort();
+    op?.resolve?.(null);
+  }, []);
 
-  const loadProjectConversation = useCallback(
-    async (signal?: AbortSignal) => {
-      if (!projectId) return;
-      setLoading(true);
-      setError(null);
-      try {
-        const list = await fetchConversations({ projectId }, signal);
-        if (signal?.aborted) return;
-        const stream = list.find((c) => c.scope_type === "project_stream") ?? list[0] ?? null;
-        if (!stream) {
-          setError("プロジェクト会話が見つかりませんでした");
-          setDetail(null);
-          return;
-        }
-        setDetail(stream);
-      } catch (err) {
-        if (signal?.aborted) return;
-        setError(
-          err instanceof ConversationApiError
-            ? err.message
-            : "プロジェクト会話を取得できませんでした",
-        );
-      } finally {
-        if (!signal?.aborted) {
-          setLoading(false);
-        }
+  useLayoutEffect(() => {
+    cancelOpen();
+    setOpenGeneration((n) => n + 1);
+    setLandingRequest(route);
+    if (route) conversationSessionStore.setActiveTab(projectId, "conversation");
+    return cancelOpen;
+  }, [route, projectId, cancelOpen]);
+
+  const loadOwner = useRef<AbortController | null>(null);
+  const loadProjectConversation = useCallback(async () => {
+    if (!projectId) return;
+    loadOwner.current?.abort();
+    const owner = new AbortController();
+    loadOwner.current = owner;
+    const { signal } = owner;
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await fetchConversations({ projectId }, signal);
+      if (signal?.aborted) return;
+      const stream = list.find(
+        (c) => c.scope_type === "project_stream" && c.project_id === projectId,
+      );
+      if (!stream) {
+        setError("プロジェクト会話が見つかりませんでした");
+        setDetail(null);
+        return;
       }
-    },
-    [projectId],
-  );
+      setDetail(stream);
+    } catch (err) {
+      if (signal?.aborted) return;
+      setError(
+        err instanceof ConversationApiError
+          ? err.message
+          : "プロジェクト会話を取得できませんでした",
+      );
+    } finally {
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
+    }
+  }, [projectId]);
 
-  useEffect(() => {
-    setDetail(null);
-    const controller = new AbortController();
-    void loadProjectConversation(controller.signal);
-    return () => controller.abort();
+  useLayoutEffect(() => {
+    void loadProjectConversation();
+    return () => loadOwner.current?.abort();
   }, [loadProjectConversation]);
 
   const canUsePanes = containerWidth >= LAYOUT_PANES_MIN_CONTENT_PX;
@@ -325,30 +369,90 @@ export function ProjectWorkspaceScreen() {
   };
 
   // S11「スレッドを開く」遷移（判断9・仕上げ §4）
+  const [visited, setVisited] = useState(workspace.activeTab === "replies");
+  const replyPane = useRef<HTMLDivElement | null>(null);
+  const savedTop = useRef(0);
+  const showingReplies = workspace.activeTab === "replies";
+  useLayoutEffect(() => {
+    if (showingReplies) {
+      setVisited(true);
+      if (replyPane.current) replyPane.current.scrollTop = savedTop.current;
+    }
+  }, [showingReplies]);
+
+  const selectTab = (tab: ProjectViewTab) => {
+    if (tab === workspace.activeTab) return;
+    if (showingReplies) savedTop.current = replyPane.current?.scrollTop ?? 0;
+    cancelOpen();
+    setOpenGeneration((n) => n + 1);
+    setLandingRequest(null);
+    conversationSessionStore.setActiveTab(projectId, tab);
+  };
+
   const handleOpenThreadReply = useCallback(
-    async (item: ThreadReplyListItem): Promise<boolean> => {
+    async (item: ThreadReplyListItem, signal: AbortSignal): Promise<boolean | null> => {
+      if (!detail || detail.project_id !== projectId || item.project_id !== projectId) return false;
+      cancelOpen();
+      const controller = new AbortController();
+      const op: NonNullable<typeof opening.current> = { controller };
+      opening.current = op;
+      const owns = () => opening.current === op && !signal.aborted && !controller.signal.aborted;
+      const active = () => conversationSessionStore.getWorkspaceState(projectId).activeTab;
+      const cancel = () => {
+        if (opening.current === op) cancelOpen();
+      };
+      signal.addEventListener("abort", cancel, { once: true });
       try {
-        const threadDetail = await fetchConversationDetail(item.conversation_id);
-        const rootMsgId = item.root_message_id ?? threadDetail.root_message_id;
-        if (!rootMsgId) {
+        const thread = await fetchConversationDetail(item.conversation_id, controller.signal);
+        if (!owns() || active() !== "replies") return null;
+        if (
+          thread.id !== item.conversation_id ||
+          thread.parent_conversation_id !== detail.id ||
+          thread.scope_type !== "thread" ||
+          thread.project_id !== projectId ||
+          !thread.root_message_id ||
+          (item.root_message_id && item.root_message_id !== thread.root_message_id)
+        ) {
           return false;
         }
-        setLandingRequest({
+        const request: LandingRequest = {
           messageId: item.id,
-          threadConversationId: threadDetail.id,
-          rootMessageId: rootMsgId,
+          threadConversationId: thread.id,
+          rootMessageId: thread.root_message_id,
+          threadDetail: thread,
+          archivedHint: item.thread_is_archived === 1,
+          titleHint: item.thread_title,
+        };
+        op.request = request;
+        savedTop.current = replyPane.current?.scrollTop ?? 0;
+        const settled = new Promise<boolean | null>((resolve) => {
+          op.resolve = resolve;
         });
+        setLandingRequest(request);
         conversationSessionStore.setActiveTab(projectId, "conversation");
-        return true;
+        // 詳細取得だけでは成功しない。該当行の DOM 到達まで一覧も操作所有権も保持。
+        return await settled;
       } catch {
-        return false;
+        return owns() && active() === "replies" ? false : null;
+      } finally {
+        signal.removeEventListener("abort", cancel);
+        if (opening.current === op) opening.current = null;
       }
     },
-    [projectId],
+    [projectId, detail, cancelOpen],
   );
 
+  function finishLanding(request: LandingRequest, ok: boolean) {
+    const op = opening.current;
+    if (op && op.request === request && !op.controller.signal.aborted) {
+      if (!ok) conversationSessionStore.setActiveTab(projectId, "replies");
+      op.resolve?.(ok);
+    }
+    setLandingRequest((prev) => (prev === request ? null : prev));
+  }
+
   const isArchived =
-    project?.status === "archived" ||
+    project?.status !== "active" ||
     detail?.is_archived === 1 ||
     detail?.project_is_archived === true;
 
@@ -385,7 +489,7 @@ export function ProjectWorkspaceScreen() {
                 role="tab"
                 aria-selected={active}
                 data-testid={`project-tab-${tab.id}`}
-                onClick={() => conversationSessionStore.setActiveTab(projectId, tab.id)}
+                onClick={() => selectTab(tab.id)}
                 className={cn(
                   "inline-flex min-h-9 items-center rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
                   active
@@ -463,7 +567,9 @@ export function ProjectWorkspaceScreen() {
               projectId={projectId}
               isArchived={isArchived}
               landingRequest={landingRequest}
-              onLandingHandled={() => setLandingRequest(null)}
+              visible={showConversation}
+              onLandingHandled={(request) => finishLanding(request, true)}
+              onLandingFailed={(request) => finishLanding(request, false)}
               className="flex-1"
             />
           )}
@@ -501,11 +607,16 @@ export function ProjectWorkspaceScreen() {
         ) : null}
 
         {/* S11 スレッド返信一覧 */}
-        {workspace.activeTab === "replies" ? (
-          <div className="min-h-0 w-full flex-1 overflow-y-auto">
+        {visited || showingReplies ? (
+          <div
+            ref={replyPane}
+            hidden={!showingReplies}
+            className="min-h-0 w-full flex-1 overflow-y-auto"
+          >
             <ThreadRepliesView
               projectId={projectId}
               projectName={projectName}
+              openGeneration={openGeneration}
               onOpenThreadReply={handleOpenThreadReply}
             />
           </div>

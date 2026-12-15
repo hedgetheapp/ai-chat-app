@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FetchErrorView } from "../components/anomaly";
 import { Markdown } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
@@ -6,10 +6,13 @@ import { ContextualDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import type { ProjectSummary } from "../frame";
 import type { ConfirmedMessage } from "../lib/outbox";
+import { fetchConversationDetail } from "./api";
 import { ConversationComposer } from "./composer";
+import { matchesThread } from "./landing";
 import { MessageRow } from "./message-row";
 import { useConversationSyncSession } from "./sync-session";
-import type { ConversationMember, SyncJobSnapshot } from "./types";
+import { SyncTools, useNoticeJump } from "./sync-tools";
+import type { ConversationDetail, ConversationMember, SyncJobSnapshot } from "./types";
 
 export interface InlineThreadProps {
   readonly threadConversationId: string;
@@ -22,8 +25,8 @@ export interface InlineThreadProps {
   readonly candidateMembers: readonly ConversationMember[];
   readonly projects: readonly ProjectSummary[];
   readonly hasZeroEnabledProviders: boolean;
-  readonly landingMessageId?: string | null;
-  readonly onLandingHandled?: () => void;
+  readonly visible?: boolean;
+  readonly verifiedParent?: boolean;
   readonly onClose: () => void;
   readonly onReplyCountSync?: () => void;
 }
@@ -35,8 +38,8 @@ export interface InlineThreadProps {
  */
 export function InlineThread({
   threadConversationId,
-  title,
-  threadIsArchived,
+  title: savedTitle,
+  threadIsArchived: archivedHint,
   parentIsArchived,
   isMainConversation,
   rootMessage,
@@ -44,24 +47,61 @@ export function InlineThread({
   candidateMembers,
   projects,
   hasZeroEnabledProviders,
-  landingMessageId = null,
-  onLandingHandled,
+  visible = true,
+  verifiedParent = false,
   onClose,
   onReplyCountSync,
 }: InlineThreadProps) {
-  const session = useConversationSyncSession(threadConversationId, { enabled: true });
+  const [retry, setRetry] = useState(0);
+  const [detail, setDetail] = useState<ConversationDetail | null>(null);
+  const [failed, setFailed] = useState(false);
+  const { conversation_id: parentId, project_id: projectId, id: rootId } = rootMessage;
+  useLayoutEffect(() => {
+    const owner = new AbortController();
+    void retry;
+    setDetail(null);
+    setFailed(false);
+    void fetchConversationDetail(threadConversationId, owner.signal).then(
+      (next) => {
+        if (owner.signal.aborted) return;
+        if (next.id !== threadConversationId || !matchesThread(next, parentId, projectId, rootId)) {
+          setFailed(true);
+          return;
+        }
+        setDetail(next);
+      },
+      () => {
+        if (!owner.signal.aborted) setFailed(true);
+      },
+    );
+    return () => owner.abort();
+  }, [threadConversationId, parentId, projectId, rootId, retry]);
+  const title = detail?.title.trim() || savedTitle;
+  const threadIsArchived =
+    archivedHint ||
+    detail?.is_archived === 1 ||
+    detail?.project_is_archived === true ||
+    detail?.project_status === "archived";
+  const isArchived = !detail || threadIsArchived || parentIsArchived;
   const listRef = useRef<HTMLDivElement | null>(null);
-  const [highlightedId, setHighlightedId] = useState<string | null>(null);
-  const [focusStatusBarId, setFocusStatusBarId] = useState<string | null>(null);
-
-  const isArchived = threadIsArchived || parentIsArchived;
-
-  // スレッド展開時・同期完了時に親会話の返信件数再取得を促す（B5 §3）
+  const resolved = verifiedParent || !!detail;
+  const session = useConversationSyncSession(resolved ? threadConversationId : null, {
+    visible,
+    list: listRef,
+  });
+  const jump = useNoticeJump(session, listRef);
+  const count = session.displayState.rows.filter((r) => r.kind === "confirmed").length;
+  const previous = useRef<number | null>(null);
+  const notify = useRef(onReplyCountSync);
+  useLayoutEffect(() => {
+    notify.current = onReplyCountSync;
+  }, [onReplyCountSync]);
   useEffect(() => {
-    if (session.hasLoadedOnce) {
-      onReplyCountSync?.();
-    }
-  }, [session.hasLoadedOnce, onReplyCountSync]);
+    if (!resolved || !session.hasLoadedOnce) return;
+    const changed = previous.current === null || previous.current !== count;
+    previous.current = count;
+    if (changed) notify.current?.();
+  }, [resolved, session.hasLoadedOnce, count]);
 
   const jobsByOrigin = useMemo(() => {
     const map = new Map<string, SyncJobSnapshot[]>();
@@ -75,43 +115,6 @@ export function InlineThread({
     }
     return map;
   }, [session.jobSnapshots]);
-
-  const scrollToMessage = useCallback((messageId: string, focusJobBar = false) => {
-    setHighlightedId(messageId);
-    setFocusStatusBarId(focusJobBar ? messageId : null);
-    window.requestAnimationFrame(() => {
-      const container = listRef.current;
-      if (!container) return;
-      const selector = focusJobBar
-        ? `[data-testid="job-status-bar-${CSS.escape(messageId)}"]`
-        : `[data-message-id="${CSS.escape(messageId)}"]`;
-      const el =
-        container.querySelector<HTMLElement>(selector) ??
-        container.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(messageId)}"]`);
-      if (el) {
-        el.scrollIntoView({ block: "center", behavior: "auto" });
-        el.focus?.();
-      }
-    });
-  }, []);
-
-  // 着地処理（判断9）
-  useEffect(() => {
-    if (!landingMessageId || !session.hasLoadedOnce) return;
-    const found = session.displayState.rows.some((r) => r.message_id === landingMessageId);
-    if (found) {
-      const hasJobs = (jobsByOrigin.get(landingMessageId)?.length ?? 0) > 0;
-      scrollToMessage(landingMessageId, hasJobs);
-      onLandingHandled?.();
-    }
-  }, [
-    landingMessageId,
-    session.hasLoadedOnce,
-    session.displayState.rows,
-    jobsByOrigin,
-    scrollToMessage,
-    onLandingHandled,
-  ]);
 
   const rootIsAi = rootMessage.sender_type === "ai_member";
   const rootMember =
@@ -134,6 +137,14 @@ export function InlineThread({
           <h4 className="truncate text-sm font-semibold text-foreground">
             {title.trim() || "スレッド"}
           </h4>
+          {!detail ? (
+            <span>{failed ? "スレッド情報を確認できません" : "スレッドを確認中"}</span>
+          ) : null}
+          {failed ? (
+            <Button variant="outline" size="sm" onClick={() => setRetry((n) => n + 1)}>
+              スレッド情報を再取得
+            </Button>
+          ) : null}
           {threadIsArchived ? (
             <span className="text-xs text-muted-foreground">アーカイブ済みスレッド</span>
           ) : null}
@@ -174,14 +185,7 @@ export function InlineThread({
           >
             <span>スレッド内の返答が完了しました</span>
             <div className="flex items-center gap-1.5">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  scrollToMessage(notice.resultMessageId ?? notice.messageId);
-                  session.dismissCompletedNotice(notice.jobId);
-                }}
-              >
+              <Button variant="outline" size="sm" onClick={() => void jump(notice)}>
                 対象行へ移動
               </Button>
               <Button
@@ -196,6 +200,7 @@ export function InlineThread({
         ))}
       </div>
 
+      <SyncTools session={session} />
       {/* 異常状態表示 */}
       {session.syncError && !session.hasLoadedOnce ? (
         <div className="p-3">
@@ -243,8 +248,6 @@ export function InlineThread({
                   hasCaughtUpToBoundary={session.hasCaughtUpToBoundary}
                   hasSyncError={session.syncError !== null}
                   frozenNowMs={session.lastFetchedAtMs}
-                  highlighted={highlightedId === row.message_id}
-                  focusStatusBar={focusStatusBarId === row.message_id}
                   onSyncNow={session.syncNow}
                 />
               ))}
@@ -261,10 +264,6 @@ export function InlineThread({
         isArchived={isArchived}
         hasZeroEnabledProviders={hasZeroEnabledProviders}
         compact={true}
-        onEnqueued={() => {
-          void session.syncNow();
-          onReplyCountSync?.();
-        }}
       />
     </section>
   );

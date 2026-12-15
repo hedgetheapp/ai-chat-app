@@ -258,8 +258,28 @@ class ConversationSessionStore {
     }
   }
 
+  // 全表示面で同じ所有権を使う。閉じる／再マウントでは解除しない。
+  private readonly sends = new Map<string, symbol>();
+
+  isSubmitting(id: string): boolean {
+    return this.sends.has(id);
+  }
+
+  beginSend(id: string): (() => void) | null {
+    if (this.sends.has(id)) return null;
+    const owner = Symbol(id);
+    this.sends.set(id, owner);
+    this.emitView(id);
+    return () => {
+      if (this.sends.get(id) !== owner) return;
+      this.sends.delete(id);
+      this.emitView(id);
+    };
+  }
+
   /** テスト用リセット */
   resetForTest(): void {
+    this.sends.clear();
     this.views.clear();
     this.workspaces.clear();
   }

@@ -52,6 +52,7 @@ export interface MessageRowProps {
   readonly onToggleThread?: (rootMessageId: string) => void;
   readonly onSyncNow: () => Promise<boolean>;
   readonly onRerunWithProject?: (params: {
+    readonly originId: string;
     readonly contentMd: string;
     readonly recipientMemberId: string;
     readonly projectId: string;
@@ -97,6 +98,8 @@ export function MessageRow({
 
     return (
       <article
+        data-conversation={row.entry.conversation_id}
+        data-row-kind={row.kind}
         data-message-id={row.message_id}
         data-testid={`message-row-local-${row.message_id}`}
         tabIndex={highlighted ? -1 : undefined}
@@ -156,10 +159,17 @@ export function MessageRow({
   if (row.display_category === "system_status_notice") {
     const payload = parseSystemStatusNotice(row.message.structured_actions_json);
     const pres = payload ? getJobStatusPresentation(payload.status) : null;
-    const reason = payload?.error_message ?? payload?.error_code ?? null;
+    const reason = payload?.error_message?.trim()
+      ? payload.error_message
+      : payload?.error_code
+        ? `エラーコード：${payload.error_code}`
+        : null;
 
     return (
       <div
+        data-conversation={row.message.conversation_id}
+        data-row-kind={row.kind}
+        data-turn={row.message.turn_seq}
         data-message-id={row.message_id}
         data-testid={`message-row-system-${row.message_id}`}
         tabIndex={highlighted ? -1 : undefined}
@@ -217,6 +227,9 @@ export function MessageRow({
 
   return (
     <article
+      data-conversation={row.message.conversation_id}
+      data-row-kind={row.kind}
+      data-turn={row.message.turn_seq}
       data-message-id={row.message_id}
       data-testid={`message-row-${row.message_id}`}
       tabIndex={highlighted && !focusStatusBar ? -1 : undefined}

@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type FormEvent, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
 import { conversationSessionStore } from "./store";
@@ -38,8 +38,18 @@ export function ConversationComposer({
 }: ConversationComposerProps) {
   const engine = useOutboxEngine();
   const outboxSnapshot = useOutboxSnapshot();
-  const [submitting, setSubmitting] = useState(false);
-  const submittingRef = useRef(false);
+  const submitting = useSyncExternalStore(
+    (notify) => conversationSessionStore.subscribeView(conversationId, notify),
+    () => conversationSessionStore.isSubmitting(conversationId),
+  );
+  const generation = useRef(0);
+  useLayoutEffect(() => {
+    void conversationId;
+    generation.current++;
+    return () => {
+      generation.current++;
+    };
+  }, [conversationId]);
 
   const viewState = useSyncExternalStore(
     (onStoreChange) => conversationSessionStore.subscribeView(conversationId, onStoreChange),
@@ -50,13 +60,6 @@ export function ConversationComposer({
   // 保存失敗後の再試行用に直近の失敗ペイロードを会話単位で保持しないよう、draft を直接使う
   const activeCandidates = candidateMembers.filter((m) => !m.is_archived);
   const selectedMember = activeCandidates.find((m) => m.id === draft.recipientMemberId) ?? null;
-
-  // 会話切替時は submittingRef をリセット（元の非同期処理は capturedConversationId に対して適用する）
-  useEffect(() => {
-    void conversationId;
-    submittingRef.current = false;
-    setSubmitting(false);
-  }, [conversationId]);
 
   if (isArchived) {
     return (
@@ -76,13 +79,17 @@ export function ConversationComposer({
 
   const canSubmit =
     !submitting &&
+    !membersLoading &&
+    !membersError &&
     !hasZeroEnabledProviders &&
     !isStorageBlocked &&
     draft.content.trim().length > 0 &&
     selectedMember !== null;
 
   const submitDraft = async () => {
-    if (submittingRef.current) return;
+    if (!canSubmit || conversationSessionStore.getViewState(conversationId).composerDraft !== draft)
+      return;
+    const submittingGeneration = generation.current;
     const capturedConversationId = conversationId;
     const capturedContent = draft.content;
     const capturedRecipientId = selectedMember?.id ?? "";
@@ -96,8 +103,8 @@ export function ConversationComposer({
       return;
     }
 
-    submittingRef.current = true;
-    setSubmitting(true);
+    const release = conversationSessionStore.beginSend(capturedConversationId);
+    if (!release) return;
     conversationSessionStore.setComposerDraft(capturedConversationId, { saveError: null });
 
     try {
@@ -124,7 +131,7 @@ export function ConversationComposer({
             saveError: null,
           };
         });
-        onEnqueued?.();
+        if (submittingGeneration === generation.current) onEnqueued?.();
       } else {
         // 保存失敗：元の会話のコンポーザに本文・宛先を残し直下に理由を表示（判断5）
         conversationSessionStore.setComposerDraft(capturedConversationId, {
@@ -136,10 +143,7 @@ export function ConversationComposer({
         saveError: "送信箱への保存に失敗しました",
       });
     } finally {
-      if (capturedConversationId === conversationId) {
-        submittingRef.current = false;
-        setSubmitting(false);
-      }
+      release();
     }
   };
 
@@ -188,7 +192,7 @@ export function ConversationComposer({
         </div>
 
         {membersError && onRetryMembers ? (
-          <Button variant="ghost" size="sm" onClick={onRetryMembers}>
+          <Button variant="ghost" type="button" size="sm" onClick={onRetryMembers}>
             メンバーを再取得
           </Button>
         ) : null}
@@ -242,6 +246,7 @@ export function ConversationComposer({
           <Button
             variant="outline"
             size="sm"
+            type="button"
             disabled={!canSubmit}
             onClick={() => void submitDraft()}
           >

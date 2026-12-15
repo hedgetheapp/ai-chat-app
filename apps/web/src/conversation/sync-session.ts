@@ -1,9 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import { useOutboxEngine } from "../frame";
-import type { ConversationDisplayState } from "../lib/outbox";
+import type { ConfirmedMessage, ConversationDisplayState, OutboxEngine } from "../lib/outbox";
 import { ConversationApiError, syncConversationApi } from "./api";
+import { getJobStatusPresentation } from "./labels";
+import { conversationSessionStore } from "./store";
 import type {
   CompletedJobNotice,
+  ConversationSyncResponse,
   SyncJobSnapshot,
   SyncSummary,
   ThreadReplyCountEntry,
@@ -27,354 +37,601 @@ export interface ConversationSyncSessionState {
   readonly lastFetchedAtMs: number | null;
   readonly hasCaughtUpToBoundary: boolean;
   readonly completedNotices: readonly CompletedJobNotice[];
+  readonly pendingBodies: boolean;
+  readonly pendingOperations: ReadonlyMap<string, string>;
   readonly dismissCompletedNotice: (jobId: string) => void;
-  readonly syncNow: (options?: { readonly forceReset?: boolean }) => Promise<boolean>;
+  readonly syncNow: (options?: SyncOptions) => Promise<boolean>;
 }
 
-const EMPTY_SUMMARY: SyncSummary = {
-  needs_attention: false,
-  auto_progressing: false,
+interface SyncOptions {
+  readonly forceReset?: boolean;
+  readonly targetTurn?: number;
+}
+type Snapshot = Omit<ConversationSyncSessionState, "syncNow" | "dismissCompletedNotice">;
+type Observer = { turns: () => readonly number[]; visible: () => boolean };
+type Batch = {
+  reset: boolean;
+  turns: Set<number>;
+  waiters: Array<(ok: boolean) => void>;
+};
+type Operation = {
+  before: SyncJobSnapshot;
+  readAfter: number;
+  message: string;
+  cancel: boolean;
 };
 
-/**
- * 会話単位の同期セッション（判断2・3・4・6）。
- * - `GET /api/v1/conversations/:id/sync` を会話単位で直列化実行する
- * - 確定行を OutboxEngine の `applyConfirmedMessages` へ渡して統合表示する
- * - `summary.auto_progressing` かつタブ可視中のみ 5 秒間隔で適応型ポーリングを行う
- * - 同一セッション内で作業中を観測済みのジョブが完了へ遷移した場合のみ 1 回通知を積む
- */
+const EMPTY: Snapshot = {
+  displayState: { conversation_id: "", cursor_seq: 0, rows: [], last_sync_error: null },
+  jobSnapshots: [],
+  summary: { needs_attention: false, auto_progressing: false },
+  threadReplyCounts: {},
+  hasLoadedOnce: false,
+  isSyncing: false,
+  syncError: null,
+  lastFetchedAt: null,
+  lastFetchedAtMs: null,
+  hasCaughtUpToBoundary: false,
+  completedNotices: [],
+  pendingBodies: false,
+  pendingOperations: new Map(),
+};
+
+const sessions = new WeakMap<OutboxEngine, Map<string, Session>>();
+
+export function conversationSession(engine: OutboxEngine, id: string): Session {
+  let pool = sessions.get(engine);
+  if (!pool) {
+    pool = new Map();
+    sessions.set(engine, pool);
+  }
+  let session = pool.get(id);
+  if (!session) {
+    session = new Session(engine, id);
+    pool.set(id, session);
+  }
+  return session;
+}
+
+const MAX_BODY_RETRIES = 6;
+const BODY_INTERVAL = 1500;
+
+function unresolved(state: Snapshot) {
+  const found = new Set<string>();
+  const waiting: string[] = [];
+  for (const row of state.displayState.rows) {
+    if (row.kind === "confirmed") {
+      if (row.has_body && row.display_category !== "system_status_notice")
+        found.add(row.message_id);
+    } else if (row.entry.state === "acked" || row.syncing_after_remote_delete) {
+      waiting.push(row.message_id);
+    }
+  }
+  for (const job of state.jobSnapshots) {
+    if (
+      (job.status === "completed" || job.status === "cancelled") &&
+      job.result_message_id &&
+      !found.has(job.result_message_id)
+    ) {
+      waiting.push(job.result_message_id);
+    }
+  }
+  return waiting.length ? JSON.stringify(waiting.sort()) : "";
+}
+
+// 読取所有者は画面ではなく (engine, conversationId) に一つ。
+// 探索もこの入口を通る。旧世代の通信が中断を無視しても finally まで次を始めない。
+class Session {
+  private readonly engine: OutboxEngine;
+  private readonly id: string;
+  private state: Snapshot;
+  private readonly listeners = new Set<() => void>();
+  private readonly observers = new Set<Observer>();
+  private readonly observed = new Set<string>();
+  private readonly notified = new Set<string>();
+  private readonly operations = new Map<string, Operation>();
+  private readonly receipts = new Map<string, string>();
+  private subscription: (() => void) | null = null;
+  private users = 0;
+  private generation = 0;
+  private sequence = 0;
+  private running: AbortController | null = null;
+  private queued: Batch | null = null;
+  private committing = false;
+  private poll: number | undefined;
+  private timer: number | undefined;
+  private deferredReceipt = false;
+  private retryCount = 0;
+  private missing = "";
+  // エンジンの公開 API は merge。reset 後は会話側の確定集合・カーソルを正とする。
+  private rebuilt: Map<string, ConfirmedMessage> | null = null;
+  private resetNeeded = false;
+
+  constructor(engine: OutboxEngine, id: string) {
+    this.engine = engine;
+    this.id = id;
+    this.state = id ? { ...EMPTY, displayState: engine.getConversationDisplay(id) } : EMPTY;
+  }
+
+  snapshot = () => this.state;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  private visible = () =>
+    document.visibilityState === "visible" && [...this.observers].some((o) => o.visible());
+
+  private update(patch: Partial<Snapshot>) {
+    const next = { ...this.state, ...patch };
+    const missing = unresolved(next);
+    if (this.missing !== missing) {
+      this.retryCount = 0;
+      this.missing = missing;
+    }
+    this.state = { ...next, pendingBodies: !!missing };
+    for (const notify of this.listeners) notify();
+    this.schedule();
+  }
+
+  private schedule() {
+    window.clearTimeout(this.timer);
+    if (
+      !this.observers.size ||
+      this.running ||
+      !this.missing ||
+      this.retryCount >= MAX_BODY_RETRIES
+    )
+      return;
+    this.timer = window.setTimeout(() => {
+      if (!this.visible()) {
+        this.schedule();
+        return;
+      }
+      this.retryCount++;
+      void this.request();
+    }, BODY_INTERVAL);
+  }
+
+  dismiss = (jobId: string) => {
+    this.update({ completedNotices: this.state.completedNotices.filter((n) => n.jobId !== jobId) });
+  };
+
+  private publishOperations() {
+    this.update({
+      pendingOperations: new Map([...this.operations].map(([id, op]) => [id, op.message] as const)),
+    });
+  }
+
+  // POST の前から占有し、応答（または通信断）の後で開始した GET だけを証拠にする。
+  beginOperation(before: SyncJobSnapshot, cancel: boolean) {
+    if (this.operations.has(before.job_id)) return null;
+    const op: Operation = { before, readAfter: Infinity, message: "操作中…", cancel };
+    this.operations.set(before.job_id, op);
+    this.publishOperations();
+    return (message: string) => {
+      if (this.operations.get(before.job_id) !== op) return;
+      op.message = message;
+      op.readAfter = this.sequence;
+      this.publishOperations();
+    };
+  }
+
+  private project(raw: ConversationDisplayState, cursor = this.state.displayState.cursor_seq) {
+    if (!this.rebuilt) return raw;
+    const confirmed = [...this.rebuilt.values()].sort((a, b) => a.server_seq - b.server_seq);
+    const rows: ConversationDisplayState["rows"][number][] = confirmed.map((message) => ({
+      kind: "confirmed",
+      message_id: message.id,
+      message,
+      server_seq: message.server_seq,
+      local_outbox: null,
+      display_category:
+        message.sender_type === "system"
+          ? "system_status_notice"
+          : message.sender_type === "ai_member" &&
+              message.delivery_status === "cancelled" &&
+              message.content_md.length > 0
+            ? "partial_cancelled"
+            : "normal",
+      has_body: message.sender_type !== "system" && message.content_md.length > 0,
+    }));
+    for (const row of raw.rows) {
+      if (row.kind === "local" && (row.is_conflict_separate || !this.rebuilt.has(row.message_id))) {
+        rows.push(row);
+      }
+    }
+    return { ...raw, cursor_seq: cursor, rows };
+  }
+
+  private onDisplay = (raw: ConversationDisplayState) => {
+    if (this.committing || !this.users || raw.conversation_id !== this.id) return;
+    const displayState = this.project(raw);
+    let wake = false;
+    for (const row of raw.rows) {
+      if (row.kind !== "local") continue;
+      const entry = row.entry;
+      if (entry.state !== "acked" && !row.syncing_after_remote_delete && !entry.save_ack) continue;
+      const key = JSON.stringify([
+        entry.state,
+        entry.reconcile_failed,
+        row.syncing_after_remote_delete,
+      ]);
+      if (this.receipts.get(row.message_id) !== key) {
+        this.receipts.set(row.message_id, key);
+        wake = true;
+      }
+    }
+    this.update({ displayState });
+    if (wake) {
+      if (this.visible()) void this.request();
+      else this.deferredReceipt = true;
+    }
+  };
+
+  private retain() {
+    if (this.users++ !== 0) return;
+    this.generation++;
+    this.subscription = this.engine.subscribeConversation(this.id, this.onDisplay);
+    this.onDisplay(this.engine.getConversationDisplay(this.id));
+  }
+
+  private release() {
+    if (--this.users !== 0) return;
+    this.generation++;
+    this.subscription?.();
+    this.subscription = null;
+    this.running?.abort();
+    const pending = this.queued;
+    this.queued = null;
+    pending?.waiters.forEach((resolve) => {
+      resolve(false);
+    });
+    this.update({ isSyncing: false });
+  }
+
+  private resume = () => {
+    if (this.visible()) {
+      this.deferredReceipt = false;
+      void this.request();
+    }
+  };
+
+  attach(observer: Observer) {
+    this.retain();
+    this.observers.add(observer);
+    if (this.observers.size === 1) {
+      document.addEventListener("visibilitychange", this.resume);
+      window.addEventListener("online", this.resume);
+      this.poll = window.setInterval(() => {
+        if (this.visible() && this.state.summary.auto_progressing && !this.running) {
+          void this.request();
+        }
+      }, ACTIVE_SYNC_POLL_INTERVAL_MS);
+      this.deferredReceipt = false;
+      void this.request();
+    }
+    this.update({});
+    return () => {
+      this.observers.delete(observer);
+      if (!this.observers.size) {
+        document.removeEventListener("visibilitychange", this.resume);
+        window.removeEventListener("online", this.resume);
+        window.clearInterval(this.poll);
+        window.clearTimeout(this.timer);
+      }
+      this.release();
+      this.update({});
+    };
+  }
+
+  viewChanged() {
+    if (this.visible() && this.deferredReceipt) {
+      this.deferredReceipt = false;
+      void this.request();
+    }
+    this.update({});
+  }
+
+  noticeOwner(observer: Observer) {
+    return ([...this.observers].find((o) => o.visible()) ?? [...this.observers][0]) === observer;
+  }
+
+  // 非展開の子は閲覧専用で照合。メッセージを確認するまで展開しない。
+  async probe(messageId: string, kind: "confirmed" | "local", signal: AbortSignal) {
+    if (signal.aborted) return false;
+    this.retain();
+    let released = false;
+    const release = () => {
+      if (!released) this.release();
+      released = true;
+    };
+    signal.addEventListener("abort", release, { once: true });
+    try {
+      if (!(await this.request()) || signal.aborted) return false;
+      const findRow = () =>
+        this.state.displayState.rows.find((r) => r.kind === kind && r.message_id === messageId);
+      const row = findRow();
+      if (row?.kind === "confirmed" && row.message.turn_seq > 0) {
+        if (!(await this.request({ targetTurn: row.message.turn_seq })) || signal.aborted)
+          return false;
+      }
+      return !!findRow();
+    } finally {
+      signal.removeEventListener("abort", release);
+      release();
+    }
+  }
+
+  request = (options: SyncOptions = {}): Promise<boolean> => {
+    if (!this.id || !this.users) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const batch: Batch = this.queued ?? { reset: false, turns: new Set<number>(), waiters: [] };
+      this.queued = batch;
+      batch.waiters.push(resolve);
+      if (options.forceReset) batch.reset = true;
+      if (options.targetTurn) batch.turns.add(options.targetTurn);
+      if (!this.running) this.start();
+    });
+  };
+
+  private start() {
+    const batch = this.queued;
+    if (!batch || !this.users || this.running) return;
+    this.queued = null;
+    const owner = new AbortController();
+    const epoch = this.generation;
+    this.running = owner;
+    const valid = () =>
+      this.running === owner && this.generation === epoch && !owner.signal.aborted;
+    this.update({ isSyncing: true });
+    void this.read(batch, owner.signal, ++this.sequence)
+      .then(
+        (ok) => {
+          for (const resolve of batch.waiters) resolve(ok && valid());
+        },
+        (error: unknown) => {
+          if (valid()) {
+            this.update({
+              syncError:
+                error instanceof ConversationApiError
+                  ? error.message
+                  : "最新の状態を取得できませんでした",
+              hasCaughtUpToBoundary: false,
+            });
+          }
+          for (const resolve of batch.waiters) resolve(false);
+        },
+      )
+      .finally(() => {
+        if (this.running !== owner) return;
+        this.running = null;
+        if (this.queued) this.start();
+        else this.update({ isSyncing: false });
+      });
+  }
+
+  private async read(batch: Batch, signal: AbortSignal, readNumber: number): Promise<boolean> {
+    const requested = new Set(batch.turns);
+    for (const { before } of this.operations.values()) requested.add(before.turn_seq);
+    for (const observer of this.observers) {
+      if (observer.visible()) for (const turn of observer.turns()) requested.add(turn);
+    }
+    const display = this.state.displayState;
+    for (const job of this.state.jobSnapshots) {
+      if (
+        job.result_message_id &&
+        !display.rows.some(
+          (row) =>
+            row.kind === "confirmed" && row.has_body && row.message_id === job.result_message_id,
+        )
+      ) {
+        requested.add(job.turn_seq);
+      }
+    }
+    for (const turn of collectTurnSeqsFromDisplay(display)) requested.add(turn);
+    const turns = [...requested].filter((turn) => turn > 0).slice(0, 50);
+    const staged: ConfirmedMessage[] = [];
+    let reset = batch.reset || this.resetNeeded;
+    let afterSeq = reset ? 0 : display.cursor_seq;
+    let pages = 0;
+    let restarted = false;
+    while (!signal.aborted) {
+      const res = await syncConversationApi(
+        this.id,
+        {
+          afterSeq,
+          visibleTurnSeqs: turns.length ? turns : undefined,
+        },
+        signal,
+      );
+      if (signal.aborted) return false;
+      if (
+        res.conversation_id !== this.id ||
+        res.messages.some((m) => m.conversation_id !== this.id)
+      ) {
+        throw new Error("異なる会話");
+      }
+      if (res.reset_required) {
+        if (restarted) throw new Error("再構成不能");
+        reset = this.resetNeeded = restarted = true;
+        afterSeq = 0;
+        staged.length = 0;
+        if (!res.messages.length && res.boundary_seq > 0) continue;
+      }
+      const next = res.applied_last_seq ?? afterSeq;
+      if (
+        next < afterSeq ||
+        (res.has_more && next === afterSeq) ||
+        (!res.has_more && next < res.boundary_seq)
+      )
+        throw new Error("同期が未完了です");
+      for (const message of res.messages) staged.push(message);
+      if (!res.has_more) {
+        this.commit(res, staged, next, reset, readNumber);
+        return true;
+      }
+      afterSeq = next;
+      // 50 ページで一度 UI へ制御を戻す。未完の集合・カーソルは公開しない。
+      if (++pages % MAX_CATCHUP_PAGES === 0) {
+        await new Promise<void>((resume) => window.setTimeout(resume, 0));
+      }
+    }
+    return false;
+  }
+
+  private commit(
+    res: ConversationSyncResponse,
+    messages: ConfirmedMessage[],
+    next: number,
+    reset: boolean,
+    readNumber: number,
+  ) {
+    this.committing = true;
+    try {
+      if (messages.length || res.applied_last_seq !== null || reset) {
+        this.engine.applyConfirmedMessages(this.id, messages, next);
+      }
+    } finally {
+      this.committing = false;
+    }
+    const now = Date.now();
+    const snapshots = new Map<string, SyncJobSnapshot>();
+    if (!reset) {
+      for (const job of this.state.jobSnapshots) {
+        if (getJobStatusPresentation(job.status).isTerminal) snapshots.set(job.job_id, job);
+      }
+    }
+    const notices = reset ? [] : [...this.state.completedNotices];
+    if (reset) this.observed.clear();
+    for (const job of res.job_snapshot) {
+      snapshots.set(job.job_id, job);
+      const op = this.operations.get(job.job_id);
+      if (
+        op &&
+        readNumber > op.readAfter &&
+        job.message_id === op.before.message_id &&
+        Date.parse(job.updated_at) >= Date.parse(op.before.updated_at) &&
+        (op.cancel
+          ? job.cancel_requested || getJobStatusPresentation(job.status).isTerminal
+          : job.status !== op.before.status)
+      ) {
+        this.operations.delete(job.job_id);
+      }
+      if (WORKING_STATUSES.has(job.status)) this.observed.add(job.job_id);
+      if (
+        job.status === "completed" &&
+        this.observed.has(job.job_id) &&
+        !this.notified.has(job.job_id)
+      ) {
+        this.notified.add(job.job_id);
+        notices.push({
+          jobId: job.job_id,
+          messageId: job.message_id,
+          resultMessageId: job.result_message_id,
+          conversationId: this.id,
+          detectedAt: now,
+        });
+      }
+    }
+    const counts: Record<string, ThreadReplyCountEntry> = reset
+      ? {}
+      : { ...this.state.threadReplyCounts };
+    for (const entry of res.thread_reply_counts) {
+      if (entry.root_message_id) counts[entry.root_message_id] = entry;
+    }
+    if (reset) this.rebuilt = new Map();
+    for (const message of messages) this.rebuilt?.set(message.id, message);
+    this.resetNeeded = false;
+    const displayState = this.project(this.engine.getConversationDisplay(this.id), next);
+    if (reset) {
+      conversationSessionStore.updateViewState(this.id, (view) => ({
+        ...view,
+        anchorMessageId: null,
+        anchorOffsetPx: 0,
+        followTail: true,
+        expandedThreads: Object.fromEntries(
+          Object.entries(view.expandedThreads).filter(
+            ([root, thread]) =>
+              this.rebuilt?.has(root) &&
+              counts[root]?.conversation_id === thread.threadConversationId,
+          ),
+        ),
+      }));
+    }
+    this.update({
+      displayState,
+      jobSnapshots: [...snapshots.values()],
+      summary: res.summary,
+      threadReplyCounts: counts,
+      hasLoadedOnce: true,
+      syncError: null,
+      lastFetchedAt: new Date(now).toISOString(),
+      lastFetchedAtMs: now,
+      hasCaughtUpToBoundary: true,
+      completedNotices: notices,
+      pendingOperations: new Map([...this.operations].map(([id, op]) => [id, op.message] as const)),
+    });
+  }
+}
+
 export function useConversationSyncSession(
   conversationId: string | null,
   options?: {
     readonly enabled?: boolean;
     readonly visibleTurnSeqs?: readonly number[];
+    readonly list?: RefObject<HTMLElement | null>;
+    readonly visible?: boolean;
   },
 ): ConversationSyncSessionState {
-  const enabled = (options?.enabled ?? true) && conversationId !== null;
   const engine = useOutboxEngine();
-
-  const [displayState, setDisplayState] = useState<ConversationDisplayState>(() =>
-    conversationId
-      ? engine.getConversationDisplay(conversationId)
-      : { conversation_id: "", cursor_seq: 0, rows: [], last_sync_error: null },
-  );
-  const [jobSnapshots, setJobSnapshots] = useState<readonly SyncJobSnapshot[]>([]);
-  const [summary, setSummary] = useState<SyncSummary>(EMPTY_SUMMARY);
-  const [threadReplyCounts, setThreadReplyCounts] = useState<
-    Readonly<Record<string, ThreadReplyCountEntry>>
-  >({});
-  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
-  const [isSyncing, setIsSyncing] = useState(false);
-  const [syncError, setSyncError] = useState<string | null>(null);
-  const [lastFetchedAt, setLastFetchedAt] = useState<string | null>(null);
-  const [lastFetchedAtMs, setLastFetchedAtMs] = useState<number | null>(null);
-  const [hasCaughtUpToBoundary, setHasCaughtUpToBoundary] = useState(false);
-  const [completedNotices, setCompletedNotices] = useState<readonly CompletedJobNotice[]>([]);
-
-  // 同一セッション内で作業中を観測済みのジョブ ID（判断4）
-  const observedWorkingJobsRef = useRef<Set<string>>(new Set());
-  const notifiedCompletedJobsRef = useRef<Set<string>>(new Set());
-
-  // 直列化制御
-  const inFlightRef = useRef<Promise<boolean> | null>(null);
-  const pendingResyncRef = useRef(false);
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const mountedRef = useRef(true);
-  const visibleTurnSeqsRef = useRef<readonly number[] | undefined>(options?.visibleTurnSeqs);
-  visibleTurnSeqsRef.current = options?.visibleTurnSeqs;
-
-  // 会話 ID 切替時に状態初期化＋エンジン購読
-  useEffect(() => {
-    mountedRef.current = true;
-    observedWorkingJobsRef.current.clear();
-    notifiedCompletedJobsRef.current.clear();
-    setJobSnapshots([]);
-    setSummary(EMPTY_SUMMARY);
-    setThreadReplyCounts({});
-    setHasLoadedOnce(false);
-    setSyncError(null);
-    setLastFetchedAt(null);
-    setLastFetchedAtMs(null);
-    setHasCaughtUpToBoundary(false);
-    setCompletedNotices([]);
-
-    if (!conversationId) {
-      setDisplayState({ conversation_id: "", cursor_seq: 0, rows: [], last_sync_error: null });
-      return;
-    }
-
-    setDisplayState(engine.getConversationDisplay(conversationId));
-    const unsubscribe = engine.subscribeConversation(conversationId, (next) => {
-      setDisplayState(next);
-    });
-
-    return () => {
-      mountedRef.current = false;
-      unsubscribe();
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = null;
-      inFlightRef.current = null;
-      pendingResyncRef.current = false;
-    };
-  }, [conversationId, engine]);
-
-  const runSync = useCallback(
-    async (syncOpts?: { readonly forceReset?: boolean }): Promise<boolean> => {
-      if (!conversationId || !enabled) return false;
-
-      if (inFlightRef.current) {
-        pendingResyncRef.current = true;
-        return inFlightRef.current;
-      }
-
-      const execute = async (): Promise<boolean> => {
-        const controller = new AbortController();
-        abortControllerRef.current = controller;
-        if (mountedRef.current) {
-          setIsSyncing(true);
+  const session = conversationSession(engine, conversationId ?? "");
+  const state = useSyncExternalStore(session.subscribe, session.snapshot);
+  const enabled = !!conversationId && options?.enabled !== false;
+  const latest = useRef(options);
+  const observer = useMemo<Observer>(
+    () => ({
+      visible: () => latest.current?.visible !== false,
+      turns: () => {
+        const list = latest.current?.list?.current;
+        if (!list) return latest.current?.visibleTurnSeqs ?? [];
+        const viewport = list.closest("[data-sync-viewport]") ?? list;
+        const bounds = viewport.getBoundingClientRect();
+        const visible: number[] = [];
+        for (const row of list.querySelectorAll<HTMLElement>("[data-turn]")) {
+          if (row.dataset.conversation !== conversationId) continue;
+          const rect = row.getBoundingClientRect();
+          if (rect.bottom > bounds.top && rect.top < bounds.bottom)
+            visible.push(Number(row.dataset.turn));
         }
-
-        try {
-          let afterSeq = syncOpts?.forceReset
-            ? 0
-            : engine.getConversationDisplay(conversationId).cursor_seq;
-          let pageCount = 0;
-          let latestResponse = null;
-
-          while (pageCount < MAX_CATCHUP_PAGES) {
-            if (controller.signal.aborted) return false;
-            pageCount += 1;
-
-            const turnSeqs =
-              visibleTurnSeqsRef.current && visibleTurnSeqsRef.current.length > 0
-                ? visibleTurnSeqsRef.current
-                : collectTurnSeqsFromDisplay(engine.getConversationDisplay(conversationId));
-
-            const res = await syncConversationApi(
-              conversationId,
-              {
-                afterSeq,
-                visibleTurnSeqs: turnSeqs.length > 0 ? turnSeqs : undefined,
-              },
-              controller.signal,
-            );
-
-            if (controller.signal.aborted) return false;
-
-            if (res.reset_required) {
-              // カーソルを 0 に戻して全件再取得し、スナップショットも置き換える（判断2）
-              afterSeq = 0;
-              if (res.messages.length > 0) {
-                engine.applyConfirmedMessages(
-                  conversationId,
-                  res.messages,
-                  res.applied_last_seq ?? undefined,
-                );
-                afterSeq = res.applied_last_seq ?? afterSeq;
-              }
-              latestResponse = res;
-              if (!res.has_more) {
-                // reset_required かつ今回ページが空だった場合は after_seq=0 から改めて取得
-                if (res.messages.length === 0 && pageCount === 1) {
-                  continue;
-                }
-                break;
-              }
-              continue;
-            }
-
-            if (res.messages.length > 0 || res.applied_last_seq !== null) {
-              engine.applyConfirmedMessages(
-                conversationId,
-                res.messages,
-                res.applied_last_seq ?? undefined,
-              );
-            }
-
-            latestResponse = res;
-
-            if (!res.has_more) {
-              break;
-            }
-
-            const nextSeq = res.applied_last_seq ?? afterSeq;
-            if (nextSeq <= afterSeq) {
-              break;
-            }
-            afterSeq = nextSeq;
-          }
-
-          if (!latestResponse || !mountedRef.current || controller.signal.aborted) {
-            return false;
-          }
-
-          const nowMs = Date.now();
-          const nowIso = new Date(nowMs).toISOString();
-
-          // 完了遷移の検知（判断4：同一セッション内で作業中を観測済みのジョブが完了へ遷移した時のみ 1 回）
-          const newCompletedNotices: CompletedJobNotice[] = [];
-          for (const job of latestResponse.job_snapshot) {
-            if (WORKING_STATUSES.has(job.status)) {
-              observedWorkingJobsRef.current.add(job.job_id);
-            } else if (
-              job.status === "completed" &&
-              observedWorkingJobsRef.current.has(job.job_id) &&
-              !notifiedCompletedJobsRef.current.has(job.job_id)
-            ) {
-              notifiedCompletedJobsRef.current.add(job.job_id);
-              newCompletedNotices.push({
-                jobId: job.job_id,
-                messageId: job.message_id,
-                resultMessageId: job.result_message_id,
-                conversationId,
-                detectedAt: nowMs,
-              });
-            }
-          }
-
-          const nextReplyCounts: Record<string, ThreadReplyCountEntry> = {};
-          for (const entry of latestResponse.thread_reply_counts) {
-            if (entry.root_message_id) {
-              nextReplyCounts[entry.root_message_id] = entry;
-            }
-          }
-
-          setJobSnapshots(latestResponse.job_snapshot);
-          setSummary(latestResponse.summary);
-          setThreadReplyCounts((prev) => ({ ...prev, ...nextReplyCounts }));
-          setHasLoadedOnce(true);
-          setSyncError(null);
-          setLastFetchedAt(nowIso);
-          setLastFetchedAtMs(nowMs);
-          setHasCaughtUpToBoundary(!latestResponse.has_more);
-          if (newCompletedNotices.length > 0) {
-            setCompletedNotices((prev) => [...prev, ...newCompletedNotices]);
-          }
-
-          return true;
-        } catch (err) {
-          if (controller.signal.aborted || !mountedRef.current) {
-            return false;
-          }
-          const message =
-            err instanceof ConversationApiError ? err.message : "最新の状態を取得できませんでした";
-          setSyncError(message);
-          return false;
-        } finally {
-          if (abortControllerRef.current === controller) {
-            abortControllerRef.current = null;
-          }
-          inFlightRef.current = null;
-          if (mountedRef.current) {
-            setIsSyncing(false);
-          }
-          if (pendingResyncRef.current && mountedRef.current && enabled) {
-            pendingResyncRef.current = false;
-            void runSync();
-          }
-        }
-      };
-
-      const promise = execute();
-      inFlightRef.current = promise;
-      return promise;
-    },
-    [conversationId, enabled, engine],
+        return visible;
+      },
+    }),
+    [conversationId],
   );
-
-  // 初回同期＋表示復帰・オンライン復帰時の即時同期
-  useEffect(() => {
-    if (!enabled || !conversationId) return;
-
-    void runSync();
-
-    const handleVisibility = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "visible") {
-        void runSync();
-      }
-    };
-    const handleOnline = () => {
-      void runSync();
-    };
-
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", handleVisibility);
-    }
-    if (typeof window !== "undefined") {
-      window.addEventListener("online", handleOnline);
-    }
-
-    return () => {
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", handleVisibility);
-      }
-      if (typeof window !== "undefined") {
-        window.removeEventListener("online", handleOnline);
-      }
-    };
-  }, [enabled, conversationId, runSync]);
-
-  // 適応型ポーリング（判断2：自動進行中かつタブ可視中のみ 5 秒間隔）
-  const shouldPoll = enabled && conversationId !== null && summary.auto_progressing;
-
-  useEffect(() => {
-    if (!shouldPoll) return;
-
-    const timer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
-        return;
-      }
-      void runSync();
-    }, ACTIVE_SYNC_POLL_INTERVAL_MS);
-
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [shouldPoll, runSync]);
-
-  // acked / 確定待ちの本文同期中がある場合は追いつくまで再同期
-  const hasSyncingBodyJob = useMemo(
-    () =>
-      jobSnapshots.some(
-        (job) =>
-          (job.status === "completed" || job.status === "cancelled") &&
-          job.result_message_id !== null &&
-          !displayState.rows.some(
-            (r) => r.kind === "confirmed" && r.message.id === job.result_message_id,
-          ),
-      ),
-    [jobSnapshots, displayState.rows],
+  useLayoutEffect(() => {
+    latest.current = options;
+  });
+  const visible = options?.visible !== false;
+  useLayoutEffect(() => {
+    void visible;
+    if (enabled) session.viewChanged();
+  }, [enabled, visible, session]);
+  useLayoutEffect(() => {
+    if (enabled) return session.attach(observer);
+  }, [session, enabled, observer]);
+  const syncNow = useCallback(
+    (opts?: SyncOptions) => (enabled ? session.request(opts) : Promise.resolve(false)),
+    [enabled, session],
   );
-
-  useEffect(() => {
-    if (!enabled || !conversationId || !hasSyncingBodyJob) return;
-    const timer = window.setTimeout(() => {
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
-        return;
-      }
-      void runSync();
-    }, 1_500);
-    return () => window.clearTimeout(timer);
-  }, [enabled, conversationId, hasSyncingBodyJob, runSync]);
-
-  const dismissCompletedNotice = useCallback((jobId: string) => {
-    setCompletedNotices((prev) => prev.filter((item) => item.jobId !== jobId));
-  }, []);
-
   return {
-    displayState,
-    jobSnapshots,
-    summary,
-    threadReplyCounts,
-    hasLoadedOnce,
-    isSyncing,
-    syncError,
-    lastFetchedAt,
-    lastFetchedAtMs,
-    hasCaughtUpToBoundary,
-    completedNotices,
-    dismissCompletedNotice,
-    syncNow: runSync,
+    ...state,
+    syncNow,
+    dismissCompletedNotice: session.dismiss,
+    completedNotices: session.noticeOwner(observer) ? state.completedNotices : [],
   };
 }
 

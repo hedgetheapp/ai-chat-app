@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FetchErrorView, StatusBanner } from "../components/anomaly";
 import { MemberIcon } from "../components/member/member-icon";
 import { ContextualDateTime, FullDateTime, StandardDateTime } from "../components/time";
@@ -30,9 +30,13 @@ function ReplyTimestamp({ value }: { readonly value: string }) {
 export interface ThreadRepliesViewProps {
   readonly projectId: string;
   readonly projectName: string;
+  readonly openGeneration?: number;
   /** B1 スナップショットから取得できているジョブ状態（不明時は省略し推定しない） */
   readonly knownJobSnapshotsById?: ReadonlyMap<string, SyncJobSnapshot>;
-  readonly onOpenThreadReply: (item: ThreadReplyListItem) => Promise<boolean>;
+  readonly onOpenThreadReply: (
+    item: ThreadReplyListItem,
+    signal: AbortSignal,
+  ) => Promise<boolean | null>;
 }
 
 /**
@@ -42,6 +46,7 @@ export function ThreadRepliesView({
   projectId,
   projectName,
   knownJobSnapshotsById,
+  openGeneration = 0,
   onOpenThreadReply,
 }: ThreadRepliesViewProps) {
   const [items, setItems] = useState<readonly ThreadReplyListItem[]>([]);
@@ -66,6 +71,7 @@ export function ThreadRepliesView({
   // 世代管理（プロジェクト切替・最新取得でインクリメントし、旧境界の遅延応答を破棄する）
   const generationRef = useRef(0);
   const refreshAbortRef = useRef<AbortController | null>(null);
+  const opening = useRef<AbortController | null>(null);
   const moreAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -83,12 +89,25 @@ export function ThreadRepliesView({
     return () => controller.abort();
   }, []);
 
+  const cancelOpening = useCallback(() => {
+    opening.current?.abort();
+    opening.current = null;
+    setOpeningItemId(null);
+    setFailedOpenItem(null);
+  }, []);
+  useLayoutEffect(() => {
+    void openGeneration;
+    cancelOpening();
+  }, [openGeneration, cancelOpening]);
+
   const loadLatest = useCallback(async () => {
+    cancelOpening();
     refreshAbortRef.current?.abort();
     const controller = new AbortController();
     refreshAbortRef.current = controller;
 
-    // 進行中の「さらに読み込む」は成功時に旧境界として破棄されるが、ここでも中断しておく
+    moreAbortRef.current?.abort();
+    moreAbortRef.current = null;
     const targetProjectId = projectId;
     const requestGen = generationRef.current + 1;
     generationRef.current = requestGen;
@@ -102,8 +121,9 @@ export function ThreadRepliesView({
       if (controller.signal.aborted || generationRef.current !== requestGen) {
         return;
       }
+      if (refreshAbortRef.current !== controller) return;
+      if (page.project_id !== targetProjectId) throw new Error("異なるプロジェクト");
       // 成功時点で一覧・境界・カーソルを一括入れ替え（旧境界の遅延応答は無効化済み）
-      moreAbortRef.current?.abort();
       setItems(page.items);
       setBoundaryToken(page.boundary_token);
       setNextCursor(page.next_cursor);
@@ -123,19 +143,18 @@ export function ThreadRepliesView({
           : "スレッド返信一覧を取得できませんでした",
       );
     } finally {
-      if (refreshAbortRef.current === controller) {
+      if (refreshAbortRef.current === controller && generationRef.current === requestGen) {
         refreshAbortRef.current = null;
-      }
-      if (generationRef.current === requestGen) {
         setIsRefreshing(false);
       }
     }
-  }, [projectId]);
+  }, [projectId, cancelOpening]);
 
   // プロジェクト切替時は状態を初期化し、旧プロジェクトの応答を破棄する
-  useEffect(() => {
+  useLayoutEffect(() => {
     refreshAbortRef.current?.abort();
     moreAbortRef.current?.abort();
+    moreAbortRef.current = null;
     generationRef.current += 1;
 
     setItems([]);
@@ -152,14 +171,24 @@ export function ThreadRepliesView({
     void loadLatest();
 
     return () => {
+      opening.current?.abort();
+      generationRef.current++;
       refreshAbortRef.current?.abort();
       moreAbortRef.current?.abort();
     };
   }, [loadLatest]);
 
   const loadMore = useCallback(async () => {
-    if (!boundaryToken || !nextCursor || isLoadingMore) return;
-    moreAbortRef.current?.abort();
+    if (
+      refreshAbortRef.current ||
+      moreAbortRef.current ||
+      isRefreshing ||
+      !boundaryToken ||
+      !nextCursor ||
+      !hasMore ||
+      isLoadingMore
+    )
+      return;
     const controller = new AbortController();
     moreAbortRef.current = controller;
 
@@ -178,11 +207,16 @@ export function ThreadRepliesView({
         // 旧境界の遅延応答は破棄
         return;
       }
+      if (moreAbortRef.current !== controller) return;
+      if (page.project_id !== projectId || page.boundary_token !== capturedBoundary) {
+        throw new Error("異なる境界");
+      }
       setItems((prev) => {
         const seen = new Set(prev.map((i) => i.id));
         const merged = [...prev];
         for (const item of page.items) {
           if (!seen.has(item.id)) {
+            seen.add(item.id);
             merged.push(item);
           }
         }
@@ -197,28 +231,31 @@ export function ThreadRepliesView({
       }
       setLoadMoreError("続きを読み込めませんでした");
     } finally {
-      if (moreAbortRef.current === controller) {
+      if (moreAbortRef.current === controller && generationRef.current === capturedGen) {
         moreAbortRef.current = null;
-      }
-      if (generationRef.current === capturedGen) {
         setIsLoadingMore(false);
       }
     }
-  }, [boundaryToken, nextCursor, isLoadingMore, projectId]);
+  }, [boundaryToken, nextCursor, hasMore, isLoadingMore, isRefreshing, projectId]);
 
   const handleOpenReply = async (item: ThreadReplyListItem) => {
-    if (openingItemId !== null) return;
+    if (opening.current || openingItemId !== null) return;
+    const owner = new AbortController();
+    opening.current = owner;
     setOpeningItemId(item.id);
     setFailedOpenItem(null);
     try {
-      const ok = await onOpenThreadReply(item);
-      if (!ok) {
+      const ok = await onOpenThreadReply(item, owner.signal);
+      if (opening.current === owner && !owner.signal.aborted && ok === false) {
         setFailedOpenItem(item);
       }
     } catch {
-      setFailedOpenItem(item);
+      if (opening.current === owner && !owner.signal.aborted) setFailedOpenItem(item);
     } finally {
-      setOpeningItemId(null);
+      if (opening.current === owner && !owner.signal.aborted) {
+        opening.current = null;
+        setOpeningItemId(null);
+      }
     }
   };
 
@@ -408,7 +445,7 @@ export function ThreadRepliesView({
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={isLoadingMore}
+                  disabled={isLoadingMore || isRefreshing}
                   onClick={() => void loadMore()}
                 >
                   再試行
@@ -424,7 +461,7 @@ export function ThreadRepliesView({
                 variant="outline"
                 size="sm"
                 data-testid="thread-replies-load-more"
-                disabled={isLoadingMore}
+                disabled={isLoadingMore || isRefreshing}
                 onClick={() => void loadMore()}
               >
                 {isLoadingMore ? "読み込み中…" : "さらに読み込む"}

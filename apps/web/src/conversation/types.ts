@@ -117,6 +117,7 @@ export interface SystemStatusNoticePayload {
 }
 
 export interface ExpandedThreadEntry {
+  readonly verifiedParent?: boolean;
   readonly threadConversationId: string;
   readonly rootMessageId: string;
   readonly title: string;
@@ -161,6 +162,11 @@ export interface CompletedJobNotice {
 export interface LandingRequest {
   readonly messageId: string;
   /** S11 から遷移した場合など、対象メッセージが属するスレッド会話 ID が既知のとき指定 */
+  readonly targetConversationId?: string;
+  readonly purpose?: "409" | "403" | "acked";
+  readonly threadDetail?: ConversationDetail;
+  readonly archivedHint?: boolean;
+  readonly titleHint?: string;
   readonly threadConversationId?: string;
   readonly rootMessageId?: string;
 }

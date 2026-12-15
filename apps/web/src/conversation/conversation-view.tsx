@@ -1,5 +1,13 @@
 import { Link } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { FetchErrorView, StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useProjects, useProvidersStatus } from "../frame";
@@ -15,9 +23,12 @@ import {
 } from "./api";
 import { ConversationComposer } from "./composer";
 import { InlineThread } from "./inline-thread";
+import { originalRecipient } from "./job-status-bar";
+import { locate, matchesThread, reach } from "./landing";
 import { MessageRow } from "./message-row";
 import { conversationSessionStore } from "./store";
-import { useConversationSyncSession } from "./sync-session";
+import { conversationSession, useConversationSyncSession } from "./sync-session";
+import { SyncTools, useNoticeJump } from "./sync-tools";
 import type {
   ConversationDetail,
   ConversationMember,
@@ -34,8 +45,9 @@ export interface ConversationViewProps {
   /** 小窓内で描画されている場合は true（ヘッダの未所属ノート導線等を調整） */
   readonly isInWindow?: boolean;
   readonly landingRequest?: LandingRequest | null;
-  readonly onLandingHandled?: () => void;
-  readonly onLandingFailed?: (message: string) => void;
+  readonly visible?: boolean;
+  readonly onLandingHandled?: (request: LandingRequest) => void;
+  readonly onLandingFailed?: (request: LandingRequest) => void;
   readonly className?: string;
 }
 
@@ -47,7 +59,8 @@ export function ConversationView({
   displayTitle,
   isMainConversation,
   projectId,
-  isArchived,
+  isArchived: archived,
+  visible = true,
   isInWindow = false,
   landingRequest = null,
   onLandingHandled,
@@ -59,7 +72,28 @@ export function ConversationView({
   const { hasZeroEnabledProviders } = useProvidersStatus(conversationId);
   const { open: openWindow } = useWindows();
 
-  const session = useConversationSyncSession(conversationId, { enabled: true });
+  const currentProject = projects.find((p) => p.id === projectId);
+  const isArchived = archived || (!!projectId && currentProject?.status !== "active");
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const session = useConversationSyncSession(conversationId, { visible, list: scrollContainerRef });
+  const jump = useNoticeJump(session, scrollContainerRef);
+  const { syncNow } = session;
+  // 同じ描画バッチで複数の子が開いても親への要求は一つ。
+  const refreshScheduled = useRef<number | null>(null);
+  const refreshCount = useCallback(() => {
+    if (refreshScheduled.current !== null) return;
+    refreshScheduled.current = window.requestAnimationFrame(() => {
+      refreshScheduled.current = null;
+      void syncNow();
+    });
+  }, [syncNow]);
+  useLayoutEffect(
+    () => () => {
+      if (refreshScheduled.current !== null) window.cancelAnimationFrame(refreshScheduled.current);
+      refreshScheduled.current = null;
+    },
+    [],
+  );
 
   const viewState = useSyncExternalStore(
     (onStoreChange) => conversationSessionStore.subscribeView(conversationId, onStoreChange),
@@ -72,41 +106,51 @@ export function ConversationView({
   const [membersLoading, setMembersLoading] = useState(true);
   const [membersError, setMembersError] = useState<string | null>(null);
 
-  const loadMembers = useCallback(
-    async (signal?: AbortSignal) => {
-      setMembersLoading(true);
-      setMembersError(null);
-      try {
-        const members = await fetchMembers(true, signal);
+  const memberOwner = useRef<AbortController | null>(null);
+  const loadMembers = useCallback(async () => {
+    memberOwner.current?.abort();
+    const owner = new AbortController();
+    memberOwner.current = owner;
+    const { signal } = owner;
+    setProjectCandidates([]);
+    setMembersLoading(true);
+    setMembersError(null);
+    try {
+      const members = await fetchMembers(true, signal);
+      if (signal?.aborted) return;
+      setAllMembers(members);
+      if (projectId) {
+        const assignments = await fetchProjectMembers(projectId, signal);
         if (signal?.aborted) return;
-        setAllMembers(members);
-        if (projectId) {
-          const assignments = await fetchProjectMembers(projectId, signal);
-          if (signal?.aborted) return;
-          setProjectCandidates(
-            assignments.filter((a) => a.is_active && !a.member.is_archived).map((a) => a.member),
-          );
-        } else {
-          setProjectCandidates(members.filter((m) => !m.is_archived));
-        }
-      } catch (err) {
-        if (signal?.aborted) return;
-        setMembersError(
-          err instanceof ConversationApiError ? err.message : "メンバー一覧を取得できませんでした",
+        setProjectCandidates(
+          assignments
+            .filter(
+              (a) =>
+                a.project_id === projectId &&
+                a.is_active &&
+                a.member_id === a.member.id &&
+                !a.member.is_archived,
+            )
+            .map((a) => a.member),
         );
-      } finally {
-        if (!signal?.aborted) {
-          setMembersLoading(false);
-        }
+      } else {
+        setProjectCandidates(members.filter((m) => !m.is_archived));
       }
-    },
-    [projectId],
-  );
+    } catch (err) {
+      if (signal?.aborted) return;
+      setMembersError(
+        err instanceof ConversationApiError ? err.message : "メンバー一覧を取得できませんでした",
+      );
+    } finally {
+      if (!signal?.aborted) {
+        setMembersLoading(false);
+      }
+    }
+  }, [projectId]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    void loadMembers(controller.signal);
-    return () => controller.abort();
+  useLayoutEffect(() => {
+    void loadMembers();
+    return () => memberOwner.current?.abort();
   }, [loadMembers]);
 
   // 開いた会話を記録（メイン面表示時のみ・判断7）
@@ -125,8 +169,8 @@ export function ConversationView({
   }, [allMembers]);
 
   const candidateMembers = useMemo(
-    () => (projectId ? projectCandidates : allMembers.filter((m) => !m.is_archived)),
-    [projectId, projectCandidates, allMembers],
+    () => (membersLoading || membersError ? [] : projectCandidates),
+    [membersLoading, membersError, projectCandidates],
   );
 
   const jobsByOrigin = useMemo(() => {
@@ -143,16 +187,64 @@ export function ConversationView({
   }, [session.jobSnapshots]);
 
   // スクロール位置管理（末尾追従・過去ログ閲覧時の基準メッセージ保持・新着案内）
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const prevRowCountRef = useRef<number>(session.displayState.rows.length);
   const [hasUnreadNew, setHasUnreadNew] = useState(false);
-  const [highlightedId, setHighlightedId] = useState<string | null>(null);
-  const [focusStatusBarId, setFocusStatusBarId] = useState<string | null>(null);
-  const [threadLandingTarget, setThreadLandingTarget] = useState<{
-    readonly threadConversationId: string;
-    readonly messageId: string;
-  } | null>(null);
-  const [landingError, setLandingError] = useState<string | null>(null);
+  const [retryLanding, setRetryLanding] = useState(0);
+  const [failedRequest, setFailedRequest] = useState<LandingRequest | null>(null);
+  const landingError =
+    landingRequest && failedRequest === landingRequest
+      ? "指定されたメッセージを取得できませんでした"
+      : null;
+  const positioning = useRef(false);
+  const initialPositionedRef = useRef(false);
+  const restore = useRef<number | null>(null);
+  const cancelRestore = useCallback(() => {
+    if (restore.current !== null) window.cancelAnimationFrame(restore.current);
+    restore.current = null;
+  }, []);
+  useLayoutEffect(() => cancelRestore, [cancelRestore]);
+  const callbacks = useRef({ onLandingHandled, onLandingFailed });
+  useLayoutEffect(() => {
+    callbacks.current = { onLandingHandled, onLandingFailed };
+  });
+
+  useLayoutEffect(() => {
+    void retryLanding;
+    setFailedRequest(null);
+    if (!landingRequest || !visible) return;
+    const owner = new AbortController();
+    const { signal } = owner;
+    positioning.current = true;
+    cancelRestore();
+    initialPositionedRef.current = true;
+    const run = async () => {
+      try {
+        const target = await locate(engine, conversationId, projectId, landingRequest, signal);
+        if (signal.aborted) return;
+        if (
+          target &&
+          (await reach(scrollContainerRef.current, target, signal)) &&
+          !signal.aborted
+        ) {
+          positioning.current = false;
+          callbacks.current.onLandingHandled?.(landingRequest);
+          return;
+        }
+      } catch {
+        // 照合失敗も未着地。別会話の同じ ID へは移動しない。
+      }
+      if (signal.aborted) return;
+      positioning.current = false;
+      if (landingRequest.threadDetail) callbacks.current.onLandingFailed?.(landingRequest);
+      else setFailedRequest(landingRequest);
+    };
+    void run();
+    return () => {
+      owner.abort();
+      positioning.current = false;
+    };
+  }, [landingRequest, retryLanding, visible, cancelRestore, engine, conversationId, projectId]);
+
   const [threadActionError, setThreadActionError] = useState<string | null>(null);
 
   // 「別の会話を小窓で開く」メニュー（判断12）
@@ -173,36 +265,20 @@ export function ConversationView({
     }));
   }, [conversationId]);
 
-  const scrollToMessage = useCallback((messageId: string, focusJobBar = false) => {
-    setHighlightedId(messageId);
-    setFocusStatusBarId(focusJobBar ? messageId : null);
-    window.requestAnimationFrame(() => {
-      const container = scrollContainerRef.current;
-      if (!container) return;
-      const selector = focusJobBar
-        ? `[data-testid="job-status-bar-${CSS.escape(messageId)}"]`
-        : `[data-message-id="${CSS.escape(messageId)}"]`;
-      const target =
-        container.querySelector<HTMLElement>(selector) ??
-        container.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(messageId)}"]`);
-      if (target) {
-        target.scrollIntoView({ block: "center", behavior: "auto" });
-        target.focus?.();
-      }
-    });
-  }, []);
-
   // 行数増加時の末尾追従／新着案内
   useEffect(() => {
     const currentCount = session.displayState.rows.length;
     const prevCount = prevRowCountRef.current;
     prevRowCountRef.current = currentCount;
 
-    if (landingRequest) return;
+    if (positioning.current) return;
 
     if (currentCount > prevCount) {
       if (viewState.followTail) {
-        window.requestAnimationFrame(() => {
+        cancelRestore();
+        restore.current = window.requestAnimationFrame(() => {
+          restore.current = null;
+          if (positioning.current) return;
           const el = scrollContainerRef.current;
           if (el) {
             el.scrollTop = el.scrollHeight;
@@ -212,25 +288,21 @@ export function ConversationView({
         setHasUnreadNew(true);
       }
     }
-  }, [session.displayState.rows.length, viewState.followTail, landingRequest]);
+  }, [session.displayState.rows.length, viewState.followTail, cancelRestore]);
 
-  // 初回ロード完了時の位置復元（着地指定がない場合）
-  const initialPositionedRef = useRef(false);
+  // 初回の位置復元は明示的な移動を追い越さない。
   useEffect(() => {
-    void conversationId;
-    initialPositionedRef.current = false;
-  }, [conversationId]);
-
-  useEffect(() => {
-    if (!session.hasLoadedOnce || initialPositionedRef.current || landingRequest) return;
+    if (!session.hasLoadedOnce || initialPositionedRef.current || positioning.current) return;
     initialPositionedRef.current = true;
 
     const el = scrollContainerRef.current;
     if (!el) return;
 
     if (viewState.followTail || !viewState.anchorMessageId) {
-      window.requestAnimationFrame(() => {
-        if (scrollContainerRef.current) {
+      cancelRestore();
+      restore.current = window.requestAnimationFrame(() => {
+        restore.current = null;
+        if (!positioning.current && scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
         }
       });
@@ -244,7 +316,7 @@ export function ConversationView({
     }
   }, [
     session.hasLoadedOnce,
-    landingRequest,
+    cancelRestore,
     viewState.followTail,
     viewState.anchorMessageId,
     viewState.anchorOffsetPx,
@@ -253,6 +325,7 @@ export function ConversationView({
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
+    cancelRestore();
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom <= 36;
 
@@ -286,88 +359,7 @@ export function ConversationView({
       anchorMessageId: anchorId,
       anchorOffsetPx: anchorOffset,
     }));
-  }, [conversationId, viewState.followTail]);
-
-  // 着地処理（判断9：message パラメータ着地／S11 スレッドを開く）
-  const handledLandingKeyRef = useRef<string | null>(null);
-  const landingKey = landingRequest
-    ? `${landingRequest.messageId}:${landingRequest.threadConversationId ?? ""}:${landingRequest.rootMessageId ?? ""}`
-    : null;
-
-  const executeLanding = useCallback(async () => {
-    if (!landingRequest || !session.hasLoadedOnce) return;
-    setLandingError(null);
-
-    // 1. 親会話内の行にある場合
-    const directRow = session.displayState.rows.find(
-      (r) => r.message_id === landingRequest.messageId,
-    );
-    if (directRow) {
-      const hasJobs = (jobsByOrigin.get(landingRequest.messageId)?.length ?? 0) > 0;
-      scrollToMessage(landingRequest.messageId, hasJobs);
-      onLandingHandled?.();
-      return;
-    }
-
-    // 2. スレッド情報が明示されている場合（S11 等）
-    if (landingRequest.threadConversationId && landingRequest.rootMessageId) {
-      conversationSessionStore.expandThread(conversationId, {
-        threadConversationId: landingRequest.threadConversationId,
-        rootMessageId: landingRequest.rootMessageId,
-        title: "スレッド",
-        isArchived: false,
-      });
-      setThreadLandingTarget({
-        threadConversationId: landingRequest.threadConversationId,
-        messageId: landingRequest.messageId,
-      });
-      scrollToMessage(landingRequest.rootMessageId, false);
-      return;
-    }
-
-    // 3. 親会話配下のスレッド一覧から該当スレッドを探索
-    try {
-      const threads = await fetchConversations({ parentConversationId: conversationId });
-      for (const th of threads) {
-        if (!th.root_message_id) continue;
-        conversationSessionStore.expandThread(conversationId, {
-          threadConversationId: th.id,
-          rootMessageId: th.root_message_id,
-          title: th.title,
-          isArchived: th.is_archived === 1,
-        });
-        setThreadLandingTarget({
-          threadConversationId: th.id,
-          messageId: landingRequest.messageId,
-        });
-        scrollToMessage(th.root_message_id, false);
-        return;
-      }
-      const msg = "指定されたメッセージを取得できませんでした";
-      setLandingError(msg);
-      onLandingFailed?.(msg);
-    } catch {
-      const msg = "指定されたメッセージを取得できませんでした";
-      setLandingError(msg);
-      onLandingFailed?.(msg);
-    }
-  }, [
-    landingRequest,
-    session.hasLoadedOnce,
-    session.displayState.rows,
-    jobsByOrigin,
-    conversationId,
-    scrollToMessage,
-    onLandingHandled,
-    onLandingFailed,
-  ]);
-
-  useEffect(() => {
-    if (!landingKey || !session.hasLoadedOnce) return;
-    if (handledLandingKeyRef.current === landingKey) return;
-    handledLandingKeyRef.current = landingKey;
-    void executeLanding();
-  }, [landingKey, session.hasLoadedOnce, executeLanding]);
+  }, [conversationId, viewState.followTail, cancelRestore]);
 
   // スレッド展開／作成（判断6）
   const handleToggleThread = useCallback(
@@ -386,7 +378,6 @@ export function ConversationView({
           title: "スレッド",
           isArchived: false,
         });
-        void session.syncNow();
         return null;
       }
 
@@ -398,13 +389,17 @@ export function ConversationView({
 
       try {
         const threadDetail = await createOrOpenThread(conversationId, rootMessageId);
+        if (!matchesThread(threadDetail, conversationId, projectId, rootMessageId)) {
+          setThreadActionError("スレッドの分岐元を確認できません");
+          return "スレッドの分岐元を確認できません";
+        }
         conversationSessionStore.expandThread(conversationId, {
+          verifiedParent: true,
           threadConversationId: threadDetail.id,
           rootMessageId,
           title: threadDetail.title,
           isArchived: threadDetail.is_archived === 1,
         });
-        void session.syncNow();
         return null;
       } catch (err) {
         const msg =
@@ -419,29 +414,98 @@ export function ConversationView({
         return msg;
       }
     },
-    [conversationId, isArchived, session, viewState.expandedThreads],
+    [conversationId, isArchived, projectId, session.threadReplyCounts, viewState.expandedThreads],
   );
 
   // S8 unresumable 絞り込み再実行（判断13）
+  const rerunRead = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => rerunRead.current?.abort(), []);
+  const rerunState = useRef({ projects, candidateMembers, isArchived, hasZeroEnabledProviders });
+  useLayoutEffect(() => {
+    rerunState.current = { projects, candidateMembers, isArchived, hasZeroEnabledProviders };
+  });
   const handleRerunWithProject = useCallback(
     async (params: {
+      readonly originId: string;
       readonly contentMd: string;
       readonly recipientMemberId: string;
       readonly projectId: string;
     }): Promise<string | null> => {
-      const result = await engine.enqueue({
-        conversation_id: conversationId,
-        content_md: params.contentMd,
-        recipients: [{ member_id: params.recipientMemberId }],
-        cross_reference_project_id: params.projectId,
-      });
-      if (!result.ok) {
-        return result.message || "再実行の送信に失敗しました";
+      if (
+        !isMainConversation ||
+        projectId !== null ||
+        isArchived ||
+        hasZeroEnabledProviders ||
+        !projects.some((p) => p.id === params.projectId && p.status === "active") ||
+        !candidateMembers.some((m) => m.id === params.recipientMemberId && !m.is_archived) ||
+        !session.displayState.rows.some(
+          (row) =>
+            row.kind === "confirmed" &&
+            row.message_id === params.originId &&
+            row.message.sender_type === "user" &&
+            row.message.content_md === params.contentMd &&
+            originalRecipient(row.message.structured_actions_json) === params.recipientMemberId,
+        )
+      ) {
+        return "元の指名先または対象プロジェクトが無効です";
       }
-      void session.syncNow();
-      return null;
+      const release = conversationSessionStore.beginSend(conversationId);
+      if (!release) return "送信中です";
+      try {
+        const controller = new AbortController();
+        rerunRead.current = controller;
+        const members = await fetchMembers(true, controller.signal);
+        const current = rerunState.current;
+        const recipient = members.filter((m) => m.id === params.recipientMemberId);
+        const latest = conversationSession(engine, conversationId).snapshot();
+        if (
+          controller.signal.aborted ||
+          current.isArchived ||
+          current.hasZeroEnabledProviders ||
+          !latest.displayState.rows.some(
+            (row) =>
+              row.kind === "confirmed" &&
+              row.message_id === params.originId &&
+              row.message.sender_type === "user" &&
+              row.message.content_md === params.contentMd &&
+              originalRecipient(row.message.structured_actions_json) === params.recipientMemberId,
+          ) ||
+          !latest.jobSnapshots.some(
+            (job) => job.message_id === params.originId && job.status === "unresumable",
+          ) ||
+          recipient.length !== 1 ||
+          recipient[0]?.is_archived !== false ||
+          !current.candidateMembers.some((m) => m.id === params.recipientMemberId) ||
+          !current.projects.some((p) => p.id === params.projectId && p.status === "active")
+        ) {
+          return "元の指名先または対象プロジェクトが無効です";
+        }
+        const result = await engine.enqueue({
+          conversation_id: conversationId,
+          content_md: params.contentMd,
+          recipients: [{ member_id: params.recipientMemberId }],
+          cross_reference_project_id: params.projectId,
+        });
+        if (!result.ok) {
+          return result.message || "再実行の送信に失敗しました";
+        }
+        return null;
+      } finally {
+        rerunRead.current = null;
+        release();
+      }
     },
-    [conversationId, engine, session],
+    [
+      conversationId,
+      engine,
+      session.displayState.rows,
+      projects,
+      candidateMembers,
+      isArchived,
+      hasZeroEnabledProviders,
+      isMainConversation,
+      projectId,
+    ],
   );
 
   // 別の会話を小窓で開く（判断12）
@@ -458,11 +522,15 @@ export function ConversationView({
       let targetDetail: ConversationDetail | null = null;
       let title = "メイン会話";
       if (target.kind === "main") {
-        targetDetail = await fetchMainConversation();
+        const main = await fetchMainConversation();
+        if (main.scope_type === "main" && main.project_id === null) targetDetail = main;
         title = "メイン会話";
       } else {
         const list = await fetchConversations({ projectId: target.projectId });
-        targetDetail = list.find((c) => c.scope_type === "project_stream") ?? list[0] ?? null;
+        targetDetail =
+          list.find(
+            (c) => c.scope_type === "project_stream" && c.project_id === target.projectId,
+          ) ?? null;
         title = target.name;
       }
       if (!targetDetail) {
@@ -482,7 +550,7 @@ export function ConversationView({
             displayTitle={resolvedTitle}
             isMainConversation={resolvedDetail.scope_type === "main"}
             projectId={resolvedDetail.project_id}
-            isArchived={resolvedDetail.is_archived === 1 || resolvedDetail.project_is_archived}
+            isArchived={resolvedDetail.is_archived === 1}
             isInWindow={true}
             className="h-full border-0 rounded-none"
           />
@@ -614,14 +682,7 @@ export function ConversationView({
             className="rounded-[var(--radius-md)]"
             actions={
               <>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    scrollToMessage(notice.resultMessageId ?? notice.messageId);
-                    session.dismissCompletedNotice(notice.jobId);
-                  }}
-                >
+                <Button variant="outline" size="sm" onClick={() => void jump(notice)}>
                   対象行へ移動
                 </Button>
                 <Button
@@ -637,6 +698,8 @@ export function ConversationView({
         ))}
       </div>
 
+      <SyncTools session={session} />
+
       {/* 着地失敗・スレッド操作エラー */}
       {landingError ? (
         <div className="shrink-0 px-4 pt-2">
@@ -646,7 +709,7 @@ export function ConversationView({
             titleTone="failed"
             className="rounded-[var(--radius-md)]"
             actions={
-              <Button variant="outline" size="sm" onClick={() => void executeLanding()}>
+              <Button variant="outline" size="sm" onClick={() => setRetryLanding((n) => n + 1)}>
                 再試行
               </Button>
             }
@@ -672,6 +735,7 @@ export function ConversationView({
 
       {/* メッセージ列 */}
       <div
+        data-sync-viewport=""
         ref={scrollContainerRef}
         onScroll={handleScroll}
         data-testid={`message-list-${conversationId}`}
@@ -733,8 +797,6 @@ export function ConversationView({
                     hasCaughtUpToBoundary={session.hasCaughtUpToBoundary}
                     hasSyncError={session.syncError !== null}
                     frozenNowMs={session.lastFetchedAtMs}
-                    highlighted={highlightedId === row.message_id}
-                    focusStatusBar={focusStatusBarId === row.message_id}
                     threadInfo={threadInfo}
                     isThreadExpanded={expandedThread !== null}
                     onToggleThread={(rootId) => void handleToggleThread(rootId)}
@@ -744,6 +806,12 @@ export function ConversationView({
                     threadSlot={
                       row.kind === "confirmed" && expandedThread ? (
                         <InlineThread
+                          key={expandedThread.threadConversationId}
+                          verifiedParent={
+                            threadInfo?.conversation_id === expandedThread.threadConversationId ||
+                            expandedThread.verifiedParent === true
+                          }
+                          visible={visible}
                           threadConversationId={expandedThread.threadConversationId}
                           title={expandedThread.title}
                           threadIsArchived={expandedThread.isArchived}
@@ -754,20 +822,10 @@ export function ConversationView({
                           candidateMembers={candidateMembers}
                           projects={projects}
                           hasZeroEnabledProviders={hasZeroEnabledProviders}
-                          landingMessageId={
-                            threadLandingTarget?.threadConversationId ===
-                            expandedThread.threadConversationId
-                              ? threadLandingTarget.messageId
-                              : null
-                          }
-                          onLandingHandled={() => {
-                            setThreadLandingTarget(null);
-                            onLandingHandled?.();
-                          }}
                           onClose={() =>
                             conversationSessionStore.collapseThread(conversationId, row.message_id)
                           }
-                          onReplyCountSync={() => void session.syncNow()}
+                          onReplyCountSync={refreshCount}
                         />
                       ) : null
                     }
@@ -804,7 +862,6 @@ export function ConversationView({
         isArchived={isArchived}
         hasZeroEnabledProviders={hasZeroEnabledProviders}
         onEnqueued={() => {
-          void session.syncNow();
           if (viewState.followTail) {
             scrollToBottom();
           }

@@ -145,6 +145,8 @@ function makeJob(
 
 interface ConversationMockController {
   readonly postedMessages: RecordedPostPayload[];
+  setThread(id: string, root: string, archived?: boolean): void;
+  setTurnFilter(): void;
   readonly syncRequests: Array<{ readonly conversationId: string; readonly afterSeq: number }>;
   setMessages(conversationId: string, messages: MockMessage[]): void;
   appendMessage(conversationId: string, message: MockMessage): void;
@@ -187,6 +189,7 @@ async function installConversationMockApi(
   >();
   const pageSizeByConv = new Map<string, number>();
   const syncCallCountByConv = new Map<string, number>();
+  let filterByTurn = false;
   const postedMessages: RecordedPostPayload[] = [];
   const syncRequests: Array<{ readonly conversationId: string; readonly afterSeq: number }> = [];
 
@@ -593,6 +596,9 @@ async function installConversationMockApi(
 
       onSyncHook?.({ conversationId: convId, afterSeq, callIndex });
 
+      const turns = new Set(
+        (url.searchParams.get("visible_turn_seqs") ?? "").split(",").map(Number),
+      );
       const allMessages = [...(messagesByConv.get(convId) ?? [])].sort(
         (a, b) => a.server_seq - b.server_seq,
       );
@@ -618,7 +624,9 @@ async function installConversationMockApi(
           has_more: hasMore,
           reset_required: false,
           messages: pageMessages,
-          job_snapshot: jobsByConv.get(convId) ?? [],
+          job_snapshot: (jobsByConv.get(convId) ?? []).filter(
+            (job) => !filterByTurn || turns.has(job.turn_seq),
+          ),
           summary: { needs_attention: false, auto_progressing: false },
           thread_reply_counts: replyCountsByConv.get(convId) ?? [],
         }),
@@ -675,6 +683,18 @@ async function installConversationMockApi(
   return {
     postedMessages,
     syncRequests,
+    setTurnFilter() {
+      filterByTurn = true;
+    },
+    setThread(id, root, archived = false) {
+      conversationDetails.set(id, {
+        ...conversationDetails.get("thread-main-1"),
+        id,
+        root_message_id: root,
+        title: `会話 ${id}`,
+        is_archived: archived ? 1 : 0,
+      });
+    },
     setMessages(conversationId, messages) {
       messagesByConv.set(conversationId, [...messages]);
     },
@@ -726,6 +746,162 @@ const VIEWPORTS = [
 for (const vp of VIEWPORTS) {
   test.describe(`T-23 Conversation E2E (${vp.name})`, () => {
     test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    test("M to P to M shares the ongoing read and only one notice", async ({ context, page }) => {
+      const mock = await installConversationMockApi(context);
+      mock.setMessages("conv-main", [makeMessage({ id: "m" })]);
+      mock.setJobs("conv-main", [makeJob({ job_id: "j", message_id: "m", status: "running" })]);
+      await page.goto("/");
+      const base = page.getByTestId("screen-s8-main-conversation");
+      await expect(base.getByTestId("job-cancel-j")).toBeVisible();
+      await base.getByTestId("open-mini-window-menu-conv-main").click();
+      await base.getByRole("menuitem", { name: "Alpha プロジェクト" }).click();
+      const project = page.getByTestId("window-panel-conversation:conv-proj-alpha");
+      await expect(project).toBeVisible();
+      const before = mock.syncRequests.filter((r) => r.conversationId === "conv-main").length;
+      await project.getByTestId("open-mini-window-menu-conv-proj-alpha").click();
+      await project.getByRole("menuitem", { name: "メイン会話" }).click();
+      const mini = page.getByTestId("window-panel-conversation:conv-main");
+      await expect(mini.getByTestId("job-cancel-j")).toBeAttached();
+      await mini.getByTestId("composer-input-conv-main").fill("共有下書き");
+      await expect(base.getByTestId("composer-input-conv-main")).toHaveValue("共有下書き");
+      mock.setJobs("conv-main", [makeJob({ job_id: "j", message_id: "m", status: "completed" })]);
+      await triggerOnlineSync(page);
+      await expect(page.getByText("返答が完了しました", { exact: true })).toHaveCount(1);
+      expect(mock.syncRequests.filter((r) => r.conversationId === "conv-main")).toHaveLength(
+        before + 1,
+      );
+      await page
+        .getByTestId(
+          vp.isAndroid
+            ? "window-sheet-back-conversation:conv-main"
+            : "window-close-conversation:conv-main",
+        )
+        .click();
+      await expect(mini).toHaveCount(0);
+      await expect(base.getByTestId("composer-input-conv-main")).toHaveValue("共有下書き");
+    });
+
+    test("late ACK without online or an expanded thread wakes the accepted row", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mock.setPostRule(() => ({ kind: "hold", gate }));
+      await page.goto("/");
+      await page.getByTestId("composer-recipient-conv-main").selectOption("mem-bob");
+      await page.getByTestId("composer-input-conv-main").fill("遅延受付");
+      await page.getByTestId("composer-submit-conv-main").click();
+      await expect.poll(() => mock.postedMessages.length).toBe(1);
+      const id = mock.postedMessages[0]?.message_id;
+      await expect(page.getByTestId(`message-row-local-${id}`)).toBeAttached();
+      const before = mock.syncRequests.length;
+      release();
+      await expect(page.getByTestId(`message-row-${id}`)).toContainText("遅延受付");
+      expect(mock.syncRequests.length).toBeGreaterThan(before);
+      expect(mock.postedMessages).toHaveLength(1);
+    });
+
+    test("one, two and restored inline sessions settle, including typing and scrolling", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      const ids = ["thread-main-1", "late"];
+      const roots = ["msg-main-root", "second"];
+      mock.setThread("late", "second", true);
+      mock.setMessages(
+        "conv-main",
+        roots.map((id, i) => makeMessage({ id, server_seq: i + 1, turn_seq: i + 1 })),
+      );
+      const counts = ids.map((id, i) => ({
+        conversation_id: id,
+        root_message_id: roots[i] ?? "",
+        reply_count: 1,
+      }));
+      mock.setThreadReplyCounts("conv-main", counts);
+      for (const id of ids)
+        mock.setMessages(id, [makeMessage({ id: `body-${id}`, conversation_id: id })]);
+      mock.setJobs("late", [
+        makeJob({ job_id: "stop-me", message_id: "body-late", status: "running" }),
+      ]);
+      const settle = async () => {
+        await page.waitForTimeout(350);
+        const n = mock.syncRequests.length;
+        await page.getByTestId("composer-input-conv-main").fill(`入力${n}`);
+        await page.getByTestId("message-list-conv-main").evaluate((el) => {
+          el.scrollTop = 0;
+        });
+        await page.waitForTimeout(450);
+        expect(mock.syncRequests).toHaveLength(n);
+      };
+      await page.goto("/");
+      for (const [i, root] of roots.entries()) {
+        await page.getByTestId(`thread-toggle-${root}`).click();
+        await expect(page.getByTestId(`message-row-body-${ids[i]}`)).toBeAttached();
+        await settle();
+      }
+      await expect(page.getByTestId("conversation-readonly-late")).toBeAttached();
+      await expect(page.getByTestId("composer-submit-late")).toHaveCount(0);
+      await expect(page.getByTestId("job-cancel-stop-me")).toBeEnabled();
+      await page.reload();
+      await expect(page.getByTestId("message-row-body-late")).toBeAttached();
+      await expect(page.getByTestId("message-row-body-thread-main-1")).toBeAttached();
+      await settle();
+      const child = "thread-main-1";
+      await page.getByTestId(`composer-recipient-${child}`).selectOption("mem-alice");
+      await page.getByTestId(`composer-input-${child}`).fill("返信追加");
+      mock.setThreadReplyCounts(
+        "conv-main",
+        counts.map((row) => (row.conversation_id === child ? { ...row, reply_count: 2 } : row)),
+      );
+      await page.getByTestId(`composer-submit-${child}`).click();
+      await expect(page.getByTestId("thread-toggle-msg-main-root")).toContainText("返信 2件");
+      await settle();
+    });
+
+    test("old-turn landing asks for the target snapshot, survives restore and finds later children", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      mock.setTurnFilter();
+      const rows = Array.from({ length: 80 }, (_, i) =>
+        makeMessage({ id: `long-${i}`, server_seq: i + 1, turn_seq: i + 1 }),
+      );
+      mock.setMessages("conv-main", rows);
+      mock.setJobs("conv-main", [
+        makeJob({ job_id: "past", message_id: "long-0", status: "completed", turn_seq: 1 }),
+      ]);
+      mock.setThread("thread-main-1", "long-1");
+      mock.setThread("last", "long-2");
+      mock.setMessages(
+        "last",
+        rows.map((m) => ({ ...m, id: `child-${m.id}`, conversation_id: "last" })),
+      );
+      mock.setJobs("last", [
+        makeJob({ job_id: "child-past", message_id: "child-long-0", turn_seq: 1 }),
+      ]);
+      for (const id of ["long-0", "child-long-0"]) {
+        await page.goto(`/?message=${id}`);
+        const target = page.getByTestId(`job-status-bar-${id}`);
+        await expect(target).toBeFocused();
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+            ),
+        );
+        await expect(target).toBeInViewport();
+        await expect(target).toBeFocused();
+      }
+      await expect(page.getByTestId("inline-thread-thread-main-1")).toHaveCount(0);
+      await expect(page.getByTestId("inline-thread-last")).toBeAttached();
+    });
 
     test("F-02: reload/navigation resubscription, thread restore, outbox merge & 409 separate, past-log scroll & jump-to-latest, partial cancelled & notice", async ({
       context,
@@ -961,7 +1137,7 @@ for (const vp of VIEWPORTS) {
           content_md: "全プロジェクトの進捗を横断確認してください",
           structured_actions_json: JSON.stringify({
             cross_reference_project_id: "proj-beta",
-            recipients: [{ member_id: "mem-alice" }],
+            recipients: [{ member_id: "mem-bob" }],
           }),
         }),
       ]);
@@ -997,11 +1173,15 @@ for (const vp of VIEWPORTS) {
             (p) =>
               p.conversationId === "conv-main" &&
               p.cross_reference_project_id === "proj-alpha" &&
+              p.recipients.length === 1 &&
+              p.recipients[0]?.member_id === "mem-bob" &&
               p.content_md === "全プロジェクトの進捗を横断確認してください",
           ),
         )
         .toBeDefined();
 
+      expect(mock.postedMessages).toHaveLength(1);
+      await expect(statusBar).toContainText("横断参照パックの内訳は取得できません");
       // S9 への移動導線（「対象プロジェクトを開く」）
       await actionsBox.getByRole("link", { name: "対象プロジェクトを開く" }).click();
       await expect(page).toHaveURL(/\/projects\/proj-alpha$/);
@@ -1372,6 +1552,20 @@ for (const vp of VIEWPORTS) {
       const expandedThread = page.getByTestId("inline-thread-thread-alpha-1");
       await expect(expandedThread).toBeVisible();
       await expect(expandedThread.getByTestId("message-row-reply-fresh")).toHaveClass(/ring-2/);
+
+      const fresh = expandedThread.getByTestId("message-row-reply-fresh");
+      await expect(fresh).toBeFocused();
+      await page.getByTestId("project-tab-replies").click();
+      await page.getByTestId("open-thread-reply-reply-fresh").click();
+      await expect(fresh).toBeFocused();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+      await expect(fresh).toBeInViewport();
+      await expect(fresh).toBeFocused();
 
       // 会話小窓：メイン会話を小窓で開き、並行やり取りして閉じる
       await page.getByTestId("open-mini-window-menu-conv-proj-alpha").click();

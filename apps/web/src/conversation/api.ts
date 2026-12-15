@@ -444,6 +444,7 @@ function parseMember(raw: unknown): ConversationMember | null {
   if (!id || name === null) return null;
   const roleTitle = typeof raw.role_title === "string" ? raw.role_title : "";
   const iconPresetId = typeof raw.icon_preset_id === "string" ? raw.icon_preset_id : null;
+  if (typeof raw.is_archived !== "boolean" && asFlag(raw.is_archived) === null) return null;
   const isArchived = raw.is_archived === 1 || raw.is_archived === true;
   return {
     id,
