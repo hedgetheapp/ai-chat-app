@@ -71,6 +71,10 @@ const VALID_JOB_STATUSES: ReadonlySet<string> = new Set([
   "completed",
   "cancelled",
 ]);
+function asJobStatus(value: unknown): JobStatus | null {
+  return typeof value === "string" && VALID_JOB_STATUSES.has(value) ? (value as JobStatus) : null;
+}
+
 const VALID_BATON_SOURCES: ReadonlySet<string> = new Set([
   "user_instruction",
   "user_approval",
@@ -208,10 +212,7 @@ function parseSyncJobSnapshot(raw: unknown): SyncJobSnapshot | null {
   const jobId = asNonEmptyString(raw.job_id);
   const messageId = asNonEmptyString(raw.message_id);
   const turnSeq = asSafeNonNegativeInt(raw.turn_seq);
-  const status =
-    typeof raw.status === "string" && VALID_JOB_STATUSES.has(raw.status)
-      ? (raw.status as JobStatus)
-      : null;
+  const status = asJobStatus(raw.status);
   const cancelRequested = typeof raw.cancel_requested === "boolean" ? raw.cancel_requested : null;
   const batonSourceType =
     typeof raw.baton_source_type === "string" && VALID_BATON_SOURCES.has(raw.baton_source_type)
@@ -736,23 +737,42 @@ export async function fetchProjectMembers(
   return assignments;
 }
 
+export interface CancelJobReceipt {
+  readonly status: JobStatus;
+  readonly cancel_requested?: boolean;
+}
+
+/** Only an explicit structured client rejection is treated as definitive.
+ * 409 (including operation-ID conflicts), throttling and ambiguous failures require a read.
+ */
+export function isExplicitJobRefusal(error: unknown): error is ConversationApiError {
+  return (
+    error instanceof ConversationApiError &&
+    !!error.code &&
+    [400, 401, 403, 404, 405, 422].includes(error.status)
+  );
+}
+
 export async function cancelJobApi(
   jobId: string,
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
-): Promise<{ readonly status: string; readonly cancel_requested?: boolean }> {
+): Promise<CancelJobReceipt> {
   const raw = await fetchJson(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
     { method: "POST", signal },
     fetchFn,
   );
-  if (!isRecord(raw) || typeof raw.status !== "string") {
-    throw new ConversationApiError("Invalid cancel response", 500, "invalid_response");
+  if (isRecord(raw)) {
+    const status = asJobStatus(raw.status);
+    if (
+      status &&
+      (raw.cancel_requested === undefined || typeof raw.cancel_requested === "boolean")
+    ) {
+      return { status, cancel_requested: raw.cancel_requested };
+    }
   }
-  return {
-    status: raw.status,
-    cancel_requested: typeof raw.cancel_requested === "boolean" ? raw.cancel_requested : undefined,
-  };
+  throw new ConversationApiError("Invalid cancel response", 500, "invalid_response");
 }
 
 export async function approveJobApi(

@@ -195,7 +195,11 @@ async function openMiniWindowFrom(
   await menuBtn.click();
   const menu = page.getByTestId("mini-window-menu").last();
   await expect(menu).toBeVisible();
-  await menu.getByRole("menuitem", { name: targetLabel }).click();
+  const item = menu.getByRole("menuitem", { name: targetLabel });
+  // 重要11でメニューがレイアウト内（全幅行）になったため、行の中央はドラッグ済み
+  // フローティングウィンドウに覆われ得る。旧オーバーレイと同じ右端側をクリックする。
+  const itemBox = await item.boundingBox();
+  await item.click({ position: { x: (itemBox?.width ?? 48) - 24, y: 12 } });
 }
 
 async function getBoundingBoxOrThrow(locator: Locator) {

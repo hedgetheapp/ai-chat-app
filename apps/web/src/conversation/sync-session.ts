@@ -8,7 +8,7 @@ import {
 } from "react";
 import { useOutboxEngine } from "../frame";
 import type { ConfirmedMessage, ConversationDisplayState, OutboxEngine } from "../lib/outbox";
-import { ConversationApiError, syncConversationApi } from "./api";
+import { type CancelJobReceipt, ConversationApiError, syncConversationApi } from "./api";
 import { getJobStatusPresentation } from "./labels";
 import { conversationSessionStore } from "./store";
 import type {
@@ -38,7 +38,8 @@ export interface ConversationSyncSessionState {
   readonly hasCaughtUpToBoundary: boolean;
   readonly completedNotices: readonly CompletedJobNotice[];
   readonly pendingBodies: boolean;
-  readonly pendingOperations: ReadonlyMap<string, string>;
+  readonly pendingOperations: ReadonlyMap<string, JobOperationFeedback>;
+  readonly jobRefusals: ReadonlyMap<string, string>;
   readonly dismissCompletedNotice: (jobId: string) => void;
   readonly syncNow: (options?: SyncOptions) => Promise<boolean>;
 }
@@ -54,12 +55,31 @@ type Batch = {
   turns: Set<number>;
   waiters: Array<(ok: boolean) => void>;
 };
+export type JobOperationOutcome =
+  | { readonly kind: "accepted"; readonly cancellation?: CancelJobReceipt }
+  | { readonly kind: "refused"; readonly reason: string }
+  | { readonly kind: "unknown" };
+
+export type JobOperationFeedback = {
+  readonly outcome: JobOperationOutcome | null;
+  readonly syncFailed: boolean;
+};
+
 type Operation = {
   before: SyncJobSnapshot;
   readAfter: number;
-  message: string;
+  feedback: JobOperationFeedback;
   cancel: boolean;
 };
+
+function operationReflected(op: Operation, job: SyncJobSnapshot) {
+  if (job.message_id !== op.before.message_id || job.turn_seq !== op.before.turn_seq) return false;
+  // 同じ秒の状態変更はあり得る。一方、同一状態・時刻だけでは結果喪失の証拠にならない。
+  if (!(Date.parse(job.updated_at) >= Date.parse(op.before.updated_at))) return false;
+  if (op.feedback.outcome?.kind === "refused") return true;
+  if (op.cancel) return job.cancel_requested || getJobStatusPresentation(job.status).isTerminal;
+  return job.status !== op.before.status;
+}
 
 const EMPTY: Snapshot = {
   displayState: { conversation_id: "", cursor_seq: 0, rows: [], last_sync_error: null },
@@ -75,6 +95,7 @@ const EMPTY: Snapshot = {
   completedNotices: [],
   pendingBodies: false,
   pendingOperations: new Map(),
+  jobRefusals: new Map(),
 };
 
 const sessions = new WeakMap<OutboxEngine, Map<string, Session>>();
@@ -200,23 +221,43 @@ class Session {
     this.update({ completedNotices: this.state.completedNotices.filter((n) => n.jobId !== jobId) });
   };
 
-  private publishOperations() {
-    this.update({
-      pendingOperations: new Map([...this.operations].map(([id, op]) => [id, op.message] as const)),
-    });
+  private operationFeedback() {
+    return new Map([...this.operations].map(([id, op]) => [id, op.feedback] as const));
   }
 
   // POST の前から占有し、応答（または通信断）の後で開始した GET だけを証拠にする。
   beginOperation(before: SyncJobSnapshot, cancel: boolean) {
     if (this.operations.has(before.job_id)) return null;
-    const op: Operation = { before, readAfter: Infinity, message: "操作中…", cancel };
+    const latest = this.state.jobSnapshots.find((job) => job.job_id === before.job_id);
+    if (this.state.hasLoadedOnce && latest !== before) return null;
+    const refusals = new Map(this.state.jobRefusals);
+    refusals.delete(before.job_id);
+    const op: Operation = {
+      before,
+      readAfter: Infinity,
+      feedback: { outcome: null, syncFailed: false },
+      cancel,
+    };
     this.operations.set(before.job_id, op);
-    this.publishOperations();
-    return (message: string) => {
-      if (this.operations.get(before.job_id) !== op) return;
-      op.message = message;
-      op.readAfter = this.sequence;
-      this.publishOperations();
+    this.update({ jobRefusals: refusals, pendingOperations: this.operationFeedback() });
+    return {
+      finish: (outcome: JobOperationOutcome) => {
+        if (this.operations.get(before.job_id) !== op) return;
+        op.feedback = { outcome, syncFailed: false };
+        op.readAfter = this.sequence;
+        this.update({
+          jobRefusals:
+            outcome.kind === "refused"
+              ? new Map(this.state.jobRefusals).set(before.job_id, outcome.reason)
+              : this.state.jobRefusals,
+          pendingOperations: this.operationFeedback(),
+        });
+      },
+      syncFailed: () => {
+        if (this.operations.get(before.job_id) !== op) return;
+        op.feedback = { ...op.feedback, syncFailed: true };
+        this.update({ pendingOperations: this.operationFeedback() });
+      },
     };
   }
 
@@ -508,17 +549,12 @@ class Session {
     const notices = reset ? [] : [...this.state.completedNotices];
     if (reset) this.observed.clear();
     for (const job of res.job_snapshot) {
-      snapshots.set(job.job_id, job);
       const op = this.operations.get(job.job_id);
-      if (
-        op &&
-        readNumber > op.readAfter &&
-        job.message_id === op.before.message_id &&
-        Date.parse(job.updated_at) >= Date.parse(op.before.updated_at) &&
-        (op.cancel
-          ? job.cancel_requested || getJobStatusPresentation(job.status).isTerminal
-          : job.status !== op.before.status)
-      ) {
+      if (op && (job.message_id !== op.before.message_id || job.turn_seq !== op.before.turn_seq)) {
+        continue;
+      }
+      snapshots.set(job.job_id, job);
+      if (op && readNumber > op.readAfter && operationReflected(op, job)) {
         this.operations.delete(job.job_id);
       }
       if (WORKING_STATUSES.has(job.status)) this.observed.add(job.job_id);
@@ -536,6 +572,10 @@ class Session {
           detectedAt: now,
         });
       }
+    }
+    // 対象ターンが今回の応答に無くても、以前の表示と照会手段を保持する。
+    for (const [id, op] of this.operations) {
+      if (!snapshots.has(id)) snapshots.set(id, op.before);
     }
     const counts: Record<string, ThreadReplyCountEntry> = reset
       ? {}
@@ -573,7 +613,7 @@ class Session {
       lastFetchedAtMs: now,
       hasCaughtUpToBoundary: true,
       completedNotices: notices,
-      pendingOperations: new Map([...this.operations].map(([id, op]) => [id, op.message] as const)),
+      pendingOperations: this.operationFeedback(),
     });
   }
 }

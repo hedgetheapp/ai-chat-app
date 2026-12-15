@@ -10,6 +10,8 @@ import { fetchConversationDetail } from "./api";
 import { ConversationComposer } from "./composer";
 import { matchesThread } from "./landing";
 import { MessageRow } from "./message-row";
+import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
+import { conversationSessionStore } from "./store";
 import { useConversationSyncSession } from "./sync-session";
 import { SyncTools, useNoticeJump } from "./sync-tools";
 import type { ConversationDetail, ConversationMember, SyncJobSnapshot } from "./types";
@@ -29,6 +31,9 @@ export interface InlineThreadProps {
   readonly verifiedParent?: boolean;
   readonly onClose: () => void;
   readonly onReplyCountSync?: () => void;
+  readonly onKnownJobs?: (threadId: string, jobs: readonly SyncJobSnapshot[] | null) => void;
+  readonly composerRequest?: object | null;
+  readonly onComposerRequestHandled?: (request: object) => void;
 }
 
 /**
@@ -51,6 +56,9 @@ export function InlineThread({
   verifiedParent = false,
   onClose,
   onReplyCountSync,
+  onKnownJobs,
+  composerRequest,
+  onComposerRequestHandled,
 }: InlineThreadProps) {
   const [retry, setRetry] = useState(0);
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
@@ -84,12 +92,53 @@ export function InlineThread({
     detail?.project_status === "archived";
   const isArchived = !detail || threadIsArchived || parentIsArchived;
   const listRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
   const resolved = verifiedParent || !!detail;
   const session = useConversationSyncSession(resolved ? threadConversationId : null, {
     visible,
     list: listRef,
   });
   const jump = useNoticeJump(session, listRef);
+
+  useLayoutEffect(() => {
+    if (!detail || !session.hasLoadedOnce || !onKnownJobs) return;
+    onKnownJobs(threadConversationId, session.jobSnapshots);
+  }, [detail, onKnownJobs, session.hasLoadedOnce, session.jobSnapshots, threadConversationId]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 詳細の切替時にも cleanup で既知ジョブを解除する必要があるため、依存に意図的に含める
+  useLayoutEffect(
+    () => () => onKnownJobs?.(threadConversationId, null),
+    [detail, onKnownJobs, threadConversationId],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 行・同期状態の変化でも位置復元を再実行する起動条件として依存に意図的に含める
+  useLayoutEffect(() => {
+    const viewport = listRef.current;
+    const content = contentRef.current;
+    if (!visible || !viewport || !content) return;
+    const restore = () => {
+      const saved = conversationSessionStore.getThreadPosition(threadConversationId);
+      if (saved) restoreScrollPosition(viewport, saved);
+    };
+    restore();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(restore);
+    observer.observe(viewport);
+    observer.observe(content);
+    for (const row of content.querySelectorAll("[data-row-kind]")) observer.observe(row);
+    return () => observer.disconnect();
+  }, [session.displayState.rows, session.syncError, threadConversationId, visible]);
+
+  useLayoutEffect(() => {
+    if (!composerRequest || !visible || (!detail && !failed)) return;
+    const section = sectionRef.current;
+    if (!section) return;
+    const input = section.querySelector<HTMLTextAreaElement>("form textarea");
+    const target = input ?? section;
+    target.scrollIntoView({ block: "nearest" });
+    target.focus({ preventScroll: true });
+    if (document.activeElement === target) onComposerRequestHandled?.(composerRequest);
+  }, [composerRequest, detail, failed, onComposerRequestHandled, visible]);
   const count = session.displayState.rows.filter((r) => r.kind === "confirmed").length;
   const previous = useRef<number | null>(null);
   const notify = useRef(onReplyCountSync);
@@ -127,6 +176,9 @@ export function InlineThread({
 
   return (
     <section
+      ref={sectionRef}
+      tabIndex={-1}
+      data-thread-scroll-anchor={rootId}
       aria-label={`スレッド：${title || "スレッド"}`}
       data-testid={`inline-thread-${threadConversationId}`}
       className="mt-3 rounded-[var(--radius-md)] border border-border-strong bg-background"
@@ -177,7 +229,10 @@ export function InlineThread({
       </div>
 
       {/* 完了通知領域（判断4） */}
-      <div aria-live="polite" className="px-3 pt-2 empty:hidden">
+      <div
+        aria-live="polite"
+        className="max-h-24 overflow-y-auto overscroll-contain px-3 pt-2 empty:hidden"
+      >
         {session.completedNotices.map((notice) => (
           <div
             key={notice.jobId}
@@ -201,22 +256,20 @@ export function InlineThread({
       </div>
 
       <SyncTools session={session} />
-      {/* 異常状態表示 */}
-      {session.syncError && !session.hasLoadedOnce ? (
-        <div className="p-3">
-          <FetchErrorView
-            variant="initial"
-            target="スレッド"
-            detail={session.syncError}
-            retrying={session.isSyncing}
-            onRetry={() => void session.syncNow()}
-          />
-        </div>
-      ) : (
-        <div ref={listRef} className="space-y-3 p-3">
-          {session.syncError && session.hasLoadedOnce ? (
+      <div
+        ref={listRef}
+        data-sync-viewport=""
+        data-testid={`thread-message-list-${threadConversationId}`}
+        className="max-h-[min(20rem,45dvh)] overflow-y-auto [overflow-anchor:none]"
+        onScroll={(event) => {
+          const position = captureScrollPosition(event.currentTarget);
+          if (position) conversationSessionStore.setThreadPosition(threadConversationId, position);
+        }}
+      >
+        <div ref={contentRef} className="space-y-3 p-3">
+          {session.syncError ? (
             <FetchErrorView
-              variant="update"
+              variant={session.hasLoadedOnce ? "update" : "initial"}
               target="スレッド"
               lastFetchedAt={session.lastFetchedAt}
               detail={session.syncError}
@@ -224,8 +277,7 @@ export function InlineThread({
               onRetry={() => void session.syncNow()}
             />
           ) : null}
-
-          {session.displayState.rows.length === 0 ? (
+          {!session.syncError && session.displayState.rows.length === 0 ? (
             <p className="py-2 text-xs text-muted-foreground">
               {session.hasLoadedOnce ? "返信はまだありません。" : "読み込み中…"}
             </p>
@@ -254,7 +306,7 @@ export function InlineThread({
             </div>
           )}
         </div>
-      )}
+      </div>
 
       {/* スレッド用コンポーザ */}
       <ConversationComposer

@@ -35,10 +35,13 @@ import { outboxMessageLink } from "../outbox/outbox-message-link";
 import { createAppRouter } from "../router";
 import { WindowHost, WindowsProvider } from "../windows";
 import { ConversationComposer } from "./composer";
+import { ConversationView } from "./conversation-view";
+import { InlineThread } from "./inline-thread";
 import { JobStatusBar } from "./job-status-bar";
 import { MessageRow } from "./message-row";
 import { MainConversationScreen } from "./screens";
 import { conversationSessionStore } from "./store";
+import { useConversationSyncSession } from "./sync-session";
 import { ThreadRepliesView } from "./thread-replies-view";
 import type {
   ConversationDetail,
@@ -784,8 +787,11 @@ describe("Conversation screen & component tests (T-23)", () => {
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
         const url =
           typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (url.includes("/api/v1/jobs/job-wait/approve")) {
+        if (url.includes("/api/v1/jobs/job-wait/reject")) {
           return Promise.reject(new TypeError("network failed"));
+        }
+        if (url.includes("/api/v1/jobs/job-no-start/cancel")) {
+          return jsonResponse({ status: "queued", cancel_requested: true });
         }
         if (url.includes("/api/v1/jobs/job-run/cancel")) {
           return jsonResponse({ status: "running", cancel_requested: true });
@@ -900,15 +906,18 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
       expect(screen.getByTestId("job-elapsed-job-run")).toHaveTextContent("35秒");
 
-      // 承認操作が通信失敗（結果不明）→ 完了扱いにせず alert で再同期確認を促し、onSyncNow を呼ぶ
+      // 書込対象が存在しないため承認の API は呼ばない。却下で通信喪失を再現。
+      expect(screen.getByTestId("job-approve-job-wait")).toBeDisabled();
+      fireEvent.click(screen.getByTestId("job-approve-job-wait"));
+      expect(globalThis.fetch).not.toHaveBeenCalled();
       await act(async () => {
-        fireEvent.click(screen.getByTestId("job-approve-job-wait"));
+        fireEvent.click(screen.getByTestId("job-reject-job-wait"));
         await Promise.resolve();
         await Promise.resolve();
       });
 
       expect(screen.getByTestId("job-status-item-job-wait")).toHaveTextContent(
-        "承認結果を確認できませんでした（最新の状態を再同期して確認してください）",
+        "操作後の状態は結果不明です。再同期して確認してください",
       );
       expect(onSyncNow).toHaveBeenCalled();
       expect(screen.getByTestId("job-reject-job-wait")).toBeDisabled();
@@ -916,7 +925,184 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(screen.getByTestId("job-cancel-job-run")).toBeEnabled();
       fireEvent.click(screen.getByText("操作結果を再照会"));
       expect(onSyncNow).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("job-cancel-job-no-start"));
+      });
+      const stopped = screen.getByTestId("job-status-item-job-no-start");
+      expect(stopped).toHaveTextContent("停止要求済み（待機中）");
+      expect(stopped).toHaveTextContent("操作は受理されました");
+      expect(within(stopped).queryByRole("button", { name: "停止" })).not.toBeInTheDocument();
+      expect(within(stopped).getByRole("button", { name: "操作結果を再照会" })).toBeEnabled();
     });
+  });
+
+  it.each(["lost", "failed-sync", "refused"] as const)(
+    "keeps the target locked and only reads to resolve %s",
+    async (mode) => {
+      const engine = createTestEngine(`operation-${mode}`);
+      const before = makeJob({ job_id: "target", status: "waiting_approval" });
+      const other = makeJob({ job_id: "other", status: "waiting_approval" });
+      let phase: "before" | "broken" | "same" | "after" = "before";
+      const operationIds: string[] = [];
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/jobs/target/reject")) {
+          const parsed = JSON.parse(String(init?.body));
+          operationIds.push(parsed.operation_id);
+          phase = mode === "failed-sync" ? "broken" : "same";
+          if (mode === "lost") throw new TypeError("response lost");
+          if (mode === "refused") {
+            return jsonResponse(
+              { error: "not_permitted", message: "却下は許可されていません" },
+              403,
+            );
+          }
+          return jsonResponse({});
+        }
+        if (url.includes("/sync")) {
+          if (phase === "broken") return jsonResponse({ error: "unavailable" }, 503);
+          return jsonResponse(
+            makeSyncResponse({
+              job_snapshot: [
+                phase === "after" ? { ...before, status: "cancelled" } : before,
+                other,
+              ],
+            }),
+          );
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      });
+      const origin = makeMessage({
+        structured_actions_json: JSON.stringify({ cross_reference_project_id: "proj-alpha" }),
+      });
+      // biome-ignore lint/correctness/noComponentHookFactories: テスト固有の状態（origin・モック）を閉じ込めるため、ハーネスをテスト内に意図的に定義する
+      function ActionHarness() {
+        const state = useConversationSyncSession(origin.conversation_id);
+        return (
+          <JobStatusBar
+            originMessage={origin}
+            jobs={state.jobSnapshots}
+            confirmedRows={[]}
+            membersById={new Map()}
+            projects={PROJECTS}
+            isMainConversation
+            isArchived={false}
+            hasZeroEnabledProviders={false}
+            hasCaughtUpToBoundary={state.hasCaughtUpToBoundary}
+            hasSyncError={state.syncError !== null}
+            frozenNowMs={state.lastFetchedAtMs}
+            onSyncNow={state.syncNow}
+          />
+        );
+      }
+      renderInProviders(<ActionHarness />, engine);
+      const target = await screen.findByTestId("job-status-item-target");
+      expect(target).toHaveTextContent("ジョブ：target");
+      expect(screen.getByTestId("job-status-item-other")).toHaveTextContent("ジョブ：other");
+      fireEvent.click(within(target).getByRole("button", { name: "承認" }));
+      expect(fetch.mock.calls.every(([url]) => !String(url).endsWith("/approve"))).toBe(true);
+      fireEvent.click(within(target).getByRole("button", { name: "却下" }));
+
+      if (mode === "refused") {
+        await waitFor(() => {
+          expect(target).toHaveTextContent("操作は拒否されました");
+          expect(within(target).getByRole("button", { name: "却下" })).toBeEnabled();
+          expect(target).not.toHaveTextContent("再同期して確認");
+        });
+      } else {
+        await waitFor(() => expect(target).toHaveTextContent("結果不明です"));
+        if (mode === "failed-sync") {
+          await waitFor(() => expect(target).toHaveTextContent("同期に失敗しました"));
+          expect(target).toHaveTextContent("操作は受理されました");
+        }
+        const reject = within(target).getByRole("button", { name: "却下" });
+        expect(reject).toBeDisabled();
+        expect(screen.getByTestId("job-reject-other")).toBeEnabled();
+        fireEvent.click(reject);
+        phase = "same";
+        await act(async () => {
+          fireEvent.click(within(target).getByRole("button", { name: "操作結果を再照会" }));
+        });
+        expect(reject).toBeDisabled();
+        expect(target).toHaveTextContent("結果不明です");
+        phase = "after";
+        fireEvent.click(within(target).getByRole("button", { name: "操作結果を再照会" }));
+        await waitFor(() => expect(target).not.toHaveTextContent("再同期して確認"));
+        expect(within(target).queryByRole("button", { name: "却下" })).not.toBeInTheDocument();
+      }
+      expect(operationIds).toHaveLength(1);
+      expect(operationIds[0]).toMatch(/^[0-9a-f-]{36}$/i);
+    },
+  );
+
+  it("keeps both local rows visible on a failed first sync", async () => {
+    const engine = createTestEngine("first-error-with-local-rows");
+    vi.spyOn(engine, "getConversationDisplay").mockImplementation((id) => ({
+      conversation_id: id,
+      cursor_seq: 0,
+      last_sync_error: null,
+      rows: [
+        {
+          kind: "local",
+          message_id: `pending-${id}`,
+          enqueue_seq: 1,
+          entry: makeLocalEntry({ conversation_id: id, message_id: `pending-${id}` }),
+          is_conflict_separate: false,
+          syncing_after_remote_delete: false,
+        },
+      ],
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/sync")) return jsonResponse({ error: "fetch_failed" }, 503);
+      if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+      if (url.endsWith("/thread-1"))
+        return jsonResponse(
+          makeConversationDetail({
+            id: "thread-1",
+            scope_type: "thread",
+            parent_conversation_id: "conv-main",
+            root_message_id: "msg-1",
+          }),
+        );
+      return jsonResponse({}, 404);
+    });
+    renderInProviders(
+      <>
+        <ConversationView
+          conversationId="conv-main"
+          displayTitle="M"
+          isMainConversation
+          projectId={null}
+          isArchived={false}
+          isInWindow
+        />
+        <InlineThread
+          threadConversationId="thread-1"
+          title="T"
+          threadIsArchived={false}
+          parentIsArchived={false}
+          isMainConversation
+          rootMessage={makeMessage()}
+          membersById={new Map()}
+          candidateMembers={MEMBERS}
+          projects={[]}
+          hasZeroEnabledProviders={false}
+          verifiedParent
+          onClose={() => {}}
+        />
+      </>,
+      engine,
+    );
+    const parent = screen.getByTestId("message-list-conv-main");
+    const child = screen.getByTestId("thread-message-list-thread-1");
+    await waitFor(() => {
+      expect(parent).toHaveTextContent("fetch_failed");
+      expect(child).toHaveTextContent("fetch_failed");
+    });
+    expect(within(parent).getByTestId("message-row-local-pending-conv-main")).toBeVisible();
+    expect(within(child).getByTestId("message-row-local-pending-thread-1")).toBeVisible();
   });
 
   describe("ConversationView integration (末尾追従／新着・スレッド展開・着地・小窓・未所属ノート)", () => {
@@ -1290,7 +1476,10 @@ describe("Conversation screen & component tests (T-23)", () => {
         expect(screen.getByTestId("conversation-view-conv-proj-alpha")).toBeInTheDocument();
       });
 
-      const workspaceEl = screen.getByTestId("screen-s9-project-workspace");
+      const workspaceEl = screen.getByTestId("a1-pane-area");
+      vi.spyOn(screen.getByTestId("s9-conversation-pane"), "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 500, 700),
+      );
       vi.spyOn(workspaceEl, "getBoundingClientRect").mockReturnValue({
         left: 0,
         top: 0,
@@ -1315,7 +1504,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       // 手動「左右ペイン」を選択し、ペイン境界ドラッグの下限・上限・ダブルクリック復帰を検証
       fireEvent.click(screen.getByTestId("layout-mode-panes"));
       const divider = screen.getByTestId("a1-pane-divider");
-      fireEvent.pointerDown(divider, { clientX: 500 });
+      fireEvent.pointerDown(divider, { clientX: 500, button: 0 });
       // 下限未満（200px）へドラッグ → 会話下限 340px でクランプ
       fireEvent(window, new PointerEvent("pointermove", { clientX: 200 }));
       expect(conversationSessionStore.getWorkspaceState("proj-alpha").conversationPaneWidthPx).toBe(
@@ -1362,6 +1551,14 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
       expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
       expect(screen.getByTestId("layout-mode-panes")).toBeDisabled();
+
+      // タブ選択ではなく、その後のペイン操作が退避先を決める。
+      act(() => observer?.triggerWidth(1100));
+      fireEvent.click(screen.getByTestId("project-tab-conversation"));
+      fireEvent.pointerDown(screen.getByTestId("s9-board-pane"));
+      act(() => observer?.triggerWidth(928));
+      expect(screen.getByTestId("s9-conversation-pane")).toHaveClass("hidden");
+      expect(screen.getByTestId("s9-board-pane")).toBeVisible();
 
       // 幅が 929px 以上に戻ると左右ペインへ自動復帰
       act(() => {

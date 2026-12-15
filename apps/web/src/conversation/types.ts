@@ -145,7 +145,7 @@ export type ProjectViewTab = "conversation" | "board" | "replies" | "documents" 
 export interface ProjectWorkspaceState {
   readonly layoutMode: ProjectLayoutMode;
   readonly activeTab: ProjectViewTab;
-  readonly lastSinglePaneTab: "conversation" | "board";
+  readonly lastOperatedPane: "conversation" | "board";
   readonly conversationPaneWidthPx: number | null;
   readonly boardScrollLeft: number;
   readonly boardScrollTop: number;

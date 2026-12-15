@@ -1,3 +1,4 @@
+import type { ScrollPosition } from "./scroll-position";
 import type {
   ComposerDraftState,
   ConversationViewState,
@@ -27,7 +28,7 @@ const DEFAULT_VIEW_STATE: ConversationViewState = {
 const DEFAULT_PROJECT_WORKSPACE_STATE: ProjectWorkspaceState = {
   layoutMode: "auto",
   activeTab: "conversation",
-  lastSinglePaneTab: "conversation",
+  lastOperatedPane: "conversation",
   conversationPaneWidthPx: null,
   boardScrollLeft: 0,
   boardScrollTop: 0,
@@ -35,11 +36,13 @@ const DEFAULT_PROJECT_WORKSPACE_STATE: ProjectWorkspaceState = {
 
 /**
  * 画面セッション内（メモリ上）の会話表示状態・プロジェクト作業領域状態ストア（判断7・8）。
- * - リロード後に復元するのは展開中スレッドの ID 組と開いている会話 ID のみ（本文等の内容は保存しない）。
+ * - リロード時にこのストアが読むのは展開中スレッドの ID 組のみ。
+ * - 最終会話 ID は記録のみ。URL からの復元とは独立し、別入口の遷移先には使わない。
  * - コンポーザ未送信入力・手動レイアウト選好・ペイン配分はセッション内メモリのみ。
  */
 class ConversationSessionStore {
   private readonly views = new Map<string, ConversationViewState>();
+  private readonly threadPositions = new Map<string, ScrollPosition>();
   private readonly workspaces = new Map<string, ProjectWorkspaceState>();
   private readonly viewListeners = new Map<string, Set<() => void>>();
   private readonly workspaceListeners = new Map<string, Set<() => void>>();
@@ -117,6 +120,14 @@ class ConversationSessionStore {
     } catch {
       // ignore storage errors
     }
+  }
+
+  getThreadPosition(threadId: string) {
+    return this.threadPositions.get(threadId);
+  }
+
+  setThreadPosition(threadId: string, position: ScrollPosition) {
+    this.threadPositions.set(threadId, position);
   }
 
   getViewState(conversationId: string): ConversationViewState {
@@ -215,9 +226,13 @@ class ConversationSessionStore {
     this.updateWorkspaceState(projectId, (prev) => ({
       ...prev,
       activeTab,
-      lastSinglePaneTab:
-        activeTab === "conversation" || activeTab === "board" ? activeTab : prev.lastSinglePaneTab,
     }));
+  }
+
+  recordPaneInteraction(projectId: string, pane: ProjectWorkspaceState["lastOperatedPane"]): void {
+    this.updateWorkspaceState(projectId, (prev) =>
+      prev.lastOperatedPane === pane ? prev : { ...prev, lastOperatedPane: pane },
+    );
   }
 
   setConversationPaneWidth(projectId: string, widthPx: number | null): void {
@@ -280,6 +295,7 @@ class ConversationSessionStore {
   /** テスト用リセット */
   resetForTest(): void {
     this.sends.clear();
+    this.threadPositions.clear();
     this.views.clear();
     this.workspaces.clear();
   }

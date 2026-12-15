@@ -793,16 +793,21 @@ describe("useConversationSyncSession (判断2・4)", () => {
     const channel = conversationSession(engine, "conv-1");
     await act(async () => {
       const stale = result.current.syncNow();
-      const finish = channel.beginOperation(before, false);
-      if (!finish) throw new Error("操作取得失敗");
-      finish("結果不明");
+      const mountedJob = result.current.jobSnapshots[0];
+      if (!mountedJob) throw new Error("対象ジョブなし");
+      const operation = channel.beginOperation(mountedJob, false);
+      if (!operation) throw new Error("操作取得失敗");
+      operation.finish({ kind: "unknown" });
       const recheck = result.current.syncNow();
       releases();
       await stale;
       expect(channel.snapshot().pendingOperations.has(before.job_id)).toBe(true);
       await recheck;
     });
-    expect(result.current.pendingOperations.get(before.job_id)).toBe("結果不明");
+    expect(result.current.pendingOperations.get(before.job_id)?.outcome).toEqual({
+      kind: "unknown",
+    });
+    expect(result.current.jobSnapshots.find((job) => job.job_id === before.job_id)).toBeDefined();
     await act(async () => {
       await result.current.syncNow();
     });

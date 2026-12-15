@@ -6,20 +6,14 @@ import { StateBadge } from "../components/ui/state-badge";
 import { type ProjectSummary, useOutboxEngine } from "../frame";
 import type { ConfirmedMessage, ConversationDisplayRow } from "../lib/outbox";
 import { DemoJobContent, useWindows } from "../windows";
-import {
-  approveJobApi,
-  ConversationApiError,
-  cancelJobApi,
-  confirmHandoffJobApi,
-  rejectJobApi,
-} from "./api";
+import { cancelJobApi, confirmHandoffJobApi, isExplicitJobRefusal, rejectJobApi } from "./api";
 import {
   evaluateReplyBodySyncState,
   getJobStatusPresentation,
   parseCrossReferenceProjectId,
   summarizeJobsForOrigin,
 } from "./labels";
-import { conversationSession } from "./sync-session";
+import { conversationSession, type JobOperationOutcome } from "./sync-session";
 import type { ConversationMember, SyncJobSnapshot } from "./types";
 
 export interface JobStatusBarProps {
@@ -36,7 +30,7 @@ export interface JobStatusBarProps {
   /** 更新失敗で保持表示中の場合、最後に成功したスナップショット取得時刻（経過時計停止用） */
   readonly frozenNowMs: number | null;
   readonly focused?: boolean;
-  readonly onSyncNow: () => Promise<boolean>;
+  readonly onSyncNow: (options?: { readonly targetTurn?: number }) => Promise<boolean>;
   readonly onRerunWithProject?: (params: {
     readonly originId: string;
     readonly contentMd: string;
@@ -44,13 +38,6 @@ export interface JobStatusBarProps {
     readonly projectId: string;
   }) => Promise<string | null>;
   readonly onOpenThreadForOrigin?: (rootMessageId: string) => Promise<string | null>;
-}
-
-function generateOperationId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `op-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function computeFixedDurationSeconds(startedAt: string, endedAt: string): number | null {
@@ -99,7 +86,10 @@ export function JobStatusBar({
   const { open: openWindow } = useWindows();
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   const channel = conversationSession(useOutboxEngine(), originMessage.conversation_id);
-  const { pendingOperations } = useSyncExternalStore(channel.subscribe, channel.snapshot);
+  const { pendingOperations, jobRefusals } = useSyncExternalStore(
+    channel.subscribe,
+    channel.snapshot,
+  );
   const [selectedRerunProjectId, setSelectedRerunProjectId] = useState<string>("");
   const [rerunBusy, setRerunBusy] = useState(false);
   const [rerunFeedback, setRerunFeedback] = useState<string | null>(null);
@@ -124,6 +114,18 @@ export function JobStatusBar({
 
   if (jobs.length === 0) return null;
 
+  const displayedJobs = jobs.map((job) => {
+    const receipt = pendingOperations.get(job.job_id)?.outcome;
+    if (receipt?.kind !== "accepted" || !receipt.cancellation) return job;
+    // POST 受理の事実を GET の遅着で消さない。ただし新しい終端状態を戻さない。
+    if (getJobStatusPresentation(job.status).isTerminal) return job;
+    return {
+      ...job,
+      status: receipt.cancellation.status,
+      cancel_requested: receipt.cancellation.cancel_requested ?? job.cancel_requested,
+    };
+  });
+
   const partialBodyJobIds = new Set<string>();
   for (const row of confirmedRows) {
     if (
@@ -135,7 +137,7 @@ export function JobStatusBar({
     }
   }
 
-  const summary = summarizeJobsForOrigin(jobs, partialBodyJobIds);
+  const summary = summarizeJobsForOrigin(displayedJobs, partialBodyJobIds);
   if (!summary) return null;
 
   const effectiveNowMs = hasSyncError && frozenNowMs !== null ? frozenNowMs : liveNowMs;
@@ -156,24 +158,36 @@ export function JobStatusBar({
         ? "対象プロジェクトが無効です。選び直してください"
         : null;
 
-  const runJobAction = async (
-    jobId: string,
-    fn: () => Promise<unknown>,
-    uncertainMessage: string,
-    cancel = false,
-  ) => {
+  const runJobAction = async (jobId: string, action: "cancel" | "reject" | "confirm-handoff") => {
     const job = jobs.find((j) => j.job_id === jobId);
     if (!job) return;
-    const finish = channel.beginOperation(job, cancel);
-    if (!finish) return;
-    let feedback = "操作結果を確認中です";
+    const operation = channel.beginOperation(job, action === "cancel");
+    if (!operation) return;
+
+    let outcome: JobOperationOutcome;
     try {
-      await fn();
-    } catch (err) {
-      feedback = err instanceof ConversationApiError ? err.message : uncertainMessage;
+      if (action === "cancel")
+        outcome = { kind: "accepted", cancellation: await cancelJobApi(jobId) };
+      else {
+        if (action === "reject") {
+          // 照会は読取のみ。同じ一操作を新しい ID で再送する経路を作らない。
+          await rejectJobApi(jobId, { operationId: crypto.randomUUID() });
+        } else {
+          await confirmHandoffJobApi(jobId);
+        }
+        outcome = { kind: "accepted" };
+      }
+    } catch (error) {
+      outcome = isExplicitJobRefusal(error)
+        ? { kind: "refused", reason: error.message }
+        : { kind: "unknown" };
     }
-    finish(`${feedback}（最新の状態を再同期して確認してください）`);
-    await onSyncNow();
+    operation.finish(outcome);
+    try {
+      if (!(await onSyncNow({ targetTurn: job.turn_seq }))) operation.syncFailed();
+    } catch {
+      operation.syncFailed();
+    }
   };
 
   const handleRerun = async () => {
@@ -235,7 +249,8 @@ export function JobStatusBar({
           ) : null}
           {isMainConversation && crossRefProjectId ? (
             <span className="text-muted-foreground">
-              横断参照対象：{crossRefProject ? crossRefProject.name : crossRefProjectId}
+              横断参照対象：
+              {crossRefProject ? crossRefProject.name : crossRefProjectId}
             </span>
           ) : null}
         </div>
@@ -243,14 +258,14 @@ export function JobStatusBar({
 
       {/* 各ジョブの詳細行 */}
       <ul className="mt-1.5 space-y-2">
-        {jobs.map((job) => {
+        {displayedJobs.map((job, index) => {
           const hasPartialBody = partialBodyJobIds.has(job.job_id);
           const pres = getJobStatusPresentation(job.status, {
             cancelRequested: job.cancel_requested,
             hasPartialBody,
           });
           const bodySyncState = evaluateReplyBodySyncState({
-            job,
+            job: jobs[index] ?? job,
             confirmedRows,
             hasCaughtUpToBoundary,
             hasSyncError,
@@ -270,6 +285,11 @@ export function JobStatusBar({
           const canApproveReject = job.status === "waiting_approval";
           const canConfirmHandoff = job.status === "handoff" || job.status === "manual_review";
           const jobFeedback = pendingOperations.get(job.job_id);
+          const outcome = jobFeedback?.outcome;
+          const refusal = jobRefusals.get(job.job_id);
+          const sourceMember = job.baton_source_member_id
+            ? (membersById.get(job.baton_source_member_id)?.name ?? job.baton_source_member_id)
+            : null;
 
           return (
             <li
@@ -278,7 +298,13 @@ export function JobStatusBar({
               className="flex flex-col gap-1.5 border-t border-border pt-1.5 first:border-t-0 first:pt-0"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  {jobs.length > 1 || canApproveReject ? (
+                    <span className="break-all text-muted-foreground">
+                      ジョブ：{job.job_id}
+                      {sourceMember ? `／指示元：${sourceMember}` : ""}
+                    </span>
+                  ) : null}
                   {jobs.length > 1 ? (
                     <StateBadge state={pres.badgeState} label={pres.label} />
                   ) : null}
@@ -313,19 +339,9 @@ export function JobStatusBar({
                       <Button
                         variant="default"
                         size="sm"
-                        disabled={!!jobFeedback}
+                        disabled
                         data-testid={`job-approve-${job.job_id}`}
-                        onClick={() =>
-                          void runJobAction(
-                            job.job_id,
-                            () =>
-                              approveJobApi(job.job_id, {
-                                operationId: generateOperationId(),
-                                approvalMessageId: originMessage.id,
-                              }),
-                            "承認結果を確認できませんでした",
-                          )
-                        }
+                        aria-describedby={`job-approval-unverified-${job.job_id}`}
                       >
                         承認
                       </Button>
@@ -334,16 +350,7 @@ export function JobStatusBar({
                         size="sm"
                         disabled={!!jobFeedback}
                         data-testid={`job-reject-${job.job_id}`}
-                        onClick={() =>
-                          void runJobAction(
-                            job.job_id,
-                            () =>
-                              rejectJobApi(job.job_id, {
-                                operationId: generateOperationId(),
-                              }),
-                            "却下結果を確認できませんでした",
-                          )
-                        }
+                        onClick={() => void runJobAction(job.job_id, "reject")}
                       >
                         却下
                       </Button>
@@ -356,13 +363,7 @@ export function JobStatusBar({
                       size="sm"
                       disabled={!!jobFeedback}
                       data-testid={`job-confirm-handoff-${job.job_id}`}
-                      onClick={() =>
-                        void runJobAction(
-                          job.job_id,
-                          () => confirmHandoffJobApi(job.job_id),
-                          "連携確認の結果を確認できませんでした",
-                        )
-                      }
+                      onClick={() => void runJobAction(job.job_id, "confirm-handoff")}
                     >
                       連携確認
                     </Button>
@@ -374,14 +375,7 @@ export function JobStatusBar({
                       size="sm"
                       disabled={!!jobFeedback}
                       data-testid={`job-cancel-${job.job_id}`}
-                      onClick={() =>
-                        void runJobAction(
-                          job.job_id,
-                          () => cancelJobApi(job.job_id),
-                          "停止要求の結果を確認できませんでした",
-                          true,
-                        )
-                      }
+                      onClick={() => void runJobAction(job.job_id, "cancel")}
                     >
                       停止
                     </Button>
@@ -394,12 +388,12 @@ export function JobStatusBar({
                     onClick={(event) =>
                       openWindow({
                         target: { kind: "job", id: job.job_id },
-                        title: `ジョブ詳細（${pres.label}）`,
+                        title: `ジョブ詳細（${job.job_id}／${pres.label}）`,
                         triggerElement: event.currentTarget,
                         renderContent: (props) => (
                           <DemoJobContent
                             contentProps={props}
-                            jobLabel={`ジョブ ${job.job_id.slice(0, 8)}（${pres.label}）`}
+                            jobLabel={`ジョブ ${job.job_id}（${pres.label}）`}
                           />
                         ),
                       })
@@ -418,13 +412,39 @@ export function JobStatusBar({
                 </p>
               ) : null}
 
+              {canApproveReject ? (
+                // 横断参照先や自由文から、書込の対象・理由を推定しない。
+                <p id={`job-approval-unverified-${job.job_id}`} className="text-muted-foreground">
+                  書き込みの対象と理由を確認できないため、承認できません。
+                </p>
+              ) : null}
+
+              {refusal ? <p role="status">操作は拒否されました：{refusal}</p> : null}
               {jobFeedback ? (
-                <p role="alert" className="font-medium text-state-failed-foreground">
-                  {jobFeedback}
-                  <Button variant="outline" size="sm" onClick={() => void onSyncNow()}>
+                <div className="space-y-1">
+                  {!outcome ? (
+                    <p role="status">操作中…</p>
+                  ) : (
+                    <>
+                      {outcome.kind === "accepted" ? (
+                        <p role="status">操作は受理されました</p>
+                      ) : null}
+                      <p role="alert" className="font-medium text-state-failed-foreground">
+                        {outcome.kind === "refused"
+                          ? "最新の状態を再同期して確認してください"
+                          : "操作後の状態は結果不明です。再同期して確認してください"}
+                        {jobFeedback.syncFailed ? "（同期に失敗しました）" : ""}
+                      </p>
+                    </>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void onSyncNow({ targetTurn: job.turn_seq })}
+                  >
                     操作結果を再照会
                   </Button>
-                </p>
+                </div>
               ) : null}
 
               {/* S8 unresumable 時の導線（判断13：絞り込み再実行・対象プロジェクト S9 移動・スレッド継続） */}
@@ -460,6 +480,7 @@ export function JobStatusBar({
                           reason !== null ||
                           !selectedIsActive ||
                           rerunBusy ||
+                          !!jobFeedback ||
                           isArchived ||
                           hasZeroEnabledProviders ||
                           !onRerunWithProject

@@ -26,6 +26,7 @@ import { InlineThread } from "./inline-thread";
 import { originalRecipient } from "./job-status-bar";
 import { locate, matchesThread, reach } from "./landing";
 import { MessageRow } from "./message-row";
+import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
 import { conversationSessionStore } from "./store";
 import { conversationSession, useConversationSyncSession } from "./sync-session";
 import { SyncTools, useNoticeJump } from "./sync-tools";
@@ -46,6 +47,7 @@ export interface ConversationViewProps {
   readonly isInWindow?: boolean;
   readonly landingRequest?: LandingRequest | null;
   readonly visible?: boolean;
+  readonly onKnownThreadJobs?: (threadId: string, jobs: readonly SyncJobSnapshot[] | null) => void;
   readonly onLandingHandled?: (request: LandingRequest) => void;
   readonly onLandingFailed?: (request: LandingRequest) => void;
   readonly className?: string;
@@ -63,6 +65,7 @@ export function ConversationView({
   visible = true,
   isInWindow = false,
   landingRequest = null,
+  onKnownThreadJobs,
   onLandingHandled,
   onLandingFailed,
   className,
@@ -75,7 +78,10 @@ export function ConversationView({
   const currentProject = projects.find((p) => p.id === projectId);
   const isArchived = archived || (!!projectId && currentProject?.status !== "active");
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const session = useConversationSyncSession(conversationId, { visible, list: scrollContainerRef });
+  const session = useConversationSyncSession(conversationId, {
+    visible,
+    list: scrollContainerRef,
+  });
   const jump = useNoticeJump(session, scrollContainerRef);
   const { syncNow } = session;
   // 同じ描画バッチで複数の子が開いても親への要求は一つ。
@@ -246,6 +252,18 @@ export function ConversationView({
   }, [landingRequest, retryLanding, visible, cancelRestore, engine, conversationId, projectId]);
 
   const [threadActionError, setThreadActionError] = useState<string | null>(null);
+  const [threadComposerRequest, setThreadComposerRequest] = useState<{
+    rootId: string;
+  } | null>(null);
+  const threadComposerOwner = useRef(0);
+  const continuing = useRef(new Set<string>());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 会話・可視の切替時にも cleanup で継続要求を無効化する必要があるため、依存に意図的に含める
+  useLayoutEffect(
+    () => () => {
+      threadComposerOwner.current++;
+    },
+    [conversationId, visible],
+  );
 
   // 「別の会話を小窓で開く」メニュー（判断12）
   const [miniWindowMenuOpen, setMiniWindowMenuOpen] = useState(false);
@@ -307,12 +325,10 @@ export function ConversationView({
         }
       });
     } else {
-      const anchor = el.querySelector<HTMLElement>(
-        `[data-message-id="${CSS.escape(viewState.anchorMessageId)}"]`,
-      );
-      if (anchor) {
-        el.scrollTop = Math.max(0, anchor.offsetTop - viewState.anchorOffsetPx);
-      }
+      restoreScrollPosition(el, {
+        key: viewState.anchorMessageId,
+        offset: viewState.anchorOffsetPx,
+      });
     }
   }, [
     session.hasLoadedOnce,
@@ -320,6 +336,34 @@ export function ConversationView({
     viewState.followTail,
     viewState.anchorMessageId,
     viewState.anchorOffsetPx,
+  ]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 行・同期状態の変化でも位置復元を再実行する起動条件として依存に意図的に含める
+  useLayoutEffect(() => {
+    const viewport = scrollContainerRef.current;
+    if (!viewport || !visible || viewState.followTail || !viewState.anchorMessageId) return;
+    const key = viewState.anchorMessageId;
+    const restoreAnchor = () => {
+      if (!positioning.current) {
+        restoreScrollPosition(viewport, {
+          key,
+          offset: viewState.anchorOffsetPx,
+        });
+      }
+    };
+    restoreAnchor();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(restoreAnchor);
+    observer.observe(viewport);
+    if (viewport.firstElementChild) observer.observe(viewport.firstElementChild);
+    return () => observer.disconnect();
+  }, [
+    session.displayState.rows,
+    session.syncError,
+    viewState.followTail,
+    viewState.anchorMessageId,
+    viewState.anchorOffsetPx,
+    visible,
   ]);
 
   const handleScroll = useCallback(() => {
@@ -342,30 +386,23 @@ export function ConversationView({
       return;
     }
 
-    // 過去ログ閲覧中：表示上端に近いメッセージ ID と相対位置を記録
-    const items = el.querySelectorAll<HTMLElement>("[data-message-id]");
-    let anchorId: string | null = null;
-    let anchorOffset = 0;
-    for (const item of items) {
-      if (item.offsetTop + item.offsetHeight >= el.scrollTop) {
-        anchorId = item.getAttribute("data-message-id");
-        anchorOffset = item.offsetTop - el.scrollTop;
-        break;
-      }
-    }
+    const position = captureScrollPosition(el);
     conversationSessionStore.updateViewState(conversationId, (prev) => ({
       ...prev,
       followTail: false,
-      anchorMessageId: anchorId,
-      anchorOffsetPx: anchorOffset,
+      anchorMessageId: position?.key ?? prev.anchorMessageId,
+      anchorOffsetPx: position?.offset ?? prev.anchorOffsetPx,
     }));
   }, [conversationId, viewState.followTail, cancelRestore]);
 
   // スレッド展開／作成（判断6）
   const handleToggleThread = useCallback(
-    async (rootMessageId: string): Promise<string | null> => {
+    async (rootMessageId: string, openOnly = false): Promise<string | null> => {
       setThreadActionError(null);
-      if (viewState.expandedThreads[rootMessageId]) {
+      if (conversationSessionStore.getViewState(conversationId).expandedThreads[rootMessageId]) {
+        if (openOnly) return null;
+        threadComposerOwner.current++;
+        setThreadComposerRequest(null);
         conversationSessionStore.collapseThread(conversationId, rootMessageId);
         return null;
       }
@@ -414,15 +451,37 @@ export function ConversationView({
         return msg;
       }
     },
-    [conversationId, isArchived, projectId, session.threadReplyCounts, viewState.expandedThreads],
+    [conversationId, isArchived, projectId, session.threadReplyCounts],
   );
+  const handleContinueThread = async (rootId: string) => {
+    if (continuing.current.has(rootId)) return null;
+    continuing.current.add(rootId);
+    const owner = ++threadComposerOwner.current;
+    try {
+      const error = await handleToggleThread(rootId, true);
+      if (!error && owner === threadComposerOwner.current) setThreadComposerRequest({ rootId });
+      return error;
+    } finally {
+      continuing.current.delete(rootId);
+    }
+  };
 
   // S8 unresumable 絞り込み再実行（判断13）
   const rerunRead = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => rerunRead.current?.abort(), []);
-  const rerunState = useRef({ projects, candidateMembers, isArchived, hasZeroEnabledProviders });
+  const rerunState = useRef({
+    projects,
+    candidateMembers,
+    isArchived,
+    hasZeroEnabledProviders,
+  });
   useLayoutEffect(() => {
-    rerunState.current = { projects, candidateMembers, isArchived, hasZeroEnabledProviders };
+    rerunState.current = {
+      projects,
+      candidateMembers,
+      isArchived,
+      hasZeroEnabledProviders,
+    };
   });
   const handleRerunWithProject = useCallback(
     async (params: {
@@ -512,7 +571,11 @@ export function ConversationView({
   const openConversationInMiniWindow = async (
     target:
       | { readonly kind: "main" }
-      | { readonly kind: "project"; readonly projectId: string; readonly name: string },
+      | {
+          readonly kind: "project";
+          readonly projectId: string;
+          readonly name: string;
+        },
     triggerElement: HTMLElement | null,
   ) => {
     if (miniWindowBusy) return;
@@ -592,7 +655,8 @@ export function ConversationView({
     <section
       data-testid={`conversation-view-${conversationId}`}
       className={cn(
-        "flex h-full min-h-0 flex-col overflow-hidden rounded-[var(--radius-lg)] border border-border bg-surface",
+        "flex h-full min-h-0 min-w-0 flex-col rounded-[var(--radius-lg)] border border-border bg-surface",
+        isInWindow ? "overflow-x-hidden overflow-y-auto" : "overflow-hidden",
         className,
       )}
     >
@@ -631,48 +695,57 @@ export function ConversationView({
               >
                 別の会話を小窓で開く
               </Button>
-              {miniWindowMenuOpen ? (
-                <div
-                  role="menu"
-                  data-testid="mini-window-menu"
-                  className="absolute right-0 z-20 mt-1 w-56 rounded-[var(--radius-md)] border border-border-strong bg-surface p-1 shadow-sm"
-                >
-                  {miniWindowTargets.map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      role="menuitem"
-                      disabled={miniWindowBusy}
-                      onClick={(event) =>
-                        void openConversationInMiniWindow(
-                          item.kind === "main"
-                            ? { kind: "main" }
-                            : { kind: "project", projectId: item.projectId, name: item.label },
-                          event.currentTarget,
-                        )
-                      }
-                      className="flex min-h-9 w-full items-center rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-background disabled:opacity-50"
-                    >
-                      <span className="truncate">{item.label}</span>
-                    </button>
-                  ))}
-                  {miniWindowError ? (
-                    <p role="alert" className="px-2.5 py-1 text-xs text-state-failed-foreground">
-                      {miniWindowError}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
             </div>
           ) : null}
         </div>
       </header>
 
+      {miniWindowMenuOpen ? (
+        <div
+          role="menu"
+          data-testid="mini-window-menu"
+          aria-label="小窓で開く会話"
+          className="mx-3 mt-1 max-h-[min(7rem,30dvh)] shrink-0 overflow-y-auto overscroll-contain rounded-[var(--radius-md)] border border-border-strong bg-surface p-1 shadow-sm"
+        >
+          {miniWindowTargets.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="menuitem"
+              disabled={miniWindowBusy}
+              onClick={(event) =>
+                void openConversationInMiniWindow(
+                  item.kind === "main"
+                    ? { kind: "main" }
+                    : {
+                        kind: "project",
+                        projectId: item.projectId,
+                        name: item.label,
+                      },
+                  event.currentTarget,
+                )
+              }
+              className="flex min-h-9 w-full items-center rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-background disabled:opacity-50"
+            >
+              <span className="truncate">{item.label}</span>
+            </button>
+          ))}
+          {miniWindowError ? (
+            <p role="alert" className="px-2.5 py-1 text-xs text-state-failed-foreground">
+              {miniWindowError}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* 完了通知領域（判断4：aria-live＋対象行へ移動） */}
       <div
         aria-live="polite"
         data-testid={`completed-notices-${conversationId}`}
-        className="shrink-0 space-y-1.5 px-4 pt-2 empty:hidden"
+        className={cn(
+          "shrink-0 space-y-1.5 px-4 pt-2 empty:hidden",
+          isInWindow && "max-h-[min(6rem,24dvh)] overflow-y-auto overscroll-contain",
+        )}
       >
         {session.completedNotices.map((notice) => (
           <StatusBanner
@@ -739,9 +812,12 @@ export function ConversationView({
         ref={scrollContainerRef}
         onScroll={handleScroll}
         data-testid={`message-list-${conversationId}`}
-        className="min-h-0 flex-1 overflow-y-auto px-4 py-4"
+        className={cn(
+          "flex-1 overflow-y-auto px-4 py-4 [overflow-anchor:none]",
+          isInWindow ? "min-h-16" : "min-h-0",
+        )}
       >
-        {session.syncError && !session.hasLoadedOnce ? (
+        {session.syncError && !session.hasLoadedOnce && session.displayState.rows.length === 0 ? (
           <FetchErrorView
             variant="initial"
             target="会話"
@@ -751,9 +827,9 @@ export function ConversationView({
           />
         ) : (
           <div className="flex flex-col gap-[var(--density-message-gap)]">
-            {session.syncError && session.hasLoadedOnce ? (
+            {session.syncError ? (
               <FetchErrorView
-                variant="update"
+                variant={session.hasLoadedOnce ? "update" : "initial"}
                 target="会話"
                 lastFetchedAt={session.lastFetchedAt}
                 detail={session.syncError}
@@ -802,7 +878,7 @@ export function ConversationView({
                     onToggleThread={(rootId) => void handleToggleThread(rootId)}
                     onSyncNow={session.syncNow}
                     onRerunWithProject={isMainConversation ? handleRerunWithProject : undefined}
-                    onOpenThreadForOrigin={handleToggleThread}
+                    onOpenThreadForOrigin={handleContinueThread}
                     threadSlot={
                       row.kind === "confirmed" && expandedThread ? (
                         <InlineThread
@@ -826,6 +902,17 @@ export function ConversationView({
                             conversationSessionStore.collapseThread(conversationId, row.message_id)
                           }
                           onReplyCountSync={refreshCount}
+                          onKnownJobs={onKnownThreadJobs}
+                          composerRequest={
+                            threadComposerRequest?.rootId === row.message_id
+                              ? threadComposerRequest
+                              : null
+                          }
+                          onComposerRequestHandled={(request) =>
+                            setThreadComposerRequest((pending) =>
+                              pending === request ? null : pending,
+                            )
+                          }
                         />
                       ) : null
                     }

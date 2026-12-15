@@ -144,6 +144,17 @@ function makeJob(
 }
 
 interface ConversationMockController {
+  setProjects(
+    projects: ReadonlyArray<
+      | (typeof MOCK_PROJECTS)[number]
+      | {
+          id: string;
+          name: string;
+          status: "active";
+          sort_order: number;
+        }
+    >,
+  ): void;
   readonly postedMessages: RecordedPostPayload[];
   setThread(id: string, root: string, archived?: boolean): void;
   setTurnFilter(): void;
@@ -181,6 +192,7 @@ interface ConversationMockController {
 async function installConversationMockApi(
   context: BrowserContext,
 ): Promise<ConversationMockController> {
+  let projects: Parameters<ConversationMockController["setProjects"]>[0] = MOCK_PROJECTS;
   const messagesByConv = new Map<string, MockMessage[]>();
   const jobsByConv = new Map<string, MockJobSnapshot[]>();
   const replyCountsByConv = new Map<
@@ -355,7 +367,8 @@ async function installConversationMockApi(
     });
   });
 
-  await context.route("**/api/v1/projects**", async (route) => {
+  const projectApi = ({ pathname }: URL) => /^\/api\/v1\/projects(?:\/|$)/.test(pathname);
+  await context.route(projectApi, async (route) => {
     const url = new URL(route.request().url());
     const pathname = url.pathname;
 
@@ -430,7 +443,7 @@ async function installConversationMockApi(
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ projects: MOCK_PROJECTS }),
+      body: JSON.stringify({ projects }),
     });
   });
 
@@ -442,7 +455,8 @@ async function installConversationMockApi(
     });
   });
 
-  await context.route("**/api/v1/conversations**", async (route) => {
+  const conversationApi = ({ pathname }: URL) => /^\/api\/v1\/conversations(?:\/|$)/.test(pathname);
+  await context.route(conversationApi, async (route) => {
     const url = new URL(route.request().url());
     const pathname = url.pathname;
     const method = route.request().method();
@@ -681,6 +695,9 @@ async function installConversationMockApi(
   });
 
   return {
+    setProjects(next) {
+      projects = next;
+    },
     postedMessages,
     syncRequests,
     setTurnFilter() {
@@ -746,6 +763,263 @@ const VIEWPORTS = [
 for (const vp of VIEWPORTS) {
   test.describe(`T-23 Conversation E2E (${vp.name})`, () => {
     test.use({ viewport: { width: vp.width, height: vp.height } });
+
+    test("A1 checks the measured width, pane bounds and last operated pane", async ({
+      context,
+      page,
+    }) => {
+      test.skip(vp.isAndroid, "Desktop two-pane layout");
+      await installConversationMockApi(context);
+      await page.goto("/projects/proj-alpha");
+      const area = page.getByTestId("a1-pane-area");
+      const pane = page.getByTestId("s9-conversation-pane");
+      const board = page.getByTestId("s9-board-pane");
+      const divider = page.getByTestId("a1-pane-divider");
+      await expect(pane.getByTestId("composer-input-conv-proj-alpha")).toBeVisible();
+      const width = async (px: number) => {
+        await area.evaluate((el, w) => {
+          el.style.width = `${w}px`;
+        }, px);
+        await expect.poll(async () => (await area.boundingBox())?.width).toBe(px);
+      };
+      const expectPaneBounds = async (expected: number) => {
+        await expect(divider).toBeVisible();
+        const [a, p, d, b] = await Promise.all([
+          area.boundingBox(),
+          pane.boundingBox(),
+          divider.boundingBox(),
+          board.boundingBox(),
+        ]);
+        if (!a || !p || !d || !b) throw new Error("pane bounds unavailable");
+        expect(a.width).toBe(expected);
+        expect(p.width).toBeGreaterThanOrEqual(340);
+        expect(b.width).toBeGreaterThanOrEqual(588);
+        expect(d.width).toBe(1);
+        expect(d.x).toBeCloseTo(p.x + p.width, 0);
+        expect(b.x).toBeCloseTo(d.x + d.width, 0);
+        expect(b.x + b.width).toBeCloseTo(a.x + a.width, 0);
+        expect(await area.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      };
+      await width(1100);
+      await expectPaneBounds(1100);
+      const line = await divider.boundingBox();
+      if (!line) throw new Error("divider bounds unavailable");
+      await page.mouse.move(line.x + 0.5, line.y + 32);
+      await page.mouse.down();
+      await page.mouse.move(line.x - 500, line.y + 32);
+      await page.mouse.up();
+      await expect.poll(async () => (await pane.boundingBox())?.width).toBe(340);
+      await expectPaneBounds(1100);
+      await width(929);
+      await expectPaneBounds(929);
+      await expect.poll(async () => (await pane.boundingBox())?.width).toBe(340);
+      await page.getByTestId("project-tab-conversation").click();
+      await board.getByTestId("placeholder-s14-board").click();
+      await width(928);
+      await expect(divider).toHaveCount(0);
+      await expect(pane).toBeHidden();
+      await expect(board).toBeVisible();
+      expect(await area.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    });
+
+    test("compact conversation surface reaches the last candidate, notice and send control", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      mock.setProjects([
+        ...MOCK_PROJECTS,
+        ...Array.from({ length: 24 }, (_, i) => ({
+          id: `additional-${i}`,
+          name: `候補 ${i + 1}`,
+          status: "active" as const,
+          sort_order: i + 3,
+        })),
+      ]);
+      mock.setMessages("conv-proj-alpha", [
+        makeMessage({
+          id: "mini-origin",
+          conversation_id: "conv-proj-alpha",
+          project_id: "proj-alpha",
+        }),
+      ]);
+      const jobs = Array.from({ length: 8 }, (_, i) =>
+        makeJob({
+          job_id: `mini-job-${i}`,
+          message_id: "mini-origin",
+          status: "running",
+          ended_at: null,
+        }),
+      );
+      mock.setJobs("conv-proj-alpha", jobs);
+      await page.goto("/");
+      await page.getByTestId("open-mini-window-menu-conv-main").click();
+      await page.getByRole("menuitem", { name: "Alpha プロジェクト" }).click();
+      const mini = page.getByTestId("window-panel-conversation:conv-proj-alpha");
+      const surface = mini.getByTestId("conversation-view-conv-proj-alpha");
+      await expect(surface).toBeVisible();
+      if (!vp.isAndroid) {
+        // Fix the rendered conversation content box, not the app's window geometry store.
+        await surface.evaluate((el) =>
+          Object.assign(el.style, {
+            height: "280px",
+            width: "360px",
+            flex: "none",
+            boxSizing: "border-box",
+          }),
+        );
+        await expect.poll(async () => (await surface.boundingBox())?.height).toBe(280);
+        await expect.poll(async () => (await surface.boundingBox())?.width).toBe(360);
+      }
+      await expect(surface.getByTestId("job-cancel-mini-job-7")).toBeAttached();
+      mock.setJobs(
+        "conv-proj-alpha",
+        jobs.map((job) => ({ ...job, status: "completed" })),
+      );
+      await triggerOnlineSync(page);
+      const notices = surface.getByTestId("completed-notices-conv-proj-alpha");
+      await expect(notices.getByRole("button", { name: "閉じる" })).toHaveCount(8);
+      await expect
+        .poll(() => notices.evaluate((el) => el.scrollHeight > el.clientHeight))
+        .toBe(true);
+      await notices.getByRole("button", { name: "閉じる" }).last().click();
+      await expect(notices.getByRole("button", { name: "閉じる" })).toHaveCount(7);
+      const menuButton = surface.getByTestId("open-mini-window-menu-conv-proj-alpha");
+      await menuButton.click();
+      const menu = surface.getByRole("menu", { name: "小窓で開く会話" });
+      const last = menu.getByRole("menuitem", { name: "候補 24", exact: true });
+      await last.scrollIntoViewIfNeeded();
+      await expect(last).toBeInViewport();
+      await expect.poll(() => menu.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      await menuButton.click();
+      await surface.getByTestId("composer-recipient-conv-proj-alpha").selectOption("mem-alice");
+      await surface.getByTestId("composer-input-conv-proj-alpha").fill("モック内の到達確認");
+      const send = surface.getByTestId("composer-submit-conv-proj-alpha");
+      await send.scrollIntoViewIfNeeded();
+      await expect(send).toBeInViewport();
+      await expect(send).toBeEnabled();
+      expect(mock.postedMessages).toHaveLength(0);
+    });
+
+    test("S11 uses known expanded child jobs without starting conversation sync", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      const childId = "thread-alpha-1";
+      mock.setMessages("conv-proj-alpha", [
+        makeMessage({
+          id: "msg-alpha-root",
+          conversation_id: "conv-proj-alpha",
+          project_id: "proj-alpha",
+        }),
+      ]);
+      mock.setThreadReplyCounts("conv-proj-alpha", [
+        {
+          conversation_id: childId,
+          root_message_id: "msg-alpha-root",
+          reply_count: 2,
+        },
+      ]);
+      const replies = ["known-job", "unobserved-job"].map((jobId, index) => ({
+        ...makeMessage({
+          id: `s11-${index}`,
+          conversation_id: childId,
+          project_id: "proj-alpha",
+          server_seq: index + 1,
+          turn_seq: index + 1,
+          sender_type: "ai_member",
+          sender_member_id: "mem-alice",
+          job_id: jobId,
+          delivery_status: "completed",
+        }),
+        thread_title: "設計レビュー",
+        thread_is_archived: 0 as const,
+        root_message_id: "msg-alpha-root",
+      }));
+      mock.setMessages(childId, replies);
+      mock.setJobs(childId, [
+        makeJob({ job_id: "known-job", message_id: "s11-0", status: "manual_review" }),
+      ]);
+      mock.setThreadReplies({ initialPages: [replies] });
+      await page.goto("/projects/proj-alpha");
+      await page.getByTestId("project-tab-replies").click();
+      await expect(page.getByTestId("thread-reply-row-s11-0")).not.toContainText("要確認停止");
+      expect(mock.syncRequests.filter((item) => item.conversationId === childId)).toHaveLength(0);
+      await page.getByTestId("project-tab-conversation").click();
+      await page.getByTestId("thread-toggle-msg-alpha-root").click();
+      await expect(page.getByTestId("job-status-item-known-job")).toContainText("ジョブ詳細");
+      await expect(page.getByTestId("composer-input-thread-alpha-1")).toBeAttached();
+      await page.getByTestId("project-tab-replies").click();
+      await expect(page.getByTestId("thread-reply-row-s11-0")).toContainText("要確認停止");
+      await expect(page.getByTestId("thread-reply-row-s11-1")).not.toContainText("要確認停止");
+      const childrenBefore = mock.syncRequests.filter(
+        (item) => item.conversationId === childId,
+      ).length;
+      await page.getByRole("button", { name: "最新を取得" }).click();
+      await expect(page.getByTestId("thread-reply-row-s11-0")).toContainText("要確認停止");
+      expect(mock.syncRequests.filter((item) => item.conversationId === childId)).toHaveLength(
+        childrenBefore,
+      );
+    });
+
+    test("child offset survives reflow and reopen in the same session", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      const id = "thread-main-1";
+      mock.setMessages("conv-main", [makeMessage({ id: "msg-main-root" })]);
+      mock.setThreadReplyCounts("conv-main", [
+        {
+          conversation_id: id,
+          root_message_id: "msg-main-root",
+          reply_count: 16,
+        },
+      ]);
+      mock.setMessages(
+        id,
+        Array.from({ length: 16 }, (_, i) =>
+          makeMessage({
+            id: `offset-${i}`,
+            conversation_id: id,
+            server_seq: i + 1,
+            turn_seq: i + 1,
+            content_md: `行 ${i}\n\n折り返し確認用の本文`,
+          }),
+        ),
+      );
+      await page.goto("/");
+      const toggle = page.getByTestId("thread-toggle-msg-main-root");
+      await toggle.click();
+      const list = page.getByTestId("thread-message-list-thread-main-1");
+      const anchor = page.getByTestId("message-row-offset-7");
+      await expect(anchor).toBeAttached();
+      const offset = () =>
+        anchor.evaluate((row) => {
+          const viewport = row.closest("[data-sync-viewport]");
+          if (!viewport) throw new Error("missing child viewport");
+          return Math.round(row.getBoundingClientRect().top - viewport.getBoundingClientRect().top);
+        });
+      await anchor.evaluate((row) => {
+        const el = row.closest("[data-sync-viewport]");
+        if (!el) throw new Error("missing child viewport");
+        el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top + 12;
+      });
+      // 復元の実装上の許容は 1px（restoreScrollPosition の閾値）。小数レイアウトでは
+      // 丸めた実測が ±1 ずれるため、厳密一致ではなく許容幅で「相対位置が保たれた」ことを見る。
+      const offsetKept = async () => Math.abs((await offset()) + 12) <= 1;
+      await expect.poll(offsetKept).toBe(true);
+      await list.getByTestId("message-row-offset-0").evaluate((el) => {
+        el.style.minHeight = "350px";
+      });
+      await expect.poll(offsetKept).toBe(true);
+      await toggle.click();
+      await expect(list).toHaveCount(0);
+      await toggle.click();
+      await expect(anchor).toBeAttached();
+      await expect.poll(offsetKept).toBe(true);
+    });
 
     test("M to P to M shares the ongoing read and only one notice", async ({ context, page }) => {
       const mock = await installConversationMockApi(context);
@@ -1162,8 +1436,24 @@ for (const vp of VIEWPORTS) {
         "理由：横断参照パックが上限を超過したため対象プロジェクトを絞ってください",
       );
 
-      // 対象プロジェクトを Alpha に絞って再実行 → POST に cross_reference_project_id が付与される
+      mock.setThread("thread-main-1", "msg-xref-origin");
+      mock.setThreadReplyCounts("conv-main", [
+        { conversation_id: "thread-main-1", root_message_id: "msg-xref-origin", reply_count: 0 },
+      ]);
+      await triggerOnlineSync(page);
       const actionsBox = page.getByTestId("s8-unresumable-actions-job-xref-unresumable");
+      const follow = actionsBox.getByRole("button", { name: "スレッドで続ける" });
+      await follow.click();
+      const thread = page.getByTestId("inline-thread-thread-main-1");
+      const childInput = thread.getByTestId("composer-input-thread-main-1");
+      await expect(childInput).toBeFocused();
+      await childInput.fill("スレッドの下書き");
+      await follow.click();
+      await expect(thread).toHaveCount(1);
+      await expect(childInput).toBeFocused();
+      await expect(childInput).toHaveValue("スレッドの下書き");
+
+      // 対象プロジェクトを Alpha に絞って再実行 → POST に cross_reference_project_id が付与される
       await actionsBox.getByLabel("絞り込み対象プロジェクト").selectOption("proj-alpha");
       await actionsBox.getByRole("button", { name: "対象を絞って再実行" }).click();
 

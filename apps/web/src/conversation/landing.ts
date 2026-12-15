@@ -125,12 +125,19 @@ export async function reach(
   await frame();
   if (highlights.get(viewport) !== clear) return false;
   const rect = target.getBoundingClientRect();
-  const bounds = viewport.getBoundingClientRect();
-  const visible =
-    bounds.height > 0 &&
-    rect.height > 0 &&
-    rect.bottom > Math.max(bounds.top, 0) &&
-    rect.top < Math.min(bounds.bottom, window.innerHeight);
+  let top = Math.max(0, rect.top);
+  let bottom = Math.min(window.innerHeight, rect.bottom);
+  // A child can be in its own scroll frame and clipped by the parent conversation.
+  for (
+    let frame: HTMLElement | null = viewport;
+    frame;
+    frame = frame.parentElement?.closest<HTMLElement>("[data-sync-viewport]") ?? null
+  ) {
+    const bounds = frame.getBoundingClientRect();
+    top = Math.max(top, bounds.top);
+    bottom = Math.min(bottom, bounds.bottom);
+  }
+  const visible = bottom > top;
   if (signal.aborted || !visible || current() !== row || document.activeElement !== target) {
     clear();
     return false;

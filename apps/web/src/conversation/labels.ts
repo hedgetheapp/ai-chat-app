@@ -25,7 +25,7 @@ export function getJobStatusPresentation(
     case "queued":
       return {
         badgeState: "idle",
-        label: "受付済み（待機中）",
+        label: options?.cancelRequested ? "停止要求済み（待機中）" : "受付済み（待機中）",
         priority: 2,
         isAttention: false,
         isWorking: false,
@@ -45,7 +45,7 @@ export function getJobStatusPresentation(
     case "handoff":
       return {
         badgeState: "working",
-        label: "AI 間連携中",
+        label: options?.cancelRequested ? "停止要求済み（AI 間連携中）" : "AI 間連携中",
         priority: 1,
         isAttention: false,
         isWorking: true,
@@ -55,7 +55,7 @@ export function getJobStatusPresentation(
     case "waiting_approval":
       return {
         badgeState: "awaiting",
-        label: "承認待ち",
+        label: options?.cancelRequested ? "停止要求済み（承認待ち）" : "承認待ち",
         priority: 0,
         isAttention: true,
         isWorking: false,
@@ -65,7 +65,7 @@ export function getJobStatusPresentation(
     case "manual_review":
       return {
         badgeState: "awaiting",
-        label: "要確認停止",
+        label: options?.cancelRequested ? "停止要求済み（要確認停止）" : "要確認停止",
         priority: 0,
         isAttention: true,
         isWorking: false,

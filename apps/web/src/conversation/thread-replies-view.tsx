@@ -33,6 +33,7 @@ export interface ThreadRepliesViewProps {
   readonly openGeneration?: number;
   /** B1 スナップショットから取得できているジョブ状態（不明時は省略し推定しない） */
   readonly knownJobSnapshotsById?: ReadonlyMap<string, SyncJobSnapshot>;
+  readonly knownJobSnapshotsByThread?: ReadonlyMap<string, ReadonlyMap<string, SyncJobSnapshot>>;
   readonly onOpenThreadReply: (
     item: ThreadReplyListItem,
     signal: AbortSignal,
@@ -46,6 +47,7 @@ export function ThreadRepliesView({
   projectId,
   projectName,
   knownJobSnapshotsById,
+  knownJobSnapshotsByThread,
   openGeneration = 0,
   onOpenThreadReply,
 }: ThreadRepliesViewProps) {
@@ -367,10 +369,10 @@ export function ThreadRepliesView({
                   : "清志";
                 const isPartialCancelled =
                   item.sender_type === "ai_member" && item.delivery_status === "cancelled";
-                const jobSnapshot =
-                  item.job_id && knownJobSnapshotsById
-                    ? (knownJobSnapshotsById.get(item.job_id) ?? null)
-                    : null;
+                const knownJobs = knownJobSnapshotsByThread
+                  ? knownJobSnapshotsByThread.get(item.conversation_id)
+                  : knownJobSnapshotsById;
+                const jobSnapshot = item.job_id ? knownJobs?.get(item.job_id) : undefined;
                 const jobPres = jobSnapshot
                   ? getJobStatusPresentation(jobSnapshot.status, {
                       cancelRequested: jobSnapshot.cancel_requested,

@@ -50,7 +50,7 @@ export interface MessageRowProps {
   readonly threadInfo?: ThreadReplyCountEntry | null;
   readonly isThreadExpanded?: boolean;
   readonly onToggleThread?: (rootMessageId: string) => void;
-  readonly onSyncNow: () => Promise<boolean>;
+  readonly onSyncNow: (options?: { readonly targetTurn?: number }) => Promise<boolean>;
   readonly onRerunWithProject?: (params: {
     readonly originId: string;
     readonly contentMd: string;
@@ -238,63 +238,65 @@ export function MessageRow({
         highlighted && "ring-2 ring-accent",
       )}
     >
-      {/* 行ヘッダ：AI は 24px アイコン＋8px 間隔＋現在名、本人はアイコンなし */}
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-[var(--member-icon-gap)]">
-          {isAi ? (
-            <MemberIcon
-              iconPresetId={senderMember?.icon_preset_id ?? null}
-              name={senderName}
-              size="sm"
-            />
-          ) : null}
-          <span className="text-sm font-semibold text-foreground">{senderName}</span>
-          {isPartialCancelled ? <StateBadge state="idle" label="中断済み（途中まで）" /> : null}
+      <div data-scroll-content="">
+        {/* 行ヘッダ：AI は 24px アイコン＋8px 間隔＋現在名、本人はアイコンなし */}
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-[var(--member-icon-gap)]">
+            {isAi ? (
+              <MemberIcon
+                iconPresetId={senderMember?.icon_preset_id ?? null}
+                name={senderName}
+                size="sm"
+              />
+            ) : null}
+            <span className="text-sm font-semibold text-foreground">{senderName}</span>
+            {isPartialCancelled ? <StateBadge state="idle" label="中断済み（途中まで）" /> : null}
+          </div>
+          <MessageTimestamp value={row.message.created_at} />
+        </header>
+
+        {/* 本文（content_md のみサニタイズ済み Markdown で描画） */}
+        <div className="mt-2">
+          <Markdown content={row.message.content_md} />
         </div>
-        <MessageTimestamp value={row.message.created_at} />
-      </header>
 
-      {/* 本文（content_md のみサニタイズ済み Markdown で描画） */}
-      <div className="mt-2">
-        <Markdown content={row.message.content_md} />
+        {/* 起点投稿直下のジョブ現状態欄 */}
+        {jobsForOrigin.length > 0 ? (
+          <JobStatusBar
+            originMessage={row.message}
+            jobs={jobsForOrigin}
+            confirmedRows={allRows}
+            membersById={membersById}
+            projects={projects}
+            isMainConversation={isMainConversation}
+            isArchived={isArchived}
+            hasZeroEnabledProviders={hasZeroEnabledProviders}
+            hasCaughtUpToBoundary={hasCaughtUpToBoundary}
+            hasSyncError={hasSyncError}
+            frozenNowMs={frozenNowMs}
+            focused={highlighted && focusStatusBar}
+            onSyncNow={onSyncNow}
+            onRerunWithProject={onRerunWithProject}
+            onOpenThreadForOrigin={onOpenThreadForOrigin}
+          />
+        ) : null}
+
+        {/* 分岐フッタ（親会話の分岐可能な確定発言のみ） */}
+        {branchable && (hasExistingThread || !isArchived) && onToggleThread ? (
+          <footer className="mt-2 flex flex-wrap items-center gap-2 border-t border-border pt-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              data-testid={`thread-toggle-${row.message_id}`}
+              onClick={() => onToggleThread(row.message_id)}
+            >
+              {hasExistingThread
+                ? `返信 ${threadInfo.reply_count}件${isThreadExpanded ? "（閉じる）" : ""}`
+                : "スレッドを作成"}
+            </Button>
+          </footer>
+        ) : null}
       </div>
-
-      {/* 起点投稿直下のジョブ現状態欄 */}
-      {jobsForOrigin.length > 0 ? (
-        <JobStatusBar
-          originMessage={row.message}
-          jobs={jobsForOrigin}
-          confirmedRows={allRows}
-          membersById={membersById}
-          projects={projects}
-          isMainConversation={isMainConversation}
-          isArchived={isArchived}
-          hasZeroEnabledProviders={hasZeroEnabledProviders}
-          hasCaughtUpToBoundary={hasCaughtUpToBoundary}
-          hasSyncError={hasSyncError}
-          frozenNowMs={frozenNowMs}
-          focused={highlighted && focusStatusBar}
-          onSyncNow={onSyncNow}
-          onRerunWithProject={onRerunWithProject}
-          onOpenThreadForOrigin={onOpenThreadForOrigin}
-        />
-      ) : null}
-
-      {/* 分岐フッタ（親会話の分岐可能な確定発言のみ） */}
-      {branchable && (hasExistingThread || !isArchived) && onToggleThread ? (
-        <footer className="mt-2 flex flex-wrap items-center gap-2 border-t border-border pt-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            data-testid={`thread-toggle-${row.message_id}`}
-            onClick={() => onToggleThread(row.message_id)}
-          >
-            {hasExistingThread
-              ? `返信 ${threadInfo.reply_count}件${isThreadExpanded ? "（閉じる）" : ""}`
-              : "スレッドを作成"}
-          </Button>
-        </footer>
-      ) : null}
 
       {/* インライン展開スレッド */}
       {threadSlot}

@@ -27,6 +27,7 @@ import type {
   LandingRequest,
   ProjectLayoutMode,
   ProjectViewTab,
+  SyncJobSnapshot,
   ThreadReplyListItem,
 } from "./types";
 
@@ -54,8 +55,8 @@ function useRouteLanding() {
 
 const PANE_CONVERSATION_MIN_PX = 340;
 const PANE_BOARD_MIN_PX = 588;
-const LAYOUT_PANES_MIN_CONTENT_PX = 929;
 const PANE_DIVIDER_PX = 1;
+const LAYOUT_PANES_MIN_CONTENT_PX = PANE_CONVERSATION_MIN_PX + PANE_DIVIDER_PX + PANE_BOARD_MIN_PX;
 
 /**
  * S8 メイン会話画面（ルート `/`、判断1・9・13）。
@@ -237,9 +238,10 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 
   // 作業領域の実効幅（ResizeObserver で計測・判断8）
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const conversationPaneRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(LAYOUT_PANES_MIN_CONTENT_PX);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = workspaceRef.current;
     if (!el) return;
     const updateWidth = () => {
@@ -337,39 +339,64 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
       !isPanesLayout &&
       (workspace.activeTab === "conversation" || workspace.activeTab === "board")
     ) {
-      conversationSessionStore.setActiveTab(projectId, workspace.lastSinglePaneTab);
+      conversationSessionStore.setActiveTab(projectId, workspace.lastOperatedPane);
     }
     prevPanesRef.current = isPanesLayout;
-  }, [isPanesLayout, projectId, workspace.activeTab, workspace.lastSinglePaneTab]);
+  }, [isPanesLayout, projectId, workspace.activeTab, workspace.lastOperatedPane]);
+
+  const dragCleanup = useRef<(() => void) | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: レイアウト・プロジェクト切替時にもドラッグ後片付けを走らせるため、依存に意図的に含める
+  useEffect(() => () => dragCleanup.current?.(), [isPanesLayout, projectId]);
 
   // ペイン境界ドラッグ（会話下限 340px／ボード下限 588px、ダブルクリックで既定配分復帰・判断8）
   const handleDividerPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!workspaceRef.current) return;
+    const area = workspaceRef.current;
+    const pane = conversationPaneRef.current;
+    if (!area || !pane || event.button !== 0) return;
     event.preventDefault();
-    const containerRect = workspaceRef.current.getBoundingClientRect();
-    const totalWidth = containerRect.width;
-    const maxConversationWidth = Math.max(
-      PANE_CONVERSATION_MIN_PX,
-      totalWidth - PANE_BOARD_MIN_PX - PANE_DIVIDER_PX,
-    );
-
+    dragCleanup.current?.();
+    const startX = event.clientX;
+    const pointerId = event.pointerId;
+    const initialWidth = pane.getBoundingClientRect().width;
     const handleMove = (moveEvent: PointerEvent) => {
-      const rawWidth = moveEvent.clientX - containerRect.left;
-      const clamped = Math.min(maxConversationWidth, Math.max(PANE_CONVERSATION_MIN_PX, rawWidth));
-      conversationSessionStore.setConversationPaneWidth(projectId, Math.round(clamped));
+      if (moveEvent.pointerId !== pointerId) return;
+      const max = area.getBoundingClientRect().width - PANE_BOARD_MIN_PX - PANE_DIVIDER_PX;
+      if (max < PANE_CONVERSATION_MIN_PX) return;
+      const width = Math.max(PANE_CONVERSATION_MIN_PX, initialWidth + moveEvent.clientX - startX);
+      conversationSessionStore.setConversationPaneWidth(projectId, Math.min(max, width));
     };
-
-    const handleUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+      dragCleanup.current = null;
     };
-
+    const handleUp = (end: PointerEvent) => {
+      if (end.pointerId === pointerId) cleanup();
+    };
+    dragCleanup.current = cleanup;
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
   };
 
   // S11「スレッドを開く」遷移（判断9・仕上げ §4）
   const [visited, setVisited] = useState(workspace.activeTab === "replies");
+  const [knownJobsByThread, setKnownJobsByThread] = useState<
+    ReadonlyMap<string, ReadonlyMap<string, SyncJobSnapshot>>
+  >(() => new Map());
+  const recordThreadJobs = useCallback(
+    (threadId: string, jobs: readonly SyncJobSnapshot[] | null) => {
+      setKnownJobsByThread((previous) => {
+        if (!jobs?.length && !previous.has(threadId)) return previous;
+        const next = new Map(previous);
+        if (jobs?.length) next.set(threadId, new Map(jobs.map((job) => [job.job_id, job])));
+        else next.delete(threadId);
+        return next;
+      });
+    },
+    [],
+  );
   const replyPane = useRef<HTMLDivElement | null>(null);
   const savedTop = useRef(0);
   const showingReplies = workspace.activeTab === "replies";
@@ -469,7 +496,6 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 
   return (
     <div
-      ref={workspaceRef}
       data-testid="screen-s9-project-workspace"
       className="flex h-[calc(100dvh-var(--size-header)-var(--density-frame-padding)*2-1rem)] min-h-[420px] flex-col gap-3"
     >
@@ -530,10 +556,27 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
       </div>
 
       {/* メイン作業領域（会話コンポーネントは他タブ切替時もアンマウントせず状態を保持する・判断8） */}
-      <div className="relative flex min-h-0 flex-1">
+      <div
+        ref={workspaceRef}
+        data-testid="a1-pane-area"
+        className="relative flex min-h-0 min-w-0 flex-1"
+      >
         {/* 会話ペイン（アンマウント禁止） */}
         <div
+          ref={conversationPaneRef}
           data-testid="s9-conversation-pane"
+          onPointerDownCapture={() =>
+            conversationSessionStore.recordPaneInteraction(projectId, "conversation")
+          }
+          onClickCapture={() =>
+            conversationSessionStore.recordPaneInteraction(projectId, "conversation")
+          }
+          onKeyDownCapture={() =>
+            conversationSessionStore.recordPaneInteraction(projectId, "conversation")
+          }
+          onWheelCapture={() =>
+            conversationSessionStore.recordPaneInteraction(projectId, "conversation")
+          }
           style={
             isPanesLayout
               ? effectiveConversationPaneWidth !== null
@@ -542,7 +585,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
               : undefined
           }
           className={cn(
-            "min-h-0 flex-col",
+            "min-h-0 min-w-0 flex-col",
             showConversation ? "flex" : "hidden",
             !isPanesLayout && "mx-auto w-full max-w-[var(--container-conversation)]",
           )}
@@ -568,6 +611,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
               isArchived={isArchived}
               landingRequest={landingRequest}
               visible={showConversation}
+              onKnownThreadJobs={recordThreadJobs}
               onLandingHandled={(request) => finishLanding(request, true)}
               onLandingFailed={(request) => finishLanding(request, false)}
               className="flex-1"
@@ -583,7 +627,8 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
             title="ドラッグで幅を調整（ダブルクリックで既定幅に戻す）"
             onPointerDown={handleDividerPointerDown}
             onDoubleClick={() => conversationSessionStore.setConversationPaneWidth(projectId, null)}
-            className="mx-1 w-1.5 shrink-0 cursor-col-resize rounded-[var(--radius-full)] bg-border transition-colors hover:bg-accent"
+            style={{ width: PANE_DIVIDER_PX }}
+            className="relative z-10 shrink-0 cursor-col-resize touch-none bg-border after:absolute after:inset-y-0 after:-inset-x-1.5 after:content-[''] hover:bg-accent"
           />
         ) : null}
 
@@ -591,6 +636,18 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
         {showBoard ? (
           <div
             data-testid="s9-board-pane"
+            onPointerDownCapture={() =>
+              conversationSessionStore.recordPaneInteraction(projectId, "board")
+            }
+            onClickCapture={() =>
+              conversationSessionStore.recordPaneInteraction(projectId, "board")
+            }
+            onKeyDownCapture={() =>
+              conversationSessionStore.recordPaneInteraction(projectId, "board")
+            }
+            onWheelCapture={() =>
+              conversationSessionStore.recordPaneInteraction(projectId, "board")
+            }
             style={
               isPanesLayout ? { flex: "1 1 0%", minWidth: `${PANE_BOARD_MIN_PX}px` } : undefined
             }
@@ -617,6 +674,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
               projectId={projectId}
               projectName={projectName}
               openGeneration={openGeneration}
+              knownJobSnapshotsByThread={knownJobsByThread}
               onOpenThreadReply={handleOpenThreadReply}
             />
           </div>
