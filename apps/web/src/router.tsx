@@ -7,9 +7,9 @@ import {
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
+import { OutboxScreen } from "./outbox";
 import {
   MainConversationPlaceholder,
-  OutboxPlaceholder,
   ProjectConversationPlaceholder,
   TasksPlaceholder,
 } from "./routes/placeholders";
@@ -91,7 +91,7 @@ function buildRouteTree(options?: AppRouterOptions) {
   const outboxRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/outbox",
-    component: OutboxPlaceholder,
+    component: OutboxScreen,
   });
 
   const loginRoute = createRoute({

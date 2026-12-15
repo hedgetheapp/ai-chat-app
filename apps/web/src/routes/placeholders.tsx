@@ -109,7 +109,3 @@ export function ProjectConversationPlaceholder() {
 export function TasksPlaceholder() {
   return <PlaceholderCard screenId="s15" title="タスク（S15）" />;
 }
-
-export function OutboxPlaceholder() {
-  return <PlaceholderCard screenId="s21" title="送信箱（S21）" />;
-}
