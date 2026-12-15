@@ -48,6 +48,14 @@ export interface OutboxGlobalPauseState {
   readonly hasAnyGlobalPause: boolean;
 }
 
+export type OutboxEntryOperationKind = "cancel" | "replace";
+
+export interface OutboxEntryOperation {
+  readonly kind: OutboxEntryOperationKind;
+  readonly token: number;
+  readonly draftGeneration: number | null;
+}
+
 export interface OutboxEditDraft {
   readonly messageId: string;
   readonly conversationId: string;
@@ -57,6 +65,7 @@ export interface OutboxEditDraft {
   readonly draftContent: string;
   readonly draftRecipientId: string;
   readonly feedback: string | null;
+  readonly generation: number;
 }
 
 const UNREADABLE_STORAGE_STATUSES: ReadonlySet<OutboxStorageStatus> = new Set([

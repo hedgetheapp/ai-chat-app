@@ -11,6 +11,15 @@ import {
 
 export type OutboxLookupStatus = "loading" | "success" | "error";
 
+export interface RefetchConversationsResult extends FetchConversationsResult {
+  readonly adopted: boolean;
+}
+
+export interface AdoptedConversationsSnapshot {
+  readonly status: OutboxLookupStatus;
+  readonly conversations: readonly OutboxConversationSummary[];
+}
+
 export interface OutboxLookupsState {
   readonly conversations: readonly OutboxConversationSummary[];
   readonly conversationsById: ReadonlyMap<string, OutboxConversationSummary>;
@@ -20,7 +29,8 @@ export interface OutboxLookupsState {
   readonly membersStatus: OutboxLookupStatus;
   readonly projectsById: ReadonlyMap<string, ReturnType<typeof useProjects>["projects"][number]>;
   readonly membersLoaded: boolean;
-  readonly refetchConversations: () => Promise<FetchConversationsResult>;
+  readonly getAdoptedConversations: () => AdoptedConversationsSnapshot;
+  readonly refetchConversations: () => Promise<RefetchConversationsResult>;
   readonly refetchMembers: () => Promise<FetchMembersResult>;
 }
 
@@ -37,28 +47,49 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
 
   const convControllerRef = useRef<AbortController | null>(null);
   const convRequestIdRef = useRef(0);
+  const adoptedConversationsRef = useRef<AdoptedConversationsSnapshot>({
+    status: "loading",
+    conversations: [],
+  });
   const membersControllerRef = useRef<AbortController | null>(null);
   const membersRequestIdRef = useRef(0);
 
-  const refetchConversations = useCallback(async (): Promise<FetchConversationsResult> => {
+  const getAdoptedConversations = useCallback(
+    (): AdoptedConversationsSnapshot => adoptedConversationsRef.current,
+    [],
+  );
+
+  const refetchConversations = useCallback(async (): Promise<RefetchConversationsResult> => {
     convControllerRef.current?.abort();
     const controller = new AbortController();
     convControllerRef.current = controller;
     const requestId = convRequestIdRef.current + 1;
     convRequestIdRef.current = requestId;
 
+    adoptedConversationsRef.current = {
+      status: "loading",
+      conversations: adoptedConversationsRef.current.conversations,
+    };
     setConversationsStatus("loading");
     const result = await fetchConversationsList(controller.signal, fetchFn);
     if (controller.signal.aborted || convRequestIdRef.current !== requestId) {
-      return result;
+      return { ...result, adopted: false };
     }
     if (result.ok) {
+      adoptedConversationsRef.current = {
+        status: "success",
+        conversations: result.conversations,
+      };
       setConversations(result.conversations);
       setConversationsStatus("success");
     } else {
+      adoptedConversationsRef.current = {
+        status: "error",
+        conversations: adoptedConversationsRef.current.conversations,
+      };
       setConversationsStatus("error");
     }
-    return result;
+    return { ...result, adopted: true };
   }, [fetchFn]);
 
   const refetchMembers = useCallback(async (): Promise<FetchMembersResult> => {
@@ -134,6 +165,7 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
     membersStatus,
     projectsById,
     membersLoaded: membersStatus === "success",
+    getAdoptedConversations,
     refetchConversations,
     refetchMembers,
   };

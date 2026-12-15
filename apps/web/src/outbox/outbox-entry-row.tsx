@@ -22,6 +22,8 @@ import {
   isEntryReplaceable,
   isUntriedQueued,
   type OutboxEditDraft,
+  type OutboxEntryOperation,
+  type OutboxEntryOperationKind,
   type OutboxGlobalPauseState,
   type ResolvedConversationInfo,
   type ResolvedMemberInfo,
@@ -167,7 +169,15 @@ export interface OutboxEntryRowProps {
   readonly isResumingProlonged: boolean;
   readonly conflictCheckState: ConflictCheckState;
   readonly editDraft: OutboxEditDraft | null;
+  readonly operation: OutboxEntryOperation | null;
   readonly getLatestSnapshot: () => OutboxSnapshot;
+  readonly getEntryOperation: (messageId: string) => OutboxEntryOperation | null;
+  readonly onBeginEntryOperation: (
+    messageId: string,
+    kind: OutboxEntryOperationKind,
+    draftGeneration: number | null,
+  ) => number | null;
+  readonly onEndEntryOperation: (messageId: string, token: number) => void;
   readonly onOpenEditDraft: (entry: OutboxEntry, initialRecipientId: string) => void;
   readonly onUpdateEditDraft: (
     messageId: string,
@@ -176,8 +186,9 @@ export interface OutboxEntryRowProps {
       readonly draftRecipientId?: string;
       readonly feedback?: string | null;
     },
+    expectedGeneration?: number,
   ) => void;
-  readonly onCloseEditDraft: (messageId: string) => void;
+  readonly onCloseEditDraft: (messageId: string, expectedGeneration?: number) => void;
   readonly onCancelEntry: (messageId: string) => Promise<CancelResult>;
   readonly onReplaceEntry: (messageId: string, input: OutboxReplaceInput) => Promise<ReplaceResult>;
   readonly onCheckConflict: (entry: OutboxEntry) => Promise<void>;
@@ -235,7 +246,11 @@ export function OutboxEntryRow({
   isResumingProlonged,
   conflictCheckState,
   editDraft,
+  operation,
   getLatestSnapshot,
+  getEntryOperation,
+  onBeginEntryOperation,
+  onEndEntryOperation,
   onOpenEditDraft,
   onUpdateEditDraft,
   onCloseEditDraft,
@@ -263,13 +278,11 @@ export function OutboxEntryRow({
   const [bodyExpanded, setBodyExpanded] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [cancelDialog, setCancelDialog] = useState<CancelDialogContext | null>(null);
-  const [isCancelling, setIsCancelling] = useState(false);
-
   const [replaceConfirm, setReplaceConfirm] = useState<ReplaceConfirmContext | null>(null);
-  const [isReplacing, setIsReplacing] = useState(false);
 
-  const isCancellingRef = useRef(false);
-  const isReplacingRef = useRef(false);
+  const isCancelling = operation?.kind === "cancel";
+  const isReplacing = operation?.kind === "replace";
+
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // 最新 lookup / draft を非同期・同期直前チェックで参照するための ref
@@ -322,7 +335,11 @@ export function OutboxEntryRow({
       setReplaceConfirm(null);
       setActionFeedback(replaceConfirmInvalidReason);
       if (editDraft) {
-        onUpdateEditDraft(entry.message_id, { feedback: replaceConfirmInvalidReason });
+        onUpdateEditDraft(
+          entry.message_id,
+          { feedback: replaceConfirmInvalidReason },
+          editDraft.generation,
+        );
       }
     }
   }, [
@@ -347,7 +364,9 @@ export function OutboxEntryRow({
   };
 
   const openCancelDialog = () => {
-    if (!canCancel || isCancelling || isReplacing) return;
+    if (!canCancel || isCancelling || isReplacing || getEntryOperation(entry.message_id) !== null) {
+      return;
+    }
     setActionFeedback(null);
     setCancelDialog({
       messageId: entry.message_id,
@@ -357,7 +376,14 @@ export function OutboxEntryRow({
   };
 
   const openEditForm = () => {
-    if (!canReplace || isReplacing || isCancelling) return;
+    if (
+      !canReplace ||
+      isReplacing ||
+      isCancelling ||
+      getEntryOperation(entry.message_id) !== null
+    ) {
+      return;
+    }
     if (editOpen) {
       // 編集中に再押下しても下書きを初期化せず、フォームへフォーカスを移す（I-7）
       textareaRef.current?.focus();
@@ -370,24 +396,25 @@ export function OutboxEntryRow({
   };
 
   const handleConfirmCancel = async () => {
-    if (isCancellingRef.current || isReplacingRef.current || !cancelDialog) {
+    if (!cancelDialog) {
+      return;
+    }
+    const activeOperation = getEntryOperation(cancelDialog.messageId);
+    if (activeOperation !== null) {
       return;
     }
     const { latestEntry, latestCanMutate } = readLatestEntryAndMutate();
-    const invalidReason = getCancelInvalidReason(
-      cancelDialog,
-      latestEntry,
-      latestCanMutate,
-      isReplacingRef.current,
-    );
+    const invalidReason = getCancelInvalidReason(cancelDialog, latestEntry, latestCanMutate, false);
     if (invalidReason !== null) {
       setCancelDialog(null);
       setActionFeedback(invalidReason);
       return;
     }
 
-    isCancellingRef.current = true;
-    setIsCancelling(true);
+    const opToken = onBeginEntryOperation(cancelDialog.messageId, "cancel", null);
+    if (opToken === null) {
+      return;
+    }
     setActionFeedback(null);
     try {
       const result = await onCancelEntry(cancelDialog.messageId);
@@ -400,13 +427,12 @@ export function OutboxEntryRow({
         }
       }
     } finally {
-      isCancellingRef.current = false;
-      setIsCancelling(false);
+      onEndEntryOperation(cancelDialog.messageId, opToken);
     }
   };
 
   const executeReplace = async (requireAcceptanceUnknown: boolean) => {
-    if (isReplacingRef.current || isCancellingRef.current) {
+    if (getEntryOperation(entry.message_id) !== null) {
       return;
     }
     const { latestEntry, latestCanMutate } = readLatestEntryAndMutate();
@@ -418,12 +444,13 @@ export function OutboxEntryRow({
 
     const currentContent = latestDraft?.draftContent ?? "";
     const currentRecipientId = latestDraft?.draftRecipientId ?? "";
+    const capturedGeneration = latestDraft?.generation ?? null;
 
     const invalidReason = getReplaceInvalidReason({
       targetMessageId: entry.message_id,
       latestEntry,
       latestCanMutate,
-      isCancellingNow: isCancellingRef.current,
+      isCancellingNow: getEntryOperation(entry.message_id)?.kind === "cancel",
       membersStatus: latestMembersStatus,
       activeMembers: latestActiveMembers,
       draftRecipientId: currentRecipientId,
@@ -433,8 +460,8 @@ export function OutboxEntryRow({
     if (invalidReason !== null) {
       setReplaceConfirm(null);
       setActionFeedback(invalidReason);
-      if (latestDraft) {
-        onUpdateEditDraft(entry.message_id, { feedback: invalidReason });
+      if (capturedGeneration !== null) {
+        onUpdateEditDraft(entry.message_id, { feedback: invalidReason }, capturedGeneration);
       }
       return;
     }
@@ -446,11 +473,13 @@ export function OutboxEntryRow({
       return;
     }
 
-    isReplacingRef.current = true;
-    setIsReplacing(true);
+    const opToken = onBeginEntryOperation(latestEntry.message_id, "replace", capturedGeneration);
+    if (opToken === null) {
+      return;
+    }
     setActionFeedback(null);
-    if (latestDraft) {
-      onUpdateEditDraft(entry.message_id, { feedback: null });
+    if (capturedGeneration !== null) {
+      onUpdateEditDraft(latestEntry.message_id, { feedback: null }, capturedGeneration);
     }
     try {
       const result = await onReplaceEntry(latestEntry.message_id, {
@@ -468,30 +497,36 @@ export function OutboxEntryRow({
       });
       setReplaceConfirm(null);
       if (result.ok) {
-        onCloseEditDraft(latestEntry.message_id);
+        if (capturedGeneration !== null) {
+          onCloseEditDraft(latestEntry.message_id, capturedGeneration);
+        }
       } else {
         const msg = "変更は反映されていません";
-        setActionFeedback(msg);
-        if (latestDraft) {
-          onUpdateEditDraft(latestEntry.message_id, { feedback: msg });
+        if (
+          capturedGeneration === null ||
+          latestLookupRef.current.editDraft?.generation === capturedGeneration
+        ) {
+          setActionFeedback(msg);
+        }
+        if (capturedGeneration !== null) {
+          onUpdateEditDraft(latestEntry.message_id, { feedback: msg }, capturedGeneration);
         }
       }
     } finally {
-      isReplacingRef.current = false;
-      setIsReplacing(false);
+      onEndEntryOperation(latestEntry.message_id, opToken);
     }
   };
 
   const handleSubmitEditForm = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (isReplacingRef.current || isCancellingRef.current) return;
+    if (isReplacing || isCancelling || getEntryOperation(entry.message_id) !== null) return;
 
     const { latestEntry, latestCanMutate } = readLatestEntryAndMutate();
     const invalidReason = getReplaceInvalidReason({
       targetMessageId: entry.message_id,
       latestEntry,
       latestCanMutate,
-      isCancellingNow: isCancellingRef.current,
+      isCancellingNow: getEntryOperation(entry.message_id)?.kind === "cancel",
       membersStatus,
       activeMembers,
       draftRecipientId,
@@ -501,7 +536,7 @@ export function OutboxEntryRow({
     if (invalidReason !== null) {
       setActionFeedback(invalidReason);
       if (editDraft) {
-        onUpdateEditDraft(entry.message_id, { feedback: invalidReason });
+        onUpdateEditDraft(entry.message_id, { feedback: invalidReason }, editDraft.generation);
       }
       return;
     }

@@ -39,6 +39,8 @@ export {
   isUntriedQueued,
   type OutboxConversationGroup,
   type OutboxEditDraft,
+  type OutboxEntryOperation,
+  type OutboxEntryOperationKind,
   type OutboxGlobalPauseState,
   type PendingSummaryBreakdown,
   type ResolvedConversationInfo,
@@ -60,7 +62,9 @@ export {
 } from "./outbox-entry-row";
 export { OutboxScreen } from "./outbox-screen";
 export {
+  type AdoptedConversationsSnapshot,
   type OutboxLookupStatus,
   type OutboxLookupsState,
+  type RefetchConversationsResult,
   useOutboxLookups,
 } from "./use-outbox-lookups";

@@ -1,5 +1,5 @@
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
 import type {
@@ -10,6 +10,7 @@ import type {
   OutboxStorageStatus,
   ReplaceResult,
 } from "../lib/outbox";
+import type { OutboxConversationSummary } from "./api";
 import {
   canMutateOutbox,
   canNavigateBackInApp,
@@ -26,6 +27,8 @@ import {
   isStorageEvicted,
   isStorageUnreadable,
   type OutboxEditDraft,
+  type OutboxEntryOperation,
+  type OutboxEntryOperationKind,
   resolveConversationInfo,
   resolveMemberInfo,
 } from "./model";
@@ -45,6 +48,14 @@ function getUnreadableReasonText(status: OutboxStorageStatus): string {
     default:
       return "端末の保存領域（IndexedDB）を読み取れませんでした。";
   }
+}
+
+function isStorageRecovered(snapshot: OutboxSnapshot): boolean {
+  return (
+    snapshot.storageStatus === "ready" &&
+    snapshot.meta !== null &&
+    snapshot.meta.storage_evicted !== true
+  );
 }
 
 /**
@@ -138,22 +149,52 @@ export function OutboxScreen() {
   const navigate = useNavigate();
   const lookups = useOutboxLookups();
 
+  const unreadable = isStorageUnreadable(snapshot.storageStatus);
+  const isEvicted = isStorageEvicted(snapshot);
+  const pendingCountAvailable = useMemo(() => isPendingCountAvailable(snapshot), [snapshot]);
+
   const [canGoBack] = useState<boolean>(() => canNavigateBackInApp());
   const [isResumingProlonged, setIsResumingProlonged] = useState(false);
   const [prolongedResumeError, setProlongedResumeError] = useState<string | null>(null);
   const [isRetryingStorage, setIsRetryingStorage] = useState(false);
   const [isRetryingAckCommit, setIsRetryingAckCommit] = useState(false);
-  const [evictedResyncStatus, setEvictedResyncStatus] = useState<EvictedResyncStatus>("idle");
+
+  // 重要2（I-4）：消失世代（eviction epoch）と再取得結果の対応付け
+  const evictionEpochRef = useRef<number>(isEvicted ? 1 : 0);
+  const prevIsEvictedRef = useRef<boolean>(isEvicted);
+  const evictedResyncRunIdRef = useRef<number>(0);
+  const [evictionEpoch, setEvictionEpoch] = useState<number>(() => (isEvicted ? 1 : 0));
+  const [evictedResyncState, setEvictedResyncState] = useState<{
+    readonly status: EvictedResyncStatus;
+    readonly epoch: number;
+  }>(() => ({ status: "idle", epoch: isEvicted ? 1 : 0 }));
+
   const [conflictCheckById, setConflictCheckById] = useState<
     Readonly<Record<string, ConflictCheckState>>
   >({});
   const [editDraftsById, setEditDraftsById] = useState<Readonly<Record<string, OutboxEditDraft>>>(
     {},
   );
+  const draftGenerationByIdRef = useRef<Map<string, number>>(new Map());
 
-  const unreadable = isStorageUnreadable(snapshot.storageStatus);
-  const isEvicted = isStorageEvicted(snapshot);
-  const pendingCountAvailable = useMemo(() => isPendingCountAvailable(snapshot), [snapshot]);
+  // 重要1（I-1/I-7）：行操作レジストリ（ref が権威、state は描画ミラー）
+  const entryOperationsRef = useRef<Map<string, OutboxEntryOperation>>(new Map());
+  const nextOperationTokenRef = useRef<number>(0);
+  const [operationsById, setOperationsById] = useState<
+    Readonly<Record<string, OutboxEntryOperation>>
+  >({});
+
+  // 会話一覧の最新採用状態を非同期処理から参照するための ref ミラー
+  const latestConversationsRef = useRef({
+    conversations: lookups.conversations,
+    status: lookups.conversationsStatus,
+    getAdoptedConversations: lookups.getAdoptedConversations,
+  });
+  latestConversationsRef.current = {
+    conversations: lookups.conversations,
+    status: lookups.conversationsStatus,
+    getAdoptedConversations: lookups.getAdoptedConversations,
+  };
 
   const nowMs = useOutboxClock(snapshot, unreadable);
 
@@ -182,15 +223,19 @@ export function OutboxScreen() {
     [pendingCountAvailable, pendingSummary.total, globalPause, snapshot],
   );
 
-  // 新しい消失を検出したら、前回の再取得成功表示を失効させる（判断変更3・I-4）
-  const effectiveEvictedResyncStatus: EvictedResyncStatus =
-    evictedResyncStatus === "succeeded" && isEvicted ? "idle" : evictedResyncStatus;
-
+  // 新しい消失（false → true）を検出したら消失世代を進め、旧世代の結果表示を失効させる（重要2・I-4）
   useEffect(() => {
-    if (evictedResyncStatus === "succeeded" && isEvicted) {
-      setEvictedResyncStatus("idle");
+    if (!prevIsEvictedRef.current && isEvicted) {
+      const nextEpoch = evictionEpochRef.current + 1;
+      evictionEpochRef.current = nextEpoch;
+      setEvictionEpoch(nextEpoch);
+      setEvictedResyncState({ status: "idle", epoch: nextEpoch });
     }
-  }, [evictedResyncStatus, isEvicted]);
+    prevIsEvictedRef.current = isEvicted;
+  }, [isEvicted]);
+
+  const effectiveEvictedResyncStatus: EvictedResyncStatus =
+    evictedResyncState.epoch === evictionEpoch ? evictedResyncState.status : "idle";
 
   // 読み取り可能な間だけ、消滅・置換・状態変化した行の編集下書きを失効させる（I-7）
   // 読み取り不可の間はアンマウントを跨いで下書きを保持する
@@ -228,12 +273,56 @@ export function OutboxScreen() {
 
   const getLatestSnapshot = useCallback(() => engine.getSnapshot(), [engine]);
 
+  const getEntryOperation = useCallback(
+    (messageId: string): OutboxEntryOperation | null =>
+      entryOperationsRef.current.get(messageId) ?? null,
+    [],
+  );
+
+  const beginEntryOperation = useCallback(
+    (
+      messageId: string,
+      kind: OutboxEntryOperationKind,
+      draftGeneration: number | null,
+    ): number | null => {
+      if (entryOperationsRef.current.has(messageId)) {
+        return null;
+      }
+      const token = nextOperationTokenRef.current + 1;
+      nextOperationTokenRef.current = token;
+      const operation: OutboxEntryOperation = { kind, token, draftGeneration };
+      entryOperationsRef.current.set(messageId, operation);
+      setOperationsById((prev) => ({ ...prev, [messageId]: operation }));
+      return token;
+    },
+    [],
+  );
+
+  const endEntryOperation = useCallback((messageId: string, token: number): void => {
+    const current = entryOperationsRef.current.get(messageId);
+    if (!current || current.token !== token) {
+      return;
+    }
+    entryOperationsRef.current.delete(messageId);
+    setOperationsById((prev) => {
+      const existing = prev[messageId];
+      if (!existing || existing.token !== token) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+  }, []);
+
   const handleOpenEditDraft = useCallback((entry: OutboxEntry, initialRecipientId: string) => {
     setEditDraftsById((prev) => {
       const existing = prev[entry.message_id];
       if (existing && isEditDraftMatchingEntry(existing, entry)) {
         return prev;
       }
+      const nextGeneration = (draftGenerationByIdRef.current.get(entry.message_id) ?? 0) + 1;
+      draftGenerationByIdRef.current.set(entry.message_id, nextGeneration);
       return {
         ...prev,
         [entry.message_id]: {
@@ -245,6 +334,7 @@ export function OutboxScreen() {
           draftContent: entry.request.content_md,
           draftRecipientId: initialRecipientId,
           feedback: null,
+          generation: nextGeneration,
         },
       };
     });
@@ -258,10 +348,14 @@ export function OutboxScreen() {
         readonly draftRecipientId?: string;
         readonly feedback?: string | null;
       },
+      expectedGeneration?: number,
     ) => {
       setEditDraftsById((prev) => {
         const current = prev[messageId];
         if (!current) return prev;
+        if (expectedGeneration !== undefined && current.generation !== expectedGeneration) {
+          return prev;
+        }
         return {
           ...prev,
           [messageId]: {
@@ -278,9 +372,13 @@ export function OutboxScreen() {
     [],
   );
 
-  const handleCloseEditDraft = useCallback((messageId: string) => {
+  const handleCloseEditDraft = useCallback((messageId: string, expectedGeneration?: number) => {
     setEditDraftsById((prev) => {
-      if (!(messageId in prev)) return prev;
+      const current = prev[messageId];
+      if (!current) return prev;
+      if (expectedGeneration !== undefined && current.generation !== expectedGeneration) {
+        return prev;
+      }
       const next = { ...prev };
       delete next[messageId];
       return next;
@@ -320,56 +418,113 @@ export function OutboxScreen() {
     }
   }, [engine]);
 
-  // 判断変更3・I-4：端末回復＋会話一覧成功＋全会話 syncConversation 成功でのみ成功とする
+  // 判断変更3・I-4・重要2：消失世代と各非同期出口の保存状態を確認し、端末回復＋採用済み一覧成功＋全会話同期成功でのみ成功とする
   const handleEvictedResync = useCallback(async () => {
-    setEvictedResyncStatus("running");
+    const capturedEpoch = evictionEpochRef.current;
+    const runId = evictedResyncRunIdRef.current + 1;
+    evictedResyncRunIdRef.current = runId;
+
+    const isCurrentRun = () =>
+      evictionEpochRef.current === capturedEpoch && evictedResyncRunIdRef.current === runId;
+
+    const setStatusIfCurrent = (status: EvictedResyncStatus) => {
+      if (!isCurrentRun()) return;
+      setEvictedResyncState({ status, epoch: capturedEpoch });
+    };
+
+    setStatusIfCurrent("running");
+
+    // 出口 1: 保存再試行の後
     try {
       await engine.retryStorageAndSync();
     } catch {
-      setEvictedResyncStatus("storage_failed");
+      setStatusIfCurrent("storage_failed");
       return;
     }
+    if (!isCurrentRun()) return;
 
     const afterStorage = engine.getSnapshot();
-    if (
-      afterStorage.storageStatus !== "ready" ||
-      afterStorage.meta === null ||
-      afterStorage.meta.storage_evicted === true
-    ) {
-      setEvictedResyncStatus("storage_failed");
+    if (!isStorageRecovered(afterStorage)) {
+      setStatusIfCurrent("storage_failed");
       return;
     }
 
+    // 出口 2: 会話一覧再取得の後
     const convResult = await lookups.refetchConversations();
-    if (!convResult.ok) {
-      setEvictedResyncStatus("server_unconfirmed");
+    if (!isCurrentRun()) return;
+
+    const afterConvFetch = engine.getSnapshot();
+    if (!isStorageRecovered(afterConvFetch)) {
+      if (isStorageEvicted(afterConvFetch)) {
+        return;
+      }
+      setStatusIfCurrent("storage_failed");
       return;
     }
 
-    for (const conv of convResult.conversations) {
+    let targetConversations: readonly OutboxConversationSummary[];
+    if (convResult.adopted) {
+      if (!convResult.ok) {
+        setStatusIfCurrent("server_unconfirmed");
+        return;
+      }
+      targetConversations = convResult.conversations;
+    } else {
+      const latestAdopted = latestConversationsRef.current.getAdoptedConversations();
+      if (latestAdopted.status !== "success") {
+        setStatusIfCurrent("server_unconfirmed");
+        return;
+      }
+      targetConversations = latestAdopted.conversations;
+    }
+
+    // 出口 3: 各 syncConversation の後
+    for (const conv of targetConversations) {
+      let synced: boolean;
       try {
-        const synced = await engine.syncConversation(conv.id);
-        if (!synced) {
-          setEvictedResyncStatus("server_unconfirmed");
+        synced = await engine.syncConversation(conv.id);
+      } catch {
+        if (!isCurrentRun()) return;
+        const afterSyncError = engine.getSnapshot();
+        if (!isStorageRecovered(afterSyncError)) {
+          if (isStorageEvicted(afterSyncError)) {
+            return;
+          }
+          setStatusIfCurrent("storage_failed");
           return;
         }
-      } catch {
-        setEvictedResyncStatus("server_unconfirmed");
+        setStatusIfCurrent("server_unconfirmed");
+        return;
+      }
+
+      if (!isCurrentRun()) return;
+      const afterSync = engine.getSnapshot();
+      if (!isStorageRecovered(afterSync)) {
+        if (isStorageEvicted(afterSync)) {
+          return;
+        }
+        setStatusIfCurrent("storage_failed");
+        return;
+      }
+
+      if (!synced) {
+        setStatusIfCurrent("server_unconfirmed");
         return;
       }
     }
 
+    // 出口 4: 最終保存確認
+    if (!isCurrentRun()) return;
     const finalSnapshot = engine.getSnapshot();
-    if (
-      finalSnapshot.storageStatus !== "ready" ||
-      finalSnapshot.meta === null ||
-      finalSnapshot.meta.storage_evicted === true
-    ) {
-      setEvictedResyncStatus("storage_failed");
+    if (!isStorageRecovered(finalSnapshot)) {
+      if (isStorageEvicted(finalSnapshot)) {
+        return;
+      }
+      setStatusIfCurrent("storage_failed");
       return;
     }
 
-    setEvictedResyncStatus("succeeded");
+    setStatusIfCurrent("succeeded");
   }, [engine, lookups.refetchConversations]);
 
   const handleReloadPage = useCallback(() => {
@@ -512,7 +667,7 @@ export function OutboxScreen() {
                 送信機能を停止しています
               </h2>
               <p>
-                この端末では保存領域（IndexedDB）を利用できないため、送信機能を停止しています。この画面で編集中の内容は、画面を閉じるまで保持されます（メモリのみでの送信は行いません）。
+                この端末では保存領域（IndexedDB）を利用できないため、送信機能を停止しています。編集中の内容は、一時的に読み取れなくなっても、同じ送信待ちの行に戻れた場合に復元されます（メモリのみでの送信は行いません）。
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -619,7 +774,9 @@ export function OutboxScreen() {
                     <span className="text-xs text-muted-foreground tabular-nums">
                       {isEvicted
                         ? `端末から読める未達 ${group.entries.length}件`
-                        : `未達 ${group.entries.length}件`}
+                        : pendingCountAvailable
+                          ? `未達 ${group.entries.length}件`
+                          : `未達 ${group.entries.length}件（表示できる範囲）`}
                     </span>
                   </div>
                   {groupPauseLabel ? (
@@ -635,13 +792,14 @@ export function OutboxScreen() {
                   ) : null}
                 </div>
 
-                {/* 先頭行 failed_permanent で後続がある場合の案内行（判断変更5・I-6） */}
+                {/* 先頭行 failed_permanent で後続がある場合の案内行（判断変更5・I-6・軽微2） */}
                 {group.headFailedPermanent && trailingCount > 0 ? (
                   <p
                     data-testid={`outbox-group-blocked-${group.conversationId}`}
                     className="border-b border-border bg-background/30 px-[var(--outbox-row-padding-inline)] py-2 text-xs text-foreground"
                   >
                     先頭の未確認行が要対応のため、この会話の後続 {trailingCount}件
+                    {pendingCountAvailable ? "" : "（表示できる範囲）"}
                     は順序を保って停止中です
                     {otherConversationsContinue ? "。他の会話の送信は継続されます。" : "。"}
                   </p>
@@ -677,7 +835,11 @@ export function OutboxScreen() {
                         isResumingProlonged={isResumingProlonged}
                         conflictCheckState={conflictCheckById[entry.message_id] ?? "idle"}
                         editDraft={matchedDraft}
+                        operation={operationsById[entry.message_id] ?? null}
                         getLatestSnapshot={getLatestSnapshot}
+                        getEntryOperation={getEntryOperation}
+                        onBeginEntryOperation={beginEntryOperation}
+                        onEndEntryOperation={endEntryOperation}
                         onOpenEditDraft={handleOpenEditDraft}
                         onUpdateEditDraft={handleUpdateEditDraft}
                         onCloseEditDraft={handleCloseEditDraft}
