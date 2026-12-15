@@ -194,9 +194,15 @@ export function OutboxAckedSection({
                         asChild
                       >
                         {convInfo.target.to === "/" ? (
-                          <Link to="/">対象会話を開く</Link>
+                          <Link to="/" search={{ message: entry.message_id }}>
+                            対象会話を開く
+                          </Link>
                         ) : (
-                          <Link to="/projects/$projectId" params={convInfo.target.params}>
+                          <Link
+                            to="/projects/$projectId"
+                            params={convInfo.target.params}
+                            search={{ message: entry.message_id }}
+                          >
                             対象会話を開く
                           </Link>
                         )}

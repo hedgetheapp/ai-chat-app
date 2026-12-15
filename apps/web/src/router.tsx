@@ -4,15 +4,16 @@ import {
   createRouter,
   type RouterHistory,
 } from "@tanstack/react-router";
+import {
+  MainConversationScreen,
+  ProjectWorkspaceScreen,
+  UnaffiliatedNotesPlaceholderScreen,
+} from "./conversation";
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
 import { OutboxScreen } from "./outbox";
-import {
-  MainConversationPlaceholder,
-  ProjectConversationPlaceholder,
-  TasksPlaceholder,
-} from "./routes/placeholders";
+import { TasksPlaceholder } from "./routes/placeholders";
 import {
   DisableProviderPlaceholderScreen,
   LoginScreen,
@@ -25,6 +26,14 @@ import { WindowsProvider } from "./windows";
 export interface AppRouterOptions {
   readonly history?: RouterHistory;
   readonly outboxEngine?: OutboxEngine;
+}
+
+function validateMessageSearch(search: Record<string, unknown>): { message?: string } {
+  const raw = search.message;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    return { message: raw.trim() };
+  }
+  return {};
 }
 
 function buildRouteTree(options?: AppRouterOptions) {
@@ -45,13 +54,21 @@ function buildRouteTree(options?: AppRouterOptions) {
   const indexRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/",
-    component: MainConversationPlaceholder,
+    validateSearch: validateMessageSearch,
+    component: MainConversationScreen,
   });
 
   const projectRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/projects/$projectId",
-    component: ProjectConversationPlaceholder,
+    validateSearch: validateMessageSearch,
+    component: ProjectWorkspaceScreen,
+  });
+
+  const unaffiliatedNotesRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/documents/unaffiliated",
+    component: UnaffiliatedNotesPlaceholderScreen,
   });
 
   const tasksRoute = createRoute({
@@ -107,6 +124,7 @@ function buildRouteTree(options?: AppRouterOptions) {
   return rootRoute.addChildren([
     indexRoute,
     projectRoute,
+    unaffiliatedNotesRoute,
     tasksRoute,
     settingsRoute,
     settingsSetupRoute,

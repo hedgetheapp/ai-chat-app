@@ -1,0 +1,806 @@
+import type {
+  ConversationScopeType,
+  JobStatus,
+  MessageDeliveryStatus,
+  MessageSenderType,
+} from "@ai-chat-app/shared";
+import type { ConfirmedMessage } from "../lib/outbox";
+import type {
+  BatonSourceType,
+  ConversationDetail,
+  ConversationMember,
+  ConversationSyncResponse,
+  ProjectMemberAssignment,
+  SyncJobSnapshot,
+  SyncSummary,
+  ThreadRepliesPageResponse,
+  ThreadReplyCountEntry,
+  ThreadReplyListItem,
+} from "./types";
+
+export class ConversationApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+
+  constructor(message: string, status: number, code: string | null = null) {
+    super(message);
+    this.name = "ConversationApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function asNullableString(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  return typeof value === "string" ? value : undefined;
+}
+
+function asSafeNonNegativeInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function asFlag(value: unknown): 0 | 1 | null {
+  if (value === 0 || value === 1) return value;
+  return null;
+}
+
+const VALID_SCOPES: ReadonlySet<string> = new Set(["main", "project_stream", "thread"]);
+const VALID_SENDERS: ReadonlySet<string> = new Set(["user", "ai_member", "system"]);
+const VALID_DELIVERY: ReadonlySet<string> = new Set([
+  "accepted",
+  "completed",
+  "cancelled",
+  "failed",
+]);
+const VALID_JOB_STATUSES: ReadonlySet<string> = new Set([
+  "queued",
+  "running",
+  "handoff",
+  "waiting_approval",
+  "manual_review",
+  "unresumable",
+  "failed",
+  "completed",
+  "cancelled",
+]);
+const VALID_BATON_SOURCES: ReadonlySet<string> = new Set([
+  "user_instruction",
+  "user_approval",
+  "ai_handoff",
+  "routine",
+]);
+
+function parseConversationDetail(raw: unknown): ConversationDetail | null {
+  if (!isRecord(raw)) return null;
+  const id = asNonEmptyString(raw.id);
+  const scopeType =
+    typeof raw.scope_type === "string" && VALID_SCOPES.has(raw.scope_type)
+      ? (raw.scope_type as ConversationScopeType)
+      : null;
+  const projectId = asNullableString(raw.project_id);
+  const parentId = asNullableString(raw.parent_conversation_id);
+  const rootMsgId = asNullableString(raw.root_message_id);
+  const title = typeof raw.title === "string" ? raw.title : null;
+  const replyCount = asSafeNonNegativeInt(raw.reply_count);
+  const lastServerSeq = asSafeNonNegativeInt(raw.last_server_seq);
+  const lastTurnSeq = asSafeNonNegativeInt(raw.last_turn_seq);
+  const lastMessageAt = asNullableString(raw.last_message_at);
+  const isArchived = asFlag(raw.is_archived);
+  const createdAt = asNonEmptyString(raw.created_at);
+  const updatedAt = asNonEmptyString(raw.updated_at);
+  const projectStatus =
+    raw.project_status === null ||
+    raw.project_status === "active" ||
+    raw.project_status === "archived"
+      ? raw.project_status
+      : null;
+
+  if (
+    !id ||
+    !scopeType ||
+    projectId === undefined ||
+    parentId === undefined ||
+    rootMsgId === undefined ||
+    title === null ||
+    replyCount === null ||
+    lastServerSeq === null ||
+    lastTurnSeq === null ||
+    lastMessageAt === undefined ||
+    isArchived === null ||
+    !createdAt ||
+    !updatedAt
+  ) {
+    return null;
+  }
+
+  return {
+    id,
+    scope_type: scopeType,
+    project_id: projectId,
+    parent_conversation_id: parentId,
+    root_message_id: rootMsgId,
+    title,
+    reply_count: replyCount,
+    last_server_seq: lastServerSeq,
+    last_turn_seq: lastTurnSeq,
+    last_message_at: lastMessageAt,
+    is_archived: isArchived,
+    created_at: createdAt,
+    updated_at: updatedAt,
+    project_status: projectStatus,
+    project_is_archived:
+      typeof raw.project_is_archived === "boolean"
+        ? raw.project_is_archived
+        : projectStatus === "archived",
+  };
+}
+
+function parseConfirmedMessage(raw: unknown): ConfirmedMessage | null {
+  if (!isRecord(raw)) return null;
+  const id = asNonEmptyString(raw.id);
+  const conversationId = asNonEmptyString(raw.conversation_id);
+  const projectId = asNullableString(raw.project_id);
+  const serverSeq = asSafeNonNegativeInt(raw.server_seq);
+  const turnSeq = asSafeNonNegativeInt(raw.turn_seq);
+  const senderType =
+    typeof raw.sender_type === "string" && VALID_SENDERS.has(raw.sender_type)
+      ? (raw.sender_type as MessageSenderType)
+      : null;
+  const senderMemberId = asNullableString(raw.sender_member_id);
+  const contentMd = typeof raw.content_md === "string" ? raw.content_md : null;
+  const deliveryStatus =
+    typeof raw.delivery_status === "string" && VALID_DELIVERY.has(raw.delivery_status)
+      ? (raw.delivery_status as MessageDeliveryStatus)
+      : null;
+  const jobId = asNullableString(raw.job_id);
+  const structuredActionsJson =
+    raw.structured_actions_json === undefined
+      ? null
+      : asNullableString(raw.structured_actions_json);
+  const createdAt = asNonEmptyString(raw.created_at);
+  const updatedAt = asNonEmptyString(raw.updated_at);
+
+  if (
+    !id ||
+    !conversationId ||
+    projectId === undefined ||
+    serverSeq === null ||
+    turnSeq === null ||
+    !senderType ||
+    senderMemberId === undefined ||
+    contentMd === null ||
+    !deliveryStatus ||
+    jobId === undefined ||
+    structuredActionsJson === undefined ||
+    !createdAt ||
+    !updatedAt
+  ) {
+    return null;
+  }
+
+  return {
+    id,
+    conversation_id: conversationId,
+    project_id: projectId,
+    server_seq: serverSeq,
+    turn_seq: turnSeq,
+    sender_type: senderType,
+    sender_member_id: senderMemberId,
+    content_md: contentMd,
+    delivery_status: deliveryStatus,
+    job_id: jobId,
+    structured_actions_json: structuredActionsJson,
+    created_at: createdAt,
+    updated_at: updatedAt,
+  };
+}
+
+function parseSyncJobSnapshot(raw: unknown): SyncJobSnapshot | null {
+  if (!isRecord(raw)) return null;
+  const jobId = asNonEmptyString(raw.job_id);
+  const messageId = asNonEmptyString(raw.message_id);
+  const turnSeq = asSafeNonNegativeInt(raw.turn_seq);
+  const status =
+    typeof raw.status === "string" && VALID_JOB_STATUSES.has(raw.status)
+      ? (raw.status as JobStatus)
+      : null;
+  const cancelRequested = typeof raw.cancel_requested === "boolean" ? raw.cancel_requested : null;
+  const batonSourceType =
+    typeof raw.baton_source_type === "string" && VALID_BATON_SOURCES.has(raw.baton_source_type)
+      ? (raw.baton_source_type as BatonSourceType)
+      : null;
+  const batonSourceMemberId = asNullableString(raw.baton_source_member_id);
+  const batonSourceJobId = asNullableString(raw.baton_source_job_id);
+  const resultMessageId = asNullableString(raw.result_message_id);
+  const errorCode = asNullableString(raw.error_code);
+  const errorMessage = asNullableString(raw.error_message);
+  const startedAt = asNullableString(raw.started_at);
+  const endedAt = asNullableString(raw.ended_at);
+  const updatedAt = asNonEmptyString(raw.updated_at);
+
+  if (
+    !jobId ||
+    !messageId ||
+    turnSeq === null ||
+    !status ||
+    cancelRequested === null ||
+    !batonSourceType ||
+    batonSourceMemberId === undefined ||
+    batonSourceJobId === undefined ||
+    resultMessageId === undefined ||
+    errorCode === undefined ||
+    errorMessage === undefined ||
+    startedAt === undefined ||
+    endedAt === undefined ||
+    !updatedAt
+  ) {
+    return null;
+  }
+
+  return {
+    job_id: jobId,
+    message_id: messageId,
+    turn_seq: turnSeq,
+    status,
+    cancel_requested: cancelRequested,
+    baton_source_type: batonSourceType,
+    baton_source_member_id: batonSourceMemberId,
+    baton_source_job_id: batonSourceJobId,
+    result_message_id: resultMessageId,
+    error_code: errorCode,
+    error_message: errorMessage,
+    started_at: startedAt,
+    ended_at: endedAt,
+    updated_at: updatedAt,
+  };
+}
+
+function parseThreadReplyCount(raw: unknown): ThreadReplyCountEntry | null {
+  if (!isRecord(raw)) return null;
+  const conversationId = asNonEmptyString(raw.conversation_id);
+  const rootMessageId = asNullableString(raw.root_message_id);
+  const replyCount = asSafeNonNegativeInt(raw.reply_count);
+  if (!conversationId || rootMessageId === undefined || replyCount === null) {
+    return null;
+  }
+  return {
+    conversation_id: conversationId,
+    root_message_id: rootMessageId,
+    reply_count: replyCount,
+  };
+}
+
+export function parseConversationSyncResponse(raw: unknown): ConversationSyncResponse | null {
+  if (!isRecord(raw)) return null;
+  const conversationId = asNonEmptyString(raw.conversation_id);
+  const boundarySeq = asSafeNonNegativeInt(raw.boundary_seq);
+  const appliedLastSeq =
+    raw.applied_last_seq === null ? null : asSafeNonNegativeInt(raw.applied_last_seq);
+  const hasMore = typeof raw.has_more === "boolean" ? raw.has_more : null;
+  const resetRequired = typeof raw.reset_required === "boolean" ? raw.reset_required : null;
+
+  if (
+    !conversationId ||
+    boundarySeq === null ||
+    (raw.applied_last_seq !== null && appliedLastSeq === null) ||
+    hasMore === null ||
+    resetRequired === null ||
+    !Array.isArray(raw.messages) ||
+    !Array.isArray(raw.job_snapshot) ||
+    !isRecord(raw.summary) ||
+    typeof raw.summary.needs_attention !== "boolean" ||
+    typeof raw.summary.auto_progressing !== "boolean" ||
+    !Array.isArray(raw.thread_reply_counts)
+  ) {
+    return null;
+  }
+
+  const messages: ConfirmedMessage[] = [];
+  for (const item of raw.messages) {
+    const parsed = parseConfirmedMessage(item);
+    if (!parsed) return null;
+    messages.push(parsed);
+  }
+
+  const jobSnapshot: SyncJobSnapshot[] = [];
+  for (const item of raw.job_snapshot) {
+    const parsed = parseSyncJobSnapshot(item);
+    if (!parsed) return null;
+    jobSnapshot.push(parsed);
+  }
+
+  const threadReplyCounts: ThreadReplyCountEntry[] = [];
+  for (const item of raw.thread_reply_counts) {
+    const parsed = parseThreadReplyCount(item);
+    if (!parsed) return null;
+    threadReplyCounts.push(parsed);
+  }
+
+  const summary: SyncSummary = {
+    needs_attention: raw.summary.needs_attention,
+    auto_progressing: raw.summary.auto_progressing,
+  };
+
+  return {
+    conversation_id: conversationId,
+    boundary_seq: boundarySeq,
+    applied_last_seq: appliedLastSeq,
+    has_more: hasMore,
+    reset_required: resetRequired,
+    messages,
+    job_snapshot: jobSnapshot,
+    summary,
+    thread_reply_counts: threadReplyCounts,
+  };
+}
+
+function parseThreadReplyListItem(raw: unknown): ThreadReplyListItem | null {
+  if (!isRecord(raw)) return null;
+  const id = asNonEmptyString(raw.id);
+  const conversationId = asNonEmptyString(raw.conversation_id);
+  const projectId = asNullableString(raw.project_id);
+  const serverSeq = asSafeNonNegativeInt(raw.server_seq);
+  const turnSeq = asSafeNonNegativeInt(raw.turn_seq);
+  const senderType =
+    typeof raw.sender_type === "string" && VALID_SENDERS.has(raw.sender_type)
+      ? (raw.sender_type as MessageSenderType)
+      : null;
+  const senderMemberId = asNullableString(raw.sender_member_id);
+  const contentMd = typeof raw.content_md === "string" ? raw.content_md : null;
+  const deliveryStatus =
+    typeof raw.delivery_status === "string" && VALID_DELIVERY.has(raw.delivery_status)
+      ? (raw.delivery_status as MessageDeliveryStatus)
+      : null;
+  const jobId = asNullableString(raw.job_id);
+  const createdAt = asNonEmptyString(raw.created_at);
+  const updatedAt = asNonEmptyString(raw.updated_at);
+  const threadTitle = typeof raw.thread_title === "string" ? raw.thread_title : "";
+  const threadIsArchived = asFlag(raw.thread_is_archived);
+  const rootMessageId = asNullableString(raw.root_message_id);
+
+  if (
+    !id ||
+    !conversationId ||
+    projectId === undefined ||
+    serverSeq === null ||
+    turnSeq === null ||
+    !senderType ||
+    senderMemberId === undefined ||
+    contentMd === null ||
+    !deliveryStatus ||
+    jobId === undefined ||
+    !createdAt ||
+    !updatedAt ||
+    threadIsArchived === null ||
+    rootMessageId === undefined
+  ) {
+    return null;
+  }
+
+  return {
+    id,
+    conversation_id: conversationId,
+    project_id: projectId,
+    server_seq: serverSeq,
+    turn_seq: turnSeq,
+    sender_type: senderType,
+    sender_member_id: senderMemberId,
+    content_md: contentMd,
+    delivery_status: deliveryStatus,
+    job_id: jobId,
+    created_at: createdAt,
+    updated_at: updatedAt,
+    thread_title: threadTitle,
+    thread_is_archived: threadIsArchived,
+    root_message_id: rootMessageId,
+  };
+}
+
+function parseThreadRepliesPageResponse(raw: unknown): ThreadRepliesPageResponse | null {
+  if (!isRecord(raw)) return null;
+  const projectId = asNonEmptyString(raw.project_id);
+  const boundaryToken = asNonEmptyString(raw.boundary_token);
+  const nextCursor = asNullableString(raw.next_cursor);
+  const hasMore = typeof raw.has_more === "boolean" ? raw.has_more : null;
+
+  if (
+    !projectId ||
+    !boundaryToken ||
+    nextCursor === undefined ||
+    hasMore === null ||
+    !Array.isArray(raw.items)
+  ) {
+    return null;
+  }
+
+  const items: ThreadReplyListItem[] = [];
+  for (const item of raw.items) {
+    const parsed = parseThreadReplyListItem(item);
+    if (!parsed) return null;
+    items.push(parsed);
+  }
+
+  return {
+    project_id: projectId,
+    items,
+    boundary_token: boundaryToken,
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
+}
+
+function parseMember(raw: unknown): ConversationMember | null {
+  if (!isRecord(raw)) return null;
+  const id = asNonEmptyString(raw.id);
+  const name = typeof raw.name === "string" ? raw.name : null;
+  if (!id || name === null) return null;
+  const roleTitle = typeof raw.role_title === "string" ? raw.role_title : "";
+  const iconPresetId = typeof raw.icon_preset_id === "string" ? raw.icon_preset_id : null;
+  const isArchived = raw.is_archived === 1 || raw.is_archived === true;
+  return {
+    id,
+    name,
+    role_title: roleTitle,
+    icon_preset_id: iconPresetId,
+    is_archived: isArchived,
+  };
+}
+
+async function extractError(response: Response): Promise<ConversationApiError> {
+  let code: string | null = null;
+  let message = `HTTP ${response.status}`;
+  try {
+    const body: unknown = await response.json();
+    if (isRecord(body)) {
+      if (typeof body.error === "string") {
+        code = body.error;
+        message = body.error;
+      }
+      if (typeof body.message === "string" && body.message.trim().length > 0) {
+        message = body.message;
+      }
+    }
+  } catch {
+    // ignore non-json error bodies
+  }
+  return new ConversationApiError(message, response.status, code);
+}
+
+async function fetchJson(
+  url: string,
+  init: RequestInit,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<unknown> {
+  const response = await fetchFn(url, {
+    ...init,
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json",
+      ...(init.body ? { "Content-Type": "application/json" } : {}),
+      ...init.headers,
+    },
+  });
+  if (!response.ok) {
+    throw await extractError(response);
+  }
+  return response.json();
+}
+
+export async function fetchMainConversation(
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<ConversationDetail> {
+  const getRes = await fetchFn("/api/v1/conversations/main", {
+    method: "GET",
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+
+  if (getRes.status === 404) {
+    const postRaw = await fetchJson(
+      "/api/v1/conversations/main",
+      { method: "POST", signal },
+      fetchFn,
+    );
+    const parsed = parseConversationDetail(postRaw);
+    if (!parsed) {
+      throw new ConversationApiError("Invalid main conversation response", 500, "invalid_response");
+    }
+    return parsed;
+  }
+
+  if (!getRes.ok) {
+    throw await extractError(getRes);
+  }
+
+  const raw: unknown = await getRes.json();
+  const parsed = parseConversationDetail(raw);
+  if (!parsed) {
+    throw new ConversationApiError("Invalid main conversation response", 500, "invalid_response");
+  }
+  return parsed;
+}
+
+export async function fetchConversations(
+  params?: {
+    readonly projectId?: string;
+    readonly parentConversationId?: string;
+  },
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<readonly ConversationDetail[]> {
+  const query = new URLSearchParams();
+  if (params?.projectId) query.set("project_id", params.projectId);
+  if (params?.parentConversationId)
+    query.set("parent_conversation_id", params.parentConversationId);
+  const qs = query.toString();
+  const url = qs ? `/api/v1/conversations?${qs}` : "/api/v1/conversations";
+
+  const raw = await fetchJson(url, { method: "GET", signal }, fetchFn);
+  if (!isRecord(raw) || !Array.isArray(raw.conversations)) {
+    throw new ConversationApiError("Invalid conversations response", 500, "invalid_response");
+  }
+  const list: ConversationDetail[] = [];
+  for (const item of raw.conversations) {
+    const parsed = parseConversationDetail(item);
+    if (!parsed) {
+      throw new ConversationApiError("Invalid conversation item", 500, "invalid_response");
+    }
+    list.push(parsed);
+  }
+  return list;
+}
+
+export async function fetchConversationDetail(
+  conversationId: string,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<ConversationDetail> {
+  const raw = await fetchJson(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+    { method: "GET", signal },
+    fetchFn,
+  );
+  const parsed = parseConversationDetail(raw);
+  if (!parsed) {
+    throw new ConversationApiError("Invalid conversation detail response", 500, "invalid_response");
+  }
+  return parsed;
+}
+
+export async function syncConversationApi(
+  conversationId: string,
+  options: {
+    readonly afterSeq: number;
+    readonly visibleTurnSeqs?: readonly number[];
+  },
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<ConversationSyncResponse> {
+  const query = new URLSearchParams();
+  query.set("after_seq", String(Math.max(0, Math.floor(options.afterSeq))));
+  if (options.visibleTurnSeqs && options.visibleTurnSeqs.length > 0) {
+    query.set("visible_turn_seqs", options.visibleTurnSeqs.join(","));
+  }
+  const url = `/api/v1/conversations/${encodeURIComponent(conversationId)}/sync?${query.toString()}`;
+  const raw = await fetchJson(url, { method: "GET", signal }, fetchFn);
+  const parsed = parseConversationSyncResponse(raw);
+  if (!parsed) {
+    throw new ConversationApiError("Invalid sync response", 500, "invalid_response");
+  }
+  return parsed;
+}
+
+export async function createOrOpenThread(
+  parentConversationId: string,
+  rootMessageId: string,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<ConversationDetail> {
+  const raw = await fetchJson(
+    `/api/v1/conversations/${encodeURIComponent(parentConversationId)}/threads`,
+    {
+      method: "POST",
+      body: JSON.stringify({ root_message_id: rootMessageId }),
+      signal,
+    },
+    fetchFn,
+  );
+  const parsed = parseConversationDetail(raw);
+  if (!parsed) {
+    throw new ConversationApiError("Invalid thread response", 500, "invalid_response");
+  }
+  return parsed;
+}
+
+export async function fetchThreadRepliesInitial(
+  projectId: string,
+  limit = 50,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<ThreadRepliesPageResponse> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  const raw = await fetchJson(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/thread-replies?${query.toString()}`,
+    { method: "GET", signal },
+    fetchFn,
+  );
+  const parsed = parseThreadRepliesPageResponse(raw);
+  if (!parsed) {
+    throw new ConversationApiError("Invalid thread replies response", 500, "invalid_response");
+  }
+  return parsed;
+}
+
+export async function fetchThreadRepliesNextPage(
+  projectId: string,
+  params: {
+    readonly boundaryToken: string;
+    readonly cursor: string;
+    readonly limit?: number;
+  },
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<ThreadRepliesPageResponse> {
+  const raw = await fetchJson(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/thread-replies/query`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        boundary_token: params.boundaryToken,
+        cursor: params.cursor,
+        ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      }),
+      signal,
+    },
+    fetchFn,
+  );
+  const parsed = parseThreadRepliesPageResponse(raw);
+  if (!parsed) {
+    throw new ConversationApiError("Invalid thread replies page response", 500, "invalid_response");
+  }
+  return parsed;
+}
+
+export async function fetchMembers(
+  includeArchived = true,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<readonly ConversationMember[]> {
+  const url = includeArchived ? "/api/v1/members?include_archived=1" : "/api/v1/members";
+  const raw = await fetchJson(url, { method: "GET", signal }, fetchFn);
+  if (!isRecord(raw) || !Array.isArray(raw.members)) {
+    throw new ConversationApiError("Invalid members response", 500, "invalid_response");
+  }
+  const members: ConversationMember[] = [];
+  for (const item of raw.members) {
+    const parsed = parseMember(item);
+    if (!parsed) {
+      throw new ConversationApiError("Invalid member item", 500, "invalid_response");
+    }
+    members.push(parsed);
+  }
+  return members;
+}
+
+export async function fetchProjectMembers(
+  projectId: string,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<readonly ProjectMemberAssignment[]> {
+  const raw = await fetchJson(
+    `/api/v1/projects/${encodeURIComponent(projectId)}/members`,
+    { method: "GET", signal },
+    fetchFn,
+  );
+  if (!isRecord(raw) || !Array.isArray(raw.assignments)) {
+    throw new ConversationApiError("Invalid project members response", 500, "invalid_response");
+  }
+  const assignments: ProjectMemberAssignment[] = [];
+  for (const item of raw.assignments) {
+    if (!isRecord(item)) continue;
+    const id = asNonEmptyString(item.id);
+    const projId = asNonEmptyString(item.project_id);
+    const memberId = asNonEmptyString(item.member_id);
+    const isActive = item.is_active === 1 || item.is_active === true;
+    const rawMember = item.member;
+    if (!id || !projId || !memberId || !isRecord(rawMember)) {
+      continue;
+    }
+    const member = parseMember({
+      id: memberId,
+      name: rawMember.name,
+      role_title: rawMember.role_title,
+      icon_preset_id: rawMember.icon_preset_id,
+      is_archived: rawMember.is_archived ?? 0,
+    });
+    if (!member) continue;
+    assignments.push({
+      id,
+      project_id: projId,
+      member_id: memberId,
+      is_active: isActive,
+      member,
+    });
+  }
+  return assignments;
+}
+
+export async function cancelJobApi(
+  jobId: string,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<{ readonly status: string; readonly cancel_requested?: boolean }> {
+  const raw = await fetchJson(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: "POST", signal },
+    fetchFn,
+  );
+  if (!isRecord(raw) || typeof raw.status !== "string") {
+    throw new ConversationApiError("Invalid cancel response", 500, "invalid_response");
+  }
+  return {
+    status: raw.status,
+    cancel_requested: typeof raw.cancel_requested === "boolean" ? raw.cancel_requested : undefined,
+  };
+}
+
+export async function approveJobApi(
+  jobId: string,
+  params: { readonly operationId: string; readonly approvalMessageId: string },
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<unknown> {
+  return fetchJson(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        operation_id: params.operationId,
+        approval_message_id: params.approvalMessageId,
+      }),
+      signal,
+    },
+    fetchFn,
+  );
+}
+
+export async function rejectJobApi(
+  jobId: string,
+  params: { readonly operationId: string },
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<unknown> {
+  return fetchJson(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/reject`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        operation_id: params.operationId,
+      }),
+      signal,
+    },
+    fetchFn,
+  );
+}
+
+export async function confirmHandoffJobApi(
+  jobId: string,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<unknown> {
+  return fetchJson(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/confirm-handoff`,
+    { method: "POST", signal },
+    fetchFn,
+  );
+}

@@ -201,19 +201,26 @@ export interface OutboxEntryRowProps {
 function ConversationLink({
   info,
   label,
+  messageId,
   className,
 }: {
   readonly info: ResolvedConversationInfo;
   readonly label?: string;
+  readonly messageId?: string;
   readonly className?: string;
 }) {
   const text = label ?? info.label;
   if (!info.target) {
     return <span className={className}>{text}</span>;
   }
+  const search = messageId ? { message: messageId } : undefined;
   if (info.target.to === "/") {
     return (
-      <Link to="/" className={cn("underline underline-offset-2 hover:text-accent", className)}>
+      <Link
+        to="/"
+        search={search}
+        className={cn("underline underline-offset-2 hover:text-accent", className)}
+      >
         {text}
       </Link>
     );
@@ -222,6 +229,7 @@ function ConversationLink({
     <Link
       to="/projects/$projectId"
       params={info.target.params}
+      search={search}
       className={cn("underline underline-offset-2 hover:text-accent", className)}
     >
       {text}
@@ -696,6 +704,7 @@ export function OutboxEntryRow({
                 <ConversationLink
                   info={conversationInfo}
                   label="対象会話を開く"
+                  messageId={entry.message_id}
                   className="inline-flex min-h-[var(--size-touch-target-min)] items-center font-medium text-accent"
                 />
               ) : (
@@ -837,9 +846,15 @@ export function OutboxEntryRow({
                 asChild
               >
                 {conversationInfo.target.to === "/" ? (
-                  <Link to="/">原因を確認（対象会話へ）</Link>
+                  <Link to="/" search={{ message: entry.message_id }}>
+                    原因を確認（対象会話へ）
+                  </Link>
                 ) : (
-                  <Link to="/projects/$projectId" params={conversationInfo.target.params}>
+                  <Link
+                    to="/projects/$projectId"
+                    params={conversationInfo.target.params}
+                    search={{ message: entry.message_id }}
+                  >
                     原因を確認（対象会話へ）
                   </Link>
                 )}
