@@ -1293,57 +1293,91 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByText("指定されたメッセージを取得できませんでした")).toHaveCount(0);
     });
 
-    for (const purpose of ["409", "acked"] as const) {
-      test(`R3 A: ${purpose} never substitutes a local row for a confirmed one`, async ({
-        context,
-        page,
-      }) => {
-        const mock = await installConversationMockApi(context);
-        mock.setPostRule((_, payload) =>
-          purpose === "409"
-            ? {
-                kind: "status",
-                status: 409,
-                body: { error: "idempotency_conflict", message: "競合" },
-              }
-            : {
-                kind: "status",
-                status: 201,
-                body: {
-                  ack: true,
-                  message_id: payload.message_id,
-                  job_ids: ["remote"],
-                  server_seq: 1,
-                  turn_seq: 1,
-                },
-              },
-        );
-        await page.goto("/");
-        await page.getByTestId("composer-recipient-conv-main").selectOption("mem-alice");
-        await page.getByTestId("composer-input-conv-main").fill("未照合の入力");
-        await page.getByTestId("composer-submit-conv-main").click();
-        await expect.poll(() => mock.postedMessages.length).toBe(1);
-        const id = mock.postedMessages[0]?.message_id;
-        if (!id) throw new Error("POST missing");
-        const local = page.getByTestId(`message-row-local-${id}`);
-        if (purpose === "409") await local.getByRole("link", { name: "送信箱で対応する" }).click();
-        else {
-          await expect(local).toContainText("同期中");
-          await page.goto("/outbox");
-        }
-        await followOutboxLink(page, id, purpose, "conv-main");
-        await expect(page.getByText("指定されたメッセージを取得できませんでした")).toBeVisible();
-        await expect(local).toHaveAttribute("data-row-kind", "local");
-        await expect(local).not.toBeFocused();
-        await expect(page.getByTestId(`message-row-${id}`)).toHaveCount(0);
-        mock.setMessages("conv-main", [makeMessage({ id })]);
-        await page.getByRole("button", { name: "再試行", exact: true }).click();
-        const confirmed = page.getByTestId(`message-row-${id}`);
-        await expect(confirmed).toHaveAttribute("data-row-kind", "confirmed");
-        await expect(confirmed).toBeFocused();
-        await expect(confirmed).toBeInViewport();
+    // 409 の負例は、サーバーに同一 ID の確定行が実在する競合で成立させる。
+    // 確定行がどこにも無い設定では S21 の確認が "found" にならず、409 リンク自体が
+    // 描画されない（実フロー上の前提）。リンクを実フローで描画したうえで、着地側の
+    // 読取だけを 503 にし、confirmed として到達できず local 行も代替されないことを示す。
+    test("R3 A: 409 never substitutes a local row for a confirmed one", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      mock.setPostRule(() => ({
+        kind: "conflict_with_server_body",
+        serverBody: "確定した別の本文",
+      }));
+      await page.goto("/");
+      await page.getByTestId("composer-recipient-conv-main").selectOption("mem-alice");
+      await page.getByTestId("composer-input-conv-main").fill("未照合の入力");
+      await page.getByTestId("composer-submit-conv-main").click();
+      await expect.poll(() => mock.postedMessages.length).toBe(1);
+      const id = mock.postedMessages[0]?.message_id;
+      if (!id) throw new Error("POST missing");
+      const local = page.getByTestId(`message-row-local-${id}`);
+      await local.getByRole("link", { name: "送信箱で対応する" }).click();
+      // S21 の実フロー：確認を押して "found" になって初めて 409 リンクが描画される。
+      const outboxRow = page.getByTestId(`outbox-row-${id}`);
+      await outboxRow.getByRole("button", { name: "既存の受付メッセージを確認する" }).click();
+      await expect(page.getByTestId(`outbox-row-conflict-check-${id}`)).toContainText(
+        "サーバーで受付済みのメッセージがあります",
+      );
+      let failures = 0;
+      await page.route("**/api/v1/conversations/conv-main/sync*", async (route) => {
+        failures++;
+        await route.fulfill({ status: 503, json: { error: "unavailable" } });
       });
-    }
+      await followOutboxLink(page, id, "409", "conv-main");
+      await expect(page.getByText("指定されたメッセージを取得できませんでした")).toBeVisible();
+      await expect.poll(() => failures).toBeGreaterThanOrEqual(1);
+      await expect(local).toHaveAttribute("data-row-kind", "local");
+      await expect(local).not.toBeFocused();
+      const confirmed = page.getByTestId(`message-row-${id}`);
+      if ((await confirmed.count()) > 0) await expect(confirmed).not.toBeFocused();
+      await page.unroute("**/api/v1/conversations/conv-main/sync*");
+      await page.getByRole("button", { name: "再試行", exact: true }).click();
+      await expect(confirmed).toHaveAttribute("data-row-kind", "confirmed");
+      await expect(confirmed).toBeFocused();
+      await expect(confirmed).toBeInViewport();
+    });
+
+    test("R3 A: acked never substitutes a local row for a confirmed one", async ({
+      context,
+      page,
+    }) => {
+      const mock = await installConversationMockApi(context);
+      mock.setPostRule((_, payload) => ({
+        kind: "status",
+        status: 201,
+        body: {
+          ack: true,
+          message_id: payload.message_id,
+          job_ids: ["remote"],
+          server_seq: 1,
+          turn_seq: 1,
+        },
+      }));
+      await page.goto("/");
+      await page.getByTestId("composer-recipient-conv-main").selectOption("mem-alice");
+      await page.getByTestId("composer-input-conv-main").fill("未照合の入力");
+      await page.getByTestId("composer-submit-conv-main").click();
+      await expect.poll(() => mock.postedMessages.length).toBe(1);
+      const id = mock.postedMessages[0]?.message_id;
+      if (!id) throw new Error("POST missing");
+      const local = page.getByTestId(`message-row-local-${id}`);
+      await expect(local).toContainText("同期中");
+      await page.goto("/outbox");
+      await followOutboxLink(page, id, "acked", "conv-main");
+      await expect(page.getByText("指定されたメッセージを取得できませんでした")).toBeVisible();
+      await expect(local).toHaveAttribute("data-row-kind", "local");
+      await expect(local).not.toBeFocused();
+      await expect(page.getByTestId(`message-row-${id}`)).toHaveCount(0);
+      mock.setMessages("conv-main", [makeMessage({ id })]);
+      await page.getByRole("button", { name: "再試行", exact: true }).click();
+      const confirmed = page.getByTestId(`message-row-${id}`);
+      await expect(confirmed).toHaveAttribute("data-row-kind", "confirmed");
+      await expect(confirmed).toBeFocused();
+      await expect(confirmed).toBeInViewport();
+    });
 
     test("R3 B: real 409 child link overrides the saved offset through a delayed child refresh", async ({
       context,
@@ -1395,6 +1429,13 @@ for (const vp of VIEWPORTS) {
         if (!(el instanceof HTMLAnchorElement)) throw new Error("not a link");
         el.click();
       });
+      await expect(page).toHaveURL(/\/outbox(?:[?#].*)?$/);
+      // S21 の実フロー：409 リンクは確認を押して "found" になって初めて描画される。
+      const outboxRow = page.getByTestId(`outbox-row-${id}`);
+      await outboxRow.getByRole("button", { name: "既存の受付メッセージを確認する" }).click();
+      await expect(page.getByTestId(`outbox-row-conflict-check-${id}`)).toContainText(
+        "サーバーで受付済みのメッセージがあります",
+      );
       await followOutboxLink(page, id, "409", child);
       const target = page.getByTestId(`job-status-bar-${id}`);
       await expect(target).toBeFocused();
