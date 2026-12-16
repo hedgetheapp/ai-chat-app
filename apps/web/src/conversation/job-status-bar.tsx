@@ -98,8 +98,7 @@ export function JobStatusBar({
     recheck,
     confirmConversation,
   } = operationsFor(engine);
-  const guarded = (job: SyncJobSnapshot) =>
-    hasSyncError || !hasCaughtUpToBoundary || !permits(job.job_id, job.status, job);
+  const guarded = (job: SyncJobSnapshot) => !permits(job.job_id, job.status, job);
   useSyncExternalStore(
     subscribeOperation,
     () => jobs.map((job) => Number(guarded(job))).join(""),
