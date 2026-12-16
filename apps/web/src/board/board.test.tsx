@@ -358,8 +358,14 @@ it("validates consumed values and leaves missing counters absent without hiding 
   const data = parseDetail(detail);
   expect(data.execution_session?.session_state_label).toBe("継続可能");
   const usage = html(<Consumption detail={data} />);
-  expect(usage).toContain("入力 0 トークン");
-  expect(usage).not.toContain("出力");
+  // 消費量は区分ごとに照合する（P-02／C-04）。セッション報告値には出力のみ、
+  // このジョブには入力0のみがあり、相手区分の欠落値は混ざらない。
+  const reported = usage.split("セッション報告値")[1]?.split("このジョブ")[0] ?? "";
+  const own = usage.split("このジョブ")[1] ?? "";
+  expect(reported).toContain("出力 12 トークン");
+  expect(reported).not.toContain("入力");
+  expect(own).toContain("入力 0 トークン");
+  expect(own).not.toContain("出力");
   expect(usage).not.toContain("接続報告ターン数");
   const props = { timing: data.job.timing, running: false, received: 0, held: false };
   expect(html(<Times {...props} />)).not.toContain("アプリ計測");
