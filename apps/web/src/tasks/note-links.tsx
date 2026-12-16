@@ -1,12 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import * as api from "./api";
+import { invalidateLinkCount } from "./link-count";
+import { noteHref } from "./presentation";
 import { tasks } from "./store";
 import type { DocumentInfo, Task } from "./types";
 
-export function noteHref(d: { id: string; project_id: string | null }) {
-  const base = d.project_id ? "/projects/" + api.encode(d.project_id) : "/documents/unaffiliated";
-  return base + "#document-" + api.encode(d.id);
-}
 type Made = { id: string; title: string; project_id: string | null };
 export function NoteLinks({ initial, busy }: { initial: Task; busy: boolean }) {
   const [row, setRow] = useState(initial),
@@ -74,6 +72,7 @@ export function NoteLinks({ initial, busy }: { initial: Task; busy: boolean }) {
         key = created.id;
       }
       const value = await api.link(row, key, remove);
+      invalidateLinkCount(row.id);
       tasks.floor(row.scheduled_date, value.list_version);
       setRow(value.task);
       setMode("list");
@@ -89,6 +88,7 @@ export function NoteLinks({ initial, busy }: { initial: Task; busy: boolean }) {
         } else setMessage("作成結果が不明です。同じ内容・同じ操作で確認してください");
       } else {
         setStale(true);
+        invalidateLinkCount(row.id);
         setMessage(
           (e instanceof api.Refusal
             ? e.code === "revision_conflict"

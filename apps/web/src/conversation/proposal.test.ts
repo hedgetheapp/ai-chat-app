@@ -20,7 +20,11 @@ const input = {
   delegate_ai_tasks: [{ item_key: "c", title: "相談", owner_member_id: "ai" }],
   link_documents: [{ item_key: "d", task: { item_key: "a" }, document_id: "note" }],
 };
-const p = parseProposal(JSON.stringify(input))!;
+const p = (() => {
+  const proposal = parseProposal(JSON.stringify(input));
+  if (!proposal) throw new Error("Invalid fixture");
+  return proposal;
+})();
 function history(...results: Result[]): History {
   return {
     pending: null,

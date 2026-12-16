@@ -146,14 +146,18 @@ const reload = (page: Page) =>
   page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
 async function mock(
   page: Page,
-  mode: "normal" | "empty" | "only" | "other" | "lost" | "partial" = "normal",
+  mode: "normal" | "empty" | "only" | "other" | "lost" | "partial" | "references" = "normal",
 ) {
   const day = today();
+  const tomorrow = new Date(Date.parse(day + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
   const initial = ["empty", "only", "other"].includes(mode)
     ? []
     : [task("a", "原稿", day), task("b", "確認", day), task("c", "提出", day)];
   let rows = mode === "only" ? [task("u", "未定", null)] : initial,
     version = rows.length ? 2 : 0;
+  if (mode === "references") {
+    rows.push(task("far", "同じ名前", tomorrow), task("undated-ref", "同じ名前", null));
+  }
   let conflict = false,
     missing = false,
     offline = false,
@@ -163,6 +167,16 @@ async function mock(
     noteCreates = 0,
     posts = 0;
   const note = { id: "doc", title: "メモ", doc_status: "active", project_id: "p" };
+  let applyRejection = 0;
+  let nextLost = false;
+  let orderResult: "invalid_item" | null = null;
+  let onDestination: (() => Promise<number>) | null = null;
+  let narrowOrder = false,
+    failPatch = false,
+    failMove = false,
+    loseMove = false;
+  let holdingLinkRevision = false;
+  const writes: string[] = [];
   const orders: Record<string, unknown>[] = [],
     applies: Record<string, unknown>[] = [],
     moves: Record<string, unknown>[] = [];
@@ -170,17 +184,27 @@ async function mock(
     base_list_version: 0,
     target_date: day,
     add_user_tasks: [{ item_key: "add", title: "企画案" }],
-    reorder_user_tasks: [
-      {
-        item_key: "sort",
-        ordered_tasks: [
-          ...initial.map((r) => ({ task_id: r.id, expected_revision: r.revision })),
-          { item_key: "add" },
-        ],
-      },
-    ],
+    reorder_user_tasks:
+      mode === "references"
+        ? []
+        : [
+            {
+              item_key: "sort",
+              ordered_tasks: [
+                ...initial.map((r) => ({ task_id: r.id, expected_revision: r.revision })),
+                { item_key: "add" },
+              ],
+            },
+          ],
     delegate_ai_tasks: [{ item_key: "ai", title: "相談", owner_member_id: "alice" }],
-    link_documents: [{ item_key: "link", task: { item_key: "add" }, document_id: "doc" }],
+    link_documents:
+      mode === "references"
+        ? ["far", "undated-ref"].map((task_id) => ({
+            item_key: task_id,
+            task: { task_id, expected_revision: 1 },
+            document_id: "doc",
+          }))
+        : [{ item_key: "link", task: { item_key: "add" }, document_id: "doc" }],
   };
   const history = new Map<string, unknown>();
   await page.route("**/api/v1/**", async (route) => {
@@ -282,13 +306,19 @@ async function mock(
         thread_reply_counts: [],
       });
     }
-    if (path === "/tasks/undated")
+    if (path === "/tasks/undated") {
       return ok({
         tasks: rows.filter((t) => !t.scheduled_date),
         has_any_tasks: !!rows.length || mode === "other",
       });
+    }
     if (path.startsWith("/tasks/dates/")) {
       const selected = path.split("/").at(-1);
+      const hold = onDestination;
+      if (selected === tomorrow && hold) {
+        const status = await hold();
+        if (status === 503) return ok({ error: "offline" }, 503);
+      }
       if (offline || (missing && selected !== day)) return ok({ error: "offline" }, 503);
       return ok({
         date: selected,
@@ -299,9 +329,21 @@ async function mock(
     }
     if (path === "/tasks/apply-organization") {
       applies.push(data);
+      if (applyRejection) {
+        const status = applyRejection;
+        applyRejection = 0;
+        return ok({ error: status === 401 ? "unauthenticated" : "approval_basis_invalid" }, status);
+      }
       if (history.has(data.operation_id)) return ok(history.get(data.operation_id));
       const keys: string[] =
-        data.selection.mode === "all" ? ["add", "sort", "ai", "link"] : data.selection.item_keys;
+        data.selection.mode === "all"
+          ? [
+              ...proposal.add_user_tasks,
+              ...proposal.reorder_user_tasks,
+              ...proposal.delegate_ai_tasks,
+              ...proposal.link_documents,
+            ].map((item) => item.item_key)
+          : data.selection.item_keys;
       const results = keys.map((item_key) => {
         if (item_key === "add") {
           if (!rows.some((r) => r.id === "new"))
@@ -309,6 +351,9 @@ async function mock(
           version++;
           return { item_key, status: "applied", task_id: "new" };
         }
+        if (mode === "references" && (item_key === "far" || item_key === "undated-ref"))
+          return { item_key, status: "applied", task_id: item_key, document_id: "doc" };
+        if (item_key === "sort" && orderResult) return { item_key, status: orderResult };
         if (mode === "partial")
           return {
             item_key,
@@ -330,7 +375,10 @@ async function mock(
         results,
       };
       history.set(data.operation_id, result);
-      if (mode === "lost" && applies.length === 1) return route.abort("failed");
+      if (nextLost || (mode === "lost" && applies.length === 1)) {
+        nextLost = false;
+        return route.abort("failed");
+      }
       return ok(result);
     }
     if (path === "/tasks" && method === "POST") {
@@ -360,10 +408,15 @@ async function mock(
         return ok({ error: "revision_conflict" }, 409);
       }
       linked = method === "POST";
-      moved();
+      if (!holdingLinkRevision) moved();
       return ok({ task: item, list_version: version, link: { document_id: "doc" }, removed: true });
     }
     if (method === "PATCH") {
+      writes.push("PATCH " + item.id);
+      if (failPatch) {
+        failPatch = false;
+        return ok({ error: "stale_state", current: item }, 409);
+      }
       if (data.status) item.status = data.status;
       if (data.title) item.title = data.title;
       moved();
@@ -371,8 +424,23 @@ async function mock(
     }
     if (path.endsWith("/move-date")) {
       moves.push(data);
+      writes.push("MOVE " + item.id);
+      if (failMove) {
+        failMove = false;
+        return ok(
+          {
+            error: "stale_state",
+            current: { task: item, from_list_version: version, to_list_version: 8 },
+          },
+          409,
+        );
+      }
       item.scheduled_date = data.to_date;
       moved();
+      if (loseMove) {
+        loseMove = false;
+        return route.abort("failed");
+      }
       return ok({
         task: item,
         from_list_version: version,
@@ -381,6 +449,12 @@ async function mock(
     }
     if (path.endsWith("/reorder")) {
       orders.push(data);
+      if (narrowOrder) {
+        narrowOrder = false;
+        rows = [item];
+        version++;
+        return ok({ error: "stale_state", current: { task: item, list_version: version } }, 409);
+      }
       if (conflict || data.expected_list_version !== version)
         return ok({ error: "stale_state", current: { task: item, list_version: version } }, 409);
       const rest = rows.filter((r) => r !== item);
@@ -397,6 +471,38 @@ async function mock(
   });
   return {
     day,
+    tomorrow,
+    writes,
+    keepLinkRevision: () => {
+      holdingLinkRevision = true;
+    },
+    rejectApply: (status: number) => {
+      applyRejection = status;
+    },
+    loseApply: () => {
+      nextLost = true;
+    },
+    invalidOrder: () => {
+      orderResult = "invalid_item";
+    },
+    narrow: () => {
+      narrowOrder = true;
+    },
+    rejectPatch: () => {
+      failPatch = true;
+    },
+    rejectMove: () => {
+      failMove = true;
+    },
+    loseMove: () => {
+      loseMove = true;
+    },
+    addDestination: () => {
+      rows.push(task("dest", "宛先の既存行", tomorrow));
+    },
+    holdDestination: (wait: () => Promise<number>) => {
+      onDestination = wait;
+    },
     orders,
     applies,
     moves,
@@ -584,7 +690,7 @@ for (const viewport of [
       await button(page, "再取得").click();
       await expect(page.getByText("この日のタスクはありません")).toBeVisible();
     });
-    test("S15 arrives during edit, destination version and open", async ({ page }) => {
+    test("S15 refresh preserves input; destination version and open", async ({ page }) => {
       const state = await mock(page);
       await page.goto("/tasks");
       await row(page, "a").getByText("編集").click();
@@ -593,8 +699,6 @@ for (const viewport of [
       await title.fill("別原稿");
       state.other();
       await reload(page);
-      await page.evaluate(() => window.dispatchEvent(new CustomEvent("t25:proposal-arrived")));
-      await expect(dialog.getByText(/整理案が届きました/)).toBeVisible();
       await expect(title).toBeFocused();
       await expect(title).toHaveValue("別原稿");
       await expect(dialog.getByText("新しい一覧があります")).toBeVisible();
@@ -654,7 +758,10 @@ for (const viewport of [
       await button(page, "最新の一覧で整理案を作り直す").click();
       await expect(page.getByTestId("composer-input-c")).toHaveValue(/並び替え案/);
       expect(state.applies).toHaveLength(1);
-      await page.getByText("タスクを確認", { exact: true }).first().click();
+      await page
+        .getByRole("link", { name: /^タスクを確認/ })
+        .first()
+        .click();
       await expect(row(page, "new")).toContainText("企画案");
     });
     test("T03 selected, dependencies, fresh approval", async ({ page }) => {
@@ -698,6 +805,283 @@ for (const viewport of [
       await expect(page.getByText(/今回の操作結果：反映済み 1件/)).toBeVisible();
       expect(state.applies).toHaveLength(2);
       expect(state.applies[1]).toEqual(state.applies[0]);
+    });
+    test("S15 stale status and partial update need explicit retry without redoing PATCH", async ({
+      page,
+    }) => {
+      const state = await mock(page);
+      await page.goto("/tasks");
+      const status = page.getByLabel("原稿のステータス");
+      state.rejectPatch();
+      await status.selectOption("done");
+      await expect(page.getByText(/タスクを保存できませんでした：stale_state/)).toBeVisible();
+      await expect(status).toHaveValue("todo");
+      await row(page, "a").getByRole("button", { name: "編集" }).click();
+      const dialog = page.getByRole("dialog"),
+        title = dialog.getByLabel("タイトル", { exact: true });
+      await title.fill("部分成功");
+      await dialog.getByRole("button", { name: /^カレンダー：/ }).click();
+      await page.locator('[data-day="' + state.tomorrow + '"]:not([data-outside]) button').click();
+      state.rejectMove();
+      state.writes.length = 0;
+      await button(page, "保存").click();
+      await expect(page.getByText("日付以外の変更は保存済みです")).toBeVisible();
+      await expect(page.getByText(/移動先の一覧が更新されました/)).toBeVisible();
+      await expect(title).toHaveValue("部分成功");
+      await button(page, "最新の内容を確認し、入力を維持").click();
+      await button(page, "保存").click();
+      await expect(button(page, "移動先を開く")).toBeVisible();
+      expect(state.writes).toEqual(["PATCH a", "MOVE a", "MOVE a"]);
+      expect(state.moves.map((m) => m.expected_revision)).toEqual([2, 2]);
+    });
+    test("S15 unknown movement missing from source does not assume success", async ({ page }) => {
+      const state = await mock(page);
+      await page.goto("/tasks");
+      await row(page, "a").getByRole("button", { name: "編集" }).click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByRole("button", { name: /^カレンダー：/ }).click();
+      await page.locator('[data-day="' + state.tomorrow + '"]:not([data-outside]) button').click();
+      state.loseMove();
+      await button(page, "保存").click();
+      await expect(dialog.getByText(/移動元の日付にこのタスクはありません/)).toBeVisible();
+      await expect(dialog.getByText(/保存できたか確認中/)).toBeVisible();
+      await expect(button(page, "保存")).toBeDisabled();
+      expect(state.moves).toHaveLength(1);
+    });
+    test("S15 delayed prior destination cannot unlock or replace the newer date", async ({
+      page,
+    }) => {
+      const state = await mock(page);
+      await page.goto("/tasks");
+      await row(page, "a").getByRole("button", { name: "編集" }).click();
+      const calendar = page.getByRole("dialog").getByRole("button", { name: /^カレンダー：/ });
+      let release: (status: number) => void = () => {
+        throw new Error("Missing request");
+      };
+      const held = new Promise<number>((resolve) => {
+        release = resolve;
+      });
+      state.holdDestination(() => held);
+      await calendar.click();
+      await page.locator('[data-day="' + state.tomorrow + '"]:not([data-outside]) button').click();
+      await expect(page.getByText("移動先の版を取得中")).toBeVisible();
+      await expect(button(page, "保存")).toBeDisabled();
+      await button(page, "日付を外す").click();
+      await expect(button(page, "保存")).toBeEnabled();
+      release(200);
+      await button(page, "保存").click();
+      await expect(button(page, "移動先を開く")).toBeVisible();
+      expect(state.moves).toHaveLength(1);
+      expect(state.moves[0]).toMatchObject({ to_date: null, to_list_version: null });
+    });
+    test("I1 refused confirmation keeps the original operation after reload", async ({ page }) => {
+      const state = await mock(page, "lost");
+      await page.goto("/projects/p");
+      await button(page, "項目選択").click();
+      await page.getByLabel("本人タスクを追加：企画案").check();
+      await button(page, "選択した項目を反映").click();
+      await expect(page.getByText("反映結果を確認中", { exact: true })).toBeVisible();
+      state.rejectApply(401);
+      await button(page, "結果を確認する").click();
+      await expect(page.getByText(/操作の結果確認に失敗/)).toBeVisible();
+      await expect(button(page, "項目選択")).toBeDisabled();
+      await expect(button(page, "選択した項目を反映")).toHaveCount(0);
+      await page.reload();
+      await expect(button(page, "結果を確認する")).toBeEnabled();
+      await expect(page.getByLabel("本人タスクを追加：企画案")).toBeChecked();
+      await button(page, "結果を確認する").click();
+      await expect(page.getByText(/今回の操作結果：反映済み 1件/)).toBeVisible();
+      expect(state.applies).toHaveLength(3);
+      expect(state.applies[1]).toEqual(state.applies[0]);
+      expect(state.applies[2]).toEqual(state.applies[0]);
+      const journal = await page.evaluate(() =>
+        JSON.parse(sessionStorage.getItem("t25:organization:proposal") ?? "null"),
+      );
+      expect(journal.receipts).toHaveLength(1);
+      expect(journal.pending).toBeNull();
+    });
+    test("I2 prior A success, B rejected then uncertain and replayed", async ({ page }) => {
+      const state = await mock(page);
+      await page.goto("/projects/p");
+      await button(page, "項目選択").click();
+      await page.getByLabel("本人タスクを追加：企画案").check();
+      await button(page, "選択した項目を反映").click();
+      await expect(page.getByText(/今回の操作結果：反映済み 1件/)).toBeVisible();
+      await expect(page.getByText(/追加は反映済みで、並び替えは未反映/)).toBeVisible();
+      const delegate = page.getByLabel("AI メンバーに委任：相談");
+      const entry = page
+        .getByRole("region", { name: "整理案" })
+        .getByRole("listitem")
+        .filter({ has: delegate });
+      await delegate.check();
+      state.rejectApply(409);
+      await button(page, "選択した項目を反映").click();
+      await expect(entry.getByText("今回：開始できませんでした")).toBeVisible();
+      await expect(page.getByText(/前回の確定結果：反映済み 1件/)).toBeVisible();
+      await expect(entry.getByText("今回：未選択", { exact: true })).toHaveCount(0);
+      await expect(delegate).toBeEnabled();
+      state.loseApply();
+      await button(page, "選択した項目を反映").click();
+      await expect(entry.getByText("今回：結果未確認")).toBeVisible();
+      expect(state.applies[1]?.operation_id).not.toBe(state.applies[0]?.operation_id);
+      expect(state.applies[2]?.operation_id).not.toBe(state.applies[1]?.operation_id);
+      await button(page, "結果を確認する").click();
+      await expect(entry.getByText("今回：反映済み", { exact: true })).toBeVisible();
+      expect(state.applies[3]).toEqual(state.applies[2]);
+    });
+    test("I2 invalid order does not claim list changed", async ({ page }) => {
+      const state = await mock(page);
+      state.invalidOrder();
+      await page.goto("/projects/p");
+      await button(page, "すべて反映").click();
+      await expect(page.getByText("今回：項目が不正", { exact: true })).toBeVisible();
+      await expect(page.getByText(/並び替えは反映されませんでした/)).toHaveCount(0);
+      await expect(button(page, "修正した整理案を依頼")).toBeVisible();
+    });
+    test("I3 rendering past history is not a new reception", async ({ page }) => {
+      await mock(page);
+      await page.goto("/projects/p");
+      await expect(button(page, "すべて反映")).toBeVisible();
+      expect(await page.evaluate(() => sessionStorage.getItem("t25:proposal-arrived"))).toBeNull();
+      await page.reload();
+      await expect(button(page, "すべて反映")).toBeVisible();
+      expect(await page.evaluate(() => sessionStorage.getItem("t25:proposal-arrived"))).toBeNull();
+    });
+    test("I4 unknown other day is not proposal day; actual undated reference lands", async ({
+      page,
+    }) => {
+      const state = await mock(page, "references");
+      await page.goto("/projects/p");
+      state.offline(true); // Dated lookup unavailable; independent undated lookup succeeds.
+      await button(page, "すべて反映").click();
+      await expect(
+        page.getByText(/対象タスクの日付・所属を確認できません（ID：far）/),
+      ).toBeVisible();
+      const card = page.getByRole("region", { name: "整理案" });
+      const far = card
+        .getByRole("listitem")
+        .filter({ has: page.getByLabel("ノートを紐づける：far") });
+      const undated = card
+        .getByRole("listitem")
+        .filter({ has: page.getByLabel("ノートを紐づける：undated-ref") });
+      await expect(far.getByRole("link", { name: /タスクを確認/ })).toHaveCount(0);
+      await expect(undated.getByText(/同じ名前 \/ 日付未指定/)).toBeVisible();
+      await undated.getByRole("link", { name: "タスクを確認", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "日付未指定", exact: true })).toBeVisible();
+      await expect(row(page, "undated-ref")).toBeFocused();
+    });
+    test("I5 old cached destination stays read only through delay and 503", async ({ page }) => {
+      const state = await mock(page);
+      state.addDestination();
+      await page.goto("/tasks");
+      await button(page, "翌日").click();
+      await expect(row(page, "dest")).toBeVisible();
+      await button(page, "前日").click();
+      await row(page, "a").getByRole("button", { name: "編集" }).click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: /^カレンダー：/ })
+        .click();
+      await page.locator('[data-day="' + state.tomorrow + '"]:not([data-outside]) button').click();
+      await button(page, "保存").click();
+      await expect(button(page, "移動先を開く")).toBeVisible();
+      let finish: (status: number) => void = () => {
+        throw new Error("Missing response");
+      };
+      const held = new Promise<number>((resolve) => {
+        finish = resolve;
+      });
+      state.holdDestination(() => held);
+      await button(page, "移動先を開く").click();
+      await expect(row(page, "dest")).toBeVisible();
+      await expect(button(page, "タスクを追加")).toBeDisabled();
+      await expect(row(page, "dest").getByRole("button", { name: "編集" })).toBeDisabled();
+      finish(503);
+      await expect(page.getByText(/最新のタスクを取得できません/)).toBeVisible();
+      await expect(row(page, "dest").getByRole("combobox")).toBeDisabled();
+      await expect(row(page, "dest").getByRole("button", { name: /関連ノート/ })).toBeDisabled();
+      state.holdDestination(async () => 200);
+      await button(page, "再取得").click();
+      await expect(row(page, "a")).toBeVisible();
+      await expect(row(page, "dest").getByRole("button", { name: "編集" })).toBeEnabled();
+      expect(state.writes).toEqual(["MOVE a"]);
+    });
+    test("I6 exactly one refresh after save, one after cancel, conflict keeps input", async ({
+      page,
+    }) => {
+      const state = await mock(page);
+      // Count fetch attempts before transport, including attempts aborted before routing.
+      await page.addInitScript(() => {
+        const fetch = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          const url = new URL(
+            typeof input === "string" || input instanceof URL ? input : input.url,
+            location.href,
+          );
+          if (
+            (init?.method ?? "GET") === "GET" &&
+            /^\/api\/v1\/tasks\/(undated$|dates\/)/.test(url.pathname)
+          ) {
+            document.documentElement.dataset.t25Reads =
+              (document.documentElement.dataset.t25Reads ?? "") + url.pathname + "\n";
+          }
+          return fetch(input, init);
+        };
+      });
+      const clear = () =>
+        page.evaluate(() => {
+          document.documentElement.dataset.t25Reads = "";
+        });
+      const reads = () =>
+        page.evaluate(() =>
+          (document.documentElement.dataset.t25Reads ?? "").trim().split("\n").filter(Boolean),
+        );
+      await page.goto("/tasks");
+      await row(page, "a").getByRole("button", { name: "編集" }).click();
+      await clear();
+      const title = page.getByRole("dialog").getByLabel("タイトル", { exact: true });
+      await title.fill("更新版");
+      await button(page, "保存").click();
+      await expect(row(page, "a")).toContainText("更新版");
+      expect(await reads()).toEqual(["/api/v1/tasks/undated", "/api/v1/tasks/dates/" + state.day]);
+      await row(page, "a").getByRole("button", { name: "編集" }).click();
+      await clear();
+      await button(page, "閉じる").click();
+      await expect.poll(async () => (await reads()).length).toBe(2);
+      await row(page, "a").getByRole("button", { name: "編集" }).click();
+      state.rejectPatch();
+      await title.fill("保持する入力");
+      await button(page, "保存").click();
+      await expect(page.getByText(/このタスクは別の操作で更新されました/)).toBeVisible();
+      await expect(title).toHaveValue("保持する入力");
+    });
+    test("M2 last remaining row keeps focus, adding rows does not steal it", async ({ page }) => {
+      const state = await mock(page);
+      await page.goto("/tasks");
+      state.narrow();
+      await button(page, "原稿を下へ移動").click();
+      await expect(row(page, "b")).toHaveCount(0);
+      await expect(row(page, "a")).toBeFocused();
+      const focus = button(page, "タスクを追加");
+      await focus.focus();
+      state.other();
+      await reload(page);
+      await expect(row(page, "foreign")).toBeVisible();
+      await expect(focus).toBeFocused();
+    });
+    test("same revision note count invalidated after link", async ({ page }) => {
+      const state = await mock(page);
+      state.keepLinkRevision();
+      await page.goto("/tasks");
+      const target = row(page, "a");
+      await target.getByRole("button", { name: "関連ノート 0件", exact: true }).click();
+      await button(page, "既存ノートを紐づける").click();
+      await button(page, "メモ を紐づける").click();
+      await expect(page.getByText("紐づけました", { exact: true })).toBeVisible();
+      await button(page, "閉じる").click();
+      await expect(
+        target.getByRole("button", { name: "関連ノート 1件", exact: true }),
+      ).toBeVisible();
     });
     test("A5 board opens the exact proposal without approval", async ({ page }) => {
       const state = await mock(page);

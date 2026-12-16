@@ -21,6 +21,7 @@ type Row = { id: string; title: string };
 type Props<T extends Row> = {
   rows: readonly T[];
   disabled: boolean;
+  settling?: boolean;
   onGrab: () => boolean;
   onCancel: () => void;
   onCommit: (move: Adjacent) => void;
@@ -55,6 +56,7 @@ function Item({
     <li
       ref={setNodeRef}
       data-task-id={row.id}
+      tabIndex={-1}
       data-line={line}
       className={
         "t25-row border-border " + (active ? "bg-background ring-2 ring-accent" : "bg-surface")
@@ -94,6 +96,7 @@ function Item({
 export function SortableList<T extends Row>({
   rows,
   disabled,
+  settling = false,
   onGrab,
   onCancel,
   onCommit,
@@ -124,17 +127,18 @@ export function SortableList<T extends Row>({
   };
   useLayoutEffect(() => {
     const focus = pending.current;
-    if (!focus || disabled || drag) return;
+    if (!focus || settling || drag) return;
     pending.current = null;
+    const list = container.current;
     const i = ids.indexOf(focus.key);
-    if (i < 0) return;
-    const li = container.current?.children.item(i);
-    li?.querySelector<HTMLElement>(
+    const li = i < 0 ? null : list?.children.item(i);
+    const selector =
       focus.by === 0
-        ? "[data-grip]"
-        : '[data-step="' + directionAt(i, rows.length, focus.by) + '"]',
-    )?.focus({ preventScroll: true });
-  }, [disabled, drag, ids, rows.length]);
+        ? "[data-grip]:enabled"
+        : '[data-step="' + directionAt(i, rows.length, focus.by) + '"]:enabled';
+    const control = disabled ? null : li?.querySelector<HTMLElement>(selector);
+    (control ?? (li instanceof HTMLElement ? li : list))?.focus({ preventScroll: true });
+  }, [disabled, drag, ids, rows.length, settling]);
   const commit = (key: string, to: number, by: number) => {
     const p = position(rows, key, to);
     if (!p) {
@@ -181,7 +185,7 @@ export function SortableList<T extends Row>({
       }}
     >
       <SortableContext items={ids} strategy={verticalListSortingStrategy}>
-        <ol ref={container}>
+        <ol ref={container} tabIndex={-1}>
           {rows.map((row, i) => (
             <Item
               key={row.id}

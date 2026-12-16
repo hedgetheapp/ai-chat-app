@@ -1,10 +1,9 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { dated, documents, members, Refusal, undated } from "../tasks/api";
-import { announce } from "../tasks/arrival";
-import { noteHref } from "../tasks/note-links";
+import { invalidateLinkCount } from "../tasks/link-count";
+import { noteHref, projectName } from "../tasks/presentation";
 import { label, tasks } from "../tasks/store";
-import { projectName } from "../tasks/task-row";
 import type { DocumentInfo, Option, Task } from "../tasks/types";
 import {
   apply,
@@ -12,6 +11,7 @@ import {
   dependencies,
   derive,
   type Item,
+  itemKeys,
   journalFor,
   memberName,
   operation,
@@ -93,7 +93,7 @@ export function ProposalCard({
 }: Props) {
   const card = useRef<HTMLElement>(null);
   const journal = useMemo(() => journalFor(id, p), [id, p]);
-  const { history, busy, error, volatile } = useSyncExternalStore(
+  const { history, busy, error, volatile, attempt, settledHere } = useSyncExternalStore(
     journal.subscribe,
     journal.snapshot,
   );
@@ -104,7 +104,6 @@ export function ProposalCard({
   const [view, setView] = useState<Display>({ rows: [], docs: [], members: [] });
   const raw = JSON.stringify(p);
   const model = useMemo(() => JSON.parse(raw) as Proposal, [raw]);
-  useEffect(() => announce(id, conversation), [id, conversation]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: 再確認カウンタの増加で参照を取り直す起動条件として generation を依存に意図的に含める
   useEffect(() => {
     const c = new AbortController();
@@ -122,6 +121,13 @@ export function ProposalCard({
       : new Set(pending.selection.item_keys)
     : selected;
   const { states, current, card: state, selected: picks } = derive(p, history, active);
+  const attempted = attempt ? new Set(itemKeys(attempt.operation, p)) : null;
+  const attemptLabel =
+    attempt?.phase === "sending"
+      ? "反映中"
+      : attempt?.phase === "rejected"
+        ? "開始できませんでした"
+        : "結果未確認";
   const last = history.receipts.at(-1),
     ok = last?.results.filter(succeeded).length ?? 0;
   function check() {
@@ -136,13 +142,22 @@ export function ProposalCard({
       const reply = await apply(p, op);
       journal.finish(reply);
       setSelection(new Set());
+      for (const result of reply.results) {
+        const knownLink = p.items.some((i) => i.item_key === result.item_key && i.kind === "link");
+        if (knownLink && succeeded(result) && result.task_id) invalidateLinkCount(result.task_id);
+      }
+      tasks.floor(reply.target_date, reply.list_version);
       tasks.invalidate();
       check();
     } catch (e) {
       const rejected = e instanceof Refusal;
       journal.fail(
         rejected,
-        rejected ? "反映を開始できませんでした：" + e.code : "反映結果を確認中",
+        rejected
+          ? pending
+            ? "前回の操作の結果確認に失敗しました：" + e.code
+            : "反映を開始できませんでした：" + e.code
+          : "反映結果を確認中",
       );
       check();
       if (rejected) void sync().catch(() => false);
@@ -160,7 +175,9 @@ export function ProposalCard({
   function again(item: Item) {
     const description =
       item.kind === "order"
-        ? "最新の一覧で並び替え案を作り直してください"
+        ? current.get(item.item_key)?.status === "invalid_item"
+          ? "並び替えの項目内容を確認し、修正した整理案を提案してください"
+          : "最新の一覧で並び替え案を作り直してください"
         : item.kind === "link"
           ? "最新のタスクとノートで紐づけを再提案してください"
           : "修正した整理案を提案してください";
@@ -245,7 +262,8 @@ export function ProposalCard({
       </p>
       {last && (
         <p role="status">
-          今回の操作結果：反映済み {ok}件・未反映 {last.results.length - ok}件
+          {settledHere ? "今回の操作結果" : "前回の確定結果"}：反映済み {ok}件・未反映{" "}
+          {last.results.length - ok}件
         </p>
       )}
       <div className="flex flex-wrap gap-2">
@@ -279,7 +297,7 @@ export function ProposalCard({
           const k = item.item_key,
             r = current.get(k),
             status = states.get(k),
-            attempt = last?.results.find((x) => x.item_key === k);
+            lastItem = last?.results.find((x) => x.item_key === k);
           const name = {
             add: "本人タスクを追加",
             order: "並び替え",
@@ -289,6 +307,12 @@ export function ProposalCard({
           const doc = r?.document_id ? view.docs.find((x) => x.id === r.document_id) : null;
           const target = r?.task_id,
             task = target ? view.rows.find((x) => x.id === target) : null;
+          const targetDate = task
+            ? { day: task.scheduled_date, label: "タスクを確認" }
+            : item.kind === "add" && r?.status === "applied"
+              ? { day: p.target_date, label: "タスクを確認（追加した日）" }
+              : null;
+          const invalidOrder = item.kind === "order" && r?.status === "invalid_item";
           return (
             <li key={k} className="border-t border-border pt-2">
               <label className="font-medium">
@@ -303,8 +327,14 @@ export function ProposalCard({
               </label>
               {details(item)}
               <div className="text-sm">現在：{status}</div>
+              {attempted && (
+                <p className="text-sm">今回：{attempted.has(k) ? attemptLabel : "未選択"}</p>
+              )}
               {last && (
-                <p className="text-sm">今回：{attempt ? resultLabel[attempt.status] : "未選択"}</p>
+                <p className="text-sm">
+                  {settledHere ? "今回" : "前回"}：
+                  {lastItem ? resultLabel[lastItem.status] : "未選択"}
+                </p>
               )}
               {dependencies(item).map((d) => {
                 const parent = p.items.find((i) => i.item_key === d);
@@ -333,16 +363,20 @@ export function ProposalCard({
                       {item.kind === "delegate" && r.status === "applied" && (
                         <p>実行依頼を作成しました</p>
                       )}
-                      {target && item.kind !== "delegate" && (
+                      {target && targetDate && item.kind !== "delegate" && (
                         <Link
                           className="underline"
                           to="/tasks"
-                          onClick={() =>
-                            tasks.select(task ? task.scheduled_date : p.target_date, target)
-                          }
+                          onClick={() => tasks.select(targetDate.day, target)}
                         >
-                          タスクを確認
+                          {targetDate.label}
                         </Link>
+                      )}
+                      {target && !targetDate && item.kind !== "delegate" && (
+                        <p>
+                          対象タスクの日付・所属を確認できません（ID：{target}
+                          ）。参照先を再確認し、不明のままなら会話で対象を確認してください。
+                        </p>
                       )}
                       {r.job_id && (
                         <button
@@ -372,8 +406,13 @@ export function ProposalCard({
               )}
               {status === "要再提案・再確認" && (
                 <>
-                  {item.kind === "order" && (
-                    <p>一覧が変更されたため、並び替えは反映されませんでした</p>
+                  {item.kind === "order" && r?.status === "conflict" && (
+                    <p>一覧の更新と競合し、並び替えは反映されませんでした</p>
+                  )}
+                  {item.kind === "order" && !r && (
+                    <p>
+                      追加は反映済みで、並び替えは未反映です。最新の一覧で順序を提案し直してください。
+                    </p>
                   )}
                   <button
                     type="button"
@@ -381,7 +420,7 @@ export function ProposalCard({
                     disabled={lock}
                     onClick={() => again(item)}
                   >
-                    {item.kind === "order"
+                    {item.kind === "order" && !invalidOrder
                       ? "最新の一覧で整理案を作り直す"
                       : item.kind === "link"
                         ? "新しいリンク提案を依頼"

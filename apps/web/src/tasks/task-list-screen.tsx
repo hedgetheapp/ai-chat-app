@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { projects as getProjects } from "./api";
-import { listen } from "./arrival";
 import { DatePicker, useTokyo } from "./date-picker";
 import { Modal } from "./modal";
 import { NoteLinks } from "./note-links";
@@ -15,6 +14,7 @@ export function TaskListScreen() {
   const {
     day,
     data,
+    belowFloor,
     failed,
     last,
     locked,
@@ -27,8 +27,7 @@ export function TaskListScreen() {
     optimistic,
   } = state;
   const [row, setRow] = useState<Task | null>(null);
-  const [arrived, setArrived] = useState(false),
-    [online, setOnline] = useState(() => navigator.onLine);
+  const [online, setOnline] = useState(() => navigator.onLine);
   const [projects, setProjects] = useState<Option[]>([]),
     [noProjects, setNoProjects] = useState(false);
   const [attempt, retry] = useState(0);
@@ -51,9 +50,6 @@ export function TaskListScreen() {
     document.addEventListener("visibilitychange", visible);
     window.addEventListener("online", connectivity);
     window.addEventListener("offline", connectivity);
-    const off = listen(() => {
-      if (tasks.snapshot().locked) setArrived(true);
-    });
     return () => {
       leave();
       window.clearInterval(timer);
@@ -61,7 +57,6 @@ export function TaskListScreen() {
       document.removeEventListener("visibilitychange", visible);
       window.removeEventListener("online", connectivity);
       window.removeEventListener("offline", connectivity);
-      off();
     };
   }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: 再取得カウンタの増加で所属一覧を取り直す起動条件として attempt を依存に意図的に含める
@@ -85,7 +80,7 @@ export function TaskListScreen() {
       box.current.scrollTop = tasks.scroll();
       restored.current = true;
     }
-    if (state.focusId && !loading && !failed) {
+    if (state.focusId && !loading && !failed && !belowFloor) {
       const target = Array.from(box.current.querySelectorAll<HTMLElement>("[data-task-id]")).find(
         (el) => el.dataset.taskId === state.focusId,
       );
@@ -96,28 +91,25 @@ export function TaskListScreen() {
         tasks.consumeFocus();
       }
     }
-  }, [data, loading, failed, state.focusId]);
+  }, [data, loading, failed, belowFloor, state.focusId]);
   const select = (d: Day) => {
     if (saving) return;
     tasks.remember(box.current?.scrollTop ?? 0);
     restored.current = false;
     setRow(null);
-    setArrived(false);
     tasks.select(d);
   };
   const open = (mode: "edit" | "notes", target: Task | null) => {
     if (tasks.lock(mode)) {
-      setArrived(false);
       setRow(target);
     }
   };
   const close = () => {
     setRow(null);
-    setArrived(false);
     tasks.unlock();
   };
   const rows = optimistic ?? data?.rows ?? [];
-  const busy = saving || syncing || !!locked || !!state.unverified;
+  const busy = saving || syncing || belowFloor || !!locked || !!state.unverified;
   return (
     <section
       aria-label="日付別タスク"
@@ -206,13 +198,13 @@ export function TaskListScreen() {
             最終取得 {new Date(last).toLocaleString("ja-JP")}
           </p>
         )}
-        {(failed || state.unverified) && (
+        {(failed || state.unverified || belowFloor) && (
           <button type="button" className="t25-control" onClick={() => void tasks.refresh()}>
             再取得
           </button>
         )}
         {state.fresh ? <p>新しい一覧があります</p> : notice && <p>{notice}</p>}
-        {arrived && locked === "drag" && <p>整理案が届きました。会話で確認できます</p>}
+        {belowFloor && <p>更新前の一覧を表示中です。操作するには最新の一覧を取得してください。</p>}
         {optimistic && <p>並び順を保存中</p>}
         {message && <p>{message}</p>}
         {destination && (
@@ -230,9 +222,14 @@ export function TaskListScreen() {
             未確認のまま最新の一覧に戻る
           </button>
         )}
-        {state.focusId && data && !loading && !data.rows.some((r) => r.id === state.focusId) && (
-          <p>この日に対象のタスクを確認できません</p>
-        )}
+        {state.focusId &&
+          data &&
+          !loading &&
+          !failed &&
+          !belowFloor &&
+          !data.rows.some((r) => r.id === state.focusId) && (
+            <p>この日に対象のタスクを確認できません</p>
+          )}
       </div>
       <div
         key={day ?? "undated"}
@@ -241,7 +238,7 @@ export function TaskListScreen() {
         onScroll={(e) => tasks.remember(e.currentTarget.scrollTop)}
         data-today={clock}
       >
-        {data && !rows.length && (
+        {data && !rows.length && !belowFloor && (
           <>
             <p className="py-6">{empty(data)}</p>
             {day !== null && data.undated > 0 && (
@@ -251,62 +248,52 @@ export function TaskListScreen() {
             )}
           </>
         )}
-        {!!rows.length &&
-          (day === null ? (
-            <ul>
-              {rows.map((r) => (
-                <li key={r.id} data-task-id={r.id} className="t25-row border-border">
-                  <div>
-                    <TaskRow
-                      row={r}
-                      projects={projects}
-                      disabled={busy || failed}
-                      open={(mode) => open(mode, r)}
-                    />
-                  </div>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <SortableList
-              rows={rows}
-              disabled={!canSort(state)}
-              onGrab={() => {
-                setArrived(false);
-                return tasks.lock("drag");
-              }}
-              onCancel={close}
-              onCommit={(move) => void tasks.sort(move)}
-            >
-              {(r) => (
-                <TaskRow
-                  row={r}
-                  projects={projects}
-                  disabled={busy || failed}
-                  open={(mode) => open(mode, r)}
-                />
-              )}
-            </SortableList>
-          ))}
+        {day === null ? (
+          <ul>
+            {rows.map((r) => (
+              <li key={r.id} data-task-id={r.id} className="t25-row border-border">
+                <div>
+                  <TaskRow
+                    row={r}
+                    projects={projects}
+                    disabled={busy || failed}
+                    open={(mode) => open(mode, r)}
+                  />
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <SortableList
+            rows={rows}
+            disabled={!canSort(state)}
+            settling={saving || loading || (!failed && syncing)}
+            onGrab={() => tasks.lock("drag")}
+            onCancel={close}
+            onCommit={(move) => void tasks.sort(move)}
+          >
+            {(r) => (
+              <TaskRow
+                row={r}
+                projects={projects}
+                disabled={busy || failed}
+                open={(mode) => open(mode, r)}
+              />
+            )}
+          </SortableList>
+        )}
       </div>
       {data && (locked === "edit" || locked === "notes") && (
         <Modal
           title={locked === "notes" ? "関連ノート" : row ? "タスクを編集" : "タスクを追加"}
           onClose={close}
           locked={saving}
-          arrived={arrived}
           fresh={state.fresh}
         >
           {locked === "notes" && row ? (
             <NoteLinks initial={row} busy={saving} />
           ) : (
-            <TaskEditDialog
-              row={row}
-              source={data}
-              projects={projects}
-              busy={saving}
-              close={close}
-            />
+            <TaskEditDialog row={row} source={data} projects={projects} busy={saving} />
           )}
         </Modal>
       )}

@@ -66,13 +66,11 @@ export function TaskEditDialog({
   source,
   projects,
   busy,
-  close,
 }: {
   row: Task | null;
   source: Snapshot;
   projects: readonly Option[];
   busy: boolean;
-  close: () => void;
 }) {
   const [base, setBase] = useState<Basis | null>(() =>
     row ? { row, version: source.version } : null,
@@ -90,15 +88,9 @@ export function TaskEditDialog({
   const [review, setReview] = useState(false),
     [latest, setLatest] = useState<Basis | null>(null);
   const [uncertain, setUncertain] = useState(false);
+  const [sourceMissing, setSourceMissing] = useState(false);
   const op = useRef(""),
-    pending = useRef(false),
-    alive = useRef(false);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
+    pending = useRef(false);
   const destNeeded = !!base && day !== null && day !== base.row.scheduled_date;
   // biome-ignore lint/correctness/useExhaustiveDependencies: 日付を選び直した時に移動先の版を取り直す起動条件として generation を依存に意図的に含める
   useEffect(() => {
@@ -131,7 +123,7 @@ export function TaskEditDialog({
     try {
       const next = await current(base);
       setLatest(next);
-      if (!next) setError("移動元でこの行を確認できません。現在の一覧を確認してください");
+      setSourceMissing(!next);
     } catch {
       setError("最新の内容を取得できませんでした。もう一度確認してください");
     }
@@ -196,7 +188,6 @@ export function TaskEditDialog({
           destination: saved.moved ? { day } : undefined,
         });
       }
-      if (alive.current) close();
     } catch (e) {
       const refusal = e instanceof api.Refusal;
       if (!base) {
@@ -214,7 +205,6 @@ export function TaskEditDialog({
             if (exact.length === 1) {
               tasks.floor(day, now.version);
               finish({ locked: null, message: "追加を確認しました" });
-              if (alive.current) close();
               return;
             }
           } catch {
@@ -236,8 +226,10 @@ export function TaskEditDialog({
         setError(detail);
         setReview(true);
         setLatest(null);
+        setSourceMissing(false);
         try {
           const next = await current(afterPatch);
+          setSourceMissing(!next);
           if (next) setLatest(next);
         } catch {
           /* explicit re-read remains available */
@@ -331,6 +323,11 @@ export function TaskEditDialog({
       </fieldset>
       {partial && <p>日付以外の変更は保存済みです</p>}
       {error && <p role="alert">{error}</p>}
+      {sourceMissing && (
+        <p>
+          移動元の日付にこのタスクはありません。移動済みとは断定できません。入力は残しています。閉じる前に内容を控え、現在の一覧を確認してください。
+        </p>
+      )}
       {review && (
         <div>
           {latest ? (

@@ -1,5 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { linked } from "./api";
+import { linkCountVersion, subscribeLinkCounts } from "./link-count";
+import { projectName } from "./presentation";
 import { tasks } from "./store";
 import { type Option, type Status, statuses, type Task } from "./types";
 
@@ -10,8 +12,6 @@ const tones = {
   deferred: "awaiting",
   cancelled: "idle",
 } as const;
-export const projectName = (projects: readonly Option[], id: string | null) =>
-  id === null ? "未所属" : (projects.find((p) => p.id === id)?.name ?? "所属名を取得できません");
 export function TaskRow({
   row,
   projects,
@@ -24,7 +24,8 @@ export function TaskRow({
   open: (kind: "edit" | "notes") => void;
 }) {
   const [n, setN] = useState<number | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: 行の版が変わった時だけノート件数を再取得する起動条件として、依存を行 ID と版に意図的に絞る
+  const version = useSyncExternalStore(subscribeLinkCounts, () => linkCountVersion(row.id));
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 行 ID と版、紐づけ結果による明示無効化で再取得する。ポーリングによる同一行参照の置換では起動しない
   useEffect(() => {
     const c = new AbortController();
     setN(null);
@@ -34,7 +35,7 @@ export function TaskRow({
       })
       .catch(() => {});
     return () => c.abort();
-  }, [row.id, row.revision]);
+  }, [row.id, row.revision, version]);
   return (
     <>
       <div className="font-semibold [overflow-wrap:anywhere]">{row.title}</div>

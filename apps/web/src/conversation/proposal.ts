@@ -235,6 +235,9 @@ export async function apply(p: Proposal, op: Operation) {
     return invalid();
   return x;
 }
+export function itemKeys(op: Operation, p: Proposal) {
+  return op.selection.mode === "all" ? p.items.map((i) => i.item_key) : op.selection.item_keys;
+}
 export function merge(history: History, x: Receipt): History {
   if (
     history.pending?.operation_id !== x.operation_id ||
@@ -312,15 +315,37 @@ export function newJournal(key: string, p: Proposal) {
       return restore(key, p, null);
     }
   };
-  let state = { history: read(), busy: false, error: "", volatile: false };
-  function update(history: History, busy: boolean, error = "") {
+  type Attempt = {
+    operation: Operation;
+    phase: "sending" | "unknown" | "rejected";
+    replay: boolean;
+  };
+  const initial = read();
+  const initialAttempt: Attempt | null = initial.pending
+    ? { operation: initial.pending, phase: "unknown", replay: true }
+    : null;
+  let state = {
+    history: initial,
+    busy: false,
+    error: "",
+    volatile: false,
+    attempt: initialAttempt,
+    settledHere: false,
+  };
+  function update(
+    history: History,
+    busy: boolean,
+    attempt: Attempt | null,
+    error = "",
+    settledHere = false,
+  ) {
     let volatile = false;
     try {
       sessionStorage.setItem(name, JSON.stringify({ signature: JSON.stringify(p), ...history }));
     } catch {
       volatile = true;
     }
-    state = { history, busy, error, volatile };
+    state = { history, busy, error, volatile, attempt, settledHere };
     listeners.forEach((f) => {
       f();
     });
@@ -336,14 +361,28 @@ export function newJournal(key: string, p: Proposal) {
     start(expected: History, op: Operation) {
       if (state.busy || expected !== state.history || (expected.pending && expected.pending !== op))
         return false;
-      update({ ...expected, pending: op }, true);
+      update({ ...expected, pending: op }, true, {
+        operation: op,
+        phase: "sending",
+        replay: expected.pending !== null,
+      });
       return true;
     },
     finish(x: Receipt) {
-      update(merge(state.history, x), false);
+      const next = merge(state.history, x);
+      if (next !== state.history) update(next, false, null, "", true);
     },
     fail(rejected: boolean, message: string) {
-      update(rejected ? { ...state.history, pending: null } : state.history, false, message);
+      const attempt = state.attempt;
+      if (!state.busy || !attempt || !state.history.pending) return;
+      // Refusal of a replay does not identify the result of the original request.
+      const clear = rejected && !attempt.replay;
+      update(
+        clear ? { ...state.history, pending: null } : state.history,
+        false,
+        { ...attempt, phase: clear ? "rejected" : "unknown" },
+        message,
+      );
     },
   };
 }

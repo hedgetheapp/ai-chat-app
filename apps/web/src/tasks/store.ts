@@ -89,6 +89,7 @@ type State = {
   day: Day;
   data: Snapshot | null;
   loading: boolean;
+  belowFloor: boolean;
   failed: boolean;
   last: number;
   locked: Lock | null;
@@ -107,6 +108,7 @@ function initial(day: Day): State {
     day,
     data: null,
     loading: false,
+    belowFloor: false,
     failed: false,
     last: 0,
     locked: null,
@@ -128,6 +130,7 @@ export function canSort(s: State) {
     !s.locked &&
     !s.saving &&
     !s.loading &&
+    !s.belowFloor &&
     !s.failed &&
     !s.syncing &&
     !s.unverified
@@ -195,16 +198,28 @@ export class TaskStore {
       notice: "",
       focusId: null,
     });
-    this.put({ ...initial(day), destination: undefined, ...this.history.get(day), focusId });
+    const cached = this.history.get(day);
+    this.put({
+      ...initial(day),
+      ...cached,
+      destination: undefined,
+      belowFloor: this.isBelowFloor(day, cached?.data),
+      focusId,
+    });
     if (this.active) void this.refresh();
     return true;
   }
   consumeFocus() {
     this.put({ focusId: null });
   }
+  private isBelowFloor(day: Day, data?: Snapshot | null) {
+    return day !== null && !!data && (data.version ?? 0) < (this.floors.get(day) ?? 0);
+  }
   floor(day: Day, version: number | null) {
-    if (day !== null && version !== null)
-      this.floors.set(day, Math.max(this.floors.get(day) ?? 0, version));
+    if (day === null || version === null) return;
+    this.floors.set(day, Math.max(this.floors.get(day) ?? 0, version));
+    if (day === this.state.day && this.isBelowFloor(day, this.state.data))
+      this.put({ belowFloor: true });
   }
   async refresh() {
     const s = this.state;
@@ -236,6 +251,7 @@ export class TaskStore {
       const matched = unverified && observed(value, unverified);
       this.put({
         data: value,
+        belowFloor: false,
         loading: false,
         failed: false,
         last: Date.now(),
@@ -250,7 +266,15 @@ export class TaskStore {
     }
   }
   lock(reason: Lock) {
-    if (this.state.locked || this.state.saving || this.state.syncing || this.state.unverified)
+    if (
+      !this.state.data ||
+      this.state.failed ||
+      this.state.belowFloor ||
+      this.state.locked ||
+      this.state.saving ||
+      this.state.syncing ||
+      this.state.unverified
+    )
       return false;
     if (reason === "drag" && !canSort(this.state)) return false;
     this.put({ locked: reason, notice: "" });
@@ -277,6 +301,7 @@ export class TaskStore {
     const { data, locked } = this.state;
     if (
       !data ||
+      this.state.belowFloor ||
       data.version === null ||
       (locked && locked !== "drag") ||
       (!locked && !canSort(this.state))
@@ -320,10 +345,12 @@ export class TaskStore {
     }
   }
   async status(row: Task, status: Status) {
-    const { data, syncing, unverified, locked } = this.state;
+    const { data, syncing, unverified, locked, failed, belowFloor } = this.state;
     if (
       !data ||
       locked ||
+      failed ||
+      belowFloor ||
       syncing ||
       unverified ||
       row.status === status ||

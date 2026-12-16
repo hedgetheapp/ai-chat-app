@@ -17,6 +17,10 @@ import {
 import { conflict, diff, saveExisting } from "./task-edit-dialog";
 import type { Fields, Snapshot, Task } from "./types";
 
+function required<T>(value: T | null | undefined): T {
+  if (value == null) throw new Error("Expected test input to exist");
+  return value;
+}
 const day = "2026-12-16";
 const fields: Fields = { title: "整理", project_id: null, description_md: "", estimated_sec: null };
 const row: Task = {
@@ -74,7 +78,9 @@ describe("T-25 日付と一覧", () => {
     await expect(api.patch(row, { title: "x" })).rejects.not.toBeInstanceOf(api.Refusal);
   });
   it("drops an earlier date even if the transport ignores abort", async () => {
-    let resolve!: (s: Snapshot) => void;
+    let resolve: (s: Snapshot) => void = () => {
+      throw new Error("Promise executor not initialized");
+    };
     const slow = new Promise<Snapshot>((r) => {
       resolve = r;
     });
@@ -91,7 +97,9 @@ describe("T-25 日付と一覧", () => {
     expect(store.snapshot().data?.version).toBe(0);
   });
   it("won't publish an in-flight pre-write read or a regressing post-write version", async () => {
-    let resolve!: (s: Snapshot) => void;
+    let resolve: (s: Snapshot) => void = () => {
+      throw new Error("Promise executor not initialized");
+    };
     const slow = new Promise<Snapshot>((r) => {
       resolve = r;
     });
@@ -105,7 +113,7 @@ describe("T-25 日付と一覧", () => {
     store.select(day);
     await store.refresh();
     const stale = store.refresh();
-    const finish = store.begin()!;
+    const finish = required(store.begin());
     store.floor(day, 4);
     finish({ syncing: true });
     resolve({ ...snap, version: 99 });
@@ -138,8 +146,8 @@ describe("T-25 日付と一覧", () => {
     expect(canSort({ ...s.snapshot(), data: { ...snap, rows: [row] } })).toBe(false);
   });
   it("uses adjacent ids with null ends and no-op", () => {
-    const top = position(rows, "c", 0)!,
-      end = position(rows, "a", 2)!;
+    const top = required(position(rows, "c", 0)),
+      end = required(position(rows, "a", 2));
     expect(top.position).toEqual({ before_task_id: null, after_task_id: "a" });
     expect(end.position).toEqual({ before_task_id: "c", after_task_id: null });
     expect(ordered(rows, top)?.map((r) => r.id)).toEqual(["c", "a", "b"]);
@@ -160,7 +168,7 @@ describe("T-25 日付と一覧", () => {
     await store.refresh();
     await store.sort({ id: "a", position: { before_task_id: null, after_task_id: "b" } });
     expect(send).not.toHaveBeenCalled();
-    const save = store.sort(position(rows, "a", 2)!);
+    const save = store.sort(required(position(rows, "a", 2)));
     expect(store.snapshot().optimistic?.at(-1)?.id).toBe("a");
     await save;
     expect(store.snapshot().optimistic).toBeNull();
@@ -186,7 +194,7 @@ describe("T-25 日付と一覧", () => {
     const store = new TaskStore(async () => value);
     store.select(day);
     await store.refresh();
-    await store.sort(position(rows, "a", 2)!);
+    await store.sort(required(position(rows, "a", 2)));
     await store.refresh();
     expect(store.snapshot().unverified?.kind).toBe("sort");
     expect(canSort(store.snapshot())).toBe(false);

@@ -32,7 +32,8 @@ it("only explicit card approval writes, base is immutable, replay is identical",
       delegate_ai_tasks: [],
       link_documents: [],
     }),
-  )!;
+  );
+  if (!p) throw new Error("Invalid fixture");
   render(
     <ProposalCard
       proposal={p}
@@ -55,7 +56,9 @@ it("only explicit card approval writes, base is immutable, replay is identical",
   await waitFor(() => expect(screen.getByText(/反映完了/)).toBeTruthy());
   expect(inputs).toHaveLength(2);
   expect(inputs[0]).toEqual(inputs[1]);
-  expect(JSON.parse(inputs[0]!)).toMatchObject({
+  const first = inputs[0];
+  if (first === undefined) throw new Error("Expected POST");
+  expect(JSON.parse(first)).toMatchObject({
     expected_list_version: 1,
     approval_basis: { kind: "card" },
     selection: { mode: "all" },
