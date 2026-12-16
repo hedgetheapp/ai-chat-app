@@ -2595,7 +2595,7 @@ describe("Conversation screen & component tests (T-23)", () => {
     [false, "repeat"],
   ] as const)(
     "R3 C: mini window keeps archive evidence until rechecked (archived=%s, %s)",
-    async (archived) => {
+    async (archived, _run) => {
       const engine = createTestEngine("mini-conflict");
       enginesToStop.push(engine);
       const enqueue = vi.spyOn(engine, "enqueue");
