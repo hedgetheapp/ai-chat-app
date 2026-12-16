@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { FullDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { fetchConversationDetail, fetchMembers } from "../conversation/api";
@@ -18,11 +18,23 @@ import {
   Status,
   Times,
 } from "./parts";
-import { isMoving, observeResults, POLL_MS, reconcile } from "./store";
+import {
+  beginRead,
+  findTitle,
+  isMoving,
+  observeResults,
+  operationFor,
+  POLL_MS,
+  recheck,
+  recordRead,
+  subscribeOperation,
+  subscribeTitles,
+  titleFor,
+} from "./store";
 import type { Detail, Job } from "./types";
 
 type Route = { id: string; title: string; top: number };
-type Screen = { id: string; home: () => void };
+type Screen = { id: string; routeIds: string[]; backTo: (id: string) => void };
 const screens = new Map<WindowKey, Screen>();
 
 // 基盤の target は開いたときの ID のまま。辿った先の表示中 ID も検索対象にする。
@@ -30,10 +42,11 @@ export function frontJob(manager: ReturnType<typeof useWindows>, id: string, exc
   const canUse = (win: WindowInstance) => win.target.kind === "job" && win.key !== except;
   const existing =
     manager.windows.find((win) => canUse(win) && screens.get(win.key)?.id === id) ??
-    manager.windows.find((win) => canUse(win) && win.target.id === id);
+    manager.windows.find((win) => canUse(win) && win.target.id === id) ??
+    manager.windows.find((win) => canUse(win) && screens.get(win.key)?.routeIds.includes(id));
   if (!existing) return false;
   const screen = screens.get(existing.key);
-  if (screen && screen.id !== id) screen.home();
+  if (screen && screen.id !== id) screen.backTo(id);
   if (existing.displayState === "minimized") manager.restore(existing.key);
   manager.bringToFront(existing.key);
   return true;
@@ -48,15 +61,26 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
   const current = route?.id ?? content.target.id;
   const key = content.windowKey;
   useLayoutEffect(() => {
-    screens.set(key, { id: current, home: () => setStack((prev) => prev.slice(0, 1)) });
+    screens.set(key, {
+      id: current,
+      routeIds: stack.map((row) => row.id),
+      backTo: (id) => setStack((prev) => {
+        const index = prev.findIndex((row) => row.id === id);
+        return index < 0 ? prev : prev.slice(0, index + 1);
+      }),
+    });
     return () => {
       screens.delete(key);
     };
-  }, [key, current]);
+  }, [key, current, stack]);
   if (!route) return null;
 
   const follow = (id: string) => {
     if (id === current || frontJob(manager, id, key)) return;
+    if (stack.some((row) => row.id === id)) {
+      screens.get(key)?.backTo(id);
+      return;
+    }
     const top = scroller.current?.scrollTop ?? 0;
     setStack((prev) => [...prev.slice(0, -1), { ...route, top }, { id, title: "", top: 0 }]);
   };
@@ -64,14 +88,17 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
     <div
       ref={scroller}
       data-testid={`s13-job-${current}`}
+      role="region"
+      aria-label={`ジョブ詳細（${current}）`}
       className="h-full min-h-0 space-y-3 overflow-y-auto overscroll-contain p-[var(--job-detail-padding)] text-sm [overflow-wrap:anywhere]"
     >
       <Button
         size="sm"
         variant="ghost"
         onClick={() => {
-          if (stack.length === 1) content.requestClose();
-          else setStack((prev) => prev.slice(0, -1));
+          const previous = stack[stack.length - 2];
+          if (!previous) content.requestClose();
+          else if (!frontJob(manager, previous.id, key)) setStack((prev) => prev.slice(0, -1));
         }}
       >
         {stack.length === 1 ? "遷移元へ戻る" : "前のジョブに戻る"}
@@ -111,11 +138,14 @@ function useDetail(id: string) {
       const controller = new AbortController();
       owner = controller;
       const { signal } = controller;
+      const version = beginRead();
       try {
         const detail = await fetchJobDetail(id, signal);
         if (signal.aborted) return;
-        const { status, cancel_requested } = detail.job;
-        reconcile(id, status, cancel_requested);
+        const { status } = detail.job;
+        recordRead(detail.job, version, Date.now());
+        void findTitle(detail.job, signal).catch(() => undefined);
+        if (previous && previous.job.status !== status) recheck(detail.job.project_id, id, true);
         previous = detail;
         const received = Date.now();
         setState((prev) => ({
@@ -139,8 +169,8 @@ function useDetail(id: string) {
       clearTimeout(timer);
       if (!document.hidden) void refresh();
     };
-    const unsubscribe = observeResults((_, target) => {
-      if (target === id) void refresh();
+    const unsubscribe = observeResults((_, target, boardOnly) => {
+      if (!boardOnly && target === id) void refresh();
     });
     document.addEventListener("visibilitychange", restore);
     window.addEventListener("online", restore);
@@ -158,10 +188,7 @@ function useDetail(id: string) {
 }
 
 export function representative(detail: Detail, title: string) {
-  const first = [...detail.related_tasks].sort((a, b) =>
-    a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
-  )[0];
-  return first?.title || title || detail.job.job_type;
+  return titleFor(detail.job.project_id, detail.job.id) ?? (title || `ジョブ ${detail.job.id}`);
 }
 
 function JobBody({
@@ -176,6 +203,14 @@ function JobBody({
   restore: () => void;
 }) {
   const { detail, received, retry, error, changed } = useDetail(route.id);
+  const operation = useSyncExternalStore(
+    subscribeOperation, () => operationFor(route.id), () => undefined,
+  );
+  const title = useSyncExternalStore(
+    subscribeTitles,
+    () => detail ? representative(detail, route.title) : route.title,
+    () => route.title,
+  );
   const focus = useRef<HTMLDivElement | null>(null);
   const focusedAction = useRef<HTMLElement | null>(null);
   useEffect(() => {
@@ -221,11 +256,12 @@ function JobBody({
       restore();
     }
     const last = focusedAction.current;
-    if (last && !last.isConnected && document.activeElement === document.body) {
+    if (last !== null && !last.isConnected && document.activeElement === document.body &&
+        (operation || detail)) {
       focus.current?.focus({ preventScroll: true });
       focusedAction.current = null;
     }
-  }, [detail, restore]);
+  }, [detail, restore, operation]);
 
   if (!detail) {
     return error ? (
@@ -241,13 +277,16 @@ function JobBody({
   }
   const { job, conversation, execution_session: session, predecessor_job: prior } = detail;
   const conv = job.conversation_id;
-  const open = (messageId: string | null, origin = false) => {
+  const open = (messageId: string | null, origin = false, serverSeq?: number) => {
     if (conv)
       visit({
         projectId: job.project_id,
         conversationId: conv,
         messageId,
-        ...(origin && messageId ? { jobId: job.id, statusLabel: job.status_label } : {}),
+        jobId: job.id,
+        ...(origin ? { statusLabel: job.status_label }
+          : serverSeq === undefined ? { row: "result" as const }
+          : { row: "notice" as const, serverSeq }),
       });
   };
   const label = actionLabel(job.status, job.message_id);
@@ -269,7 +308,7 @@ function JobBody({
     >
       {error && <FetchFailure received={received} retry={retry} />}
       <div className="space-y-2">
-        <h3 className="text-base font-semibold">{representative(detail, route.title)}</h3>
+        <h3 className="text-base font-semibold">{title}</h3>
         <p className="text-xs text-muted-foreground">ジョブ ID：{job.id}</p>
         <div ref={focus} tabIndex={-1} className="space-y-2">
           <Status item={job} />
@@ -279,7 +318,7 @@ function JobBody({
         <BatonView baton={job.baton} name={sourceName} onOpen={follow} />
         <div className="flex flex-wrap items-center gap-2">
           <CancelControl key={job.status} project={job.project_id} item={job} />
-          {conv && (
+          {conv && job.message_id && (
             <Button size="sm" onClick={() => open(job.message_id, true)}>
               {label}
             </Button>
@@ -304,6 +343,11 @@ function JobBody({
               {conversation.scope_type === "thread" ? "スレッド名" : "会話名"}：{conversation.title}
             </p>
           )}
+          {!job.message_id && (
+            <Button size="sm" variant="outline" onClick={() => open(null, true)}>
+              会話を開く
+            </Button>
+          )}
           {job.message_id && (
             <Button size="sm" variant="outline" onClick={() => open(job.message_id, true)}>
               起点メッセージを開く
@@ -314,7 +358,10 @@ function JobBody({
               結果を開く
             </Button>
           )}
-          {job.status === "cancelled" && <p>回収された途中出力は会話から確認できます。</p>}
+          {job.status === "cancelled" && job.result_message_id &&
+            job.status_label === "中断済み（途中出力）" && (
+              <p>回収された途中出力は会話から確認できます。</p>
+            )}
         </Section>
       )}
       {hasSession && (
@@ -341,10 +388,10 @@ function JobBody({
             {detail.arrival_history.map((entry) => (
               <li key={entry.id} className="flex flex-wrap items-center gap-2">
                 <FullDateTime value={entry.created_at} />
-                <span>{getJobStatusPresentation(entry.status).label}</span>
+                <span>{entry.status ? getJobStatusPresentation(entry.status).label : "状態通知"}</span>
                 {entry.error_code && <span>{entry.error_code}</span>}
                 {conv && (
-                  <Button size="sm" variant="ghost" onClick={() => open(entry.id)}>
+                  <Button size="sm" variant="ghost" onClick={() => open(entry.id, false, entry.server_seq)}>
                     会話の通知を開く
                   </Button>
                 )}
@@ -373,7 +420,7 @@ function SessionId({ value }: { value: string }) {
   };
   return (
     <div className="space-y-1">
-      <p>実行セッション ID</p>
+      <p>実行セッション ID（接続側）</p>
       <code className="block select-text break-all font-mono">{value}</code>
       <Button size="sm" variant="outline" onClick={() => void copy()}>
         IDをコピー

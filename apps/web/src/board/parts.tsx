@@ -17,10 +17,11 @@ import {
   elapsed,
   isMoving,
   operationFor,
+  permits,
   subscribeOperation,
   verifyOperation,
 } from "./store";
-import type { Baton, Card, Job, Timing } from "./types";
+import type { Baton, Card, Detail, Job, Timing } from "./types";
 
 export function FetchFailure({ received, retry }: { received: number; retry: () => void }) {
   return (
@@ -46,6 +47,12 @@ export function Section({ title, children }: { title: string; children: ReactNod
 }
 
 export function Status({ item }: { item: Card | Job }) {
+  const id = "card_key" in item ? item.card_key : item.id;
+  const operation = useSyncExternalStore(
+    subscribeOperation,
+    () => operationFor(id),
+    () => undefined,
+  );
   if ("card_type" in item && item.card_type === "task") {
     return (
       <StateBadge
@@ -58,6 +65,17 @@ export function Status({ item }: { item: Card | Job }) {
               : "idle"
         }
       />
+    );
+  }
+  const override = operation && operation.state !== "sending" && operation.state !== "refused" &&
+    operation.state !== "unknown" && operation.status !== item.status;
+  if (override) {
+    const current = getJobStatusPresentation(operation.status);
+    return (
+      <div>
+        <StateBadge state={current.badgeState} label={current.label} />
+        <p>ほかの項目は前回の取得時点の情報です。</p>
+      </div>
     );
   }
   const pres = getJobStatusPresentation(item.status);
@@ -77,7 +95,9 @@ export function Status({ item }: { item: Card | Job }) {
       : item.status === "unresumable"
         ? "会話で同一実行セッションへの追加指示、または新規セッションでの再実行を確認してください。"
         : item.status === "failed"
-          ? "会話と公開された理由を確認し、原因を解消してから再実行してください。"
+          ? item.conversation_id
+            ? "理由を確認し、会話を開いて該当の依頼を確認してください。"
+            : "公開された理由と関連記録を確認してください。"
           : null;
   return (
     <>
@@ -85,7 +105,9 @@ export function Status({ item }: { item: Card | Job }) {
         <StateBadge state={pres.badgeState} label={item.status_label} />
         {internal && !item.status_label.includes(internal) && <span>{internal}</span>}
       </div>
-      {item.error && <p>{item.error.message || item.error.code}</p>}
+      {item.error && (item.error.code || item.error.message) && (
+        <p>理由：{[item.error.code, item.error.message].filter(Boolean).join(" / ")}</p>
+      )}
       {help && <p>{help}</p>}
     </>
   );
@@ -105,34 +127,33 @@ export function CancelControl({ project, item }: { project: string | null; item:
     () => undefined,
   );
   if (!isMoving(item.status)) return null;
-  if (operation?.state === "sending")
-    return (
-      <Button size="sm" disabled>
-        送信中…
-      </Button>
-    );
-  if (operation?.state === "requested" || ("cancel_requested" in item && item.cancel_requested)) {
+  if (operation?.state === "sending") return <p role="status">送信中…</p>;
+  if (operation?.state === "requested" && operation.status === item.status) {
     return <p role="status">停止を要求しました</p>;
   }
-  if (operation?.state === "unknown" || operation?.state === "reported") {
+  if (operation && !permits(id, item.status, item)) {
+    const label = getJobStatusPresentation(operation.status).label;
     return (
       <div role="status">
         {operation.state === "unknown"
           ? "応答が不明です。状態を再確認してください。"
-          : `現在の状態：${getJobStatusPresentation(operation.status).label}。最新の状態を確認中`}
+          : operation.state === "refused"
+            ? "操作は受け付けられませんでした。状態を再確認してください。"
+            : `現在の状態：${label}。表示の更新を確認してください。`}
+        {operation.state === "requested" && <p>停止を要求しました</p>}
         <Button variant="outline" size="sm" onClick={() => void verifyOperation(project, id)}>
           状態を再確認
         </Button>
       </div>
     );
   }
+  if ("cancel_requested" in item && item.cancel_requested) {
+    return <p role="status">停止を要求しました</p>;
+  }
   return (
-    <>
-      {operation?.state === "refused" && <p role="alert">操作は受け付けられませんでした</p>}
-      <Button variant="outline" size="sm" onClick={() => void cancel(project, id, item.status)}>
-        {item.status === "queued" ? "取消" : "停止"}
-      </Button>
-    </>
+    <Button variant="outline" size="sm" onClick={() => void cancel(project, id, item.status, item)}>
+      {item.status === "queued" ? "取消" : "停止"}
+    </Button>
   );
 }
 
@@ -252,15 +273,10 @@ export function BatonView({
 export function Settings({
   item,
 }: {
-  item:
-    | Card
-    | {
-        accepted_settings: Job["accepted_settings"];
-        execution_session: Pick<
-          NonNullable<Card["execution_session"]>,
-          "actual_model" | "actual_effort" | "observed_model"
-        > | null;
-      };
+  item: {
+    accepted_settings: Job["accepted_settings"];
+    execution_session: Detail["execution_session"];
+  };
 }) {
   const accepted = item.accepted_settings;
   const session = item.execution_session;

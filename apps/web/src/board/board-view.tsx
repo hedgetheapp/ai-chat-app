@@ -1,4 +1,4 @@
-import { expRequiredForLevel } from "@ai-chat-app/shared";
+import { expRequiredForLevel, getJobStatusMeta } from "@ai-chat-app/shared";
 import { Link } from "@tanstack/react-router";
 import {
   type ReactNode,
@@ -14,6 +14,7 @@ import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { useOutboxSnapshot } from "../frame/outbox-context";
 import type { OutboxEntry } from "../lib/outbox/types";
+import { fetchJobDetail } from "./api";
 import { BoardHistory } from "./board-history";
 import { useGoToConversation } from "./landing";
 import { useOpenJobDetail } from "./open-job-detail";
@@ -31,12 +32,13 @@ import {
   type BoardState,
   type BoardStore,
   badge,
+  cardTime,
   mergeWaiting,
   omitted,
   pending,
   selectedIndex,
 } from "./store";
-import { type Board, type Card, type Column, type Group, groups } from "./types";
+import { type Board, type Card, type Column, type Detail, type Group, groups } from "./types";
 
 const titles: Record<Group, string> = {
   awaiting_action: "要対応（入力・承認待ち）",
@@ -92,17 +94,76 @@ export function ColumnHead({ col, icon }: { col: Column; icon: string | null }) 
   );
 }
 
+// queued_local は送信箱の表示専用。サーバー JobStatus として POST しない。
+export function localStatusLabel() {
+  const fallback = "送信待ち（送信箱）";
+  try {
+    const meta: unknown = Reflect.apply(getJobStatusMeta, undefined, ["queued_local"]);
+    if (meta && typeof meta === "object" && "displayLabel" in meta && meta.displayLabel === fallback) {
+      return meta.displayLabel;
+    }
+  } catch {
+    // shared の版がサーバー状態のみを受け付ける場合は判断5の表記。
+  }
+  return fallback;
+}
+
 function LocalCard({ entry }: { entry: OutboxEntry }) {
   return (
     <article className={cardClass} data-testid={`local-card-${entry.message_id}`}>
       <h5 className="font-semibold">
         {Array.from(entry.request.content_md).slice(0, 64).join("")}
       </h5>
-      <StateBadge state="idle" label="送信待ち（送信箱）" />
+      <StateBadge state="idle" label={localStatusLabel()} />
       <Link className="block underline" to="/outbox">
         送信箱を開く
       </Link>
     </article>
+  );
+}
+
+function SessionSummary({ card, project }: { card: Card; project: string }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [shown, setShown] = useState(false);
+  const [loaded, setLoaded] = useState<{ card: Card; detail: Detail | null }>();
+  useEffect(() => {
+    const node = ref.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setShown(true);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => setShown(!!entry?.isIntersecting));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    if (!shown || !card.execution_session?.has_session) return;
+    const owner = new AbortController();
+    const done = (detail: Detail | null) => {
+      if (!owner.signal.aborted) setLoaded({ card, detail });
+    };
+    void fetchJobDetail(card.card_key, owner.signal).then((detail) => {
+      const same = detail.job.project_id === project &&
+        detail.execution_session?.id === card.execution_session?.id &&
+        detail.execution_session?.provider_session_id === card.execution_session?.provider_session_id;
+      done(same ? detail : null);
+    }, () => done(null));
+    return () => owner.abort();
+  }, [card, project, shown]);
+  const detail = loaded?.card === card ? loaded.detail : undefined;
+  const session = detail?.execution_session;
+  return (
+    <div ref={ref}>
+      {session?.session_state_label ? (
+        <p>セッション状態：{session.session_state_label}</p>
+      ) : detail === undefined ? (
+        <p>セッション状態を取得中</p>
+      ) : (
+        <p>セッション状態を取得できませんでした</p>
+      )}
+      {session?.session_state_reason && <p>{session.session_state_reason}</p>}
+      {detail && <Settings item={{ accepted_settings: detail.job.accepted_settings, execution_session: detail.execution_session }} />}
+    </div>
   );
 }
 
@@ -119,7 +180,7 @@ function BoardCard({ card, state, project }: { card: Card; state: BoardState; pr
       projectId: project,
       conversationId: conv,
       messageId: origin,
-      ...(origin ? { jobId: card.card_key, statusLabel: card.status_label } : {}),
+      ...(job ? { jobId: card.card_key, statusLabel: card.status_label } : {}),
     });
   };
   const show = (el: HTMLElement) => open(card.card_key, card.title, el);
@@ -148,8 +209,8 @@ function BoardCard({ card, state, project }: { card: Card; state: BoardState; pr
       <Times
         timing={card}
         running={job && (card.status === "running" || card.status === "handoff")}
-        received={state.received}
-        held={state.error}
+        received={cardTime(card, state.received)}
+        held={state.error || state.pages.has(JSON.stringify([card.member_id, card.group]))}
       />
       {job && (
         <BatonView baton={card.baton} name={predecessor} onOpen={(id, el) => open(id, "", el)} />
@@ -171,19 +232,13 @@ function BoardCard({ card, state, project }: { card: Card; state: BoardState; pr
           )}
         </div>
       )}
-      {job && (session || card.accepted_settings) && (
+      {job && session?.has_session && (
         <div className="space-y-1">
           <h6 className="font-medium">AI 実行セッション</h6>
           {session?.provider_session_id && (
             <p className="truncate font-mono">{session.provider_session_id}</p>
           )}
-          {session?.session_state_label ? (
-            <p>セッション状態：{session.session_state_label}</p>
-          ) : (
-            session?.has_session && <p>セッション状態を判定できません</p>
-          )}
-          {session?.session_state_reason && <p>{session.session_state_reason}</p>}
-          <Settings item={card} />
+          <SessionSummary card={card} project={project} />
           <Button size="sm" variant="ghost" onClick={(e) => show(e.currentTarget)}>
             詳細
           </Button>
@@ -250,9 +305,9 @@ function MemberColumn({
   const groupRows = (key: Group) => {
     const group = col.groups[key];
     const rows = key === "waiting" ? mergeWaiting(group.cards, local) : group.cards;
-    if (rows.length === 0) return null;
     const remaining = omitted(col, key);
     const phase = store.pageState(id, key);
+    if (!rows.length && !phase) return null;
     return (
       <section key={key} data-group={key} className="space-y-[var(--board-group-heading-gap)]">
         <h4 className="text-xs font-semibold">
@@ -267,15 +322,17 @@ function MemberColumn({
             ),
           )}
         </div>
-        {phase === "failed" && <p role="alert">続きを取得できませんでした</p>}
-        {remaining > 0 && (
+        {(phase === "failed" || phase === "retry") && (
+          <p role="alert">続きを取得できませんでした。前回の表示を保持しています。</p>
+        )}
+        {(remaining > 0 || phase) && (
           <Button
             variant="outline"
             size="sm"
             disabled={phase === "busy" || state.loading}
             onClick={() => void store.more(id, key)}
           >
-            {phase === "busy" ? "取得中…" : "続きを取得"}
+            {phase === "busy" ? "取得中…" : phase ? "続きを再取得" : "続きを取得"}
           </Button>
         )}
       </section>
@@ -303,7 +360,7 @@ function MemberColumn({
       className="h-full min-w-0 shrink-0 space-y-[var(--board-group-gap)] overflow-y-auto overscroll-contain p-1 [overflow-wrap:anywhere]"
     >
       <ColumnHead col={col} icon={state.members.get(id)?.icon_preset_id ?? null} />
-      {!hasCards && <p className="text-sm">表示できるカードはありません</p>}
+      {!hasCards && !state.missingDirectory && <p className="text-sm">表示できるカードはありません</p>}
       {groups.map(groupRows)}
       {col.groups.completed.older_count > 0 && (
         <Button variant="outline" size="sm" onClick={history}>
@@ -409,6 +466,7 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
     ]),
   );
   const empty =
+    !state.missingDirectory &&
     columns.length > 0 &&
     !columns.some(
       (col) =>
@@ -430,7 +488,16 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
       {state.error && <FetchFailure received={state.received} retry={store.refresh} />}
       {state.missingDirectory && (
         <div role="alert" className="text-xs">
-          会話またはメンバー情報を取得できませんでした
+          {(["conversations", "members", "assignments"] as const).map((source) => {
+            const info = state.freshness[source];
+            const name = { conversations: "会話一覧", members: "メンバー", assignments: "配属" }[source];
+            return info.failed ? (
+              <p key={source}>
+                {name}を取得できませんでした。
+                {info.at === null ? "未取得" : `前回の情報（${new Date(info.at).toLocaleString()}）を表示中`}
+              </p>
+            ) : null;
+          })}
           <Button size="sm" variant="ghost" onClick={() => void store.loadDirectory()}>
             再取得
           </Button>

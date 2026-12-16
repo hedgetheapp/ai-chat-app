@@ -89,7 +89,6 @@ const status = {
   updated_at: date,
   baton,
   error: reason,
-  accepted_settings: accepted,
 };
 
 const card = shape({
@@ -103,7 +102,9 @@ const card = shape({
   linked_tasks: list(task),
   linked_conversation_id: text,
   related_notes: list(note),
-  execution_session: nullable(shape({ id: text, has_session: flag, ...reported })),
+  execution_session: nullable(
+    shape({ id, has_session: flag, provider_session_id: text, continuity_state: text }),
+  ),
 });
 export type Card = ReturnType<typeof card>;
 export type Baton = Card["baton"];
@@ -174,6 +175,7 @@ export const parseDetail = shape({
     ...status,
     id,
     job_type: id,
+    accepted_settings: accepted,
     target_member_name: text,
     target_member_id: text,
     provider_id: text,
@@ -212,7 +214,7 @@ export const parseDetail = shape({
       id,
       server_seq: count,
       turn_seq: seconds,
-      status: id,
+      status: text,
       error_code: text,
       created_at: date,
     }),
@@ -229,4 +231,6 @@ export interface Destination {
   messageId: string | null;
   jobId?: string;
   statusLabel?: string;
+  row?: "result" | "notice";
+  serverSeq?: number;
 }

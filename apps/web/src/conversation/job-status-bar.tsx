@@ -1,6 +1,8 @@
 import { Link } from "@tanstack/react-router";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { useOpenJobDetail } from "../board";
+import { BoardProject } from "../board/pane";
+import { beginCancel, finishCancel, operationFor, recheck, subscribeOperation, verifyOperation } from "../board/store";
 import { ActualDuration, OngoingElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
@@ -85,6 +87,16 @@ export function JobStatusBar({
   onOpenThreadForOrigin,
 }: JobStatusBarProps) {
   const openJob = useOpenJobDetail();
+  const project = useContext(BoardProject);
+  const guarded = (id: string, status: string) => {
+    const op = operationFor(id);
+    return !!op && (op.state !== "verified" || op.status !== status);
+  };
+  useSyncExternalStore(
+    subscribeOperation,
+    () => jobs.map((job) => Number(guarded(job.job_id, job.status))).join(""),
+    () => "",
+  );
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
   const channel = conversationSession(useOutboxEngine(), originMessage.conversation_id);
   const { pendingOperations, jobRefusals, isSyncing } = useSyncExternalStore(
@@ -161,10 +173,11 @@ export function JobStatusBar({
 
   const runJobAction = async (jobId: string, action: "cancel" | "reject" | "confirm-handoff") => {
     const job = jobs.find((j) => j.job_id === jobId);
-    if (!job) return;
+    if (!job || (action === "cancel" && guarded(jobId, job.status))) return;
     const operation = channel.beginOperation(job, action);
     if (!operation) return;
 
+    if (action === "cancel") beginCancel(jobId, job.status);
     let outcome: JobOperationOutcome;
     try {
       if (action === "cancel")
@@ -184,6 +197,13 @@ export function JobStatusBar({
         : { kind: "unknown" };
     }
     operation.finish(outcome);
+    if (action === "cancel") {
+      finishCancel(project, jobId, job.status,
+        outcome.kind === "accepted" ? outcome.cancellation ?? "unknown" : outcome.kind,
+      );
+    } else {
+      recheck(project, jobId);
+    }
     try {
       if (!(await onSyncNow({ targetTurn: job.turn_seq }))) operation.syncFailed();
     } catch {
@@ -303,6 +323,7 @@ export function JobStatusBar({
               data-board-conversation={originMessage.conversation_id}
               data-current-label={pres.label}
               data-stale={hasSyncError}
+              data-synced={hasCaughtUpToBoundary && !isSyncing}
               className="flex flex-col gap-1.5 border-t border-border pt-1.5 first:border-t-0 first:pt-0"
             >
               <span data-board-notice="" className="empty:hidden" />
@@ -380,11 +401,17 @@ export function JobStatusBar({
                     </Button>
                   ) : null}
 
+                  {canCancel && !jobFeedback && guarded(job.job_id, job.status) && (
+                    <Button size="sm" variant="outline" onClick={() => {
+                      void verifyOperation(project, job.job_id);
+                      void onSyncNow({ targetTurn: job.turn_seq });
+                    }}>状態を再確認</Button>
+                  )}
                   {canCancel ? (
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={!!jobFeedback}
+                      disabled={!!jobFeedback || guarded(job.job_id, job.status)}
                       data-testid={`job-cancel-${job.job_id}`}
                       onClick={() => void runJobAction(job.job_id, "cancel")}
                     >
@@ -399,7 +426,7 @@ export function JobStatusBar({
                     onClick={(event) =>
                       openJob(
                         job.job_id,
-                        Array.from(originMessage.content_md.trim()).slice(0, 64).join(""),
+                        "",
                         event.currentTarget,
                       )
                     }

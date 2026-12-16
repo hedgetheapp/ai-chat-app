@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useState } from "react";
 import { useOpenJobDetail } from "../board";
+import { bindRow } from "../board/pane";
 import { Markdown } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
 import { ContextualDateTime, FullDateTime } from "../components/time";
@@ -156,6 +157,14 @@ export function MessageRow({
     );
   }
 
+  const proof = {
+    ref: (node: HTMLElement | null) => bindRow(node, () => onSyncNow({ targetTurn: row.message.turn_seq })),
+    "data-row-job": row.message.job_id ?? "",
+    "data-row-seq": row.message.server_seq,
+    "data-ready": hasCaughtUpToBoundary && !hasSyncError,
+    "data-sync-error": hasSyncError,
+  };
+
   // 確定行：到達通知行（sender_type === "system"）
   if (row.display_category === "system_status_notice") {
     const payload = parseSystemStatusNotice(row.message.structured_actions_json);
@@ -164,6 +173,8 @@ export function MessageRow({
 
     return (
       <div
+        {...proof}
+        data-board-kind="notice"
         data-conversation={row.message.conversation_id}
         data-row-kind={row.kind}
         data-turn={row.message.turn_seq}
@@ -184,7 +195,7 @@ export function MessageRow({
           {reason ? <span className="text-foreground">{reason}</span> : null}
           <MessageTimestamp value={row.message.created_at} />
         </div>
-        {payload ? (
+        {payload && payload.job_id === row.message.job_id ? (
           <Button
             variant="ghost"
             size="sm"
@@ -212,6 +223,8 @@ export function MessageRow({
 
   return (
     <article
+      {...proof}
+      data-board-kind={isAi ? "result" : "message"}
       data-conversation={row.message.conversation_id}
       data-row-kind={row.kind}
       data-turn={row.message.turn_seq}

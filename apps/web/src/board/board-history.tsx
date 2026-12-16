@@ -2,7 +2,7 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { MemberIcon } from "../components/member/member-icon";
 import { Button } from "../components/ui/button";
 import { fetchBoardCards } from "./api";
-import { type BoardState, cutoff, distinct, rememberServer } from "./store";
+import { type BoardState, beginRead, cutoff, distinct, rememberServer, rememberTitles } from "./store";
 import type { Board, Card } from "./types";
 
 export function BoardHistory({
@@ -106,6 +106,7 @@ function HistoryPages({
     setFailed(false);
     try {
       for (;;) {
+        const version = beginRead();
         const page = await fetchBoardCards(project, member, "completed", cursor.current, signal);
         if (signal.aborted) return;
         if (page.has_more && page.next_cursor && used.current.has(page.next_cursor)) {
@@ -114,6 +115,7 @@ function HistoryPages({
         if (page.next_cursor) used.current.add(page.next_cursor);
         cursor.current = page.next_cursor;
         rememberServer(remember, page.cards);
+        rememberTitles(project, page.cards, version);
         setCards((prev) => distinct([...prev, ...page.cards]));
         setMore(page.has_more);
         if (!page.has_more || page.cards.some((c) => Date.parse(c.updated_at) < edge.current))

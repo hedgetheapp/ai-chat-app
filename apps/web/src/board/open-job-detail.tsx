@@ -7,7 +7,8 @@ export function useOpenJobDetail() {
     if (frontJob(manager, id)) return;
     manager.open({
       target: { kind: "job", id },
-      title: `ジョブ詳細（${title || id}）`,
+      // ウィンドウ基盤の固定名に、辿ると変わる ID・タイトルを埋め込まない。
+      title: "ジョブ詳細",
       triggerElement,
       renderContent: (content) => <JobDetail title={title} content={content} />,
     });

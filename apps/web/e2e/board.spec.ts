@@ -58,13 +58,11 @@ const card = {
   related_notes: [],
   error: null,
   ...timing,
-  accepted_settings: { effective_model: "design-model", effective_effort: "high" },
   execution_session: {
     id: "session",
     provider_session_id: "provider-record",
     has_session: true,
-    session_state_label: "待機中",
-    actual_model: "actual-model",
+    continuity_state: "clean",
   },
 };
 const empty = { cards: [], total_count: 0, omitted_count: 0, has_more: false, next_cursor: null };
@@ -125,6 +123,8 @@ const detail = {
     job_type: "chat",
     project_id: "p",
     target_member_name: member.name,
+    target_member_id: member.id,
+    accepted_settings: { effective_model: "design-model", effective_effort: "high" },
     status: "completed",
     status_label: "完了",
     timing,
@@ -133,8 +133,16 @@ const detail = {
   },
   conversation,
   execution_session: {
-    ...card.execution_session,
+    id: "session",
+    provider_session_id: "provider-record",
+    continuity_state: "clean",
+    session_mode: "server_managed_aux",
+    session_state: "resumable",
+    session_state_reason: null,
     session_state_label: "継続可能",
+    actual_model: "actual-model",
+    observed_model: "observed-model",
+    usage: { output_tokens: 12 },
     committed_turn_count: 0,
     app_measured_total_sec: 91,
   },
@@ -157,7 +165,24 @@ const other = {
   },
 };
 
-async function mount(page: Page) {
+async function mount(page: Page, mode: "normal" | "records" | "thread" | "tail" | "approval" | "no-id" | "chain" = "normal") {
+  const thread = {
+    ...conversation, id: "thread", scope_type: "thread", title: "子会議",
+    root_message_id: "m", parent_conversation_id: "c",
+  };
+  let rejected = false;
+  let failBoard = false;
+  let directoryFailure = false;
+  let detailReads = 0;
+  let holdThread: Promise<void> | undefined;
+  let releaseThread: () => void = () => undefined;
+  let threadCount = 0;
+  let late = false;
+  let readsAfterStop = 0;
+  let holdDetail: Promise<void> | undefined;
+  let releaseDetail: () => void = () => undefined;
+  const records = mode === "records";
+  const threaded = mode === "thread" || mode === "tail";
   let reads = 0;
   let broken = false;
   let running = false;
@@ -216,7 +241,21 @@ async function mount(page: Page) {
       return ok({
         assignments: [{ id: "a", project_id: "p", member_id: "alice", is_active: 1, member }],
       });
-    if (path === "/conversations") return ok({ conversations: [conversation] });
+    if (path === "/conversations") {
+      if (directoryFailure) return ok({ error: "offline" }, 503);
+      return ok({ conversations: threaded ? [conversation, thread] : [conversation] });
+    }
+    if (path === "/conversations/thread") {
+      threadCount++;
+      await holdThread;
+      late = true;
+      return ok(thread);
+    }
+    if (path === "/jobs/j/reject" && req.method() === "POST") {
+      rejected = true;
+      posts++;
+      return ok({ status: "cancelled" });
+    }
     if (path === "/conversations/c") return ok(conversation);
     if (path === "/conversations/main")
       return ok({
@@ -235,7 +274,8 @@ async function mount(page: Page) {
         201,
       );
     }
-    if (path === "/conversations/c/sync") {
+    if (path === "/conversations/c/sync" || path === "/conversations/thread/sync") {
+      const child = path.includes("/thread/");
       const after = Number(url.searchParams.get("after_seq"));
       const msg = {
         id: "m",
@@ -252,27 +292,35 @@ async function mount(page: Page) {
         created_at: now,
         updated_at: now,
       };
-      const all = accepted
+      const base = { ...msg, job_id: "j", sender_type: "system", content_md: "",
+        structured_actions_json: JSON.stringify({ type: "job_state", job_id: "j", status: "completed",
+          error_code: null, error_message: null }) };
+      const transcript = [msg, ...Array.from({ length: 40 }, (_, i) => ({
+        ...base, id: `record-${i}`, server_seq: i + 2,
+      })), { ...msg, sender_type: "ai_member", sender_member_id: "alice", job_id: "j",
+        id: "result-j", server_seq: 42, content_md: "結果本文" }];
+      const all = child ? [{ ...msg, id: "child", conversation_id: "thread", content_md: "末尾本文" }]
+        : records ? transcript : accepted
         ? [msg, { ...msg, id: accepted, turn_seq: 2, server_seq: 2, content_md: "新しい依頼" }]
         : [msg];
       return ok({
-        conversation_id: "c",
+        conversation_id: child ? "thread" : "c",
         boundary_seq: all.length,
         applied_last_seq: all.length,
         has_more: false,
         reset_required: false,
         messages: all.filter((message) => message.server_seq > after),
-        job_snapshot: [
+        job_snapshot: threaded && !child ? [] : [
           {
             job_id: "j",
-            message_id: "m",
+            message_id: child ? "child" : "m",
             turn_seq: 1,
-            status: "completed",
+            status: mode === "approval" ? rejected ? "cancelled" : "waiting_approval" : "completed",
             cancel_requested: false,
             baton_source_type: "user_instruction",
             baton_source_member_id: null,
             baton_source_job_id: null,
-            result_message_id: null,
+            result_message_id: records ? "result-j" : null,
             error_code: null,
             error_message: null,
             started_at: now,
@@ -281,11 +329,12 @@ async function mount(page: Page) {
           },
         ],
         summary: { needs_attention: false, auto_progressing: false },
-        thread_reply_counts: [],
+        thread_reply_counts: threaded && !child ? [{ conversation_id: "thread", root_message_id: "m", reply_count: 1 }] : [],
       });
     }
     if (path === "/projects/p/board") {
       reads++;
+      if (failBoard) return ok({ error: "offline" }, 503);
       const waiting = accepted
         ? {
             ...empty,
@@ -303,7 +352,10 @@ async function mount(page: Page) {
             ],
           }
         : empty;
-      const awaiting = broken ? { ...card, conversation_id: "missing" } : card;
+      const awaiting = broken ? { ...card, conversation_id: "missing" }
+        : threaded ? { ...card, conversation_id: "thread", message_id: mode === "tail" ? null : "child" }
+        : mode === "no-id" ? { ...card, execution_session: { ...card.execution_session, provider_session_id: null } }
+        : card;
       const working = running
         ? {
             ...empty,
@@ -326,6 +378,7 @@ async function mount(page: Page) {
         : empty;
       return ok({
         ...board,
+        action_required_total: rejected ? 0 : 7,
         columns: [
           {
             ...column,
@@ -333,7 +386,13 @@ async function mount(page: Page) {
               ...column.groups,
               waiting,
               working,
-              awaiting_action: { ...column.groups.awaiting_action, cards: [awaiting] },
+              awaiting_action: rejected ? empty : {
+                ...column.groups.awaiting_action,
+                total_count: mode === "chain" ? 2 : 1,
+                cards: mode === "chain"
+                  ? [awaiting, { ...card, card_key: "prev", title: "前任", message_id: "prev-origin" }]
+                  : [awaiting],
+              },
             },
           },
           other,
@@ -348,7 +407,12 @@ async function mount(page: Page) {
           group: "completed",
           has_more: false,
           next_cursor: null,
-          cards: [{ ...extra, card_key: "extra", title: "続きの一件" }],
+          cards: [
+            { ...extra, card_key: "extra", title: "続きの一件" },
+            ...["x", "y", "z"].map((card_key) => ({
+              ...extra, card_key, updated_at: "2026-11-28T00:00:00Z",
+            })),
+          ],
         });
       return ok({
         member_id: "alice",
@@ -370,6 +434,11 @@ async function mount(page: Page) {
       requested = true;
       return ok({ status: "running", cancel_requested: true });
     }
+    if (path === "/jobs/active" && requested && holdDetail) {
+      readsAfterStop++;
+      await holdDetail;
+      return ok({ error: "unavailable" }, 503);
+    }
     if (path === "/jobs/active")
       return ok({
         ...detail,
@@ -383,17 +452,23 @@ async function mount(page: Page) {
           timing: { ...timing, ended_at: null, actual_sec: null, elapsed_sec: 45 },
         },
       });
+    if (path === "/jobs/grand") return ok({ ...detail, job: { ...detail.job, id: "grand" }, predecessor_job: null });
     if (path === "/jobs/j" || path === "/jobs/prev") {
+      detailReads++;
       const previous = path.endsWith("/prev");
       return ok({
         ...detail,
-        job: { ...detail.job, id: previous ? "prev" : "j" },
-        predecessor_job: previous ? null : detail.predecessor_job,
+        job: { ...detail.job, id: previous ? "prev" : "j",
+          status: mode === "approval" ? rejected ? "cancelled" : "waiting_approval" : "completed",
+          status_label: mode === "approval" ? rejected ? "中断済み" : "承認待ち" : "完了",
+          result_message_id: records ? "result-j" : null },
+        execution_session: mode === "no-id" ? { ...detail.execution_session, provider_session_id: null } : detail.execution_session,
+        predecessor_job: previous ? mode === "chain" ? { id: "grand", status: "completed" } : null : detail.predecessor_job,
         successor_jobs: previous ? [{ id: "j", status: "completed" }] : [],
         arrival_history: Array.from({ length: 40 }, (_, i) => ({
           id: `record-${i}`,
           status: "completed",
-          server_seq: i + 1,
+          server_seq: i + 2,
           turn_seq: 1,
           created_at: now,
         })),
@@ -407,6 +482,17 @@ async function mount(page: Page) {
   await expect(page.getByTestId("board-card-j")).toBeVisible();
   return {
     reads: () => reads,
+    detailReads: () => detailReads,
+    fail: (value: boolean) => { failBoard = value; },
+    directory: (value: boolean) => { directoryFailure = value; },
+    restore: () => { broken = false; },
+    hold: () => { holdThread = new Promise<void>((resolve) => { releaseThread = resolve; }); },
+    releaseThread: () => releaseThread(),
+    threadCount: () => threadCount,
+    late: () => late,
+    holdDetail: () => { holdDetail = new Promise<void>((resolve) => { releaseDetail = resolve; }); },
+    releaseDetail: () => releaseDetail(),
+    readsAfterStop: () => readsAfterStop,
     pending: () => pending,
     release,
     breakOrigin: () => {
@@ -425,6 +511,264 @@ for (const vp of [
 ]) {
   test.describe(`T-24 ${vp.width}`, () => {
     test.use({ viewport: vp });
+
+    const refresh = (page: Page) =>
+      page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+
+    test("S13 same-state records use exact sequence and result uses the body", async ({ page }) => {
+      await mount(page, "records");
+      const panel = page.getByTestId("s13-job-j");
+      await page.getByTestId("board-card-j").getByText("ジョブ詳細", { exact: true }).click();
+      for (const index of [1, 5]) {
+        await expect(panel.getByRole("heading", { name: "承認対象" })).toBeVisible();
+        await panel.getByRole("button", { name: "会話の通知を開く" }).nth(index).click();
+        const row = page.getByTestId(`message-row-system-record-${index}`);
+        await expect(row).toBeFocused();
+        await expect(row).toHaveAttribute("data-row-job", "j");
+        await expect(row).toHaveAttribute("data-row-seq", String(index + 2));
+        await expect(row).toHaveAttribute("data-board-kind", "notice");
+        await row.getByText("ジョブ詳細").click();
+      }
+      await panel.getByText("結果を開く").click();
+      const result = page.getByTestId("message-row-result-j");
+      await expect(result).toBeFocused();
+      await expect(result).toHaveAttribute("data-board-kind", "result");
+      await expect(result).toHaveAttribute("data-row-job", "j");
+      await expect(result).toContainText("結果本文");
+    });
+
+    test("board title beats task order and immediate cancellation does not claim a recovery", async ({ page }) => {
+      await mount(page);
+      const origin = page.getByTestId("board-card-j");
+      const panel = page.getByTestId("s13-job-j");
+      for (const recovered of [false, true]) {
+        await page.route("**/api/v1/jobs/j", (route) => route.fulfill({ json: {
+          ...detail, conversation: null,
+          job: { ...detail.job, message_id: null, status: "cancelled",
+            status_label: recovered ? "中断済み（途中出力）" : "中断済み",
+            result_message_id: recovered ? "result-j" : null },
+          related_tasks: [{ id: "z", title: "Z先頭", status: "done" },
+            { id: "a", title: "A先頭", status: "done" }],
+        } }));
+        await origin.getByRole("button", { name: "ジョブ詳細", exact: true }).click();
+        await expect(panel.getByRole("heading", { name: "承認対象" })).toBeVisible();
+        await expect(panel.getByRole("button", { name: "会話を開く" })).toHaveCount(1);
+        await expect(panel.getByText(/回収された途中出力/)).toHaveCount(recovered ? 1 : 0);
+        await panel.getByText("遷移元へ戻る").click();
+        await expect(panel).toHaveCount(0);
+      }
+    });
+
+    test("S13 no provider ID does not disclose the internal ID for copying", async ({ page }) => {
+      await mount(page, "no-id");
+      const origin = page.getByTestId("board-card-j");
+      await expect(origin).toContainText("セッション状態：継続可能");
+      await origin.getByText("ジョブ詳細", { exact: true }).click();
+      const panel = page.getByTestId("s13-job-j");
+      await expect(panel).toContainText("セッション状態：継続可能");
+      await expect(panel.getByText("IDをコピー")).toHaveCount(0);
+      await expect(panel.locator("code")).toHaveCount(0);
+      await expect(panel).not.toContainText("実行セッション ID");
+      await expect(page.locator("html")).not.toHaveAttribute("data-copied", /.+/);
+    });
+
+    test("thread failure retries the identical target and lands after expansion", async ({ page }) => {
+      const mock = await mount(page, "thread");
+      mock.breakOrigin();
+      await refresh(page);
+      const origin = page.getByTestId("board-card-j");
+      await expect(origin).not.toContainText("子会議");
+      mock.restore();
+      await origin.getByText("会話で承認を確認").click();
+      await expect(page.getByRole("button", { name: "同じ対象で再試行" })).toBeVisible();
+      await page.getByRole("button", { name: /元の表示に戻る/ }).click();
+      await refresh(page);
+      await expect(origin).toContainText("子会議");
+      let failed = false;
+      await page.route("**/api/v1/conversations/thread", async (route) => {
+        if (failed) return route.fallback();
+        failed = true;
+        return route.fulfill({ status: 503, json: { error: "offline" } });
+      });
+      await origin.getByText("会話で承認を確認").click();
+      await page.getByRole("button", { name: "同じ対象で再試行" }).click();
+      const target = page.getByTestId("job-status-item-j");
+      await expect(target).toBeFocused();
+      await expect(target).toHaveAttribute("data-board-conversation", "thread");
+      await expect(target).toHaveAttribute("data-board-origin", "child");
+    });
+
+    test("thread without origin reveals its tail, not an approval landing", async ({ page }) => {
+      await mount(page, "tail");
+      await page.getByTestId("board-card-j").getByText("会話を開く").click();
+      const item = page.getByTestId("message-row-child");
+      await expect(item).toBeInViewport();
+      await expect(item).toContainText("末尾本文");
+      await expect(page.getByTestId("job-status-item-j")).not.toBeFocused();
+      await expect(page.getByText(/状態が更新されました。現在/)).toHaveCount(0);
+    });
+
+    test("an abandoned lookup cannot refocus or expand after a tab change", async ({ page }) => {
+      const mock = await mount(page, "thread");
+      mock.hold();
+      const before = mock.threadCount();
+      await page.getByTestId("board-card-j").getByText("会話で承認を確認").click();
+      await expect.poll(mock.threadCount).toBeGreaterThan(before);
+      const tab = page.getByTestId("project-tab-board");
+      await tab.click();
+      const url = page.url();
+      mock.releaseThread();
+      await expect.poll(mock.late).toBe(true);
+      await expect(tab).toBeFocused();
+      await expect(page.getByTestId("message-row-child")).toHaveCount(0);
+      await expect(page).toHaveURL(url);
+    });
+
+    test("conversation rejection wakes a stopped board and updates current actions", async ({ page }) => {
+      const mock = await mount(page, "approval");
+      await page.getByTestId("board-card-j").getByText("会話で承認を確認").click();
+      const target = page.getByTestId("job-status-item-j");
+      await expect(target).toBeFocused();
+      const n = mock.reads();
+      await page.getByTestId("job-reject-j").click();
+      await expect.poll(mock.reads).toBeGreaterThan(n);
+      await expect(page.getByTestId("board-total")).toHaveText("0");
+      await expect(target.getByTestId("job-reject-j")).toHaveCount(0);
+      await expect(target).not.toContainText("現在の状態は「承認待ち」");
+      expect(mock.posts()).toBe(1);
+    });
+
+    test("S13 moves focus before failed detail recheck and leaves subsequent focus alone", async ({ page }) => {
+      const mock = await mount(page);
+      mock.start();
+      await refresh(page);
+      await page.getByTestId("board-card-active").getByText("ジョブ詳細", { exact: true }).click();
+      const body = page.getByTestId("s13-job-active");
+      const stop = body.getByRole("button", { name: "停止" });
+      mock.holdDetail();
+      await stop.focus();
+      await stop.press("Enter");
+      await expect.poll(mock.readsAfterStop).toBeGreaterThan(0);
+      await expect(body.locator('div[tabindex="-1"]').first()).toBeFocused();
+      const link = body.getByRole("button", { name: "起点メッセージを開く" });
+      await link.focus();
+      mock.releaseDetail();
+      await expect(body).toContainText("最新の状態を取得できません");
+      await expect(link).toBeFocused();
+      await expect(stop).toHaveCount(0);
+      expect(mock.posts()).toBe(1);
+    });
+
+    test("clock ticks, freezes on failure, then restarts", async ({ page }) => {
+      const mock = await mount(page);
+      mock.start();
+      await refresh(page);
+      const line = page.getByTestId("board-card-active").locator("p").filter({ hasText: /^経過/ });
+      await expect(line).toBeVisible();
+      const initial = await line.innerText();
+      await expect.poll(() => line.innerText()).not.toBe(initial);
+      mock.fail(true);
+      await refresh(page);
+      await expect(page.getByTestId("board-total")).toHaveCount(0);
+      await expect(line).toHaveText(initial);
+      await page.evaluate(() => new Promise((resolve) => window.setTimeout(resolve, 1300)));
+      await expect(line).toHaveText(initial);
+      mock.fail(false);
+      await refresh(page);
+      await expect(page.getByTestId("board-total")).toHaveText("7");
+      await expect.poll(() => line.innerText()).not.toBe(initial);
+    });
+
+    test("P-04 21 recent, three history entries, cursor order and column churn", async ({ page }) => {
+      await mount(page);
+      const view = page.getByTestId("s14-board");
+      const columns = view.locator("[data-member-column]");
+      const recent = Array.from({ length: 21 }, (_, i) => ({
+        ...card, card_key: "done-" + i, title: "完了記録" + i, group: "completed",
+        status: "completed", status_label: "完了", execution_session: null,
+        updated_at: new Date(Date.parse(now) - i * 1000).toISOString(),
+      }));
+      const older = ["11-29", "11-28", "11-27"].map((day, i) => ({
+        ...recent[0], card_key: "past-" + i, title: "履歴" + i, updated_at: "2026-" + day + "T00:00:00.000Z",
+      }));
+      let phase = 0;
+      const paths: Array<string | null> = [];
+      const cursor = btoa(JSON.stringify({ sort_key: recent[19]?.updated_at, card_id: "done-19" }))
+        .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+      await page.route("**/api/v1/projects/p/board**", (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname.endsWith("/cards")) {
+          const after = url.searchParams.get("cursor");
+          paths.push(after);
+          const first = phase !== 3 && !after;
+          return route.fulfill({ json: {
+            member_id: "alice", group: "completed",
+            cards: first ? recent.slice(0, 20) : phase === 3 ? older : [...recent.slice(20), ...older],
+            has_more: first, next_cursor: first ? cursor : null,
+          } });
+        }
+        const completed = { ...empty, window_days: 7, total_count: phase === 3 ? 3 : 24,
+          older_count: 3, omitted_count: phase === 3 ? 3 : 4, has_more: true, next_cursor: cursor,
+          cards: phase === 3 ? [] : recent.slice(0, 20) };
+        const a = { ...column, groups: { ...other.groups, completed } };
+        return route.fulfill({ json: { ...board, action_required_total: 0,
+          columns: phase === 1 ? [other, a] : phase === 2 ? [a] : [a, other] } });
+      });
+      await refresh(page);
+      await expect(view).toContainText("表示 20 件・省略 1 件");
+      await view.getByText("続きを取得", { exact: true }).click();
+      await expect(view).toContainText("表示 21 件・省略 0 件");
+      expect(paths).toEqual([cursor]);
+      for (const index of [0, 1]) {
+        paths.length = 0;
+        await view.getByText("完了履歴を開く", { exact: true }).nth(index).click();
+        await expect(view.getByText("履歴2", { exact: true })).toBeVisible();
+        expect(paths).toEqual([null, cursor]);
+        await expect(view.locator('[data-card^="past-"] h5')).toHaveText(["履歴0", "履歴1", "履歴2"]);
+        await view.getByText("ボードに戻る").click();
+      }
+      const alice = columns.and(view.locator('[data-member-column="alice"]'));
+      await alice.evaluate((node) => { node.scrollTop = 100; });
+      await expect.poll(() => alice.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+      for (phase of [1, 2, 0]) {
+        await refresh(page);
+        if (vp.width < 768) {
+          await expect(view).toContainText(phase === 1 ? "2 / 2" : phase === 2 ? "1 / 1" : "1 / 2");
+        } else {
+          await expect(columns).toHaveCount(phase === 2 ? 1 : 2);
+          await expect(columns.first()).toHaveAttribute("data-member-column", phase === 1 ? "bob" : "alice");
+        }
+        await expect.poll(() => alice.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+      }
+      phase = 3;
+      await refresh(page);
+      await expect(view).toContainText("このプロジェクトに表示できるカードはありません");
+      await view.getByText("完了履歴を開く", { exact: true }).nth(1).click();
+      await expect(view.getByText("履歴0", { exact: true })).toBeVisible();
+    });
+
+    test("S13 A-B-C, board B, one B, back to A", async ({ page }) => {
+      await mount(page, "chain");
+      await page.getByTestId("board-card-j").getByText("ジョブ詳細", { exact: true }).click();
+      const a = page.getByTestId("s13-job-j");
+      const b = page.getByTestId("s13-job-prev");
+      await a.getByText("前任ジョブを開く").click();
+      await expect(b.getByRole("heading", { name: "前任", exact: true })).toBeVisible();
+      await b.getByText("前任ジョブを開く").click();
+      const c = page.getByTestId("s13-job-grand");
+      await expect(c).toBeVisible();
+      if (vp.width >= 768) {
+        await page.getByTestId("window-switch-floating-job:j").click();
+        await page.getByTestId("board-card-prev").getByText("ジョブ詳細", { exact: true }).click();
+      } else {
+        await c.getByText("前のジョブに戻る").click();
+      }
+      await expect(b).toHaveCount(1);
+      await expect(b).toBeVisible();
+      await b.getByText("前のジョブに戻る").click();
+      await expect(a).toBeVisible();
+      await expect(b).toHaveCount(0);
+    });
 
     test("P-04 counts, pages, history and foreground refresh", async ({ page }) => {
       const mock = await mount(page);
@@ -466,6 +810,11 @@ for (const vp of [
         const local = page.getByTestId(`local-card-${mock.pending()}`);
         await expect(local).toContainText("送信待ち（送信箱）");
         await expect(local.getByText("ジョブ詳細")).toHaveCount(0);
+        mock.directory(true);
+        await refresh(page);
+        await expect(page.getByTestId("s14-board")).toContainText("会話一覧を取得できませんでした");
+        await expect(local).toBeVisible();
+        mock.directory(false);
       } finally {
         mock.release();
       }
@@ -487,6 +836,7 @@ for (const vp of [
       ]) {
         await expect(origin).toContainText(value);
       }
+      await expect(origin).toContainText("セッション状態：継続可能");
       await origin.getByRole("button", { name: "ジョブ詳細" }).click();
       const panel = page.getByTestId("s13-job-j");
       for (const value of [
@@ -502,6 +852,14 @@ for (const vp of [
         await expect(panel).toContainText(value);
       }
       await expect(panel).not.toContainText("出力 0 トークン");
+      await expect(panel.locator("code")).toHaveText("provider-record");
+      await expect(panel.getByText("実行セッション ID（接続側）")).toBeVisible();
+      await expect(panel.getByText("受付時設定：design-model / high")).toBeVisible();
+      await expect(panel.getByText("実使用：actual-model")).toBeVisible();
+      await expect(panel.getByText("観測：observed-model")).toBeVisible();
+      await expect(panel.getByText("このジョブ", { exact: true }).locator("..")).toContainText("入力 0 トークン");
+      await expect(panel.getByText("セッション報告値", { exact: true }).locator("..")).toContainText("出力 12 トークン");
+      await expect(panel.getByText("接続報告ターン数", { exact: false })).toHaveCount(0);
       await panel.getByRole("button", { name: "IDをコピー" }).click();
       await expect(page.locator("html")).toHaveAttribute("data-copied", "provider-record");
       if (vp.width >= 768) {

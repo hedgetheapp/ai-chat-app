@@ -8,10 +8,12 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { createRoot } from "react-dom/client";
 import { Button } from "../components/ui/button";
 import { fetchConversationDetail } from "../conversation/api";
 import { conversationSessionStore as session } from "../conversation/store";
 import type { ConversationDetail, LandingRequest } from "../conversation/types";
+import { syncRow } from "./pane";
 import type { Destination } from "./types";
 
 type BoardLanding = LandingRequest & { fromBoard: true; destination: Destination };
@@ -20,7 +22,14 @@ export function buildLanding(
   target: Destination,
   thread?: ConversationDetail,
 ): BoardLanding | null {
-  if (!target.messageId) return null;
+  if (!target.messageId) {
+    if (!thread?.root_message_id) return null;
+    return {
+      fromBoard: true,
+      destination: target,
+      messageId: thread.root_message_id,
+    };
+  }
   return {
     fromBoard: true,
     destination: target,
@@ -40,23 +49,212 @@ export function buildLanding(
 
 // プロジェクトをまたぐ S13 の遷移もラベルやメッセージを URL・永続領域に残さない。
 type Open = (target: Destination) => void;
-const active = new Map<string | null, Open>();
+const active = new Map<string | null, { open: Open; cancel: () => void; ready: boolean }>();
 let pending: Destination | null = null;
+let dismiss: (() => void) | undefined;
+
+// 遷移拒否時は S13 が既に閉じており、新しい会話画面がマウントされる保証もない。
+export function navigationFailure(target: Destination, retry: Open, back: () => void) {
+  dismiss?.();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const clear = () => {
+    if (dismiss !== clear) return;
+    dismiss = undefined;
+    window.removeEventListener("popstate", clear);
+    root.unmount();
+    host.remove();
+  };
+  dismiss = clear;
+  window.addEventListener("popstate", clear);
+  root.render(
+    <div role="alert" className="fixed inset-x-0 top-0 z-50 flex flex-wrap gap-2 bg-surface p-3">
+      会話に移動できませんでした
+      <button type="button" onClick={() => { clear(); retry(target); }}>同じ対象で再試行</button>
+      <button type="button" onClick={() => { clear(); back(); }}>元の表示に戻る</button>
+    </div>,
+  );
+}
 
 export function useGoToConversation() {
   const navigate = useNavigate();
-  return (target: Destination) => {
-    const open = active.get(target.projectId);
+  return navigationTo(navigate);
+}
+
+export function navigationTo(navigate: ReturnType<typeof useNavigate>) {
+  const go = (target: Destination) => {
+    dismiss?.();
+    const source = Array.from(active.keys()).at(0);
+    const back = () => {
+      if (source) {
+        session.recordPaneInteraction(source, "board");
+        session.setActiveTab(source, "board");
+      }
+    };
     pending = null;
-    if (open) return open(target);
+    for (const host of active.values()) host.cancel();
+    const here = active.get(target.projectId);
+    if (here?.ready && !window.location.search && !window.location.hash) {
+      here.open(target);
+      return;
+    }
     pending = target;
-    const navigation = target.projectId
-      ? navigate({ to: "/projects/$projectId", params: { projectId: target.projectId } })
-      : navigate({ to: "/" });
-    void navigation.catch(() => {
-      if (pending === target) pending = null;
-    });
+    const failed = () => {
+      if (pending !== target) return;
+      pending = null;
+      navigationFailure(target, go, back);
+    };
+    try {
+      const result = target.projectId
+        ? navigate({ to: "/projects/$projectId", params: { projectId: target.projectId } })
+        : navigate({ to: "/" });
+      void result.then(() => {
+        if (pending !== target) return;
+        const next = active.get(target.projectId);
+        if (next?.ready && !window.location.search && !window.location.hash) {
+          pending = null;
+          next.open(target);
+        }
+      }, failed);
+      window.setTimeout(failed, 15_000);
+    } catch {
+      failed();
+    }
   };
+  return go;
+}
+
+type Notice = { el: HTMLElement; text: string };
+
+export function watchDestination(
+  pane: HTMLElement,
+  target: Destination,
+  controller: AbortController,
+  setNotice: (notice: Notice | null) => void,
+  failure: () => void,
+  tailSeq?: number,
+) {
+  const { signal } = controller;
+  let frame = 0;
+  let settled = false;
+  let syncing = false;
+  let synced = false;
+  let focus: HTMLElement | null = null;
+  let previous: HTMLElement | null = null;
+  let previousHeight = -1;
+  let oldText = "";
+  const cleanup = () => {
+    window.cancelAnimationFrame(frame);
+    observer.disconnect();
+    window.clearTimeout(deadline);
+  };
+  const fail = () => {
+    if (signal.aborted || settled) return;
+    controller.abort();
+    failure();
+  };
+  const rows = () => Array.from(pane.querySelectorAll<HTMLElement>('[data-row-kind="confirmed"]'))
+    .filter((node) => node.dataset.conversation === target.conversationId && node.getClientRects().length);
+  const inspect = () => {
+    if (signal.aborted) return;
+    const candidates = rows();
+    const tail = !target.messageId;
+    const row = tail ? candidates.at(-1)
+      : candidates.find((node) => node.dataset.messageId === target.messageId);
+    if (!row) {
+      if (tail && tailSeq === 0) {
+        const composer = Array.from(pane.querySelectorAll<HTMLElement>("[data-testid]")).find(
+          (node) => node.dataset.testid === `composer-input-${target.conversationId}`,
+        );
+        if (composer?.getClientRects().length) {
+          composer.scrollIntoView({ block: "nearest" });
+          cleanup();
+        }
+      }
+      return;
+    }
+    if (row.dataset.syncError === "true") return fail();
+    if (tail && tailSeq !== undefined && Number(row.dataset.rowSeq) < tailSeq) return;
+    if (!synced) {
+      if (syncing) return;
+      syncing = true;
+      const sync = Promise.resolve().then(() => signal.aborted ? false : syncRow(row));
+      void sync.then((ok) => {
+        if (!ok) return fail();
+        synced = true;
+        schedule();
+      }, fail);
+      return;
+    }
+    if (row.dataset.ready !== "true") return;
+    let item = row;
+    if (target.row) {
+      if (row.dataset.boardKind !== target.row || row.dataset.rowJob !== target.jobId ||
+          (target.row === "notice" && row.dataset.rowSeq !== String(target.serverSeq))) return fail();
+    } else if (!tail) {
+      const origin = Array.from(row.querySelectorAll<HTMLElement>("[data-board-job]")).find(
+        (el) => el.dataset.boardJob === target.jobId &&
+          el.dataset.boardOrigin === target.messageId &&
+          el.dataset.boardConversation === target.conversationId,
+      );
+      if (!origin || origin.dataset.synced !== "true" || origin.dataset.stale !== "false") return;
+      item = origin;
+    }
+    if (!item.getClientRects().length) return;
+    const view = item.closest<HTMLElement>("[data-sync-viewport]");
+    if (previous !== item || previousHeight !== item.scrollHeight) {
+      previous = item;
+      previousHeight = item.scrollHeight;
+      schedule();
+      return;
+    }
+    if (!focus) {
+      if (tail && view && view !== pane.querySelector("[data-sync-viewport]")) {
+        view.scrollTop = view.scrollHeight;
+      }
+      item.scrollIntoView({ block: tail ? "end" : "nearest" });
+      if (!tail) {
+        item.tabIndex = -1;
+        item.focus({ preventScroll: true });
+      }
+      focus = item;
+      schedule();
+      return;
+    }
+    const rect = item.getBoundingClientRect();
+    const bounds = (view ?? pane).getBoundingClientRect();
+    if (focus !== item || (!tail && document.activeElement !== item) ||
+        rect.bottom <= bounds.top || rect.top >= bounds.bottom) return fail();
+    settled = true;
+    window.clearTimeout(deadline);
+    if (tail || target.row) cleanup();
+    else updateNotice();
+  };
+  const updateNotice = () => {
+    const label = focus?.dataset.currentLabel;
+    const el = focus?.querySelector<HTMLElement>("[data-board-notice]");
+    const current = focus && pane.contains(focus) && focus.dataset.stale === "false" &&
+      focus.dataset.synced === "true";
+    const text = current && label && target.statusLabel && label !== target.statusLabel
+      ? `状態が更新されました。現在の状態は「${label}」です` : "";
+    if (oldText === text) return;
+    oldText = text;
+    setNotice(text && el ? { el, text } : null);
+  };
+  function schedule() {
+    if (signal.aborted || frame) return;
+    frame = window.requestAnimationFrame(() => {
+      frame = 0;
+      if (settled) updateNotice();
+      else inspect();
+    });
+  }
+  const observer = new MutationObserver(schedule);
+  const deadline = window.setTimeout(fail, 15_000);
+  observer.observe(pane, { childList: true, attributes: true, subtree: true });
+  signal.addEventListener("abort", cleanup, { once: true });
+  schedule();
 }
 
 export function useBoardLanding(
@@ -71,13 +269,22 @@ export function useBoardLanding(
   const [failure, setFailure] = useState<Destination | null>(null);
   const [notice, setNotice] = useState<{ el: HTMLElement; text: string } | null>(null);
   const latest = useRef<LandingRequest | null>(null);
+  const threadTail = useRef<ConversationDetail | null>(null);
+  const watch = useCallback((target: Destination, controller: AbortController, seq?: number) => {
+    if (controller.signal.aborted) return;
+    if (!pane.current) return setFailure(target);
+    watchDestination(pane.current, target, controller, setNotice, () => setFailure(target), seq);
+  }, []);
   const cancel = useCallback(() => {
+    pending = null;
+    dismiss?.();
     current.current?.abort();
+    threadTail.current = null;
     current.current = null;
     setFailure(null);
     setNotice(null);
     latest.current = null;
-  }, []);
+  }, [project]);
 
   const open = useCallback(
     async (target: Destination) => {
@@ -112,59 +319,59 @@ export function useBoardLanding(
           }
         }
         const request = buildLanding(target, thread);
+        if (!target.messageId) {
+          session.updateViewState(target.conversationId, (prev) => ({
+            ...prev, followTail: true, anchorMessageId: null, anchorOffsetPx: 0,
+          }));
+          threadTail.current = thread ?? null;
+        }
         if (request) {
           latest.current = request;
           setRequest(request);
+          window.setTimeout(() => {
+            if (signal.aborted || latest.current !== request) return;
+            latest.current = null;
+            controller.abort();
+            setRequest((prev) => prev === request ? null : prev);
+            setFailure(target);
+          }, 15_000);
         } else {
-          // 起点なし。スレッドを開く場合もジョブへの到達とは扱わない。
-          session.updateViewState(target.conversationId, (prev) => ({
-            ...prev,
-            followTail: true,
-            anchorMessageId: null,
-            anchorOffsetPx: 0,
-          }));
-          if (thread?.root_message_id) {
-            session.clearThreadPosition(thread.id);
-            session.expandThread(owner.id, {
-              verifiedParent: true,
-              threadConversationId: thread.id,
-              rootMessageId: thread.root_message_id,
-              title: thread.title,
-              isArchived: thread.is_archived === 1,
-            });
-            setRequest({ messageId: thread.root_message_id });
-          } else {
-            requestAnimationFrame(() => {
-              if (signal.aborted) return;
-              const view = pane.current?.querySelector<HTMLElement>("[data-sync-viewport]");
-              if (view) view.scrollTop = view.scrollHeight;
-            });
-          }
+          const detail = await fetchConversationDetail(owner.id, signal);
+          if (signal.aborted) return;
+          if (detail.id !== owner.id || detail.project_id !== project) return setFailure(target);
+          watch(target, controller, detail.last_server_seq);
         }
       } catch {
         if (!signal.aborted) setFailure(target);
       }
     },
-    [cancel, cancelOther, owner, project, setRequest],
+    [cancel, cancelOther, owner, project, setRequest, watch],
   );
 
   useLayoutEffect(() => {
-    active.set(project, open);
-    if (owner && pending?.projectId === project) {
+    current.current?.abort();
+    latest.current = null;
+    setFailure(null);
+    setNotice(null);
+    if (route) pending = null;
+    dismiss?.();
+    return () => current.current?.abort();
+  }, [route]);
+
+  useLayoutEffect(() => {
+    const host = { open, cancel, ready: !!owner && !route };
+    active.set(project, host);
+    // StrictMode の仮マウントで pending を消費しない。
+    queueMicrotask(() => {
+      if (active.get(project) !== host || !host.ready || pending?.projectId !== project) return;
       const target = pending;
       pending = null;
       void open(target);
-    } else if (pending && pending.projectId !== project) pending = null;
+    });
     return () => {
       active.delete(project);
     };
-  }, [project, owner, open]);
-
-  // 新しい経路が確定したら古い非同期処理からのフォーカス移動を無効にする。
-  useLayoutEffect(() => {
-    if (route) cancel();
-    return () => current.current?.abort();
-  }, [route, cancel]);
+  }, [project, owner, open, cancel, route]);
 
   const finish = (request: LandingRequest, ok: boolean) => {
     if (!("fromBoard" in request)) return;
@@ -173,31 +380,24 @@ export function useBoardLanding(
     if (!controller || controller.signal.aborted || latest.current !== request) return;
     latest.current = null;
     if (!ok) {
+      controller.abort();
       setFailure(destination);
       return;
     }
-    if (!destination.jobId) return;
-    // T-23 が範囲取得・展開・行への着地を終えたあと同一行の正しいジョブを選択。
-    requestAnimationFrame(() => {
-      if (controller.signal.aborted || !pane.current) return;
-      const item = Array.from(pane.current.querySelectorAll<HTMLElement>("[data-board-job]")).find(
-        (el) =>
-          el.dataset.boardJob === destination.jobId &&
-          el.dataset.boardOrigin === destination.messageId &&
-          el.dataset.boardConversation === destination.conversationId,
-      );
-      if (!item || item.dataset.stale === "true") {
-        setFailure(destination);
-        return;
-      }
-      item.scrollIntoView({ block: "nearest" });
-      item.focus({ preventScroll: true });
-      const label = item.dataset.currentLabel;
-      if (label && destination.statusLabel && label !== destination.statusLabel) {
-        const el = item.querySelector<HTMLElement>("[data-board-notice]");
-        if (el) setNotice({ el, text: `状態が更新されました。現在の状態は「${label}」です` });
-      }
-    });
+    const thread = threadTail.current;
+    if (!destination.messageId && owner && thread?.root_message_id) {
+      session.clearThreadPosition(thread.id);
+      session.expandThread(owner.id, {
+        verifiedParent: true,
+        threadConversationId: thread.id,
+        rootMessageId: thread.root_message_id,
+        title: thread.title,
+        isArchived: thread.is_archived === 1,
+      });
+      watch(destination, controller, thread.last_server_seq);
+      return;
+    }
+    watch(destination, controller);
   };
 
   return {

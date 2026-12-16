@@ -10,6 +10,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { BoardStore, BoardView, badge, useBoardLanding } from "../board";
+import { BoardProject } from "../board/pane";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useProjects } from "../frame";
@@ -634,6 +635,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
               プロジェクト会話を読み込み中…
             </div>
           ) : (
+            <BoardProject.Provider value={projectId}>
             <ConversationView
               conversationId={detail.id}
               displayTitle={projectName}
@@ -647,6 +649,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
               onLandingFailed={(request) => finishLanding(request, false)}
               className="flex-1"
             />
+            </BoardProject.Provider>
           )}
         </div>
 

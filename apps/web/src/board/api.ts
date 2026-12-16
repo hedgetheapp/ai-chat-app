@@ -4,6 +4,8 @@ import { type Card, type Group, groups, parseBoard, parseDetail, parsePage } fro
 export const cancelJob = cancelJobApi;
 export const listConversations = (signal: AbortSignal) => fetchConversations(undefined, signal);
 
+export class PageConflict extends Error {}
+
 function invalid(): never {
   throw new ConversationApiError("Invalid response", 500, "invalid_response");
 }
@@ -53,7 +55,9 @@ export async function fetchBoardCards(
   if (cursor !== null) query.set("cursor", cursor);
   const data = await get(`${projectPath(projectId)}/cards?${query}`, signal, parsePage);
   if (data.member_id !== member || data.group !== group) invalid();
-  if (data.has_more && (!data.next_cursor || data.next_cursor === cursor)) invalid();
+  if (data.has_more !== !!data.next_cursor || (data.has_more && data.next_cursor === cursor)) {
+    throw new PageConflict();
+  }
   checkCards(data.cards, member, group);
   return data;
 }
@@ -68,4 +72,36 @@ export async function fetchJobDetail(jobId: string, signal: AbortSignal) {
   )
     invalid();
   return data;
+}
+
+// SRC-15 の summary。全部の候補が同じ取得境界で確認できた場合だけ停止の証拠にする。
+// 本文は利用・保持しない。未追随、抜け、古い状態、失敗は停止の根拠にならない。
+export async function blockedQueue(
+  conversationId: string,
+  after: number,
+  jobs: Card[],
+  signal: AbortSignal,
+) {
+  const path = `conversations/${encodeURIComponent(conversationId)}/sync?after_seq=${after}`;
+  const data = await get(path, signal, (raw) => raw);
+  if (
+    !data || typeof data !== "object" ||
+    !("conversation_id" in data) || data.conversation_id !== conversationId ||
+    !("has_more" in data) || data.has_more !== false ||
+    !("reset_required" in data) || data.reset_required !== false ||
+    !("boundary_seq" in data) || data.boundary_seq !== after ||
+    !("summary" in data) || !data.summary || typeof data.summary !== "object" ||
+    !("needs_attention" in data.summary) || data.summary.needs_attention !== true ||
+    !("auto_progressing" in data.summary) || data.summary.auto_progressing !== false ||
+    !("job_snapshot" in data) || !Array.isArray(data.job_snapshot)
+  ) return false;
+  const rows: unknown[] = data.job_snapshot;
+  return jobs.every((job) =>
+    rows.some((row) =>
+      !!row && typeof row === "object" &&
+      "job_id" in row && row.job_id === job.card_key &&
+      "status" in row && row.status === "queued" &&
+      "updated_at" in row && row.updated_at === job.updated_at,
+    ),
+  );
 }
