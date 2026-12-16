@@ -743,6 +743,7 @@ for (const vp of [
     test("S13 no provider ID does not disclose the internal ID for copying", async ({ page }) => {
       await mount(page, "no-id");
       const origin = page.getByTestId("board-card-j");
+      await origin.locator("p").filter({ hasText: /^セッション状態/ }).scrollIntoViewIfNeeded();
       await expect(origin).toContainText("セッション状態：継続可能");
       await origin.getByText("ジョブ詳細", { exact: true }).click();
       const panel = page.getByTestId("s13-job-j");
@@ -1136,6 +1137,7 @@ for (const vp of [
       ]) {
         await expect(origin).toContainText(value);
       }
+      await origin.locator("p").filter({ hasText: /^セッション状態/ }).scrollIntoViewIfNeeded();
       await expect(origin).toContainText("セッション状態：継続可能");
       await origin.getByRole("button", { name: "ジョブ詳細" }).click();
       const panel = page.getByTestId("s13-job-j");
