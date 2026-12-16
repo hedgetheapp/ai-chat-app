@@ -1,5 +1,5 @@
 import * as api from "./api";
-import { type Snapshot, type Day, type Task, type Status, type Position } from "./types";
+import type { Day, Position, Snapshot, Status, Task } from "./types";
 
 const tokyo = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Tokyo",
@@ -154,7 +154,9 @@ export class TaskStore {
   snapshot = () => this.state;
   private put(p: Partial<State>) {
     this.state = { ...this.state, ...p };
-    this.listeners.forEach((f) => f());
+    this.listeners.forEach((f) => {
+      f();
+    });
   }
   private cancel() {
     ++this.seq;

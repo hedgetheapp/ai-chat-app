@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, expect, it, vi } from "vitest";
 import { parseProposal } from "./proposal";
 import { ProposalCard } from "./proposal-card";
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();

@@ -1,21 +1,21 @@
 import {
+  type Announcements,
+  closestCenter,
   DndContext,
   KeyboardSensor,
   PointerSensor,
-  closestCenter,
   pointerWithin,
   useSensor,
   useSensors,
-  type Announcements,
 } from "@dnd-kit/core";
 import {
   SortableContext,
-  useSortable,
   sortableKeyboardCoordinates,
+  useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { position, type Adjacent } from "./store";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import { type Adjacent, position } from "./store";
 
 type Row = { id: string; title: string };
 type Props<T extends Row> = {

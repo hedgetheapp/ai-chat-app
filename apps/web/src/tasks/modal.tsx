@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import { type ReactNode, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
 export function Modal({

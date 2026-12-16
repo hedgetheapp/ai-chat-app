@@ -1,5 +1,5 @@
 import { invalid, request } from "../tasks/api";
-import { count, id, text, isDay, record, type Task, type Option } from "../tasks/types";
+import { count, id, isDay, type Option, record, type Task, text } from "../tasks/types";
 
 type Ref = { task_id: string; expected_revision: number } | { item_key: string };
 type Base = { item_key: string };
@@ -321,7 +321,9 @@ export function newJournal(key: string, p: Proposal) {
       volatile = true;
     }
     state = { history, busy, error, volatile };
-    listeners.forEach((f) => f());
+    listeners.forEach((f) => {
+      f();
+    });
   }
   return {
     snapshot: () => state,

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as api from "./api";
 import { tasks } from "./store";
-import { type DocumentInfo, type Task } from "./types";
+import type { DocumentInfo, Task } from "./types";
 
 export function noteHref(d: { id: string; project_id: string | null }) {
   const base = d.project_id ? "/projects/" + api.encode(d.project_id) : "/documents/unaffiliated";
@@ -20,6 +20,7 @@ export function NoteLinks({ initial, busy }: { initial: Task; busy: boolean }) {
     [failed, setFailed] = useState(false),
     [stale, setStale] = useState(false);
   const op = useRef<{ id: string; title: string } | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 再読み込みカウンタの増加で紐づけを取り直す起動条件として generation を依存に意図的に含める
   useEffect(() => {
     const c = new AbortController();
     setFailed(false);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, useLayoutEffect } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { projects as getProjects } from "./api";
 import { listen } from "./arrival";
 import { DatePicker, useTokyo } from "./date-picker";
@@ -64,6 +64,7 @@ export function TaskListScreen() {
       off();
     };
   }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 再取得カウンタの増加で所属一覧を取り直す起動条件として attempt を依存に意図的に含める
   useEffect(() => {
     const controller = new AbortController();
     void getProjects(controller.signal)
@@ -128,15 +129,26 @@ export function TaskListScreen() {
         className="flex flex-wrap items-center gap-[var(--task-date-nav-gap)]"
       >
         {day !== null ? (
-          <button className="t25-control" disabled={saving} onClick={() => select(shift(day, -1))}>
+          <button
+            type="button"
+            className="t25-control"
+            disabled={saving}
+            onClick={() => select(shift(day, -1))}
+          >
             前日
           </button>
         ) : (
           <>
-            <button className="t25-control" disabled={saving} onClick={() => select(today())}>
+            <button
+              type="button"
+              className="t25-control"
+              disabled={saving}
+              onClick={() => select(today())}
+            >
               今日
             </button>
             <button
+              type="button"
               className="t25-control"
               disabled={saving}
               onClick={() => select(shift(today(), 1))}
@@ -148,10 +160,20 @@ export function TaskListScreen() {
         <DatePicker value={day} change={select} disabled={saving} />
         {day !== null && (
           <>
-            <button className="t25-control" disabled={saving} onClick={() => select(shift(day, 1))}>
+            <button
+              type="button"
+              className="t25-control"
+              disabled={saving}
+              onClick={() => select(shift(day, 1))}
+            >
               翌日
             </button>
-            <button className="t25-control" disabled={saving} onClick={() => select(null)}>
+            <button
+              type="button"
+              className="t25-control"
+              disabled={saving}
+              onClick={() => select(null)}
+            >
               日付未指定
             </button>
           </>
@@ -160,6 +182,7 @@ export function TaskListScreen() {
       {needsZone() && <p className="text-sm">日本時間（Asia/Tokyo）の日付で表示しています</p>}
       <p className="text-sm text-muted-foreground">AI 担当タスクはプロジェクトの議場ボードで確認</p>
       <button
+        type="button"
         className="t25-control font-semibold"
         disabled={!data || busy || !!failed}
         onClick={() => open("edit", null)}
@@ -168,7 +191,10 @@ export function TaskListScreen() {
       </button>
       {noProjects && (
         <p>
-          所属名を取得できません <button onClick={() => retry((x) => x + 1)}>所属を再取得</button>
+          所属名を取得できません{" "}
+          <button type="button" onClick={() => retry((x) => x + 1)}>
+            所属を再取得
+          </button>
         </p>
       )}
       <div role="status" aria-live="polite">
@@ -181,7 +207,7 @@ export function TaskListScreen() {
           </p>
         )}
         {(failed || state.unverified) && (
-          <button className="t25-control" onClick={() => void tasks.refresh()}>
+          <button type="button" className="t25-control" onClick={() => void tasks.refresh()}>
             再取得
           </button>
         )}
@@ -190,12 +216,13 @@ export function TaskListScreen() {
         {optimistic && <p>並び順を保存中</p>}
         {message && <p>{message}</p>}
         {destination && (
-          <button className="t25-control" onClick={() => select(destination.day)}>
+          <button type="button" className="t25-control" onClick={() => select(destination.day)}>
             移動先を開く
           </button>
         )}
         {state.unverified && (
           <button
+            type="button"
             className="t25-control"
             disabled={loading || failed}
             onClick={() => tasks.dismissUnknown()}
@@ -218,7 +245,7 @@ export function TaskListScreen() {
           <>
             <p className="py-6">{empty(data)}</p>
             {day !== null && data.undated > 0 && (
-              <button className="t25-control" onClick={() => select(null)}>
+              <button type="button" className="t25-control" onClick={() => select(null)}>
                 日付未指定を開く
               </button>
             )}

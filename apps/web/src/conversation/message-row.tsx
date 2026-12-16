@@ -10,8 +10,6 @@ import { StateBadge } from "../components/ui/state-badge";
 import type { ProjectSummary } from "../frame";
 import type { ConversationDisplayRow } from "../lib/outbox";
 import { cn } from "../lib/utils";
-import { parseProposal } from "./proposal";
-import { ProposalCard } from "./proposal-card";
 import { JobStatusBar } from "./job-status-bar";
 import {
   getJobStatusPresentation,
@@ -20,6 +18,8 @@ import {
   parseSystemStatusNotice,
   publicJobReason,
 } from "./labels";
+import { parseProposal } from "./proposal";
+import { ProposalCard } from "./proposal-card";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
 
 function MessageTimestamp({ value }: { readonly value: string | number }) {

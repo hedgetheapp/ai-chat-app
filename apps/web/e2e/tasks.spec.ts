@@ -6,6 +6,7 @@
  * S15 / A5 | ノート、到着印、移動先版、提案着地 | ボード/会話の統合は製品一式でも確認
  */
 import { expect, type Page, test } from "@playwright/test";
+
 const now = "2026-12-16T00:00:00.000Z";
 const project = { id: "p", name: "制作", status: "active", sort_order: 1 };
 const member = {

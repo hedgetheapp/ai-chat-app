@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as api from "./api";
+import { directionAt } from "./sortable-list";
 import {
   canSort,
   empty,
@@ -13,8 +15,6 @@ import {
   today,
 } from "./store";
 import { conflict, diff, saveExisting } from "./task-edit-dialog";
-import { directionAt } from "./sortable-list";
-import * as api from "./api";
 import type { Fields, Snapshot, Task } from "./types";
 
 const day = "2026-12-16";

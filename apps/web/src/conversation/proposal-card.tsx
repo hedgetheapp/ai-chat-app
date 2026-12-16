@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "@tanstack/react-router";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { dated, documents, members, Refusal, undated } from "../tasks/api";
 import { announce } from "../tasks/arrival";
 import { noteHref } from "../tasks/note-links";
-import { tasks, label } from "../tasks/store";
+import { label, tasks } from "../tasks/store";
 import { projectName } from "../tasks/task-row";
 import type { DocumentInfo, Option, Task } from "../tasks/types";
 import {
@@ -11,14 +11,14 @@ import {
   comparison,
   dependencies,
   derive,
+  type Item,
   journalFor,
   memberName,
   operation,
+  type Proposal,
   resolveReference,
   resultLabel,
   succeeded,
-  type Item,
-  type Proposal,
 } from "./proposal";
 import "../tasks/style.css";
 
@@ -105,6 +105,7 @@ export function ProposalCard({
   const raw = JSON.stringify(p);
   const model = useMemo(() => JSON.parse(raw) as Proposal, [raw]);
   useEffect(() => announce(id, conversation), [id, conversation]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 再確認カウンタの増加で参照を取り直す起動条件として generation を依存に意図的に含める
   useEffect(() => {
     const c = new AbortController();
     setView({ rows: [], docs: [], members: [] });

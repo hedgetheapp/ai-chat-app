@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { linked } from "./api";
-import { statuses, type Option, type Task, type Status } from "./types";
 import { tasks } from "./store";
+import { type Option, type Status, statuses, type Task } from "./types";
+
 const tones = {
   todo: "idle",
   in_progress: "working",
@@ -23,6 +24,7 @@ export function TaskRow({
   open: (kind: "edit" | "notes") => void;
 }) {
   const [n, setN] = useState<number | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 行の版が変わった時だけノート件数を再取得する起動条件として、依存を行 ID と版に意図的に絞る
   useEffect(() => {
     const c = new AbortController();
     setN(null);

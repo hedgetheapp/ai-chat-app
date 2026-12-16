@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, it, expect, vi } from "vitest";
-import { TaskListScreen } from "./task-list-screen";
+import { afterEach, expect, it, vi } from "vitest";
 import { today } from "./store";
+import { TaskListScreen } from "./task-list-screen";
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();

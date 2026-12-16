@@ -3,14 +3,14 @@ import * as api from "./api";
 import { DatePicker } from "./date-picker";
 import { label, tasks } from "./store";
 import {
-  record,
-  task,
   type Day,
   type Edit,
   type Fields,
   type Option,
+  record,
   type Snapshot,
   type Task,
+  task,
 } from "./types";
 
 type Basis = { row: Task; version: number | null };
@@ -100,6 +100,7 @@ export function TaskEditDialog({
     };
   }, []);
   const destNeeded = !!base && day !== null && day !== base.row.scheduled_date;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 日付を選び直した時に移動先の版を取り直す起動条件として generation を依存に意図的に含める
   useEffect(() => {
     if (!destNeeded || day === null) return;
     const c = new AbortController();

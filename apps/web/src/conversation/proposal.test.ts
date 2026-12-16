@@ -3,14 +3,15 @@ import {
   apply,
   comparison,
   derive,
+  type History,
   merge,
   newJournal,
   operation,
   parseProposal,
-  resolveReference,
-  type History,
   type Result,
+  resolveReference,
 } from "./proposal";
+
 const input = {
   target_date: "2026-12-16",
   base_list_version: 0,
