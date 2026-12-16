@@ -18,13 +18,12 @@ import {
   cardTime,
   cutoff,
   elapsed,
+  findTitle,
   finishCancel,
   mergeWaiting,
   omitted,
   operationFor,
   operationsFor,
-  findTitle,
-  titleFor,
   pending,
   permits,
   reconcile,
@@ -32,11 +31,14 @@ import {
   rememberServer,
   selectedIndex,
   shouldPoll,
+  titleFor,
 } from "./store";
 import { parseBoard, parseDetail, parsePage } from "./types";
 
 let localEntries: OutboxEntry[] = [];
-vi.mock("../frame/outbox-context", () => ({ useOutboxSnapshot: () => ({ entries: localEntries }) }));
+vi.mock("../frame/outbox-context", () => ({
+  useOutboxSnapshot: () => ({ entries: localEntries }),
+}));
 vi.mock("../windows", () => ({ useWindows: () => ({}) }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => vi.fn(),
@@ -500,7 +502,9 @@ it("keeps the shared queued_local wording and never recommends an unknown retry"
   const read = shared.getJobStatusMeta;
   expect(localStatusLabel()).toBe(read("queued_local").displayLabel);
   vi.spyOn(shared, "getJobStatusMeta").mockImplementation((status) =>
-    status === "queued_local" ? { ...read(status), displayLabel: "変更後の共有表記" } : read(status),
+    status === "queued_local"
+      ? { ...read(status), displayLabel: "変更後の共有表記" }
+      : read(status),
   );
   expect(localStatusLabel()).toBe("変更後の共有表記");
   const job = {
@@ -938,21 +942,36 @@ it("waits for sync and actual focus, updates and clears a same-row notice", asyn
 
 function progressHead(n: number) {
   const run = {
-    ...card, group: "working", status: "running", ended_at: null, elapsed_sec: 18,
-    execution_session: null, card_key: "head",
+    ...card,
+    group: "working",
+    status: "running",
+    ended_at: null,
+    elapsed_sec: 18,
+    execution_session: null,
+    card_key: "head",
   };
   const working = {
-    cards: [run], next_cursor: "first", total_count: 3, omitted_count: 2, has_more: true,
+    cards: [run],
+    next_cursor: "first",
+    total_count: 3,
+    omitted_count: 2,
+    has_more: true,
   };
   return {
     ...board,
     action_required_total: n,
     columns: [
       { ...column, groups: { ...column.groups, working } },
-      { ...column, member_id: "other", name: String(n), groups: {
-        ...column.groups, completed: { ...empty, window_days: 7, older_count: 0 },
-        awaiting_action: empty,
-      } },
+      {
+        ...column,
+        member_id: "other",
+        name: String(n),
+        groups: {
+          ...column.groups,
+          completed: { ...empty, window_days: 7, older_count: 0 },
+          awaiting_action: empty,
+        },
+      },
     ],
   };
 }
@@ -960,10 +979,21 @@ function progressHead(n: number) {
 function progressPage(cursor: string) {
   const first = cursor === "first";
   return {
-    member_id: "alice", group: "working",
-    cards: [{ ...card, card_key: first ? "p1" : "p2", status: "running", group: "working",
-      execution_session: null, ended_at: null, elapsed_sec: 12 }],
-    next_cursor: first ? "second" : null, has_more: first,
+    member_id: "alice",
+    group: "working",
+    cards: [
+      {
+        ...card,
+        card_key: first ? "p1" : "p2",
+        status: "running",
+        group: "working",
+        execution_session: null,
+        ended_at: null,
+        elapsed_sec: 12,
+      },
+    ],
+    next_cursor: first ? "second" : null,
+    has_more: first,
   };
 }
 
@@ -975,7 +1005,8 @@ it("N1: 6s first more and 3s x2 reread survive the 5s timer; clocks and peer rec
   let heads = 0;
   vi.stubGlobal("fetch", async (path: string) => {
     if (path.endsWith("/board")) return Response.json(progressHead(++heads));
-    if (!path.includes("/cards?")) return Response.json({ conversations: [], members: [], assignments: [] });
+    if (!path.includes("/cards?"))
+      return Response.json({ conversations: [], members: [], assignments: [] });
     const cursor = new URL(path, "http://test.invalid").searchParams.get("cursor") ?? "";
     paths.push(cursor);
     const delay = paths.length === 1 ? 6000 : paths.length === 2 ? 0 : 3000;
@@ -1007,7 +1038,9 @@ it("N1: 6s first more and 3s x2 reread survive the 5s timer; clocks and peer rec
     const last = rows().at(-1);
     if (!last) throw new Error("missing page");
     await vi.advanceTimersByTimeAsync(1000);
-    expect(elapsed(12, cardTime(last, 0), Date.now(), !!store.pageState("alice", "working"))).toBe(13);
+    expect(elapsed(12, cardTime(last, 0), Date.now(), !!store.pageState("alice", "working"))).toBe(
+      13,
+    );
   } finally {
     stop();
   }
@@ -1048,13 +1081,20 @@ for (const change of ["move", "remove", "project"] as const) {
       owner.groups.working = { ...empty };
       const row = parsePage(progressPage("first")).cards[0];
       if (!row) throw new Error("fixture");
-      owner.groups.failed = { ...empty, cards: [{ ...row, group: "failed", status: "failed" }], total_count: 1 };
+      owner.groups.failed = {
+        ...empty,
+        cards: [{ ...row, group: "failed", status: "failed" }],
+        total_count: 1,
+      };
     }
     vi.stubGlobal("fetch", async (path: string, options: RequestInit) => {
       if (path.endsWith("/board")) return Response.json(++reads === 1 ? progressHead(2) : moved);
-      if (!path.includes("/cards?")) return Response.json({ conversations: [], members: [], assignments: [] });
+      if (!path.includes("/cards?"))
+        return Response.json({ conversations: [], members: [], assignments: [] });
       signals.push(options.signal);
-      return new Promise<Response>((resolve) => { release = resolve; });
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
     });
     const store = new BoardStore("p");
     await store.refresh();
@@ -1069,7 +1109,9 @@ for (const change of ["move", "remove", "project"] as const) {
     expect(signals[0]?.aborted).toBe(true);
     release(Response.json(progressPage("first")));
     await old;
-    expect(store.snapshot().data?.columns[0]?.groups.working.cards.some((row) => row.card_key === "p1")).not.toBe(true);
+    expect(
+      store.snapshot().data?.columns[0]?.groups.working.cards.some((row) => row.card_key === "p1"),
+    ).not.toBe(true);
     if (change !== "project") expect(store.pageState("alice", "working")).toBeUndefined();
   });
 }
@@ -1113,22 +1155,49 @@ it("I1: other GET can verify rejection, but cannot bless a stale conversation", 
 it("I2: only unique synchronized queue proof permits stopping", async () => {
   const jobs = parseBoard(queueFixture(0)).columns[0]?.groups.waiting.cards ?? [];
   expect(jobs).toHaveLength(20);
-  const rows = jobs.map((job) => ({ job_id: job.card_key, status: "queued", updated_at: job.updated_at }));
-  const base = { conversation_id: "c", boundary_seq: 1, applied_last_seq: 1,
-    has_more: false, reset_required: false, job_snapshot: rows,
-    summary: { needs_attention: true, auto_progressing: false } };
-  for (const mismatch of [null, { applied_last_seq: 0 }, { summary: null }, { has_more: true },
-    { job_snapshot: rows.slice(1) }, { job_snapshot: [...rows, rows[0]] },
-    { summary: { needs_attention: true, auto_progressing: true } }]) {
+  const rows = jobs.map((job) => ({
+    job_id: job.card_key,
+    status: "queued",
+    updated_at: job.updated_at,
+  }));
+  const base = {
+    conversation_id: "c",
+    boundary_seq: 1,
+    applied_last_seq: 1,
+    has_more: false,
+    reset_required: false,
+    job_snapshot: rows,
+    summary: { needs_attention: true, auto_progressing: false },
+  };
+  for (const mismatch of [
+    null,
+    { applied_last_seq: 0 },
+    { summary: null },
+    { has_more: true },
+    { job_snapshot: rows.slice(1) },
+    { job_snapshot: [...rows, rows[0]] },
+    { summary: { needs_attention: true, auto_progressing: true } },
+  ]) {
     vi.stubGlobal("fetch", async () => Response.json({ ...base, ...mismatch }));
     expect(await blockedQueue("c", 1, jobs, new AbortController().signal)).toBe(mismatch === null);
   }
 });
 
 it("I3: composer alone does not establish an empty tail", async () => {
-  const proof = { conversation_id: "thread", boundary_seq: 0, messages: [], has_more: false, reset_required: false };
-  for (const mismatch of [null, { conversation_id: "other" }, { boundary_seq: 2 },
-    { reset_required: true }, { messages: [{}] }]) {
+  const proof = {
+    conversation_id: "thread",
+    boundary_seq: 0,
+    messages: [],
+    has_more: false,
+    reset_required: false,
+  };
+  for (const mismatch of [
+    null,
+    { conversation_id: "other" },
+    { boundary_seq: 2 },
+    { reset_required: true },
+    { messages: [{}] },
+  ]) {
     vi.stubGlobal("fetch", async () => Response.json({ ...proof, ...mismatch }));
     expect(await confirmEmptyTail("thread", new AbortController().signal)).toBe(mismatch === null);
   }
@@ -1138,11 +1207,21 @@ it("I6: delayed directory, failed directory and confirmed empty are different UI
   const store = new BoardStore("p");
   let phase = 0;
   vi.stubGlobal("fetch", async (path: string) => {
-    if (path.endsWith("/board")) return Response.json({
-      ...board, action_required_total: 0,
-      columns: [{ ...column, groups: { ...column.groups, awaiting_action: empty,
-        completed: { ...empty, window_days: 7, older_count: 0 } } }],
-    });
+    if (path.endsWith("/board"))
+      return Response.json({
+        ...board,
+        action_required_total: 0,
+        columns: [
+          {
+            ...column,
+            groups: {
+              ...column.groups,
+              awaiting_action: empty,
+              completed: { ...empty, window_days: 7, older_count: 0 },
+            },
+          },
+        ],
+      });
     if (path.includes("/conversations") && phase === 0) throw new TypeError("lost");
     return Response.json({ conversations: [], members: [], assignments: [] });
   });
@@ -1162,10 +1241,15 @@ it("I6: delayed directory, failed directory and confirmed empty are different UI
 it("I7: no name, failure and rename use the authoritative card, never tasks", async () => {
   const job = { ...parseDetail(detail).job, id: "rename", status: "completed" };
   const read = vi.fn().mockRejectedValueOnce(new TypeError("lost"));
-  for (const title of ["初名", "改名後"]) read.mockResolvedValueOnce(Response.json({
-    ...empty, group: "completed", member_id: "alice",
-    cards: [{ ...card, card_key: job.id, group: "completed", status: job.status, title }],
-  }));
+  for (const title of ["初名", "改名後"])
+    read.mockResolvedValueOnce(
+      Response.json({
+        ...empty,
+        group: "completed",
+        member_id: "alice",
+        cards: [{ ...card, card_key: job.id, group: "completed", status: job.status, title }],
+      }),
+    );
   vi.stubGlobal("fetch", read);
   const signal = new AbortController().signal;
   await expect(findTitle(job, signal)).rejects.toThrow();
@@ -1177,9 +1261,13 @@ it("I7: no name, failure and rename use the authoritative card, never tasks", as
 });
 
 it("I9: absent session shapes normalize to null; active session still requires an ID", () => {
-  const parse = (execution_session: unknown) => parsePage({
-    ...empty, member_id: "alice", group: "awaiting_action", cards: [{ ...card, execution_session }],
-  }).cards[0]?.execution_session;
+  const parse = (execution_session: unknown) =>
+    parsePage({
+      ...empty,
+      member_id: "alice",
+      group: "awaiting_action",
+      cards: [{ ...card, execution_session }],
+    }).cards[0]?.execution_session;
   expect(parse(null)).toBeNull();
   expect(parse({ has_session: false, id: null })).toBeNull();
   expect(() => parse({ has_session: true, id: null })).toThrow();
@@ -1221,16 +1309,25 @@ it("I5: completed uses the worker updated_at boundary and tie order, not ended_a
   done.older_count = 1;
   done.omitted_count = 4;
   const page = parsePage({
-    ...empty, member_id: "alice", group: "completed",
+    ...empty,
+    member_id: "alice",
+    group: "completed",
     cards: rows.map(([key, updated, ended]) => ({
-      ...card, group: "completed", status: "completed", card_key: key,
+      ...card,
+      group: "completed",
+      status: "completed",
+      card_key: key,
       updated_at: new Date(boundary + updated).toISOString(),
       ended_at: new Date(boundary + ended).toISOString(),
     })),
   });
   const result = appendPage(data, page).columns[0];
   if (!result) throw new Error("missing");
-  expect(result.groups.completed.cards.map((row) => row.card_key)).toEqual(["edited", "tie-a", "tie-z"]);
+  expect(result.groups.completed.cards.map((row) => row.card_key)).toEqual([
+    "edited",
+    "tie-a",
+    "tie-z",
+  ]);
   expect(omitted(result, "completed")).toBe(0);
   expect(result.groups.completed.older_count).toBe(1);
 });
@@ -1242,8 +1339,11 @@ it("I7: published reasons and known destinations survive an absent title", () =>
     ["failed", "理由を確認"],
   ]) {
     if (!status || !hint) throw new Error("fixture");
-    const job = { ...parseDetail(detail).job, status,
-      error: { code: "worker_code", message: "公開された理由" } };
+    const job = {
+      ...parseDetail(detail).job,
+      status,
+      error: { code: "worker_code", message: "公開された理由" },
+    };
     const markup = html(<Status item={job} />);
     expect(markup).toContain(hint);
     expect(markup).toContain("公開された理由");
@@ -1259,8 +1359,13 @@ for (const manual of [false, true]) {
     const makeRow = () => {
       const el = document.createElement("article");
       Object.assign(el.dataset, {
-        rowKind: "confirmed", conversation: "c", messageId: "record-5",
-        rowSeq: "7", rowJob: "j", boardKind: "notice", ready: "true",
+        rowKind: "confirmed",
+        conversation: "c",
+        messageId: "record-5",
+        rowSeq: "7",
+        rowJob: "j",
+        boardKind: "notice",
+        ready: "true",
       });
       vi.spyOn(el, "getClientRects").mockReturnValue({ length: 1 } as DOMRectList);
       vi.spyOn(el, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 50, 50));
@@ -1272,17 +1377,31 @@ for (const manual of [false, true]) {
     const old = makeRow();
     const fresh = makeRow();
     pane.append(old);
-    old.addEventListener("focus", () => {
-      old.replaceWith(fresh);
-      if (manual) chosen.focus();
-    }, { once: true });
+    old.addEventListener(
+      "focus",
+      () => {
+        old.replaceWith(fresh);
+        if (manual) chosen.focus();
+      },
+      { once: true },
+    );
     const owner = new AbortController();
     const failure = vi.fn();
     try {
-      watchDestination(pane, {
-        projectId: "p", conversationId: "c", jobId: "j", messageId: "record-5",
-        row: "notice", serverSeq: 7,
-      }, owner, vi.fn(), failure);
+      watchDestination(
+        pane,
+        {
+          projectId: "p",
+          conversationId: "c",
+          jobId: "j",
+          messageId: "record-5",
+          row: "notice",
+          serverSeq: 7,
+        },
+        owner,
+        vi.fn(),
+        failure,
+      );
       await vi.waitFor(() => expect(pane.dataset.landingPhase).toBe(manual ? "failed" : "settled"));
       expect(sync).toHaveBeenCalledTimes(2);
       expect(document.activeElement).toBe(manual ? chosen : fresh);

@@ -625,22 +625,32 @@ for (const vp of [
           const record = () => {
             const pane = document.querySelector<HTMLElement>("[data-landing-generation]");
             const target = pane?.dataset.landingTarget;
-            const row = Array.from(document.querySelectorAll<HTMLElement>("[data-message-id]"))
-              .find((el) => el.dataset.messageId === target && el.dataset.conversation === "c");
+            const row = Array.from(
+              document.querySelectorAll<HTMLElement>("[data-message-id]"),
+            ).find((el) => el.dataset.messageId === target && el.dataset.conversation === "c");
             const state = JSON.stringify({
               closed: !document.querySelector('[data-testid="s13-job-j"]'),
-              generation: pane?.dataset.landingGeneration, phase: pane?.dataset.landingPhase,
-              target, seq: pane?.dataset.landingSeq, conv: pane?.dataset.landingConversation,
-              mounted: !!row, turn: row?.dataset.turn, ready: row?.dataset.ready,
-              actual: row?.dataset.rowSeq, job: row?.dataset.rowJob, kind: row?.dataset.boardKind,
+              generation: pane?.dataset.landingGeneration,
+              phase: pane?.dataset.landingPhase,
+              target,
+              seq: pane?.dataset.landingSeq,
+              conv: pane?.dataset.landingConversation,
+              mounted: !!row,
+              turn: row?.dataset.turn,
+              ready: row?.dataset.ready,
+              actual: row?.dataset.rowSeq,
+              job: row?.dataset.rowJob,
+              kind: row?.dataset.boardKind,
               rect: row?.getBoundingClientRect().toJSON(),
               active: document.activeElement?.getAttribute("data-message-id"),
             });
-            if (state !== previous) console.info("T24-row:" + state);
+            if (state !== previous) console.info(`T24-row:${state}`);
             previous = state;
           };
           new MutationObserver(record).observe(document.body, {
-            childList: true, attributes: true, subtree: true,
+            childList: true,
+            attributes: true,
+            subtree: true,
           });
           document.addEventListener("focusin", record);
         });
@@ -649,7 +659,10 @@ for (const vp of [
           await expect(panel).toHaveCount(0);
           const pane = page.locator('[data-landing-conversation="c"]');
           await expect(pane).toHaveAttribute("data-landing-target", id);
-          await expect(pane).toHaveAttribute("data-landing-seq", kind === "notice" ? String(seq) : "");
+          await expect(pane).toHaveAttribute(
+            "data-landing-seq",
+            kind === "notice" ? String(seq) : "",
+          );
           await expect(pane).toHaveAttribute("data-landing-phase", "settled");
           await expect(row).toHaveAttribute("data-row-job", "j");
           await expect(row).toHaveAttribute("data-row-seq", String(seq));
@@ -658,8 +671,12 @@ for (const vp of [
           await expect(row).toHaveAttribute("data-board-kind", kind);
           await expect(row).toBeInViewport();
           await expect(row).toBeFocused();
-          await page.evaluate(() => new Promise<void>((resolve) =>
-            requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+          await page.evaluate(
+            () =>
+              new Promise<void>((resolve) =>
+                requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+              ),
+          );
           await expect(page).toHaveURL(url);
           await expect(row).toBeFocused();
           return row;
@@ -835,6 +852,7 @@ for (const vp of [
       await refresh(page);
       const line = page.getByTestId("board-card-active").locator("p").filter({ hasText: /^経過/ });
       await expect(line).toBeVisible();
+      // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator の innerText で可視テキストを読むことが目的（DOM ノードの innerText ではない）
       const visible = () => line.innerText();
       for (let round = 0; round < 2; round++) {
         await expect.poll(visible).toMatch(/45秒/);
@@ -881,7 +899,8 @@ for (const vp of [
         if (isCards(req.url())) log.push(["request", pathOf(req.url())]);
       });
       page.on("requestfailed", (req) => {
-        if (isCards(req.url())) log.push(["abort-or-failure", pathOf(req.url()), req.failure()?.errorText]);
+        if (isCards(req.url()))
+          log.push(["abort-or-failure", pathOf(req.url()), req.failure()?.errorText]);
       });
       page.on("response", (res) => {
         if (isCards(res.url())) log.push(["response", pathOf(res.url()), res.status()]);
@@ -931,7 +950,16 @@ for (const vp of [
       });
       await refresh(page);
       await expect(view).toContainText("表示 20 件・省略 1 件");
-      return { view, columns, log, cursor, paths, setPhase: (n: number) => { phase = n; } };
+      return {
+        view,
+        columns,
+        log,
+        cursor,
+        paths,
+        setPhase: (n: number) => {
+          phase = n;
+        },
+      };
     }
 
     test("P-04: 21 recent on the board without duplicates", async ({ page }) => {
@@ -943,18 +971,31 @@ for (const vp of [
     });
 
     for (const entry of ["top", "column"]) {
-      test(`P-04: adopted cursor series, order and revisit from ${entry}`, async ({ page }, testInfo) => {
+      test(`P-04: adopted cursor series, order and revisit from ${entry}`, async ({
+        page,
+      }, testInfo) => {
         const { view, paths, cursor, log } = await historyFixture(page);
-        const button = entry === "top" ? view.getByTestId("history-top") :
-          view.locator('[data-member-column="alice"]').getByRole("button", { name: "完了履歴を開く" });
+        const button =
+          entry === "top"
+            ? view.getByTestId("history-top")
+            : view
+                .locator('[data-member-column="alice"]')
+                .getByRole("button", { name: "完了履歴を開く" });
         try {
           for (let visit = 0; visit < 2; visit++) {
             paths.length = 0;
             await button.click();
             const history = view.locator("[data-history-reads]");
             await expect(history).toHaveAttribute("data-history-count", "24");
-            const adopted = (await history.getAttribute("data-history-reads"))?.split(",").map(Number);
-            log.push(["accepted", adopted, "rendered", await history.locator("[data-card]").count()]);
+            const adopted = (await history.getAttribute("data-history-reads"))
+              ?.split(",")
+              .map(Number);
+            log.push([
+              "accepted",
+              adopted,
+              "rendered",
+              await history.locator("[data-card]").count(),
+            ]);
             expect(adopted).toHaveLength(2);
             expect(adopted?.[1] ?? 0).toBeGreaterThan(adopted?.[0] ?? 0);
             expect(paths).toEqual([null, cursor]);
@@ -963,7 +1004,10 @@ for (const vp of [
             await expect(history).toHaveCount(0);
           }
         } finally {
-          await testInfo.attach("P04-sequence", { body: JSON.stringify(log), contentType: "application/json" });
+          await testInfo.attach("P04-sequence", {
+            body: JSON.stringify(log),
+            contentType: "application/json",
+          });
         }
       });
     }
@@ -996,8 +1040,11 @@ for (const vp of [
       setPhase(3);
       await refresh(page);
       await view.getByTestId("board-empty").getByText("完了履歴を開く").click();
-      await expect(view.locator("[data-history-reads] [data-card] h5"))
-        .toHaveText(["履歴0", "履歴1", "履歴2"]);
+      await expect(view.locator("[data-history-reads] [data-card] h5")).toHaveText([
+        "履歴0",
+        "履歴1",
+        "履歴2",
+      ]);
     });
 
     test("S13 A-B-C, board B, one B, back to A", async ({ page }) => {
@@ -1156,21 +1203,46 @@ for (const vp of [
       expect(mock.posts()).toBe(1);
     });
 
-    test("N2: slow stable detail, rotation, failure and zero hidden retries", async ({ page }, testInfo) => {
+    test("N2: slow stable detail, rotation, failure and zero hidden retries", async ({
+      page,
+    }, testInfo) => {
       let generation = 1;
       let requests = 0;
       let fail = false;
       let released = false;
       let release: () => void = () => undefined;
-      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
       await mount(page, "normal", async () => {
-        await page.route("**/api/v1/projects/p/board", (route) => route.fulfill({
-          json: { ...board, columns: [{ ...column, groups: {
-            ...column.groups, awaiting_action: { ...column.groups.awaiting_action,
-              cards: [{ ...card, execution_session: { ...card.execution_session,
-                id: "s" + generation, provider_session_id: "connection" + generation } }] },
-          } }] },
-        }));
+        await page.route("**/api/v1/projects/p/board", (route) =>
+          route.fulfill({
+            json: {
+              ...board,
+              columns: [
+                {
+                  ...column,
+                  groups: {
+                    ...column.groups,
+                    awaiting_action: {
+                      ...column.groups.awaiting_action,
+                      cards: [
+                        {
+                          ...card,
+                          execution_session: {
+                            ...card.execution_session,
+                            id: `s${generation}`,
+                            provider_session_id: `connection${generation}`,
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+        );
         await page.route("**/api/v1/jobs/j", async (route) => {
           const captured = generation;
           requests++;
@@ -1179,11 +1251,19 @@ for (const vp of [
             await gate;
             released = true;
           }
-          if (fail && captured === 3) return route.fulfill({ json: { error: "offline" }, status: 503 });
-          return route.fulfill({ json: { ...detail, execution_session: {
-            ...detail.execution_session, id: "s" + captured, provider_session_id: "connection" + captured,
-            session_state_label: "世代" + captured,
-          } } });
+          if (fail && captured === 3)
+            return route.fulfill({ json: { error: "offline" }, status: 503 });
+          return route.fulfill({
+            json: {
+              ...detail,
+              execution_session: {
+                ...detail.execution_session,
+                id: `s${captured}`,
+                provider_session_id: `connection${captured}`,
+                session_state_label: `世代${captured}`,
+              },
+            },
+          });
         });
       });
       const target = page.getByTestId("board-card-j");
@@ -1204,15 +1284,18 @@ for (const vp of [
       release();
       await expect.poll(() => released).toBe(true);
       await expect(target).not.toContainText("世代2");
-      const hidden = (value: boolean) => page.evaluate((flag) => {
-        Object.defineProperty(document, "hidden", { value: flag, configurable: true });
-        document.dispatchEvent(new Event("visibilitychange"));
-      }, value);
+      const hidden = (value: boolean) =>
+        page.evaluate((flag) => {
+          Object.defineProperty(document, "hidden", { value: flag, configurable: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, value);
       await hidden(true);
       const before = requests;
       await page.evaluate(() => new Promise<void>((done) => window.setTimeout(done, 5200)));
-      await testInfo.attach("N2-count", { body: JSON.stringify({ width: vp.width, before, hidden: requests - before }),
-        contentType: "application/json" });
+      await testInfo.attach("N2-count", {
+        body: JSON.stringify({ width: vp.width, before, hidden: requests - before }),
+        contentType: "application/json",
+      });
       expect(requests).toBe(before);
       fail = false;
       await hidden(false);
@@ -1221,7 +1304,9 @@ for (const vp of [
       expect(requests).toBe(before + 1);
     });
 
-    test("I2: both open surfaces GET after stop; failed board is manually recoverable", async ({ page }) => {
+    test("I2: both open surfaces GET after stop; failed board is manually recoverable", async ({
+      page,
+    }) => {
       const mock = await mount(page);
       mock.start();
       await refresh(page);
@@ -1231,14 +1316,19 @@ for (const vp of [
       const stop = panel.getByRole("button", { name: "停止", exact: true });
       await expect(stop).toBeVisible();
       const reads = mock.reads();
-      const result = page.waitForResponse((r) => r.url().endsWith("/jobs/active") && r.status() === 200);
+      const result = page.waitForResponse(
+        (r) => r.url().endsWith("/jobs/active") && r.status() === 200,
+      );
       mock.fail(true);
       await stop.click();
       await result;
       await expect.poll(mock.reads).toBeGreaterThan(reads);
       await expect(panel).toContainText("停止を要求しました");
       await panel.getByText("遷移元へ戻る").click();
-      const banner = page.getByTestId("s14-board").getByRole("alert").filter({ hasText: "最新の状態" });
+      const banner = page
+        .getByTestId("s14-board")
+        .getByRole("alert")
+        .filter({ hasText: "最新の状態" });
       await expect(banner).toBeVisible();
       mock.fail(false);
       await banner.getByRole("button", { name: "再取得" }).click();
@@ -1248,7 +1338,9 @@ for (const vp of [
       expect(mock.posts()).toBe(1);
     });
 
-    test("I2: stale approval-only head after a failed GET needs an explicit retry", async ({ page }) => {
+    test("I2: stale approval-only head after a failed GET needs an explicit retry", async ({
+      page,
+    }) => {
       const mock = await mount(page, "approval");
       await page.getByTestId("board-card-j").getByText("会話で承認を確認").click();
       await expect(page.getByTestId("job-status-item-j")).toBeFocused();
@@ -1256,7 +1348,10 @@ for (const vp of [
       await page.getByTestId("job-reject-j").click();
       await expect(page.getByTestId("board-total")).toHaveCount(0);
       await page.getByTestId("project-tab-board").click();
-      const alert = page.getByTestId("s14-board").getByRole("alert").filter({ hasText: "最新の状態" });
+      const alert = page
+        .getByTestId("s14-board")
+        .getByRole("alert")
+        .filter({ hasText: "最新の状態" });
       await expect(alert).toBeVisible();
       await expect(page.getByTestId("board-card-j")).toBeVisible();
       mock.fail(false);
@@ -1300,18 +1395,35 @@ for (const vp of [
     test("I3: empty thread confirms zero at the sync boundary", async ({ page }) => {
       let zero = 0;
       await mount(page, "tail", async () => {
-        await page.route("**/api/v1/conversations/thread", (route) => route.fulfill({
-          json: { ...conversation, id: "thread", parent_conversation_id: "c",
-            root_message_id: "m", title: "子会議", scope_type: "thread", last_server_seq: 0,
-            last_turn_seq: 0 },
-        }));
+        await page.route("**/api/v1/conversations/thread", (route) =>
+          route.fulfill({
+            json: {
+              ...conversation,
+              id: "thread",
+              parent_conversation_id: "c",
+              root_message_id: "m",
+              title: "子会議",
+              scope_type: "thread",
+              last_server_seq: 0,
+              last_turn_seq: 0,
+            },
+          }),
+        );
         await page.route("**/api/v1/conversations/thread/sync**", (route) => {
           zero++;
-          return route.fulfill({ json: {
-            conversation_id: "thread", boundary_seq: 0, applied_last_seq: 0, has_more: false,
-            reset_required: false, messages: [], job_snapshot: [], thread_reply_counts: [],
-            summary: { needs_attention: false, auto_progressing: false },
-          } });
+          return route.fulfill({
+            json: {
+              conversation_id: "thread",
+              boundary_seq: 0,
+              applied_last_seq: 0,
+              has_more: false,
+              reset_required: false,
+              messages: [],
+              job_snapshot: [],
+              thread_reply_counts: [],
+              summary: { needs_attention: false, auto_progressing: false },
+            },
+          });
         });
       });
       const before = page.url();
@@ -1324,19 +1436,42 @@ for (const vp of [
     });
 
     for (const source of ["conversation", "notice"]) {
-      test(`I7: ${source} starts without board name, recovers, then follows rename`, async ({ page }) => {
+      test(`I7: ${source} starts without board name, recovers, then follows rename`, async ({
+        page,
+      }) => {
         let read = 0;
-        await mount(page, source === "notice" ? "records" : "normal", async () => {
-          await page.route("**/api/v1/projects/p/board", (route) =>
-            route.fulfill({ json: { ...board, columns: [], action_required_total: 0 } }));
-          await page.route("**/api/v1/projects/p/board/cards**", (route) => {
-            read++;
-            if (read === 1) return route.fulfill({ status: 503, json: { error: "offline" } });
-            return route.fulfill({ json: { ...empty, member_id: "alice", group: "completed",
-              cards: [{ ...card, group: "completed", status: "completed", title: read === 2 ? "取得名" : "改名後" }] } });
-          });
-        }, "conversation");
-        const row = page.getByTestId(source === "notice" ? "message-row-system-record-39" : "job-status-item-j");
+        await mount(
+          page,
+          source === "notice" ? "records" : "normal",
+          async () => {
+            await page.route("**/api/v1/projects/p/board", (route) =>
+              route.fulfill({ json: { ...board, columns: [], action_required_total: 0 } }),
+            );
+            await page.route("**/api/v1/projects/p/board/cards**", (route) => {
+              read++;
+              if (read === 1) return route.fulfill({ status: 503, json: { error: "offline" } });
+              return route.fulfill({
+                json: {
+                  ...empty,
+                  member_id: "alice",
+                  group: "completed",
+                  cards: [
+                    {
+                      ...card,
+                      group: "completed",
+                      status: "completed",
+                      title: read === 2 ? "取得名" : "改名後",
+                    },
+                  ],
+                },
+              });
+            });
+          },
+          "conversation",
+        );
+        const row = page.getByTestId(
+          source === "notice" ? "message-row-system-record-39" : "job-status-item-j",
+        );
         await row.getByRole("button", { name: "ジョブ詳細" }).click();
         const panel = page.getByTestId("s13-job-j");
         await expect(panel.getByRole("heading", { name: "ジョブ j", exact: true })).toBeVisible();
@@ -1351,7 +1486,8 @@ for (const vp of [
     if (vp.width >= 768) {
       test("I8: minimized detail and a second window reuse the same owner", async ({ page }) => {
         await mount(page, "chain");
-        const open = (id: string) => page.getByTestId("board-card-" + id).getByText("ジョブ詳細", { exact: true });
+        const open = (id: string) =>
+          page.getByTestId(`board-card-${id}`).getByText("ジョブ詳細", { exact: true });
         await open("j").click();
         const a = page.getByTestId("s13-job-j");
         await page.getByTestId("window-switch-floating-job:j").click();
@@ -1381,15 +1517,30 @@ for (const vp of [
       test(`I9: no card session or copy (${shape})`, async ({ page }) => {
         const missing = shape === "outer-null" ? null : { has_session: false, id: null };
         await mount(page, "normal", async () => {
-          await page.route("**/api/v1/projects/p/board", (route) => route.fulfill({
-            json: { ...board, columns: [{ ...column, groups: {
-              ...column.groups, awaiting_action: { ...column.groups.awaiting_action,
-                cards: [{ ...card, execution_session: missing }] },
-            } }] },
-          }));
-          await page.route("**/api/v1/jobs/j", (route) => route.fulfill({
-            json: { ...detail, execution_session: missing },
-          }));
+          await page.route("**/api/v1/projects/p/board", (route) =>
+            route.fulfill({
+              json: {
+                ...board,
+                columns: [
+                  {
+                    ...column,
+                    groups: {
+                      ...column.groups,
+                      awaiting_action: {
+                        ...column.groups.awaiting_action,
+                        cards: [{ ...card, execution_session: missing }],
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+          );
+          await page.route("**/api/v1/jobs/j", (route) =>
+            route.fulfill({
+              json: { ...detail, execution_session: missing },
+            }),
+          );
         });
         const row = page.getByTestId("board-card-j");
         await expect(row).not.toContainText("AI 実行セッション");
@@ -1408,8 +1559,10 @@ for (const vp of [
       const snapshots: string[] = [];
       let count = 0;
       await page.route("**/api/v1/projects/p/board", (route) =>
-        count < 0 ? route.fulfill({ status: 503, json: {} }) :
-          route.fulfill({ json: { ...board, action_required_total: count } }));
+        count < 0
+          ? route.fulfill({ status: 503, json: {} })
+          : route.fulfill({ json: { ...board, action_required_total: count } }),
+      );
       await expect(tab).toHaveRole("tab");
       for (count of [0, 7, 3, -1, 2]) {
         await refresh(page);
@@ -1421,7 +1574,10 @@ for (const vp of [
         }
         snapshots.push(await tab.ariaSnapshot());
       }
-      await testInfo.attach("S14-AX", { body: snapshots.join("\n---\n"), contentType: "text/plain" });
+      await testInfo.attach("S14-AX", {
+        body: snapshots.join("\n---\n"),
+        contentType: "text/plain",
+      });
     });
 
     test("A5 focuses the exact job and announces a concurrent completion", async ({ page }) => {

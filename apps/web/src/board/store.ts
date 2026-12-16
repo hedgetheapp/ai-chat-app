@@ -282,12 +282,7 @@ export function createOperations() {
     recheck(project, id);
   }
 
-  async function cancel(
-    project: string | null,
-    id: string,
-    status: string,
-    item?: Card | Job,
-  ) {
+  async function cancel(project: string | null, id: string, status: string, item?: Card | Job) {
     if (!permits(id, status, item)) return;
     beginCancel(id, status);
     let receipt: Parameters<typeof finishCancel>[3];
@@ -299,11 +294,14 @@ export function createOperations() {
     finishCancel(project, id, status, receipt);
   }
 
-  function confirmConversation(snapshot: {
-    job_id: string;
-    status: string;
-    cancel_requested: boolean;
-  }, version: number) {
+  function confirmConversation(
+    snapshot: {
+      job_id: string;
+      status: string;
+      cancel_requested: boolean;
+    },
+    version: number,
+  ) {
     versions.set(snapshot, version);
     const uncertain = operations.get(snapshot.job_id)?.state === "unknown";
     if (!uncertain || snapshot.cancel_requested || !isMoving(snapshot.status)) {
@@ -313,8 +311,18 @@ export function createOperations() {
   }
 
   return {
-    recordRead, observeResults, recheck, operationFor, subscribeOperation, verifyOperation,
-    reconcile, permits, beginCancel, finishCancel, cancel, confirmConversation,
+    recordRead,
+    observeResults,
+    recheck,
+    operationFor,
+    subscribeOperation,
+    verifyOperation,
+    reconcile,
+    permits,
+    beginCancel,
+    finishCancel,
+    cancel,
+    confirmConversation,
   };
 }
 
@@ -331,8 +339,19 @@ export function operationsFor(engine: object) {
 
 // Isolated store consumers without an application provider (pure unit tests).
 export const standalone = createOperations();
-export const { recordRead, observeResults, recheck, operationFor, subscribeOperation,
-  verifyOperation, reconcile, permits, beginCancel, finishCancel, cancel } = standalone;
+export const {
+  recordRead,
+  observeResults,
+  recheck,
+  operationFor,
+  subscribeOperation,
+  verifyOperation,
+  reconcile,
+  permits,
+  beginCancel,
+  finishCancel,
+  cancel,
+} = standalone;
 
 const titles = new Map<string, { version: number; title: string }>();
 const titleObservers = new Set<Listener>();
@@ -434,10 +453,24 @@ type Chain = {
 function basis(col: Column, group: Group) {
   const part = col.groups[group];
   return JSON.stringify([
-    col.member_id, group, part.next_cursor, part.total_count, part.omitted_count,
-    group === "completed" ? [col.groups.completed.window_days, col.groups.completed.older_count] : null,
-    part.cards.map((c) => [c.card_key, c.card_type, c.status, c.created_at, c.started_at,
-      group === "completed" || group === "failed" || group === "awaiting_action" ? c.updated_at : null]),
+    col.member_id,
+    group,
+    part.next_cursor,
+    part.total_count,
+    part.omitted_count,
+    group === "completed"
+      ? [col.groups.completed.window_days, col.groups.completed.older_count]
+      : null,
+    part.cards.map((c) => [
+      c.card_key,
+      c.card_type,
+      c.status,
+      c.created_at,
+      c.started_at,
+      group === "completed" || group === "failed" || group === "awaiting_action"
+        ? c.updated_at
+        : null,
+    ]),
   ]);
 }
 
@@ -634,8 +667,14 @@ export class BoardStore {
         return;
       }
     }
-    if (signal.aborted || this.head !== data || directory !== this.state.conversations ||
-      this.state.freshness.conversations !== source || document.hidden) return;
+    if (
+      signal.aborted ||
+      this.head !== data ||
+      directory !== this.state.conversations ||
+      this.state.freshness.conversations !== source ||
+      document.hidden
+    )
+      return;
     for (const jobs of work.values()) {
       for (const card of jobs) this.blocked.add(card.card_key);
     }
@@ -749,7 +788,10 @@ export class BoardStore {
       }
     }
     for (const key of new Set([
-      ...this.depths.keys(), ...this.wanted.keys(), ...this.inflight.keys(), ...this.manual,
+      ...this.depths.keys(),
+      ...this.wanted.keys(),
+      ...this.inflight.keys(),
+      ...this.manual,
     ])) {
       if (!active.has(key)) forget(key);
     }
@@ -806,7 +848,12 @@ export class BoardStore {
   ) {
     const member = col.member_id;
     const key = pageKey(member, group);
-    const chain: Chain = { owner: new AbortController(), base: basis(col, group), target, restarts };
+    const chain: Chain = {
+      owner: new AbortController(),
+      base: basis(col, group),
+      target,
+      restarts,
+    };
     this.inflight.set(key, chain);
     // Timeout also settles the operation when a transport ignores abort.
     let finish: () => void = () => undefined;
@@ -887,7 +934,10 @@ export class BoardStore {
       if (chain.base !== basis(current, group)) throw new PageConflict();
       const prefix = current.groups[group].cards;
       const extra = column.groups[group].cards.slice(prefix.length);
-      if (group === "completed" && extra.some((row) => Date.parse(row.updated_at) < cutoff(head, member)))
+      if (
+        group === "completed" &&
+        extra.some((row) => Date.parse(row.updated_at) < cutoff(head, member))
+      )
         throw new PageConflict();
       const ids = new Set(
         cardsOf(latest)
@@ -899,19 +949,24 @@ export class BoardStore {
       for (const arrival of arrivals) {
         rememberServer(this.position.seen, arrival.cards);
         rememberTitles(this.project, arrival.cards, arrival.version);
-        for (const card of arrival.cards) this.operations.recordRead(card, arrival.version, arrival.received);
+        for (const card of arrival.cards)
+          this.operations.recordRead(card, arrival.version, arrival.received);
       }
       this.depths.set(key, count);
       this.wanted.delete(key);
       const pages = new Map(this.state.pages);
       pages.delete(key);
-      const updated = this.place(latest, {
-        ...column,
-        groups: {
-          ...column.groups,
-          [group]: { ...column.groups[group], cards: [...prefix, ...extra] },
+      const updated = this.place(
+        latest,
+        {
+          ...column,
+          groups: {
+            ...column.groups,
+            [group]: { ...column.groups[group], cards: [...prefix, ...extra] },
+          },
         },
-      }, group);
+        group,
+      );
       this.inflight.delete(key);
       this.update({ data: updated, pages });
     } catch (error) {

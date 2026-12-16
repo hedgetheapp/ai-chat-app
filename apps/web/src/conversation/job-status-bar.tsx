@@ -89,8 +89,15 @@ export function JobStatusBar({
   const openJob = useOpenJobDetail();
   const project = useContext(BoardProject);
   const engine = useOutboxEngine();
-  const { beginCancel, finishCancel, permits, subscribeOperation, verifyOperation,
-    recheck, confirmConversation } = operationsFor(engine);
+  const {
+    beginCancel,
+    finishCancel,
+    permits,
+    subscribeOperation,
+    verifyOperation,
+    recheck,
+    confirmConversation,
+  } = operationsFor(engine);
   const guarded = (job: SyncJobSnapshot) =>
     hasSyncError || !hasCaughtUpToBoundary || !permits(job.job_id, job.status, job);
   useSyncExternalStore(
@@ -115,15 +122,19 @@ export function JobStatusBar({
     const owned = !channel.snapshot().isSyncing;
     const ok = await onSyncNow({ targetTurn: previous.turn_seq });
     if (ok && owned) {
-      setProof((prior) => !prior || prior.version < version ? { previous, version } : prior);
+      setProof((prior) => (!prior || prior.version < version ? { previous, version } : prior));
     }
     return ok;
   };
   useEffect(() => {
     if (!proof || hasSyncError || !hasCaughtUpToBoundary || isSyncing) return;
     const { previous, version } = proof;
-    const current = jobs.find((item) => item.job_id === previous.job_id &&
-      item.turn_seq === previous.turn_seq && item.message_id === previous.message_id);
+    const current = jobs.find(
+      (item) =>
+        item.job_id === previous.job_id &&
+        item.turn_seq === previous.turn_seq &&
+        item.message_id === previous.message_id,
+    );
     if (current && current !== previous) confirmConversation(current, version);
     setProof(undefined);
   }, [proof, jobs, hasSyncError, hasCaughtUpToBoundary, isSyncing, confirmConversation]);

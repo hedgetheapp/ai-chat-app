@@ -31,10 +31,10 @@ import {
 import {
   type BoardState,
   type BoardStore,
-  type Operations,
   badge,
   cardTime,
   mergeWaiting,
+  type Operations,
   omitted,
   pending,
   selectedIndex,
@@ -152,11 +152,14 @@ function pump() {
         const result = { key, detail, at: Date.now(), refreshing: false };
         entry.result = result;
         for (const sink of entry.sinks) sink(result);
-        entry.timer = setTimeout(() => {
-          if (summaries.get(key) !== entry) return;
-          waiting.add(key);
-          pump();
-        }, detail ? 30_000 : 5_000);
+        entry.timer = setTimeout(
+          () => {
+            if (summaries.get(key) !== entry) return;
+            waiting.add(key);
+            pump();
+          },
+          detail ? 30_000 : 5_000,
+        );
       })
       .finally(() => {
         clearTimeout(limit);
@@ -189,8 +192,14 @@ function observeSummary(key: string, read: SummaryEntry["read"], sink: SummarySi
 }
 
 function SessionSummary({
-  card, project, active,
-}: { card: Card; project: string; active: boolean }) {
+  card,
+  project,
+  active,
+}: {
+  card: Card;
+  project: string;
+  active: boolean;
+}) {
   const ref = useRef<HTMLDivElement | null>(null);
   const [shown, setShown] = useState(false);
   const [loaded, setLoaded] = useState<Summary>();
@@ -207,11 +216,13 @@ function SessionSummary({
     }
     let intersects = typeof IntersectionObserver === "undefined";
     const update = () => setShown(!document.hidden && intersects);
-    const observer = typeof IntersectionObserver === "undefined" ? null :
-      new IntersectionObserver(([entry]) => {
-        intersects = !!entry?.isIntersecting;
-        update();
-      });
+    const observer =
+      typeof IntersectionObserver === "undefined"
+        ? null
+        : new IntersectionObserver(([entry]) => {
+            intersects = !!entry?.isIntersecting;
+            update();
+          });
     document.addEventListener("visibilitychange", update);
     observer?.observe(node);
     update();
@@ -223,15 +234,19 @@ function SessionSummary({
   useEffect(() => {
     setLoaded(undefined);
     if (!shown || !active || !internal || document.hidden) return;
-    return observeSummary(key, async (signal) => {
-      const detail = await fetchJobDetail(job, signal);
-      const match =
-        detail.job.id === job &&
-        detail.job.project_id === project &&
-        detail.execution_session?.id === internal &&
-        detail.execution_session?.provider_session_id === provider;
-      return match ? detail : null;
-    }, setLoaded);
+    return observeSummary(
+      key,
+      async (signal) => {
+        const detail = await fetchJobDetail(job, signal);
+        const match =
+          detail.job.id === job &&
+          detail.job.project_id === project &&
+          detail.execution_session?.id === internal &&
+          detail.execution_session?.provider_session_id === provider;
+        return match ? detail : null;
+      },
+      setLoaded,
+    );
   }, [active, key, project, job, internal, provider, shown]);
   const value = loaded?.key === key ? loaded : undefined;
   const detail = value?.detail;
@@ -246,7 +261,10 @@ function SessionSummary({
         <p>セッション状態を取得できませんでした</p>
       )}
       {value && detail && (
-        <p>詳細取得：{new Date(value.at).toLocaleTimeString()}{value.refreshing && "（再確認中）"}</p>
+        <p>
+          詳細取得：{new Date(value.at).toLocaleTimeString()}
+          {value.refreshing && "（再確認中）"}
+        </p>
       )}
       {session?.session_state_reason && <p>{session.session_state_reason}</p>}
       {detail && (
@@ -261,8 +279,18 @@ function SessionSummary({
   );
 }
 
-function BoardCard({ card, state, project, active, operations }: {
-  card: Card; state: BoardState; project: string; active: boolean; operations: Operations;
+function BoardCard({
+  card,
+  state,
+  project,
+  active,
+  operations,
+}: {
+  card: Card;
+  state: BoardState;
+  project: string;
+  active: boolean;
+  operations: Operations;
 }) {
   const open = useOpenJobDetail();
   const go = useGoToConversation();
@@ -571,10 +599,22 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
         locals.get(col.member_id)?.length || groups.some((key) => col.groups[key].cards.length),
     );
   const render = (card: Card, active = shown) => (
-    <BoardCard key={card.card_key} operations={store.operations} card={card} state={state} project={store.project} active={active} />
+    <BoardCard
+      key={card.card_key}
+      operations={store.operations}
+      card={card}
+      state={state}
+      project={store.project}
+      active={active}
+    />
   );
   const topHistory = (
-    <Button data-testid="history-top" size="sm" variant="outline" onClick={() => setHistory(columns[0]?.member_id ?? "")}>
+    <Button
+      data-testid="history-top"
+      size="sm"
+      variant="outline"
+      onClick={() => setHistory(columns[0]?.member_id ?? "")}
+    >
       完了履歴を開く
     </Button>
   );
@@ -629,7 +669,11 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
         {empty && (
           <div data-testid="board-empty" className="space-y-2 px-4">
             <p>このプロジェクトに表示できるカードはありません</p>
-            <Button size="sm" variant="outline" onClick={() => setHistory(columns[0]?.member_id ?? "")}>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setHistory(columns[0]?.member_id ?? "")}
+            >
               完了履歴を開く
             </Button>
           </div>

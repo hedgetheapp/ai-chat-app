@@ -110,7 +110,11 @@ export function navigationFailure(
 export function useGoToConversation() {
   const navigate = useNavigate();
   const router = useRouter();
-  return navigationTo(navigate, (href) => router.history.push(href), () => router.history.location.href);
+  return navigationTo(
+    navigate,
+    (href) => router.history.push(href),
+    () => router.history.location.href,
+  );
 }
 
 export function navigationTo(
@@ -124,16 +128,18 @@ export function navigationTo(
     const path = from.split(/[?#]/)[0];
     const source = Array.from(active.keys()).find((id) => canonical(id) === path);
     const tab = source ? session.getWorkspaceState(source).activeTab : undefined;
-    const back = returns.get(target) ?? (() => {
-      // Never navigate back over a later, unrelated route.
-      const here = location();
-      if (here !== canonical(target.projectId) && here !== from) return;
-      if (source && tab) {
-        if (tab === "board" || tab === "conversation") session.recordPaneInteraction(source, tab);
-        session.setActiveTab(source, tab);
-      }
-      if (here !== from) restore?.(from);
-    });
+    const back =
+      returns.get(target) ??
+      (() => {
+        // Never navigate back over a later, unrelated route.
+        const here = location();
+        if (here !== canonical(target.projectId) && here !== from) return;
+        if (source && tab) {
+          if (tab === "board" || tab === "conversation") session.recordPaneInteraction(source, tab);
+          session.setActiveTab(source, tab);
+        }
+        if (here !== from) restore?.(from);
+      });
     returns.set(target, back);
     pending = null;
     for (const host of active.values()) host.cancel();
@@ -147,8 +153,11 @@ export function navigationTo(
       if (pending !== target) return;
       pending = null;
       if (location() === from || location() === canonical(target.projectId)) {
-        navigationFailure(target, go, back, () =>
-          location() === from || location() === canonical(target.projectId),
+        navigationFailure(
+          target,
+          go,
+          back,
+          () => location() === from || location() === canonical(target.projectId),
         );
       }
     };
@@ -315,8 +324,13 @@ export function watchDestination(
       return;
     }
     if (!focus) {
-      if (!tail && refocusing && document.activeElement !== document.body &&
-          document.activeElement !== item) return fail();
+      if (
+        !tail &&
+        refocusing &&
+        document.activeElement !== document.body &&
+        document.activeElement !== item
+      )
+        return fail();
       if (tail && view && view !== pane.querySelector("[data-sync-viewport]")) {
         view.scrollTop = view.scrollHeight;
       }
@@ -340,8 +354,11 @@ export function watchDestination(
     ) {
       // A row can be replaced/repositioned while the transcript settles. Never steal
       // focus from a user who has already chosen another control.
-      if (retries++ >= 2 || (!tail && document.activeElement !== document.body &&
-          document.activeElement !== item)) return fail();
+      if (
+        retries++ >= 2 ||
+        (!tail && document.activeElement !== document.body && document.activeElement !== item)
+      )
+        return fail();
       stable = 0;
       refocusing = true;
       focus = null;
@@ -459,9 +476,16 @@ export function useBoardLanding(
           }
           // A visible parent can be stale even if thread metadata was just fetched.
           // For an unloaded old turn the existing transcript lookup remains authoritative.
-          const parents = pane.current?.querySelectorAll<HTMLElement>('[data-row-kind="confirmed"]');
-          const root = parents && Array.from(parents).find((node) =>
-            node.dataset.conversation === owner.id && node.dataset.messageId === thread?.root_message_id);
+          const parents = pane.current?.querySelectorAll<HTMLElement>(
+            '[data-row-kind="confirmed"]',
+          );
+          const root =
+            parents &&
+            Array.from(parents).find(
+              (node) =>
+                node.dataset.conversation === owner.id &&
+                node.dataset.messageId === thread?.root_message_id,
+            );
           if (root) {
             const ok = await syncRow(root);
             if (signal.aborted) return;
@@ -475,10 +499,18 @@ export function useBoardLanding(
         // Re-opening S13 from a loaded notice must not start a second competing
         // transcript lookup/scroll. Still do the per-turn sync and all identity checks.
         const mounted = pane.current?.querySelectorAll<HTMLElement>('[data-row-kind="confirmed"]');
-        if (!thread && target.row && target.messageId && mounted &&
-          Array.from(mounted).some((row) =>
-            row.dataset.conversation === target.conversationId &&
-            row.dataset.messageId === target.messageId && row.getClientRects().length)) {
+        if (
+          !thread &&
+          target.row &&
+          target.messageId &&
+          mounted &&
+          Array.from(mounted).some(
+            (row) =>
+              row.dataset.conversation === target.conversationId &&
+              row.dataset.messageId === target.messageId &&
+              row.getClientRects().length,
+          )
+        ) {
           watch(target, controller);
           return;
         }

@@ -38,8 +38,12 @@ export function Section({ title, children }: { title: string; children: ReactNod
   );
 }
 
-export function Status({ item, operations = standalone }: {
-  item: Card | Job; operations?: Operations;
+export function Status({
+  item,
+  operations = standalone,
+}: {
+  item: Card | Job;
+  operations?: Operations;
 }) {
   const { operationFor, subscribeOperation } = operations;
   const id = "card_key" in item ? item.card_key : item.id;
@@ -118,8 +122,14 @@ export function actionLabel(status: string, origin: string | null) {
   return "会話を開く";
 }
 
-export function CancelControl({ project, item, operations = standalone }: {
-  project: string | null; item: Job | Card; operations?: Operations;
+export function CancelControl({
+  project,
+  item,
+  operations = standalone,
+}: {
+  project: string | null;
+  item: Job | Card;
+  operations?: Operations;
 }) {
   const { cancel, operationFor, permits, subscribeOperation, verifyOperation } = operations;
   const id = "card_key" in item ? item.card_key : item.id;

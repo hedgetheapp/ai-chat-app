@@ -155,7 +155,11 @@ function HistoryPages({
 
   const older = cards.filter((card) => Date.parse(card.updated_at) < boundary);
   return (
-    <div className="space-y-2" data-history-reads={accepted.join(",")} data-history-count={cards.length}>
+    <div
+      className="space-y-2"
+      data-history-reads={accepted.join(",")}
+      data-history-count={cards.length}
+    >
       {older.map(render)}
       {busy && <p role="status">完了履歴を取得中</p>}
       {failed && <p role="alert">続きを取得できませんでした</p>}

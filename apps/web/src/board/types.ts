@@ -102,13 +102,11 @@ const card = shape({
   linked_tasks: list(task),
   linked_conversation_id: text,
   related_notes: list(note),
-  execution_session: nullable(
-    (raw) => {
-      const value = record(raw);
-      if (!flag(value.has_session) && value.id == null) return null;
-      return shape({ id, has_session: flag, provider_session_id: text, continuity_state: text })(raw);
-    },
-  ),
+  execution_session: nullable((raw) => {
+    const value = record(raw);
+    if (!flag(value.has_session) && value.id == null) return null;
+    return shape({ id, has_session: flag, provider_session_id: text, continuity_state: text })(raw);
+  }),
 });
 export type Card = ReturnType<typeof card>;
 export type Baton = Card["baton"];

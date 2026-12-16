@@ -10,8 +10,8 @@ import {
   useSyncExternalStore,
 } from "react";
 import { BoardStore, BoardView, badge, useBoardLanding } from "../board";
-import { operationsFor } from "../board/store";
 import { BoardProject } from "../board/pane";
+import { operationsFor } from "../board/store";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useProjects } from "../frame";

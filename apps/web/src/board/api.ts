@@ -78,12 +78,21 @@ export async function fetchJobDetail(jobId: string, signal: AbortSignal) {
 export async function confirmEmptyTail(id: string, signal: AbortSignal) {
   const path = `conversations/${encodeURIComponent(id)}/sync?after_seq=0`;
   const raw = await get(path, signal, (value) => value);
-  return !!raw && typeof raw === "object" &&
-    "conversation_id" in raw && raw.conversation_id === id &&
-    "boundary_seq" in raw && raw.boundary_seq === 0 &&
-    "has_more" in raw && raw.has_more === false &&
-    "reset_required" in raw && raw.reset_required === false &&
-    "messages" in raw && Array.isArray(raw.messages) && raw.messages.length === 0;
+  return (
+    !!raw &&
+    typeof raw === "object" &&
+    "conversation_id" in raw &&
+    raw.conversation_id === id &&
+    "boundary_seq" in raw &&
+    raw.boundary_seq === 0 &&
+    "has_more" in raw &&
+    raw.has_more === false &&
+    "reset_required" in raw &&
+    raw.reset_required === false &&
+    "messages" in raw &&
+    Array.isArray(raw.messages) &&
+    raw.messages.length === 0
+  );
 }
 
 // SRC-15 の summary。全部の候補が同じ取得境界で確認できた場合だけ停止の証拠にする。
@@ -121,19 +130,21 @@ export async function blockedQueue(
   )
     return false;
   const rows: unknown[] = data.job_snapshot;
-  return jobs.every((job) =>
-    rows.filter((row) => !!row && typeof row === "object" &&
-      "job_id" in row && row.job_id === job.card_key).length === 1 &&
-    rows.some(
-      (row) =>
-        !!row &&
-        typeof row === "object" &&
-        "job_id" in row &&
-        row.job_id === job.card_key &&
-        "status" in row &&
-        row.status === "queued" &&
-        "updated_at" in row &&
-        row.updated_at === job.updated_at,
-    ),
+  return jobs.every(
+    (job) =>
+      rows.filter(
+        (row) => !!row && typeof row === "object" && "job_id" in row && row.job_id === job.card_key,
+      ).length === 1 &&
+      rows.some(
+        (row) =>
+          !!row &&
+          typeof row === "object" &&
+          "job_id" in row &&
+          row.job_id === job.card_key &&
+          "status" in row &&
+          row.status === "queued" &&
+          "updated_at" in row &&
+          row.updated_at === job.updated_at,
+      ),
   );
 }

@@ -326,7 +326,12 @@ function JobBody({
         {job.target_member_name && <p>担当：{job.target_member_name}</p>}
         <BatonView baton={job.baton} name={sourceName} onOpen={follow} />
         <div className="flex flex-wrap items-center gap-2">
-          <CancelControl operations={operations} key={job.status} project={job.project_id} item={job} />
+          <CancelControl
+            operations={operations}
+            key={job.status}
+            project={job.project_id}
+            item={job}
+          />
           {conv && job.message_id && (
             <Button size="sm" onClick={() => open(job.message_id, true)}>
               {label}
