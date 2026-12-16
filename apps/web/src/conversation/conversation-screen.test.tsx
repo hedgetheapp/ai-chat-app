@@ -381,6 +381,8 @@ describe("Conversation screen & component tests (T-23)", () => {
           sender_member_id: null,
           content_md: "この本文は描画されてはいけない",
           delivery_status: "completed",
+          // 実契約では状態通知メッセージ自体に job_id が入る（worker jobs/shared.ts の通知 INSERT）
+          job_id: "job-sys-1",
           structured_actions_json: JSON.stringify({
             job_id: "job-sys-1",
             status: "failed",
