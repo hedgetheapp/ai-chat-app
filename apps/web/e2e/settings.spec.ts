@@ -576,7 +576,7 @@ function defineSettingsSuite(variant: "pc" | "android") {
     );
     await submitLoginForm(page, "owner@example.com", "secret-pass");
     await expect(page).toHaveURL(/\/tasks$/);
-    await expect(page.getByTestId("placeholder-s15")).toBeVisible();
+    await expect(page.getByRole("region", { name: "日付別タスク" })).toBeVisible();
 
     // 外部 URL（プロトコル相対）は無効化され、復帰案内帯も出ず外部へ遷移しない
     await page.goto("/login?redirect=//evil.example");

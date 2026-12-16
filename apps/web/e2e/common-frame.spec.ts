@@ -334,7 +334,7 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     // タスク・設定・送信箱への遷移
     await mainNav.getByRole("link", { name: "タスク" }).click();
     await expect(page).toHaveURL(/\/tasks$/);
-    await expect(page.getByTestId("placeholder-s15")).toBeVisible();
+    await expect(page.getByRole("region", { name: "日付別タスク" })).toBeVisible();
     await expect(mainNav.getByRole("link", { name: "タスク" })).toHaveAttribute(
       "aria-current",
       "page",
@@ -457,7 +457,7 @@ test.describe("T-20 Common Frame (Android viewport)", () => {
     // 下部ナビ切替
     await bottomNav.getByRole("link", { name: "タスク" }).click();
     await expect(page).toHaveURL(/\/tasks$/);
-    await expect(page.getByTestId("placeholder-s15")).toBeVisible();
+    await expect(page.getByRole("region", { name: "日付別タスク" })).toBeVisible();
 
     // 下部ナビ「プロジェクト」から S12 選択シートを開く
     await bottomNav.getByRole("button", { name: "プロジェクト" }).click();
