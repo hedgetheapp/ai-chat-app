@@ -1129,8 +1129,10 @@ it("R3 C / I1: app isolation does not clear unknown on reopening or re-POST", as
   expect(same).toBe(scope);
   expect(operationsFor({}).operationFor(id)).toBeUndefined();
   const current = { ...job };
-  const view = html(<CancelControl project="p" item={current} operations={same} />);
-  expect(view).toContain("応答が不明");
+  // CancelControl は getServerSnapshot を持たないため静的描画では操作状態を観測できない。
+  // 再表示時の遮断はガードの実体である permits と操作状態で確認する。
+  expect(same.operationFor(id)?.state).toBe("unknown");
+  expect(same.permits(id, job.status, current)).toBe(false);
   await same.cancel("p", id, job.status, current);
   expect(post).toHaveBeenCalledTimes(1);
 });
