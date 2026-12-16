@@ -64,7 +64,7 @@ export function BoardHistory({
       </div>
       {member ? (
         <HistoryPages
-          key={member}
+          key={JSON.stringify([board.project.id, member])}
           member={member}
           project={board.project.id}
           boundary={cutoff(board, member)}
@@ -92,6 +92,7 @@ function HistoryPages({
   remember: Set<string>;
 }) {
   const [cards, setCards] = useState<Card[]>([]);
+  const [accepted, setAccepted] = useState<number[]>([]);
   const [busy, setBusy] = useState(true);
   const [failed, setFailed] = useState(false);
   const [more, setMore] = useState(true);
@@ -123,6 +124,7 @@ function HistoryPages({
         cursor.current = page.next_cursor;
         rememberServer(remember, page.cards);
         rememberTitles(project, page.cards, version);
+        setAccepted((prev) => [...prev, version]);
         setCards((prev) => distinct([...prev, ...page.cards]));
         setMore(page.has_more);
         if (!page.has_more || page.cards.some((c) => Date.parse(c.updated_at) < edge.current))
@@ -139,8 +141,13 @@ function HistoryPages({
   }, [member, project, remember]);
 
   useEffect(() => {
-    void next();
+    // Do not issue a request for a mount discarded in the same commit.
+    let live = true;
+    queueMicrotask(() => {
+      if (live) void next();
+    });
     return () => {
+      live = false;
       request.current?.abort();
       request.current = null;
     };
@@ -148,7 +155,7 @@ function HistoryPages({
 
   const older = cards.filter((card) => Date.parse(card.updated_at) < boundary);
   return (
-    <div className="space-y-2">
+    <div className="space-y-2" data-history-reads={accepted.join(",")} data-history-count={cards.length}>
       {older.map(render)}
       {busy && <p role="status">完了履歴を取得中</p>}
       {failed && <p role="alert">続きを取得できませんでした</p>}

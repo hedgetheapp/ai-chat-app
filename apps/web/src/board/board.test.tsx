@@ -1,7 +1,9 @@
+import * as shared from "@ai-chat-app/shared";
 import { renderToStaticMarkup as html } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ConversationDetail } from "../conversation/types";
 import type { OutboxEntry } from "../lib/outbox/types";
+import { blockedQueue, confirmEmptyTail } from "./api";
 import { BoardView, ColumnHead, Commander, localStatusLabel } from "./board-view";
 import { Consumption, representative } from "./job-detail";
 import { buildLanding, navigationTo, watchDestination } from "./landing";
@@ -20,6 +22,9 @@ import {
   mergeWaiting,
   omitted,
   operationFor,
+  operationsFor,
+  findTitle,
+  titleFor,
   pending,
   permits,
   reconcile,
@@ -30,9 +35,14 @@ import {
 } from "./store";
 import { parseBoard, parseDetail, parsePage } from "./types";
 
-vi.mock("../frame/outbox-context", () => ({ useOutboxSnapshot: () => ({ entries: [] }) }));
+let localEntries: OutboxEntry[] = [];
+vi.mock("../frame/outbox-context", () => ({ useOutboxSnapshot: () => ({ entries: localEntries }) }));
 vi.mock("../windows", () => ({ useWindows: () => ({}) }));
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn(), Link: () => null }));
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => vi.fn(),
+  useRouter: () => ({ history: { location: { href: "/" } } }),
+  Link: () => null,
+}));
 
 const now = "2026-12-16T00:00:00.000Z";
 const project = { id: "p", name: "制作", status: "active", sort_order: 1 };
@@ -181,6 +191,8 @@ const detail = {
 };
 
 afterEach(() => {
+  localEntries = [];
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -264,6 +276,28 @@ it("merges only eligible entries without changing counts; recognition survives r
   rememberServer(seen, col.groups.awaiting_action.cards);
   rememberServer(seen, []);
   expect(visible()).toEqual([]);
+  const store = new BoardStore("p");
+  const initial = store.snapshot();
+  const data = parseBoard(board);
+  store.snapshot = () => ({ ...initial, data, conversations });
+  const draw = () => html(<BoardView store={store} visible />);
+  const local = { ...entry, message_id: "pending-other" };
+  localEntries = [local];
+  expect(draw()).toContain("local-card-pending-other");
+  expect(draw()).toContain("表示 0 件・省略 0 件");
+  conversations.clear();
+  expect(draw()).not.toContain("local-card-pending-other");
+  conversations.set("c", conversation as ConversationDetail);
+  for (const state of ["acked", "failed_permanent"] as const) {
+    localEntries = [{ ...local, state }];
+    expect(draw()).not.toContain("local-card-pending-other");
+  }
+  localEntries = [local];
+  const server = col.groups.awaiting_action.cards[0];
+  if (!server) throw new Error("fixture");
+  rememberServer(store.position.seen, [{ ...server, message_id: local.message_id }]);
+  expect(draw()).not.toContain("local-card-pending-other");
+  expect(badge(store.snapshot())).toBe(7);
 });
 
 it("polls unblocked work only in foreground and freezes held time", () => {
@@ -435,8 +469,12 @@ it("shows three kinds of empty state, initial and retained errors", () => {
   expect(render({ ...base, data: { ...data, columns: [] } })).toContain(
     "表示できるメンバー列はありません",
   );
+  const unresolved = render({ ...base, data: { ...data, columns: [col] } });
+  expect(unresolved).toContain("会話一覧を取得中");
+  expect(unresolved).not.toContain("表示できるカードはありません");
   const held = render({
     ...base,
+    missingDirectory: false,
     error: true,
     received: Date.parse(now),
     data: { ...data, columns: [col] },
@@ -459,7 +497,12 @@ it("tracks the member rather than the old index; plain opens never claim a statu
 });
 
 it("keeps the shared queued_local wording and never recommends an unknown retry", () => {
-  expect(localStatusLabel()).toBe("送信待ち（送信箱）");
+  const read = shared.getJobStatusMeta;
+  expect(localStatusLabel()).toBe(read("queued_local").displayLabel);
+  vi.spyOn(shared, "getJobStatusMeta").mockImplementation((status) =>
+    status === "queued_local" ? { ...read(status), displayLabel: "変更後の共有表記" } : read(status),
+  );
+  expect(localStatusLabel()).toBe("変更後の共有表記");
   const job = {
     ...parseDetail(detail).job,
     status: "failed",
@@ -892,3 +935,362 @@ it("waits for sync and actual focus, updates and clears a same-row notice", asyn
     pane.remove();
   }
 });
+
+function progressHead(n: number) {
+  const run = {
+    ...card, group: "working", status: "running", ended_at: null, elapsed_sec: 18,
+    execution_session: null, card_key: "head",
+  };
+  const working = {
+    cards: [run], next_cursor: "first", total_count: 3, omitted_count: 2, has_more: true,
+  };
+  return {
+    ...board,
+    action_required_total: n,
+    columns: [
+      { ...column, groups: { ...column.groups, working } },
+      { ...column, member_id: "other", name: String(n), groups: {
+        ...column.groups, completed: { ...empty, window_days: 7, older_count: 0 },
+        awaiting_action: empty,
+      } },
+    ],
+  };
+}
+
+function progressPage(cursor: string) {
+  const first = cursor === "first";
+  return {
+    member_id: "alice", group: "working",
+    cards: [{ ...card, card_key: first ? "p1" : "p2", status: "running", group: "working",
+      execution_session: null, ended_at: null, elapsed_sec: 12 }],
+    next_cursor: first ? "second" : null, has_more: first,
+  };
+}
+
+it("N1: 6s first more and 3s x2 reread survive the 5s timer; clocks and peer recover", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("document", Object.assign(new EventTarget(), { hidden: false }));
+  vi.stubGlobal("window", new EventTarget());
+  const paths: string[] = [];
+  let heads = 0;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.endsWith("/board")) return Response.json(progressHead(++heads));
+    if (!path.includes("/cards?")) return Response.json({ conversations: [], members: [], assignments: [] });
+    const cursor = new URL(path, "http://test.invalid").searchParams.get("cursor") ?? "";
+    paths.push(cursor);
+    const delay = paths.length === 1 ? 6000 : paths.length === 2 ? 0 : 3000;
+    if (delay) await new Promise<void>((done) => setTimeout(done, delay));
+    return Response.json(progressPage(cursor));
+  });
+  const store = new BoardStore("p");
+  const stop = store.start();
+  const rows = () => store.snapshot().data?.columns[0]?.groups.working.cards ?? [];
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    const firstRead = store.more("alice", "working");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(paths).toEqual(["first"]);
+    expect(badge(store.snapshot())).toBe(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    await firstRead;
+    expect(rows()).toHaveLength(2);
+    await store.more("alice", "working");
+    expect(paths).toEqual(["first", "second"]);
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(store.pageState("alice", "working")).toBe("busy");
+    expect(store.snapshot().data?.columns[1]?.name).toBe("4");
+    expect(badge(store.snapshot())).toBe(4);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(store.pageState("alice", "working")).toBeUndefined();
+    expect(rows().map((row) => row.card_key)).toEqual(["head", "p1", "p2"]);
+    expect(paths).toEqual(["first", "second", "first", "second"]);
+    const last = rows().at(-1);
+    if (!last) throw new Error("missing page");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(elapsed(12, cardTime(last, 0), Date.now(), !!store.pageState("alice", "working"))).toBe(13);
+  } finally {
+    stop();
+  }
+});
+
+it("N1: timeout is actionable, latched across polls, and only a manual retry resumes", async () => {
+  vi.useFakeTimers();
+  let attempts = 0;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.endsWith("/board")) return Response.json(progressHead(8));
+    if (++attempts === 1) return new Promise<Response>(() => undefined);
+    return Response.json(progressPage("first"));
+  });
+  const store = new BoardStore("p");
+  await store.refresh();
+  const pending = store.more("alice", "working");
+  await vi.advanceTimersByTimeAsync(30_001);
+  await pending;
+  await store.refresh();
+  expect(attempts).toBe(1);
+  expect(store.pageState("alice", "working")).toBe("retry");
+  expect(html(<BoardView store={store} visible />)).toContain("続きを再取得");
+  await store.more("alice", "working");
+  expect(attempts).toBe(2);
+  expect(store.pageState("alice", "working")).toBeUndefined();
+});
+
+for (const change of ["move", "remove", "project"] as const) {
+  it(`N1 / 315165a: ${change} supersedes an uncooperative old page`, async () => {
+    let release: (value: Response) => void = () => undefined;
+    const signals: (AbortSignal | null | undefined)[] = [];
+    let reads = 0;
+    const moved = parseBoard(progressHead(3));
+    const owner = moved.columns[0];
+    if (!owner) throw new Error("fixture");
+    if (change === "remove") moved.columns.shift();
+    else {
+      owner.groups.working = { ...empty };
+      const row = parsePage(progressPage("first")).cards[0];
+      if (!row) throw new Error("fixture");
+      owner.groups.failed = { ...empty, cards: [{ ...row, group: "failed", status: "failed" }], total_count: 1 };
+    }
+    vi.stubGlobal("fetch", async (path: string, options: RequestInit) => {
+      if (path.endsWith("/board")) return Response.json(++reads === 1 ? progressHead(2) : moved);
+      if (!path.includes("/cards?")) return Response.json({ conversations: [], members: [], assignments: [] });
+      signals.push(options.signal);
+      return new Promise<Response>((resolve) => { release = resolve; });
+    });
+    const store = new BoardStore("p");
+    await store.refresh();
+    const old = store.more("alice", "working");
+    if (change === "project") {
+      const stop = store.start();
+      stop();
+      const next = new BoardStore("p");
+      await next.refresh();
+      expect(next.snapshot().data?.columns[0]?.groups.failed.cards[0]?.card_key).toBe("p1");
+    } else await store.refresh();
+    expect(signals[0]?.aborted).toBe(true);
+    release(Response.json(progressPage("first")));
+    await old;
+    expect(store.snapshot().data?.columns[0]?.groups.working.cards.some((row) => row.card_key === "p1")).not.toBe(true);
+    if (change !== "project") expect(store.pageState("alice", "working")).toBeUndefined();
+  });
+}
+
+it("R3 C / I1: app isolation does not clear unknown on reopening or re-POST", async () => {
+  const engine = {};
+  const scope = operationsFor(engine);
+  const id = "reopen";
+  const job = { ...parseDetail(detail).job, id, status: "running" };
+  const post = vi.fn().mockRejectedValue(new TypeError("offline"));
+  vi.stubGlobal("fetch", post);
+  await scope.cancel("p", id, job.status, job);
+  expect(scope.operationFor(id)?.state).toBe("unknown");
+  const same = operationsFor(engine);
+  expect(same).toBe(scope);
+  expect(operationsFor({}).operationFor(id)).toBeUndefined();
+  const current = { ...job };
+  const view = html(<CancelControl project="p" item={current} operations={same} />);
+  expect(view).toContain("応答が不明");
+  await same.cancel("p", id, job.status, current);
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+it("I1: other GET can verify rejection, but cannot bless a stale conversation", () => {
+  const scope = operationsFor({});
+  const old = { job_id: "refused", status: "running", cancel_requested: false };
+  const before = beginRead();
+  scope.finishCancel("p", old.job_id, old.status, "refused");
+  scope.reconcile(old.job_id, old.status, false, beginRead());
+  scope.confirmConversation(old, before);
+  expect(scope.permits(old.job_id, old.status, old)).toBe(false);
+  const fresh = { ...old };
+  scope.confirmConversation(fresh, beginRead());
+  expect(scope.permits(old.job_id, old.status, fresh)).toBe(true);
+  expect(scope.permits(old.job_id, old.status, old)).toBe(false);
+  scope.finishCancel("p", old.job_id, old.status, { status: "cancelled" });
+  scope.confirmConversation(fresh, beginRead());
+  expect(scope.permits(old.job_id, old.status, fresh)).toBe(false);
+});
+
+it("I2: only unique synchronized queue proof permits stopping", async () => {
+  const jobs = parseBoard(queueFixture(0)).columns[0]?.groups.waiting.cards ?? [];
+  expect(jobs).toHaveLength(20);
+  const rows = jobs.map((job) => ({ job_id: job.card_key, status: "queued", updated_at: job.updated_at }));
+  const base = { conversation_id: "c", boundary_seq: 1, applied_last_seq: 1,
+    has_more: false, reset_required: false, job_snapshot: rows,
+    summary: { needs_attention: true, auto_progressing: false } };
+  for (const mismatch of [null, { applied_last_seq: 0 }, { summary: null }, { has_more: true },
+    { job_snapshot: rows.slice(1) }, { job_snapshot: [...rows, rows[0]] },
+    { summary: { needs_attention: true, auto_progressing: true } }]) {
+    vi.stubGlobal("fetch", async () => Response.json({ ...base, ...mismatch }));
+    expect(await blockedQueue("c", 1, jobs, new AbortController().signal)).toBe(mismatch === null);
+  }
+});
+
+it("I3: composer alone does not establish an empty tail", async () => {
+  const proof = { conversation_id: "thread", boundary_seq: 0, messages: [], has_more: false, reset_required: false };
+  for (const mismatch of [null, { conversation_id: "other" }, { boundary_seq: 2 },
+    { reset_required: true }, { messages: [{}] }]) {
+    vi.stubGlobal("fetch", async () => Response.json({ ...proof, ...mismatch }));
+    expect(await confirmEmptyTail("thread", new AbortController().signal)).toBe(mismatch === null);
+  }
+});
+
+it("I6: delayed directory, failed directory and confirmed empty are different UI states", async () => {
+  const store = new BoardStore("p");
+  let phase = 0;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.endsWith("/board")) return Response.json({
+      ...board, action_required_total: 0,
+      columns: [{ ...column, groups: { ...column.groups, awaiting_action: empty,
+        completed: { ...empty, window_days: 7, older_count: 0 } } }],
+    });
+    if (path.includes("/conversations") && phase === 0) throw new TypeError("lost");
+    return Response.json({ conversations: [], members: [], assignments: [] });
+  });
+  const draw = () => html(<BoardView store={store} visible />);
+  await store.refresh();
+  expect(draw()).toContain("会話一覧を取得中");
+  expect(draw()).not.toContain("表示できるカードはありません");
+  await store.loadDirectory();
+  expect(draw()).toContain("会話一覧を取得できませんでした");
+  expect(draw()).not.toContain("表示できるカードはありません");
+  phase++;
+  await store.loadDirectory();
+  expect(draw()).toContain("このプロジェクトに表示できるカードはありません");
+  expect(badge(store.snapshot())).toBe(0);
+});
+
+it("I7: no name, failure and rename use the authoritative card, never tasks", async () => {
+  const job = { ...parseDetail(detail).job, id: "rename", status: "completed" };
+  const read = vi.fn().mockRejectedValueOnce(new TypeError("lost"));
+  for (const title of ["初名", "改名後"]) read.mockResolvedValueOnce(Response.json({
+    ...empty, group: "completed", member_id: "alice",
+    cards: [{ ...card, card_key: job.id, group: "completed", status: job.status, title }],
+  }));
+  vi.stubGlobal("fetch", read);
+  const signal = new AbortController().signal;
+  await expect(findTitle(job, signal)).rejects.toThrow();
+  expect(representative({ ...parseDetail(detail), job }, "")).toBe("ジョブ rename");
+  for (const expected of ["初名", "改名後"]) {
+    await findTitle(job, signal);
+    expect(titleFor("p", job.id)).toBe(expected);
+  }
+});
+
+it("I9: absent session shapes normalize to null; active session still requires an ID", () => {
+  const parse = (execution_session: unknown) => parsePage({
+    ...empty, member_id: "alice", group: "awaiting_action", cards: [{ ...card, execution_session }],
+  }).cards[0]?.execution_session;
+  expect(parse(null)).toBeNull();
+  expect(parse({ has_session: false, id: null })).toBeNull();
+  expect(() => parse({ has_session: true, id: null })).toThrow();
+});
+
+it("I1: a 409 cannot grant automatic re-POST; an authoritative GET can establish terminal state", async () => {
+  const scope = operationsFor({});
+  const job = { ...parseDetail(detail).job, id: "conflict", status: "queued" };
+  let posts = 0;
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (init?.method === "POST" || path.endsWith("/cancel")) {
+      posts++;
+      return Response.json({ error: "conflict", status: "running" }, { status: 409 });
+    }
+    return Response.json({ ...detail, job: { ...job, status: "completed" } });
+  });
+  await scope.cancel("p", job.id, job.status, job);
+  expect(["refused", "unknown"]).toContain(scope.operationFor(job.id)?.state);
+  expect(scope.permits(job.id, job.status, job)).toBe(false);
+  await scope.cancel("p", job.id, job.status, job);
+  await scope.verifyOperation("p", job.id);
+  expect(scope.operationFor(job.id)).toMatchObject({ status: "completed", state: "verified" });
+  expect(posts).toBe(1);
+});
+
+it("I5: completed uses the worker updated_at boundary and tie order, not ended_at", () => {
+  const data = parseBoard(board);
+  const boundary = cutoff(data, "alice");
+  const rows = [
+    ["edited", 1000, -9999],
+    ["tie-a", 0, -400],
+    ["tie-z", 0, -200],
+    ["old", -1, -1],
+  ] as const;
+  const done = data.columns[0]?.groups.completed;
+  if (!done) throw new Error("fixture");
+  done.cards = [];
+  done.total_count = 4;
+  done.older_count = 1;
+  done.omitted_count = 4;
+  const page = parsePage({
+    ...empty, member_id: "alice", group: "completed",
+    cards: rows.map(([key, updated, ended]) => ({
+      ...card, group: "completed", status: "completed", card_key: key,
+      updated_at: new Date(boundary + updated).toISOString(),
+      ended_at: new Date(boundary + ended).toISOString(),
+    })),
+  });
+  const result = appendPage(data, page).columns[0];
+  if (!result) throw new Error("missing");
+  expect(result.groups.completed.cards.map((row) => row.card_key)).toEqual(["edited", "tie-a", "tie-z"]);
+  expect(omitted(result, "completed")).toBe(0);
+  expect(result.groups.completed.older_count).toBe(1);
+});
+
+it("I7: published reasons and known destinations survive an absent title", () => {
+  for (const [status, hint] of [
+    ["manual_review", "会話で外部の結果を確認"],
+    ["unresumable", "新規セッション"],
+    ["failed", "理由を確認"],
+  ]) {
+    if (!status || !hint) throw new Error("fixture");
+    const job = { ...parseDetail(detail).job, status,
+      error: { code: "worker_code", message: "公開された理由" } };
+    const markup = html(<Status item={job} />);
+    expect(markup).toContain(hint);
+    expect(markup).toContain("公開された理由");
+  }
+});
+
+for (const manual of [false, true]) {
+  it(`I4: record-5 is replaced after focus, manual choice=${manual}`, async () => {
+    const pane = document.createElement("section");
+    const chosen = document.createElement("button");
+    document.body.append(pane, chosen);
+    const sync = vi.fn(async () => true);
+    const makeRow = () => {
+      const el = document.createElement("article");
+      Object.assign(el.dataset, {
+        rowKind: "confirmed", conversation: "c", messageId: "record-5",
+        rowSeq: "7", rowJob: "j", boardKind: "notice", ready: "true",
+      });
+      vi.spyOn(el, "getClientRects").mockReturnValue({ length: 1 } as DOMRectList);
+      vi.spyOn(el, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 50, 50));
+      el.scrollIntoView = vi.fn();
+      bindRow(el, sync);
+      return el;
+    };
+    vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 100));
+    const old = makeRow();
+    const fresh = makeRow();
+    pane.append(old);
+    old.addEventListener("focus", () => {
+      old.replaceWith(fresh);
+      if (manual) chosen.focus();
+    }, { once: true });
+    const owner = new AbortController();
+    const failure = vi.fn();
+    try {
+      watchDestination(pane, {
+        projectId: "p", conversationId: "c", jobId: "j", messageId: "record-5",
+        row: "notice", serverSeq: 7,
+      }, owner, vi.fn(), failure);
+      await vi.waitFor(() => expect(pane.dataset.landingPhase).toBe(manual ? "failed" : "settled"));
+      expect(sync).toHaveBeenCalledTimes(2);
+      expect(document.activeElement).toBe(manual ? chosen : fresh);
+      expect(failure).toHaveBeenCalledTimes(manual ? 1 : 0);
+    } finally {
+      owner.abort();
+      pane.remove();
+      chosen.remove();
+    }
+  });
+}

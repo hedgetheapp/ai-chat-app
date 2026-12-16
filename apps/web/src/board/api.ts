@@ -74,6 +74,18 @@ export async function fetchJobDetail(jobId: string, signal: AbortSignal) {
   return data;
 }
 
+// No message row exists to bind a view sync on an empty tail. Verify the boundary.
+export async function confirmEmptyTail(id: string, signal: AbortSignal) {
+  const path = `conversations/${encodeURIComponent(id)}/sync?after_seq=0`;
+  const raw = await get(path, signal, (value) => value);
+  return !!raw && typeof raw === "object" &&
+    "conversation_id" in raw && raw.conversation_id === id &&
+    "boundary_seq" in raw && raw.boundary_seq === 0 &&
+    "has_more" in raw && raw.has_more === false &&
+    "reset_required" in raw && raw.reset_required === false &&
+    "messages" in raw && Array.isArray(raw.messages) && raw.messages.length === 0;
+}
+
 // SRC-15 の summary。全部の候補が同じ取得境界で確認できた場合だけ停止の証拠にする。
 // 本文は利用・保持しない。未追随、抜け、古い状態、失敗は停止の根拠にならない。
 export async function blockedQueue(
@@ -95,6 +107,8 @@ export async function blockedQueue(
     data.reset_required !== false ||
     !("boundary_seq" in data) ||
     data.boundary_seq !== after ||
+    !("applied_last_seq" in data) ||
+    data.applied_last_seq !== after ||
     !("summary" in data) ||
     !data.summary ||
     typeof data.summary !== "object" ||
@@ -108,6 +122,8 @@ export async function blockedQueue(
     return false;
   const rows: unknown[] = data.job_snapshot;
   return jobs.every((job) =>
+    rows.filter((row) => !!row && typeof row === "object" &&
+      "job_id" in row && row.job_id === job.card_key).length === 1 &&
     rows.some(
       (row) =>
         !!row &&

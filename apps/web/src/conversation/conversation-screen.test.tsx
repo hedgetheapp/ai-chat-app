@@ -21,6 +21,8 @@ import {
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { navigationTo } from "../board/landing";
+import { beginRead, operationsFor } from "../board/store";
 import { OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "../frame";
 import {
   type ConfirmedMessage,
@@ -2584,8 +2586,11 @@ describe("Conversation screen & component tests (T-23)", () => {
     }
   });
 
-  it.each([true, false])(
-    "R3 C: mini window keeps archive evidence until rechecked (archived=%s)",
+  it.each([
+    [true, "forward"], [false, "forward"], [false, "reverse"], [true, "reverse"],
+    [true, "repeat"], [false, "repeat"],
+  ] as const)(
+    "R3 C: mini window keeps archive evidence until rechecked (archived=%s, %s)",
     async (archived) => {
       const engine = createTestEngine("mini-conflict");
       enginesToStop.push(engine);
@@ -2670,6 +2675,97 @@ describe("Conversation screen & component tests (T-23)", () => {
         expect(input).toBeEnabled();
       }
       expect(enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])("I3: restore main from a rejected route unless already away (%s)", async (away) => {
+    const engine = createTestEngine("return-main");
+    enginesToStop.push(engine);
+    installMainRead(() => jsonResponse(makeSyncResponse()));
+    const { router } = renderWithRouter("/", engine);
+    await screen.findByTestId("conversation-view-conv-main");
+    const restore = vi.fn((href: string) => router.history.push(href));
+    const go = navigationTo(
+      vi.fn(async () => {
+        router.history.push("/projects/proj-alpha");
+        throw new Error("navigation rejected after location changed");
+      }),
+      restore,
+      () => router.history.location.href,
+    );
+    await act(async () => {
+      go({ projectId: "proj-alpha", conversationId: "unavailable", messageId: "x" });
+    });
+    const back = await screen.findByRole("button", { name: /^元の表示に戻る$/ });
+    if (away) {
+      await act(async () => { router.history.push("/projects/proj-beta"); });
+    }
+    if (back.isConnected) fireEvent.click(back);
+    await waitFor(() => expect(router.history.location.href).toBe(away ? "/projects/proj-beta" : "/"));
+    expect(restore).toHaveBeenCalledTimes(away ? 0 : 1);
+  });
+
+  it.each(["refused", "unknown", "requested", "terminal"] as const)(
+    "I1: stale conversation cannot POST after other read (%s), even on reopen",
+    async (kind) => {
+      const engine = createTestEngine("independent-view");
+      enginesToStop.push(engine);
+      const scope = operationsFor(engine);
+      const job = makeJob();
+      const post = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        throw new TypeError("network");
+      });
+      const renderBar = () => render(
+        <OutboxProvider engine={engine}>
+          <UnsavedChangesProvider>
+            <WindowsProvider>
+              <JobStatusBar originMessage={makeMessage()} jobs={[job]} confirmedRows={[]}
+                membersById={new Map()} projects={PROJECTS} isMainConversation
+                isArchived={false} hasZeroEnabledProviders={false}
+                hasCaughtUpToBoundary hasSyncError={false} frozenNowMs={null}
+                onSyncNow={async () => false} />
+            </WindowsProvider>
+          </UnsavedChangesProvider>
+        </OutboxProvider>,
+      );
+      const first = renderBar();
+      const action = () => screen.getByTestId("job-cancel-job-1");
+      expect(action()).toBeEnabled();
+      act(() => {
+        scope.beginCancel(job.job_id, job.status);
+        scope.finishCancel(null, job.job_id, job.status,
+          kind === "requested" ? { status: "running", cancel_requested: true } :
+          kind === "terminal" ? { status: "cancelled" } : kind);
+        // S14 succeeds; conversation and S13 GET have not followed.
+        scope.reconcile(job.job_id, job.status, undefined, beginRead());
+      });
+      expect(action()).toBeDisabled();
+      fireEvent.click(action());
+      first.unmount();
+      renderBar();
+      expect(action()).toBeDisabled();
+      fireEvent.click(action());
+      expect(post.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ["job-1", "other"], [null, "job-1"], ["job-1", null],
+  ] as const)("771e02f: mismatched/missing notice binding %s / %s never opens S13",
+    async (rowId, payloadId) => {
+      const engine = createTestEngine("notice-proof");
+      enginesToStop.push(engine);
+      installMainRead(() => jsonResponse(makeSyncResponse({
+        boundary_seq: 2, applied_last_seq: 2,
+        messages: [makeMessage(), makeMessage({
+          id: "notice", server_seq: 2, sender_type: "system", job_id: rowId,
+          delivery_status: "completed",
+          structured_actions_json: JSON.stringify({ type: "job_state", status: "completed", job_id: payloadId }),
+        })],
+      })));
+      renderWithRouter("/", engine);
+      const row = await screen.findByTestId("message-row-system-notice");
+      expect(within(row).queryByRole("button", { name: "ジョブ詳細" })).toBeNull();
     },
   );
 

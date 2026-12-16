@@ -31,6 +31,7 @@ import {
 import {
   type BoardState,
   type BoardStore,
+  type Operations,
   badge,
   cardTime,
   mergeWaiting,
@@ -96,21 +97,7 @@ export function ColumnHead({ col, icon }: { col: Column; icon: string | null }) 
 
 // queued_local は送信箱の表示専用。サーバー JobStatus として POST しない。
 export function localStatusLabel() {
-  const fallback = "送信待ち（送信箱）";
-  try {
-    const meta: unknown = Reflect.apply(getJobStatusMeta, undefined, ["queued_local"]);
-    if (
-      meta &&
-      typeof meta === "object" &&
-      "displayLabel" in meta &&
-      meta.displayLabel === fallback
-    ) {
-      return meta.displayLabel;
-    }
-  } catch {
-    // shared の版がサーバー状態のみを受け付ける場合は判断5の表記。
-  }
-  return fallback;
+  return getJobStatusMeta("queued_local").displayLabel;
 }
 
 function LocalCard({ entry }: { entry: OutboxEntry }) {
@@ -127,40 +114,127 @@ function LocalCard({ entry }: { entry: OutboxEntry }) {
   );
 }
 
-function SessionSummary({ card, project }: { card: Card; project: string }) {
+// Share work by semantic identity, not the object returned by each poll.
+type Summary = { key: string; detail: Detail | null; at: number; refreshing: boolean };
+type SummarySink = (result: Summary) => void;
+type SummaryEntry = {
+  read: (signal: AbortSignal) => Promise<Detail | null>;
+  sinks: Set<SummarySink>;
+  controller?: AbortController;
+  result?: Summary;
+  timer?: ReturnType<typeof setTimeout>;
+};
+const summaries = new Map<string, SummaryEntry>();
+const waiting = new Set<string>();
+let reading = 0;
+
+function pump() {
+  while (reading < 3 && waiting.size && !document.hidden) {
+    const key = waiting.values().next().value;
+    if (!key) break;
+    waiting.delete(key);
+    const entry = summaries.get(key);
+    if (!entry || entry.controller || !entry.sinks.size) continue;
+    const owner = new AbortController();
+    entry.controller = owner;
+    reading++;
+    if (entry.result) {
+      entry.result = { ...entry.result, refreshing: true };
+      for (const sink of entry.sinks) sink(entry.result);
+    }
+    const expired = new Promise<null>((resolve) =>
+      owner.signal.addEventListener("abort", () => resolve(null), { once: true }),
+    );
+    const limit = setTimeout(() => owner.abort(), 20_000);
+    void Promise.race([entry.read(owner.signal).catch(() => null), expired])
+      .then((detail) => {
+        if (summaries.get(key) !== entry) return;
+        const result = { key, detail, at: Date.now(), refreshing: false };
+        entry.result = result;
+        for (const sink of entry.sinks) sink(result);
+        entry.timer = setTimeout(() => {
+          if (summaries.get(key) !== entry) return;
+          waiting.add(key);
+          pump();
+        }, detail ? 30_000 : 5_000);
+      })
+      .finally(() => {
+        clearTimeout(limit);
+        reading--;
+        delete entry.controller;
+        pump();
+      });
+  }
+}
+
+function observeSummary(key: string, read: SummaryEntry["read"], sink: SummarySink) {
+  let entry = summaries.get(key);
+  if (!entry) {
+    entry = { read, sinks: new Set() };
+    summaries.set(key, entry);
+    waiting.add(key);
+  }
+  entry.sinks.add(sink);
+  if (entry.result) sink(entry.result);
+  pump();
+  const subscription = entry;
+  return () => {
+    subscription.sinks.delete(sink);
+    if (subscription.sinks.size) return;
+    summaries.delete(key);
+    waiting.delete(key);
+    clearTimeout(subscription.timer);
+    subscription.controller?.abort();
+  };
+}
+
+function SessionSummary({
+  card, project, active,
+}: { card: Card; project: string; active: boolean }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const [shown, setShown] = useState(false);
-  const [loaded, setLoaded] = useState<{ card: Card; detail: Detail | null }>();
+  const [loaded, setLoaded] = useState<Summary>();
+  const job = card.card_key;
+  const internal = card.execution_session?.id;
+  const provider = card.execution_session?.provider_session_id;
+  const continuity = card.execution_session?.continuity_state;
+  const key = JSON.stringify([project, job, internal, provider, continuity, card.status]);
   useEffect(() => {
     const node = ref.current;
-    if (!node || typeof IntersectionObserver === "undefined") {
-      setShown(true);
+    if (!node || !active) {
+      setShown(false);
       return;
     }
-    const observer = new IntersectionObserver(([entry]) => setShown(!!entry?.isIntersecting));
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    if (!shown || !card.execution_session?.has_session) return;
-    const owner = new AbortController();
-    const done = (detail: Detail | null) => {
-      if (!owner.signal.aborted) setLoaded({ card, detail });
+    let intersects = typeof IntersectionObserver === "undefined";
+    const update = () => setShown(!document.hidden && intersects);
+    const observer = typeof IntersectionObserver === "undefined" ? null :
+      new IntersectionObserver(([entry]) => {
+        intersects = !!entry?.isIntersecting;
+        update();
+      });
+    document.addEventListener("visibilitychange", update);
+    observer?.observe(node);
+    update();
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener("visibilitychange", update);
     };
-    void fetchJobDetail(card.card_key, owner.signal).then(
-      (detail) => {
-        const same =
-          detail.job.project_id === project &&
-          detail.execution_session?.id === card.execution_session?.id &&
-          detail.execution_session?.provider_session_id ===
-            card.execution_session?.provider_session_id;
-        done(same ? detail : null);
-      },
-      () => done(null),
-    );
-    return () => owner.abort();
-  }, [card, project, shown]);
-  const detail = loaded?.card === card ? loaded.detail : undefined;
+  }, [active]);
+  useEffect(() => {
+    setLoaded(undefined);
+    if (!shown || !active || !internal || document.hidden) return;
+    return observeSummary(key, async (signal) => {
+      const detail = await fetchJobDetail(job, signal);
+      const match =
+        detail.job.id === job &&
+        detail.job.project_id === project &&
+        detail.execution_session?.id === internal &&
+        detail.execution_session?.provider_session_id === provider;
+      return match ? detail : null;
+    }, setLoaded);
+  }, [active, key, project, job, internal, provider, shown]);
+  const value = loaded?.key === key ? loaded : undefined;
+  const detail = value?.detail;
   const session = detail?.execution_session;
   return (
     <div ref={ref}>
@@ -170,6 +244,9 @@ function SessionSummary({ card, project }: { card: Card; project: string }) {
         <p>セッション状態を取得中</p>
       ) : (
         <p>セッション状態を取得できませんでした</p>
+      )}
+      {value && detail && (
+        <p>詳細取得：{new Date(value.at).toLocaleTimeString()}{value.refreshing && "（再確認中）"}</p>
       )}
       {session?.session_state_reason && <p>{session.session_state_reason}</p>}
       {detail && (
@@ -184,7 +261,9 @@ function SessionSummary({ card, project }: { card: Card; project: string }) {
   );
 }
 
-function BoardCard({ card, state, project }: { card: Card; state: BoardState; project: string }) {
+function BoardCard({ card, state, project, active, operations }: {
+  card: Card; state: BoardState; project: string; active: boolean; operations: Operations;
+}) {
   const open = useOpenJobDetail();
   const go = useGoToConversation();
   const job = card.card_type === "job";
@@ -213,7 +292,7 @@ function BoardCard({ card, state, project }: { card: Card; state: BoardState; pr
       className={cardClass}
     >
       <h5 className="text-sm font-semibold">{card.title}</h5>
-      <Status item={card} />
+      <Status item={card} operations={operations} />
       {job && conv && (
         <Button
           variant={origin && card.status === "waiting_approval" ? "default" : "outline"}
@@ -255,7 +334,7 @@ function BoardCard({ card, state, project }: { card: Card; state: BoardState; pr
           {session?.provider_session_id && (
             <p className="truncate font-mono">{session.provider_session_id}</p>
           )}
-          <SessionSummary card={card} project={project} />
+          <SessionSummary card={card} project={project} active={active} />
           <Button size="sm" variant="ghost" onClick={(e) => show(e.currentTarget)}>
             詳細
           </Button>
@@ -264,7 +343,7 @@ function BoardCard({ card, state, project }: { card: Card; state: BoardState; pr
       <Records tasks={card.linked_tasks} notes={card.related_notes} />
       {job ? (
         <div className="flex flex-wrap items-center gap-2">
-          <CancelControl project={project} item={card} />
+          <CancelControl operations={operations} project={project} item={card} />
           <Button size="sm" variant="outline" onClick={(e) => show(e.currentTarget)}>
             {card.status === "unresumable" ? "ジョブ詳細で続け方を確認" : "ジョブ詳細"}
           </Button>
@@ -491,11 +570,11 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
       (col) =>
         locals.get(col.member_id)?.length || groups.some((key) => col.groups[key].cards.length),
     );
-  const render = (card: Card) => (
-    <BoardCard key={card.card_key} card={card} state={state} project={store.project} />
+  const render = (card: Card, active = shown) => (
+    <BoardCard key={card.card_key} operations={store.operations} card={card} state={state} project={store.project} active={active} />
   );
   const topHistory = (
-    <Button size="sm" variant="outline" onClick={() => setHistory(columns[0]?.member_id ?? "")}>
+    <Button data-testid="history-top" size="sm" variant="outline" onClick={() => setHistory(columns[0]?.member_id ?? "")}>
       完了履歴を開く
     </Button>
   );
@@ -506,7 +585,10 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
     >
       {state.error && <FetchFailure received={state.received} retry={store.refresh} />}
       {state.missingDirectory && (
-        <div role="alert" className="text-xs">
+        <div
+          role={Object.values(state.freshness).some((source) => source.failed) ? "alert" : "status"}
+          className="text-xs"
+        >
           {(["conversations", "members", "assignments"] as const).map((source) => {
             const info = state.freshness[source];
             const name = { conversations: "会話一覧", members: "メンバー", assignments: "配属" }[
@@ -519,6 +601,8 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
                   ? "未取得"
                   : `前回の情報（${new Date(info.at).toLocaleString()}）を表示中`}
               </p>
+            ) : info.at === null ? (
+              <p key={source}>{name}を取得中</p>
             ) : null;
           })}
           <Button size="sm" variant="ghost" onClick={() => void store.loadDirectory()}>
@@ -532,7 +616,7 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
           state={state}
           initial={history}
           back={() => setHistory(null)}
-          render={render}
+          render={(card) => render(card, visible)}
           remember={pos.seen}
         />
       )}
@@ -543,9 +627,11 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
         </div>
         {!columns.length && <p className="px-4">表示できるメンバー列はありません</p>}
         {empty && (
-          <div className="space-y-2 px-4">
+          <div data-testid="board-empty" className="space-y-2 px-4">
             <p>このプロジェクトに表示できるカードはありません</p>
-            {topHistory}
+            <Button size="sm" variant="outline" onClick={() => setHistory(columns[0]?.member_id ?? "")}>
+              完了履歴を開く
+            </Button>
           </div>
         )}
         {narrow && selected && (

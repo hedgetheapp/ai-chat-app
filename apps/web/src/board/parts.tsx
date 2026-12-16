@@ -12,15 +12,7 @@ import { StateBadge } from "../components/ui/state-badge";
 import { getJobStatusPresentation } from "../conversation/labels";
 import { useWindows } from "../windows";
 import { DemoNoteContent } from "../windows/demo-content";
-import {
-  cancel,
-  elapsed,
-  isMoving,
-  operationFor,
-  permits,
-  subscribeOperation,
-  verifyOperation,
-} from "./store";
+import { elapsed, isMoving, type Operations, standalone } from "./store";
 import type { Baton, Card, Detail, Job, Timing } from "./types";
 
 export function FetchFailure({ received, retry }: { received: number; retry: () => void }) {
@@ -46,7 +38,10 @@ export function Section({ title, children }: { title: string; children: ReactNod
   );
 }
 
-export function Status({ item }: { item: Card | Job }) {
+export function Status({ item, operations = standalone }: {
+  item: Card | Job; operations?: Operations;
+}) {
+  const { operationFor, subscribeOperation } = operations;
   const id = "card_key" in item ? item.card_key : item.id;
   const operation = useSyncExternalStore(
     subscribeOperation,
@@ -123,7 +118,10 @@ export function actionLabel(status: string, origin: string | null) {
   return "会話を開く";
 }
 
-export function CancelControl({ project, item }: { project: string | null; item: Job | Card }) {
+export function CancelControl({ project, item, operations = standalone }: {
+  project: string | null; item: Job | Card; operations?: Operations;
+}) {
+  const { cancel, operationFor, permits, subscribeOperation, verifyOperation } = operations;
   const id = "card_key" in item ? item.card_key : item.id;
   const operation = useSyncExternalStore(
     subscribeOperation,

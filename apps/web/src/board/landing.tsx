@@ -1,4 +1,4 @@
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   type Dispatch,
   type SetStateAction,
@@ -13,6 +13,7 @@ import { Button } from "../components/ui/button";
 import { fetchConversationDetail } from "../conversation/api";
 import { conversationSessionStore as session } from "../conversation/store";
 import type { ConversationDetail, LandingRequest } from "../conversation/types";
+import { confirmEmptyTail } from "./api";
 import { syncRow } from "./pane";
 import type { Destination } from "./types";
 
@@ -52,9 +53,20 @@ type Open = (target: Destination) => void;
 const active = new Map<string | null, { open: Open; cancel: () => void; ready: boolean }>();
 let pending: Destination | null = null;
 let dismiss: (() => void) | undefined;
+let failureStillHere: (() => boolean) | undefined;
+const returns = new WeakMap<Destination, () => void>();
+let landingGeneration = 0;
+const address = () => window.location.pathname + window.location.search + window.location.hash;
+const canonical = (project: string | null) =>
+  project === null ? "/" : `/projects/${encodeURIComponent(project)}`;
 
 // 遷移拒否時は S13 が既に閉じており、新しい会話画面がマウントされる保証もない。
-export function navigationFailure(target: Destination, retry: Open, back: () => void) {
+export function navigationFailure(
+  target: Destination,
+  retry: Open,
+  back: () => void,
+  stillHere?: () => boolean,
+) {
   dismiss?.();
   const host = document.createElement("div");
   document.body.append(host);
@@ -62,11 +74,13 @@ export function navigationFailure(target: Destination, retry: Open, back: () => 
   const clear = () => {
     if (dismiss !== clear) return;
     dismiss = undefined;
+    failureStillHere = undefined;
     window.removeEventListener("popstate", clear);
     root.unmount();
     host.remove();
   };
   dismiss = clear;
+  failureStillHere = stillHere;
   window.addEventListener("popstate", clear);
   root.render(
     <div role="alert" className="fixed inset-x-0 top-0 z-50 flex flex-wrap gap-2 bg-surface p-3">
@@ -95,23 +109,36 @@ export function navigationFailure(target: Destination, retry: Open, back: () => 
 
 export function useGoToConversation() {
   const navigate = useNavigate();
-  return navigationTo(navigate);
+  const router = useRouter();
+  return navigationTo(navigate, (href) => router.history.push(href), () => router.history.location.href);
 }
 
-export function navigationTo(navigate: ReturnType<typeof useNavigate>) {
+export function navigationTo(
+  navigate: ReturnType<typeof useNavigate>,
+  restore?: (href: string) => void,
+  location = address,
+) {
   const go = (target: Destination) => {
     dismiss?.();
-    const source = Array.from(active.keys()).at(0);
-    const back = () => {
-      if (source) {
-        session.recordPaneInteraction(source, "board");
-        session.setActiveTab(source, "board");
+    const from = location();
+    const path = from.split(/[?#]/)[0];
+    const source = Array.from(active.keys()).find((id) => canonical(id) === path);
+    const tab = source ? session.getWorkspaceState(source).activeTab : undefined;
+    const back = returns.get(target) ?? (() => {
+      // Never navigate back over a later, unrelated route.
+      const here = location();
+      if (here !== canonical(target.projectId) && here !== from) return;
+      if (source && tab) {
+        if (tab === "board" || tab === "conversation") session.recordPaneInteraction(source, tab);
+        session.setActiveTab(source, tab);
       }
-    };
+      if (here !== from) restore?.(from);
+    });
+    returns.set(target, back);
     pending = null;
     for (const host of active.values()) host.cancel();
     const here = active.get(target.projectId);
-    if (here?.ready && !window.location.search && !window.location.hash) {
+    if (here?.ready && location() === canonical(target.projectId)) {
       here.open(target);
       return;
     }
@@ -119,7 +146,11 @@ export function navigationTo(navigate: ReturnType<typeof useNavigate>) {
     const failed = () => {
       if (pending !== target) return;
       pending = null;
-      navigationFailure(target, go, back);
+      if (location() === from || location() === canonical(target.projectId)) {
+        navigationFailure(target, go, back, () =>
+          location() === from || location() === canonical(target.projectId),
+        );
+      }
     };
     try {
       const result = target.projectId
@@ -128,7 +159,7 @@ export function navigationTo(navigate: ReturnType<typeof useNavigate>) {
       void result.then(() => {
         if (pending !== target) return;
         const next = active.get(target.projectId);
-        if (next?.ready && !window.location.search && !window.location.hash) {
+        if (next?.ready && location() === canonical(target.projectId)) {
           pending = null;
           next.open(target);
         }
@@ -153,9 +184,18 @@ export function watchDestination(
 ) {
   const { signal } = controller;
   let frame = 0;
+  let stable = 0;
+  let retries = 0;
+  const trace = (phase: string) => {
+    if (!signal.aborted && pane.dataset.landingPhase !== phase) pane.dataset.landingPhase = phase;
+  };
+  trace("waiting-for-row");
   let settled = false;
   let syncing = false;
-  let synced = false;
+  let synced: HTMLElement | null = null;
+  let refocusing = false;
+  let emptyChecking = false;
+  let emptyConfirmed = false;
   let focus: HTMLElement | null = null;
   let previous: HTMLElement | null = null;
   let previousHeight = -1;
@@ -167,6 +207,7 @@ export function watchDestination(
   };
   const fail = () => {
     if (signal.aborted || settled) return;
+    trace("failed");
     controller.abort();
     failure();
   };
@@ -186,27 +227,61 @@ export function watchDestination(
         const composer = Array.from(pane.querySelectorAll<HTMLElement>("[data-testid]")).find(
           (node) => node.dataset.testid === `composer-input-${target.conversationId}`,
         );
-        if (composer?.getClientRects().length) {
-          composer.scrollIntoView({ block: "nearest" });
-          cleanup();
+        if (!composer?.getClientRects().length || emptyChecking) return;
+        if (!emptyConfirmed) {
+          emptyChecking = true;
+          trace("sync-empty");
+          void confirmEmptyTail(target.conversationId, signal).then((ok) => {
+            emptyChecking = false;
+            if (!ok) return fail();
+            emptyConfirmed = true;
+            schedule();
+          }, fail);
+          return;
         }
+        if (previous !== composer) {
+          previous = composer;
+          composer.scrollIntoView({ block: "nearest" });
+          schedule();
+          return;
+        }
+        const bounds = pane.getBoundingClientRect();
+        const rect = composer.getBoundingClientRect();
+        if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) return fail();
+        settled = true;
+        trace("empty-tail");
+        cleanup();
       }
       return;
     }
     if (row.dataset.syncError === "true") return fail();
     if (tail && tailSeq !== undefined && Number(row.dataset.rowSeq) < tailSeq) return;
+    if (synced && synced !== row) {
+      // A replacement must establish its own sync proof, not inherit a detached row's.
+      if (retries++ >= 2) return fail();
+      if (focus) refocusing = true;
+      focus = null;
+      previous = null;
+      synced = null;
+      stable = 0;
+    }
     if (!synced) {
       if (syncing) return;
       syncing = true;
+      trace("sync-row");
       const sync = Promise.resolve().then(() => (signal.aborted ? false : syncRow(row)));
       void sync.then((ok) => {
         if (!ok) return fail();
-        synced = true;
+        syncing = false;
+        synced = row;
         schedule();
       }, fail);
       return;
     }
-    if (row.dataset.ready !== "true") return;
+    if (row.dataset.ready !== "true") {
+      trace("waiting-ready");
+      return;
+    }
     let item = row;
     if (target.row) {
       if (
@@ -228,12 +303,20 @@ export function watchDestination(
     if (!item.getClientRects().length) return;
     const view = item.closest<HTMLElement>("[data-sync-viewport]");
     if (previous !== item || previousHeight !== item.scrollHeight) {
+      if (focus && previous && previous !== item && !previous.isConnected) {
+        if (retries++ >= 2) return fail();
+        refocusing = true;
+        focus = null;
+      }
+      stable = 0;
       previous = item;
       previousHeight = item.scrollHeight;
       schedule();
       return;
     }
     if (!focus) {
+      if (!tail && refocusing && document.activeElement !== document.body &&
+          document.activeElement !== item) return fail();
       if (tail && view && view !== pane.querySelector("[data-sync-viewport]")) {
         view.scrollTop = view.scrollHeight;
       }
@@ -243,6 +326,7 @@ export function watchDestination(
         item.focus({ preventScroll: true });
       }
       focus = item;
+      trace("focus-check");
       schedule();
       return;
     }
@@ -253,9 +337,23 @@ export function watchDestination(
       (!tail && document.activeElement !== item) ||
       rect.bottom <= bounds.top ||
       rect.top >= bounds.bottom
-    )
-      return fail();
+    ) {
+      // A row can be replaced/repositioned while the transcript settles. Never steal
+      // focus from a user who has already chosen another control.
+      if (retries++ >= 2 || (!tail && document.activeElement !== document.body &&
+          document.activeElement !== item)) return fail();
+      stable = 0;
+      refocusing = true;
+      focus = null;
+      schedule();
+      return;
+    }
+    if (++stable < 3) {
+      schedule();
+      return;
+    }
     settled = true;
+    trace("settled");
     window.clearTimeout(deadline);
     if (tail || target.row) cleanup();
     else updateNotice();
@@ -312,6 +410,7 @@ export function useBoardLanding(
   const cancel = useCallback(() => {
     pending = null;
     dismiss?.();
+    if (pane.current && current.current) pane.current.dataset.landingPhase = "cancelled";
     current.current?.abort();
     threadTail.current = null;
     current.current = null;
@@ -326,6 +425,13 @@ export function useBoardLanding(
       cancelOther?.();
       setRequest(null);
       const controller = new AbortController();
+      if (pane.current) {
+        pane.current.dataset.landingGeneration = String(++landingGeneration);
+        pane.current.dataset.landingPhase = "opening";
+        pane.current.dataset.landingTarget = target.messageId ?? "";
+        pane.current.dataset.landingSeq = String(target.serverSeq ?? "");
+        pane.current.dataset.landingConversation = target.conversationId;
+      }
       current.current = controller;
       const { signal } = controller;
       if (project) {
@@ -351,6 +457,30 @@ export function useBoardLanding(
             setFailure(target);
             return;
           }
+          // A visible parent can be stale even if thread metadata was just fetched.
+          // For an unloaded old turn the existing transcript lookup remains authoritative.
+          const parents = pane.current?.querySelectorAll<HTMLElement>('[data-row-kind="confirmed"]');
+          const root = parents && Array.from(parents).find((node) =>
+            node.dataset.conversation === owner.id && node.dataset.messageId === thread?.root_message_id);
+          if (root) {
+            const ok = await syncRow(root);
+            if (signal.aborted) return;
+            if (!ok) {
+              if (pane.current) pane.current.dataset.landingPhase = "parent-sync-failure";
+              setFailure(target);
+              return;
+            }
+          }
+        }
+        // Re-opening S13 from a loaded notice must not start a second competing
+        // transcript lookup/scroll. Still do the per-turn sync and all identity checks.
+        const mounted = pane.current?.querySelectorAll<HTMLElement>('[data-row-kind="confirmed"]');
+        if (!thread && target.row && target.messageId && mounted &&
+          Array.from(mounted).some((row) =>
+            row.dataset.conversation === target.conversationId &&
+            row.dataset.messageId === target.messageId && row.getClientRects().length)) {
+          watch(target, controller);
+          return;
         }
         const request = buildLanding(target, thread);
         if (!target.messageId) {
@@ -368,6 +498,7 @@ export function useBoardLanding(
           window.setTimeout(() => {
             if (signal.aborted || latest.current !== request) return;
             latest.current = null;
+            if (pane.current) pane.current.dataset.landingPhase = "request-timeout";
             controller.abort();
             setRequest((prev) => (prev === request ? null : prev));
             setFailure(target);
@@ -391,7 +522,8 @@ export function useBoardLanding(
     setFailure(null);
     setNotice(null);
     if (route) pending = null;
-    dismiss?.();
+    // A rejected navigation may already have mounted its destination.
+    if (route || !failureStillHere?.()) dismiss?.();
     return () => current.current?.abort();
   }, [route]);
 
@@ -417,6 +549,7 @@ export function useBoardLanding(
     if (!controller || controller.signal.aborted || latest.current !== request) return;
     latest.current = null;
     if (!ok) {
+      if (pane.current) pane.current.dataset.landingPhase = "route-failure";
       controller.abort();
       setFailure(destination);
       return;
@@ -447,20 +580,22 @@ export function useBoardLanding(
         <Button size="sm" onClick={() => void open(failure)}>
           同じ対象で再試行
         </Button>
-        {project && (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              cancel();
-              setRequest(null);
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            const back = returns.get(failure);
+            cancel();
+            setRequest(null);
+            if (back) back();
+            else if (project) {
               session.recordPaneInteraction(project, "board");
               session.setActiveTab(project, "board");
-            }}
-          >
-            元の表示に戻る（ボードに戻る）
-          </Button>
-        )}
+            }
+          }}
+        >
+          元の表示に戻る
+        </Button>
       </div>
     ) : notice ? (
       createPortal(<span role="status">{notice.text}</span>, notice.el)

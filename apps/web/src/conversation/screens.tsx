@@ -10,10 +10,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { BoardStore, BoardView, badge, useBoardLanding } from "../board";
+import { operationsFor } from "../board/store";
 import { BoardProject } from "../board/pane";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
-import { useProjects } from "../frame";
+import { useOutboxEngine, useProjects } from "../frame";
 import { cn } from "../lib/utils";
 import {
   ConversationApiError,
@@ -296,7 +297,11 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     return cancelOpen;
   }, [route, projectId, cancelOpen]);
 
-  const board = useMemo(() => new BoardStore(projectId), [projectId]);
+  const engine = useOutboxEngine();
+  const board = useMemo(
+    () => new BoardStore(projectId, operationsFor(engine)),
+    [projectId, engine],
+  );
   const total = useSyncExternalStore(board.subscribe, () => badge(board.snapshot()));
   useEffect(() => board.start(), [board]);
   const boardRoute = useBoardLanding(projectId, detail, route, setLandingRequest, cancelOpen);

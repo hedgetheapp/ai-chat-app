@@ -3,6 +3,7 @@ import { FullDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { fetchConversationDetail, fetchMembers } from "../conversation/api";
 import { getJobStatusPresentation } from "../conversation/labels";
+import { useOutboxEngine } from "../frame";
 import { useWindows } from "../windows";
 import type { WindowContentProps, WindowInstance, WindowKey } from "../windows/types";
 import { fetchJobDetail } from "./api";
@@ -22,12 +23,9 @@ import {
   beginRead,
   findTitle,
   isMoving,
-  observeResults,
-  operationFor,
+  type Operations,
+  operationsFor,
   POLL_MS,
-  recheck,
-  recordRead,
-  subscribeOperation,
   subscribeTitles,
   titleFor,
 } from "./store";
@@ -120,7 +118,8 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
 
 type Loaded = { detail: Detail | null; received: number; error: boolean; changed: boolean };
 
-function useDetail(id: string) {
+function useDetail(id: string, operations: Operations) {
+  const { recordRead, recheck, observeResults } = operations;
   const [state, setState] = useState<Loaded>({
     detail: null,
     received: 0,
@@ -183,7 +182,7 @@ function useDetail(id: string) {
       document.removeEventListener("visibilitychange", restore);
       window.removeEventListener("online", restore);
     };
-  }, [id]);
+  }, [id, recordRead, recheck, observeResults]);
   return { ...state, retry: () => refreshRef.current() };
 }
 
@@ -202,7 +201,9 @@ function JobBody({
   visit: ReturnType<typeof useGoToConversation>;
   restore: () => void;
 }) {
-  const { detail, received, retry, error, changed } = useDetail(route.id);
+  const operations = operationsFor(useOutboxEngine());
+  const { subscribeOperation, operationFor } = operations;
+  const { detail, received, retry, error, changed } = useDetail(route.id, operations);
   const operation = useSyncExternalStore(
     subscribeOperation,
     () => operationFor(route.id),
@@ -319,13 +320,13 @@ function JobBody({
         <h3 className="text-base font-semibold">{title}</h3>
         <p className="text-xs text-muted-foreground">ジョブ ID：{job.id}</p>
         <div ref={focus} tabIndex={-1} className="space-y-2">
-          <Status item={job} />
+          <Status item={job} operations={operations} />
           {changed && <p role="status">状態が更新されました</p>}
         </div>
         {job.target_member_name && <p>担当：{job.target_member_name}</p>}
         <BatonView baton={job.baton} name={sourceName} onOpen={follow} />
         <div className="flex flex-wrap items-center gap-2">
-          <CancelControl key={job.status} project={job.project_id} item={job} />
+          <CancelControl operations={operations} key={job.status} project={job.project_id} item={job} />
           {conv && job.message_id && (
             <Button size="sm" onClick={() => open(job.message_id, true)}>
               {label}
@@ -405,6 +406,8 @@ function JobBody({
                   <Button
                     size="sm"
                     variant="ghost"
+                    data-record-id={entry.id}
+                    data-record-seq={entry.server_seq}
                     onClick={() => open(entry.id, false, entry.server_seq)}
                   >
                     会話の通知を開く
