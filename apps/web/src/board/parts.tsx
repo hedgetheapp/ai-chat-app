@@ -67,8 +67,12 @@ export function Status({ item }: { item: Card | Job }) {
       />
     );
   }
-  const override = operation && operation.state !== "sending" && operation.state !== "refused" &&
-    operation.state !== "unknown" && operation.status !== item.status;
+  const override =
+    operation &&
+    operation.state !== "sending" &&
+    operation.state !== "refused" &&
+    operation.state !== "unknown" &&
+    operation.status !== item.status;
   if (override) {
     const current = getJobStatusPresentation(operation.status);
     return (

@@ -636,19 +636,19 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
             </div>
           ) : (
             <BoardProject.Provider value={projectId}>
-            <ConversationView
-              conversationId={detail.id}
-              displayTitle={projectName}
-              isMainConversation={false}
-              projectId={projectId}
-              isArchived={isArchived}
-              landingRequest={landingRequest}
-              visible={showConversation}
-              onKnownThreadJobs={recordThreadJobs}
-              onLandingHandled={(request) => finishLanding(request, true)}
-              onLandingFailed={(request) => finishLanding(request, false)}
-              className="flex-1"
-            />
+              <ConversationView
+                conversationId={detail.id}
+                displayTitle={projectName}
+                isMainConversation={false}
+                projectId={projectId}
+                isArchived={isArchived}
+                landingRequest={landingRequest}
+                visible={showConversation}
+                onKnownThreadJobs={recordThreadJobs}
+                onLandingHandled={(request) => finishLanding(request, true)}
+                onLandingFailed={(request) => finishLanding(request, false)}
+                className="flex-1"
+              />
             </BoardProject.Provider>
           )}
         </div>

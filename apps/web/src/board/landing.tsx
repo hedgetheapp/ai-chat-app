@@ -71,8 +71,24 @@ export function navigationFailure(target: Destination, retry: Open, back: () => 
   root.render(
     <div role="alert" className="fixed inset-x-0 top-0 z-50 flex flex-wrap gap-2 bg-surface p-3">
       会話に移動できませんでした
-      <button type="button" onClick={() => { clear(); retry(target); }}>同じ対象で再試行</button>
-      <button type="button" onClick={() => { clear(); back(); }}>元の表示に戻る</button>
+      <button
+        type="button"
+        onClick={() => {
+          clear();
+          retry(target);
+        }}
+      >
+        同じ対象で再試行
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          clear();
+          back();
+        }}
+      >
+        元の表示に戻る
+      </button>
     </div>,
   );
 }
@@ -154,13 +170,16 @@ export function watchDestination(
     controller.abort();
     failure();
   };
-  const rows = () => Array.from(pane.querySelectorAll<HTMLElement>('[data-row-kind="confirmed"]'))
-    .filter((node) => node.dataset.conversation === target.conversationId && node.getClientRects().length);
+  const rows = () =>
+    Array.from(pane.querySelectorAll<HTMLElement>('[data-row-kind="confirmed"]')).filter(
+      (node) => node.dataset.conversation === target.conversationId && node.getClientRects().length,
+    );
   const inspect = () => {
     if (signal.aborted) return;
     const candidates = rows();
     const tail = !target.messageId;
-    const row = tail ? candidates.at(-1)
+    const row = tail
+      ? candidates.at(-1)
       : candidates.find((node) => node.dataset.messageId === target.messageId);
     if (!row) {
       if (tail && tailSeq === 0) {
@@ -179,7 +198,7 @@ export function watchDestination(
     if (!synced) {
       if (syncing) return;
       syncing = true;
-      const sync = Promise.resolve().then(() => signal.aborted ? false : syncRow(row));
+      const sync = Promise.resolve().then(() => (signal.aborted ? false : syncRow(row)));
       void sync.then((ok) => {
         if (!ok) return fail();
         synced = true;
@@ -190,15 +209,20 @@ export function watchDestination(
     if (row.dataset.ready !== "true") return;
     let item = row;
     if (target.row) {
-      if (row.dataset.boardKind !== target.row || row.dataset.rowJob !== target.jobId ||
-          (target.row === "notice" && row.dataset.rowSeq !== String(target.serverSeq))) return fail();
+      if (
+        row.dataset.boardKind !== target.row ||
+        row.dataset.rowJob !== target.jobId ||
+        (target.row === "notice" && row.dataset.rowSeq !== String(target.serverSeq))
+      )
+        return fail();
     } else if (!tail) {
       const origin = Array.from(row.querySelectorAll<HTMLElement>("[data-board-job]")).find(
-        (el) => el.dataset.boardJob === target.jobId &&
+        (el) =>
+          el.dataset.boardJob === target.jobId &&
           el.dataset.boardOrigin === target.messageId &&
           el.dataset.boardConversation === target.conversationId,
       );
-      if (!origin || origin.dataset.synced !== "true" || origin.dataset.stale !== "false") return;
+      if (origin?.dataset.synced !== "true" || origin.dataset.stale !== "false") return;
       item = origin;
     }
     if (!item.getClientRects().length) return;
@@ -224,8 +248,13 @@ export function watchDestination(
     }
     const rect = item.getBoundingClientRect();
     const bounds = (view ?? pane).getBoundingClientRect();
-    if (focus !== item || (!tail && document.activeElement !== item) ||
-        rect.bottom <= bounds.top || rect.top >= bounds.bottom) return fail();
+    if (
+      focus !== item ||
+      (!tail && document.activeElement !== item) ||
+      rect.bottom <= bounds.top ||
+      rect.top >= bounds.bottom
+    )
+      return fail();
     settled = true;
     window.clearTimeout(deadline);
     if (tail || target.row) cleanup();
@@ -234,10 +263,15 @@ export function watchDestination(
   const updateNotice = () => {
     const label = focus?.dataset.currentLabel;
     const el = focus?.querySelector<HTMLElement>("[data-board-notice]");
-    const current = focus && pane.contains(focus) && focus.dataset.stale === "false" &&
+    const current =
+      focus &&
+      pane.contains(focus) &&
+      focus.dataset.stale === "false" &&
       focus.dataset.synced === "true";
-    const text = current && label && target.statusLabel && label !== target.statusLabel
-      ? `状態が更新されました。現在の状態は「${label}」です` : "";
+    const text =
+      current && label && target.statusLabel && label !== target.statusLabel
+        ? `状態が更新されました。現在の状態は「${label}」です`
+        : "";
     if (oldText === text) return;
     oldText = text;
     setNotice(text && el ? { el, text } : null);
@@ -284,7 +318,7 @@ export function useBoardLanding(
     setFailure(null);
     setNotice(null);
     latest.current = null;
-  }, [project]);
+  }, []);
 
   const open = useCallback(
     async (target: Destination) => {
@@ -321,7 +355,10 @@ export function useBoardLanding(
         const request = buildLanding(target, thread);
         if (!target.messageId) {
           session.updateViewState(target.conversationId, (prev) => ({
-            ...prev, followTail: true, anchorMessageId: null, anchorOffsetPx: 0,
+            ...prev,
+            followTail: true,
+            anchorMessageId: null,
+            anchorOffsetPx: 0,
           }));
           threadTail.current = thread ?? null;
         }
@@ -332,7 +369,7 @@ export function useBoardLanding(
             if (signal.aborted || latest.current !== request) return;
             latest.current = null;
             controller.abort();
-            setRequest((prev) => prev === request ? null : prev);
+            setRequest((prev) => (prev === request ? null : prev));
             setFailure(target);
           }, 15_000);
         } else {

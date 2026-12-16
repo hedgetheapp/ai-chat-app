@@ -85,23 +85,39 @@ export async function blockedQueue(
   const path = `conversations/${encodeURIComponent(conversationId)}/sync?after_seq=${after}`;
   const data = await get(path, signal, (raw) => raw);
   if (
-    !data || typeof data !== "object" ||
-    !("conversation_id" in data) || data.conversation_id !== conversationId ||
-    !("has_more" in data) || data.has_more !== false ||
-    !("reset_required" in data) || data.reset_required !== false ||
-    !("boundary_seq" in data) || data.boundary_seq !== after ||
-    !("summary" in data) || !data.summary || typeof data.summary !== "object" ||
-    !("needs_attention" in data.summary) || data.summary.needs_attention !== true ||
-    !("auto_progressing" in data.summary) || data.summary.auto_progressing !== false ||
-    !("job_snapshot" in data) || !Array.isArray(data.job_snapshot)
-  ) return false;
+    !data ||
+    typeof data !== "object" ||
+    !("conversation_id" in data) ||
+    data.conversation_id !== conversationId ||
+    !("has_more" in data) ||
+    data.has_more !== false ||
+    !("reset_required" in data) ||
+    data.reset_required !== false ||
+    !("boundary_seq" in data) ||
+    data.boundary_seq !== after ||
+    !("summary" in data) ||
+    !data.summary ||
+    typeof data.summary !== "object" ||
+    !("needs_attention" in data.summary) ||
+    data.summary.needs_attention !== true ||
+    !("auto_progressing" in data.summary) ||
+    data.summary.auto_progressing !== false ||
+    !("job_snapshot" in data) ||
+    !Array.isArray(data.job_snapshot)
+  )
+    return false;
   const rows: unknown[] = data.job_snapshot;
   return jobs.every((job) =>
-    rows.some((row) =>
-      !!row && typeof row === "object" &&
-      "job_id" in row && row.job_id === job.card_key &&
-      "status" in row && row.status === "queued" &&
-      "updated_at" in row && row.updated_at === job.updated_at,
+    rows.some(
+      (row) =>
+        !!row &&
+        typeof row === "object" &&
+        "job_id" in row &&
+        row.job_id === job.card_key &&
+        "status" in row &&
+        row.status === "queued" &&
+        "updated_at" in row &&
+        row.updated_at === job.updated_at,
     ),
   );
 }

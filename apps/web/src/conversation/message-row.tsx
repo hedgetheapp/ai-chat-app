@@ -158,7 +158,8 @@ export function MessageRow({
   }
 
   const proof = {
-    ref: (node: HTMLElement | null) => bindRow(node, () => onSyncNow({ targetTurn: row.message.turn_seq })),
+    ref: (node: HTMLElement | null) =>
+      bindRow(node, () => onSyncNow({ targetTurn: row.message.turn_seq })),
     "data-row-job": row.message.job_id ?? "",
     "data-row-seq": row.message.server_seq,
     "data-ready": hasCaughtUpToBoundary && !hasSyncError,

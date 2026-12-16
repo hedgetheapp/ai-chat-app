@@ -10,7 +10,15 @@ import {
   listConversations,
   PageConflict,
 } from "./api";
-import { type Board, type Card, type Column, type Group, groups, type Job, type Page } from "./types";
+import {
+  type Board,
+  type Card,
+  type Column,
+  type Group,
+  groups,
+  type Job,
+  type Page,
+} from "./types";
 
 export const POLL_MS = 5_000;
 export const isMoving = (status: string) =>
@@ -241,10 +249,14 @@ export function reconcile(id: string, status: string, requested?: boolean, versi
 
 export function permits(id: string, status: string, item?: Card | Job) {
   const op = operations.get(id);
-  return isMoving(status) && (!op || (
-    op.state === "verified" && op.status === status &&
-    !!item && (versions.get(item) ?? -1) >= op.floor
-  ));
+  return (
+    isMoving(status) &&
+    (!op ||
+      (op.state === "verified" &&
+        op.status === status &&
+        !!item &&
+        (versions.get(item) ?? -1) >= op.floor))
+  );
 }
 
 export function beginCancel(id: string, status: string) {
@@ -258,14 +270,21 @@ export function finishCancel(
   receipt: { status: string; cancel_requested?: boolean | null } | "refused" | "unknown",
 ) {
   if (typeof receipt === "string") result(id, receipt, status);
-  else result(id,
-    receipt.cancel_requested && isMoving(receipt.status) ? "requested" : "reported",
-    receipt.status,
-  );
+  else
+    result(
+      id,
+      receipt.cancel_requested && isMoving(receipt.status) ? "requested" : "reported",
+      receipt.status,
+    );
   recheck(project, id);
 }
 
-export async function cancel(project: string | null, id: string, status: string, item?: Card | Job) {
+export async function cancel(
+  project: string | null,
+  id: string,
+  status: string,
+  item?: Card | Job,
+) {
   if (!permits(id, status, item)) return;
   beginCancel(id, status);
   let receipt: Parameters<typeof finishCancel>[3];
@@ -310,12 +329,17 @@ export async function findTitle(job: Job, signal: AbortSignal) {
   const { id, target_member_id: member, project_id: project, status } = job;
   if (!project || !member || titleFor(project, id) !== undefined) return;
   const group: Group | undefined =
-    status === "queued" ? "waiting" :
-    status === "running" || status === "handoff" ? "working" :
-    status === "failed" ? "failed" :
-    status === "completed" || status === "cancelled" ? "completed" :
-    ["waiting_approval", "manual_review", "unresumable"].includes(status)
-      ? "awaiting_action" : undefined;
+    status === "queued"
+      ? "waiting"
+      : status === "running" || status === "handoff"
+        ? "working"
+        : status === "failed"
+          ? "failed"
+          : status === "completed" || status === "cancelled"
+            ? "completed"
+            : ["waiting_approval", "manual_review", "unresumable"].includes(status)
+              ? "awaiting_action"
+              : undefined;
   if (!group) return;
   const used = new Set<string>();
   let cursor: string | null = null;
@@ -456,10 +480,10 @@ export class BoardStore {
         [source]: { at: failed ? previous.at : Date.now(), failed },
       };
       const { members, assignments } = this.sources;
-      const people = freshness.assignments.at !== null &&
-        freshness.assignments.at > (freshness.members.at ?? 0)
-        ? new Map([...members, ...assignments])
-        : new Map([...assignments, ...members]);
+      const people =
+        freshness.assignments.at !== null && freshness.assignments.at > (freshness.members.at ?? 0)
+          ? new Map([...members, ...assignments])
+          : new Map([...assignments, ...members]);
       this.update({
         freshness,
         missingDirectory: Object.values(freshness).some((v) => v.failed),
@@ -469,35 +493,45 @@ export class BoardStore {
       });
     };
     await Promise.all([
-      listConversations(owner.signal).then((rows) => {
-        if (owner.signal.aborted) return;
-        const ours = rows.filter((c) => c.project_id === this.project);
-        publish("conversations", false, new Map(ours.map((row) => [row.id, row])));
-        if (this.head && this.running) {
-          if (this.blocked.size) {
-            this.blocked.clear();
-            this.schedule();
+      listConversations(owner.signal).then(
+        (rows) => {
+          if (owner.signal.aborted) return;
+          const ours = rows.filter((c) => c.project_id === this.project);
+          publish("conversations", false, new Map(ours.map((row) => [row.id, row])));
+          if (this.head && this.running) {
+            if (this.blocked.size) {
+              this.blocked.clear();
+              this.schedule();
+            }
+            void this.checkQueue(this.head, this.generation.signal);
           }
-          void this.checkQueue(this.head, this.generation.signal);
-        }
-      }, () => publish("conversations", true)),
-      fetchMembers(true, owner.signal).then((rows) => {
-        if (owner.signal.aborted) return;
-        this.sources.members = new Map(rows.map((row) => [row.id, row]));
-        publish("members", false);
-      }, () => publish("members", true)),
-      fetchProjectMembers(this.project, owner.signal).then((rows) => {
-        if (owner.signal.aborted) return;
-        const ours = rows.filter((row) => row.project_id === this.project);
-        this.sources.assignments = new Map(ours.map((row) => [row.member_id, row.member]));
-        publish("assignments", false);
-      }, () => publish("assignments", true)),
+        },
+        () => publish("conversations", true),
+      ),
+      fetchMembers(true, owner.signal).then(
+        (rows) => {
+          if (owner.signal.aborted) return;
+          this.sources.members = new Map(rows.map((row) => [row.id, row]));
+          publish("members", false);
+        },
+        () => publish("members", true),
+      ),
+      fetchProjectMembers(this.project, owner.signal).then(
+        (rows) => {
+          if (owner.signal.aborted) return;
+          const ours = rows.filter((row) => row.project_id === this.project);
+          this.sources.assignments = new Map(ours.map((row) => [row.member_id, row.member]));
+          publish("assignments", false);
+        },
+        () => publish("assignments", true),
+      ),
     ]);
   };
 
   private schedule() {
     clearTimeout(this.timer);
-    if (!this.running || !this.head || !shouldPoll(this.head, !document.hidden, this.blocked)) return;
+    if (!this.running || !this.head || !shouldPoll(this.head, !document.hidden, this.blocked))
+      return;
     this.timer = setTimeout(() => {
       if (!document.hidden) void this.refresh();
     }, POLL_MS);
@@ -509,8 +543,12 @@ export class BoardStore {
     const work = new Map<string, Card[]>();
     for (const col of data.columns) {
       const { waiting, working } = col.groups;
-      if (omitted(col, "working") || omitted(col, "waiting") ||
-          working.cards.some((job) => job.card_type === "job")) return;
+      if (
+        omitted(col, "working") ||
+        omitted(col, "waiting") ||
+        working.cards.some((job) => job.card_type === "job")
+      )
+        return;
       for (const card of waiting.cards) {
         if (card.card_type !== "job" || card.status !== "queued") continue;
         if (!card.conversation_id || !directory.has(card.conversation_id)) return;
@@ -523,7 +561,7 @@ export class BoardStore {
       const conv = directory.get(id);
       if (!conv || signal.aborted || document.hidden || this.head !== data) return;
       try {
-        if (!await blockedQueue(id, conv.last_server_seq, jobs, signal)) return;
+        if (!(await blockedQueue(id, conv.last_server_seq, jobs, signal))) return;
       } catch {
         return;
       }
@@ -555,9 +593,11 @@ export class BoardStore {
 
   private valid(column: Column, group: Group) {
     const part = column.groups[group];
-    return part.cards.length + part.omitted_count === part.total_count &&
+    return (
+      part.cards.length + part.omitted_count === part.total_count &&
       (group !== "completed" || part.omitted_count >= column.groups.completed.older_count) &&
-      (!omitted(column, group) || (part.has_more && !!part.next_cursor));
+      (!omitted(column, group) || (part.has_more && !!part.next_cursor))
+    );
   }
 
   // 先頭は即時反映。再読する群だけ直近表示を保ち、移動先が判明したカードは残さない。
@@ -594,13 +634,19 @@ export class BoardStore {
           const before = old.groups[group];
           const kept = before.cards.filter((card) => {
             const next = known.get(card.card_key);
-            return (!next || (next.member_id === member && next.group === group)) &&
-              (group !== "completed" || Date.parse(card.updated_at) >= cutoff(head, member));
+            return (
+              (!next || (next.member_id === member && next.group === group)) &&
+              (group !== "completed" || Date.parse(card.updated_at) >= cutoff(head, member))
+            );
           });
-          data = this.place(data, {
-            ...old,
-            groups: { ...old.groups, [group]: { ...before, cards: kept } },
-          }, group);
+          data = this.place(
+            data,
+            {
+              ...old,
+              groups: { ...old.groups, [group]: { ...before, cards: kept } },
+            },
+            group,
+          );
         }
         pages.set(key, "busy");
         reads.push(() => this.expand(head, member, group, 0, depth, signal, repair));
@@ -645,8 +691,13 @@ export class BoardStore {
   }
 
   private async expand(
-    start: Board, member: string, group: Group, depth: number, target: number,
-    signal: AbortSignal, repair: boolean,
+    start: Board,
+    member: string,
+    group: Group,
+    depth: number,
+    target: number,
+    signal: AbortSignal,
+    repair: boolean,
   ): Promise<void> {
     const key = pageKey(member, group);
     const cursors = new Set<string>();
@@ -667,16 +718,22 @@ export class BoardStore {
         rememberServer(this.position.seen, page.cards);
         const next = appendPage(data, page);
         const part = next.columns.find((c) => c.member_id === member);
-        const recent = page.cards.filter((row) =>
-          group !== "completed" || Date.parse(row.updated_at) >= cutoff(data, member),
+        const recent = page.cards.filter(
+          (row) => group !== "completed" || Date.parse(row.updated_at) >= cutoff(data, member),
         );
         const added = part?.groups[group].cards.slice(col.groups[group].cards.length);
         const remainingAll = col.groups[group].omitted_count - page.cards.length;
-        if (remainingAll < 0 || page.has_more !== (remainingAll > 0) ||
-            !part || !added?.length || added.length !== recent.length ||
-            !this.valid(part, group) ||
-            (omitted(part, group) && page.cards.length !== recent.length) ||
-            (!part.groups[group].omitted_count && page.has_more)) throw new PageConflict();
+        if (
+          remainingAll < 0 ||
+          page.has_more !== remainingAll > 0 ||
+          !part ||
+          !added?.length ||
+          added.length !== recent.length ||
+          !this.valid(part, group) ||
+          (omitted(part, group) && page.cards.length !== recent.length) ||
+          (!part.groups[group].omitted_count && page.has_more)
+        )
+          throw new PageConflict();
         arrivals.push({ cards: added, version, received });
         data = next;
         count++;
@@ -684,10 +741,13 @@ export class BoardStore {
       const latest = this.state.data;
       const column = data.columns.find((c) => c.member_id === member);
       if (!column || !latest || signal.aborted) return;
-      const ids = new Set(cardsOf(latest)
-        .filter((row) => row.member_id !== member || row.group !== group)
-        .map((row) => row.card_key));
-      if (column.groups[group].cards.some((card) => ids.has(card.card_key))) throw new PageConflict();
+      const ids = new Set(
+        cardsOf(latest)
+          .filter((row) => row.member_id !== member || row.group !== group)
+          .map((row) => row.card_key),
+      );
+      if (column.groups[group].cards.some((card) => ids.has(card.card_key)))
+        throw new PageConflict();
       for (const arrival of arrivals) {
         rememberTitles(this.project, arrival.cards, arrival.version);
         for (const card of arrival.cards) recordRead(card, arrival.version, arrival.received);

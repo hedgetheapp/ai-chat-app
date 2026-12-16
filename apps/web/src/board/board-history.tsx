@@ -2,7 +2,14 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { MemberIcon } from "../components/member/member-icon";
 import { Button } from "../components/ui/button";
 import { fetchBoardCards } from "./api";
-import { type BoardState, beginRead, cutoff, distinct, rememberServer, rememberTitles } from "./store";
+import {
+  type BoardState,
+  beginRead,
+  cutoff,
+  distinct,
+  rememberServer,
+  rememberTitles,
+} from "./store";
 import type { Board, Card } from "./types";
 
 export function BoardHistory({

@@ -2,7 +2,14 @@ import { Link } from "@tanstack/react-router";
 import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { useOpenJobDetail } from "../board";
 import { BoardProject } from "../board/pane";
-import { beginCancel, finishCancel, operationFor, recheck, subscribeOperation, verifyOperation } from "../board/store";
+import {
+  beginCancel,
+  finishCancel,
+  operationFor,
+  recheck,
+  subscribeOperation,
+  verifyOperation,
+} from "../board/store";
 import { ActualDuration, OngoingElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
@@ -198,8 +205,11 @@ export function JobStatusBar({
     }
     operation.finish(outcome);
     if (action === "cancel") {
-      finishCancel(project, jobId, job.status,
-        outcome.kind === "accepted" ? outcome.cancellation ?? "unknown" : outcome.kind,
+      finishCancel(
+        project,
+        jobId,
+        job.status,
+        outcome.kind === "accepted" ? (outcome.cancellation ?? "unknown") : outcome.kind,
       );
     } else {
       recheck(project, jobId);
@@ -402,10 +412,16 @@ export function JobStatusBar({
                   ) : null}
 
                   {canCancel && !jobFeedback && guarded(job.job_id, job.status) && (
-                    <Button size="sm" variant="outline" onClick={() => {
-                      void verifyOperation(project, job.job_id);
-                      void onSyncNow({ targetTurn: job.turn_seq });
-                    }}>状態を再確認</Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        void verifyOperation(project, job.job_id);
+                        void onSyncNow({ targetTurn: job.turn_seq });
+                      }}
+                    >
+                      状態を再確認
+                    </Button>
                   )}
                   {canCancel ? (
                     <Button
@@ -423,13 +439,7 @@ export function JobStatusBar({
                     variant="ghost"
                     size="sm"
                     data-testid={`job-detail-open-${job.job_id}`}
-                    onClick={(event) =>
-                      openJob(
-                        job.job_id,
-                        "",
-                        event.currentTarget,
-                      )
-                    }
+                    onClick={(event) => openJob(job.job_id, "", event.currentTarget)}
                   >
                     ジョブ詳細
                   </Button>

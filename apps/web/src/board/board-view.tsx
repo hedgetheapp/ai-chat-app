@@ -99,7 +99,12 @@ export function localStatusLabel() {
   const fallback = "送信待ち（送信箱）";
   try {
     const meta: unknown = Reflect.apply(getJobStatusMeta, undefined, ["queued_local"]);
-    if (meta && typeof meta === "object" && "displayLabel" in meta && meta.displayLabel === fallback) {
+    if (
+      meta &&
+      typeof meta === "object" &&
+      "displayLabel" in meta &&
+      meta.displayLabel === fallback
+    ) {
       return meta.displayLabel;
     }
   } catch {
@@ -142,12 +147,17 @@ function SessionSummary({ card, project }: { card: Card; project: string }) {
     const done = (detail: Detail | null) => {
       if (!owner.signal.aborted) setLoaded({ card, detail });
     };
-    void fetchJobDetail(card.card_key, owner.signal).then((detail) => {
-      const same = detail.job.project_id === project &&
-        detail.execution_session?.id === card.execution_session?.id &&
-        detail.execution_session?.provider_session_id === card.execution_session?.provider_session_id;
-      done(same ? detail : null);
-    }, () => done(null));
+    void fetchJobDetail(card.card_key, owner.signal).then(
+      (detail) => {
+        const same =
+          detail.job.project_id === project &&
+          detail.execution_session?.id === card.execution_session?.id &&
+          detail.execution_session?.provider_session_id ===
+            card.execution_session?.provider_session_id;
+        done(same ? detail : null);
+      },
+      () => done(null),
+    );
     return () => owner.abort();
   }, [card, project, shown]);
   const detail = loaded?.card === card ? loaded.detail : undefined;
@@ -162,7 +172,14 @@ function SessionSummary({ card, project }: { card: Card; project: string }) {
         <p>セッション状態を取得できませんでした</p>
       )}
       {session?.session_state_reason && <p>{session.session_state_reason}</p>}
-      {detail && <Settings item={{ accepted_settings: detail.job.accepted_settings, execution_session: detail.execution_session }} />}
+      {detail && (
+        <Settings
+          item={{
+            accepted_settings: detail.job.accepted_settings,
+            execution_session: detail.execution_session,
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -360,7 +377,9 @@ function MemberColumn({
       className="h-full min-w-0 shrink-0 space-y-[var(--board-group-gap)] overflow-y-auto overscroll-contain p-1 [overflow-wrap:anywhere]"
     >
       <ColumnHead col={col} icon={state.members.get(id)?.icon_preset_id ?? null} />
-      {!hasCards && !state.missingDirectory && <p className="text-sm">表示できるカードはありません</p>}
+      {!hasCards && !state.missingDirectory && (
+        <p className="text-sm">表示できるカードはありません</p>
+      )}
       {groups.map(groupRows)}
       {col.groups.completed.older_count > 0 && (
         <Button variant="outline" size="sm" onClick={history}>
@@ -490,11 +509,15 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
         <div role="alert" className="text-xs">
           {(["conversations", "members", "assignments"] as const).map((source) => {
             const info = state.freshness[source];
-            const name = { conversations: "会話一覧", members: "メンバー", assignments: "配属" }[source];
+            const name = { conversations: "会話一覧", members: "メンバー", assignments: "配属" }[
+              source
+            ];
             return info.failed ? (
               <p key={source}>
                 {name}を取得できませんでした。
-                {info.at === null ? "未取得" : `前回の情報（${new Date(info.at).toLocaleString()}）を表示中`}
+                {info.at === null
+                  ? "未取得"
+                  : `前回の情報（${new Date(info.at).toLocaleString()}）を表示中`}
               </p>
             ) : null;
           })}

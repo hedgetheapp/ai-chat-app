@@ -64,10 +64,11 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
     screens.set(key, {
       id: current,
       routeIds: stack.map((row) => row.id),
-      backTo: (id) => setStack((prev) => {
-        const index = prev.findIndex((row) => row.id === id);
-        return index < 0 ? prev : prev.slice(0, index + 1);
-      }),
+      backTo: (id) =>
+        setStack((prev) => {
+          const index = prev.findIndex((row) => row.id === id);
+          return index < 0 ? prev : prev.slice(0, index + 1);
+        }),
     });
     return () => {
       screens.delete(key);
@@ -85,10 +86,9 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
     setStack((prev) => [...prev.slice(0, -1), { ...route, top }, { id, title: "", top: 0 }]);
   };
   return (
-    <div
+    <section
       ref={scroller}
       data-testid={`s13-job-${current}`}
-      role="region"
       aria-label={`ジョブ詳細（${current}）`}
       className="h-full min-h-0 space-y-3 overflow-y-auto overscroll-contain p-[var(--job-detail-padding)] text-sm [overflow-wrap:anywhere]"
     >
@@ -114,7 +114,7 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
           manager.requestClose(key, () => go(target));
         }}
       />
-    </div>
+    </section>
   );
 }
 
@@ -204,11 +204,13 @@ function JobBody({
 }) {
   const { detail, received, retry, error, changed } = useDetail(route.id);
   const operation = useSyncExternalStore(
-    subscribeOperation, () => operationFor(route.id), () => undefined,
+    subscribeOperation,
+    () => operationFor(route.id),
+    () => undefined,
   );
   const title = useSyncExternalStore(
     subscribeTitles,
-    () => detail ? representative(detail, route.title) : route.title,
+    () => (detail ? representative(detail, route.title) : route.title),
     () => route.title,
   );
   const focus = useRef<HTMLDivElement | null>(null);
@@ -256,8 +258,12 @@ function JobBody({
       restore();
     }
     const last = focusedAction.current;
-    if (last !== null && !last.isConnected && document.activeElement === document.body &&
-        (operation || detail)) {
+    if (
+      last !== null &&
+      !last.isConnected &&
+      document.activeElement === document.body &&
+      (operation || detail)
+    ) {
       focus.current?.focus({ preventScroll: true });
       focusedAction.current = null;
     }
@@ -284,9 +290,11 @@ function JobBody({
         conversationId: conv,
         messageId,
         jobId: job.id,
-        ...(origin ? { statusLabel: job.status_label }
-          : serverSeq === undefined ? { row: "result" as const }
-          : { row: "notice" as const, serverSeq }),
+        ...(origin
+          ? { statusLabel: job.status_label }
+          : serverSeq === undefined
+            ? { row: "result" as const }
+            : { row: "notice" as const, serverSeq }),
       });
   };
   const label = actionLabel(job.status, job.message_id);
@@ -358,7 +366,8 @@ function JobBody({
               結果を開く
             </Button>
           )}
-          {job.status === "cancelled" && job.result_message_id &&
+          {job.status === "cancelled" &&
+            job.result_message_id &&
             job.status_label === "中断済み（途中出力）" && (
               <p>回収された途中出力は会話から確認できます。</p>
             )}
@@ -388,10 +397,16 @@ function JobBody({
             {detail.arrival_history.map((entry) => (
               <li key={entry.id} className="flex flex-wrap items-center gap-2">
                 <FullDateTime value={entry.created_at} />
-                <span>{entry.status ? getJobStatusPresentation(entry.status).label : "状態通知"}</span>
+                <span>
+                  {entry.status ? getJobStatusPresentation(entry.status).label : "状態通知"}
+                </span>
                 {entry.error_code && <span>{entry.error_code}</span>}
                 {conv && (
-                  <Button size="sm" variant="ghost" onClick={() => open(entry.id, false, entry.server_seq)}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => open(entry.id, false, entry.server_seq)}
+                  >
                     会話の通知を開く
                   </Button>
                 )}

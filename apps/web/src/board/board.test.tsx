@@ -9,14 +9,14 @@ import { bindRow } from "./pane";
 import { actionLabel, CancelControl, Status, Times } from "./parts";
 import {
   appendPage,
-  beginRead,
-  cardTime,
-  finishCancel,
   BoardStore,
   badge,
+  beginRead,
   cancel,
+  cardTime,
   cutoff,
   elapsed,
+  finishCancel,
   mergeWaiting,
   omitted,
   operationFor,
@@ -309,7 +309,10 @@ it("drops a late generation; keeps the group on failure and retries the same opa
         cards: [
           { ...card, group: "completed", card_key: "extra" },
           ...["x", "y", "z"].map((card_key) => ({
-            ...card, group: "completed", card_key, updated_at: "2026-11-28T00:00:00Z",
+            ...card,
+            group: "completed",
+            card_key,
+            updated_at: "2026-11-28T00:00:00Z",
           })),
         ],
       }),
@@ -451,8 +454,11 @@ it("tracks the member rather than the old index; plain opens never claim a statu
 
 it("keeps the shared queued_local wording and never recommends an unknown retry", () => {
   expect(localStatusLabel()).toBe("送信待ち（送信箱）");
-  const job = { ...parseDetail(detail).job, status: "failed",
-    error: { code: "unclassified", message: "公開理由" } };
+  const job = {
+    ...parseDetail(detail).job,
+    status: "failed",
+    error: { code: "unclassified", message: "公開理由" },
+  };
   const markup = html(<Status item={job} />);
   expect(markup).toContain("公開理由");
   expect(markup).toContain("unclassified");
@@ -461,7 +467,7 @@ it("keeps the shared queued_local wording and never recommends an unknown retry"
 
 for (const order of ["board", "detail", "both-failed"]) {
   it(`protects stale views through ${order}, reopen and verification`, async () => {
-    const id = "stale-" + order;
+    const id = `stale-${order}`;
     const job = { ...parseDetail(detail).job, status: "queued", id };
     const base = first().groups.awaiting_action.cards[0];
     if (!base) throw new Error("missing");
@@ -511,12 +517,19 @@ it("requires a fresh matching observation after refusal, claim and unknown", () 
 });
 
 it("reconciles empty, duplicate and out-of-window terminal pages once, then retries the head", async () => {
-  for (const cards of [[], [{ ...card, group: "completed", card_key: "finished" }],
-    [{ ...card, group: "completed", card_key: "past", updated_at: "2026-12-08T23:59:59Z" }]]) {
+  for (const cards of [
+    [],
+    [{ ...card, group: "completed", card_key: "finished" }],
+    [{ ...card, group: "completed", card_key: "past", updated_at: "2026-12-08T23:59:59Z" }],
+  ]) {
     const store = new BoardStore("p");
-    const request = vi.fn(async (path: string) => Response.json(path.includes("/cards?")
-      ? { ...empty, group: "completed", member_id: "alice", cards }
-      : board));
+    const request = vi.fn(async (path: string) =>
+      Response.json(
+        path.includes("/cards?")
+          ? { ...empty, group: "completed", member_id: "alice", cards }
+          : board,
+      ),
+    );
     vi.stubGlobal("fetch", request);
     await store.refresh();
     await store.more("alice", "completed");
@@ -533,19 +546,47 @@ it("reconciles empty, duplicate and out-of-window terminal pages once, then retr
 it("keeps page observations and positions while another column and badge refresh", async () => {
   const store = new BoardStore("p");
   const running = { ...card, group: "working", status: "running", elapsed_sec: 20 };
-  const working = { ...empty, total_count: 2, omitted_count: 1, has_more: true,
-    next_cursor: "opaque", cards: [{ ...running, card_key: "run" }] };
-  const head = { ...board, columns: [
-    { ...column, groups: { ...column.groups, working } },
-    { ...column, member_id: "b", groups: { ...column.groups, awaiting_action: empty,
-      completed: { ...empty, older_count: 0, window_days: 7 } } },
-  ] };
-  const request = vi.fn()
+  const working = {
+    ...empty,
+    total_count: 2,
+    omitted_count: 1,
+    has_more: true,
+    next_cursor: "opaque",
+    cards: [{ ...running, card_key: "run" }],
+  };
+  const head = {
+    ...board,
+    columns: [
+      { ...column, groups: { ...column.groups, working } },
+      {
+        ...column,
+        member_id: "b",
+        groups: {
+          ...column.groups,
+          awaiting_action: empty,
+          completed: { ...empty, older_count: 0, window_days: 7 },
+        },
+      },
+    ],
+  };
+  const request = vi
+    .fn()
     .mockResolvedValueOnce(Response.json(head))
-    .mockResolvedValueOnce(Response.json({ ...empty, group: "working", member_id: "alice",
-      cards: [{ ...running, card_key: "run2" }] }))
-    .mockResolvedValueOnce(Response.json({ ...head, action_required_total: 9,
-      columns: head.columns.map((item) => ({ ...item, name: "new" })) }))
+    .mockResolvedValueOnce(
+      Response.json({
+        ...empty,
+        group: "working",
+        member_id: "alice",
+        cards: [{ ...running, card_key: "run2" }],
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        ...head,
+        action_required_total: 9,
+        columns: head.columns.map((item) => ({ ...item, name: "new" })),
+      }),
+    )
     .mockRejectedValueOnce(new Error("offline"));
   vi.stubGlobal("fetch", request);
   const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
@@ -567,17 +608,22 @@ it("keeps page observations and positions while another column and badge refresh
 it("keeps independent directory evidence and replaces it on confirmed reassignment", async () => {
   const store = new BoardStore("p");
   let phase = 0;
-  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
-    if (phase === 1 && path.includes("/conversations")) throw new Error("offline");
-    if (phase === 2 && path.includes("/members")) throw new Error("offline");
-    if (path.includes("/conversations")) return Response.json({ conversations: [
-      { ...conversation, project_id: phase === 2 ? "q" : "p" },
-    ] });
-    if (path.includes("/projects/p/members")) return Response.json({
-      assignments: [{ id: "a", project_id: "p", member_id: "alice", is_active: 1, member }],
-    });
-    return Response.json({ members: [member] });
-  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path: string) => {
+      if (phase === 1 && path.includes("/conversations")) throw new Error("offline");
+      if (phase === 2 && path.includes("/members")) throw new Error("offline");
+      if (path.includes("/conversations"))
+        return Response.json({
+          conversations: [{ ...conversation, project_id: phase === 2 ? "q" : "p" }],
+        });
+      if (path.includes("/projects/p/members"))
+        return Response.json({
+          assignments: [{ id: "a", project_id: "p", member_id: "alice", is_active: 1, member }],
+        });
+      return Response.json({ members: [member] });
+    }),
+  );
   await store.loadDirectory();
   const last = store.snapshot();
   expect(last.conversations.has("c")).toBe(true);
@@ -585,7 +631,10 @@ it("keeps independent directory evidence and replaces it on confirmed reassignme
   await store.loadDirectory();
   const held = store.snapshot();
   expect(held.conversations).toBe(last.conversations);
-  expect(held.freshness.conversations).toEqual({ at: last.freshness.conversations.at, failed: true });
+  expect(held.freshness.conversations).toEqual({
+    at: last.freshness.conversations.at,
+    failed: true,
+  });
   expect(held.freshness.members.failed).toBe(false);
   phase = 2;
   await store.loadDirectory();
@@ -597,22 +646,35 @@ it("keeps independent directory evidence and replaces it on confirmed reassignme
 
 it("keeps a missing origin distinct from the parent lookup", () => {
   const target = { projectId: "p", conversationId: "thread", messageId: null, jobId: "j" };
-  const request = buildLanding(target, { ...conversation, id: "thread", scope_type: "thread",
-    parent_conversation_id: "c", root_message_id: "parent" } as ConversationDetail);
+  const request = buildLanding(target, {
+    ...conversation,
+    id: "thread",
+    scope_type: "thread",
+    parent_conversation_id: "c",
+    root_message_id: "parent",
+  } as ConversationDetail);
   expect(request).toMatchObject({ fromBoard: true, messageId: "parent", destination: target });
   expect(request?.threadConversationId).toBeUndefined();
 });
 
 function queueFixture(omittedCount: number) {
   const cards = Array.from({ length: 20 }, (_, index) => ({
-    ...card, status: "queued", group: "waiting", card_key: `queue-${index}`,
+    ...card,
+    status: "queued",
+    group: "waiting",
+    card_key: `queue-${index}`,
   }));
   const waiting = {
-    ...empty, cards, total_count: cards.length + omittedCount,
-    omitted_count: omittedCount, has_more: omittedCount > 0, next_cursor: omittedCount ? "next" : null,
+    ...empty,
+    cards,
+    total_count: cards.length + omittedCount,
+    omitted_count: omittedCount,
+    has_more: omittedCount > 0,
+    next_cursor: omittedCount ? "next" : null,
   };
   return {
-    ...board, columns: [{ ...column, groups: { ...column.groups, waiting } }],
+    ...board,
+    columns: [{ ...column, groups: { ...column.groups, waiting } }],
   };
 }
 
@@ -634,19 +696,37 @@ it("uses the real 5s timer and only stops for complete sync evidence or hidden d
     if (path.includes("/sync?")) {
       summaries++;
       return Response.json({
-        conversation_id: "c", boundary_seq: 1, applied_last_seq: 1, has_more: false,
-        reset_required: false, messages: [], thread_reply_counts: [],
+        conversation_id: "c",
+        boundary_seq: 1,
+        applied_last_seq: 1,
+        has_more: false,
+        reset_required: false,
+        messages: [],
+        thread_reply_counts: [],
         job_snapshot: data.columns[0]?.groups.waiting.cards.map((item) => ({
-          job_id: item.card_key, status: item.status, updated_at: item.updated_at,
+          job_id: item.card_key,
+          status: item.status,
+          updated_at: item.updated_at,
         })),
         summary: { needs_attention: true, auto_progressing: false },
       });
     }
     if (path.includes("/conversations")) return Response.json({ conversations: [conversation] });
-    if (path.includes("/board/cards")) return Response.json({
-      ...empty, group: "waiting", member_id: "alice",
-      cards: [{ ...card, card_key: "queue-21", group: "waiting", status: "queued", conversation_id: "q" }],
-    });
+    if (path.includes("/board/cards"))
+      return Response.json({
+        ...empty,
+        group: "waiting",
+        member_id: "alice",
+        cards: [
+          {
+            ...card,
+            card_key: "queue-21",
+            group: "waiting",
+            status: "queued",
+            conversation_id: "q",
+          },
+        ],
+      });
     return Response.json({ assignments: [], members: [] });
   });
   vi.stubGlobal("fetch", request);
@@ -667,7 +747,9 @@ it("uses the real 5s timer and only stops for complete sync evidence or hidden d
     expect(boardReads).toBe(2);
     await vi.waitFor(() => expect(store.snapshot().loading).toBe(false));
     await store.more("alice", "waiting");
-    expect(store.snapshot().data?.columns[0]?.groups.waiting.cards.at(-1)?.conversation_id).toBe("q");
+    expect(store.snapshot().data?.columns[0]?.groups.waiting.cards.at(-1)?.conversation_id).toBe(
+      "q",
+    );
     await vi.waitFor(() => expect(boardReads).toBe(3), { timeout: 7000 });
     expect((times[2] ?? 0) - (times[1] ?? 0)).toBeGreaterThanOrEqual(4900);
     doc.hidden = true;
@@ -685,15 +767,20 @@ it("does not postpone the head timer while a page remains outstanding", async ()
   vi.stubGlobal("window", new EventTarget());
   let boardReads = 0;
   let release: (value: Response) => void = () => undefined;
-  const gate = new Promise<Response>((resolve) => { release = resolve; });
-  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
-    if (path.endsWith("/board")) {
-      boardReads++;
-      return Response.json(queueFixture(boardReads === 1 ? 1 : 0));
-    }
-    if (path.includes("/board/cards")) return gate;
-    return Response.json({ conversations: [], assignments: [], members: [] });
-  }));
+  const gate = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path: string) => {
+      if (path.endsWith("/board")) {
+        boardReads++;
+        return Response.json(queueFixture(boardReads === 1 ? 1 : 0));
+      }
+      if (path.includes("/board/cards")) return gate;
+      return Response.json({ conversations: [], assignments: [], members: [] });
+    }),
+  );
   const store = new BoardStore("p");
   const stop = store.start();
   try {
@@ -710,7 +797,9 @@ it("does not postpone the head timer while a page remains outstanding", async ()
 }, 10_000);
 
 it("reports rejected navigations, retries the same address and allows return", async () => {
-  const navigate = vi.fn(async () => { throw new Error("cancelled"); });
+  const navigate = vi.fn(async () => {
+    throw new Error("cancelled");
+  });
   const target = { projectId: "outside", conversationId: "thread", messageId: "m", jobId: "j" };
   const go = navigationTo(navigate); // 戻りは reject のみ
   const action = (label: string) =>
@@ -732,10 +821,19 @@ it("waits for sync and actual focus, updates and clears a same-row notice", asyn
   const slot = document.createElement("span");
   slot.dataset.boardNotice = "";
   item.tabIndex = -1;
-  Object.assign(row.dataset, { rowKind: "confirmed", conversation: "c", messageId: "m", ready: "true" });
+  Object.assign(row.dataset, {
+    rowKind: "confirmed",
+    conversation: "c",
+    messageId: "m",
+    ready: "true",
+  });
   Object.assign(item.dataset, {
-    boardJob: "j", boardConversation: "c", boardOrigin: "m", currentLabel: "実行中",
-    stale: "false", synced: "true",
+    boardJob: "j",
+    boardConversation: "c",
+    boardOrigin: "m",
+    currentLabel: "実行中",
+    stale: "false",
+    synced: "true",
   });
   item.append(slot);
   row.append(item);
@@ -751,21 +849,35 @@ it("waits for sync and actual focus, updates and clears a same-row notice", asyn
   const failure = vi.fn();
   const feedback = vi.fn();
   try {
-    const sync = vi.fn(() => new Promise<boolean>((resolve) => { complete = resolve; }));
+    const sync = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          complete = resolve;
+        }),
+    );
     bindRow(row, sync);
-    watchDestination(pane, { conversationId: "c", projectId: "p", messageId: "m",
-      jobId: "j", statusLabel: "承認待ち" }, owner, feedback, failure);
+    watchDestination(
+      pane,
+      { conversationId: "c", projectId: "p", messageId: "m", jobId: "j", statusLabel: "承認待ち" },
+      owner,
+      feedback,
+      failure,
+    );
     await vi.waitFor(() => expect(sync).toHaveBeenCalledTimes(1));
     expect(document.activeElement).not.toBe(item);
     complete(true);
     await vi.waitFor(() => expect(document.activeElement).toBe(item));
-    await vi.waitFor(() => expect(feedback).toHaveBeenLastCalledWith(
-      expect.objectContaining({ text: expect.stringContaining("実行中") }),
-    ));
+    await vi.waitFor(() =>
+      expect(feedback).toHaveBeenLastCalledWith(
+        expect.objectContaining({ text: expect.stringContaining("実行中") }),
+      ),
+    );
     item.dataset.currentLabel = "完了";
-    await vi.waitFor(() => expect(feedback).toHaveBeenLastCalledWith(
-      expect.objectContaining({ text: expect.stringContaining("完了") }),
-    ));
+    await vi.waitFor(() =>
+      expect(feedback).toHaveBeenLastCalledWith(
+        expect.objectContaining({ text: expect.stringContaining("完了") }),
+      ),
+    );
     item.dataset.stale = "true";
     await vi.waitFor(() => expect(feedback).toHaveBeenLastCalledWith(null));
     expect(failure).not.toHaveBeenCalled();
