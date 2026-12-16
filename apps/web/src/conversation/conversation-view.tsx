@@ -26,6 +26,11 @@ import { ConversationComposer } from "./composer";
 import { InlineThread } from "./inline-thread";
 import { originalRecipient } from "./job-status-bar";
 import { locate, matchesThread, reach } from "./landing";
+import {
+  type ApprovalLandingFailure,
+  isBoardApprovalRequest,
+  reportApprovalLanding,
+} from "./landing-feedback";
 import { MessageRow } from "./message-row";
 import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
 import { conversationSessionStore } from "./store";
@@ -252,6 +257,7 @@ export function ConversationView({
     landingRequest && failedRequest === landingRequest
       ? "指定されたメッセージを取得できませんでした"
       : null;
+  const boardApprovalLanding = !!landingRequest && isBoardApprovalRequest(landingRequest);
   const positioning = useRef(false);
   const landingChild = useRef<string | null>(null);
   const initialPositionedRef = useRef(false);
@@ -277,7 +283,9 @@ export function ConversationView({
       landingRequest.threadConversationId ?? landingRequest.targetConversationId ?? null;
     cancelRestore();
     initialPositionedRef.current = true;
+    const boardApproval = isBoardApprovalRequest(landingRequest);
     const run = async () => {
+      let failure: ApprovalLandingFailure = "not_found";
       try {
         const target = await locate(
           engine,
@@ -288,11 +296,19 @@ export function ConversationView({
           (id) => {
             landingChild.current = id;
           },
+          boardApproval
+            ? (reason) => {
+                failure = reason;
+              }
+            : undefined,
         );
         if (signal.aborted) return;
         if (
           target &&
-          (await reach(scrollContainerRef.current, target, signal)) &&
+          (await reach(scrollContainerRef.current, target, signal, () => {
+            if ("fromBoard" in landingRequest && landingRequest.fromBoard === true)
+              reportApprovalLanding(landingRequest, "proposal");
+          })) &&
           !signal.aborted
         ) {
           landingChild.current = null;
@@ -300,13 +316,22 @@ export function ConversationView({
           callbacks.current.onLandingHandled?.(landingRequest);
           return;
         }
-      } catch {
-        // 照合失敗も未着地。別会話の同じ ID へは移動しない。
+        // The ID was resolved, but we could not present the requested target.
+        if (target) failure = "lookup_failed";
+      } catch (error) {
+        // 同一対象の取得拒否と、取得できた集合に見つからない場合を分ける。
+        failure =
+          error instanceof ConversationApiError && error.status === 404
+            ? "not_found"
+            : "lookup_failed";
       }
       if (signal.aborted) return;
       landingChild.current = null;
       positioning.current = false;
-      if (landingRequest.threadDetail) callbacks.current.onLandingFailed?.(landingRequest);
+      if (boardApproval && callbacks.current.onLandingFailed) {
+        reportApprovalLanding(landingRequest, failure);
+        callbacks.current.onLandingFailed(landingRequest);
+      } else if (landingRequest.threadDetail) callbacks.current.onLandingFailed?.(landingRequest);
       else setFailedRequest(landingRequest);
     };
     void run();
@@ -874,7 +899,10 @@ export function ConversationView({
           isInWindow ? "min-h-16" : "min-h-0",
         )}
       >
-        {session.syncError && !session.hasLoadedOnce && session.displayState.rows.length === 0 ? (
+        {!boardApprovalLanding &&
+        session.syncError &&
+        !session.hasLoadedOnce &&
+        session.displayState.rows.length === 0 ? (
           <FetchErrorView
             variant="initial"
             target="会話"
@@ -884,7 +912,7 @@ export function ConversationView({
           />
         ) : (
           <div className="flex flex-col gap-[var(--density-message-gap)]">
-            {session.syncError ? (
+            {!boardApprovalLanding && session.syncError ? (
               <FetchErrorView
                 variant={session.hasLoadedOnce ? "update" : "initial"}
                 target="会話"

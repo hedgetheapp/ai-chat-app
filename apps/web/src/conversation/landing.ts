@@ -1,5 +1,8 @@
 import type { OutboxEngine } from "../lib/outbox";
 import { fetchConversationDetail, fetchConversations } from "./api";
+import type { ApprovalLandingFailure } from "./landing-feedback";
+import { isBoardApprovalRequest } from "./landing-feedback";
+import { proposalFromResponse } from "./proposal";
 import { captureScrollPosition } from "./scroll-position";
 import { conversationSessionStore } from "./store";
 import { conversationSession } from "./sync-session";
@@ -25,6 +28,7 @@ type Destination = {
   id: string;
   kind: "local" | "confirmed";
   messageId: string;
+  requiresProposal?: true;
 };
 
 export async function locate(
@@ -34,17 +38,34 @@ export async function locate(
   request: LandingRequest,
   signal: AbortSignal,
   beforeExpand?: (id: string) => void,
+  onMissing?: (reason: ApprovalLandingFailure) => void,
 ): Promise<Destination | null> {
   if (signal.aborted) return null;
   const { messageId, rootMessageId } = request;
   const target = request.threadConversationId ?? request.targetConversationId;
   const kind = request.purpose === "403" ? "local" : "confirmed";
   const session = conversationSession(engine, parent);
-  if (!target || target === parent) {
-    if (await session.probe(messageId, kind, signal)) return { id: parent, kind, messageId };
-    if (target || signal.aborted || session.snapshot().syncError) return null;
-  } else if (kind === "confirmed" && (!(await session.request()) || signal.aborted)) {
+  const finish = (id: string, source: typeof session): Destination => {
+    if (isBoardApprovalRequest(request)) {
+      const row = source
+        .snapshot()
+        .displayState.rows.find(
+          (candidate) => candidate.kind === "confirmed" && candidate.message_id === messageId,
+        );
+      if (row?.kind === "confirmed" && proposalFromResponse(row.message))
+        return { id, kind, messageId, requiresProposal: true };
+    }
+    return { id, kind, messageId };
+  };
+  const missing = (source: typeof session) => {
+    if (!signal.aborted) onMissing?.(source.snapshot().syncError ? "lookup_failed" : "not_found");
     return null;
+  };
+  if (!target || target === parent) {
+    if (await session.probe(messageId, kind, signal)) return finish(parent, session);
+    if (target || signal.aborted || session.snapshot().syncError) return missing(session);
+  } else if (kind === "confirmed" && (!(await session.request()) || signal.aborted)) {
+    return missing(session);
   }
   if (kind === "local" && target && target !== parent && !request.threadDetail) {
     // 既にこの親で照合済みの子に限る。永続化された展開ヒントだけでは不十分。
@@ -92,7 +113,10 @@ export async function locate(
     }
     if (!hasRoot()) continue;
     const child = conversationSession(engine, thread.id);
-    if (!(await child.probe(messageId, kind, signal))) continue;
+    if (!(await child.probe(messageId, kind, signal))) {
+      if (isBoardApprovalRequest(request) && child.snapshot().syncError) return missing(child);
+      continue;
+    }
     if (signal.aborted || !hasRoot()) return null;
     beforeExpand?.(thread.id);
     conversationSessionStore.expandThread(parent, {
@@ -102,9 +126,9 @@ export async function locate(
       title: thread.title.trim() || request.titleHint || "スレッド",
       isArchived: thread.is_archived === 1 || thread.project_is_archived || !!request.archivedHint,
     });
-    return { id: thread.id, kind, messageId };
+    return finish(thread.id, child);
   }
-  return null;
+  return missing(session);
 }
 
 function frame() {
@@ -117,6 +141,7 @@ export async function reach(
   list: HTMLElement | null,
   destination: Destination,
   signal: AbortSignal,
+  onProposal?: () => void,
 ) {
   if (!list || signal.aborted) return false;
   const viewport = list.closest<HTMLElement>("[data-sync-viewport]") ?? list;
@@ -142,6 +167,7 @@ export async function reach(
       node.closest("[data-row-kind]") === row &&
       node.dataset.proposalHeading === destination.messageId,
   );
+  if (destination.requiresProposal && !proposal) return false;
   const target = proposal ?? status ?? row;
   highlights.get(viewport)?.();
   let timer: number | undefined;
@@ -193,5 +219,6 @@ export async function reach(
   }
   signal.removeEventListener("abort", clear);
   timer = window.setTimeout(clear, 2200);
+  if (proposal) onProposal?.();
   return true;
 }

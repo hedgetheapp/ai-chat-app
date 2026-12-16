@@ -18,7 +18,7 @@ import {
   parseSystemStatusNotice,
   publicJobReason,
 } from "./labels";
-import { parseProposal } from "./proposal";
+import { proposalFromResponse } from "./proposal";
 import { ProposalCard } from "./proposal-card";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
 
@@ -221,10 +221,7 @@ export function MessageRow({
     ? (senderMember?.name ?? row.message.sender_member_id?.slice(0, 8) ?? "AI メンバー")
     : "清志";
   const isPartialCancelled = row.display_category === "partial_cancelled";
-  const proposal =
-    isAi && !isPartialCancelled && row.message.delivery_status === "completed"
-      ? parseProposal(row.message.structured_actions_json)
-      : null;
+  const proposal = isPartialCancelled ? null : proposalFromResponse(row.message);
   const branchable = !isThread && isMessageBranchable(row);
   const hasExistingThread = threadInfo !== null;
 

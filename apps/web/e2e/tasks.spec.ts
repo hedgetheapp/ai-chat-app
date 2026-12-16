@@ -3,7 +3,7 @@
  * T-01 UI | 未作成版0・競合で非反映 | D1同時更新はWave 3
  * T-02 | 日付・画面・上下とドラッグ・保存・競合 | Android実機は介入ポイント3/T-32
  * T-03 UI | 人の明示承認・依存・部分結果・同一再送 | AI即時反映は対象外
- * S15 / A5 | ノート、到着印、移動先版、提案着地 | ボード/会話の統合は製品一式でも確認
+ * S15 / A5 | ノート、既存受信→到着印、移動先版、提案着地 | 503・未特定・復帰・非提案を別々に確認
  */
 import { expect, type Page, test } from "@playwright/test";
 
@@ -146,7 +146,15 @@ const reload = (page: Page) =>
   page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
 async function mock(
   page: Page,
-  mode: "normal" | "empty" | "only" | "other" | "lost" | "partial" | "references" = "normal",
+  mode:
+    | "normal"
+    | "empty"
+    | "only"
+    | "other"
+    | "lost"
+    | "partial"
+    | "references"
+    | "landing" = "normal",
 ) {
   const day = today();
   const tomorrow = new Date(Date.parse(day + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
@@ -161,8 +169,12 @@ async function mock(
   let conflict = false,
     missing = false,
     offline = false,
-    failLink = false,
-    failSync = false;
+    failLink = false;
+  type LandingRead = { at: number; after: number; conversation: string; status: number };
+  const landingReads: LandingRead[] = [];
+  let landingMode: "unloaded" | "offline" | "success" | "ordinary" = "unloaded";
+  let landingHold: Promise<void> | null = null;
+  let mainLive: { id: string; seq: number } | null = null;
   let linked = false,
     noteCreates = 0,
     posts = 0;
@@ -261,8 +273,20 @@ async function mock(
         project_id: null,
         project_status: null,
       });
-    if (path === "/conversations/c/sync") {
-      if (failSync) return ok({ error: "offline" }, 503);
+    if (path === "/conversations/c/sync" || path === "/conversations/main/sync") {
+      const scope = path === "/conversations/main/sync" ? "main" : "c";
+      const after = Number(url.searchParams.get("after_seq"));
+      const phase = landingMode;
+      if (scope === "c" && mode === "landing") {
+        landingReads.push({
+          at: Date.now(),
+          after,
+          conversation: scope,
+          status: phase === "offline" ? 503 : 200,
+        });
+        if (landingHold) await landingHold;
+      }
+      if (scope === "c" && phase === "offline") return ok({ error: "offline" }, 503);
       const message = {
         id: "proposal",
         conversation_id: "c",
@@ -294,6 +318,63 @@ async function mock(
         ended_at: null,
         updated_at: now,
       };
+      if (scope === "main") {
+        const initial = {
+          ...message,
+          id: "main-history",
+          conversation_id: scope,
+          project_id: null,
+          job_id: null,
+        };
+        const incoming = mainLive
+          ? { ...initial, id: mainLive.id, server_seq: mainLive.seq, turn_seq: mainLive.seq }
+          : null;
+        const boundary = incoming?.server_seq ?? 1;
+        return ok({
+          conversation_id: scope,
+          boundary_seq: boundary,
+          applied_last_seq: boundary,
+          has_more: false,
+          reset_required: false,
+          // Echoing the same confirmed row is deliberate; duplicate sync must not announce again.
+          messages: incoming ? [initial, incoming] : [initial],
+          job_snapshot: [],
+          summary: { needs_attention: false, auto_progressing: false },
+          thread_reply_counts: [],
+        });
+      }
+      if (mode === "landing") {
+        const unrelated = { ...message, id: "old", job_id: "different-job" };
+        const target = { ...message, server_seq: 2, turn_seq: 2 };
+        const resolved = phase === "success" || phase === "ordinary";
+        const messages = resolved
+          ? [
+              unrelated,
+              phase === "ordinary"
+                ? {
+                    ...target,
+                    sender_type: "user",
+                    sender_member_id: null,
+                    structured_actions_json: null,
+                    job_id: null,
+                  }
+                : target,
+            ]
+          : [unrelated];
+        return ok({
+          conversation_id: "c",
+          boundary_seq: messages.length,
+          applied_last_seq: messages.length,
+          has_more: false,
+          reset_required: false,
+          messages: messages.filter((row) => row.server_seq > after),
+          job_snapshot: resolved
+            ? [{ ...job, turn_seq: 2, result_message_id: phase === "ordinary" ? null : "proposal" }]
+            : [],
+          summary: { needs_attention: false, auto_progressing: false },
+          thread_reply_counts: [],
+        });
+      }
       return ok({
         conversation_id: "c",
         boundary_seq: 1,
@@ -473,6 +554,16 @@ async function mock(
     day,
     tomorrow,
     writes,
+    landingReads,
+    landingMode: (value: typeof landingMode) => {
+      landingMode = value;
+    },
+    holdLanding: (gate: Promise<void> | null) => {
+      landingHold = gate;
+    },
+    mainProposal: (id: string, seq: number) => {
+      mainLive = { id, seq };
+    },
     keepLinkRevision: () => {
       holdingLinkRevision = true;
     },
@@ -523,9 +614,6 @@ async function mock(
     },
     failLink: () => {
       failLink = true;
-    },
-    failSync: (v: boolean) => {
-      failSync = v;
     },
   };
 }
@@ -907,6 +995,10 @@ for (const viewport of [
       await page.getByLabel("本人タスクを追加：企画案").check();
       await button(page, "選択した項目を反映").click();
       await expect(page.getByText(/今回の操作結果：反映済み 1件/)).toBeVisible();
+      // Wait for the post-approval reference refresh before locating the next
+      // checkbox; the mobile card reflows when the reference labels return.
+      await expect(page.getByText(/企画案 .* → メモ/)).toBeVisible();
+      await expect(button(page, "項目選択")).toHaveAttribute("aria-pressed", "true");
       await expect(page.getByText(/追加は反映済みで、並び替えは未反映/)).toBeVisible();
       const delegate = page.getByLabel("AI メンバーに委任：相談");
       const entry = page
@@ -914,6 +1006,7 @@ for (const viewport of [
         .getByRole("listitem")
         .filter({ has: delegate });
       await delegate.check();
+      await expect(button(page, "項目選択")).toHaveAttribute("aria-pressed", "true");
       state.rejectApply(409);
       await button(page, "選択した項目を反映").click();
       await expect(entry.getByText("今回：開始できませんでした")).toBeVisible();
@@ -1091,17 +1184,328 @@ for (const viewport of [
       await expect(page.locator('[data-proposal-heading="proposal"]')).toBeFocused();
       expect(state.applies).toHaveLength(0);
     });
-    test("A5 failed fetch, retry and back", async ({ page }) => {
-      const state = await mock(page);
+    async function approval(page: Page, already = false) {
+      const state = await mock(page, "landing");
+      if (already) state.landingMode("success");
       await page.goto("/projects/p");
+      await expect(page.locator('[data-proposal-heading="old"]')).toBeVisible();
+      if (!already) await expect(page.locator('[data-proposal-heading="proposal"]')).toHaveCount(0);
       await page.getByTestId("project-tab-board").click();
-      state.failSync(true);
-      const target = page.getByTestId("board-card-j");
-      await target.getByText("会話で承認を確認").click();
-      await button(page, "同じ対象で再試行").click();
-      await page.getByRole("button", { name: /ボードに戻る|元の表示に戻る/ }).click();
-      await expect(target).toBeVisible();
+      const open = page.getByTestId("board-card-j").getByText("会話で承認を確認");
+      await expect(open).toBeVisible();
+      return { state, open };
+    }
+    async function traceA5(page: Page) {
+      await page.addInitScript(() => {
+        const data = document;
+        const read = (key: string) => data.documentElement?.getAttribute(key);
+        const append = (key: string, value: unknown) => {
+          const rows = JSON.parse(read(key) ?? "[]");
+          data.documentElement?.setAttribute(key, JSON.stringify([...rows, value]));
+        };
+        const original = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const response = await original(input, init);
+          const url = typeof input === "string" || input instanceof URL ? String(input) : input.url;
+          if (url.includes("/conversations/c/sync"))
+            append("data-a5-response", [response.status, Date.now()]);
+          return response;
+        };
+        const labels = [
+          "整理案を取得できませんでした",
+          "同じ対象で再試行",
+          "ボードに戻る",
+          "対象の整理案を特定できませんでした",
+          "整理案の対象を確認中…",
+        ];
+        let previous = new Set<string>();
+        new MutationObserver(() => {
+          const live = Array.from(
+            data.querySelectorAll<HTMLElement>('[role="alert"], [role="status"]'),
+          ).filter((e) => e.getClientRects().length);
+          const found = new Set(
+            labels.filter((label) => live.some((el) => el.textContent?.includes(label))),
+          );
+          for (const label of found)
+            if (!previous.has(label)) append("data-a5-ui", [label, Date.now()]);
+          previous = found;
+        }).observe(data, { childList: true, subtree: true });
+      });
+    }
+    async function a5Failure(page: Page, headline = "整理案を取得できませんでした") {
+      const alert = page.getByRole("alert").filter({ hasText: headline });
+      await expect(alert).toBeVisible({ timeout: 2800 });
+      await expect(
+        alert.getByRole("button", { name: "同じ対象で再試行", exact: true }),
+      ).toBeVisible();
+      await expect(alert.getByRole("button", { name: "ボードに戻る", exact: true })).toBeVisible();
+      await expect(
+        page.getByText("指定されたメッセージを取得できませんでした", { exact: true }),
+      ).toHaveCount(0);
+      return alert;
+    }
+    async function evidence(page: Page, name: string) {
+      const result = await page.evaluate(() => ({
+        target: Array.from(document.querySelectorAll<HTMLElement>("[data-landing-target]")).map(
+          (el) => ({
+            proposal: el.dataset.landingTarget,
+            conversation: el.dataset.landingConversation,
+            serial: el.dataset.landingGeneration,
+          }),
+        ),
+        ui: JSON.parse(document.documentElement.getAttribute("data-a5-ui") ?? "[]"),
+        responses: JSON.parse(document.documentElement.getAttribute("data-a5-response") ?? "[]"),
+      }));
+      await test
+        .info()
+        .attach(name, { body: JSON.stringify(result), contentType: "application/json" });
+      return result;
+    }
+    function verifyLatency(
+      result: Awaited<ReturnType<typeof evidence>>,
+      label: string,
+      serial: number,
+      status: number,
+    ) {
+      const responses = (result.responses as [number, number][]).filter(
+        ([code]) => code === status,
+      );
+      const marks = (result.ui as [string, number][]).filter(([name]) => name === label);
+      const mark = marks[serial],
+        response = responses.filter(([, at]) => !!mark && at <= mark[1]).at(-1);
+      expect(mark).toBeDefined();
+      expect(response).toBeDefined();
+      if (mark && response) expect(mark[1] - response[1]).toBeLessThan(2800);
+    }
+    test("FIX2 B1 503 immediately shows each label, no extra sync on return", async ({ page }) => {
+      await traceA5(page);
+      const { state, open } = await approval(page);
+      let release: () => void = () => {
+        throw new Error("No mock gate");
+      };
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      state.landingMode("offline");
+      state.holdLanding(held);
+      await open.click();
+      await expect.poll(() => state.landingReads.at(-1)?.status).toBe(503);
+      const pendingShown = await page
+        .getByText("整理案の対象を確認中…", { exact: true })
+        .isVisible();
+      release();
+      const alert = await a5Failure(page);
+      expect(pendingShown).toBe(true);
+      const result = await evidence(page, "A5-503-direct");
+      for (const label of ["整理案を取得できませんでした", "同じ対象で再試行", "ボードに戻る"])
+        verifyLatency(result, label, 0, 503);
+      const count = state.landingReads.length;
+      await alert.getByRole("button", { name: "ボードに戻る", exact: true }).click();
+      await expect(page.getByTestId("project-tab-board")).toHaveAttribute("aria-selected", "true");
+      await expect(open).toBeVisible();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+      expect(state.landingReads).toHaveLength(count);
       expect(state.applies).toHaveLength(0);
+    });
+    test("FIX2 B1 repeat same target 503 then 503 and return", async ({ page }) => {
+      await traceA5(page);
+      const { state, open } = await approval(page);
+      state.landingMode("offline");
+      await open.click();
+      const alert = await a5Failure(page),
+        count = state.landingReads.length;
+      const last = state.landingReads.at(-1);
+      let release: () => void = () => {
+        throw new Error("No mock gate");
+      };
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      state.holdLanding(held);
+      await alert.getByRole("button", { name: "同じ対象で再試行", exact: true }).click();
+      await expect.poll(() => state.landingReads.length).toBe(count + 1);
+      const pendingShown = await page
+        .getByText("整理案の対象を確認中…", { exact: true })
+        .isVisible();
+      release();
+      await a5Failure(page);
+      expect(pendingShown).toBe(true);
+      expect(state.landingReads.at(-1)).toMatchObject({
+        conversation: last?.conversation,
+        after: last?.after,
+        status: 503,
+      });
+      const result = await evidence(page, "A5-503-retry");
+      for (const label of ["整理案を取得できませんでした", "同じ対象で再試行", "ボードに戻る"])
+        verifyLatency(result, label, 1, 503);
+      await alert.getByRole("button", { name: "ボードに戻る", exact: true }).click();
+      await expect(page.getByTestId("project-tab-board")).toHaveAttribute("aria-selected", "true");
+      await expect(open).toBeVisible();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+      expect(state.landingReads).toHaveLength(count + 1);
+      expect(state.applies).toHaveLength(0);
+    });
+    test("FIX2 B1 503 then 200 reaches only the original proposal", async ({ page }) => {
+      const { state, open } = await approval(page);
+      state.landingMode("offline");
+      await open.click();
+      const alert = await a5Failure(page);
+      state.landingMode("success");
+      await alert.getByRole("button", { name: "同じ対象で再試行", exact: true }).click();
+      await expect(page.locator('[data-proposal-heading="proposal"]')).toBeFocused();
+      await expect(page.locator('[data-proposal-heading="old"]')).not.toBeFocused();
+      await expect(alert).toHaveCount(0);
+      expect(state.applies).toHaveLength(0);
+    });
+    test("FIX2 B1 200 missing target distinguishes unknown, never selects old", async ({
+      page,
+    }) => {
+      await traceA5(page);
+      const { state, open } = await approval(page);
+      await open.click();
+      await a5Failure(page, "対象の整理案を特定できませんでした");
+      const result = await evidence(page, "A5-missing-200");
+      verifyLatency(result, "対象の整理案を特定できませんでした", 0, 200);
+      await expect(page.locator('[data-proposal-heading="old"]')).not.toBeFocused();
+      await expect(page.locator('[data-proposal-heading="proposal"]')).toHaveCount(0);
+      expect(state.applies).toHaveLength(0);
+    });
+    test("FIX2 B1 non-proposal still reaches its own job status", async ({ page }) => {
+      const { state, open } = await approval(page);
+      state.landingMode("ordinary");
+      await open.click();
+      await expect(page.getByTestId("job-status-item-j")).toBeFocused();
+      await expect(page.locator('[data-proposal-heading="old"]')).not.toBeFocused();
+      expect(state.applies).toHaveLength(0);
+    });
+    test("FIX2 B1 already fetched and applied keeps known state on same card", async ({ page }) => {
+      const { state, open } = await approval(page, true);
+      await page.getByTestId("project-tab-conversation").click();
+      const proposal = page.locator('[data-proposal-id="proposal"]');
+      await proposal.getByRole("button", { name: "すべて反映", exact: true }).click();
+      await expect(proposal.getByText(/今回の操作結果：反映済み/)).toBeVisible();
+      await page.getByTestId("project-tab-board").click();
+      await open.click();
+      await expect(page.locator('[data-proposal-heading="proposal"]')).toBeFocused();
+      await expect(proposal.getByText(/反映完了/)).toBeVisible();
+      expect(state.applies).toHaveLength(1); // one explicit click only
+    });
+    test("FIX2 B1 return while response pending never refocuses a stale request", async ({
+      page,
+    }) => {
+      const { state, open } = await approval(page);
+      let release: () => void = () => {
+        throw new Error("No mock gate");
+      };
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      state.landingMode("success");
+      state.holdLanding(held);
+      const before = state.landingReads.length;
+      await open.click();
+      await expect.poll(() => state.landingReads.length).toBeGreaterThan(before);
+      const tab = page.getByTestId("project-tab-board");
+      await tab.click();
+      release();
+      await expect(tab).toHaveAttribute("aria-selected", "true");
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+      await expect(tab).toBeFocused();
+      await expect(page.locator('[data-proposal-heading="proposal"]')).not.toBeFocused();
+      expect(state.applies).toHaveLength(0);
+    });
+    test("FIX2 I3 real incremental commit while editing and dragging, no history or duplicate", async ({
+      page,
+    }) => {
+      const state = await mock(page);
+      await page.addInitScript(() => {
+        const original = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+          original.call(this, key, value);
+          if (this !== sessionStorage || key !== "t25:proposal-arrived") return;
+          const info = JSON.parse(value);
+          const rendered = Array.from(
+            document.querySelectorAll<HTMLElement>("[data-proposal-id]"),
+          ).some((el) => el.dataset.proposalId === info.proposal_id);
+          const root = document.documentElement;
+          const previous = JSON.parse(root.dataset.proposalWitnesses ?? "[]");
+          root.dataset.proposalWitnesses = JSON.stringify([...previous, { ...info, rendered }]);
+        };
+      });
+      const witnesses = () =>
+        page.evaluate(() => JSON.parse(document.documentElement.dataset.proposalWitnesses ?? "[]"));
+      async function showMain() {
+        await page.getByTestId("open-mini-window-menu-c").click();
+        await page.getByRole("menuitem", { name: "メイン会話", exact: true }).click();
+        await expect(page.locator('[data-proposal-heading="main-history"]')).toBeVisible();
+      }
+      await page.goto("/projects/p");
+      await showMain();
+      expect(await witnesses()).toEqual([]);
+      await page
+        .getByRole("link", { name: "タスク", exact: true })
+        .filter({ visible: true })
+        .first()
+        .click();
+      await row(page, "a").getByRole("button", { name: "編集", exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: "タスクを編集" });
+      const title = dialog.getByLabel("タイトル", { exact: true });
+      await title.fill("消さない入力");
+      state.mainProposal("incoming-edit", 2);
+      await reload(page);
+      await expect(
+        dialog.getByText("整理案が届きました。会話で確認できます", { exact: true }),
+      ).toBeVisible();
+      await expect(title).toHaveValue("消さない入力");
+      await expect(title).toBeFocused();
+      expect(await witnesses()).toEqual([
+        {
+          proposal_id: "incoming-edit",
+          conversation_id: "main",
+          at: expect.any(Number),
+          rendered: false,
+        },
+      ]);
+      await dialog.getByRole("button", { name: "閉じる", exact: true }).click();
+      const grip = page.getByRole("button", { name: "原稿を並び替え", exact: true });
+      await grip.press("Space");
+      await expect(grip).toHaveAttribute("aria-pressed", "true");
+      state.mainProposal("incoming-drag", 3);
+      await reload(page);
+      await expect(
+        page.getByText("整理案が届きました。会話で確認できます", { exact: true }),
+      ).toBeVisible();
+      await expect(grip).toHaveAttribute("aria-pressed", "true");
+      await page.keyboard.press("Escape");
+      await expect(grip).not.toHaveAttribute("aria-pressed", "true");
+      await expect(
+        page.getByText("整理案が届きました。会話で確認できます", { exact: true }),
+      ).toHaveCount(0);
+      const wire = await page.evaluate(() => sessionStorage.getItem("t25:proposal-arrived"));
+      await reload(page); // same cursor, reports the same message again
+      await expect(page.locator('[data-proposal-heading="incoming-drag"]')).toBeAttached();
+      expect(await witnesses()).toHaveLength(2);
+      expect(state.orders).toHaveLength(0);
+      expect(state.applies).toHaveLength(0);
+      await page.goto("/projects/p"); // reinitializes the document, not sessionStorage
+      await showMain();
+      expect(await witnesses()).toEqual([]);
+      expect(await page.evaluate(() => sessionStorage.getItem("t25:proposal-arrived"))).toBe(wire);
     });
   });
 }

@@ -3,6 +3,7 @@ import { projects as getProjects } from "./api";
 import { DatePicker, useTokyo } from "./date-picker";
 import { Modal } from "./modal";
 import { NoteLinks } from "./note-links";
+import { subscribeProposalArrival } from "./proposal-arrival";
 import { SortableList } from "./sortable-list";
 import { canSort, empty, label, needsZone, shift, tasks, today } from "./store";
 import { TaskEditDialog } from "./task-edit-dialog";
@@ -27,6 +28,7 @@ export function TaskListScreen() {
     optimistic,
   } = state;
   const [row, setRow] = useState<Task | null>(null);
+  const [proposalArrived, setProposalArrived] = useState(false);
   const [online, setOnline] = useState(() => navigator.onLine);
   const [projects, setProjects] = useState<Option[]>([]),
     [noProjects, setNoProjects] = useState(false);
@@ -50,7 +52,12 @@ export function TaskListScreen() {
     document.addEventListener("visibilitychange", visible);
     window.addEventListener("online", connectivity);
     window.addEventListener("offline", connectivity);
+    const unsubscribe = subscribeProposalArrival(() => {
+      const lock = tasks.snapshot().locked;
+      if (lock === "edit" || lock === "drag") setProposalArrived(true);
+    });
     return () => {
+      unsubscribe();
       leave();
       window.clearInterval(timer);
       window.removeEventListener("focus", visible);
@@ -97,15 +104,18 @@ export function TaskListScreen() {
     tasks.remember(box.current?.scrollTop ?? 0);
     restored.current = false;
     setRow(null);
+    setProposalArrived(false);
     tasks.select(d);
   };
   const open = (mode: "edit" | "notes", target: Task | null) => {
     if (tasks.lock(mode)) {
+      setProposalArrived(false);
       setRow(target);
     }
   };
   const close = () => {
     setRow(null);
+    setProposalArrived(false);
     tasks.unlock();
   };
   const rows = optimistic ?? data?.rows ?? [];
@@ -205,6 +215,7 @@ export function TaskListScreen() {
         )}
         {state.fresh ? <p>新しい一覧があります</p> : notice && <p>{notice}</p>}
         {belowFloor && <p>更新前の一覧を表示中です。操作するには最新の一覧を取得してください。</p>}
+        {proposalArrived && locked === "drag" && <p>整理案が届きました。会話で確認できます</p>}
         {optimistic && <p>並び順を保存中</p>}
         {message && <p>{message}</p>}
         {destination && (
@@ -268,7 +279,11 @@ export function TaskListScreen() {
             rows={rows}
             disabled={!canSort(state)}
             settling={saving || loading || (!failed && syncing)}
-            onGrab={() => tasks.lock("drag")}
+            onGrab={() => {
+              if (!tasks.lock("drag")) return false;
+              setProposalArrived(false);
+              return true;
+            }}
             onCancel={close}
             onCommit={(move) => void tasks.sort(move)}
           >
@@ -289,6 +304,7 @@ export function TaskListScreen() {
           onClose={close}
           locked={saving}
           fresh={state.fresh}
+          proposalArrived={proposalArrived && locked === "edit"}
         >
           {locked === "notes" && row ? (
             <NoteLinks initial={row} busy={saving} />

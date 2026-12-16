@@ -7,12 +7,14 @@ export function Modal({
   children,
   locked,
   fresh,
+  proposalArrived,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
   locked: boolean;
   fresh: boolean;
+  proposalArrived: boolean;
 }) {
   const box = useRef<HTMLDivElement>(null);
   useModalDialog({
@@ -33,7 +35,10 @@ export function Modal({
         ref={box}
       >
         <h2 className="text-lg font-semibold">{title}</h2>
-        <div aria-live="polite">{fresh && <p>新しい一覧があります</p>}</div>
+        <div aria-live="polite">
+          {fresh && <p>新しい一覧があります</p>}
+          {proposalArrived && <p>整理案が届きました。会話で確認できます</p>}
+        </div>
         {children}
         <button type="button" className="t25-control mt-3" disabled={locked} onClick={onClose}>
           閉じる

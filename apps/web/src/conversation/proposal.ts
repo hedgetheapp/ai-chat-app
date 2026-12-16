@@ -96,6 +96,17 @@ export function parseProposal(raw: string | null | undefined): Proposal | null {
     return null;
   }
 }
+// Shared predicate for rendering and receiving; neither path authorizes writes.
+export function proposalFromResponse(message: {
+  readonly sender_type: string;
+  readonly delivery_status: string;
+  readonly structured_actions_json?: string | null | undefined;
+}) {
+  return message.sender_type === "ai_member" && message.delivery_status === "completed"
+    ? parseProposal(message.structured_actions_json)
+    : null;
+}
+
 export function comparison(base: number, version?: number) {
   return version === undefined
     ? "一覧の基準を確認できません"
