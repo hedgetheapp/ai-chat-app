@@ -84,6 +84,8 @@ export function observed(snapshot: Snapshot, intent: Intent) {
     intent.order.every((id, i) => snapshot.rows[i]?.id === id)
   );
 }
+const sortConflict =
+  "一覧が更新されたため、並び順を保存できませんでした。最新の一覧で位置を選び直してください";
 export type Lock = "edit" | "notes" | "drag";
 type State = {
   day: Day;
@@ -140,6 +142,7 @@ export class TaskStore {
   private listeners = new Set<() => void>();
   private state = initial(today());
   private seq = 0;
+  private dragOwner?: symbol;
   private controller?: AbortController;
   private floors = new Map<string, number>();
   private history = new Map<Day, State>();
@@ -265,7 +268,7 @@ export class TaskStore {
       if (seq === this.seq) this.put({ loading: false, failed: true, optimistic: null });
     }
   }
-  lock(reason: Lock) {
+  lock(reason: Lock, owner?: symbol) {
     if (
       !this.state.data ||
       this.state.failed ||
@@ -276,13 +279,20 @@ export class TaskStore {
       this.state.unverified
     )
       return false;
-    if (reason === "drag" && !canSort(this.state)) return false;
+    if (reason === "drag" && (!owner || !canSort(this.state))) return false;
+    this.dragOwner = owner;
     this.put({ locked: reason, notice: "" });
     return true;
   }
-  unlock() {
-    this.put({ locked: null });
+  // A stale drop must not release a newer grab, even on the same day and row.
+  private matchesDrag(owner?: symbol) {
+    return (this.state.locked === "drag" ? this.dragOwner : undefined) === owner;
+  }
+  unlock(owner?: symbol, message = this.state.message) {
+    if (!this.matchesDrag(owner)) return false;
+    this.put({ locked: null, message });
     void this.refresh();
+    return true;
   }
   // Child dialogs own input. A response can invalidate a date, never close a different editor.
   begin() {
@@ -297,11 +307,15 @@ export class TaskStore {
       void this.refresh();
     };
   }
-  async sort(move: Adjacent) {
+  async sort(move: Adjacent, owner?: symbol) {
     const { data, locked } = this.state;
+    if (!this.matchesDrag(owner)) return;
+    if (this.state.belowFloor) {
+      if (locked === "drag") this.unlock(owner, sortConflict);
+      return;
+    }
     if (
       !data ||
-      this.state.belowFloor ||
       data.version === null ||
       (locked && locked !== "drag") ||
       (!locked && !canSort(this.state))
@@ -310,7 +324,7 @@ export class TaskStore {
     const row = data.rows.find((t) => t.id === move.id),
       next = ordered(data.rows, move);
     if (!row || !next || sameRows(next, data.rows)) {
-      if (locked) this.unlock();
+      if (locked) this.unlock(owner);
       return;
     }
     const finish = this.begin();
@@ -324,7 +338,7 @@ export class TaskStore {
       const message =
         e instanceof api.Refusal
           ? e.status === 409
-            ? "一覧が更新されたため、並び順を保存できませんでした。最新の一覧で位置を選び直してください"
+            ? sortConflict
             : "並び順を保存できませんでした：" + e.code
           : "並び順を保存できたか確認中";
       finish({

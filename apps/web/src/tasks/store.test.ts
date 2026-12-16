@@ -159,6 +159,143 @@ describe("T-25 日付と一覧", () => {
     expect(directionAt(2, 3, 1)).toBe(-1);
     expect(directionAt(1, 3, 1)).toBe(1);
   });
+  function deferredList() {
+    let resolve: (value: Snapshot) => void = () => {
+      throw new Error("Not initialized");
+    };
+    let reject: (error: Error) => void = () => {
+      throw new Error("Not initialized");
+    };
+    const result = new Promise<Snapshot>((ok, fail) => {
+      resolve = ok;
+      reject = fail;
+    });
+    return { result, resolve, reject };
+  }
+  const old = { ...snap, version: 7 };
+  const latest = { ...snap, version: 8, rows: [...rows, { ...row, id: "approved" }] };
+  const drop = required(position(rows, "a", 1));
+  for (const order of ["before", "after"]) {
+    for (const status of [200, 503]) {
+      it(`N1 approval GET ends ${order} drop; release GET ${status}`, async () => {
+        const send = vi.spyOn(api, "reorder").mockRejectedValue(new Error("unexpected reorder"));
+        const during = deferredList(),
+          after = deferredList();
+        const read = vi
+          .fn()
+          .mockResolvedValueOnce(old)
+          .mockReturnValueOnce(during.result)
+          .mockReturnValueOnce(after.result)
+          .mockResolvedValueOnce(old)
+          .mockResolvedValueOnce(latest);
+        const s = new TaskStore(read);
+        s.select(day);
+        await s.refresh();
+        const owner = Symbol();
+        expect(s.lock("drag", owner)).toBe(true);
+        s.floor(day, 8);
+        const pending = s.refresh();
+        if (order === "before") {
+          during.resolve(latest);
+          await pending;
+          expect(s.snapshot().fresh).toBe(true);
+        }
+        expect(s.snapshot()).toMatchObject({ locked: "drag", belowFloor: true, data: old });
+        await s.sort(drop, owner);
+        expect(send).not.toHaveBeenCalled();
+        expect(s.snapshot().locked).toBeNull();
+        expect(s.snapshot().message).toContain(
+          "並び順を保存できませんでした。最新の一覧で位置を選び直して",
+        );
+        expect(read).toHaveBeenCalledTimes(3);
+        if (order === "after") {
+          // The superseded GET returns even though its signal was aborted.
+          during.resolve(latest);
+          await pending;
+        }
+        expect(s.snapshot()).toMatchObject({ data: old, belowFloor: true, loading: true });
+        expect(canSort(s.snapshot())).toBe(false);
+        expect(s.lock("edit")).toBe(false);
+        if (status === 503) {
+          after.reject(new api.Refusal(503, "offline", {}));
+          await Promise.resolve();
+          expect(s.snapshot()).toMatchObject({ failed: true, belowFloor: true, locked: null });
+          expect(canSort(s.snapshot())).toBe(false);
+          s.floor(day, 7);
+          await s.refresh(); // stale retry still cannot lower the floor
+          expect(s.snapshot()).toMatchObject({ failed: true, belowFloor: true, data: old });
+          expect(s.lock("drag", Symbol())).toBe(false);
+          await s.refresh();
+        } else {
+          after.resolve(latest);
+          await Promise.resolve();
+        }
+        expect(s.snapshot()).toMatchObject({
+          data: latest,
+          belowFloor: false,
+          failed: false,
+          locked: null,
+        });
+        expect(canSort(s.snapshot())).toBe(true);
+        expect(s.lock("edit")).toBe(true);
+        expect(send).not.toHaveBeenCalled();
+        expect(read).toHaveBeenCalledTimes(status === 503 ? 5 : 3);
+      });
+    }
+  }
+  for (const other of ["edit", "notes", "drag"] as const) {
+    it(`N1 a late drop cannot release a replacement ${other} lock`, async () => {
+      const read = vi.fn().mockResolvedValue(old);
+      const send = vi.spyOn(api, "reorder").mockRejectedValue(new Error("unexpected reorder"));
+      const s = new TaskStore(read);
+      s.select(day);
+      await s.refresh();
+      const previous = Symbol();
+      expect(s.lock("drag", previous)).toBe(true);
+      s.select(day);
+      if (other === "drag") expect(s.lock("drag", Symbol())).toBe(true);
+      else expect(s.lock(other)).toBe(true);
+      s.floor(day, 8);
+      const held = s.snapshot();
+      await s.sort(drop, previous);
+      await s.sort(drop); // unowned step
+      expect(s.snapshot()).toBe(held);
+      expect(s.snapshot().locked).toBe(other);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+    });
+  }
+  it("N1 another day leaves the owner's optimistic commit and one refresh intact", async () => {
+    const moved = { ...row, revision: 2 };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(old)
+      .mockResolvedValueOnce({
+        ...old,
+        version: 8,
+        rows: [rows[1], moved, rows[2]],
+      });
+    const send = vi.spyOn(api, "reorder").mockResolvedValue({ task: moved, list_version: 8 });
+    const s = new TaskStore(read);
+    s.select(day);
+    await s.refresh();
+    const owner = Symbol();
+    expect(s.lock("drag", owner)).toBe(true);
+    s.floor(shift(day, 1), 8);
+    const pending = s.sort(drop, owner);
+    expect(s.snapshot().optimistic?.map((t) => t.id)).toEqual(["b", "a", "c"]);
+    await pending;
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(row, 7, drop.position);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(s.snapshot()).toMatchObject({
+      locked: null,
+      optimistic: null,
+      syncing: false,
+      data: { version: 8 },
+    });
+    expect(canSort(s.snapshot())).toBe(true);
+  });
   it("409 discards optimism; no-op never posts", async () => {
     const send = vi
       .spyOn(api, "reorder")

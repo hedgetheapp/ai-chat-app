@@ -279,13 +279,15 @@ export function TaskListScreen() {
             rows={rows}
             disabled={!canSort(state)}
             settling={saving || loading || (!failed && syncing)}
-            onGrab={() => {
-              if (!tasks.lock("drag")) return false;
+            onGrab={(owner) => {
+              if (!tasks.lock("drag", owner)) return false;
               setProposalArrived(false);
               return true;
             }}
-            onCancel={close}
-            onCommit={(move) => void tasks.sort(move)}
+            onCancel={(owner) => {
+              if (tasks.unlock(owner)) setProposalArrived(false);
+            }}
+            onCommit={(move, owner) => void tasks.sort(move, owner)}
           >
             {(r) => (
               <TaskRow

@@ -22,9 +22,9 @@ type Props<T extends Row> = {
   rows: readonly T[];
   disabled: boolean;
   settling?: boolean;
-  onGrab: () => boolean;
-  onCancel: () => void;
-  onCommit: (move: Adjacent) => void;
+  onGrab: (owner: symbol) => boolean;
+  onCancel: (owner: symbol) => void;
+  onCommit: (move: Adjacent, owner?: symbol) => void;
   children: (row: T) => ReactNode;
 };
 export const directionAt = (index: number, size: number, by: number) =>
@@ -109,7 +109,7 @@ export function SortableList<T extends Row>({
   const container = useRef<HTMLOListElement>(null),
     pending = useRef<{ key: string; by: number } | null>(null);
   const [drag, setDrag] = useState<{ key: string; over: string | null } | null>(null),
-    grabbed = useRef(false);
+    grabbed = useRef<symbol | null>(null);
   const ids = rows.map((row) => row.id);
   const say = (id: string | number, over: string | number | null) => {
     const name = rows.find((r) => r.id === id)?.title ?? "タスク",
@@ -139,19 +139,20 @@ export function SortableList<T extends Row>({
     const control = disabled ? null : li?.querySelector<HTMLElement>(selector);
     (control ?? (li instanceof HTMLElement ? li : list))?.focus({ preventScroll: true });
   }, [disabled, drag, ids, rows.length, settling]);
-  const commit = (key: string, to: number, by: number) => {
+  const commit = (key: string, to: number, by: number, owner?: symbol) => {
     const p = position(rows, key, to);
     if (!p) {
-      if (!by) onCancel();
+      if (owner) onCancel(owner);
       return;
     }
     pending.current = { key, by };
-    onCommit(p);
+    onCommit(p, owner);
   };
   const cancel = () => {
     setDrag(null);
-    if (grabbed.current) onCancel();
-    grabbed.current = false;
+    const owner = grabbed.current;
+    grabbed.current = null;
+    if (owner) onCancel(owner);
   };
   return (
     <DndContext
@@ -167,7 +168,8 @@ export function SortableList<T extends Row>({
         args.pointerCoordinates ? pointerWithin(args) : closestCenter(args)
       }
       onDragStart={({ active }) => {
-        grabbed.current = onGrab();
+        const owner = Symbol();
+        grabbed.current = onGrab(owner) ? owner : null;
         if (grabbed.current) setDrag({ key: String(active.id), over: String(active.id) });
       }}
       onDragOver={({ over }) =>
@@ -175,13 +177,14 @@ export function SortableList<T extends Row>({
       }
       onDragCancel={cancel}
       onDragEnd={({ active, over }) => {
-        if (!grabbed.current || !over) {
+        const owner = grabbed.current;
+        if (!owner || !over) {
           cancel();
           return;
         }
-        grabbed.current = false;
+        grabbed.current = null;
         setDrag(null);
-        commit(String(active.id), ids.indexOf(String(over.id)), 0);
+        commit(String(active.id), ids.indexOf(String(over.id)), 0, owner);
       }}
     >
       <SortableContext items={ids} strategy={verticalListSortingStrategy}>

@@ -148,6 +148,8 @@ async function mock(
   page: Page,
   mode:
     | "normal"
+    | "n1"
+    | "n1-other"
     | "empty"
     | "only"
     | "other"
@@ -162,7 +164,8 @@ async function mock(
     ? []
     : [task("a", "原稿", day), task("b", "確認", day), task("c", "提出", day)];
   let rows = mode === "only" ? [task("u", "未定", null)] : initial,
-    version = rows.length ? 2 : 0;
+    version = mode === "n1" || mode === "n1-other" ? 7 : rows.length ? 2 : 0;
+  let approvalGate: Promise<void> | null = null;
   if (mode === "references") {
     rows.push(task("far", "同じ名前", tomorrow), task("undated-ref", "同じ名前", null));
   }
@@ -193,11 +196,11 @@ async function mock(
     applies: Record<string, unknown>[] = [],
     moves: Record<string, unknown>[] = [];
   const proposal = {
-    base_list_version: 0,
-    target_date: day,
+    base_list_version: mode === "n1" || mode === "n1-other" ? 7 : 0,
+    target_date: mode === "n1-other" ? tomorrow : day,
     add_user_tasks: [{ item_key: "add", title: "企画案" }],
     reorder_user_tasks:
-      mode === "references"
+      mode === "references" || mode === "n1-other"
         ? []
         : [
             {
@@ -410,6 +413,7 @@ async function mock(
     }
     if (path === "/tasks/apply-organization") {
       applies.push(data);
+      if (approvalGate) await approvalGate;
       if (applyRejection) {
         const status = applyRejection;
         applyRejection = 0;
@@ -428,8 +432,11 @@ async function mock(
       const results = keys.map((item_key) => {
         if (item_key === "add") {
           if (!rows.some((r) => r.id === "new"))
-            rows.push({ ...task("new", "企画案", day), source_type: "ai_organized_approved" });
-          version++;
+            rows.push({
+              ...task("new", "企画案", proposal.target_date),
+              source_type: "ai_organized_approved",
+            });
+          if (proposal.target_date === day) version++;
           return { item_key, status: "applied", task_id: "new" };
         }
         if (mode === "references" && (item_key === "far" || item_key === "undated-ref"))
@@ -451,8 +458,8 @@ async function mock(
       const result = {
         operation_id: data.operation_id,
         proposal_id: data.proposal_id,
-        target_date: day,
-        list_version: version,
+        target_date: proposal.target_date,
+        list_version: proposal.target_date === day ? version : 8,
         results,
       };
       history.set(data.operation_id, result);
@@ -557,6 +564,9 @@ async function mock(
     landingReads,
     landingMode: (value: typeof landingMode) => {
       landingMode = value;
+    },
+    holdApproval: (gate: Promise<void>) => {
+      approvalGate = gate;
     },
     holdLanding: (gate: Promise<void> | null) => {
       landingHold = gate;
@@ -1098,6 +1108,150 @@ for (const viewport of [
       await expect(row(page, "a")).toBeVisible();
       await expect(row(page, "dest").getByRole("button", { name: "編集" })).toBeEnabled();
       expect(state.writes).toEqual(["MOVE a"]);
+    });
+    for (const scenario of ["before", "after", "before-503", "after-503", "same", "Esc", "other"]) {
+      test(`N1 pending approval during drag: ${scenario}`, async ({ page }) => {
+        const other = scenario === "other",
+          late = scenario.startsWith("after"),
+          fail = scenario.endsWith("503");
+        const state = await mock(page, other ? "n1-other" : "n1");
+        let release: () => void = () => {
+          throw new Error("Missing gate");
+        };
+        state.holdApproval(
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+        );
+        await page.goto("/projects/p");
+        await button(page, "項目選択").click();
+        await page.getByLabel("本人タスクを追加：企画案").check();
+        await button(page, "選択した項目を反映").click();
+        await expect.poll(() => state.applies.length).toBe(1);
+        expect(state.applies[0]).toMatchObject({
+          expected_list_version: 7,
+          selection: { item_keys: ["add"] },
+        });
+        await page
+          .getByRole("link", { name: "タスク", exact: true })
+          .filter({ visible: true })
+          .first()
+          .click();
+        const grip = button(page, "原稿を並び替え");
+        await expect(grip).toBeEnabled();
+        await grip.press("Space");
+        await expect(grip).toHaveAttribute("aria-pressed", "true");
+        const datePath = `/api/v1/tasks/dates/${state.day}`;
+        let unblock: () => void = () => {
+          throw new Error("Missing GET");
+        };
+        const gate = new Promise<void>((resolve) => {
+          unblock = resolve;
+        });
+        if (late) {
+          await page.route(
+            `**${datePath}`,
+            async (route) => {
+              await gate;
+              await route.fallback();
+            },
+            { times: 1 },
+          );
+        }
+        const arrival = late
+          ? page.waitForRequest((r) => new URL(r.url()).pathname === datePath)
+          : page.waitForResponse((r) => new URL(r.url()).pathname === datePath);
+        release();
+        await arrival;
+        const busy = page.getByText(/更新前の一覧を表示中/);
+        if (!other) {
+          await expect(busy).toBeVisible();
+          if (!late) await expect(page.getByText("新しい一覧があります")).toBeVisible();
+        }
+        await expect(row(page, "new")).toHaveCount(0);
+        await expect(grip).toHaveAttribute("aria-pressed", "true");
+        await expect(button(page, "タスクを追加")).toBeDisabled();
+        await page.evaluate(
+          () =>
+            new Promise<void>((done) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => done())),
+            ),
+        );
+        if (scenario !== "same") {
+          await page.keyboard.press("ArrowDown");
+          await expect(row(page, "b")).toHaveAttribute("data-line", "bottom");
+        }
+        const reads: string[] = [];
+        page.on("request", (request) => {
+          const path = new URL(request.url()).pathname;
+          if (request.method() === "GET" && (path === datePath || path === "/api/v1/tasks/undated"))
+            reads.push(path);
+        });
+        const pair = ["/api/v1/tasks/undated", datePath];
+        if (fail) state.offline(true);
+        await page.keyboard.press(scenario === "Esc" ? "Escape" : "Enter");
+        await expect(grip).not.toHaveAttribute("aria-pressed", "true");
+        unblock();
+        const conflict = page.getByText(
+          /並び順を保存できませんでした。最新の一覧で位置を選び直して/,
+        );
+        if (fail) {
+          await expect(page.getByText(/最新のタスクを取得できません/)).toBeVisible();
+          await expect(busy).toBeVisible();
+          await expect(button(page, "タスクを追加")).toBeDisabled();
+          await expect(grip).toBeDisabled();
+          await expect(conflict).toBeVisible();
+          expect(reads.toSorted()).toEqual(pair.toSorted());
+          state.offline(false);
+          await button(page, "再取得").click();
+        }
+        if (other) {
+          await expect.poll(() => state.orders.length).toBe(1);
+          expect(state.orders[0]).toMatchObject({
+            expected_list_version: 7,
+            before_task_id: "b",
+            after_task_id: "c",
+          });
+          await expect(page.locator("[data-task-id]").first()).toHaveAttribute("data-task-id", "b");
+          await expect(row(page, "new")).toHaveCount(0);
+        } else {
+          if (scenario !== "same" && scenario !== "Esc") await expect(conflict).toBeVisible();
+          await expect(row(page, "new")).toContainText("企画案");
+          await expect(page.locator("[data-task-id]").first()).toHaveAttribute("data-task-id", "a");
+        }
+        await expect(busy).toHaveCount(0);
+        await expect(grip).toBeEnabled();
+        await expect(button(page, "タスクを追加")).toBeEnabled();
+        await expect(
+          row(page, "a").getByRole("button", { name: "編集", exact: true }),
+        ).toBeEnabled();
+        if (other || scenario === "same" || scenario === "Esc")
+          await expect(conflict).toHaveCount(0);
+        if (scenario === "before" || scenario === "after" || other)
+          await expect(grip).toBeFocused();
+        expect(reads.toSorted()).toEqual((fail ? [...pair, ...pair] : pair).toSorted());
+        expect(state.orders).toHaveLength(other ? 1 : 0);
+        expect(state.applies).toHaveLength(1);
+      });
+    }
+    test("N1 pointer drop outside cancels without posting", async ({ page }) => {
+      const state = await mock(page);
+      await page.goto("/tasks");
+      const grip = button(page, "原稿を並び替え");
+      await expect(grip).toBeEnabled();
+      await grip.scrollIntoViewIfNeeded();
+      const box = await grip.boundingBox();
+      if (!box) throw Error("Missing handle");
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 + 12, { steps: 3 });
+      await expect(grip).toHaveAttribute("aria-pressed", "true");
+      await page.mouse.move(1, 1, { steps: 10 });
+      await page.mouse.up();
+      await expect(grip).not.toHaveAttribute("aria-pressed", "true");
+      await expect(grip).toBeEnabled();
+      await expect(button(page, "タスクを追加")).toBeEnabled();
+      expect(state.orders).toHaveLength(0);
     });
     test("I6 exactly one refresh after save, one after cancel, conflict keeps input", async ({
       page,
