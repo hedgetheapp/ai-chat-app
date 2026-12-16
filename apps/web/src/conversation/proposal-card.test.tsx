@@ -1,0 +1,62 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { parseProposal } from "./proposal";
+import { ProposalCard } from "./proposal-card";
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+it("only explicit card approval writes, base is immutable, replay is identical", async () => {
+  const inputs: string[] = [];
+  const fetch = vi.fn(async (_path: string, init: RequestInit) => {
+    if (init.method === "GET")
+      return Response.json({ date: "2026-12-16", list_version: 3, tasks: [] });
+    inputs.push(String(init.body));
+    if (inputs.length === 1) throw new Error("offline");
+    return Response.json({
+      ...JSON.parse(String(init.body)),
+      target_date: "2026-12-16",
+      list_version: 4,
+      results: [{ item_key: "a", status: "applied" }],
+    });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const p = parseProposal(
+    JSON.stringify({
+      target_date: "2026-12-16",
+      base_list_version: 1,
+      add_user_tasks: [{ item_key: "a", title: "整理" }],
+      reorder_user_tasks: [],
+      delegate_ai_tasks: [],
+      link_documents: [],
+    }),
+  )!;
+  render(
+    <ProposalCard
+      proposal={p}
+      id="prop-test"
+      project={null}
+      conversation="c"
+      projects={[]}
+      members={new Map()}
+      blocked={false}
+      sync={async () => true}
+      openJob={() => {}}
+    />,
+  );
+  await screen.findByText(/提案後に一覧が更新/);
+  expect(inputs).toHaveLength(0);
+  fireEvent.click(screen.getByText("すべて反映"));
+  await screen.findByText("反映結果を確認中");
+  expect(inputs).toHaveLength(1);
+  fireEvent.click(screen.getByText("結果を確認する"));
+  await waitFor(() => expect(screen.getByText(/反映完了/)).toBeTruthy());
+  expect(inputs).toHaveLength(2);
+  expect(inputs[0]).toEqual(inputs[1]);
+  expect(JSON.parse(inputs[0]!)).toMatchObject({
+    expected_list_version: 1,
+    approval_basis: { kind: "card" },
+    selection: { mode: "all" },
+  });
+});

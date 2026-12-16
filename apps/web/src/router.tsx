@@ -13,7 +13,7 @@ import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider }
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
 import { OutboxScreen } from "./outbox";
-import { TasksPlaceholder } from "./routes/placeholders";
+import { TaskListScreen } from "./tasks";
 import {
   DisableProviderPlaceholderScreen,
   LoginScreen,
@@ -74,7 +74,7 @@ function buildRouteTree(options?: AppRouterOptions) {
   const tasksRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/tasks",
-    component: TasksPlaceholder,
+    component: TaskListScreen,
   });
 
   const settingsRoute = createRoute({

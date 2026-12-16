@@ -136,13 +136,19 @@ export async function reach(
   const status = Array.from(
     row.querySelectorAll<HTMLElement>('[data-testid^="job-status-bar-"]'),
   ).find((node) => node.closest("[data-row-kind]") === row);
-  const target = status ?? row;
+  // Never cross into an expanded child or a different proposal.
+  const proposal = Array.from(row.querySelectorAll<HTMLElement>("[data-proposal-heading]")).find(
+    (node) =>
+      node.closest("[data-row-kind]") === row &&
+      node.dataset.proposalHeading === destination.messageId,
+  );
+  const target = proposal ?? status ?? row;
   highlights.get(viewport)?.();
   let timer: number | undefined;
   const clear = () => {
     window.clearTimeout(timer);
     row.classList.remove("ring-2", "ring-accent");
-    target.removeAttribute("tabindex");
+    if (!proposal) target.removeAttribute("tabindex");
     highlights.delete(viewport);
     signal.removeEventListener("abort", clear);
   };

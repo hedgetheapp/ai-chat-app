@@ -1,0 +1,288 @@
+import { useEffect, useRef, useState, useSyncExternalStore, useLayoutEffect } from "react";
+import { projects as getProjects } from "./api";
+import { listen } from "./arrival";
+import { DatePicker, useTokyo } from "./date-picker";
+import { Modal } from "./modal";
+import { NoteLinks } from "./note-links";
+import { SortableList } from "./sortable-list";
+import { canSort, empty, label, needsZone, shift, tasks, today } from "./store";
+import { TaskEditDialog } from "./task-edit-dialog";
+import { TaskRow } from "./task-row";
+import type { Day, Option, Task } from "./types";
+import "./style.css";
+export function TaskListScreen() {
+  const state = useSyncExternalStore(tasks.subscribe, tasks.snapshot);
+  const {
+    day,
+    data,
+    failed,
+    last,
+    locked,
+    saving,
+    syncing,
+    loading,
+    message,
+    notice,
+    destination,
+    optimistic,
+  } = state;
+  const [row, setRow] = useState<Task | null>(null);
+  const [arrived, setArrived] = useState(false),
+    [online, setOnline] = useState(() => navigator.onLine);
+  const [projects, setProjects] = useState<Option[]>([]),
+    [noProjects, setNoProjects] = useState(false);
+  const [attempt, retry] = useState(0);
+  const box = useRef<HTMLDivElement>(null),
+    restored = useRef(false);
+  const clock = useTokyo();
+  useEffect(() => {
+    const leave = tasks.enter();
+    const visible = () => {
+      if (!document.hidden) void tasks.refresh();
+    };
+    const connectivity = () => {
+      setOnline(navigator.onLine);
+      if (navigator.onLine) visible();
+    };
+    const timer = window.setInterval(() => {
+      if (!tasks.snapshot().loading) visible();
+    }, 15000);
+    window.addEventListener("focus", visible);
+    document.addEventListener("visibilitychange", visible);
+    window.addEventListener("online", connectivity);
+    window.addEventListener("offline", connectivity);
+    const off = listen(() => {
+      if (tasks.snapshot().locked) setArrived(true);
+    });
+    return () => {
+      leave();
+      window.clearInterval(timer);
+      window.removeEventListener("focus", visible);
+      document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("online", connectivity);
+      window.removeEventListener("offline", connectivity);
+      off();
+    };
+  }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    void getProjects(controller.signal)
+      .then((values) => {
+        if (!controller.signal.aborted) {
+          setProjects(values);
+          setNoProjects(false);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setNoProjects(true);
+      });
+    return () => controller.abort();
+  }, [attempt]);
+  useLayoutEffect(() => {
+    if (!box.current || !data) return;
+    if (!restored.current) {
+      box.current.scrollTop = tasks.scroll();
+      restored.current = true;
+    }
+    if (state.focusId && !loading && !failed) {
+      const target = Array.from(box.current.querySelectorAll<HTMLElement>("[data-task-id]")).find(
+        (el) => el.dataset.taskId === state.focusId,
+      );
+      if (target) {
+        target.tabIndex = -1;
+        target.focus();
+        target.scrollIntoView({ block: "center" });
+        tasks.consumeFocus();
+      }
+    }
+  }, [data, loading, failed, state.focusId]);
+  const select = (d: Day) => {
+    if (saving) return;
+    tasks.remember(box.current?.scrollTop ?? 0);
+    restored.current = false;
+    setRow(null);
+    setArrived(false);
+    tasks.select(d);
+  };
+  const open = (mode: "edit" | "notes", target: Task | null) => {
+    if (tasks.lock(mode)) {
+      setArrived(false);
+      setRow(target);
+    }
+  };
+  const close = () => {
+    setRow(null);
+    setArrived(false);
+    tasks.unlock();
+  };
+  const rows = optimistic ?? data?.rows ?? [];
+  const busy = saving || syncing || !!locked || !!state.unverified;
+  return (
+    <section
+      aria-label="日付別タスク"
+      className="t25-page mx-auto max-w-[var(--container-conversation)] bg-surface text-foreground rounded-[var(--radius-lg)] p-3 border border-border"
+    >
+      <h1 className="text-xl font-semibold">{label(day)}</h1>
+      <nav
+        aria-label="表示日"
+        className="flex flex-wrap items-center gap-[var(--task-date-nav-gap)]"
+      >
+        {day !== null ? (
+          <button className="t25-control" disabled={saving} onClick={() => select(shift(day, -1))}>
+            前日
+          </button>
+        ) : (
+          <>
+            <button className="t25-control" disabled={saving} onClick={() => select(today())}>
+              今日
+            </button>
+            <button
+              className="t25-control"
+              disabled={saving}
+              onClick={() => select(shift(today(), 1))}
+            >
+              明日
+            </button>
+          </>
+        )}
+        <DatePicker value={day} change={select} disabled={saving} />
+        {day !== null && (
+          <>
+            <button className="t25-control" disabled={saving} onClick={() => select(shift(day, 1))}>
+              翌日
+            </button>
+            <button className="t25-control" disabled={saving} onClick={() => select(null)}>
+              日付未指定
+            </button>
+          </>
+        )}
+      </nav>
+      {needsZone() && <p className="text-sm">日本時間（Asia/Tokyo）の日付で表示しています</p>}
+      <p className="text-sm text-muted-foreground">AI 担当タスクはプロジェクトの議場ボードで確認</p>
+      <button
+        className="t25-control font-semibold"
+        disabled={!data || busy || !!failed}
+        onClick={() => open("edit", null)}
+      >
+        タスクを追加
+      </button>
+      {noProjects && (
+        <p>
+          所属名を取得できません <button onClick={() => retry((x) => x + 1)}>所属を再取得</button>
+        </p>
+      )}
+      <div role="status" aria-live="polite">
+        {!data && !failed && <p>タスクを取得中</p>}
+        {failed && !data && <p>タスクを取得できませんでした</p>}
+        {(failed || !online) && data && (
+          <p>
+            {online ? "最新のタスクを取得できません。" : "オフライン。前回取得したタスクを表示中 "}
+            最終取得 {new Date(last).toLocaleString("ja-JP")}
+          </p>
+        )}
+        {(failed || state.unverified) && (
+          <button className="t25-control" onClick={() => void tasks.refresh()}>
+            再取得
+          </button>
+        )}
+        {state.fresh ? <p>新しい一覧があります</p> : notice && <p>{notice}</p>}
+        {arrived && locked === "drag" && <p>整理案が届きました。会話で確認できます</p>}
+        {optimistic && <p>並び順を保存中</p>}
+        {message && <p>{message}</p>}
+        {destination && (
+          <button className="t25-control" onClick={() => select(destination.day)}>
+            移動先を開く
+          </button>
+        )}
+        {state.unverified && (
+          <button
+            className="t25-control"
+            disabled={loading || failed}
+            onClick={() => tasks.dismissUnknown()}
+          >
+            未確認のまま最新の一覧に戻る
+          </button>
+        )}
+        {state.focusId && data && !loading && !data.rows.some((r) => r.id === state.focusId) && (
+          <p>この日に対象のタスクを確認できません</p>
+        )}
+      </div>
+      <div
+        key={day ?? "undated"}
+        ref={box}
+        className="overflow-auto max-h-[65dvh] overscroll-contain"
+        onScroll={(e) => tasks.remember(e.currentTarget.scrollTop)}
+        data-today={clock}
+      >
+        {data && !rows.length && (
+          <>
+            <p className="py-6">{empty(data)}</p>
+            {day !== null && data.undated > 0 && (
+              <button className="t25-control" onClick={() => select(null)}>
+                日付未指定を開く
+              </button>
+            )}
+          </>
+        )}
+        {!!rows.length &&
+          (day === null ? (
+            <ul>
+              {rows.map((r) => (
+                <li key={r.id} data-task-id={r.id} className="t25-row border-border">
+                  <div>
+                    <TaskRow
+                      row={r}
+                      projects={projects}
+                      disabled={busy || failed}
+                      open={(mode) => open(mode, r)}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <SortableList
+              rows={rows}
+              disabled={!canSort(state)}
+              onGrab={() => {
+                setArrived(false);
+                return tasks.lock("drag");
+              }}
+              onCancel={close}
+              onCommit={(move) => void tasks.sort(move)}
+            >
+              {(r) => (
+                <TaskRow
+                  row={r}
+                  projects={projects}
+                  disabled={busy || failed}
+                  open={(mode) => open(mode, r)}
+                />
+              )}
+            </SortableList>
+          ))}
+      </div>
+      {data && (locked === "edit" || locked === "notes") && (
+        <Modal
+          title={locked === "notes" ? "関連ノート" : row ? "タスクを編集" : "タスクを追加"}
+          onClose={close}
+          locked={saving}
+          arrived={arrived}
+          fresh={state.fresh}
+        >
+          {locked === "notes" && row ? (
+            <NoteLinks initial={row} busy={saving} />
+          ) : (
+            <TaskEditDialog
+              row={row}
+              source={data}
+              projects={projects}
+              busy={saving}
+              close={close}
+            />
+          )}
+        </Modal>
+      )}
+    </section>
+  );
+}

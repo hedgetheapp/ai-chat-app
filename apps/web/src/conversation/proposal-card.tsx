@@ -1,0 +1,443 @@
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Link } from "@tanstack/react-router";
+import { dated, documents, members, Refusal, undated } from "../tasks/api";
+import { announce } from "../tasks/arrival";
+import { noteHref } from "../tasks/note-links";
+import { tasks, label } from "../tasks/store";
+import { projectName } from "../tasks/task-row";
+import type { DocumentInfo, Option, Task } from "../tasks/types";
+import {
+  apply,
+  comparison,
+  dependencies,
+  derive,
+  journalFor,
+  memberName,
+  operation,
+  resolveReference,
+  resultLabel,
+  succeeded,
+  type Item,
+  type Proposal,
+} from "./proposal";
+import "../tasks/style.css";
+
+type Props = {
+  id: string;
+  proposal: Proposal;
+  conversation: string;
+  project: string | null;
+  projects: readonly Option[];
+  members: ReadonlyMap<string, Option>;
+  blocked: boolean;
+  sync: () => Promise<boolean>;
+  openJob: (id: string, trigger: HTMLElement) => void;
+};
+type Display = { version?: number; rows: Task[]; docs: DocumentInfo[]; members: Option[] };
+function refs(
+  p: Proposal,
+  project: string | null,
+  names: ReadonlyMap<string, Option>,
+  signal: AbortSignal,
+): Promise<Display> {
+  const groups = new Set([
+    project,
+    ...p.items.flatMap((i) => ("title" in i && i.project_id !== undefined ? [i.project_id] : [])),
+  ]);
+  const needsNotes = p.items.some((i) => i.kind === "link");
+  return Promise.all([
+    dated(p.target_date, signal).catch(() => null),
+    needsNotes ? undated(signal).catch(() => null) : null,
+    p.items.some((i) => i.kind === "delegate" && !names.has(i.owner_member_id))
+      ? members(signal).catch(() => [])
+      : [],
+    needsNotes ? Promise.all(Array.from(groups, (g) => documents(g, signal).catch(() => []))) : [],
+  ]).then(([d, u, m, docs]) => ({
+    ...(d ? { version: d.version } : {}),
+    rows: [...(d?.rows ?? []), ...(u?.rows ?? [])],
+    docs: docs.flat(),
+    members: [...names.values(), ...m],
+  }));
+}
+function draftRequest(root: HTMLElement | null, conversation: string, text: string) {
+  // No global 'first editor' fallback: an inline thread can contain a different draft.
+  if (!root) return false;
+  const editors = Array.from(document.querySelectorAll<HTMLTextAreaElement>("textarea")).filter(
+    (el) =>
+      (el.dataset.testid === "composer-input-" + conversation ||
+        (!el.dataset.testid &&
+          el.closest<HTMLElement>("[data-conversation]")?.dataset.conversation === conversation)) &&
+      el.getClientRects().length &&
+      !el.disabled &&
+      !el.readOnly,
+  );
+  const editor = editors[0];
+  if (editors.length !== 1 || !editor || editor.value) return false;
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+  if (!setter) return false;
+  setter.call(editor, text);
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  editor.focus();
+  return true;
+}
+export function ProposalCard({
+  id,
+  proposal: p,
+  conversation,
+  project,
+  projects,
+  members: names,
+  blocked,
+  sync,
+  openJob,
+}: Props) {
+  const card = useRef<HTMLElement>(null);
+  const journal = useMemo(() => journalFor(id, p), [id, p]);
+  const { history, busy, error, volatile } = useSyncExternalStore(
+    journal.subscribe,
+    journal.snapshot,
+  );
+  const [selected, setSelection] = useState<Set<string> | null>(null);
+  const [hint, setHint] = useState(""),
+    [draft, setDraft] = useState("");
+  const [generation, setGeneration] = useState(0);
+  const [view, setView] = useState<Display>({ rows: [], docs: [], members: [] });
+  const raw = JSON.stringify(p);
+  const model = useMemo(() => JSON.parse(raw) as Proposal, [raw]);
+  useEffect(() => announce(id, conversation), [id, conversation]);
+  useEffect(() => {
+    const c = new AbortController();
+    setView({ rows: [], docs: [], members: [] });
+    void refs(model, project, names, c.signal).then((d) => {
+      if (!c.signal.aborted) setView(d);
+    });
+    return () => c.abort();
+  }, [model, project, names, generation]);
+  const pending = history.pending,
+    lock = busy || !!pending || blocked;
+  const active = pending
+    ? pending.selection.mode === "all"
+      ? null
+      : new Set(pending.selection.item_keys)
+    : selected;
+  const { states, current, card: state, selected: picks } = derive(p, history, active);
+  const last = history.receipts.at(-1),
+    ok = last?.results.filter(succeeded).length ?? 0;
+  function check() {
+    setGeneration((x) => x + 1);
+  }
+  async function approve() {
+    if (busy || blocked || (!pending && !picks.size)) return;
+    const op = pending ?? operation(id, p, history, selected);
+    if (!journal.start(history, op)) return;
+    setHint("");
+    try {
+      const reply = await apply(p, op);
+      journal.finish(reply);
+      setSelection(new Set());
+      tasks.invalidate();
+      check();
+    } catch (e) {
+      const rejected = e instanceof Refusal;
+      journal.fail(
+        rejected,
+        rejected ? "反映を開始できませんでした：" + e.code : "反映結果を確認中",
+      );
+      check();
+      if (rejected) void sync().catch(() => false);
+    }
+  }
+  function toggle(key: string, checked: boolean) {
+    if (!selected || lock) return;
+    const next = new Set(selected);
+    if (checked) next.add(key);
+    else next.delete(key);
+    const allowed = derive(p, history, next).selected;
+    setHint(allowed.size < next.size ? "依存元を外したため、必要な項目の選択も解除しました" : "");
+    setSelection(allowed);
+  }
+  function again(item: Item) {
+    const description =
+      item.kind === "order"
+        ? "最新の一覧で並び替え案を作り直してください"
+        : item.kind === "link"
+          ? "最新のタスクとノートで紐づけを再提案してください"
+          : "修正した整理案を提案してください";
+    const text =
+      label(p.target_date) +
+      "の" +
+      description +
+      "（整理案 " +
+      id +
+      "、項目 " +
+      item.item_key +
+      "）";
+    setDraft(draftRequest(card.current, conversation, text) ? "" : text);
+    setHint("まだ送信していません。会話で内容を確認してから送信してください");
+  }
+  function reference(ref: Parameters<typeof resolveReference>[0]) {
+    const t = resolveReference(ref, p, view.rows, project);
+    if (!t)
+      return (
+        <span>タスク名を取得できません（{"task_id" in ref ? ref.task_id : ref.item_key}）</span>
+      );
+    return (
+      <span>
+        {t.title} / {label(t.day)} / {projectName(projects, t.project)} / {t.id}
+        {t.new ? "（この提案で追加）" : ""}
+      </span>
+    );
+  }
+  function details(item: Item) {
+    if (item.kind === "order")
+      return (
+        <details>
+          <summary>反映後の順序を表示</summary>
+          <ol className="list-decimal pl-6">
+            {item.ordered_tasks.map((r) => (
+              <li key={"task_id" in r ? "t:" + r.task_id : "k:" + r.item_key}>{reference(r)}</li>
+            ))}
+          </ol>
+        </details>
+      );
+    if (item.kind === "link") {
+      const doc = view.docs.find((x) => x.id === item.document_id);
+      return (
+        <div>
+          {reference(item.task)} →{" "}
+          {doc?.title ?? "ノート名を取得できません（" + item.document_id + "）"}
+        </div>
+      );
+    }
+    return (
+      <div>
+        {item.title} /{" "}
+        {projectName(projects, item.project_id === undefined ? project : item.project_id)} /{" "}
+        {label(p.target_date)}
+        {item.kind === "delegate" && (
+          <p>
+            委任先：{memberName(view.members, item.owner_member_id)}
+            。反映すると実行依頼を作成します。
+          </p>
+        )}
+      </div>
+    );
+  }
+  return (
+    <section
+      ref={card}
+      aria-label="整理案"
+      className="t25-proposal mt-3 rounded-[var(--radius-md)] border border-border bg-background"
+      data-proposal-id={id}
+    >
+      <h3 className="font-semibold" data-proposal-heading={id} tabIndex={-1}>
+        整理案
+      </h3>
+      <p>
+        {state} ・ {label(p.target_date)}
+      </p>
+      <p className="text-sm">
+        {comparison(p.base_list_version, view.version)}{" "}
+        <button type="button" className="underline" onClick={check}>
+          参照先を再確認
+        </button>
+      </p>
+      {last && (
+        <p role="status">
+          今回の操作結果：反映済み {ok}件・未反映 {last.results.length - ok}件
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          className="t25-control"
+          disabled={lock}
+          aria-pressed={active === null}
+          onClick={() => {
+            setSelection(null);
+            setHint("");
+          }}
+        >
+          一括
+        </button>
+        <button
+          type="button"
+          className="t25-control"
+          disabled={lock}
+          aria-pressed={active !== null}
+          onClick={() => {
+            setSelection(new Set());
+            setHint("");
+          }}
+        >
+          項目選択
+        </button>
+      </div>
+      <ul>
+        {p.items.map((item) => {
+          const k = item.item_key,
+            r = current.get(k),
+            status = states.get(k),
+            attempt = last?.results.find((x) => x.item_key === k);
+          const name = {
+            add: "本人タスクを追加",
+            order: "並び替え",
+            delegate: "AI メンバーに委任",
+            link: "ノートを紐づける",
+          }[item.kind];
+          const doc = r?.document_id ? view.docs.find((x) => x.id === r.document_id) : null;
+          const target = r?.task_id,
+            task = target ? view.rows.find((x) => x.id === target) : null;
+          return (
+            <li key={k} className="border-t border-border pt-2">
+              <label className="font-medium">
+                <input
+                  type="checkbox"
+                  checked={picks.has(k)}
+                  disabled={lock || !selected || status !== "承認可能"}
+                  onChange={(e) => toggle(k, e.target.checked)}
+                  aria-label={name + "：" + ("title" in item ? item.title : k)}
+                />{" "}
+                {name}
+              </label>
+              {details(item)}
+              <div className="text-sm">現在：{status}</div>
+              {last && (
+                <p className="text-sm">今回：{attempt ? resultLabel[attempt.status] : "未選択"}</p>
+              )}
+              {dependencies(item).map((d) => {
+                const parent = p.items.find((i) => i.item_key === d);
+                const title = parent && "title" in parent ? parent.title : d;
+                return (
+                  <p key={d}>
+                    {status === "依存待ち" && !succeeded(current.get(d)) && !picks.has(d)
+                      ? "先に「" +
+                        title +
+                        "」の" +
+                        (parent?.kind === "delegate" ? "委任" : "追加") +
+                        "を選択してください"
+                      : "依存先：「" + title + "」"}
+                  </p>
+                );
+              })}
+              {r && (
+                <div>
+                  <p>
+                    {resultLabel[r.status]}
+                    {r.reason ? "：" + r.reason : ""}
+                  </p>
+                  {r.status === "already_applied" && <p>この項目はすでに反映されています</p>}
+                  {succeeded(r) && (
+                    <>
+                      {item.kind === "delegate" && r.status === "applied" && (
+                        <p>実行依頼を作成しました</p>
+                      )}
+                      {target && item.kind !== "delegate" && (
+                        <Link
+                          className="underline"
+                          to="/tasks"
+                          onClick={() =>
+                            tasks.select(task ? task.scheduled_date : p.target_date, target)
+                          }
+                        >
+                          タスクを確認
+                        </Link>
+                      )}
+                      {r.job_id && (
+                        <button
+                          type="button"
+                          className="t25-control"
+                          onClick={(e) => {
+                            if (r.job_id) openJob(r.job_id, e.currentTarget);
+                          }}
+                        >
+                          ジョブ詳細
+                        </button>
+                      )}
+                      {doc && (
+                        <a className="underline" href={noteHref(doc)}>
+                          関連ノート：{doc.title}
+                        </a>
+                      )}
+                      {r.document_id && !doc && (
+                        <span>ノートの参照先を取得できません（{r.document_id}）</span>
+                      )}
+                    </>
+                  )}
+                  {r.status === "dependency_unmet" && (
+                    <p>依存先を確認し、選び直してから承認してください</p>
+                  )}
+                </div>
+              )}
+              {status === "要再提案・再確認" && (
+                <>
+                  {item.kind === "order" && (
+                    <p>一覧が変更されたため、並び替えは反映されませんでした</p>
+                  )}
+                  <button
+                    type="button"
+                    className="t25-control"
+                    disabled={lock}
+                    onClick={() => again(item)}
+                  >
+                    {item.kind === "order"
+                      ? "最新の一覧で整理案を作り直す"
+                      : item.kind === "link"
+                        ? "新しいリンク提案を依頼"
+                        : "修正した整理案を依頼"}
+                  </button>
+                </>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {draft && (
+        <label>
+          この会話に貼り付ける依頼文
+          <textarea
+            className="t25-field"
+            readOnly
+            value={draft}
+            onFocus={(e) => e.target.select()}
+          />
+        </label>
+      )}
+      <div aria-live="polite">
+        {hint && <p>{hint}</p>}
+        {volatile && <p>操作履歴を端末に保存できません。この画面を閉じないでください</p>}
+        {blocked && <p>会話を同期でき、編集可能なときだけ反映できます</p>}
+        {error && <p>{error}</p>}
+        {pending && !error && !busy && <p>反映結果を確認中</p>}
+      </div>
+      {pending ? (
+        <>
+          <p>同じ操作を同じ内容で再送します。未処理の場合は反映されます。</p>
+          <button
+            type="button"
+            className="t25-control"
+            disabled={busy || blocked}
+            onClick={() => void approve()}
+          >
+            {busy ? "反映中" : "結果を確認する"}
+          </button>
+        </>
+      ) : (
+        <>
+          <p>
+            選択 {picks.size}件
+            {last && picks.size > 0 ? "。未反映項目を再度反映するには新しい承認が必要です" : ""}
+          </p>
+          <button
+            type="button"
+            className="t25-control font-semibold"
+            disabled={lock || !picks.size}
+            onClick={() => void approve()}
+          >
+            {selected ? "選択した項目を反映" : "すべて反映"}
+          </button>
+        </>
+      )}
+    </section>
+  );
+}

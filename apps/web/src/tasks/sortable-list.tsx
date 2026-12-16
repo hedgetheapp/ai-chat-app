@@ -1,0 +1,211 @@
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  pointerWithin,
+  useSensor,
+  useSensors,
+  type Announcements,
+} from "@dnd-kit/core";
+import {
+  SortableContext,
+  useSortable,
+  sortableKeyboardCoordinates,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { position, type Adjacent } from "./store";
+
+type Row = { id: string; title: string };
+type Props<T extends Row> = {
+  rows: readonly T[];
+  disabled: boolean;
+  onGrab: () => boolean;
+  onCancel: () => void;
+  onCommit: (move: Adjacent) => void;
+  children: (row: T) => ReactNode;
+};
+export const directionAt = (index: number, size: number, by: number) =>
+  index + by < 0 || index + by >= size ? -by : by;
+function Item({
+  row,
+  index,
+  size,
+  line,
+  active,
+  disabled,
+  move,
+  children,
+}: {
+  row: Row;
+  index: number;
+  size: number;
+  line: "top" | "bottom" | null;
+  active: boolean;
+  disabled: boolean;
+  move: (by: number) => void;
+  children: ReactNode;
+}) {
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef } = useSortable({
+    id: row.id,
+    disabled,
+  });
+  return (
+    <li
+      ref={setNodeRef}
+      data-task-id={row.id}
+      data-line={line}
+      className={
+        "t25-row border-border " + (active ? "bg-background ring-2 ring-accent" : "bg-surface")
+      }
+    >
+      <button
+        type="button"
+        ref={setActivatorNodeRef}
+        {...attributes}
+        {...listeners}
+        aria-label={row.title + "を並び替え"}
+        data-grip=""
+        className="t25-grip"
+        disabled={disabled}
+      >
+        ⠿
+      </button>
+      <div className="min-w-0 grow basis-44">{children}</div>
+      <div className="flex ml-auto">
+        {([-1, 1] as const).map((by) => (
+          <button
+            type="button"
+            className="t25-step"
+            key={by}
+            data-step={by}
+            disabled={disabled || index + by < 0 || index + by >= size}
+            aria-label={row.title + (by < 0 ? "を上へ移動" : "を下へ移動")}
+            onClick={() => move(by)}
+          >
+            {by < 0 ? "↑" : "↓"}
+          </button>
+        ))}
+      </div>
+    </li>
+  );
+}
+export function SortableList<T extends Row>({
+  rows,
+  disabled,
+  onGrab,
+  onCancel,
+  onCommit,
+  children,
+}: Props<T>) {
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+  const container = useRef<HTMLOListElement>(null),
+    pending = useRef<{ key: string; by: number } | null>(null);
+  const [drag, setDrag] = useState<{ key: string; over: string | null } | null>(null),
+    grabbed = useRef(false);
+  const ids = rows.map((row) => row.id);
+  const say = (id: string | number, over: string | number | null) => {
+    const name = rows.find((r) => r.id === id)?.title ?? "タスク",
+      idx = ids.indexOf(String(over));
+    return !over || idx < 0
+      ? name + "、一覧の外"
+      : name + "、" + rows.length + "件中" + (idx + 1) + "番目";
+  };
+  const announcements: Announcements = {
+    onDragStart: ({ active }) => say(active.id, active.id) + "を選びました",
+    onDragOver: ({ active, over }) => say(active.id, over?.id ?? null),
+    onDragEnd: ({ active, over }) =>
+      over ? say(active.id, over.id) + "へ移動" : "移動を取り消しました",
+    onDragCancel: () => "移動を取り消しました",
+  };
+  useLayoutEffect(() => {
+    const focus = pending.current;
+    if (!focus || disabled || drag) return;
+    pending.current = null;
+    const i = ids.indexOf(focus.key);
+    if (i < 0) return;
+    const li = container.current?.children.item(i);
+    li?.querySelector<HTMLElement>(
+      focus.by === 0
+        ? "[data-grip]"
+        : '[data-step="' + directionAt(i, rows.length, focus.by) + '"]',
+    )?.focus({ preventScroll: true });
+  }, [disabled, drag, ids, rows.length]);
+  const commit = (key: string, to: number, by: number) => {
+    const p = position(rows, key, to);
+    if (!p) {
+      if (!by) onCancel();
+      return;
+    }
+    pending.current = { key, by };
+    onCommit(p);
+  };
+  const cancel = () => {
+    setDrag(null);
+    if (grabbed.current) onCancel();
+    grabbed.current = false;
+  };
+  return (
+    <DndContext
+      autoScroll
+      sensors={sensors}
+      accessibility={{
+        announcements,
+        screenReaderInstructions: {
+          draggable: "スペースで掴み、上下矢印で移動、スペースかEnterで確定、Escapeで取消",
+        },
+      }}
+      collisionDetection={(args) =>
+        args.pointerCoordinates ? pointerWithin(args) : closestCenter(args)
+      }
+      onDragStart={({ active }) => {
+        grabbed.current = onGrab();
+        if (grabbed.current) setDrag({ key: String(active.id), over: String(active.id) });
+      }}
+      onDragOver={({ over }) =>
+        setDrag((prev) => prev && { ...prev, over: over ? String(over.id) : null })
+      }
+      onDragCancel={cancel}
+      onDragEnd={({ active, over }) => {
+        if (!grabbed.current || !over) {
+          cancel();
+          return;
+        }
+        grabbed.current = false;
+        setDrag(null);
+        commit(String(active.id), ids.indexOf(String(over.id)), 0);
+      }}
+    >
+      <SortableContext items={ids} strategy={verticalListSortingStrategy}>
+        <ol ref={container}>
+          {rows.map((row, i) => (
+            <Item
+              key={row.id}
+              row={row}
+              index={i}
+              size={rows.length}
+              disabled={disabled && !drag}
+              active={drag?.key === row.id}
+              line={
+                drag?.over === row.id && drag.key !== row.id
+                  ? ids.indexOf(drag.key) > i
+                    ? "top"
+                    : "bottom"
+                  : null
+              }
+              move={(by) => {
+                if (!disabled && !drag) commit(row.id, i + by, by);
+              }}
+            >
+              {children(row)}
+            </Item>
+          ))}
+        </ol>
+      </SortableContext>
+    </DndContext>
+  );
+}
