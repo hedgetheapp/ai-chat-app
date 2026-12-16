@@ -1,11 +1,13 @@
 import { Link } from "@tanstack/react-router";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useState, useSyncExternalStore } from "react";
+import { useOpenJobDetail } from "../board";
+import { BoardProject } from "../board/pane";
+import { beginRead, operationsFor } from "../board/store";
 import { ActualDuration, OngoingElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { type ProjectSummary, useOutboxEngine } from "../frame";
 import type { ConfirmedMessage, ConversationDisplayRow } from "../lib/outbox";
-import { DemoJobContent, useWindows } from "../windows";
 import { cancelJobApi, confirmHandoffJobApi, isExplicitJobRefusal, rejectJobApi } from "./api";
 import {
   evaluateReplyBodySyncState,
@@ -84,13 +86,58 @@ export function JobStatusBar({
   onRerunWithProject,
   onOpenThreadForOrigin,
 }: JobStatusBarProps) {
-  const { open: openWindow } = useWindows();
+  const openJob = useOpenJobDetail();
+  const project = useContext(BoardProject);
+  const engine = useOutboxEngine();
+  const {
+    beginCancel,
+    finishCancel,
+    permits,
+    subscribeOperation,
+    verifyOperation,
+    recheck,
+    confirmConversation,
+  } = operationsFor(engine);
+  const guarded = (job: SyncJobSnapshot) => !permits(job.job_id, job.status, job);
+  useSyncExternalStore(
+    subscribeOperation,
+    () => jobs.map((job) => Number(guarded(job))).join(""),
+    () => "",
+  );
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
-  const channel = conversationSession(useOutboxEngine(), originMessage.conversation_id);
+  const channel = conversationSession(engine, originMessage.conversation_id);
   const { pendingOperations, jobRefusals, isSyncing } = useSyncExternalStore(
     channel.subscribe,
     channel.snapshot,
   );
+  // Only credit a successful, post-action read to a replacement snapshot of that row.
+  // A cached row, a join to an earlier GET, or another pane's GET is not such evidence.
+  const [proof, setProof] = useState<{
+    previous: SyncJobSnapshot;
+    version: number;
+  }>();
+  const syncAction = async (previous: SyncJobSnapshot) => {
+    const version = beginRead();
+    const owned = !channel.snapshot().isSyncing;
+    const ok = await onSyncNow({ targetTurn: previous.turn_seq });
+    if (ok && owned) {
+      setProof((prior) => (!prior || prior.version < version ? { previous, version } : prior));
+    }
+    return ok;
+  };
+  useEffect(() => {
+    if (!proof || hasSyncError || !hasCaughtUpToBoundary || isSyncing) return;
+    const { previous, version } = proof;
+    const current = jobs.find(
+      (item) =>
+        item.job_id === previous.job_id &&
+        item.turn_seq === previous.turn_seq &&
+        item.message_id === previous.message_id,
+    );
+    if (current && current !== previous) confirmConversation(current, version);
+    setProof(undefined);
+  }, [proof, jobs, hasSyncError, hasCaughtUpToBoundary, isSyncing, confirmConversation]);
+
   const [selectedRerunProjectId, setSelectedRerunProjectId] = useState<string>("");
   const [rerunBusy, setRerunBusy] = useState(false);
   const [rerunFeedback, setRerunFeedback] = useState<string | null>(null);
@@ -161,10 +208,11 @@ export function JobStatusBar({
 
   const runJobAction = async (jobId: string, action: "cancel" | "reject" | "confirm-handoff") => {
     const job = jobs.find((j) => j.job_id === jobId);
-    if (!job) return;
+    if (!job || (action === "cancel" && guarded(job))) return;
     const operation = channel.beginOperation(job, action);
     if (!operation) return;
 
+    if (action === "cancel") beginCancel(jobId, job.status);
     let outcome: JobOperationOutcome;
     try {
       if (action === "cancel")
@@ -184,8 +232,18 @@ export function JobStatusBar({
         : { kind: "unknown" };
     }
     operation.finish(outcome);
+    if (action === "cancel") {
+      finishCancel(
+        project,
+        jobId,
+        job.status,
+        outcome.kind === "accepted" ? (outcome.cancellation ?? "unknown") : outcome.kind,
+      );
+    } else {
+      recheck(project, jobId);
+    }
     try {
-      if (!(await onSyncNow({ targetTurn: job.turn_seq }))) operation.syncFailed();
+      if (!(await syncAction(job))) operation.syncFailed();
     } catch {
       operation.syncFailed();
     }
@@ -297,8 +355,16 @@ export function JobStatusBar({
             <li
               key={job.job_id}
               data-testid={`job-status-item-${job.job_id}`}
+              tabIndex={-1}
+              data-board-job={job.job_id}
+              data-board-origin={originMessage.id}
+              data-board-conversation={originMessage.conversation_id}
+              data-current-label={pres.label}
+              data-stale={hasSyncError}
+              data-synced={hasCaughtUpToBoundary && !isSyncing}
               className="flex flex-col gap-1.5 border-t border-border pt-1.5 first:border-t-0 first:pt-0"
             >
+              <span data-board-notice="" className="empty:hidden" />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   {jobs.length > 1 || canApproveReject ? (
@@ -373,11 +439,23 @@ export function JobStatusBar({
                     </Button>
                   ) : null}
 
+                  {canCancel && !jobFeedback && guarded(jobs[index] ?? job) && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        void verifyOperation(project, job.job_id);
+                        void syncAction(jobs[index] ?? job).catch(() => false);
+                      }}
+                    >
+                      状態を再確認
+                    </Button>
+                  )}
                   {canCancel ? (
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={!!jobFeedback}
+                      disabled={!!jobFeedback || guarded(jobs[index] ?? job)}
                       data-testid={`job-cancel-${job.job_id}`}
                       onClick={() => void runJobAction(job.job_id, "cancel")}
                     >
@@ -389,19 +467,7 @@ export function JobStatusBar({
                     variant="ghost"
                     size="sm"
                     data-testid={`job-detail-open-${job.job_id}`}
-                    onClick={(event) =>
-                      openWindow({
-                        target: { kind: "job", id: job.job_id },
-                        title: `ジョブ詳細（${job.job_id}／${pres.label}）`,
-                        triggerElement: event.currentTarget,
-                        renderContent: (props) => (
-                          <DemoJobContent
-                            contentProps={props}
-                            jobLabel={`ジョブ ${job.job_id}（${pres.label}）`}
-                          />
-                        ),
-                      })
-                    }
+                    onClick={(event) => openJob(job.job_id, "", event.currentTarget)}
                   >
                     ジョブ詳細
                   </Button>
@@ -438,7 +504,7 @@ export function JobStatusBar({
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => void onSyncNow({ targetTurn: job.turn_seq })}
+                    onClick={() => void syncAction(jobs[index] ?? job).catch(() => false)}
                   >
                     操作結果を再照会
                   </Button>

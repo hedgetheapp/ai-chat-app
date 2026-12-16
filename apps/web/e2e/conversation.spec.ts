@@ -913,7 +913,7 @@ for (const vp of VIEWPORTS) {
       await expectPaneBounds(929);
       await expect.poll(async () => (await pane.boundingBox())?.width).toBe(340);
       await page.getByTestId("project-tab-conversation").click();
-      await board.getByTestId("placeholder-s14-board").click();
+      await board.getByTestId("s14-board").click();
       await width(928);
       await expect(divider).toHaveCount(0);
       await expect(pane).toBeHidden();

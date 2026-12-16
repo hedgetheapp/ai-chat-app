@@ -9,9 +9,12 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { BoardStore, BoardView, badge, useBoardLanding } from "../board";
+import { BoardProject } from "../board/pane";
+import { operationsFor } from "../board/store";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
-import { useProjects } from "../frame";
+import { useOutboxEngine, useProjects } from "../frame";
 import { cn } from "../lib/utils";
 import {
   ConversationApiError,
@@ -72,6 +75,8 @@ export function MainConversationScreen() {
     setLandingRequest(route);
   }, [route]);
 
+  const boardRoute = useBoardLanding(null, detail, route, setLandingRequest);
+
   const loadMain = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError(null);
@@ -131,9 +136,11 @@ export function MainConversationScreen() {
 
   return (
     <div
+      ref={boardRoute.pane}
       data-testid="screen-s8-main-conversation"
       className="mx-auto flex h-[calc(100dvh-var(--size-header)-var(--density-frame-padding)*2-1rem)] min-h-[420px] max-w-[var(--container-conversation)] flex-col"
     >
+      {boardRoute.feedback}
       <ConversationView
         conversationId={detail.id}
         displayTitle="メイン会話"
@@ -141,9 +148,14 @@ export function MainConversationScreen() {
         projectId={null}
         isArchived={detail.is_archived === 1}
         landingRequest={landingRequest}
-        onLandingHandled={(request) =>
-          setLandingRequest((prev) => (prev === request ? null : prev))
-        }
+        onLandingHandled={(request) => {
+          boardRoute.finish(request, true);
+          setLandingRequest((prev) => (prev === request ? null : prev));
+        }}
+        onLandingFailed={(request) => {
+          boardRoute.finish(request, false);
+          setLandingRequest((prev) => (prev === request ? null : prev));
+        }}
         className="flex-1"
       />
     </div>
@@ -285,6 +297,15 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     return cancelOpen;
   }, [route, projectId, cancelOpen]);
 
+  const engine = useOutboxEngine();
+  const board = useMemo(
+    () => new BoardStore(projectId, operationsFor(engine)),
+    [projectId, engine],
+  );
+  const total = useSyncExternalStore(board.subscribe, () => badge(board.snapshot()));
+  useEffect(() => board.start(), [board]);
+  const boardRoute = useBoardLanding(projectId, detail, route, setLandingRequest, cancelOpen);
+
   const loadOwner = useRef<AbortController | null>(null);
   const loadProjectConversation = useCallback(async () => {
     if (!projectId) return;
@@ -409,6 +430,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 
   const selectTab = (tab: ProjectViewTab) => {
     if (tab === workspace.activeTab) return;
+    boardRoute.cancel();
     if (showingReplies) savedTop.current = replyPane.current?.scrollTop ?? 0;
     cancelOpen();
     setOpenGeneration((n) => n + 1);
@@ -470,6 +492,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   );
 
   function finishLanding(request: LandingRequest, ok: boolean) {
+    boardRoute.finish(request, ok);
     const op = opening.current;
     if (op && op.request === request && !op.controller.signal.aborted) {
       if (!ok) conversationSessionStore.setActiveTab(projectId, "replies");
@@ -524,6 +547,16 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
                 )}
               >
                 {tab.label}
+                {tab.id === "board" && total !== undefined && (
+                  <span
+                    data-testid="board-total"
+                    role="status"
+                    aria-label={`要対応 ${total} 件`}
+                    className="ml-2 rounded-full border px-2 text-xs tabular-nums"
+                  >
+                    {total}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -563,7 +596,10 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
       >
         {/* 会話ペイン（アンマウント禁止） */}
         <div
-          ref={conversationPaneRef}
+          ref={(node) => {
+            conversationPaneRef.current = node;
+            boardRoute.pane.current = node;
+          }}
           data-testid="s9-conversation-pane"
           onPointerDownCapture={() =>
             conversationSessionStore.recordPaneInteraction(projectId, "conversation")
@@ -590,6 +626,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
             !isPanesLayout && "mx-auto w-full max-w-[var(--container-conversation)]",
           )}
         >
+          {boardRoute.feedback}
           {error && !detail ? (
             <FetchErrorView
               variant="initial"
@@ -603,19 +640,21 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
               プロジェクト会話を読み込み中…
             </div>
           ) : (
-            <ConversationView
-              conversationId={detail.id}
-              displayTitle={projectName}
-              isMainConversation={false}
-              projectId={projectId}
-              isArchived={isArchived}
-              landingRequest={landingRequest}
-              visible={showConversation}
-              onKnownThreadJobs={recordThreadJobs}
-              onLandingHandled={(request) => finishLanding(request, true)}
-              onLandingFailed={(request) => finishLanding(request, false)}
-              className="flex-1"
-            />
+            <BoardProject.Provider value={projectId}>
+              <ConversationView
+                conversationId={detail.id}
+                displayTitle={projectName}
+                isMainConversation={false}
+                projectId={projectId}
+                isArchived={isArchived}
+                landingRequest={landingRequest}
+                visible={showConversation}
+                onKnownThreadJobs={recordThreadJobs}
+                onLandingHandled={(request) => finishLanding(request, true)}
+                onLandingFailed={(request) => finishLanding(request, false)}
+                className="flex-1"
+              />
+            </BoardProject.Provider>
           )}
         </div>
 
@@ -633,35 +672,22 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
         ) : null}
 
         {/* ボードペイン（左右ペインまたはボードタブ時） */}
-        {showBoard ? (
-          <div
-            data-testid="s9-board-pane"
-            onPointerDownCapture={() =>
-              conversationSessionStore.recordPaneInteraction(projectId, "board")
-            }
-            onClickCapture={() =>
-              conversationSessionStore.recordPaneInteraction(projectId, "board")
-            }
-            onKeyDownCapture={() =>
-              conversationSessionStore.recordPaneInteraction(projectId, "board")
-            }
-            onWheelCapture={() =>
-              conversationSessionStore.recordPaneInteraction(projectId, "board")
-            }
-            style={
-              isPanesLayout ? { flex: "1 1 0%", minWidth: `${PANE_BOARD_MIN_PX}px` } : undefined
-            }
-            className={cn("min-h-0 flex-1", !isPanesLayout && "w-full")}
-          >
-            <ProjectPlaceholderPane
-              testId="placeholder-s14-board"
-              title="議場ボード（S14）"
-              taskRef="T-24"
-              projectId={projectId}
-              preserveBoardScroll={true}
-            />
-          </div>
-        ) : null}
+        <div
+          hidden={!showBoard}
+          data-testid="s9-board-pane"
+          onPointerDownCapture={() =>
+            conversationSessionStore.recordPaneInteraction(projectId, "board")
+          }
+          onClickCapture={() => conversationSessionStore.recordPaneInteraction(projectId, "board")}
+          onKeyDownCapture={() =>
+            conversationSessionStore.recordPaneInteraction(projectId, "board")
+          }
+          onWheelCapture={() => conversationSessionStore.recordPaneInteraction(projectId, "board")}
+          style={isPanesLayout ? { flex: "1 1 0%", minWidth: `${PANE_BOARD_MIN_PX}px` } : undefined}
+          className={cn("min-h-0 flex-1", !isPanesLayout && "w-full")}
+        >
+          <BoardView store={board} visible={showBoard} />
+        </div>
 
         {/* S11 スレッド返信一覧 */}
         {visited || showingReplies ? (

@@ -1,5 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useState } from "react";
+import { useOpenJobDetail } from "../board";
+import { bindRow } from "../board/pane";
 import { Markdown } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
 import { ContextualDateTime, FullDateTime } from "../components/time";
@@ -8,7 +10,6 @@ import { StateBadge } from "../components/ui/state-badge";
 import type { ProjectSummary } from "../frame";
 import type { ConversationDisplayRow } from "../lib/outbox";
 import { cn } from "../lib/utils";
-import { DemoJobContent, useWindows } from "../windows";
 import { JobStatusBar } from "./job-status-bar";
 import {
   getJobStatusPresentation,
@@ -88,7 +89,7 @@ export function MessageRow({
   onOpenThreadForOrigin,
   threadSlot,
 }: MessageRowProps) {
-  const { open: openWindow } = useWindows();
+  const openJob = useOpenJobDetail();
 
   if (row.kind === "local") {
     const status = getLocalOutboxRowLabel(row.entry, row.syncing_after_remote_delete);
@@ -156,6 +157,15 @@ export function MessageRow({
     );
   }
 
+  const proof = {
+    ref: (node: HTMLElement | null) =>
+      bindRow(node, () => onSyncNow({ targetTurn: row.message.turn_seq })),
+    "data-row-job": row.message.job_id ?? "",
+    "data-row-seq": row.message.server_seq,
+    "data-ready": hasCaughtUpToBoundary && !hasSyncError,
+    "data-sync-error": hasSyncError,
+  };
+
   // 確定行：到達通知行（sender_type === "system"）
   if (row.display_category === "system_status_notice") {
     const payload = parseSystemStatusNotice(row.message.structured_actions_json);
@@ -164,6 +174,8 @@ export function MessageRow({
 
     return (
       <div
+        {...proof}
+        data-board-kind="notice"
         data-conversation={row.message.conversation_id}
         data-row-kind={row.kind}
         data-turn={row.message.turn_seq}
@@ -184,23 +196,11 @@ export function MessageRow({
           {reason ? <span className="text-foreground">{reason}</span> : null}
           <MessageTimestamp value={row.message.created_at} />
         </div>
-        {payload ? (
+        {payload && payload.job_id === row.message.job_id ? (
           <Button
             variant="ghost"
             size="sm"
-            onClick={(event) =>
-              openWindow({
-                target: { kind: "job", id: payload.job_id },
-                title: `ジョブ詳細（${pres?.label ?? payload.status}）`,
-                triggerElement: event.currentTarget,
-                renderContent: (props) => (
-                  <DemoJobContent
-                    contentProps={props}
-                    jobLabel={`ジョブ ${payload.job_id.slice(0, 8)}（${pres?.label ?? payload.status}）`}
-                  />
-                ),
-              })
-            }
+            onClick={(event) => openJob(payload.job_id, "", event.currentTarget)}
           >
             ジョブ詳細
           </Button>
@@ -224,6 +224,8 @@ export function MessageRow({
 
   return (
     <article
+      {...proof}
+      data-board-kind={isAi ? "result" : "message"}
       data-conversation={row.message.conversation_id}
       data-row-kind={row.kind}
       data-turn={row.message.turn_seq}
