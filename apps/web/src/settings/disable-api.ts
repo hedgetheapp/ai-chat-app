@@ -1,10 +1,10 @@
 import {
-  together,
   check,
   count,
   date,
   id,
   isAuth,
+  type Member,
   member,
   members,
   nonempty,
@@ -16,8 +16,8 @@ import {
   rows,
   safeId,
   setArchive,
+  together,
   unique,
-  type Member,
 } from "./members-api";
 import { activeFor, allAssignments } from "./project-members-api";
 import type { ProviderItem } from "./types";

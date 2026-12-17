@@ -1,30 +1,30 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  Adjustments,
   DefaultFields,
   Modal,
   Notice,
   ProviderSelect,
-  SettingInput,
-  Adjustments,
   primary,
   reason,
+  SettingInput,
   supported,
   useOffline,
 } from "./member-form";
-import { allAssignments, type Membership, type Overrides } from "./project-members-api";
 import {
+  type Defaults,
   failure,
+  type Impact,
   isAuth,
   isUncertain,
+  type Member,
   member as readMember,
-  together,
   switchProvider,
+  together,
   useSnapshot,
   useWrite,
-  type Defaults,
-  type Impact,
-  type Member,
 } from "./members-api";
+import { allAssignments, type Membership, type Overrides } from "./project-members-api";
 import type { ProviderItem } from "./types";
 
 const fields = [

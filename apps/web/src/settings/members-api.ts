@@ -1,8 +1,8 @@
 import type { RpgFrameTier } from "@ai-chat-app/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { findMemberIconPreset } from "../components/member/member-icon-presets";
 import { fetchProvidersList, parseIsoDateTimeMs } from "./providers-api";
 import type { BinaryFlag, ProviderItem } from "./types";
-import { findMemberIconPreset } from "../components/member/member-icon-presets";
 
 export type Defaults = {
   default_model: string | null;
@@ -56,7 +56,14 @@ export const safeId = (id: string) => encodeURIComponent(id);
 export class Problem extends Error {
   constructor(
     readonly kind:
-      "read" | "auth" | "forbidden" | "stale" | "conflict" | "rejected" | "unknown" | "creation",
+      | "read"
+      | "auth"
+      | "forbidden"
+      | "stale"
+      | "conflict"
+      | "rejected"
+      | "unknown"
+      | "creation",
     msg: string,
   ) {
     super(msg);

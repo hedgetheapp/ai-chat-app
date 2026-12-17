@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
+
 const at = "2026-12-17T00:00:00.000Z";
 const later = "2026-12-17T00:02:00.000Z";
 const project = {
@@ -128,7 +129,11 @@ async function install(page: Page, opts: Options = {}) {
     rows = [assignment(first, 0), { ...assignment(second, 1), is_active: 0 }];
   const writes: { path: string; data: Record<string, unknown> }[] = [];
   let reads = 0;
-  if (opts.dropped) Object.assign(rows[1]!, { project_prompt_append: "保存中の追加指示" });
+  // 画面の初回取得は実フレームでは複数回走るため、回数ではなく状態で応答を切り替える。
+  const state = { failRead: !!opts.failRead, jobActive: !!opts.job };
+  const droppedRow = rows[1];
+  if (opts.dropped && droppedRow)
+    Object.assign(droppedRow, { project_prompt_append: "保存中の追加指示" });
   if (opts.unavailable)
     Object.assign(first, {
       default_model: "old",
@@ -231,11 +236,12 @@ async function install(page: Page, opts: Options = {}) {
     };
     if (path.endsWith("/protection-jobs")) {
       reads++;
-      if (opts.failRead && reads === 1) return send({}, 500);
-      const active = opts.job && reads === 1;
+      if (state.failRead) return send({}, 500);
+      const active = state.jobActive;
       return send({ counts: { queued: 0, working: active ? 1 : 0 }, jobs: active ? [job] : [] });
     }
-    if (path === "jobs/j")
+    if (path === "jobs/j") {
+      state.jobActive = false;
       return send({
         job: {
           ...job,
@@ -252,6 +258,7 @@ async function install(page: Page, opts: Options = {}) {
         arrival_history: [],
         successor_jobs: [],
       });
+    }
     if (path === "providers/ai/enabled") {
       if (opts.already) {
         current.is_enabled = 0;
@@ -358,7 +365,7 @@ async function install(page: Page, opts: Options = {}) {
     }
     return send({}, 404);
   });
-  return { writes, reads: () => reads };
+  return { writes, reads: () => reads, state };
 }
 async function openProject(page: Page, id = "p") {
   await page.goto("/projects/" + id);
@@ -378,6 +385,7 @@ for (const [device, viewport] of [
       const confirm = button(page, "この接続を無効にする");
       await expect(confirm).toBeDisabled();
       await expect(page.getByText("対象ジョブを取得できませんでした")).toBeVisible();
+      mock.state.failRead = false;
       await button(page, "再取得").click();
       await expect(page.getByText(/現在、受付済み/)).toBeVisible();
       await expect(page.getByText(/件数は .* 時点の値です/)).toBeVisible();
@@ -507,8 +515,8 @@ for (const [device, viewport] of [
       await expect(button(page, "しまを下へ移動")).toBeFocused();
       const grip = button(page, "しまを並び替え");
       const target = button(page, "あおを並び替え");
-      await grip.scrollIntoViewIfNeeded();
       await target.scrollIntoViewIfNeeded();
+      await grip.scrollIntoViewIfNeeded();
       const a = await grip.boundingBox(),
         b = await target.boundingBox();
       if (!a || !b) throw Error("grip");

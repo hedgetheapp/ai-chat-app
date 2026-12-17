@@ -3,6 +3,7 @@ import {
   DEFAULT_MEMBER_ICON_ARIA_LABEL,
   MEMBER_ICON_PRESETS,
 } from "../components/member/member-icon-presets";
+
 const choices = [{ id: null, ariaLabel: DEFAULT_MEMBER_ICON_ARIA_LABEL }, ...MEMBER_ICON_PRESETS];
 export function nextIcon(index: number, key: string) {
   const delta =
@@ -32,6 +33,7 @@ export function MemberIconPicker({
         aria-label="アイコン"
       >
         {choices.map((p, i) => (
+          // biome-ignore lint/a11y/useSemanticElements: アイコンの実寸プレビューを含むボタンでラジオグループ（roving tabindex＋矢印キー）を構成する意図的な ARIA パターンのため
           <button
             key={p.id ?? "default"}
             aria-checked={value === p.id}

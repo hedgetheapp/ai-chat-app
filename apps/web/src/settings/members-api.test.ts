@@ -1,22 +1,22 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { nextIcon } from "./member-icon-picker";
-import { resolved } from "./switch-provider-dialog";
 import {
   efforts,
+  type Impact,
   members,
   parseMember,
   profilePatch,
   switchProvider,
   toProfile,
-  type Impact,
 } from "./members-api";
 import {
   affected,
   allAssignments,
   emptyOverrides,
-  parseAssignment,
   type Membership,
+  parseAssignment,
 } from "./project-members-api";
+import { resolved } from "./switch-provider-dialog";
 import type { ProviderItem } from "./types";
 
 const provider = {

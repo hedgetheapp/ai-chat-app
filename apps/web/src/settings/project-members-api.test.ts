@@ -13,6 +13,7 @@ import {
   stateFor,
 } from "./project-members-api";
 import type { ProviderItem } from "./types";
+
 const updated_at = "2026-12-17T00:01:02.000Z",
   effective_settings = { model: null, effort: null, custom_prompt: null, adjustments: [] };
 const a = parseAssignment(

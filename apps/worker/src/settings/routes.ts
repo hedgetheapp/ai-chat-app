@@ -3,8 +3,8 @@ import type { AppEnv } from "../env";
 import { registerAssignmentRoutes } from "./assignments";
 import type { RouteOptions } from "./members";
 import { registerMemberRoutes } from "./members";
-import { registerProtectionJobs } from "./protection-jobs";
 import { registerProjectRoutes } from "./projects";
+import { registerProtectionJobs } from "./protection-jobs";
 import type { ConnectionCheckPort } from "./providers";
 import { registerProviderRoutes } from "./providers";
 

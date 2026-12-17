@@ -5,13 +5,13 @@ import { useOpenJobDetail } from "../board/open-job-detail";
 import { CancelControl, Status } from "../board/parts";
 import { beginRead, operationsFor } from "../board/store";
 import { useOutboxEngine } from "../frame";
-import type { WindowInstance } from "../windows/types";
-import { useWindows } from "../windows";
 import { sanitizeRelativeRedirect } from "../lib/redirect";
-import { SettingsShell } from "./settings-shell";
-import { confirmTarget, getSnapshot, reached, type Kind, type ProtectionRow } from "./disable-api";
+import { useWindows } from "../windows";
+import type { WindowInstance } from "../windows/types";
+import { confirmTarget, getSnapshot, type Kind, type ProtectionRow, reached } from "./disable-api";
+import { action, Notice, Offline, primary, useOffline } from "./member-form";
 import { failure, isAuth, isUncertain, useSnapshot, useWrite } from "./members-api";
-import { Notice, Offline, useOffline, action, primary } from "./member-form";
+import { SettingsShell } from "./settings-shell";
 
 function JobRow({
   row,

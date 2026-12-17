@@ -2,29 +2,9 @@ import { Link } from "@tanstack/react-router";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { conversationSessionStore } from "../conversation/store";
 import { useOutboxEngine } from "../frame";
-import { SettingsShell } from "./settings-shell";
 import {
-  failure,
-  member,
-  together,
-  emptyProfile,
-  isAuth,
-  isUncertain,
-  members,
-  profilePatch,
-  providers,
-  saveMember,
-  setArchive,
-  toProfile,
-  useSnapshot,
-  useWrite,
-  type Member,
-  type Profile,
-} from "./members-api";
-import { activeFor, affected, allAssignments, type Membership } from "./project-members-api";
-import {
-  action,
   Adjustments,
+  action,
   control,
   discard,
   Growth,
@@ -39,6 +19,26 @@ import {
   useGuard,
   useOffline,
 } from "./member-form";
+import {
+  emptyProfile,
+  failure,
+  isAuth,
+  isUncertain,
+  type Member,
+  member,
+  members,
+  type Profile,
+  profilePatch,
+  providers,
+  saveMember,
+  setArchive,
+  together,
+  toProfile,
+  useSnapshot,
+  useWrite,
+} from "./members-api";
+import { activeFor, affected, allAssignments, type Membership } from "./project-members-api";
+import { SettingsShell } from "./settings-shell";
 import { SwitchProviderDialog } from "./switch-provider-dialog";
 
 type Filter = { q: string; archived: boolean; provider: string };

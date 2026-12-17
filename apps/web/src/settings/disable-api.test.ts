@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { parseProtection, confirmTarget, reached, getSnapshot } from "./disable-api";
+import { confirmTarget, getSnapshot, parseProtection, reached } from "./disable-api";
 import { failure, parseMember, together } from "./members-api";
 import type { ProviderItem } from "./types";
 

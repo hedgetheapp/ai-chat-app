@@ -1,20 +1,20 @@
 import { useBlocker } from "@tanstack/react-router";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { StatusBanner } from "../components/anomaly";
 import { MemberIcon } from "../components/member/member-icon";
 import { MemberStatusSummary } from "../components/member/member-status-summary";
 import { Button } from "../components/ui/button";
 import { MemberIconPicker } from "./member-icon-picker";
 import {
-  explainValidation as reason,
+  type Defaults,
+  type Effective,
   efforts,
   isUncertain,
-  modelOptions,
-  type Effective,
   type Member,
-  type Profile,
+  modelOptions,
   type Problem,
-  type Defaults,
+  type Profile,
+  explainValidation as reason,
 } from "./members-api";
 import type { ProviderItem } from "./types";
 
@@ -282,6 +282,7 @@ export function SettingInput({
     select && value !== null && value !== "" && !options.some((x) => x.value === value);
   return (
     <div className={field}>
+      {/* biome-ignore lint/a11y/noLabelWithoutControl: ラベル内の条件分岐先に select／textarea を内包し、各コントロールにも aria-label を付与しているため */}
       <label>
         {label}
         {select ? (
