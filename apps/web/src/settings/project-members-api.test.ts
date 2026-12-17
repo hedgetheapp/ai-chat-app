@@ -100,6 +100,29 @@ it("既存配属への同時操作では200の現状・blockedを区別する", 
   vi.stubGlobal("fetch", async () => Response.json({ ...a, reactivated: false }));
   await expect(addMember("p", "m", {}, s)).rejects.toMatchObject({ kind: "stale" });
 });
+it("PATCH 確定をケース別に保持し、古い blocked 応答で上書きしない", async () => {
+  const t = "2026-12-17T00:04:00.000Z";
+  const seen: string[] = [];
+  const mock = vi.fn(async (url: string) => {
+    if (url.endsWith("/active")) {
+      seen.push("active");
+      return Response.json({ ...a, reactivated: false });
+    }
+    return Response.json({ ...a, override_model: null, updated_at: t });
+  });
+  vi.stubGlobal("fetch", mock);
+  const saved = vi.fn((row: typeof a) => {
+    seen.push(row.updated_at);
+  });
+  await expect(reactivate(a, { override_model: null }, s, saved)).rejects.toMatchObject({
+    kind: "unknown",
+  });
+  expect(seen).toEqual([t, "active"]);
+  expect(saved).toHaveBeenCalledWith(
+    expect.objectContaining({ override_model: null, updated_at: t }),
+  );
+  expect(mock).toHaveBeenCalledTimes(2);
+});
 it("別IDへの更新応答は未知扱い", async () => {
   vi.stubGlobal("fetch", async () => Response.json(b));
   await expect(editAssignment(a, {}, s)).rejects.toMatchObject({ kind: "unknown" });

@@ -18,6 +18,8 @@ import {
   isAuth,
   isUncertain,
   type Member,
+  type Issue,
+  type Problem,
   member as readMember,
   switchProvider,
   together,
@@ -57,12 +59,83 @@ export function resolved(impact: Impact[], list: Membership[], p: ProviderItem, 
     );
   });
 }
+// worker の既存契約は「実効値」の脱落を返す。特に custom_prompt は
+// override と追加指示の合成値なので、どちらか一方を消しただけでは承認済みにしない。
+const dropFields = { model: 0, effort: 1, custom_prompt: 2 } as const;
+const dropReasons = new Set([
+  "unsupported",
+  "not_set",
+  "model_unresolved",
+  "model_unavailable",
+  "default_model_not_unique",
+  "no_explicit_efforts",
+  "effort_unavailable",
+  "invalid_allowed_efforts",
+]);
+function dropIndex(issue: Issue) {
+  return dropReasons.has(issue.reason) && Object.hasOwn(dropFields, issue.field)
+    ? dropFields[issue.field as keyof typeof dropFields]
+    : undefined;
+}
+function keysForDrop(issue: Issue) {
+  const index = dropIndex(issue);
+  if (index === undefined) return null;
+  const field = fields[index];
+  return index === 2 ? [field[0], "project_prompt_append" as const] : [field[0]];
+}
+const dropKey = (id: string, issue: Issue) => JSON.stringify([id, issue.field, issue.reason]);
+function memberDropResolved(issue: Issue, m: Member, draft: Defaults, ok: string[]) {
+  const index = dropIndex(issue);
+  if (index === undefined) return false;
+  const field = defaults[index][0];
+  const previous = m[field] ?? m.effective_settings[issue.field as keyof typeof dropFields];
+  return previous !== null && draft[field] === null && ok.includes(dropKey(m.id, issue));
+}
+function assignmentDropResolved(
+  issue: Issue,
+  row: Membership["row"],
+  changes: Changes,
+  ok: string[],
+) {
+  const keys = keysForDrop(issue);
+  if (!keys) return false;
+  const present = keys.filter((key) => row[key] !== null);
+  if (present.length) return present.every((key) => changes[row.id]?.[key] === null);
+  const before = row.effective_settings[issue.field as keyof typeof dropFields];
+  return before !== null && ok.includes(dropKey(row.id, issue));
+}
+function allDropsResolved(
+  impact: Impact[],
+  drops: Issue[],
+  m: Member,
+  list: Membership[],
+  draft: Defaults,
+  changes: Changes,
+  ok: string[],
+) {
+  return (
+    drops.every((issue) => memberDropResolved(issue, m, draft, ok)) &&
+    impact.every((item) => {
+      const current = list.find(
+        ({ row }) =>
+          row.id === item.project_member_id &&
+          row.project_id === item.project_id &&
+          row.is_active === item.is_active,
+      );
+      return (
+        current &&
+        item.dropped.every((issue) => assignmentDropResolved(issue, current.row, changes, ok))
+      );
+    })
+  );
+}
 type Props = {
   member: Member;
   providers: ProviderItem[];
   close: () => void;
   success: () => void;
   forbid: () => void;
+  onSessionError: (error: Problem) => void;
   sync: () => void;
 };
 export function SwitchProviderDialog({
@@ -71,6 +144,7 @@ export function SwitchProviderDialog({
   close,
   success,
   forbid,
+  onSessionError,
   sync,
 }: Props) {
   const [key, setKey] = useState(""),
@@ -111,6 +185,10 @@ export function SwitchProviderDialog({
   useEffect(() => {
     if (denied) forbid();
   }, [denied, forbid]);
+  const authError = [write.error, pending.error, memberships.error].find((e) => e?.kind === "auth");
+  useEffect(() => {
+    if (authError) onSessionError(authError);
+  }, [authError, onSessionError]);
   const auth = [write.error, pending.error, memberships.error].some(isAuth);
   const dropped = defaults.filter(([field]) => m[field] !== null && draft[field] === null);
   const disabled =
@@ -121,7 +199,14 @@ export function SwitchProviderDialog({
     memberships.loading ||
     memberships.error ||
     !resolved(view.impact, list, p, changes) ||
-    dropped.some(([field]) => !confirmed.includes(field)) ||
+    !allDropsResolved(view.impact, view.dropped, m, list, draft, changes, confirmed) ||
+    dropped.some(
+      ([field]) =>
+        !view.dropped.some((issue) => {
+          const i = dropIndex(issue);
+          return i !== undefined && defaults[i][0] === field;
+        }) && !confirmed.includes(field),
+    ) ||
     offline ||
     write.busy ||
     auth ||
@@ -155,6 +240,15 @@ export function SwitchProviderDialog({
           latest.provider_id !== m.provider_id ||
           latest.is_archived !== 0 ||
           !resolved(check.impact, matched, p, changes) ||
+          !allDropsResolved(
+            check.impact,
+            check.dropped,
+            latest,
+            matched,
+            draft,
+            changes,
+            confirmed,
+          ) ||
           matched.length !== list.length ||
           matched.some(
             (a) =>
@@ -169,10 +263,15 @@ export function SwitchProviderDialog({
         if (!s.aborted) success();
       },
       (e) => {
+        if (isAuth(e)) onSessionError(e);
         if (e.kind === "forbidden") forbid();
       },
     );
   };
+  const acknowledge = (key: string, approved: boolean) =>
+    setConfirmed((previous) =>
+      approved ? [...previous, key] : previous.filter((value) => value !== key),
+    );
   if (denied) return null;
   return (
     <Modal label="接続先を差し替える" busy={write.busy} dirty={!!key} close={close}>
@@ -198,23 +297,31 @@ export function SwitchProviderDialog({
               }}
             />
             <h3>既定設定と全配属への影響</h3>
-            {dropped.map(([field, kind, label]) => (
-              <label className="block min-h-11" key={field}>
-                <input
-                  type="checkbox"
-                  checked={confirmed.includes(field)}
-                  onChange={(e) =>
-                    setConfirmed(
-                      e.target.checked
-                        ? [...confirmed, field]
-                        : confirmed.filter((f) => f !== field),
-                    )
-                  }
-                />{" "}
-                {label}：{m[field]}（{supported(p, kind) ? "未設定に変更" : "この接続は非対応"}
-                ）。クリアされることを確認しました
-              </label>
-            ))}
+            {dropped
+              .filter(
+                ([field]) =>
+                  !view?.dropped.some((issue) => {
+                    const i = dropIndex(issue);
+                    return i !== undefined && defaults[i][0] === field;
+                  }),
+              )
+              .map(([field, kind, label]) => (
+                <label className="block min-h-11" key={field}>
+                  <input
+                    type="checkbox"
+                    checked={confirmed.includes(field)}
+                    onChange={(e) =>
+                      setConfirmed(
+                        e.target.checked
+                          ? [...confirmed, field]
+                          : confirmed.filter((f) => f !== field),
+                      )
+                    }
+                  />{" "}
+                  {label}：{m[field]}（{supported(p, kind) ? "未設定に変更" : "この接続は非対応"}
+                  ）。クリアされることを確認しました
+                </label>
+              ))}
             {pending.loading && <p role="status">再検証中…</p>}
             <Notice error={pending.error} retry={() => void pending.refresh()} />
             <Notice
@@ -223,11 +330,33 @@ export function SwitchProviderDialog({
               }
               retry={() => void memberships.refresh()}
             />
-            {view?.dropped.map((d) => (
-              <p key={d.field}>
-                {d.field}：{reason(d.reason)}
-              </p>
-            ))}
+            {view?.dropped.map((d) => {
+              const index = dropIndex(d);
+              if (index === undefined)
+                return (
+                  <p role="alert" key={d.field}>
+                    検証で解釈できない既定設定があり、確定できません。
+                  </p>
+                );
+              const [field, , label] = defaults[index];
+              const previous = m[field] ?? m.effective_settings[d.field as keyof typeof dropFields];
+              const key = dropKey(m.id, d);
+              const detail = `${label}：現在値 ${previous ?? "確認できません"}。解除対象（${reason(d.reason)}）`;
+              return draft[field] === null && previous !== null ? (
+                <label className="block min-h-11" key={key}>
+                  <input
+                    type="checkbox"
+                    checked={confirmed.includes(key)}
+                    onChange={(e) => acknowledge(key, e.target.checked)}
+                  />{" "}
+                  {detail}。クリアされることを確認しました
+                </label>
+              ) : (
+                <p role="alert" key={key}>
+                  {detail}。設定を修正して再検証してください。
+                </p>
+              );
+            })}
             {view &&
               list &&
               (view.impact.length !== list.length ||
@@ -256,18 +385,50 @@ export function SwitchProviderDialog({
                   {current && (
                     <>
                       <Adjustments value={current.effective_settings} />
-                      {current.dropped.map((item) => (
-                        <p key={item.field}>
-                          {item.field}：{reason(item.reason)}
-                        </p>
-                      ))}
-                      {!current.effective_settings.adjustments.length && !needs && (
-                        <p>
-                          {Object.keys(patch).length
-                            ? "変更後の設定で引き継ぎ"
-                            : "そのまま引き継ぎ"}
-                        </p>
-                      )}
+                      {current.dropped.map((item) => {
+                        const keys = keysForDrop(item);
+                        const index = dropIndex(item);
+                        if (!keys || index === undefined)
+                          return (
+                            <p role="alert" key={item.field}>
+                              検証で解釈できない配属設定があり、確定できません。
+                            </p>
+                          );
+                        const key = dropKey(row.id, item);
+                        const old = row.effective_settings[item.field as keyof typeof dropFields];
+                        const explicit = keys.filter((field) => row[field] !== null);
+                        const text = `${fields[index][2]}：解除対象（${reason(item.reason)}）`;
+                        if (!explicit.length && old !== null)
+                          return (
+                            <label className="block min-h-11" key={key}>
+                              <input
+                                type="checkbox"
+                                checked={confirmed.includes(key)}
+                                onChange={(e) => acknowledge(key, e.target.checked)}
+                              />{" "}
+                              {text}。以前の実効値 {old} の解除を確認しました
+                            </label>
+                          );
+                        return (
+                          <p key={key}>
+                            {text}。
+                            {explicit.length
+                              ? assignmentDropResolved(item, row, changes, confirmed)
+                                ? "クリアを選択済み"
+                                : "該当する保存値のクリアまたは修正が必要です"
+                              : "以前の実効値を確認できません"}
+                          </p>
+                        );
+                      })}
+                      {!current.effective_settings.adjustments.length &&
+                        !needs &&
+                        !current.dropped.length && (
+                          <p>
+                            {Object.keys(patch).length
+                              ? "変更後の設定で引き継ぎ"
+                              : "そのまま引き継ぎ"}
+                          </p>
+                        )}
                     </>
                   )}
                   {fields.map(([field, kind, label]) => {
@@ -282,6 +443,11 @@ export function SwitchProviderDialog({
                       const copy = { ...changes };
                       if (Object.keys(next).length) copy[row.id] = next;
                       else delete copy[row.id];
+                      setConfirmed((previous) =>
+                        previous.filter(
+                          (value) => !value.startsWith(JSON.stringify([row.id]).slice(0, -1) + ","),
+                        ),
+                      );
                       change(copy);
                     };
                     return (

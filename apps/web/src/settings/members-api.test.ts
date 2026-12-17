@@ -162,6 +162,18 @@ it("解除済みも照合。非対応は選択済みかつ再検証OKでのみ�
     ),
   ).toBe(false);
 });
+it("同じ脱落項目が重複するプレビューを確定根拠にしない", async () => {
+  const dup = [
+    { field: "effort", reason: "unsupported" },
+    { field: "effort", reason: "not_set" },
+  ];
+  vi.stubGlobal("fetch", async () =>
+    Response.json({ applied: false, impact: [{ ...impact, dropped: dup }], member_dropped: [] }),
+  );
+  await expect(
+    switchProvider(m, { provider_id: "new" }, new AbortController().signal),
+  ).rejects.toMatchObject({ kind: "read" });
+});
 it("差し替えのプレビューは confirm を送らず、一括確定のみ true", async () => {
   const calls: unknown[] = [];
   vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {

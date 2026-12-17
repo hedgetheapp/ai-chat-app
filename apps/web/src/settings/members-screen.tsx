@@ -1,9 +1,10 @@
 import { Link } from "@tanstack/react-router";
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { conversationSessionStore } from "../conversation/store";
 import { useOutboxEngine } from "../frame";
 import {
   Adjustments,
+  ConfirmationEvidence,
   action,
   control,
   discard,
@@ -35,6 +36,8 @@ import {
   together,
   toProfile,
   useSnapshot,
+  useSessionStop,
+  useVerification,
   useWrite,
 } from "./members-api";
 import { activeFor, affected, allAssignments, type Membership } from "./project-members-api";
@@ -103,6 +106,13 @@ export function MembersScreen() {
   const { data, loading, at, error, refresh } = useSnapshot(load, false);
   const write = useWrite(),
     offline = useOffline();
+  const authStop = useSessionStop(engine);
+  const evidence = useVerification<Member[]>();
+  const observe = authStop.observe;
+  useEffect(() => {
+    observe(error);
+    observe(write.error);
+  }, [observe, error, write.error]);
   const dirty =
     !!editor &&
     JSON.stringify(editor.value) !==
@@ -117,6 +127,7 @@ export function MembersScreen() {
     write.busy ||
     loading ||
     outdated ||
+    isAuth(authStop.error) ||
     isAuth(error) ||
     isAuth(write.error) ||
     isUncertain(write.error);
@@ -143,7 +154,7 @@ export function MembersScreen() {
   const reset = () => {
     tell("");
     setImpact(undefined);
-    write.setError(undefined);
+    if (!isUncertain(write.error)) write.setError(undefined);
   };
   const begin = (m?: Member) => {
     reset();
@@ -191,6 +202,8 @@ export function MembersScreen() {
           await finish(selected ? "メンバーを保存しました" : "メンバーを作成しました");
       },
       (e) => {
+        observe(e);
+        if (isUncertain(e)) evidence.reset();
         if (e.kind === "stale") stale();
       },
     );
@@ -206,30 +219,50 @@ export function MembersScreen() {
         }
       },
       (e) => {
+        observe(e);
+        if (isUncertain(e)) evidence.reset();
         if (e.kind === "stale") stale();
       },
     );
   };
-  if (denied || [error, write.error].some((e) => e?.kind === "forbidden"))
+  if (denied || [authStop.error, error, write.error].some((e) => e?.kind === "forbidden"))
     return <p>このアカウントでは利用できません</p>;
   const verify = async () => {
-    if (await refresh()) {
-      if (isUncertain(write.error) && editor) {
-        tell(
-          write.error?.kind === "creation"
-            ? "一覧を更新しました。同名の行だけでは作成を確認できません。"
-            : "一覧を更新しました。操作の成否は確定していません。",
-        );
-        return;
-      }
-      write.setError(undefined);
-    }
+    if (isUncertain(write.error)) {
+      await evidence.verify((signal) => members(signal), observe);
+    } else if (await refresh()) write.setError(undefined);
   };
+  const confirmEvidence = isUncertain(write.error) && (
+    <ConfirmationEvidence
+      evidence={evidence}
+      label="確認先：名前検索・接続先の絞り込みなし／未アーカイブのメンバー"
+      disabled={offline || isAuth(authStop.error) || isAuth(error) || write.busy}
+      onResume={() => {
+        evidence.reset();
+        write.setError(undefined);
+      }}
+    >
+      {(confirmed) => (
+        <ul>
+          {confirmed.map((m) => (
+            <li key={m.id}>
+              {m.name} ・ {m.provider_display_name} ・ {m.updated_at} ・ ID {m.id}
+            </li>
+          ))}
+        </ul>
+      )}
+    </ConfirmationEvidence>
+  );
   const feedback = (
     <>
       <Offline at={at} />
       <Notice error={error} at={at} retry={() => void refresh()} />
-      <Notice error={write.error} retry={() => void verify()} />
+      {authStop.error?.kind === "auth" ? (
+        <Notice error={authStop.error} />
+      ) : (
+        <Notice error={write.error} retry={() => void verify()} />
+      )}
+      {confirmEvidence}
       {message && <p role="status">{message}</p>}
     </>
   );
@@ -265,7 +298,13 @@ export function MembersScreen() {
                 </h2>
                 <fieldset
                   className="space-y-4"
-                  disabled={readonly || write.busy || isAuth(write.error) || isAuth(error)}
+                  disabled={
+                    readonly ||
+                    write.busy ||
+                    isAuth(authStop.error) ||
+                    isAuth(write.error) ||
+                    isAuth(error)
+                  }
                 >
                   <MemberForm
                     list={data.connections}
@@ -289,30 +328,6 @@ export function MembersScreen() {
                     }
                   />
                 </fieldset>
-                {isUncertain(write.error) && (
-                  <aside>
-                    <p>最新の一覧（再取得して確認してください）</p>
-                    {data.list.map((m) => (
-                      <p key={m.id}>
-                        {m.name} ・ {m.provider_display_name} ・ {m.updated_at}
-                      </p>
-                    ))}
-                    <button
-                      className={action}
-                      type="button"
-                      onClick={() => {
-                        if (
-                          confirm(
-                            "既に反映されている場合は重複する可能性があります。再度操作しますか？",
-                          )
-                        )
-                          write.setError(undefined);
-                      }}
-                    >
-                      重複の可能性を確認して操作を再開
-                    </button>
-                  </aside>
-                )}
                 <div className={rowClass}>
                   {!readonly && (
                     <button
@@ -518,6 +533,7 @@ export function MembersScreen() {
                 close={() => setSwitching(null)}
                 success={() => void finish("接続先を差し替えました")}
                 forbid={() => deny(true)}
+                onSessionError={observe}
                 sync={() => {
                   setSwitching(null);
                   stale();

@@ -1,9 +1,10 @@
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useOutboxEngine } from "../frame";
 import { SortableList } from "../tasks/sortable-list";
 import type { Adjacent } from "../tasks/store";
 import {
   Adjustments,
+  ConfirmationEvidence,
   action,
   control,
   Growth,
@@ -21,6 +22,7 @@ import {
 import {
   type Defaults,
   emptyProfile,
+  failure,
   isAuth,
   isUncertain,
   type Member,
@@ -29,7 +31,9 @@ import {
   profilePatch,
   providers,
   together,
+  useSessionStop,
   useSnapshot,
+  useVerification,
   useWrite,
 } from "./members-api";
 import {
@@ -143,6 +147,8 @@ type Editor =
   | { mode: "assign"; member: Member; row?: undefined }
   | { mode: "adjust" | "release" | "reactivate"; member: Member; row: Assignment };
 type AssignmentRow = Assignment & { title: string };
+// 同じセッションで画面を行き来しても、確定済みの保存値と版を旧 GET に巻き戻さない。
+const confirmedAssignments = new WeakMap<object, Map<string, Assignment>>();
 const switches = new WeakMap<object, Map<string, boolean>>();
 const labels = {
   create: "このプロジェクトで新規作成",
@@ -183,10 +189,44 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
   const owner = useRef<symbol | null>(null);
   const write = useWrite(),
     offline = useOffline();
+  const authStop = useSessionStop(session);
+  const observe = authStop.observe;
+  useEffect(() => {
+    observe(error);
+    observe(write.error);
+  }, [observe, error, write.error]);
+  const [partial, setPartial] = useState<Assignment>();
+  const [transitionMessage, setTransitionMessage] = useState("");
+  const evidence = useVerification<Assignment[]>();
+  const [confirmed, updateConfirmed] = useState(
+    () => confirmedAssignments.get(session) ?? new Map<string, Assignment>(),
+  );
+  const syncAssignment = (row: Assignment) => {
+    const next = new Map(confirmedAssignments.get(session));
+    next.set(row.id, row);
+    confirmedAssignments.set(session, next);
+    updateConfirmed(next);
+  };
   const waiting = write.busy || loading;
   const lock =
-    isArchived || waiting || offline || !!error || isAuth(write.error) || isUncertain(write.error);
-  const list = data?.list ?? [],
+    isArchived ||
+    waiting ||
+    offline ||
+    !!error ||
+    isAuth(authStop.error) ||
+    isAuth(write.error) ||
+    isUncertain(write.error);
+  const preferred = (row: Assignment) => {
+    const persisted = confirmed.get(row.id);
+    if (
+      !persisted ||
+      persisted.project_id !== row.project_id ||
+      persisted.member_id !== row.member_id
+    )
+      return row;
+    return Date.parse(row.updated_at) > Date.parse(persisted.updated_at) ? row : persisted;
+  };
+  const list = data?.list.map(preferred) ?? [],
     active = list.filter((a) => a.is_active === 1).map((a) => ({ ...a, title: a.member.name }));
   const removed = list.filter((a) => a.is_active === 0);
   const member = view?.member,
@@ -196,7 +236,10 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     JSON.stringify(settings) !== JSON.stringify(saved ? overrides(saved) : emptyOverrides);
   const dirty = changed || JSON.stringify(draft) !== JSON.stringify(emptyProfile);
   const begin = (next: Editor | null) => {
-    write.setError(undefined);
+    if (!isUncertain(write.error)) {
+      write.setError(undefined);
+      setPartial(undefined);
+    }
     search("");
     tell("");
     viewAs(next);
@@ -204,6 +247,8 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     setSettings(next?.row ? overrides(next.row) : emptyOverrides);
   };
   const failed = (e: NonNullable<typeof write.error>) => {
+    observe(e);
+    if (isUncertain(e)) evidence.reset();
     if (e.kind === "stale" || e.kind === "conflict") {
       viewAs(null);
       void refresh(true);
@@ -211,6 +256,8 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
   };
   const done = async (message: string) => {
     begin(null);
+    setPartial(undefined);
+    setTransitionMessage("");
     show(false);
     tell(message);
     await refresh();
@@ -249,12 +296,25 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
             view.row,
             overridePatch(settings, p, view.member, view.row),
             s,
+            (stored) => {
+              syncAssignment(stored);
+              setPartial(stored);
+              setTransitionMessage("設定は保存済みです。再配属の成否は別に確認します。");
+              viewAs({ ...view, row: stored });
+              setSettings(overrides(stored));
+            },
           );
           if (s.aborted) return;
           if (blocked) {
+            syncAssignment(blocked);
+            setPartial(undefined);
             viewAs({ ...view, row: blocked });
             setSettings(overrides(blocked));
-            tell("設定の調整が必要です。再配属されていません。");
+            setTransitionMessage(
+              partial || changed
+                ? "設定は保存済みです。設定の調整が必要なため、再配属されていません。"
+                : "設定の調整が必要です。再配属されていません。",
+            );
             return;
           }
           await done("再配属しました");
@@ -283,13 +343,29 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     }, failed);
   };
   const verify = async () => {
-    if (await refresh()) {
-      if (isUncertain(write.error) && view) {
-        tell("一覧を更新しました。操作の成否は確定していません。");
-        return;
-      }
-      write.setError(undefined);
-    }
+    if (isUncertain(write.error)) {
+      await evidence.verify(async (signal) => {
+        const fresh = await assignments(projectId, signal);
+        if (partial) {
+          const row = fresh.find(
+            (item) => item.id === partial.id && item.member_id === partial.member_id,
+          );
+          if (!row || Date.parse(row.updated_at) < Date.parse(partial.updated_at))
+            throw failure(0, "GET");
+          // 確認GETが受付済みの版以上なら、再配属の現在状態も取り込む。
+          signal.throwIfAborted();
+          syncAssignment(row);
+          if (row.is_active) {
+            if (view?.row?.id === row.id) begin(null);
+            setTransitionMessage("設定は保存済みです。現在の一覧では有効な配属です。");
+          } else if (view?.row?.id === row.id && view.mode === "reactivate") {
+            viewAs({ ...view, row });
+            setSettings(overrides(row));
+          }
+        }
+        return fresh;
+      }, observe);
+    } else if (await refresh()) write.setError(undefined);
   };
   const render = (a: Assignment) => {
     const m = data?.directory.find((x) => x.id === a.member_id),
@@ -364,13 +440,43 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
       </div>
     );
   };
-  if ([error, write.error].some((e) => e?.kind === "forbidden"))
+  if ([authStop.error, error, write.error].some((e) => e?.kind === "forbidden"))
     return <p>このアカウントでは利用できません</p>;
   const feedback = (
     <>
       <Offline at={at} />
       <Notice error={error} retry={() => void refresh()} at={at} />
-      <Notice error={write.error} retry={() => void verify()} />
+      {authStop.error?.kind === "auth" ? (
+        <Notice error={authStop.error} />
+      ) : (
+        <Notice error={write.error} retry={() => void verify()} />
+      )}
+      {isUncertain(write.error) && (
+        <ConfirmationEvidence
+          evidence={evidence}
+          label="確認先：このプロジェクトの全配属（有効・解除済み）"
+          disabled={offline || isAuth(authStop.error) || !!error || write.busy || loading}
+          onResume={async () => {
+            // 一覧と次の操作に使うスナップショットの双方が取得できてから解除する。
+            if (await refresh()) {
+              evidence.reset();
+              write.setError(undefined);
+            } else evidence.reset();
+          }}
+        >
+          {(rows) => (
+            <ul>
+              {rows.map((a) => (
+                <li key={a.id}>
+                  {a.member.name} ・ {a.updated_at} ・ {a.is_active ? "有効" : "解除済み"} ・ ID{" "}
+                  {a.id}
+                </li>
+              ))}
+            </ul>
+          )}
+        </ConfirmationEvidence>
+      )}
+      {transitionMessage && <p role="status">{transitionMessage}</p>}
       {message && <p role="status">{message}</p>}
     </>
   );
@@ -482,30 +588,6 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
               close={() => begin(null)}
             >
               {feedback}
-              {isUncertain(write.error) && (
-                <aside>
-                  <p>配属一覧（再取得して確認してください）</p>
-                  {list.map((a) => (
-                    <p key={a.id}>
-                      {a.member.name} ・ {a.updated_at} ・ {a.is_active ? "有効" : "解除済み"}
-                    </p>
-                  ))}
-                  <button
-                    type="button"
-                    className={action}
-                    onClick={() => {
-                      if (
-                        confirm(
-                          "既に反映されている場合は重複する可能性があります。操作を再開しますか？",
-                        )
-                      )
-                        write.setError(undefined);
-                    }}
-                  >
-                    重複の可能性を確認して操作を再開
-                  </button>
-                </aside>
-              )}
               {picking ? (
                 <>
                   <input
@@ -528,7 +610,11 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
                       return (
                         <div key={m.id} className="space-y-2 border-t border-border py-3">
                           {candidate ? (
-                            <Identity provider={candidate} member={m} />
+                            <Identity
+                              provider={candidate}
+                              member={m}
+                              settings={a?.effective_settings ?? m.effective_settings}
+                            />
                           ) : (
                             <p>{m.name}：接続情報を取得できません</p>
                           )}
@@ -601,7 +687,12 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
                             <p>接続が無効のため、有効化するまで新規指名できません</p>
                           )}
                           {saved && <Adjustments value={saved.effective_settings} />}
-                          {view.mode === "reactivate" && <p>保存済み並び順：{saved?.sort_order}</p>}
+                          {view.mode === "reactivate" && (
+                            <p>
+                              保存済み並び順：{saved?.sort_order} ・ 設定の更新時刻：
+                              {saved?.updated_at}
+                            </p>
+                          )}
                           <AdjustmentForm
                             provider={p}
                             defaults={member}

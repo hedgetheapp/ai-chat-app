@@ -1,5 +1,5 @@
 import type { RpgFrameTier } from "@ai-chat-app/shared";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { findMemberIconPreset } from "../components/member/member-icon-presets";
 import { fetchProvidersList, parseIsoDateTimeMs } from "./providers-api";
 import type { BinaryFlag, ProviderItem } from "./types";
@@ -56,14 +56,7 @@ export const safeId = (id: string) => encodeURIComponent(id);
 export class Problem extends Error {
   constructor(
     readonly kind:
-      | "read"
-      | "auth"
-      | "forbidden"
-      | "stale"
-      | "conflict"
-      | "rejected"
-      | "unknown"
-      | "creation",
+      "read" | "auth" | "forbidden" | "stale" | "conflict" | "rejected" | "unknown" | "creation",
     msg: string,
   ) {
     super(msg);
@@ -376,6 +369,11 @@ export function setArchive(m: Member, target: BinaryFlag, s: AbortSignal) {
     archiveBody(m, target),
   );
 }
+function parseDropped(raw: unknown) {
+  const found = rows(raw, issue);
+  check(new Set(found.map((item) => item.field)).size === found.length);
+  return found;
+}
 export function switchProvider(m: Member, payload: object, s: AbortSignal, confirm = false) {
   return request(
     "members/" + safeId(m.id) + "/switch-provider",
@@ -388,11 +386,11 @@ export function switchProvider(m: Member, payload: object, s: AbortSignal, confi
           project_id: id(r.project_id),
           is_active: flag(r.is_active),
           effective_settings: effective(r.effective_settings),
-          dropped: rows(r.dropped, issue),
+          dropped: parseDropped(r.dropped),
         };
       });
       check(new Set(impact.map((a) => a.project_member_id)).size === impact.length);
-      return { impact, dropped: rows(o.member_dropped, issue) };
+      return { impact, dropped: parseDropped(o.member_dropped) };
     },
     s,
     confirm ? "POST" : "PREVIEW",
@@ -479,4 +477,78 @@ export function isAuth(p?: Problem) {
 }
 export function isUncertain(p?: Problem) {
   return p?.kind === "unknown" || p?.kind === "creation";
+}
+
+// 401/403 は編集フォームではなく現在のアプリセッションに属する。
+// ログイン画面へは通常遷移（文書の再読込）。新しいセッションは既存の認証・取得経路を通る。
+type SessionStop = { error?: Problem; listeners: Set<() => void> };
+const sessionStops = new WeakMap<object, SessionStop>();
+export function useSessionStop(session: object) {
+  let state = sessionStops.get(session);
+  if (!state) {
+    state = { listeners: new Set() };
+    sessionStops.set(session, state);
+  }
+  const stop = state;
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      stop.listeners.add(listener);
+      return () => {
+        stop.listeners.delete(listener);
+      };
+    },
+    [stop],
+  );
+  const error = useSyncExternalStore(
+    subscribe,
+    () => stop.error,
+    () => undefined,
+  );
+  const observe = useCallback(
+    (p?: Problem) => {
+      if (!p || !isAuth(p) || stop.error?.kind === p.kind || stop.error?.kind === "forbidden")
+        return;
+      stop.error = p;
+      for (const notify of stop.listeners) notify();
+    },
+    [stop],
+  );
+  return { error, observe };
+}
+
+// 手動の確認用取得。前回の取得時刻は保持するが、今回が失敗・取得中なら再操作を許可しない。
+export function useVerification<T>() {
+  const [state, set] = useState<{
+    state: "idle" | "loading" | "failed" | "ready";
+    data?: T;
+    at?: number;
+    error?: Problem;
+  }>({ state: "idle" });
+  const pending = useRef<AbortController | null>(null);
+  const reset = useCallback(() => {
+    pending.current?.abort();
+    pending.current = null;
+    set({ state: "idle" });
+  }, []);
+  useEffect(() => () => pending.current?.abort(), []);
+  const verify = async (
+    fetcher: (signal: AbortSignal) => Promise<T>,
+    reject: (p: Problem) => void,
+  ) => {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    set((prev) => ({ state: "loading", data: prev.data, at: prev.at }));
+    try {
+      const data = await fetcher(controller.signal);
+      if (!controller.signal.aborted) set({ state: "ready", data, at: Date.now() });
+    } catch (e) {
+      if (!controller.signal.aborted) {
+        const error = problem(e);
+        reject(error);
+        set((prev) => ({ state: "failed", at: prev.at, data: prev.data, error }));
+      }
+    }
+  };
+  return { ...state, reset, verify };
 }

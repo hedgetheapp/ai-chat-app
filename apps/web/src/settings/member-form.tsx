@@ -10,6 +10,7 @@ import {
   type Effective,
   efforts,
   isUncertain,
+  type useVerification,
   type Member,
   modelOptions,
   type Problem,
@@ -449,5 +450,57 @@ export function MemberForm({
       )}
       {p && <DefaultFields p={p} value={value} set={(v) => set({ ...value, ...v })} />}
     </>
+  );
+}
+
+export function ConfirmationEvidence<T>({
+  evidence,
+  label,
+  children,
+  onResume,
+  disabled,
+}: {
+  evidence: ReturnType<typeof useVerification<T>>;
+  label: string;
+  children: (data: T) => ReactNode;
+  onResume: () => void;
+  disabled: boolean;
+}) {
+  return (
+    <aside aria-label="操作結果の確認" className="space-y-2">
+      <p>{label}</p>
+      <p role="status">
+        {evidence.state === "ready"
+          ? "確認用一覧を取得しました。"
+          : evidence.state === "loading"
+            ? "確認用一覧を取得中…"
+            : evidence.state === "failed"
+              ? "確認用一覧を取得できませんでした。"
+              : "確認用一覧は未取得です。"}
+      </p>
+      {evidence.at !== undefined && (
+        <p>
+          {evidence.state === "ready" ? "確認用一覧の取得時刻：" : "前回表示の取得時刻："}
+          {new Date(evidence.at).toLocaleString("ja-JP")}
+        </p>
+      )}
+      {evidence.data !== undefined && children(evidence.data)}
+      <p>
+        一覧で現在の状態は確認できますが、この操作の成否は確定していません。同名の行だけでは作成を確認できません。
+      </p>
+      <button
+        type="button"
+        className={action}
+        disabled={disabled || evidence.state !== "ready"}
+        onClick={() => {
+          if (
+            window.confirm("既に反映されている場合は重複する可能性があります。操作を再開しますか？")
+          )
+            onResume();
+        }}
+      >
+        重複の可能性を確認して操作を再開
+      </button>
+    </aside>
   );
 }

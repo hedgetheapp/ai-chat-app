@@ -25,7 +25,7 @@ function JobRow({
   auth: (status: number) => void;
 }) {
   const ops = operationsFor(useOutboxEngine());
-  useSyncExternalStore(
+  const operation = useSyncExternalStore(
     ops.subscribeOperation,
     () => ops.operationFor(row.id),
     () => undefined,
@@ -50,8 +50,10 @@ function JobRow({
     },
     [at, auth, ops, row.id],
   );
-  const item = useSnapshot(fetchItem),
-    job = item.data?.at === at ? item.data.job : null;
+  const item = useSnapshot(fetchItem, false);
+  const job = item.data?.job;
+  // 個別結果は再同期の失敗・途中で隠さない。操作を解禁するのは今の一覧取得と一致する詳細だけ。
+  const latest = item.data?.at === at && !item.loading && !item.error;
   return (
     <li className="space-y-2 py-3">
       <h2 className="font-medium">{row.title}</h2>
@@ -70,19 +72,28 @@ function JobRow({
       </button>
       {job ? (
         <>
-          <Status item={job} operations={ops} />
-          {job.status === row.status ? (
+          {!latest && operation?.state === "unknown" ? (
+            <p role="status">個別操作の応答不明。最新状態を確認してください。</p>
+          ) : (
+            <Status item={job} operations={ops} />
+          )}
+          {latest && job.status === row.status ? (
             <CancelControl key={job.status} item={job} operations={ops} project={job.project_id} />
           ) : (
-            <p>状態が変わりました。最新件数を再取得してください。</p>
+            <p>
+              {latest
+                ? "状態が変わりました。最新件数を再取得してください。"
+                : "個別操作の最新状態を確認中です。"}
+            </p>
           )}
         </>
-      ) : item.error ? (
+      ) : !item.error ? (
+        <span>操作を確認中…</span>
+      ) : null}
+      {item.error && (
         <button type="button" className={action} onClick={() => void item.refresh()}>
           個別操作の状態を再取得
         </button>
-      ) : (
-        <span>操作を確認中…</span>
       )}
     </li>
   );

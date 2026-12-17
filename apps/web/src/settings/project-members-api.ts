@@ -193,7 +193,12 @@ export const editAssignment = (a: Assignment, body: Partial<Overrides>, s: Abort
 export function parseTransition(a: Assignment, target: BinaryFlag, o: Record<string, unknown>) {
   if (target === 1 && o.reactivated === false) {
     const blocked = parseAssignment(o, a.project_id);
-    check(blocked.id === a.id && blocked.member_id === a.member_id && blocked.is_active === 0);
+    check(
+      blocked.id === a.id &&
+        blocked.member_id === a.member_id &&
+        blocked.is_active === 0 &&
+        Date.parse(blocked.updated_at) >= Date.parse(a.updated_at),
+    );
     return blocked;
   }
   check(flag(o.is_active) === target);
@@ -208,9 +213,15 @@ export const transition = (a: Assignment, target: BinaryFlag, s: AbortSignal) =>
     "POST",
     { is_active: target, expected_is_active: a.is_active, expected_updated_at: a.updated_at },
   );
-export async function reactivate(a: Assignment, patch: Partial<Overrides>, s: AbortSignal) {
+export async function reactivate(
+  a: Assignment,
+  patch: Partial<Overrides>,
+  s: AbortSignal,
+  onSettingsSaved?: (saved: Assignment) => void,
+) {
   const changed = Object.keys(patch).length > 0;
   const latest = changed ? await editAssignment(a, patch, s) : a;
+  if (changed && !s.aborted) onSettingsSaved?.(latest);
   if (latest.is_active !== 0 || s.aborted) throw failure(0, "POST");
   try {
     return await transition(latest, 1, s);

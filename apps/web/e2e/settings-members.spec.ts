@@ -120,6 +120,15 @@ type Options = {
   unavailable?: boolean;
   dropped?: boolean;
   blocked?: boolean;
+  partialUnknown?: boolean;
+  expiredPath?: string;
+  committedNoAck?: boolean;
+  serverDrops?: boolean;
+  unrecognizedDrop?: boolean;
+  jobStatus?: "queued" | "running" | "handoff";
+  cancelMode?: "claim" | "unknown";
+  staleArchive?: boolean;
+  failAfterStale?: boolean;
 };
 async function install(page: Page, opts: Options = {}) {
   const current = { ...p },
@@ -130,10 +139,33 @@ async function install(page: Page, opts: Options = {}) {
   const writes: { path: string; data: Record<string, unknown> }[] = [];
   let reads = 0;
   // 画面の初回取得は実フレームでは複数回走るため、回数ではなく状態で応答を切り替える。
-  const state = { failRead: !!opts.failRead, jobActive: !!opts.job };
+  const state = {
+    failRead: !!opts.failRead,
+    jobActive: !!opts.job || !!opts.jobStatus,
+    failMembers: false,
+    failAssignments: false,
+    failDetail: false,
+    requested: false,
+    jobStatus: opts.jobStatus ?? "handoff",
+    cancelDone: false,
+    jobDetailReads: 0,
+  };
   const droppedRow = rows[1];
   if (opts.dropped && droppedRow)
     Object.assign(droppedRow, { project_prompt_append: "保存中の追加指示" });
+  if (opts.committedNoAck) {
+    directory.push(
+      { ...create("taken", "同名候補"), role_title: "先にいた行" },
+      { ...create("arch", "過去"), is_archived: 1 },
+    );
+  }
+  if (opts.serverDrops && droppedRow) {
+    Object.assign(second, { default_model: "one" });
+    Object.assign(droppedRow, {
+      override_effort: "high",
+      effective_settings: { ...settings, effort: "high" },
+    });
+  }
   if (opts.unavailable)
     Object.assign(first, {
       default_model: "old",
@@ -150,6 +182,7 @@ async function install(page: Page, opts: Options = {}) {
     const send = (json: unknown, status = 200) => route.fulfill({ json, status });
     const data = (req.postData() ? req.postDataJSON() : {}) as Record<string, unknown>;
     if (!read) writes.push({ path, data });
+    if (!read && path === opts.expiredPath && data.is_archived !== 1) return send({}, 401);
     if (path === "me") return send({ appUserId: "app-user-1" });
     if (path === "runner/status")
       return send({ judged_at: new Date().toISOString(), online_window_sec: 150, runners: [] });
@@ -224,33 +257,65 @@ async function install(page: Page, opts: Options = {}) {
         summary: { needs_attention: false, auto_progressing: false },
         thread_reply_counts: [],
       });
-    if (path === "providers") return send({ providers: [current, muse] });
+    if (path === "providers")
+      return send({
+        providers: [
+          current,
+          muse,
+          ...(opts.serverDrops ? [{ ...p, id: "ai2", display_name: "別AI" }] : []),
+        ],
+      });
     const job = {
       id: "j",
       title: "保護対象",
       project_name: null,
       target_member_name: "あお",
-      status: "handoff",
+      status: state.jobStatus,
       created_at: at,
-      started_at: at,
+      started_at: state.jobStatus === "queued" ? null : at,
     };
     if (path.endsWith("/protection-jobs")) {
       reads++;
       if (state.failRead) return send({}, 500);
       const active = state.jobActive;
-      return send({ counts: { queued: 0, working: active ? 1 : 0 }, jobs: active ? [job] : [] });
+      return send({
+        counts: {
+          queued: active && state.jobStatus === "queued" ? 1 : 0,
+          working: active && state.jobStatus !== "queued" ? 1 : 0,
+        },
+        jobs: active ? [job] : [],
+      });
+    }
+    if (path === "jobs/j/cancel") {
+      state.cancelDone = true;
+      if (opts.cancelMode === "unknown") {
+        state.failDetail = true;
+        return route.abort();
+      }
+      if (opts.cancelMode === "claim") {
+        state.jobStatus = "running";
+        return send({ id: "j", job_id: "j", status: "running", cancel_requested: false });
+      }
+      if (state.jobStatus === "queued") {
+        state.jobActive = false;
+        return send({ id: "j", job_id: "j", status: "cancelled", cancel_requested: false });
+      }
+      state.requested = true;
+      return send({ id: "j", job_id: "j", status: state.jobStatus, cancel_requested: true });
     }
     if (path === "jobs/j") {
-      state.jobActive = false;
+      state.jobDetailReads++;
+      if (state.failDetail) return send({}, 503);
       return send({
         job: {
           ...job,
-          status_label: "作業中",
+          status: state.jobActive ? job.status : "cancelled",
+          status_label: job.status === "queued" ? "待機中" : "作業中",
           job_type: "chat_reply",
           target_member_id: "a",
           provider_id: "ai",
           updated_at: at,
-          cancel_requested: false,
+          cancel_requested: state.requested,
           timing: { started_at: at },
         },
         related_tasks: [],
@@ -266,6 +331,7 @@ async function install(page: Page, opts: Options = {}) {
         return send({ error: "stale_state", current }, 409);
       }
       if (opts.stale && current.updated_at === at) {
+        if (opts.failAfterStale) state.failRead = true;
         current.updated_at = later;
         return send({ error: "stale_state", current }, 409);
       }
@@ -274,6 +340,7 @@ async function install(page: Page, opts: Options = {}) {
     }
     if (path === "members") {
       if (opts.forbid) return send({}, 403);
+      if (read && state.failMembers) return send({}, 503);
       if (read)
         return send({
           members: directory.filter(
@@ -286,15 +353,24 @@ async function install(page: Page, opts: Options = {}) {
       if (opts.noAck) return route.abort();
       const created = Object.assign(create("d", "新"), data);
       directory.push(created);
+      if (opts.committedNoAck) return route.abort();
       return send(created, 201);
     }
     const [, mid, op] = path.split("/");
     const m = directory.find((item) => item.id === mid);
     if (path.startsWith("members/") && m) {
       if (read) return send(opts.staleMember ? { ...m, updated_at: later } : m);
+      if (op === "archive" && opts.staleArchive && m.updated_at === at) {
+        m.updated_at = later;
+        if (opts.failAfterStale) state.failRead = true;
+        return send({ error: "stale_state", current: m }, 409);
+      }
       if (op === "switch-provider") {
         if (data.confirm)
-          Object.assign(m, data, { provider_display_name: "Muse", capabilities: muse });
+          Object.assign(m, data, {
+            provider_display_name: opts.serverDrops ? "別AI" : "Muse",
+            capabilities: opts.serverDrops ? p : muse,
+          });
         return send({
           impact: rows
             .filter((r) => r.member_id === mid)
@@ -303,16 +379,27 @@ async function install(page: Page, opts: Options = {}) {
               project_member_id: r.id,
               is_active: r.is_active,
               effective_settings: { ...settings, model: null },
-              dropped: [],
+              dropped: opts.serverDrops
+                ? [
+                    {
+                      field: opts.unrecognizedDrop ? "unrecognized" : "effort",
+                      reason: "unsupported",
+                    },
+                  ]
+                : [],
             })),
-          member_dropped: [],
+          member_dropped:
+            opts.serverDrops && data.default_model === null
+              ? [{ field: "model", reason: "not_set" }]
+              : [],
           applied: !!data.confirm,
         });
       }
       Object.assign(m, data, { updated_at: later });
       return send(m);
     }
-    if (path === "projects/p/members" && read) return send({ assignments: rows });
+    if (path === "projects/p/members" && read)
+      return state.failAssignments ? send({}, 503) : send({ assignments: rows });
     if (path === "projects/p/members/new" || path === "projects/p/members") {
       const fresh = path.endsWith("/new");
       if (fresh && opts.reject)
@@ -349,16 +436,17 @@ async function install(page: Page, opts: Options = {}) {
     if (path.startsWith("projects/p/members/")) {
       const line = rows.find((r) => r.id === path.split("/")[3]);
       if (line) {
-        if (opts.blocked && data.is_active === 1)
-          return send({
-            ...line,
-            is_active: 0,
-            reactivated: false,
+        if (opts.partialUnknown && data.is_active === 1) return route.abort();
+        if (opts.blocked && data.is_active === 1) {
+          Object.assign(line, {
+            updated_at: later,
             effective_settings: {
               ...settings,
               adjustments: [{ field: "model", reason: "model_unavailable", savedValue: "one" }],
             },
           });
+          return send({ ...line, is_active: 0, reactivated: false });
+        }
         Object.assign(line, data, { updated_at: later });
         return send(line);
       }
@@ -400,15 +488,42 @@ for (const [device, viewport] of [
           .map((w) => w.data.expected_updated_at),
       ).toEqual([at, later]);
     });
-    test("S4→S13→S4 件数再同期、停止を自動送信しない", async ({ page }) => {
+    test("FIX I5 S4→S13→S4 復帰契機で件数・行・位置を再同期", async ({ page }) => {
       const mock = await install(page, { job: true });
       await page.goto("/settings/providers/ai/disable");
       await expect(page.getByText(/作業中：1件/)).toBeVisible();
-      await button(page, "ジョブ詳細").click();
+      await expect.poll(() => mock.state.jobDetailReads).toBeGreaterThan(0);
+      const detail = button(page, "ジョブ詳細");
+      await detail.scrollIntoViewIfNeeded();
+      const scroll = await detail.evaluate((el) => {
+        let node = el.parentElement;
+        while (node && !/auto|scroll/.test(getComputedStyle(node).overflowY))
+          node = node.parentElement;
+        return { url: location.href, top: (node ?? document.scrollingElement)?.scrollTop ?? 0 };
+      });
+      await detail.click();
       await expect(page.getByTestId("s13-job-j")).toBeVisible();
+      await expect(page.getByText(/作業中：1件/)).toBeVisible();
+      await expect.poll(() => mock.state.jobDetailReads).toBeGreaterThan(1);
+      mock.state.jobActive = false;
+      const before = mock.reads();
       await button(page, "遷移元へ戻る").click();
       await expect(page.getByText(/作業中：0件/)).toBeVisible();
-      expect(mock.reads()).toBeGreaterThan(1);
+      await expect(detail).toHaveCount(0);
+      expect(mock.reads()).toBeGreaterThan(before);
+      await expect(page).toHaveURL(scroll.url);
+      // 空一覧で高さが縮んだ場合は、取り得る最下端までの自然な補正を許す。
+      const state = await page.getByTestId("screen-s4").evaluate((el) => {
+        let node = el.parentElement;
+        while (node && !/auto|scroll/.test(getComputedStyle(node).overflowY))
+          node = node.parentElement;
+        const owner = node ?? document.scrollingElement;
+        return {
+          top: owner?.scrollTop ?? 0,
+          max: owner ? owner.scrollHeight - owner.clientHeight : 0,
+        };
+      });
+      expect(Math.abs(state.top - Math.min(scroll.top, state.max))).toBeLessThanOrEqual(2);
       expect(mock.writes.filter((w) => w.path.endsWith("/cancel"))).toEqual([]);
     });
     test("M-02: 同じ接続に登録・編集・アイコン変更・差し替え・アーカイブ・復帰", async ({
@@ -619,6 +734,263 @@ for (const [device, viewport] of [
       await expect(button(page, "設定を更新して再配属する")).toBeDisabled();
       await expect(page.getByRole("dialog")).toContainText("要調整");
     });
+
+    for (const edit of [false, true]) {
+      test("FIX I1 blocked 後の再表示 " + (edit ? "PATCHあり" : "PATCHなし"), async ({ page }) => {
+        const mock = await install(page, { blocked: true });
+        await openProject(page);
+        await button(page, "解除済みの配属").click();
+        await button(page, "再配属（再有効化）").click();
+        if (edit) await page.getByLabel("追加指示", { exact: true }).fill("新しい保存値");
+        await button(page, edit ? "設定を更新して再配属する" : "以前の設定で再配属する").click();
+        const modal = page.getByRole("dialog");
+        await expect(modal.getByText(/再配属されていません/)).toBeVisible();
+        if (edit) await expect(modal.getByText(/設定は保存済み/)).toBeVisible();
+        await button(page, "キャンセル").click();
+        const row = page.getByTestId("assignment-rb");
+        await expect(row).toContainText("要調整");
+        await button(page, "名鑑から呼ぶ").click();
+        const candidate = modal.getByRole("button", { name: "再配属（再有効化）", exact: true });
+        await candidate.click();
+        await expect(page.getByLabel("追加指示", { exact: true })).toHaveValue(
+          edit ? "新しい保存値" : "",
+        );
+        await expect(modal).toContainText("要調整");
+        await expect(modal).toContainText(later);
+        await page.getByLabel("追加指示", { exact: true }).fill("再調整");
+        await button(page, "設定を更新して再配属する").click();
+        await expect(modal.getByText(/再配属されていません/)).toBeVisible();
+        await expect
+          .poll(() =>
+            mock.writes
+              .filter((x) => x.path === "projects/p/members/rb/active")
+              .map((x) => x.data.expected_updated_at),
+          )
+          .toEqual([edit ? later : at, later]);
+      });
+    }
+    test("FIX I1 M1 PATCHだけ確定・active不明、確認読取が失敗しても保持", async ({ page }) => {
+      const mock = await install(page, { partialUnknown: true });
+      await openProject(page);
+      await button(page, "解除済みの配属").click();
+      await button(page, "再配属（再有効化）").click();
+      await page.getByLabel("追加指示", { exact: true }).fill("新しい保存値");
+      await button(page, "設定を更新して再配属する").click();
+      await expect(page.getByText(/変更が反映されたか確認できません/)).toBeVisible();
+      await expect(page.getByText(/設定は保存済み/)).toBeVisible();
+      mock.state.failAssignments = true;
+      await button(page, "最新状態を確認する").click();
+      await expect(page.getByText("確認用一覧を取得できませんでした。")).toBeVisible();
+      await expect(button(page, "重複の可能性を確認して操作を再開")).toBeDisabled();
+      await button(page, "キャンセル").click();
+      await expect(page.getByText(/設定は保存済み/)).toBeVisible();
+      await expect(page.getByTestId("assignment-rb")).toContainText("追加指示 あり");
+      await expect(button(page, "再配属（再有効化）")).toBeDisabled();
+      expect(mock.writes.filter((x) => x.path.endsWith("/active"))).toHaveLength(1);
+    });
+    test("FIX I2 M1 作成済み応答不明の確認を元の検索・アーカイブ条件から分離", async ({ page }) => {
+      const mock = await install(page, { committedNoAck: true });
+      await page.goto("/settings/members");
+      await button(page, "アーカイブ済み").click();
+      await page.getByPlaceholder("メンバー名で検索").fill("過去");
+      await expect(page.getByTestId("member-arch")).toBeVisible();
+      await button(page, "新しいメンバーを作成").click();
+      await page.getByLabel("名前", { exact: true }).fill("同名候補");
+      await page.getByLabel("接続先", { exact: true }).selectOption("ai");
+      await button(page, "作成する").click();
+      const reopen = button(page, "重複の可能性を確認して操作を再開");
+      await expect(reopen).toBeDisabled();
+      mock.state.failMembers = true;
+      await button(page, "最新の一覧を確認する").click();
+      await expect(page.getByText("確認用一覧を取得できませんでした。")).toBeVisible();
+      await expect(reopen).toBeDisabled();
+      mock.state.failMembers = false;
+      await button(page, "最新の一覧を確認する").click();
+      const evidence = page.getByRole("complementary", { name: "操作結果の確認" });
+      await expect(evidence).toContainText(
+        "確認先：名前検索・接続先の絞り込みなし／未アーカイブのメンバー",
+      );
+      await expect(evidence).toContainText("確認用一覧の取得時刻");
+      await expect(evidence).toContainText("ID taken");
+      await expect(evidence).toContainText("ID d");
+      await expect(evidence).not.toContainText("ID arch");
+      await expect(evidence).toContainText("成否は確定していません");
+      await expect(reopen).toBeEnabled();
+      mock.state.failMembers = true;
+      await button(page, "最新の一覧を確認する").click();
+      await expect(evidence).toContainText("前回表示の取得時刻");
+      await expect(reopen).toBeDisabled();
+      page.once("dialog", (d) => void d.accept());
+      await button(page, "キャンセル").click();
+      await expect(page.getByPlaceholder("メンバー名で検索")).toHaveValue("過去");
+      await expect(button(page, "アーカイブ済み")).toHaveAttribute("aria-pressed", "true");
+      expect(mock.writes.filter((x) => x.path === "members")).toHaveLength(1);
+    });
+    for (const mode of ["edit", "switch", "restore", "project"] as const) {
+      test("FIX I3 認証停止を閉じても保持 " + mode, async ({ page }) => {
+        const paths = {
+          edit: "members/a",
+          switch: "members/a/switch-provider",
+          restore: "members/a/archive",
+          project: "projects/p/members/new",
+        };
+        const mock = await install(page, { expiredPath: paths[mode] });
+        if (mode === "project") {
+          await openProject(page);
+          await button(page, "このプロジェクトで新規作成").click();
+          await page.getByLabel("名前", { exact: true }).fill("未保存");
+          await page.getByLabel("接続先", { exact: true }).selectOption("ai");
+          await button(page, "作成して配属する").click();
+        } else {
+          await page.goto("/settings/members");
+          if (mode === "restore") {
+            await page.getByTestId("member-a").getByRole("link", { name: "アーカイブ" }).click();
+            await button(page, "このメンバーをアーカイブする").click();
+            await button(page, "アーカイブ済み").click();
+            await page.getByTestId("member-a").getByRole("button", { name: "復帰" }).click();
+            await button(page, "復帰する").click();
+          } else {
+            await page.getByTestId("member-a").getByRole("button", { name: "編集" }).click();
+            if (mode === "edit") {
+              await page.getByLabel("名前", { exact: true }).fill("未保存");
+              await button(page, "保存する").click();
+            } else {
+              await button(page, "接続先を差し替える").click();
+              await page.getByLabel("切替先接続").selectOption("muse");
+            }
+          }
+        }
+        const dialog = page.getByRole("dialog"),
+          inDialog = mode !== "edit";
+        const scope = inDialog ? dialog : page;
+        await expect(scope.getByRole("link", { name: "再ログイン" })).toBeVisible();
+        if (mode === "edit" || mode === "project")
+          await expect(scope.getByLabel("名前", { exact: true })).toHaveValue("未保存");
+        if (mode !== "restore") page.once("dialog", (d) => void d.accept());
+        await scope.getByRole("button", { name: "キャンセル", exact: true }).click();
+        if (mode === "switch") {
+          await expect(page.getByRole("link", { name: "再ログイン" })).toBeVisible();
+          await expect(button(page, "保存する")).toBeDisabled();
+          await button(page, "キャンセル").click();
+        }
+        await expect(page.getByRole("link", { name: "再ログイン" })).toBeVisible();
+        await expect(
+          button(page, mode === "project" ? "名鑑から呼ぶ" : "新しいメンバーを作成"),
+        ).toBeDisabled();
+        const attempts = mock.writes.filter(
+          (x) => x.path === paths[mode] && !(mode === "restore" && x.data.is_archived === 1),
+        );
+        expect(attempts).toHaveLength(1);
+      });
+    }
+    test("FIX I4 解除済みを含むサーバー脱落の対応付け・未解消では確定しない", async ({ page }) => {
+      const mock = await install(page, { serverDrops: true });
+      await page.goto("/settings/members");
+      await page.getByTestId("member-b").getByRole("button", { name: "編集" }).click();
+      await button(page, "接続先を差し替える").click();
+      await page.getByLabel("切替先接続").selectOption("ai2");
+      const apply = button(page, "接続先を差し替えて一括保存"),
+        modal = page.getByRole("dialog");
+      await expect(modal.getByText(/開発（解除済み）/)).toBeVisible();
+      await expect(modal).toContainText("上書き推論レベル：high");
+      await expect(modal).toContainText("上書き推論レベル：解除対象");
+      await expect(modal).not.toContainText("そのまま引き継ぎ");
+      await expect(apply).toBeDisabled();
+      await modal.getByLabel("既定モデル", { exact: true }).selectOption("");
+      await modal.getByRole("checkbox", { name: /既定モデル：現在値 one/ }).check();
+      await expect(apply).toBeDisabled();
+      await page.getByLabel("開発 上書き推論レベルの対応").selectOption("clear");
+      await apply.click();
+      await expect(page.getByTestId("member-b")).toContainText("別AI");
+      const confirmations = mock.writes.filter((x) => x.data.confirm);
+      expect(confirmations.map((x) => x.data.assignment_updates)).toEqual([
+        [{ project_member_id: "rb", override_effort: null }],
+      ]);
+    });
+    test("FIX I4 解釈できない脱落項目の確定を拒否", async ({ page }) => {
+      await install(page, { serverDrops: true, unrecognizedDrop: true });
+      await page.goto("/settings/members");
+      await page.getByTestId("member-b").getByRole("button", { name: "編集" }).click();
+      await button(page, "接続先を差し替える").click();
+      await page.getByLabel("切替先接続").selectOption("ai2");
+      await expect(page.getByText(/解釈できない配属設定/)).toBeVisible();
+      await expect(button(page, "接続先を差し替えて一括保存")).toBeDisabled();
+    });
+    for (const jobStatus of ["queued", "running", "handoff"] as const) {
+      test("FIX I5 B1 手動個別操作と再取得 " + jobStatus, async ({ page }) => {
+        const mock = await install(page, { jobStatus });
+        await page.goto("/settings/providers/ai/disable");
+        await page
+          .getByRole("button", {
+            name: jobStatus === "queued" ? /^(取消|取り消す)$/ : /^(停止|停止要求|停止を要求する)$/,
+          })
+          .click();
+        if (jobStatus === "queued") {
+          await expect(page.getByText(/待機中.：0件/)).toBeVisible();
+          await expect(button(page, "ジョブ詳細")).toHaveCount(0);
+        } else {
+          await expect(page.getByText("停止を要求しました", { exact: true })).toBeVisible();
+          await page.reload();
+          await expect(page.getByText("停止を要求しました", { exact: true })).toBeVisible();
+        }
+        expect(mock.writes.filter((x) => x.path === "jobs/j/cancel")).toHaveLength(1);
+      });
+    }
+    test("FIX I5 claim先行後に自動停止しない", async ({ page }) => {
+      const mock = await install(page, { jobStatus: "queued", cancelMode: "claim" });
+      await page.goto("/settings/providers/ai/disable");
+      await page.getByRole("button", { name: /^(取消|取り消す)$/ }).click();
+      await expect(page.getByText(/作業中：1件/)).toBeVisible();
+      await expect(page.getByText("停止を要求しました", { exact: true })).toHaveCount(0);
+      expect(mock.writes.filter((x) => x.path === "jobs/j/cancel")).toHaveLength(1);
+    });
+    test("FIX I5 B1 応答不明が個別詳細の再取得失敗で消えない", async ({ page }) => {
+      const mock = await install(page, { jobStatus: "handoff", cancelMode: "unknown" });
+      await page.goto("/settings/providers/ai/disable");
+      await page.getByRole("button", { name: /^(停止|停止要求|停止を要求する)$/ }).click();
+      await expect(button(page, "個別操作の状態を再取得")).toBeVisible();
+      await expect(
+        page
+          .getByText(/応答不明|確認できません/)
+          .filter({ hasNotText: /取得できません/ })
+          .first(),
+      ).toBeVisible();
+      expect(mock.writes.filter((x) => x.path === "jobs/j/cancel")).toHaveLength(1);
+    });
+    for (const member of [false, true]) {
+      test(
+        "FIX I5 409後の取得失敗では旧版を使わない " + (member ? "メンバー" : "接続"),
+        async ({ page }) => {
+          const mock = await install(page, {
+            stale: !member,
+            staleArchive: member,
+            failAfterStale: true,
+          });
+          await page.goto(
+            member ? "/settings/members/a/archive" : "/settings/providers/ai/disable",
+          );
+          const apply = button(
+            page,
+            member ? "このメンバーをアーカイブする" : "この接続を無効にする",
+          );
+          await apply.click();
+          await expect(page.getByText("対象ジョブを取得できませんでした")).toBeVisible();
+          await expect(apply).toBeDisabled();
+          await expect(page.getByText(/件数は .* 時点の値です/)).toHaveCount(0);
+          mock.state.failRead = false;
+          await button(page, "再取得").click();
+          await expect(apply).toBeEnabled();
+          await apply.click();
+          await expect
+            .poll(() =>
+              mock.writes
+                .filter((x) => x.path === (member ? "members/a/archive" : "providers/ai/enabled"))
+                .map((x) => x.data.expected_updated_at),
+            )
+            .toEqual([at, later]);
+        },
+      );
+    }
     test("403 は認証切れにしない", async ({ page }) => {
       await install(page, { forbid: true });
       await page.goto("/settings/members");
