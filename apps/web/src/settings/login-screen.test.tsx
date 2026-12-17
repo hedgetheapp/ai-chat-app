@@ -348,7 +348,7 @@ describe("S1 LoginScreen", () => {
       expect(router.state.location.pathname).toBe("/tasks");
     });
     expect(outboxDouble.notifyReloginSuccess).toHaveBeenCalledTimes(1);
-    expect(await screen.findByTestId("placeholder-s15")).toBeInTheDocument();
+    expect(await screen.findByLabelText("日付別タスク")).toBeInTheDocument();
   });
 
   it("does not resubmit the form while retrying the providers lookup, and recovers the retry button after another failure (I-4)", async () => {

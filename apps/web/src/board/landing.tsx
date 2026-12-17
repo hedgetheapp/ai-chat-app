@@ -10,14 +10,34 @@ import {
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { Button } from "../components/ui/button";
-import { fetchConversationDetail } from "../conversation/api";
+import { ConversationApiError, fetchConversationDetail } from "../conversation/api";
+import { getJobStatusPresentation } from "../conversation/labels";
+import {
+  type ApprovalLandingFailure,
+  consumeApprovalLanding,
+} from "../conversation/landing-feedback";
 import { conversationSessionStore as session } from "../conversation/store";
 import type { ConversationDetail, LandingRequest } from "../conversation/types";
 import { confirmEmptyTail } from "./api";
 import { syncRow } from "./pane";
 import type { Destination } from "./types";
 
-type BoardLanding = LandingRequest & { fromBoard: true; destination: Destination };
+type BoardLanding = LandingRequest & {
+  fromBoard: true;
+  destination: Destination;
+  boardApproval?: true;
+};
+
+function isApprovalLookup(target: Destination) {
+  // The board payload has no structured proposal field. Identify the approval
+  // entry, not a proposal body, until the exact confirmed message is read.
+  return (
+    target.projectId !== null &&
+    !!target.messageId &&
+    !target.row &&
+    target.statusLabel === getJobStatusPresentation("waiting_approval").label
+  );
+}
 
 export function buildLanding(
   target: Destination,
@@ -34,6 +54,7 @@ export function buildLanding(
   return {
     fromBoard: true,
     destination: target,
+    ...(isApprovalLookup(target) ? { boardApproval: true } : {}),
     messageId: target.messageId,
     targetConversationId: target.conversationId,
     ...(thread?.root_message_id
@@ -415,15 +436,30 @@ export function useBoardLanding(
 ) {
   const pane = useRef<HTMLDivElement | null>(null);
   const current = useRef<AbortController | null>(null);
-  const [failure, setFailure] = useState<Destination | null>(null);
+  const [failure, setFailure] = useState<{
+    target: Destination;
+    reason: ApprovalLandingFailure;
+    approval: boolean;
+  } | null>(null);
+  const [checkingApproval, setCheckingApproval] = useState(false);
+  const fail = useCallback(
+    (target: Destination, reason: ApprovalLandingFailure = "lookup_failed", approval = false) => {
+      setCheckingApproval(false);
+      setFailure({ target, reason, approval });
+    },
+    [],
+  );
   const [notice, setNotice] = useState<{ el: HTMLElement; text: string } | null>(null);
   const latest = useRef<LandingRequest | null>(null);
   const threadTail = useRef<ConversationDetail | null>(null);
-  const watch = useCallback((target: Destination, controller: AbortController, seq?: number) => {
-    if (controller.signal.aborted) return;
-    if (!pane.current) return setFailure(target);
-    watchDestination(pane.current, target, controller, setNotice, () => setFailure(target), seq);
-  }, []);
+  const watch = useCallback(
+    (target: Destination, controller: AbortController, seq?: number) => {
+      if (controller.signal.aborted) return;
+      if (!pane.current) return fail(target);
+      watchDestination(pane.current, target, controller, setNotice, () => fail(target), seq);
+    },
+    [fail],
+  );
   const cancel = useCallback(() => {
     pending = null;
     dismiss?.();
@@ -432,6 +468,7 @@ export function useBoardLanding(
     threadTail.current = null;
     current.current = null;
     setFailure(null);
+    setCheckingApproval(false);
     setNotice(null);
     latest.current = null;
   }, []);
@@ -456,7 +493,7 @@ export function useBoardLanding(
         session.setActiveTab(project, "conversation");
       }
       if (!owner || project !== target.projectId) {
-        setFailure(target);
+        fail(target, "not_found");
         return;
       }
       try {
@@ -471,7 +508,7 @@ export function useBoardLanding(
             thread.project_id !== project ||
             !thread.root_message_id
           ) {
-            setFailure(target);
+            fail(target, "not_found");
             return;
           }
           // A visible parent can be stale even if thread metadata was just fetched.
@@ -491,7 +528,7 @@ export function useBoardLanding(
             if (signal.aborted) return;
             if (!ok) {
               if (pane.current) pane.current.dataset.landingPhase = "parent-sync-failure";
-              setFailure(target);
+              fail(target);
               return;
             }
           }
@@ -526,6 +563,7 @@ export function useBoardLanding(
         }
         if (request) {
           latest.current = request;
+          setCheckingApproval(request.boardApproval === true);
           setRequest(request);
           window.setTimeout(() => {
             if (signal.aborted || latest.current !== request) return;
@@ -533,19 +571,26 @@ export function useBoardLanding(
             if (pane.current) pane.current.dataset.landingPhase = "request-timeout";
             controller.abort();
             setRequest((prev) => (prev === request ? null : prev));
-            setFailure(target);
+            fail(target, "lookup_failed", request.boardApproval === true);
           }, 15_000);
         } else {
           const detail = await fetchConversationDetail(owner.id, signal);
           if (signal.aborted) return;
-          if (detail.id !== owner.id || detail.project_id !== project) return setFailure(target);
+          if (detail.id !== owner.id || detail.project_id !== project)
+            return fail(target, "not_found");
           watch(target, controller, detail.last_server_seq);
         }
-      } catch {
-        if (!signal.aborted) setFailure(target);
+      } catch (error) {
+        if (!signal.aborted)
+          fail(
+            target,
+            error instanceof ConversationApiError && error.status === 404
+              ? "not_found"
+              : "lookup_failed",
+          );
       }
     },
-    [cancel, cancelOther, owner, project, setRequest, watch],
+    [cancel, cancelOther, fail, owner, project, setRequest, watch],
   );
 
   useLayoutEffect(() => {
@@ -580,10 +625,23 @@ export function useBoardLanding(
     const controller = current.current;
     if (!controller || controller.signal.aborted || latest.current !== request) return;
     latest.current = null;
+    const outcome = consumeApprovalLanding(request);
+    setCheckingApproval(false);
     if (!ok) {
       if (pane.current) pane.current.dataset.landingPhase = "route-failure";
       controller.abort();
-      setFailure(destination);
+      fail(
+        destination,
+        outcome === "not_found" ? "not_found" : "lookup_failed",
+        "boardApproval" in request && request.boardApproval === true,
+      );
+      return;
+    }
+    if (outcome === "proposal") {
+      if (pane.current) pane.current.dataset.landingPhase = "settled";
+      // reach already verified focus on this exact card. The legacy row watcher
+      // would request the same turn again and could replace the card focus.
+      setRequest((prev) => (prev === request ? null : prev));
       return;
     }
     const thread = threadTail.current;
@@ -608,15 +666,19 @@ export function useBoardLanding(
     finish,
     feedback: failure ? (
       <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
-        会話の該当箇所を取得できませんでした
-        <Button size="sm" onClick={() => void open(failure)}>
+        {failure.approval
+          ? failure.reason === "not_found"
+            ? "対象の整理案を特定できませんでした"
+            : "整理案を取得できませんでした"
+          : "会話の該当箇所を取得できませんでした"}
+        <Button size="sm" onClick={() => void open(failure.target)}>
           同じ対象で再試行
         </Button>
         <Button
           size="sm"
           variant="outline"
           onClick={() => {
-            const back = returns.get(failure);
+            const back = returns.get(failure.target);
             cancel();
             setRequest(null);
             if (back) back();
@@ -626,9 +688,11 @@ export function useBoardLanding(
             }
           }}
         >
-          元の表示に戻る
+          {failure.approval ? "ボードに戻る" : "元の表示に戻る"}
         </Button>
       </div>
+    ) : checkingApproval ? (
+      <p role="status">整理案の対象を確認中…</p>
     ) : notice ? (
       createPortal(<span role="status">{notice.text}</span>, notice.el)
     ) : null,

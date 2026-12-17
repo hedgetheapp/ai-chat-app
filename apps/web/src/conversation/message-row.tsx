@@ -18,6 +18,8 @@ import {
   parseSystemStatusNotice,
   publicJobReason,
 } from "./labels";
+import { proposalFromResponse } from "./proposal";
+import { ProposalCard } from "./proposal-card";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
 
 function MessageTimestamp({ value }: { readonly value: string | number }) {
@@ -219,6 +221,7 @@ export function MessageRow({
     ? (senderMember?.name ?? row.message.sender_member_id?.slice(0, 8) ?? "AI メンバー")
     : "清志";
   const isPartialCancelled = row.display_category === "partial_cancelled";
+  const proposal = isPartialCancelled ? null : proposalFromResponse(row.message);
   const branchable = !isThread && isMessageBranchable(row);
   const hasExistingThread = threadInfo !== null;
 
@@ -226,6 +229,16 @@ export function MessageRow({
     <article
       {...proof}
       data-board-kind={isAi ? "result" : "message"}
+      onFocus={
+        proposal
+          ? (e) => {
+              if (e.target !== e.currentTarget || focusStatusBar) return;
+              const own = e.currentTarget.querySelector<HTMLElement>("[data-proposal-heading]");
+              if (own?.dataset.proposalHeading === row.message_id)
+                own.focus({ preventScroll: true });
+            }
+          : undefined
+      }
       data-conversation={row.message.conversation_id}
       data-row-kind={row.kind}
       data-turn={row.message.turn_seq}
@@ -258,6 +271,21 @@ export function MessageRow({
         <div className="mt-2">
           <Markdown content={row.message.content_md} />
         </div>
+
+        {proposal ? (
+          <ProposalCard
+            key={row.message_id}
+            id={row.message_id}
+            proposal={proposal}
+            conversation={row.message.conversation_id}
+            project={row.message.project_id}
+            projects={projects}
+            members={membersById}
+            blocked={isArchived || !hasCaughtUpToBoundary || hasSyncError}
+            sync={onSyncNow}
+            openJob={(id, trigger) => openJob(id, "", trigger)}
+          />
+        ) : null}
 
         {/* 起点投稿直下のジョブ現状態欄 */}
         {jobsForOrigin.length > 0 ? (

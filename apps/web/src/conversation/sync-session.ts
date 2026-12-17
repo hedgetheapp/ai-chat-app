@@ -8,6 +8,7 @@ import {
 } from "react";
 import { useOutboxEngine } from "../frame";
 import type { ConfirmedMessage, ConversationDisplayState, OutboxEngine } from "../lib/outbox";
+import { observeProposalCommit } from "../tasks/proposal-arrival";
 import { type CancelJobReceipt, ConversationApiError, syncConversationApi } from "./api";
 import { getJobStatusPresentation } from "./labels";
 import { conversationSessionStore } from "./store";
@@ -211,6 +212,7 @@ class Session {
   private readonly incomingTurns = new Set<number>();
   private scrollTimer: number | undefined;
   private scrollDue = false;
+  private proposalCursor: number | null = null;
 
   constructor(engine: OutboxEngine, id: string) {
     this.engine = engine;
@@ -393,6 +395,7 @@ class Session {
 
   private release() {
     if (--this.users !== 0) return;
+    this.proposalCursor = null;
     this.generation++;
     this.subscription?.();
     this.subscription = null;
@@ -708,6 +711,9 @@ class Session {
         ),
       }));
     }
+    const priorProposalCursor = this.proposalCursor;
+    const receiptGeneration = this.generation;
+    this.proposalCursor = next;
     this.update({
       displayState,
       jobSnapshots: [...snapshots.values()],
@@ -721,6 +727,11 @@ class Session {
       completedNotices: notices,
       pendingOperations: this.operationFeedback(),
     });
+    // Initial history and reset are baselines. Only the existing successful
+    // receive/commit path can create a new proposal arrival.
+    if (!reset && priorProposalCursor !== null && this.generation === receiptGeneration) {
+      observeProposalCommit(this.id, messages, priorProposalCursor, next, now);
+    }
   }
 }
 

@@ -13,7 +13,6 @@ import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider }
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
 import { OutboxScreen } from "./outbox";
-import { TasksPlaceholder } from "./routes/placeholders";
 import {
   DisableProviderPlaceholderScreen,
   LoginScreen,
@@ -21,6 +20,7 @@ import {
   ProvidersScreen,
   SetupScreen,
 } from "./settings";
+import { TaskListScreen } from "./tasks";
 import { WindowsProvider } from "./windows";
 
 export interface AppRouterOptions {
@@ -74,7 +74,7 @@ function buildRouteTree(options?: AppRouterOptions) {
   const tasksRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/tasks",
-    component: TasksPlaceholder,
+    component: TaskListScreen,
   });
 
   const settingsRoute = createRoute({
