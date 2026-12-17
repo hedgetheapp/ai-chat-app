@@ -766,15 +766,18 @@ function defineSettingsSuite(variant: "pc" | "android") {
       providers: [createClaudeProvider(1)],
     });
 
+    await page.route("**/api/v1/providers/prov-claude/protection-jobs", (route) =>
+      route.fulfill({ json: { counts: { queued: 0, working: 0 }, jobs: [] } }),
+    );
     await page.goto("/settings");
     await page.getByTestId("provider-disable-link-prov-claude").click();
 
     await expect(page).toHaveURL(/\/settings\/providers\/prov-claude\/disable\?returnTo=/);
-    await expect(page.getByTestId("placeholder-s4")).toBeVisible();
-    await expect(page.getByTestId("s4-provider-id")).toHaveText("prov-claude");
-    await expect(page.getByTestId("s4-return-to")).toHaveText("/settings");
-
-    await page.getByRole("link", { name: "戻る" }).click();
+    await expect(page.getByTestId("screen-s4")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Claude Codeを無効にする" })).toBeVisible();
+    const back = page.getByRole("link", { name: "接続設定に戻る" });
+    await expect(back).toHaveAttribute("href", "/settings");
+    await back.click();
     await expect(page).toHaveURL(/\/settings$/);
     await expect(page.getByTestId("screen-s3")).toBeVisible();
   });

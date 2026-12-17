@@ -1,4 +1,4 @@
-export { DisableProviderPlaceholderScreen } from "./disable-provider-placeholder";
+export { DisableScreen, DisableScreen as DisableProviderPlaceholderScreen } from "./disable-screen";
 export {
   buildProviderCapabilitySummary,
   CAPABILITY_FLAG_ENTRIES,
@@ -18,7 +18,7 @@ export {
 } from "./login-api";
 export { LoginScreen } from "./login-screen";
 export { LogoutSection } from "./logout-dialog";
-export { MembersPlaceholderScreen } from "./members-placeholder";
+export { MembersScreen, MembersScreen as MembersPlaceholderScreen } from "./members-screen";
 export {
   ProviderConnectionCheckStatus,
   type ProviderConnectionCheckStatusProps,
