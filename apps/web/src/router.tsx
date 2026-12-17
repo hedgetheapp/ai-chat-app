@@ -14,9 +14,9 @@ import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
 import { OutboxScreen } from "./outbox";
 import {
-  DisableProviderPlaceholderScreen,
+  DisableScreen,
   LoginScreen,
-  MembersPlaceholderScreen,
+  MembersScreen,
   ProvidersScreen,
   SetupScreen,
 } from "./settings";
@@ -92,7 +92,17 @@ function buildRouteTree(options?: AppRouterOptions) {
   const settingsMembersRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/settings/members",
-    component: MembersPlaceholderScreen,
+    component: MembersScreen,
+  });
+
+  const settingsMemberArchiveRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings/members/$memberId/archive",
+    validateSearch: (search: Record<string, unknown>): { returnTo?: string } => {
+      const returnTo = sanitizeRelativeRedirect(search.returnTo);
+      return returnTo ? { returnTo } : {};
+    },
+    component: DisableScreen,
   });
 
   const settingsProviderDisableRoute = createRoute({
@@ -102,7 +112,7 @@ function buildRouteTree(options?: AppRouterOptions) {
       const returnTo = sanitizeRelativeRedirect(search.returnTo);
       return returnTo ? { returnTo } : {};
     },
-    component: DisableProviderPlaceholderScreen,
+    component: DisableScreen,
   });
 
   const outboxRoute = createRoute({
@@ -130,6 +140,7 @@ function buildRouteTree(options?: AppRouterOptions) {
     settingsSetupRoute,
     settingsMembersRoute,
     settingsProviderDisableRoute,
+    settingsMemberArchiveRoute,
     outboxRoute,
     loginRoute,
   ]);

@@ -16,6 +16,7 @@ import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useProjects } from "../frame";
 import { cn } from "../lib/utils";
+import { ProjectMembersScreen } from "../settings/project-members-screen";
 import {
   ConversationApiError,
   fetchConversationDetail,
@@ -718,13 +719,12 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
           </div>
         ) : null}
 
-        {/* S6 メンバー編成（プレースホルダ） */}
+        {/* S6 メンバー編成 */}
         {workspace.activeTab === "members" ? (
           <div className="min-h-0 w-full flex-1">
-            <ProjectPlaceholderPane
-              testId="placeholder-s6-members"
-              title="メンバー編成（S6）"
-              taskRef="T-26"
+            <ProjectMembersScreen
+              projectName={projectName}
+              isArchived={isArchived}
               projectId={projectId}
             />
           </div>
