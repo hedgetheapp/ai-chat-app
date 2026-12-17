@@ -149,6 +149,7 @@ type Editor =
 type AssignmentRow = Assignment & { title: string };
 // 同じセッションで画面を行き来しても、確定済みの保存値と版を旧 GET に巻き戻さない。
 const confirmedAssignments = new WeakMap<object, Map<string, Assignment>>();
+const confirmedOrders = new WeakMap<object, Map<string, string[]>>();
 const switches = new WeakMap<object, Map<string, boolean>>();
 const labels = {
   create: "このプロジェクトで新規作成",
@@ -174,9 +175,36 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
         members(s, "", true),
         providers(s),
       ]);
-      return { list, directory, connections };
+      s.throwIfAborted();
+      const cache = new Map(confirmedAssignments.get(session));
+      const order = confirmedOrders.get(session)?.get(projectId);
+      const activeIds = list.filter((r) => r.is_active === 1).map((r) => r.id);
+      const orderMatches =
+        !!order && order.length === activeIds.length && order.every((id, i) => id === activeIds[i]);
+      let conflict = !!order && !orderMatches;
+      for (const [id, saved] of cache) {
+        if (saved.project_id !== projectId) continue;
+        const row = list.find((item) => item.id === id);
+        if (
+          !row ||
+          row.member_id !== saved.member_id ||
+          Date.parse(row.updated_at) < Date.parse(saved.updated_at) ||
+          (Date.parse(row.updated_at) === Date.parse(saved.updated_at) &&
+            (row.is_active !== saved.is_active ||
+              (row.sort_order !== saved.sort_order && !(row.is_active === 1 && orderMatches)) ||
+              JSON.stringify(overrides(row)) !== JSON.stringify(overrides(saved))))
+        ) {
+          conflict = true;
+          continue;
+        }
+        // 保存列と版が一致した正常GETの結合状態まで古いPATCH応答に戻さない。
+        cache.set(id, row);
+      }
+      if (orderMatches && !conflict) confirmedOrders.get(session)?.delete(projectId);
+      confirmedAssignments.set(session, cache);
+      return { list, directory, connections, conflict };
     },
-    [projectId],
+    [projectId, session],
   );
   const { data, at, error, loading, refresh } = useSnapshot(load);
   const [view, viewAs] = useState<Editor | null>(null),
@@ -198,18 +226,17 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
   const [partial, setPartial] = useState<Assignment>();
   const [transitionMessage, setTransitionMessage] = useState("");
   const evidence = useVerification<Assignment[]>();
-  const [confirmed, updateConfirmed] = useState(
-    () => confirmedAssignments.get(session) ?? new Map<string, Assignment>(),
-  );
+  const [, updateConfirmed] = useState(0);
   const syncAssignment = (row: Assignment) => {
     const next = new Map(confirmedAssignments.get(session));
     next.set(row.id, row);
     confirmedAssignments.set(session, next);
-    updateConfirmed(next);
+    updateConfirmed((version) => version + 1);
   };
   const waiting = write.busy || loading;
   const lock =
     isArchived ||
+    !!data?.conflict ||
     waiting ||
     offline ||
     !!error ||
@@ -217,7 +244,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     isAuth(write.error) ||
     isUncertain(write.error);
   const preferred = (row: Assignment) => {
-    const persisted = confirmed.get(row.id);
+    const persisted = confirmedAssignments.get(session)?.get(row.id);
     if (
       !persisted ||
       persisted.project_id !== row.project_id ||
@@ -283,11 +310,18 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
             await done("メンバーを作成して配属しました（名鑑から他のプロジェクトにも呼べます）");
           return;
         case "release":
-          await transition(view.row, 0, s);
+          await transition(view.row, 0, s, syncAssignment);
           if (!s.aborted) await done("配属を解除しました");
           return;
         case "adjust":
-          await editAssignment(view.row, overridePatch(settings, p, view.member, view.row), s);
+          {
+            const row = await editAssignment(
+              view.row,
+              overridePatch(settings, p, view.member, view.row),
+              s,
+            );
+            if (!s.aborted) syncAssignment(row);
+          }
           if (!s.aborted) await done("配属設定を保存しました");
           return;
         case "reactivate": {
@@ -303,6 +337,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
               viewAs({ ...view, row: stored });
               setSettings(overrides(stored));
             },
+            syncAssignment,
           );
           if (s.aborted) return;
           if (blocked) {
@@ -334,6 +369,13 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
       try {
         await reorder(projectId, next, s);
         if (!s.aborted) {
+          // 並べ替えは独立した書込み。応答で確定した全ID順と次のGETが一致したときだけ順番を更新する。
+          const orders = confirmedOrders.get(session) ?? new Map<string, string[]>();
+          orders.set(
+            projectId,
+            next.filter((row) => row.is_active === 1).map((row) => row.id),
+          );
+          confirmedOrders.set(session, orders);
           tell("並び順を保存しました");
           await refresh();
         }
@@ -371,6 +413,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     const m = data?.directory.find((x) => x.id === a.member_id),
       provider = data?.connections.find((x) => x.id === a.member.provider_id);
     if (
+      data?.conflict ||
       !m ||
       !provider ||
       m.provider_id !== a.member.provider_id ||
@@ -445,6 +488,11 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
   const feedback = (
     <>
       <Offline at={at} />
+      {data?.conflict && (
+        <p role="alert">
+          配属の保存値または版を照合できません。再取得してください。配属は変更できません。
+        </p>
+      )}
       <Notice error={error} retry={() => void refresh()} at={at} />
       {authStop.error?.kind === "auth" ? (
         <Notice error={authStop.error} />

@@ -205,10 +205,23 @@ export function parseTransition(a: Assignment, target: BinaryFlag, o: Record<str
   date(o.updated_at);
   return null;
 }
-export const transition = (a: Assignment, target: BinaryFlag, s: AbortSignal) =>
+export const transition = (
+  a: Assignment,
+  target: BinaryFlag,
+  s: AbortSignal,
+  onActive?: (row: Assignment) => void,
+) =>
   request(
     path(a.project_id) + "/" + safeId(a.id) + "/active",
-    (o) => parseTransition(a, target, o),
+    (o) => {
+      const blocked = parseTransition(a, target, o);
+      if (!blocked) {
+        const updated = date(o.updated_at);
+        check(Date.parse(updated) >= Date.parse(a.updated_at));
+        if (!s.aborted) onActive?.({ ...a, is_active: target, updated_at: updated });
+      }
+      return blocked;
+    },
     s,
     "POST",
     { is_active: target, expected_is_active: a.is_active, expected_updated_at: a.updated_at },
@@ -218,13 +231,14 @@ export async function reactivate(
   patch: Partial<Overrides>,
   s: AbortSignal,
   onSettingsSaved?: (saved: Assignment) => void,
+  onActive?: (row: Assignment) => void,
 ) {
   const changed = Object.keys(patch).length > 0;
   const latest = changed ? await editAssignment(a, patch, s) : a;
   if (changed && !s.aborted) onSettingsSaved?.(latest);
   if (latest.is_active !== 0 || s.aborted) throw failure(0, "POST");
   try {
-    return await transition(latest, 1, s);
+    return await transition(latest, 1, s, onActive);
   } catch (e) {
     if (changed && !isAuth(problem(e)) && problem(e).kind !== "stale") throw failure(0, "POST");
     throw e;

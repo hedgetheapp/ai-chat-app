@@ -107,6 +107,9 @@ function assignment(member: ReturnType<typeof create>, sort_order: number) {
 }
 type Options = {
   job?: boolean;
+  scrollRows?: boolean;
+  knownUnknown?: "restore-unapplied" | "restore-applied" | "edit-unapplied" | "edit-applied";
+  customCombination?: "append" | "override" | "both";
   failRead?: boolean;
   stale?: boolean;
   conflict?: boolean;
@@ -149,8 +152,21 @@ async function install(page: Page, opts: Options = {}) {
     jobStatus: opts.jobStatus ?? "handoff",
     cancelDone: false,
     jobDetailReads: 0,
+    knownDetail: "ok" as "ok" | "fail" | "wrong",
+    knownReads: 0,
+    recoveredReason: false,
+    failAfterActive: false,
+    assignmentView: "normal" as "normal" | "old" | "conflict",
+    promptVerdict: "dropped" as "dropped" | "kept" | "silent-null",
   };
   const droppedRow = rows[1];
+  if (opts.knownUnknown?.startsWith("restore")) first.is_archived = 1;
+  if (opts.customCombination && droppedRow) {
+    Object.assign(droppedRow, {
+      override_custom_prompt: opts.customCombination === "append" ? null : "旧上書き",
+      project_prompt_append: opts.customCombination === "override" ? null : "旧追加",
+    });
+  }
   if (opts.dropped && droppedRow)
     Object.assign(droppedRow, { project_prompt_append: "保存中の追加指示" });
   if (opts.committedNoAck) {
@@ -262,7 +278,9 @@ async function install(page: Page, opts: Options = {}) {
         providers: [
           current,
           muse,
-          ...(opts.serverDrops ? [{ ...p, id: "ai2", display_name: "別AI" }] : []),
+          ...(opts.serverDrops || opts.customCombination
+            ? [{ ...p, id: "ai2", display_name: "別AI" }]
+            : []),
         ],
       });
     const job = {
@@ -278,6 +296,19 @@ async function install(page: Page, opts: Options = {}) {
       reads++;
       if (state.failRead) return send({}, 500);
       const active = state.jobActive;
+      if (opts.scrollRows) {
+        const remaining = Array.from({ length: 24 }, (_, i) => ({
+          ...job,
+          id: "keep-" + i,
+          title: "維持行 " + i,
+          status: "queued",
+          started_at: null,
+        }));
+        return send({
+          counts: { queued: remaining.length, working: active ? 1 : 0 },
+          jobs: [...remaining.slice(0, 12), ...(active ? [job] : []), ...remaining.slice(12)],
+        });
+      }
       return send({
         counts: {
           queued: active && state.jobStatus === "queued" ? 1 : 0,
@@ -359,13 +390,53 @@ async function install(page: Page, opts: Options = {}) {
     const [, mid, op] = path.split("/");
     const m = directory.find((item) => item.id === mid);
     if (path.startsWith("members/") && m) {
-      if (read) return send(opts.staleMember ? { ...m, updated_at: later } : m);
+      if (read) {
+        if (m.id === "a") {
+          state.knownReads++;
+          if (state.knownDetail === "fail") return send({}, 503);
+          if (state.knownDetail === "wrong") return send({ ...m, id: "unexpected" });
+        }
+        return send(opts.staleMember ? { ...m, updated_at: later } : m);
+      }
+      if (opts.knownUnknown && mid === "a" && (op === "archive" || !op)) {
+        if (opts.knownUnknown.endsWith("-applied")) Object.assign(m, data, { updated_at: later });
+        return route.abort();
+      }
       if (op === "archive" && opts.staleArchive && m.updated_at === at) {
         m.updated_at = later;
         if (opts.failAfterStale) state.failRead = true;
         return send({ error: "stale_state", current: m }, 409);
       }
       if (op === "switch-provider") {
+        if (opts.customCombination) {
+          const line = rows[1];
+          if (!line) throw Error("missing test assignment");
+          const edits = (data.assignment_updates as Partial<typeof line>[] | undefined)?.[0];
+          const proposed = { ...line, ...edits };
+          const text =
+            [proposed.override_custom_prompt, proposed.project_prompt_append]
+              .filter((x) => x != null)
+              .join("\n\n") || null;
+          return send({
+            applied: !!data.confirm,
+            member_dropped: [],
+            impact: [
+              {
+                project_member_id: line.id,
+                project_id: line.project_id,
+                is_active: line.is_active,
+                effective_settings: {
+                  ...settings,
+                  custom_prompt: state.promptVerdict === "kept" ? text : null,
+                },
+                dropped:
+                  state.promptVerdict === "dropped"
+                    ? [{ field: "custom_prompt", reason: "unsupported" }]
+                    : [],
+              },
+            ],
+          });
+        }
         if (data.confirm)
           Object.assign(m, data, {
             provider_display_name: opts.serverDrops ? "別AI" : "Muse",
@@ -398,8 +469,19 @@ async function install(page: Page, opts: Options = {}) {
       Object.assign(m, data, { updated_at: later });
       return send(m);
     }
-    if (path === "projects/p/members" && read)
-      return state.failAssignments ? send({}, 503) : send({ assignments: rows });
+    if (path === "projects/p/members" && read) {
+      const assignments = rows.map((row) => {
+        if (row.id !== "rb" || !state.recoveredReason) return row;
+        return {
+          ...row,
+          effective_settings: settings,
+          member: { ...row.member, name: "新表示名" },
+          ...(state.assignmentView === "old" ? { updated_at: at } : {}),
+          ...(state.assignmentView === "conflict" ? { project_prompt_append: "食い違い" } : {}),
+        };
+      });
+      return state.failAssignments ? send({}, 503) : send({ assignments });
+    }
     if (path === "projects/p/members/new" || path === "projects/p/members") {
       const fresh = path.endsWith("/new");
       if (fresh && opts.reject)
@@ -437,7 +519,7 @@ async function install(page: Page, opts: Options = {}) {
       const line = rows.find((r) => r.id === path.split("/")[3]);
       if (line) {
         if (opts.partialUnknown && data.is_active === 1) return route.abort();
-        if (opts.blocked && data.is_active === 1) {
+        if (opts.blocked && !state.recoveredReason && data.is_active === 1) {
           Object.assign(line, {
             updated_at: later,
             effective_settings: {
@@ -448,6 +530,7 @@ async function install(page: Page, opts: Options = {}) {
           return send({ ...line, is_active: 0, reactivated: false });
         }
         Object.assign(line, data, { updated_at: later });
+        if (state.failAfterActive && data.is_active === 1) state.failAssignments = true;
         return send(line);
       }
     }
@@ -488,42 +571,56 @@ for (const [device, viewport] of [
           .map((w) => w.data.expected_updated_at),
       ).toEqual([at, later]);
     });
-    test("FIX I5 S4→S13→S4 復帰契機で件数・行・位置を再同期", async ({ page }) => {
-      const mock = await install(page, { job: true });
+    test("FIX I5 R2-4 S4→S13→S4 非ゼロの同一スクロール領域を維持", async ({ page }) => {
+      const mock = await install(page, { job: true, scrollRows: true });
       await page.goto("/settings/providers/ai/disable");
       await expect(page.getByText(/作業中：1件/)).toBeVisible();
       await expect.poll(() => mock.state.jobDetailReads).toBeGreaterThan(0);
-      const detail = button(page, "ジョブ詳細");
-      await detail.scrollIntoViewIfNeeded();
-      const scroll = await detail.evaluate((el) => {
+      const target = page
+        .getByRole("listitem")
+        .filter({ has: page.getByRole("heading", { name: "保護対象", exact: true }) });
+      const detail = target.getByRole("button", { name: "ジョブ詳細" });
+      const before = await detail.evaluate((el) => {
+        el.scrollIntoView({ block: "center" });
         let node = el.parentElement;
-        while (node && !/auto|scroll/.test(getComputedStyle(node).overflowY))
-          node = node.parentElement;
-        return { url: location.href, top: (node ?? document.scrollingElement)?.scrollTop ?? 0 };
-      });
-      await detail.click();
-      await expect(page.getByTestId("s13-job-j")).toBeVisible();
-      await expect(page.getByText(/作業中：1件/)).toBeVisible();
-      await expect.poll(() => mock.state.jobDetailReads).toBeGreaterThan(1);
-      mock.state.jobActive = false;
-      const before = mock.reads();
-      await button(page, "遷移元へ戻る").click();
-      await expect(page.getByText(/作業中：0件/)).toBeVisible();
-      await expect(detail).toHaveCount(0);
-      expect(mock.reads()).toBeGreaterThan(before);
-      await expect(page).toHaveURL(scroll.url);
-      // 空一覧で高さが縮んだ場合は、取り得る最下端までの自然な補正を許す。
-      const state = await page.getByTestId("screen-s4").evaluate((el) => {
-        let node = el.parentElement;
-        while (node && !/auto|scroll/.test(getComputedStyle(node).overflowY))
+        while (
+          node &&
+          !(
+            node.scrollHeight > node.clientHeight &&
+            /auto|scroll/.test(getComputedStyle(node).overflowY)
+          )
+        )
           node = node.parentElement;
         const owner = node ?? document.scrollingElement;
-        return {
-          top: owner?.scrollTop ?? 0,
-          max: owner ? owner.scrollHeight - owner.clientHeight : 0,
-        };
+        if (!(owner instanceof HTMLElement)) throw Error("scroll owner missing");
+        owner.dataset.fix2ScrollOwner = "before";
+        return { top: owner.scrollTop, url: location.href };
       });
-      expect(Math.abs(state.top - Math.min(scroll.top, state.max))).toBeLessThanOrEqual(2);
+      expect(before.top).toBeGreaterThan(32);
+      await detail.click();
+      await expect(page.getByTestId("s13-job-j")).toBeVisible();
+      await expect.poll(() => mock.state.jobDetailReads).toBeGreaterThan(1);
+      mock.state.jobActive = false;
+      const reads = mock.reads();
+      await button(page, "遷移元へ戻る").click();
+      await expect(page.getByText(/作業中：0件/)).toBeVisible();
+      await expect(target).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "維持行 23", exact: true })).toBeVisible();
+      expect(mock.reads()).toBeGreaterThan(reads);
+      await expect(page).toHaveURL(before.url);
+      const owner = page.locator('[data-fix2-scroll-owner="before"]');
+      await expect(owner).toHaveCount(1);
+      const after = await owner.evaluate((el) => ({
+        top: el.scrollTop,
+        max: el.scrollHeight - el.clientHeight,
+        sameScreen:
+          el.contains(document.querySelector('[data-testid="screen-s4"]')) ||
+          !!el.closest('[data-testid="screen-s4"]'),
+      }));
+      expect(after.sameScreen).toBe(true);
+      expect(after.max).toBeGreaterThanOrEqual(before.top - 2);
+      expect(after.top).toBeGreaterThan(32);
+      expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(2);
       expect(mock.writes.filter((w) => w.path.endsWith("/cancel"))).toEqual([]);
     });
     test("M-02: 同じ接続に登録・編集・アイコン変更・差し替え・アーカイブ・復帰", async ({
@@ -826,6 +923,163 @@ for (const [device, viewport] of [
       await expect(button(page, "アーカイブ済み")).toHaveAttribute("aria-pressed", "true");
       expect(mock.writes.filter((x) => x.path === "members")).toHaveLength(1);
     });
+    test("R2-1 同版の正常GET・保存値の衝突・旧版・取得失敗", async ({ page }) => {
+      const mock = await install(page, { blocked: true });
+      await openProject(page);
+      await button(page, "解除済みの配属").click();
+      await button(page, "再配属（再有効化）").click();
+      await button(page, "以前の設定で再配属する").click();
+      await expect(page.getByRole("dialog")).toContainText("再配属されていません");
+      await button(page, "キャンセル").click();
+      const row = page.getByTestId("assignment-rb");
+      await expect(row).toContainText("要調整");
+      mock.state.recoveredReason = true;
+      await button(page, "再取得").click();
+      await expect(row).toContainText("新表示名");
+      await expect(row).not.toContainText("要調整");
+      for (const view of ["old", "conflict"] as const) {
+        mock.state.assignmentView = view;
+        await button(page, "再取得").click();
+        await expect(
+          page.getByRole("alert").filter({ hasText: "版を照合できません" }),
+        ).toBeVisible();
+        await expect(button(page, "名鑑から呼ぶ")).toBeDisabled();
+      }
+      mock.state.assignmentView = "normal";
+      mock.state.failAssignments = true;
+      await button(page, "再取得").click();
+      await expect(button(page, "名鑑から呼ぶ")).toBeDisabled();
+      mock.state.failAssignments = false;
+      await button(page, "再取得").first().click();
+      await expect(row).toContainText("新表示名");
+      await expect(row).not.toContainText("要調整");
+      await button(page, "名鑑から呼ぶ").click();
+      const modal = page.getByRole("dialog");
+      await expect(modal).not.toContainText("要調整");
+      await modal.getByRole("button", { name: "再配属（再有効化）" }).click();
+      await expect(modal).toContainText(later);
+      await expect(modal).not.toContainText("要調整");
+      mock.state.failAfterActive = true;
+      await button(page, "以前の設定で再配属する").click();
+      await expect
+        .poll(() =>
+          mock.writes
+            .filter((x) => x.path.endsWith("/rb/active"))
+            .map((x) => x.data.expected_updated_at),
+        )
+        .toEqual([at, later]);
+      await expect(page.getByTestId("assignment-rb")).toBeVisible();
+      await expect(button(page, "有効な配属")).toHaveAttribute("aria-pressed", "true");
+      await expect(button(page, "名鑑から呼ぶ")).toBeDisabled();
+      mock.state.failAssignments = false;
+      await button(page, "再取得").first().click();
+      await expect(button(page, "名鑑から呼ぶ")).toBeEnabled();
+      await expect(page.getByTestId("assignment-rb")).toContainText("新表示名");
+    });
+    for (const mode of [
+      "restore-unapplied",
+      "restore-applied",
+      "edit-unapplied",
+      "edit-applied",
+    ] as const) {
+      test("R2-2 既知IDを確認して再送せず同期 " + mode, async ({ page }) => {
+        const mock = await install(page, { knownUnknown: mode });
+        const restoring = mode.startsWith("restore");
+        await page.goto("/settings/members");
+        if (restoring) await button(page, "アーカイブ済み").click();
+        await page.getByPlaceholder("メンバー名で検索").fill("あお");
+        const row = page.getByTestId("member-a");
+        await row.getByRole("button", { name: restoring ? "復帰" : "編集", exact: true }).click();
+        if (!restoring) await page.getByLabel("既定モデル", { exact: true }).selectOption("one");
+        await button(page, restoring ? "復帰する" : "保存する").click();
+        const evidence = page.getByRole("complementary", { name: "操作結果の確認" });
+        const verify = page.getByRole("button", { name: /最新.*確認する/ });
+        const resume = button(page, "確認した対象の状態を反映");
+        const path = restoring ? "members/a/archive" : "members/a";
+        const writes = () => mock.writes.filter((w) => w.path === path);
+        for (const bad of ["fail", "wrong"] as const) {
+          mock.state.knownDetail = bad;
+          await verify.click();
+          await expect(evidence).toContainText("取得できませんでした");
+          await expect(resume).toBeDisabled();
+        }
+        mock.state.knownDetail = "ok";
+        const reads = mock.state.knownReads;
+        await verify.click();
+        await expect(evidence).toContainText("ID a");
+        await expect(evidence).toContainText("成否は確定していません");
+        await expect(resume).toBeEnabled();
+        expect(mock.state.knownReads).toBeGreaterThan(reads);
+        const applied = mode.endsWith("-applied");
+        if (restoring)
+          await expect(evidence).toContainText(applied ? "未アーカイブ" : "アーカイブ済み");
+        else
+          await expect(evidence).toContainText("既定モデル：現在 " + (applied ? "one" : "未指定"));
+        await expect(evidence).toContainText(applied ? later : at);
+        page.once("dialog", (d) => void d.accept());
+        await resume.click();
+        await expect(evidence).toHaveCount(0);
+        expect(writes()).toHaveLength(1);
+        if (applied) {
+          await expect(button(page, restoring ? "復帰する" : "保存する")).toHaveCount(0);
+          await expect(page.getByPlaceholder("メンバー名で検索")).toHaveValue("あお");
+          if (restoring) {
+            await expect(button(page, "アーカイブ済み")).toHaveAttribute("aria-pressed", "true");
+            await expect(row).toHaveCount(0);
+          } else await expect(row).toContainText("モデル：one");
+        } else if (restoring) await expect(button(page, "復帰する")).toBeEnabled();
+        else await expect(page.getByLabel("既定モデル", { exact: true })).toHaveValue("one");
+      });
+    }
+    for (const mode of ["append", "override", "both"] as const) {
+      test("R2-3 合成プロンプトのクリア・新値・直前照合 " + mode, async ({ page }) => {
+        const mock = await install(page, { customCombination: mode });
+        await page.goto("/settings/members");
+        await page.getByTestId("member-b").getByRole("button", { name: "編集" }).click();
+        await button(page, "接続先を差し替える").click();
+        await page.getByLabel("切替先接続").selectOption("ai2");
+        const apply = button(page, "接続先を差し替えて一括保存");
+        const field = (k: string) => page.getByLabel("開発 " + k + "の対応");
+        const old = mode === "override" ? "上書きプロンプト" : "追加指示";
+        const newer = old === "追加指示" ? "上書きプロンプト" : "追加指示";
+        await field(old).selectOption("clear");
+        if (mode === "both") {
+          await expect(apply).toBeDisabled();
+          await field(newer).selectOption("clear");
+          await expect(apply).toBeEnabled();
+          await apply.click();
+          await expect.poll(() => mock.writes.filter((w) => w.data.confirm).length).toBe(1);
+        } else {
+          await field(newer).selectOption("edit");
+          const input = page.getByLabel(newer, { exact: true });
+          await input.fill("新しい成分");
+          await expect(page.getByText("再検証中…")).toHaveCount(0);
+          await expect(apply).toBeDisabled();
+          mock.state.promptVerdict = "silent-null";
+          await input.fill("消えた値");
+          await expect(page.getByText("再検証中…")).toHaveCount(0);
+          await expect(apply).toBeDisabled();
+          mock.state.promptVerdict = "kept";
+          await input.fill("保存できる値");
+          await expect(apply).toBeEnabled();
+          if (mode === "override") {
+            await apply.click();
+            await expect.poll(() => mock.writes.filter((w) => w.data.confirm).length).toBe(1);
+            return;
+          }
+          // プレビュー後に同じ提案が脱落する場合、最終再検証も同じ判定で拒否する。
+          mock.state.promptVerdict = "dropped";
+          await apply.click();
+          await expect
+            .poll(() => mock.writes.filter((w) => w.path.endsWith("/switch-provider")).length)
+            .toBeGreaterThan(2);
+          await expect(
+            page.getByText("別の操作で状態が変更されました。最新の内容を確認してください"),
+          ).toBeVisible();
+          expect(mock.writes.filter((w) => w.data.confirm)).toHaveLength(0);
+        }
+      });
+    }
     for (const mode of ["edit", "switch", "restore", "project"] as const) {
       test("FIX I3 認証停止を閉じても保持 " + mode, async ({ page }) => {
         const paths = {

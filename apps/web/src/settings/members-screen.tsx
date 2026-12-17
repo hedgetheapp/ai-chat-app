@@ -48,6 +48,25 @@ type Filter = { q: string; archived: boolean; provider: string };
 const blank: Filter = { q: "", archived: false, provider: "" };
 const positions = new WeakMap<object, { filter: Filter; top: number }>();
 type Editor = { saved?: Member; value: Profile };
+type KnownCheck = { before: Member; patch: Partial<Profile>; operation: "edit" | "restore" };
+const labels: Record<keyof Profile, string> = {
+  name: "名前",
+  role_title: "役職",
+  icon_preset_id: "アイコン",
+  provider_id: "接続先",
+  default_model: "既定モデル",
+  default_effort: "既定推論レベル",
+  default_custom_prompt: "既定カスタムプロンプト",
+};
+const keys = (patch: Partial<Profile>) => Object.keys(patch) as (keyof Profile)[];
+function reached(check: KnownCheck, row: Member) {
+  if (row.id !== check.before.id || row.is_archived !== 0) return false;
+  return (
+    check.operation === "restore" ||
+    (row.provider_id === check.before.provider_id &&
+      keys(check.patch).every((k) => row[k] === check.patch[k]))
+  );
+}
 function Links({ items }: { items: Membership[] }) {
   return (
     <ul>
@@ -108,6 +127,8 @@ export function MembersScreen() {
     offline = useOffline();
   const authStop = useSessionStop(engine);
   const evidence = useVerification<Member[]>();
+  const [known, setKnown] = useState<KnownCheck>();
+  const [observed, setObserved] = useState<Member>();
   const observe = authStop.observe;
   useEffect(() => {
     observe(error);
@@ -131,7 +152,13 @@ export function MembersScreen() {
     isAuth(error) ||
     isAuth(write.error) ||
     isUncertain(write.error);
-  const list = data?.list.filter((m) => !provider || provider === m.provider_id) ?? [];
+  const list = (data?.list ?? [])
+    .map((m) =>
+      observed?.id === m.id && Date.parse(observed.updated_at) >= Date.parse(m.updated_at)
+        ? observed
+        : m,
+    )
+    .filter((m) => m.is_archived === Number(archived) && (!provider || provider === m.provider_id));
   const restoreTop = useRef(positions.get(engine)?.top ?? 0);
   useLayoutEffect(() => {
     if (!data || editor || !root.current) return;
@@ -174,9 +201,11 @@ export function MembersScreen() {
   };
   const save = () => {
     if (!editor || readonly || !editProvider || blocked) return;
+    let submitted: KnownCheck | undefined;
     void write.run(
       async (s) => {
         const patch = profilePatch(editor.value, editProvider, selected);
+        if (selected) submitted = { before: selected, patch, operation: "edit" };
         if (selected) {
           const latest = await member(selected.id, s);
           if (
@@ -203,7 +232,10 @@ export function MembersScreen() {
       },
       (e) => {
         observe(e);
-        if (isUncertain(e)) evidence.reset();
+        if (isUncertain(e)) {
+          setKnown(submitted);
+          evidence.reset();
+        }
         if (e.kind === "stale") stale();
       },
     );
@@ -220,7 +252,10 @@ export function MembersScreen() {
       },
       (e) => {
         observe(e);
-        if (isUncertain(e)) evidence.reset();
+        if (isUncertain(e)) {
+          setKnown({ before: restore, patch: {}, operation: "restore" });
+          evidence.reset();
+        }
         if (e.kind === "stale") stale();
       },
     );
@@ -229,15 +264,66 @@ export function MembersScreen() {
     return <p>このアカウントでは利用できません</p>;
   const verify = async () => {
     if (isUncertain(write.error)) {
-      await evidence.verify((signal) => members(signal), observe);
+      await evidence.verify(async (signal) => {
+        if (!known) return members(signal);
+        const row = await member(known.before.id, signal);
+        if (Date.parse(row.updated_at) < Date.parse(known.before.updated_at))
+          throw failure(0, "GET");
+        return [row];
+      }, observe);
     } else if (await refresh()) write.setError(undefined);
   };
   const confirmEvidence = isUncertain(write.error) && (
     <ConfirmationEvidence
       evidence={evidence}
-      label="確認先：名前検索・接続先の絞り込みなし／未アーカイブのメンバー"
-      disabled={offline || isAuth(authStop.error) || isAuth(error) || write.busy}
-      onResume={() => {
+      label={
+        known
+          ? "確認先：対象メンバーの詳細／ID " + known.before.id
+          : "確認先：名前検索・接続先の絞り込みなし／未アーカイブのメンバー"
+      }
+      detail={!!known}
+      disabled={offline || isAuth(authStop.error) || isAuth(error) || write.busy || loading}
+      onResume={async () => {
+        if (known) {
+          const row = evidence.data?.[0];
+          if (evidence.state !== "ready" || row?.id !== known.before.id) return;
+          // 詳細と元の検索条件の一覧を再同期し、画面を閉じただけで不明状態を解除しない。
+          const next = await refresh();
+          if (!next) {
+            evidence.reset();
+            return;
+          }
+          const peer = next.list.find((m) => m.id === row.id);
+          if (
+            peer &&
+            (Date.parse(peer.updated_at) > Date.parse(row.updated_at) ||
+              (peer.updated_at === row.updated_at &&
+                (peer.is_archived !== row.is_archived ||
+                  JSON.stringify(toProfile(peer)) !== JSON.stringify(toProfile(row)))))
+          ) {
+            evidence.reset();
+            return;
+          }
+          setObserved(row);
+          if (known.operation === "restore") {
+            setRestore((old) => (old?.id === row.id && row.is_archived ? row : null));
+          } else {
+            edit((old) =>
+              old?.saved?.id === row.id &&
+              !row.is_archived &&
+              row.provider_id === known.before.provider_id &&
+              !reached(known, row)
+                ? { saved: row, value: { ...toProfile(row), ...known.patch } }
+                : null,
+            );
+          }
+          tell(
+            reached(known, row)
+              ? "現在は希望した状態です。再送はしていません。"
+              : "現在の状態を反映しました。先ほどの送信の成否は確定していません。",
+          );
+          setKnown(undefined);
+        }
         evidence.reset();
         write.setError(undefined);
       }}
@@ -247,6 +333,20 @@ export function MembersScreen() {
           {confirmed.map((m) => (
             <li key={m.id}>
               {m.name} ・ {m.provider_display_name} ・ {m.updated_at} ・ ID {m.id}
+              {known && (
+                <>
+                  <p>
+                    {m.is_archived ? "アーカイブ済み" : "未アーカイブ"} ・{" "}
+                    {reached(known, m) ? "希望した状態を確認" : "希望した状態とは異なります"}
+                  </p>
+                  {keys(known.patch).map((k) => (
+                    <p key={k}>
+                      {labels[k]}：現在 {m[k] ?? "未指定"}／送信時の希望{" "}
+                      {known.patch[k] ?? "未指定"}
+                    </p>
+                  ))}
+                </>
+              )}
             </li>
           ))}
         </ul>
@@ -300,6 +400,7 @@ export function MembersScreen() {
                   className="space-y-4"
                   disabled={
                     readonly ||
+                    isUncertain(write.error) ||
                     write.busy ||
                     isAuth(authStop.error) ||
                     isAuth(write.error) ||
@@ -333,7 +434,12 @@ export function MembersScreen() {
                     <button
                       type="submit"
                       className={primary}
-                      disabled={blocked || !editProvider || !editor.value.name.trim()}
+                      disabled={
+                        blocked ||
+                        !editProvider ||
+                        !editor.value.name.trim() ||
+                        (!!selected && !dirty)
+                      }
                     >
                       {write.busy ? "保存中…" : selected ? "保存する" : "作成する"}
                     </button>

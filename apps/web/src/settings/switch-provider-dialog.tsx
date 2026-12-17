@@ -99,6 +99,15 @@ function assignmentDropResolved(
 ) {
   const keys = keysForDrop(issue);
   if (!keys) return false;
+  // 合成値の脱落理由だけでは、旧成分の明示クリアを別成分の脱落への同意にできない。
+  if (
+    issue.field === "custom_prompt" &&
+    keys.some(
+      (key) =>
+        (Object.hasOwn(changes[row.id] ?? {}, key) ? changes[row.id]?.[key] : row[key]) != null,
+    )
+  )
+    return false;
   const present = keys.filter((key) => row[key] !== null);
   if (present.length) return present.every((key) => changes[row.id]?.[key] === null);
   const before = row.effective_settings[issue.field as keyof typeof dropFields];
@@ -122,10 +131,26 @@ function allDropsResolved(
           row.project_id === item.project_id &&
           row.is_active === item.is_active,
       );
-      return (
-        current &&
-        item.dropped.every((issue) => assignmentDropResolved(issue, current.row, changes, ok))
-      );
+      if (!current) return false;
+      const patch = changes[current.row.id];
+      if (
+        patch &&
+        (Object.hasOwn(patch, "override_custom_prompt") ||
+          Object.hasOwn(patch, "project_prompt_append"))
+      ) {
+        const proposed = { ...current.row, ...patch };
+        // 追加・変更した非NULLの成分は、サーバーの再計算結果にも残っていなければならない。
+        const hasNew = (["override_custom_prompt", "project_prompt_append"] as const).some(
+          (key) => patch[key] != null && patch[key] !== current.row[key],
+        );
+        if (hasNew) {
+          const base = proposed.override_custom_prompt ?? draft.default_custom_prompt;
+          const append = proposed.project_prompt_append;
+          const expected = base == null ? append : append == null ? base : base + "\n\n" + append;
+          if (item.effective_settings.custom_prompt !== expected) return false;
+        }
+      }
+      return item.dropped.every((issue) => assignmentDropResolved(issue, current.row, changes, ok));
     })
   );
 }

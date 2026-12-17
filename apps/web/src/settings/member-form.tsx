@@ -456,12 +456,14 @@ export function MemberForm({
 export function ConfirmationEvidence<T>({
   evidence,
   label,
+  detail = false,
   children,
   onResume,
   disabled,
 }: {
   evidence: ReturnType<typeof useVerification<T>>;
   label: string;
+  detail?: boolean;
   children: (data: T) => ReactNode;
   onResume: () => void;
   disabled: boolean;
@@ -471,22 +473,36 @@ export function ConfirmationEvidence<T>({
       <p>{label}</p>
       <p role="status">
         {evidence.state === "ready"
-          ? "確認用一覧を取得しました。"
+          ? detail
+            ? "対象の詳細を取得しました。"
+            : "確認用一覧を取得しました。"
           : evidence.state === "loading"
-            ? "確認用一覧を取得中…"
+            ? detail
+              ? "対象の詳細を取得中…"
+              : "確認用一覧を取得中…"
             : evidence.state === "failed"
-              ? "確認用一覧を取得できませんでした。"
-              : "確認用一覧は未取得です。"}
+              ? detail
+                ? "対象の詳細を取得できませんでした。"
+                : "確認用一覧を取得できませんでした。"
+              : detail
+                ? "対象の詳細は未取得です。"
+                : "確認用一覧は未取得です。"}
       </p>
       {evidence.at !== undefined && (
         <p>
-          {evidence.state === "ready" ? "確認用一覧の取得時刻：" : "前回表示の取得時刻："}
+          {evidence.state === "ready"
+            ? detail
+              ? "対象詳細の取得時刻："
+              : "確認用一覧の取得時刻："
+            : "前回表示の取得時刻："}
           {new Date(evidence.at).toLocaleString("ja-JP")}
         </p>
       )}
       {evidence.data !== undefined && children(evidence.data)}
       <p>
-        一覧で現在の状態は確認できますが、この操作の成否は確定していません。同名の行だけでは作成を確認できません。
+        {detail
+          ? "対象IDの現在値であり、先ほどの送信の成否は確定していません。ここでは再送しません。"
+          : "一覧で現在の状態は確認できますが、この操作の成否は確定していません。同名の行だけでは作成を確認できません。"}
       </p>
       <button
         type="button"
@@ -494,12 +510,16 @@ export function ConfirmationEvidence<T>({
         disabled={disabled || evidence.state !== "ready"}
         onClick={() => {
           if (
-            window.confirm("既に反映されている場合は重複する可能性があります。操作を再開しますか？")
+            window.confirm(
+              detail
+                ? "確認した対象の現在状態を画面に反映しますか？（再送しません）"
+                : "既に反映されている場合は重複する可能性があります。操作を再開しますか？",
+            )
           )
             onResume();
         }}
       >
-        重複の可能性を確認して操作を再開
+        {detail ? "確認した対象の状態を反映" : "重複の可能性を確認して操作を再開"}
       </button>
     </aside>
   );
