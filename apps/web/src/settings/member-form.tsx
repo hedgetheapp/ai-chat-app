@@ -10,12 +10,12 @@ import {
   type Effective,
   efforts,
   isUncertain,
-  type useVerification,
   type Member,
   modelOptions,
   type Problem,
   type Profile,
   explainValidation as reason,
+  type useVerification,
 } from "./members-api";
 import type { ProviderItem } from "./types";
 

@@ -4,8 +4,8 @@ import { SortableList } from "../tasks/sortable-list";
 import type { Adjacent } from "../tasks/store";
 import {
   Adjustments,
-  ConfirmationEvidence,
   action,
+  ConfirmationEvidence,
   control,
   Growth,
   Identity,
