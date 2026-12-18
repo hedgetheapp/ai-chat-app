@@ -1,4 +1,11 @@
 // @vitest-environment jsdom
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { today } from "./store";
@@ -22,7 +29,22 @@ it("keeps input and never infers an interrupted add from an empty list", async (
       return Response.json({ date: today(), list_version: 0, tasks: [] });
     }),
   );
-  render(<TaskListScreen />);
+  const root = createRootRoute();
+  const tasks = createRoute({
+    getParentRoute: () => root,
+    path: "/tasks",
+    component: TaskListScreen,
+  });
+  const notes = createRoute({
+    getParentRoute: () => root,
+    path: "/documents/unaffiliated",
+    component: () => null,
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([tasks, notes]),
+    history: createMemoryHistory({ initialEntries: ["/tasks"] }),
+  });
+  render(<RouterProvider router={router} />);
   await screen.findByText("タスクはまだありません");
   fireEvent.click(screen.getByText("タスクを追加"));
   const modal = within(screen.getByRole("dialog"));

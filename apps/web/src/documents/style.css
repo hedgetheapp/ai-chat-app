@@ -1,0 +1,235 @@
+.doc {
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+  max-width: var(--doc-content-max-width);
+  width: 100%;
+  margin-inline: auto;
+  padding: 1rem;
+  overflow-wrap: anywhere;
+  color: var(--color-foreground);
+}
+.doc h1 {
+  font-size: 1.35rem;
+  font-weight: 600;
+  margin-bottom: 0.75rem;
+}
+.doc button,
+.doc select,
+.doc a,
+.doc input:not([type="checkbox"]):not([type="radio"]) {
+  min-height: 44px;
+}
+.doc button,
+.doc select,
+.doc input:not([type="checkbox"]):not([type="radio"]) {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 0.35rem 0.65rem;
+}
+
+.doc a {
+  color: var(--color-accent);
+  display: inline-flex;
+  align-items: center;
+  text-decoration: underline;
+}
+.doc label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 44px;
+}
+.doc fieldset {
+  border: 0;
+  min-width: 0;
+}
+.doc nav,
+.doc-filters,
+.doc-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.doc-filters {
+  margin-block: 0.8rem;
+}
+.doc li {
+  border-bottom: 1px solid var(--color-border);
+  padding: var(--doc-list-row-padding-block) var(--doc-list-row-padding-inline);
+}
+.doc-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.doc-badge {
+  padding: 0.125rem 0.4rem;
+  color: var(--color-state-idle-foreground);
+  background: var(--color-state-idle-background);
+  border-radius: var(--radius-md);
+}
+.doc .canonical {
+  color: var(--color-state-complete-foreground);
+  background: var(--color-state-complete-background);
+}
+.doc .proposal {
+  color: var(--color-state-awaiting-foreground);
+  background: var(--color-state-awaiting-background);
+}
+.doc .minutes {
+  color: var(--color-state-working-foreground);
+  background: var(--color-state-working-background);
+}
+.doc-tools button {
+  height: var(--editor-toolbar-height);
+  min-width: 44px;
+}
+.doc-surface {
+  position: relative;
+  overflow: hidden;
+  height: clamp(9rem, 42dvh, 32rem);
+  min-height: min(var(--doc-editor-min-height), 45dvh);
+  border: 1px solid var(--color-border);
+}
+.doc-surface textarea,
+.doc-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  padding: 0.75rem;
+  border: 0;
+  font: normal 16px / 1.6 system-ui;
+  letter-spacing: normal;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  tab-size: 4;
+  scrollbar-gutter: stable;
+}
+.doc-layer {
+  pointer-events: none;
+  overflow-y: scroll;
+  height: max-content;
+  min-height: 100%;
+  scrollbar-color: transparent transparent;
+}
+.doc-surface textarea {
+  resize: none;
+  overflow-y: scroll;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--color-foreground);
+}
+.doc-mirror {
+  visibility: hidden;
+}
+.doc-raw {
+  min-height: 1em;
+}
+.doc-overlay {
+  position: absolute;
+  inset: 0.75rem;
+  pointer-events: none;
+}
+.doc-render {
+  position: absolute;
+  left: 0;
+  right: 0;
+  overflow: hidden;
+}
+.doc-render div,
+.doc-render p,
+.doc-render pre,
+.doc-render ul,
+.doc-render ol,
+.doc-render h1,
+.doc-render h2,
+.doc-render h3,
+.doc-render blockquote {
+  font-size: inherit;
+  line-height: inherit;
+  margin: 0;
+  padding-block: 0;
+}
+.doc dialog {
+  margin: auto;
+  padding: 1rem;
+  background: var(--color-background);
+  border: 1px solid var(--color-border);
+  max-height: 85dvh;
+  max-width: min(36rem, 92vw);
+  overflow: auto;
+}
+.doc dialog::backdrop {
+  background: var(--color-overlay, rgb(0 0 0 / 0.4));
+}
+@media (max-width: 600px) {
+  .doc {
+    padding: 0.65rem;
+  }
+  .doc li p {
+    display: block;
+  }
+  .doc-filters {
+    align-items: flex-start;
+  }
+}
+.doc-summary,
+.doc-meta {
+  color: var(--color-muted-foreground);
+  font-size: var(--text-sm);
+}
+.doc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--doc-meta-gap);
+}
+@media (max-width: 600px) {
+  .doc .doc-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .doc .doc-summary {
+    display: -webkit-box;
+  }
+}
+
+.doc button:disabled {
+  opacity: 0.55;
+}
+
+.doc .doc-segments {
+  display: none;
+}
+@media (max-width: 600px) {
+  .doc .doc-scope-select {
+    display: none;
+  }
+  .doc .doc-segments {
+    display: flex;
+  }
+  .doc .doc-segments [aria-pressed="true"] {
+    background: var(--color-accent);
+    color: var(--color-accent-foreground);
+  }
+}
+
+/* The shell's main element is also scrollable. Give S17 one measured scroll
+   owner so returning from S18 restores the list rather than the outer shell. */
+.doc-list {
+  max-height: calc(100dvh - var(--size-header) - 2 * var(--density-frame-padding));
+}
+@media (max-width: 767px) {
+  .doc-list {
+    max-height: calc(
+      100dvh -
+      var(--size-header) -
+      var(--size-bottomnav) -
+      2 *
+      var(--density-frame-padding)
+    );
+  }
+}

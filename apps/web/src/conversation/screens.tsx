@@ -1,4 +1,4 @@
-import { Link, useLocation, useParams, useSearch } from "@tanstack/react-router";
+import { useLocation, useParams, useSearch } from "@tanstack/react-router";
 import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
@@ -14,6 +14,7 @@ import { BoardProject } from "../board/pane";
 import { operationsFor } from "../board/store";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
+import { DocumentList } from "../documents/document-list-screen";
 import { useOutboxEngine, useProjects } from "../frame";
 import { cn } from "../lib/utils";
 import { ProjectMembersScreen } from "../settings/project-members-screen";
@@ -177,53 +178,6 @@ const LAYOUT_MODES: readonly { readonly id: ProjectLayoutMode; readonly label: s
   { id: "tabs", label: "ビュー切替" },
 ];
 
-function ProjectPlaceholderPane({
-  testId,
-  title,
-  taskRef,
-  projectId,
-  preserveBoardScroll = false,
-}: {
-  readonly testId: string;
-  readonly title: string;
-  readonly taskRef: string;
-  readonly projectId: string;
-  readonly preserveBoardScroll?: boolean;
-}) {
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!preserveBoardScroll || !scrollRef.current) return;
-    const saved = conversationSessionStore.getWorkspaceState(projectId);
-    scrollRef.current.scrollLeft = saved.boardScrollLeft;
-    scrollRef.current.scrollTop = saved.boardScrollTop;
-  }, [preserveBoardScroll, projectId]);
-
-  return (
-    <section
-      ref={scrollRef}
-      data-testid={testId}
-      onScroll={
-        preserveBoardScroll
-          ? (event) => {
-              conversationSessionStore.setBoardScroll(
-                projectId,
-                event.currentTarget.scrollLeft,
-                event.currentTarget.scrollTop,
-              );
-            }
-          : undefined
-      }
-      className="h-full overflow-auto rounded-[var(--radius-lg)] border border-border bg-surface p-6 text-foreground"
-    >
-      <h3 className="text-base font-semibold text-foreground">{title}</h3>
-      <p className="mt-2 text-sm text-muted-foreground">
-        {taskRef} で実装予定のプレースホルダ領域です。
-      </p>
-    </section>
-  );
-}
-
 /**
  * S9 プロジェクト作業領域＋A1 外枠（ルート `/projects/$projectId`、判断8・9・10）。
  */
@@ -234,7 +188,12 @@ export function ProjectWorkspaceScreen() {
 
 function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   const route = useRouteLanding();
-  const { projects } = useProjects();
+  const { projects, error: projectLookupError } = useProjects();
+  const search = useSearch({ strict: false }) as { tab?: string; pinned?: number };
+  useEffect(() => {
+    if (search.tab === "documents" || search.pinned === 1)
+      conversationSessionStore.setActiveTab(projectId, "documents");
+  }, [projectId, search.tab, search.pinned]);
 
   const workspace = useSyncExternalStore(
     (onStoreChange) => conversationSessionStore.subscribeWorkspace(projectId, onStoreChange),
@@ -707,14 +666,13 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
           </div>
         ) : null}
 
-        {/* S17 ドキュメント（プレースホルダ） */}
+        {/* S17 ドキュメント一覧 */}
         {workspace.activeTab === "documents" ? (
           <div className="min-h-0 w-full flex-1">
-            <ProjectPlaceholderPane
-              testId="placeholder-s17-documents"
-              title="ドキュメント（S17）"
-              taskRef="T-27"
-              projectId={projectId}
+            <DocumentList
+              project={projectId}
+              name={projectName}
+              archivedProject={isArchived || projectLookupError}
             />
           </div>
         ) : null}
@@ -735,24 +693,8 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 }
 
 /**
- * 未所属ノート仮画面（`/documents/unaffiliated`、判断1：T-27 で実画面に置換する仮ルート）。
+ * S17 未所属ノート一覧。
  */
 export function UnaffiliatedNotesPlaceholderScreen() {
-  return (
-    <section
-      data-testid="placeholder-unaffiliated-notes"
-      className="mx-auto max-w-[var(--container-conversation)] space-y-3 rounded-[var(--radius-lg)] border border-border bg-surface p-6 text-foreground"
-    >
-      <h2 className="text-lg font-semibold text-foreground">未所属ノート（仮画面）</h2>
-      <p className="text-sm text-muted-foreground">
-        このルート（/documents/unaffiliated）は T-23 で設けた仮ルートです。実画面（S17
-        未所属一覧）および確定ルートは T-27 で実装・置換されます。
-      </p>
-      <div>
-        <Button variant="outline" size="sm" asChild>
-          <Link to="/">メイン会話へ戻る</Link>
-        </Button>
-      </div>
-    </section>
-  );
+  return <DocumentList />;
 }

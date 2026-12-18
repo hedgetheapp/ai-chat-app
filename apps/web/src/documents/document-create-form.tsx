@@ -1,0 +1,299 @@
+import { Link, useBlocker, useNavigate } from "@tanstack/react-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useRegisterUnsavedChanges } from "../frame/unsaved-changes-context";
+import { Refusal } from "../tasks/api";
+import { CloseConfirmDialog } from "../windows/close-confirm-dialog";
+import type { WindowContentProps } from "../windows/types";
+import { Editor } from "./document-editor";
+import { listing, write } from "./documents-api";
+// Route transitions resolve their original destination; local cancellations have no route to replay.
+export function useDocumentLeave(
+  dirty: () => boolean,
+  save: () => Promise<boolean>,
+  routeEnabled = true,
+  waitForSave = false,
+) {
+  const [local, setLocal] = useState<(() => void) | null>(null);
+  const [routePending, setRoutePending] = useState(false);
+  const resolveRoute = useRef<((blocked: boolean) => void) | null>(null);
+  const dirtyNow = useRef(dirty);
+  dirtyNow.current = dirty;
+  const beforeUnload = useCallback(() => dirtyNow.current(), []);
+  const shouldBlock = useCallback(() => {
+    // Keep the first destination while the user decides or while a POST is in flight.
+    if (resolveRoute.current) return true;
+    if (!dirtyNow.current()) return false;
+    return new Promise<boolean>((resolve) => {
+      resolveRoute.current = resolve;
+      setRoutePending(true);
+    });
+  }, []);
+  useBlocker({
+    disabled: !routeEnabled,
+    shouldBlockFn: shouldBlock,
+    enableBeforeUnload: beforeUnload,
+  });
+  useEffect(
+    () => () => {
+      resolveRoute.current?.(true);
+      resolveRoute.current = null;
+    },
+    [],
+  );
+  function finishRoute(leave: boolean) {
+    const resolve = resolveRoute.current;
+    if (!resolve) return false;
+    resolveRoute.current = null;
+    setRoutePending(false);
+    resolve(!leave);
+    return true;
+  }
+  function finish(leave: boolean) {
+    if (local) {
+      setLocal(null);
+      if (leave) local();
+    } else {
+      finishRoute(leave);
+    }
+  }
+  return {
+    finishRoute,
+    waitingToLeave: routePending && waitForSave,
+    ask: (fn: () => void) => {
+      if (dirty()) setLocal(() => fn);
+      else fn();
+    },
+    dialog: (
+      <CloseConfirmDialog
+        request={
+          local || (routePending && !waitForSave)
+            ? { key: "note:edit", title: "ノート", hasSaveHandler: true }
+            : null
+        }
+        onCancel={() => finish(false)}
+        onDiscard={() => finish(true)}
+        onSaveAndClose={async () => {
+          if (!(await save())) return false;
+          finish(true);
+          return true;
+        }}
+      />
+    ),
+  };
+}
+export function CreateForm({
+  locked = false,
+  project,
+  name,
+  cancel,
+  seed,
+  pane,
+  transferred,
+}: {
+  locked?: boolean;
+  transferred?: () => void;
+  project: string | null;
+  name: string;
+  cancel: () => void;
+  seed?: { title: string; body: string };
+  pane?: Pick<WindowContentProps, "dirtyId" | "registerSaveHandler">;
+}) {
+  const [title, T] = useState(seed?.title ?? ""),
+    [body, B] = useState(seed?.body ?? ""),
+    [kind, K] = useState(project ? "project_note" : "standalone"),
+    [status, S] = useState("draft"),
+    [busy, L] = useState(false),
+    [directSavePending, setDirectSavePending] = useState(false),
+    [error, E] = useState(""),
+    [unknown, U] = useState(false),
+    [match, found] = useState<string | null>(null);
+  const id = useRef(""),
+    lock = useRef(false),
+    done = useRef(false),
+    live = useRef(true),
+    paneSave = useRef<() => Promise<boolean>>(async () => false),
+    pos = useRef({ a: 0, z: 0, top: 0 }),
+    navigate = useNavigate();
+  const dirty = !!(
+    title ||
+    body ||
+    status !== "draft" ||
+    kind !== (project ? "project_note" : "standalone")
+  );
+  useRegisterUnsavedChanges(pane?.dirtyId ?? `doc-new:${project ?? ""}`, dirty && !done.current);
+  const leave = useDocumentLeave(
+    () => !done.current && dirty,
+    () => save(false),
+    true,
+    directSavePending,
+  );
+  paneSave.current = () => (done.current ? Promise.resolve(true) : save(false));
+  const register = pane?.registerSaveHandler;
+  useEffect(() => register?.(() => paneSave.current()), [register]);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  const edit = () => {
+    id.current = "";
+    done.current = false;
+    found(null);
+    U(false);
+    E("");
+  };
+  async function save(open = true) {
+    if (locked || lock.current || done.current || !title.trim()) return false;
+    lock.current = true;
+    L(true);
+    if (open) setDirectSavePending(true);
+    E("");
+    if (!id.current) id.current = crypto.randomUUID();
+    const operation_id = id.current;
+    try {
+      const d = await write("documents", "POST", {
+        operation_id,
+        title,
+        content_md: body,
+        project_id: project,
+        doc_kind: kind,
+        doc_status: status,
+      });
+      if (!live.current) return false;
+      done.current = true;
+      transferred?.();
+      if (open) {
+        found(d.id);
+        try {
+          // A held shell navigation takes precedence over opening the newly created note.
+          if (!leave.finishRoute(true))
+            await navigate({ to: "/documents/$documentId", params: { documentId: d.id } });
+        } catch {
+          E("保存は確認済みです。作成済みの文書を開いてください。");
+        }
+      }
+      return true;
+    } catch (e) {
+      if (!live.current) return false;
+      U(!(e instanceof Refusal));
+      E(
+        e instanceof Refusal
+          ? `作成できませんでした：${e.code}`
+          : "作成できたか確認できません。同じ入力で再試行できます。",
+      );
+      return false;
+    } finally {
+      lock.current = false;
+      if (live.current) {
+        L(false);
+        if (open) setDirectSavePending(false);
+      }
+    }
+  }
+  async function checkList() {
+    if (!unknown || lock.current || !id.current) return;
+    lock.current = true;
+    L(true);
+    try {
+      const rows = await listing(project, false, new AbortController().signal);
+      const result = rows.find(
+        (d) =>
+          d.title === title &&
+          d.content_md === body &&
+          d.doc_kind === kind &&
+          d.doc_status === status,
+      );
+      if (result) {
+        found(result.id);
+        done.current = true;
+        transferred?.();
+        E("同じ内容の作成済み文書を確認しました。");
+      } else E("一覧ではまだ確認できません。同じ入力で再試行できます。");
+    } catch {
+      E("一覧を取得できず、まだ確認できません。");
+    } finally {
+      lock.current = false;
+      L(false);
+    }
+  }
+  return (
+    <section className="doc">
+      {leave.dialog}
+      <h2>新規ノート</h2>
+      {locked && <p>このプロジェクトは閲覧専用です。入力内容は保持しています。</p>}
+      <p>所属：{name}</p>
+      <fieldset disabled={busy || locked}>
+        <legend>種別</legend>
+        {project
+          ? ["project_note", "project_primary"].map((v, i) => (
+              <label key={v}>
+                <input
+                  type="radio"
+                  checked={v === kind}
+                  onChange={() => {
+                    edit();
+                    K(v);
+                  }}
+                />
+                {i ? "主要資料" : "一般ノート"}
+              </label>
+            ))
+          : "未所属ノート"}
+      </fieldset>
+      <fieldset disabled={busy || locked}>
+        <legend>保存時の状態</legend>
+        {["draft", "canonical"].map((v, i) => (
+          <label key={v}>
+            <input
+              type="radio"
+              checked={v === status}
+              onChange={() => {
+                edit();
+                S(v);
+              }}
+            />
+            {i ? "正本として保存" : "下書きとして保存"}
+          </label>
+        ))}
+      </fieldset>
+      <p role="status">
+        {leave.waitingToLeave
+          ? "送信中です。結果が返るまで画面の移動を待っています。"
+          : error || (busy ? "送信中" : "")}
+      </p>
+      {unknown && !match && (
+        <button type="button" disabled={busy} onClick={() => void checkList()}>
+          一覧で確認する
+        </button>
+      )}
+      {match && (
+        <Link to="/documents/$documentId" params={{ documentId: match }}>
+          作成済みの文書を開く
+        </Link>
+      )}
+      <button
+        type="button"
+        disabled={busy || locked || !!match || !title.trim()}
+        onClick={() => void save()}
+      >
+        保存
+      </button>
+      <button type="button" disabled={busy} onClick={() => leave.ask(cancel)}>
+        キャンセル
+      </button>
+      <Editor
+        title={title}
+        body={body}
+        disabled={busy}
+        readOnly={locked}
+        position={pos.current}
+        update={(t, b) => {
+          edit();
+          T(t);
+          B(b);
+        }}
+      />
+    </section>
+  );
+}
