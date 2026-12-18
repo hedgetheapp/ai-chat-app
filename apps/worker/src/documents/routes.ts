@@ -966,6 +966,7 @@ export function registerDocumentRoutes(
     const result = await db
       .prepare(
         `SELECT t.id, t.title, t.scheduled_date, t.status AS task_status, t.owner_type,
+                t.project_id, t.owner_member_id, t.linked_job_id, t.revision,
                 l.link_type, l.created_by_type, l.created_at AS linked_at
          FROM task_document_links l
          JOIN tasks t ON t.id = l.task_id

@@ -2,7 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { dated, documents, members, Refusal, undated } from "../tasks/api";
 import { invalidateLinkCount } from "../tasks/link-count";
-import { noteHref, projectName } from "../tasks/presentation";
+import { projectName } from "../tasks/presentation";
 import { label, tasks } from "../tasks/store";
 import type { DocumentInfo, Option, Task } from "../tasks/types";
 import {
@@ -304,7 +304,8 @@ export function ProposalCard({
             delegate: "AI メンバーに委任",
             link: "ノートを紐づける",
           }[item.kind];
-          const doc = r?.document_id ? view.docs.find((x) => x.id === r.document_id) : null;
+          const noteId = r?.document_id ?? (item.kind === "link" ? item.document_id : null);
+          const doc = noteId ? view.docs.find((x) => x.id === noteId) : null;
           const target = r?.task_id,
             task = target ? view.rows.find((x) => x.id === target) : null;
           const targetDate = task
@@ -357,6 +358,27 @@ export function ProposalCard({
                     {resultLabel[r.status]}
                     {r.reason ? "：" + r.reason : ""}
                   </p>
+                  {item.kind === "link" &&
+                    r.status === "invalid_item" &&
+                    r.reason === "project_mismatch" && (
+                      <p>
+                        整理提案では同じ所属のタスクとノートのみ紐づけられます。別所属の紐づけはタスク一覧またはノート詳細から直接操作してください。{" "}
+                        {noteId ? (
+                          <Link to="/documents/$documentId" params={{ documentId: noteId }}>
+                            ノート詳細を開く
+                          </Link>
+                        ) : (
+                          <Link
+                            to="/tasks"
+                            onClick={() =>
+                              tasks.select(targetDate?.day ?? p.target_date, target ?? null)
+                            }
+                          >
+                            タスク一覧を開く
+                          </Link>
+                        )}
+                      </p>
+                    )}
                   {r.status === "already_applied" && <p>この項目はすでに反映されています</p>}
                   {succeeded(r) && (
                     <>
@@ -390,9 +412,13 @@ export function ProposalCard({
                         </button>
                       )}
                       {doc && (
-                        <a className="underline" href={noteHref(doc)}>
+                        <Link
+                          className="underline"
+                          to="/documents/$documentId"
+                          params={{ documentId: doc.id }}
+                        >
                           関連ノート：{doc.title}
-                        </a>
+                        </Link>
                       )}
                       {r.document_id && !doc && (
                         <span>ノートの参照先を取得できません（{r.document_id}）</span>

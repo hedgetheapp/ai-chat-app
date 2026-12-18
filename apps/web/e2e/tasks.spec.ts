@@ -178,10 +178,38 @@ async function mock(
   let landingMode: "unloaded" | "offline" | "success" | "ordinary" = "unloaded";
   let landingHold: Promise<void> | null = null;
   let mainLive: { id: string; seq: number } | null = null;
+  let rejectLinkScope = false;
   let linked = false,
     noteCreates = 0,
     posts = 0;
-  const note = { id: "doc", title: "メモ", doc_status: "active", project_id: "p" };
+  const note = {
+    id: "doc",
+    title: "メモ",
+    content_md: "原文",
+    doc_status: "draft",
+    doc_kind: "project_note",
+    project_id: "p",
+    is_pinned_context: 0,
+    revision: 1,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    base_document_id: null,
+    base_document_revision: null,
+    successor_document_id: null,
+    latest_canonical_document_id: null,
+    base_document: null,
+    author: {
+      type: "user",
+      member_id: null,
+      display_name: null,
+      model_snapshot: null,
+      effort_snapshot: null,
+    },
+    link_type: "manual",
+    created_by_type: "user",
+    linked_at: "2026-01-01T00:00:00Z",
+  };
+  let made: typeof note | null = null;
   let applyRejection = 0;
   let nextLost = false;
   let orderResult: "invalid_item" | null = null;
@@ -430,6 +458,8 @@ async function mock(
             ].map((item) => item.item_key)
           : data.selection.item_keys;
       const results = keys.map((item_key) => {
+        if (item_key === "link" && rejectLinkScope)
+          return { item_key, status: "invalid_item", reason: "project_mismatch" };
         if (item_key === "add") {
           if (!rows.some((r) => r.id === "new"))
             rows.push({
@@ -478,6 +508,9 @@ async function mock(
       return ok({ task: row, list_version: row.scheduled_date ? version : null }, 201);
     }
     if (path === "/projects/p/documents") return ok({ documents: [note] });
+    if (path === "/documents/doc") return ok({ document: note });
+    if (path === "/documents/doc/task-links") return ok({ document_id: note.id, tasks: [] });
+    if (path === "/tasks/candidates") return ok({ tasks: rows });
     if (path === "/documents" && method === "POST") {
       noteCreates++;
       return ok({ document: note }, 201);
@@ -489,15 +522,39 @@ async function mock(
       version++;
     };
     if (path.endsWith("/document-links") && method === "GET")
-      return ok({ task_id: item.id, documents: linked ? [note] : [] });
+      return ok({ task_id: item.id, documents: linked ? [made ?? note] : [] });
     if (path.includes("/document-links")) {
       if (failLink) {
         failLink = false;
         return ok({ error: "revision_conflict" }, 409);
       }
       linked = method === "POST";
+      if (path.endsWith("/create-and-link")) {
+        noteCreates++;
+        made = {
+          ...note,
+          id: String(data.document_id),
+          title: String(data.title),
+          content_md: String(data.content_md),
+        };
+        moved();
+        return ok(
+          {
+            document: made,
+            task: item,
+            list_version: item.scheduled_date ? version : null,
+            link: { document_id: made.id },
+          },
+          201,
+        );
+      }
       if (!holdingLinkRevision) moved();
-      return ok({ task: item, list_version: version, link: { document_id: "doc" }, removed: true });
+      return ok({
+        task: item,
+        list_version: item.scheduled_date ? version : null,
+        link: { document_id: "doc" },
+        removed: true,
+      });
     }
     if (method === "PATCH") {
       writes.push("PATCH " + item.id);
@@ -621,6 +678,9 @@ async function mock(
     },
     offline: (v: boolean) => {
       offline = v;
+    },
+    rejectLinkScope: () => {
+      rejectLinkScope = true;
     },
     failLink: () => {
       failLink = true;
@@ -821,23 +881,45 @@ for (const viewport of [
       await expect(row(page, "a")).toContainText("別原稿");
       expect(state.moves[0]).toMatchObject({ to_list_version: 7, expected_revision: 2 });
     });
-    test("S15 link, unlink; new note created once even on link conflict", async ({ page }) => {
+    test("T28 S15 link, unlink; create creates once after revision conflict", async ({ page }) => {
       const state = await mock(page);
       await page.goto("/tasks");
       await row(page, "a")
         .getByRole("button", { name: /関連ノート/ })
         .click();
       await button(page, "既存ノートを紐づける").click();
-      await button(page, "メモ を紐づける").click();
-      await button(page, "紐づけを解除").click();
+      await page.getByRole("button", { name: /メモ（/ }).click();
+      await button(page, "紐づける").click();
+      await button(page, "解除").click();
       await expect(page.getByText("紐づけを解除しました")).toBeVisible();
       await button(page, "新規ノートを作成して紐づける").click();
-      await page.getByLabel("ノート名").fill("メモ");
+      await page.getByLabel("タイトル", { exact: true }).fill("メモ");
       state.failLink();
       await button(page, "作成して紐づける").click();
-      await button(page, "紐づけだけ再試行").click();
-      await expect(page.getByText("紐づけました")).toBeVisible();
+      await button(page, "再読み込み").click();
+      await button(page, "作成して紐づける").click();
+      await expect(page.getByText("ノートを作成して紐づけました", { exact: true })).toBeVisible();
       expect(state.creates()).toBe(1);
+    });
+    test("T28 S16 別所属の不正項目からS18へ着地する", async ({ page }) => {
+      const state = await mock(page, "partial");
+      state.rejectLinkScope();
+      await page.goto("/projects/p");
+      await button(page, "すべて反映").click();
+      await expect(page.getByText(/整理提案では同じ所属のタスクとノートのみ/)).toBeVisible();
+      await page.getByRole("link", { name: "ノート詳細を開く", exact: true }).click();
+      await expect(page).toHaveURL(/\/documents\/doc$/);
+      await expect(page.getByRole("heading", { name: "メモ", exact: true })).toBeVisible();
+    });
+    test("T28 S16 所属別ノート参照を実選択するとS18へ着地する", async ({ page }) => {
+      await mock(page, "references");
+      await page.goto("/projects/p");
+      await button(page, "すべて反映").click();
+      const note = page.getByRole("link", { name: "関連ノート：メモ", exact: true }).first();
+      await expect(note).toBeVisible();
+      await note.click();
+      await expect(page).toHaveURL(/\/documents\/doc$/);
+      await expect(page.getByRole("heading", { name: "メモ", exact: true })).toBeVisible();
     });
     test("T03 approve all, no spontaneous write, no double post", async ({ page }) => {
       const state = await mock(page, "partial");
@@ -1323,7 +1405,8 @@ for (const viewport of [
       const target = row(page, "a");
       await target.getByRole("button", { name: "関連ノート 0件", exact: true }).click();
       await button(page, "既存ノートを紐づける").click();
-      await button(page, "メモ を紐づける").click();
+      await page.getByRole("button", { name: /メモ（/ }).click();
+      await button(page, "紐づける").click();
       await expect(page.getByText("紐づけました", { exact: true })).toBeVisible();
       await button(page, "閉じる").click();
       await expect(

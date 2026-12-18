@@ -507,7 +507,15 @@ function watchWidth(listener: () => void) {
   return () => query?.removeEventListener("change", listener);
 }
 
-export function BoardView({ store, visible }: { store: BoardStore; visible: boolean }) {
+export function BoardView({
+  store,
+  visible,
+  taskLandingHash,
+}: {
+  store: BoardStore;
+  visible: boolean;
+  taskLandingHash?: string;
+}) {
   const state = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   const { entries } = useOutboxSnapshot();
   const [history, setHistory] = useState<string | null>(null);
@@ -523,6 +531,55 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
   const pos = store.position;
   const data = state.data;
   const previousEntries = useRef(entries);
+  const lastLanding = useRef("");
+  const [landingUnavailable, setLandingUnavailable] = useState(false);
+  useEffect(() => {
+    if (!visible || !data || !taskLandingHash || taskLandingHash === lastLanding.current) return;
+    const match = /^#?linked-task:([^:]+):([^:]+)$/.exec(taskLandingHash);
+    if (!match?.[1] || !match[2]) return;
+    let member: string, id: string;
+    try {
+      member = decodeURIComponent(match[1]);
+      id = decodeURIComponent(match[2]);
+    } catch {
+      return;
+    }
+    const index = data.columns.findIndex((col) => col.member_id === member);
+    const column = data.columns[index];
+    if (!column) {
+      setLandingUnavailable(true);
+      return;
+    }
+    const memberChanged = pos.id !== member;
+    pos.index = index;
+    pos.id = member;
+    setHistory(null);
+    const available = groups.some((key) =>
+      column.groups[key].cards.some((card) => card.card_type === "task" && card.card_key === id),
+    );
+    setLandingUnavailable(!available);
+    if (!available) {
+      if (memberChanged) redraw((x) => x + 1);
+      return;
+    }
+    lastLanding.current = taskLandingHash;
+    redraw((x) => x + 1);
+    const handle = requestAnimationFrame(() => {
+      const element = Array.from(
+        rail.current?.querySelectorAll<HTMLElement>("[data-card]") ?? [],
+      ).find(
+        (n) =>
+          n.dataset.card === id &&
+          n.closest<HTMLElement>("[data-member-column]")?.dataset.memberColumn === member,
+      );
+      if (element) {
+        element.tabIndex = -1;
+        element.scrollIntoView({ block: "nearest", inline: "nearest" });
+        element.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(handle);
+  }, [data, pos, taskLandingHash, visible]);
 
   useEffect(() => {
     if (entries === previousEntries.current) return;
@@ -624,6 +681,11 @@ export function BoardView({ store, visible }: { store: BoardStore; visible: bool
       className="flex h-full min-h-0 flex-col gap-2 rounded-[var(--radius-lg)] border border-border bg-surface py-3 text-sm"
     >
       {state.error && <FetchFailure received={state.received} retry={store.refresh} />}
+      {taskLandingHash?.includes("linked-task:") && landingUnavailable && (
+        <p role="status">
+          対象タスクは表示範囲にありません。該当メンバーの一覧の続きを取得してください。
+        </p>
+      )}
       {state.missingDirectory && (
         <div
           role={Object.values(state.freshness).some((source) => source.failed) ? "alert" : "status"}

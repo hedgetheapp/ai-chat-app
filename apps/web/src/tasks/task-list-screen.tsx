@@ -1,4 +1,4 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useSearch } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { projects as getProjects } from "./api";
 import { DatePicker, useTokyo } from "./date-picker";
@@ -9,7 +9,7 @@ import { SortableList } from "./sortable-list";
 import { canSort, empty, label, needsZone, shift, tasks, today } from "./store";
 import { TaskEditDialog } from "./task-edit-dialog";
 import { TaskRow } from "./task-row";
-import type { Day, Option, Task } from "./types";
+import { type Day, isDay, type Option, type Task } from "./types";
 import "./style.css";
 export function TaskListScreen() {
   const state = useSyncExternalStore(tasks.subscribe, tasks.snapshot);
@@ -28,6 +28,22 @@ export function TaskListScreen() {
     destination,
     optimistic,
   } = state;
+  const { focusTask, taskDay } = useSearch({ strict: false }) as {
+    focusTask?: string;
+    taskDay?: string;
+  };
+  const selectedLanding = useRef<string | null>(null);
+  useEffect(() => {
+    if (!focusTask || !taskDay) {
+      selectedLanding.current = null;
+      return;
+    }
+    const key = JSON.stringify([focusTask, taskDay]);
+    if (saving || key === selectedLanding.current || (taskDay !== "undated" && !isDay(taskDay)))
+      return;
+    if (tasks.select(taskDay === "undated" ? null : taskDay, focusTask))
+      selectedLanding.current = key;
+  }, [focusTask, taskDay, saving]);
   const [row, setRow] = useState<Task | null>(null);
   const [proposalArrived, setProposalArrived] = useState(false);
   const [online, setOnline] = useState(() => navigator.onLine);
@@ -304,19 +320,16 @@ export function TaskListScreen() {
           </SortableList>
         )}
       </div>
-      {data && (locked === "edit" || locked === "notes") && (
+      {locked === "notes" && row && <NoteLinks initial={row} close={close} />}
+      {data && locked === "edit" && (
         <Modal
-          title={locked === "notes" ? "関連ノート" : row ? "タスクを編集" : "タスクを追加"}
+          title={row ? "タスクを編集" : "タスクを追加"}
           onClose={close}
           locked={saving}
           fresh={state.fresh}
-          proposalArrived={proposalArrived && locked === "edit"}
+          proposalArrived={proposalArrived}
         >
-          {locked === "notes" && row ? (
-            <NoteLinks initial={row} busy={saving} />
-          ) : (
-            <TaskEditDialog row={row} source={data} projects={projects} busy={saving} />
-          )}
+          <TaskEditDialog row={row} source={data} projects={projects} busy={saving} />
         </Modal>
       )}
     </section>

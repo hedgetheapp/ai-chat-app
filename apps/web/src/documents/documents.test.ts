@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderMarkdownToReact } from "../lib/markdown/pipeline";
+import { changePositions, diffLines, diffParts } from "./diff";
 import {
   authorText,
   changes,
@@ -8,10 +9,12 @@ import {
   detail,
   docPath,
   excerpt,
+  linkedRequest,
   listing,
   visible,
 } from "./documents-api";
 import { blocks, insertMark, marks, selected } from "./live-preview";
+import { revisionIssue } from "./revision-state";
 
 const doc: Doc = {
   id: "a",
@@ -154,5 +157,73 @@ describe("編集ソース", () => {
     expect(el.value).toBe(`前${l}本文${r}後`);
     expect(el.value.slice(el.selectionStart, el.selectionEnd)).toBe("本文");
     expect(name).toBeTruthy();
+  });
+});
+
+describe("T28 S19 差分・競合優先", () => {
+  it("行追加、削除、終端改行、差分ゼロを失わない", () => {
+    expect(diffLines("上\n旧\n下", "上\n新\n下")).toEqual([
+      { kind: "same", text: "上" },
+      { kind: "remove", text: "旧" },
+      { kind: "add", text: "新" },
+      { kind: "same", text: "下" },
+    ]);
+    expect(diffLines("", "本文\n")).toEqual([
+      { kind: "add", text: "本文" },
+      { kind: "add", text: "" },
+    ]);
+    expect(changePositions(diffLines("同じ", "同じ"))).toEqual([]);
+    expect(changePositions(diffLines("題名A", "題名B"))).toEqual([0]);
+  });
+  it("未変更区間の境界と長文の変更位置", () => {
+    const center = Array.from({ length: 20 }, (_, i) => "行" + i).join("\n");
+    const lines = diffLines("初\n" + center + "\n末", "置換\n" + center + "\n後");
+    expect(
+      diffParts(lines)
+        .filter((p) => p.kind === "collapsed")
+        .map((p) => p.lines.length),
+    ).toEqual([14]);
+    expect(changePositions(lines)).toEqual([0, 22]);
+    const long = Array.from({ length: 5500 }, (_, i) => "行" + i);
+    expect(
+      changePositions(diffLines(long.join("\n"), long.toSpliced(3350, 1, "変更").join("\n"))),
+    ).toEqual([3350]);
+  });
+  it("5区分と信頼できる上位の観測を優先", () => {
+    const pair = {
+      proposal: { ...doc, doc_status: "proposal" as const, base_document_revision: doc.revision },
+      base: { ...doc, doc_status: "canonical" as const },
+    };
+    expect(revisionIssue(pair)).toBeUndefined();
+    expect(revisionIssue(pair, "revision_conflict")).toBe("updated");
+    expect(revisionIssue(pair, "base_revision_mismatch")).toBe("mismatch");
+    expect(
+      revisionIssue(
+        { ...pair, proposal: { ...pair.proposal, base_document_revision: null } },
+        "base_revision_mismatch",
+      ),
+    ).toBe("missing");
+    expect(
+      revisionIssue(
+        { ...pair, base: { ...pair.base, doc_status: "archived" } },
+        "base_revision_missing",
+      ),
+    ).toBe("archived");
+    expect(
+      revisionIssue(
+        { ...pair, proposal: { ...pair.proposal, doc_status: "canonical" } },
+        "base_not_canonical",
+      ),
+    ).toBe("processed");
+  });
+  it("明示した別作成だけが別IDと別の要求を作る", () => {
+    const first = linkedRequest(" 題名 ", "初稿", 2);
+    expect(first).toMatchObject({
+      title: "題名",
+      content_md: "初稿",
+      expected_revision: 2,
+      document_id: expect.stringMatching(/^\w{8}-\w{4}-7/),
+    });
+    expect(linkedRequest("題名", "別稿", 2).document_id).not.toEqual(first.document_id);
   });
 });

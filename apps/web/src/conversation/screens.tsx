@@ -190,9 +190,11 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   const route = useRouteLanding();
   const { projects, error: projectLookupError } = useProjects();
   const search = useSearch({ strict: false }) as { tab?: string; pinned?: number };
+  const taskLandingHash = useLocation({ select: (loc) => loc.hash });
   useEffect(() => {
     if (search.tab === "documents" || search.pinned === 1)
       conversationSessionStore.setActiveTab(projectId, "documents");
+    else if (search.tab === "board") conversationSessionStore.setActiveTab(projectId, "board");
   }, [projectId, search.tab, search.pinned]);
 
   const workspace = useSyncExternalStore(
@@ -646,7 +648,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
           style={isPanesLayout ? { flex: "1 1 0%", minWidth: `${PANE_BOARD_MIN_PX}px` } : undefined}
           className={cn("min-h-0 flex-1", !isPanesLayout && "w-full")}
         >
-          <BoardView store={board} visible={showBoard} />
+          <BoardView store={board} visible={showBoard} taskLandingHash={taskLandingHash} />
         </div>
 
         {/* S11 スレッド返信一覧 */}

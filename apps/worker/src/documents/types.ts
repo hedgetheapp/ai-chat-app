@@ -76,6 +76,10 @@ export type LinkedTaskItem = {
   scheduled_date: string | null;
   task_status: TaskStatus;
   owner_type: TaskOwnerType;
+  project_id: string | null;
+  owner_member_id: string | null;
+  linked_job_id: string | null;
+  revision: number;
   link_type: "manual" | "ai_generated" | "inline_wikilink";
   created_by_type: "user" | "ai_member";
   linked_at: string;
