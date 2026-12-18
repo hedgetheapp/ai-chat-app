@@ -1331,11 +1331,11 @@ describe("Conversation screen & component tests (T-23)", () => {
         expect(screen.getAllByTestId("window-panel-conversation:conv-proj-alpha")).toHaveLength(1);
       });
 
-      // 未所属ノート仮画面への遷移
+      // 常設の未所属ノート一覧へ遷移
       fireEvent.click(screen.getByTestId("s8-unaffiliated-notes-link"));
       await waitFor(() => {
         expect(router.state.location.pathname).toBe("/documents/unaffiliated");
-        expect(screen.getByTestId("placeholder-unaffiliated-notes")).toBeInTheDocument();
+        expect(screen.getByRole("heading", { name: "未所属ノート" })).toBeInTheDocument();
       });
     });
 

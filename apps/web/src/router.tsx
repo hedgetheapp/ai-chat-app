@@ -9,6 +9,7 @@ import {
   ProjectWorkspaceScreen,
   UnaffiliatedNotesPlaceholderScreen,
 } from "./conversation";
+import { DetailRoute } from "./documents/document-detail-screen";
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
@@ -36,6 +37,13 @@ function validateMessageSearch(search: Record<string, unknown>): { message?: str
   return {};
 }
 
+const validateNotesOrigin = (
+  s: Record<string, unknown>,
+): { fromProject?: string; fromTasks?: boolean } => ({
+  ...(typeof s.fromProject === "string" && { fromProject: s.fromProject }),
+  ...(s.fromTasks === true && { fromTasks: true }),
+});
+
 function buildRouteTree(options?: AppRouterOptions) {
   const rootRoute = createRootRoute({
     component: () => (
@@ -61,16 +69,29 @@ function buildRouteTree(options?: AppRouterOptions) {
   const projectRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/projects/$projectId",
-    validateSearch: validateMessageSearch,
+    validateSearch: (
+      s: Record<string, unknown>,
+    ): { message?: string; tab?: "documents"; pinned?: number } => ({
+      ...validateMessageSearch(s),
+      ...(s.tab === "documents" && { tab: "documents" as const }),
+      ...(String(s.pinned) === "1" && { pinned: 1 }),
+    }),
     component: ProjectWorkspaceScreen,
   });
 
   const unaffiliatedNotesRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/documents/unaffiliated",
+    validateSearch: validateNotesOrigin,
     component: UnaffiliatedNotesPlaceholderScreen,
   });
 
+  const documentRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/documents/$documentId",
+    validateSearch: validateNotesOrigin,
+    component: DetailRoute,
+  });
   const tasksRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/tasks",
@@ -135,6 +156,7 @@ function buildRouteTree(options?: AppRouterOptions) {
     indexRoute,
     projectRoute,
     unaffiliatedNotesRoute,
+    documentRoute,
     tasksRoute,
     settingsRoute,
     settingsSetupRoute,

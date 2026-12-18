@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { projects as getProjects } from "./api";
 import { DatePicker, useTokyo } from "./date-picker";
@@ -126,6 +127,9 @@ export function TaskListScreen() {
       className="t25-page mx-auto max-w-[var(--container-conversation)] bg-surface text-foreground rounded-[var(--radius-lg)] p-3 border border-border"
     >
       <h1 className="text-xl font-semibold">{label(day)}</h1>
+      <Link to="/documents/unaffiliated" search={{ fromTasks: true }}>
+        未所属ノート
+      </Link>
       <nav
         aria-label="表示日"
         className="flex flex-wrap items-center gap-[var(--task-date-nav-gap)]"
