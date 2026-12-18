@@ -151,13 +151,15 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
     if (root.current) root.current.scrollTop = session.scroll;
     if (handoffs.get(id) === session) handoffs.delete(id);
   }, [loaded, id, session]);
-  useRegisterUnsavedChanges(content?.dirtyId ?? `s18:${id}`, dirty);
+  const copyPane = copyNew && draft && doc ? content : undefined;
+  // Only the visible form owns the host key; the original draft still exists behind it.
+  useRegisterUnsavedChanges((!copyPane && content?.dirtyId) || `s18:${id}`, dirty);
   const leave = useDocumentLeave(
     () => dirty && !transfer.current && !copyNew,
     () => save(),
     !content && !copyNew,
   );
-  const register = content?.registerSaveHandler;
+  const register = copyPane ? undefined : content?.registerSaveHandler;
   useEffect(() => register?.(() => saveRef.current()), [register]);
   async function save(snapshot?: Detail) {
     if (!draft || readOnly || lock.current || !draft.title.trim() || draft.state === "archived")
@@ -236,6 +238,7 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
         locked={!!doc.project_id && (project?.status !== "active" || !!projects.error)}
         name={project?.name ?? "未所属"}
         seed={draft}
+        pane={copyPane}
         transferred={() => {
           transfer.current = true;
         }}

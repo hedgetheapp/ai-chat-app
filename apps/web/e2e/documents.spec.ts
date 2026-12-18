@@ -292,6 +292,156 @@ for (const [label, width, height] of [
         expect(a.writes[0]?.body.operation_id).toBe(a.writes[1]?.body.operation_id);
       });
     }
+
+    async function archivedCopy(page: Page, originalDirty: boolean, floating = false) {
+      const original = make("a", { project_id: "p", doc_kind: "project_note" });
+      const a = await mock(page, [original]);
+      await goto(page, "a");
+      await button(page, "ペインで開く").click();
+      const panel = page.getByTestId("window-content-note:a");
+      if (floating) await page.getByTestId("window-switch-floating-note:a").click();
+      await panel.getByRole("button", { name: "編集", exact: true }).click();
+      const area = panel.getByLabel("本文");
+      if (originalDirty) await area.fill("元の原稿");
+      a.docs.set("a", { ...original, revision: 2, doc_status: "archived" });
+      await online(page);
+      await panel.getByRole("button", { name: "コピーして新規ノートとして保存" }).click();
+      await panel.getByLabel("タイトル").fill("コピー先");
+      await area.fill("コピー先だけの加筆");
+      return { ...a, panel, area, close: () => page.getByTestId("window-close-note:a").click() };
+    }
+
+    test("F4-A clean原稿からコピー先を閉じるとキャンセル保持・破棄は書込みなし", async ({
+      page,
+    }) => {
+      const a = await archivedCopy(page, false);
+      await a.close();
+      await closeAction(page, "cancel");
+      await expect(a.area).toHaveValue("コピー先だけの加筆");
+      await a.close();
+      await closeAction(page, "discard");
+      await expect(a.panel).toHaveCount(0);
+      expect(a.writes).toHaveLength(0);
+    });
+    for (const originalDirty of [false, true]) {
+      test(`F4-A 元のdirty=${originalDirty}：拒否・不明は保持し、成功POSTだけで閉じる`, async ({
+        page,
+      }) => {
+        const a = await archivedCopy(page, originalDirty, originalDirty && width > 600);
+        await a.close();
+        const dialog = page.getByTestId("window-close-confirm-dialog");
+        for (const fault of ["denied", "unknown"]) {
+          a.fault.code = fault;
+          await closeAction(page, "save");
+          await expect(dialog.getByTestId("window-close-confirm-error")).toBeVisible();
+          await expect(a.area).toHaveValue("コピー先だけの加筆");
+        }
+        const start = deferred(),
+          end = deferred();
+        await page.route("**/api/v1/documents", async (r) => {
+          start.resolve();
+          await end.promise;
+          await r.fallback();
+        });
+        try {
+          await closeAction(page, "save");
+          await start.promise;
+          await expect(a.panel).toBeVisible();
+          await expect(dialog.getByTestId("window-close-confirm-discard")).toBeDisabled();
+        } finally {
+          end.resolve();
+        }
+        await expect(a.panel).toHaveCount(0);
+        expect(a.writes.map((w) => w.path)).toEqual(["documents", "documents", "documents"]);
+        expect(a.writes.map((w) => w.body.operation_id)).toEqual(
+          Array(3).fill(a.writes[0]?.body.operation_id),
+        );
+        expect(a.docs.get("new")?.content_md).toBe("コピー先だけの加筆");
+        expect(a.docs.get("a")?.revision).toBe(2);
+      });
+    }
+    for (const lockReason of ["archived", "unknown"] as const) {
+      test(`F4-A locked（${lockReason}）では枠の保存は書かず、コピー先を保持する`, async ({
+        page,
+      }) => {
+        const a = await archivedCopy(page, true);
+        if (lockReason === "archived") a.project.status = "archived";
+        else await page.route("**/api/v1/projects?*", (r) => r.abort());
+        await online(page);
+        await expect(a.area).toHaveJSProperty("readOnly", true);
+        await a.close();
+        await closeAction(page, "save");
+        await expect(page.getByTestId("window-close-confirm-error")).toBeVisible();
+        await closeAction(page, "cancel");
+        await expect(a.area).toHaveValue("コピー先だけの加筆");
+        expect(a.writes).toHaveLength(0);
+      });
+    }
+    test("F4-A コピー先だけ破棄して戻ると、枠の三択は元の原稿を再度保護する", async ({ page }) => {
+      const a = await archivedCopy(page, true);
+      await a.panel.getByRole("button", { name: "キャンセル", exact: true }).click();
+      await closeAction(page, "discard");
+      await expect(a.area).toHaveValue("元の原稿");
+      await a.close();
+      await closeAction(page, "cancel");
+      await expect(a.area).toHaveValue("元の原稿");
+      expect(a.writes).toHaveLength(0);
+    });
+    for (const outcome of ["success", "refused", "unknown"] as const) {
+      test(`F4-B 通常POST中は外枠遷移を待機し、${outcome}でも選択を上書きしない`, async ({
+        page,
+      }) => {
+        const a = await mock(page, []);
+        await page.goto("/tasks");
+        await link(page, "未所属ノート").click();
+        await button(page, "新規ノートを作成").click();
+        await page.getByLabel("タイトル").fill("保留タイトル");
+        await body(page).fill("保留本文");
+        if (outcome !== "success") a.fault.code = outcome === "unknown" ? "unknown" : "denied";
+        const start = deferred(),
+          end = deferred();
+        await page.route("**/api/v1/documents", async (r) => {
+          start.resolve();
+          await end.promise;
+          await r.fallback();
+        });
+        try {
+          await button(page, "保存").click();
+          await start.promise;
+          await link(page, "タスク").click();
+          await expect(
+            page.getByText("送信中です。結果が返るまで画面の移動を待っています。"),
+          ).toBeVisible();
+          await expect(page.getByTestId("window-close-confirm-discard")).toHaveCount(0);
+          await expect(page).toHaveURL(/documents\/unaffiliated/);
+          await expect(body(page)).toHaveValue("保留本文");
+        } finally {
+          end.resolve();
+        }
+        if (outcome === "success") {
+          await expect(page).toHaveURL(/\/tasks$/);
+          expect(a.docs.get("new")?.content_md).toBe("保留本文");
+        } else {
+          await closeAction(page, "cancel");
+          await expect(page).toHaveURL(/documents\/unaffiliated/);
+          await expect(page.getByLabel("タイトル")).toHaveValue("保留タイトル");
+          await expect(body(page)).toHaveValue("保留本文");
+          if (outcome === "unknown") {
+            await button(page, "一覧で確認する").click();
+            await expect(page.getByText(/一覧ではまだ確認できません/)).toBeVisible();
+          }
+          expect(a.docs.has("new")).toBe(false);
+        }
+        expect(a.writes.map((w) => w.path)).toEqual(["documents"]);
+        if (outcome === "unknown") {
+          const originalId = a.writes[0]?.body.operation_id;
+          expect(typeof originalId).toBe("string");
+          await button(page, "保存").click();
+          await expect(page).toHaveURL(/\/documents\/new$/);
+          expect(a.writes.map((w) => w.body.operation_id)).toEqual([originalId, originalId]);
+        }
+      });
+    }
     for (const scope of ["project", "unaffiliated"] as const) {
       test(`F5 不明な作成の一覧照合は追加POSTなし：${scope}`, async ({ page }) => {
         const a = await mock(page, []);
