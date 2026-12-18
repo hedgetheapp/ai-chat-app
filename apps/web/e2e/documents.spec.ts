@@ -87,7 +87,7 @@ async function mock(page: Page, initial: Detail[], projectStatus = "active") {
     docs.set(item, d);
     return reply({ document: d });
   });
-  return { docs, writes, gets, fault };
+  return { docs, writes, gets, fault, project };
 }
 const button = (p: Page, n: string) => p.getByRole("button", { name: n, exact: true });
 const link = (p: Page, n: string) => p.getByRole("link", { name: n, exact: true });
@@ -96,6 +96,19 @@ const showArchived = (p: Page, w: number) =>
   w > 600
     ? p.getByRole("combobox", { name: "表示対象" }).selectOption("archived")
     : button(p, "アーカイブ済み").click();
+const showActive = (p: Page, w: number) =>
+  w > 600
+    ? p.getByRole("combobox", { name: "表示対象" }).selectOption("active")
+    : button(p, "有効な文書").click();
+const online = (p: Page) => p.evaluate(() => window.dispatchEvent(new Event("online")));
+const closeAction = (p: Page, a: string) => p.getByTestId(`window-close-confirm-${a}`).click();
+function deferred() {
+  let resolve = () => {};
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
 const body = (p: Page) => p.getByRole("textbox", { name: "本文" });
 for (const [label, width, height] of [
   ["PC", 1280, 900],
@@ -103,6 +116,291 @@ for (const [label, width, height] of [
 ] as const) {
   test.describe(label, () => {
     test.use({ viewport: { width, height } });
+
+    for (const outcome of ["slow", "failed"] as const) {
+      test(`F1 競合の再読確認後の入力を消さない：${outcome}`, async ({ page }) => {
+        const a = await mock(page, [make("a")]);
+        await goto(page, "a");
+        await button(page, "編集").click();
+        await body(page).fill("手元");
+        const server = make("a", { revision: 2, title: "外部変更", content_md: "別内容" });
+        a.docs.set("a", server);
+        await button(page, "保存").click();
+        await expect(page.getByRole("heading", { name: "外部変更" })).toBeVisible();
+        const start = deferred(),
+          end = deferred();
+        await page.route("**/api/v1/documents/a", async (r) => {
+          start.resolve();
+          await end.promise;
+          if (outcome === "slow") await r.fulfill({ json: { document: server } });
+          else await r.abort();
+        });
+        page.once("dialog", (d) => d.accept());
+        await button(page, "最新の内容で読み込み直す").click();
+        await start.promise;
+        await body(page).fill("確認の後に追記");
+        const response =
+          outcome === "slow"
+            ? page.waitForResponse((r) => r.url().endsWith("/documents/a"))
+            : page.waitForEvent("requestfailed", (r) => r.url().endsWith("/documents/a"));
+        end.resolve();
+        await response;
+        await expect(page.getByText("読み込み中…")).toHaveCount(0);
+        await expect(body(page)).toHaveValue("確認の後に追記");
+        expect(a.writes).toHaveLength(1);
+      });
+    }
+    for (const scenario of ["archive", "error"] as const) {
+      test(`F2 コピー先の追記を保持・救出：${scenario}`, async ({ page }) => {
+        const original = make("a", { project_id: "p", doc_kind: "project_note" });
+        const a = await mock(page, [original]);
+        await goto(page, "a");
+        await button(page, "編集").click();
+        await body(page).fill("原稿");
+        a.docs.set("a", { ...original, revision: 2, doc_status: "archived" });
+        await online(page);
+        await button(page, "コピーして新規ノートとして保存").click();
+        const title = page.getByLabel("タイトル");
+        await title.fill("追記タイトル");
+        await body(page).fill("コピー先の追記");
+        if (scenario === "archive") a.project.status = "archived";
+        else await page.route("**/api/v1/projects?*", (r) => r.abort());
+        await online(page);
+        await expect(button(page, "保存")).toBeDisabled();
+        for (const [field, value] of [
+          [title, "追記タイトル"],
+          [body(page), "コピー先の追記"],
+        ] as const) {
+          await expect(field).toHaveValue(value);
+          await expect(field).toHaveJSProperty("readOnly", true);
+          expect(
+            await field.evaluate((n: HTMLInputElement | HTMLTextAreaElement) => {
+              n.focus();
+              n.select();
+              return n.value.slice(n.selectionStart ?? 0, n.selectionEnd ?? 0);
+            }),
+          ).toBe(value);
+        }
+        expect(a.writes).toHaveLength(0);
+      });
+    }
+
+    for (const projectState of ["archived", "error"] as const) {
+      test(`F2 所属が${projectState}になった元文書では追加入力せず選択できる`, async ({ page }) => {
+        const a = await mock(page, [make("a", { project_id: "p", doc_kind: "project_note" })]);
+        await goto(page, "a");
+        await button(page, "編集").click();
+        await body(page).fill("救出対象");
+        if (projectState === "archived") a.project.status = "archived";
+        else await page.route("**/api/v1/projects?*", (r) => r.abort());
+        await online(page);
+        await expect(body(page)).toHaveJSProperty("readOnly", true);
+        await expect(page.getByLabel("タイトル")).toHaveJSProperty("readOnly", true);
+        await expect(body(page)).toHaveValue("救出対象");
+        await expect(button(page, "保存")).toBeDisabled();
+        expect(a.writes).toHaveLength(0);
+      });
+    }
+    for (const outcome of ["network", "404", "stale"] as const)
+      test(`F3 PATCH確定版・後続GET ${outcome} でも次の基点を維持`, async ({ page }) => {
+        const a = await mock(page, [make("a")]);
+        await goto(page, "a");
+        await button(page, "編集").click();
+        await body(page).fill("確定した新本文");
+        await page.route("**/api/v1/documents/a", (r) =>
+          r.request().method() !== "GET"
+            ? r.fallback()
+            : outcome === "network"
+              ? r.abort()
+              : outcome === "404"
+                ? r.fulfill({ status: 404, json: { error: "document_not_found" } })
+                : r.fulfill({ json: { document: make("a") } }),
+        );
+        await button(page, "保存").click();
+        await expect(page.getByText(/最新の情報を取得できません/)).toBeVisible();
+        await expect(
+          page.locator(".doc-detail p").filter({ hasText: /^確定した新本文$/ }),
+        ).toBeVisible();
+        expect(a.writes).toHaveLength(1);
+        await button(page, "編集").click();
+        await expect(body(page)).toHaveValue("確定した新本文");
+        await body(page).fill("さらに編集");
+        await button(page, "保存").click();
+        await expect.poll(() => a.writes.map((w) => w.body.expected_revision)).toEqual([1, 2]);
+      });
+    for (const exit of ["戻る", "編集キャンセル"] as const) {
+      test(`F4 専用 ${exit} の三択・拒否後の保存は一度だけ移動`, async ({ page }) => {
+        const a = await mock(page, [make("a")]);
+        await goto(page, "a");
+        const ask = () =>
+          exit === "戻る" ? link(page, "一覧に戻る").click() : button(page, "キャンセル").click();
+        await button(page, "編集").click();
+        await body(page).fill("初稿");
+        await ask();
+        await closeAction(page, "cancel");
+        await expect(body(page)).toHaveValue("初稿");
+        await ask();
+        await closeAction(page, "discard");
+        await expect(body(page)).toHaveCount(0);
+        expect(a.writes).toHaveLength(0);
+        if (exit === "戻る") await link(page, "文書-a").click();
+        await button(page, "編集").click();
+        await body(page).fill("再編集");
+        await ask();
+        a.fault.code = "denied";
+        await closeAction(page, "save");
+        await expect(page.getByTestId("window-close-confirm-error")).toBeVisible();
+        await expect(body(page)).toHaveValue("再編集");
+        await closeAction(page, "save");
+        await expect(page.getByTestId("window-close-confirm-dialog")).toHaveCount(0);
+        if (exit === "戻る") await expect(page).toHaveURL(/documents\/unaffiliated/);
+        else await expect(button(page, "編集")).toBeVisible();
+        expect(a.writes).toHaveLength(2);
+        expect(a.docs.get("a")?.revision).toBe(2);
+      });
+    }
+    for (const exit of ["キャンセル", "遷移"] as const) {
+      test(`F4 新規 ${exit} の三択`, async ({ page }) => {
+        const a = await mock(page, []);
+        await page.goto("/tasks");
+        await link(page, "未所属ノート").click();
+        const begin = async () => {
+          await button(page, "新規ノートを作成").click();
+          await page.getByLabel("タイトル").fill("新規草稿");
+        };
+        const ask = () =>
+          exit === "遷移"
+            ? page.evaluate(() => history.back())
+            : button(page, "キャンセル").click();
+        await begin();
+        await ask();
+        await closeAction(page, "cancel");
+        await expect(page.getByLabel("タイトル")).toHaveValue("新規草稿");
+        await ask();
+        await closeAction(page, "discard");
+        expect(a.writes).toHaveLength(0);
+        if (exit === "遷移") await link(page, "未所属ノート").click();
+        await begin();
+        await ask();
+        a.fault.code = "denied";
+        await closeAction(page, "save");
+        await expect(page.getByTestId("window-close-confirm-error")).toBeVisible();
+        await closeAction(page, "save");
+        await expect(page.getByTestId("window-close-confirm-dialog")).toHaveCount(0);
+        await expect(page).toHaveURL(exit === "遷移" ? /\/tasks$/ : /documents\/unaffiliated/);
+        expect(a.writes).toHaveLength(2);
+        expect(a.writes[0]?.body.operation_id).toBe(a.writes[1]?.body.operation_id);
+      });
+    }
+    for (const scope of ["project", "unaffiliated"] as const) {
+      test(`F5 不明な作成の一覧照合は追加POSTなし：${scope}`, async ({ page }) => {
+        const a = await mock(page, []);
+        const project = scope === "project" ? "p" : null;
+        await page.goto(project ? "/projects/p?tab=documents" : "/documents/unaffiliated");
+        await button(page, "新規ノートを作成").click();
+        await page.getByLabel("タイトル").fill("新規");
+        await body(page).fill("下書き");
+        a.fault.code = "unknown";
+        await button(page, "保存").click();
+        const check = button(page, "一覧で確認する");
+        a.docs.set(
+          "wrong",
+          make("wrong", {
+            project_id: project,
+            doc_kind: project ? "project_note" : "standalone",
+            title: "新規",
+            content_md: "旧本文",
+          }),
+        );
+        await check.click();
+        await expect(page.getByText(/一覧ではまだ確認できません/)).toBeVisible();
+        expect(a.writes).toHaveLength(1);
+        await expect(body(page)).toHaveValue("下書き");
+        a.fault.code = "unknown";
+        await button(page, "保存").click();
+        await expect(check).toBeVisible();
+        expect(a.writes[1]?.body.operation_id).toBe(a.writes[0]?.body.operation_id);
+        await body(page).fill("追記");
+        a.fault.code = "unknown";
+        await button(page, "保存").click();
+        await expect(check).toBeVisible();
+        expect(a.writes[2]?.body.operation_id).not.toBe(a.writes[0]?.body.operation_id);
+        a.docs.set(
+          "found",
+          make("found", {
+            project_id: project,
+            doc_kind: project ? "project_note" : "standalone",
+            title: "新規",
+            content_md: "追記",
+          }),
+        );
+        await check.click();
+        await link(page, "作成済みの文書を開く").click();
+        await expect(page).toHaveURL(/documents\/found$/);
+        expect(a.writes).toHaveLength(3);
+      });
+    }
+    for (const scope of ["project", "unaffiliated"] as const) {
+      test(`F6/F7 条件ごとの空・作成・最後の正常値：${scope}`, async ({ page }) => {
+        const project = scope === "project" ? "p" : null;
+        const a = await mock(page, [
+          make("current", { project_id: project }),
+          make("archive", { project_id: project, doc_status: "archived" }),
+        ]);
+        await page.goto(project ? "/projects/p?tab=documents" : "/documents/unaffiliated");
+        await expect(link(page, "文書-current")).toBeVisible();
+        await expect(button(page, "新規ノートを作成")).toBeVisible();
+        const start = deferred(),
+          end = deferred();
+        let fail = true;
+        const endpoint = project ? "projects/p/documents" : "documents/unaffiliated";
+        await page.route(`**/api/v1/${endpoint}?include_archived=true`, async (r) => {
+          start.resolve();
+          await end.promise;
+          if (fail) await r.abort();
+          else await r.fallback();
+        });
+        await showArchived(page, width);
+        await start.promise;
+        await expect(page.getByText("アーカイブ済みのドキュメントはありません")).toHaveCount(0);
+        await expect(button(page, "新規ノートを作成")).toHaveCount(0);
+        end.resolve();
+        await expect(page.getByText(/取得できませんでした/)).toBeVisible();
+        await expect(page.getByText("アーカイブ済みのドキュメントはありません")).toHaveCount(0);
+        fail = false;
+        await button(page, "再取得").click();
+        await expect(link(page, "文書-archive")).toBeVisible();
+        fail = true;
+        await online(page);
+        await expect(page.getByText(/最終取得/)).toBeVisible();
+        await expect(link(page, "文書-archive")).toBeVisible();
+        await showActive(page, width);
+        await expect(button(page, "新規ノートを作成")).toBeVisible();
+        expect(a.writes).toHaveLength(0);
+      });
+    }
+    test("F8 ブロック外の定義を詳細と同じ安全なリンクとして描画", async ({ page }) => {
+      const md = "[設計書][d]\n\n[d]: https://example.com/design\n\n**カーソル**";
+      await mock(page, [make("a", { content_md: md })]);
+      await goto(page, "a");
+      const attrs = (l: ReturnType<Page["locator"]>) =>
+        l.evaluate((n) => [
+          n.textContent,
+          n.getAttribute("href"),
+          n.getAttribute("target"),
+          n.getAttribute("rel"),
+        ]);
+      const expected = await attrs(link(page, "設計書"));
+      await button(page, "編集").click();
+      await body(page).focus();
+      await body(page).press("Control+End");
+      const preview = page.locator(".doc-render a");
+      await expect(preview).toHaveCount(1);
+      expect(await attrs(preview)).toEqual(expected);
+      await expect(page.locator(".doc-raw span:last-child")).not.toHaveClass("doc-mirror");
+      await expect(body(page)).toHaveValue(md);
+    });
+
     test("一覧 → 詳細 → 編集 → 保存、戻ると選択条件・フォーカスを復元", async ({ page }) => {
       const a = await mock(page, [make("a"), make("b", { doc_status: "canonical" })]);
       await goto(page, "unaffiliated");
@@ -111,7 +409,8 @@ for (const [label, width, height] of [
       await button(page, "編集").click();
       await body(page).fill("確定");
       await button(page, "保存").click();
-      await expect(page.getByText("確定", { exact: true })).toBeVisible();
+      await expect(body(page)).toHaveCount(0);
+      await expect(page.locator(".doc-detail p").filter({ hasText: /^確定$/ })).toBeVisible();
       expect(a.writes[0]).toEqual({
         path: "documents/a",
         body: { expected_revision: 1, content_md: "確定" },
@@ -195,6 +494,10 @@ for (const [label, width, height] of [
       await page.goto("/projects/p?tab=documents");
       await expect(link(page, "文書-a")).toBeVisible();
       await expect(button(page, "新規ノートを作成")).toHaveCount(0);
+      await showArchived(page, width);
+      await expect(page.getByText("アーカイブ済みのドキュメントはありません")).toBeVisible();
+      await expect(button(page, "新規ノートを作成")).toHaveCount(0);
+      await showActive(page, width);
       await link(page, "文書-a").click();
       await expect(page.getByText("自動参照：ON")).toBeVisible();
       for (const n of ["正本にする", "編集", "アーカイブする"])
@@ -210,7 +513,8 @@ for (const [label, width, height] of [
       const pin = page.getByRole("switch");
       await expect(pin).toBeEnabled();
       a.fault.code = "revision_conflict";
-      await pin.check();
+      // A rejected toggle can already be back to OFF before check() inspects it.
+      await pin.click();
       await expect(page.getByText(/変更できませんでした：revision_conflict/)).toBeVisible();
       await expect(pin).not.toBeChecked();
       expect(a.writes).toEqual([
@@ -291,6 +595,10 @@ for (const [label, width, height] of [
       await button(page, "編集").click();
       await body(page).fill("確定");
       await close();
+      a.fault.code = "denied";
+      await closeAction(page, "save");
+      await expect(page.getByTestId("window-close-confirm-error")).toBeVisible();
+      await expect(body(page)).toHaveValue("確定");
       await page.getByTestId("window-close-confirm-save").click();
       await expect(page.getByTestId("window-content-note:a")).toHaveCount(0);
       expect(a.docs.get("a")?.content_md).toBe("確定");
@@ -362,6 +670,8 @@ for (const [label, width, height] of [
       await expect(page.getByText("このプロジェクトのドキュメントはまだありません")).toBeVisible();
       await showArchived(page, width);
       await expect(page.getByText("アーカイブ済みのドキュメントはありません")).toBeVisible();
+      await expect(button(page, "新規ノートを作成")).toHaveCount(0);
+      await showActive(page, width);
       await button(page, "新規ノートを作成").click();
       await page.getByLabel("主要資料").check();
       await page.getByLabel("タイトル").fill("主要");
@@ -422,8 +732,8 @@ for (const [label, width, height] of [
       await expect(body(page)).toHaveValue("未確定");
       await expect(button(page, "保存")).toBeDisabled();
       expect(a.writes).toHaveLength(1);
-      page.once("dialog", (d) => d.dismiss());
       await link(page, "一覧に戻る").click();
+      await page.getByTestId("window-close-confirm-cancel").click();
       await expect(body(page)).toHaveValue("未確定");
       await page.context().setOffline(true);
       await expect(page.getByText(/オフライン。/)).toBeVisible();
@@ -456,6 +766,29 @@ for (const [label, width, height] of [
           .getByRole("heading", { name: "文書-before" }),
       ).toBeVisible();
       expect(a.writes).toHaveLength(0);
+    });
+    test("F4 別ペインへの置換は保存失敗なら留まり、成功で一度だけ置換", async ({ page }) => {
+      const a = await mock(page, [
+        make("a", {
+          doc_status: "canonical",
+          base_document_id: "before",
+          base_document: { id: "before", doc_status: "archived", revision: 2 },
+        }),
+        make("before", { doc_status: "archived" }),
+      ]);
+      await goto(page, "unaffiliated");
+      await button(page, "ペインで開く").click();
+      await button(page, "編集").click();
+      await body(page).fill("確定原稿");
+      await link(page, "改訂前の旧版（アーカイブ）を開く").click();
+      a.fault.code = "denied";
+      await closeAction(page, "save");
+      await expect(page.getByTestId("window-close-confirm-error")).toBeVisible();
+      await expect(body(page)).toHaveValue("確定原稿");
+      await closeAction(page, "save");
+      await expect(page.getByTestId("window-content-note:before")).toBeVisible();
+      expect(a.writes).toHaveLength(2);
+      expect(a.docs.get("a")?.revision).toBe(2);
     });
     test("折返しの原文と描画位置・OS履歴イベント・変換中のraw表示", async ({ page }) => {
       const base = `${"入力".repeat(105)}\n\n**装飾** 内容`;

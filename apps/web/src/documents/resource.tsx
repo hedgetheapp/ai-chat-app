@@ -1,24 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FullDateTime } from "../components/time";
 export function useResource<T>(load: (s: AbortSignal) => Promise<T>) {
-  const [view, set] = useState<{ value: T | null; time: string; error: unknown; loading: boolean }>(
-    { value: null, time: "", error: null, loading: true },
+  type View = {
+    owner: typeof load;
+    value: T | null;
+    time: string;
+    error: unknown;
+    loading: boolean;
+  };
+  const empty = useCallback(
+    (): View => ({ owner: load, value: null, time: "", error: null, loading: true }),
+    [load],
   );
+  const [view, set] = useState<View>(empty);
   const current = useRef<AbortController | null>(null);
   const refresh = useCallback(async () => {
     current.current?.abort();
     const c = new AbortController();
     current.current = c;
-    set((v) => ({ ...v, loading: true }));
+    set((v) => ({ ...(v.owner === load ? v : empty()), loading: true }));
     try {
       const value = await load(c.signal);
       if (c.signal.aborted) return;
-      set({ value, time: new Date().toISOString(), error: null, loading: false });
+      set({ owner: load, value, time: new Date().toISOString(), error: null, loading: false });
       return value;
     } catch (error) {
-      if (!c.signal.aborted) set((v) => ({ ...v, error, loading: false }));
+      if (!c.signal.aborted)
+        set((v) => ({ ...(v.owner === load ? v : empty()), error, loading: false }));
     }
-  }, [load]);
+  }, [load, empty]);
+  const adopt = (value: T) => {
+    current.current?.abort();
+    set({ owner: load, value, time: new Date().toISOString(), error: null, loading: false });
+  };
   useEffect(() => {
     void refresh();
     const ready = () => {
@@ -32,7 +46,7 @@ export function useResource<T>(load: (s: AbortSignal) => Promise<T>) {
       window.removeEventListener("online", ready);
     };
   }, [refresh]);
-  return { ...view, refresh };
+  return { ...(view.owner === load ? view : empty()), refresh, adopt };
 }
 export function Feedback({
   error,

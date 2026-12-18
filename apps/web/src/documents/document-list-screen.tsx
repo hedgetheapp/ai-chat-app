@@ -102,7 +102,7 @@ export function DocumentList({
           <Link to="/">メイン会話へ戻る</Link>
         )}
       </nav>
-      {!archivedProject && (
+      {!archivedProject && !filters.archived && (
         <button type="button" onClick={() => C(true)}>
           新規ノートを作成
         </button>

@@ -1,4 +1,6 @@
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { renderMarkdownToReact } from "../lib/markdown/pipeline";
 import {
   authorText,
   changes,
@@ -109,6 +111,30 @@ describe("編集ソース", () => {
     for (const b of a) expect(s.slice(b.start, b.end)).toBe(b.text);
     expect(a.filter((b) => !b.blank)).toHaveLength(5);
   });
+  it("P5 の参照定義はコード例を拾わず位置と入力原文を保つ", () => {
+    const md =
+      "[仕様][example]\n\n```md\n[example]: https://wrong.invalid\n```\n\n> [example]: https://right.invalid/path\n\n原稿";
+    const parts = blocks(md);
+    expect(parts.map((b) => b.text).join("")).toEqual(md);
+    expect(parts[0]?.preview).toContain("https://right.invalid/path");
+    expect(parts[0]?.preview).not.toContain("https://wrong.invalid");
+  });
+  it.each([String.raw`a\]b`, "a&amp;b", "MiXeD Key"])(
+    "P5: ラベル %s は全文と同一のリンク・属性・最初の定義",
+    (label) => {
+      const md = `[設計][${label}]\n\n> [${label}]: <https://example.com/?a&amp;b> "title &amp; quote"\n\n[${label}]: /wrong\n\n**別の段落**`;
+      const anchor = (source: string) => {
+        const container = document.createElement("div");
+        container.innerHTML = renderToStaticMarkup(
+          renderMarkdownToReact(source, { baseUrl: "https://local.invalid" }),
+        );
+        return container.querySelector("a")?.outerHTML;
+      };
+      const detailLink = anchor(md);
+      expect(detailLink).toContain("https://example.com/");
+      expect(anchor(blocks(md)[0]?.preview ?? "")).toEqual(detailLink);
+    },
+  );
   it("選択が跨ぐ全ブロックを原文にする", () => {
     const a = blocks(s).filter((b) => !b.blank);
     expect(

@@ -1,4 +1,4 @@
-import { Link, useBlocker, useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Markdown } from "../components/markdown";
 import { FullDateTime } from "../components/time";
@@ -7,7 +7,7 @@ import { useRegisterUnsavedChanges, useUnsavedChanges } from "../frame/unsaved-c
 import { Refusal } from "../tasks/api";
 import { useWindows, type WindowContentProps } from "../windows";
 import { Actions, Dialog } from "./document-actions";
-import { CreateForm } from "./document-create-form";
+import { CreateForm, useDocumentLeave } from "./document-create-form";
 import { Editor, type Position } from "./document-editor";
 import {
   authorText,
@@ -93,7 +93,22 @@ function Back({ project, content }: { project?: string | null; content?: WindowC
   );
 }
 export function DocumentDetail({ id, content }: { id: string; content?: WindowContentProps }) {
-  const load = useCallback((s: AbortSignal) => detail(id, s), [id]),
+  const confirmed = useRef<Detail | null>(null);
+  const unverifiedPatch = useRef(false);
+  const load = useCallback(
+      async (s: AbortSignal) => {
+        const next = await detail(id, s);
+        const prior = confirmed.current;
+        if (prior?.id === id && next.revision < prior.revision)
+          throw new Error("確認済みの版より古い応答です");
+        if (!s.aborted) {
+          confirmed.current = next;
+          unverifiedPatch.current = false;
+        }
+        return next;
+      },
+      [id],
+    ),
     data = useResource(load),
     doc = data.value,
     projects = useProjects(),
@@ -137,14 +152,11 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
     if (handoffs.get(id) === session) handoffs.delete(id);
   }, [loaded, id, session]);
   useRegisterUnsavedChanges(content?.dirtyId ?? `s18:${id}`, dirty);
-  useBlocker({
-    disabled: !!content,
-    shouldBlockFn: () =>
-      dirty &&
-      !transfer.current &&
-      !window.confirm("未保存の変更があります。破棄して移動しますか？"),
-    enableBeforeUnload: () => dirty && !transfer.current,
-  });
+  const leave = useDocumentLeave(
+    () => dirty && !transfer.current && !copyNew,
+    () => save(),
+    !content && !copyNew,
+  );
   const register = content?.registerSaveHandler;
   useEffect(() => register?.(() => saveRef.current()), [register]);
   async function save(snapshot?: Detail) {
@@ -163,8 +175,19 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
     M("");
     peek(null);
     try {
-      await write(docPath(id), "PATCH", { expected_revision: base.revision, ...payload }, id);
+      const saved = await write(
+        docPath(id),
+        "PATCH",
+        { expected_revision: base.revision, ...payload },
+        id,
+      );
       if (!live.current) return false;
+      const latestKnown = confirmed.current ?? base;
+      const next =
+        latestKnown.revision > saved.revision ? latestKnown : { ...latestKnown, ...saved };
+      confirmed.current = next;
+      unverifiedPatch.current = true;
+      data.adopt(next);
       change(null);
       M("保存しました");
       await data.refresh();
@@ -196,7 +219,8 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
       doc?.revision !== draft.base.revision ||
       draft.state === "unknown");
   const archived = draft && (doc?.doc_status === "archived" || draft.state === "archived");
-  const missing = data.error instanceof Refusal && data.error.status === 404;
+  const missing =
+    !unverifiedPatch.current && data.error instanceof Refusal && data.error.status === 404;
   if (missing && !draft)
     return (
       <section className="doc">
@@ -205,16 +229,20 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
       </section>
     );
   if (!doc) return <Feedback {...data} retry={() => void data.refresh()} />;
-  if (copyNew && draft && (!doc.project_id || (project?.status === "active" && !projects.error)))
+  if (copyNew && draft)
     return (
       <CreateForm
         project={doc.project_id}
+        locked={!!doc.project_id && (project?.status !== "active" || !!projects.error)}
         name={project?.name ?? "未所属"}
         seed={draft}
         transferred={() => {
           transfer.current = true;
         }}
-        cancel={() => C(false)}
+        cancel={() => {
+          transfer.current = false;
+          C(false);
+        }}
       />
     );
   function switchForm(button: HTMLElement) {
@@ -250,6 +278,7 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
         session.scroll = e.currentTarget.scrollTop;
       }}
     >
+      {leave.dialog}
       <nav>
         <Back project={doc.project_id} content={content} />{" "}
         <button type="button" disabled={busy} onClick={(e) => switchForm(e.currentTarget)}>
@@ -351,8 +380,9 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
                 onClick={async () => {
                   if (!window.confirm("編集中の内容を破棄して最新の内容で読み込み直しますか？"))
                     return;
+                  const atConfirmation = session.draft;
                   const d = await data.refresh();
-                  if (d && live.current)
+                  if (d && live.current && session.draft === atConfirmation)
                     change({ base: d, title: d.title, body: d.content_md, state: "normal" });
                 }}
               >
@@ -378,17 +408,18 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
           <button
             type="button"
             disabled={busy}
-            onClick={() => {
-              if (!dirty || window.confirm("未保存の変更があります。破棄して移動しますか？")) {
+            onClick={() =>
+              leave.ask(() => {
                 change(null);
                 M("");
-              }
-            }}
+              })
+            }
           >
             キャンセル
           </button>
           <Editor
             disabled={busy}
+            readOnly={!!readOnly || !!archived}
             title={draft.title}
             body={draft.body}
             position={session.pos}

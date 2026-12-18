@@ -17,12 +17,14 @@ export function Editor({
   update,
   position,
   disabled = false,
+  readOnly = false,
 }: {
   title: string;
   body: string;
   update: (title: string, body: string) => void;
   position: Position;
   disabled?: boolean;
+  readOnly?: boolean;
 }) {
   const el = useRef<HTMLTextAreaElement>(null),
     layer = useRef<HTMLDivElement>(null),
@@ -103,7 +105,15 @@ export function Editor({
       from = forward ? redo : undo,
       to = forward ? undo : redo,
       last = from.current.at(-1);
-    if (composing || !n || !last || n.value !== (forward ? last.before : last.after)) return false;
+    if (
+      disabled ||
+      readOnly ||
+      composing ||
+      !n ||
+      !last ||
+      n.value !== (forward ? last.before : last.after)
+    )
+      return false;
     from.current.pop();
     to.current.push(last);
     n.setRangeText(forward ? last.after : last.before, 0, n.value.length, "end");
@@ -133,13 +143,14 @@ export function Editor({
     <fieldset disabled={disabled}>
       <label>
         タイトル
-        <input value={title} onChange={(e) => update(e.target.value, body)} />
+        <input readOnly={readOnly} value={title} onChange={(e) => update(e.target.value, body)} />
       </label>
       <div className="doc-tools" role="toolbar" aria-label="Markdown 記法">
         {marks.map(([name, l, r]) => (
           <button
             key={name}
             type="button"
+            disabled={readOnly}
             aria-label={name}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
@@ -188,7 +199,7 @@ export function Editor({
                 !selected(b, sel[0] ?? 0, sel[1] ?? 0) &&
                 rects[b.start] && (
                   <div className="doc-render" key={b.start} style={rects[b.start]}>
-                    <Markdown content={b.text} />
+                    <Markdown content={b.preview ?? b.text} />
                   </div>
                 ),
             )}
@@ -196,6 +207,7 @@ export function Editor({
         </div>
         <textarea
           aria-label="本文"
+          readOnly={readOnly}
           ref={el}
           spellCheck={false}
           value={body}

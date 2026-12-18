@@ -1,17 +1,43 @@
 import { parser } from "./documents-api";
-export type Block = { start: number; end: number; text: string; blank: boolean };
+export type Block = { start: number; end: number; text: string; preview?: string; blank: boolean };
 export function blocks(value: string): Block[] {
   const out: Block[] = [];
   let prev = 0;
   const add = (a: number, b: number, blank: boolean) => {
     if (b > a) out.push({ start: a, end: b, text: value.slice(a, b), blank });
   };
-  for (const n of parser.parse(value).children) {
+  const tree = parser.parse(value);
+  // Resolve links with the same first definition as the whole document, including
+  // definitions inside lists or quotations. Do not treat examples in code as definitions.
+  type Node = {
+    type: string;
+    children?: Node[];
+    identifier?: string;
+    url?: string;
+    title?: string | null;
+  };
+  const definitions: string[] = [];
+  function collect(n: Node) {
+    if (n.type === "definition" && n.identifier && typeof n.url === "string") {
+      const escaped = (s: string) => s.replace(/[&\\<>"]/g, (ch) => `&#${ch.charCodeAt(0)};`);
+      const title = n.title ? ` "${escaped(n.title)}"` : "";
+      definitions.push(`[${n.identifier}]: <${escaped(n.url)}>${title}`);
+    } else n.children?.forEach(collect);
+  }
+  collect(tree);
+  const usesReference = (node: Node): boolean =>
+    node.type === "linkReference" ||
+    node.type === "imageReference" ||
+    !!node.children?.some(usesReference);
+  const prefix = definitions.length ? `${definitions.join("\n")}\n\n` : "";
+  for (const n of tree.children) {
     const a = n.position?.start.offset,
       b = n.position?.end.offset;
     if (a == null || b == null) continue;
     add(prev, a, true);
     add(a, b, false);
+    const part = out.at(-1);
+    if (part && prefix && usesReference(n)) part.preview = prefix + part.text;
     prev = b;
   }
   add(prev, value.length, true);
