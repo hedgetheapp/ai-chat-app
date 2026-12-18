@@ -365,7 +365,7 @@ for (const [label, width, height] of [
         await expect(page.getByText("アーカイブ済みのドキュメントはありません")).toHaveCount(0);
         await expect(button(page, "新規ノートを作成")).toHaveCount(0);
         end.resolve();
-        await expect(page.getByText(/取得できませんでした/)).toBeVisible();
+        await expect(page.locator(".doc-list").getByText("取得できませんでした")).toBeVisible();
         await expect(page.getByText("アーカイブ済みのドキュメントはありません")).toHaveCount(0);
         fail = false;
         await button(page, "再取得").click();
