@@ -10,6 +10,7 @@ import {
   UnaffiliatedNotesPlaceholderScreen,
 } from "./conversation";
 import { DetailRoute } from "./documents/document-detail-screen";
+import { RevisionReviewRoute } from "./documents/revision-review-screen";
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
@@ -22,6 +23,7 @@ import {
   SetupScreen,
 } from "./settings";
 import { TaskListScreen } from "./tasks";
+import { isDay } from "./tasks/types";
 import { WindowsProvider } from "./windows";
 
 export interface AppRouterOptions {
@@ -71,9 +73,10 @@ function buildRouteTree(options?: AppRouterOptions) {
     path: "/projects/$projectId",
     validateSearch: (
       s: Record<string, unknown>,
-    ): { message?: string; tab?: "documents"; pinned?: number } => ({
+    ): { message?: string; tab?: "documents" | "board"; pinned?: number } => ({
       ...validateMessageSearch(s),
       ...(s.tab === "documents" && { tab: "documents" as const }),
+      ...(s.tab === "board" && { tab: "board" as const }),
       ...(String(s.pinned) === "1" && { pinned: 1 }),
     }),
     component: ProjectWorkspaceScreen,
@@ -92,9 +95,20 @@ function buildRouteTree(options?: AppRouterOptions) {
     validateSearch: validateNotesOrigin,
     component: DetailRoute,
   });
+  const revisionRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/documents/$documentId/revision-review",
+    component: RevisionReviewRoute,
+  });
   const tasksRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/tasks",
+    validateSearch: (s: Record<string, unknown>): { focusTask?: string; taskDay?: string } =>
+      typeof s.focusTask === "string" &&
+      s.focusTask &&
+      (s.taskDay === "undated" || isDay(s.taskDay))
+        ? { focusTask: s.focusTask, taskDay: s.taskDay }
+        : {},
     component: TaskListScreen,
   });
 
@@ -157,6 +171,7 @@ function buildRouteTree(options?: AppRouterOptions) {
     projectRoute,
     unaffiliatedNotesRoute,
     documentRoute,
+    revisionRoute,
     tasksRoute,
     settingsRoute,
     settingsSetupRoute,

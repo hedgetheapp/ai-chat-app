@@ -10,8 +10,8 @@ import {
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { getJobStatusPresentation } from "../conversation/labels";
-import { useWindows } from "../windows";
-import { DemoNoteContent } from "../windows/demo-content";
+import { useOpenNote } from "../documents/document-detail-screen";
+import { LinkDialog } from "../documents/link-dialog";
 import { elapsed, isMoving, type Operations, standalone } from "./store";
 import type { Baton, Card, Detail, Job, Timing } from "./types";
 
@@ -312,15 +312,21 @@ export function Records({
   tasks: Card["linked_tasks"];
   notes: Card["related_notes"];
 }) {
-  const { open } = useWindows();
+  const openNote = useOpenNote();
+  const [related, setRelated] = useState<Card["linked_tasks"][number] | null>(null);
   return (
     <>
       {!!tasks.length && (
         <Section title="関連タスク">
           {tasks.map((task) => (
-            <Link key={task.id} to="/tasks" className="block underline">
-              {task.title}
-            </Link>
+            <div key={task.id}>
+              <Link to="/tasks" className="underline">
+                {task.title}
+              </Link>{" "}
+              <button type="button" onClick={() => setRelated(task)}>
+                関連ノート
+              </button>
+            </div>
           ))}
         </Section>
       )}
@@ -331,19 +337,15 @@ export function Records({
               key={note.id}
               type="button"
               className="block text-left underline"
-              onClick={(event) =>
-                open({
-                  target: { kind: "note", id: note.id },
-                  title: note.title,
-                  triggerElement: event.currentTarget,
-                  renderContent: (props) => <DemoNoteContent contentProps={props} />,
-                })
-              }
+              onClick={(event) => openNote(note.id, event.currentTarget)}
             >
               {note.title}
             </button>
           ))}
         </Section>
+      )}
+      {related && (
+        <LinkDialog taskId={related.id} title={related.title} onClose={() => setRelated(null)} />
       )}
     </>
   );

@@ -313,6 +313,27 @@ export function registerTaskRoutes(
   app: Hono<AppEnv>,
   { now = Date.now }: TaskRouteOptions = {},
 ): void {
+  // Read-only task candidates for document links. The authenticated app owns one task space.
+  app.get(`${BASE_PATH}/candidates`, async (c) => {
+    const result = await c.env.APP_DB.prepare(
+      `SELECT id, title, owner_type, owner_member_id, project_id, status, scheduled_date, revision
+       FROM tasks ORDER BY created_at DESC, id ASC`,
+    ).all<
+      Pick<
+        TaskRow,
+        | "id"
+        | "title"
+        | "owner_type"
+        | "owner_member_id"
+        | "project_id"
+        | "status"
+        | "scheduled_date"
+        | "revision"
+      >
+    >();
+    return c.json({ tasks: result.results ?? [] });
+  });
+
   // 1. GET /api/v1/tasks/dates/:date
   app.get(`${BASE_PATH}/dates/:date`, async (c) => {
     const date = parseScheduledDate(c.req.param("date"), "date");

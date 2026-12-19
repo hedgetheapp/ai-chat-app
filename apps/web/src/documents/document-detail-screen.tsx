@@ -19,7 +19,9 @@ import {
   statusNames,
   write,
 } from "./documents-api";
+import { RelatedTasks } from "./related-tasks";
 import { Feedback, useResource } from "./resource";
+import { approvalNotices } from "./revision-state";
 import "./style.css";
 
 type Draft = {
@@ -130,6 +132,12 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
     [busy, B] = useState(false),
     [message, M] = useState(""),
     [copyNew, C] = useState(false);
+  const [notice] = useState(() => (content ? undefined : approvalNotices.get(id)));
+  const [openRelated, setOpenRelated] = useState(false);
+  const consumeRelated = useCallback(() => setOpenRelated(false), []);
+  useEffect(() => {
+    if (notice) approvalNotices.delete(id);
+  }, [id, notice]);
   const lock = useRef(false),
     transfer = useRef(false),
     live = useRef(true),
@@ -282,6 +290,34 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
       }}
     >
       {leave.dialog}
+      {notice && (
+        <aside aria-label="承認完了">
+          <p>
+            承認しました。この文書が新しい正本です。タスクへのリンク {notice.tasks}{" "}
+            件は旧版に残ります。{notice.pinOmitted && "この正本の自動参照は OFF です。"}
+          </p>
+          <Link to="/documents/$documentId" params={{ documentId: notice.previous }}>
+            アーカイブされた旧版を確認する
+          </Link>{" "}
+          {notice.pinOmitted && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = root.current?.querySelector<HTMLElement>('[role="switch"]');
+                target?.scrollIntoView({ block: "center" });
+                target?.focus({ preventScroll: true });
+              }}
+            >
+              自動参照を再指定する
+            </button>
+          )}{" "}
+          {notice.tasks > 0 && (
+            <button type="button" onClick={() => setOpenRelated(true)}>
+              旧版のリンクを確認し、既存タスクを紐づける
+            </button>
+          )}
+        </aside>
+      )}
       <nav>
         <Back project={doc.project_id} content={content} />{" "}
         <button type="button" disabled={busy} onClick={(e) => switchForm(e.currentTarget)}>
@@ -450,6 +486,7 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
         </Dialog>
       )}
       <p role="status">{message}</p>
+      <RelatedTasks doc={doc} openPicker={openRelated} consumePicker={consumeRelated} />
     </section>
   );
 }

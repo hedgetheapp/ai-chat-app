@@ -1,8 +1,9 @@
-import { extractDocumentSummary } from "@ai-chat-app/shared";
+import { extractDocumentSummary, generateUuidV7 } from "@ai-chat-app/shared";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { invalid, request } from "../tasks/api";
+import { isDay, type Status, statuses } from "../tasks/types";
 
 export const statusNames = {
   canonical: "正本",
@@ -144,4 +145,177 @@ export function changes(base: Doc, title: string, body: string) {
     ...(title !== base.title && { title }),
     ...(body !== base.content_md && { content_md: body }),
   };
+}
+
+type LinkMeta = {
+  link_type: "manual" | "ai_generated" | "inline_wikilink";
+  created_by_type: "user" | "ai_member";
+  linked_at: string;
+};
+export type LinkedNote = Pick<Doc, "id" | "title" | "project_id" | "doc_kind" | "doc_status"> &
+  LinkMeta;
+export type TaskCandidate = {
+  id: string;
+  title: string;
+  scheduled_date: string | null;
+  owner_type: "user" | "ai_member";
+  project_id: string | null;
+  owner_member_id: string | null;
+  status: Status;
+  revision: number;
+};
+export type LinkedTask = Omit<TaskCandidate, "status"> &
+  LinkMeta & {
+    task_status: Status;
+    linked_job_id: string | null;
+  };
+const nonempty = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0;
+const positive = (x: unknown): x is number =>
+  typeof x === "number" && Number.isSafeInteger(x) && x > 0;
+function taskCommon(x: unknown): x is Omit<TaskCandidate, "status"> {
+  return (
+    object(x) &&
+    nonempty(x.id) &&
+    typeof x.title === "string" &&
+    (x.owner_type === "user" || x.owner_type === "ai_member") &&
+    nullable(x.project_id) &&
+    nullable(x.owner_member_id) &&
+    (x.scheduled_date === null || isDay(x.scheduled_date)) &&
+    positive(x.revision)
+  );
+}
+function taskStatus(x: unknown): x is Status {
+  return typeof x === "string" && Object.hasOwn(statuses, x);
+}
+function linkMeta(x: Record<string, unknown>): boolean {
+  return (
+    (x.link_type === "manual" ||
+      x.link_type === "ai_generated" ||
+      x.link_type === "inline_wikilink") &&
+    (x.created_by_type === "user" || x.created_by_type === "ai_member") &&
+    nonempty(x.linked_at)
+  );
+}
+function array<T extends { id: string }>(x: unknown, isItem: (value: unknown) => value is T): T[] {
+  if (!Array.isArray(x) || !x.every(isItem) || new Set(x.map((y) => y.id)).size !== x.length)
+    return invalid();
+  return x;
+}
+const taskPath = (key: string) => `tasks/${id(key)}/document-links`;
+export async function noteLinks(key: string, signal?: AbortSignal) {
+  const x = await request(taskPath(key), signal);
+  if (x.task_id !== key) return invalid();
+  return array(
+    x.documents,
+    (y): y is LinkedNote =>
+      object(y) &&
+      nonempty(y.id) &&
+      typeof y.title === "string" &&
+      nullable(y.project_id) &&
+      typeof y.doc_kind === "string" &&
+      Object.hasOwn(kindNames, y.doc_kind) &&
+      typeof y.doc_status === "string" &&
+      Object.hasOwn(statusNames, y.doc_status) &&
+      linkMeta(y),
+  );
+}
+export async function relatedTasks(key: string, signal?: AbortSignal) {
+  const x = await request(`${docPath(key)}/task-links`, signal);
+  if (x.document_id !== key) return invalid();
+  return array(
+    x.tasks,
+    (y): y is LinkedTask =>
+      object(y) &&
+      taskStatus(y.task_status) &&
+      nullable(y.linked_job_id) &&
+      linkMeta(y) &&
+      taskCommon(y),
+  );
+}
+export async function taskCandidates(signal?: AbortSignal) {
+  const x = await request("tasks/candidates", signal);
+  return array(
+    x.tasks,
+    (y): y is TaskCandidate => object(y) && taskStatus(y.status) && taskCommon(y),
+  );
+}
+function linkResult(x: Record<string, unknown>, key: string) {
+  if (
+    !object(x.task) ||
+    !taskStatus(x.task.status) ||
+    !taskCommon(x.task) ||
+    x.task.id !== key ||
+    (x.task.scheduled_date === null
+      ? x.list_version !== null
+      : !Number.isSafeInteger(x.list_version))
+  )
+    return invalid();
+  return { task: x.task as TaskCandidate, listVersion: x.list_version as number | null };
+}
+export async function changeLink(taskId: string, docId: string, revision: number, remove: boolean) {
+  if (!positive(revision)) return invalid();
+  const x = await request(
+    taskPath(taskId) + (remove ? `/${id(docId)}` : ""),
+    undefined,
+    remove ? "DELETE" : "POST",
+    { expected_revision: revision, ...(!remove && { document_id: docId }) },
+  );
+  if (remove ? typeof x.removed !== "boolean" : !object(x.link)) return invalid();
+  return linkResult(x, taskId);
+}
+export type CreateLinkedRequest = Readonly<{
+  document_id: string;
+  title: string;
+  content_md: string;
+  expected_revision: number;
+}>;
+export function operationId() {
+  return generateUuidV7({
+    timestampMs: Date.now(),
+    randomBytes: crypto.getRandomValues(new Uint8Array(10)),
+  });
+}
+export function linkedRequest(title: string, body: string, revision: number): CreateLinkedRequest {
+  return {
+    document_id: operationId(),
+    title: title.trim(),
+    content_md: body,
+    expected_revision: revision,
+  };
+}
+export async function createLinkedNote(taskId: string, payload: CreateLinkedRequest) {
+  const x = await request(`${taskPath(taskId)}/create-and-link`, undefined, "POST", payload);
+  if (!row(x.document) || x.document.id !== payload.document_id || !object(x.link))
+    return invalid();
+  return { ...linkResult(x, taskId), document: x.document };
+}
+export type Comparison = { proposal: Doc; base: Doc };
+export async function comparison(key: string, signal?: AbortSignal): Promise<Comparison> {
+  const x = await request(`${docPath(key)}/revision-comparison`, signal);
+  if (
+    !row(x.proposal) ||
+    !row(x.base) ||
+    x.proposal.id !== key ||
+    x.proposal.base_document_id !== x.base.id
+  )
+    return invalid();
+  return { proposal: x.proposal, base: x.base };
+}
+export async function approve(pair: Comparison, inherit: boolean, operation: string) {
+  const x = await request(`${docPath(pair.proposal.id)}/approve-revision`, undefined, "POST", {
+    expected_proposal_revision: pair.proposal.revision,
+    expected_base_revision: pair.base.revision,
+    inherit_pinned_context: inherit,
+    approval_message_id: operation,
+  });
+  if (
+    !row(x.document) ||
+    x.document.id !== pair.proposal.id ||
+    x.document.doc_status !== "canonical" ||
+    !object(x.base_document) ||
+    x.base_document.id !== pair.base.id ||
+    x.base_document.doc_status !== "archived"
+  )
+    return invalid();
+  return x.document;
 }

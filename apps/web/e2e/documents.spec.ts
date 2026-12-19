@@ -27,11 +27,40 @@ const make = (id: string, x: Partial<Detail> = {}): Detail => ({
   ...x,
 });
 type Write = { path: string; body: Record<string, unknown> };
+const taskRow = (x: Record<string, unknown> = {}) => ({
+  id: "t",
+  title: "連携用タスク",
+  owner_type: "user",
+  owner_member_id: null,
+  status: "todo",
+  scheduled_date: null,
+  project_id: null,
+  linked_job_id: null,
+  linked_conversation_id: null,
+  revision: 1,
+  sort_order: 0,
+  description_md: "",
+  source_type: "user_manual",
+  estimated_sec: null,
+  started_at: null,
+  ended_at: null,
+  actual_sec: null,
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+  ...x,
+});
 async function mock(page: Page, initial: Detail[], projectStatus = "active") {
   const docs = new Map(initial.map((d) => [d.id, d]));
   const writes: Write[] = [];
   const gets: string[] = [];
   const fault = { code: "" };
+  let currentTask = taskRow();
+  const taskLinks = new Set<string>();
+  const linkMeta = {
+    link_type: "manual",
+    created_by_type: "user",
+    linked_at: "2026-01-01T00:00:00Z",
+  };
   const project = { id: "p", name: "編集部", status: projectStatus, sort_order: 0 };
   await page.route("**/api/v1/**", async (route) => {
     const req = route.request(),
@@ -51,6 +80,45 @@ async function mock(page: Page, initial: Detail[], projectStatus = "active") {
               (u.searchParams.get("include_archived") === "true" || d.doc_status !== "archived"),
           ),
         });
+      if (path === "tasks/candidates")
+        return reply({
+          tasks: [
+            currentTask,
+            taskRow({
+              id: "ai",
+              title: "完了AI",
+              owner_type: "ai_member",
+              owner_member_id: "m",
+              project_id: "p",
+              status: "done",
+            }),
+          ],
+        });
+      if (path === "tasks/undated") return reply({ has_any_tasks: true, tasks: [currentTask] });
+      if (path.startsWith("tasks/dates/"))
+        return reply({ date: path.split("/")[2], list_version: 0, tasks: [] });
+      if (path === "members") return reply({ members: [{ id: "m", name: "テストAI" }] });
+      if (path === "tasks/t/document-links")
+        return reply({
+          task_id: "t",
+          documents: [...taskLinks].flatMap((k) => {
+            const d = docs.get(k);
+            return d ? [{ ...d, ...linkMeta }] : [];
+          }),
+        });
+      if (path.endsWith("/task-links"))
+        return reply({
+          document_id: item,
+          tasks: taskLinks.has(item)
+            ? [{ ...currentTask, task_status: currentTask.status, ...linkMeta }]
+            : [],
+        });
+      if (path.endsWith("/revision-comparison")) {
+        const base = prev?.base_document_id ? docs.get(prev.base_document_id) : null;
+        return prev && base
+          ? reply({ proposal: prev, base })
+          : reply({ error: "not_a_revision_proposal" }, 400);
+      }
       if (path.startsWith("documents/"))
         return prev ? reply({ document: prev }) : reply({ error: "document_not_found" }, 404);
       if (path === "conversations") return reply({ conversations: [] });
@@ -58,11 +126,84 @@ async function mock(page: Page, initial: Detail[], projectStatus = "active") {
     }
     const b = req.postDataJSON();
     writes.push({ path, body: b });
-    if (fault.code) {
+    if (fault.code && fault.code !== "commit-and-lose") {
       const code = fault.code;
       fault.code = "";
       if (code === "unknown") return route.abort();
       return reply({ error: code, current_revision: prev?.revision }, 409);
+    }
+    if (path.endsWith("/approve-revision") && prev?.base_document_id) {
+      const base = docs.get(prev.base_document_id);
+      if (!base) return reply({ error: "base_not_canonical" }, 409);
+      if (
+        base.revision !== b.expected_base_revision ||
+        prev.revision !== b.expected_proposal_revision
+      )
+        return reply({ error: "revision_conflict" }, 409);
+      const archived = make(base.id, {
+        ...base,
+        revision: base.revision + 1,
+        doc_status: "archived",
+        is_pinned_context: 0,
+        latest_canonical_document_id: item,
+      });
+      const approved = make(item, {
+        ...prev,
+        revision: prev.revision + 1,
+        doc_status: "canonical",
+        is_pinned_context: b.inherit_pinned_context ? base.is_pinned_context : 0,
+      });
+      docs.set(base.id, archived);
+      docs.set(item, approved);
+      if (fault.code === "commit-and-lose") {
+        fault.code = "";
+        return route.abort();
+      }
+      return reply({ document: approved, base_document: archived });
+    }
+    if (path.startsWith("tasks/t/document-links")) {
+      const created = path.endsWith("/create-and-link");
+      const key = req.method() === "DELETE" ? path.split("/").at(-1) : b.document_id;
+      if (typeof key !== "string") return reply({ error: "validation_error" }, 400);
+      const existing = docs.get(key);
+      if (created && existing && !taskLinks.has(key))
+        return reply({ error: "document_link_missing" }, 409);
+      if (
+        created &&
+        existing &&
+        (existing.title !== b.title || existing.content_md !== b.content_md)
+      )
+        return reply({ error: "document_content_mismatch" }, 409);
+      if (!created && !existing) return reply({ error: "document_not_found" }, 404);
+      if (!created && (req.method() === "DELETE") !== taskLinks.has(key))
+        return reply({ task: currentTask, link: {}, removed: false, list_version: null });
+      if (!created && req.method() === "POST" && existing?.doc_status === "archived")
+        return reply({ error: "document_archived" }, 409);
+      if (
+        b.expected_revision !== currentTask.revision &&
+        !(created && existing && taskLinks.has(key))
+      )
+        return reply({ error: "revision_conflict" }, 409);
+      const doc = created
+        ? (existing ?? make(key, { title: String(b.title), content_md: String(b.content_md) }))
+        : existing;
+      if (created && existing && taskLinks.has(key))
+        return reply({ document: existing, task: currentTask, link: {}, list_version: null });
+      if (doc && created) docs.set(key, doc);
+      if (req.method() === "DELETE") taskLinks.delete(key);
+      else taskLinks.add(key);
+      currentTask = taskRow({ ...currentTask, revision: currentTask.revision + 1 });
+      if (fault.code === "commit-and-lose") {
+        fault.code = "";
+        return route.abort();
+      }
+      return reply({
+        document: doc,
+        task: currentTask,
+        link: {},
+        removed: true,
+        list_version: null,
+      });
     }
     if (path === "documents") {
       const d = make("new", { ...b });
@@ -87,7 +228,7 @@ async function mock(page: Page, initial: Detail[], projectStatus = "active") {
     docs.set(item, d);
     return reply({ document: d });
   });
-  return { docs, writes, gets, fault, project };
+  return { docs, writes, gets, fault, project, taskLinks };
 }
 const button = (p: Page, n: string) => p.getByRole("button", { name: n, exact: true });
 const link = (p: Page, n: string) => p.getByRole("link", { name: n, exact: true });
@@ -116,6 +257,470 @@ for (const [label, width, height] of [
 ] as const) {
   test.describe(label, () => {
     test.use({ viewport: { width, height } });
+
+    const proposal = (x: Partial<Detail> = {}) =>
+      make("proposal", {
+        title: "改訂案",
+        doc_status: "proposal",
+        base_document_id: "base",
+        base_document_revision: 3,
+        content_md: "**新しい原文**",
+        ...x,
+      });
+    const base = (x: Partial<Detail> = {}) =>
+      make("base", {
+        title: "元の正本",
+        doc_status: "canonical",
+        revision: 3,
+        content_md: "以前の本文",
+        ...x,
+      });
+    for (const side of ["task", "note"] as const) {
+      test("FIX1 M1 current status, cancel, accept / " + side, async ({ page }) => {
+        const a = await mock(page, [make("linked")]);
+        a.taskLinks.add("linked");
+        if (side === "task") {
+          await page.goto("/tasks?focusTask=t&taskDay=undated");
+          await page.getByRole("button", { name: /関連ノート/ }).click();
+        } else await goto(page, "linked");
+        const remove = button(page, "解除");
+        await expect(remove).toBeEnabled();
+        a.docs.set("linked", make("linked", { doc_status: "archived", revision: 2 }));
+        const confirmations: string[] = [];
+        page.on("dialog", async (d) => {
+          confirmations.push(d.message());
+          expect(a.writes).toHaveLength(0);
+          if (confirmations.length === 1) await d.dismiss();
+          else await d.accept();
+        });
+        await remove.click();
+        await expect(page.getByText("解除を取り消しました。")).toBeVisible();
+        expect(confirmations[0]).toContain("連携用タスク");
+        expect(confirmations[0]).toContain("文書-linked");
+        expect(confirmations[0]).toContain("再度紐づけることはできません");
+        expect(a.writes).toHaveLength(0);
+        await remove.click();
+        await expect(remove).toHaveCount(0);
+        expect(confirmations).toHaveLength(2);
+        expect(a.writes).toEqual([
+          { path: "tasks/t/document-links/linked", body: { expected_revision: 1 } },
+        ]);
+      });
+      test("FIX1 M1 unreadable preflight then active unlink / " + side, async ({ page }) => {
+        const a = await mock(page, [make("linked")]);
+        a.taskLinks.add("linked");
+        if (side === "task") {
+          await page.goto("/tasks?focusTask=t&taskDay=undated");
+          await page.getByRole("button", { name: /関連ノート/ }).click();
+        } else await goto(page, "linked");
+        const remove = button(page, "解除");
+        await expect(remove).toBeEnabled();
+        const url =
+          side === "task" ? "**/api/v1/tasks/t/document-links" : "**/api/v1/documents/linked";
+        await page.route(url, (r) => r.fulfill({ status: 503, json: { error: "unavailable" } }), {
+          times: 1,
+        });
+        await remove.click();
+        await expect(button(page, "再読み込み")).toBeVisible();
+        expect(a.writes).toHaveLength(0);
+        await button(page, "再読み込み").click();
+        await expect(remove).toBeEnabled();
+        let confirmations = 0;
+        page.on("dialog", async (d) => {
+          confirmations++;
+          await d.dismiss();
+        });
+        await remove.click();
+        await expect(remove).toHaveCount(0);
+        expect(confirmations).toBe(0);
+        expect(a.writes).toHaveLength(1);
+      });
+    }
+    test("FIX1 I2 creation time, pin, link count and zero-change consequences", async ({
+      page,
+    }) => {
+      const a = await mock(page, [
+        proposal({ created_at: "2025-02-03T00:00:00Z", title: "同じ", content_md: "同じ" }),
+        base({ title: "同じ", content_md: "同じ", is_pinned_context: 1 }),
+      ]);
+      a.taskLinks.add("base");
+      await page.goto("/documents/proposal/revision-review");
+      const header = page.getByRole("region", { name: "比較の情報" });
+      await expect(header).toContainText("起案");
+      await expect(header.locator('time[datetime^="2025-02-03T00:00:00"]')).toHaveCount(1);
+      await expect(header).toContainText("自動参照 ON");
+      await expect(header).toContainText(/リンク\s*1\s*件/);
+      await expect(page.getByLabel("統合差分")).toContainText(
+        /差分はありません。.*新しい正本.*元の正本.*アーカイブ/,
+      );
+      expect(a.writes).toHaveLength(0);
+    });
+    test("FIX1 I1 rejected then reread latest facts, including processed metadata", async ({
+      page,
+    }) => {
+      const a = await mock(page, [proposal(), base()]);
+      a.taskLinks.add("base");
+      await page.goto("/documents/proposal/revision-review");
+      await expect(button(page, "この改訂案を承認して正本にする")).toBeEnabled();
+      const header = page.getByRole("region", { name: "比較の情報" });
+      a.docs.set(
+        "base",
+        base({ revision: 8, doc_status: "archived", latest_canonical_document_id: "successor" }),
+      );
+      a.docs.set("proposal", proposal({ revision: 2, doc_status: "archived" }));
+      a.fault.code = "base_not_canonical";
+      await button(page, "この改訂案を承認して正本にする").click();
+      const area = page.getByLabel("承認の競合");
+      await expect(area).toContainText("未確認");
+      await page.route(
+        "**/revision-comparison",
+        (r) => r.fulfill({ status: 503, json: { error: "unavailable" } }),
+        { times: 1 },
+      );
+      await button(page, "最新の内容を読み直す").click();
+      await expect(page.getByRole("alert")).toContainText("最後の表示");
+      await expect(area.getByRole("link", { name: /現在の後継/ })).toHaveCount(0);
+      await button(page, "最新の内容を読み直す").click();
+      await expect(area.getByRole("link", { name: "現在の後継正本を開く" })).toHaveAttribute(
+        "href",
+        "/documents/successor",
+      );
+      await expect(area).toContainText(/現在の版\s*8/);
+      await expect(area).toContainText("すでに処理");
+      await expect(header).toContainText("自動参照 OFF");
+      await expect(header).toContainText(/リンク\s*1\s*件/);
+      await expect(button(page, "この改訂案をアーカイブする")).toHaveCount(0);
+      expect(a.writes).toHaveLength(1);
+    });
+    test("FIX2 I1 distinguishes historical successor and invalidates a stale current link", async ({
+      page,
+    }) => {
+      const a = await mock(page, [proposal(), base()]);
+      await page.goto("/documents/proposal/revision-review");
+      const approve = button(page, "この改訂案を承認して正本にする");
+      await expect(approve).toBeEnabled();
+      const archived = base({
+        revision: 8,
+        doc_status: "archived",
+        latest_canonical_document_id: null,
+        successor_document_id: "C",
+      });
+      a.docs.set("base", archived);
+      a.fault.code = "base_not_canonical";
+      await approve.click();
+      const area = page.getByLabel("承認の競合");
+      const current = area.getByRole("link", { name: "現在の後継正本を開く", exact: true });
+      const history = area.getByRole("link", { name: /直接の後継を履歴として開く/ });
+      const reread = button(page, "最新の内容を読み直す");
+      await expect(area).toContainText("未確認");
+      await reread.click();
+      await expect(history).toHaveAttribute("href", "/documents/C");
+      await expect(current).toHaveCount(0);
+
+      // Only successor metadata changes; the documents and link count do not.
+      a.docs.set("base", { ...archived, latest_canonical_document_id: "D" });
+      await reread.click();
+      await expect(current).toHaveAttribute("href", "/documents/D");
+      a.docs.set("base", { ...archived, latest_canonical_document_id: "E" });
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await expect(area).toContainText("未確認");
+      await expect(current).toHaveCount(0);
+      await expect(history).toHaveCount(0);
+      await reread.click();
+      await expect(current).toHaveAttribute("href", "/documents/E");
+      await expect(history).toHaveAttribute("href", "/documents/C");
+      expect(a.writes).toHaveLength(1);
+    });
+
+    test("FIX2 I3 jumps directly to the last edit across 750 paragraphs", async ({ page }) => {
+      const paragraphs = Array.from({ length: 750 }, (_, i) => `段落 ${i + 1}`);
+      const before = [...paragraphs.flatMap((line) => ["", line]), "旧末"];
+      const after = ["# 見出し", ...before.slice(1, -1), "新末"];
+      await mock(page, [
+        proposal({ title: "同じ", content_md: after.join("\n") }),
+        base({ title: "同じ", content_md: before.join("\n") }),
+      ]);
+      await page.goto("/documents/proposal/revision-review");
+      await expect(button(page, "変更のない 1493 行を展開")).toBeVisible();
+      const next = button(page, "次の変更");
+      await next.click();
+      await expect(page.locator("#revision-line-0")).toBeFocused();
+      await next.click();
+      await expect(page.locator(".doc-diff-row:focus")).toContainText("旧末");
+      await expect(next).toBeDisabled();
+    });
+
+    test("FIX1 I5 a later confirmed response does not reclaim another document", async ({
+      page,
+    }) => {
+      const a = await mock(page, [proposal(), base(), make("other")]);
+      const entered = deferred(),
+        release = deferred();
+      await page.route("**/approve-revision", async (r) => {
+        entered.resolve();
+        await release.promise;
+        return r.fallback();
+      });
+      await page.goto("/documents/proposal/revision-review");
+      await button(page, "この改訂案を承認して正本にする").click();
+      await entered.promise;
+      await link(page, "この文書を開く").click();
+      await link(page, "一覧に戻る").click();
+      await link(page, "文書-other").click();
+      await expect(page).toHaveURL(/\/documents\/other$/);
+      const done = page.waitForResponse("**/approve-revision");
+      release.resolve();
+      await (await done).finished();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+      await expect(page).toHaveURL(/\/documents\/other$/);
+      await link(page, "一覧に戻る").click();
+      await link(page, "改訂案").click();
+      await expect(page.getByLabel("承認完了")).toBeVisible();
+      expect(a.writes).toHaveLength(1);
+    });
+    test("FIX1 I4 offline after load: S19 approve and archive", async ({ page }) => {
+      const a = await mock(page, [proposal(), base(), make("linked")]);
+      a.taskLinks.add("linked");
+      await page.goto("/documents/proposal/revision-review");
+      const approve = button(page, "この改訂案を承認して正本にする");
+      await expect(approve).toBeEnabled();
+      await page.context().setOffline(true);
+      await expect(approve).toBeDisabled();
+      await expect(button(page, "この改訂案をアーカイブする")).toBeDisabled();
+      await expect(page.getByText(/オンライン復帰後/)).toBeVisible();
+      await page.context().setOffline(false);
+      await expect(approve).toBeEnabled();
+      expect(a.writes).toHaveLength(0);
+    });
+    test("FIX1 I4 S20 offline controls and retained inputs; no automatic send", async ({
+      page,
+    }) => {
+      const a = await mock(page, [make("linked")]);
+      a.taskLinks.add("linked");
+      await goto(page, "linked");
+      await expect(button(page, "解除")).toBeEnabled();
+      await page.context().setOffline(true);
+      await expect(button(page, "解除")).toBeDisabled();
+      await expect(button(page, "既存タスクを紐づける")).toBeDisabled();
+      await expect(page.getByText(/オンライン復帰後/)).toBeVisible();
+      await page.context().setOffline(false);
+      await page.goto("/tasks?focusTask=t&taskDay=undated");
+      await page.getByRole("button", { name: /関連ノート/ }).click();
+      await expect(button(page, "解除")).toBeEnabled();
+      await page.context().setOffline(true);
+      await expect(button(page, "解除")).toBeDisabled();
+      await expect(button(page, "既存ノートを紐づける")).toBeDisabled();
+      await page.context().setOffline(false);
+      await button(page, "新規ノートを作成して紐づける").click();
+      await page.getByLabel("タイトル", { exact: true }).fill("通信切断");
+      await page.context().setOffline(true);
+      await expect(button(page, "作成して紐づける")).toBeDisabled();
+      await expect(page.getByRole("dialog").getByText(/オンライン復帰後/)).toBeVisible();
+      await page.context().setOffline(false);
+      await expect(button(page, "作成して紐づける")).toBeEnabled();
+      await expect(page.getByLabel("タイトル", { exact: true })).toHaveValue("通信切断");
+      expect(a.writes).toHaveLength(0);
+    });
+    test("FIX1 I6 missing then manual link ends the old operation", async ({ page }) => {
+      const a = await mock(page, []);
+      await page.goto("/tasks?focusTask=t&taskDay=undated");
+      await page.getByRole("button", { name: /関連ノート/ }).click();
+      await button(page, "新規ノートを作成して紐づける").click();
+      const title = page.getByLabel("タイトル", { exact: true }),
+        content = page.getByLabel("本文", { exact: true });
+      await title.fill("同じ原稿");
+      await content.fill("同じ内容");
+      a.fault.code = "commit-and-lose";
+      await button(page, "作成して紐づける").click();
+      await expect(button(page, "同じ内容で再試行")).toBeVisible();
+      a.taskLinks.clear();
+      await button(page, "同じ内容で再試行").click();
+      await button(page, "既存ノートから確認する").click();
+      await page.getByRole("button", { name: /同じ原稿（/ }).click();
+      await button(page, "紐づける").click();
+      // The simulated concurrent unlink advanced the version; re-read if needed.
+      await expect(button(page, "再読み込み")).toBeVisible();
+      await button(page, "再読み込み").click();
+      await button(page, "紐づける").click();
+      await expect(link(page, "同じ原稿")).toBeVisible();
+      await button(page, "新規ノートを作成して紐づける").click();
+      await expect(title).toHaveValue("");
+      await expect(content).toHaveValue("");
+      await expect(button(page, "既存ノートから確認する")).toHaveCount(0);
+      let confirms = 0;
+      page.on("dialog", async (d) => {
+        confirms++;
+        await d.dismiss();
+      });
+      await button(page, "戻る").click();
+      await button(page, "新規ノートを作成して紐づける").click();
+      await title.fill("同じ原稿");
+      await content.fill("同じ内容");
+      await button(page, "作成して紐づける").click();
+      await expect(link(page, "作成したノートを開く")).toBeVisible();
+      expect(confirms).toBe(0);
+      const creates = a.writes.filter((w) => w.path.endsWith("create-and-link"));
+      expect(creates).toHaveLength(3);
+      expect(creates[0]?.body.document_id).toBe(creates[1]?.body.document_id);
+      expect(creates[2]?.body.document_id).not.toBe(creates[0]?.body.document_id);
+    });
+    test("FIX1 I7 unaffiliated hash opens only its own document", async ({ page }) => {
+      const a = await mock(page, [make("other", { project_id: "p" }), make("own")]);
+      await page.goto("/documents/unaffiliated#document-other");
+      await expect(page.getByText("この所属の一覧に指定された文書はありません。")).toBeVisible();
+      expect(a.gets).not.toContain("documents/other");
+      await page.goto("/documents/unaffiliated#document-own");
+      await expect(page).toHaveURL(/\/documents\/own$/);
+      await expect(page.getByRole("heading", { name: "文書-own" })).toBeVisible();
+    });
+    for (const inherit of [true, false]) {
+      test(`T28 S19 承認と案内帯・引継ぎ ${inherit}`, async ({ page }) => {
+        const a = await mock(page, [
+          proposal({ project_id: "p", doc_kind: "project_note" }),
+          base({ project_id: "p", doc_kind: "project_note", is_pinned_context: 1 }),
+        ]);
+        a.taskLinks.add("base");
+        await goto(page, "proposal");
+        await link(page, "現在の正本と比較・承認").click();
+        await expect(page.getByText("**新しい原文**", { exact: true })).toBeVisible();
+        await page.getByLabel("改訂案プレビュー").check();
+        await expect(page.locator("strong").filter({ hasText: "新しい原文" })).toBeVisible();
+        await page.getByLabel(inherit ? /^引き継ぐ/ : /^引き継がない/).check();
+        await expect(page.getByText(/既存タスクリンク（1件）/)).toBeVisible();
+        await button(page, "この改訂案を承認して正本にする").click();
+        await expect(page).toHaveURL(/\/documents\/proposal$/);
+        await expect(page.getByLabel("承認完了")).toBeVisible();
+        expect(a.writes[0]?.body).toMatchObject({
+          expected_base_revision: 3,
+          expected_proposal_revision: 1,
+          inherit_pinned_context: inherit,
+          approval_message_id: expect.stringMatching(/^\w{8}-\w{4}-7/),
+        });
+        expect(a.taskLinks.has("base")).toBe(true);
+        expect(a.taskLinks.has("proposal")).toBe(false);
+      });
+    }
+    test("T28 S19 応答喪失後の再取得で確定を確認・再送なし", async ({ page }) => {
+      const a = await mock(page, [proposal(), base()]);
+      await page.goto("/documents/proposal/revision-review");
+      a.fault.code = "commit-and-lose";
+      await button(page, "この改訂案を承認して正本にする").click();
+      await expect(page.getByText("承認結果を確認できません", { exact: true })).toBeVisible();
+      await expect(button(page, "この改訂案を承認して正本にする")).toBeDisabled();
+      await button(page, "最新の状態を確認する").click();
+      await expect(link(page, "新しい正本を開く")).toBeVisible();
+      expect(a.writes).toHaveLength(1);
+    });
+    for (const rev of [null, 2]) {
+      test(`T28 S19 基準版 ${rev} では承認不可`, async ({ page }) => {
+        const a = await mock(page, [proposal({ base_document_revision: rev }), base()]);
+        await page.goto("/documents/proposal/revision-review");
+        await expect(
+          page.getByText(rev === null ? /基準版が記録/ : /起案後に元の正本が更新/),
+        ).toBeVisible();
+        await expect(button(page, "この改訂案を承認して正本にする")).toBeDisabled();
+        expect(a.writes).toHaveLength(0);
+      });
+    }
+    test("T28 S19 参照後に別更新があれば読み直しと差分なしの影響を表示", async ({ page }) => {
+      const a = await mock(page, [
+        proposal({ title: "同じ", content_md: "同じ" }),
+        base({ title: "同じ", content_md: "同じ" }),
+      ]);
+      await page.goto("/documents/proposal/revision-review");
+      await expect(page.getByText(/タイトル・本文に差分はありません/)).toBeVisible();
+      await expect(page.getByText(/既存タスクリンク（0件）/)).toBeVisible();
+      a.docs.set("proposal", proposal({ revision: 2 }));
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await expect(button(page, "この改訂案を承認して正本にする")).toBeDisabled();
+      await button(page, "最新の内容を読み直す").click();
+      await expect(button(page, "この改訂案を承認して正本にする")).toBeEnabled();
+      expect(a.writes).toHaveLength(0);
+    });
+    test("T28 S20 ノート側から候補絞り込み・追加・ユーザー行着地", async ({ page }) => {
+      const a = await mock(page, [make("linked")]);
+      await goto(page, "linked");
+      await button(page, "既存タスクを紐づける").click();
+      const dialog = page.getByRole("dialog", { name: "既存タスクを紐づける" });
+      await expect(dialog.getByRole("button", { name: /連携用タスク/ })).toBeVisible();
+      await expect(dialog.getByRole("button", { name: /完了AI/ })).toHaveCount(0);
+      await dialog.getByLabel("所属").selectOption("all");
+      await dialog.getByLabel("担当").selectOption("ai_member");
+      await dialog.getByLabel("完了表示").selectOption("all");
+      await dialog.getByRole("button", { name: /完了AI/ }).click();
+      await expect(dialog.getByText(/タスクとノートの所属が異なります/)).toBeVisible();
+      await dialog.getByLabel("担当").selectOption("user");
+      await dialog.getByRole("button", { name: /連携用タスク/ }).click();
+      await dialog.getByRole("button", { name: "紐づける", exact: true }).click();
+      expect(a.writes[0]?.body).toEqual({ expected_revision: 1, document_id: "linked" });
+      await link(page, "連携用タスク").click();
+      await expect(page).toHaveURL(/\/tasks\?/);
+      await expect(page.locator('[data-task-id="t"]')).toBeFocused();
+    });
+    test("T28 S20 アーカイブ文書の解除は確認を要し、追加は出ない", async ({ page }) => {
+      const a = await mock(page, [make("linked", { doc_status: "archived" })]);
+      a.taskLinks.add("linked");
+      await goto(page, "linked");
+      await expect(button(page, "既存タスクを紐づける")).toHaveCount(0);
+      page.once("dialog", (d) => d.dismiss());
+      await button(page, "解除").click();
+      await expect(page.getByText("解除を取り消しました。")).toBeVisible();
+      expect(a.writes).toHaveLength(0);
+      page.once("dialog", (d) => d.accept());
+      await button(page, "解除").click();
+      await expect(page.getByText("紐づいているタスクはありません")).toBeVisible();
+      expect(a.writes[0]).toEqual({
+        path: "tasks/t/document-links/linked",
+        body: { expected_revision: 1 },
+      });
+    });
+    test("T28 S20 作成応答喪失後の同ID再試行と再読込確認", async ({ page }) => {
+      const a = await mock(page, []);
+      await page.goto("/tasks?focusTask=t&taskDay=undated");
+      await page.getByRole("button", { name: /関連ノート/ }).click();
+      await button(page, "新規ノートを作成して紐づける").click();
+      await page.getByLabel("タイトル", { exact: true }).fill("一括作成");
+      await page.getByLabel("本文", { exact: true }).fill("結果確認用");
+      a.fault.code = "commit-and-lose";
+      await button(page, "作成して紐づける").click();
+      await expect(
+        page.getByText("作成と紐づけが完了したか確認できません", { exact: true }),
+      ).toBeVisible();
+      await button(page, "同じ内容で再試行").click();
+      await expect(link(page, "作成したノートを開く")).toBeVisible();
+      expect(a.writes.map((x) => x.path)).toEqual(
+        Array(2).fill("tasks/t/document-links/create-and-link"),
+      );
+      expect(a.writes[0]?.body).toEqual(a.writes[1]?.body);
+      expect(a.docs.size).toBe(1);
+      await page.reload();
+      await page.getByRole("button", { name: /関連ノート/ }).click();
+      await expect(link(page, "一括作成")).toBeVisible();
+    });
+    test("T28 アーカイブ済み所属ではS19とS20とも閲覧専用", async ({ page }) => {
+      const a = await mock(
+        page,
+        [
+          proposal({ project_id: "p" }),
+          base({ project_id: "p" }),
+          make("linked", { project_id: "p" }),
+        ],
+        "archived",
+      );
+      a.taskLinks.add("linked");
+      await page.goto("/documents/proposal/revision-review");
+      await expect(button(page, "この改訂案を承認して正本にする")).toBeDisabled();
+      await expect(button(page, "この改訂案をアーカイブする")).toBeDisabled();
+      await goto(page, "linked");
+      await expect(button(page, "既存タスクを紐づける")).toBeDisabled();
+      await expect(button(page, "解除")).toBeDisabled();
+      expect(a.writes).toHaveLength(0);
+    });
 
     for (const outcome of ["slow", "failed"] as const) {
       test(`F1 競合の再読確認後の入力を消さない：${outcome}`, async ({ page }) => {
@@ -886,6 +1491,7 @@ for (const [label, width, height] of [
       await page.getByTestId("window-close-confirm-cancel").click();
       await expect(body(page)).toHaveValue("未確定");
       await page.context().setOffline(true);
+      await expect(page.getByText(/オフライン。/)).toHaveCount(1);
       await expect(page.getByText(/オフライン。/)).toBeVisible();
       await page.context().setOffline(false);
       page.once("dialog", (d) => d.accept());

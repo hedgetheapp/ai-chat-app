@@ -304,7 +304,8 @@ export function ProposalCard({
             delegate: "AI メンバーに委任",
             link: "ノートを紐づける",
           }[item.kind];
-          const doc = r?.document_id ? view.docs.find((x) => x.id === r.document_id) : null;
+          const noteId = r?.document_id ?? (item.kind === "link" ? item.document_id : null);
+          const doc = noteId ? view.docs.find((x) => x.id === noteId) : null;
           const target = r?.task_id,
             task = target ? view.rows.find((x) => x.id === target) : null;
           const targetDate = task
@@ -357,6 +358,27 @@ export function ProposalCard({
                     {resultLabel[r.status]}
                     {r.reason ? "：" + r.reason : ""}
                   </p>
+                  {item.kind === "link" &&
+                    r.status === "invalid_item" &&
+                    r.reason === "project_mismatch" && (
+                      <p>
+                        整理提案では同じ所属のタスクとノートのみ紐づけられます。別所属の紐づけはタスク一覧またはノート詳細から直接操作してください。{" "}
+                        {noteId ? (
+                          <Link to="/documents/$documentId" params={{ documentId: noteId }}>
+                            ノート詳細を開く
+                          </Link>
+                        ) : (
+                          <Link
+                            to="/tasks"
+                            onClick={() =>
+                              tasks.select(targetDate?.day ?? p.target_date, target ?? null)
+                            }
+                          >
+                            タスク一覧を開く
+                          </Link>
+                        )}
+                      </p>
+                    )}
                   {r.status === "already_applied" && <p>この項目はすでに反映されています</p>}
                   {succeeded(r) && (
                     <>

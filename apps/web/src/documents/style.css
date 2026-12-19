@@ -1,3 +1,9 @@
+.doc-link-dialog button,
+.doc-link-dialog select,
+.doc-link-dialog input,
+.doc-link-dialog a {
+  min-block-size: var(--size-touch-target-min);
+}
 .doc {
   height: 100%;
   min-height: 0;
@@ -231,5 +237,52 @@
       2 *
       var(--density-frame-padding)
     );
+  }
+}
+
+.doc-diff {
+  max-inline-size: var(--doc-content-max-width);
+}
+.doc-diff-row {
+  display: grid;
+  grid-template-columns: var(--doc-diff-gutter-width, 1.5em) minmax(0, 1fr);
+  padding-inline: var(--doc-diff-line-padding-inline, 0.5em);
+  border-inline-start: 0.2em solid transparent;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--color-foreground);
+  background: var(--color-surface);
+}
+.doc-diff-add {
+  background: var(--color-state-complete-background);
+  border-inline-start-color: var(--color-state-complete-foreground);
+}
+.doc-diff-remove {
+  background: var(--color-state-failed-background);
+  border-inline-start-color: var(--color-state-failed-foreground);
+}
+.doc-link-dialog {
+  box-sizing: border-box;
+  width: min(calc(100% - 2rem), var(--doc-link-dialog-max-width, 42rem));
+  max-height: calc(100% - 2rem);
+  margin: auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--color-foreground);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-lg);
+  padding: 1rem;
+}
+@media (max-width: 600px) {
+  .doc-link-dialog {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    max-height: none;
+    margin: 0;
+    border-radius: 0;
   }
 }
