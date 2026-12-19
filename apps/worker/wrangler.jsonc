@@ -7,7 +7,7 @@
   "workers_dev": true,
   "preview_urls": false,
   "triggers": { "crons": ["* * * * *"] },
-  // 10 回 / 60 秒は B7 §10 で本人が確定するまでの仮置き値。
+  // 10 回 / 60 秒は判断3 で確定（2026-12-19）。
   // namespace_id は環境ごとに分ける（同一 ID だと環境をまたいでカウンタを共有するため）。
   "ratelimits": [
     {
@@ -16,7 +16,9 @@
       "simple": { "limit": 10, "period": 60 }
     }
   ],
-  // D1 バインディング（APP_DB / AUTH_DB）の実 ID は T-32 で設定する。
+  // D1 バインディング（APP_DB / AUTH_DB）は env.staging / env.prod 側に設定する。
+  // トップレベルはローカル開発・既定経路用のため未設定のまま維持する
+  // （実環境の配備は --env staging / --env prod で行う）。
   // d1_databases の各要素は binding、database_name、database_id を持つ。
   // APP_DB の migrations_dir は ../../migrations/app、
   // AUTH_DB の migrations_dir は ../../migrations/auth。
@@ -31,7 +33,10 @@
       "workers_dev": true,
       "preview_urls": false,
       "triggers": { "crons": ["* * * * *"] },
-      // 10 回 / 60 秒は B7 §10 で本人が確定するまでの仮置き値。
+      "vars": {
+        "PUBLIC_ORIGIN": "https://ai-chat-app-worker-staging.taskfulness-sync.workers.dev"
+      },
+      // 10 回 / 60 秒は判断3 で確定（2026-12-19）。
       "ratelimits": [
         {
           "name": "SIGNIN_RATE_LIMITER",
@@ -39,17 +44,37 @@
           "simple": { "limit": 10, "period": 60 }
         }
       ],
+      // database_id は段階4（2026-12-19）で作成した staging 用 D1 の実 ID。
+      "d1_databases": [
+        {
+          "binding": "APP_DB",
+          "database_name": "ai-chat-app-app-staging",
+          "database_id": "4af1d3c9-06ef-43b3-8b5e-99ec7886d491",
+          "migrations_dir": "../../migrations/app"
+        },
+        {
+          "binding": "AUTH_DB",
+          "database_name": "ai-chat-app-auth-staging",
+          "database_id": "ff18b6e5-fcd9-49a6-befa-c0ae7ee2c45e",
+          "migrations_dir": "../../migrations/auth"
+        }
+      ],
       "durable_objects": {
         "bindings": [{ "name": "RUNNER_HUB", "class_name": "RunnerHub" }]
       }
-      // この環境の PUBLIC_ORIGIN と D1 バインディングの実 ID は T-32 で設定する。
     },
     "prod": {
       "name": "ai-chat-app-worker-prod",
-      "workers_dev": false,
+      // 判断1 の見直し（2026-12-19）により prod も workers.dev で公開する。
+      // 独自ドメインは使わないため routes（custom_domain）は設定しない。
+      // prod の URL は Access で保護し、介入ポイント4 まで一般利用可能な状態にしない。
+      "workers_dev": true,
       "preview_urls": false,
       "triggers": { "crons": ["* * * * *"] },
-      // 10 回 / 60 秒は B7 §10 で本人が確定するまでの仮置き値。
+      "vars": {
+        "PUBLIC_ORIGIN": "https://ai-chat-app-worker-prod.taskfulness-sync.workers.dev"
+      },
+      // 10 回 / 60 秒は判断3 で確定（2026-12-19）。
       "ratelimits": [
         {
           "name": "SIGNIN_RATE_LIMITER",
@@ -57,10 +82,22 @@
           "simple": { "limit": 10, "period": 60 }
         }
       ],
+      // database_id は段階6 で D1 を作成した実 ID を設定する（未作成の間は入れない）。
+      "d1_databases": [
+        {
+          "binding": "APP_DB",
+          "database_name": "ai-chat-app-app-prod",
+          "migrations_dir": "../../migrations/app"
+        },
+        {
+          "binding": "AUTH_DB",
+          "database_name": "ai-chat-app-auth-prod",
+          "migrations_dir": "../../migrations/auth"
+        }
+      ],
       "durable_objects": {
         "bindings": [{ "name": "RUNNER_HUB", "class_name": "RunnerHub" }]
       }
-      // この環境の PUBLIC_ORIGIN、D1 バインディングの実 ID、公開ドメイン routes は T-32 で設定する。
     }
   }
 }
