@@ -1,5 +1,5 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Markdown } from "../components/markdown";
 import { FullDateTime } from "../components/time";
 import { useProjects } from "../frame/projects-context";
@@ -18,6 +18,7 @@ import {
   statusNames,
   write,
 } from "./documents-api";
+import { offlineReason, useOnline } from "./resource";
 import { approvalNotices, type RevisionIssue, revisionIssue } from "./revision-state";
 import "./style.css";
 
@@ -107,7 +108,7 @@ function Difference({ snap }: { snap: Snapshot }) {
           )}
           {!titleChanged && positions.length === 0 && (
             <p>
-              タイトル・本文に差分はありません。承認前の確認で状態変更の影響を確認してください。
+              タイトル・本文に差分はありません。承認すると、この改訂案が新しい正本になり、元の正本はアーカイブされます。
             </p>
           )}
           {positions.length > 0 && (
@@ -161,6 +162,16 @@ function Difference({ snap }: { snap: Snapshot }) {
 }
 function RevisionReview({ documentId }: { documentId: string }) {
   const navigate = useNavigate();
+  const online = useOnline();
+  // A keyed screen must never navigate on behalf of a completed, departed operation.
+  const screen = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    screen.current = documentId;
+    return () => {
+      screen.current = null;
+    };
+  }, [documentId]);
+  const rejected = useRef("");
   const projects = useProjects();
   const [value, setValue] = useState<Snapshot | null>(null),
     [loading, setLoading] = useState(true);
@@ -190,9 +201,16 @@ function RevisionReview({ documentId }: { documentId: string }) {
         const pair = await comparison(documentId, c.signal);
         const [links, previous] = await Promise.all([
           relatedTasks(pair.base.id, c.signal),
-          pair.base.doc_status === "canonical" ? null : detail(pair.base.id, c.signal),
+          pair.base.doc_status === "canonical" && !rejected.current
+            ? null
+            : detail(pair.base.id, c.signal),
         ]);
         if (c.signal.aborted) return null;
+        if (
+          previous &&
+          (previous.revision !== pair.base.revision || previous.doc_status !== pair.base.doc_status)
+        )
+          throw new Error("Base changed during refresh");
         const next: Snapshot = {
           ...pair,
           links: links.length,
@@ -214,6 +232,7 @@ function RevisionReview({ documentId }: { documentId: string }) {
           current.current = next;
           setValue(next);
           setInherit(true);
+          rejected.current = "";
           setRefusal("");
           setUpdated(false);
         }
@@ -250,7 +269,9 @@ function RevisionReview({ documentId }: { documentId: string }) {
       projects.isLoading ||
       projects.projects.find((p) => p.id === value.proposal.project_id)?.status !== "active");
   const issue = value ? revisionIssue(value, refusal, updated) : undefined;
+  const staleFacts = !!refusal || !!loadError || updated;
   const disabled =
+    !online ||
     busy ||
     loading ||
     readonly ||
@@ -278,6 +299,7 @@ function RevisionReview({ documentId }: { documentId: string }) {
       setMessage("承認しました。");
     } catch (e) {
       if (e instanceof Refusal) {
+        rejected.current = e.code;
         setRefusal(e.code);
         pending.current = null;
         setMessage(`承認できませんでした：${e.code}`);
@@ -289,7 +311,7 @@ function RevisionReview({ documentId }: { documentId: string }) {
       lock.current = false;
       setBusy(false);
     }
-    if (documentSaved) {
+    if (documentSaved && screen.current === documentId && pending.current === trace) {
       pending.current = null;
       await navigate({
         to: "/documents/$documentId",
@@ -313,7 +335,9 @@ function RevisionReview({ documentId }: { documentId: string }) {
   }
   async function archiveProposal() {
     if (
-      !value ||
+      value?.proposal.doc_status !== "proposal" ||
+      staleFacts ||
+      !online ||
       readonly ||
       busy ||
       loading ||
@@ -339,6 +363,7 @@ function RevisionReview({ documentId }: { documentId: string }) {
       setMessage("改訂案をアーカイブしました");
     } catch (e) {
       if (e instanceof Refusal) {
+        rejected.current = e.code;
         setRefusal(e.code);
         setMessage(`変更できませんでした：${e.code}`);
       } else {
@@ -362,6 +387,17 @@ function RevisionReview({ documentId }: { documentId: string }) {
         </Link>
       </nav>
       <h1>改訂案の比較・承認</h1>
+      {!online && (
+        <p role="status">
+          {offlineReason}
+          {value && (
+            <>
+              {" "}
+              最終取得 <FullDateTime value={value.time} />
+            </>
+          )}
+        </p>
+      )}
       {loading && <p role="status">比較内容を取得中</p>}
       {loadError && (
         <p role="alert">
@@ -390,18 +426,20 @@ function RevisionReview({ documentId }: { documentId: string }) {
       )}
       {value && (
         <>
-          <div>
+          <section aria-label="比較の情報">
             <h2>改訂案：{value.proposal.title}</h2>
             <p>
               作成者：{authorText(value.proposal.author)} · {statusNames[value.proposal.doc_status]}{" "}
-              · 版 {value.proposal.revision} · 更新{" "}
+              · 版 {value.proposal.revision} · 起案{" "}
+              <FullDateTime value={value.proposal.created_at} /> · 更新{" "}
               <FullDateTime value={value.proposal.updated_at} />
             </p>
             <h2>元の正本：{value.base.title}</h2>
             <p>
               作成者：{authorText(value.base.author)} · {statusNames[value.base.doc_status]} ·
               起案時の基準版 {value.proposal.base_document_revision ?? "記録なし"} · 現在の版{" "}
-              {value.base.revision} · 更新 <FullDateTime value={value.base.updated_at} />
+              {value.base.revision} · 自動参照 {value.base.is_pinned_context ? "ON" : "OFF"} ·
+              リンク {value.links} 件 · 更新 <FullDateTime value={value.base.updated_at} />
             </p>
             <p>
               所属：
@@ -409,15 +447,27 @@ function RevisionReview({ documentId }: { documentId: string }) {
                 value.proposal.project_id ??
                 "未所属"}
             </p>
-          </div>
+          </section>
           <Difference key={`${value.base.revision}:${value.proposal.revision}`} snap={value} />
           {issue && (
             <aside aria-label="承認の競合">
               <p>{issueCopy[issue]}</p>
-              <Link to="/documents/$documentId" params={{ documentId: value.base.id }}>
-                現在の元正本を開く
-              </Link>{" "}
-              {value.successor && (
+              {staleFacts ? (
+                <p>最後に取得した比較を表示しています。現在の版・状態は未確認です。</p>
+              ) : (
+                <>
+                  <p>
+                    元文書：{statusNames[value.base.doc_status]}／現在の版 {value.base.revision} ·
+                    改訂案：{statusNames[value.proposal.doc_status]}
+                  </p>
+                  <Link to="/documents/$documentId" params={{ documentId: value.base.id }}>
+                    {value.base.doc_status === "canonical"
+                      ? "現在の元正本を開く"
+                      : "元文書（旧版）を開く"}
+                  </Link>
+                </>
+              )}{" "}
+              {!staleFacts && value.successor && (
                 <Link to="/documents/$documentId" params={{ documentId: value.successor }}>
                   現在の後継正本を開く
                 </Link>
@@ -427,7 +477,7 @@ function RevisionReview({ documentId }: { documentId: string }) {
                   プロジェクト会話へ戻る
                 </Link>
               )}{" "}
-              {issue === "updated" && (
+              {
                 <button
                   type="button"
                   disabled={loading || busy || unknown}
@@ -435,7 +485,7 @@ function RevisionReview({ documentId }: { documentId: string }) {
                 >
                   最新の内容を読み直す
                 </button>
-              )}
+              }
             </aside>
           )}
           {readonly && (
@@ -486,10 +536,10 @@ function RevisionReview({ documentId }: { documentId: string }) {
               </button>{" "}
             </section>
           )}
-          {value.proposal.doc_status === "proposal" && !returned && (
+          {value.proposal.doc_status === "proposal" && issue !== "processed" && !returned && (
             <button
               type="button"
-              disabled={busy || loading || readonly || unknown || !!loadError || updated}
+              disabled={!online || busy || loading || readonly || unknown || staleFacts}
               onClick={() => setArchive(true)}
             >
               この改訂案をアーカイブする
@@ -506,14 +556,16 @@ function RevisionReview({ documentId }: { documentId: string }) {
               </button>{" "}
               <button
                 type="button"
-                disabled={readonly || loading || updated || !!loadError}
+                disabled={!online || readonly || loading || staleFacts}
                 onClick={() => void archiveProposal()}
               >
                 確定する
               </button>
             </Dialog>
           )}
-          <p role="status">{busy ? "承認を処理中…" : message}</p>
+          <p role="status">
+            {busy ? (pending.current ? "承認を処理中…" : "アーカイブを処理中…") : message}
+          </p>
           {unknown && (
             <button type="button" disabled={busy || loading} onClick={() => void reconcile()}>
               最新の状態を確認する

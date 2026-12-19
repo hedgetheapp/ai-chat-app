@@ -292,7 +292,10 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
       {leave.dialog}
       {notice && (
         <aside aria-label="承認完了">
-          <p>承認しました。この文書が新しい正本です。</p>
+          <p>
+            承認しました。この文書が新しい正本です。タスクへのリンク {notice.tasks}{" "}
+            件は旧版に残ります。{notice.pinOmitted && "この正本の自動参照は OFF です。"}
+          </p>
           <Link to="/documents/$documentId" params={{ documentId: notice.previous }}>
             アーカイブされた旧版を確認する
           </Link>{" "}

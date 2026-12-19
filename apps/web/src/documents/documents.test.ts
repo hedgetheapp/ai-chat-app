@@ -227,3 +227,23 @@ describe("T28 S19 差分・競合優先", () => {
     expect(linkedRequest("題名", "別稿", 2).document_id).not.toEqual(first.document_id);
   });
 });
+
+it("FIX1 I3: distant edits in a long note preserve the shared middle and both anchors", () => {
+  const old = Array.from({ length: 1500 }, (_, i) => "line " + i);
+  const next = [...old];
+  next[0] = "new first";
+  next[1499] = "new last";
+  const diff = diffLines(old.join("\n"), next.join("\n"));
+  expect(diff.filter((x) => x.kind === "same").map((x) => x.text)).toEqual(old.slice(1, -1));
+  expect(changePositions(diff)).toHaveLength(2);
+  expect(diff.filter((x) => x.kind !== "add").map((x) => x.text)).toEqual(old);
+  expect(diff.filter((x) => x.kind !== "remove").map((x) => x.text)).toEqual(next);
+});
+
+it("FIX1 I3: swapping the end lines must not swallow the common middle", () => {
+  const rows = Array.from({ length: 1500 }, (_, i) => String(i));
+  const moved = [rows[1499], ...rows.slice(1, -1), rows[0]];
+  const diff = diffLines(rows.join("\n"), moved.join("\n"));
+  expect(diff.filter((x) => x.kind === "same").map((x) => x.text)).toEqual(rows.slice(1, -1));
+  expect(changePositions(diff)).toHaveLength(2);
+});

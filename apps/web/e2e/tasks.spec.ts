@@ -916,8 +916,16 @@ for (const viewport of [
       await page.goto("/projects/p");
       await button(page, "すべて反映").click();
       const note = page.getByRole("link", { name: "関連ノート：メモ", exact: true }).first();
-      await expect(note).toBeVisible();
+      await expect(note).toHaveAttribute("href", "/projects/p#document-doc");
+      const listing = page.waitForRequest((r) => {
+        const u = new URL(r.url());
+        return (
+          u.pathname === "/api/v1/projects/p/documents" &&
+          u.searchParams.get("include_archived") === "true"
+        );
+      });
       await note.click();
+      await listing;
       await expect(page).toHaveURL(/\/documents\/doc$/);
       await expect(page.getByRole("heading", { name: "メモ", exact: true })).toBeVisible();
     });

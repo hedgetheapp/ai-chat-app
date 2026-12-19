@@ -8,18 +8,20 @@ import { Dialog } from "./document-actions";
 import {
   changeLink,
   type Doc,
+  detail,
   relatedTasks,
   type TaskCandidate,
   taskCandidates,
 } from "./documents-api";
 import {
   archivedMessage,
+  confirmArchived,
   conflictMessage,
   inOtherProject,
   updateTaskViews,
   useLinkProjects,
 } from "./link-dialog";
-import { Feedback, useResource } from "./resource";
+import { LocalFailure, offlineReason, useOnline, useResource } from "./resource";
 
 export function RelatedTasks({
   doc,
@@ -31,6 +33,16 @@ export function RelatedTasks({
   consumePicker: () => void;
 }) {
   const projects = useLinkProjects();
+  const currentProjects = useRef(projects);
+  currentProjects.current = projects;
+  const online = useOnline();
+  const active = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
   const openJob = useOpenJobDetail();
   const load = useCallback((signal: AbortSignal) => relatedTasks(doc.id, signal), [doc.id]);
   const data = useResource(load);
@@ -53,7 +65,8 @@ export function RelatedTasks({
   );
   const candidates = useResource(loadCandidates);
   const archived = doc.doc_status === "archived" || archivedElsewhere;
-  const canWrite = !projects.readonly(doc.project_id) && !data.error && !!data.value && !stale;
+  const canWrite =
+    online && !projects.readonly(doc.project_id) && !data.error && !!data.value && !stale;
   useEffect(() => {
     if (openPicker && !archived && canWrite) {
       setPick(true);
@@ -87,18 +100,29 @@ export function RelatedTasks({
       (!remove && archived)
     )
       return;
-    if (
-      remove &&
-      archived &&
-      !window.confirm(
-        `『${doc.title}』はアーカイブ済みです。タスク『${target.title}』との紐づけを解除すると再度紐づけることはできません。解除しますか？`,
-      )
-    )
-      return;
     lock.current = true;
     setBusy(true);
     say("送信中…");
     try {
+      if (remove) {
+        const fresh = await detail(doc.id).catch(() => null);
+        if (!active.current) return;
+        if (
+          !fresh ||
+          !navigator.onLine ||
+          currentProjects.current.readonly(fresh.project_id) ||
+          currentProjects.current.readonly(target.project_id)
+        ) {
+          setStale(true);
+          say("現在の状態を確認できないか閲覧専用のため解除しません。再読み込みしてください。");
+          return;
+        }
+        setArchivedElsewhere(fresh.doc_status === "archived");
+        if (fresh.doc_status === "archived" && !confirmArchived(fresh.title, target.title)) {
+          say("解除を取り消しました。");
+          return;
+        }
+      }
       const result = await changeLink(target.id, doc.id, target.revision, remove);
       updateTaskViews(result.task, result.listVersion);
       choose(null);
@@ -132,8 +156,9 @@ export function RelatedTasks({
   return (
     <section id="related-tasks" aria-label="関連タスク">
       <h2>関連タスク</h2>
-      <Feedback {...data} retry={() => void refresh()} />
-      <p role="status">{message}</p>
+      <LocalFailure label="関連タスク" {...data} retry={() => void refresh()} />
+      {!online && !pick && <p>{offlineReason}</p>}
+      {!pick && <p role="status">{message}</p>}
       {projects.readonly(doc.project_id) && <p>所属プロジェクトの状態により閲覧専用です。</p>}
       {stale && (
         <button type="button" disabled={busy} onClick={() => void refresh()}>
@@ -252,13 +277,18 @@ export function RelatedTasks({
               }}
             />
           </label>
+          {!online && <p>{offlineReason}</p>}
           {message && <p role="status">{message}</p>}
           {stale && (
             <button type="button" disabled={busy} onClick={() => void refresh()}>
               再読み込み
             </button>
           )}
-          <Feedback {...candidates} retry={() => void candidates.refresh()} />
+          <LocalFailure
+            label="タスク候補"
+            {...candidates}
+            retry={() => void candidates.refresh()}
+          />
           <ul>
             {candidates.value
               ?.filter(

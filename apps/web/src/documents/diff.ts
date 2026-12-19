@@ -53,8 +53,49 @@ export function diffLines(before: string, after: string): DiffLine[] {
       }
     }
   } else {
-    for (const text of a.slice(start, endA)) out.push({ kind: "remove", text });
-    for (const text of b.slice(start, endB)) out.push({ kind: "add", text });
+    // Pair equal occurrences, then choose an increasing subsequence of right
+    // positions. A displaced first line cannot consume a long unchanged middle.
+    // At most min(n,m) candidate pairs, O(n + m + min(n,m) log m) work.
+    const occurrences = new Map<string, { at: number[]; next: number }>();
+    for (let j = start; j < endB; j++) {
+      const text = b[j] ?? "";
+      let bucket = occurrences.get(text);
+      if (!bucket) {
+        bucket = { at: [], next: 0 };
+        occurrences.set(text, bucket);
+      }
+      bucket.at.push(j);
+    }
+    type Anchor = { left: number; right: number; prior?: Anchor };
+    const tails: Anchor[] = [];
+    for (let i = start; i < endA; i++) {
+      const bucket = occurrences.get(a[i] ?? "");
+      if (!bucket) continue;
+      const j = bucket.at[bucket.next++];
+      if (j === undefined) continue;
+      let lo = 0,
+        hi = tails.length;
+      while (lo < hi) {
+        const mid = lo + Math.floor((hi - lo) / 2);
+        if ((tails[mid]?.right ?? Infinity) < j) lo = mid + 1;
+        else hi = mid;
+      }
+      tails[lo] = { left: i, right: j, prior: tails[lo - 1] };
+    }
+    const anchors: Anchor[] = [];
+    for (let p = tails.at(-1); p; p = p.prior) anchors.push(p);
+    let left = start,
+      right = start;
+    function gap(stopA: number, stopB: number) {
+      while (left < stopA) out.push({ kind: "remove", text: a[left++] ?? "" });
+      while (right < stopB) out.push({ kind: "add", text: b[right++] ?? "" });
+    }
+    for (const p of anchors.reverse()) {
+      gap(p.left, p.right);
+      out.push({ kind: "same", text: a[left++] ?? "" });
+      right++;
+    }
+    gap(endA, endB);
   }
   for (const text of a.slice(endA)) out.push({ kind: "same", text });
   return out;

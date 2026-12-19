@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FullDateTime } from "../components/time";
+import { useOnlineStatus } from "../frame/online-status";
 export function useResource<T>(load: (s: AbortSignal) => Promise<T>) {
   type View = {
     owner: typeof load;
@@ -48,6 +49,29 @@ export function useResource<T>(load: (s: AbortSignal) => Promise<T>) {
   }, [refresh]);
   return { ...(view.owner === load ? view : empty()), refresh, adopt };
 }
+export { useOnlineStatus as useOnline };
+export function LocalFailure({
+  error,
+  loading,
+  label,
+  retry,
+}: {
+  error: unknown;
+  loading: boolean;
+  label: string;
+  retry: () => void;
+}) {
+  if (!error) return loading ? <p>{label}を読み込み中…</p> : null;
+  return (
+    <p role="alert">
+      {label}を取得できませんでした。{" "}
+      <button type="button" disabled={loading} onClick={retry}>
+        再取得
+      </button>
+    </p>
+  );
+}
+export const offlineReason = "接続が切れています。オンライン復帰後にもう一度操作してください。";
 export function Feedback({
   error,
   loading,
@@ -59,16 +83,7 @@ export function Feedback({
   time: string;
   retry: () => void;
 }) {
-  const [online, set] = useState(navigator.onLine);
-  useEffect(() => {
-    const cb = () => set(navigator.onLine);
-    window.addEventListener("online", cb);
-    window.addEventListener("offline", cb);
-    return () => {
-      window.removeEventListener("online", cb);
-      window.removeEventListener("offline", cb);
-    };
-  }, []);
+  const online = useOnlineStatus();
   return (
     <div role="status">
       {!online ? "オフライン。" : null}

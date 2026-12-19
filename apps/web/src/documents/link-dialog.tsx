@@ -17,16 +17,16 @@ import {
   type TaskCandidate,
   taskCandidates,
 } from "./documents-api";
-import { Feedback, useResource } from "./resource";
+import { Feedback, offlineReason, useOnline, useResource } from "./resource";
 
 export const conflictMessage =
   "対象タスクが別の操作で更新されました。最新の状態を読み直してからもう一度お試しください。";
 export const archivedMessage = "この文書はアーカイブされたため、新しく紐づけられません。";
 export const inOtherProject = (task: string, note: string) =>
   `タスクとノートの所属が異なります（タスク：${task}／ノート：${note}）。清志の直接操作として紐づけます。なお、タスクへの紐づけだけでは AI の自動参照対象には含まれません。`;
-export function confirmArchived(note: string) {
+export function confirmArchived(note: string, task: string) {
   return window.confirm(
-    `『${note}』はアーカイブ済みのため、解除すると再度紐づけることはできません。解除しますか？`,
+    `『${note}』はアーカイブ済みのため、タスク『${task}』との紐づけを解除すると再度紐づけることはできません。解除しますか？`,
   );
 }
 export function updateTaskViews(task: TaskCandidate, listVersion: number | null) {
@@ -61,6 +61,9 @@ export function LinkDialog({
   onClose: () => void;
 }) {
   const projects = useLinkProjects();
+  const currentProjects = useRef(projects);
+  currentProjects.current = projects;
+  const online = useOnline();
   const [task, setTask] = useState<TaskCandidate | null>(initial ?? null);
   const [mode, setMode] = useState<Mode>("list"),
     [all, setAll] = useState(false),
@@ -124,6 +127,7 @@ export function LinkDialog({
   );
   const candidates = useResource(loadCandidates);
   const canWrite =
+    online &&
     !!task &&
     !versionIssue &&
     !stale &&
@@ -152,14 +156,18 @@ export function LinkDialog({
         opener.current.focus();
     });
   }
+  function finishCreate() {
+    setSavedRequest(null);
+    setIncident(null);
+    setTitle("");
+    setBody("");
+    setMade(null);
+  }
   function back() {
     if (!lock.current && confirmDiscard()) {
       setMode("list");
       choose(null);
-      setSavedRequest(null);
-      setIncident(null);
-      setTitle("");
-      setBody("");
+      finishCreate();
     }
   }
   async function reload() {
@@ -181,16 +189,34 @@ export function LinkDialog({
       !navigator.onLine
     )
       return;
-    if (remove && note.doc_status === "archived" && !confirmArchived(note.title)) return;
     lock.current = true;
     setBusy(true);
     say("送信中…");
     try {
+      if (remove) {
+        const fresh = (await data.refresh())?.find((n) => n.id === note.id);
+        if (!active.current) return;
+        if (
+          !fresh ||
+          !navigator.onLine ||
+          currentProjects.current.readonly(fresh.project_id) ||
+          currentProjects.current.readonly(task.project_id)
+        ) {
+          setStale(true);
+          say("現在の状態を確認できないか閲覧専用のため解除しません。再読み込みしてください。");
+          return;
+        }
+        if (fresh.doc_status === "archived" && !confirmArchived(fresh.title, task.title)) {
+          say("解除を取り消しました。");
+          return;
+        }
+      }
       const result = await changeLink(taskId, note.id, task.revision, remove);
       setTask(result.task);
       updateTaskViews(result.task, result.listVersion);
       setMode("list");
       choose(null);
+      if (!remove) finishCreate();
       if (!(await data.refresh())) setStale(true);
       say(remove ? "紐づけを解除しました" : "紐づけました");
     } catch (e) {
@@ -279,6 +305,7 @@ export function LinkDialog({
   }
   return (
     <Dialog title="関連ノート" close={close} className="doc-link-dialog">
+      {!online && <p>{offlineReason}</p>}
       <h4>{task?.title ?? taskTitle}</h4>
       <button type="button" disabled={busy} onClick={close}>
         閉じる
@@ -460,8 +487,9 @@ export function LinkDialog({
               <button
                 type="button"
                 onClick={() => {
+                  finishCreate();
+                  say("");
                   setMode("pick");
-                  void candidates.refresh();
                 }}
               >
                 既存ノートから確認する

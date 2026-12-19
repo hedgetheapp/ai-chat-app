@@ -1,4 +1,4 @@
-import { Link, useSearch } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FullDateTime } from "../components/time";
 import { CreateForm } from "./document-create-form";
@@ -26,6 +26,9 @@ export function DocumentList({
   name?: string;
   archivedProject?: boolean;
 }) {
+  const navigate = useNavigate();
+  const hash = useLocation({ select: (l) => l.hash });
+  const target = hash.startsWith("document-") ? hash.slice("document-".length) : null;
   const key = project ?? "",
     q = useSearch({ strict: false }) as {
       pinned?: number;
@@ -47,10 +50,22 @@ export function DocumentList({
     F((v) => ({ ...v, ...x }));
   }
   const load = useCallback(
-    (s: AbortSignal) => listing(project, filters.archived, s),
-    [project, filters.archived],
+    (s: AbortSignal) => listing(project, filters.archived || target !== null, s),
+    [project, filters.archived, target],
   );
   const data = useResource(load);
+  const match =
+    target !== null &&
+    data.value?.find((d) => d.project_id === project && encodeURIComponent(d.id) === target);
+  useEffect(() => {
+    if (!match || data.loading || data.error) return;
+    void navigate({
+      to: "/documents/$documentId",
+      params: { documentId: match.id },
+      search: project ? {} : { fromProject: q.fromProject, fromTasks: q.fromTasks },
+      replace: true,
+    });
+  }, [match, data.loading, data.error, navigate, project, q.fromProject, q.fromTasks]);
   useEffect(() => {
     const remember = () => memory.set(key, { filters, top: top.current, focus: focus.current });
     remember();
@@ -83,6 +98,9 @@ export function DocumentList({
       }}
     >
       <h1>{project ? `${name}のドキュメント` : "未所属ノート"}</h1>
+      {target !== null && data.value && !data.loading && !data.error && !match && (
+        <p role="status">この所属の一覧に指定された文書はありません。</p>
+      )}
       <nav>
         {project ? (
           <Link to="/documents/unaffiliated" search={{ fromProject: project }}>

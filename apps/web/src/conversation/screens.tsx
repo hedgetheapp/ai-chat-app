@@ -192,10 +192,14 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   const search = useSearch({ strict: false }) as { tab?: string; pinned?: number };
   const taskLandingHash = useLocation({ select: (loc) => loc.hash });
   useEffect(() => {
-    if (search.tab === "documents" || search.pinned === 1)
+    if (
+      taskLandingHash.startsWith("document-") ||
+      search.tab === "documents" ||
+      search.pinned === 1
+    )
       conversationSessionStore.setActiveTab(projectId, "documents");
     else if (search.tab === "board") conversationSessionStore.setActiveTab(projectId, "board");
-  }, [projectId, search.tab, search.pinned]);
+  }, [projectId, search.tab, search.pinned, taskLandingHash]);
 
   const workspace = useSyncExternalStore(
     (onStoreChange) => conversationSessionStore.subscribeWorkspace(projectId, onStoreChange),

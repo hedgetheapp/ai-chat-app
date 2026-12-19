@@ -2,7 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { dated, documents, members, Refusal, undated } from "../tasks/api";
 import { invalidateLinkCount } from "../tasks/link-count";
-import { projectName } from "../tasks/presentation";
+import { noteHref, projectName } from "../tasks/presentation";
 import { label, tasks } from "../tasks/store";
 import type { DocumentInfo, Option, Task } from "../tasks/types";
 import {
@@ -412,13 +412,9 @@ export function ProposalCard({
                         </button>
                       )}
                       {doc && (
-                        <Link
-                          className="underline"
-                          to="/documents/$documentId"
-                          params={{ documentId: doc.id }}
-                        >
+                        <a className="underline" href={noteHref(doc)}>
                           関連ノート：{doc.title}
-                        </Link>
+                        </a>
                       )}
                       {r.document_id && !doc && (
                         <span>ノートの参照先を取得できません（{r.document_id}）</span>
