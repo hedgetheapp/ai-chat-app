@@ -87,8 +87,24 @@ export function diffLines(before: string, after: string): DiffLine[] {
     let left = start,
       right = start;
     function gap(stopA: number, stopB: number) {
-      while (left < stopA) out.push({ kind: "remove", text: a[left++] ?? "" });
-      while (right < stopB) out.push({ kind: "add", text: b[right++] ?? "" });
+      // Retain shared boundary rows inside each gap, including repeated empty
+      // separators whose occurrence indices did not pair as anchors.
+      while (left < stopA && right < stopB && a[left] === b[right]) {
+        out.push({ kind: "same", text: a[left++] ?? "" });
+        right++;
+      }
+      let diffEndA = stopA,
+        diffEndB = stopB;
+      while (diffEndA > left && diffEndB > right && a[diffEndA - 1] === b[diffEndB - 1]) {
+        diffEndA--;
+        diffEndB--;
+      }
+      while (left < diffEndA) out.push({ kind: "remove", text: a[left++] ?? "" });
+      while (right < diffEndB) out.push({ kind: "add", text: b[right++] ?? "" });
+      while (left < stopA) {
+        out.push({ kind: "same", text: a[left++] ?? "" });
+        right++;
+      }
     }
     for (const p of anchors.reverse()) {
       gap(p.left, p.right);

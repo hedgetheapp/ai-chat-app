@@ -247,3 +247,15 @@ it("FIX1 I3: swapping the end lines must not swallow the common middle", () => {
   expect(diff.filter((x) => x.kind === "same").map((x) => x.text)).toEqual(rows.slice(1, -1));
   expect(changePositions(diff)).toHaveLength(2);
 });
+
+it("FIX2 I3: 750 paragraphs retain every unchanged blank separator", () => {
+  const paragraphs = Array.from({ length: 750 }, (_, i) => `段落 ${i + 1}`);
+  const before = [...paragraphs.flatMap((line) => ["", line]), "旧末"];
+  const after = ["# 見出し", ...before.slice(1, -1), "新末"];
+  expect(before).toHaveLength(1501);
+  const diff = diffLines(before.join("\n"), after.join("\n"));
+  expect(changePositions(diff)).toHaveLength(2);
+  expect(diff.filter((line) => line.kind === "same" && line.text === "")).toHaveLength(749);
+  expect(diff.filter((line) => line.kind !== "add").map((line) => line.text)).toEqual(before);
+  expect(diff.filter((line) => line.kind !== "remove").map((line) => line.text)).toEqual(after);
+});

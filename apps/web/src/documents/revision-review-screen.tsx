@@ -29,7 +29,12 @@ const issueCopy: Record<RevisionIssue, string> = {
   mismatch: "起案後に元の正本が更新されました。現在の正本を基に再起案してください。",
   updated: "確認後に文書が更新されました。最新の内容を読み直してください。",
 };
-type Snapshot = Comparison & { links: number; successor: string | null; time: string };
+type Snapshot = Comparison & {
+  links: number;
+  latestCanonicalId: string | null;
+  directSuccessorId: string | null;
+  time: string;
+};
 type View = "raw" | "proposal" | "base";
 export function RevisionReviewRoute() {
   const { documentId } = useParams({ from: "/documents/$documentId/revision-review" });
@@ -214,8 +219,8 @@ function RevisionReview({ documentId }: { documentId: string }) {
         const next: Snapshot = {
           ...pair,
           links: links.length,
-          successor:
-            previous?.latest_canonical_document_id ?? previous?.successor_document_id ?? null,
+          latestCanonicalId: previous?.latest_canonical_document_id ?? null,
+          directSuccessorId: previous?.successor_document_id ?? null,
           time: new Date().toISOString(),
         };
         const seen = current.current;
@@ -225,7 +230,9 @@ function RevisionReview({ documentId }: { documentId: string }) {
             seen.base.revision !== next.base.revision ||
             seen.proposal.doc_status !== next.proposal.doc_status ||
             seen.base.doc_status !== next.base.doc_status ||
-            seen.links !== next.links
+            seen.links !== next.links ||
+            seen.latestCanonicalId !== next.latestCanonicalId ||
+            seen.directSuccessorId !== next.directSuccessorId
           )
             setUpdated(true);
         } else {
@@ -467,11 +474,21 @@ function RevisionReview({ documentId }: { documentId: string }) {
                   </Link>
                 </>
               )}{" "}
-              {!staleFacts && value.successor && (
-                <Link to="/documents/$documentId" params={{ documentId: value.successor }}>
+              {!staleFacts && value.latestCanonicalId && (
+                <Link to="/documents/$documentId" params={{ documentId: value.latestCanonicalId }}>
                   現在の後継正本を開く
                 </Link>
               )}{" "}
+              {!staleFacts &&
+                value.directSuccessorId &&
+                value.directSuccessorId !== value.latestCanonicalId && (
+                  <Link
+                    to="/documents/$documentId"
+                    params={{ documentId: value.directSuccessorId }}
+                  >
+                    直接の後継を履歴として開く（現在の正本ではありません）
+                  </Link>
+                )}{" "}
               {value.proposal.project_id && (
                 <Link to="/projects/$projectId" params={{ projectId: value.proposal.project_id }}>
                   プロジェクト会話へ戻る

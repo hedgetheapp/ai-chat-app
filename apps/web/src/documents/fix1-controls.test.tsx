@@ -212,6 +212,67 @@ it("I1 and I2: retry a rejected comparison without a second POST, display observ
   expect(screen.queryByRole("button", { name: "この改訂案をアーカイブする" })).toBeNull();
   expect(api.approve).toHaveBeenCalledTimes(1);
 });
+it("FIX2 I1: a read after refusal must not present the direct successor as current", async () => {
+  const { Refusal } = await import("../tasks/api");
+  api.approve.mockRejectedValue(new Refusal(409, "base_not_canonical", null));
+  render(<RevisionReviewRoute />);
+  const approve = await screen.findByRole("button", { name: "この改訂案を承認して正本にする" });
+  fireEvent.click(approve);
+  await screen.findByText(/現在の版・状態は未確認/);
+
+  const snap = pair();
+  const base = { ...snap.base, revision: 8, doc_status: "archived" };
+  api.comparison.mockResolvedValue({ ...snap, base });
+  api.detail.mockResolvedValue({
+    ...base,
+    latest_canonical_document_id: null,
+    successor_document_id: "C",
+  });
+  fireEvent.click(btn("最新の内容を読み直す"));
+  const history = await screen.findByRole("link", { name: /直接の後継を履歴として開く/ });
+  expect(history).toHaveAttribute("href", "/documents/C");
+  expect(history).toHaveTextContent("現在の正本ではありません");
+  expect(screen.queryByRole("link", { name: "現在の後継正本を開く" })).toBeNull();
+  expect(api.approve).toHaveBeenCalledTimes(1);
+});
+
+it.each(["current", "direct"] as const)(
+  "FIX2 I1: inspect invalidates the links when only the %s successor changes",
+  async (changed) => {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const snap = pair();
+    const base = { ...snap.base, revision: 8, doc_status: "archived" };
+    api.comparison.mockResolvedValue({ ...snap, base });
+    const first = { ...base, latest_canonical_document_id: "C", successor_document_id: "B1" };
+    api.detail.mockResolvedValue(first);
+    render(<RevisionReviewRoute />);
+    const currentName = "現在の後継正本を開く";
+    const old = await screen.findByRole("link", { name: currentName });
+    expect(old).toHaveAttribute("href", "/documents/C");
+
+    const next =
+      changed === "current"
+        ? { ...first, latest_canonical_document_id: "D" }
+        : { ...first, successor_document_id: "B2" };
+    api.detail.mockResolvedValue(next);
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await screen.findByText(/現在の版・状態は未確認/);
+    expect(screen.queryByRole("link", { name: currentName })).toBeNull();
+    expect(screen.queryByRole("link", { name: /直接の後継を履歴として開く/ })).toBeNull();
+
+    fireEvent.click(btn("最新の内容を読み直す"));
+    const current = await screen.findByRole("link", { name: currentName });
+    expect(current).toHaveAttribute("href", `/documents/${next.latest_canonical_document_id}`);
+    expect(screen.getByRole("link", { name: /直接の後継を履歴として開く/ })).toHaveAttribute(
+      "href",
+      `/documents/${next.successor_document_id}`,
+    );
+    expect(api.approve).not.toHaveBeenCalled();
+  },
+);
+
 it("I4 and I5: offline blocks both S19 controls; departed confirmation stays available without navigating", async () => {
   let complete: (v: Doc) => void = () => {};
   api.approve.mockReturnValue(

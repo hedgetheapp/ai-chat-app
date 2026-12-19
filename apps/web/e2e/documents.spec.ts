@@ -392,6 +392,64 @@ for (const [label, width, height] of [
       await expect(button(page, "この改訂案をアーカイブする")).toHaveCount(0);
       expect(a.writes).toHaveLength(1);
     });
+    test("FIX2 I1 distinguishes historical successor and invalidates a stale current link", async ({
+      page,
+    }) => {
+      const a = await mock(page, [proposal(), base()]);
+      await page.goto("/documents/proposal/revision-review");
+      const approve = button(page, "この改訂案を承認して正本にする");
+      await expect(approve).toBeEnabled();
+      const archived = base({
+        revision: 8,
+        doc_status: "archived",
+        latest_canonical_document_id: null,
+        successor_document_id: "C",
+      });
+      a.docs.set("base", archived);
+      a.fault.code = "base_not_canonical";
+      await approve.click();
+      const area = page.getByLabel("承認の競合");
+      const current = area.getByRole("link", { name: "現在の後継正本を開く", exact: true });
+      const history = area.getByRole("link", { name: /直接の後継を履歴として開く/ });
+      const reread = button(page, "最新の内容を読み直す");
+      await expect(area).toContainText("未確認");
+      await reread.click();
+      await expect(history).toHaveAttribute("href", "/documents/C");
+      await expect(current).toHaveCount(0);
+
+      // Only successor metadata changes; the documents and link count do not.
+      a.docs.set("base", { ...archived, latest_canonical_document_id: "D" });
+      await reread.click();
+      await expect(current).toHaveAttribute("href", "/documents/D");
+      a.docs.set("base", { ...archived, latest_canonical_document_id: "E" });
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await expect(area).toContainText("未確認");
+      await expect(current).toHaveCount(0);
+      await expect(history).toHaveCount(0);
+      await reread.click();
+      await expect(current).toHaveAttribute("href", "/documents/E");
+      await expect(history).toHaveAttribute("href", "/documents/C");
+      expect(a.writes).toHaveLength(1);
+    });
+
+    test("FIX2 I3 jumps directly to the last edit across 750 paragraphs", async ({ page }) => {
+      const paragraphs = Array.from({ length: 750 }, (_, i) => `段落 ${i + 1}`);
+      const before = [...paragraphs.flatMap((line) => ["", line]), "旧末"];
+      const after = ["# 見出し", ...before.slice(1, -1), "新末"];
+      await mock(page, [
+        proposal({ title: "同じ", content_md: after.join("\n") }),
+        base({ title: "同じ", content_md: before.join("\n") }),
+      ]);
+      await page.goto("/documents/proposal/revision-review");
+      await expect(button(page, "変更のない 1493 行を展開")).toBeVisible();
+      const next = button(page, "次の変更");
+      await next.click();
+      await expect(page.locator("#revision-line-0")).toBeFocused();
+      await next.click();
+      await expect(page.locator(".doc-diff-row:focus")).toContainText("旧末");
+      await expect(next).toBeDisabled();
+    });
+
     test("FIX1 I5 a later confirmed response does not reclaim another document", async ({
       page,
     }) => {
