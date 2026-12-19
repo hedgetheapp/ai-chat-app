@@ -44,16 +44,18 @@
           "simple": { "limit": 10, "period": 60 }
         }
       ],
-      // database_id は段階4 で D1 を作成した実 ID を設定する（未作成の間は入れない）。
+      // database_id は段階4（2026-12-19）で作成した staging 用 D1 の実 ID。
       "d1_databases": [
         {
           "binding": "APP_DB",
           "database_name": "ai-chat-app-app-staging",
+          "database_id": "4af1d3c9-06ef-43b3-8b5e-99ec7886d491",
           "migrations_dir": "../../migrations/app"
         },
         {
           "binding": "AUTH_DB",
           "database_name": "ai-chat-app-auth-staging",
+          "database_id": "ff18b6e5-fcd9-49a6-befa-c0ae7ee2c45e",
           "migrations_dir": "../../migrations/auth"
         }
       ],
