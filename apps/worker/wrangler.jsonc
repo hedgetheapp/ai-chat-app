@@ -90,16 +90,18 @@
           "simple": { "limit": 10, "period": 60 }
         }
       ],
-      // database_id は段階6 で D1 を作成した実 ID を設定する（未作成の間は入れない）。
+      // database_id は段階6（2026-12-19）で作成した prod 用 D1 の実 ID。
       "d1_databases": [
         {
           "binding": "APP_DB",
           "database_name": "ai-chat-app-app-prod",
+          "database_id": "b6b8be7e-4a00-4681-af84-0122f9f9fabd",
           "migrations_dir": "../../migrations/app"
         },
         {
           "binding": "AUTH_DB",
           "database_name": "ai-chat-app-auth-prod",
+          "database_id": "377e8568-82fe-4802-b35a-56a5afeb28b4",
           "migrations_dir": "../../migrations/auth"
         }
       ],
