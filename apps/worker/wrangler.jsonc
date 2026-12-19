@@ -6,6 +6,14 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "preview_urls": false,
+  // Web 画面（SPA）の配信：apps/web のビルド成果物（../web/dist）を Static Assets で配信する。
+  // API 経路（/api/*）と /health は Worker を先に処理し、画面配信へ吸わせない。
+  // それ以外の経路で実ファイルが無い場合は SPA フォールバック（index.html）で返す。
+  "assets": {
+    "directory": "../web/dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/health"]
+  },
   "triggers": { "crons": ["* * * * *"] },
   // 10 回 / 60 秒は判断3 で確定（2026-12-19）。
   // namespace_id は環境ごとに分ける（同一 ID だと環境をまたいでカウンタを共有するため）。
