@@ -63,6 +63,7 @@ function makeClaim(overrides?: {
       conversation_id: "conv-c1",
       message_id: "msg-2",
       provider_id: "codex_exec",
+      provider_key: "codex_exec",
       target_member_id: "member-c1",
       job_type: "reply",
       retry_policy: "at_least_once",

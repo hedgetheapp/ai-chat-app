@@ -47,6 +47,7 @@ it("claims and completes a job while WS is offline, writes state and stops", asy
           conversation_id: "conversation-1",
           message_id: "message-1",
           provider_id: "provider-1",
+          provider_key: "provider-1",
           target_member_id: "member-1",
           job_type: "reply",
           retry_policy: "at_least_once",

@@ -28,6 +28,7 @@ type ClaimResponse = {
 type Fixture = {
   projectId: string;
   providerId: string;
+  providerKey: string;
   conversationId: string;
   members: [string, string];
 };
@@ -114,6 +115,7 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
     const db = harness.appDb;
     const projectId = id();
     const providerId = id();
+    const providerKey = `codex-${providerId}`;
     const conversationId = id();
     const memberA = id();
     const memberB = id();
@@ -134,7 +136,7 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
              supports_usage_reporting, supports_server_session, created_at, updated_at
            ) VALUES (?, ?, 'Codex', 'codex_exec', 1, 1, 1, 1, 1, 1, ?, ?)`,
         )
-        .bind(providerId, `codex-${providerId}`, nowIso, nowIso),
+        .bind(providerId, providerKey, nowIso, nowIso),
       db
         .prepare(
           `INSERT INTO ai_provider_models (
@@ -169,7 +171,7 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
         .bind(conversationId, projectId, nowIso, nowIso),
     ]);
 
-    return { projectId, providerId, conversationId, members: [memberA, memberB] };
+    return { projectId, providerId, providerKey, conversationId, members: [memberA, memberB] };
   }
 
   async function insertMessage(
@@ -230,7 +232,7 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
     const res = await runnerPost("/api/v1/runner/jobs/claim", {
       runner_id: "runner-b8",
       runtime_env_id: runtimeEnvId,
-      eligible_provider_ids: [fixture.providerId],
+      eligible_provider_ids: [fixture.providerKey],
     });
     expect(res.status).toBe(200);
     return (await res.json()) as ClaimResponse;
@@ -1453,7 +1455,7 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
       const emptyClaimRes = await runnerPost("/api/v1/runner/jobs/claim", {
         runner_id: "runner-b8",
         runtime_env_id: "vm-b8",
-        eligible_provider_ids: [fixture.providerId],
+        eligible_provider_ids: [fixture.providerKey],
       });
       expect(emptyClaimRes.status).toBe(204);
       const { results: cancelSuccessors } = await harness.appDb
@@ -2199,7 +2201,7 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
       const claim3Res = await runnerPost("/api/v1/runner/jobs/claim", {
         runner_id: "runner-b8",
         runtime_env_id: "vm-b8",
-        eligible_provider_ids: [fixture.providerId],
+        eligible_provider_ids: [fixture.providerKey],
       });
       expect(claim3Res.status).toBe(204);
       for (const jobId of unconfirmableIds) {
@@ -2357,7 +2359,7 @@ describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
           body: JSON.stringify({
             runner_id: "runner-b8",
             runtime_env_id: "vm-b8",
-            eligible_provider_ids: [fixture.providerId],
+            eligible_provider_ids: [fixture.providerKey],
           }),
         },
         { ...harness.env, APP_DB: wrappedDb },

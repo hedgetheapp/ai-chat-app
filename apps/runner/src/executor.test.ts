@@ -49,7 +49,7 @@ class FakeWorkerApi extends WorkerApi {
         switch (action) {
           case "claim": {
             const eligible = body.eligible_provider_ids as string[];
-            const index = jobs.findIndex(({ job }) => eligible.includes(job.provider_id));
+            const index = jobs.findIndex(({ job }) => eligible.includes(job.provider_key));
             if (index < 0) return new Response(null, { status: 204 });
             return Response.json(jobs.splice(index, 1)[0]);
           }
@@ -113,6 +113,7 @@ function claim(id: string, now: number): ClaimResponse {
       conversation_id: "conversation",
       message_id: "message",
       provider_id: "provider",
+      provider_key: "provider",
       target_member_id: "member",
       job_type: "reply",
       retry_policy: "at_least_once",
@@ -141,7 +142,12 @@ afterEach(async () => {
 });
 
 async function setup(
-  options: { delayMs?: number; heartbeatMs?: number; outcome?: ExecutionOutcome } = {},
+  options: {
+    delayMs?: number;
+    heartbeatMs?: number;
+    outcome?: ExecutionOutcome;
+    providerKey?: string;
+  } = {},
 ) {
   const stateDir = await mkdtemp(join(tmpdir(), "runner-executor-"));
   cleanups.push(() => rm(stateDir, { recursive: true, force: true }));
@@ -171,7 +177,7 @@ async function setup(
   const children = await ChildrenRegistry.load(config);
   const events: OpsEvent[] = [];
   const adapter = new MockAdapter({
-    providerId: "provider",
+    providerId: options.providerKey ?? "provider",
     behavior: () => ({
       delayMs: options.delayMs ?? 0,
       outcome: options.outcome ?? completed,
@@ -205,6 +211,7 @@ async function setup(
     executor,
     createExecutor,
     stateDir,
+    slots,
     now,
     advance(ms: number) {
       offset += ms;
@@ -253,6 +260,63 @@ describe("JobExecutor", () => {
       runtime_env_id: "runtime",
     });
     expect(children.list()).toEqual([]);
+  });
+
+  it("行 ID が UUIDv7 でもキーでアダプタを選び、完了後に同じキーの枠を返す", async () => {
+    const providerKey = "codex_exec";
+    const providerRowId = "019b4f0e-f800-7000-8000-000000000080";
+    const { api, adapter, executor, now, slots } = await setup({ providerKey });
+    const release = vi.spyOn(slots, "release");
+    const response = claim("uuid-provider", now());
+    response.job.provider_id = providerRowId;
+    response.job.provider_key = providerKey;
+    api.enqueue(response);
+    executor.requestClaim();
+
+    await vi.waitFor(() => {
+      expect(api.callsFor("complete")).toHaveLength(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+    expect(api.callsFor("claim")[0]?.body.eligible_provider_ids).toEqual([providerKey]);
+    expect(adapter.starts).toHaveLength(1);
+    expect(adapter.starts[0]).toMatchObject({
+      providerId: providerKey,
+      claim: { job: { provider_id: providerRowId, provider_key: providerKey } },
+    });
+    expect(api.callsFor("started")[0]?.body).toMatchObject({
+      lease_token: response.lease_token,
+      attempt_generation: response.attempt_generation,
+    });
+    expect(api.callsFor("complete")[0]?.body).toMatchObject({
+      lease_token: response.lease_token,
+      attempt_generation: response.attempt_generation,
+    });
+    expect(release).toHaveBeenCalledExactlyOnceWith(providerKey);
+  });
+
+  it("行 ID が UUIDv7 でも起動失敗時のクールダウンと枠解放をキーに結び付ける", async () => {
+    const providerKey = "codex_exec";
+    const { api, adapter, events, executor, now, slots } = await setup({ providerKey });
+    const setCooldown = vi.spyOn(slots, "setCooldown");
+    const release = vi.spyOn(slots, "release");
+    vi.spyOn(adapter, "start").mockImplementationOnce(() => {
+      throw new Error("synthetic adapter start failure");
+    });
+    const response = claim("uuid-provider-failure", now());
+    response.job.provider_id = "019b4f0e-f800-7000-8000-000000000080";
+    response.job.provider_key = providerKey;
+    api.enqueue(response);
+    executor.requestClaim();
+
+    await vi.waitFor(() => {
+      expect(api.callsFor("fail")).toHaveLength(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+    expect(api.callsFor("fail")[0]?.body.error_code).toBe("ADAPTER_START_FAILED");
+    expect(setCooldown).toHaveBeenCalledExactlyOnceWith(providerKey, expect.any(Number));
+    expect(release).toHaveBeenCalledExactlyOnceWith(providerKey);
+    expect(events).toContainEqual({ type: "provider_cooldown", providerId: providerKey });
+    expect(api.callsFor("complete")).toHaveLength(0);
   });
 
   it("接続の枠を使用中は同じ接続の次のジョブを claim しない", async () => {
