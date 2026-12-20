@@ -2,6 +2,7 @@ import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
 import type { BudgetTracker } from "../observability/budget";
+import { ONLINE_WINDOW_SEC } from "../runner-status";
 import { countJobsByProvider } from "./jobs-summary";
 import { nextTimestamp } from "./members";
 import type { SettingsModel, SettingsProvider } from "./resolve";
@@ -62,12 +63,34 @@ type ProviderRouteOptions = {
   budget?: BudgetTracker;
 };
 
-const defaultConnectionCheck: ConnectionCheckPort = {
-  async check() {
-    // Runner チャネルが利用可能になったら T-33/T-10 でこのポートに差し込む。
-    return { outcome: "failed", reason: "runner_unreachable" };
-  },
-};
+function createRunnerHeartbeatConnectionCheck(
+  db: D1Database,
+  now: () => number,
+): ConnectionCheckPort {
+  return {
+    async check() {
+      const { results, success } = await db
+        .prepare("SELECT last_heartbeat_at FROM runner_heartbeats")
+        .all<{ last_heartbeat_at: string }>();
+      if (!success) {
+        throw new Error("Failed to read runner heartbeats");
+      }
+
+      const judgedAtMs = now();
+      const hasOnlineRunner = results.some(({ last_heartbeat_at }) => {
+        const heartbeatAtMs = Date.parse(last_heartbeat_at);
+        return (
+          Number.isFinite(heartbeatAtMs) &&
+          Math.max(0, judgedAtMs - heartbeatAtMs) <= ONLINE_WINDOW_SEC * 1000
+        );
+      });
+
+      return hasOnlineRunner
+        ? { outcome: "ok" }
+        : { outcome: "failed", reason: "runner_unreachable" };
+    },
+  };
+}
 
 const providersPath = "/api/v1/providers";
 const connectionCheckTimeoutMs = 15_000;
@@ -131,7 +154,7 @@ async function runConnectionCheck(
 
 export function registerProviderRoutes(
   app: Hono<AppEnv>,
-  { now = Date.now, connectionCheck = defaultConnectionCheck, budget }: ProviderRouteOptions = {},
+  { now = Date.now, connectionCheck, budget }: ProviderRouteOptions = {},
 ): void {
   app.get(providersPath, async (c) => {
     const db = c.env.APP_DB;
@@ -301,7 +324,8 @@ export function registerProviderRoutes(
       return c.json({ error: "not_found" }, 404);
     }
 
-    const result = await runConnectionCheck(connectionCheck, provider);
+    const port = connectionCheck ?? createRunnerHeartbeatConnectionCheck(c.env.APP_DB, now);
+    const result = await runConnectionCheck(port, provider);
     return c.json({
       provider_id: provider.id,
       outcome: result.outcome,
