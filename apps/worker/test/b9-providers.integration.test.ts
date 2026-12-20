@@ -174,6 +174,54 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
       .first<{ is_enabled: number; updated_at: string }>();
   }
 
+  async function withRunnerHeartbeats(
+    lastHeartbeatTimes: readonly string[],
+    verify: (runnerIds: string[]) => Promise<void>,
+  ): Promise<void> {
+    const db = harness.appDb;
+    const rows = lastHeartbeatTimes.map((lastHeartbeatAt) => ({
+      runnerId: fixtureId(),
+      lastHeartbeatAt,
+    }));
+    const runnerIds = rows.map(({ runnerId }) => runnerId);
+    try {
+      await db.batch(
+        rows.map(({ runnerId, lastHeartbeatAt }) =>
+          db
+            .prepare(
+              `INSERT INTO runner_heartbeats
+                 (runner_id, host_label, boot_id, ws_connected, active_jobs_count, last_heartbeat_at)
+               VALUES (?, 'B9 Runner fixture', 'b9-fixture-boot', 0, 0, ?)`,
+            )
+            .bind(runnerId, lastHeartbeatAt),
+        ),
+      );
+      await verify(runnerIds);
+    } finally {
+      await db.batch(
+        runnerIds.map((runnerId) =>
+          db.prepare("DELETE FROM runner_heartbeats WHERE runner_id = ?").bind(runnerId),
+        ),
+      );
+    }
+  }
+
+  async function expectDefaultConnectionCheck(
+    judgedAtMs: number,
+    outcome: "ok" | "failed",
+  ): Promise<void> {
+    const app = createTestApp(() => judgedAtMs);
+    const path = `${providersPath}/${fixtures.providerId}/connection-check`;
+    const response = await request(app, path, { method: "POST" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      provider_id: fixtures.providerId,
+      outcome,
+      reason: outcome === "ok" ? "ok" : "runner_unreachable",
+      checked_at: new Date(judgedAtMs).toISOString(),
+    });
+  }
+
   test(
     "一覧に能力フラグ、モデル、版、利用メンバー総数、ジョブ件数を返す",
     async () => {
@@ -270,6 +318,85 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
         checked_at: new Date(now()).toISOString(),
       });
       expect(await readState()).toEqual(before);
+    },
+    testTimeout,
+  );
+
+  test(
+    "新鮮な心拍が1件あれば、WebSocket未接続でも未注入の接続確認は成功し状態を保存しない",
+    async () => {
+      const now = () => initialTimeMs + 60_000;
+      const before = await readState();
+      expect(before).toEqual({ is_enabled: 0, updated_at: initialTime });
+      const staleTime = new Date(initialTimeMs - 200_000).toISOString();
+
+      await withRunnerHeartbeats([staleTime, "not-a-timestamp", initialTime], async () => {
+        await expectDefaultConnectionCheck(now(), "ok");
+
+        const port: ConnectionCheckPort = {
+          async check() {
+            return { outcome: "failed", reason: "auth_failed" };
+          },
+        };
+        const path = `${providersPath}/${fixtures.providerId}/connection-check`;
+        const injected = await request(createTestApp(now, port), path, { method: "POST" });
+        expect(injected.status).toBe(200);
+        expect(await injected.json()).toEqual({
+          provider_id: fixtures.providerId,
+          outcome: "failed",
+          reason: "auth_failed",
+          checked_at: new Date(now()).toISOString(),
+        });
+        expect(await readState()).toEqual(before);
+      });
+    },
+    testTimeout,
+  );
+
+  test(
+    "心拍が150秒を1ms超えた行だけなら、未注入の接続確認は到達不能",
+    async () => {
+      await withRunnerHeartbeats([initialTime], async ([runnerId]) => {
+        const judgedAtMs = initialTimeMs + 150_001;
+        await expectDefaultConnectionCheck(judgedAtMs, "failed");
+
+        const app = createTestApp(() => judgedAtMs);
+        const status = await request(app, "/api/v1/runner/status");
+        expect(status.status).toBe(200);
+        expect(await status.json()).toMatchObject({
+          online_window_sec: 150,
+          runners: [{ runner_id: runnerId, status: "offline" }],
+        });
+      });
+    },
+    testTimeout,
+  );
+
+  test(
+    "心拍がちょうど150秒なら、未注入の接続確認とRunner状態は共にオンライン",
+    async () => {
+      await withRunnerHeartbeats([initialTime], async ([runnerId]) => {
+        const judgedAtMs = initialTimeMs + 150_000;
+        await expectDefaultConnectionCheck(judgedAtMs, "ok");
+
+        const app = createTestApp(() => judgedAtMs);
+        const status = await request(app, "/api/v1/runner/status");
+        expect(status.status).toBe(200);
+        expect(await status.json()).toMatchObject({
+          online_window_sec: 150,
+          runners: [{ runner_id: runnerId, status: "online" }],
+        });
+      });
+    },
+    testTimeout,
+  );
+
+  test(
+    "読めない時刻の心拍しかなければ、未注入の接続確認は到達不能",
+    async () => {
+      await withRunnerHeartbeats(["not-a-timestamp"], async () => {
+        await expectDefaultConnectionCheck(initialTimeMs, "failed");
+      });
     },
     testTimeout,
   );

@@ -1,7 +1,7 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "./env";
 
-const ONLINE_WINDOW_SEC = 150;
+export const ONLINE_WINDOW_SEC = 150;
 const MAX_LABEL_LENGTH = 200;
 const MAX_PROVIDER_HEALTH_BYTES = 4096;
 
