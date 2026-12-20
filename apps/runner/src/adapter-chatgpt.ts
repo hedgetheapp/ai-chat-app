@@ -156,11 +156,25 @@ type StderrClassification = {
 
 const HTTP_ERROR_TARGET_RE = /^HTTP\s+\d+\s+from\s+(\S+?)(?::(?:\s|$)|$)/;
 const OAUTH_TOKEN_TARGET_RE = /(?:^|\/)oauth\/token(?:$|[/?#])/;
+const HELPER_TOKEN_ENDPOINT_HTTP_400_PREFIX = "HTTP 400 from token endpoint: ";
 
 function isOAuthTokenHttpError(errorText: string): boolean {
   const match = HTTP_ERROR_TARGET_RE.exec(errorText);
   const target = match?.[1];
   return target !== undefined && OAUTH_TOKEN_TARGET_RE.test(target);
+}
+
+function isHelperTokenEndpointInvalidGrant(errorText: string): boolean {
+  if (!errorText.startsWith(HELPER_TOKEN_ENDPOINT_HTTP_400_PREFIX)) return false;
+
+  // http_form の固定ターゲットと、JSON 本文の直下の OAuth エラーコードを両方照合。
+  // 説明文・別ターゲット・不完全な本文の部分文字列を根拠にしない。
+  try {
+    const body = JSON.parse(errorText.slice(HELPER_TOKEN_ENDPOINT_HTTP_400_PREFIX.length));
+    return asRecord(body)?.error === "invalid_grant";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -172,11 +186,13 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
   if (!trimmed) return null;
 
   let errorText = "";
+  let helperTokenEndpointInvalidGrant = false;
   try {
     const parsed = JSON.parse(trimmed) as unknown;
     const rec = asRecord(parsed);
     if (typeof rec?.error === "string") {
       errorText = rec.error.trim();
+      helperTokenEndpointInvalidGrant = isHelperTokenEndpointInvalidGrant(errorText);
     }
   } catch {
     errorText = trimmed.split("\n", 1)[0]?.trim() ?? "";
@@ -184,6 +200,7 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
   if (!errorText) return null;
 
   if (
+    helperTokenEndpointInvalidGrant ||
     isOAuthTokenHttpError(errorText) ||
     errorText.startsWith("HTTP 401") ||
     errorText.includes("no refresh token stored") ||
