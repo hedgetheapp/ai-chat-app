@@ -1,7 +1,13 @@
-import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "../frame";
 import {
   type CancelResult,
   type ConversationDisplayState,
@@ -25,6 +31,7 @@ import {
   type ResolvedMemberInfo,
 } from "./model";
 import { OutboxEntryRow } from "./outbox-entry-row";
+import { OutboxScreen } from "./outbox-screen";
 import type { OutboxLookupStatus } from "./use-outbox-lookups";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -560,6 +567,29 @@ describe("S21 OutboxScreen", () => {
     expect(screen.queryByTestId("outbox-main-link")).toBeNull();
   });
 
+  it("1c. standalone form (no shared navigation) keeps the メイン会話へ link", async () => {
+    mockOutboxApis();
+    const stub = new StubOutboxEngine(makeSnapshot());
+    const root = createRootRoute({ component: () => <OutboxScreen /> });
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ["/outbox"] }),
+      routeTree: root,
+    });
+    render(
+      <OutboxProvider engine={stub.asEngine()}>
+        <UnsavedChangesProvider>
+          <ProjectsProvider>
+            <RouterProvider router={router} />
+          </ProjectsProvider>
+        </UnsavedChangesProvider>
+      </OutboxProvider>,
+    );
+    const mainLink = await screen.findByTestId("outbox-main-link");
+    expect(mainLink).toHaveTextContent("メイン会話へ");
+    expect(mainLink.getAttribute("href")).toBe("/");
+    expect(screen.getByRole("heading", { level: 1, name: "送信箱" })).toBeTruthy();
+  });
+
   it("1b. renders 元の画面に戻る button when __TSR_index >= 1", async () => {
     window.history.replaceState({ __TSR_index: 2 }, "");
     mockOutboxApis();
@@ -970,6 +1000,13 @@ describe("S21 OutboxScreen", () => {
     // (outbox-banners itself may render the pending-entries explanation, §6-2).
     expect(screen.getByTestId("auth-paused-banner")).toBeTruthy();
     expect(screen.getAllByTestId("auth-paused-banner")).toHaveLength(1);
+    // The banners container must not carry a second auth notice under another
+    // testid either: no alert role and no relogin action inside it (任意1).
+    const bannersEl = screen.queryByTestId("outbox-banners");
+    if (bannersEl) {
+      expect(within(bannersEl).queryByRole("alert")).toBeNull();
+      expect(within(bannersEl).queryByRole("button", { name: "再ログイン" })).toBeNull();
+    }
 
     fireEvent.click(within(row).getByRole("button", { name: "再ログイン" }));
 

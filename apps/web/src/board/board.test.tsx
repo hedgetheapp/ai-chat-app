@@ -4,11 +4,24 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ConversationDetail } from "../conversation/types";
 import type { OutboxEntry } from "../lib/outbox/types";
 import { blockedQueue, confirmEmptyTail } from "./api";
-import { BoardView, ColumnHead, Commander, localStatusLabel } from "./board-view";
+import {
+  BoardView,
+  ColumnHead,
+  Commander,
+  localStatusLabel,
+  pagerFocusDirection,
+} from "./board-view";
 import { Consumption, representative } from "./job-detail";
 import { buildLanding, navigationTo, watchDestination } from "./landing";
 import { bindRow } from "./pane";
-import { actionLabel, CancelControl, Status, Times } from "./parts";
+import {
+  actionLabel,
+  BoardJobTime,
+  BoardJobTimeDetails,
+  CancelControl,
+  Status,
+  Times,
+} from "./parts";
 import {
   appendPage,
   BoardStore,
@@ -33,7 +46,7 @@ import {
   shouldPoll,
   titleFor,
 } from "./store";
-import { parseBoard, parseDetail, parsePage } from "./types";
+import { parseBoard, parseDetail, parsePage, type Timing } from "./types";
 
 let localEntries: OutboxEntry[] = [];
 vi.mock("../frame/outbox-context", () => ({
@@ -496,6 +509,81 @@ it("tracks the member rather than the old index; plain opens never claim a statu
   expect(buildLanding({ ...target, messageId: "m" })?.destination.jobId).toBe("j");
   expect(buildLanding({ ...target, messageId: null })).toBeNull();
   expect(actionLabel("waiting_approval", null)).toBe("会話を開く");
+});
+
+it("S14: keeps full midnight-crossing timing for the same row without inventing missing data", () => {
+  const started_at = "2026-12-19T14:55:00.000Z";
+  const ended_at = "2026-12-19T15:05:00.000Z";
+  const markup = (patch: Partial<Timing>) =>
+    html(
+      <BoardJobTimeDetails
+        timing={{ ...timing, ...patch }}
+        title="日またぎのジョブ"
+        titleId="example-job-title"
+        status={<span>実行中</span>}
+      />,
+    );
+  const measured = markup({ started_at, ended_at, actual_sec: 33 });
+  expect(measured).toContain('aria-haspopup="dialog"');
+  expect(measured).toContain('aria-describedby="example-job-title"');
+  expect(measured).toContain('aria-label="時刻・状態を確認"');
+  expect(measured).toMatch(/aria-controls="([^"]+)"[\s\S]*<dialog id="\1"/);
+  expect(measured).not.toMatch(/<dialog[^>]*\sopen(?:[\s=>])/);
+  expect(measured).toMatch(/12月19日 23:55[\s\S]*12月20日 00:05[\s\S]*33秒/);
+  expect(measured).toContain('method="dialog"');
+
+  const missing = markup({ started_at: null, ended_at: null, actual_sec: null });
+  expect(missing).toMatch(/開始未定[\s\S]*終了未定[\s\S]*実測なし/);
+  expect(missing).not.toContain("0秒");
+  const missingStart = markup({ started_at: null, ended_at, actual_sec: null });
+  expect(missingStart).toMatch(/開始未定[\s\S]*12月20日 00:05[\s\S]*実測なし/);
+  const pending = { ...timing, started_at, ended_at: null, actual_sec: null };
+  const preview = html(<BoardJobTime timing={pending} />);
+  expect(preview.replaceAll("<!-- -->", "")).toContain("12月19日 23:55");
+  expect(preview).not.toMatch(/<\/time>.*–|0秒|実測なし/);
+  const knownZero = markup({ started_at, ended_at: null, actual_sec: 0 });
+  expect(knownZero).toContain("0秒");
+  expect(knownZero).not.toContain("実測なし");
+});
+
+it("S14: a working row keeps its conversation, stop, and chevron alongside the timing control", () => {
+  const store = new BoardStore("p");
+  const base = store.snapshot();
+  const data = parseBoard(board);
+  const col = first();
+  const original = col.groups.awaiting_action.cards[0]!;
+  const working = {
+    ...original,
+    card_key: "overnight",
+    group: "working" as const,
+    status: "running" as const,
+    canonical_status: "running" as const,
+    status_label: "作業を引き継いで実行中",
+    started_at: "2026-12-19T14:55:00.000Z",
+    ended_at: "2026-12-19T15:05:00.000Z",
+    actual_sec: 44,
+  };
+  col.groups.working = { ...col.groups.working, cards: [working], total_count: 1 };
+  store.snapshot = () => ({ ...base, data: { ...data, columns: [col] } });
+  const screen = html(<BoardView store={store} visible />);
+  const row = screen.match(/<article data-card="overnight"[\s\S]*?<\/article>/)?.[0];
+  expect(row).toBeDefined();
+  expect(row).toContain('aria-label="会話を開く"');
+  expect(row).toContain("作業を引き継いで実行中");
+  expect(row).toContain('aria-label="時刻・状態を確認"');
+  expect(row).toMatch(/>停止<\/button>/);
+  expect(row).toContain('data-board-job-chevron="true"');
+  expect(row).toContain('aria-label="ジョブ詳細"');
+  expect(screen).toContain("省略");
+});
+
+it("S14: chooses the same paging direction in the middle and the opposite only at an edge", () => {
+  expect(pagerFocusDirection(-1, true, true)).toBe(-1);
+  expect(pagerFocusDirection(1, true, true)).toBe(1);
+  expect(pagerFocusDirection(-1, false, true)).toBe(1);
+  expect(pagerFocusDirection(1, true, false)).toBe(-1);
+  expect(pagerFocusDirection(1, false, false)).toBeNull();
+  expect(pagerFocusDirection(-1, false, false)).toBeNull();
 });
 
 it("keeps the shared queued_local wording and never recommends an unknown retry", () => {

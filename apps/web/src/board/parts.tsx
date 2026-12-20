@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActualDuration,
   EstimatedDuration,
@@ -319,6 +319,10 @@ function boardTime(value: string) {
   };
 }
 
+function BoardActualDuration({ seconds }: { seconds: number }) {
+  return seconds < 60 ? <>{seconds}秒</> : <ActualDuration seconds={seconds} />;
+}
+
 export function BoardJobTime({ timing }: { timing: Timing }) {
   const { started_at, ended_at, actual_sec } = timing;
   const start = started_at ? boardTime(started_at) : null;
@@ -345,9 +349,92 @@ export function BoardJobTime({ timing }: { timing: Timing }) {
         </>
       )}
       {actual_sec != null && (
-        <> ・ {actual_sec < 60 ? `${actual_sec}秒` : <ActualDuration seconds={actual_sec} />}</>
+        <>
+          {" "}
+          ・ <BoardActualDuration seconds={actual_sec} />
+        </>
       )}
     </span>
+  );
+}
+
+function BoardFullTime({ value }: { value: string }) {
+  const { year, date, clock } = boardTime(value);
+  return <time dateTime={value}>{`${year}年${date} ${clock}`}</time>;
+}
+
+export function BoardJobTimeDetails({
+  timing,
+  title,
+  titleId,
+  status,
+}: {
+  timing: Timing;
+  title: string;
+  titleId: string;
+  status: ReactNode;
+}) {
+  const panel = useRef<HTMLDialogElement | null>(null);
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const headingId = useId();
+  const { started_at, ended_at, actual_sec } = timing;
+  return (
+    <>
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-controls={panelId}
+        aria-describedby={titleId}
+        aria-label="時刻・状態を確認"
+        className="m-0 inline-flex min-h-[var(--size-touch-target-min)] min-w-[var(--size-touch-target-min)] shrink-0 items-center justify-center whitespace-nowrap border-0 p-0 text-xs underline"
+        onClick={() => {
+          const dialog = panel.current;
+          if (dialog && !dialog.open) {
+            dialog.showModal();
+            setOpen(true);
+          }
+        }}
+      >
+        時刻・状態
+      </button>
+      <dialog
+        id={panelId}
+        ref={panel}
+        aria-labelledby={headingId}
+        onClose={() => setOpen(false)}
+        className="m-auto max-h-[calc(100%_-_2rem)] w-[min(24rem,calc(100%_-_2rem))] overflow-auto rounded-[var(--radius-md)] border border-border bg-background p-4 text-sm text-foreground [overflow-wrap:anywhere] backdrop:bg-black/40"
+      >
+        <h4 id={headingId} className="font-semibold">
+          ジョブの時刻と状態（日本時間）
+        </h4>
+        <p className="mt-1">{title}</p>
+        {open && <div className="mt-1 [&_span]:whitespace-normal">{status}</div>}
+        <dl className="mt-3 space-y-1">
+          <div>
+            <dt className="inline text-muted-foreground">開始：</dt>
+            <dd className="inline">
+              {started_at ? <BoardFullTime value={started_at} /> : "開始未定"}
+            </dd>
+          </div>
+          <div>
+            <dt className="inline text-muted-foreground">終了：</dt>
+            <dd className="inline">{ended_at ? <BoardFullTime value={ended_at} /> : "終了未定"}</dd>
+          </div>
+          <div>
+            <dt className="inline text-muted-foreground">所要時間：</dt>
+            <dd className="inline">
+              {actual_sec == null ? "実測なし" : <BoardActualDuration seconds={actual_sec} />}
+            </dd>
+          </div>
+        </dl>
+        <form method="dialog" className="mt-3 flex justify-end">
+          <button type="submit" className="min-h-[var(--size-touch-target-min)] px-2 underline">
+            閉じる
+          </button>
+        </form>
+      </dialog>
+    </>
   );
 }
 

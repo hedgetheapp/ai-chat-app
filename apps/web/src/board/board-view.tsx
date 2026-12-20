@@ -2,6 +2,7 @@ import { expRequiredForLevel, getJobStatusMeta } from "@ai-chat-app/shared";
 import { Link } from "@tanstack/react-router";
 import {
   type ReactNode,
+  type RefObject,
   useEffect,
   useId,
   useLayoutEffect,
@@ -24,6 +25,7 @@ import {
   actionLabel,
   BatonView,
   BoardJobTime,
+  BoardJobTimeDetails,
   CancelControl,
   FetchFailure,
   Records,
@@ -394,10 +396,24 @@ function LegacyBoardCard({
   );
 }
 
+type PageStep = -1 | 1;
+
+export function pagerFocusDirection(
+  step: PageStep,
+  previousEnabled: boolean,
+  nextEnabled: boolean,
+): PageStep | null {
+  if (step === -1) return previousEnabled ? -1 : nextEnabled ? 1 : null;
+  return nextEnabled ? 1 : previousEnabled ? -1 : null;
+}
+
 type PageControls = {
   index: number;
   count: number;
-  move: (step: number) => void;
+  previousButton: RefObject<HTMLButtonElement | null>;
+  nextButton: RefObject<HTMLButtonElement | null>;
+  heading: RefObject<HTMLHeadingElement | null>;
+  move: (step: PageStep, source?: HTMLButtonElement) => void;
 };
 
 function CompactColumnHead({
@@ -433,7 +449,12 @@ function CompactColumnHead({
         <div className="flex size-8 shrink-0 items-center justify-center [&>*]:size-8">
           <MemberIcon iconPresetId={icon} name={col.name} size="sm" />
         </div>
-        <h3 className="min-w-0 flex-1 truncate text-sm font-semibold" title={col.name}>
+        <h3
+          ref={pager?.heading}
+          tabIndex={pager ? -1 : undefined}
+          className="min-w-0 flex-1 truncate text-sm font-semibold"
+          title={col.name}
+        >
           {col.name}
           {col.is_history_column && "（履歴）"}
         </h3>
@@ -441,9 +462,18 @@ function CompactColumnHead({
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
+              ref={pager.previousButton}
               aria-label="前のメンバー"
               disabled={pager.index === 0}
-              onClick={() => pager.move(-1)}
+              onClick={(event) =>
+                pager.move(
+                  -1,
+                  event.detail === 0 &&
+                    event.currentTarget.ownerDocument.activeElement === event.currentTarget
+                    ? event.currentTarget
+                    : undefined,
+                )
+              }
               className="inline-flex min-h-[var(--size-touch-target-min)] min-w-[var(--size-touch-target-min)] items-center justify-center text-lg disabled:opacity-50"
             >
               <span aria-hidden="true">‹</span>
@@ -453,9 +483,18 @@ function CompactColumnHead({
             </span>
             <button
               type="button"
+              ref={pager.nextButton}
               aria-label="次のメンバー"
               disabled={pager.index === pager.count - 1}
-              onClick={() => pager.move(1)}
+              onClick={(event) =>
+                pager.move(
+                  1,
+                  event.detail === 0 &&
+                    event.currentTarget.ownerDocument.activeElement === event.currentTarget
+                    ? event.currentTarget
+                    : undefined,
+                )
+              }
               className="inline-flex min-h-[var(--size-touch-target-min)] min-w-[var(--size-touch-target-min)] items-center justify-center text-lg disabled:opacity-50"
             >
               <span aria-hidden="true">›</span>
@@ -567,8 +606,8 @@ function BoardJobRow({
       >
         {card.title}
       </span>
-      <div className="flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-xs text-muted-foreground">
-        <div className="shrink-0">
+      <div className="flex min-w-0 items-center gap-1 whitespace-nowrap text-xs text-muted-foreground">
+        <div className="max-w-full shrink-0 overflow-hidden">
           <Status item={card} operations={operations} compact />
         </div>
         <span className="min-w-0 truncate">
@@ -603,6 +642,12 @@ function BoardJobRow({
           />
         )}
       </div>
+      <BoardJobTimeDetails
+        timing={card}
+        title={card.title}
+        titleId={titleId}
+        status={<Status item={card} operations={operations} compact />}
+      />
       <div className="empty:hidden min-w-0 max-w-[6rem] shrink-0 text-xs [&_button]:whitespace-normal">
         <CancelControl operations={operations} project={project} item={card} />
       </div>
@@ -789,6 +834,17 @@ export function BoardView({
   const previousVisible = useRef(visible);
   const pos = store.position;
   const data = state.data;
+  const index = data ? selectedIndex(data.columns, pos.id, pos.index) : 0;
+  const selected = data?.columns[index];
+  const selectedMemberId = selected?.member_id;
+  const previousPage = useRef<HTMLButtonElement | null>(null);
+  const nextPage = useRef<HTMLButtonElement | null>(null);
+  const pageHeading = useRef<HTMLHeadingElement | null>(null);
+  const pendingPageFocus = useRef<{
+    memberId: string;
+    step: PageStep;
+    source: HTMLButtonElement;
+  } | null>(null);
   const previousEntries = useRef(entries);
   const lastLanding = useRef("");
   const [landingUnavailable, setLandingUnavailable] = useState(false);
@@ -874,6 +930,35 @@ export function BoardView({
     if (shown && data && !narrow && rail.current) rail.current.scrollLeft = pos.left;
   }, [shown, data, narrow, pos]);
 
+  useLayoutEffect(() => {
+    const request = pendingPageFocus.current;
+    if (!request) return;
+    pendingPageFocus.current = null;
+    if (!shown || !narrow || selectedMemberId !== request.memberId) return;
+    const doc = request.source.ownerDocument;
+    const active = doc.activeElement;
+    // Do not take focus if a different live control has received it in the meantime.
+    if (
+      active &&
+      active !== request.source &&
+      active !== doc.body &&
+      active !== doc.documentElement
+    ) {
+      return;
+    }
+    const previous = previousPage.current;
+    const next = nextPage.current;
+    const direction = pagerFocusDirection(
+      request.step,
+      !!previous?.isConnected && !previous.disabled,
+      !!next?.isConnected && !next.disabled,
+    );
+    // Make the active controls visible for a keyboard user. Pointer and swipe
+    // do not request focus or alter the scroll restoration for this purpose.
+    const target = direction === -1 ? previous : direction === 1 ? next : pageHeading.current;
+    target?.focus();
+  }, [shown, narrow, selectedMemberId]);
+
   if (!data) {
     return (
       <div data-testid="s14-board" className="h-full py-2 text-sm">
@@ -892,11 +977,10 @@ export function BoardView({
   }
 
   const columns = data.columns;
-  const index = selectedIndex(columns, pos.id, pos.index);
-  const selected = columns[index];
-  const move = (step: number) => {
+  const move = (step: PageStep, source?: HTMLButtonElement) => {
     const next = columns[index + step];
     if (!next) return;
+    pendingPageFocus.current = source ? { memberId: next.member_id, step, source } : null;
     pos.index = index + step;
     pos.id = next.member_id;
     redraw((old) => old + 1);
@@ -1060,7 +1144,18 @@ export function BoardView({
                   shown={shown}
                   commander={data.commander}
                   projectName={data.project.name}
-                  pager={narrow ? { index, count: columns.length, move } : undefined}
+                  pager={
+                    narrow
+                      ? {
+                          index,
+                          count: columns.length,
+                          previousButton: previousPage,
+                          nextButton: nextPage,
+                          heading: pageHeading,
+                          move,
+                        }
+                      : undefined
+                  }
                   jumpToAction={
                     narrow && badge(state) !== undefined && col.action_required_count > 0
                       ? () =>

@@ -26,6 +26,7 @@ export function RunnerStatusIndicator({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const popoverId = useId();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const tabMoveTimer = useRef<number | null>(null);
   const closeFromControl = () => {
     setOpen(false);
     triggerRef.current?.focus({ preventScroll: true });
@@ -34,28 +35,63 @@ export function RunnerStatusIndicator({
   useEffect(() => {
     if (!open) return;
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && containerRef.current?.contains(document.activeElement)) {
-        setOpen(false);
-        triggerRef.current?.focus({ preventScroll: true });
-      }
-    };
     const handlePointerDown = (event: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setOpen(false);
       }
     };
 
-    document.addEventListener("keydown", handleKeyDown);
     document.addEventListener("mousedown", handlePointerDown);
     return () => {
-      document.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("mousedown", handlePointerDown);
+      if (tabMoveTimer.current !== null) {
+        window.clearTimeout(tabMoveTimer.current);
+        tabMoveTimer.current = null;
+      }
     };
   }, [open]);
 
   return (
-    <div ref={containerRef} className={cn("inline-flex shrink-0 items-center", className)}>
+    // biome-ignore lint/a11y/noStaticElementInteractions: グループの退出だけを扱い、操作は内部のボタンが担う
+    <div
+      ref={containerRef}
+      className={cn("inline-flex shrink-0 items-center", className)}
+      onBlur={(event) => {
+        if (!open || !event.currentTarget.contains(event.target)) return;
+        const movedByTab = tabMoveTimer.current !== null;
+        if (tabMoveTimer.current !== null) {
+          window.clearTimeout(tabMoveTimer.current);
+          tabMoveTimer.current = null;
+        }
+        const next = event.relatedTarget;
+        if (next instanceof Node && event.currentTarget.contains(next)) return;
+        // null だけでは外に移ったと断定しない。再取得でボタンが無効になる時などと区別する。
+        // Tab でアドレスバーへ抜けた場合は関連先を得られなくても閉じる。フォーカスは戻さない。
+        if (next instanceof Node || movedByTab) setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (
+          !open ||
+          event.defaultPrevented ||
+          !(event.target instanceof Node) ||
+          !event.currentTarget.contains(event.target)
+        ) {
+          return;
+        }
+        if (event.key === "Tab") {
+          // Tab 自体は奪わない。そのキーによる focusout だけ null を退出扱いにできる。
+          if (tabMoveTimer.current !== null) window.clearTimeout(tabMoveTimer.current);
+          tabMoveTimer.current = window.setTimeout(() => {
+            tabMoveTimer.current = null;
+          }, 0);
+          return;
+        }
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeFromControl();
+      }}
+    >
       <button
         type="button"
         ref={triggerRef}

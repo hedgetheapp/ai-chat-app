@@ -14,6 +14,29 @@ function RunnerHookHarness({ fetchFn }: { readonly fetchFn: typeof fetch }) {
   return <RunnerStatusIndicator status={status} onRetry={() => void refetch()} />;
 }
 
+function onlinePopoverStatus() {
+  return evaluateRunnerStatus(
+    {
+      phase: "ok",
+      onlineWindowSec: 150,
+      representativeRunner: {
+        runner_id: "runner-1",
+        host_label: "home-vm",
+        last_heartbeat_at: "2026-12-13T10:00:00.000Z",
+        age_sec: 10,
+        status: "online",
+      },
+      lastFetchedAt: "2026-12-13T10:00:10.000Z",
+      lastJudgedAt: "2026-12-13T10:00:10.000Z",
+      lastFetchedAtMs: Date.parse("2026-12-13T10:00:10.000Z"),
+      lastConfirmedHeartbeatAt: "2026-12-13T10:00:00.000Z",
+      lastConfirmedHostLabel: "home-vm",
+      reportDeadline: null,
+    },
+    Date.parse("2026-12-13T10:00:10.000Z"),
+  );
+}
+
 describe("runner-status classification and boundary re-evaluation", () => {
   afterEach(() => {
     cleanup();
@@ -231,42 +254,154 @@ describe("runner-status classification and boundary re-evaluation", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("opens detail popover with absolute timestamps and closes on Escape", async () => {
-    const status = evaluateRunnerStatus(
-      {
-        phase: "ok",
-        onlineWindowSec: 150,
-        representativeRunner: {
-          runner_id: "runner-1",
-          host_label: "home-vm",
-          last_heartbeat_at: "2026-12-13T10:00:00.000Z",
-          age_sec: 10,
-          status: "online",
-        },
-        lastFetchedAt: "2026-12-13T10:00:10.000Z",
-        lastJudgedAt: "2026-12-13T10:00:10.000Z",
-        lastFetchedAtMs: Date.parse("2026-12-13T10:00:10.000Z"),
-        lastConfirmedHeartbeatAt: "2026-12-13T10:00:00.000Z",
-        lastConfirmedHostLabel: "home-vm",
-        reportDeadline: null,
-      },
-      Date.parse("2026-12-13T10:00:10.000Z"),
-    );
+  it("opens detail popover with absolute timestamps and closes on trigger Escape", () => {
+    render(<RunnerStatusIndicator status={onlinePopoverStatus()} />);
 
-    render(<RunnerStatusIndicator status={status} />);
-
-    fireEvent.click(screen.getByTestId("runner-status-trigger"));
+    const trigger = screen.getByTestId("runner-status-trigger");
+    trigger.focus();
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
     const dialog = screen.getByTestId("runner-status-detail");
     expect(dialog).toHaveTextContent("稼働情報の詳細");
     expect(dialog).toHaveTextContent("home-vm");
     expect(dialog.querySelectorAll("time").length).toBe(3);
 
-    // Escape closes the popover when focus is inside it (focus-scoped close);
-    // a real click focuses the trigger, so mirror that before sending Escape.
-    screen.getByTestId("runner-status-trigger").focus();
-    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.keyDown(trigger, { key: "Escape" });
     expect(screen.queryByTestId("runner-status-detail")).not.toBeInTheDocument();
-    expect(screen.getByTestId("runner-status-trigger")).toHaveFocus();
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(trigger);
+    expect(screen.getByTestId("runner-status-detail")).toBeInTheDocument();
+    fireEvent.click(trigger);
+    expect(screen.queryByTestId("runner-status-detail")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it("returns focus to the trigger on the close button and on Escape inside the detail", () => {
+    const retry = vi.fn();
+    render(<RunnerStatusIndicator status={onlinePopoverStatus()} onRetry={retry} />);
+
+    const trigger = screen.getByTestId("runner-status-trigger");
+    trigger.focus();
+    fireEvent.click(trigger);
+    const close = screen.getByRole("button", { name: "閉じる" });
+    act(() => close.focus());
+    expect(close).toHaveFocus();
+    expect(screen.getByTestId("runner-status-detail")).toBeInTheDocument();
+    fireEvent.click(close);
+    expect(screen.queryByTestId("runner-status-detail")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    fireEvent.click(trigger);
+    const retryButton = screen.getByRole("button", { name: "再取得" });
+    act(() => retryButton.focus());
+    fireEvent.click(retryButton);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("runner-status-detail")).toBeInTheDocument();
+    const bubbledEscape = vi.fn();
+    document.addEventListener("keydown", bubbledEscape);
+    try {
+      fireEvent.keyDown(retryButton, { key: "Escape" });
+      expect(screen.queryByTestId("runner-status-detail")).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+      expect(bubbledEscape).not.toHaveBeenCalled();
+      expect(retry).toHaveBeenCalledTimes(1);
+    } finally {
+      document.removeEventListener("keydown", bubbledEscape);
+    }
+  });
+
+  it("closes on Tab and Shift+Tab leaving the detail without taking focus back", () => {
+    render(
+      <>
+        <button type="button">前の操作</button>
+        <RunnerStatusIndicator status={onlinePopoverStatus()} onRetry={() => undefined} />
+        <button type="button">送信箱</button>
+      </>,
+    );
+
+    const trigger = screen.getByTestId("runner-status-trigger");
+    const before = screen.getByRole("button", { name: "前の操作" });
+    const after = screen.getByRole("button", { name: "送信箱" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const close = screen.getByRole("button", { name: "閉じる" });
+    const retry = screen.getByRole("button", { name: "再取得" });
+
+    // jsdom は Tab の既定移動をしないので、移動先の実DOMフォーカスを明示する。
+    expect(fireEvent.keyDown(trigger, { key: "Tab" })).toBe(true);
+    act(() => close.focus());
+    expect(screen.getByTestId("runner-status-detail")).toBeInTheDocument();
+    expect(fireEvent.keyDown(close, { key: "Tab" })).toBe(true);
+    act(() => retry.focus());
+    expect(screen.getByTestId("runner-status-detail")).toBeInTheDocument();
+    expect(fireEvent.keyDown(retry, { key: "Tab" })).toBe(true);
+    act(() => after.focus());
+    expect(screen.queryByTestId("runner-status-detail")).not.toBeInTheDocument();
+    expect(after).toHaveFocus();
+    fireEvent.keyDown(after, { key: "Escape" });
+    expect(after).toHaveFocus();
+
+    act(() => trigger.focus());
+    fireEvent.click(trigger);
+    expect(fireEvent.keyDown(trigger, { key: "Tab", shiftKey: true })).toBe(true);
+    act(() => before.focus());
+    expect(screen.queryByTestId("runner-status-detail")).not.toBeInTheDocument();
+    expect(before).toHaveFocus();
+  });
+
+  it("distinguishes a null focus destination after Tab from a blur with no known destination", () => {
+    render(<RunnerStatusIndicator status={onlinePopoverStatus()} onRetry={() => undefined} />);
+
+    const trigger = screen.getByTestId("runner-status-trigger");
+    trigger.focus();
+    fireEvent.click(trigger);
+    const retry = screen.getByRole("button", { name: "再取得" });
+    act(() => retry.focus());
+    fireEvent.blur(retry, { relatedTarget: null });
+    expect(screen.getByTestId("runner-status-detail")).toBeInTheDocument();
+
+    expect(fireEvent.keyDown(retry, { key: "Tab" })).toBe(true);
+    act(() => retry.blur());
+    expect(screen.queryByTestId("runner-status-detail")).not.toBeInTheDocument();
+    expect(trigger).not.toHaveFocus();
+  });
+
+  it("does not consume Escape from another dialog or restore focus behind it", () => {
+    const frontEscape = vi.fn();
+    render(
+      <>
+        <RunnerStatusIndicator status={onlinePopoverStatus()} />
+        <div role="dialog" aria-modal="true" aria-label="前面ダイアログ">
+          <button
+            type="button"
+            onKeyDown={(event) => {
+              if (event.key === "Escape") frontEscape();
+            }}
+          >
+            前面の閉じる
+          </button>
+        </div>
+      </>,
+    );
+
+    const trigger = screen.getByTestId("runner-status-trigger");
+    const front = screen.getByRole("button", { name: "前面の閉じる" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    // 外側が受けた Escape には、稼働詳細がまだ開いていても反応しない。
+    fireEvent.keyDown(front, { key: "Escape" });
+    expect(frontEscape).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("runner-status-detail")).toBeInTheDocument();
+
+    // 実際に前面へ移動した場合は focusout で閉じる。Escape が閉じたわけではない。
+    act(() => front.focus());
+    expect(screen.queryByTestId("runner-status-detail")).not.toBeInTheDocument();
+    fireEvent.keyDown(front, { key: "Escape" });
+    expect(frontEscape).toHaveBeenCalledTimes(2);
+    expect(front).toHaveFocus();
   });
 
   it("I-1: arms 150s boundary and relative tick timers after hidden-tab response resolves and tab returns visible", async () => {
