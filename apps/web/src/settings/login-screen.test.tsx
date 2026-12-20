@@ -274,6 +274,48 @@ describe("S1 LoginScreen", () => {
     expect(await screen.findByTestId("screen-s8-main-conversation")).toBeInTheDocument();
   });
 
+  it("notifies the outbox once and navigates home after sign-in without a redirect (T1)", async () => {
+    mockLoginApis({
+      providers: async () => jsonResponse({ providers: [makeProvider("p-1", 1)] }),
+    });
+    const { router, outboxDouble } = renderLogin("/login");
+
+    fireEvent.change(await screen.findByLabelText("メールアドレス"), {
+      target: { value: "user@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("パスワード"), {
+      target: { value: "valid-pass" },
+    });
+    fireEvent.click(screen.getByTestId("login-submit-button"));
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/");
+    });
+    expect(outboxDouble.notifyReloginSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("still navigates home when relogin notification rejects without a redirect (T2, C-1)", async () => {
+    mockLoginApis({
+      providers: async () => jsonResponse({ providers: [makeProvider("p-1", 1)] }),
+    });
+    const { router, outboxDouble } = renderLogin("/login");
+    outboxDouble.notifyReloginSuccess.mockRejectedValue(new Error("notify failed"));
+
+    fireEvent.change(await screen.findByLabelText("メールアドレス"), {
+      target: { value: "user@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("パスワード"), {
+      target: { value: "valid-pass" },
+    });
+    fireEvent.click(screen.getByTestId("login-submit-button"));
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/");
+    });
+    expect(screen.queryByTestId("login-form-error")).not.toBeInTheDocument();
+    expect(outboxDouble.notifyReloginSuccess).toHaveBeenCalledTimes(1);
+  });
+
   it("navigates to /settings/setup when 0 enabled providers exist", async () => {
     mockLoginApis({
       providers: async () => jsonResponse({ providers: [makeProvider("p-1", 0)] }),
