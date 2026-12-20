@@ -529,6 +529,62 @@ describe("ChatGptPlanAdapter", () => {
         forbiddenText: "SECRET_OAUTH_500",
       },
       {
+        name: "helper-token-endpoint-invalid-grant",
+        script: `console.error(JSON.stringify({ error: "HTTP 400 from token endpoint: {\\"error\\": \\"invalid_grant\\"}" })); process.exit(1);`,
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        expectedReason: "auth_required",
+        expectedProviderStatus: "AUTH_REQUIRED",
+        forbiddenText: "invalid_grant",
+      },
+      {
+        name: "helper-token-endpoint-invalid-grant-extra-description",
+        script: `console.error(JSON.stringify({ error: "HTTP 400 from token endpoint: {\\"error\\":\\"invalid_grant\\",\\"error_description\\":\\"SYNTHETIC_TOKEN_ENDPOINT_DETAIL\\"}" })); process.exit(1);`,
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        expectedReason: "auth_required",
+        expectedProviderStatus: "AUTH_REQUIRED",
+        forbiddenText: "SYNTHETIC_TOKEN_ENDPOINT_DETAIL",
+      },
+      {
+        name: "http-400-body-mentions-helper-token-endpoint-invalid-grant",
+        script: `console.error(JSON.stringify({ error: "HTTP 400 from /responses: diagnostic mentions HTTP 400 from token endpoint: {\\"error\\": \\"invalid_grant\\"} SYNTHETIC_RESPONSE_BODY" })); process.exit(1);`,
+        expectedCode: "PROVIDER_CONFIG_INVALID",
+        expectedReason: "provider_bad_request",
+        expectedProviderStatus: "HTTP_400",
+        forbiddenText: "SYNTHETIC_RESPONSE_BODY",
+      },
+      {
+        name: "helper-token-endpoint-400-other-code",
+        script: `console.error(JSON.stringify({ error: "HTTP 400 from token endpoint: {\\"error\\":\\"invalid_request\\",\\"error_description\\":\\"invalid_grant is not the cause SYNTHETIC_OTHER_CODE\\"}" })); process.exit(1);`,
+        expectedCode: "PROVIDER_CONFIG_INVALID",
+        expectedReason: "provider_bad_request",
+        expectedProviderStatus: "HTTP_400",
+        forbiddenText: "SYNTHETIC_OTHER_CODE",
+      },
+      {
+        name: "helper-token-endpoint-400-nested-code",
+        script: `console.error(JSON.stringify({ error: "HTTP 400 from token endpoint: {\\"detail\\":{\\"error\\":\\"invalid_grant\\",\\"text\\":\\"SYNTHETIC_NESTED_DETAIL\\"}}" })); process.exit(1);`,
+        expectedCode: "PROVIDER_CONFIG_INVALID",
+        expectedReason: "provider_bad_request",
+        expectedProviderStatus: "HTTP_400",
+        forbiddenText: "SYNTHETIC_NESTED_DETAIL",
+      },
+      {
+        name: "helper-token-endpoint-400-incomplete-json",
+        script: `console.error(JSON.stringify({ error: "HTTP 400 from token endpoint: {\\"error\\":\\"invalid_grant\\",\\"error_description\\":\\"SYNTHETIC_INCOMPLETE_BODY" })); process.exit(1);`,
+        expectedCode: "PROVIDER_CONFIG_INVALID",
+        expectedReason: "provider_bad_request",
+        expectedProviderStatus: "HTTP_400",
+        forbiddenText: "SYNTHETIC_INCOMPLETE_BODY",
+      },
+      {
+        name: "unstructured-token-endpoint-like-stderr",
+        script: `console.error("HTTP 400 from token endpoint: {\\"error\\": \\"invalid_grant\\", \\"error_description\\": \\"SYNTHETIC_RAW_STDERR\\"}"); process.exit(1);`,
+        expectedCode: "PROVIDER_CONFIG_INVALID",
+        expectedReason: "provider_bad_request",
+        expectedProviderStatus: "HTTP_400",
+        forbiddenText: "SYNTHETIC_RAW_STDERR",
+      },
+      {
         name: "http-401",
         script: `console.error(JSON.stringify({ error: "HTTP 401 from /responses: SECRET_TOKEN_401" })); process.exit(1);`,
         expectedCode: "PROVIDER_AUTH_REQUIRED",
@@ -586,6 +642,13 @@ describe("ChatGptPlanAdapter", () => {
         if (outcome.kind === "failed") {
           expect(outcome.errorCode).toBe(tc.expectedCode);
           expect(outcome.errorMessage).not.toContain(tc.forbiddenText);
+          if (tc.expectedReason !== undefined) {
+            expect(JSON.parse(outcome.errorMessage ?? "{}")).toMatchObject({
+              stage: "collect",
+              reason: tc.expectedReason,
+              provider_status: tc.expectedProviderStatus,
+            });
+          }
         }
       }
     } finally {
