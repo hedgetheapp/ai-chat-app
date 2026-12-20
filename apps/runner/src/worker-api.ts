@@ -5,6 +5,7 @@ export type RunnerJob = {
   conversation_id: string;
   message_id: string;
   provider_id: string;
+  provider_key: string;
   target_member_id: string;
   job_type: string;
   retry_policy: RetryPolicy;
@@ -75,6 +76,10 @@ export type ClaimResponse = {
   };
   confirmed_history: HistoryEntry[];
   auxiliary_context?: AuxiliaryContext;
+};
+
+type ClaimWireResponse = Omit<ClaimResponse, "job"> & {
+  job: Omit<RunnerJob, "provider_key"> & { provider_key?: string };
 };
 
 export type Ownership = {
@@ -261,7 +266,7 @@ export class WorkerApi {
     if (response.status === 204) return { kind: "none" };
     if (response.status === 409) return { kind: "conflict" };
 
-    const claim = successBody<ClaimResponse>(response);
+    const claim = successBody<ClaimWireResponse>(response);
     const job = claim.job;
     return {
       kind: "claimed",
@@ -271,6 +276,8 @@ export class WorkerApi {
           conversation_id: job.conversation_id,
           message_id: job.message_id,
           provider_id: job.provider_id,
+          // 旧 Worker のキー未併記時だけ従来どおり行 ID を解決に使う。
+          provider_key: job.provider_key === undefined ? job.provider_id : job.provider_key,
           target_member_id: job.target_member_id,
           job_type: job.job_type,
           retry_policy: job.retry_policy,

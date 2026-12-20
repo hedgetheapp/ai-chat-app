@@ -23,6 +23,7 @@ const claim: ClaimResponse = {
     conversation_id: "conversation-1",
     message_id: "message-1",
     provider_id: "provider-1",
+    provider_key: "provider-1",
     target_member_id: "member-1",
     job_type: "reply",
     retry_policy: "at_least_once",
@@ -83,6 +84,25 @@ describe("WorkerApi", () => {
       runtime_env_id: "env-1",
       eligible_provider_ids: ["provider-1"],
     });
+  });
+
+  it("keeps a UUIDv7 provider row ID and the explicit provider key as separate fields", async () => {
+    const providerRowId = "019b4f0e-f800-7000-8000-000000000080";
+    const response = {
+      ...claim,
+      job: { ...claim.job, provider_id: providerRowId, provider_key: "codex_exec" },
+    };
+    const { api } = mockWorker(Response.json(response));
+    await expect(
+      api.claim({ ...claimInput, eligibleProviderIds: ["codex_exec"] }),
+    ).resolves.toEqual({ kind: "claimed", claim: response });
+  });
+
+  it("keeps the legacy ID-as-key behavior when an older Worker omits provider_key", async () => {
+    const oldJob: Partial<ClaimResponse["job"]> = { ...claim.job };
+    delete oldJob.provider_key;
+    const { api } = mockWorker(Response.json({ ...claim, job: oldJob }));
+    await expect(api.claim(claimInput)).resolves.toEqual({ kind: "claimed", claim });
   });
 
   it("preserves auxiliary_context in claim response when provided", async () => {

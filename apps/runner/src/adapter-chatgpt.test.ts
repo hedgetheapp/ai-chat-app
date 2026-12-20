@@ -81,6 +81,7 @@ function makeClaim(overrides?: {
       conversation_id: "conv-cg1",
       message_id: overrides?.messageId ?? "msg-3",
       provider_id: "chatgpt_plan",
+      provider_key: "chatgpt_plan",
       target_member_id: "member-cg1",
       job_type: "reply",
       retry_policy: "at_least_once",

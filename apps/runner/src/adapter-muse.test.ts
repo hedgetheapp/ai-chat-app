@@ -115,6 +115,7 @@ function makeClaim(overrides?: {
       conversation_id: "conv-m1",
       message_id: overrides?.messageId ?? "msg-2",
       provider_id: "muse_gadget",
+      provider_key: "muse_gadget",
       target_member_id: "member-m1",
       job_type: "reply",
       retry_policy: "manual_review_on_unknown",

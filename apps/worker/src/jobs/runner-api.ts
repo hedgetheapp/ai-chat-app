@@ -626,7 +626,8 @@ async function claimCandidate(
 
   const results = await db.batch<JobRow>(statements);
   const last = results.at(-1);
-  if (last?.meta.changes !== 1) return null;
+  const claimedJob = last?.results[0];
+  if (last?.meta.changes !== 1 || !claimedJob) return null;
 
   // C-04: バトン後継ジョブ（ai_handoff / user_approval）では、応答上の現在ターン（起点メッセージ）
   // について successor_prompt 置換・approval_payload 付記を行う（DB 上の保存済みメッセージは変更しない）。
@@ -669,7 +670,7 @@ async function claimCandidate(
   }
 
   return Response.json({
-    job: last.results[0],
+    job: { ...claimedJob, provider_key: provider.provider_key },
     lease_token: leaseToken,
     attempt_generation: generation,
     lease_expires_at: expiresAt,
@@ -1193,10 +1194,18 @@ export function registerRunnerJobRoutes(
     const nowIso = new Date(timestamp).toISOString();
     const expiresAt = new Date(timestamp + leaseMs).toISOString();
 
+    // eligible_provider_ids はワイヤ名を維持し、値は Runner の provider key として扱う。
+    // 省略時は従来の候補探索のまま（結合による除外を追加しない）。
+    const eligibleProviderJoin =
+      eligible === undefined ? "" : "JOIN ai_providers p ON p.id = j.provider_id";
+    const eligibleProviderFilter =
+      eligible === undefined ? "" : "AND p.provider_key IN (SELECT value FROM json_each(?))";
     const { results } = await db
       .prepare(
-        `SELECT j.* FROM ai_jobs j WHERE ${claimable}
-       ${eligible === undefined ? "" : "AND j.provider_id IN (SELECT value FROM json_each(?))"}
+        `SELECT j.* FROM ai_jobs j
+       ${eligibleProviderJoin}
+       WHERE ${claimable}
+       ${eligibleProviderFilter}
        ORDER BY j.turn_seq, j.created_at, j.id LIMIT 20`,
       )
       .bind(nowIso, nowIso, ...(eligible === undefined ? [] : [JSON.stringify(eligible)]))

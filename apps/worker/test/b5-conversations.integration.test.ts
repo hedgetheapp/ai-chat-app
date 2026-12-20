@@ -95,7 +95,7 @@ async function seedProviderAndMember(
       )
       .bind(memberId, providerId, initialTime, initialTime),
   ]);
-  return { providerId, memberId };
+  return { providerId, providerKey, memberId };
 }
 
 async function assignMemberToProject(db: D1Database, projectId: string, memberId: string) {
@@ -139,7 +139,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
   test(
     "F-01: concurrent main init, project creation, thread branching, atomic reply_count, and S11 pagination",
     async () => {
-      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const { providerKey, memberId } = await seedProviderAndMember(harness.appDb);
 
       // 1. main 初期化の並行実行で件数保証（1件のみ）
       const mainResList = await Promise.all([
@@ -225,7 +225,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
         body: JSON.stringify({
           runner_id: "r1",
           runtime_env_id: "env1",
-          eligible_provider_ids: [providerId],
+          eligible_provider_ids: [providerKey],
         }),
       });
       expect(claimRoot.status).toBe(200);
@@ -337,7 +337,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env1",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
@@ -413,7 +413,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env1",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
@@ -464,7 +464,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env1",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
@@ -578,7 +578,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
       expect(longTitle).toBe(`${emojiPrefix}🚀`);
       expect(deriveThreadTitle("   \n\t\n   ")).toBe("スレッド");
 
-      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const { providerKey, memberId } = await seedProviderAndMember(harness.appDb);
       const proj = (await (
         await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
           method: "POST",
@@ -611,7 +611,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env1",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
@@ -793,7 +793,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
   test(
     "F-02 & J-06 (API): sync boundary, arrival record ordering, cursor reset, and past/single/around reads",
     async () => {
-      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const { providerKey, memberId } = await seedProviderAndMember(harness.appDb);
       const proj = (await (
         await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
           method: "POST",
@@ -935,7 +935,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env1",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
@@ -1036,7 +1036,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
   test(
     "F-03 & claim auxiliary_context: project_stream auto-ref, main cross-ref pack & filter, thread root_message, missing data -> unresumable",
     async () => {
-      const { providerId, memberId } = await seedProviderAndMember(harness.appDb, {
+      const { providerKey, memberId } = await seedProviderAndMember(harness.appDb, {
         supportsServerSession: 1,
       });
 
@@ -1095,7 +1095,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env-reuse",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as {
@@ -1160,7 +1160,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env-reuse",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as typeof claimEmpty1;
@@ -1249,7 +1249,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env-reuse",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as {
@@ -1315,7 +1315,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env-reuse",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as {
@@ -1401,7 +1401,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env-reuse",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as typeof claimMainAll;
@@ -1446,7 +1446,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r1",
             runtime_env_id: "env-reuse",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as {
@@ -1515,7 +1515,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
         body: JSON.stringify({
           runner_id: "r1",
           runtime_env_id: "env-reuse",
-          eligible_provider_ids: [providerId],
+          eligible_provider_ids: [providerKey],
         }),
       });
       expect(claimNext.status).toBe(200);
@@ -1551,7 +1551,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
   test(
     "I-01: sync visible_turn_seqs includes completed/past-page jobs without changing applied_last_seq",
     async () => {
-      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const { providerKey, memberId } = await seedProviderAndMember(harness.appDb);
       const projRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
         method: "POST",
         headers: uiHeaders(cookie),
@@ -1589,7 +1589,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r-i01",
             runtime_env_id: "env-i01",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         });
         expect(claimRes.status).toBe(200);
@@ -2025,7 +2025,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
   test(
     "C-03 & C-06: Runner fail with top-level limit_breakdown persists breakdown; missing origin message becomes unresumable",
     async () => {
-      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const { providerId, providerKey, memberId } = await seedProviderAndMember(harness.appDb);
       const projRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
         method: "POST",
         headers: uiHeaders(cookie),
@@ -2057,7 +2057,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
         body: JSON.stringify({
           runner_id: "r-c03",
           runtime_env_id: "env-c03",
-          eligible_provider_ids: [providerId],
+          eligible_provider_ids: [providerKey],
         }),
       });
       expect(claimRes.status).toBe(200);
@@ -2151,7 +2151,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
   test(
     "T01-T06: concurrent main ensure, concurrent thread branch (201+200), and reply_count exactness across resend/complete/cancelled/arrival",
     async () => {
-      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const { providerKey, memberId } = await seedProviderAndMember(harness.appDb);
 
       // T01: main ensure の並行実行で main は1件になり、同じ ID が返る
       const mainResults = await Promise.all([
@@ -2269,7 +2269,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r-rc",
             runtime_env_id: "env-rc",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
@@ -2329,7 +2329,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r-rc",
             runtime_env_id: "env-rc",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
@@ -2382,7 +2382,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r-rc",
             runtime_env_id: "env-rc",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
@@ -2432,7 +2432,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r-rc",
             runtime_env_id: "env-rc",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         })
       ).json()) as { job: { id: string }; lease_token: string; attempt_generation: number };
@@ -2566,7 +2566,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
   test(
     "T15, T20, T21, T24 & C-01: auxiliary missing skip, archived cross-ref, pinned doc refresh on reclaim, cross-ref fingerprint mismatch, and chatgpt_plan replay",
     async () => {
-      const { providerId, memberId } = await seedProviderAndMember(harness.appDb);
+      const { providerKey, memberId } = await seedProviderAndMember(harness.appDb);
       const mainRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/conversations/main`, {
         method: "POST",
         headers: uiHeaders(cookie),
@@ -2703,7 +2703,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r-t21",
             runtime_env_id: "env-t21",
-            eligible_provider_ids: [providerId],
+            eligible_provider_ids: [providerKey],
           }),
         },
       );
@@ -2780,7 +2780,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
         body: JSON.stringify({
           runner_id: "r-t20",
           runtime_env_id: "env-t20",
-          eligible_provider_ids: [providerId],
+          eligible_provider_ids: [providerKey],
         }),
       });
       expect(reclaimRes.status).toBe(200);
@@ -2813,7 +2813,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
         .run();
 
       // C-01 の固定: chatgpt_plan の claim で補助がある場合、mode が client_history_replay で、かつ auxiliary_context が応答に含まれる
-      const { providerId: chatgptProviderId, memberId: chatgptMemberId } =
+      const { providerKey: chatgptProviderKey, memberId: chatgptMemberId } =
         await seedProviderAndMember(harness.appDb, {
           providerKey: "chatgpt_plan",
           supportsServerSession: 0,
@@ -2841,7 +2841,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           body: JSON.stringify({
             runner_id: "r-chatgpt",
             runtime_env_id: "env-chatgpt",
-            eligible_provider_ids: [chatgptProviderId],
+            eligible_provider_ids: [chatgptProviderKey],
           }),
         },
       );

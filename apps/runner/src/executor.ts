@@ -400,11 +400,11 @@ export class JobExecutor {
 
       retryingConflict = false;
       const claim = response.claim;
-      const { id, provider_id: providerId } = claim.job;
-      const adapter = adapters.get(providerId);
+      const { id, provider_key: providerKey } = claim.job;
+      const adapter = adapters.get(providerKey);
       if (this.shutdown.signal.aborted) return;
-      if (!adapter || !eligible.includes(providerId) || this.active.has(id)) return;
-      if (!slots.tryAcquire(providerId)) return;
+      if (!adapter || !eligible.includes(providerKey) || this.active.has(id)) return;
+      if (!slots.tryAcquire(providerKey)) return;
 
       const job: ActiveJob = {
         claim,
@@ -526,7 +526,7 @@ export class JobExecutor {
 
   private async execute(job: ActiveJob, adapter: ProviderAdapter): Promise<void> {
     const { api, config, slots, children } = this.deps;
-    const { id, provider_id: providerId } = job.claim.job;
+    const { id, provider_key: providerKey } = job.claim.job;
     this.armLease(job);
     if (job.reason) return;
 
@@ -554,10 +554,10 @@ export class JobExecutor {
 
     let handle: ExecutionHandle;
     try {
-      handle = adapter.start({ jobId: id, providerId, claim: job.claim });
+      handle = adapter.start({ jobId: id, providerId: providerKey, claim: job.claim });
     } catch (error) {
-      slots.setCooldown(providerId, config.providerCooldownMs);
-      this.notify({ type: "provider_cooldown", providerId });
+      slots.setCooldown(providerKey, config.providerCooldownMs);
+      this.notify({ type: "provider_cooldown", providerId: providerKey });
       this.clearExecutionTimers(job);
       await this.reportFailure(job, {
         kind: "failed",
@@ -755,7 +755,7 @@ export class JobExecutor {
   }
 
   private async release(job: ActiveJob): Promise<void> {
-    const { id, provider_id: providerId } = job.claim.job;
+    const { id, provider_key: providerKey } = job.claim.job;
     try {
       // 登録が未完了なら完了を待ってから消す（登録と消し込みの直列化）。
       await job.registration?.catch(() => undefined);
@@ -766,7 +766,7 @@ export class JobExecutor {
       console.error("Runner child registry cleanup failed", id, error);
     } finally {
       this.active.delete(id);
-      this.deps.slots.release(providerId);
+      this.deps.slots.release(providerKey);
     }
   }
 

@@ -23,7 +23,7 @@ const ctx = {
   passThroughOnException() {},
 } as ExecutionContext;
 
-type Fixture = { provider: string; member: string; conversation: string };
+type Fixture = { provider: string; providerKey: string; member: string; conversation: string };
 
 type Claim = {
   job: JobRow;
@@ -62,6 +62,7 @@ async function signIn(harness: Harness, email: string): Promise<string> {
 
 async function seed(harness: Harness): Promise<Fixture> {
   const provider = newId(timestamp);
+  const providerKey = `runner-${provider}`;
   const member = newId(timestamp);
   const conversation = newId(timestamp);
   const db = harness.appDb;
@@ -73,7 +74,7 @@ async function seed(harness: Harness): Promise<Fixture> {
            id, provider_key, display_name, adapter_type, supports_server_session, created_at, updated_at
          ) VALUES (?, ?, ?, 'codex_exec', 1, ?, ?)`,
       )
-      .bind(provider, `runner-${provider}`, providerDisplayName, iso, iso),
+      .bind(provider, providerKey, providerDisplayName, iso, iso),
     db
       .prepare(
         `INSERT INTO ai_members (id, name, provider_id, created_at, updated_at)
@@ -88,7 +89,7 @@ async function seed(harness: Harness): Promise<Fixture> {
       .bind(conversation, iso, iso),
   ]);
 
-  return { provider, member, conversation };
+  return { provider, providerKey, member, conversation };
 }
 
 async function completion(claim: Claim) {
@@ -372,7 +373,7 @@ describe("T-34 監査と結果確定の予算", () => {
         {
           runner_id: "runner-test",
           runtime_env_id: "vm-a",
-          eligible_provider_ids: [fixture.provider],
+          eligible_provider_ids: [fixture.providerKey],
         },
         true,
       );

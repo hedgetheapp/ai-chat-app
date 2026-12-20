@@ -59,6 +59,7 @@ async function signInOwner(harness: Harness): Promise<{ cookie: string; appUserI
 
 type FixtureBundle = {
   providerId: string;
+  providerKey: string;
   memberId: string;
   delegateMemberId: string;
   projectId: string | null;
@@ -70,6 +71,7 @@ async function seedFixtures(
   options: { withProject?: boolean } = {},
 ): Promise<FixtureBundle> {
   const providerId = fixtureId();
+  const providerKey = `prov-${providerId}`;
   const memberId = fixtureId();
   const delegateMemberId = fixtureId();
   const projectId = options.withProject ? fixtureId() : null;
@@ -84,7 +86,7 @@ async function seedFixtures(
            created_at, updated_at
          ) VALUES (?, ?, 'Codex', 'codex_exec', 1, 1, 1, 1, ?, ?)`,
       )
-      .bind(providerId, `prov-${providerId}`, initialTime, initialTime),
+      .bind(providerId, providerKey, initialTime, initialTime),
     db
       .prepare(
         `INSERT INTO ai_provider_models (
@@ -151,7 +153,7 @@ async function seedFixtures(
   );
 
   await db.batch(stmts);
-  return { providerId, memberId, delegateMemberId, projectId, conversationId };
+  return { providerId, providerKey, memberId, delegateMemberId, projectId, conversationId };
 }
 
 async function insertUserTask(
@@ -322,7 +324,7 @@ describe("B2 task organization & conditional approval apply integration", () => 
 
     const claimRes = await runnerRequest("/api/v1/runner/jobs/claim", {
       runner_id: "runner-1",
-      eligible_provider_ids: [fixtures.providerId],
+      eligible_provider_ids: [fixtures.providerKey],
     });
     expect(claimRes.status).toBe(200);
     const claimBody = (await claimRes.json()) as {
@@ -452,7 +454,7 @@ describe("B2 task organization & conditional approval apply integration", () => 
       // claim で organize_context とスナップショットが記録される
       const claimRes = await runnerRequest("/api/v1/runner/jobs/claim", {
         runner_id: "runner-1",
-        eligible_provider_ids: [fixtures.providerId],
+        eligible_provider_ids: [fixtures.providerKey],
       });
       expect(claimRes.status).toBe(200);
       const claimed = (await claimRes.json()) as {
@@ -578,7 +580,7 @@ describe("B2 task organization & conditional approval apply integration", () => 
 
       const claimRes = await runnerRequest("/api/v1/runner/jobs/claim", {
         runner_id: "runner-1",
-        eligible_provider_ids: [fixtures.providerId],
+        eligible_provider_ids: [fixtures.providerKey],
       });
       expect(claimRes.status).toBe(200);
       const claimed = (await claimRes.json()) as {
@@ -955,7 +957,7 @@ describe("B2 task organization & conditional approval apply integration", () => 
       // 状態連動 1: del-ok-complete を claim -> in_progress -> complete -> done
       const claim1 = await runnerRequest("/api/v1/runner/jobs/claim", {
         runner_id: "runner-1",
-        eligible_provider_ids: [fixtures.providerId],
+        eligible_provider_ids: [fixtures.providerKey],
       });
       expect(claim1.status).toBe(200);
       const claimed1 = (await claim1.json()) as {
@@ -997,7 +999,7 @@ describe("B2 task organization & conditional approval apply integration", () => 
       // 状態連動 3: del-ok-fail を claim -> 恒久エラーで最終失敗 -> tasks.status は in_progress のまま変わらない
       const claim3 = await runnerRequest("/api/v1/runner/jobs/claim", {
         runner_id: "runner-1",
-        eligible_provider_ids: [fixtures.providerId],
+        eligible_provider_ids: [fixtures.providerKey],
       });
       expect(claim3.status).toBe(200);
       const claimed3 = (await claim3.json()) as {
@@ -2600,7 +2602,7 @@ describe("B2 task organization & conditional approval apply integration", () => 
 
       const claim1Res = await runnerRequest("/api/v1/runner/jobs/claim", {
         runner_id: "runner-1",
-        eligible_provider_ids: [fixtures.providerId],
+        eligible_provider_ids: [fixtures.providerKey],
       });
       expect(claim1Res.status).toBe(200);
       const claim1 = (await claim1Res.json()) as {
@@ -2654,7 +2656,7 @@ describe("B2 task organization & conditional approval apply integration", () => 
       currentNowMs += 65_000;
       const claim2Res = await runnerRequest("/api/v1/runner/jobs/claim", {
         runner_id: "runner-2",
-        eligible_provider_ids: [fixtures.providerId],
+        eligible_provider_ids: [fixtures.providerKey],
       });
       expect(claim2Res.status).toBe(200);
       const claim2 = (await claim2Res.json()) as {
@@ -2694,7 +2696,7 @@ describe("B2 task organization & conditional approval apply integration", () => 
 
       const claimRes = await runnerRequest("/api/v1/runner/jobs/claim", {
         runner_id: "runner-1",
-        eligible_provider_ids: [fixtures.providerId],
+        eligible_provider_ids: [fixtures.providerKey],
       });
       expect(claimRes.status).toBe(200);
       const claimed = (await claimRes.json()) as {

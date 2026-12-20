@@ -10,7 +10,7 @@ const testTimeout = 60_000;
 const wsPath = "/api/v1/runner/ws";
 const runnerHeaders = { Authorization: `Bearer ${RUNNER_AUTH_TOKEN}` };
 
-type Fixture = { provider: string; member: string; conversation: string };
+type Fixture = { provider: string; providerKey: string; member: string; conversation: string };
 
 function upgrade(harness: Harness, runnerId: string, authenticated = true) {
   return harness.dispatchFetch(`${PUBLIC_ORIGIN}${wsPath}`, {
@@ -97,6 +97,7 @@ async function seed(harness: Harness): Promise<Fixture> {
   const now = Date.now();
   const iso = new Date(now).toISOString();
   const provider = newId(now);
+  const providerKey = `runner-${provider}`;
   const member = newId(now);
   const conversation = newId(now);
   const db = harness.appDb;
@@ -108,7 +109,7 @@ async function seed(harness: Harness): Promise<Fixture> {
            id, provider_key, display_name, adapter_type, supports_server_session, created_at, updated_at
          ) VALUES (?, ?, 'Codex', 'codex_exec', 1, ?, ?)`,
       )
-      .bind(provider, `runner-${provider}`, iso, iso),
+      .bind(provider, providerKey, iso, iso),
     db
       .prepare(
         `INSERT INTO ai_members (id, name, provider_id, created_at, updated_at)
@@ -122,7 +123,7 @@ async function seed(harness: Harness): Promise<Fixture> {
       )
       .bind(conversation, iso, iso),
   ]);
-  return { provider, member, conversation };
+  return { provider, providerKey, member, conversation };
 }
 
 async function acceptJob(
@@ -248,7 +249,7 @@ describe("T-33 RunnerHub", () => {
         body: JSON.stringify({
           runner_id: runnerId,
           runtime_env_id: "vm-a",
-          eligible_provider_ids: [fixture.provider],
+          eligible_provider_ids: [fixture.providerKey],
         }),
       });
       expect(claim.status).toBe(200);

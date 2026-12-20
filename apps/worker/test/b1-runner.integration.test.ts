@@ -16,10 +16,15 @@ const initial = Date.parse("2026-01-01T00:00:00.000Z");
 const hookTimeout = 120_000;
 const testTimeout = 60_000;
 
-type Fixture = { provider: string; conversation: string; members: [string, string] };
+type Fixture = {
+  provider: string;
+  providerKey: string;
+  conversation: string;
+  members: [string, string];
+};
 
 type Claim = {
-  job: JobRow;
+  job: JobRow & { provider_key: string };
   lease_token: string;
   attempt_generation: number;
   lease_expires_at: string;
@@ -102,8 +107,12 @@ describe("T-09 B1 Runner API", () => {
     expect(await response.json()).toEqual(body);
   }
 
-  async function seed(): Promise<Fixture> {
-    const provider = id();
+  async function seed(
+    providerForm: "uuid" | "legacy" = "uuid",
+    providerUuid = id(),
+  ): Promise<Fixture> {
+    const providerKey = `runner-${providerUuid}`;
+    const provider = providerForm === "legacy" ? providerKey : providerUuid;
     const conversation = id();
     const members: Fixture["members"] = [id(), id()];
     const db = harness.appDb;
@@ -114,7 +123,7 @@ describe("T-09 B1 Runner API", () => {
            id, provider_key, display_name, adapter_type, supports_server_session, created_at, updated_at
          ) VALUES (?, ?, 'Codex', 'codex_exec', 1, ?, ?)`,
         )
-        .bind(provider, `runner-${provider}`, iso(), iso()),
+        .bind(provider, providerKey, iso(), iso()),
       ...members.map((member) =>
         db
           .prepare(
@@ -129,7 +138,7 @@ describe("T-09 B1 Runner API", () => {
         )
         .bind(conversation, iso(), iso()),
     ]);
-    return { provider, conversation, members };
+    return { provider, providerKey, conversation, members };
   }
 
   async function accept(fixture: Fixture, member = fixture.members[0]) {
@@ -167,13 +176,13 @@ describe("T-09 B1 Runner API", () => {
     return jobId;
   }
 
-  function claim(fixture: Fixture) {
+  function claim(fixture: Fixture, eligibleProviderIds: string[] | null = [fixture.providerKey]) {
     return post(
       "/api/v1/runner/jobs/claim",
       {
         runner_id: "runner-test",
         runtime_env_id: "vm-a",
-        eligible_provider_ids: [fixture.provider],
+        ...(eligibleProviderIds === null ? {} : { eligible_provider_ids: eligibleProviderIds }),
       },
       true,
     );
@@ -272,6 +281,65 @@ describe("T-09 B1 Runner API", () => {
     ]);
     return { conversation, messages, sessions: sessions.results, jobs: jobs.results };
   }
+
+  test(
+    "eligible_provider_ids を省略しても claim し、行 ID とキーを返す",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const response = await claim(fixture, null);
+      expect(response.status).toBe(200);
+      const result = (await response.json()) as Claim;
+      expect(result.job).toMatchObject({
+        id: jobId,
+        provider_id: fixture.provider,
+        provider_key: fixture.providerKey,
+      });
+    },
+    testTimeout,
+  );
+
+  test.each(["uuid", "legacy"] as const)(
+    "プロバイダ行が %s 形式でも、キーで claim して行 ID とキーを保持する",
+    async (providerForm) => {
+      const fixture = await seed(
+        providerForm,
+        providerForm === "uuid"
+          ? "019b4f0e-f800-7000-8000-000000000080"
+          : "019b4f0e-f800-7000-8000-000000000081",
+      );
+      if (providerForm === "uuid") {
+        expect(fixture.provider).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+        );
+        expect(fixture.provider).not.toBe(fixture.providerKey);
+      } else {
+        expect(fixture.provider).toBe(fixture.providerKey);
+      }
+      const { jobId } = await accept(fixture);
+      expect((await claim(fixture, [])).status).toBe(204);
+      if (providerForm === "uuid") {
+        expect((await claim(fixture, [fixture.provider])).status).toBe(204);
+      }
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({
+        status: "queued",
+        lease_token: null,
+        provider_id: fixture.provider,
+      });
+      const result = await take(fixture, jobId);
+      expect(result.job).toMatchObject({
+        provider_id: fixture.provider,
+        provider_key: fixture.providerKey,
+      });
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({
+        status: "running",
+        provider_id: fixture.provider,
+        lease_token: result.lease_token,
+        attempt_generation: result.attempt_generation,
+      });
+    },
+    testTimeout,
+  );
 
   test(
     "受付から確定まで進み、先行ターンの確定後に履歴を固定して継続を再利用する",

@@ -30,6 +30,7 @@ function makeClaim(overrides?: Partial<ClaimResponse>): ClaimResponse {
       conversation_id: "conv-1",
       message_id: "msg-2",
       provider_id: "gemini_agy",
+      provider_key: "gemini_agy",
       target_member_id: "member-1",
       job_type: "reply",
       retry_policy: "at_least_once",

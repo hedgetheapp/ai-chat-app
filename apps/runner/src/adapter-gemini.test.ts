@@ -62,6 +62,7 @@ function makeClaim(overrides?: {
       conversation_id: "conv-g1",
       message_id: "msg-2",
       provider_id: "gemini_agy",
+      provider_key: "gemini_agy",
       target_member_id: "member-g1",
       job_type: "reply",
       retry_policy: "at_least_once",
