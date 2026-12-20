@@ -256,6 +256,47 @@ function toJobSnapshot(row: SyncJobSnapshotRow): SyncJobSnapshot {
   };
 }
 
+type OrderedSyncJobRow = SyncJobSnapshotRow & { created_at: string | null };
+
+const syncTextEncoder = new TextEncoder();
+
+function compareSyncSqliteText(a: string | null, b: string | null): number {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  // SQLite BINARY collation compares UTF-8 bytes, not locale/UTF-16 order.
+  const left = syncTextEncoder.encode(a);
+  const right = syncTextEncoder.encode(b);
+  const len = Math.min(left.length, right.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = left[i] ?? 0;
+    const y = right[i] ?? 0;
+    if (x !== y) return x - y;
+  }
+  return left.length - right.length;
+}
+
+const SELECT_SYNC_JOB_COLUMNS = `id, message_id, turn_seq, status, cancel_requested,
+       baton_source_type, baton_source_member_id, baton_source_job_id,
+       result_message_id, error_code, error_message,
+       started_at, ended_at, updated_at, created_at`;
+
+// These are the actual batch statements; expose them for EXPLAIN against fixture D1.
+export const conversationSyncPlanSql = {
+  activeJobs: `SELECT ${SELECT_SYNC_JOB_COLUMNS}
+           FROM ai_jobs INDEXED BY idx_ai_jobs_sync_active
+           WHERE conversation_id = ?
+             AND status IN (
+               'queued', 'running', 'handoff',
+               'waiting_approval', 'manual_review', 'unresumable', 'failed'
+             )
+           ORDER BY turn_seq ASC, created_at ASC, id ASC`,
+  threadReplyCounts: `SELECT id AS conversation_id, root_message_id, reply_count
+           FROM conversations
+           WHERE parent_conversation_id = ? AND scope_type = 'thread'
+           ORDER BY created_at ASC, id ASC`,
+} as const;
+
 const SELECT_CONVERSATION_WITH_PROJECT = `
   SELECT c.*, p.status AS project_status
   FROM conversations c
@@ -516,12 +557,12 @@ export function registerConversationRoutes(
     const id = c.req.param("id");
     const afterSeq = parseNonNegativeIntParam(c.req.query("after_seq"), "after_seq", 0);
     const visibleTurnSeqs = parseVisibleTurnSeqs(c.req.query("visible_turn_seqs"));
-    const visibleTurnsClause =
-      visibleTurnSeqs.length > 0 ? "OR turn_seq IN (SELECT value FROM json_each(?))" : "";
+    const visibleTurnsUnion =
+      visibleTurnSeqs.length > 0 ? "UNION SELECT value FROM json_each(?)" : "";
     const visibleTurnsBinds = visibleTurnSeqs.length > 0 ? [JSON.stringify(visibleTurnSeqs)] : [];
     const db = c.env.APP_DB;
 
-    const [convRes, msgRes, jobsRes, threadCountsRes] = await db.batch([
+    const [convRes, msgRes, activeJobsRes, pageJobsRes, threadCountsRes] = await db.batch([
       db.prepare("SELECT id, last_server_seq FROM conversations WHERE id = ?").bind(id),
       db
         .prepare(
@@ -534,42 +575,27 @@ export function registerConversationRoutes(
            LIMIT ?`,
         )
         .bind(id, afterSeq, id, SYNC_PAGE_LIMIT + 1),
+      db.prepare(conversationSyncPlanSql.activeJobs).bind(id),
       db
         .prepare(
-          `SELECT id, message_id, turn_seq, status, cancel_requested,
-                  baton_source_type, baton_source_member_id, baton_source_job_id,
-                  result_message_id, error_code, error_message,
-                  started_at, ended_at, updated_at
+          `SELECT ${SELECT_SYNC_JOB_COLUMNS}
            FROM ai_jobs
            WHERE conversation_id = ?
-             AND (
-               status IN (
-                 'queued', 'running', 'handoff',
-                 'waiting_approval', 'manual_review', 'unresumable', 'failed'
+             AND turn_seq IN (
+               SELECT DISTINCT turn_seq FROM (
+                 SELECT turn_seq FROM messages
+                 WHERE conversation_id = ?
+                   AND server_seq > ?
+                   AND server_seq <= (SELECT last_server_seq FROM conversations WHERE id = ?)
+                 ORDER BY server_seq ASC
+                 LIMIT ?
                )
-               OR turn_seq IN (
-                 SELECT DISTINCT turn_seq FROM (
-                   SELECT turn_seq FROM messages
-                   WHERE conversation_id = ?
-                     AND server_seq > ?
-                     AND server_seq <= (SELECT last_server_seq FROM conversations WHERE id = ?)
-                   ORDER BY server_seq ASC
-                   LIMIT ?
-                 )
-               )
-               ${visibleTurnsClause}
+               ${visibleTurnsUnion}
              )
            ORDER BY turn_seq ASC, created_at ASC, id ASC`,
         )
         .bind(id, id, afterSeq, id, SYNC_PAGE_LIMIT, ...visibleTurnsBinds),
-      db
-        .prepare(
-          `SELECT id AS conversation_id, root_message_id, reply_count
-           FROM conversations
-           WHERE parent_conversation_id = ? AND scope_type = 'thread'
-           ORDER BY created_at ASC, id ASC`,
-        )
-        .bind(id),
+      db.prepare(conversationSyncPlanSql.threadReplyCounts).bind(id),
     ]);
 
     const conv = (convRes?.results[0] ?? null) as { id: string; last_server_seq: number } | null;
@@ -578,7 +604,19 @@ export function registerConversationRoutes(
     }
 
     const boundarySeq = conv.last_server_seq;
-    const rawJobs = (jobsRes?.results ?? []) as SyncJobSnapshotRow[];
+    const jobsById = new Map<string, OrderedSyncJobRow>();
+    for (const job of (activeJobsRes?.results ?? []) as OrderedSyncJobRow[]) {
+      jobsById.set(job.id, job);
+    }
+    for (const job of (pageJobsRes?.results ?? []) as OrderedSyncJobRow[]) {
+      jobsById.set(job.id, job);
+    }
+    const rawJobs = [...jobsById.values()].sort(
+      (a, b) =>
+        a.turn_seq - b.turn_seq ||
+        compareSyncSqliteText(a.created_at, b.created_at) ||
+        compareSyncSqliteText(a.id, b.id),
+    );
     const summary = computeSyncSummary(rawJobs);
     const jobSnapshot = rawJobs.map(toJobSnapshot);
     const threadReplyCounts = (threadCountsRes?.results ?? []) as ThreadReplyCountEntry[];
