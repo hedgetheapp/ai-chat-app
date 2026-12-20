@@ -24,7 +24,8 @@ type PostAuthDestination = "home" | "setup";
  * コントローラと世代番号で管理する（中断・再開時に最新操作だけが
  * 状態を確定し遷移できる）。
  * 成功条件は各エンドポイントとも 200 のみ（I-6）。
- * 送信箱への再開通知は認証通信と失敗を分離する（C-1）。
+ * 送信箱への再開通知は、遷移先にかかわらず本人認可の成立直後に1回だけ行う。
+ * 通知の失敗は認証通信と分離する（C-1）。
  */
 export function LoginScreen() {
   const search = useSearch({ strict: false }) as { redirect?: unknown };
@@ -231,16 +232,16 @@ export function LoginScreen() {
       // 3. 認可成功後の遷移。ここから先は認証フォームと別の段階（I-4）
       authenticatedRef.current = true;
 
+      // 認可成功後、遷移先にかかわらず送信箱へ1回だけ通知する。
+      // 通知の false・例外は、成立済みの認証や遷移とは分ける（C-1）。
+      try {
+        await outboxEngine.notifyReloginSuccess();
+      } catch {
+        // 通知失敗は認証結果に影響しない
+      }
+      if (controller.signal.aborted) return;
+
       if (redirect) {
-        // 再開通知の失敗と認証の失敗は分ける（C-1）。通知が失敗しても
-        // 認証は成立済みであり、遷移は行う（通知自体はエンジン側の契約でも
-        // 例外を投げず boolean を返すが、画面側でも分離しておく）
-        try {
-          await outboxEngine.notifyReloginSuccess();
-        } catch {
-          // 通知失敗は認証結果に影響しない
-        }
-        if (controller.signal.aborted) return;
         void navigate({ href: redirect });
         return;
       }
