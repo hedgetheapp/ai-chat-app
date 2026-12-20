@@ -259,10 +259,14 @@ describe("runner-status classification and boundary re-evaluation", () => {
     const dialog = screen.getByTestId("runner-status-detail");
     expect(dialog).toHaveTextContent("稼働情報の詳細");
     expect(dialog).toHaveTextContent("home-vm");
-    expect(dialog.querySelectorAll("time").length).toBe(2);
+    expect(dialog.querySelectorAll("time").length).toBe(3);
 
+    // Escape closes the popover when focus is inside it (focus-scoped close);
+    // a real click focuses the trigger, so mirror that before sending Escape.
+    screen.getByTestId("runner-status-trigger").focus();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByTestId("runner-status-detail")).not.toBeInTheDocument();
+    expect(screen.getByTestId("runner-status-trigger")).toHaveFocus();
   });
 
   it("I-1: arms 150s boundary and relative tick timers after hidden-tab response resolves and tab returns visible", async () => {
@@ -365,20 +369,20 @@ describe("runner-status classification and boundary re-evaluation", () => {
     });
     expect(screen.getByTestId("runner-status-trigger")).toHaveTextContent("オフライン");
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    const timeBeforeTick = screen
-      .getByTestId("runner-last-response")
-      .querySelector("time")
-      ?.getAttribute("datetime");
+    fireEvent.click(screen.getByTestId("runner-status-trigger"));
+    const detail = screen.getByTestId("runner-status-detail");
+    const elapsedDatetime = () =>
+      [...detail.querySelectorAll("time")]
+        .map((t) => t.getAttribute("datetime"))
+        .find((d) => d?.startsWith("PT"));
+    const timeBeforeTick = elapsedDatetime();
     expect(timeBeforeTick).toBe("PT2M30S");
 
     // Relative elapsed timer continues ticking (15s later -> 165s, still before 30s poll)
     await act(async () => {
       vi.advanceTimersByTime(15_000);
     });
-    const timeAfterTick = screen
-      .getByTestId("runner-last-response")
-      .querySelector("time")
-      ?.getAttribute("datetime");
+    const timeAfterTick = elapsedDatetime();
     expect(timeAfterTick).toBe("PT2M45S");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -494,8 +498,8 @@ describe("runner-status classification and boundary re-evaluation", () => {
     const trigger = screen.getByTestId("runner-status-trigger");
     expect(trigger).toHaveTextContent("接続状態を取得できません");
     expect(trigger).not.toHaveTextContent("オンライン");
-    expect(trigger).toHaveTextContent("最終取得");
-    expect(trigger).toHaveTextContent("履歴: 最終応答");
+    expect(screen.getByTestId("runner-status-detail")).toHaveTextContent("最終取得");
+    expect(screen.getByTestId("runner-status-detail")).toHaveTextContent("最終応答（履歴）");
 
     // Trigger 3rd fetch (SyntaxError) -> unavailable
     await act(async () => {

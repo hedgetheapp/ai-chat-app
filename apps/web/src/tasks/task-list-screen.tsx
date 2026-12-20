@@ -1,12 +1,12 @@
 import { Link, useSearch } from "@tanstack/react-router";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { projects as getProjects } from "./api";
 import { DatePicker, useTokyo } from "./date-picker";
 import { Modal } from "./modal";
 import { NoteLinks } from "./note-links";
 import { subscribeProposalArrival } from "./proposal-arrival";
 import { SortableList } from "./sortable-list";
-import { canSort, empty, label, needsZone, shift, tasks, today } from "./store";
+import { canSort, empty, needsZone, shift, tasks, today } from "./store";
 import { TaskEditDialog } from "./task-edit-dialog";
 import { TaskRow } from "./task-row";
 import { type Day, isDay, type Option, type Task } from "./types";
@@ -45,6 +45,8 @@ export function TaskListScreen() {
       selectedLanding.current = key;
   }, [focusTask, taskDay, saving]);
   const [row, setRow] = useState<Task | null>(null);
+  const [showDateNotes, setShowDateNotes] = useState(false);
+  const dateNotesId = useId();
   const [proposalArrived, setProposalArrived] = useState(false);
   const [online, setOnline] = useState(() => navigator.onLine);
   const [projects, setProjects] = useState<Option[]>([]),
@@ -137,80 +139,106 @@ export function TaskListScreen() {
   };
   const rows = optimistic ?? data?.rows ?? [];
   const busy = saving || syncing || belowFloor || !!locked || !!state.unverified;
+  const tokyoNote = "日本時間（Asia/Tokyo）の日付で表示しています";
+  const aiTaskNote = "AI 担当タスクはプロジェクトの議場ボードで確認";
   return (
     <section
       aria-label="日付別タスク"
-      className="t25-page mx-auto max-w-[var(--container-conversation)] bg-surface text-foreground rounded-[var(--radius-lg)] p-3 border border-border"
+      className="t25-page mx-auto w-full min-w-0 max-w-[var(--container-conversation)] text-foreground"
     >
-      <h1 className="text-xl font-semibold">{label(day)}</h1>
-      <Link to="/documents/unaffiliated" search={{ fromTasks: true }}>
-        未所属ノート
-      </Link>
-      <nav
-        aria-label="表示日"
-        className="flex flex-wrap items-center gap-[var(--task-date-nav-gap)]"
-      >
+      <nav aria-label="表示日" className="t25-date-nav">
         {day !== null ? (
           <button
             type="button"
-            className="t25-control"
+            className="t25-control t25-icon-control"
+            aria-label="前日"
             disabled={saving}
             onClick={() => select(shift(day, -1))}
           >
-            前日
+            <span aria-hidden="true">‹</span>
           </button>
         ) : (
-          <>
-            <button
-              type="button"
-              className="t25-control"
-              disabled={saving}
-              onClick={() => select(today())}
-            >
-              今日
-            </button>
-            <button
-              type="button"
-              className="t25-control"
-              disabled={saving}
-              onClick={() => select(shift(today(), 1))}
-            >
-              明日
-            </button>
-          </>
+          <button
+            type="button"
+            className="t25-control t25-date-short"
+            disabled={saving}
+            onClick={() => select(today())}
+          >
+            今日
+          </button>
         )}
-        <DatePicker value={day} change={select} disabled={saving} />
-        {day !== null && (
-          <>
-            <button
-              type="button"
-              className="t25-control"
-              disabled={saving}
-              onClick={() => select(shift(day, 1))}
-            >
-              翌日
-            </button>
-            <button
-              type="button"
-              className="t25-control"
-              disabled={saving}
-              onClick={() => select(null)}
-            >
-              日付未指定
-            </button>
-          </>
+        <DatePicker
+          value={day}
+          change={select}
+          disabled={saving}
+          triggerClassName="t25-control t25-date-picker"
+        />
+        {day !== null ? (
+          <button
+            type="button"
+            className="t25-control t25-icon-control"
+            aria-label="翌日"
+            disabled={saving}
+            onClick={() => select(shift(day, 1))}
+          >
+            <span aria-hidden="true">›</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="t25-control t25-date-short"
+            disabled={saving}
+            onClick={() => select(shift(today(), 1))}
+          >
+            明日
+          </button>
         )}
+        {day !== null ? (
+          <button
+            type="button"
+            className="t25-control t25-date-short"
+            disabled={saving}
+            onClick={() => select(null)}
+          >
+            日付未指定
+          </button>
+        ) : (
+          <span className="t25-date-short" aria-current="true">
+            日付未指定
+          </span>
+        )}
+        <button
+          type="button"
+          className="t25-control t25-date-short"
+          aria-controls={dateNotesId}
+          aria-expanded={showDateNotes}
+          onClick={() => setShowDateNotes((shown) => !shown)}
+        >
+          注記
+        </button>
       </nav>
-      {needsZone() && <p className="text-sm">日本時間（Asia/Tokyo）の日付で表示しています</p>}
-      <p className="text-sm text-muted-foreground">AI 担当タスクはプロジェクトの議場ボードで確認</p>
-      <button
-        type="button"
-        className="t25-control font-semibold"
-        disabled={!data || busy || !!failed}
-        onClick={() => open("edit", null)}
-      >
-        タスクを追加
-      </button>
+      <div id={dateNotesId} hidden={!showDateNotes} className="t25-date-notes text-sm">
+        {showDateNotes && (
+          <>
+            <p>{tokyoNote}</p>
+            <p>{aiTaskNote}</p>
+          </>
+        )}
+      </div>
+      <div className="t25-list-actions">
+        <button
+          type="button"
+          className="t25-control t25-icon-control font-semibold"
+          aria-label="タスクを追加"
+          disabled={!data || busy || !!failed}
+          onClick={() => open("edit", null)}
+        >
+          <span aria-hidden="true">＋</span>
+        </button>
+        <Link to="/documents/unaffiliated" search={{ fromTasks: true }}>
+          未所属ノート
+        </Link>
+      </div>
       {noProjects && (
         <p>
           所属名を取得できません{" "}
@@ -271,7 +299,12 @@ export function TaskListScreen() {
       >
         {data && !rows.length && !belowFloor && (
           <>
-            <p className="py-6">{empty(data)}</p>
+            <div className="t25-empty text-sm">
+              <p className="font-medium">{empty(data)}</p>
+              {!showDateNotes && (
+                <p>{day !== null && needsZone() ? `${tokyoNote}。${aiTaskNote}` : aiTaskNote}</p>
+              )}
+            </div>
             {day !== null && data.undated > 0 && (
               <button type="button" className="t25-control" onClick={() => select(null)}>
                 日付未指定を開く

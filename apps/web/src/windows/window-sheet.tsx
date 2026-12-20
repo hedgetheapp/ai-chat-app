@@ -11,9 +11,26 @@ export interface WindowSheetHeaderProps {
   readonly onRequestClose: () => void;
 }
 
+// 閉じるボタンの名前は各呼出し元の aria-label に一度だけ置く。
+export function WindowCloseIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className="size-4"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="m6 6 12 12M18 6 6 18" />
+    </svg>
+  );
+}
+
 /**
- * 狭幅（768px 未満）全画面シートのヘッダ部。
- * シートでは表示形切替を置かず、戻る／閉じるでシートを閉じる（骨格 §9）。
+ * 狭幅（768px 未満）全画面シート。階層の戻るは割り当てない（v4 §2.7）。
  */
 export function WindowSheetHeader({ win, onRequestClose }: WindowSheetHeaderProps) {
   return (
@@ -21,16 +38,6 @@ export function WindowSheetHeader({ win, onRequestClose }: WindowSheetHeaderProp
       data-testid={`window-sheet-header-${win.key}`}
       className="flex min-h-[var(--window-titlebar-height)] shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3 py-1"
     >
-      <Button
-        variant="ghost"
-        size="sm"
-        aria-label="戻る"
-        data-testid={`window-sheet-back-${win.key}`}
-        onClick={onRequestClose}
-        className="min-h-[var(--size-touch-target-min)] shrink-0 px-2 text-sm"
-      >
-        戻る
-      </Button>
       <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{win.title}</h2>
       <Button
         variant="ghost"
@@ -38,9 +45,9 @@ export function WindowSheetHeader({ win, onRequestClose }: WindowSheetHeaderProp
         aria-label="閉じる"
         data-testid={`window-close-${win.key}`}
         onClick={onRequestClose}
-        className="min-h-[var(--size-touch-target-min)] shrink-0 px-2 text-sm"
+        className="min-h-[var(--size-touch-target-min)] min-w-[var(--size-touch-target-min)] shrink-0 px-2"
       >
-        閉じる
+        <WindowCloseIcon />
       </Button>
     </div>
   );

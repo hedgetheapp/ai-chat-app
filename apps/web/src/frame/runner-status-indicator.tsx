@@ -3,6 +3,7 @@ import { FullDateTime, RelativeElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import { PresenceDot } from "../components/ui/presence-dot";
 import { cn } from "../lib/utils";
+import { CloseIcon, RefreshIcon } from "./nav-icons";
 import type { EvaluatedRunnerStatus } from "./runner-status";
 
 export interface RunnerStatusIndicatorProps {
@@ -24,13 +25,19 @@ export function RunnerStatusIndicator({
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const popoverId = useId();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const closeFromControl = () => {
+    setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  };
 
   useEffect(() => {
     if (!open) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && containerRef.current?.contains(document.activeElement)) {
         setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
       }
     };
     const handlePointerDown = (event: MouseEvent) => {
@@ -48,53 +55,17 @@ export function RunnerStatusIndicator({
   }, [open]);
 
   return (
-    <div ref={containerRef} className={cn("relative inline-flex items-center", className)}>
+    <div ref={containerRef} className={cn("inline-flex shrink-0 items-center", className)}>
       <button
         type="button"
+        ref={triggerRef}
         aria-expanded={open}
         aria-controls={popoverId}
         onClick={() => setOpen((prev) => !prev)}
         data-testid="runner-status-trigger"
-        className="inline-flex min-h-9 flex-wrap items-center gap-x-2 gap-y-0.5 rounded-[var(--radius-md)] border border-transparent px-2 py-1 text-left text-xs transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)] hover:border-border hover:bg-background"
+        className="inline-flex min-h-[var(--size-touch-target-min)] shrink-0 items-center whitespace-nowrap rounded-[var(--radius-md)] px-1.5 text-xs hover:bg-background"
       >
         <PresenceDot status={status.presenceStatus} label={status.label} isError={status.isError} />
-
-        {(status.kind === "online" || status.kind === "offline") &&
-        status.elapsedSeconds !== null ? (
-          <span className="text-muted-foreground" data-testid="runner-last-response">
-            最終応答 <RelativeElapsed seconds={status.elapsedSeconds} />
-          </span>
-        ) : null}
-
-        {status.kind === "no_report" ? (
-          <span className="text-muted-foreground" data-testid="runner-last-response">
-            最終応答 —
-          </span>
-        ) : null}
-
-        {status.kind === "unavailable" ? (
-          <span className="text-muted-foreground" data-testid="runner-last-response">
-            最終応答 取得不可
-          </span>
-        ) : null}
-
-        {status.kind === "fetch_failed" ? (
-          <span
-            className="inline-flex flex-wrap items-center gap-x-2 text-muted-foreground"
-            data-testid="runner-last-response"
-          >
-            {status.lastFetchedAt ? (
-              <span>
-                最終取得 <FullDateTime value={status.lastFetchedAt} />
-              </span>
-            ) : null}
-            {status.lastHeartbeatAt ? (
-              <span>
-                履歴: 最終応答 <FullDateTime value={status.lastHeartbeatAt} />
-              </span>
-            ) : null}
-          </span>
-        ) : null}
       </button>
 
       {open ? (
@@ -103,12 +74,12 @@ export function RunnerStatusIndicator({
           role="dialog"
           aria-label="稼働情報の詳細"
           data-testid="runner-status-detail"
-          className="absolute left-0 top-full z-40 mt-1 w-80 max-w-[calc(100vw-2rem)] rounded-[var(--radius-lg)] border border-border-strong bg-surface p-4 text-sm text-foreground shadow-sm md:left-auto md:right-0"
+          className="absolute end-[var(--density-frame-padding)] top-full z-40 mt-1 w-80 max-w-[calc(100%_-_2rem)] rounded-[var(--radius-lg)] border border-border-strong bg-surface p-4 text-sm text-foreground shadow-sm"
         >
           <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
             <h2 className="text-sm font-semibold text-foreground">稼働情報の詳細</h2>
-            <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
-              閉じる
+            <Button variant="ghost" size="sm" onClick={closeFromControl} aria-label="閉じる">
+              <CloseIcon className="size-4" />
             </Button>
           </div>
 
@@ -131,7 +102,7 @@ export function RunnerStatusIndicator({
               <dt className="shrink-0 text-muted-foreground">
                 {status.kind === "fetch_failed" ? "最終応答（履歴）" : "最終応答"}
               </dt>
-              <dd className="text-right text-foreground">
+              <dd className="text-right text-foreground" data-testid="runner-last-response">
                 {status.lastHeartbeatAt ? (
                   <FullDateTime value={status.lastHeartbeatAt} />
                 ) : status.kind === "unavailable" ? (
@@ -141,6 +112,15 @@ export function RunnerStatusIndicator({
                 )}
               </dd>
             </div>
+            {(status.kind === "online" || status.kind === "offline") &&
+            status.elapsedSeconds !== null ? (
+              <div className="flex items-start justify-between gap-2">
+                <dt className="shrink-0 text-muted-foreground">最終応答から</dt>
+                <dd className="text-right text-foreground">
+                  <RelativeElapsed seconds={status.elapsedSeconds} />
+                </dd>
+              </div>
+            ) : null}
             <div className="flex items-start justify-between gap-2">
               <dt className="shrink-0 text-muted-foreground">最終取得</dt>
               <dd className="text-right text-foreground">
@@ -151,8 +131,14 @@ export function RunnerStatusIndicator({
 
           {onRetry ? (
             <div className="mt-3 flex justify-end border-t border-border pt-2">
-              <Button variant="outline" size="sm" onClick={onRetry} disabled={isSyncing}>
-                {isSyncing ? "取得中…" : "再取得"}
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={onRetry}
+                disabled={isSyncing}
+                aria-label={isSyncing ? "取得中" : "再取得"}
+              >
+                <RefreshIcon className="size-4" />
               </Button>
             </div>
           ) : null}

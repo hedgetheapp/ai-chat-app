@@ -1,10 +1,11 @@
 import { Link } from "@tanstack/react-router";
 import { cn } from "../lib/utils";
+import { OutboxIcon } from "./nav-icons";
 import type { OutboxPendingViewState } from "./outbox-context";
 
 export interface OutboxStatusLinkProps {
   readonly pendingCount: OutboxPendingViewState;
-  /** Android 狭幅では「送信箱 N件」と短縮表示する（設計判断 5） */
+  /** アクセス可能な名前の件数表記（既存互換）。 */
   readonly compact?: boolean;
   readonly className?: string;
 }
@@ -35,24 +36,36 @@ export function OutboxStatusLink({
 }: OutboxStatusLinkProps) {
   const label = formatOutboxPendingLabel(pendingCount, compact);
   const isUnavailable = pendingCount.status === "ready" && !pendingCount.state.available;
-  const hasPending =
-    pendingCount.status === "ready" && pendingCount.state.available && pendingCount.state.count > 0;
+  const count =
+    pendingCount.status === "ready" && pendingCount.state.available
+      ? pendingCount.state.count
+      : null;
 
   return (
     <Link
       to="/outbox"
       data-testid="outbox-status-link"
+      aria-label={label}
+      title={label}
       className={cn(
-        "inline-flex min-h-9 items-center rounded-[var(--radius-md)] border border-border-strong bg-surface px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)] hover:bg-background",
-        isUnavailable
-          ? "text-state-failed-foreground"
-          : hasPending
-            ? "text-accent"
-            : "text-foreground",
+        "relative inline-flex size-[var(--size-touch-target-min)] shrink-0 items-center justify-center rounded-[var(--radius-md)] text-foreground hover:bg-background",
+        isUnavailable && "text-state-failed-foreground",
         className,
       )}
     >
-      <span className="tabular-nums">{label}</span>
+      <OutboxIcon className="size-5" />
+      {count !== null && count > 0 ? (
+        <span
+          aria-hidden="true"
+          className="absolute end-0 top-0 max-w-full truncate rounded-full bg-accent px-1 text-xs font-semibold tabular-nums text-accent-foreground"
+        >
+          {count}
+        </span>
+      ) : count === null && pendingCount.status === "ready" ? (
+        <span aria-hidden="true" className="absolute end-1 top-0 text-xs font-semibold">
+          !
+        </span>
+      ) : null}
     </Link>
   );
 }

@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -11,7 +12,10 @@ import {
 import { FetchErrorView, StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useProjects, useProvidersStatus } from "../frame";
+import { FrameConversationActions } from "../frame/common-frame";
+import { CloseIcon, MoreIcon } from "../frame/nav-icons";
 import { cn } from "../lib/utils";
+import { documents } from "../tasks/api";
 import { useWindows } from "../windows";
 import {
   ConversationApiError,
@@ -99,7 +103,7 @@ export interface ConversationViewProps {
   readonly isMainConversation: boolean;
   readonly projectId: string | null;
   readonly isArchived: boolean;
-  /** 小窓内で描画されている場合は true（ヘッダの未所属ノート導線等を調整） */
+  /** 小窓の既存タイトルバーを利用し、会話操作だけ窓内に置く。 */
   readonly isInWindow?: boolean;
   readonly landingRequest?: LandingRequest | null;
   readonly visible?: boolean;
@@ -360,6 +364,39 @@ export function ConversationView({
   const [miniWindowMenuOpen, setMiniWindowMenuOpen] = useState(false);
   const [miniWindowBusy, setMiniWindowBusy] = useState(false);
   const [miniWindowError, setMiniWindowError] = useState<string | null>(null);
+  const miniActionsId = useId();
+  const miniTargetsId = useId();
+  const miniActionsRef = useRef<HTMLDivElement | null>(null);
+  const miniTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [hasUnaffiliatedNotes, setHasUnaffiliatedNotes] = useState(false);
+
+  useEffect(() => {
+    if (!isMainConversation || isInWindow) return;
+    const owner = new AbortController();
+    // 既存の未所属文書読み取りを再用し、存在を確認できた場合だけ案内する。
+    void documents(null, owner.signal).then(
+      (notes) => {
+        if (!owner.signal.aborted) setHasUnaffiliatedNotes(notes.length > 0);
+      },
+      () => {},
+    );
+    return () => owner.abort();
+  }, [isMainConversation, isInWindow]);
+
+  useEffect(() => {
+    if (!visible) setMiniWindowMenuOpen(false);
+  }, [visible]);
+
+  useEffect(() => {
+    if (!miniWindowMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !miniActionsRef.current?.contains(event.target)) {
+        setMiniWindowMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [miniWindowMenuOpen]);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -733,90 +770,102 @@ export function ConversationView({
     return items;
   }, [isMainConversation, projects, projectId]);
 
+  const miniActions =
+    visible && miniWindowTargets.length > 0 ? (
+      // biome-ignore lint/a11y/noStaticElementInteractions: メニューを Escape で閉じてトリガーへフォーカスを戻すキー処理だけを付与し、クリック等の操作は内包するボタンが担うため
+      <div
+        ref={miniActionsRef}
+        className="relative"
+        onKeyDown={(event) => {
+          if (event.key !== "Escape" || !miniWindowMenuOpen) return;
+          event.stopPropagation();
+          setMiniWindowMenuOpen(false);
+          miniTriggerRef.current?.focus({ preventScroll: true });
+        }}
+      >
+        <button
+          type="button"
+          ref={miniTriggerRef}
+          aria-label="会話操作"
+          aria-expanded={miniWindowMenuOpen}
+          aria-controls={miniActionsId}
+          data-testid={`open-mini-window-menu-${conversationId}`}
+          onClick={() => {
+            setMiniWindowMenuOpen((prev) => !prev);
+            setMiniWindowError(null);
+          }}
+          className="inline-flex size-[var(--size-touch-target-min)] items-center justify-center rounded-[var(--radius-md)] hover:bg-background"
+        >
+          <MoreIcon className="size-5" />
+        </button>
+        {miniWindowMenuOpen ? (
+          // biome-ignore lint/a11y/useSemanticElements: フォーム部品の集合ではなく、小窓で開く対象ボタンのグループのため
+          <div
+            id={miniActionsId}
+            aria-labelledby={miniTargetsId}
+            role="group"
+            className="absolute end-0 top-full z-10 mt-1 w-60 max-w-[calc(100vw_-_2rem)] rounded-[var(--radius-md)] border border-border-strong bg-surface p-2 shadow-sm"
+          >
+            <p id={miniTargetsId} className="px-2 py-1 text-xs font-semibold text-foreground">
+              小窓で開く
+            </p>
+            <div
+              data-testid="mini-window-menu"
+              className="max-h-[min(12rem,40dvh)] overflow-y-auto overscroll-contain"
+            >
+              {miniWindowTargets.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  disabled={miniWindowBusy}
+                  onClick={() =>
+                    void openConversationInMiniWindow(
+                      item.kind === "main"
+                        ? { kind: "main" }
+                        : { kind: "project", projectId: item.projectId, name: item.label },
+                      miniTriggerRef.current,
+                    )
+                  }
+                  className="flex min-h-9 w-full items-center rounded-[var(--radius-sm)] px-2 py-1.5 text-left text-sm text-foreground hover:bg-background disabled:opacity-50"
+                >
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{item.label}</span>
+                </button>
+              ))}
+            </div>
+            {miniWindowError ? (
+              <p role="alert" className="px-2 py-1 text-xs text-state-failed-foreground">
+                {miniWindowError}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    ) : null;
+
   return (
     <section
       data-testid={`conversation-view-${conversationId}`}
+      aria-label={displayTitle}
       className={cn(
-        "flex h-full min-h-0 min-w-0 flex-col rounded-[var(--radius-lg)] border border-border bg-surface",
-        isInWindow ? "overflow-x-hidden overflow-y-auto" : "overflow-hidden",
+        "flex h-full min-h-0 min-w-0 flex-col",
+        isInWindow
+          ? "overflow-x-hidden overflow-y-auto px-[var(--density-frame-padding)]"
+          : "overflow-hidden",
         className,
       )}
     >
-      {/* 会話ヘッダ */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2.5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 className="truncate text-base font-semibold text-foreground">{displayTitle}</h2>
-          {isArchived ? (
-            <span className="text-xs font-medium text-muted-foreground">アーカイブ済み</span>
-          ) : null}
-          {session.isSyncing && session.hasLoadedOnce ? (
-            <span className="text-xs text-muted-foreground">同期中…</span>
-          ) : null}
-        </div>
+      {isInWindow ? (
+        miniActions ? (
+          <div className="relative z-10 flex shrink-0 justify-end">{miniActions}</div>
+        ) : null
+      ) : (
+        <FrameConversationActions>{miniActions}</FrameConversationActions>
+      )}
 
-        <div className="relative flex flex-wrap items-center gap-2">
-          {isMainConversation && !isInWindow ? (
-            <Button variant="ghost" size="sm" asChild>
-              <Link to="/documents/unaffiliated" data-testid="s8-unaffiliated-notes-link">
-                未所属ノート
-              </Link>
-            </Button>
-          ) : null}
-
-          {miniWindowTargets.length > 0 ? (
-            <div className="relative">
-              <Button
-                variant="outline"
-                size="sm"
-                aria-expanded={miniWindowMenuOpen}
-                data-testid={`open-mini-window-menu-${conversationId}`}
-                onClick={() => {
-                  setMiniWindowMenuOpen((prev) => !prev);
-                  setMiniWindowError(null);
-                }}
-              >
-                別の会話を小窓で開く
-              </Button>
-            </div>
-          ) : null}
-        </div>
-      </header>
-
-      {miniWindowMenuOpen ? (
-        <div
-          role="menu"
-          data-testid="mini-window-menu"
-          aria-label="小窓で開く会話"
-          className="mx-3 mt-1 max-h-[min(7rem,30dvh)] shrink-0 overflow-y-auto overscroll-contain rounded-[var(--radius-md)] border border-border-strong bg-surface p-1 shadow-sm"
-        >
-          {miniWindowTargets.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              role="menuitem"
-              disabled={miniWindowBusy}
-              onClick={(event) =>
-                void openConversationInMiniWindow(
-                  item.kind === "main"
-                    ? { kind: "main" }
-                    : {
-                        kind: "project",
-                        projectId: item.projectId,
-                        name: item.label,
-                      },
-                  event.currentTarget,
-                )
-              }
-              className="flex min-h-9 w-full items-center rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-background disabled:opacity-50"
-            >
-              <span className="truncate">{item.label}</span>
-            </button>
-          ))}
-          {miniWindowError ? (
-            <p role="alert" className="px-2.5 py-1 text-xs text-state-failed-foreground">
-              {miniWindowError}
-            </p>
-          ) : null}
+      {isArchived || (session.isSyncing && session.hasLoadedOnce) ? (
+        <div className="flex shrink-0 flex-wrap gap-3 text-xs text-muted-foreground" role="status">
+          {isArchived ? <span>アーカイブ済み</span> : null}
+          {session.isSyncing && session.hasLoadedOnce ? <span>同期中…</span> : null}
         </div>
       ) : null}
 
@@ -843,9 +892,10 @@ export function ConversationView({
                 <Button
                   variant="ghost"
                   size="sm"
+                  aria-label="閉じる"
                   onClick={() => session.dismissCompletedNotice(notice.jobId)}
                 >
-                  閉じる
+                  <CloseIcon className="size-4" />
                 </Button>
               </>
             }
@@ -880,8 +930,13 @@ export function ConversationView({
             titleTone="failed"
             className="rounded-[var(--radius-md)]"
             actions={
-              <Button variant="ghost" size="sm" onClick={() => setThreadActionError(null)}>
-                閉じる
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setThreadActionError(null)}
+                aria-label="閉じる"
+              >
+                <CloseIcon className="size-4" />
               </Button>
             }
           />
@@ -895,7 +950,7 @@ export function ConversationView({
         onScroll={handleScroll}
         data-testid={`message-list-${conversationId}`}
         className={cn(
-          "flex-1 overflow-y-auto px-4 py-4 [overflow-anchor:none]",
+          "min-w-0 flex-1 overflow-y-auto [overflow-anchor:none]",
           isInWindow ? "min-h-16" : "min-h-0",
         )}
       >
@@ -911,7 +966,7 @@ export function ConversationView({
             onRetry={() => void session.syncNow()}
           />
         ) : (
-          <div className="flex flex-col gap-[var(--density-message-gap)]">
+          <div data-layout="conversation-message-list" className="flex min-w-0 flex-col gap-0">
             {!boardApprovalLanding && session.syncError ? (
               <FetchErrorView
                 variant={session.hasLoadedOnce ? "update" : "initial"}
@@ -1008,6 +1063,17 @@ export function ConversationView({
             )}
           </div>
         )}
+        {isMainConversation && !isInWindow && hasUnaffiliatedNotes ? (
+          <div className="py-3">
+            <Link
+              to="/documents/unaffiliated"
+              data-testid="s8-unaffiliated-notes-link"
+              className="text-sm font-medium text-accent underline underline-offset-2"
+            >
+              未所属ノート
+            </Link>
+          </div>
+        ) : null}
       </div>
 
       {/* 新着案内（メッセージ列の下端、コンポーザの直上・骨格 §3） */}

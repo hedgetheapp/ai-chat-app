@@ -15,7 +15,8 @@
   overflow-wrap: anywhere;
   color: var(--color-foreground);
 }
-.doc h1 {
+.doc h1,
+.doc .doc-screen-title {
   font-size: 1.35rem;
   font-weight: 600;
   margin-bottom: 0.75rem;
@@ -64,6 +65,42 @@
 .doc li {
   border-bottom: 1px solid var(--color-border);
   padding: var(--doc-list-row-padding-block) var(--doc-list-row-padding-inline);
+}
+/* S17 list only. Markdown, diff, and dialog lists keep their existing layout. */
+.doc-list .doc-index-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.doc-list .doc-index-rows > .doc-index-row {
+  border: 0;
+  border-block-end: 1px solid var(--color-border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+/* Routed views use the common frame's outer padding, without a second layer. */
+.doc.doc-in-frame {
+  padding: 0;
+}
+.doc .doc-detail-meta {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: baseline;
+  gap: var(--doc-meta-gap);
+  max-inline-size: 100%;
+  overflow-x: auto;
+  padding-block-end: 0.25rem;
+  color: var(--color-muted-foreground);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.doc .doc-detail-meta > span {
+  flex: 0 0 auto;
+}
+.doc .doc-detail-meta > span + span::before {
+  content: "·";
+  margin-inline-end: var(--doc-meta-gap);
 }
 .doc-summary {
   display: -webkit-box;

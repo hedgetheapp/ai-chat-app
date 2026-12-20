@@ -303,7 +303,9 @@ describe("S3 ProvidersScreen key branches", () => {
     // 一覧再取得後も接続確認結果が保持される
     fireEvent.click(screen.getByTestId("providers-reload-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("providers-reload-button")).toHaveTextContent("一覧を再読み込み");
+      expect(screen.getByTestId("providers-reload-button")).toHaveAccessibleName(
+        "一覧を再読み込み",
+      );
     });
     expect(screen.getByTestId("provider-connection-check-prov-ok")).toHaveTextContent(
       "接続確認：接続確認済み",
@@ -369,7 +371,9 @@ describe("S3 ProvidersScreen review fixes (round 2)", () => {
     });
     listResolvers[0]?.(jsonResponse({ providers: staleProviders }));
     await waitFor(() => {
-      expect(screen.getByTestId("providers-reload-button")).toHaveTextContent("一覧を再読み込み");
+      expect(screen.getByTestId("providers-reload-button")).toHaveAccessibleName(
+        "一覧を再読み込み",
+      );
     });
     expect(screen.getByTestId("provider-disable-link-prov-1")).toBeInTheDocument();
     expect(screen.queryByTestId("provider-enable-button-prov-1")).not.toBeInTheDocument();

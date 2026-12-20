@@ -659,7 +659,7 @@ export function OutboxEntryRow({
         <p
           role="note"
           data-testid={`outbox-row-acceptance-unknown-${entry.message_id}`}
-          className="rounded-[var(--radius-sm)] border border-border-strong bg-background px-3 py-2 text-xs text-foreground"
+          className="border-t border-border-strong pt-2 text-xs text-foreground"
         >
           {ACCEPTANCE_UNKNOWN_NOTICE}
         </p>
@@ -670,7 +670,7 @@ export function OutboxEntryRow({
         <div
           role="status"
           data-testid={`outbox-row-conflict-check-${entry.message_id}`}
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-border-strong bg-background px-3 py-2 text-xs text-foreground"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2 text-xs text-foreground"
         >
           {conflictCheckState === "checking" ? (
             <span>確認中</span>
@@ -895,7 +895,7 @@ export function OutboxEntryRow({
         <form
           onSubmit={handleSubmitEditForm}
           data-testid={`outbox-edit-form-${entry.message_id}`}
-          className="mt-1 flex flex-col gap-3 rounded-[var(--radius-md)] border border-border-strong bg-background p-3"
+          className="mt-1 flex flex-col gap-3 border-t border-border-strong pt-3"
         >
           <p className="text-xs font-medium text-foreground">
             {isConflict409
@@ -927,7 +927,7 @@ export function OutboxEntryRow({
             {membersStatus === "error" ? (
               <div
                 data-testid={`outbox-recipient-error-${entry.message_id}`}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-border-strong bg-surface px-2.5 py-2 text-xs text-state-failed-foreground"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-border-strong pt-2 text-xs text-state-failed-foreground"
                 role="alert"
               >
                 <span>メンバー一覧を取得できないため、送信先を確認できません。</span>

@@ -73,7 +73,7 @@ function ProviderDetailPanel({ provider }: ProviderDetailPanelProps) {
       {isObservedOnly ? (
         <div
           data-testid={`provider-observed-only-note-${provider.id}`}
-          className="space-y-1 rounded-[var(--radius-md)] border border-border bg-background px-3 py-2 text-xs text-muted-foreground"
+          className="space-y-1 border-s border-border ps-3 text-xs text-muted-foreground"
         >
           <p className="font-medium text-foreground">
             モデル一覧・推論レベル・カスタムプロンプト：この接続は非対応
@@ -189,11 +189,11 @@ export function ProvidersScreen() {
     refreshAfterUnknown,
   } = useProviders();
 
-  // 既定で展開。明示的に閉じた接続 ID のみ記録する。
-  const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
+  // 既定は閉じる。並べ替え・再取得後も展開を入力された接続IDで識別する。
+  const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const toggleDetails = (providerId: string) => {
-    setCollapsedIds((prev) => {
+    setOpenIds((prev) => {
       const next = new Set(prev);
       if (next.has(providerId)) {
         next.delete(providerId);
@@ -210,28 +210,39 @@ export function ProvidersScreen() {
   return (
     <SettingsShell testId="screen-s3">
       <section aria-labelledby="providers-heading" className="space-y-4">
-        {/* 上部バー */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <h1 id="providers-heading" className="text-lg font-semibold text-foreground">
-              接続設定
-            </h1>
-            {lastFetchedAt ? (
-              <p data-testid="providers-last-fetched" className="text-xs text-muted-foreground">
-                最終取得 <StandardDateTime value={lastFetchedAt} />
-              </p>
-            ) : null}
-          </div>
-
+        <h2 id="providers-heading" className="sr-only">
+          接続設定
+        </h2>
+        <div className="flex flex-wrap items-center justify-end gap-x-2 text-xs text-muted-foreground">
+          {lastFetchedAt ? (
+            <p data-testid="providers-last-fetched" className="mr-auto">
+              最終取得 <StandardDateTime value={lastFetchedAt} />
+            </p>
+          ) : null}
           <Button
             variant="outline"
             size="sm"
-            className="min-h-[var(--size-touch-target-min)]"
+            className="size-[var(--size-touch-target-min)] min-h-[var(--size-touch-target-min)] min-w-[var(--size-touch-target-min)] shrink-0 p-0"
+            aria-label={isRefreshing ? "一覧を再読み込み中" : "一覧を再読み込み"}
+            aria-busy={isRefreshing}
             disabled={loadState === "loading" || isRefreshing}
             data-testid="providers-reload-button"
             onClick={() => void refetch()}
           >
-            {isRefreshing ? "再読み込み中…" : "一覧を再読み込み"}
+            <svg
+              aria-hidden="true"
+              focusable="false"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="size-4"
+            >
+              <path d="M20 7v5h-5M4 17v-5h5" />
+              <path d="M6 7a7 7 0 0 1 12-1l2 6M4 12l2 6a7 7 0 0 0 12-1" />
+            </svg>
           </Button>
         </div>
 
@@ -239,7 +250,7 @@ export function ProvidersScreen() {
           <div
             role="status"
             data-testid="providers-loading"
-            className="rounded-[var(--radius-lg)] border border-border bg-surface p-6 text-sm text-muted-foreground"
+            className="border-b border-border py-3 text-sm text-muted-foreground"
           >
             接続設定を取得中
           </div>
@@ -313,21 +324,19 @@ export function ProvidersScreen() {
             {providers.length === 0 ? (
               <div
                 data-testid="providers-empty"
-                className="rounded-[var(--radius-lg)] border border-border bg-surface p-6 text-sm text-muted-foreground"
+                className="border-b border-border py-3 text-sm text-muted-foreground"
               >
                 利用できる接続がまだ反映されていません。接続定義の追加・反映後に再読み込みしてください。
               </div>
             ) : (
-              <ul
-                data-testid="providers-list"
-                className="divide-y divide-border rounded-[var(--radius-lg)] border border-border bg-surface"
-              >
+              <ul data-testid="providers-list" className="divide-y divide-border">
                 {providers.map((provider) => {
                   const checkState = connectionChecks[provider.id] ?? { status: "unchecked" };
                   const feedback = enableFeedback[provider.id] ?? { status: "idle" };
                   const isChecking = checkState.status === "checking";
                   const isSubmitting = feedback.status === "submitting";
-                  const isExpanded = !collapsedIds.has(provider.id);
+                  const isExpanded = openIds.has(provider.id);
+                  const detailsId = `provider-details-panel-${encodeURIComponent(provider.id)}`;
 
                   return (
                     <li
@@ -348,24 +357,19 @@ export function ProvidersScreen() {
                             <ProviderOperationalBadge isEnabled={provider.is_enabled} />
                           </div>
 
-                          <p className="text-xs text-muted-foreground">
-                            この接続を使用中のメンバー：{provider.member_count}名
-                          </p>
-
-                          {/* ジョブ実行状況は運用状態・接続確認とは別の表示にする（I-3）。
-                              一覧取得時点の値であり、常時ポーリングはしない */}
-                          <p
-                            data-testid={`provider-jobs-${provider.id}`}
-                            className="text-xs text-muted-foreground"
-                          >
-                            ジョブ実行状況（取得時点）：実行中 {provider.jobs.running} 件／待機中{" "}
-                            {provider.jobs.queued} 件
-                          </p>
-
-                          <ProviderConnectionCheckStatus
-                            state={checkState}
-                            testId={`provider-connection-check-${provider.id}`}
-                          />
+                          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                            <p>この接続を使用中のメンバー：{provider.member_count}名</p>
+                            {/* 一覧取得時点の件数。運用状態・接続確認と取り違えない。 */}
+                            <p data-testid={`provider-jobs-${provider.id}`}>
+                              ジョブ実行状況（取得時点）：実行中 {provider.jobs.running} 件／待機中{" "}
+                              {provider.jobs.queued} 件
+                            </p>
+                            <ProviderConnectionCheckStatus
+                              state={checkState}
+                              testId={`provider-connection-check-${provider.id}`}
+                              compact
+                            />
+                          </div>
                         </div>
 
                         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -422,14 +426,19 @@ export function ProvidersScreen() {
                         <button
                           type="button"
                           aria-expanded={isExpanded}
+                          aria-controls={detailsId}
+                          aria-label={`${provider.display_name}の能力とモデルの詳細（読み取り専用）`}
                           data-testid={`provider-details-toggle-${provider.id}`}
                           onClick={() => toggleDetails(provider.id)}
                           className="inline-flex min-h-[var(--size-touch-target-min)] items-center gap-1.5 text-xs font-medium text-accent hover:underline"
                         >
-                          <span>{isExpanded ? "▾" : "▸"} 能力とモデルの詳細（読み取り専用）</span>
+                          <span aria-hidden="true">{isExpanded ? "▾" : "▸"}</span>
+                          <span>能力とモデルの詳細（読み取り専用）</span>
                         </button>
 
-                        {isExpanded ? <ProviderDetailPanel provider={provider} /> : null}
+                        <div id={detailsId} hidden={!isExpanded}>
+                          {isExpanded ? <ProviderDetailPanel provider={provider} /> : null}
+                        </div>
                       </div>
                     </li>
                   );

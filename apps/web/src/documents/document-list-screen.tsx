@@ -91,13 +91,16 @@ export function DocumentList({
     ).length;
   return (
     <section
-      className="doc doc-list"
+      aria-labelledby="document-list-heading"
+      className="doc doc-list doc-in-frame"
       ref={box}
       onScroll={(e) => {
         top.current = e.currentTarget.scrollTop;
       }}
     >
-      <h1>{project ? `${name}のドキュメント` : "未所属ノート"}</h1>
+      <h2 id="document-list-heading" className="sr-only">
+        {project ? `${name}のドキュメント` : "未所属ノート"}
+      </h2>
       {target !== null && data.value && !data.loading && !data.error && !match && (
         <p role="status">この所属の一覧に指定された文書はありません。</p>
       )}
@@ -209,11 +212,11 @@ export function DocumentList({
           )}
         </p>
       )}
-      <ul>
+      <ul className="doc-index-rows">
         {rows.map((d) => {
           const summary = excerpt(d.content_md);
           return (
-            <li key={d.id}>
+            <li className="doc-index-row" key={d.id}>
               <Link
                 data-doc={d.id}
                 to="/documents/$documentId"

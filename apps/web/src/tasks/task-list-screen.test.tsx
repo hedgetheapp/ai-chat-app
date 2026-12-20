@@ -46,7 +46,7 @@ it("keeps input and never infers an interrupted add from an empty list", async (
   });
   render(<RouterProvider router={router} />);
   await screen.findByText("タスクはまだありません");
-  fireEvent.click(screen.getByText("タスクを追加"));
+  fireEvent.click(screen.getByRole("button", { name: "タスクを追加" }));
   const modal = within(screen.getByRole("dialog"));
   fireEvent.change(modal.getByLabelText("タイトル"), { target: { value: "A" } });
   fireEvent.click(modal.getByText("追加"));

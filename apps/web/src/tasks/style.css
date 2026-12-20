@@ -1,3 +1,39 @@
+.t25-date-nav {
+  display: flex;
+  align-items: center;
+  gap: min(var(--task-date-nav-gap), 0.375rem);
+  font-size: var(--text-sm);
+}
+.t25-date-nav > .t25-date-picker {
+  min-width: 0;
+  padding-inline: min(var(--task-row-gap), 0.375rem);
+}
+.t25-date-nav > .t25-date-short {
+  flex: 0 0 auto;
+  padding-inline: min(var(--task-row-gap), 0.375rem);
+  white-space: nowrap;
+}
+.t25-control.t25-icon-control {
+  display: inline-grid;
+  flex: 0 0 auto;
+  width: var(--size-touch-target-min);
+  min-height: max(var(--size-touch-target-min), var(--task-date-control-min-height));
+  padding-inline: 0;
+  place-items: center;
+  font-size: var(--text-lg);
+}
+.t25-date-notes {
+  padding-block: var(--task-row-gap);
+}
+.t25-list-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--task-row-gap);
+  padding-block: var(--task-row-gap);
+}
+.t25-empty {
+  padding-block: var(--task-row-padding-block);
+}
 .t25-row {
   display: flex;
   align-items: center;
@@ -7,6 +43,9 @@
   padding: var(--task-row-padding-block) var(--task-row-padding-inline);
   border-bottom-width: 1px;
   position: relative;
+}
+.t25-page .t25-row.bg-surface {
+  background: transparent;
 }
 .t25-row[data-line]::after {
   content: "";
@@ -109,6 +148,11 @@
 .t25-proposal {
   max-width: var(--task-proposal-max-width);
   padding: var(--task-proposal-padding);
+  border-block: 1px solid var(--color-border);
+  border-inline: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   overflow-wrap: anywhere;
 }
 .t25-proposal li {

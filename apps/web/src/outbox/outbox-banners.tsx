@@ -8,6 +8,8 @@ import {
   type OutboxGlobalPauseState,
 } from "./model";
 
+const bannerClassName = "rounded-none border-0 border-b bg-transparent px-0";
+
 export type EvictedResyncStatus =
   | "idle"
   | "running"
@@ -20,6 +22,7 @@ export interface OutboxBannersProps {
   readonly globalPause: OutboxGlobalPauseState;
   readonly pendingCount: number;
   readonly pendingCountAvailable: boolean;
+  readonly hasVisiblePendingEntries?: boolean;
   readonly nowMs: number;
   readonly canMutate: boolean;
   readonly isResumingProlonged: boolean;
@@ -41,6 +44,7 @@ export function OutboxBanners({
   globalPause,
   pendingCount,
   pendingCountAvailable,
+  hasVisiblePendingEntries = pendingCountAvailable && pendingCount > 0,
   nowMs,
   canMutate,
   isResumingProlonged,
@@ -70,6 +74,7 @@ export function OutboxBanners({
   if (globalPause.isRateLimited) prolongedCoexistingStops.push("送信制限の解除");
 
   if (
+    !hasVisiblePendingEntries &&
     !showRateLimit &&
     !showProlonged &&
     !showLockUnavailable &&
@@ -84,6 +89,14 @@ export function OutboxBanners({
 
   return (
     <div className="flex flex-col gap-2" data-testid="outbox-banners">
+      {hasVisiblePendingEntries && (
+        <p
+          className="border-b border-border pb-2 text-xs text-foreground"
+          data-testid="outbox-pending-explanation"
+        >
+          通信断やエラーなどで送信が完了していないメッセージは、この一覧で確認できます。
+        </p>
+      )}
       {/* 429 送信制限帯 */}
       {showRateLimit && globalPause.rateLimitUntil !== null ? (
         <StatusBanner
@@ -91,7 +104,7 @@ export function OutboxBanners({
           title="送信制限中"
           titleTone="awaiting"
           data-testid="outbox-banner-rate-limit"
-          className="rounded-[var(--radius-md)]"
+          className={bannerClassName}
         >
           <p>
             送信制限のため、全会話の送信を一時停止しています。送信制限の解除時刻：
@@ -113,7 +126,7 @@ export function OutboxBanners({
           title="自動再送を一時停止中"
           titleTone="failed"
           data-testid="outbox-banner-prolonged-failure"
-          className="rounded-[var(--radius-md)]"
+          className={bannerClassName}
           actions={
             <Button
               variant="default"
@@ -150,7 +163,7 @@ export function OutboxBanners({
           title="送信を停止しています"
           titleTone="failed"
           data-testid="outbox-banner-lock-unavailable"
-          className="rounded-[var(--radius-md)]"
+          className={bannerClassName}
         >
           <p>
             このブラウザ環境では複数タブ間の送信調停（Web
@@ -167,7 +180,7 @@ export function OutboxBanners({
           title="このタブでの送信を停止しました"
           titleTone="failed"
           data-testid="outbox-banner-version-outdated"
-          className="rounded-[var(--radius-md)]"
+          className={bannerClassName}
           actions={
             <Button
               variant="default"
@@ -192,7 +205,7 @@ export function OutboxBanners({
           title="保存容量が不足しています"
           titleTone="failed"
           data-testid="outbox-banner-quota-exceeded"
-          className="rounded-[var(--radius-md)]"
+          className={bannerClassName}
           actions={
             <Button
               variant="outline"
@@ -218,7 +231,7 @@ export function OutboxBanners({
           title="送信箱の更新に失敗しました"
           titleTone="failed"
           data-testid="outbox-banner-write-error"
-          className="rounded-[var(--radius-md)]"
+          className={bannerClassName}
           actions={
             <Button
               variant="outline"
@@ -242,7 +255,7 @@ export function OutboxBanners({
           title="送信箱データの消失を検出しました"
           titleTone="failed"
           data-testid="outbox-banner-storage-evicted"
-          className="rounded-[var(--radius-md)]"
+          className={bannerClassName}
           actions={
             <Button
               variant="outline"
@@ -266,7 +279,7 @@ export function OutboxBanners({
         <StatusBanner
           role={isEvictedResyncError ? "alert" : "status"}
           data-testid="outbox-evicted-resync-result"
-          className="rounded-[var(--radius-md)]"
+          className={bannerClassName}
           actions={
             isEvictedResyncError ? (
               <Button

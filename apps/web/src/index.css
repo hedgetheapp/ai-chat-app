@@ -101,6 +101,9 @@
    * ========================================================================== */
   --density-message-leading: 1.625;
   --density-message-gap: calc(var(--spacing) * 5);
+  --conversation-message-row-start: 14px;
+  --conversation-message-row-end: 12px;
+  --conversation-tab-underline: 2px;
 
   /* ==========================================================================
    * DESIGN.md §7 その他のグローバルトークン

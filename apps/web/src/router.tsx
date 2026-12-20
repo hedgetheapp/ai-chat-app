@@ -153,7 +153,7 @@ function buildRouteTree(options?: AppRouterOptions) {
   const outboxRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/outbox",
-    component: OutboxScreen,
+    component: () => <OutboxScreen sharesMainNavigation hasCommonHeading />,
   });
 
   const loginRoute = createRoute({

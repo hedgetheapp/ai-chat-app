@@ -1,8 +1,17 @@
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type MouseEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Markdown } from "../components/markdown";
 import { FullDateTime } from "../components/time";
 import { useProjects } from "../frame";
+import { FrameRouteBack } from "../frame/common-frame";
 import { useRegisterUnsavedChanges, useUnsavedChanges } from "../frame/unsaved-changes-context";
 import { Refusal } from "../tasks/api";
 import { useWindows, type WindowContentProps } from "../windows";
@@ -70,23 +79,33 @@ function Back({ project, content }: { project?: string | null; content?: WindowC
   const origin = useSearch({ strict: false }) as { fromProject?: string; fromTasks?: boolean };
   const wm = useWindows(),
     nav = useNavigate();
-  const route = project
-    ? {
-        to: "/projects/$projectId" as const,
-        params: { projectId: project },
-        search: { tab: "documents" as const },
-      }
-    : {
-        to: "/documents/unaffiliated" as const,
-        search: { fromProject: origin.fromProject, fromTasks: origin.fromTasks },
-      };
+  const { fromProject, fromTasks } = origin;
+  const route = useMemo(
+    () =>
+      project
+        ? {
+            to: "/projects/$projectId" as const,
+            params: { projectId: project },
+            search: { tab: "documents" as const },
+          }
+        : {
+            to: "/documents/unaffiliated" as const,
+            search: { fromProject, fromTasks },
+          },
+    [project, fromProject, fromTasks],
+  );
+  const goToList = useCallback(() => void nav(route), [nav, route]);
+
+  if (!content) return <FrameRouteBack onBack={goToList} />;
+
+  // ウィンドウの退出は基盤の「閉じる」。これは一覧へ移る別の副リンク。
   return (
     <Link
       {...route}
       onClick={(e) => {
-        if (content && primary(e)) {
+        if (primary(e)) {
           e.preventDefault();
-          wm.requestClose(content.windowKey, () => void nav(route));
+          wm.requestClose(content.windowKey, goToList);
         }
       }}
     >
@@ -233,7 +252,7 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
     !unverifiedPatch.current && data.error instanceof Refusal && data.error.status === 404;
   if (missing && !draft)
     return (
-      <section className="doc">
+      <section className={content ? "doc" : "doc doc-in-frame"}>
         <p>指定されたドキュメントが見つかりません</p>
         <Back project={doc?.project_id} content={content} />
       </section>
@@ -283,7 +302,7 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
   }
   return (
     <section
-      className="doc doc-detail"
+      className={content ? "doc doc-detail" : "doc doc-detail doc-in-frame"}
       ref={root}
       onScroll={(e) => {
         session.scroll = e.currentTarget.scrollTop;
@@ -318,8 +337,9 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
           )}
         </aside>
       )}
+      {!content && <Back project={doc.project_id} />}
       <nav>
-        <Back project={doc.project_id} content={content} />{" "}
+        {content && <Back project={doc.project_id} content={content} />}{" "}
         <button type="button" disabled={busy} onClick={(e) => switchForm(e.currentTarget)}>
           {content ? "専用画面で開く" : "ペインで開く"}
         </button>
@@ -348,14 +368,20 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
           </a>
         </aside>
       )}
-      <h1>{doc.title}</h1>
-      <p>
-        {statusNames[doc.doc_status]} · {kindNames[doc.doc_kind]} ·{" "}
-        {project?.name ?? doc.project_id ?? "未所属"} · {authorText(doc.author)}
-      </p>
-      <p>
-        作成 <FullDateTime value={doc.created_at} /> · 更新 <FullDateTime value={doc.updated_at} />
-      </p>
+      <h2 className="doc-screen-title">{doc.title}</h2>
+      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: 横スクロールするメタ行をキーボードでもスクロール可能にするため */}
+      <section className="doc-detail-meta" aria-label="文書の状態・所属・日時" tabIndex={0}>
+        <span>{statusNames[doc.doc_status]}</span>
+        <span>{kindNames[doc.doc_kind]}</span>
+        <span>{project?.name ?? doc.project_id ?? "未所属"}</span>
+        <span>{authorText(doc.author)}</span>
+        <span>
+          作成 <FullDateTime value={doc.created_at} />
+        </span>
+        <span>
+          更新 <FullDateTime value={doc.updated_at} />
+        </span>
+      </section>
       {doc.doc_status === "canonical" && doc.base_document && (
         <Related inside={!!content} id={doc.base_document.id}>
           改訂前の旧版（{statusNames[doc.base_document.doc_status]}）を開く

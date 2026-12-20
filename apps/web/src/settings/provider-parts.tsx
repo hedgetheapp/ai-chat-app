@@ -22,6 +22,7 @@ export function ProviderOperationalBadge({ isEnabled }: ProviderOperationalBadge
 export interface ProviderConnectionCheckStatusProps {
   readonly state: ConnectionCheckState;
   readonly testId?: string;
+  readonly compact?: boolean;
 }
 
 /**
@@ -31,9 +32,10 @@ export interface ProviderConnectionCheckStatusProps {
 export function ProviderConnectionCheckStatus({
   state,
   testId,
+  compact = false,
 }: ProviderConnectionCheckStatusProps) {
   return (
-    <div data-testid={testId} className="text-sm">
+    <div data-testid={testId} className={compact ? "text-xs text-muted-foreground" : "text-sm"}>
       <span className="text-muted-foreground">接続確認：</span>
       {state.status === "unchecked" ? (
         <span className="text-muted-foreground">未確認</span>

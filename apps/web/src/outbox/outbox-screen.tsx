@@ -143,7 +143,15 @@ function useOutboxClock(snapshot: OutboxSnapshot, unreadable: boolean): number {
 /**
  * S21 送信箱専用画面（P4-1、仕上げ §1・§2・§3、B3 §3〜§10）。
  */
-export function OutboxScreen() {
+export function OutboxScreen({
+  sharesMainNavigation = false,
+  hasCommonHeading = false,
+  hasCommonBackControl = false,
+}: {
+  readonly sharesMainNavigation?: boolean;
+  readonly hasCommonHeading?: boolean;
+  readonly hasCommonBackControl?: boolean;
+} = {}) {
   const engine = useOutboxEngine();
   const snapshot = useOutboxSnapshot();
   const navigate = useNavigate();
@@ -591,42 +599,39 @@ export function OutboxScreen() {
   return (
     <div
       data-testid="outbox-screen"
-      className="mx-auto flex w-full max-w-[var(--outbox-content-max-width)] flex-col gap-5 text-foreground"
+      className="mx-auto flex w-full min-w-0 max-w-[var(--outbox-content-max-width)] flex-col gap-3 text-foreground"
     >
-      {/* 1. 画面ヘッダ（判断2・6・判断変更4） */}
-      <header className="flex flex-col gap-2" data-testid="outbox-header">
-        <div>
-          {canGoBack ? (
+      {/* 共通の見出し・移動操作があるときは本文側に複製しない。 */}
+      <header className="flex flex-col gap-1" data-testid="outbox-header">
+        {!hasCommonHeading && <h1 className="text-lg font-semibold text-foreground">送信箱</h1>}
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+          {canGoBack && !hasCommonBackControl && (
             <Button
               variant="ghost"
               size="sm"
               data-testid="outbox-back-button"
-              className="-ml-3 min-h-[var(--size-touch-target-min)]"
+              className="min-h-[var(--size-touch-target-min)] min-w-[var(--size-touch-target-min)] px-0"
+              aria-label="元の画面に戻る"
               onClick={() => window.history.back()}
             >
-              元の画面に戻る
-            </Button>
-          ) : (
-            <Button
-              variant="ghost"
-              size="sm"
-              data-testid="outbox-main-link"
-              className="-ml-3 min-h-[var(--size-touch-target-min)]"
-              asChild
-            >
-              <Link to="/">メイン会話へ</Link>
+              <span aria-hidden="true">←</span>
             </Button>
           )}
-        </div>
-
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h1 className="text-lg font-semibold text-foreground">送信箱</h1>
           <p
             data-testid="outbox-summary"
             className="text-sm font-medium text-foreground tabular-nums"
           >
             {pendingCountAvailable ? formatPendingSummaryText(pendingSummary) : "取得不可"}
           </p>
+          {!sharesMainNavigation && (
+            <Link
+              to="/"
+              data-testid="outbox-main-link"
+              className="inline-flex min-h-[var(--size-touch-target-min)] items-center text-sm underline underline-offset-2"
+            >
+              メイン会話へ
+            </Link>
+          )}
         </div>
 
         {guaranteeNotice ? (
@@ -642,6 +647,7 @@ export function OutboxScreen() {
         globalPause={globalPause}
         pendingCount={pendingSummary.total}
         pendingCountAvailable={pendingCountAvailable}
+        hasVisiblePendingEntries={!unreadable && conversationGroups.length > 0}
         nowMs={nowMs}
         canMutate={canMutate}
         isResumingProlonged={isResumingProlonged}
@@ -659,7 +665,7 @@ export function OutboxScreen() {
         <section
           role="alert"
           data-testid="outbox-storage-unreadable"
-          className="flex flex-col gap-3 rounded-[var(--radius-md)] border border-border-strong bg-surface p-5 text-sm text-foreground"
+          className="flex flex-col gap-2 border-y border-border-strong py-2 text-sm text-foreground"
         >
           {snapshot.storageStatus === "unavailable" ? (
             <>
@@ -716,15 +722,9 @@ export function OutboxScreen() {
 
       {/* 空状態（件数利用可能かつ未達 0 件かつ acked 0 件かつ pendingAckCommitCount 0 件） */}
       {isEmpty ? (
-        <section
-          data-testid="outbox-empty-state"
-          className="flex flex-col gap-1.5 rounded-[var(--radius-md)] border border-border bg-surface p-6 text-center"
-        >
-          <p className="text-base font-medium text-foreground">未達のメッセージはありません</p>
-          <p className="text-sm text-muted-foreground">
-            通信断やエラーで送信が完了していないメッセージがここに表示されます
-          </p>
-        </section>
+        <p data-testid="outbox-empty-state" className="text-sm font-medium text-foreground">
+          未達のメッセージはありません
+        </p>
       ) : null}
 
       {/* 3. 会話別グループ一覧（判断3） */}
@@ -747,10 +747,10 @@ export function OutboxScreen() {
                 key={group.conversationId}
                 aria-label={convInfo.label}
                 data-testid={`outbox-group-${group.conversationId}`}
-                className="overflow-hidden rounded-[var(--radius-md)] border border-border bg-surface"
+                className="min-w-0"
               >
                 {/* グループヘッダ */}
-                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-border bg-background/60 px-[var(--outbox-row-padding-inline)] py-2.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-border py-2">
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                     <h2 className="text-sm font-semibold text-foreground">
                       {convInfo.target ? (
@@ -796,7 +796,7 @@ export function OutboxScreen() {
                 {group.headFailedPermanent && trailingCount > 0 ? (
                   <p
                     data-testid={`outbox-group-blocked-${group.conversationId}`}
-                    className="border-b border-border bg-background/30 px-[var(--outbox-row-padding-inline)] py-2 text-xs text-foreground"
+                    className="border-b border-border py-2 text-xs text-foreground"
                   >
                     先頭の未確認行が要対応のため、この会話の後続 {trailingCount}件
                     {pendingCountAvailable ? "" : "（表示できる範囲）"}

@@ -40,8 +40,14 @@ export function Modal({
           {proposalArrived && <p>整理案が届きました。会話で確認できます</p>}
         </div>
         {children}
-        <button type="button" className="t25-control mt-3" disabled={locked} onClick={onClose}>
-          閉じる
+        <button
+          type="button"
+          className="t25-control t25-icon-control mt-3"
+          aria-label="閉じる"
+          disabled={locked}
+          onClick={onClose}
+        >
+          <span aria-hidden="true">×</span>
         </button>
       </div>
     </div>,

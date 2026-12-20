@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { useContext, useEffect, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useId, useState, useSyncExternalStore } from "react";
 import { useOpenJobDetail } from "../board";
 import { BoardProject } from "../board/pane";
 import { beginRead, operationsFor } from "../board/store";
@@ -7,6 +7,7 @@ import { ActualDuration, OngoingElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { type ProjectSummary, useOutboxEngine } from "../frame";
+import { MoreIcon } from "../frame/nav-icons";
 import type { ConfirmedMessage, ConversationDisplayRow } from "../lib/outbox";
 import { cancelJobApi, confirmHandoffJobApi, isExplicitJobRefusal, rejectJobApi } from "./api";
 import {
@@ -87,6 +88,8 @@ export function JobStatusBar({
   onOpenThreadForOrigin,
 }: JobStatusBarProps) {
   const openJob = useOpenJobDetail();
+  const moreId = useId();
+  const [moreJobId, setMoreJobId] = useState<string | null>(null);
   const project = useContext(BoardProject);
   const engine = useOutboxEngine();
   const {
@@ -285,38 +288,43 @@ export function JobStatusBar({
     <div
       data-testid={`job-status-bar-${originMessage.id}`}
       tabIndex={focused ? -1 : undefined}
-      className="mt-2 rounded-[var(--radius-md)] border border-border bg-background px-3 py-2 text-xs text-foreground"
+      className="mt-2 min-w-0 text-xs text-foreground"
     >
-      {/* 代表状態と内訳 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <StateBadge
-            state={summary.representative.badgeState}
-            label={summary.representative.label}
-          />
-          {jobs.length > 1 ? (
-            <span className="text-muted-foreground">
-              全 {jobs.length}件
-              {summary.allTerminal
-                ? `（完了 ${summary.completedCount}・中断 ${summary.cancelledCount}${
-                    summary.failedCount > 0 ? `・失敗等 ${summary.failedCount}` : ""
-                  }）`
-                : summary.attentionJobs.length > 1
-                  ? `（要対応 ${summary.attentionJobs.length}件）`
-                  : ""}
-            </span>
-          ) : null}
-          {isMainConversation && crossRefProjectId ? (
-            <span className="text-muted-foreground">
-              横断参照対象：
-              {crossRefProject ? crossRefProject.name : crossRefProjectId}
-            </span>
-          ) : null}
-        </div>
-      </div>
+      {/* 複数ジョブの集約・横断参照先だけを別の明細にする。単件は下の1行のみ。 */}
+      {jobs.length > 1 || (isMainConversation && crossRefProjectId) ? (
+        <details>
+          <summary className="min-h-8 cursor-pointer text-muted-foreground">ジョブの内訳</summary>
+          <div className="flex flex-wrap items-center gap-2">
+            {jobs.length > 1 ? (
+              <StateBadge
+                state={summary.representative.badgeState}
+                label={summary.representative.label}
+              />
+            ) : null}
+            {jobs.length > 1 ? (
+              <span className="text-muted-foreground">
+                全 {jobs.length}件
+                {summary.allTerminal
+                  ? `（完了 ${summary.completedCount}・中断 ${summary.cancelledCount}${
+                      summary.failedCount > 0 ? `・失敗等 ${summary.failedCount}` : ""
+                    }）`
+                  : summary.attentionJobs.length > 1
+                    ? `（要対応 ${summary.attentionJobs.length}件）`
+                    : ""}
+              </span>
+            ) : null}
+            {isMainConversation && crossRefProjectId ? (
+              <span className="text-muted-foreground">
+                横断参照対象：
+                {crossRefProject ? crossRefProject.name : crossRefProjectId}
+              </span>
+            ) : null}
+          </div>
+        </details>
+      ) : null}
 
-      {/* 各ジョブの詳細行 */}
-      <ul className="mt-1.5 space-y-2">
+      {/* 各ジョブの状態・詳細・操作はひとつの行。 */}
+      <ul className="min-w-0 space-y-1.5">
         {displayedJobs.map((job, index) => {
           const hasPartialBody = partialBodyJobIds.has(job.job_id);
           const pres = getJobStatusPresentation(job.status, {
@@ -347,6 +355,8 @@ export function JobStatusBar({
           const jobFeedback = pendingOperations.get(job.job_id);
           const outcome = jobFeedback?.outcome;
           const refusal = jobRefusals.get(job.job_id);
+          const moreOpen = moreJobId === job.job_id;
+          const panelId = moreId + "-" + job.job_id;
           const sourceMember = job.baton_source_member_id
             ? (membersById.get(job.baton_source_member_id)?.name ?? job.baton_source_member_id)
             : null;
@@ -362,10 +372,48 @@ export function JobStatusBar({
               data-current-label={pres.label}
               data-stale={hasSyncError}
               data-synced={hasCaughtUpToBoundary && !isSyncing}
-              className="flex flex-col gap-1.5 border-t border-border pt-1.5 first:border-t-0 first:pt-0"
+              onKeyDown={(event) => {
+                if (!moreOpen || event.key !== "Escape") return;
+                event.stopPropagation();
+                setMoreJobId(null);
+                event.currentTarget.querySelector<HTMLButtonElement>("[data-job-more]")?.focus({
+                  preventScroll: true,
+                });
+              }}
+              className="flex min-w-0 flex-col gap-1 border-t border-border pt-1 first:border-t-0 first:pt-0"
             >
               <span data-board-notice="" className="empty:hidden" />
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <StateBadge state={pres.badgeState} label={pres.label} />
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid={`job-detail-open-${job.job_id}`}
+                  className="shrink-0 underline underline-offset-2"
+                  onClick={(event) => openJob(job.job_id, "", event.currentTarget)}
+                >
+                  ジョブ詳細
+                </Button>
+                <button
+                  type="button"
+                  data-job-more=""
+                  data-testid={`job-more-${job.job_id}`}
+                  aria-label="ジョブの操作"
+                  aria-controls={panelId}
+                  aria-expanded={moreOpen}
+                  onClick={() =>
+                    setMoreJobId((current) => (current === job.job_id ? null : job.job_id))
+                  }
+                  className="inline-flex size-[var(--size-touch-target-min)] shrink-0 items-center justify-center rounded-[var(--radius-md)] hover:bg-background"
+                >
+                  <MoreIcon className="size-5" />
+                </button>
+              </div>
+
+              {/* biome-ignore lint/a11y/useSemanticElements: フォーム部品の集合ではなく、ジョブの操作と明細の開示パネルのため */}
+              <div id={panelId} hidden={!moreOpen} role="group" aria-label="ジョブの操作と明細">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   {jobs.length > 1 || canApproveReject ? (
                     <span className="break-all text-muted-foreground">
@@ -373,10 +421,6 @@ export function JobStatusBar({
                       {sourceMember ? `／指示元：${sourceMember}` : ""}
                     </span>
                   ) : null}
-                  {jobs.length > 1 ? (
-                    <StateBadge state={pres.badgeState} label={pres.label} />
-                  ) : null}
-
                   {showOngoingElapsed && job.started_at ? (
                     <span
                       data-testid={`job-elapsed-${job.job_id}`}
@@ -403,7 +447,7 @@ export function JobStatusBar({
                   ) : null}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="mt-1 flex flex-wrap items-center gap-1.5">
                   {canApproveReject ? (
                     <>
                       <Button
@@ -462,26 +506,19 @@ export function JobStatusBar({
                       停止
                     </Button>
                   ) : null}
-
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    data-testid={`job-detail-open-${job.job_id}`}
-                    onClick={(event) => openJob(job.job_id, "", event.currentTarget)}
-                  >
-                    ジョブ詳細
-                  </Button>
                 </div>
+
+                {jobReason ? <p className="mt-1 text-foreground">理由：{jobReason}</p> : null}
+                {canApproveReject ? (
+                  // 横断参照先や自由文から、書込の対象・理由を推定しない。
+                  <p
+                    id={`job-approval-unverified-${job.job_id}`}
+                    className="mt-1 text-muted-foreground"
+                  >
+                    書き込みの対象と理由を確認できないため、承認できません。
+                  </p>
+                ) : null}
               </div>
-
-              {jobReason ? <p className="text-foreground">理由：{jobReason}</p> : null}
-
-              {canApproveReject ? (
-                // 横断参照先や自由文から、書込の対象・理由を推定しない。
-                <p id={`job-approval-unverified-${job.job_id}`} className="text-muted-foreground">
-                  書き込みの対象と理由を確認できないため、承認できません。
-                </p>
-              ) : null}
 
               {refusal ? <p role="status">操作は拒否されました：{refusal}</p> : null}
               {jobFeedback ? (
@@ -512,10 +549,10 @@ export function JobStatusBar({
               ) : null}
 
               {/* S8 unresumable 時の導線（判断13：絞り込み再実行・対象プロジェクト S9 移動・スレッド継続） */}
-              {isMainConversation && job.status === "unresumable" ? (
+              {moreOpen && isMainConversation && job.status === "unresumable" ? (
                 <div
                   data-testid={`s8-unresumable-actions-${job.job_id}`}
-                  className="mt-1 space-y-2 rounded-[var(--radius-sm)] border border-border bg-surface p-2"
+                  className="mt-1 space-y-2 border-t border-border pt-2"
                 >
                   <p className="text-muted-foreground">
                     横断参照パックの内訳は取得できません。対象を絞った再実行は元の指名先への新規投稿です。

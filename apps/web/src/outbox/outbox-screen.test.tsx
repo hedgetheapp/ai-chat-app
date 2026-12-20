@@ -547,16 +547,17 @@ describe("S21 OutboxScreen", () => {
     renderOutboxScreen(stub);
 
     const screenEl = await screen.findByTestId("outbox-screen");
-    expect(within(screenEl).getByRole("heading", { level: 1, name: "送信箱" })).toBeTruthy();
+    expect(screenEl).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1, name: "送信箱" })).toBeTruthy();
     expect(screen.getByTestId("outbox-summary")).toHaveTextContent(
       "未達 3件（要対応 1件・再試行待ち 1件・未試行 1件）",
     );
     expect(screen.getByTestId("outbox-guarantee-notice")).toHaveTextContent(
       "送信箱に保存済み。アプリを開いたときに再開",
     );
-    const mainLink = screen.getByTestId("outbox-main-link");
-    expect(mainLink).toHaveTextContent("メイン会話へ");
-    expect(mainLink.getAttribute("href")).toBe("/");
+    // 通常形態（下部ナビ共有）では本文側の「メイン会話へ」独立行は廃止（§6-3）。
+    // 単独表示形態でのみ outbox-main-link が残る（sharesMainNavigation で切替）。
+    expect(screen.queryByTestId("outbox-main-link")).toBeNull();
   });
 
   it("1b. renders 元の画面に戻る button when __TSR_index >= 1", async () => {
@@ -567,7 +568,7 @@ describe("S21 OutboxScreen", () => {
     renderOutboxScreen(stub);
 
     const backBtn = await screen.findByTestId("outbox-back-button");
-    expect(backBtn).toHaveTextContent("元の画面に戻る");
+    expect(backBtn).toHaveAccessibleName("元の画面に戻る");
   });
 
   // 2. グループ表示：要対応会話が先、会話名リンク（解決済み／仮表示）、先頭 failed_permanent の案内行
@@ -965,9 +966,10 @@ describe("S21 OutboxScreen", () => {
     expect(screen.getByTestId("outbox-row-state-m-auth")).toHaveTextContent(
       "未確認・再ログインが必要",
     );
-    // C1 auth-paused-banner is present, S21 outbox-banners is absent
+    // C1 auth-paused-banner is the single primary notice; S21 must not duplicate it
+    // (outbox-banners itself may render the pending-entries explanation, §6-2).
     expect(screen.getByTestId("auth-paused-banner")).toBeTruthy();
-    expect(screen.queryByTestId("outbox-banners")).toBeNull();
+    expect(screen.getAllByTestId("auth-paused-banner")).toHaveLength(1);
 
     fireEvent.click(within(row).getByRole("button", { name: "再ログイン" }));
 

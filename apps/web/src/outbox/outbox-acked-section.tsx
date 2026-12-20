@@ -80,7 +80,7 @@ export function OutboxAckedSection({
       data-testid="outbox-acked-section"
       className="flex flex-col gap-3"
     >
-      <div className="flex items-baseline justify-between gap-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-border pb-2">
         <h2 id="outbox-acked-heading" className="text-base font-semibold text-foreground">
           受付済み・同期確認中
         </h2>
@@ -93,7 +93,7 @@ export function OutboxAckedSection({
           title="サーバー受付済み・端末への記録未完了"
           titleTone="failed"
           data-testid="outbox-pending-ack-commit-notice"
-          className="rounded-[var(--radius-md)]"
+          className="rounded-none border-0 border-b bg-transparent px-0"
           actions={
             <Button
               variant="outline"
@@ -122,7 +122,7 @@ export function OutboxAckedSection({
       ) : null}
 
       {ackedEntries.length > 0 ? (
-        <ul className="divide-y divide-border rounded-[var(--radius-md)] border border-border bg-surface">
+        <ul className="divide-y divide-border">
           {ackedEntries.map((entry) => {
             const convInfo = resolveConversation(entry.conversation_id);
             const memberInfo = resolveMember(entry.request.recipients[0]?.member_id ?? "");

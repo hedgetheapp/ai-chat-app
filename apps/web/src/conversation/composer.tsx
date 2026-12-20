@@ -1,6 +1,7 @@
 import { type FormEvent, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
+import { SendIcon } from "../frame/nav-icons";
 import { conversationSessionStore } from "./store";
 import type { ConversationMember } from "./types";
 
@@ -65,7 +66,7 @@ export function ConversationComposer({
     return (
       <div
         data-testid={`conversation-readonly-${conversationId}`}
-        className="shrink-0 border-t border-border bg-background px-4 py-3 text-sm text-muted-foreground"
+        className="shrink-0 border-t border-border py-3 text-sm text-muted-foreground"
       >
         閲覧専用。新規投稿とスレッド分岐はできません
       </div>
@@ -156,17 +157,15 @@ export function ConversationComposer({
     <form
       onSubmit={handleSubmit}
       data-testid={`conversation-composer-${conversationId}`}
-      className={
-        compact
-          ? "shrink-0 space-y-2 border-t border-border bg-surface p-3"
-          : "shrink-0 space-y-2 border-t border-border bg-surface px-4 py-3"
-      }
+      className="shrink-0 space-y-2 border-t border-border py-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <div className="flex flex-wrap items-center gap-2">
-          <span>
-            投稿先：<strong className="font-medium text-foreground">{targetLabel}</strong>
-          </span>
+          {compact ? (
+            <span>
+              投稿先：<strong className="font-medium text-foreground">{targetLabel}</strong>
+            </span>
+          ) : null}
           <label className="inline-flex items-center gap-1.5">
             <span>指名先：</span>
             <select
@@ -227,18 +226,23 @@ export function ConversationComposer({
           variant="default"
           size="default"
           data-testid={`composer-submit-${conversationId}`}
+          aria-label="送信"
+          aria-busy={submitting}
           disabled={!canSubmit}
-          className="min-h-[var(--size-touch-target-min)] shrink-0"
+          className="size-[var(--size-touch-target-min)] shrink-0 rounded-full bg-accent p-0 text-accent-foreground hover:bg-accent-hover"
         >
-          {submitting ? "保存中…" : "送信"}
+          <SendIcon className="size-5" />
         </Button>
+        <span role="status" className="sr-only">
+          {submitting ? "保存中…" : ""}
+        </span>
       </div>
 
       {draft.saveError ? (
         <div
           role="alert"
           data-testid={`composer-save-error-${conversationId}`}
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-border-strong bg-background px-3 py-2 text-xs text-foreground"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-border py-2 text-xs text-foreground"
         >
           <span className="font-medium text-state-failed-foreground">
             保存できませんでした：{draft.saveError}

@@ -17,6 +17,7 @@ import type {
   WindowInstance,
   WindowPosition,
 } from "./types";
+import { WindowCloseIcon } from "./window-sheet";
 
 const DRAG_CLICK_THRESHOLD_PX = 4;
 
@@ -258,7 +259,7 @@ export function FloatingWindowHeader({
           onClick={onRequestClose}
           className="shrink-0 px-2"
         >
-          閉じる
+          <WindowCloseIcon />
         </Button>
       </div>
     );
@@ -315,7 +316,7 @@ export function FloatingWindowHeader({
           onClick={onRequestClose}
           className="px-2 text-xs"
         >
-          閉じる
+          <WindowCloseIcon />
         </Button>
       </div>
     </div>

@@ -1005,6 +1005,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       const target = await screen.findByTestId("job-status-item-target");
       expect(target).toHaveTextContent("ジョブ：target");
       expect(screen.getByTestId("job-status-item-other")).toHaveTextContent("ジョブ：other");
+      fireEvent.click(within(target).getByTestId("job-more-target"));
       fireEvent.click(within(target).getByRole("button", { name: "承認" }));
       expect(fetch.mock.calls.every(([url]) => !String(url).endsWith("/approve"))).toBe(true);
       fireEvent.click(within(target).getByRole("button", { name: "却下" }));
@@ -1313,8 +1314,8 @@ describe("Conversation screen & component tests (T-23)", () => {
       // 小窓：自会話（メイン会話）は候補に出ず、他プロジェクトを開くと同一対象 1 ウィンドウ
       fireEvent.click(screen.getByTestId("open-mini-window-menu-conv-main"));
       const menu = screen.getByTestId("mini-window-menu");
-      expect(within(menu).queryByRole("menuitem", { name: "メイン会話" })).not.toBeInTheDocument();
-      fireEvent.click(within(menu).getByRole("menuitem", { name: "Alpha プロジェクト" }));
+      expect(within(menu).queryByRole("button", { name: "メイン会話" })).not.toBeInTheDocument();
+      fireEvent.click(within(menu).getByRole("button", { name: "Alpha プロジェクト" }));
 
       await waitFor(() => {
         expect(screen.getByTestId("window-panel-conversation:conv-proj-alpha")).toBeInTheDocument();
@@ -1323,7 +1324,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       // 同じ対象をもう一度開いても複製されない（1 ウィンドウのみ）
       fireEvent.click(screen.getByTestId("open-mini-window-menu-conv-main"));
       fireEvent.click(
-        within(screen.getByTestId("mini-window-menu")).getByRole("menuitem", {
+        within(screen.getByTestId("mini-window-menu")).getByRole("button", {
           name: "Alpha プロジェクト",
         }),
       );
@@ -2146,6 +2147,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
     });
     renderWithRouter("/", engine);
+    fireEvent.click(await screen.findByTestId("job-more-job-1"));
     const select = await screen.findByLabelText("絞り込み対象プロジェクト");
     fireEvent.change(select, { target: { value: "proj-alpha" } });
     const rerun = screen.getByRole("button", { name: "対象を絞って再実行" });
@@ -2327,6 +2329,7 @@ describe("Conversation screen & component tests (T-23)", () => {
     const { rerender } = render(
       <RouterContextProvider router={router}>{view(true)}</RouterContextProvider>,
     );
+    fireEvent.click(screen.getByTestId("job-more-job-1"));
     fireEvent.change(screen.getByLabelText("絞り込み対象プロジェクト"), {
       target: { value: "proj-alpha" },
     });
@@ -2400,7 +2403,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
       const view = await screen.findByTestId("conversation-view-stream-proj-beta");
       await act(async () => release());
-      expect(view).toHaveTextContent("Beta プロジェクト");
+      expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Beta プロジェクト");
       expect(screen.queryByTestId("conversation-view-stream-proj-alpha")).toBeNull();
       const member = await within(view).findByRole("option", { name: "ボブ" });
       fireEvent.change(within(view).getByLabelText("指名先メンバー"), {
@@ -2657,7 +2660,11 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
       renderWithRouter("/", engine);
       fireEvent.click(await screen.findByTestId("open-mini-window-menu-conv-main"));
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Alpha プロジェクト" }));
+      fireEvent.click(
+        within(await screen.findByTestId("mini-window-menu")).getByRole("button", {
+          name: "Alpha プロジェクト",
+        }),
+      );
       const windowView = within(await screen.findByTestId(`conversation-view-${id}`));
       expect(await windowView.findByTestId(`conversation-readonly-${id}`)).toBeVisible();
       expect(windowView.queryByTestId(`composer-submit-${id}`)).toBeNull();

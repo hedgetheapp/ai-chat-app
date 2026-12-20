@@ -1,5 +1,6 @@
 import { Button } from "../components/ui/button";
 import type { WindowInstance } from "./types";
+import { WindowCloseIcon } from "./window-sheet";
 
 export const DRAWER_BACKDROP_Z_INDEX = 100_000;
 export const DRAWER_PANEL_Z_INDEX = 100_001;
@@ -62,7 +63,7 @@ export function WindowDrawerHeader({
           onClick={onRequestClose}
           className="px-2 text-xs"
         >
-          閉じる
+          <WindowCloseIcon />
         </Button>
       </div>
     </div>

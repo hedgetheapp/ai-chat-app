@@ -35,9 +35,9 @@ export function SetupScreen() {
     <SettingsShell testId="screen-s2">
       <section aria-labelledby="setup-heading" className="space-y-5">
         <div>
-          <h1 id="setup-heading" className="text-lg font-semibold text-foreground">
+          <h2 id="setup-heading" className="text-base font-semibold text-foreground">
             AI 接続先のセットアップ
-          </h1>
+          </h2>
           <p className="mt-1 text-sm text-muted-foreground">
             利用する AI
             接続先を選んで有効にしてください。有効にして保存すると通常画面へ進めます（接続確認は任意です）
@@ -48,7 +48,7 @@ export function SetupScreen() {
           <div
             role="status"
             data-testid="setup-loading"
-            className="rounded-[var(--radius-lg)] border border-border bg-surface p-6 text-sm text-muted-foreground"
+            className="border-b border-border py-3 text-sm text-muted-foreground"
           >
             セットアップ情報を取得中
           </div>
@@ -110,7 +110,7 @@ export function SetupScreen() {
               <div
                 role="status"
                 data-testid="setup-complete-banner"
-                className="space-y-3 rounded-[var(--radius-lg)] border px-[var(--banner-padding-inline)] py-4"
+                className="space-y-3 border-s-2 px-[var(--banner-padding-inline)] py-3"
                 style={{
                   backgroundColor: "var(--color-state-complete-background)",
                   color: "var(--color-state-complete-foreground)",
@@ -154,7 +154,7 @@ export function SetupScreen() {
             {providers.length === 0 ? (
               <div
                 data-testid="setup-empty-providers"
-                className="space-y-3 rounded-[var(--radius-lg)] border border-border bg-surface p-6 text-sm text-foreground"
+                className="space-y-3 border-b border-border py-3 text-sm text-foreground"
               >
                 <p>
                   利用できる接続がまだ反映されていません。接続定義の追加・反映が必要です。リポジトリの接続定義を
@@ -174,10 +174,7 @@ export function SetupScreen() {
               </div>
             ) : (
               <>
-                <ul
-                  data-testid="setup-provider-list"
-                  className="divide-y divide-border rounded-[var(--radius-lg)] border border-border bg-surface"
-                >
+                <ul data-testid="setup-provider-list" className="divide-y divide-border">
                   {providers.map((provider) => {
                     const checkState = connectionChecks[provider.id] ?? { status: "unchecked" };
                     const feedback = enableFeedback[provider.id] ?? { status: "idle" };
@@ -274,7 +271,7 @@ export function SetupScreen() {
                   接続確認は任意です。実行環境の準備前や一時的な通信障害があっても、接続を有効にしてセットアップを完了できます
                 </p>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-border bg-surface px-4 py-3 text-xs text-muted-foreground">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border py-3 text-xs text-muted-foreground">
                   <p className="min-w-0 flex-1">
                     希望する接続が表示されない場合は、接続定義の追加・反映後に再読み込みしてください。別の反映済み接続を選んで先に進めることもできます。
                   </p>

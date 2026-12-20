@@ -1,10 +1,10 @@
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useId, useRef, useState } from "react";
+import { type Ref, useEffect, useId, useRef, useState } from "react";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
 import { cn } from "../lib/utils";
-import { ChevronDownIcon } from "./nav-icons";
+import { ChevronDownIcon, CloseIcon } from "./nav-icons";
 import { type ProjectSummary, useProjects } from "./projects-context";
 
 interface ProjectListContentProps {
@@ -64,7 +64,7 @@ function ProjectListContent({ onSelectProject, isProjectRouteActive }: ProjectLi
                         : "border-transparent text-foreground hover:bg-background",
                     )}
                   >
-                    <span className="truncate">{project.name}</span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{project.name}</span>
                   </button>
                 </li>
               );
@@ -108,7 +108,7 @@ function ProjectListContent({ onSelectProject, isProjectRouteActive }: ProjectLi
                             : "border-transparent text-muted-foreground hover:bg-background hover:text-foreground",
                         )}
                       >
-                        <span className="truncate">{project.name}</span>
+                        <span className="min-w-0 [overflow-wrap:anywhere]">{project.name}</span>
                         <span className="shrink-0 text-xs text-muted-foreground">閲覧専用</span>
                       </button>
                     </li>
@@ -142,6 +142,7 @@ export interface SidebarProjectSwitcherProps {
   readonly isProjectRouteActive: boolean;
   readonly expanded: boolean;
   readonly onExpandedChange: (next: boolean) => void;
+  readonly triggerRef?: Ref<HTMLButtonElement>;
 }
 
 /**
@@ -151,6 +152,7 @@ export function SidebarProjectSwitcher({
   isProjectRouteActive,
   expanded,
   onExpandedChange,
+  triggerRef,
 }: SidebarProjectSwitcherProps) {
   const { currentProject, setCurrentProjectId } = useProjects();
   const navigate = useNavigate();
@@ -172,6 +174,7 @@ export function SidebarProjectSwitcher({
         aria-controls={listId}
         onClick={() => onExpandedChange(!expanded)}
         data-testid="sidebar-project-toggle"
+        ref={triggerRef}
         className="flex min-h-9 w-full items-center justify-between gap-2 rounded-[var(--radius-md)] border border-border-strong bg-surface px-2.5 py-1.5 text-left text-xs text-foreground transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)] hover:bg-background"
       >
         <span className="min-w-0 truncate">
@@ -274,8 +277,8 @@ export function ProjectSwitcherSheet({
       >
         <div className="flex items-center justify-between gap-2 border-b border-border pb-3">
           <h2 className="text-base font-semibold text-foreground">プロジェクトを選択</h2>
-          <Button variant="outline" size="sm" onClick={onClose}>
-            閉じる
+          <Button variant="ghost" size="sm" onClick={onClose} aria-label="閉じる">
+            <CloseIcon className="size-4" />
           </Button>
         </div>
         <div className="mt-3 overflow-y-auto">

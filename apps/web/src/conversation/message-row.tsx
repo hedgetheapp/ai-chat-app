@@ -108,7 +108,7 @@ export function MessageRow({
         data-testid={`message-row-local-${row.message_id}`}
         tabIndex={highlighted ? -1 : undefined}
         className={cn(
-          "rounded-[var(--radius-md)] border border-dashed border-border-strong bg-background px-4 py-3",
+          "border-b border-border pt-[var(--conversation-message-row-start)] pb-[var(--conversation-message-row-end)]",
           highlighted && "ring-2 ring-accent",
         )}
       >
@@ -128,7 +128,10 @@ export function MessageRow({
           <MessageTimestamp value={row.entry.enqueued_at} />
         </div>
 
-        <div className="mt-2">
+        <div
+          data-conversation-message-body=""
+          className="mt-2 w-full min-w-0 [overflow-wrap:anywhere]"
+        >
           <Markdown content={row.entry.request.content_md} />
         </div>
 
@@ -142,7 +145,7 @@ export function MessageRow({
         ) : null}
 
         {isFailed ? (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-border bg-surface px-3 py-2 text-xs">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-state-failed-foreground">
               {row.is_conflict_separate
                 ? "同じメッセージ ID で別の内容がサーバーで受付済みです。"
@@ -185,7 +188,7 @@ export function MessageRow({
         data-testid={`message-row-system-${row.message_id}`}
         tabIndex={highlighted ? -1 : undefined}
         className={cn(
-          "flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-border bg-background px-3 py-2 text-xs text-muted-foreground",
+          "flex flex-wrap items-center justify-between gap-2 border-b border-border pt-[var(--conversation-message-row-start)] pb-[var(--conversation-message-row-end)] text-xs text-muted-foreground",
           highlighted && "ring-2 ring-accent",
         )}
       >
@@ -246,14 +249,14 @@ export function MessageRow({
       data-testid={`message-row-${row.message_id}`}
       tabIndex={highlighted && !focusStatusBar ? -1 : undefined}
       className={cn(
-        "rounded-[var(--radius-md)] border border-border bg-surface px-4 py-3",
+        "border-b border-border pt-[var(--conversation-message-row-start)] pb-[var(--conversation-message-row-end)]",
         highlighted && "ring-2 ring-accent",
       )}
     >
       <div data-scroll-content="">
         {/* 行ヘッダ：AI は 24px アイコン＋8px 間隔＋現在名、本人はアイコンなし */}
         <header className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-[var(--member-icon-gap)]">
+          <div className="flex min-w-0 items-center gap-[var(--member-icon-gap)]">
             {isAi ? (
               <MemberIcon
                 iconPresetId={senderMember?.icon_preset_id ?? null}
@@ -261,14 +264,19 @@ export function MessageRow({
                 size="sm"
               />
             ) : null}
-            <span className="text-sm font-semibold text-foreground">{senderName}</span>
+            <span className="min-w-0 text-sm font-semibold text-foreground [overflow-wrap:anywhere]">
+              {senderName}
+            </span>
             {isPartialCancelled ? <StateBadge state="idle" label="中断済み（途中まで）" /> : null}
           </div>
           <MessageTimestamp value={row.message.created_at} />
         </header>
 
         {/* 本文（content_md のみサニタイズ済み Markdown で描画） */}
-        <div className="mt-2">
+        <div
+          data-conversation-message-body=""
+          className="mt-2 w-full min-w-0 [overflow-wrap:anywhere]"
+        >
           <Markdown content={row.message.content_md} />
         </div>
 
@@ -310,11 +318,12 @@ export function MessageRow({
 
         {/* 分岐フッタ（親会話の分岐可能な確定発言のみ） */}
         {branchable && (hasExistingThread || !isArchived) && onToggleThread ? (
-          <footer className="mt-2 flex flex-wrap items-center gap-2 border-t border-border pt-2">
+          <footer className="mt-2 flex flex-wrap items-center gap-2">
             <Button
               variant="ghost"
               size="sm"
               data-testid={`thread-toggle-${row.message_id}`}
+              aria-expanded={hasExistingThread ? isThreadExpanded : undefined}
               onClick={() => onToggleThread(row.message_id)}
             >
               {hasExistingThread

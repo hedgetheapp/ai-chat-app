@@ -4,6 +4,7 @@ import { MemberIcon } from "../components/member/member-icon";
 import { ContextualDateTime, FullDateTime, StandardDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
+import { RefreshIcon } from "../frame/nav-icons";
 import {
   ConversationApiError,
   fetchMembers,
@@ -264,18 +265,13 @@ export function ThreadRepliesView({
   return (
     <section
       data-testid={`thread-replies-view-${projectId}`}
-      className="mx-auto flex w-full max-w-[var(--container-conversation)] flex-col gap-4"
+      aria-label={`${projectName}のスレッド返信一覧`}
+      className="mx-auto flex w-full min-w-0 max-w-[var(--container-conversation)] flex-col gap-2"
     >
       {/* 上部バー（仕上げ §4） */}
-      <header className="flex flex-wrap items-start justify-between gap-3 rounded-[var(--radius-lg)] border border-border bg-surface px-4 py-3">
-        <div className="min-w-0 space-y-1">
-          <h2 className="text-base font-semibold text-foreground">
-            {projectName}のスレッド返信一覧
-          </h2>
-          <p className="text-xs text-muted-foreground">
-            このプロジェクト内の全スレッドの返信を新しい順に表示しています
-          </p>
-        </div>
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-1">
+        <h2 className="min-w-0 text-sm font-semibold text-foreground">スレッド返信一覧</h2>
+        <p className="sr-only">このプロジェクト内の全スレッドの返信を新しい順に表示しています</p>
 
         <div className="flex shrink-0 flex-wrap items-center gap-3">
           {lastFetchedAt ? (
@@ -288,9 +284,11 @@ export function ThreadRepliesView({
             size="sm"
             data-testid="thread-replies-refresh"
             disabled={isRefreshing}
+            aria-label="最新を取得"
+            aria-busy={isRefreshing}
             onClick={() => void loadLatest()}
           >
-            {isRefreshing ? "取得中…" : "最新を取得"}
+            <RefreshIcon className="size-4" />
           </Button>
         </div>
       </header>
@@ -349,15 +347,12 @@ export function ThreadRepliesView({
           ) : items.length === 0 ? (
             <div
               data-testid="thread-replies-empty"
-              className="rounded-[var(--radius-lg)] border border-border bg-surface px-4 py-8 text-center text-sm text-muted-foreground"
+              className="py-8 text-center text-sm text-muted-foreground"
             >
               スレッドの返信はまだありません
             </div>
           ) : (
-            <ul
-              data-testid="thread-replies-list"
-              className="divide-y divide-border rounded-[var(--radius-lg)] border border-border bg-surface"
-            >
+            <ul data-testid="thread-replies-list" className="min-w-0 divide-y divide-border">
               {items.map((item) => {
                 const isAi = item.sender_type === "ai_member";
                 const member =

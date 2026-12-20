@@ -267,9 +267,14 @@ export function LoginScreen() {
       data-testid="screen-s1"
       className="flex min-h-dvh items-center justify-center overflow-y-auto bg-background p-[var(--density-frame-padding)] text-foreground"
     >
-      <section className="w-full max-w-[var(--settings-auth-max-width)] rounded-[var(--radius-lg)] border border-border bg-surface p-6">
+      <section
+        aria-labelledby="login-heading"
+        className="w-full max-w-[var(--settings-auth-max-width)]"
+      >
         <p className="text-sm font-medium text-muted-foreground">議場</p>
-        <h1 className="mt-1 text-lg font-semibold text-foreground">ログイン</h1>
+        <h1 id="login-heading" className="mt-1 text-lg font-semibold text-foreground">
+          ログイン
+        </h1>
 
         {redirect ? (
           <div

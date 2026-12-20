@@ -41,9 +41,11 @@ export function Section({ title, children }: { title: string; children: ReactNod
 export function Status({
   item,
   operations = standalone,
+  compact = false,
 }: {
   item: Card | Job;
   operations?: Operations;
+  compact?: boolean;
 }) {
   const { operationFor, subscribeOperation } = operations;
   const id = "card_key" in item ? item.card_key : item.id;
@@ -74,6 +76,7 @@ export function Status({
     operation.status !== item.status;
   if (override) {
     const current = getJobStatusPresentation(operation.status);
+    if (compact) return <StateBadge state={current.badgeState} label={current.label} />;
     return (
       <div>
         <StateBadge state={current.badgeState} label={current.label} />
@@ -92,6 +95,13 @@ export function Status({
           : item.status === "handoff"
             ? "AI 間連携中"
             : null;
+  if (compact) {
+    const label =
+      internal && !item.status_label.includes(internal)
+        ? `${item.status_label}（${internal}）`
+        : item.status_label;
+    return <StateBadge state={pres.badgeState} label={label} />;
+  }
   const help =
     item.status === "manual_review"
       ? "会話で外部の結果を確認し、破棄または再実行を判断してください。"
@@ -204,7 +214,50 @@ export function Times({
     (!running || elapsed_sec == null)
   )
     return null;
-  const content = (
+  if (detail) {
+    return (
+      <Section title="時間">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          {estimated_sec != null && (
+            <span>
+              見積 <EstimatedDuration seconds={estimated_sec} />
+            </span>
+          )}
+          {started_at && (
+            <span>
+              開始 <FullDateTime value={started_at} />
+            </span>
+          )}
+          {ended_at && (
+            <span>
+              終了 <FullDateTime value={ended_at} />
+            </span>
+          )}
+          {running && elapsed_sec != null && (
+            <span>
+              経過{" "}
+              <Clock
+                base={elapsed_sec}
+                received={received}
+                ticking={!held && !!started_at && !ended_at}
+              />
+            </span>
+          )}
+          {actual_sec != null && (
+            <span>
+              実績（経過） <ActualDuration seconds={actual_sec} />
+            </span>
+          )}
+          {measured != null && (
+            <span>
+              アプリ計測 <ActualDuration seconds={measured} />
+            </span>
+          )}
+        </div>
+      </Section>
+    );
+  }
+  return (
     <div className="space-y-1">
       {estimated_sec !== null && (
         <p>
@@ -243,7 +296,59 @@ export function Times({
       )}
     </div>
   );
-  return detail ? <Section title="時間">{content}</Section> : content;
+}
+
+const boardTimeFormat = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo",
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+function boardTime(value: string) {
+  const parts = boardTimeFormat.formatToParts(new Date(value));
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value ?? "";
+  return {
+    year: get("year"),
+    date: `${get("month")}月${get("day")}日`,
+    clock: `${get("hour")}:${get("minute")}`,
+  };
+}
+
+export function BoardJobTime({ timing }: { timing: Timing }) {
+  const { started_at, ended_at, actual_sec } = timing;
+  const start = started_at ? boardTime(started_at) : null;
+  const end = ended_at ? boardTime(ended_at) : null;
+  const differentYear = !!start && !!end && start.year !== end.year;
+  const sameDay = !!start && !!end && start.year === end.year && start.date === end.date;
+  return (
+    <span className="tabular-nums">
+      {started_at && start ? (
+        <time dateTime={started_at}>
+          {differentYear && `${start.year}年`}
+          {start.date} {start.clock}
+        </time>
+      ) : (
+        "開始未定"
+      )}
+      {ended_at && end && (
+        <>
+          –
+          <time dateTime={ended_at}>
+            {!sameDay && `${differentYear ? `${end.year}年` : ""}${end.date} `}
+            {end.clock}
+          </time>
+        </>
+      )}
+      {actual_sec != null && (
+        <> ・ {actual_sec < 60 ? `${actual_sec}秒` : <ActualDuration seconds={actual_sec} />}</>
+      )}
+    </span>
+  );
 }
 
 export function BatonView({

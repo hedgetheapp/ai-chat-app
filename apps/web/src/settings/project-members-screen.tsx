@@ -422,27 +422,37 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
       return <p>{a.member.name}：メンバーの最新情報を再取得してください</p>;
     const act = (mode: "adjust" | "reactivate" | "release") => begin({ mode, member: m, row: a });
     return (
-      <div className="space-y-2 break-words py-2" data-testid={"assignment-" + a.id}>
+      <div
+        className="space-y-2 break-words px-[var(--settings-row-padding-inline)] py-[var(--settings-row-padding-block)]"
+        data-testid={"assignment-" + a.id}
+      >
         <Identity
           member={{ ...m, ...a.member }}
           provider={provider}
           settings={a.effective_settings}
         />
-        {fields.map(([label, kind, key]) =>
-          supported(provider, kind) ? (
-            <p key={key}>
-              {label}：
-              {kind === "prompt"
-                ? a.effective_settings.custom_prompt === null
-                  ? "未設定"
-                  : "設定あり"
-                : (a.effective_settings[kind] ?? "未指定")}{" "}
-              ・ {a[key] === null ? "既定（継承）" : "上書き"}{" "}
-              {kind === "prompt" && a.project_prompt_append !== null && "追加指示あり"}
-            </p>
-          ) : null,
-        )}
-        <Growth member={m} />
+        <details>
+          <summary className="min-h-[var(--size-touch-target-min)] cursor-pointer text-sm">
+            配属設定と実績
+          </summary>
+          <div className="space-y-2">
+            {fields.map(([label, kind, key]) =>
+              supported(provider, kind) ? (
+                <p key={key}>
+                  {label}：
+                  {kind === "prompt"
+                    ? a.effective_settings.custom_prompt === null
+                      ? "未設定"
+                      : "設定あり"
+                    : (a.effective_settings[kind] ?? "未指定")}{" "}
+                  ・ {a[key] === null ? "既定（継承）" : "上書き"}{" "}
+                  {kind === "prompt" && a.project_prompt_append !== null && "追加指示あり"}
+                </p>
+              ) : null,
+            )}
+            <Growth member={m} />
+          </div>
+        </details>
         {a.is_active ? (
           <div className={rowClass}>
             <button
@@ -544,9 +554,9 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
   return (
     <section
       data-testid="screen-s6"
-      className="mx-auto h-full w-full max-w-[var(--settings-content-max-width)] space-y-3 overflow-y-auto break-words bg-surface p-3 text-sm text-foreground"
+      className="mx-auto h-full w-full max-w-[var(--settings-content-max-width)] space-y-3 overflow-y-auto break-words text-sm text-foreground"
     >
-      <h2 className="text-lg font-semibold">{projectName}のメンバー編成</h2>
+      <h2 className="sr-only">{projectName}のメンバー編成</h2>
       <p>ここでの並び順が、議場ボードのメンバー列の順になります</p>
       {isArchived && <p>アーカイブ済みプロジェクトのためメンバー編成は変更できません</p>}
       {!view && feedback}
@@ -596,7 +606,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
           {optimistic && <p role="status">並び順を保存中</p>}
           {inactive ? (
             removed.length ? (
-              <ul className="divide-y divide-border">
+              <ul aria-label="解除済みの配属一覧" className="divide-y divide-border">
                 {removed.map((a) => (
                   <li key={a.id}>{render(a)}</li>
                 ))}
@@ -605,26 +615,28 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
               <p>解除済みの配属はありません</p>
             )
           ) : active.length ? (
-            <SortableList
-              rows={optimistic ?? active}
-              disabled={lock || !!view || active.length < 2}
-              settling={waiting || !!optimistic}
-              onGrab={(token) => {
-                if (lock || view || owner.current || active.length < 2) return false;
-                owner.current = token;
-                setDrag(true);
-                return true;
-              }}
-              onCancel={(token) => {
-                if (owner.current === token) {
-                  owner.current = null;
-                  setDrag(false);
-                }
-              }}
-              onCommit={setOrder}
-            >
-              {render}
-            </SortableList>
+            <div className="[&>ol>li]:rounded-none [&>ol>li]:border-x-0 [&>ol>li]:border-b-0 [&>ol>li]:px-0 [&>ol>li:first-child]:border-t-0 [&>ol>li:not(:first-child)]:border-t [&>ol>li.bg-surface]:bg-transparent">
+              <SortableList
+                rows={optimistic ?? active}
+                disabled={lock || !!view || active.length < 2}
+                settling={waiting || !!optimistic}
+                onGrab={(token) => {
+                  if (lock || view || owner.current || active.length < 2) return false;
+                  owner.current = token;
+                  setDrag(true);
+                  return true;
+                }}
+                onCancel={(token) => {
+                  if (owner.current === token) {
+                    owner.current = null;
+                    setDrag(false);
+                  }
+                }}
+                onCommit={setOrder}
+              >
+                {render}
+              </SortableList>
+            </div>
           ) : (
             <p>このプロジェクトに配属されているメンバーはまだありません</p>
           )}

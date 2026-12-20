@@ -5,6 +5,7 @@ import { MemberIcon } from "../components/member/member-icon";
 import { ContextualDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import type { ProjectSummary } from "../frame";
+import { CloseIcon } from "../frame/nav-icons";
 import type { ConfirmedMessage } from "../lib/outbox";
 import { fetchConversationDetail } from "./api";
 import { ConversationComposer } from "./composer";
@@ -184,10 +185,10 @@ export function InlineThread({
       data-thread-scroll-anchor={rootId}
       aria-label={`スレッド：${title || "スレッド"}`}
       data-testid={`inline-thread-${threadConversationId}`}
-      className="mt-3 rounded-[var(--radius-md)] border border-border-strong bg-background"
+      className="mt-3 min-w-0 border-t border-border"
     >
       {/* スレッドヘッダ */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h4 className="truncate text-sm font-semibold text-foreground">
             {title.trim() || "スレッド"}
@@ -204,15 +205,15 @@ export function InlineThread({
             <span className="text-xs text-muted-foreground">アーカイブ済みスレッド</span>
           ) : null}
         </div>
-        <Button variant="ghost" size="sm" onClick={onClose}>
-          スレッドを閉じる
+        <Button variant="ghost" size="sm" onClick={onClose} aria-label="スレッドを閉じる">
+          <CloseIcon className="size-4" />
         </Button>
       </div>
 
       {/* 分岐元の出典付き表示（B5 §8：本文は Markdown 描画） */}
       <div
         data-testid={`thread-origin-${rootMessage.id}`}
-        className="border-b border-border bg-surface px-3 py-2.5 text-xs"
+        className="min-w-0 border-b border-border py-2.5 text-xs"
       >
         <div className="flex flex-wrap items-center gap-[var(--member-icon-gap)] text-muted-foreground">
           <span>分岐元：</span>
@@ -234,12 +235,12 @@ export function InlineThread({
       {/* 完了通知領域（判断4） */}
       <div
         aria-live="polite"
-        className="max-h-24 overflow-y-auto overscroll-contain px-3 pt-2 empty:hidden"
+        className="max-h-24 overflow-y-auto overscroll-contain pt-2 empty:hidden"
       >
         {session.completedNotices.map((notice) => (
           <div
             key={notice.jobId}
-            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-border-strong bg-surface px-3 py-1.5 text-xs"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-border py-1.5 text-xs"
           >
             <span>スレッド内の返答が完了しました</span>
             <div className="flex items-center gap-1.5">
@@ -250,8 +251,9 @@ export function InlineThread({
                 variant="ghost"
                 size="sm"
                 onClick={() => session.dismissCompletedNotice(notice.jobId)}
+                aria-label="閉じる"
               >
-                閉じる
+                <CloseIcon className="size-4" />
               </Button>
             </div>
           </div>
@@ -270,7 +272,7 @@ export function InlineThread({
           if (position) conversationSessionStore.setThreadPosition(threadConversationId, position);
         }}
       >
-        <div ref={contentRef} className="space-y-3 p-3">
+        <div ref={contentRef} className="min-w-0">
           {session.syncError ? (
             <FetchErrorView
               variant={session.hasLoadedOnce ? "update" : "initial"}
@@ -286,7 +288,7 @@ export function InlineThread({
               {session.hasLoadedOnce ? "返信はまだありません。" : "読み込み中…"}
             </p>
           ) : (
-            <div className="flex flex-col gap-3">
+            <div className="flex min-w-0 flex-col gap-0">
               {session.displayState.rows.map((row) => (
                 <MessageRow
                   key={`${row.kind}:${row.message_id}`}

@@ -14,7 +14,6 @@ import {
   Modal,
   Notice,
   Offline,
-  panel,
   primary,
   rowClass,
   useGuard,
@@ -369,7 +368,7 @@ export function MembersScreen() {
   return (
     <SettingsShell testId="screen-s5">
       <div ref={root} className="space-y-4 break-words text-sm text-foreground">
-        <h1 className="text-lg font-semibold">メンバー名鑑</h1>
+        <h2 className="sr-only">メンバー名鑑</h2>
         {!restore && feedback}
         {impact === null ? (
           <p role="alert">既定値を保存しました。影響を確認できませんでした</p>
@@ -387,7 +386,7 @@ export function MembersScreen() {
             )}
             {editor ? (
               <form
-                className={panel}
+                className="space-y-4 border-t border-border pt-3"
                 onSubmit={(e) => {
                   e.preventDefault();
                   save();
@@ -548,24 +547,43 @@ export function MembersScreen() {
                     </p>
                   ))
                 )}
-                <ul className="divide-y divide-border">
+                <ul aria-label="メンバー名鑑の一覧" className="divide-y divide-border">
                   {list.map((m) => {
                     const p = data.connections.find((v) => v.id === m.provider_id),
                       links = activeFor(data.assignments, m.id);
-                    if (!p) return <li key={m.id}>{m.name}：接続情報を取得できません</li>;
+                    if (!p)
+                      return (
+                        <li
+                          key={m.id}
+                          className="px-[var(--settings-row-padding-inline)] py-[var(--settings-row-padding-block)]"
+                        >
+                          {m.name}：接続情報を取得できません
+                        </li>
+                      );
                     return (
-                      <li data-testid={"member-" + m.id} key={m.id} className="space-y-2 py-4">
+                      <li
+                        data-testid={"member-" + m.id}
+                        key={m.id}
+                        className="space-y-2 px-[var(--settings-row-padding-inline)] py-[var(--settings-row-padding-block)]"
+                      >
                         <Identity member={m} provider={p} />
-                        <p className="text-muted-foreground">
-                          {p.supports_model_selection === 1 &&
-                            "モデル：" + (m.default_model ?? "未指定") + " "}
-                          {p.supports_effort_selection === 1 &&
-                            "推論レベル：" + (m.default_effort ?? "未指定") + " "}
-                          {p.supports_custom_prompt === 1 &&
-                            "カスタムプロンプト：" +
-                              (m.default_custom_prompt === null ? "未設定" : "設定あり")}
-                        </p>
-                        <Growth member={m} />
+                        <details>
+                          <summary className="min-h-[var(--size-touch-target-min)] cursor-pointer text-sm">
+                            既定設定と実績
+                          </summary>
+                          <div className="space-y-2">
+                            <p className="text-muted-foreground">
+                              {p.supports_model_selection === 1 &&
+                                "モデル：" + (m.default_model ?? "未指定") + " "}
+                              {p.supports_effort_selection === 1 &&
+                                "推論レベル：" + (m.default_effort ?? "未指定") + " "}
+                              {p.supports_custom_prompt === 1 &&
+                                "カスタムプロンプト：" +
+                                  (m.default_custom_prompt === null ? "未設定" : "設定あり")}
+                            </p>
+                            <Growth member={m} />
+                          </div>
+                        </details>
                         {links ? (
                           <details>
                             <summary className="min-h-11">配属先：{links.length}件</summary>

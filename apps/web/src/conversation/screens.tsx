@@ -140,7 +140,7 @@ export function MainConversationScreen() {
     <div
       ref={boardRoute.pane}
       data-testid="screen-s8-main-conversation"
-      className="mx-auto flex h-[calc(100dvh-var(--size-header)-var(--density-frame-padding)*2-1rem)] min-h-[420px] max-w-[var(--container-conversation)] flex-col"
+      className="mx-auto flex h-full min-h-0 max-w-[var(--container-conversation)] flex-col"
     >
       {boardRoute.feedback}
       <ConversationView
@@ -190,7 +190,8 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   const route = useRouteLanding();
   const { projects, error: projectLookupError } = useProjects();
   const search = useSearch({ strict: false }) as { tab?: string; pinned?: number };
-  const taskLandingHash = useLocation({ select: (loc) => loc.hash });
+  const workspaceLocation = useLocation();
+  const taskLandingHash = workspaceLocation.hash;
   useEffect(() => {
     if (
       taskLandingHash.startsWith("document-") ||
@@ -311,6 +312,34 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     void loadProjectConversation();
     return () => loadOwner.current?.abort();
   }, [loadProjectConversation]);
+
+  const tabScroller = useRef<HTMLDivElement | null>(null);
+  const selectedTab = workspace.activeTab;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 戻る／進むで選択タブ ID が同じ場合も位置を再評価するため workspaceLocation を意図的に含める
+  useLayoutEffect(() => {
+    const list = tabScroller.current;
+    if (!list) return;
+    const keepSelectedVisible = () => {
+      const tab = list.querySelector<HTMLElement>(`[data-testid="project-tab-${selectedTab}"]`);
+      if (!tab) return;
+      const box = list.getBoundingClientRect();
+      const left = box.left + list.clientLeft;
+      const right = left + list.clientWidth;
+      const target = tab.getBoundingClientRect();
+      if (target.left < left) list.scrollLeft += target.left - left;
+      else if (target.right > right) list.scrollLeft += target.right - right;
+    };
+    // 本文・ページを動かす scrollIntoView は使わず、タブ列の x 座標だけを調整する。
+    keepSelectedVisible();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", keepSelectedVisible);
+      return () => window.removeEventListener("resize", keepSelectedVisible);
+    }
+    const observer = new ResizeObserver(keepSelectedVisible);
+    observer.observe(list);
+    for (const tab of list.children) observer.observe(tab);
+    return () => observer.disconnect();
+  }, [selectedTab, workspaceLocation]);
 
   const canUsePanes = containerWidth >= LAYOUT_PANES_MIN_CONTENT_PX;
   const isPanesLayout =
@@ -484,19 +513,17 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
       : null;
 
   return (
-    <div
-      data-testid="screen-s9-project-workspace"
-      className="flex h-[calc(100dvh-var(--size-header)-var(--density-frame-padding)*2-1rem)] min-h-[420px] flex-col gap-3"
-    >
+    <div data-testid="screen-s9-project-workspace" className="flex h-full min-h-0 min-w-0 flex-col">
       {/* 上部ビュー切替＋A1 レイアウト切替バー */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--radius-lg)] border border-border bg-surface px-3 py-2">
+      <div className="flex min-w-0 shrink-0 items-center border-b border-border">
         <div
+          ref={tabScroller}
           role="tablist"
           aria-label="プロジェクトビュー切替"
-          className="flex flex-wrap items-center gap-1"
+          className="flex min-w-0 flex-1 flex-nowrap items-stretch overflow-x-auto overflow-y-hidden whitespace-nowrap [scrollbar-width:none]"
         >
           {PROJECT_TABS.map((tab) => {
-            const active = workspace.activeTab === tab.id;
+            const active = selectedTab === tab.id;
             return (
               <button
                 key={tab.id}
@@ -506,10 +533,10 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
                 data-testid={`project-tab-${tab.id}`}
                 onClick={() => selectTab(tab.id)}
                 className={cn(
-                  "inline-flex min-h-9 items-center rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
+                  "inline-flex min-h-[var(--size-touch-target-min)] shrink-0 items-center whitespace-nowrap border-b-[var(--conversation-tab-underline)] px-2.5 text-sm font-medium focus-visible:-outline-offset-2",
                   active
-                    ? "bg-accent text-accent-foreground"
-                    : "text-foreground hover:bg-background",
+                    ? "border-accent font-semibold text-accent"
+                    : "border-transparent text-foreground hover:bg-surface",
                 )}
               >
                 {tab.label}
@@ -532,7 +559,10 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
         <fieldset
           aria-label="表示方法"
           data-testid="a1-layout-switcher"
-          className="m-0 flex items-center gap-1 border-0 p-0"
+          className={cn(
+            "m-0 shrink-0 items-center gap-1 border-0 p-0 pl-2",
+            canUsePanes ? "flex" : "hidden",
+          )}
         >
           {LAYOUT_MODES.map((mode) => {
             const selected = workspace.layoutMode === mode.id;
@@ -674,7 +704,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 
         {/* S17 ドキュメント一覧 */}
         {workspace.activeTab === "documents" ? (
-          <div className="min-h-0 w-full flex-1">
+          <div className="min-h-0 w-full min-w-0 flex-1 overflow-y-auto">
             <DocumentList
               project={projectId}
               name={projectName}
@@ -685,7 +715,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 
         {/* S6 メンバー編成 */}
         {workspace.activeTab === "members" ? (
-          <div className="min-h-0 w-full flex-1">
+          <div className="min-h-0 w-full min-w-0 flex-1 overflow-y-auto">
             <ProjectMembersScreen
               projectName={projectName}
               isArchived={isArchived}

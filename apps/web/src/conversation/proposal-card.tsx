@@ -242,12 +242,7 @@ export function ProposalCard({
     );
   }
   return (
-    <section
-      ref={card}
-      aria-label="整理案"
-      className="t25-proposal mt-3 rounded-[var(--radius-md)] border border-border bg-background"
-      data-proposal-id={id}
-    >
+    <section ref={card} aria-label="整理案" className="t25-proposal mt-3" data-proposal-id={id}>
       <h3 className="font-semibold" data-proposal-heading={id} tabIndex={-1}>
         整理案
       </h3>

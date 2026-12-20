@@ -1,11 +1,13 @@
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { OfflineNotice, StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
 import { WindowHost } from "../windows";
 import { AuthPausedBanner } from "./auth-paused-banner";
 import {
+  BackIcon,
   ChatBubbleIcon,
   ChecklistIcon,
   ChevronDownIcon,
@@ -28,29 +30,43 @@ function extractProjectIdFromPath(pathname: string): string | null {
   return match?.[1] ? decodeURIComponent(match[1]) : null;
 }
 
-function getScreenHeading(
-  pathname: string,
-  projectName: string | null,
-): { readonly title: string; readonly subtitle?: string } {
-  if (pathname === "/") {
-    return { title: "メイン会話" };
-  }
-  if (pathname.startsWith("/projects/")) {
-    return {
-      title: projectName ?? "プロジェクト",
-      subtitle: "会話",
-    };
-  }
-  if (pathname === "/tasks") {
-    return { title: "タスク" };
-  }
-  if (pathname === "/settings") {
-    return { title: "設定" };
-  }
-  if (pathname === "/outbox") {
-    return { title: "送信箱" };
-  }
-  return { title: APP_DISPLAY_TITLE };
+function getScreenHeading(pathname: string, projectName: string | null): string {
+  if (pathname === "/") return "メイン会話";
+  if (pathname.startsWith("/projects/")) return projectName ?? "プロジェクト";
+  if (pathname === "/tasks") return "タスク";
+  if (pathname === "/settings" || pathname.startsWith("/settings/")) return "設定";
+  if (pathname === "/outbox") return "送信箱";
+  if (pathname === "/documents/unaffiliated") return "未所属ノート";
+  if (pathname.startsWith("/documents/")) return "ドキュメント";
+  return APP_DISPLAY_TITLE;
+}
+
+const RouteBackSlot = createContext<HTMLDivElement | null | undefined>(undefined);
+const ConversationActionsSlot = createContext<HTMLDivElement | null | undefined>(undefined);
+
+/** ルート形だけが、既存の戻り先を変更せず共通ヘッダーに操作を置く。 */
+export function FrameRouteBack({ onBack }: { readonly onBack: () => void }) {
+  const slot = useContext(RouteBackSlot);
+  const button = (
+    <button
+      type="button"
+      aria-label="戻る"
+      data-testid="c1-route-back"
+      onClick={onBack}
+      className="inline-flex size-[var(--size-touch-target-min)] items-center justify-center rounded-[var(--radius-md)] hover:bg-background"
+    >
+      <BackIcon className="size-5" />
+    </button>
+  );
+  if (slot === undefined) return button;
+  return slot ? createPortal(button, slot) : null;
+}
+
+/** S8/S9 会話を載せるルート専用。タブ列・本文とは別の固定位置。 */
+export function FrameConversationActions({ children }: { readonly children: ReactNode }) {
+  const slot = useContext(ConversationActionsSlot);
+  if (slot === undefined) return <>{children}</>;
+  return slot ? createPortal(children, slot) : null;
 }
 
 /**
@@ -64,8 +80,10 @@ export function CommonFrame() {
   const isLoginRoute = pathname === "/login";
   const routeProjectId = extractProjectIdFromPath(pathname);
   const isProjectRoute = routeProjectId !== null;
+  const isConversationWorkspace = pathname === "/" || /^\/projects\/[^/]+\/?$/.test(pathname);
 
-  const { currentProjectId, currentProject, setCurrentProjectId } = useProjects();
+  const { currentProjectId, projects, setCurrentProjectId } = useProjects();
+  const routeProject = projects.find((p) => p.id === routeProjectId);
   const pendingCount = useOutboxPendingCount();
   const isOnline = useOnlineStatus();
   const {
@@ -77,6 +95,11 @@ export function CommonFrame() {
 
   const [sidebarProjectsOpen, setSidebarProjectsOpen] = useState(true);
   const [androidSheetOpen, setAndroidSheetOpen] = useState(false);
+  const [routeBackSlot, setRouteBackSlot] = useState<HTMLDivElement | null>(null);
+  const [conversationActionsSlot, setConversationActionsSlot] = useState<HTMLDivElement | null>(
+    null,
+  );
+  const projectSidebarTrigger = useRef<HTMLButtonElement | null>(null);
 
   // URL のプロジェクト ID と現在選択中プロジェクトを同期（設計判断 11）
   useEffect(() => {
@@ -89,8 +112,18 @@ export function CommonFrame() {
     return <Outlet />;
   }
 
-  const heading = getScreenHeading(pathname, currentProject?.name ?? null);
-  const isArchivedCurrentProject = isProjectRoute && currentProject?.status === "archived";
+  const heading = getScreenHeading(pathname, routeProject?.name ?? null);
+  const isArchivedCurrentProject = isProjectRoute && routeProject?.status === "archived";
+
+  const openProjectSwitcherFromTitle = () => {
+    // 広幅は既存のサイドバー、狭幅は既存の選択シート。同じ一覧と選択処理を使う。
+    if (projectSidebarTrigger.current?.getClientRects().length) {
+      setSidebarProjectsOpen(true);
+      projectSidebarTrigger.current.focus();
+    } else {
+      setAndroidSheetOpen(true);
+    }
+  };
 
   const handlePcProjectsNavClick = () => {
     if (currentProjectId) {
@@ -115,7 +148,13 @@ export function CommonFrame() {
   };
 
   return (
-    <div className="flex min-h-dvh bg-background text-foreground" data-testid="c1-common-frame">
+    <div
+      className={cn(
+        "flex min-h-dvh bg-background text-foreground",
+        isConversationWorkspace && "h-dvh",
+      )}
+      data-testid="c1-common-frame"
+    >
       {/* PC 左サイドバー（--size-sidebar: 240px 固定） */}
       <aside
         aria-label="サイドバー"
@@ -166,6 +205,7 @@ export function CommonFrame() {
               isProjectRouteActive={isProjectRoute}
               expanded={sidebarProjectsOpen}
               onExpandedChange={setSidebarProjectsOpen}
+              triggerRef={projectSidebarTrigger}
             />
           </div>
 
@@ -205,71 +245,44 @@ export function CommonFrame() {
       <div className="relative flex min-w-0 flex-1 flex-col" data-testid="c1-work-area">
         <header
           data-testid="c1-topbar"
-          className="border-b border-border bg-surface px-[var(--density-frame-padding)]"
+          className="sticky top-0 z-20 flex h-[var(--size-header)] shrink-0 items-center gap-1 border-b border-border bg-surface px-[var(--density-frame-padding)]"
         >
-          {/* PC 上部バー */}
-          <div className="hidden min-h-[var(--size-header)] items-center justify-between gap-4 py-1.5 md:flex">
-            <div className="flex min-w-0 items-baseline gap-2">
-              <h1 className="truncate text-lg font-semibold text-foreground">{heading.title}</h1>
-              {heading.subtitle ? (
-                <span className="shrink-0 text-xs text-muted-foreground">{heading.subtitle}</span>
-              ) : null}
-              {isArchivedCurrentProject ? (
-                <span className="shrink-0 text-xs font-medium text-muted-foreground">
-                  アーカイブ済み
-                </span>
-              ) : null}
-            </div>
+          <div ref={setRouteBackSlot} className="shrink-0 empty:hidden" />
+          <h1 className="min-w-0 flex-1 text-lg font-semibold text-foreground">
+            {isProjectRoute ? (
+              <button
+                type="button"
+                aria-label={
+                  heading +
+                  (isArchivedCurrentProject ? "（アーカイブ済み）" : "") +
+                  "：プロジェクト切替"
+                }
+                onClick={openProjectSwitcherFromTitle}
+                data-testid="android-project-title-button"
+                title={heading + (isArchivedCurrentProject ? "（アーカイブ済み）" : "")}
+                className="flex min-h-[var(--size-touch-target-min)] w-full min-w-0 items-center gap-1 rounded-[var(--radius-md)] text-left"
+              >
+                <span className="min-w-0 truncate">{heading}</span>
+                <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
+              </button>
+            ) : (
+              <span className="block truncate" title={heading}>
+                {heading}
+              </span>
+            )}
+          </h1>
 
-            <div className="flex shrink-0 items-center gap-3">
-              <RunnerStatusIndicator
-                status={runnerStatus}
-                isSyncing={runnerSyncing}
-                onRetry={() => void refetchRunner()}
-              />
-              <OutboxStatusLink pendingCount={pendingCount} />
-            </div>
-          </div>
-
-          {/* Android 上部バー（画面名＋稼働情報の行） */}
-          <div className="flex flex-col gap-1 py-2 md:hidden">
-            <div className="flex min-h-9 items-center justify-between gap-2">
-              {isProjectRoute ? (
-                <button
-                  type="button"
-                  onClick={() => setAndroidSheetOpen(true)}
-                  data-testid="android-project-title-button"
-                  className="inline-flex min-h-[var(--size-touch-target-min)] min-w-0 items-center gap-1.5 rounded-[var(--radius-md)] text-left text-lg font-semibold text-foreground"
-                >
-                  <span className="truncate">{heading.title}</span>
-                  <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
-                </button>
-              ) : (
-                <h1 className="truncate text-lg font-semibold text-foreground">{heading.title}</h1>
-              )}
-              {isArchivedCurrentProject ? (
-                <span className="shrink-0 text-xs font-medium text-muted-foreground">
-                  アーカイブ済み
-                </span>
-              ) : null}
-            </div>
-
-            <div
-              className="flex flex-wrap items-center justify-between gap-2"
-              data-testid="android-status-row"
-            >
-              <RunnerStatusIndicator
-                status={runnerStatus}
-                isSyncing={runnerSyncing}
-                onRetry={() => void refetchRunner()}
-              />
-              <OutboxStatusLink pendingCount={pendingCount} compact />
-            </div>
-          </div>
+          <RunnerStatusIndicator
+            status={runnerStatus}
+            isSyncing={runnerSyncing}
+            onRetry={() => void refetchRunner()}
+          />
+          <OutboxStatusLink pendingCount={pendingCount} />
+          <div ref={setConversationActionsSlot} className="shrink-0 empty:hidden" />
         </header>
 
         {/* C1 直下の常設帯群：オフライン帯 → 認証停止帯 → 有効接続 0 件帯 */}
-        <div className="flex flex-col" data-testid="c1-banners">
+        <div className="flex shrink-0 flex-col" data-testid="c1-banners">
           {!isOnline ? <OfflineNotice className="border-x-0 border-t-0" /> : null}
 
           <AuthPausedBanner />
@@ -295,8 +308,19 @@ export function CommonFrame() {
         </div>
 
         {/* 子ルート描画領域 */}
-        <main className="min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)] pb-[calc(var(--size-bottomnav)+var(--density-frame-padding))] md:pb-[var(--density-frame-padding)]">
-          <Outlet />
+        <main
+          className={cn(
+            "min-h-0 min-w-0 flex-1 px-[var(--density-frame-padding)]",
+            isConversationWorkspace
+              ? "overflow-hidden pb-[calc(var(--size-bottomnav)+env(safe-area-inset-bottom))] md:pb-0"
+              : "overflow-auto pt-[var(--density-frame-padding)] pb-[calc(var(--size-bottomnav)+var(--density-frame-padding)+env(safe-area-inset-bottom))] md:pb-[var(--density-frame-padding)]",
+          )}
+        >
+          <RouteBackSlot.Provider value={routeBackSlot}>
+            <ConversationActionsSlot.Provider value={conversationActionsSlot}>
+              <Outlet />
+            </ConversationActionsSlot.Provider>
+          </RouteBackSlot.Provider>
         </main>
 
         {/* §9 両形ウィンドウ共通基盤（右カラムを操作領域として重ねる） */}
@@ -307,7 +331,7 @@ export function CommonFrame() {
       <nav
         aria-label="主ナビゲーション"
         data-testid="c1-bottomnav"
-        className="fixed inset-x-0 bottom-0 z-30 grid min-h-[var(--size-bottomnav)] grid-cols-4 border-t border-border bg-surface pb-[env(safe-area-inset-bottom)] md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 grid min-h-[calc(var(--size-bottomnav)+env(safe-area-inset-bottom))] grid-cols-4 border-t border-border bg-surface pb-[env(safe-area-inset-bottom)] md:hidden"
       >
         <Link
           to="/"

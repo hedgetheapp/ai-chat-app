@@ -34,10 +34,12 @@ export function DatePicker({
   value,
   change,
   disabled = false,
+  triggerClassName = "t25-control",
 }: {
   value: Day;
   change: (d: string) => void;
   disabled?: boolean;
+  triggerClassName?: string;
 }) {
   const [open, set] = useState(false),
     clock = useTokyo();
@@ -60,7 +62,7 @@ export function DatePicker({
     >
       <Popover.Trigger asChild>
         <button
-          className="t25-control"
+          className={triggerClassName}
           type="button"
           ref={button}
           disabled={disabled}

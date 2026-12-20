@@ -2,6 +2,7 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Markdown } from "../components/markdown";
 import { FullDateTime } from "../components/time";
+import { FrameRouteBack } from "../frame/common-frame";
 import { useProjects } from "../frame/projects-context";
 import { Refusal } from "../tasks/api";
 import { changePositions, type DiffLine, diffLines, diffParts } from "./diff";
@@ -167,6 +168,10 @@ function Difference({ snap }: { snap: Snapshot }) {
 }
 function RevisionReview({ documentId }: { documentId: string }) {
   const navigate = useNavigate();
+  const backToDocument = useCallback(
+    () => void navigate({ to: "/documents/$documentId", params: { documentId } }),
+    [navigate, documentId],
+  );
   const online = useOnline();
   // A keyed screen must never navigate on behalf of a completed, departed operation.
   const screen = useRef<string | null>(null);
@@ -387,13 +392,14 @@ function RevisionReview({ documentId }: { documentId: string }) {
     }
   }
   return (
-    <main className="doc">
+    <main className="doc doc-in-frame">
+      <FrameRouteBack onBack={backToDocument} />
       <nav>
         <Link to="/documents/$documentId" params={{ documentId }}>
           この文書を開く
         </Link>
       </nav>
-      <h1>改訂案の比較・承認</h1>
+      <h2 className="doc-screen-title">改訂案の比較・承認</h2>
       {!online && (
         <p role="status">
           {offlineReason}

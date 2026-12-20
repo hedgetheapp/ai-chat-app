@@ -25,21 +25,20 @@ export function SettingsShell({ children, testId }: SettingsShellProps) {
       data-testid={testId ?? "settings-shell"}
       className="mx-auto w-full max-w-[var(--settings-content-max-width)]"
     >
-      <header className="mb-6 border-b border-border pb-3">
-        <h2 className="text-lg font-semibold text-foreground">設定</h2>
+      <div className="mb-4 border-b border-border">
         <nav
           aria-label="設定ナビゲーション"
           data-testid="settings-tabs"
-          className="mt-3 flex flex-wrap gap-2"
+          className="flex flex-wrap gap-x-5"
         >
           <Link
             to="/settings"
             aria-current={isProvidersTab ? "page" : undefined}
             className={cn(
-              "inline-flex min-h-[var(--size-touch-target-min)] items-center rounded-[var(--radius-md)] border px-3 py-2 text-sm transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
+              "inline-flex min-h-[var(--size-touch-target-min)] items-center border-b-2 px-1 text-sm transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
               isProvidersTab
-                ? "border-accent bg-surface font-semibold text-accent"
-                : "border-transparent font-medium text-muted-foreground hover:bg-surface hover:text-foreground",
+                ? "border-accent font-semibold text-foreground"
+                : "border-transparent font-medium text-muted-foreground hover:text-foreground",
             )}
           >
             接続設定
@@ -48,16 +47,16 @@ export function SettingsShell({ children, testId }: SettingsShellProps) {
             to="/settings/members"
             aria-current={isMembersTab ? "page" : undefined}
             className={cn(
-              "inline-flex min-h-[var(--size-touch-target-min)] items-center rounded-[var(--radius-md)] border px-3 py-2 text-sm transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
+              "inline-flex min-h-[var(--size-touch-target-min)] items-center border-b-2 px-1 text-sm transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
               isMembersTab
-                ? "border-accent bg-surface font-semibold text-accent"
-                : "border-transparent font-medium text-muted-foreground hover:bg-surface hover:text-foreground",
+                ? "border-accent font-semibold text-foreground"
+                : "border-transparent font-medium text-muted-foreground hover:text-foreground",
             )}
           >
             メンバー名鑑
           </Link>
         </nav>
-      </header>
+      </div>
 
       <div>{children}</div>
 

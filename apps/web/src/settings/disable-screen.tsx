@@ -5,6 +5,7 @@ import { useOpenJobDetail } from "../board/open-job-detail";
 import { CancelControl, Status } from "../board/parts";
 import { beginRead, operationsFor } from "../board/store";
 import { useOutboxEngine } from "../frame";
+import { FrameRouteBack } from "../frame/common-frame";
 import { sanitizeRelativeRedirect } from "../lib/redirect";
 import { useWindows } from "../windows";
 import type { WindowInstance } from "../windows/types";
@@ -116,6 +117,7 @@ function Confirmation({ id, kind, back }: { id: string; kind: Kind; back: string
     backLabel = provider ? "接続設定に戻る" : "メンバー名鑑に戻る";
   const navigate = useNavigate(),
     offline = useOffline();
+  const backToOrigin = useCallback(() => void navigate({ href: back }), [navigate, back]);
   const load = useCallback((s: AbortSignal) => getSnapshot(kind, id, s), [id, kind]);
   const { data, at, error, loading, refresh } = useSnapshot(load);
   const write = useWrite(),
@@ -158,7 +160,14 @@ function Confirmation({ id, kind, back }: { id: string; kind: Kind; back: string
   const forbidden =
     detailStatus === 403 || [error, write.error].some((e) => e?.kind === "forbidden");
   const expired = detailStatus === 401 || [error, write.error].some(isAuth);
-  if (forbidden) return <p>このアカウントでは利用できません</p>;
+  if (forbidden) {
+    return (
+      <>
+        <FrameRouteBack onBack={backToOrigin} />
+        <p>このアカウントでは利用できません</p>
+      </>
+    );
+  }
   const t = data?.subject,
     j = data?.protection,
     done = t && reached(t);
@@ -184,19 +193,8 @@ function Confirmation({ id, kind, back }: { id: string; kind: Kind; back: string
   return (
     <SettingsShell testId="screen-s4">
       <section className="space-y-4 break-words text-sm text-foreground">
-        <a
-          className={action}
-          href={back}
-          onClick={(e) => {
-            if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.button === 0) {
-              e.preventDefault();
-              void navigate({ href: back });
-            }
-          }}
-        >
-          {backLabel}
-        </a>
-        <h1 className="text-lg font-semibold">
+        <FrameRouteBack onBack={backToOrigin} />
+        <h2 className="text-lg font-semibold">
           {t
             ? t.kind === "providers"
               ? t.item.display_name + "を無効にする"
@@ -204,7 +202,7 @@ function Confirmation({ id, kind, back }: { id: string; kind: Kind; back: string
             : loading
               ? "確認情報を取得中"
               : "確認情報"}
-        </h1>
+        </h2>
         {write.error?.kind === "stale" ? (
           <p role="alert">確認画面を開いた後に状態が変更されました。最新状態を確認してください</p>
         ) : (
@@ -215,7 +213,7 @@ function Confirmation({ id, kind, back }: { id: string; kind: Kind; back: string
         {error && (
           <Notice error={error} retry={reload} at={at} initial="対象ジョブを取得できませんでした" />
         )}
-        <aside className="space-y-1 rounded border-l-4 border-[var(--color-awaiting)] bg-surface p-3">
+        <aside className="space-y-1 border-s-2 border-[var(--color-awaiting)] py-1 ps-3">
           {provider ? (
             <>
               <p>
@@ -268,7 +266,7 @@ function Confirmation({ id, kind, back }: { id: string; kind: Kind; back: string
               </p>
             )}
             {j.jobs.length ? (
-              <ul className="divide-y divide-border">
+              <ul aria-label="対象ジョブ" className="divide-y divide-border">
                 {j.jobs.map((row) => (
                   <JobRow
                     key={row.id}

@@ -88,19 +88,21 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
       ref={scroller}
       data-testid={`s13-job-${current}`}
       aria-label={`ジョブ詳細（${current}）`}
-      className="h-full min-h-0 space-y-3 overflow-y-auto overscroll-contain p-[var(--job-detail-padding)] text-sm [overflow-wrap:anywhere]"
+      className="h-full min-h-0 min-w-0 space-y-2 overflow-y-auto overscroll-contain p-[var(--job-detail-padding)] text-sm [overflow-wrap:anywhere]"
     >
-      <Button
-        size="sm"
-        variant="ghost"
-        onClick={() => {
-          const previous = stack[stack.length - 2];
-          if (!previous) content.requestClose();
-          else if (!frontJob(manager, previous.id, key)) setStack((prev) => prev.slice(0, -1));
-        }}
-      >
-        {stack.length === 1 ? "遷移元へ戻る" : "前のジョブに戻る"}
-      </Button>
+      {stack.length > 1 && (
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            const previous = stack[stack.length - 2];
+            if (previous && !frontJob(manager, previous.id, key))
+              setStack((prev) => prev.slice(0, -1));
+          }}
+        >
+          前のジョブに戻る
+        </Button>
+      )}
       <JobBody
         key={current}
         route={route}
@@ -300,17 +302,12 @@ function JobBody({
   };
   const label = actionLabel(job.status, job.message_id);
   const hasSession =
-    session?.provider_session_id ||
-    session?.session_state_label ||
-    session?.session_state_reason ||
-    session?.actual_model ||
-    session?.actual_effort ||
-    session?.observed_model ||
+    session != null ||
     job.accepted_settings?.effective_model ||
     job.accepted_settings?.effective_effort;
   return (
     <div
-      className="space-y-4"
+      className="min-w-0 space-y-3"
       onFocusCapture={(event) => {
         focusedAction.current = event.target.closest<HTMLElement>("button,a");
       }}
@@ -318,12 +315,14 @@ function JobBody({
       {error && <FetchFailure received={received} retry={retry} />}
       <div className="space-y-2">
         <h3 className="text-base font-semibold">{title}</h3>
-        <p className="text-xs text-muted-foreground">ジョブ ID：{job.id}</p>
+        <p className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          <span>ジョブ ID：{job.id}</span>
+          {job.target_member_name && <span>担当：{job.target_member_name}</span>}
+        </p>
         <div ref={focus} tabIndex={-1} className="space-y-2">
           <Status item={job} operations={operations} />
           {changed && <p role="status">状態が更新されました</p>}
         </div>
-        {job.target_member_name && <p>担当：{job.target_member_name}</p>}
         <BatonView baton={job.baton} name={sourceName} onOpen={follow} />
         <div className="flex flex-wrap items-center gap-2">
           <CancelControl
@@ -351,10 +350,15 @@ function JobBody({
       </div>
       {conv && (
         <Section title="会話セッション">
-          {parentName && <p>会話名：{parentName}</p>}
-          {conversation?.title && (
-            <p>
-              {conversation.scope_type === "thread" ? "スレッド名" : "会話名"}：{conversation.title}
+          {(parentName || conversation?.title) && (
+            <p className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              {parentName && <span>会話名：{parentName}</span>}
+              {conversation?.title && (
+                <span>
+                  {conversation.scope_type === "thread" ? "スレッド名" : "会話名"}：
+                  {conversation.title}
+                </span>
+              )}
             </p>
           )}
           {!job.message_id && (
@@ -382,9 +386,17 @@ function JobBody({
       {hasSession && (
         <Section title="AI 実行セッション">
           {session?.provider_session_id && <SessionId value={session.provider_session_id} />}
-          {session?.session_state_label && <p>セッション状態：{session.session_state_label}</p>}
-          {session?.session_state_reason && <p>{session.session_state_reason}</p>}
-          <Settings item={detailForSettings(job, session)} />
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            {session && <p>セッション状態：{session.session_state_label || "未取得"}</p>}
+            {session?.session_state_reason && <p>{session.session_state_reason}</p>}
+            {received > 0 && (
+              <p>
+                詳細取得：
+                <FullDateTime value={new Date(received).toISOString()} />
+              </p>
+            )}
+            <Settings item={detailForSettings(job, session)} />
+          </div>
         </Section>
       )}
       <Times

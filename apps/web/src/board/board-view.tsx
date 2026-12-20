@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import {
   type ReactNode,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -10,6 +11,7 @@ import {
 } from "react";
 import { MemberIcon } from "../components/member/member-icon";
 import { MemberStatusSummary } from "../components/member/member-status-summary";
+import { CumulativeActiveDuration } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { useOutboxSnapshot } from "../frame/outbox-context";
@@ -21,6 +23,7 @@ import { useOpenJobDetail } from "./open-job-detail";
 import {
   actionLabel,
   BatonView,
+  BoardJobTime,
   CancelControl,
   FetchFailure,
   Records,
@@ -42,14 +45,18 @@ import {
 import { type Board, type Card, type Column, type Detail, type Group, groups } from "./types";
 
 const titles: Record<Group, string> = {
-  awaiting_action: "要対応（入力・承認待ち）",
+  awaiting_action: "要対応",
   failed: "失敗",
-  working: "作業中",
+  working: "実行中",
   waiting: "待機中",
   completed: "完了（直近7日）",
 };
-const cardClass =
+// 完了履歴だけは §4.3 により旧カードの見た目を維持する。
+const historyCardClass =
   "space-y-2 rounded-[var(--radius-md)] border border-border bg-background p-[var(--board-card-padding)] text-xs [overflow-wrap:anywhere]";
+// D3: ボード行だけの block 方向。inline 方向は共通 main の余白を重ねない。
+const boardRowClass = "min-w-0 border-b border-border py-[7px]";
+const boardTextRowClass = `${boardRowClass} space-y-1 text-xs [overflow-wrap:anywhere]`;
 
 export function Commander({ value }: { value: Board["commander"] }) {
   if (!value) return null;
@@ -102,7 +109,7 @@ export function localStatusLabel() {
 
 function LocalCard({ entry }: { entry: OutboxEntry }) {
   return (
-    <article className={cardClass} data-testid={`local-card-${entry.message_id}`}>
+    <article className={boardTextRowClass} data-testid={`local-card-${entry.message_id}`}>
       <h5 className="font-semibold">
         {Array.from(entry.request.content_md).slice(0, 64).join("")}
       </h5>
@@ -279,18 +286,20 @@ function SessionSummary({
   );
 }
 
-function BoardCard({
+function LegacyBoardCard({
   card,
   state,
   project,
   active,
   operations,
+  history,
 }: {
   card: Card;
   state: BoardState;
   project: string;
   active: boolean;
   operations: Operations;
+  history: boolean;
 }) {
   const open = useOpenJobDetail();
   const go = useGoToConversation();
@@ -317,7 +326,7 @@ function BoardCard({
     <article
       data-card={card.card_key}
       data-testid={`board-card-${card.card_key}`}
-      className={cardClass}
+      className={history ? historyCardClass : boardTextRowClass}
     >
       <h5 className="text-sm font-semibold">{card.title}</h5>
       <Status item={card} operations={operations} />
@@ -385,6 +394,236 @@ function BoardCard({
   );
 }
 
+type PageControls = {
+  index: number;
+  count: number;
+  move: (step: number) => void;
+};
+
+function CompactColumnHead({
+  col,
+  icon,
+  commander,
+  projectName,
+  pager,
+  history,
+  jumpToAction,
+}: {
+  col: Column;
+  icon: string | null;
+  commander: Board["commander"];
+  projectName: string;
+  pager: PageControls | undefined;
+  history: () => void;
+  jumpToAction: (() => void) | undefined;
+}) {
+  // MemberColumn は member_id で key 付け。ページ切替では別状態を描画し、
+  // 戻った時にも別メンバーの展開を持ち越さない。
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const stats = col.growth;
+  const settings = col.effective_settings;
+  const next =
+    stats.rpg_level !== null && stats.rpg_level >= 1 && stats.rpg_exp !== null
+      ? expRequiredForLevel(stats.rpg_level + 1) - stats.rpg_exp
+      : null;
+  return (
+    <header className="min-w-0 space-y-1 border-b border-border pb-2 text-xs">
+      <div className="flex min-w-0 items-center gap-2">
+        <div className="flex size-8 shrink-0 items-center justify-center [&>*]:size-8">
+          <MemberIcon iconPresetId={icon} name={col.name} size="sm" />
+        </div>
+        <h3 className="min-w-0 flex-1 truncate text-sm font-semibold" title={col.name}>
+          {col.name}
+          {col.is_history_column && "（履歴）"}
+        </h3>
+        {pager && (
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              aria-label="前のメンバー"
+              disabled={pager.index === 0}
+              onClick={() => pager.move(-1)}
+              className="inline-flex min-h-[var(--size-touch-target-min)] min-w-[var(--size-touch-target-min)] items-center justify-center text-lg disabled:opacity-50"
+            >
+              <span aria-hidden="true">‹</span>
+            </button>
+            <span aria-live="polite" className="whitespace-nowrap tabular-nums">
+              {pager.index + 1} / {pager.count}
+            </span>
+            <button
+              type="button"
+              aria-label="次のメンバー"
+              disabled={pager.index === pager.count - 1}
+              onClick={() => pager.move(1)}
+              className="inline-flex min-h-[var(--size-touch-target-min)] min-w-[var(--size-touch-target-min)] items-center justify-center text-lg disabled:opacity-50"
+            >
+              <span aria-hidden="true">›</span>
+            </button>
+          </div>
+        )}
+      </div>
+      <div className="flex min-w-0 items-baseline justify-between gap-x-2 text-muted-foreground">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-1 tabular-nums">
+          {stats.rpg_level !== null && <span>Lv {stats.rpg_level}</span>}
+          {stats.rpg_exp !== null && (
+            <span>
+              {stats.rpg_level !== null && "・"}累計 EXP {stats.rpg_exp}
+            </span>
+          )}
+          {(stats.rpg_level !== null || stats.rpg_exp !== null) && (
+            <span aria-hidden="true">・</span>
+          )}
+          {jumpToAction ? (
+            <button
+              type="button"
+              aria-label="要対応を表示"
+              className="whitespace-nowrap underline"
+              onClick={jumpToAction}
+            >
+              要対応 {col.action_required_count} 件
+            </button>
+          ) : (
+            <span className="whitespace-nowrap">要対応 {col.action_required_count} 件</span>
+          )}
+        </div>
+        <button
+          type="button"
+          className="shrink-0 whitespace-nowrap text-foreground underline"
+          onClick={history}
+        >
+          完了履歴を開く
+        </button>
+      </div>
+      <button
+        type="button"
+        aria-controls={detailsId}
+        aria-expanded={expanded}
+        className="text-left underline"
+        onClick={() => setExpanded((previous) => !previous)}
+      >
+        詳細
+      </button>
+      <div id={detailsId} hidden={!expanded}>
+        {expanded && (
+          <div className="space-y-1 border-t border-border pt-2 text-muted-foreground">
+            {settings.model && <p>モデル：{settings.model}</p>}
+            {settings.effort && <p>推論レベル：{settings.effort}</p>}
+            <p>
+              {col.is_active_assignment ? "担当プロジェクト" : "表示元プロジェクト"}：{projectName}
+            </p>
+            {col.role_title && <p>役割：{col.role_title}</p>}
+            <Commander value={commander} />
+            {stats.rpg_frame_tier !== null && <p>フレーム帯 {stats.rpg_frame_tier}</p>}
+            {next !== null && Number.isSafeInteger(next) && next >= 0 && (
+              <p>次の Lv まで {next} EXP</p>
+            )}
+            {stats.total_active_sec !== null && (
+              <p>
+                累計稼働（経過）時間{" "}
+                <CumulativeActiveDuration
+                  seconds={stats.total_active_sec}
+                  className="text-foreground"
+                />
+              </p>
+            )}
+            {stats.completed_tasks_count !== null && (
+              <p>完了タスク数 {stats.completed_tasks_count}件</p>
+            )}
+            {stats.created_docs_count !== null && <p>作成文書数 {stats.created_docs_count}件</p>}
+            {Object.values(stats).every((value) => value === null) && (
+              <p>育成・戦歴を取得できません</p>
+            )}
+          </div>
+        )}
+      </div>
+    </header>
+  );
+}
+
+function BoardJobRow({
+  card,
+  project,
+  operations,
+}: {
+  card: Card;
+  project: string;
+  operations: Operations;
+}) {
+  const open = useOpenJobDetail();
+  const go = useGoToConversation();
+  const titleId = useId();
+  const conv = card.conversation_id;
+  const origin = card.message_id;
+  const primaryLabel = actionLabel(card.status, origin);
+  const detailLabel = card.status === "unresumable" ? "ジョブ詳細で続け方を確認" : "ジョブ詳細";
+  const primary = (
+    <>
+      <span
+        id={titleId}
+        data-board-job-title="true"
+        className="block truncate text-sm font-semibold"
+        title={card.title}
+      >
+        {card.title}
+      </span>
+      <div className="flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-xs text-muted-foreground">
+        <div className="shrink-0">
+          <Status item={card} operations={operations} compact />
+        </div>
+        <span className="min-w-0 truncate">
+          <BoardJobTime timing={card} />
+        </span>
+      </div>
+    </>
+  );
+  return (
+    <article
+      data-card={card.card_key}
+      data-testid={`board-card-${card.card_key}`}
+      className={`${boardRowClass} flex items-center gap-x-1`}
+    >
+      <div className="relative flex min-h-[var(--size-touch-target-min)] min-w-0 flex-1 flex-col justify-center">
+        {primary}
+        {conv && (
+          <button
+            type="button"
+            aria-label={primaryLabel}
+            aria-describedby={titleId}
+            className="absolute inset-0 m-0 border-0 bg-transparent p-0 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
+            onClick={() =>
+              go({
+                projectId: project,
+                conversationId: conv,
+                messageId: origin,
+                jobId: card.card_key,
+                statusLabel: card.status_label,
+              })
+            }
+          />
+        )}
+      </div>
+      <div className="empty:hidden min-w-0 max-w-[6rem] shrink-0 text-xs [&_button]:whitespace-normal">
+        <CancelControl operations={operations} project={project} item={card} />
+      </div>
+      <button
+        type="button"
+        aria-label={detailLabel}
+        aria-describedby={titleId}
+        data-testid={`board-job-chevron-${card.card_key}`}
+        data-board-job-chevron="true"
+        className="m-0 inline-flex min-h-[var(--size-touch-target-min)] min-w-[var(--size-touch-target-min)] shrink-0 items-center justify-end gap-1 border-0 p-0 text-xs"
+        onClick={(event) => open(card.card_key, card.title, event.currentTarget)}
+      >
+        ジョブ詳細
+        <span aria-hidden="true" className="text-base">
+          ›
+        </span>
+      </button>
+    </article>
+  );
+}
+
 function MemberColumn({
   col,
   store,
@@ -394,6 +633,10 @@ function MemberColumn({
   narrow,
   render,
   shown,
+  pager,
+  commander,
+  projectName,
+  jumpToAction,
 }: {
   col: Column;
   store: BoardStore;
@@ -403,6 +646,10 @@ function MemberColumn({
   narrow: boolean;
   render: (card: Card) => ReactNode;
   shown: boolean;
+  pager: PageControls | undefined;
+  commander: Board["commander"];
+  projectName: string;
+  jumpToAction: (() => void) | undefined;
 }) {
   const ref = useRef<HTMLElement | null>(null);
   const id = col.member_id;
@@ -429,15 +676,23 @@ function MemberColumn({
   const groupRows = (key: Group) => {
     const group = col.groups[key];
     const rows = key === "waiting" ? mergeWaiting(group.cards, local) : group.cards;
+    const localShown = key === "waiting" ? rows.filter((item) => !("card_key" in item)).length : 0;
     const remaining = omitted(col, key);
     const phase = store.pageState(id, key);
     if (!rows.length && !phase) return null;
     return (
       <section key={key} data-group={key} className="space-y-[var(--board-group-heading-gap)]">
         <h4 className="text-xs font-semibold">
-          {titles[key]}　表示 {group.cards.length} 件・省略 {remaining} 件
+          {titles[key]} <span className="tabular-nums">{group.total_count} 件</span>
+          {localShown > 0 && (
+            <span className="font-normal text-muted-foreground">・端末 {localShown} 件</span>
+          )}
+          <span className="font-normal text-muted-foreground">
+            {" "}
+            （表示 {group.cards.length} 件・省略 {remaining} 件）
+          </span>
         </h4>
-        <div className="space-y-[var(--board-card-gap)]">
+        <div className="min-w-0">
           {rows.map((item) =>
             "card_key" in item ? (
               render(item)
@@ -481,18 +736,21 @@ function MemberColumn({
             : null;
       }}
       style={{ width: narrow ? "100%" : "var(--board-column-width)" }}
-      className="h-full min-w-0 shrink-0 space-y-[var(--board-group-gap)] overflow-y-auto overscroll-contain p-1 [overflow-wrap:anywhere]"
+      className={`h-full min-w-0 shrink-0 space-y-[var(--board-group-gap)] overflow-y-auto overscroll-contain [overflow-wrap:anywhere] ${narrow ? "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : ""}`}
     >
-      <ColumnHead col={col} icon={state.members.get(id)?.icon_preset_id ?? null} />
+      <CompactColumnHead
+        col={col}
+        icon={state.members.get(id)?.icon_preset_id ?? null}
+        commander={commander}
+        projectName={projectName}
+        pager={pager}
+        history={history}
+        jumpToAction={jumpToAction}
+      />
       {!hasCards && !state.missingDirectory && (
         <p className="text-sm">表示できるカードはありません</p>
       )}
       {groups.map(groupRows)}
-      {col.groups.completed.older_count > 0 && (
-        <Button variant="outline" size="sm" onClick={history}>
-          完了履歴を開く
-        </Button>
-      )}
     </section>
   );
 }
@@ -527,6 +785,7 @@ export function BoardView({
   );
   const rail = useRef<HTMLDivElement | null>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
+  const suppressSwipeClick = useRef(false);
   const previousVisible = useRef(visible);
   const pos = store.position;
   const data = state.data;
@@ -617,7 +876,7 @@ export function BoardView({
 
   if (!data) {
     return (
-      <div data-testid="s14-board" className="h-full p-4 text-sm">
+      <div data-testid="s14-board" className="h-full py-2 text-sm">
         {state.error ? (
           <div role="alert">
             ボードを取得できませんでした
@@ -655,17 +914,26 @@ export function BoardView({
       (col) =>
         locals.get(col.member_id)?.length || groups.some((key) => col.groups[key].cards.length),
     );
-  const render = (card: Card, active = shown) => (
-    <BoardCard
-      key={card.card_key}
-      operations={store.operations}
-      card={card}
-      state={state}
-      project={store.project}
-      active={active}
-    />
-  );
-  const topHistory = (
+  const render = (card: Card, active = shown, forHistory = false) =>
+    !forHistory && card.card_type === "job" ? (
+      <BoardJobRow
+        key={card.card_key}
+        operations={store.operations}
+        card={card}
+        project={store.project}
+      />
+    ) : (
+      <LegacyBoardCard
+        key={card.card_key}
+        operations={store.operations}
+        card={card}
+        state={state}
+        project={store.project}
+        active={active}
+        history={forHistory}
+      />
+    );
+  const fallbackHistory = (
     <Button
       data-testid="history-top"
       size="sm"
@@ -678,7 +946,11 @@ export function BoardView({
   return (
     <section
       data-testid="s14-board"
-      className="flex h-full min-h-0 flex-col gap-2 rounded-[var(--radius-lg)] border border-border bg-surface py-3 text-sm"
+      className={
+        history === null
+          ? "flex h-full min-h-0 flex-col gap-2 py-2 text-sm"
+          : "flex h-full min-h-0 flex-col gap-2 rounded-[var(--radius-lg)] border border-border bg-surface py-3 text-sm"
+      }
     >
       {state.error && <FetchFailure received={state.received} retry={store.refresh} />}
       {taskLandingHash?.includes("linked-task:") && landingUnavailable && (
@@ -718,71 +990,35 @@ export function BoardView({
           state={state}
           initial={history}
           back={() => setHistory(null)}
-          render={(card) => render(card, visible)}
+          render={(card) => render(card, visible, true)}
           remember={pos.seen}
         />
       )}
       <div className={history === null ? "flex min-h-0 flex-1 flex-col gap-2" : "hidden"}>
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4">
-          <Commander value={data.commander} />
-          {topHistory}
-        </div>
-        {!columns.length && <p className="px-4">表示できるメンバー列はありません</p>}
-        {empty && (
-          <div data-testid="board-empty" className="space-y-2 px-4">
-            <p>このプロジェクトに表示できるカードはありません</p>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => setHistory(columns[0]?.member_id ?? "")}
-            >
-              完了履歴を開く
-            </Button>
+        {!columns.length && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p>表示できるメンバー列はありません</p>
+            {fallbackHistory}
           </div>
         )}
-        {narrow && selected && (
-          <div className="flex flex-wrap items-center justify-between gap-1 px-2 text-xs">
-            <Button size="sm" variant="outline" disabled={index === 0} onClick={() => move(-1)}>
-              前のメンバー
-            </Button>
-            <span aria-live="polite">
-              {selected.name}
-              {selected.is_history_column && "（履歴）"}　{index + 1} / {columns.length}
-            </span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={index === columns.length - 1}
-              onClick={() => move(1)}
-            >
-              次のメンバー
-            </Button>
-            {badge(state) !== undefined && (
-              <>
-                <span>要対応 {selected.action_required_count} 件</span>
-                {selected.action_required_count > 0 && (
-                  <Button
-                    size="sm"
-                    onClick={() =>
-                      rail.current
-                        ?.querySelector("[data-group]")
-                        ?.scrollIntoView({ block: "start" })
-                    }
-                  >
-                    要対応を表示
-                  </Button>
-                )}
-              </>
-            )}
-          </div>
-        )}
+        {empty && <p data-testid="board-empty">このプロジェクトに表示できるカードはありません</p>}
         <div
           ref={rail}
-          className="flex min-h-0 min-w-0 flex-1 gap-[var(--board-column-gap)] overflow-x-auto px-4"
+          className={`flex min-h-0 min-w-0 flex-1 gap-[var(--board-column-gap)] ${narrow ? "overflow-x-hidden" : "overflow-x-auto"}`}
           style={{ touchAction: narrow ? "pan-y pinch-zoom" : undefined }}
           onScroll={(e) => {
             if (shown && !narrow && e.currentTarget.clientWidth)
               pos.left = e.currentTarget.scrollLeft;
+          }}
+          onPointerDownCapture={() => {
+            // 次に押した操作は抑止しない。下で止めるのはスワイプの合成クリックだけ。
+            suppressSwipeClick.current = false;
+          }}
+          onClickCapture={(event) => {
+            if (!suppressSwipeClick.current || event.detail === 0) return;
+            suppressSwipeClick.current = false;
+            event.preventDefault();
+            event.stopPropagation();
           }}
           onTouchStart={(e) => {
             const point = e.touches[0];
@@ -804,6 +1040,7 @@ export function BoardView({
             if (!narrow || !begin || !end) return;
             const dx = end.clientX - begin.x;
             if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(end.clientY - begin.y) * 1.5) {
+              suppressSwipeClick.current = true;
               move(dx < 0 ? 1 : -1);
             }
           }}
@@ -821,6 +1058,17 @@ export function BoardView({
                   narrow={narrow}
                   render={render}
                   shown={shown}
+                  commander={data.commander}
+                  projectName={data.project.name}
+                  pager={narrow ? { index, count: columns.length, move } : undefined}
+                  jumpToAction={
+                    narrow && badge(state) !== undefined && col.action_required_count > 0
+                      ? () =>
+                          rail.current
+                            ?.querySelector("[data-group]")
+                            ?.scrollIntoView({ block: "start" })
+                      : undefined
+                  }
                 />
               ),
           )}
