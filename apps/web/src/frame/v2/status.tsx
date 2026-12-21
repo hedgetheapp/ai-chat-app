@@ -15,6 +15,7 @@ export const scenarios: Record<Scenario, string> = {
 // These are already-evaluated fixture outcomes: no second heartbeat threshold,
 // auth detector, timer, real fetch or IndexedDB engine in the preview.
 export interface PreviewStatus {
+  runnerLabel?: string;
   browserOnline: boolean;
   lastGood: string | null;
   vmMinutes: number | null;
@@ -51,6 +52,7 @@ export function PendingButton({ model, open }: { model: PreviewStatus; open: () 
   if (!model.paused && (model.count === null || model.count < 1)) return null;
   return (
     <button
+      type="button"
       className="c1-badge"
       onClick={open}
       aria-label={formatOutboxPendingLabel(model.pending, false)}
@@ -84,7 +86,11 @@ export function Notices({
         <StatusBanner
           role="status"
           className="c1-amber"
-          actions={<button onClick={login}>再ログイン</button>}
+          actions={
+            <button type="button" onClick={login}>
+              再ログイン
+            </button>
+          }
         >
           認証が期限切れのため送信を停止しています（未達{" "}
           {model.count === null ? "確認中" : model.count + "件"}）。
@@ -95,7 +101,11 @@ export function Notices({
         <StatusBanner
           role="status"
           className="c1-amber"
-          actions={<button onClick={settings}>設定を確認</button>}
+          actions={
+            <button type="button" onClick={settings}>
+              設定を確認
+            </button>
+          }
         >
           有効なAI接続先がありません。
         </StatusBanner>
@@ -105,7 +115,7 @@ export function Notices({
           {model.cold
             ? "初回取得に失敗・状態は未取得です"
             : "最新状態の取得に失敗（最終取得 " + (model.lastGood ?? "不明") + "）"}{" "}
-          <button className="c1-link" onClick={retry}>
+          <button type="button" className="c1-link" onClick={retry}>
             再試行
           </button>
         </div>

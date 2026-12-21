@@ -2,7 +2,6 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
-  notFound,
   Outlet,
   type RouterHistory,
   useRouterState,
@@ -60,6 +59,13 @@ const LazyPreview = previewBuild
     }))
   : null;
 
+function PreviewOrNormalRoot({ normal: Normal }: { normal: () => ReactNode }): ReactNode {
+  const isPreview = useRouterState({
+    select: (s) => s.location.pathname.replace(/\/+$/, "") === "/__ui-v2-preview",
+  });
+  return isPreview ? <Outlet /> : <Normal />;
+}
+
 function buildRouteTree(options?: AppRouterOptions) {
   const normalFrame = () => (
     <OutboxProvider engine={options?.outboxEngine}>
@@ -72,14 +78,8 @@ function buildRouteTree(options?: AppRouterOptions) {
       </UnsavedChangesProvider>
     </OutboxProvider>
   );
-  function PreviewOrNormalRoot(): ReactNode {
-    const isPreview = useRouterState({
-      select: (s) => s.location.pathname.replace(/\/+$/, "") === "/__ui-v2-preview",
-    });
-    return isPreview ? <Outlet /> : normalFrame();
-  }
   const rootRoute = createRootRoute({
-    component: previewBuild ? PreviewOrNormalRoot : normalFrame,
+    component: previewBuild ? () => <PreviewOrNormalRoot normal={normalFrame} /> : normalFrame,
   });
   const optionalPreview =
     previewBuild && LazyPreview
@@ -87,19 +87,8 @@ function buildRouteTree(options?: AppRouterOptions) {
           createRoute({
             getParentRoute: () => rootRoute,
             path: "/__ui-v2-preview",
-            beforeLoad: async () => {
-              const h = options?.uiV2Preview;
-              let ok = false;
-              try {
-                ok =
-                  !!h &&
-                  (await h.authorize()) === true &&
-                  (await h.assertFixtureBackend()) === true;
-              } catch {
-                ok = false;
-              }
-              if (!ok) throw notFound();
-            },
+            // Keep the boundary mounted while the first authoritative decision is pending.
+            // It renders no fixture hooks or frame until both guards succeed.
             component: () => {
               const h = options?.uiV2Preview,
                 View = LazyPreview;

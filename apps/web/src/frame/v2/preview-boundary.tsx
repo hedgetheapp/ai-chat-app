@@ -9,12 +9,13 @@ import type { PreviewStatus } from "./status";
 
 // The receiving staging host owns the session/authorization boundary and
 // the isolated transport. Nothing here can grant an identity or permissions.
-type Sources = {
+export type Sources = {
   runner: ReturnType<typeof useRunnerStatus>;
   outbox: ReturnType<typeof useOutboxSnapshot>;
   providers: ReturnType<typeof useProvidersStatus>;
 };
 export interface PreviewHost {
+  readonly fetchFixture: typeof fetch;
   /** Recheck existing owner session AND scope. Reject/errors and revoked access deny. */
   authorize: () => boolean | Promise<boolean>;
   /** A dedicated, synthetic OutboxEngine, never the ordinary user's store. */
@@ -25,7 +26,10 @@ export interface PreviewHost {
    * On fetch failure retain the last good fetched snapshot; absent stays unknown. */
   project: (
     sources: Sources,
-  ) => Pick<PreviewStatus, "vmOffline" | "vmMinutes" | "lastGood" | "failed" | "cold" | "paused">;
+  ) => Pick<
+    PreviewStatus,
+    "vmOffline" | "vmMinutes" | "lastGood" | "failed" | "cold" | "paused" | "runnerLabel"
+  >;
   /** Revalidate synthetic feeds using their existing retry methods. Never send or replay outbox items. */
   retry: (sources: Sources) => void;
   /** Invalidate on sign-out/target revocation; emit only after checking the
@@ -33,10 +37,10 @@ export interface PreviewHost {
   subscribe: (onInvalidated: () => void) => () => void;
 }
 function SourcesView({ host }: { host: PreviewHost }) {
-  const runner = useRunnerStatus();
+  const runner = useRunnerStatus({ fetchFn: host.fetchFixture });
   const pending = useOutboxPendingCount();
   const outbox = useOutboxSnapshot();
-  const providers = useProvidersStatus("/__ui-v2-preview");
+  const providers = useProvidersStatus("/__ui-v2-preview", { fetchFn: host.fetchFixture });
   const browserOnline = useOnlineStatus();
   const count = pending.status === "ready" && pending.state.available ? pending.state.count : null;
   return (

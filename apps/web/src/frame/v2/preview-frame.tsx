@@ -48,10 +48,12 @@ function Modal({
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     const d = ref.current;
     if (!d || d.open) return;
-    d.showModal(); // native modal: background inert; Escape via onCancel
+    d.showModal(); // only focus inside the dialog after it becomes modal
+    closeRef.current?.focus({ preventScroll: true });
     return () => {
       if (d.open) d.close();
     };
@@ -68,7 +70,7 @@ function Modal({
     >
       <header>
         <h2>{label}</h2>
-        <button autoFocus aria-label={label + "を閉じる"} onClick={onClose}>
+        <button type="button" ref={closeRef} aria-label={label + "を閉じる"} onClick={onClose}>
           ×
         </button>
       </header>
@@ -226,22 +228,34 @@ export function PreviewFrame({
       commit={(v) => update(s, { width: clamp(v, s) })}
     />
   );
-  const presence = status.vmOffline ? "VMオフライン" : status.cold ? "状態未取得" : "オンライン";
+  const presence =
+    status.runnerLabel ??
+    (status.vmOffline ? "VMオフライン" : status.cold ? "状態未取得" : "オンライン");
   const nav = (mobile: boolean) => (
     <nav aria-label={mobile ? "ドロワーメニュー" : "左ナビ"} className="c1-list">
-      <button onClick={() => top("チャット")}>メイン会話</button>
-      <button onClick={() => go("全スレッド")}>
+      <button type="button" onClick={() => top("チャット")}>
+        メイン会話
+      </button>
+      <button type="button" onClick={() => go("全スレッド")}>
         全スレッド <small>{status.cold ? "未取得" : "要対応 2"}</small>
       </button>
-      {!mobile && <button onClick={() => top("タスク")}>今日のタスク</button>}
-      <button onClick={() => go("プロジェクト一覧・作成")}>
+      {!mobile && (
+        <button type="button" onClick={() => top("タスク")}>
+          今日のタスク
+        </button>
+      )}
+      <button type="button" onClick={() => go("プロジェクト一覧・作成")}>
         プロジェクト一覧・作成 <small>{status.cold ? "未取得" : "要対応 1"}</small>
       </button>
-      <button onClick={() => go("設定")}>設定（AI接続・メンバー名鑑）</button>
+      <button type="button" onClick={() => go("設定")}>
+        設定（AI接続・メンバー名鑑）
+      </button>
       {mobile && (
         <>
-          <button onClick={() => go("送信箱")}>送信箱</button>
-          <button onClick={() => setMode(mode === "自宅" ? "会社" : "自宅")}>
+          <button type="button" onClick={() => go("送信箱")}>
+            送信箱
+          </button>
+          <button type="button" onClick={() => setMode(mode === "自宅" ? "会社" : "自宅")}>
             利用モード：{mode}（切替）
           </button>
         </>
@@ -249,7 +263,7 @@ export function PreviewFrame({
     </nav>
   );
   const level = (
-    <button className="c1-level" onClick={() => go("稼働状態")}>
+    <button type="button" className="c1-level" onClick={() => go("稼働状態")}>
       指揮官 Lv.3 · VM {presence}
     </button>
   );
@@ -260,6 +274,7 @@ export function PreviewFrame({
     >
       {tabs.map((t, i) => (
         <button
+          type="button"
           key={t}
           aria-current={!child && t === tab ? "page" : undefined}
           onClick={() => top(t)}
@@ -281,7 +296,7 @@ export function PreviewFrame({
   const sample = (
     <section className="c1-card">
       <h2>全プロジェクト サマリ</h2>
-      <button onClick={() => go("プロジェクト一覧・作成")}>
+      <button type="button" onClick={() => go("プロジェクト一覧・作成")}>
         {status.cold ? "対象は未取得" : "開発室 · 要対応 1件"}
       </button>
     </section>
@@ -321,11 +336,12 @@ export function PreviewFrame({
         <header className="c1-bar">
           {!view.desktop ? (
             child ? (
-              <button aria-label="前の画面に戻る" onClick={back}>
+              <button type="button" aria-label="前の画面に戻る" onClick={back}>
                 ←
               </button>
             ) : (
               <button
+                type="button"
                 id="c1-menu"
                 aria-label="メニューを開く"
                 onClick={() => show({ kind: "menu" })}
@@ -337,7 +353,7 @@ export function PreviewFrame({
             !view.left && paneButton("left", true)
           )}
           {view.desktop && child && (
-            <button aria-label="前の画面に戻る" onClick={back}>
+            <button type="button" aria-label="前の画面に戻る" onClick={back}>
               ←
             </button>
           )}
@@ -345,8 +361,15 @@ export function PreviewFrame({
             {child ?? (tab === "チャット" ? "メイン会話" : tab)}
           </h1>
           <button
+            type="button"
             className="c1-presence"
-            data-state={status.vmOffline ? "offline" : status.cold ? "unknown" : "online"}
+            data-state={
+              status.vmOffline
+                ? "offline"
+                : status.cold || (status.runnerLabel && status.vmMinutes === null)
+                  ? "unknown"
+                  : "online"
+            }
             onClick={() => go("稼働状態")}
           >
             <span aria-hidden="true">● </span>
@@ -373,7 +396,9 @@ export function PreviewFrame({
                 {child === "設定" ? (
                   <>
                     <p>AI接続とメンバー名鑑の入口です。</p>
-                    <button onClick={() => go("送信箱")}>送信箱を開く</button>
+                    <button type="button" onClick={() => go("送信箱")}>
+                      送信箱を開く
+                    </button>
                   </>
                 ) : child === "稼働状態" ? (
                   <p>
@@ -392,7 +417,9 @@ export function PreviewFrame({
                 ) : child === "ノート本文" ? (
                   <p>議事メモ：公開前に表示幅を確認する。</p>
                 ) : (
-                  <button onClick={() => show({ kind: "detail", id: 1 })}>項目の詳細を開く</button>
+                  <button type="button" onClick={() => show({ kind: "detail", id: 1 })}>
+                    項目の詳細を開く
+                  </button>
                 )}
               </>
             ) : (
@@ -415,16 +442,24 @@ export function PreviewFrame({
                             ? "レビュー待ち：共通フレーム"
                             : "議事メモ：表示方針"}
                     </p>
-                    <button onClick={() => show({ kind: "detail", id: 1 })}>詳細 1 を開く</button>{" "}
-                    <button onClick={() => show({ kind: "detail", id: 2 })}>詳細 2 を開く</button>
+                    <button type="button" onClick={() => show({ kind: "detail", id: 1 })}>
+                      詳細 1 を開く
+                    </button>{" "}
+                    <button type="button" onClick={() => show({ kind: "detail", id: 2 })}>
+                      詳細 2 を開く
+                    </button>
                   </div>
                 )}
                 {tab === "ノート" && (
-                  <button onClick={() => go("ノート本文")}>ノート本文を開く</button>
+                  <button type="button" onClick={() => go("ノート本文")}>
+                    ノート本文を開く
+                  </button>
                 )}
                 {tab === "チャット" && (
                   <>
-                    <button onClick={() => go("全スレッド")}>全スレッドを見る</button>
+                    <button type="button" onClick={() => go("全スレッド")}>
+                      全スレッドを見る
+                    </button>
                     <label>
                       下書き（送信しません）
                       <textarea value={draft} onChange={(e) => setDraft(e.target.value)} />
@@ -481,7 +516,12 @@ export function PreviewFrame({
             </header>
             <nav className="c1-tabs" aria-label="右面の切替">
               {(["既定", "スレッド", "一覧", "ボード"] as const).map((v) => (
-                <button key={v} aria-pressed={rightView === v} onClick={() => setRightView(v)}>
+                <button
+                  type="button"
+                  key={v}
+                  aria-pressed={rightView === v}
+                  onClick={() => setRightView(v)}
+                >
                   {v}
                 </button>
               ))}
@@ -508,7 +548,10 @@ export function PreviewFrame({
           <p>
             詳細 {overlay.id}：{overlay.id === 1 ? "モバイル表示の確認" : "レビュー項目の整理"}
           </p>
-          <button onClick={() => show({ kind: "detail", id: overlay.id === 1 ? 2 : 1 })}>
+          <button
+            type="button"
+            onClick={() => show({ kind: "detail", id: overlay.id === 1 ? 2 : 1 })}
+          >
             別の詳細に切り替える
           </button>
         </Modal>
