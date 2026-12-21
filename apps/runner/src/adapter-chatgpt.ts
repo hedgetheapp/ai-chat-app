@@ -4,6 +4,7 @@ import type { ExecutionHandle, ExecutionOutcome, ProviderAdapter } from "./adapt
 import {
   buildChildEnv,
   buildPreparationFailure,
+  type ChatGptErrorAtoms,
   createTrialWorkspace,
   type EnvExtraSpec,
   evaluatePreSendMeasurements,
@@ -231,6 +232,71 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
     };
   }
   return null;
+}
+
+/**
+ * Read only the helper's complete JSON envelope. Never mine response bodies,
+ * malformed samples, free text, or later lines for tokens. Classification is separate.
+ */
+function collectChatGptErrorAtoms(sample: string): ChatGptErrorAtoms | undefined {
+  // A full-length prefix cannot establish that the JSON line was complete.
+  if (sample.length >= MAX_STDERR_CLASSIFY_CHARS) return;
+  let message: string;
+  try {
+    const row = asRecord(JSON.parse(sample));
+    if (!row || Object.keys(row).length !== 1 || typeof row.error !== "string") return;
+    message = row.error;
+  } catch {
+    return;
+  }
+  const http = /^HTTP ([1-5][0-9]{2}) from (token endpoint|[^\s]+?):(?:[ \t]|$)/.exec(message);
+  if (http) {
+    const status = Number(http[1]);
+    const target = http[2];
+    // A syntactically valid hostname can itself contain secrets. Map to constants,
+    // not arbitrary hostnames, and never search the body for a substitute target.
+    if (
+      target &&
+      /^https?:\/\//i.test(target) &&
+      [...target].every((ch) => ch !== "\\" && ch.charCodeAt(0) > 32 && ch.charCodeAt(0) !== 127)
+    ) {
+      try {
+        const name = new URL(target).hostname;
+        if (name === "api.openai.com") {
+          return { kind: "http_error", status, host: "api.openai.com" };
+        }
+        if (name === "auth.openai.com") {
+          return { kind: "http_error", status, host: "auth.openai.com" };
+        }
+      } catch {
+        // Status is independently identified by the anchored helper prefix.
+      }
+    }
+    return { kind: "http_error", status };
+  }
+  const prefix = "request failed: ";
+  if (message.startsWith(prefix)) {
+    const detail = message.slice(prefix.length);
+    const wrapped = detail.startsWith("<urlopen error ") && detail.endsWith(">");
+    const reason = wrapped ? detail.slice("<urlopen error ".length, -1) : detail;
+    const os = /^\[Errno (-?[0-9]{1,3})\](?: |$)/.exec(reason);
+    if (os) return { kind: wrapped ? "urlopen_error" : "os_error", errno: Number(os[1]) };
+    if (reason.startsWith("[SSL:")) return { kind: "tls_error" };
+    if (reason === "timed out" || reason === "The read operation timed out") {
+      return { kind: "timeout_error" };
+    }
+    if (wrapped) return { kind: "urlopen_error" };
+  }
+  // Narrow, canonical prefixes. The existing classifier may use wider checks;
+  // its verdict is deliberately not a source of diagnostic text.
+  if (message.startsWith("no refresh token stored; re-authorization needed")) {
+    return { kind: "auth_error" };
+  }
+  if (message.startsWith("利用上限に到達しました")) return { kind: "usage_limit" };
+  if (message.startsWith("使用可否を一時的に確認できませんでした")) {
+    return { kind: "usage_unavailable" };
+  }
+  return;
 }
 
 function resolveSpawnCommand(
@@ -537,6 +603,7 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
           }
 
           const classified = classifyChatGptStderr(stderrSample);
+          const atoms = collectChatGptErrorAtoms(stderrSample);
           finish({
             kind: "failed",
             errorCode: classified?.errorCode ?? "CLI_RESPONSE_INVALID",
@@ -548,6 +615,7 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
               exit_code: code,
               signal,
               ...(classified ? { provider_status: classified.providerStatus } : {}),
+              ...(atoms ? { chatgpt_error: atoms } : {}),
             }),
             sessionDirty: true,
             outcomeUnknown: signal !== null,

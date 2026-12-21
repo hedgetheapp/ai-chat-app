@@ -76,6 +76,64 @@ export type MeasurementBreakdown = {
   unit: MeasurementUnit;
 };
 
+// Optional, bounded observability for one adapter. Only the serializer constructs
+// the public summary. In particular the type has no free-form text field.
+export type ChatGptErrorAtoms =
+  | { kind: "http_error"; status: number; host?: "api.openai.com" | "auth.openai.com" }
+  | { kind: "urlopen_error" | "os_error"; errno?: number }
+  | { kind: "tls_error" | "timeout_error" | "auth_error" | "usage_limit" | "usage_unavailable" };
+
+const CHATGPT_SUMMARY_LIMIT = 120;
+const EXECUTOR_DIAGNOSTIC_LIMIT = 500;
+const ERRNO_LABELS = new Map<number, string>([
+  [-3, "dns_temporary"],
+  [-2, "dns_not_found"],
+  [32, "broken_pipe"],
+  [101, "network_unreachable"],
+  [104, "connection_reset"],
+  [110, "timed_out"],
+  [111, "connection_refused"],
+  [113, "host_unreachable"],
+]);
+
+function formatChatGptAtoms(a: ChatGptErrorAtoms): string | undefined {
+  let text: string;
+  switch (a.kind) {
+    case "http_error":
+      if (!Number.isInteger(a.status) || a.status < 100 || a.status > 599) return;
+      text = `type=http_error http_status=${a.status}`;
+      if (a.host === "api.openai.com") text += " host=api.openai.com";
+      if (a.host === "auth.openai.com") text += " host=auth.openai.com";
+      break;
+    case "os_error":
+    case "urlopen_error": {
+      text = a.kind === "os_error" ? "type=os_error" : "type=urlopen_error";
+      // Unknown or arbitrary numbers are omitted; never copy the OS description.
+      const label = typeof a.errno === "number" ? ERRNO_LABELS.get(a.errno) : undefined;
+      if (label !== undefined) text += ` errno=${a.errno} category=${label}`;
+      break;
+    }
+    case "tls_error":
+      text = "type=tls_error";
+      break;
+    case "timeout_error":
+      text = "type=timeout_error";
+      break;
+    case "auth_error":
+      text = "type=auth_error";
+      break;
+    case "usage_limit":
+      text = "type=usage_limit";
+      break;
+    case "usage_unavailable":
+      text = "type=usage_unavailable";
+      break;
+    default:
+      return;
+  }
+  return text.length <= CHATGPT_SUMMARY_LIMIT ? text : undefined;
+}
+
 export type FailureDiagnostic = {
   stage: FailureStage;
   reason: string;
@@ -84,6 +142,7 @@ export type FailureDiagnostic = {
   exit_code?: number | null;
   signal?: string | null;
   provider_status?: string | null;
+  chatgpt_error?: ChatGptErrorAtoms;
   measurement?: {
     category: MeasurementCategory;
     measured: number;
@@ -146,6 +205,15 @@ export function formatFailureDiagnostic(diagnostic: FailureDiagnostic): string {
   if (diagnostic.measurement !== undefined) {
     payload.measurement = diagnostic.measurement;
   }
+  if (diagnostic.chatgpt_error !== undefined) {
+    const summary = formatChatGptAtoms(diagnostic.chatgpt_error);
+    if (summary !== undefined) {
+      const withSummary = JSON.stringify({ ...payload, error_summary: summary });
+      if (withSummary.length <= EXECUTOR_DIAGNOSTIC_LIMIT) return withSummary;
+    }
+  }
+  // Never cut JSON or a token mid-string. The existing collect/non-zero
+  // payload is bounded (fixed classifier vocabulary and Node exit/signal).
   return JSON.stringify(payload);
 }
 
