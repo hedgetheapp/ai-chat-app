@@ -1,60 +1,118 @@
+@import "@fontsource/inter/400.css";
+@import "@fontsource/inter/500.css";
+@import "@fontsource/inter/600.css";
 @import "@fontsource/noto-sans-jp/400.css";
 @import "@fontsource/noto-sans-jp/500.css";
 @import "@fontsource/noto-sans-jp/600.css";
 @import "tailwindcss";
 
 @theme static {
-  /* ==========================================================================
-   * DESIGN.md §1 カラー
-   * ========================================================================== */
+  /* DESIGN-v2 §1. Canonical colors: keep even unused variables in the build. */
+  /* ベース面 */
+  --color-background: #ffffff; /* 会話・本文のメインキャンバス */
+  --color-chrome: #f6f8fc; /* PC外枠・左ナビ・Android下部ナビ・補助帯 */
+  --color-surface: #ffffff; /* カード・ダイアログ・右パネル */
+  --color-surface-subtle: #f0f4f9; /* 入力ピル・非選択チップの塗り */
 
-  /* 共通色 */
-  --color-background: #f1f5f9;
-  --color-surface: #ffffff;
-  --color-border: #e2e8f0;
-  --color-border-strong: #cbd5e1;
-  --color-foreground: #0f172a;
-  --color-muted-foreground: #475569;
-  --color-accent: #4338ca;
-  --color-accent-hover: #3730a3;
-  --color-accent-foreground: #ffffff;
-  --color-ring: #4338ca;
+  /* 境界線 */
+  --color-border: #e3e7ed; /* 区画の仕切り線（1px） */
+  --color-border-strong: #dadce0; /* カード・ボタン・入力部品の輪郭 */
 
-  /* 状態バッジ */
-  --color-state-idle-foreground: #334155;
-  --color-state-idle-background: #f1f5f9;
-  --color-state-working-foreground: #3730a3;
-  --color-state-working-background: #eef2ff;
-  --color-state-awaiting-foreground: #92400e;
-  --color-state-awaiting-background: #fffbeb;
-  --color-state-failed-foreground: #991b1b;
-  --color-state-failed-background: #fef2f2;
-  --color-state-complete-foreground: #065f46;
-  --color-state-complete-background: #ecfdf5;
+  /* テキスト（コントラスト 4.5:1 以上） */
+  --color-foreground: #1f1f1f; /* 本文・見出し・話者名 */
+  --color-muted-foreground: #444746; /* 副次ラベル・アイコン */
+  --color-subtle-foreground: #5f6368; /* 時刻・メタデータ・プレースホルダ */
+
+  /* アクセント（1色系統：Google Blue） */
+  --color-accent: #0b57d0; /* 主操作・リンク・送信アイコン */
+  --color-accent-hover: #0842a0; /* 主操作ホバー */
+  --color-accent-foreground: #ffffff; /* 主操作上の文字 */
+  --color-accent-soft: #d3e3fd; /* アクティブナビピル（M3） */
+  --color-accent-soft-fg: #041e49; /* アクティブナビピル上の文字 */
+  --color-self-message-bg: #f1f3f4; /* 自分の発言ブロックの背景（AIテーマカラーと被らないニュートラル） */
+  --color-self-message-border: #1f1f1f; /* 自分の発言ブロックの左線 */
+  --color-ring: #0b57d0; /* フォーカスリング */
+
+  /* 状態バッジ（前景 / 背景） */
+  --color-state-idle-foreground: #444746;
+  --color-state-idle-background: #f0f4f9;
+  --color-state-working-foreground: #137333;
+  --color-state-working-background: #e6f4ea;
+  --color-state-awaiting-foreground: #b06000;
+  --color-state-awaiting-background: #fef7e0;
+  --color-state-awaiting-border: #fcd34d;
+  --color-state-failed-foreground: #c5221f;
+  --color-state-failed-background: #fce8e6;
+  --color-state-complete-foreground: #137333;
+  --color-state-complete-background: #e6f4ea;
+
+  /* 破壊的操作（失敗表示とは役割分離） */
+  --color-destructive-foreground: #c5221f;
+  --color-destructive-background: #ffffff;
+  --color-destructive-border: #f28b82;
 
   /* 稼働インジケータ */
-  --color-presence-connected: #059669;
-  --color-presence-stale: #b45309;
-  --color-presence-unavailable: #475569;
+  --color-presence-connected: #1e8e3e;
+  --color-presence-stale: #b06000;
+  --color-presence-unavailable: #5f6368;
 
-  /* shadcn/ui セマンティック変数（DESIGN.md §1 役割対応） */
-  --color-primary: #4338ca;
-  --color-primary-foreground: #ffffff;
-  --color-secondary: #f1f5f9;
-  --color-secondary-foreground: #0f172a;
-  --color-muted: #f1f5f9;
-  --color-card: #ffffff;
-  --color-card-foreground: #0f172a;
-  --color-popover: #ffffff;
-  --color-popover-foreground: #0f172a;
-  --color-input: #cbd5e1;
+  /* AIメンバー固有テーマカラー（アバター・左線・バトンチップ） */
+  --color-member-blue: #1967d2;
+  --color-member-blue-soft: #e8f0fe;
+  --color-member-green: #137333;
+  --color-member-green-soft: #e6f4ea;
+  --color-member-purple: #7627bb;
+  --color-member-purple-soft: #f3e8fd;
+  --color-member-amber: #b06000;
+  --color-member-amber-soft: #fef7e0;
+  --color-member-rose: #c5221f;
+  --color-member-rose-soft: #fce8e6;
+
+  /* Semantic aliases. Existing border-input is a stroke, not the fill. */
+  --color-primary: var(--color-accent);
+  --color-primary-foreground: var(--color-accent-foreground);
+  --color-secondary: var(--color-surface-subtle);
+  --color-secondary-foreground: var(--color-foreground);
+  --color-muted: var(--color-surface-subtle);
+  --color-card: var(--color-surface);
+  --color-card-foreground: var(--color-foreground);
+  --color-popover: var(--color-surface);
+  --color-popover-foreground: var(--color-foreground);
+  --color-input: var(--color-border-strong);
+  --color-input-surface: var(--color-surface);
+  --color-state-awaiting-label: var(--color-foreground);
+  --color-member-amber-label: var(--color-foreground);
 
   /* ==========================================================================
-   * DESIGN.md §2 タイポグラフィ
+   * DESIGN-v2 §2 タイポグラフィ
    * ========================================================================== */
-  --font-sans: "Noto Sans JP", sans-serif;
+  --font-sans: "Inter", "Yu Gothic UI", "Noto Sans JP", -apple-system, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
+  /* Tailwind v4 text utilities with role-specific leading and weight. */
+  --text-body: 14px;
+  --text-body--line-height: 20px;
+  --text-body--font-weight: 400;
+  --text-speaker: 13.5px;
+  --text-speaker--line-height: 18px;
+  --text-speaker--font-weight: 600;
+  --text-meta: 11.5px;
+  --text-meta--line-height: 15px;
+  --text-meta--font-weight: 400;
+  --text-badge: 11.5px;
+  --text-badge--line-height: 15px;
+  --text-badge--font-weight: 500;
+  --text-screen-title: 16px;
+  --text-screen-title--line-height: 22px;
+  --text-screen-title--font-weight: 500;
+  --text-note-h1: 20px;
+  --text-note-h1--line-height: 1.35;
+  --text-note-h1--font-weight: 600;
+  --text-note-h2: 15.5px;
+  --text-note-h2--line-height: 1.35;
+  --text-note-h2--font-weight: 600;
+
+  /* Legacy generic utilities: do not change current views globally. */
   --text-xs: 0.6875rem;
   --text-xs--line-height: 1.4;
   --text-sm: 0.875rem;
@@ -69,35 +127,48 @@
   --font-weight-semibold: 600;
 
   /* ==========================================================================
-   * DESIGN.md §3 余白・レイアウト寸法
+   * DESIGN-v2 §3 余白・レイアウト寸法
    * ========================================================================== */
   --spacing: 0.25rem;
+  /* Legacy frame density: existing views continue to read this. */
   --density-frame-padding: calc(var(--spacing) * 4);
-  --container-conversation: 48.75rem;
+  --container-chat-max: 780px;
+  --container-doc-max: 720px;
+  --size-header-mobile: 52px;
+  --size-header-pc: 56px;
+  --size-pc-sidebar: 232px;
+  --size-pc-companion: 392px;
+  --size-pane-resize-handle: 10px;
+  --container-conversation: var(--container-chat-max);
+  /* Legacy unsplit frame dimensions; the existing frame still uses them. */
   --size-sidebar: 15rem;
   --size-header: 3rem;
-  --size-bottomnav: 3.5rem;
+  --size-bottomnav: 60px;
+  /* Legacy pane metrics kept until the PC-window migration is decided. */
   --pane-conversation-min: 340px;
   --pane-board-min: 588px;
   --layout-panes-min-content: 929px;
 
   /* ==========================================================================
-   * DESIGN.md §4 角丸
+   * DESIGN-v2 §3 角丸・旧互換
    * ========================================================================== */
   --radius-sm: 0.25rem;
   --radius-md: 0.375rem;
   --radius-lg: 0.5rem;
   --radius-full: 9999px;
+  --radius-pill: 9999px;
+  --radius-pc-pane: 16px;
+  --radius-card: 12px;
 
   /* ==========================================================================
-   * DESIGN.md §5 モーション
+   * DESIGN-v2 §3 モーション
    * ========================================================================== */
   --duration-standard: 200ms;
   --duration-short: 140ms;
   --ease-ui: cubic-bezier(0.2, 0, 0, 1);
 
   /* ==========================================================================
-   * DESIGN.md §6 情報密度（A3）
+   * 旧 density 暫定互換（新UIは上の役割値を使う）
    * ========================================================================== */
   --density-message-leading: 1.625;
   --density-message-gap: calc(var(--spacing) * 5);
@@ -140,7 +211,7 @@
   /* ==========================================================================
    * DESIGN.md §11 ドキュメントのトークン
    * ========================================================================== */
-  --doc-content-max-width: 45rem;
+  --doc-content-max-width: var(--container-doc-max);
   --doc-list-row-padding-block: 12px;
   --doc-list-row-padding-inline: 16px;
   --doc-list-row-gap: 8px;
@@ -184,7 +255,7 @@
   --reply-list-row-padding-inline: 16px;
 }
 
-/* DESIGN.md §6 密度トークンの既定値（共通フレームのルート要素で上書き可能） */
+/* Legacy density defaults; existing frame overrides are intentionally preserved. */
 :root {
   --density-message-leading: 1.625;
   --density-message-gap: calc(var(--spacing) * 5);

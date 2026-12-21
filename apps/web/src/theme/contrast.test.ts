@@ -2,33 +2,52 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-/**
- * DESIGN.md §1 の正本カラー定義（hex 固定値）。
- */
+// DESIGN-v2 §1: independent expected literals, not values derived from runtime CSS.
 const DESIGN_COLORS = {
-  "--color-background": "#f1f5f9",
+  "--color-background": "#ffffff",
+  "--color-chrome": "#f6f8fc",
   "--color-surface": "#ffffff",
-  "--color-border": "#e2e8f0",
-  "--color-border-strong": "#cbd5e1",
-  "--color-foreground": "#0f172a",
-  "--color-muted-foreground": "#475569",
-  "--color-accent": "#4338ca",
-  "--color-accent-hover": "#3730a3",
+  "--color-surface-subtle": "#f0f4f9",
+  "--color-border": "#e3e7ed",
+  "--color-border-strong": "#dadce0",
+  "--color-foreground": "#1f1f1f",
+  "--color-muted-foreground": "#444746",
+  "--color-subtle-foreground": "#5f6368",
+  "--color-accent": "#0b57d0",
+  "--color-accent-hover": "#0842a0",
   "--color-accent-foreground": "#ffffff",
-  "--color-ring": "#4338ca",
-  "--color-state-idle-foreground": "#334155",
-  "--color-state-idle-background": "#f1f5f9",
-  "--color-state-working-foreground": "#3730a3",
-  "--color-state-working-background": "#eef2ff",
-  "--color-state-awaiting-foreground": "#92400e",
-  "--color-state-awaiting-background": "#fffbeb",
-  "--color-state-failed-foreground": "#991b1b",
-  "--color-state-failed-background": "#fef2f2",
-  "--color-state-complete-foreground": "#065f46",
-  "--color-state-complete-background": "#ecfdf5",
-  "--color-presence-connected": "#059669",
-  "--color-presence-stale": "#b45309",
-  "--color-presence-unavailable": "#475569",
+  "--color-accent-soft": "#d3e3fd",
+  "--color-accent-soft-fg": "#041e49",
+  "--color-self-message-bg": "#f1f3f4",
+  "--color-self-message-border": "#1f1f1f",
+  "--color-ring": "#0b57d0",
+  "--color-state-idle-foreground": "#444746",
+  "--color-state-idle-background": "#f0f4f9",
+  "--color-state-working-foreground": "#137333",
+  "--color-state-working-background": "#e6f4ea",
+  "--color-state-awaiting-foreground": "#b06000",
+  "--color-state-awaiting-background": "#fef7e0",
+  "--color-state-awaiting-border": "#fcd34d",
+  "--color-state-failed-foreground": "#c5221f",
+  "--color-state-failed-background": "#fce8e6",
+  "--color-state-complete-foreground": "#137333",
+  "--color-state-complete-background": "#e6f4ea",
+  "--color-destructive-foreground": "#c5221f",
+  "--color-destructive-background": "#ffffff",
+  "--color-destructive-border": "#f28b82",
+  "--color-presence-connected": "#1e8e3e",
+  "--color-presence-stale": "#b06000",
+  "--color-presence-unavailable": "#5f6368",
+  "--color-member-blue": "#1967d2",
+  "--color-member-blue-soft": "#e8f0fe",
+  "--color-member-green": "#137333",
+  "--color-member-green-soft": "#e6f4ea",
+  "--color-member-purple": "#7627bb",
+  "--color-member-purple-soft": "#f3e8fd",
+  "--color-member-amber": "#b06000",
+  "--color-member-amber-soft": "#fef7e0",
+  "--color-member-rose": "#c5221f",
+  "--color-member-rose-soft": "#fce8e6",
 } as const;
 
 type ColorToken = keyof typeof DESIGN_COLORS;
@@ -47,7 +66,7 @@ function parseHexToRgb(hex: string): [number, number, number] {
 function relativeLuminance(hex: string): number {
   const [r, g, b] = parseHexToRgb(hex).map((channel) => {
     const srgb = channel / 255;
-    return srgb <= 0.03928 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
   }) as [number, number, number];
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
@@ -73,80 +92,118 @@ function parseCssCustomProperties(css: string): Map<string, string> {
   return map;
 }
 
-describe("DESIGN.md §1 color tokens and WCAG contrast", () => {
+describe("DESIGN-v2: canonical colors, semantic roles and contrast", () => {
   const cssPath = resolve(import.meta.dirname, "../index.css");
-  const cssContent = readFileSync(cssPath, "utf-8");
-  const cssTokens = parseCssCustomProperties(cssContent);
+  const css = readFileSync(cssPath, "utf-8");
+  const cssTokens = parseCssCustomProperties(css.replace(/\/\*[\s\S]*?\*\//g, ""));
 
-  it("matches every DESIGN.md §1 hex token in src/index.css", () => {
-    for (const [token, expectedHex] of Object.entries(DESIGN_COLORS)) {
-      expect(cssTokens.get(token), `Token ${token} in index.css`).toBe(expectedHex.toLowerCase());
+  it("defines all DESIGN-v2 §1 color literals in index.css", () => {
+    for (const [name, value] of Object.entries(DESIGN_COLORS)) {
+      expect(cssTokens.get(name), name).toBe(value);
     }
   });
 
-  it("does not define undetermined DESIGN.md §1 tokens", () => {
-    const undetermined = [
+  it("keeps undetermined approval ownership colors absent", () => {
+    for (const name of [
       "--color-approval-mine-foreground",
       "--color-approval-mine-background",
       "--color-approval-theirs-foreground",
       "--color-approval-theirs-background",
-      "--color-destructive-foreground",
-      "--color-destructive-background",
-    ];
-    for (const token of undetermined) {
-      expect(cssTokens.has(token), `Undetermined token ${token} must not be defined`).toBe(false);
+    ]) {
+      expect(cssTokens.has(name), name).toBe(false);
     }
   });
 
-  const textPairs: ReadonlyArray<readonly [string, ColorToken, ColorToken]> = [
-    ["foreground on background", "--color-foreground", "--color-background"],
-    ["foreground on surface", "--color-foreground", "--color-surface"],
-    ["muted-foreground on background", "--color-muted-foreground", "--color-background"],
-    ["muted-foreground on surface", "--color-muted-foreground", "--color-surface"],
-    ["accent on background", "--color-accent", "--color-background"],
-    ["accent on surface", "--color-accent", "--color-surface"],
-    ["accent-foreground on accent", "--color-accent-foreground", "--color-accent"],
-    ["accent-foreground on accent-hover", "--color-accent-foreground", "--color-accent-hover"],
-    ["state-idle badge", "--color-state-idle-foreground", "--color-state-idle-background"],
-    ["state-working badge", "--color-state-working-foreground", "--color-state-working-background"],
-    [
-      "state-awaiting badge",
-      "--color-state-awaiting-foreground",
-      "--color-state-awaiting-background",
-    ],
-    ["state-failed badge", "--color-state-failed-foreground", "--color-state-failed-background"],
-    [
-      "state-complete badge",
-      "--color-state-complete-foreground",
-      "--color-state-complete-background",
-    ],
-    [
-      "presence failure label on background",
-      "--color-state-failed-foreground",
-      "--color-background",
-    ],
-    ["presence failure label on surface", "--color-state-failed-foreground", "--color-surface"],
-  ];
-
-  it.each(textPairs)("meets WCAG AA normal text contrast (>= 4.5:1) for %s", (_label, fg, bg) => {
-    const ratio = contrastRatio(DESIGN_COLORS[fg], DESIGN_COLORS[bg]);
-    expect(ratio).toBeGreaterThanOrEqual(4.5);
+  it("keeps role aliases separate from decorative strokes", () => {
+    const aliases = {
+      "--color-primary": "--color-accent",
+      "--color-primary-foreground": "--color-accent-foreground",
+      "--color-secondary": "--color-surface-subtle",
+      "--color-secondary-foreground": "--color-foreground",
+      "--color-muted": "--color-surface-subtle",
+      "--color-card": "--color-surface",
+      "--color-card-foreground": "--color-foreground",
+      "--color-popover": "--color-surface",
+      "--color-popover-foreground": "--color-foreground",
+      "--color-input": "--color-border-strong",
+      "--color-input-surface": "--color-surface",
+      "--color-state-awaiting-label": "--color-foreground",
+      "--color-member-amber-label": "--color-foreground",
+    };
+    for (const [name, target] of Object.entries(aliases)) {
+      expect(cssTokens.get(name), name).toBe(`var(${target})`);
+    }
   });
 
-  it("measures non-text border-strong vs surface and distinguishes it from decorative border", () => {
-    const borderStrongRatio = contrastRatio(
-      DESIGN_COLORS["--color-border-strong"],
-      DESIGN_COLORS["--color-surface"],
-    );
-    const decorativeBorderRatio = contrastRatio(
-      DESIGN_COLORS["--color-border"],
-      DESIGN_COLORS["--color-surface"],
-    );
+  function ratio(fg: ColorToken, bg: ColorToken): number {
+    return contrastRatio(DESIGN_COLORS[fg], DESIGN_COLORS[bg]);
+  }
 
-    // DESIGN.md §1 の正本値（#cbd5e1 on #ffffff）は実測約 1.49:1 であり、
-    // WCAG 2.2 AA 非テキスト 3:1 には届かない（設計判断 §9 に従い装飾専用 --color-border 約 1.24:1 と区別して記録）。
-    expect(borderStrongRatio).toBeGreaterThan(decorativeBorderRatio);
-    expect(borderStrongRatio).toBeCloseTo(1.49, 1);
-    expect(decorativeBorderRatio).toBeCloseTo(1.24, 1);
+  // Threshold is applied to the unrounded value. See §2.1 for amber substitutions below.
+  const textPairs: ReadonlyArray<readonly [ColorToken, ColorToken]> = [
+    ["--color-foreground", "--color-background"],
+    ["--color-foreground", "--color-surface"],
+    ["--color-muted-foreground", "--color-background"],
+    ["--color-muted-foreground", "--color-surface"],
+    ["--color-accent", "--color-background"],
+    ["--color-accent", "--color-surface"],
+    ["--color-subtle-foreground", "--color-background"],
+    ["--color-subtle-foreground", "--color-surface"],
+    ["--color-foreground", "--color-chrome"],
+    ["--color-muted-foreground", "--color-chrome"],
+    ["--color-subtle-foreground", "--color-chrome"],
+    ["--color-foreground", "--color-surface-subtle"],
+    ["--color-muted-foreground", "--color-surface-subtle"],
+    ["--color-subtle-foreground", "--color-surface-subtle"],
+    ["--color-foreground", "--color-self-message-bg"],
+    ["--color-muted-foreground", "--color-self-message-bg"],
+    ["--color-subtle-foreground", "--color-self-message-bg"],
+    ["--color-accent-foreground", "--color-accent"],
+    ["--color-accent-foreground", "--color-accent-hover"],
+    ["--color-accent-soft-fg", "--color-accent-soft"],
+    ["--color-state-idle-foreground", "--color-state-idle-background"],
+    ["--color-state-working-foreground", "--color-state-working-background"],
+    ["--color-state-failed-foreground", "--color-state-failed-background"],
+    ["--color-state-complete-foreground", "--color-state-complete-background"],
+    ["--color-foreground", "--color-state-awaiting-background"],
+    ["--color-state-failed-foreground", "--color-background"],
+    ["--color-state-failed-foreground", "--color-surface"],
+    ["--color-member-blue", "--color-member-blue-soft"],
+    ["--color-member-blue", "--color-surface"],
+    ["--color-member-green", "--color-member-green-soft"],
+    ["--color-member-green", "--color-surface"],
+    ["--color-member-purple", "--color-member-purple-soft"],
+    ["--color-member-purple", "--color-surface"],
+    ["--color-member-rose", "--color-member-rose-soft"],
+    ["--color-member-rose", "--color-surface"],
+    ["--color-foreground", "--color-member-amber-soft"],
+    ["--color-member-amber", "--color-surface"],
+    ["--color-destructive-foreground", "--color-destructive-background"],
+    ["--color-presence-stale", "--color-surface"],
+    ["--color-presence-unavailable", "--color-surface"],
+  ];
+  it.each(textPairs)("AA for normal text: %s against %s", (fg, bg) => {
+    expect(ratio(fg, bg)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it.each([
+    ["--color-state-awaiting-foreground", "--color-state-awaiting-background"],
+    ["--color-member-amber", "--color-member-amber-soft"],
+  ] as const)("keeps %s on %s measured, not approved as text", (fg, bg) => {
+    // §2.1 fixes the amber hex but forbids it as small text on this tint.
+    // Use the explicit *-label alias (foreground) as verified above; amber is for marks.
+    expect(ratio(fg, bg)).toBeCloseTo(4.33594, 4);
+    expect(ratio(fg, bg)).toBeLessThan(4.5);
+    expect(ratio("--color-foreground", bg)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("measures decorative borders without calling them 3:1 component boundaries", () => {
+    const strong = ratio("--color-border-strong", "--color-surface");
+    const divider = ratio("--color-border", "--color-surface");
+    expect(strong).toBeGreaterThan(divider);
+    expect(strong).toBeCloseTo(1.37302, 4);
+    expect(divider).toBeCloseTo(1.24118, 4);
+    expect(strong).toBeLessThan(3);
+    expect(ratio("--color-ring", "--color-surface")).toBeGreaterThanOrEqual(3);
   });
 });
