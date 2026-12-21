@@ -12,7 +12,7 @@
     "format": "biome format --write .",
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "pnpm -r --if-present test",
-    "build": "pnpm -r --if-present build"
+    "build": "pnpm -r --filter=!ai-chat-app --filter=!@ai-chat-app/worker --if-present run build && pnpm --filter @ai-chat-app/worker run build"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
