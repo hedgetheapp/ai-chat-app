@@ -14,6 +14,7 @@ export function Splitter({
   const drag = useRef<{ id: number; x: number; start: number } | null>(null);
   const sign = side === "left" ? 1 : -1;
   return (
+    // biome-ignore lint/a11y/useSemanticElements: 可動ペインの操作ハンドル。値・キーボード・関連先を持つ。
     <div
       className="c1-splitter"
       role="separator"
