@@ -24,13 +24,19 @@ async function applyMigrations(db: D1Database, directory: URL): Promise<void> {
 
   for (const filename of filenames) {
     const sql = await readFile(new URL(filename, directory), "utf8");
-    const statements = sql
-      .split(/\r?\n/)
-      .filter((line) => !line.trimStart().startsWith("--"))
-      .join("\n")
-      .split(";")
-      .map((statement) => statement.trim())
-      .filter(Boolean);
+    const statements =
+      filename === "0003_google_session_f.sql"
+        ? sql
+            .split(/^-- @g1-statement\s*$/m)
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : sql
+            .split(/\r?\n/)
+            .filter((line) => !line.trimStart().startsWith("--"))
+            .join("\n")
+            .split(";")
+            .map((statement) => statement.trim())
+            .filter(Boolean);
 
     if (statements.length > 0) {
       await db.batch(statements.map((statement) => db.prepare(statement)));
