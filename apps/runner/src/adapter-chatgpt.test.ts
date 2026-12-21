@@ -658,7 +658,31 @@ describe("ChatGptPlanAdapter", () => {
     }
   }, 15_000);
 
+  function rawHttpErrorOfSize(totalWithNewline: number): string {
+    const prefix = "HTTP 503 from https://api.openai.com/path: ";
+    const overhead = JSON.stringify({ error: prefix }).length + 1; // console.error appends LF.
+    const raw = JSON.stringify({ error: prefix + "x".repeat(totalWithNewline - overhead) });
+    if (raw.length + 1 !== totalWithNewline) throw new Error("invalid stderr-size fixture");
+    return raw;
+  }
+
   it.each([
+    {
+      label: "complete-4095-with-lf",
+      raw: rawHttpErrorOfSize(4095),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: "type=http_error http_status=503 host=api.openai.com",
+    },
+    {
+      label: "complete-4096-with-lf",
+      raw: rawHttpErrorOfSize(4096),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: undefined,
+    },
     {
       label: "urlopen-errno",
       raw: JSON.stringify({
@@ -799,6 +823,48 @@ describe("ChatGptPlanAdapter", () => {
         signal: null,
         ...(tc.provider ? { provider_status: tc.provider } : {}),
         ...(tc.summary ? { error_summary: tc.summary } : {}),
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps classification but not diagnostic atoms on signal-only termination", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cg-signal-diag-"));
+    try {
+      const providerHome = join(root, "home");
+      await mkdir(providerHome);
+      const raw = JSON.stringify({ error: "HTTP 401 from https://api.openai.com/path: dummy" });
+      const binPath = await createStubChatGpt(
+        root,
+        join(root, "cap.json"),
+        // Synchronous write to the fixture's own stderr before terminating itself.
+        `fs.writeSync(2, ${JSON.stringify(`${raw}\n`)}); process.kill(process.pid, "SIGTERM");`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir: join(root, "trials"),
+        timeoutMs: 10_000,
+      });
+      const outcome = await adapter.start({
+        jobId: "job-signal-diag",
+        providerId: "chatgpt_plan",
+        claim: makeClaim(),
+      }).completion;
+      if (outcome.kind !== "failed") throw new Error("expected signaled failure");
+      expect(outcome.errorCode).toBe("PROVIDER_AUTH_REQUIRED");
+      expect(outcome.sessionDirty).toBe(true);
+      expect(outcome.outcomeUnknown).toBe(true);
+      expect(outcome.partialContentMd).toBeNull();
+      expect(JSON.parse(outcome.errorMessage ?? "")).toEqual({
+        stage: "collect",
+        reason: "auth_required",
+        side_effect: "unknown",
+        child: "exited",
+        exit_code: null,
+        signal: "SIGTERM",
+        provider_status: "AUTH_REQUIRED",
       });
     } finally {
       await rm(root, { recursive: true, force: true });

@@ -12,6 +12,7 @@ import {
   escapeSectionContent,
   evaluatePreSendMeasurements,
   extractTurnInput,
+  formatFailureDiagnostic,
   isExecutableFile,
   isSafeInternalIdentifier,
   managedProcessHandle,
@@ -71,6 +72,132 @@ function makeClaim(overrides?: Partial<ClaimResponse>): ClaimResponse {
 }
 
 describe("adapter-runtime", () => {
+  it("keeps diagnostics parseable when the signal alone fills the executor budget", () => {
+    const diagnostic = {
+      stage: "collect",
+      reason: "non_zero_exit",
+      side_effect: "unknown",
+      child: "exited",
+      exit_code: 1,
+      signal: "s".repeat(500),
+    } as const;
+    expect(JSON.stringify(diagnostic).length).toBeGreaterThan(500);
+    const msg = formatFailureDiagnostic(diagnostic);
+    expect(msg.length).toBeLessThanOrEqual(500);
+    expect(JSON.parse(msg.slice(0, 500))).toEqual({
+      stage: "collect",
+      reason: "diagnostic_oversize",
+      side_effect: "unknown",
+      child: "exited",
+    });
+  });
+
+  it.each([
+    { size: 500, withAtoms: false },
+    { size: 500, withAtoms: true },
+    { size: 501, withAtoms: false },
+    { size: 501, withAtoms: true },
+  ])("bounds exact serialized base $size with atoms=$withAtoms", ({ size, withAtoms }) => {
+    const empty = {
+      stage: "collect",
+      reason: "",
+      side_effect: "unknown",
+      child: "exited",
+      exit_code: 1,
+    } as const;
+    const original = { ...empty, reason: "r".repeat(size - JSON.stringify(empty).length) };
+    const oldBase = JSON.stringify(original);
+    expect(oldBase.length).toBe(size);
+    const msg = formatFailureDiagnostic({
+      ...original,
+      ...(withAtoms ? { chatgpt_error: { kind: "tls_error" as const } } : {}),
+    });
+    expect(msg.length).toBeLessThanOrEqual(500);
+    const parsed = JSON.parse(msg.slice(0, 500));
+    if (size === 500) {
+      expect(msg).toBe(oldBase);
+      expect(parsed).toEqual(original);
+    } else {
+      expect(parsed).toEqual({
+        stage: "collect",
+        reason: "diagnostic_oversize",
+        side_effect: "unknown",
+        child: "exited",
+      });
+    }
+  });
+
+  it("uses the serialized length, including quotes and backslashes, before reporting", () => {
+    const status = '"\\'.repeat(110);
+    const diagnostic = {
+      stage: "send",
+      reason: "provider_bad_request",
+      side_effect: "confirmed_occurred",
+      child: "unconfirmed",
+      provider_status: status,
+    } as const;
+    const unescapedSize =
+      JSON.stringify({ ...diagnostic, provider_status: "" }).length + status.length;
+    expect(unescapedSize).toBeLessThan(500);
+    expect(JSON.stringify(diagnostic).length).toBeGreaterThan(500);
+    const msg = formatFailureDiagnostic(diagnostic);
+    expect(msg.length).toBeLessThanOrEqual(500);
+    expect(JSON.parse(msg.slice(0, 500))).toEqual({
+      stage: "send",
+      reason: "diagnostic_oversize",
+      side_effect: "confirmed_occurred",
+      child: "unconfirmed",
+    });
+  });
+
+  it("keeps ordinary ChatGPT failure and shared preparation JSON byte-for-byte", () => {
+    const msg = formatFailureDiagnostic({
+      stage: "collect",
+      reason: "non_zero_exit",
+      side_effect: "unknown",
+      child: "exited",
+      exit_code: 1,
+      signal: null,
+    });
+    expect(msg).toBe(
+      '{"stage":"collect","reason":"non_zero_exit","side_effect":"unknown","child":"exited","exit_code":1,"signal":null}',
+    );
+    expect(buildPreparationFailure("binary_not_found").errorMessage).toBe(
+      '{"stage":"prepare","reason":"binary_not_found","side_effect":"confirmed_not_started","child":"not_started"}',
+    );
+    const measured = evaluatePreSendMeasurements({
+      historyBytes: 3,
+      historyLimitBytes: 2,
+      checkHistory: true,
+      currentTurnBytes: 1,
+      currentTurnLimitBytes: 5,
+      totalBudgetBytes: 4,
+      totalBudgetLimitBytes: 5,
+      transportBytes: 4,
+      transportLimitBytes: 5,
+    });
+    if (measured.ok) throw new Error("fixture must exceed the history limit");
+    expect(measured.outcome.errorMessage).toBe(
+      '{"stage":"prepare","reason":"history_limit_exceeded","side_effect":"confirmed_not_started","child":"not_started",' +
+        '"measurement":{"category":"history_reconstruction","measured":3,"limit":2,"unit":"utf8_bytes",' +
+        '"breakdown":{"history":3,"auxiliary":0,"limit":2,"unit":"utf8_bytes"}}}',
+    );
+  });
+
+  it.each([null, undefined, 0])(
+    "never serializes optional ChatGPT atoms without nonzero exit: %s",
+    (code) => {
+      const original = {
+        stage: "collect",
+        reason: "non_zero_exit",
+        side_effect: "unknown",
+        child: "exited",
+        ...(code === undefined ? {} : { exit_code: code }),
+      } as const;
+      const msg = formatFailureDiagnostic({ ...original, chatgpt_error: { kind: "tls_error" } });
+      expect(msg).toBe(JSON.stringify(original));
+    },
+  );
   it("validates safe internal identifiers and rejects traversal", () => {
     expect(isSafeInternalIdentifier("gemini_agy")).toBe(true);
     expect(isSafeInternalIdentifier("member-01_a.b")).toBe(true);

@@ -12,6 +12,7 @@ import {
   formatFailureDiagnostic,
   immediateFailureHandle,
   isExecutableFile,
+  isNonZeroProcessExit,
   isReadableRegularFile,
   managedProcessHandle,
   type SelectedDocument,
@@ -603,7 +604,9 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
           }
 
           const classified = classifyChatGptStderr(stderrSample);
-          const atoms = collectChatGptErrorAtoms(stderrSample);
+          const atoms = isNonZeroProcessExit(code)
+            ? collectChatGptErrorAtoms(stderrSample)
+            : undefined;
           finish({
             kind: "failed",
             errorCode: classified?.errorCode ?? "CLI_RESPONSE_INVALID",

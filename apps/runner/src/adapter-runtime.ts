@@ -187,6 +187,10 @@ export function utf8ByteLength(text: string): number {
   return Buffer.byteLength(text, "utf8");
 }
 
+export function isNonZeroProcessExit(code: number | null | undefined): boolean {
+  return typeof code === "number" && Number.isInteger(code) && code !== 0;
+}
+
 /**
  * 秘密値・本文・未加工 stdout/stderr を含まない構造化診断文字列を生成する。
  */
@@ -205,16 +209,29 @@ export function formatFailureDiagnostic(diagnostic: FailureDiagnostic): string {
   if (diagnostic.measurement !== undefined) {
     payload.measurement = diagnostic.measurement;
   }
-  if (diagnostic.chatgpt_error !== undefined) {
+  const base = JSON.stringify(payload);
+  if (base.length > EXECUTOR_DIAGNOSTIC_LIMIT) {
+    // Drop the whole unbounded group, not a substring of the serialized JSON.
+    // Project even the three typed discriminants onto fixed public vocabulary.
+    const { stage, side_effect, child } = diagnostic;
+    return JSON.stringify({
+      stage: ["prepare", "launch", "send", "collect"].includes(stage) ? stage : "unknown",
+      reason: "diagnostic_oversize",
+      side_effect:
+        side_effect === "confirmed_not_started" || side_effect === "confirmed_occurred"
+          ? side_effect
+          : "unknown",
+      child: child === "not_started" || child === "exited" ? child : "unconfirmed",
+    });
+  }
+  if (diagnostic.chatgpt_error !== undefined && isNonZeroProcessExit(diagnostic.exit_code)) {
     const summary = formatChatGptAtoms(diagnostic.chatgpt_error);
     if (summary !== undefined) {
       const withSummary = JSON.stringify({ ...payload, error_summary: summary });
       if (withSummary.length <= EXECUTOR_DIAGNOSTIC_LIMIT) return withSummary;
     }
   }
-  // Never cut JSON or a token mid-string. The existing collect/non-zero
-  // payload is bounded (fixed classifier vocabulary and Node exit/signal).
-  return JSON.stringify(payload);
+  return base;
 }
 
 /**
