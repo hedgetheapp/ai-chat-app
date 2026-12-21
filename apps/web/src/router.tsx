@@ -2,8 +2,11 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  Outlet,
   type RouterHistory,
+  useRouterState,
 } from "@tanstack/react-router";
+import { lazy, type ReactNode, Suspense } from "react";
 import {
   MainConversationScreen,
   ProjectWorkspaceScreen,
@@ -12,6 +15,7 @@ import {
 import { DetailRoute } from "./documents/document-detail-screen";
 import { RevisionReviewRoute } from "./documents/revision-review-screen";
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
+import type { PreviewHost } from "./frame/v2/preview-boundary";
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
 import { OutboxScreen } from "./outbox";
@@ -29,6 +33,7 @@ import { WindowsProvider } from "./windows";
 export interface AppRouterOptions {
   readonly history?: RouterHistory;
   readonly outboxEngine?: OutboxEngine;
+  readonly uiV2Preview?: PreviewHost;
 }
 
 function validateMessageSearch(search: Record<string, unknown>): { message?: string } {
@@ -46,20 +51,56 @@ const validateNotesOrigin = (
   ...(s.fromTasks === true && { fromTasks: true }),
 });
 
-function buildRouteTree(options?: AppRouterOptions) {
-  const rootRoute = createRootRoute({
-    component: () => (
-      <OutboxProvider engine={options?.outboxEngine}>
-        <UnsavedChangesProvider>
-          <WindowsProvider>
-            <ProjectsProvider>
-              <CommonFrame />
-            </ProjectsProvider>
-          </WindowsProvider>
-        </UnsavedChangesProvider>
-      </OutboxProvider>
-    ),
+const previewBuild =
+  import.meta.env.MODE === "ui-v2-preview" && import.meta.env.VITE_UI_V2_PREVIEW === "1";
+const LazyPreview = previewBuild
+  ? lazy(async () => ({
+      default: (await import("./frame/v2/preview-boundary")).PreviewBoundary,
+    }))
+  : null;
+
+function PreviewOrNormalRoot({ normal: Normal }: { normal: () => ReactNode }): ReactNode {
+  const isPreview = useRouterState({
+    select: (s) => s.location.pathname.replace(/\/+$/, "") === "/__ui-v2-preview",
   });
+  return isPreview ? <Outlet /> : <Normal />;
+}
+
+function buildRouteTree(options?: AppRouterOptions) {
+  const normalFrame = () => (
+    <OutboxProvider engine={options?.outboxEngine}>
+      <UnsavedChangesProvider>
+        <WindowsProvider>
+          <ProjectsProvider>
+            <CommonFrame />
+          </ProjectsProvider>
+        </WindowsProvider>
+      </UnsavedChangesProvider>
+    </OutboxProvider>
+  );
+  const rootRoute = createRootRoute({
+    component: previewBuild ? () => <PreviewOrNormalRoot normal={normalFrame} /> : normalFrame,
+  });
+  const optionalPreview =
+    previewBuild && LazyPreview
+      ? [
+          createRoute({
+            getParentRoute: () => rootRoute,
+            path: "/__ui-v2-preview",
+            // Keep the boundary mounted while the first authoritative decision is pending.
+            // It renders no fixture hooks or frame until both guards succeed.
+            component: () => {
+              const h = options?.uiV2Preview,
+                View = LazyPreview;
+              return h && View ? (
+                <Suspense fallback={<p>プレビュー読込中</p>}>
+                  <View host={h} />
+                </Suspense>
+              ) : null;
+            },
+          }),
+        ]
+      : [];
 
   const indexRoute = createRoute({
     getParentRoute: () => rootRoute,
@@ -180,6 +221,7 @@ function buildRouteTree(options?: AppRouterOptions) {
     settingsMemberArchiveRoute,
     outboxRoute,
     loginRoute,
+    ...optionalPreview,
   ]);
 }
 
