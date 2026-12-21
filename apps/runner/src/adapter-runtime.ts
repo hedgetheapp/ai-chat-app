@@ -76,6 +76,64 @@ export type MeasurementBreakdown = {
   unit: MeasurementUnit;
 };
 
+// Optional, bounded observability for one adapter. Only the serializer constructs
+// the public summary. In particular the type has no free-form text field.
+export type ChatGptErrorAtoms =
+  | { kind: "http_error"; status: number; host?: "api.openai.com" | "auth.openai.com" }
+  | { kind: "urlopen_error" | "os_error"; errno?: number }
+  | { kind: "tls_error" | "timeout_error" | "auth_error" | "usage_limit" | "usage_unavailable" };
+
+const CHATGPT_SUMMARY_LIMIT = 120;
+const EXECUTOR_DIAGNOSTIC_LIMIT = 500;
+const ERRNO_LABELS = new Map<number, string>([
+  [-3, "dns_temporary"],
+  [-2, "dns_not_found"],
+  [32, "broken_pipe"],
+  [101, "network_unreachable"],
+  [104, "connection_reset"],
+  [110, "timed_out"],
+  [111, "connection_refused"],
+  [113, "host_unreachable"],
+]);
+
+function formatChatGptAtoms(a: ChatGptErrorAtoms): string | undefined {
+  let text: string;
+  switch (a.kind) {
+    case "http_error":
+      if (!Number.isInteger(a.status) || a.status < 100 || a.status > 599) return;
+      text = `type=http_error http_status=${a.status}`;
+      if (a.host === "api.openai.com") text += " host=api.openai.com";
+      if (a.host === "auth.openai.com") text += " host=auth.openai.com";
+      break;
+    case "os_error":
+    case "urlopen_error": {
+      text = a.kind === "os_error" ? "type=os_error" : "type=urlopen_error";
+      // Unknown or arbitrary numbers are omitted; never copy the OS description.
+      const label = typeof a.errno === "number" ? ERRNO_LABELS.get(a.errno) : undefined;
+      if (label !== undefined) text += ` errno=${a.errno} category=${label}`;
+      break;
+    }
+    case "tls_error":
+      text = "type=tls_error";
+      break;
+    case "timeout_error":
+      text = "type=timeout_error";
+      break;
+    case "auth_error":
+      text = "type=auth_error";
+      break;
+    case "usage_limit":
+      text = "type=usage_limit";
+      break;
+    case "usage_unavailable":
+      text = "type=usage_unavailable";
+      break;
+    default:
+      return;
+  }
+  return text.length <= CHATGPT_SUMMARY_LIMIT ? text : undefined;
+}
+
 export type FailureDiagnostic = {
   stage: FailureStage;
   reason: string;
@@ -84,6 +142,7 @@ export type FailureDiagnostic = {
   exit_code?: number | null;
   signal?: string | null;
   provider_status?: string | null;
+  chatgpt_error?: ChatGptErrorAtoms;
   measurement?: {
     category: MeasurementCategory;
     measured: number;
@@ -128,6 +187,10 @@ export function utf8ByteLength(text: string): number {
   return Buffer.byteLength(text, "utf8");
 }
 
+export function isNonZeroProcessExit(code: number | null | undefined): boolean {
+  return typeof code === "number" && Number.isInteger(code) && code !== 0;
+}
+
 /**
  * 秘密値・本文・未加工 stdout/stderr を含まない構造化診断文字列を生成する。
  */
@@ -146,7 +209,29 @@ export function formatFailureDiagnostic(diagnostic: FailureDiagnostic): string {
   if (diagnostic.measurement !== undefined) {
     payload.measurement = diagnostic.measurement;
   }
-  return JSON.stringify(payload);
+  const base = JSON.stringify(payload);
+  if (base.length > EXECUTOR_DIAGNOSTIC_LIMIT) {
+    // Drop the whole unbounded group, not a substring of the serialized JSON.
+    // Project even the three typed discriminants onto fixed public vocabulary.
+    const { stage, side_effect, child } = diagnostic;
+    return JSON.stringify({
+      stage: ["prepare", "launch", "send", "collect"].includes(stage) ? stage : "unknown",
+      reason: "diagnostic_oversize",
+      side_effect:
+        side_effect === "confirmed_not_started" || side_effect === "confirmed_occurred"
+          ? side_effect
+          : "unknown",
+      child: child === "not_started" || child === "exited" ? child : "unconfirmed",
+    });
+  }
+  if (diagnostic.chatgpt_error !== undefined && isNonZeroProcessExit(diagnostic.exit_code)) {
+    const summary = formatChatGptAtoms(diagnostic.chatgpt_error);
+    if (summary !== undefined) {
+      const withSummary = JSON.stringify({ ...payload, error_summary: summary });
+      if (withSummary.length <= EXECUTOR_DIAGNOSTIC_LIMIT) return withSummary;
+    }
+  }
+  return base;
 }
 
 /**

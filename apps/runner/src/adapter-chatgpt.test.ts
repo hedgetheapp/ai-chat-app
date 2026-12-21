@@ -10,6 +10,7 @@ import {
   ChatGptPlanAdapter,
   estimateChatGptTokens,
 } from "./adapter-chatgpt";
+import { type ChatGptErrorAtoms, formatFailureDiagnostic } from "./adapter-runtime";
 import { loadConfig, PROXY_ENV_KEYS, resolveAdapterConfig } from "./config";
 import { createDefaultAdapters } from "./runner";
 import type { ClaimResponse } from "./worker-api";
@@ -656,6 +657,269 @@ describe("ChatGptPlanAdapter", () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 15_000);
+
+  function rawHttpErrorOfSize(totalWithNewline: number): string {
+    const prefix = "HTTP 503 from https://api.openai.com/path: ";
+    const overhead = JSON.stringify({ error: prefix }).length + 1; // console.error appends LF.
+    const raw = JSON.stringify({ error: prefix + "x".repeat(totalWithNewline - overhead) });
+    if (raw.length + 1 !== totalWithNewline) throw new Error("invalid stderr-size fixture");
+    return raw;
+  }
+
+  it.each([
+    {
+      label: "complete-4095-with-lf",
+      raw: rawHttpErrorOfSize(4095),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: "type=http_error http_status=503 host=api.openai.com",
+    },
+    {
+      label: "complete-4096-with-lf",
+      raw: rawHttpErrorOfSize(4096),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: undefined,
+    },
+    {
+      label: "urlopen-errno",
+      raw: JSON.stringify({
+        error: "request failed: <urlopen error [Errno 111] Connection refused SECRET_OS>",
+      }),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: "type=urlopen_error errno=111 category=connection_refused",
+    },
+    {
+      label: "http503",
+      raw: JSON.stringify({
+        error:
+          "HTTP 503 from https://u:p@api.openai.com:8443/private/path?code=DUMMY_CODE#fragment: sk-test-secret Bearer DUMMY_BEARER refresh_token=DUMMY_REFRESH access_token=DUMMY_ACCESS test@example.invalid [Errno 111]",
+      }),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: "type=http_error http_status=503 host=api.openai.com",
+    },
+    {
+      label: "http401",
+      raw: JSON.stringify({
+        error: "HTTP 401 from https://auth.openai.com/session?code=DUMMY_CODE: SECRET_BODY",
+      }),
+      code: "PROVIDER_AUTH_REQUIRED",
+      reason: "auth_required",
+      provider: "AUTH_REQUIRED",
+      summary: "type=http_error http_status=401 host=auth.openai.com",
+    },
+    {
+      label: "unknown-free-text",
+      raw: JSON.stringify({
+        error:
+          "SECRET_BODY sk-test-secret test@example.invalid: HTTP 503 from https://api.openai.com/x: note [Errno 111]",
+      }),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: undefined,
+    },
+    {
+      label: "untrusted-host",
+      raw: JSON.stringify({
+        error:
+          "HTTP 503 from https://api.openai.com.SECRET_HOST.invalid/x: https://api.openai.com/x [Errno 111]",
+      }),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: "type=http_error http_status=503",
+    },
+    {
+      label: "token-label-no-fabricated-host",
+      raw: JSON.stringify({
+        error:
+          'HTTP 400 from token endpoint: {"error":"invalid_grant","url":"https://api.openai.com/secret"}',
+      }),
+      code: "PROVIDER_AUTH_REQUIRED",
+      reason: "auth_required",
+      provider: "AUTH_REQUIRED",
+      summary: "type=http_error http_status=400",
+    },
+    {
+      label: "unrecognized-errno",
+      raw: JSON.stringify({
+        error: "request failed: <urlopen error [Errno 789] note [Errno 111] SECRET_OS>",
+      }),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: "type=urlopen_error",
+    },
+    {
+      label: "truncated-envelope",
+      raw: JSON.stringify({
+        error: `HTTP 503 from https://api.openai.com/path: ${"x".repeat(5000)}`,
+      }),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: undefined,
+    },
+    {
+      label: "tls-fixed-token",
+      raw: JSON.stringify({
+        error: "request failed: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] SECRET_OS>",
+      }),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: "type=tls_error",
+    },
+    {
+      label: "dns-negative-errno",
+      raw: JSON.stringify({ error: "request failed: <urlopen error [Errno -3] SECRET_OS>" }),
+      code: "CLI_RESPONSE_INVALID",
+      reason: "non_zero_exit",
+      provider: undefined,
+      summary: "type=urlopen_error errno=-3 category=dns_temporary",
+    },
+  ])("adds only safe bounded diagnostic atoms: $label", async (tc) => {
+    const root = await mkdtemp(join(tmpdir(), "cg-diag-"));
+    try {
+      const providerHome = join(root, "home");
+      await mkdir(providerHome);
+      const binPath = await createStubChatGpt(
+        root,
+        join(root, "cap.json"),
+        `console.error(${JSON.stringify(tc.raw)}); process.exitCode = 1;`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir: join(root, "trials"),
+        timeoutMs: 10_000,
+      });
+      const outcome = await adapter.start({
+        jobId: `job-${tc.label}`,
+        providerId: "chatgpt_plan",
+        claim: makeClaim(),
+      }).completion;
+      expect(outcome.kind).toBe("failed");
+      if (outcome.kind !== "failed") throw new Error("expected failed outcome");
+      expect(outcome.errorCode).toBe(tc.code);
+      expect(outcome.sessionDirty).toBe(true);
+      expect(outcome.outcomeUnknown).toBe(false);
+      const msg = outcome.errorMessage ?? "";
+      expect(msg.length).toBeLessThanOrEqual(500);
+      // Complete object equality: no extra fields or fragments from stderr, including outside error_summary.
+      expect(JSON.parse(msg)).toEqual({
+        stage: "collect",
+        reason: tc.reason,
+        side_effect: "unknown",
+        child: "exited",
+        exit_code: 1,
+        signal: null,
+        ...(tc.provider ? { provider_status: tc.provider } : {}),
+        ...(tc.summary ? { error_summary: tc.summary } : {}),
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps classification but not diagnostic atoms on signal-only termination", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cg-signal-diag-"));
+    try {
+      const providerHome = join(root, "home");
+      await mkdir(providerHome);
+      const raw = JSON.stringify({ error: "HTTP 401 from https://api.openai.com/path: dummy" });
+      const binPath = await createStubChatGpt(
+        root,
+        join(root, "cap.json"),
+        // Synchronous write to the fixture's own stderr before terminating itself.
+        `fs.writeSync(2, ${JSON.stringify(`${raw}\n`)}); process.kill(process.pid, "SIGTERM");`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir: join(root, "trials"),
+        timeoutMs: 10_000,
+      });
+      const outcome = await adapter.start({
+        jobId: "job-signal-diag",
+        providerId: "chatgpt_plan",
+        claim: makeClaim(),
+      }).completion;
+      if (outcome.kind !== "failed") throw new Error("expected signaled failure");
+      expect(outcome.errorCode).toBe("PROVIDER_AUTH_REQUIRED");
+      expect(outcome.sessionDirty).toBe(true);
+      expect(outcome.outcomeUnknown).toBe(true);
+      expect(outcome.partialContentMd).toBeNull();
+      expect(JSON.parse(outcome.errorMessage ?? "")).toEqual({
+        stage: "collect",
+        reason: "auth_required",
+        side_effect: "unknown",
+        child: "exited",
+        exit_code: null,
+        signal: "SIGTERM",
+        provider_status: "AUTH_REQUIRED",
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fits maximal diagnostic atom combinations before the executor's 500-character cut", () => {
+    const groups: ChatGptErrorAtoms[] = [
+      ...[100, 400, 503, 599].flatMap((status) =>
+        (["api.openai.com", "auth.openai.com"] as const).map((host) => ({
+          kind: "http_error" as const,
+          status,
+          host,
+        })),
+      ),
+      ...[-3, -2, 32, 101, 104, 110, 111, 113].flatMap((errno) =>
+        (["urlopen_error", "os_error"] as const).map((kind) => ({ kind, errno })),
+      ),
+      { kind: "tls_error" },
+      { kind: "timeout_error" },
+      { kind: "auth_error" },
+      { kind: "usage_limit" },
+      { kind: "usage_unavailable" },
+    ];
+    for (const group of groups) {
+      // Deliberate upper envelope, not a real exit/signal combination.
+      const msg = formatFailureDiagnostic({
+        stage: "collect",
+        reason: "provider_bad_request",
+        side_effect: "unknown",
+        child: "exited",
+        exit_code: -2147483648,
+        signal: "S".repeat(64),
+        provider_status: "AUTH_REQUIRED",
+        chatgpt_error: group,
+      });
+      const summary = JSON.parse(msg.slice(0, 500)).error_summary;
+      expect(typeof summary).toBe("string");
+      expect(summary.length).toBeLessThanOrEqual(120);
+      expect(msg.length).toBeLessThanOrEqual(500);
+    }
+    const base = {
+      stage: "collect",
+      reason: "x".repeat(355),
+      side_effect: "unknown",
+      child: "exited",
+    } as const;
+    const room = formatFailureDiagnostic(base);
+    // Force just enough space for the baseline, but not for another property.
+    const nearLimit = { ...base, reason: base.reason + "x".repeat(499 - room.length) };
+    const bounded = formatFailureDiagnostic({ ...nearLimit, chatgpt_error: { kind: "tls_error" } });
+    expect(bounded).toBe(formatFailureDiagnostic(nearLimit));
+    expect(bounded.length).toBe(499);
+    expect(JSON.parse(bounded)).not.toHaveProperty("error_summary");
+  });
 
   it("escalates internal timeout from SIGTERM to SIGKILL when child ignores SIGTERM", async () => {
     const root = await mkdtemp(join(tmpdir(), "chatgpt-sigkill-test-"));
