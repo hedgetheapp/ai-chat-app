@@ -48,8 +48,9 @@ const USER_CREATABLE_KINDS = new Set<DocumentKind>([
   "project_primary",
 ]);
 const USER_CREATABLE_STATUSES = new Set<DocumentStatus>(["draft", "canonical"]);
-// Phase 1 API 契約：後継連鎖の探索深さ上限は 64 世代までとする（循環・過大探索の防御）。
-const MAX_SUCCESSOR_DEPTH = 64;
+// Phase 1 API 契約：後継連鎖の探索深さ上限は 16 世代までとする（循環・過大探索の防御）。
+// T-30 Q-05-B: 最悪時のクエリ数を無料枠内に保つため、Phase 1 契約を 64 → 16 に変更。
+const MAX_SUCCESSOR_DEPTH = 16;
 
 const SELECT_DOCUMENT_WITH_AUTHOR = `
   SELECT d.*, m.name AS author_member_name
@@ -286,7 +287,7 @@ async function findDirectApprovedSuccessor(
  * 対象文書を承認で置き換えた後継を解決する。
  * - successor_document_id: 承認によってこの文書を置き換えた直接の後継 ID（現在状態によらず返す）。
  * - latest_canonical_document_id: 後継連鎖を辿った末端が現在 canonical の場合のみその ID、そうでなければ null。
- * 探索深さは Phase 1 契約として MAX_SUCCESSOR_DEPTH (64) を上限とする。
+ * 探索深さは Phase 1 契約として MAX_SUCCESSOR_DEPTH (16) を上限とする。
  */
 async function resolveSuccessors(
   db: D1Database,
