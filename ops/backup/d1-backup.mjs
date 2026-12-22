@@ -681,13 +681,24 @@ async function migrationDdl() {
   return expectedSqlSchema;
 }
 
+async function readSchemaVersion(ctx, env) {
+  const rows = await ctx.query(env, "PRAGMA schema_version;");
+  const message = "対象DBのスキーマ版数を確認できません。削除なし";
+  requireThat(Array.isArray(rows) && rows.length === 1, message);
+  exactKeys(rows[0], ["schema_version"], message);
+  requireThat(Number.isSafeInteger(rows[0].schema_version), message);
+  return rows[0].schema_version;
+}
+
 export async function inspectSchema(ctx, env) {
+  const initialVersion = await readSchemaVersion(ctx, env);
   const mig = await migrations(ctx, env);
   const remote = projectDdl(await ctx.query(env, SCHEMA_SQL), true);
   requireThat(
     same(remote, await migrationDdl()),
     "対象DBの固定APP DDLが不一致（生成列・CHECK・既定値・索引を含む）。削除なし",
   );
+  let uniqueMismatch = null;
   for (const t of TABLE_NAMES) {
     const d = TABLES[t];
     const cols = await ctx.query(env, "PRAGMA table_xinfo(" + q(t) + ");");
@@ -731,7 +742,8 @@ export async function inspectSchema(ctx, env) {
       ...d.partialUnique.map(([name, cols]) => JSON.stringify(["c", name, cols])),
       ...(d.pk.length ? [JSON.stringify(["pk", d.pk])] : []),
     ];
-    requireThat(same(sorted(keys), sorted(expectedKeys)), "対象DBの一意制約が相違: " + t);
+    // Keep the first mismatch, but report intervening DDL changes first.
+    if (!same(sorted(keys), sorted(expectedKeys))) uniqueMismatch ??= t;
     const fks = await ctx.query(env, "PRAGMA foreign_key_list(" + q(t) + ");");
     const shape = fks.map((r) => {
       requireThat(r.seq === 0 && r.on_update === "NO ACTION", "未確認の参照関係: " + t);
@@ -752,6 +764,11 @@ export async function inspectSchema(ctx, env) {
     same(recheck, await migrationDdl()),
     "対象DBの固定APP DDLが照合中に変化（生成列・CHECK・既定値・索引を含む）。削除なし",
   );
+  requireThat(
+    (await readSchemaVersion(ctx, env)) === initialVersion,
+    "対象DBのスキーマ版数が照合中に変化（DDL変更を検知）。削除なし",
+  );
+  requireThat(uniqueMismatch === null, "対象DBの一意制約が相違: " + uniqueMismatch);
   return mig;
 }
 

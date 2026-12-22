@@ -1043,7 +1043,7 @@ test("Wrangler child preserves JSON stdout and does not expose stderr", async (t
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const command = path.join(dir, "npx");
   // PATH has no fallback. Mimic the pinned Wrangler's log-level behaviour;
-  // use a deliberately malformed *second* response to prove both reads were parsed.
+  // use a malformed DDL response to prove the preceding reads were parsed.
   const stub = [
     "#!" + process.execPath,
     'process.stderr.write("t29-fixture-private-stderr\\n");',
@@ -1053,7 +1053,8 @@ test("Wrangler child preserves JSON stdout and does not expose stderr", async (t
     'if (["none", "error", "warn"].includes(process.env.WRANGLER_LOG)) process.exit(0);',
     "const sql = args[idx + 1];",
     "let rows;",
-    "if (sql.includes('FROM \"d1_migrations\"')) rows = " +
+    'if (sql === "PRAGMA schema_version;") rows = [{ schema_version: 1 }];',
+    "else if (sql.includes('FROM \"d1_migrations\"')) rows = " +
       JSON.stringify(MIGRATIONS.map((name) => ({ name }))) +
       ";",
     'else if (sql.includes("FROM sqlite_schema")) rows = [{ unexpected: true }];',
@@ -1387,6 +1388,42 @@ test("schema: partial unique index swapped mid-inspection (different name) is re
   assert.match(r.err.at(-1), /一意制約が相違|固定APP DDLが/);
   assert.equal(mutations(r).length, 0);
 });
+
+for (const [variant, replacement, predicate] of [
+  ["same name, WHERE 0", "idx_lesson_references_job_unique", "0"],
+  [
+    "different name",
+    "idx_lesson_references_job_unique_evil",
+    "job_id IS NOT NULL AND reference_kind != 'consultation_read'",
+  ],
+]) {
+  test(`schema: partial unique index swapped and restored mid-inspection (${variant}) is rejected`, async (t) => {
+    const r = await rig(t);
+    const original = r.db
+      .prepare("SELECT sql FROM sqlite_schema WHERE name = 'idx_lesson_references_job_unique'")
+      .get().sql;
+    let swapped = false;
+    let restored = false;
+    r.hook((sql) => {
+      if (!swapped && sql.startsWith('PRAGMA index_list("lesson_references")')) {
+        swapped = true;
+        r.db.exec("DROP INDEX idx_lesson_references_job_unique");
+        r.db.exec(
+          `CREATE UNIQUE INDEX ${replacement} ON lesson_references(lesson_id, job_id, attempt_generation, reference_kind) WHERE ${predicate}`,
+        );
+      }
+      if (swapped && !restored && sql.startsWith('PRAGMA foreign_key_list("lesson_references")')) {
+        restored = true;
+        r.db.exec("DROP INDEX " + replacement);
+        r.db.exec(original);
+      }
+    });
+    await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
+    assert.ok(restored);
+    assert.match(r.err.at(-1), /スキーマ版数が照合中に変化/);
+    assert.equal(mutations(r).length, 0);
+  });
+}
 
 test("restore: superseded lesson rows restore in dependency order", async (t) => {
   const r = await rig(t);
