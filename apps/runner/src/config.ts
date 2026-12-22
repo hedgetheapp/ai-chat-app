@@ -33,6 +33,7 @@ export type RunnerConfig = {
   reportRetryBaseMs: number;
   reportRetryMaxMs: number;
   geminiAcpEnabled?: boolean;
+  codexAppServerEnabled?: boolean;
   providerHomesRoot?: string;
   agyBin?: string;
   codexBin?: string;
@@ -134,9 +135,18 @@ function isGeminiAcpEnabled(env: NodeJS.ProcessEnv, root: string): boolean {
   }
 }
 
+function isCodexAppServerEnabled(env: NodeJS.ProcessEnv, root: string): boolean {
+  if (env.RUNNER_CODEX_APPSERVER === "1" || env.RUNNER_CODEX_APPSERVER === "true") return true;
+  try {
+    return existsSync(join(resolve(root), "codex_exec", "appserver-enabled.flag"));
+  } catch {
+    return false;
+  }
+}
+
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
-): RunnerConfig & { geminiAcpEnabled: boolean } {
+): RunnerConfig & { geminiAcpEnabled: boolean; codexAppServerEnabled: boolean } {
   const missing = requiredKeys.filter((key) => !env[key]?.trim());
   if (missing.length > 0) {
     throw new Error(`Missing required environment variables: ${missing.join(", ")}`);
@@ -178,6 +188,7 @@ export function loadConfig(
     reportRetryMaxMs: positiveInteger(env.RUNNER_REPORT_RETRY_MAX_MS, 60_000),
     providerHomesRoot,
     geminiAcpEnabled: isGeminiAcpEnabled(env, providerHomesRoot),
+    codexAppServerEnabled: isCodexAppServerEnabled(env, providerHomesRoot),
     agyBin: env.AGY_BIN?.trim() || defaultAgyBin(),
     codexBin: env.CODEX_BIN?.trim() || defaultCodexBin(),
     chatgptPlanBin: env.CHATGPT_PLAN_BIN?.trim() || defaultChatgptPlanBin(),
