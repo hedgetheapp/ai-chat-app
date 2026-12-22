@@ -59,6 +59,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   ai_providers: {
@@ -119,6 +120,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   ai_provider_models: {
@@ -155,6 +157,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [["provider_id", "ai_providers", "id", "NO ACTION"]],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   ai_members: {
@@ -218,6 +221,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [["provider_id", "ai_providers", "id", "NO ACTION"]],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   projects: {
@@ -237,6 +241,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   project_members: {
@@ -285,6 +290,7 @@ export const TABLES = freeze({
       ["member_id", "ai_members", "id", "NO ACTION"],
     ],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   conversations: {
@@ -336,6 +342,7 @@ export const TABLES = freeze({
       ["parent_conversation_id", "conversations", "id", "NO ACTION"],
     ],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   messages: {
@@ -388,6 +395,7 @@ export const TABLES = freeze({
       ["sender_member_id", "ai_members", "id", "NO ACTION"],
     ],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   operations: {
@@ -420,6 +428,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [["app_user_id", "app_users", "id", "NO ACTION"]],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   ai_execution_sessions: {
@@ -515,6 +524,7 @@ export const TABLES = freeze({
       ["conversation_id", "conversations", "id", "NO ACTION"],
     ],
     redact: ["provider_session_id"],
+    orderedSelfRefs: false,
     auditExclude: ["continuity_state"],
   },
   ai_jobs: {
@@ -650,6 +660,7 @@ export const TABLES = freeze({
       ["result_message_id", "messages", "id", "NO ACTION"],
     ],
     redact: ["lease_token"],
+    orderedSelfRefs: false,
     auditExclude: ["status"],
   },
   tasks: {
@@ -716,6 +727,7 @@ export const TABLES = freeze({
       ["linked_job_id", "ai_jobs", "id", "NO ACTION"],
     ],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   documents: {
@@ -775,6 +787,7 @@ export const TABLES = freeze({
       ["base_document_id", "documents", "id", "NO ACTION"],
     ],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   task_document_links: {
@@ -795,6 +808,7 @@ export const TABLES = freeze({
       ["document_id", "documents", "id", "CASCADE"],
     ],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   exp_events: {
@@ -832,6 +846,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   audit_logs: {
@@ -863,6 +878,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   task_list_versions: {
@@ -878,6 +894,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   task_organization_applied_items: {
@@ -895,6 +912,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   runner_heartbeats: {
@@ -922,6 +940,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   memories_and_rules: {
@@ -1001,6 +1020,7 @@ export const TABLES = freeze({
       ["replaced_by_id", "memories_and_rules", "id", "NO ACTION"],
     ],
     redact: [],
+    orderedSelfRefs: true,
     auditExclude: [],
   },
   lesson_sources: {
@@ -1028,6 +1048,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [["lesson_id", "memories_and_rules", "id", "NO ACTION"]],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   lesson_claim_selections: {
@@ -1067,6 +1088,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [["lesson_id", "memories_and_rules", "id", "NO ACTION"]],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   lesson_references: {
@@ -1117,6 +1139,7 @@ export const TABLES = freeze({
     ],
     foreign: [["lesson_id", "memories_and_rules", "id", "NO ACTION"]],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   lesson_outcomes: {
@@ -1161,6 +1184,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [["lesson_id", "memories_and_rules", "id", "NO ACTION"]],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
   lesson_check_pending: {
@@ -1202,6 +1226,7 @@ export const TABLES = freeze({
     partialUnique: [],
     foreign: [["lesson_id", "memories_and_rules", "id", "NO ACTION"]],
     redact: [],
+    orderedSelfRefs: false,
     auditExclude: [],
   },
 });

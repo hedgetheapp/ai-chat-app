@@ -17,6 +17,7 @@ import {
 } from "./backup-allowlist.mjs";
 import {
   olderThan,
+  planRestore,
   RESTORE_SCOPE_SHA256,
   resolveDatabase,
   runCli,
@@ -1282,6 +1283,11 @@ test("scope: canon is app 0001–0007 with the six lesson tables appended", () =
     ["lesson_id", "conversation_id", "read_event_id"],
   ]);
   for (const t of TABLE_NAMES.slice(0, 19)) assert.deepEqual(TABLES[t].partialUnique, []);
+  // Only memories_and_rules inserts in self-reference dependency order: its
+  // status/replaced_by_id CHECK forbids the null-then-relink deferral.
+  assert.equal(TABLES.memories_and_rules.orderedSelfRefs, true);
+  for (const t of TABLE_NAMES.filter((n) => n !== "memories_and_rules"))
+    assert.equal(TABLES[t].orderedSelfRefs, false, t);
 });
 
 test("extract and verify: 0007 lesson rows round trip without nullification", async (t) => {
@@ -1342,4 +1348,69 @@ test("schema: dropping a declared partial unique index is rejected", async (t) =
   r.db.exec("DROP INDEX idx_lesson_references_job_unique");
   await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
   assert.match(r.err.at(-1), /固定APP DDLが不一致/);
+});
+
+test("restore: superseded lesson rows restore in dependency order", async (t) => {
+  const r = await rig(t);
+  put(r.db, "memories_and_rules", { id: "lesB", status: "draft", title: "base", revision: 1 });
+  put(r.db, "memories_and_rules", {
+    id: "lesA",
+    status: "superseded",
+    title: "old",
+    revision: 1,
+    replaced_by_id: "lesB",
+  });
+  put(r.db, "memories_and_rules", {
+    id: "lesD",
+    status: "superseded",
+    title: "older",
+    revision: 1,
+    replaced_by_id: "lesA",
+  });
+  put(r.db, "memories_and_rules", {
+    id: "lesC",
+    status: "draft",
+    title: "rev",
+    revision: 1,
+    revised_from_id: "lesB",
+  });
+  const x = await extract(r, "lessons");
+  r.db.exec("DELETE FROM memories_and_rules");
+  const s = await r.cli([
+    "restore",
+    "--backup",
+    x.backup,
+    "--env",
+    "staging",
+    "--pre-backup-label",
+    "preserve",
+  ]);
+  assert.equal(s.remote_audit_ok, true);
+  const rows = r.db
+    .prepare(
+      "SELECT id, status, replaced_by_id, revised_from_id FROM memories_and_rules ORDER BY id",
+    )
+    .all();
+  assert.deepEqual(
+    rows.map((row) => [row.id, row.status, row.replaced_by_id, row.revised_from_id]),
+    [
+      ["lesA", "superseded", "lesB", null],
+      ["lesB", "draft", null, null],
+      ["lesC", "draft", null, "lesB"],
+      ["lesD", "superseded", "lesA", null],
+    ],
+  );
+});
+
+test("plan: a self-reference cycle in a dependency-ordered table is refused", () => {
+  const rows = Object.fromEntries(TABLE_NAMES.map((t) => [t, []]));
+  const lesson = (id, replaced) => {
+    const values = TABLES.memories_and_rules.columns.map(() => null);
+    values[TABLES.memories_and_rules.columns.indexOf("id")] = id;
+    values[TABLES.memories_and_rules.columns.indexOf("status")] = "superseded";
+    values[TABLES.memories_and_rules.columns.indexOf("replaced_by_id")] = replaced;
+    return values;
+  };
+  rows.memories_and_rules = [lesson("cycA", "cycB"), lesson("cycB", "cycA")];
+  assert.throws(() => planRestore(rows), /循環/);
 });

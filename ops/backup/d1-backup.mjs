@@ -1265,18 +1265,56 @@ async function extract(ctx, env, dir, label) {
   }
 }
 
+// Tables whose self references are bound by CHECK constraints (memories_and_rules:
+// status='superseded' requires replaced_by_id NOT NULL) cannot use the null-then-relink
+// deferral. Their rows are inserted in dependency order with values intact instead.
+function dependencyOrder(t, d, tableRows, self) {
+  requireThat(d.pk.length === 1, "依存順の対象は単一列PKのみ: " + t);
+  requireThat(
+    self.every(([, , to]) => to === d.pk[0]),
+    "自己参照の参照先がPKではありません: " + t,
+  );
+  const pkAt = d.columns.indexOf(d.pk[0]);
+  const at = new Map(tableRows.map((row, i) => [JSON.stringify(row[pkAt]), i]));
+  const deps = tableRows.map((row) => {
+    const out = new Set();
+    for (const [column] of self) {
+      const v = row[d.columns.indexOf(column)];
+      if (v === null) continue;
+      const j = at.get(JSON.stringify(v));
+      requireThat(j !== undefined, "自己参照の対象行がバックアップ内にありません: " + t);
+      out.add(j);
+    }
+    return out;
+  });
+  const done = new Array(tableRows.length).fill(false);
+  const order = [];
+  while (order.length < tableRows.length) {
+    let progressed = false;
+    for (let i = 0; i < tableRows.length; i++) {
+      if (done[i] || ![...deps[i]].every((j) => done[j])) continue;
+      done[i] = true;
+      order.push(tableRows[i]);
+      progressed = true;
+    }
+    requireThat(progressed, "自己参照に循環があり復元順序を決められません: " + t);
+  }
+  return order;
+}
+
 export function planRestore(rows) {
   const fill = [];
   const relink = [];
   for (const t of TABLE_NAMES) {
     const d = TABLES[t];
     const self = d.foreign.filter(([, n]) => n === t);
+    const ordered = d.orderedSelfRefs ? dependencyOrder(t, d, rows[t], self) : rows[t];
     let line = insertPrefix(t);
     let count = 0;
-    for (const original of rows[t]) {
+    for (const original of ordered) {
       const copy = [...original];
       const sets = [];
-      for (const [column] of self) {
+      for (const [column] of d.orderedSelfRefs ? [] : self) {
         const i = d.columns.indexOf(column);
         if (original[i] !== null) {
           requireThat(!d.notNull.includes(column), "自己参照を保留できません: " + t);
