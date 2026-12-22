@@ -60,8 +60,7 @@ type ActiveJob = {
   revoked: AbortController;
   reason?: StopReason;
   handle?: ExecutionHandle;
-  registeredPid?: number;
-  registration?: Promise<void>;
+  childTracking?: () => Promise<void>;
   exited: boolean;
   outcome?: ExecutionOutcome;
   leaseTimer?: NodeJS.Timeout;
@@ -69,6 +68,41 @@ type ActiveJob = {
   heartbeatInFlight: boolean;
   done?: Promise<void>;
 };
+
+/** One job owns at most one --print process; the ACP host belongs to the adapter. */
+export function trackExecutionChild(
+  handle: ExecutionHandle,
+  children: ChildrenRegistry,
+  id: string,
+  startedAt: string,
+): () => Promise<void> {
+  let registeredPid: number | undefined;
+  let registration: Promise<void> | undefined;
+  let released = false;
+  const record = (pid: number, pgid?: number) => {
+    if (released || registeredPid !== undefined) return;
+    registeredPid = pid;
+    // Capture ticks synchronously at notification, not after the registry I/O.
+    registration = children
+      .register({
+        pid,
+        pgid: pgid ?? 0,
+        proc_start_ticks: readProcStartTicks(pid),
+        job_id: id,
+        started_at: startedAt,
+      })
+      .catch((error: unknown) => {
+        console.error("Runner child registration failed", id, error);
+      });
+  };
+  if (handle.pid !== undefined) record(handle.pid, handle.pgid);
+  else handle.onChildStarted?.(record);
+  return async () => {
+    released = true;
+    await registration;
+    if (registeredPid !== undefined) await children.unregister(registeredPid);
+  };
+}
 
 const pendingFilename = "runner.pending-reports.json";
 const pendingIntervalMs = 5_000;
@@ -573,25 +607,10 @@ export class JobExecutor {
     job.heartbeatTimer = setInterval(() => void this.heartbeat(job), config.jobHeartbeatIntervalMs);
     job.heartbeatTimer.unref();
 
-    if (handle.pid !== undefined) {
-      job.registeredPid = handle.pid;
-      // 登録の完了を待たずに実行経路を進める。登録が遅延しても heartbeat の 409 や
-      // lease 失効への停止が遅れないようにし、消し込み側（release）で直列化する。
-      job.registration = children
-        .register({
-          pid: handle.pid,
-          pgid: handle.pgid ?? 0,
-          proc_start_ticks: readProcStartTicks(handle.pid),
-          job_id: id,
-          started_at: started.startedAt,
-        })
-        .catch((error: unknown) => {
-          console.error("Runner child registration failed", id, error);
-        });
-    }
+    job.childTracking = trackExecutionChild(handle, children, id, started.startedAt);
 
     const outcome = await abortable(handle.completion, job.interrupted.signal);
-    job.exited = true;
+    job.exited = handle.isStopConfirmed?.() ?? true;
     job.outcome = outcome;
     this.clearExecutionTimers(job);
     if (job.reason) return;
@@ -663,7 +682,8 @@ export class JobExecutor {
           job.handle?.partialContent() ??
           (job.outcome?.kind === "completed" ? job.outcome.contentMd : null),
         outcome_unknown:
-          !confirmed || (job.outcome?.kind === "failed" && job.outcome.outcomeUnknown === true),
+          job.handle?.cancellationOutcomeUnknown?.() ??
+          (!confirmed || (job.outcome?.kind === "failed" && job.outcome.outcomeUnknown === true)),
       };
       await this.retryReport(
         () => this.deps.api.cancelled(job.claim.job.id, body),
@@ -758,10 +778,7 @@ export class JobExecutor {
     const { id, provider_key: providerKey } = job.claim.job;
     try {
       // 登録が未完了なら完了を待ってから消す（登録と消し込みの直列化）。
-      await job.registration?.catch(() => undefined);
-      if (job.registeredPid !== undefined) {
-        await this.deps.children.unregister(job.registeredPid);
-      }
+      await job.childTracking?.();
     } catch (error) {
       console.error("Runner child registry cleanup failed", id, error);
     } finally {
