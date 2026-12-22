@@ -1134,8 +1134,14 @@ export const TABLES = freeze({
     pk: ["id"],
     unique: [],
     partialUnique: [
-      ["lesson_id", "job_id", "attempt_generation", "reference_kind"],
-      ["lesson_id", "conversation_id", "read_event_id"],
+      [
+        "idx_lesson_references_job_unique",
+        ["lesson_id", "job_id", "attempt_generation", "reference_kind"],
+      ],
+      [
+        "idx_lesson_references_consultation_unique",
+        ["lesson_id", "conversation_id", "read_event_id"],
+      ],
     ],
     foreign: [["lesson_id", "memories_and_rules", "id", "NO ACTION"]],
     redact: [],

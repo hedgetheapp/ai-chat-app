@@ -1279,8 +1279,14 @@ test("scope: canon is app 0001–0007 with the six lesson tables appended", () =
   // The 0007 tables carry no nullified identifier columns.
   for (const t of TABLE_NAMES.slice(19)) assert.deepEqual(TABLES[t].redact, []);
   assert.deepEqual(TABLES.lesson_references.partialUnique, [
-    ["lesson_id", "job_id", "attempt_generation", "reference_kind"],
-    ["lesson_id", "conversation_id", "read_event_id"],
+    [
+      "idx_lesson_references_job_unique",
+      ["lesson_id", "job_id", "attempt_generation", "reference_kind"],
+    ],
+    [
+      "idx_lesson_references_consultation_unique",
+      ["lesson_id", "conversation_id", "read_event_id"],
+    ],
   ]);
   for (const t of TABLE_NAMES.slice(0, 19)) assert.deepEqual(TABLES[t].partialUnique, []);
   // Only memories_and_rules.replaced_by_id inserts intact, in dependency order:
@@ -1348,6 +1354,38 @@ test("schema: dropping a declared partial unique index is rejected", async (t) =
   r.db.exec("DROP INDEX idx_lesson_references_job_unique");
   await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
   assert.match(r.err.at(-1), /固定APP DDLが不一致/);
+});
+
+test("schema: partial unique index swapped mid-inspection (same name, different WHERE) is rejected", async (t) => {
+  const r = await rig(t);
+  let swapped = false;
+  r.hook((sql) => {
+    if (swapped || !sql.startsWith('PRAGMA index_list("lesson_references")')) return;
+    swapped = true;
+    r.db.exec("DROP INDEX idx_lesson_references_job_unique");
+    r.db.exec(
+      "CREATE UNIQUE INDEX idx_lesson_references_job_unique ON lesson_references(lesson_id, job_id, attempt_generation, reference_kind) WHERE job_id IS NOT NULL",
+    );
+  });
+  await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
+  assert.match(r.err.at(-1), /固定APP DDLが照合中に変化/);
+  assert.equal(mutations(r).length, 0);
+});
+
+test("schema: partial unique index swapped mid-inspection (different name) is rejected", async (t) => {
+  const r = await rig(t);
+  let swapped = false;
+  r.hook((sql) => {
+    if (swapped || !sql.startsWith('PRAGMA index_list("lesson_references")')) return;
+    swapped = true;
+    r.db.exec("DROP INDEX idx_lesson_references_job_unique");
+    r.db.exec(
+      "CREATE UNIQUE INDEX idx_lesson_references_job_unique_evil ON lesson_references(lesson_id, job_id, attempt_generation, reference_kind) WHERE job_id IS NOT NULL AND reference_kind != 'consultation_read'",
+    );
+  });
+  await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
+  assert.match(r.err.at(-1), /一意制約が相違|固定APP DDLが/);
+  assert.equal(mutations(r).length, 0);
 });
 
 test("restore: superseded lesson rows restore in dependency order", async (t) => {

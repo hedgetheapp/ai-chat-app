@@ -716,13 +716,19 @@ export async function inspectSchema(ctx, env) {
         "未確認の一意制約: " + t,
       );
       const ic = await ctx.query(env, "PRAGMA index_info(" + q(r.name) + ");");
+      const cols = ic.sort((a, b) => a.seqno - b.seqno).map((x) => x.name);
+      // Declared partial unique indexes are pinned by their canonical name as
+      // well as their columns: a same-column index under another name is not
+      // the canon index, whatever its WHERE clause says.
       keys.push(
-        JSON.stringify([r.origin, ic.sort((a, b) => a.seqno - b.seqno).map((x) => x.name)]),
+        declaredPartialUnique
+          ? JSON.stringify(["c", r.name, cols])
+          : JSON.stringify([r.origin, cols]),
       );
     }
     const expectedKeys = [
       ...d.unique.map((cols) => JSON.stringify(["u", cols])),
-      ...d.partialUnique.map((cols) => JSON.stringify(["c", cols])),
+      ...d.partialUnique.map(([name, cols]) => JSON.stringify(["c", name, cols])),
       ...(d.pk.length ? [JSON.stringify(["pk", d.pk])] : []),
     ];
     requireThat(same(sorted(keys), sorted(expectedKeys)), "対象DBの一意制約が相違: " + t);
@@ -736,6 +742,16 @@ export async function inspectSchema(ctx, env) {
       "対象DBの参照関係が相違: " + t,
     );
   }
+  // The PRAGMA probes above are separate queries: a DDL change landing between
+  // the opening sqlite_schema comparison and the last probe (e.g. a partial
+  // unique index recreated with a different WHERE clause) would otherwise be
+  // invisible to both. Re-run the full DDL comparison so any change during
+  // inspection fails closed.
+  const recheck = projectDdl(await ctx.query(env, SCHEMA_SQL), true);
+  requireThat(
+    same(recheck, await migrationDdl()),
+    "対象DBの固定APP DDLが照合中に変化（生成列・CHECK・既定値・索引を含む）。削除なし",
+  );
   return mig;
 }
 
