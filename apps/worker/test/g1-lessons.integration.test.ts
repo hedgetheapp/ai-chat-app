@@ -3,11 +3,11 @@ import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import * as lessonsModule from "../src/lessons";
 import {
-  type DisplayedLessonSource,
   addLessonSource,
   approveLesson,
   clearLessonNeedsCheck,
   createLessonDraft,
+  type DisplayedLessonSource,
   deactivateLesson,
   findLessonsBySourceForAdmin,
   getLessonForAdmin,
@@ -264,9 +264,11 @@ async function seedJob(
 
 // 表示時スナップショット（承認処理内部から現在値を補充しない）。
 async function displaySources(db: D1Database, lessonId: string): Promise<DisplayedLessonSource[]> {
-  return (await listLessonSources(db, lessonId)).map(row => row.source_kind === "document"
-    ? { source_kind: "document", source_id: row.source_id, source_revision: row.source_revision! }
-    : { source_kind: row.source_kind, source_id: row.source_id });
+  return (await listLessonSources(db, lessonId)).map((row) =>
+    row.source_kind === "document"
+      ? { source_kind: "document", source_id: row.source_id, source_revision: row.source_revision! }
+      : { source_kind: row.source_kind, source_id: row.source_id },
+  );
 }
 
 function makeClock(startMs = Date.parse("2026-12-22T01:00:00.000Z")): () => number {
@@ -462,7 +464,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
         approveLesson(
           db,
           created.id,
-          { expected_sources: await displaySources(db, created.id), approved_by: "kiyoshi", approval_ref: "msg-app-0", expected_revision: 1 },
+          {
+            expected_sources: await displaySources(db, created.id),
+            approved_by: "kiyoshi",
+            approval_ref: "msg-app-0",
+            expected_revision: 1,
+          },
           { now },
         ),
       ).rejects.toMatchObject({
@@ -612,7 +619,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       approveLesson(
         db,
         noProposer.id,
-        { expected_sources: await displaySources(db, noProposer.id), approved_by: "kiyoshi", approval_ref: "ref-1", expected_revision: 1 },
+        {
+          expected_sources: await displaySources(db, noProposer.id),
+          approved_by: "kiyoshi",
+          approval_ref: "ref-1",
+          expected_revision: 1,
+        },
         { now },
       ),
     ).rejects.toMatchObject({ code: "validation_error", reason: "proposer_required" });
@@ -638,7 +650,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       approveLesson(
         db,
         validDraft.id,
-        { expected_sources: await displaySources(db, validDraft.id), approved_by: "kiyoshi", approval_ref: "  ", expected_revision: 1 },
+        {
+          expected_sources: await displaySources(db, validDraft.id),
+          approved_by: "kiyoshi",
+          approval_ref: "  ",
+          expected_revision: 1,
+        },
         { now },
       ),
     ).rejects.toMatchObject({ code: "validation_error", reason: "approval_ref_required" });
@@ -646,14 +663,23 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       approveLesson(
         db,
         validDraft.id,
-        { expected_sources: await displaySources(db, validDraft.id), approved_by: "kiyoshi", approval_ref: "ref-1", expected_revision: undefined as never },
+        {
+          expected_sources: await displaySources(db, validDraft.id),
+          approved_by: "kiyoshi",
+          approval_ref: "ref-1",
+          expected_revision: undefined as never,
+        },
         { now },
       ),
     ).rejects.toMatchObject({ code: "validation_error", reason: "expected_revision_required" });
 
     // 3. 実在しない根拠 / 他プロジェクト根拠 / NULL版 / archived / 後継ありはすべて承認拒否＆行不変
     await seedJob(db, { jobId: "job-no-project", projectId: null, memberId: "mem-1" });
-    await seedConversationAndMessage(db, { conversationId: "conv-for-job-no-project", messageId: "msg-no-project", projectId: null });
+    await seedConversationAndMessage(db, {
+      conversationId: "conv-for-job-no-project",
+      messageId: "msg-no-project",
+      projectId: null,
+    });
     await db.prepare("UPDATE messages SET project_id = NULL WHERE id = 'msg-1'").run();
     const badSourceCases: Array<{
       name: string;
@@ -664,8 +690,16 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       };
       expectedReason: string;
     }> = [
-      { name: "job without attribution", source: { source_kind: "job", source_id: "job-no-project" }, expectedReason: "source_project_mismatch" },
-      { name: "message without attribution", source: { source_kind: "message", source_id: "msg-no-project" }, expectedReason: "source_project_mismatch" },
+      {
+        name: "job without attribution",
+        source: { source_kind: "job", source_id: "job-no-project" },
+        expectedReason: "source_project_mismatch",
+      },
+      {
+        name: "message without attribution",
+        source: { source_kind: "message", source_id: "msg-no-project" },
+        expectedReason: "source_project_mismatch",
+      },
       {
         name: "missing document",
         source: { source_kind: "document", source_id: "doc-missing", source_revision: 1 },
@@ -735,7 +769,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
         approveLesson(
           db,
           d.id,
-          { expected_sources: await displaySources(db, d.id), approved_by: "kiyoshi", approval_ref: "ref-bad", expected_revision: 1 },
+          {
+            expected_sources: await displaySources(db, d.id),
+            approved_by: "kiyoshi",
+            approval_ref: "ref-bad",
+            expected_revision: 1,
+          },
           { now },
         ),
       ).rejects.toMatchObject({ reason: tc.expectedReason });
@@ -769,7 +808,8 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
         db,
         twoDocDraft.id,
         {
-          expected_sources: [{ source_kind: "document", source_id: "doc-1", source_revision: 1 }], approved_by: "kiyoshi",
+          expected_sources: [{ source_kind: "document", source_id: "doc-1", source_revision: 1 }],
+          approved_by: "kiyoshi",
           approval_ref: "ref-partial",
           expected_revision: 1,
         },
@@ -781,27 +821,53 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       approveLesson(
         db,
         twoDocDraft.id,
-        { expected_sources: await displaySources(db, twoDocDraft.id), approved_by: "kiyoshi", approval_ref: "ref-omit", expected_revision: 1 },
+        {
+          expected_sources: await displaySources(db, twoDocDraft.id),
+          approved_by: "kiyoshi",
+          approval_ref: "ref-omit",
+          expected_revision: 1,
+        },
         { now },
       ),
     ).rejects.toMatchObject({ code: "conflict", reason: "source_revision_drifted" });
 
     // R2: document/job/message を同一表示に固定。受理後ではなく表示と承認の間に根拠が増える例。
     const displayed = await displaySources(db, validDraft.id);
-    await addLessonSource(db, validDraft.id, { source_kind: "document", source_id: "doc-second", source_revision: 2 }, { now });
+    await addLessonSource(
+      db,
+      validDraft.id,
+      { source_kind: "document", source_id: "doc-second", source_revision: 2 },
+      { now },
+    );
     const full = await displaySources(db, validDraft.id);
-    const before = await getLessonForAdmin(db, { lesson_id: validDraft.id, access: "admin_internal" });
+    const before = await getLessonForAdmin(db, {
+      lesson_id: validDraft.id,
+      access: "admin_internal",
+    });
     for (const invalid of [
       displayed,
-      full.filter(x => x.source_kind !== "job"),
-      full.filter(x => x.source_kind !== "message"),
+      full.filter((x) => x.source_kind !== "job"),
+      full.filter((x) => x.source_kind !== "message"),
       [...full, { source_kind: "job" as const, source_id: "not-displayed" }],
       [...full, full[0]!],
       undefined as never,
     ]) {
-      await expect(approveLesson(db, validDraft.id,
-        { approved_by: "kiyoshi", approval_ref: "old-screen", expected_revision: 1, expected_sources: invalid }, { now })).rejects.toBeInstanceOf(lessonsModule.LessonDataError);
-      expect(await getLessonForAdmin(db, { lesson_id: validDraft.id, access: "admin_internal" })).toEqual(before);
+      await expect(
+        approveLesson(
+          db,
+          validDraft.id,
+          {
+            approved_by: "kiyoshi",
+            approval_ref: "old-screen",
+            expected_revision: 1,
+            expected_sources: invalid,
+          },
+          { now },
+        ),
+      ).rejects.toBeInstanceOf(lessonsModule.LessonDataError);
+      expect(
+        await getLessonForAdmin(db, { lesson_id: validDraft.id, access: "admin_internal" }),
+      ).toEqual(before);
       expect(await displaySources(db, validDraft.id)).toEqual(full);
     }
 
@@ -810,7 +876,8 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       db,
       validDraft.id,
       {
-        expected_sources: full, approved_by: "kiyoshi",
+        expected_sources: full,
+        approved_by: "kiyoshi",
         approval_ref: "ref-ok",
         expected_revision: 1,
       },
@@ -889,7 +956,8 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
         raceDb,
         raceDraft.id,
         {
-          expected_sources: [{ source_kind: "document", source_id: "doc-1", source_revision: 1 }], approved_by: "kiyoshi",
+          expected_sources: [{ source_kind: "document", source_id: "doc-1", source_revision: 1 }],
+          approved_by: "kiyoshi",
           approval_ref: "ref-race",
           expected_revision: 1,
         },
@@ -929,7 +997,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       approveLesson(
         db,
         d1.id,
-        { expected_sources: await displaySources(db, d1.id), approved_by: "   ", approval_ref: "msg-approve-1", expected_revision: 1 },
+        {
+          expected_sources: await displaySources(db, d1.id),
+          approved_by: "   ",
+          approval_ref: "msg-approve-1",
+          expected_revision: 1,
+        },
         { now },
       ),
     ).rejects.toMatchObject({
@@ -945,7 +1018,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     const { lesson: a1 } = await approveLesson(
       db,
       d1.id,
-      { expected_sources: await displaySources(db, d1.id), approved_by: "kiyoshi", approval_ref: "msg-approve-1", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, d1.id),
+        approved_by: "kiyoshi",
+        approval_ref: "msg-approve-1",
+        expected_revision: 1,
+      },
       { now },
     );
     expect(a1.status).toBe("approved");
@@ -968,7 +1046,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       approveLesson(
         db,
         inactive1.id,
-        { expected_sources: await displaySources(db, inactive1.id), approved_by: "kiyoshi", approval_ref: "msg-re", expected_revision: 1 },
+        {
+          expected_sources: await displaySources(db, inactive1.id),
+          approved_by: "kiyoshi",
+          approval_ref: "msg-re",
+          expected_revision: 1,
+        },
         { now },
       ),
     ).rejects.toMatchObject({
@@ -992,7 +1075,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     const { lesson: readopted } = await approveLesson(
       db,
       readoptDraft.id,
-      { expected_sources: await displaySources(db, readoptDraft.id), approved_by: "kiyoshi", approval_ref: "msg-readopt", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, readoptDraft.id),
+        approved_by: "kiyoshi",
+        approval_ref: "msg-readopt",
+        expected_revision: 1,
+      },
       { now },
     );
     expect(readopted.status).toBe("approved");
@@ -1019,7 +1107,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       approveLesson(
         db,
         r2.id,
-        { expected_sources: await displaySources(db, r2.id), approved_by: "kiyoshi", approval_ref: "msg-r2", expected_revision: 1 },
+        {
+          expected_sources: await displaySources(db, r2.id),
+          approved_by: "kiyoshi",
+          approval_ref: "msg-r2",
+          expected_revision: 1,
+        },
         { now },
       ),
     ).rejects.toMatchObject({
@@ -1071,7 +1164,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       approveLesson(
         db,
         oldDraft1.id,
-        { expected_sources: await displaySources(db, oldDraft1.id), approved_by: "kiyoshi", approval_ref: "ref-stale", expected_revision: 1 },
+        {
+          expected_sources: await displaySources(db, oldDraft1.id),
+          approved_by: "kiyoshi",
+          approval_ref: "ref-stale",
+          expected_revision: 1,
+        },
         { now },
       ),
     ).rejects.toMatchObject({
@@ -1082,7 +1180,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     const { lesson: approved2, superseded: noneSuperseded } = await approveLesson(
       db,
       draft2.id,
-      { expected_sources: await displaySources(db, draft2.id), approved_by: "kiyoshi", approval_ref: "ref-2", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, draft2.id),
+        approved_by: "kiyoshi",
+        approval_ref: "ref-2",
+        expected_revision: 1,
+      },
       { now },
     );
     expect(approved2.status).toBe("approved");
@@ -1105,7 +1208,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     const { lesson: unrelatedApproved } = await approveLesson(
       db,
       unrelatedDraft.id,
-      { expected_sources: await displaySources(db, unrelatedDraft.id), approved_by: "kiyoshi", approval_ref: "ref-unrel", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, unrelatedDraft.id),
+        approved_by: "kiyoshi",
+        approval_ref: "ref-unrel",
+        expected_revision: 1,
+      },
       { now },
     );
 
@@ -1133,7 +1241,8 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
         db,
         draft4.id,
         {
-          expected_sources: await displaySources(db, draft4.id), approved_by: "kiyoshi",
+          expected_sources: await displaySources(db, draft4.id),
+          approved_by: "kiyoshi",
           approval_ref: "ref-wrong-super",
           expected_revision: 1,
           supersede_lesson_id: unrelatedApproved.id,
@@ -1187,7 +1296,8 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
         preApprovedBatchDb,
         draft4.id,
         {
-          expected_sources: await displaySources(db, draft4.id), approved_by: "kiyoshi",
+          expected_sources: await displaySources(db, draft4.id),
+          approved_by: "kiyoshi",
           approval_ref: "ref-race-already-approved",
           expected_revision: 1,
           supersede_lesson_id: approved2.id,
@@ -1245,7 +1355,8 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
         partialGuardDb,
         draft4.id,
         {
-          expected_sources: await displaySources(db, draft4.id), approved_by: "kiyoshi",
+          expected_sources: await displaySources(db, draft4.id),
+          approved_by: "kiyoshi",
           approval_ref: "ref-rollback",
           expected_revision: 1,
           supersede_lesson_id: approved2.id,
@@ -1274,7 +1385,8 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       db,
       draft4.id,
       {
-        expected_sources: await displaySources(db, draft4.id), approved_by: "kiyoshi",
+        expected_sources: await displaySources(db, draft4.id),
+        approved_by: "kiyoshi",
         approval_ref: "ref-4",
         expected_revision: 1,
         supersede_lesson_id: approved2.id,
@@ -1384,7 +1496,8 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       db,
       draft.id,
       {
-        expected_sources: [{ source_kind: "document", source_id: "doc-1", source_revision: 1 }], approved_by: "kiyoshi",
+        expected_sources: [{ source_kind: "document", source_id: "doc-1", source_revision: 1 }],
+        approved_by: "kiyoshi",
         approval_ref: "ref-doc-1",
         expected_revision: 1,
       },
@@ -1438,7 +1551,9 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     expect(pending.resolved_at).toBeNull();
 
     // 義務4回帰3：needs_check の印が未付与の段階では resolveLessonCheckPending を拒否
-    await expect(resolveLessonCheckPending(db, pending.id, { now, resolution: "still_valid" })).rejects.toMatchObject({
+    await expect(
+      resolveLessonCheckPending(db, pending.id, { now, resolution: "still_valid" }),
+    ).rejects.toMatchObject({
       code: "needs_check_not_clearable",
       reason: "needs_check_flag_required",
     });
@@ -1449,19 +1564,35 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     expect(flagged.is_active).toBe(1);
 
     // 義務4回帰4：印があっても再確認記録（last_checked_revision）が無ければ resolve を拒否
-    await expect(resolveLessonCheckPending(db, pending.id, { now, resolution: "still_valid" })).rejects.toMatchObject({
+    await expect(
+      resolveLessonCheckPending(db, pending.id, { now, resolution: "still_valid" }),
+    ).rejects.toMatchObject({
       code: "needs_check_not_clearable",
       reason: "recheck_required",
     });
 
     // R2-3: 同じ現行版でも検知前の再確認は今回の事象を処理した証拠ではない。
-    await recordLessonSourceRecheck(db, { lesson_id: approved.id, source_kind: "document",
-      source_id: "doc-1", checked_revision: 2,
-      checked_at: new Date(Date.parse(pending.detected_at) - 1).toISOString() }, { now });
-    await expect(resolveLessonCheckPending(db, pending.id, { now, resolution: "still_valid" }))
-      .rejects.toMatchObject({ reason: "recheck_predates_detection" });
-    expect((await listLessonCheckPending(db, { lesson_id: approved.id }))[0]?.resolved_at).toBeNull();
-    expect((await getLessonForAdmin(db, { lesson_id: approved.id, access: "admin_internal" }))?.needs_check).toBe(1);
+    await recordLessonSourceRecheck(
+      db,
+      {
+        lesson_id: approved.id,
+        source_kind: "document",
+        source_id: "doc-1",
+        checked_revision: 2,
+        checked_at: new Date(Date.parse(pending.detected_at) - 1).toISOString(),
+      },
+      { now },
+    );
+    await expect(
+      resolveLessonCheckPending(db, pending.id, { now, resolution: "still_valid" }),
+    ).rejects.toMatchObject({ reason: "recheck_predates_detection" });
+    expect(
+      (await listLessonCheckPending(db, { lesson_id: approved.id }))[0]?.resolved_at,
+    ).toBeNull();
+    expect(
+      (await getLessonForAdmin(db, { lesson_id: approved.id, access: "admin_internal" }))
+        ?.needs_check,
+    ).toBe(1);
 
     // 古い版（rev 1）で再確認しても現行（rev 2）と不一致のため resolve 拒否
     await recordLessonSourceRecheck(
@@ -1474,7 +1605,9 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       },
       { now },
     );
-    await expect(resolveLessonCheckPending(db, pending.id, { now, resolution: "still_valid" })).rejects.toMatchObject({
+    await expect(
+      resolveLessonCheckPending(db, pending.id, { now, resolution: "still_valid" }),
+    ).rejects.toMatchObject({
       code: "needs_check_not_clearable",
       reason: "source_revision_mismatch",
     });
@@ -1500,16 +1633,22 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     expect(rechecked.last_checked_revision).toBe(2);
     expect((await listLessonSources(db, approved.id))[0]?.source_revision).toBe(1);
 
-    await expect(resolveLessonCheckPending(db, pending.id, { now, resolution: "unclear" }))
-      .rejects.toMatchObject({ reason: "disposition_unclear" });
+    await expect(
+      resolveLessonCheckPending(db, pending.id, { now, resolution: "unclear" }),
+    ).rejects.toMatchObject({ reason: "disposition_unclear" });
     const open = (await listLessonCheckPending(db, { lesson_id: approved.id }))[0]!;
     expect(open.resolution).toBe("unclear");
     expect(open.resolved_at).toBeNull();
     expect(open.disposition_checked_at).toBe(rechecked.last_checked_at);
-    await expect(resolveLessonCheckPending(db, pending.id, { now, resolution: "superseded" }))
-      .rejects.toMatchObject({ reason: "invalid_superseded_disposition" });
+    await expect(
+      resolveLessonCheckPending(db, pending.id, { now, resolution: "superseded" }),
+    ).rejects.toMatchObject({ reason: "invalid_superseded_disposition" });
     // Now resolve succeeds and records traceable disposition
-    const resolved = await resolveLessonCheckPending(db, pending.id, { now, resolution: "still_valid", resolution_note: "doc-1 版2を再確認" });
+    const resolved = await resolveLessonCheckPending(db, pending.id, {
+      now,
+      resolution: "still_valid",
+      resolution_note: "doc-1 版2を再確認",
+    });
     expect(resolved.resolution).toBe("still_valid");
     expect(resolved.disposition_checked_at).toBe(rechecked.last_checked_at);
     expect(resolved.resolved_at).not.toBeNull();
@@ -1595,12 +1734,25 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       .bind(approved.id)
       .run();
 
-    const replacementPending = await registerLessonCheckPending(db, { lesson_id: approved.id,
-      source_kind: "document", source_id: "doc-1", drift_kind: "superseded", successor_source_id: "doc-2" }, { now });
-    await recordLessonSourceRecheck(db, { lesson_id: approved.id, source_kind: "document",
-      source_id: "doc-1", checked_revision: 2 }, { now });
-    await expect(resolveLessonCheckPending(db, replacementPending.id, { now, resolution: "superseded" }))
-      .rejects.toMatchObject({ reason: "successor_not_found" });
+    const replacementPending = await registerLessonCheckPending(
+      db,
+      {
+        lesson_id: approved.id,
+        source_kind: "document",
+        source_id: "doc-1",
+        drift_kind: "superseded",
+        successor_source_id: "doc-2",
+      },
+      { now },
+    );
+    await recordLessonSourceRecheck(
+      db,
+      { lesson_id: approved.id, source_kind: "document", source_id: "doc-1", checked_revision: 2 },
+      { now },
+    );
+    await expect(
+      resolveLessonCheckPending(db, replacementPending.id, { now, resolution: "superseded" }),
+    ).rejects.toMatchObject({ reason: "successor_not_found" });
     // If a canonical successor document appears, clearing needs_check is rejected
     await seedDocument(db, {
       id: "doc-2",
@@ -1609,7 +1761,10 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       docStatus: "canonical",
       baseDocumentId: "doc-1",
     });
-    const disposed = await resolveLessonCheckPending(db, replacementPending.id, { now, resolution: "superseded" });
+    const disposed = await resolveLessonCheckPending(db, replacementPending.id, {
+      now,
+      resolution: "superseded",
+    });
     expect(disposed.resolution).toBe("superseded");
     expect(disposed.resolved_checked_revision).toBe(2);
     expect(disposed.resolution_note).toBeNull();
@@ -1691,7 +1846,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     const { lesson } = await approveLesson(
       db,
       draft.id,
-      { expected_sources: await displaySources(db, draft.id), approved_by: "kiyoshi", approval_ref: "ref-usage", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, draft.id),
+        approved_by: "kiyoshi",
+        approval_ref: "ref-usage",
+        expected_revision: 1,
+      },
       { now },
     );
 
@@ -1798,13 +1958,48 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       else if (key === "last_used_at") expect(value).toBeNull();
       else expect(value).toBe(0);
     }
-    for (const [job, gen, reason] of [["job-1", 3, "future_generation"], ["missing", 1, "job_not_found"]] as const) {
-      const key = { lesson_id: lesson.id, lesson_revision: 1, job_id: job, attempt_generation: gen };
+    for (const [job, gen, reason] of [
+      ["job-1", 3, "future_generation"],
+      ["missing", 1, "job_not_found"],
+    ] as const) {
+      const key = {
+        lesson_id: lesson.id,
+        lesson_revision: 1,
+        job_id: job,
+        attempt_generation: gen,
+      };
       const refused = { recorded: false, reason, row: null };
-      expect(await recordClaimSelection(db, { ...key, decision: "selected", selection_reason: "test" }, { now })).toEqual(refused);
-      expect(await recordLessonReference(db, { ...key, reference_kind: "index_opened", reader_type: "user", reader_id: "kiyoshi" }, { now })).toEqual(refused);
-      expect(await recordLessonReference(db, { ...key, reference_kind: "consultation_read", conversation_id: "conv-main", read_event_id: "invalid-" + job, reader_type: "user", reader_id: "kiyoshi" }, { now })).toEqual(refused);
-      expect(await recordLessonOutcome(db, { ...key, usage_status: "used" }, { now })).toEqual(refused);
+      expect(
+        await recordClaimSelection(
+          db,
+          { ...key, decision: "selected", selection_reason: "test" },
+          { now },
+        ),
+      ).toEqual(refused);
+      expect(
+        await recordLessonReference(
+          db,
+          { ...key, reference_kind: "index_opened", reader_type: "user", reader_id: "kiyoshi" },
+          { now },
+        ),
+      ).toEqual(refused);
+      expect(
+        await recordLessonReference(
+          db,
+          {
+            ...key,
+            reference_kind: "consultation_read",
+            conversation_id: "conv-main",
+            read_event_id: "invalid-" + job,
+            reader_type: "user",
+            reader_id: "kiyoshi",
+          },
+          { now },
+        ),
+      ).toEqual(refused);
+      expect(await recordLessonOutcome(db, { ...key, usage_status: "used" }, { now })).toEqual(
+        refused,
+      );
       expect(await listLessonOutcomes(db, { lesson_id: lesson.id, job_id: job })).toHaveLength(0);
     }
 
@@ -2167,20 +2362,62 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     });
 
     // ジョブ付きでも実閲覧イベントは別。別読者・時刻が残り、同一イベントだけ初回維持。
-    const read = { lesson_id: lesson.id, lesson_revision: 1, job_id: "job-1", attempt_generation: 2,
-      reference_kind: "consultation_read" as const, conversation_id: "r2-consult",
-      reader_type: "user" as const, reader_id: "u1", read_event_id: "e1", referenced_at: "2026-12-22T03:00:00Z" };
+    const read = {
+      lesson_id: lesson.id,
+      lesson_revision: 1,
+      job_id: "job-1",
+      attempt_generation: 2,
+      reference_kind: "consultation_read" as const,
+      conversation_id: "r2-consult",
+      reader_type: "user" as const,
+      reader_id: "u1",
+      read_event_id: "e1",
+      referenced_at: "2026-12-22T03:00:00Z",
+    };
     expect((await recordLessonReference(db, read, { now })).recorded).toBe(true);
-    expect((await recordLessonReference(db, { ...read, read_event_id: "e2", reader_id: "u2", referenced_at: "2026-12-22T03:00:30Z" }, { now })).recorded).toBe(true);
-    expect((await recordLessonReference(db, { ...read, referenced_at: "2026-12-22T03:01:00Z" }, { now })).reason).toBe("duplicate");
-    const log = await listLessonReferences(db, { lesson_id: lesson.id, conversation_id: "r2-consult" });
-    expect(log.map(r => [r.read_event_id,r.reader_id,r.referenced_at])).toEqual([
-      ["e1","u1","2026-12-22T03:00:00Z"], ["e2","u2","2026-12-22T03:00:30Z"],
+    expect(
+      (
+        await recordLessonReference(
+          db,
+          { ...read, read_event_id: "e2", reader_id: "u2", referenced_at: "2026-12-22T03:00:30Z" },
+          { now },
+        )
+      ).recorded,
+    ).toBe(true);
+    expect(
+      (await recordLessonReference(db, { ...read, referenced_at: "2026-12-22T03:01:00Z" }, { now }))
+        .reason,
+    ).toBe("duplicate");
+    const log = await listLessonReferences(db, {
+      lesson_id: lesson.id,
+      conversation_id: "r2-consult",
+    });
+    expect(log.map((r) => [r.read_event_id, r.reader_id, r.referenced_at])).toEqual([
+      ["e1", "u1", "2026-12-22T03:00:00Z"],
+      ["e2", "u2", "2026-12-22T03:00:30Z"],
     ]);
     // 正本世代を進めても過去に拒否した未来世代のレコードは出現しない。
     await db.prepare("UPDATE ai_jobs SET attempt_generation = 3 WHERE id = 'job-1'").run();
-    expect((await listLessonOutcomes(db, { lesson_id: lesson.id, job_id: "job-1" })).map(r => r.attempt_generation)).toEqual([2]);
-    expect((await recordLessonOutcome(db, { lesson_id: lesson.id, lesson_revision: 1, job_id: "job-1", attempt_generation: 3, usage_status: "used" }, { now })).recorded).toBe(true);
+    expect(
+      (await listLessonOutcomes(db, { lesson_id: lesson.id, job_id: "job-1" })).map(
+        (r) => r.attempt_generation,
+      ),
+    ).toEqual([2]);
+    expect(
+      (
+        await recordLessonOutcome(
+          db,
+          {
+            lesson_id: lesson.id,
+            lesson_revision: 1,
+            job_id: "job-1",
+            attempt_generation: 3,
+            usage_status: "used",
+          },
+          { now },
+        )
+      ).recorded,
+    ).toBe(true);
 
     // 義務7回帰：誤適用のみの教訓でも last_used_at が NULL にならず used_count=1, correctly_used_count=0 になる
     const misappliedOnlyDraft = await createLessonDraft(
@@ -2198,7 +2435,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     const { lesson: misappliedOnly } = await approveLesson(
       db,
       misappliedOnlyDraft.id,
-      { expected_sources: await displaySources(db, misappliedOnlyDraft.id), approved_by: "kiyoshi", approval_ref: "ref-mis", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, misappliedOnlyDraft.id),
+        approved_by: "kiyoshi",
+        approval_ref: "ref-mis",
+        expected_revision: 1,
+      },
       { now },
     );
     await recordLessonOutcome(
@@ -2269,7 +2511,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       const { lesson } = await approveLesson(
         db,
         draft.id,
-        { expected_sources: await displaySources(db, draft.id), approved_by: "kiyoshi", approval_ref: `ref-auto-${i}`, expected_revision: 1 },
+        {
+          expected_sources: await displaySources(db, draft.id),
+          approved_by: "kiyoshi",
+          approval_ref: `ref-auto-${i}`,
+          expected_revision: 1,
+        },
         { now },
       );
       autoIds.push(lesson.id);
@@ -2296,7 +2543,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     const { lesson: indexOnly } = await approveLesson(
       db,
       indexOnlyDraft.id,
-      { expected_sources: await displaySources(db, indexOnlyDraft.id), approved_by: "kiyoshi", approval_ref: "ref-idx", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, indexOnlyDraft.id),
+        approved_by: "kiyoshi",
+        approval_ref: "ref-idx",
+        expected_revision: 1,
+      },
       { now },
     );
 
@@ -2338,14 +2590,24 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       approveLesson(
         db,
         "general-mem-null-source",
-        { expected_sources: await displaySources(db, "general-mem-null-source"), approved_by: "kiyoshi", approval_ref: "ref-bad-null", expected_revision: 1 },
+        {
+          expected_sources: await displaySources(db, "general-mem-null-source"),
+          approved_by: "kiyoshi",
+          approval_ref: "ref-bad-null",
+          expected_revision: 1,
+        },
         { now },
       ),
     ).rejects.toMatchObject({ code: "not_found", reason: "lesson_not_found" });
 
-    await expect(getLessonUsageSummary(db, "missing-summary-parent")).rejects.toMatchObject({ code: "not_found", reason: "lesson_not_found" });
+    await expect(getLessonUsageSummary(db, "missing-summary-parent")).rejects.toMatchObject({
+      code: "not_found",
+      reason: "lesson_not_found",
+    });
     for (const nonLesson of ["glossary-row", "general-mem-null-source"]) {
-      await expect(getLessonUsageSummary(db, nonLesson)).rejects.toMatchObject({ reason: "not_a_lesson_record" });
+      await expect(getLessonUsageSummary(db, nonLesson)).rejects.toMatchObject({
+        reason: "not_a_lesson_record",
+      });
     }
 
     // Non-approved statuses in proj-a MUST NOT appear
@@ -2399,7 +2661,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     const { lesson: toDeactivate } = await approveLesson(
       db,
       inactiveDraft.id,
-      { expected_sources: await displaySources(db, inactiveDraft.id), approved_by: "kiyoshi", approval_ref: "ref-inact", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, inactiveDraft.id),
+        approved_by: "kiyoshi",
+        approval_ref: "ref-inact",
+        expected_revision: 1,
+      },
       { now },
     );
     await deactivateLesson(db, toDeactivate.id, { now });
@@ -2425,7 +2692,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     const { lesson: otherProjApproved } = await approveLesson(
       db,
       otherProjDraft.id,
-      { expected_sources: await displaySources(db, otherProjDraft.id), approved_by: "kiyoshi", approval_ref: "ref-b", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, otherProjDraft.id),
+        approved_by: "kiyoshi",
+        approval_ref: "ref-b",
+        expected_revision: 1,
+      },
       { now },
     );
 
@@ -2600,7 +2872,12 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
     await approveLesson(
       db,
       archivedDraft.id,
-      { expected_sources: await displaySources(db, archivedDraft.id), approved_by: "kiyoshi", approval_ref: "ref-arch", expected_revision: 1 },
+      {
+        expected_sources: await displaySources(db, archivedDraft.id),
+        approved_by: "kiyoshi",
+        approval_ref: "ref-arch",
+        expected_revision: 1,
+      },
       { now },
     );
     expect(

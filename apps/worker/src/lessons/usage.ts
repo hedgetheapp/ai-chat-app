@@ -129,7 +129,10 @@ async function getJobCanonicalGeneration(db: D1Database, jobId: string): Promise
 
 type NotRecorded = Extract<UsageWriteResult<never>, { recorded: false }>;
 async function explainRefused(
-  db: D1Database, jobId: string | null, gen: number | null, duplicate: D1PreparedStatement,
+  db: D1Database,
+  jobId: string | null,
+  gen: number | null,
+  duplicate: D1PreparedStatement,
   eventKey = false,
 ): Promise<NotRecorded> {
   // 重複とみなすのは実際に一意キーの行がある時だけ（競合を成功扱いしない）。
@@ -138,10 +141,19 @@ async function explainRefused(
   if (jobId !== null && gen !== null) {
     const canonical = await getJobCanonicalGeneration(db, jobId);
     if (canonical === null) return { recorded: false, reason: "job_not_found", row: null };
-    if (gen !== canonical) return { recorded: false, reason: gen < canonical ? "stale_generation" : "future_generation", row: null };
+    if (gen !== canonical)
+      return {
+        recorded: false,
+        reason: gen < canonical ? "stale_generation" : "future_generation",
+        row: null,
+      };
   }
   if (exists) return { recorded: false, reason: "duplicate", row: null };
-  throw new LessonDataError("conflict", "usage_write_not_confirmed", "Write not confirmed and matching row absent");
+  throw new LessonDataError(
+    "conflict",
+    "usage_write_not_confirmed",
+    "Write not confirmed and matching row absent",
+  );
 }
 
 /**
@@ -220,9 +232,16 @@ export async function recordClaimSelection(
     return { recorded: true, reason: "recorded", row: inserted };
   }
 
-  return explainRefused(db, jobId, attemptGeneration,
-      db.prepare("SELECT 1 AS hit FROM lesson_claim_selections WHERE lesson_id = ? AND job_id = ? AND attempt_generation = ?")
-        .bind(lessonId, jobId, attemptGeneration));
+  return explainRefused(
+    db,
+    jobId,
+    attemptGeneration,
+    db
+      .prepare(
+        "SELECT 1 AS hit FROM lesson_claim_selections WHERE lesson_id = ? AND job_id = ? AND attempt_generation = ?",
+      )
+      .bind(lessonId, jobId, attemptGeneration),
+  );
 }
 
 export async function listClaimSelections(
@@ -342,7 +361,11 @@ export async function recordLessonReference(
       : nowIso;
   const id = newUsageId(timestampMs);
 
-  if (input.reference_kind !== "consultation_read" && jobId !== null && attemptGeneration !== null) {
+  if (
+    input.reference_kind !== "consultation_read" &&
+    jobId !== null &&
+    attemptGeneration !== null
+  ) {
     const inserted = await db
       .prepare(
         `INSERT OR IGNORE INTO lesson_references (
@@ -394,9 +417,16 @@ export async function recordLessonReference(
       return { recorded: true, reason: "recorded", row: inserted };
     }
 
-    return explainRefused(db, jobId, attemptGeneration,
-      db.prepare("SELECT 1 AS hit FROM lesson_references WHERE lesson_id = ? AND job_id = ? AND attempt_generation = ? AND reference_kind = ?")
-        .bind(lessonId, jobId, attemptGeneration, input.reference_kind));
+    return explainRefused(
+      db,
+      jobId,
+      attemptGeneration,
+      db
+        .prepare(
+          "SELECT 1 AS hit FROM lesson_references WHERE lesson_id = ? AND job_id = ? AND attempt_generation = ? AND reference_kind = ?",
+        )
+        .bind(lessonId, jobId, attemptGeneration, input.reference_kind),
+    );
   }
 
   // consultation_read は閲覧イベントで一意。ジョブ付きなら挿入時にのみ正本の現世代を照合。
@@ -440,9 +470,17 @@ export async function recordLessonReference(
   if (inserted) {
     return { recorded: true, reason: "recorded", row: inserted };
   }
-  return explainRefused(db, jobId, attemptGeneration,
-    db.prepare("SELECT 1 AS hit FROM lesson_references WHERE reference_kind = 'consultation_read' AND lesson_id = ? AND conversation_id = ? AND read_event_id = ?")
-      .bind(lessonId, conversationId, readEventId), true);
+  return explainRefused(
+    db,
+    jobId,
+    attemptGeneration,
+    db
+      .prepare(
+        "SELECT 1 AS hit FROM lesson_references WHERE reference_kind = 'consultation_read' AND lesson_id = ? AND conversation_id = ? AND read_event_id = ?",
+      )
+      .bind(lessonId, conversationId, readEventId),
+    true,
+  );
 }
 
 export async function listLessonReferences(
@@ -585,9 +623,16 @@ export async function recordLessonOutcome(
     return { recorded: true, reason: "recorded", row: inserted };
   }
 
-  return explainRefused(db, jobId, attemptGeneration,
-      db.prepare("SELECT 1 AS hit FROM lesson_outcomes WHERE lesson_id = ? AND job_id = ? AND attempt_generation = ?")
-        .bind(lessonId, jobId, attemptGeneration));
+  return explainRefused(
+    db,
+    jobId,
+    attemptGeneration,
+    db
+      .prepare(
+        "SELECT 1 AS hit FROM lesson_outcomes WHERE lesson_id = ? AND job_id = ? AND attempt_generation = ?",
+      )
+      .bind(lessonId, jobId, attemptGeneration),
+  );
 }
 
 export async function listLessonOutcomes(
@@ -626,11 +671,20 @@ export async function getLessonUsageSummary(
   db: D1Database,
   lessonId: string,
 ): Promise<LessonUsageSummary> {
-  const parent = await db.prepare(
-    `SELECT CASE WHEN ${lessonRowSqlCondition("m")} THEN 1 ELSE 0 END AS is_lesson FROM memories_and_rules m WHERE m.id = ?`,
-  ).bind(lessonId).first<{ is_lesson: number }>();
-  if (!parent) throw new LessonDataError("not_found", "lesson_not_found", "Lesson does not exist", { lesson_id: lessonId });
-  if (parent.is_lesson !== 1) throw new LessonDataError("validation_error", "not_a_lesson_record", "Not a lesson record", { lesson_id: lessonId });
+  const parent = await db
+    .prepare(
+      `SELECT CASE WHEN ${lessonRowSqlCondition("m")} THEN 1 ELSE 0 END AS is_lesson FROM memories_and_rules m WHERE m.id = ?`,
+    )
+    .bind(lessonId)
+    .first<{ is_lesson: number }>();
+  if (!parent)
+    throw new LessonDataError("not_found", "lesson_not_found", "Lesson does not exist", {
+      lesson_id: lessonId,
+    });
+  if (parent.is_lesson !== 1)
+    throw new LessonDataError("validation_error", "not_a_lesson_record", "Not a lesson record", {
+      lesson_id: lessonId,
+    });
   const outcomeStats = await db
     .prepare(
       `SELECT

@@ -280,7 +280,11 @@ export type RecordLessonOutcomeInput = {
 
 export type UsageWriteResult<TRow> =
   | { recorded: true; reason: "recorded"; row: TRow }
-  | { recorded: false; reason: "duplicate" | "stale_generation" | "future_generation" | "job_not_found"; row: null };
+  | {
+      recorded: false;
+      reason: "duplicate" | "stale_generation" | "future_generation" | "job_not_found";
+      row: null;
+    };
 
 export type LessonUsageSummary = {
   lesson_id: string;

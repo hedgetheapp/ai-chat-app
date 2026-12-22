@@ -10,7 +10,6 @@ import {
   type AdminFindLessonsBySourceInput,
   type AdminLessonLookupInput,
   type ApproveLessonInput,
-  type LessonResolution,
   type CreateLessonDraftInput,
   type CreateLessonSourceInput,
   isLessonCategory,
@@ -24,6 +23,7 @@ import {
   LessonDataError,
   type LessonDriftKind,
   type LessonFlag,
+  type LessonResolution,
   type LessonRow,
   type LessonSourceKind,
   type LessonSourceRow,
@@ -764,32 +764,65 @@ async function verifyRegisteredSourcesForApproval(
   }
 
   if (!Array.isArray(expected)) {
-    throw new LessonDataError("validation_error", "expected_sources_required", "Displayed source set is required");
+    throw new LessonDataError(
+      "validation_error",
+      "expected_sources_required",
+      "Displayed source set is required",
+    );
   }
   const key = (kind: string, id: string) => JSON.stringify([kind, id]);
-  const registered = new Map(sources.map(s => [key(s.source_kind, s.source_id), s] as const));
+  const registered = new Map(sources.map((s) => [key(s.source_kind, s.source_id), s] as const));
   const seen = new Set<string>();
   for (const item of expected) {
     if (!item || !isLessonSourceKind(item.source_kind)) {
-      throw new LessonDataError("validation_error", "invalid_source_kind", "Invalid displayed source kind");
+      throw new LessonDataError(
+        "validation_error",
+        "invalid_source_kind",
+        "Invalid displayed source kind",
+      );
     }
     const id = requireNonEmptyString(item.source_id, "expected_sources.source_id");
     const k = key(item.source_kind, id);
-    if (seen.has(k)) throw new LessonDataError("validation_error", "duplicate_expected_source", "Duplicate displayed source");
+    if (seen.has(k))
+      throw new LessonDataError(
+        "validation_error",
+        "duplicate_expected_source",
+        "Duplicate displayed source",
+      );
     seen.add(k);
     const linked = registered.get(k);
-    if (!linked) throw new LessonDataError("conflict", "unexpected_source_target", "Displayed source no longer registered");
+    if (!linked)
+      throw new LessonDataError(
+        "conflict",
+        "unexpected_source_target",
+        "Displayed source no longer registered",
+      );
     if (item.source_kind === "document") {
       if (linked.source_revision === null) {
-        throw new LessonDataError("validation_error", "document_source_revision_required", "Registered document has no revision");
+        throw new LessonDataError(
+          "validation_error",
+          "document_source_revision_required",
+          "Registered document has no revision",
+        );
       }
-      if (requirePositiveInt(item.source_revision, "expected_sources.source_revision") !== linked.source_revision) {
-        throw new LessonDataError("conflict", "source_revision_drifted", "Displayed document revision differs from registered revision");
+      if (
+        requirePositiveInt(item.source_revision, "expected_sources.source_revision") !==
+        linked.source_revision
+      ) {
+        throw new LessonDataError(
+          "conflict",
+          "source_revision_drifted",
+          "Displayed document revision differs from registered revision",
+        );
       }
     }
   }
   if (seen.size !== registered.size) {
-    throw new LessonDataError("conflict", "incomplete_expected_sources", "Displayed source set omits registered material");
+    throw new LessonDataError(
+      "conflict",
+      "incomplete_expected_sources",
+      "Displayed source set omits registered material",
+    );
   }
 
   for (const source of sources) {
@@ -1069,12 +1102,7 @@ export async function approveLesson(
 
   // 全登録根拠を種別ごとに検証する（義務1）
   const registeredSources = await listLessonSources(db, lessonId);
-  await verifyRegisteredSourcesForApproval(
-    db,
-    current,
-    registeredSources,
-    input.expected_sources,
-  );
+  await verifyRegisteredSourcesForApproval(db, current, registeredSources, input.expected_sources);
 
   // 改稿祖先チェーンを辿り、置換対象の approved 祖先を確定する（義務3）
   let derivedApprovedAncestor: LessonRow | null = null;
@@ -1838,7 +1866,11 @@ export async function listLessonCheckPending(
 export async function resolveLessonCheckPending(
   db: D1Database,
   pendingId: string,
-  options: LessonClockOptions & { resolution: LessonResolution; resolved_at?: string; resolution_note?: string },
+  options: LessonClockOptions & {
+    resolution: LessonResolution;
+    resolved_at?: string;
+    resolution_note?: string;
+  },
 ): Promise<LessonCheckPendingRow> {
   const pending = await db
     .prepare("SELECT * FROM lesson_check_pending WHERE id = ?")
@@ -1856,11 +1888,19 @@ export async function resolveLessonCheckPending(
 
   const resolution = options?.resolution;
   if (resolution !== "still_valid" && resolution !== "superseded" && resolution !== "unclear") {
-    throw new LessonDataError("validation_error", "resolution_required", "Explicit disposition is required");
+    throw new LessonDataError(
+      "validation_error",
+      "resolution_required",
+      "Explicit disposition is required",
+    );
   }
   if (pending.resolved_at !== null) {
     if (pending.resolution !== resolution) {
-      throw new LessonDataError("conflict", "resolution_conflict", "Pending row has a different final disposition");
+      throw new LessonDataError(
+        "conflict",
+        "resolution_conflict",
+        "Pending row has a different final disposition",
+      );
     }
     return pending;
   }
@@ -1902,10 +1942,21 @@ export async function resolveLessonCheckPending(
   }
 
   if (!(Date.parse(source.last_checked_at) >= Date.parse(pending.detected_at))) {
-    throw new LessonDataError("needs_check_not_clearable", "recheck_predates_detection", "A fresh source recheck is required for this detection");
+    throw new LessonDataError(
+      "needs_check_not_clearable",
+      "recheck_predates_detection",
+      "A fresh source recheck is required for this detection",
+    );
   }
-  if (resolution === "superseded" && (pending.drift_kind !== "superseded" || pending.source_kind !== "document")) {
-    throw new LessonDataError("needs_check_not_clearable", "invalid_superseded_disposition", "Only document supersession has a canonical successor relation");
+  if (
+    resolution === "superseded" &&
+    (pending.drift_kind !== "superseded" || pending.source_kind !== "document")
+  ) {
+    throw new LessonDataError(
+      "needs_check_not_clearable",
+      "invalid_superseded_disposition",
+      "Only document supersession has a canonical successor relation",
+    );
   }
 
   if (resolution !== "unclear") {
@@ -1938,11 +1989,18 @@ export async function resolveLessonCheckPending(
              AND (? IS NULL OR id = ?)
            ORDER BY id LIMIT 1`,
         )
-        .bind(doc.id, resolution === "superseded" ? pending.successor_source_id : null,
-              resolution === "superseded" ? pending.successor_source_id : null)
+        .bind(
+          doc.id,
+          resolution === "superseded" ? pending.successor_source_id : null,
+          resolution === "superseded" ? pending.successor_source_id : null,
+        )
         .first<{ id: string }>();
       if (resolution === "superseded" && !successor) {
-        throw new LessonDataError("needs_check_not_clearable", "successor_not_found", "Canonical successor of this document is not present");
+        throw new LessonDataError(
+          "needs_check_not_clearable",
+          "successor_not_found",
+          "Canonical successor of this document is not present",
+        );
       }
       if (resolution === "still_valid" && successor) {
         throw new LessonDataError(
@@ -2003,28 +2061,36 @@ export async function resolveLessonCheckPending(
     options?.resolved_at !== undefined
       ? requireNonEmptyString(options.resolved_at, "resolved_at")
       : nowIso;
-  const resolutionNote = options.resolution_note === undefined
-    ? null : requireNonEmptyString(options.resolution_note, "resolution_note");
+  const resolutionNote =
+    options.resolution_note === undefined
+      ? null
+      : requireNonEmptyString(options.resolution_note, "resolution_note");
   // 同じ再確認記録・検知時刻・帰属をUPDATE時に再確認する。
-  const dispositionGuard = resolution === "unclear" ? "1"
-    : pending.source_kind === "document"
-      ? `EXISTS (
+  const dispositionGuard =
+    resolution === "unclear"
+      ? "1"
+      : pending.source_kind === "document"
+        ? `EXISTS (
           SELECT 1 FROM documents d WHERE d.id = lesson_check_pending.source_id
             AND d.revision = ls.last_checked_revision
-            AND ${resolution === "superseded"
-              ? `lesson_check_pending.drift_kind = 'superseded'
+            AND ${
+              resolution === "superseded"
+                ? `lesson_check_pending.drift_kind = 'superseded'
                  AND EXISTS (SELECT 1 FROM documents succ WHERE succ.base_document_id = d.id
                    AND succ.doc_status = 'canonical'
                    AND (lesson_check_pending.successor_source_id IS NULL OR succ.id = lesson_check_pending.successor_source_id))`
-              : `d.doc_status != 'archived'
+                : `d.doc_status != 'archived'
                  AND NOT EXISTS (SELECT 1 FROM documents succ WHERE succ.base_document_id = d.id
-                   AND succ.doc_status = 'canonical')`}
+                   AND succ.doc_status = 'canonical')`
+            }
         )`
-      : pending.source_kind === "job" ? "EXISTS (SELECT 1 FROM ai_jobs j WHERE j.id = ls.source_id)"
-      : "EXISTS (SELECT 1 FROM messages msg WHERE msg.id = ls.source_id)";
+        : pending.source_kind === "job"
+          ? "EXISTS (SELECT 1 FROM ai_jobs j WHERE j.id = ls.source_id)"
+          : "EXISTS (SELECT 1 FROM messages msg WHERE msg.id = ls.source_id)";
   const final = resolution !== "unclear";
-  const updated = await db.prepare(
-    `UPDATE lesson_check_pending
+  const updated = await db
+    .prepare(
+      `UPDATE lesson_check_pending
      SET resolved_at = ?, resolved_checked_revision = ?, resolution = ?,
          disposition_checked_at = ?, resolution_note = ?
      WHERE id = ? AND resolved_at IS NULL
@@ -2041,10 +2107,23 @@ export async function resolveLessonCheckPending(
                      AND julianday(ls.last_checked_at) >= julianday(lesson_check_pending.detected_at)
                      AND ${dispositionGuard})
      RETURNING *`,
-  ).bind(final ? resolvedAt : null, final ? source.last_checked_revision : null, resolution,
-         source.last_checked_at, resolutionNote, pendingId, pending.source_kind, pending.source_id,
-         pending.drift_kind, pending.detected_at, pending.successor_source_id,
-         source.last_checked_revision, source.last_checked_at).first<LessonCheckPendingRow>();
+    )
+    .bind(
+      final ? resolvedAt : null,
+      final ? source.last_checked_revision : null,
+      resolution,
+      source.last_checked_at,
+      resolutionNote,
+      pendingId,
+      pending.source_kind,
+      pending.source_id,
+      pending.drift_kind,
+      pending.detected_at,
+      pending.successor_source_id,
+      source.last_checked_revision,
+      source.last_checked_at,
+    )
+    .first<LessonCheckPendingRow>();
 
   if (!updated) {
     throw new LessonDataError(
@@ -2055,7 +2134,11 @@ export async function resolveLessonCheckPending(
     );
   }
   if (!final) {
-    throw new LessonDataError("needs_check_not_clearable", "disposition_unclear", "Unclear disposition recorded; pending remains open");
+    throw new LessonDataError(
+      "needs_check_not_clearable",
+      "disposition_unclear",
+      "Unclear disposition recorded; pending remains open",
+    );
   }
   return updated;
 }
