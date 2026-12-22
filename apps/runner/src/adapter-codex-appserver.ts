@@ -937,8 +937,8 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     const completion = this.run(input, t, model, r).finally(() => {
       this.busy = false;
     });
-    const confirmed = () => !r.sent || r.refused || r.active?.terminal === "interrupted";
-    const natural = () => r.active?.terminal === "completed" || r.active?.terminal === "failed";
+    // Any terminal lets the executor release the slot. run() determines the outcome.
+    const confirmed = () => !r.sent || r.refused || r.active?.terminal !== undefined;
     return {
       completion,
       partialContent: () => r.active?.text || null,
@@ -948,11 +948,8 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         r.stop = true;
         r.active?.interrupt();
         if (confirmed()) return "exited";
-        if (natural()) return "unconfirmed";
         await bounded(completion, graceMs).catch(() => undefined);
         if (confirmed()) return "exited";
-        // A natural terminal is not a confirmed cancellation and requires no host kill.
-        if (natural()) return "unconfirmed";
         if (r.active) await bounded(r.active.host.terminate(), confirmMs).catch(() => undefined);
         return confirmed() ? "exited" : "unconfirmed";
       },
