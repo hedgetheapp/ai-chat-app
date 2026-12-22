@@ -59,6 +59,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
  delta({...base,turnId:"old"},"wrong turn");delta({...base,threadId:"elsewhere"},"wrong thread");
  if(mode!=="early")delta(base,"答え");
  if(mode==="die")return process.exit(2);
+ if(mode==="failed")return end("failed");
  if(["hold","silent","lost","timeout","natural-completed","natural-failed"].includes(mode))return;
  notif("thread/tokenUsage/updated",{...base,tokenUsage:{last:{inputTokens:7,outputTokens:2,reasoningOutputTokens:1,totalTokens:9}}});
  notif("item/completed",{...base,item:{type:"agentMessage",id:"answer",text:"答え\n"}});
@@ -319,37 +320,48 @@ describe("CodexAppServerAdapter", () => {
     await until(() => h.partialContent() === "答え");
     const stop = await h.stop(100, 500);
     expect(stop).toBe(k === "hold" ? "exited" : "unconfirmed");
-    expect(await h.completion).toMatchObject({ kind: "failed", outcomeUnknown: k !== "hold" });
+    const outcome = await h.completion;
+    expect(outcome).toMatchObject({ kind: "failed", outcomeUnknown: k !== "hold" });
+    if (k === "hold") expect(outcome).toMatchObject({ errorCode: "EXECUTION_STOPPED" });
     expect(h.isStopConfirmed?.()).toBe(k === "hold");
     expect(h.cancellationOutcomeUnknown?.()).toBe(k !== "hold");
     expect(calls("turn/interrupt")).toHaveLength(1);
     expect(calls("turn/start")).toHaveLength(1);
   });
-  it.each(["natural-completed", "natural-failed"])(
-    "keeps the natural result after an interrupt request: %s",
-    async (mode) => {
+  it.each([
+    { mode: "normal", requestStop: false, expected: "completed" },
+    { mode: "failed", requestStop: false, expected: "failed" },
+    { mode: "natural-completed", requestStop: true, expected: "completed" },
+    { mode: "natural-failed", requestStop: true, expected: "failed" },
+  ])(
+    "confirms exit and preserves the natural result: $mode",
+    async ({ mode, requestStop, expected }) => {
       const a = adapter(mode);
       const h = a.start(input());
-      await until(() => h.partialContent() === "答え");
-      expect(await h.stop(1000, 500)).toBe("unconfirmed");
-      expect(h.isStopConfirmed?.()).toBe(false);
+      if (requestStop) {
+        await until(() => h.partialContent() === "答え");
+        expect(await h.stop(1000, 500)).toBe("exited");
+      }
+      const outcome = await h.completion;
+      expect(h.isStopConfirmed?.()).toBe(true);
+      expect(await h.stop(0, 0)).toBe("exited");
       expect(h.cancellationOutcomeUnknown?.()).toBe(false);
-      if (mode === "natural-completed") {
-        expect(await h.completion).toMatchObject({ kind: "completed", contentMd: "答え\n" });
+      if (expected === "completed") {
+        expect(outcome).toMatchObject({ kind: "completed", contentMd: "答え\n" });
         const table = JSON.parse(readFileSync(join(home, "appserver-sessions.json"), "utf8"));
         expect(table.sessions[JSON.stringify(["c", "member"])]).toMatchObject({
           turnCount: 1,
           absorbed: [{ messageId: "m1", responseMd: "答え\n" }],
         });
       } else {
-        expect(await h.completion).toMatchObject({
+        expect(outcome).toMatchObject({
           kind: "failed",
           errorCode: "CLI_RESPONSE_INVALID",
           errorMessage: "stage=collect reason=failed",
           outcomeUnknown: false,
         });
       }
-      expect(calls("turn/interrupt")).toHaveLength(1);
+      expect(calls("turn/interrupt")).toHaveLength(requestStop ? 1 : 0);
       expect(calls("turn/start")).toHaveLength(1);
     },
   );
