@@ -1265,9 +1265,12 @@ async function extract(ctx, env, dir, label) {
   }
 }
 
-// Tables whose self references are bound by CHECK constraints (memories_and_rules:
-// status='superseded' requires replaced_by_id NOT NULL) cannot use the null-then-relink
-// deferral. Their rows are inserted in dependency order with values intact instead.
+// A self-reference column bound by a CHECK constraint (memories_and_rules.replaced_by_id:
+// status='superseded' requires it NOT NULL) cannot use the null-then-relink deferral.
+// Rows are inserted in dependency order of those declared columns with values intact;
+// the remaining self references (e.g. revised_from_id, which points back at the
+// superseded row) still go through null-then-relink, so the mutual reference pair a
+// lesson revision creates does not form a cycle here.
 function dependencyOrder(t, d, tableRows, self) {
   requireThat(d.pk.length === 1, "依存順の対象は単一列PKのみ: " + t);
   requireThat(
@@ -1308,13 +1311,19 @@ export function planRestore(rows) {
   for (const t of TABLE_NAMES) {
     const d = TABLES[t];
     const self = d.foreign.filter(([, n]) => n === t);
-    const ordered = d.orderedSelfRefs ? dependencyOrder(t, d, rows[t], self) : rows[t];
+    const intactSelf = self.filter(([column]) => d.orderedSelfRefs.includes(column));
+    requireThat(
+      intactSelf.length === d.orderedSelfRefs.length,
+      "依存順の対象列が自己参照ではありません: " + t,
+    );
+    const deferredSelf = self.filter(([column]) => !d.orderedSelfRefs.includes(column));
+    const ordered = intactSelf.length ? dependencyOrder(t, d, rows[t], intactSelf) : rows[t];
     let line = insertPrefix(t);
     let count = 0;
     for (const original of ordered) {
       const copy = [...original];
       const sets = [];
-      for (const [column] of d.orderedSelfRefs ? [] : self) {
+      for (const [column] of deferredSelf) {
         const i = d.columns.indexOf(column);
         if (original[i] !== null) {
           requireThat(!d.notNull.includes(column), "自己参照を保留できません: " + t);

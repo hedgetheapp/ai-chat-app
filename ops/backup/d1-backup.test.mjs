@@ -1283,11 +1283,11 @@ test("scope: canon is app 0001–0007 with the six lesson tables appended", () =
     ["lesson_id", "conversation_id", "read_event_id"],
   ]);
   for (const t of TABLE_NAMES.slice(0, 19)) assert.deepEqual(TABLES[t].partialUnique, []);
-  // Only memories_and_rules inserts in self-reference dependency order: its
-  // status/replaced_by_id CHECK forbids the null-then-relink deferral.
-  assert.equal(TABLES.memories_and_rules.orderedSelfRefs, true);
+  // Only memories_and_rules.replaced_by_id inserts intact, in dependency order:
+  // its status CHECK forbids the null-then-relink deferral for that column.
+  assert.deepEqual(TABLES.memories_and_rules.orderedSelfRefs, ["replaced_by_id"]);
   for (const t of TABLE_NAMES.filter((n) => n !== "memories_and_rules"))
-    assert.equal(TABLES[t].orderedSelfRefs, false, t);
+    assert.deepEqual(TABLES[t].orderedSelfRefs, [], t);
 });
 
 test("extract and verify: 0007 lesson rows round trip without nullification", async (t) => {
@@ -1352,27 +1352,32 @@ test("schema: dropping a declared partial unique index is rejected", async (t) =
 
 test("restore: superseded lesson rows restore in dependency order", async (t) => {
   const r = await rig(t);
-  put(r.db, "memories_and_rules", { id: "lesB", status: "draft", title: "base", revision: 1 });
+  // The shape reviseLesson leaves behind: the successor points back with
+  // revised_from_id while the superseded original points at it with
+  // replaced_by_id. Only replaced_by_id is CHECK-bound, so revised_from_id
+  // still restores through null-then-relink.
+  put(r.db, "memories_and_rules", { id: "zNew", status: "draft", title: "new", revision: 1 });
   put(r.db, "memories_and_rules", {
-    id: "lesA",
+    id: "aOld",
     status: "superseded",
     title: "old",
     revision: 1,
-    replaced_by_id: "lesB",
+    replaced_by_id: "zNew",
   });
+  r.db.exec("UPDATE memories_and_rules SET revised_from_id='aOld' WHERE id='zNew'");
   put(r.db, "memories_and_rules", {
-    id: "lesD",
+    id: "mMid",
     status: "superseded",
-    title: "older",
+    title: "mid",
     revision: 1,
-    replaced_by_id: "lesA",
+    replaced_by_id: "aOld",
   });
   put(r.db, "memories_and_rules", {
     id: "lesC",
     status: "draft",
     title: "rev",
     revision: 1,
-    revised_from_id: "lesB",
+    revised_from_id: "zNew",
   });
   const x = await extract(r, "lessons");
   r.db.exec("DELETE FROM memories_and_rules");
@@ -1394,10 +1399,10 @@ test("restore: superseded lesson rows restore in dependency order", async (t) =>
   assert.deepEqual(
     rows.map((row) => [row.id, row.status, row.replaced_by_id, row.revised_from_id]),
     [
-      ["lesA", "superseded", "lesB", null],
-      ["lesB", "draft", null, null],
-      ["lesC", "draft", null, "lesB"],
-      ["lesD", "superseded", "lesA", null],
+      ["aOld", "superseded", "zNew", null],
+      ["lesC", "draft", null, "zNew"],
+      ["mMid", "superseded", "aOld", null],
+      ["zNew", "draft", null, "aOld"],
     ],
   );
 });
