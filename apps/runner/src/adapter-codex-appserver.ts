@@ -1,0 +1,961 @@
+import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import type { ExecutionHandle, ExecutionInput, ExecutionOutcome, ProviderAdapter } from "./adapter";
+import {
+  CODEX_SANDBOX_MODE,
+  CodexExecAdapter,
+  type CodexExecAdapterOptions,
+} from "./adapter-codex";
+import {
+  buildChildEnv,
+  buildPreparationFailure,
+  DEFAULT_CURRENT_TURN_LIMIT_BYTES,
+  DEFAULT_HISTORY_LIMIT_BYTES,
+  DEFAULT_STDIN_TRANSPORT_LIMIT_BYTES,
+  DEFAULT_TOTAL_BUDGET_BYTES,
+  evaluatePreSendMeasurements,
+  extractTurnInput,
+  immediateFailureHandle,
+  isExecutableFile,
+  serializeAuxiliaryContext,
+  serializeCurrentTurn,
+  serializeSelectedDocuments,
+  serializeStructuredHistory,
+  type TurnExtraction,
+  toNonNegativeInt,
+  utf8ByteLength,
+  writeReadOnlyFileSync,
+} from "./adapter-runtime";
+import { readProcStartTicks } from "./state-files";
+import type { HistoryEntry, SessionOutcome } from "./worker-api";
+
+type Obj = Record<string, unknown>;
+type Turn = Extract<TurnExtraction, { ok: true }>;
+type Session = {
+  threadId: string;
+  conversationId: string;
+  memberId: string;
+  model: string;
+  effort: string | null;
+  customPromptHash: string;
+  creationPriorIds: string[];
+  absorbed: { messageId: string; responseMd: string }[];
+  createdAtMs: number;
+  lastUsedAtMs: number;
+  turnCount: number;
+  hostGeneration: number;
+};
+
+function object(value: unknown): Obj | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Obj)
+    : undefined;
+}
+
+function hash(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function directory(path: string): string {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  chmodSync(path, 0o700);
+  return path;
+}
+
+function readJson(path: string): Obj | undefined {
+  try {
+    return object(JSON.parse(readFileSync(path, "utf8")));
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+}
+
+// 本文を含むため、一時ファイルも作成時点から 0600 にする。
+function saveJson(path: string, value: unknown): void {
+  const tmp = `${path}.tmp-${randomUUID()}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+function isSession(value: unknown): value is Session {
+  const s = object(value);
+  return (
+    !!s &&
+    typeof s.threadId === "string" &&
+    !!s.threadId.trim() &&
+    typeof s.conversationId === "string" &&
+    typeof s.memberId === "string" &&
+    typeof s.model === "string" &&
+    (s.effort === null || typeof s.effort === "string") &&
+    typeof s.customPromptHash === "string" &&
+    Array.isArray(s.creationPriorIds) &&
+    s.creationPriorIds.every((id) => typeof id === "string") &&
+    Array.isArray(s.absorbed) &&
+    s.absorbed.every(
+      (pair: unknown) =>
+        typeof object(pair)?.messageId === "string" && typeof object(pair)?.responseMd === "string",
+    ) &&
+    toNonNegativeInt(s.turnCount) !== undefined &&
+    toNonNegativeInt(s.createdAtMs) !== undefined &&
+    toNonNegativeInt(s.lastUsedAtMs) !== undefined &&
+    toNonNegativeInt(s.hostGeneration) !== undefined
+  );
+}
+
+function matches(s: Session, prior: readonly HistoryEntry[], promptHash: string): boolean {
+  const base = s.creationPriorIds.length;
+  return (
+    s.turnCount < 50 &&
+    s.turnCount === s.absorbed.length &&
+    Date.now() >= s.createdAtMs &&
+    Date.now() - s.createdAtMs < 86_400_000 &&
+    s.customPromptHash === promptHash &&
+    prior.length === base + 2 * s.absorbed.length &&
+    s.creationPriorIds.every((id, i) => prior[i]?.id === id) &&
+    s.absorbed.every(({ messageId, responseMd }, i) => {
+      const index = base + 2 * i;
+      const reply = prior[index + 1];
+      return (
+        prior[index]?.id === messageId &&
+        reply?.sender_member_id === s.memberId &&
+        reply.content_md === responseMd
+      );
+    })
+  );
+}
+
+type HostIdentity = "same" | "gone" | "unknown";
+type ReapOps = {
+  probe: (pid: number) => void;
+  ticks: (pid: number) => number | null;
+  argv: (pid: number) => string;
+  signal: (pid: number, signal: NodeJS.Signals) => void;
+};
+const realReapOps: ReapOps = {
+  probe: (pid) => {
+    process.kill(pid, 0);
+  },
+  ticks: readProcStartTicks,
+  argv: (pid) => readFileSync(`/proc/${pid}/cmdline`, "utf8"),
+  signal: (pid, signal) => {
+    process.kill(pid, signal);
+  },
+};
+
+export async function reapCodexHost(
+  path: string,
+  binary: string,
+  ops = realReapOps,
+): Promise<void> {
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  // JSON破損や項目不正は「なし」ではない。消去・signalより先に停止する。
+  const record = object(JSON.parse(raw));
+  const pid = record?.pid,
+    ticks = record?.procStartTicks;
+  if (
+    typeof pid !== "number" ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 1 ||
+    pid === process.pid ||
+    typeof ticks !== "number" ||
+    !Number.isSafeInteger(ticks) ||
+    ticks < 0 ||
+    typeof record?.startedAt !== "string" ||
+    !Number.isFinite(Date.parse(record.startedAt))
+  ) {
+    throw new Error("prior_host_identity_unknown");
+  }
+  // Compare the recorded executable and exact trailing command, not the new configured path.
+  const savedBinary = record?.binaryPath;
+  if (
+    typeof savedBinary !== "string" ||
+    !savedBinary.trim() ||
+    typeof record?.binaryVersion !== "string" ||
+    !record.binaryVersion.trim()
+  ) {
+    throw new Error("prior_host_identity_unknown");
+  }
+  const expectedBinary = savedBinary;
+  if (!binary.trim()) throw new Error("prior_host_identity_unknown");
+  const inspect = (): HostIdentity => {
+    try {
+      ops.probe(pid);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "unknown";
+    }
+    try {
+      const before = ops.ticks(pid);
+      if (before === null) return "unknown";
+      if (before !== ticks) return "unknown";
+      const rawArgv = ops.argv(pid);
+      if (!rawArgv?.endsWith("\0") || !rawArgv.split("\0")[0]) return "unknown";
+      const args = rawArgv.slice(0, -1).split("\0");
+      const after = ops.ticks(pid);
+      if (after === null) return "unknown";
+      if (after !== ticks) return "unknown";
+      const pos = args.length - 4;
+      if (
+        !(pos === 0 || (pos === 1 && args[0] === process.execPath)) ||
+        args[pos] !== expectedBinary ||
+        args[pos + 1] !== "app-server" ||
+        args[pos + 2] !== "--listen" ||
+        args[pos + 3] !== "stdio://"
+      )
+        return "unknown";
+      // A literal path change (including an old-format record after an upgrade) alone
+      // is never proof that the original job disappeared. No signal in this case.
+      return "same";
+    } catch {
+      return "unknown";
+    }
+  };
+  const missing = (): boolean => {
+    const state = inspect();
+    if (state === "unknown") throw new Error("prior_host_identity_unknown");
+    return state !== "same";
+  };
+  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+    if (missing()) break;
+    try {
+      ops.signal(pid, signal);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+    const deadline = Date.now() + 3_000;
+    while (!missing() && Date.now() < deadline) await delay(25);
+  }
+  if (!missing()) throw new Error("prior_host_exit_unconfirmed");
+  rmSync(path, { force: true });
+}
+
+// This adapter is for the verified 0.174.0 protocol only.
+const EXPECTED = "0.174.0";
+const execFileAsync = promisify(execFile);
+
+function remaining(deadline: number): number {
+  const ms = deadline - Date.now();
+  if (ms <= 0) throw new Error("budget_expired");
+  return ms;
+}
+function deferred<T>() {
+  let resolve!: (x: T) => void, reject!: (e: Error) => void;
+  const promise = new Promise<T>((a, b) => {
+    resolve = a;
+    reject = b;
+  });
+  // A loss or terminal notification may arrive before the turn/start response.
+  void promise.catch(() => undefined);
+  return { promise, resolve, reject };
+}
+function bounded<T>(value: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("budget_expired")), Math.max(0, ms));
+    value.then(
+      (x) => {
+        clearTimeout(timer);
+        resolve(x);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+class RpcError extends Error {
+  constructor(readonly code: number) {
+    super("rpc_error");
+  }
+}
+type WireListener = { event: (method: string, p: Obj) => void; lost: () => void };
+class Host {
+  private seq = 0;
+  private pending = new Map<number, ReturnType<typeof deferred<Obj>>>();
+  private readonly gone = deferred<void>();
+  private stopping?: Promise<void>;
+  private stopTimedOut = false;
+  listener?: WireListener;
+  alive = true;
+  constructor(
+    readonly child: ChildProcessWithoutNullStreams,
+    readonly generation: number,
+  ) {
+    const lost = () => {
+      this.disconnect();
+      void this.terminate().catch(() => undefined);
+    };
+    child.once("exit", () => {
+      this.gone.resolve();
+      lost();
+    });
+    child.on("error", () => {
+      if (child.pid === undefined) this.gone.resolve();
+      lost();
+    });
+    child.stdin.on("error", lost);
+    child.stdout.on("error", lost);
+    child.stdout.once("end", lost);
+    child.stderr.on("error", lost);
+    child.stderr.resume();
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on("error", lost);
+    lines.on("line", (line) => this.receive(line));
+  }
+  get exited() {
+    return (
+      this.child.pid === undefined || this.child.exitCode !== null || this.child.signalCode !== null
+    );
+  }
+  private disconnect() {
+    if (!this.alive) return;
+    this.alive = false;
+    for (const p of this.pending.values()) p.reject(new Error("host_lost"));
+    this.pending.clear();
+    this.listener?.lost();
+  }
+  terminate(): Promise<void> {
+    // A rejected stop is sticky until this particular child has positive exit evidence.
+    if (this.stopping && !(this.stopTimedOut && this.exited)) return this.stopping;
+    this.stopTimedOut = false;
+    this.disconnect();
+    this.stopping = (async () => {
+      for (const sig of ["SIGTERM", "SIGKILL"] as const) {
+        if (this.exited) return;
+        try {
+          this.child.kill(sig);
+        } catch {
+          /* exit, not signal dispatch, is the evidence */
+        }
+        await bounded(this.gone.promise, 3000).catch(() => undefined);
+      }
+      if (!this.exited) {
+        this.stopTimedOut = true;
+        throw new Error("host_exit_unconfirmed");
+      }
+    })();
+    return this.stopping;
+  }
+  private write(raw: string): void {
+    if (!this.alive) throw new Error("host_lost");
+    this.child.stdin.write(raw + "\n", (error) => {
+      if (error) void this.terminate().catch(() => undefined);
+    });
+  }
+  notify(method: string): void {
+    this.write(JSON.stringify({ jsonrpc: "2.0", method }));
+  }
+  frame(method: string, params: Obj) {
+    const id = ++this.seq;
+    return { id, raw: JSON.stringify({ jsonrpc: "2.0", id, method, params }) };
+  }
+  async send(f: { id: number; raw: string }, ms: number): Promise<Obj> {
+    if (ms <= 0 || !this.alive) throw new Error("host_lost");
+    const d = deferred<Obj>();
+    this.pending.set(f.id, d);
+    try {
+      this.write(f.raw);
+      return await bounded(d.promise, ms);
+    } finally {
+      this.pending.delete(f.id);
+    }
+  }
+  request(method: string, params: Obj, deadline: number) {
+    return this.send(this.frame(method, params), Math.min(30_000, remaining(deadline)));
+  }
+  private receive(line: string): void {
+    if (!this.alive) return;
+    let msg: Obj | undefined;
+    try {
+      msg = object(JSON.parse(line));
+    } catch {
+      return;
+    }
+    if (!msg || ("jsonrpc" in msg && msg.jsonrpc !== "2.0")) return;
+    if (typeof msg.method === "string") {
+      if ("id" in msg) {
+        // Never log request data, prompt text, or approval arguments.
+        console.warn("codex_appserver: unsupported server request");
+        try {
+          this.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32601, message: "not supported" },
+            }),
+          );
+        } catch {
+          void this.terminate().catch(() => undefined);
+        }
+      } else {
+        const p = object(msg.params);
+        if (p) this.listener?.event(msg.method, p);
+      }
+      return;
+    }
+    if (typeof msg.id !== "number") return;
+    const slot = this.pending.get(msg.id);
+    if (!slot) return;
+    this.pending.delete(msg.id);
+    const error = object(msg.error),
+      result = object(msg.result);
+    if ("error" in msg === "result" in msg) slot.reject(new Error("invalid_rpc"));
+    else if (
+      error &&
+      typeof error.code === "number" &&
+      Number.isInteger(error.code) &&
+      typeof error.message === "string"
+    )
+      slot.reject(new RpcError(error.code));
+    else if (result) slot.resolve(result);
+    else slot.reject(new Error("invalid_rpc"));
+  }
+}
+function readUsage(last: unknown): SessionOutcome["usage"] {
+  const data = object(last);
+  if (!data) return null;
+  const out: NonNullable<SessionOutcome["usage"]> = {};
+  for (const [k, p] of [
+    ["input_tokens", "inputTokens"],
+    ["output_tokens", "outputTokens"],
+    ["thinking_tokens", "reasoningOutputTokens"],
+    ["total_tokens", "totalTokens"],
+  ] as const) {
+    const n = toNonNegativeInt(data[p]);
+    if (n !== undefined) out[k] = n;
+  }
+  return Object.keys(out).length ? out : null;
+}
+type Terminal = "completed" | "failed" | "interrupted";
+class ActiveTurn implements WireListener {
+  readonly done = deferred<Terminal>();
+  private buffered: { m: string; p: Obj }[] = [];
+  private bytes = 0;
+  readonly itemText = new Map<string, string>();
+  readonly finals = new Map<string, string>();
+  usage: SessionOutcome["usage"] = null;
+  turnId?: string;
+  terminal?: Terminal;
+  activity = false;
+  private interruptSent = false;
+  interruptRequested = false;
+  constructor(
+    readonly threadId: string,
+    readonly host: Host,
+  ) {}
+  get text() {
+    return [...this.itemText.values()].join("\n");
+  }
+  get final() {
+    const items = [...this.finals.values()];
+    return items.length ? items[items.length - 1]! : this.text;
+  }
+  lost() {
+    this.done.reject(new Error("host_lost"));
+  }
+  accept(id: string) {
+    this.turnId = id;
+    for (const v of this.buffered) this.apply(v.m, v.p);
+    this.buffered = [];
+    this.bytes = 0;
+    if (this.interruptRequested) this.interrupt();
+  }
+  interrupt() {
+    this.interruptRequested = true;
+    if (!this.turnId || this.interruptSent || this.terminal || !this.host.alive) return;
+    this.interruptSent = true;
+    void this.host
+      .request(
+        "turn/interrupt",
+        { threadId: this.threadId, turnId: this.turnId },
+        Date.now() + 3000,
+      )
+      .catch(() => undefined);
+  }
+  event(m: string, p: Obj) {
+    if (
+      this.terminal ||
+      p.threadId !== this.threadId ||
+      ![
+        "turn/started",
+        "turn/completed",
+        "item/started",
+        "item/completed",
+        "item/agentMessage/delta",
+        "thread/tokenUsage/updated",
+      ].includes(m)
+    )
+      return;
+    if (!this.turnId) {
+      this.activity = true;
+      this.bytes += utf8ByteLength(JSON.stringify(p));
+      if (this.buffered.length >= 4096 || this.bytes > 4 * 1024 * 1024) {
+        this.done.reject(new Error("notification_overflow"));
+        void this.host.terminate().catch(() => undefined);
+        return;
+      }
+      this.buffered.push({ m, p });
+      return;
+    }
+    this.apply(m, p);
+  }
+  private apply(m: string, p: Obj) {
+    const turn = object(p.turn);
+    if (this.terminal || (turn?.id ?? p.turnId) !== this.turnId) return;
+    this.activity = true;
+    const item = object(p.item);
+    if (
+      m === "item/agentMessage/delta" &&
+      typeof p.itemId === "string" &&
+      typeof p.delta === "string"
+    )
+      this.itemText.set(p.itemId, (this.itemText.get(p.itemId) ?? "") + p.delta);
+    if (
+      m === "item/completed" &&
+      item?.type === "agentMessage" &&
+      typeof item.id === "string" &&
+      typeof item.text === "string"
+    ) {
+      this.finals.set(item.id, item.text);
+      this.itemText.set(item.id, item.text);
+    }
+    if (m === "thread/tokenUsage/updated") this.usage = readUsage(object(p.tokenUsage)?.last);
+    const status = turn?.status;
+    if (
+      m === "turn/completed" &&
+      (status === "completed" || status === "failed" || status === "interrupted")
+    ) {
+      this.terminal = status;
+      this.done.resolve(status);
+    }
+  }
+}
+type Run = {
+  stop: boolean;
+  sent: boolean;
+  refused: boolean;
+  active?: ActiveTurn;
+  deadline: number;
+};
+function failed(r: Run, reason: string): ExecutionOutcome {
+  if (!r.sent || r.refused)
+    return buildPreparationFailure(
+      reason,
+      r.stop ? "EXECUTION_STOPPED" : "PROVIDER_CONFIG_INVALID",
+    );
+  return {
+    kind: "failed",
+    errorCode:
+      r.stop && r.active?.terminal !== "failed" && r.active?.terminal !== "completed"
+        ? "EXECUTION_STOPPED"
+        : reason === "budget_expired"
+          ? "CLI_TIMEOUT"
+          : "CLI_RESPONSE_INVALID",
+    errorMessage: "stage=collect reason=" + reason,
+    sessionDirty: true,
+    outcomeUnknown: !r.active?.terminal,
+    partialContentMd: r.active?.text || null,
+  };
+}
+
+export class CodexAppServerAdapter implements ProviderAdapter {
+  readonly providerId = "codex_exec";
+  private readonly fallback: CodexExecAdapter;
+  private readonly sessions = new Map<string, Session>();
+  private readonly table: string;
+  private readonly record: string;
+  private readonly root: string;
+  private loaded = false;
+  private generation = 0;
+  private host?: Host;
+  private starting?: Promise<Host>;
+  private closed = false;
+  private busy = false;
+  private shutdownPromise?: Promise<void>;
+  constructor(
+    private readonly options: CodexExecAdapterOptions,
+    private readonly reapOps: ReapOps = realReapOps,
+  ) {
+    this.fallback = new CodexExecAdapter(options);
+    this.table = join(options.providerHome, "appserver-sessions.json");
+    this.record = join(options.providerHome, "appserver-host.json");
+    this.root = join(options.providerHome, "appserver-workspaces");
+  }
+  private workPath(cid: string, mid: string) {
+    // Real IDs are UUIDs. The fallback for local/fixture IDs must remain injective
+    // with respect to separators and never interpret path components from a claim.
+    const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+    const leaf =
+      uuid.test(cid) && uuid.test(mid)
+        ? cid + "-" + mid
+        : "key-" + hash(JSON.stringify([cid, mid]));
+    return join(this.root, leaf);
+  }
+  private load() {
+    if (this.loaded) return;
+    const raw = readJson(this.table);
+    if (raw?.version === 1) {
+      for (const [k, s] of Object.entries(object(raw.sessions) ?? {})) {
+        if (isSession(s) && k === JSON.stringify([s.conversationId, s.memberId])) {
+          this.sessions.set(k, s);
+          this.generation = Math.max(this.generation, s.hostGeneration);
+        }
+      }
+    }
+    this.loaded = true;
+  }
+  private save() {
+    saveJson(this.table, { version: 1, sessions: Object.fromEntries(this.sessions) });
+  }
+  private forget(k: string, s: Session) {
+    if (this.sessions.delete(k)) this.save();
+    rmSync(this.workPath(s.conversationId, s.memberId), { recursive: true, force: true });
+  }
+  shutdown(): Promise<void> {
+    this.closed = true;
+    this.shutdownPromise ??= (async () => {
+      // Join an in-progress launch/reap before inspecting the pidfile again.
+      if (this.starting) await this.starting.catch(() => undefined);
+      if (this.host) await this.host.terminate();
+      await reapCodexHost(this.record, this.options.binaryPath, this.reapOps);
+    })().catch((reason: unknown) => {
+      // Still closed to new work. A later explicit shutdown may re-check the owner.
+      this.shutdownPromise = undefined;
+      throw reason;
+    });
+    return this.shutdownPromise;
+  }
+  private check(r: Run) {
+    if (r.stop || this.closed) throw new Error("cancelled");
+    return remaining(r.deadline);
+  }
+  private ensure(r: Run): Promise<Host> {
+    this.check(r);
+    if (this.host?.alive) return Promise.resolve(this.host);
+    if (this.starting) return this.starting;
+    this.starting = this.launch(r).finally(() => {
+      this.starting = undefined;
+    });
+    return this.starting;
+  }
+  private async launch(r: Run): Promise<Host> {
+    if (this.host) await this.host.terminate();
+    await reapCodexHost(this.record, this.options.binaryPath, this.reapOps);
+    this.check(r);
+    this.load();
+    const { binaryPath, providerHome, childPath, locale, envExtras } = this.options;
+    const cwd = directory(join(this.options.trialRootDir, "codex-appserver-host"));
+    directory(providerHome);
+    const env = buildChildEnv({
+      providerHome,
+      trialTmpDir: directory(join(cwd, "tmp")),
+      childPath,
+      locale,
+      extras: envExtras,
+    });
+    const { stdout } = await execFileAsync(binaryPath, ["--version"], {
+      cwd,
+      env,
+      encoding: "utf8",
+      timeout: Math.min(this.check(r), 3000),
+      maxBuffer: 8192,
+    });
+    // Only verified protocol; do not label the configured version as an observation.
+    const version = /^(?:codex-cli|codex)\s+(\d+\.\d+\.\d+)\s*$/.exec(stdout.trim())?.[1];
+    if (version !== EXPECTED) throw new Error("binary_version_mismatch");
+    this.check(r);
+    const child = spawn(binaryPath, ["app-server", "--listen", "stdio://"], {
+      cwd,
+      env,
+      shell: false,
+      detached: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const host = new Host(child, ++this.generation);
+    this.host = host;
+    try {
+      const pid = child.pid;
+      const ticks = pid === undefined ? null : readProcStartTicks(pid);
+      if (!pid || ticks === null) throw new Error("host_unidentified");
+      saveJson(this.record, {
+        pid,
+        procStartTicks: ticks,
+        startedAt: new Date().toISOString(),
+        binaryPath,
+        binaryVersion: version,
+      });
+      await host.request(
+        "initialize",
+        { clientInfo: { name: "gijo-runner", title: "Gijo Runner", version: "1.0.0" } },
+        r.deadline,
+      );
+      this.check(r);
+      host.notify("initialized");
+      return host;
+    } catch (e) {
+      await host.terminate();
+      throw e;
+    }
+  }
+  private async prepare(input: ExecutionInput, t: Turn, model: string, r: Run) {
+    let h = await this.ensure(r);
+    this.check(r);
+    const j = input.claim.job,
+      cid = j.conversation_id,
+      mid = j.target_member_id;
+    const k = JSON.stringify([cid, mid]),
+      custom = j.effective_custom_prompt ?? "",
+      ph = hash(custom);
+    const cwd = this.workPath(cid, mid);
+    const params = { cwd, model, sandbox: CODEX_SANDBOX_MODE, approvalPolicy: "never" };
+    let s = this.sessions.get(k);
+    if (s && (s.model !== model || !matches(s, t.priorHistory, ph))) {
+      this.forget(k, s);
+      s = undefined;
+    }
+    if (s && s.hostGeneration !== h.generation) {
+      let resumed: Obj | undefined;
+      const resumeDeadline = Date.now() + Math.max(1, Math.floor(this.check(r) / 2));
+      try {
+        resumed = await h.request(
+          "thread/resume",
+          { ...params, threadId: s.threadId },
+          resumeDeadline,
+        );
+      } catch {
+        this.forget(k, s);
+        s = undefined;
+        // A resume contains no user turn. A dead host can be replaced before
+        // fresh start; no new turn is ever sent as recovery for turn/start.
+        this.check(r);
+        h = await this.ensure(r);
+      }
+      if (s && resumed) {
+        if (resumed.model !== model || object(resumed.thread)?.id !== s.threadId) {
+          this.forget(k, s);
+          throw new Error("resume_identity_mismatch");
+        }
+        s.hostGeneration = h.generation;
+      }
+    }
+    this.check(r);
+    if (s) return { s, k, h, fresh: false };
+    // No surviving table entry grants reuse. Clean only this key's private cwd.
+    rmSync(cwd, { recursive: true, force: true });
+    directory(cwd);
+    try {
+      if (custom.trim()) writeReadOnlyFileSync(join(cwd, "AGENTS.md"), custom);
+      const a = await h.request("thread/start", params, r.deadline);
+      const id = object(a.thread)?.id;
+      if (a.model !== model) throw new Error("model_mismatch");
+      if (typeof id !== "string" || !id.trim()) throw new Error("thread_missing");
+      const now = Date.now();
+      const session: Session = {
+        threadId: id,
+        conversationId: cid,
+        memberId: mid,
+        model: a.model,
+        effort: j.effective_effort?.trim() || null,
+        customPromptHash: ph,
+        creationPriorIds: t.priorHistory.map((x) => x.id),
+        absorbed: [],
+        createdAtMs: now,
+        lastUsedAtMs: now,
+        turnCount: 0,
+        hostGeneration: h.generation,
+      };
+      return { s: session, k, h, fresh: true };
+    } catch (e) {
+      rmSync(cwd, { recursive: true, force: true });
+      throw e;
+    }
+  }
+  private async run(
+    input: ExecutionInput,
+    t: Turn,
+    model: string,
+    r: Run,
+  ): Promise<ExecutionOutcome> {
+    let prep: Awaited<ReturnType<CodexAppServerAdapter["prepare"]>> | undefined,
+      keep = false;
+    try {
+      prep = await this.prepare(input, t, model, r);
+      const { s, h, k, fresh } = prep;
+      this.check(r);
+      // Normalize all serialized text sections once, before both accounting and framing.
+      // In Unicode mode a valid pair is one supplementary code point, outside this range.
+      const [history = "", aux = "", docs = "", current = ""] = [
+        fresh ? serializeStructuredHistory(t.priorHistory) : "",
+        fresh ? serializeAuxiliaryContext(input.claim.auxiliary_context) : "",
+        fresh ? serializeSelectedDocuments(this.options.documents ?? []) : "",
+        serializeCurrentTurn(t.currentTurn),
+      ].map((text) => text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD"));
+      const prompt = [history, aux, docs, current].filter(Boolean).join("\n\n");
+      const effort = input.claim.job.effective_effort?.trim();
+      const f = h.frame("turn/start", {
+        threadId: s.threadId,
+        input: [{ type: "text", text: prompt }],
+        ...(effort ? { effort } : {}),
+      });
+      const l = this.options.limits;
+      const measured = evaluatePreSendMeasurements({
+        historyBytes: utf8ByteLength(history),
+        auxiliaryBytes: utf8ByteLength(aux),
+        checkHistory: fresh && t.priorHistory.length > 0,
+        historyLimitBytes: l?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES,
+        currentTurnBytes: utf8ByteLength(current),
+        currentTurnLimitBytes: l?.currentTurnBytes ?? DEFAULT_CURRENT_TURN_LIMIT_BYTES,
+        totalBudgetBytes: utf8ByteLength(prompt),
+        totalBudgetLimitBytes: l?.totalBudgetBytes ?? DEFAULT_TOTAL_BUDGET_BYTES,
+        transportBytes: utf8ByteLength(f.raw) + 1,
+        transportLimitBytes: l?.transportBytes ?? DEFAULT_STDIN_TRANSPORT_LIMIT_BYTES,
+      });
+      if (!measured.ok) {
+        keep = !fresh;
+        return measured.outcome;
+      }
+      // Invalidate on disk BEFORE sending; never resume a thread containing an
+      // unconfirmed turn, including after a hard runner restart.
+      if (this.sessions.delete(k)) this.save();
+      const ms = this.check(r);
+      if (!h.alive) throw new Error("host_lost");
+      const active = new ActiveTurn(s.threadId, h);
+      r.active = active;
+      h.listener = active;
+      r.sent = true;
+      let reply: Obj;
+      try {
+        reply = await h.send(f, ms);
+      } catch (e) {
+        if (e instanceof RpcError && e.code === -32601 && !active.activity) r.refused = true;
+        throw e;
+      }
+      const tid = object(reply.turn)?.id;
+      if (typeof tid !== "string" || !tid.trim()) throw new Error("turn_identity_unknown");
+      active.accept(tid);
+      if (r.stop) active.interrupt();
+      let terminal: Terminal;
+      try {
+        terminal = active.terminal ?? (await bounded(active.done.promise, remaining(r.deadline)));
+      } catch (e) {
+        if (!active.terminal && Date.now() >= r.deadline && h.alive) {
+          active.interrupt();
+          const late = await bounded(active.done.promise, 1000).catch(() => undefined);
+          // An automatic deadline interrupt still reports CLI_TIMEOUT. With an explicit
+          // cancellation, a matching natural terminal is authoritative even in this grace.
+          if (!r.stop || !late) return failed(r, "budget_expired");
+          terminal = late;
+        } else {
+          throw e;
+        }
+      }
+      if (terminal !== "completed")
+        return failed(r, terminal === "interrupted" && r.stop ? "cancelled" : terminal);
+      const final = active.final;
+      if (!final.trim()) return failed(r, "empty_response");
+      s.absorbed.push({ messageId: input.claim.job.message_id, responseMd: final });
+      s.turnCount++;
+      s.lastUsedAtMs = Date.now();
+      this.sessions.set(k, s);
+      try {
+        this.save();
+        keep = true;
+      } catch {
+        this.sessions.delete(k);
+      }
+      return {
+        kind: "completed",
+        contentMd: final,
+        partialContentMd: final,
+        sessionOutcome: {
+          provider_session_id: s.threadId,
+          actual_model: s.model,
+          mode: !fresh
+            ? "reuse_provider_session"
+            : t.priorHistory.length
+              ? "fresh_with_history"
+              : "fresh_initial",
+          usage: active.usage,
+        },
+      };
+    } catch (e) {
+      const reason =
+        e instanceof Error &&
+        /^(?:budget_expired|binary_version_mismatch|model_mismatch|resume_identity_mismatch|prior_host_identity_unknown|prior_host_exit_unconfirmed|host_exit_unconfirmed|cancelled|rpc_error|host_lost|turn_identity_unknown|invalid_rpc|thread_missing|host_unidentified)$/.test(
+          e.message,
+        )
+          ? e.message
+          : "adapter_failure";
+      return failed(r, r.stop ? "cancelled" : reason);
+    } finally {
+      if (prep) {
+        const { h, k, s } = prep;
+        h.listener = undefined;
+        if (r.sent && !r.refused && !r.active?.terminal) await h.terminate().catch(() => undefined);
+        if (!keep) {
+          try {
+            this.forget(k, s);
+          } catch {
+            /* Never replay a confirmed output due to local cleanup. */
+          }
+        }
+      }
+    }
+  }
+  start(input: ExecutionInput): ExecutionHandle {
+    if (this.closed) return immediateFailureHandle(buildPreparationFailure("runner_stopped"));
+    if (input.claim.job.job_type !== "chat_reply") return this.fallback.start(input);
+    const t = extractTurnInput(input.claim);
+    if (!t.ok) return immediateFailureHandle(t.outcome);
+    const model = input.claim.job.effective_model?.trim();
+    if (!model) return immediateFailureHandle(buildPreparationFailure("effective_model_missing"));
+    if (!isExecutableFile(this.options.binaryPath))
+      return immediateFailureHandle(buildPreparationFailure("binary_not_found"));
+    if (this.busy) return immediateFailureHandle(buildPreparationFailure("slot_busy"));
+    this.busy = true;
+    const r: Run = {
+      stop: false,
+      sent: false,
+      refused: false,
+      deadline: Date.now() + this.options.timeoutMs,
+    };
+    const completion = this.run(input, t, model, r).finally(() => {
+      this.busy = false;
+    });
+    const confirmed = () => !r.sent || r.refused || r.active?.terminal === "interrupted";
+    const natural = () => r.active?.terminal === "completed" || r.active?.terminal === "failed";
+    return {
+      completion,
+      partialContent: () => r.active?.text || null,
+      isStopConfirmed: confirmed,
+      cancellationOutcomeUnknown: () => r.sent && !r.refused && !r.active?.terminal,
+      async stop(graceMs, confirmMs) {
+        r.stop = true;
+        r.active?.interrupt();
+        if (confirmed()) return "exited";
+        if (natural()) return "unconfirmed";
+        await bounded(completion, graceMs).catch(() => undefined);
+        if (confirmed()) return "exited";
+        // A natural terminal is not a confirmed cancellation and requires no host kill.
+        if (natural()) return "unconfirmed";
+        if (r.active) await bounded(r.active.host.terminate(), confirmMs).catch(() => undefined);
+        return confirmed() ? "exited" : "unconfirmed";
+      },
+    };
+  }
+}
