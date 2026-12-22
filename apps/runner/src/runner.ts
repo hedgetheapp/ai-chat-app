@@ -4,7 +4,8 @@ import { APP_NAME } from "@ai-chat-app/shared";
 import type { ProviderAdapter } from "./adapter";
 import { ChatGptPlanAdapter } from "./adapter-chatgpt";
 import { CodexExecAdapter } from "./adapter-codex";
-import { GeminiAgyAdapter } from "./adapter-gemini";
+import { GeminiAgyAdapter, type GeminiAgyAdapterOptions } from "./adapter-gemini";
+import { GeminiAcpAdapter } from "./adapter-gemini-acp";
 import { MuseGadgetAdapter } from "./adapter-muse";
 import type { EnvExtraSpec } from "./adapter-runtime";
 import { type ChildRecord, ChildrenRegistry, isRecordGone, reapOrphans } from "./children";
@@ -37,16 +38,22 @@ function buildProxyEnvExtras(proxyEnv: ProxyEnvConfig): EnvExtraSpec[] {
   return extras;
 }
 
-export function createDefaultAdapters(config: RunnerConfig): Map<string, ProviderAdapter> {
+type GeminiDocuments = GeminiAgyAdapterOptions["documents"];
+export function createDefaultAdapters(
+  config: RunnerConfig,
+  documents?: GeminiDocuments,
+): Map<string, ProviderAdapter> {
   const resolved = resolveAdapterConfig(config);
   const envExtras = buildProxyEnvExtras(resolved.proxyEnv);
   const adapters = new Map<string, ProviderAdapter>();
-  const gemini = new GeminiAgyAdapter({
+  const GeminiAdapter = config.geminiAcpEnabled ? GeminiAcpAdapter : GeminiAgyAdapter;
+  const gemini = new GeminiAdapter({
     binaryPath: resolved.agyBin,
     providerHome: join(resolved.providerHomesRoot, "gemini_agy"),
     trialRootDir: resolved.trialRootDir,
     timeoutMs: resolved.adapterTimeoutMs,
     envExtras,
+    ...(documents !== undefined ? { documents } : {}),
   });
   const codex = new CodexExecAdapter({
     binaryPath: resolved.codexBin,
@@ -87,6 +94,7 @@ export interface RunnerHandle {
 }
 
 type RunnerDeps = {
+  geminiDocuments?: GeminiDocuments;
   adapters?: Map<string, ProviderAdapter>;
   fetchFn?: typeof fetch;
   webSocketFactory?: WebSocketFactory;
@@ -105,6 +113,7 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
 
   let stopping = false;
   let executor: JobExecutor | undefined;
+  let acp: GeminiAcpAdapter | undefined;
   let ws: RunnerWsClient | undefined;
   let pollTimer: NodeJS.Timeout | undefined;
   let heartbeatTimer: NodeJS.Timeout | undefined;
@@ -161,9 +170,12 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
       authToken: config.authToken,
       fetchFn: deps.fetchFn,
     });
+    const adapters = deps.adapters ?? createDefaultAdapters(config, deps.geminiDocuments);
+    const gemini = adapters.get("gemini_agy");
+    if (gemini instanceof GeminiAcpAdapter) acp = gemini;
     executor = new JobExecutor({
       api,
-      adapters: deps.adapters ?? createDefaultAdapters(config),
+      adapters,
       slots: new RunnerSlots({
         maxTotal: config.maxSlotsTotal,
         maxPerProvider: config.maxSlotsPerProvider,
@@ -268,7 +280,11 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
 
     void initialized
       .finally(async () => {
-        await Promise.all([executor?.stopAll(), heartbeatWrite]);
+        try {
+          await Promise.all([executor?.stopAll(), heartbeatWrite]);
+        } finally {
+          await acp?.shutdown();
+        }
       })
       .then(stopped.resolve, stopped.reject);
   }

@@ -29,6 +29,13 @@ export type ExecutionOutcome =
 export interface ExecutionHandle {
   readonly pid?: number;
   readonly pgid?: number;
+  /** At most one delegated job child. A late subscriber receives its identity immediately. */
+  onChildStarted?(listener: (pid: number, pgid?: number) => void): void;
+  /** Called only after completion: e.g. a locally rejected RPC is not a terminal provider reply. */
+  isStopConfirmed?(): boolean;
+  /** Snapshot for an accepted cancellation, not a process-liveness observation.
+   * Undefined means use the pre-existing completion/stop contract (including --print). */
+  cancellationOutcomeUnknown?(): boolean | undefined;
   readonly completion: Promise<ExecutionOutcome>;
   partialContent(): string | null;
   stop(graceMs: number, confirmMs: number): Promise<"exited" | "unconfirmed">;
