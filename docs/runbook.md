@@ -71,7 +71,7 @@ Runner本体と4接続の可否・制約は別に記録。
 
 ## 7. D1バックアップと復旧
 
-[CLIの手順](../ops/backup/README.md)。対象はAPP_DB固定19テーブルと許可列。AUTH_DB・秘密・本番認証データ・暗号化済みGoogleトークンは対象外。`lease_token`／`provider_session_id` は**採取時からNULL**。`app_users.auth_subject_id` は本人対応を確認する参照キー。日次と承認済み変更・移行の直前に採取する。Driveの本命は99_backup（固定ID `1iGHQRmUASxKcTEFQMT_ZI6eXVKchjIi4`）で、世代フォルダにdata.sqlとmanifest.jsonを保存する。CLIで自己検証とDrive一覧の2ファイル・サイズ照合が済んで初めて保存完了。直近分はVMにも残し、VM側pruneは30日目安、Drive側整理は別工程。日次cron開始はPRマージと同時、prod初採取はマージ直後の別運用工程で、この候補では実行しない。採取時刻・適用版・件数・指紋だけを証跡に残す。複数D1クエリは単一時点を保証しない。
+[CLIの手順](../ops/backup/README.md)。対象はAPP_DB固定25テーブルと許可列。AUTH_DB・秘密・本番認証データ・暗号化済みGoogleトークンは対象外。`lease_token`／`provider_session_id` は**採取時からNULL**。`app_users.auth_subject_id` は本人対応を確認する参照キー。日次と承認済み変更・移行の直前に採取する。Driveの本命は99_backup（固定ID `1iGHQRmUASxKcTEFQMT_ZI6eXVKchjIi4`）で、世代フォルダにdata.sqlとmanifest.jsonを保存する。CLIで自己検証とDrive一覧の2ファイル・サイズ照合が済んで初めて保存完了。直近分はVMにも残し、VM側pruneは30日目安、Drive側整理は別工程。日次cron開始はPRマージと同時、prod初採取はマージ直後の別運用工程で、この候補では実行しない。採取時刻・適用版・件数・指紋だけを証跡に残す。複数D1クエリは単一時点を保証しない。
 
 **Drive保存が非ゼロで止まった場合**
 

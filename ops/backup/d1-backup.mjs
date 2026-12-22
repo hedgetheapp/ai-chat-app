@@ -625,7 +625,7 @@ function counter(data) {
 async function migrations(ctx, env) {
   const rows = await ctx.query(env, 'SELECT "name" FROM "d1_migrations" ORDER BY "id";');
   const names = rows.map((r) => r.name);
-  requireThat(same(names, MIGRATIONS), "マイグレーションは固定 app 0001〜0005 と一致しません");
+  requireThat(same(names, MIGRATIONS), "マイグレーションは固定 app 0001〜0007 と一致しません");
   return names;
 }
 
@@ -708,8 +708,11 @@ export async function inspectSchema(ctx, env) {
         typeof r.name === "string" &&
         r.name.startsWith("sqlite_autoindex_" + t + "_") &&
         /^\d+$/.test(r.name.slice(("sqlite_autoindex_" + t + "_").length));
+      const declaredPartialUnique = r.origin === "c" && r.partial === 1;
       requireThat(
-        r.unique === 1 && r.partial === 0 && ["pk", "u"].includes(r.origin) && safeAuto,
+        r.unique === 1 &&
+          ((r.partial === 0 && ["pk", "u"].includes(r.origin) && safeAuto) ||
+            declaredPartialUnique),
         "未確認の一意制約: " + t,
       );
       const ic = await ctx.query(env, "PRAGMA index_info(" + q(r.name) + ");");
@@ -719,6 +722,7 @@ export async function inspectSchema(ctx, env) {
     }
     const expectedKeys = [
       ...d.unique.map((cols) => JSON.stringify(["u", cols])),
+      ...d.partialUnique.map((cols) => JSON.stringify(["c", cols])),
       ...(d.pk.length ? [JSON.stringify(["pk", d.pk])] : []),
     ];
     requireThat(same(sorted(keys), sorted(expectedKeys)), "対象DBの一意制約が相違: " + t);

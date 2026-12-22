@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  ALLOWLIST_VERSION,
   APP_DATABASES,
   APP_MIGRATION_SQL,
   MIGRATIONS,
@@ -32,6 +33,8 @@ const expectedMigrationShas = Object.freeze([
   "fe38b9af493820092569c1507f49a1c3e85312017d3aca5e8cfa1867712dfde2",
   "21558f4a29ecdef9915517c7758a40c732e9d4ae9412b22174d0c749d51b0fa6",
   "23f9dc96093ef3872c1a37b47b54d025efc0ae2cdedff35563262237ee99f5cc",
+  "0c7690fda7c672544e85580a9053910bbc9dcee30ae47517c426eec92b1dc275",
+  "6748a5627a4314b9182e30197ade6ff5f867c96aaf2b1febae0cb8e7cccff8e5",
 ]);
 function database() {
   assert.deepEqual(APP_MIGRATION_SQL.map(checksum), expectedMigrationShas);
@@ -290,7 +293,7 @@ test("database enum rejects AUTH / arbitrary names / prototype names", () => {
     "prod;DELETE",
   ])
     assert.throws(() => resolveDatabase(s));
-  assert.equal(TABLE_NAMES.length, 19);
+  assert.equal(TABLE_NAMES.length, 25);
 });
 test("SQL: explicit columns and NULL projection; no extra columns, no arbitrary table or offsets", () => {
   const sql = selectPage("ai_jobs", 500);
@@ -310,7 +313,7 @@ test("extract and verify: bona fide round trip, private files, two nullification
   const x = await extract(r);
   const v = await verifyBackup(x.backup);
   assert.equal(v.manifest.env, "staging");
-  assert.equal(v.manifest.tables.length, 19);
+  assert.equal(v.manifest.tables.length, 25);
   assert.equal(v.rows.ai_jobs[0][TABLES.ai_jobs.columns.indexOf("lease_token")], null);
   assert.equal(
     v.rows.ai_execution_sessions[0][
@@ -807,7 +810,7 @@ test("remote audited but local terminal directory sync fails: guard kept, no bli
   assert.equal(pending.must_keep_stopped, true);
   assert.match(r.err.at(-1), /ローカル終端保存未確認/);
   assert.doesNotMatch(r.err.at(-1), /反映範囲不明/);
-  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 19);
+  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 25);
   const hold = JSON.parse(await readFile(holdPath(r), "utf8"));
   const visible = path.join(r.dir, r.env, ".restore-terminal-" + hold.attempt + ".json");
   assert.ok(await lstat(visible));
@@ -994,7 +997,7 @@ test("durable in-window restore uses the signed account and real-ID binding for 
   assert.equal(result.local_terminal_saved, true);
   assert.equal(result.resume_authorized, false);
   const writes = mutations(r);
-  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 19);
+  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 25);
   assert.ok(writes.some(({ sql }) => sql.startsWith("INSERT")));
   assert.ok(writes.some(({ sql }) => sql.startsWith("UPDATE")));
   assert.equal(result.submitted, writes.length);
@@ -1251,4 +1254,92 @@ test("upload: modified incomplete generation fails local verification before any
   await r.cli(["upload", "--backup", gen], 1);
   assert.deepEqual(r.drive.log, []);
   assert.ok((await lstat(path.join(gen, ".incomplete"))).isFile());
+});
+
+test("scope: canon is app 0001–0007 with the six lesson tables appended", () => {
+  assert.equal(ALLOWLIST_VERSION, "app-0001-0007.t29.v2");
+  assert.deepEqual(MIGRATIONS, [
+    "0001_phase1_initial.sql",
+    "0002_task_organization.sql",
+    "0003_document_base_revision.sql",
+    "0004_runner_heartbeats.sql",
+    "0005_member_icon_preset.sql",
+    "0006_sync_read_indexes.sql",
+    "0007_loop_lessons.sql",
+  ]);
+  assert.deepEqual(TABLE_NAMES.slice(19), [
+    "memories_and_rules",
+    "lesson_sources",
+    "lesson_claim_selections",
+    "lesson_references",
+    "lesson_outcomes",
+    "lesson_check_pending",
+  ]);
+  // The 0007 tables carry no nullified identifier columns.
+  for (const t of TABLE_NAMES.slice(19)) assert.deepEqual(TABLES[t].redact, []);
+  assert.deepEqual(TABLES.lesson_references.partialUnique, [
+    ["lesson_id", "job_id", "attempt_generation", "reference_kind"],
+    ["lesson_id", "conversation_id", "read_event_id"],
+  ]);
+  for (const t of TABLE_NAMES.slice(0, 19)) assert.deepEqual(TABLES[t].partialUnique, []);
+});
+
+test("extract and verify: 0007 lesson rows round trip without nullification", async (t) => {
+  const r = await rig(t);
+  put(r.db, "memories_and_rules", {
+    id: "les1",
+    status: "draft",
+    revision: 1,
+    proposed_by_member_id: "m",
+    title: "fixture-lesson",
+  });
+  put(r.db, "lesson_sources", { lesson_id: "les1", source_kind: "document", source_id: "d1" });
+  put(r.db, "lesson_claim_selections", {
+    id: "lcs1",
+    lesson_id: "les1",
+    lesson_revision: 1,
+    job_id: "job",
+    attempt_generation: 0,
+    decision: "selected",
+    selection_reason: "fixture-reason",
+  });
+  put(r.db, "lesson_references", {
+    id: "lref1",
+    lesson_id: "les1",
+    lesson_revision: 1,
+    reference_kind: "auto_presented",
+    job_id: "job",
+    attempt_generation: 0,
+    reader_type: "ai_member",
+    reader_id: "m",
+  });
+  put(r.db, "lesson_outcomes", {
+    id: "lo1",
+    lesson_id: "les1",
+    lesson_revision: 1,
+    job_id: "job",
+    attempt_generation: 0,
+    usage_status: "used",
+  });
+  put(r.db, "lesson_check_pending", {
+    id: "lcp1",
+    lesson_id: "les1",
+    source_kind: "document",
+    source_id: "d1",
+    drift_kind: "update",
+  });
+  const x = await extract(r);
+  const v = await verifyBackup(x.backup);
+  for (const name of TABLE_NAMES.slice(19)) assert.equal(v.rows[name].length, 1, name);
+  const titleAt = TABLES.memories_and_rules.columns.indexOf("title");
+  assert.equal(v.rows.memories_and_rules[0][titleAt], "fixture-lesson");
+  const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
+  for (const name of TABLE_NAMES.slice(19)) assert.equal(counts[name], 1, name);
+});
+
+test("schema: dropping a declared partial unique index is rejected", async (t) => {
+  const r = await rig(t);
+  r.db.exec("DROP INDEX idx_lesson_references_job_unique");
+  await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
+  assert.match(r.err.at(-1), /固定APP DDLが不一致/);
 });
