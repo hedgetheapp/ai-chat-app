@@ -297,10 +297,17 @@
   padding: 4px 10px;
   font-size: 12px;
 }
+/* スレッド操作は常設の行にしない（§1.2）。幅を問わず行の上に重ねる絶対配置で、
+   レイアウトの場所を取らない。 */
 .cv-actions {
+  position: absolute;
+  right: 0;
+  top: 0;
   text-align: end;
+  /* 隠れている間は入れ物ごとポインタを透過させる（行の右上に重なる本文や
+     スピーカー行のリンクを塞がない）。表示状態では .cv-branch 側が auto になる。 */
+  pointer-events: none;
 }
-.cv-trigger,
 .cv-branch,
 .cv-replies button,
 .cv-autonomous button,
@@ -308,11 +315,30 @@
   min-height: 44px;
   color: #0b57d0;
 }
+/* display:none / visibility:hidden では隠さない（キーボード操作を常に到達可能に保つ）。
+   opacity と pointer-events で隠し、ホバー・フォーカス・メニュー開で見せる。 */
 .cv-branch {
-  display: none;
-}
-[data-menu="true"] .cv-branch {
   display: inline-block;
+  opacity: 0;
+  pointer-events: none;
+  background: white;
+  border: 1px solid #e3e7ed;
+  border-radius: 8px;
+}
+.cv-actions:focus-within .cv-branch,
+[data-menu="true"] .cv-branch {
+  opacity: 1;
+  pointer-events: auto;
+}
+/* .cv-actions / .cv-replies は共通メッセージブロック（.cv-msg-main）の内側に入るため、
+   直下子ではなく [data-scroll-content] 配下の子孫として照合する。
+   行ホバーでの開示はホバー可能な入力機器に限る（タッチでは :hover がタップ後に残り、
+   メニューを閉じたあとも操作ボタンが押せてしまうため）。 */
+@media (hover: hover) {
+  [data-cv-row]:hover [data-scroll-content] .cv-actions .cv-branch {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 .cv-preview {
   margin-top: 7px;
@@ -576,32 +602,8 @@
   .cv-pc {
     display: inline;
   }
-  .cv-mobile,
-  .cv-trigger {
+  .cv-mobile {
     display: none;
-  }
-  .cv-actions {
-    position: absolute;
-    right: 0;
-    top: 0;
-  }
-  .cv-branch {
-    display: inline-block;
-    opacity: 0;
-    pointer-events: none;
-    background: white;
-    border: 1px solid #e3e7ed;
-    border-radius: 8px;
-  }
-  .cv-actions:focus-within .cv-branch {
-    opacity: 1;
-    pointer-events: auto;
-  }
-  /* .cv-actions / .cv-replies は共通メッセージブロック（.cv-msg-main）の内側に入るため、
-     直下子ではなく [data-scroll-content] 配下の子孫として照合する。 */
-  [data-cv-row]:hover [data-scroll-content] .cv-actions .cv-branch {
-    opacity: 1;
-    pointer-events: auto;
   }
 }
 
