@@ -350,6 +350,7 @@ export const EXP_EVENT_TYPES = [
   "doc_created",
   "handoff",
   "approval_granted",
+  "lesson_approved",
 ] as const;
 export const ExpEventTypeSchema = z.enum(EXP_EVENT_TYPES);
 export type ExpEventType = z.infer<typeof ExpEventTypeSchema>;
@@ -358,6 +359,6 @@ export const EXP_TARGET_TYPES = ["ai_member", "user"] as const;
 export const ExpTargetTypeSchema = z.enum(EXP_TARGET_TYPES);
 export type ExpTargetType = z.infer<typeof ExpTargetTypeSchema>;
 
-export const EXP_SOURCE_REF_TYPES = ["ai_job", "task", "document", "approval"] as const;
+export const EXP_SOURCE_REF_TYPES = ["ai_job", "task", "document", "approval", "lesson"] as const;
 export const ExpSourceRefTypeSchema = z.enum(EXP_SOURCE_REF_TYPES);
 export type ExpSourceRefType = z.infer<typeof ExpSourceRefTypeSchema>;

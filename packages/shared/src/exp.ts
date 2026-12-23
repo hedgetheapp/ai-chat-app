@@ -11,6 +11,7 @@ export const EXP_REWARDS = {
   docCreated: 15,
   handoff: 5,
   approvalGrantedAi: 5,
+  lessonApproved: 10,
   approvalGrantedUser: 10,
 } as const;
 

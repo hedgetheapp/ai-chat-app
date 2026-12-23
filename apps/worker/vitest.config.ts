@@ -4,6 +4,10 @@ const workersModule = "virtual:node-test-cloudflare-workers";
 const resolvedWorkersModule = `\0${workersModule}`;
 
 export default defineConfig({
+  test: {
+    // G2 HTTP テストの隔離フィクスチャ接続点を登録する（テスト基盤。製品コードではない）
+    setupFiles: ["./test/lessons-g2-fixture.ts"],
+  },
   resolve: {
     alias: [{ find: /^cloudflare:workers$/, replacement: workersModule }],
   },
