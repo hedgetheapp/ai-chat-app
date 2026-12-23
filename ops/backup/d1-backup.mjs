@@ -681,27 +681,27 @@ async function migrationDdl() {
   return expectedSqlSchema;
 }
 
-async function readSchemaVersion(ctx, env) {
-  const rows = await ctx.query(env, "PRAGMA schema_version;");
-  const message = "対象DBのスキーマ版数を確認できません。削除なし";
-  requireThat(Array.isArray(rows) && rows.length === 1, message);
-  exactKeys(rows[0], ["schema_version"], message);
-  requireThat(Number.isSafeInteger(rows[0].schema_version), message);
-  return rows[0].schema_version;
+// Re-read the whole DDL and compare it against the canonical migrated schema.
+// D1 has no compatible version-counter pragma, so change detection re-observes
+// this full fingerprint instead: any DDL state a probe observes is re-observed
+// immediately after that probe, before it can be used or restored.
+async function assertSchemaIntact(ctx, env, message) {
+  const remote = projectDdl(await ctx.query(env, SCHEMA_SQL), true);
+  requireThat(same(remote, await migrationDdl()), message);
 }
 
+const DDL_MISMATCH = "対象DBの固定APP DDLが不一致（生成列・CHECK・既定値・索引を含む）。削除なし";
+const DDL_CHANGED =
+  "対象DBの固定APP DDLが照合中に変化（生成列・CHECK・既定値・索引を含む）。削除なし";
+
 export async function inspectSchema(ctx, env) {
-  const initialVersion = await readSchemaVersion(ctx, env);
   const mig = await migrations(ctx, env);
-  const remote = projectDdl(await ctx.query(env, SCHEMA_SQL), true);
-  requireThat(
-    same(remote, await migrationDdl()),
-    "対象DBの固定APP DDLが不一致（生成列・CHECK・既定値・索引を含む）。削除なし",
-  );
+  await assertSchemaIntact(ctx, env, DDL_MISMATCH);
   let uniqueMismatch = null;
   for (const t of TABLE_NAMES) {
     const d = TABLES[t];
     const cols = await ctx.query(env, "PRAGMA table_xinfo(" + q(t) + ");");
+    await assertSchemaIntact(ctx, env, DDL_CHANGED);
     const observed = cols.map((r) => [r.name, r.type, r.notnull, r.pk, r.hidden]);
     const expected = d.columns.map((c) => [
       c,
@@ -712,6 +712,7 @@ export async function inspectSchema(ctx, env) {
     ]);
     requireThat(same(observed, expected), "対象DBの許可列・型・主キーが相違: " + t);
     const indexList = await ctx.query(env, "PRAGMA index_list(" + q(t) + ");");
+    await assertSchemaIntact(ctx, env, DDL_CHANGED);
     const keys = [];
     for (const r of indexList) {
       if (r.unique === 0) continue;
@@ -727,6 +728,7 @@ export async function inspectSchema(ctx, env) {
         "未確認の一意制約: " + t,
       );
       const ic = await ctx.query(env, "PRAGMA index_info(" + q(r.name) + ");");
+      await assertSchemaIntact(ctx, env, DDL_CHANGED);
       const cols = ic.sort((a, b) => a.seqno - b.seqno).map((x) => x.name);
       // Declared partial unique indexes are pinned by their canonical name as
       // well as their columns: a same-column index under another name is not
@@ -745,6 +747,7 @@ export async function inspectSchema(ctx, env) {
     // Keep the first mismatch, but report intervening DDL changes first.
     if (!same(sorted(keys), sorted(expectedKeys))) uniqueMismatch ??= t;
     const fks = await ctx.query(env, "PRAGMA foreign_key_list(" + q(t) + ");");
+    await assertSchemaIntact(ctx, env, DDL_CHANGED);
     const shape = fks.map((r) => {
       requireThat(r.seq === 0 && r.on_update === "NO ACTION", "未確認の参照関係: " + t);
       return JSON.stringify([r.from, r.table, r.to, r.on_delete]);
@@ -754,20 +757,10 @@ export async function inspectSchema(ctx, env) {
       "対象DBの参照関係が相違: " + t,
     );
   }
-  // The PRAGMA probes above are separate queries: a DDL change landing between
-  // the opening sqlite_schema comparison and the last probe (e.g. a partial
-  // unique index recreated with a different WHERE clause) would otherwise be
-  // invisible to both. Re-run the full DDL comparison so any change during
+  // The PRAGMA probes above are separate queries, so the fingerprint is
+  // re-checked after every one of them and once more here: any change during
   // inspection fails closed.
-  const recheck = projectDdl(await ctx.query(env, SCHEMA_SQL), true);
-  requireThat(
-    same(recheck, await migrationDdl()),
-    "対象DBの固定APP DDLが照合中に変化（生成列・CHECK・既定値・索引を含む）。削除なし",
-  );
-  requireThat(
-    (await readSchemaVersion(ctx, env)) === initialVersion,
-    "対象DBのスキーマ版数が照合中に変化（DDL変更を検知）。削除なし",
-  );
+  await assertSchemaIntact(ctx, env, DDL_CHANGED);
   requireThat(uniqueMismatch === null, "対象DBの一意制約が相違: " + uniqueMismatch);
   return mig;
 }

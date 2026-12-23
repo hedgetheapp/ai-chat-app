@@ -1053,8 +1053,7 @@ test("Wrangler child preserves JSON stdout and does not expose stderr", async (t
     'if (["none", "error", "warn"].includes(process.env.WRANGLER_LOG)) process.exit(0);',
     "const sql = args[idx + 1];",
     "let rows;",
-    'if (sql === "PRAGMA schema_version;") rows = [{ schema_version: 1 }];',
-    "else if (sql.includes('FROM \"d1_migrations\"')) rows = " +
+    "if (sql.includes('FROM \"d1_migrations\"')) rows = " +
       JSON.stringify(MIGRATIONS.map((name) => ({ name }))) +
       ";",
     'else if (sql.includes("FROM sqlite_schema")) rows = [{ unexpected: true }];',
@@ -1419,8 +1418,9 @@ for (const [variant, replacement, predicate] of [
       }
     });
     await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
-    assert.ok(restored);
-    assert.match(r.err.at(-1), /スキーマ版数が照合中に変化/);
+    // The fingerprint check fires immediately after `index_list`, so the
+    // restore hook never runs: the swap is caught while it is still live.
+    assert.match(r.err.at(-1), /固定APP DDLが照合中に変化/);
     assert.equal(mutations(r).length, 0);
   });
 }
