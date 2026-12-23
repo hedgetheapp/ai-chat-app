@@ -780,6 +780,59 @@ describe("Conversation screen & component tests (T-23)", () => {
   });
 
   describe("JobStatusBar (状態別操作・結果不明の非完了扱い・経過時計の整形と保持停止・S8 unresumable)", () => {
+    it.each([
+      { resolved: false, stageOne: true, focused: false, hasSyncError: false, visible: true },
+      { resolved: true, stageOne: true, focused: false, hasSyncError: false, visible: false },
+      { resolved: true, stageOne: true, focused: true, hasSyncError: false, visible: true },
+      { resolved: true, stageOne: true, focused: false, hasSyncError: true, visible: true },
+      { resolved: true, stageOne: false, focused: false, hasSyncError: false, visible: true },
+    ])(
+      "完了した起点の状態欄 resolved=$resolved stageOne=$stageOne focused=$focused error=$hasSyncError",
+      ({ resolved, stageOne, focused, hasSyncError, visible }) => {
+        const answer = makeMessage({
+          id: "answer",
+          server_seq: 2,
+          sender_type: "ai_member",
+          sender_member_id: "mem-ai-1",
+          delivery_status: "completed",
+          job_id: "job-1",
+          content_md: "返答",
+        });
+        const row: ConversationDisplayRow = {
+          kind: "confirmed",
+          message_id: answer.id,
+          server_seq: answer.server_seq,
+          message: answer,
+          display_category: "normal",
+          has_body: true,
+          local_outbox: null,
+        };
+        renderInProviders(
+          <JobStatusBar
+            stageOne={stageOne}
+            focused={focused}
+            originMessage={makeMessage()}
+            jobs={[makeJob({ status: "completed", result_message_id: answer.id })]}
+            confirmedRows={resolved ? [row] : []}
+            membersById={new Map(MEMBERS.map((m) => [m.id, m]))}
+            projects={PROJECTS}
+            isMainConversation
+            isArchived={false}
+            hasZeroEnabledProviders={false}
+            hasCaughtUpToBoundary
+            hasSyncError={hasSyncError}
+            frozenNowMs={null}
+            onSyncNow={async () => true}
+          />,
+          createTestEngine("completed-origin"),
+        );
+        const bar = screen.queryByTestId("job-status-bar-msg-1");
+        if (visible) expect(bar).toBeInTheDocument();
+        else expect(bar).toBeNull();
+        if (!resolved) expect(bar).toHaveTextContent("本文未取得");
+      },
+    );
+
     it("shows state-specific action buttons, handles uncertain action errors without completing, and manages elapsed clock", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-12-15T01:02:30.000Z"));

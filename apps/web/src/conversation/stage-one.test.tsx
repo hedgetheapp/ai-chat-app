@@ -16,7 +16,14 @@ import {
 import { WindowsProvider } from "../windows";
 import { JobStatusBar } from "./job-status-bar";
 import { MessageRow } from "./message-row";
-import { holdNew, LiveMembers, previousOrigin, StageFields, ThreadEntrance } from "./stage-one";
+import {
+  CompletedCard,
+  holdNew,
+  LiveMembers,
+  previousOrigin,
+  StageFields,
+  ThreadEntrance,
+} from "./stage-one";
 import type {
   ConversationDetail,
   ConversationMember,
@@ -385,6 +392,53 @@ it("matches asynchronous results to origin job, conversation and intervening req
   ).toBeNull();
 });
 
+it("完了カードの先頭行に元依頼と278秒の実績を並べ、末尾のボタンで全文を開閉する", () => {
+  const message = makeMessage({ content_md: "設計の確認\r\n依頼の補足" });
+  const job = makeJob({
+    status: "completed",
+    started_at: "2026-12-15T01:03:00.000Z",
+    ended_at: "2026-12-15T01:07:38.000Z",
+  });
+  const text = "結果1\n結果2\n結果3";
+  const { container } = render(
+    <CompletedCard origin={{ message, job }} text={text} full={<div>{text}</div>} />,
+  );
+  const header = container.querySelector(".cv-completed > .cv-completed-header:first-child");
+  expect(header?.querySelector(":scope > .cv-completed-ref")?.textContent).toBe(
+    `↪ ${hourMinute(message.created_at)} の依頼（設計の確認）`,
+  );
+  expect(header?.querySelector(":scope > .cv-completed-pill")?.textContent).toBe("完了・4分38秒");
+
+  const button = screen.getByRole("button", { name: "差分・全文を開く ›", expanded: false });
+  expect(container.querySelector(".cv-completed > .cv-completed-footer:last-child > button")).toBe(
+    button,
+  );
+  expect(container.querySelector(".cv-excerpt")?.textContent).toBe("結果1\n結果2");
+  expect(container.textContent).not.toContain("結果3");
+  fireEvent.click(button);
+  expect(button.getAttribute("aria-expanded")).toBe("true");
+  expect(button.textContent).toBe("全文を閉じる");
+  expect(container.querySelector(".cv-excerpt")).toBeNull();
+  expect(container.textContent).toContain(text);
+  fireEvent.click(button);
+  expect(button.getAttribute("aria-expanded")).toBe("false");
+  expect(button.textContent).toBe("差分・全文を開く ›");
+  expect(container.querySelector(".cv-excerpt")?.textContent).toBe("結果1\n結果2");
+  expect(container.textContent).not.toContain("結果3");
+});
+
+it("完了カードは空の依頼先頭行を補わず、終了時刻がなければ完了のみを表示する", () => {
+  const message = makeMessage({ content_md: "\n依頼の補足" });
+  const job = makeJob({ status: "completed", ended_at: null });
+  const { container } = render(
+    <CompletedCard origin={{ message, job }} text="結果" full={<div>結果</div>} />,
+  );
+  expect(container.querySelector(".cv-completed-ref")?.textContent).toBe(
+    `↪ ${hourMinute(message.created_at)} の依頼（）`,
+  );
+  expect(container.querySelector(".cv-completed-pill")?.textContent).toBe("完了");
+});
+
 // 項目1：現行契約で取得できるのは「L / S / I がすべて不在」の組み合わせだけ。
 // 画面経路（JobStatusBar）でその組み合わせを確認する。8 通りの直接入力は上で網羅している。
 it("screen path: a running job shows no stage label, no history toggle and no session under the current contract", () => {
@@ -695,6 +749,26 @@ function flatRuleBody(css: string, selectorFragment: string): string {
   const close = flat.indexOf("}", open);
   return flat.slice(open + 1, close);
 }
+
+it("完了カードは依頼だけを1行省略し、完了ピルとフッター操作を右端に置く", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const header = flatRuleBody(css, ".cv-completed-header");
+  expect(header).toMatch(/display:\s*flex;/);
+  expect(header).toMatch(/flex-wrap:\s*nowrap;/);
+  expect(header).toMatch(/justify-content:\s*space-between;/);
+  const ref = flatRuleBody(css, ".cv-completed-ref");
+  expect(ref).toMatch(/min-width:\s*0;/);
+  expect(ref).toMatch(/overflow:\s*hidden;/);
+  expect(ref).toMatch(/text-overflow:\s*ellipsis;/);
+  expect(ref).toMatch(/white-space:\s*nowrap;/);
+  const pill = flatRuleBody(css, ".cv-completed-pill");
+  expect(pill).toMatch(/flex:\s*none;/);
+  expect(pill).toMatch(/white-space:\s*nowrap;/);
+  const footer = flatRuleBody(css, ".cv-completed-footer");
+  expect(footer).toMatch(/border-top:\s*1px solid #a8dab5;/);
+  expect(footer).toMatch(/display:\s*flex;/);
+  expect(footer).toMatch(/justify-content:\s*flex-end;/);
+});
 
 // 修正1・2：共通メッセージブロック化で .cv-actions / .cv-replies は [data-scroll-content] の
 // 直下子ではなくなったため、行ホバーでの分岐ボタン表示と開いているプレビューの強調は

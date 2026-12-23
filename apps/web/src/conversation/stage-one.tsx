@@ -297,16 +297,29 @@ export function CompletedCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const elapsed = jobElapsedSeconds(origin.job);
+  const requestName = origin.message.content_md.split(/\r?\n/, 1)[0];
   return (
     <div className="cv-completed">
-      <p>↪ {shortTime(origin.message.created_at)} の依頼</p>
-      <strong>{origin.message.content_md.split(/\r?\n/, 1)[0]}</strong>
-      <p>完了{elapsed !== null ? ` ・ ${elapsed}秒` : ""}</p>
+      <div className="cv-completed-header">
+        <span className="cv-completed-ref">
+          ↪ {shortTime(origin.message.created_at)} の依頼（{requestName}）
+        </span>
+        <span className="cv-completed-pill">
+          完了
+          {elapsed !== null && (
+            <>
+              ・<ActualDuration seconds={elapsed} />
+            </>
+          )}
+        </span>
+      </div>
       {!expanded && <p className="cv-excerpt">{text.split(/\r?\n/).slice(0, 2).join("\n")}</p>}
-      <button type="button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
-        {expanded ? "全文を閉じる" : "差分・全文を開く ›"}
-      </button>
       {expanded && full}
+      <div className="cv-completed-footer">
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+          {expanded ? "全文を閉じる" : "差分・全文を開く ›"}
+        </button>
+      </div>
     </div>
   );
 }

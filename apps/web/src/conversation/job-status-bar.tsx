@@ -177,6 +177,27 @@ export function JobStatusBar({
     };
   });
 
+  // 段1では全件の返信本文が反映済みなら、起点側の完了表示を省く。
+  if (
+    stageOne &&
+    !focused &&
+    !hasSyncError &&
+    displayedJobs.every(
+      (job, index) =>
+        job.status === "completed" &&
+        !pendingOperations.has(job.job_id) &&
+        !jobRefusals.has(job.job_id) &&
+        evaluateReplyBodySyncState({
+          job: jobs[index] ?? job,
+          confirmedRows,
+          hasCaughtUpToBoundary,
+          hasSyncError,
+        }) === "resolved",
+    )
+  ) {
+    return null;
+  }
+
   const partialBodyJobIds = new Set<string>();
   for (const row of confirmedRows) {
     if (
