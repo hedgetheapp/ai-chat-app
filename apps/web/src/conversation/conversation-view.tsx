@@ -23,6 +23,8 @@ import {
   fetchProjectMembers,
 } from "./api";
 import { ConversationComposer } from "./composer";
+import { holdNew, LiveMembers, previousOrigin, shortTime } from "./stage-one";
+import "./stage-one.css";
 import { InlineThread } from "./inline-thread";
 import { originalRecipient } from "./job-status-bar";
 import { locate, matchesThread, reach } from "./landing";
@@ -133,6 +135,7 @@ export function ConversationView({
 
   const currentProject = projects.find((p) => p.id === projectId);
   const isArchived = archived || (!!projectId && currentProject?.status !== "active");
+  const sectionRef = useRef<HTMLElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const session = useConversationSyncSession(conversationId, {
     visible,
@@ -168,6 +171,10 @@ export function ConversationView({
   const [membersLoading, setMembersLoading] = useState(true);
   const [membersError, setMembersError] = useState<string | null>(null);
 
+  const [liveRoster, setLiveRoster] = useState<{
+    project: string;
+    members: readonly ConversationMember[];
+  } | null>(null);
   const memberOwner = useRef<AbortController | null>(null);
   const loadMembers = useCallback(async () => {
     memberOwner.current?.abort();
@@ -184,17 +191,17 @@ export function ConversationView({
       if (projectId) {
         const assignments = await fetchProjectMembers(projectId, signal);
         if (signal?.aborted) return;
-        setProjectCandidates(
-          assignments
-            .filter(
-              (a) =>
-                a.project_id === projectId &&
-                a.is_active &&
-                a.member_id === a.member.id &&
-                !a.member.is_archived,
-            )
-            .map((a) => a.member),
-        );
+        const roster = assignments
+          .filter(
+            (a) =>
+              a.project_id === projectId &&
+              a.is_active &&
+              a.member_id === a.member.id &&
+              !a.member.is_archived,
+          )
+          .map((a) => a.member);
+        setProjectCandidates(roster);
+        setLiveRoster({ project: projectId, members: roster });
       } else {
         setProjectCandidates(members.filter((m) => !m.is_archived));
       }
@@ -248,8 +255,38 @@ export function ConversationView({
     return map;
   }, [session.jobSnapshots]);
 
+  const activeOrigins = new Set(
+    session.jobSnapshots.filter((j) => j.status === "running").map((j) => j.message_id),
+  );
+  const working = new Set<string>();
+  let paused = 0;
+  for (const row of session.displayState.rows) {
+    if (row.kind === "local") {
+      if (row.entry.conversation_id === conversationId && row.entry.state === "paused_auth")
+        paused++;
+    } else if (
+      row.message.conversation_id === conversationId &&
+      activeOrigins.has(row.message_id)
+    ) {
+      const member = originalRecipient(row.message.structured_actions_json);
+      if (member) working.add(member);
+    }
+  }
+  const composerBusy = useCallback(
+    () =>
+      !!sectionRef.current?.querySelector("[data-cv-composer]:focus-within") ||
+      !!conversationSessionStore.getViewState(conversationId).composerDraft.content,
+    [conversationId],
+  );
+
   // スクロール位置管理（末尾追従・過去ログ閲覧時の基準メッセージ保持・新着案内）
-  const prevRowCountRef = useRef<number>(session.displayState.rows.length);
+
+  const unreadBaseline = useRef<{
+    conversation: string;
+    count: number;
+    notices: Set<string>;
+    loaded: boolean;
+  } | null>(null);
   const [hasUnreadNew, setHasUnreadNew] = useState(false);
   const [retryLanding, setRetryLanding] = useState(0);
   const [failedRequest, setFailedRequest] = useState<LandingRequest | null>(null);
@@ -377,17 +414,42 @@ export function ConversationView({
   // 行数増加時の末尾追従／新着案内
   useEffect(() => {
     const currentCount = session.displayState.rows.length;
-    const prevCount = prevRowCountRef.current;
-    prevRowCountRef.current = currentCount;
 
-    if (positioning.current) return;
-
-    if (currentCount > prevCount) {
-      if (viewState.followTail) {
+    const before = unreadBaseline.current;
+    const notices = new Set(
+      session.completedNotices
+        .filter((n) => n.conversationId === conversationId)
+        .map((n) => n.jobId),
+    );
+    unreadBaseline.current = {
+      conversation: conversationId,
+      count: currentCount,
+      notices,
+      loaded: session.hasLoadedOnce,
+    };
+    if (!before || before.conversation !== conversationId) {
+      setHasUnreadNew(false);
+      return;
+    }
+    if (positioning.current || !before.loaded) return;
+    const newNotice = !isInWindow && Array.from(notices).some((id) => !before.notices.has(id));
+    if (currentCount > before.count || newNotice) {
+      if (
+        !holdNew(
+          viewState.followTail,
+          !isInWindow && composerBusy(),
+          false,
+          !isInWindow && !!session.syncError,
+        )
+      ) {
         cancelRestore();
         restore.current = window.requestAnimationFrame(() => {
           restore.current = null;
           if (positioning.current) return;
+          if (!isInWindow && composerBusy()) {
+            setHasUnreadNew(true);
+            return;
+          }
           const el = scrollContainerRef.current;
           if (el) {
             el.scrollTop = el.scrollHeight;
@@ -397,7 +459,17 @@ export function ConversationView({
         setHasUnreadNew(true);
       }
     }
-  }, [session.displayState.rows.length, viewState.followTail, cancelRestore]);
+  }, [
+    session.displayState.rows.length,
+    session.completedNotices,
+    session.hasLoadedOnce,
+    session.syncError,
+    viewState.followTail,
+    cancelRestore,
+    isInWindow,
+    composerBusy,
+    conversationId,
+  ]);
 
   // 初回の位置復元は明示的な移動を追い越さない。
   useEffect(() => {
@@ -466,7 +538,7 @@ export function ConversationView({
     const nearBottom = distanceFromBottom <= 36;
 
     if (nearBottom) {
-      setHasUnreadNew(false);
+      if (isInWindow || (!composerBusy() && !session.syncError)) setHasUnreadNew(false);
       if (!viewState.followTail) {
         conversationSessionStore.updateViewState(conversationId, (prev) => ({
           ...prev,
@@ -485,7 +557,15 @@ export function ConversationView({
       anchorMessageId: position?.key ?? prev.anchorMessageId,
       anchorOffsetPx: position?.offset ?? prev.anchorOffsetPx,
     }));
-  }, [conversationId, viewState.followTail, cancelRestore, onViewportScroll]);
+  }, [
+    conversationId,
+    viewState.followTail,
+    cancelRestore,
+    onViewportScroll,
+    isInWindow,
+    composerBusy,
+    session.syncError,
+  ]);
 
   // スレッド展開／作成（判断6）
   const handleToggleThread = useCallback(
@@ -735,6 +815,8 @@ export function ConversationView({
 
   return (
     <section
+      ref={sectionRef}
+      data-cv-pane={!isInWindow || undefined}
       data-testid={`conversation-view-${conversationId}`}
       className={cn(
         "flex h-full min-h-0 min-w-0 flex-col rounded-[var(--radius-lg)] border border-border bg-surface",
@@ -742,6 +824,12 @@ export function ConversationView({
         className,
       )}
     >
+      {!isInWindow && paused > 0 && (
+        <div className="cv-warning" role="alert">
+          認証が期限切れのため送信を停止しています（未達 {paused}件）{" "}
+          <Link to="/login">再ログイン</Link>
+        </div>
+      )}
       {/* 会話ヘッダ */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -829,28 +917,30 @@ export function ConversationView({
           isInWindow && "max-h-[min(6rem,24dvh)] overflow-y-auto overscroll-contain",
         )}
       >
-        {session.completedNotices.map((notice) => (
-          <StatusBanner
-            key={notice.jobId}
-            role="status"
-            title="返答が完了しました"
-            className="rounded-[var(--radius-md)]"
-            actions={
-              <>
-                <Button variant="outline" size="sm" onClick={() => void jump(notice)}>
-                  対象行へ移動
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => session.dismissCompletedNotice(notice.jobId)}
-                >
-                  閉じる
-                </Button>
-              </>
-            }
-          />
-        ))}
+        {session.completedNotices
+          .filter((n) => isInWindow || n.conversationId === conversationId)
+          .map((notice) => (
+            <StatusBanner
+              key={notice.jobId}
+              role="status"
+              title="返答が完了しました"
+              className="rounded-[var(--radius-md)]"
+              actions={
+                <>
+                  <Button variant="outline" size="sm" onClick={() => void jump(notice)}>
+                    対象行へ移動
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => session.dismissCompletedNotice(notice.jobId)}
+                  >
+                    閉じる
+                  </Button>
+                </>
+              }
+            />
+          ))}
       </div>
 
       <SyncTools session={session} />
@@ -888,6 +978,22 @@ export function ConversationView({
         </div>
       ) : null}
 
+      {!isInWindow && session.syncError && !boardApprovalLanding && session.hasLoadedOnce && (
+        <div className="cv-sync" role="status">
+          最新状態の取得に失敗
+          {session.lastFetchedAtMs !== null && `（最終取得 ${shortTime(session.lastFetchedAtMs)}）`}
+          <button type="button" onClick={() => void session.syncNow()}>
+            再試行
+          </button>
+        </div>
+      )}
+      {!isInWindow && !isMainConversation && projectId && liveRoster?.project === projectId && (
+        <LiveMembers
+          members={liveRoster.members}
+          working={working}
+          stale={!!membersError || !!session.syncError}
+        />
+      )}
       {/* メッセージ列 */}
       <div
         data-sync-viewport=""
@@ -911,8 +1017,13 @@ export function ConversationView({
             onRetry={() => void session.syncNow()}
           />
         ) : (
-          <div className="flex flex-col gap-[var(--density-message-gap)]">
-            {!boardApprovalLanding && session.syncError ? (
+          <div
+            data-cv-column={!isInWindow || undefined}
+            className="flex flex-col gap-[var(--density-message-gap)]"
+          >
+            {!boardApprovalLanding &&
+            session.syncError &&
+            (isInWindow || !session.hasLoadedOnce) ? (
               <FetchErrorView
                 variant={session.hasLoadedOnce ? "update" : "initial"}
                 target="会話"
@@ -928,10 +1039,21 @@ export function ConversationView({
                 data-testid={`conversation-empty-${conversationId}`}
                 className="py-8 text-center text-sm text-muted-foreground"
               >
-                {session.hasLoadedOnce ? "まだ発言はありません。" : "会話を読み込み中…"}
+                {session.hasLoadedOnce
+                  ? isArchived
+                    ? "閲覧専用です（メッセージはありません）"
+                    : "まだ発言はありません。"
+                  : "会話を読み込み中…"}
               </p>
             ) : (
               session.displayState.rows.map((row) => {
+                if (
+                  !isInWindow &&
+                  (row.kind === "confirmed"
+                    ? row.message.conversation_id
+                    : row.entry.conversation_id) !== conversationId
+                )
+                  return null;
                 const expandedThread =
                   row.kind === "confirmed"
                     ? (viewState.expandedThreads[row.message_id] ?? null)
@@ -944,6 +1066,17 @@ export function ConversationView({
                 return (
                   <MessageRow
                     key={`${row.kind}:${row.message_id}`}
+                    stageOne={!isInWindow}
+                    completion={
+                      !isInWindow
+                        ? previousOrigin(
+                            row,
+                            session.displayState.rows,
+                            session.jobSnapshots,
+                            conversationId,
+                          )
+                        : null
+                    }
                     row={row}
                     allRows={session.displayState.rows}
                     jobsForOrigin={
@@ -1011,35 +1144,38 @@ export function ConversationView({
       </div>
 
       {/* 新着案内（メッセージ列の下端、コンポーザの直上・骨格 §3） */}
-      {hasUnreadNew ? (
-        <div className="flex shrink-0 justify-center border-t border-border bg-background py-1.5">
-          <Button
-            variant="outline"
-            size="sm"
-            data-testid={`jump-to-latest-${conversationId}`}
-            onClick={scrollToBottom}
-          >
-            新着へ移動
-          </Button>
-        </div>
-      ) : null}
+      <div data-cv-bottom={!isInWindow || undefined}>
+        {hasUnreadNew ? (
+          <div className="flex shrink-0 justify-center border-t border-border bg-background py-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid={`jump-to-latest-${conversationId}`}
+              onClick={scrollToBottom}
+            >
+              新着へ移動
+            </Button>
+          </div>
+        ) : null}
 
-      {/* コンポーザ */}
-      <ConversationComposer
-        conversationId={conversationId}
-        targetLabel={displayTitle}
-        candidateMembers={candidateMembers}
-        membersLoading={membersLoading}
-        membersError={membersError}
-        onRetryMembers={() => void loadMembers()}
-        isArchived={isArchived}
-        hasZeroEnabledProviders={hasZeroEnabledProviders}
-        onEnqueued={() => {
-          if (viewState.followTail) {
-            scrollToBottom();
-          }
-        }}
-      />
+        {/* コンポーザ */}
+        <ConversationComposer
+          stageOne={!isInWindow}
+          conversationId={conversationId}
+          targetLabel={displayTitle}
+          candidateMembers={candidateMembers}
+          membersLoading={membersLoading}
+          membersError={membersError}
+          onRetryMembers={() => void loadMembers()}
+          isArchived={isArchived}
+          hasZeroEnabledProviders={hasZeroEnabledProviders}
+          onEnqueued={() => {
+            if (viewState.followTail) {
+              scrollToBottom();
+            }
+          }}
+        />
+      </div>
     </section>
   );
 }

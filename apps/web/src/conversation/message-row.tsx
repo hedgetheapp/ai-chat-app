@@ -20,6 +20,13 @@ import {
 } from "./labels";
 import { proposalFromResponse } from "./proposal";
 import { ProposalCard } from "./proposal-card";
+import {
+  CompletedCard,
+  type previousOrigin,
+  StageTime,
+  ThreadEntrance,
+  usePreview,
+} from "./stage-one";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
 
 function MessageTimestamp({ value }: { readonly value: string | number }) {
@@ -37,6 +44,8 @@ function MessageTimestamp({ value }: { readonly value: string | number }) {
 }
 
 export interface MessageRowProps {
+  readonly stageOne?: boolean;
+  readonly completion?: ReturnType<typeof previousOrigin>;
   readonly row: ConversationDisplayRow;
   readonly allRows: readonly ConversationDisplayRow[];
   readonly jobsForOrigin: readonly SyncJobSnapshot[];
@@ -70,6 +79,8 @@ export interface MessageRowProps {
  */
 export function MessageRow({
   row,
+  stageOne = false,
+  completion = null,
   allRows,
   jobsForOrigin,
   membersById,
@@ -92,6 +103,17 @@ export function MessageRow({
   threadSlot,
 }: MessageRowProps) {
   const openJob = useOpenJobDetail();
+  const [menu, setMenu] = useState(false);
+  const readParent = stageOne && row.kind === "confirmed" ? row.message.conversation_id : null;
+  const previews = usePreview(
+    readParent,
+    row.message_id,
+    threadInfo?.root_message_id === row.message_id ? threadInfo.conversation_id : undefined,
+    threadInfo?.reply_count ?? 0,
+    membersById,
+  );
+  const destination = (id: string | null) =>
+    id ? (projects.find((p) => p.id === id)?.name ?? id) : "メイン会話";
 
   if (row.kind === "local") {
     const status = getLocalOutboxRowLabel(row.entry, row.syncing_after_remote_delete);
@@ -100,38 +122,8 @@ export function MessageRow({
     const recipientId = row.entry.request.recipients[0]?.member_id ?? "";
     const recipientMember = recipientId ? membersById.get(recipientId) : undefined;
 
-    return (
-      <article
-        data-conversation={row.entry.conversation_id}
-        data-row-kind={row.kind}
-        data-message-id={row.message_id}
-        data-testid={`message-row-local-${row.message_id}`}
-        tabIndex={highlighted ? -1 : undefined}
-        className={cn(
-          "rounded-[var(--radius-md)] border border-dashed border-border-strong bg-background px-4 py-3",
-          highlighted && "ring-2 ring-accent",
-        )}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium text-foreground">清志</span>
-            {recipientMember ? (
-              <span className="text-xs text-muted-foreground">→ {recipientMember.name}</span>
-            ) : null}
-            <StateBadge state={status.tone} label={status.label} />
-            {row.is_conflict_separate ? (
-              <span className="text-xs font-medium text-state-failed-foreground">
-                重複競合（別枠保持）
-              </span>
-            ) : null}
-          </div>
-          <MessageTimestamp value={row.entry.enqueued_at} />
-        </div>
-
-        <div className="mt-2">
-          <Markdown content={row.entry.request.content_md} />
-        </div>
-
+    const notices = (
+      <>
         {isPausedAuth ? (
           <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span>セッションの有効期限が切れています。再ログイン後に送信が再開されます。</span>
@@ -155,6 +147,69 @@ export function MessageRow({
             </Button>
           </div>
         ) : null}
+      </>
+    );
+
+    return (
+      <article
+        data-cv-row={stageOne ? "self" : undefined}
+        data-conversation={row.entry.conversation_id}
+        data-row-kind={row.kind}
+        data-message-id={row.message_id}
+        data-testid={`message-row-local-${row.message_id}`}
+        tabIndex={highlighted ? -1 : undefined}
+        className={cn(
+          "rounded-[var(--radius-md)] border border-dashed border-border-strong bg-background px-4 py-3",
+          highlighted && "ring-2 ring-accent",
+        )}
+      >
+        {stageOne ? (
+          // 確定行と同じメッセージブロック（flex / flex-start / gap 10-12px）で組む。
+          <div className="cv-msg">
+            <span className="cv-avatar" aria-hidden="true">
+              清
+            </span>
+            <div className="cv-msg-main">
+              <header className="cv-speaker">
+                <strong className="cv-name">清志</strong>
+                {recipientMember ? <small>→ {recipientMember.name}</small> : null}
+                <StageTime value={row.entry.enqueued_at} testId={`stage-time-${row.message_id}`} />
+                <StateBadge state={status.tone} label={status.label} />
+                {row.is_conflict_separate ? (
+                  <small className="text-state-failed-foreground">重複競合（別枠保持）</small>
+                ) : null}
+              </header>
+              <div className="cv-body">
+                <Markdown content={row.entry.request.content_md} />
+              </div>
+              {notices}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium text-foreground">清志</span>
+                {recipientMember ? (
+                  <span className="text-xs text-muted-foreground">→ {recipientMember.name}</span>
+                ) : null}
+                <StateBadge state={status.tone} label={status.label} />
+                {row.is_conflict_separate ? (
+                  <span className="text-xs font-medium text-state-failed-foreground">
+                    重複競合（別枠保持）
+                  </span>
+                ) : null}
+              </div>
+              <MessageTimestamp value={row.entry.enqueued_at} />
+            </div>
+
+            <div className="mt-2">
+              <Markdown content={row.entry.request.content_md} />
+            </div>
+
+            {notices}
+          </>
+        )}
       </article>
     );
   }
@@ -177,6 +232,7 @@ export function MessageRow({
     return (
       <div
         {...proof}
+        data-cv-notice={stageOne || undefined}
         data-board-kind="notice"
         data-conversation={row.message.conversation_id}
         data-row-kind={row.kind}
@@ -225,9 +281,119 @@ export function MessageRow({
   const branchable = !isThread && isMessageBranchable(row);
   const hasExistingThread = threadInfo !== null;
 
+  const body = completion ? (
+    <CompletedCard
+      origin={completion}
+      text={row.message.content_md}
+      full={<Markdown content={row.message.content_md} />}
+    />
+  ) : (
+    <Markdown content={row.message.content_md} />
+  );
+
+  const details = (
+    <>
+      {proposal ? (
+        <ProposalCard
+          stageOne={stageOne}
+          key={row.message_id}
+          id={row.message_id}
+          proposal={proposal}
+          conversation={row.message.conversation_id}
+          project={row.message.project_id}
+          projects={projects}
+          members={membersById}
+          blocked={isArchived || !hasCaughtUpToBoundary || hasSyncError}
+          sync={onSyncNow}
+          openJob={(id, trigger) => openJob(id, "", trigger)}
+        />
+      ) : null}
+
+      {/* 起点投稿直下のジョブ現状態欄 */}
+      {jobsForOrigin.length > 0 ? (
+        <JobStatusBar
+          stageOne={stageOne}
+          originMessage={row.message}
+          jobs={jobsForOrigin}
+          confirmedRows={allRows}
+          membersById={membersById}
+          projects={projects}
+          isMainConversation={isMainConversation}
+          isArchived={isArchived}
+          hasZeroEnabledProviders={hasZeroEnabledProviders}
+          hasCaughtUpToBoundary={hasCaughtUpToBoundary}
+          hasSyncError={hasSyncError}
+          frozenNowMs={frozenNowMs}
+          focused={highlighted && focusStatusBar}
+          onSyncNow={onSyncNow}
+          onRerunWithProject={onRerunWithProject}
+          onOpenThreadForOrigin={onOpenThreadForOrigin}
+        />
+      ) : null}
+
+      {/* 分岐フッタ（親会話の分岐可能な確定発言のみ） */}
+      {stageOne && branchable && onToggleThread && (hasExistingThread || !isArchived) ? (
+        threadInfo && threadInfo.reply_count > 0 ? (
+          <ThreadEntrance
+            info={threadInfo}
+            selected={isThreadExpanded}
+            previews={previews}
+            stepsJob={jobsForOrigin.find((j) => j.baton_source_type === "ai_handoff")}
+            title={row.message.content_md.split(/\r?\n/, 1)[0] || "スレッド"}
+            testId={`thread-toggle-${row.message_id}`}
+            toggle={() => onToggleThread(row.message_id)}
+          />
+        ) : (
+          <div className="cv-actions">
+            <button
+              className="cv-trigger"
+              aria-label="発言の操作"
+              aria-expanded={menu}
+              type="button"
+              onClick={() => setMenu((v) => !v)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setMenu(true);
+              }}
+            >
+              ⋯
+            </button>
+            <button
+              className="cv-branch"
+              type="button"
+              aria-label={hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
+              data-testid={`thread-toggle-${row.message_id}`}
+              onClick={() => {
+                setMenu(false);
+                onToggleThread(row.message_id);
+              }}
+            >
+              {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
+            </button>
+          </div>
+        )
+      ) : !stageOne && branchable && (hasExistingThread || !isArchived) && onToggleThread ? (
+        <footer className="mt-2 flex flex-wrap items-center gap-2 border-t border-border pt-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            data-testid={`thread-toggle-${row.message_id}`}
+            onClick={() => onToggleThread(row.message_id)}
+          >
+            {hasExistingThread
+              ? `返信 ${threadInfo.reply_count}件${isThreadExpanded ? "（閉じる）" : ""}`
+              : "スレッドを作成"}
+          </Button>
+        </footer>
+      ) : null}
+    </>
+  );
+
   return (
     <article
       {...proof}
+      data-cv-row={stageOne ? (isAi ? "ai" : "self") : undefined}
+      data-menu={(stageOne && menu) || undefined}
       data-board-kind={isAi ? "result" : "message"}
       onFocus={
         proposal
@@ -251,78 +417,63 @@ export function MessageRow({
       )}
     >
       <div data-scroll-content="">
-        {/* 行ヘッダ：AI は 24px アイコン＋8px 間隔＋現在名、本人はアイコンなし */}
-        <header className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-[var(--member-icon-gap)]">
-            {isAi ? (
-              <MemberIcon
-                iconPresetId={senderMember?.icon_preset_id ?? null}
-                name={senderName}
-                size="sm"
-              />
-            ) : null}
-            <span className="text-sm font-semibold text-foreground">{senderName}</span>
-            {isPartialCancelled ? <StateBadge state="idle" label="中断済み（途中まで）" /> : null}
+        {stageOne ? (
+          // 確定行・送信箱行で共通のメッセージブロック（flex / flex-start / gap 10-12px）。
+          <div className="cv-msg">
+            <span className="cv-avatar" aria-hidden="true">
+              {isAi ? (
+                <MemberIcon
+                  iconPresetId={senderMember?.icon_preset_id ?? null}
+                  name={senderName}
+                  size="sm"
+                />
+              ) : (
+                "清"
+              )}
+            </span>
+            <div className="cv-msg-main">
+              <header className="cv-speaker">
+                <strong className="cv-name">{senderName}</strong>
+                {senderMember?.role_title && <small>{senderMember.role_title}</small>}
+                <StageTime value={row.message.created_at} testId={`stage-time-${row.message_id}`} />
+                {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
+                {isMainConversation && (
+                  <small className="cv-destination">{destination(row.message.project_id)}</small>
+                )}
+              </header>
+
+              {/* 本文（content_md のみサニタイズ済み Markdown で描画） */}
+              <div className="cv-body">{body}</div>
+
+              {details}
+            </div>
           </div>
-          <MessageTimestamp value={row.message.created_at} />
-        </header>
+        ) : (
+          <>
+            {/* 行ヘッダ：AI は 24px アイコン＋8px 間隔＋現在名、本人はアイコンなし */}
+            <header className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-[var(--member-icon-gap)]">
+                {isAi ? (
+                  <MemberIcon
+                    iconPresetId={senderMember?.icon_preset_id ?? null}
+                    name={senderName}
+                    size="sm"
+                  />
+                ) : null}
+                <span className="text-sm font-semibold text-foreground">{senderName}</span>
+                {isPartialCancelled ? (
+                  <StateBadge state="idle" label="中断済み（途中まで）" />
+                ) : null}
+              </div>
+              <MessageTimestamp value={row.message.created_at} />
+            </header>
 
-        {/* 本文（content_md のみサニタイズ済み Markdown で描画） */}
-        <div className="mt-2">
-          <Markdown content={row.message.content_md} />
-        </div>
+            {/* 本文（content_md のみサニタイズ済み Markdown で描画） */}
+            <div className="mt-2">{body}</div>
 
-        {proposal ? (
-          <ProposalCard
-            key={row.message_id}
-            id={row.message_id}
-            proposal={proposal}
-            conversation={row.message.conversation_id}
-            project={row.message.project_id}
-            projects={projects}
-            members={membersById}
-            blocked={isArchived || !hasCaughtUpToBoundary || hasSyncError}
-            sync={onSyncNow}
-            openJob={(id, trigger) => openJob(id, "", trigger)}
-          />
-        ) : null}
-
-        {/* 起点投稿直下のジョブ現状態欄 */}
-        {jobsForOrigin.length > 0 ? (
-          <JobStatusBar
-            originMessage={row.message}
-            jobs={jobsForOrigin}
-            confirmedRows={allRows}
-            membersById={membersById}
-            projects={projects}
-            isMainConversation={isMainConversation}
-            isArchived={isArchived}
-            hasZeroEnabledProviders={hasZeroEnabledProviders}
-            hasCaughtUpToBoundary={hasCaughtUpToBoundary}
-            hasSyncError={hasSyncError}
-            frozenNowMs={frozenNowMs}
-            focused={highlighted && focusStatusBar}
-            onSyncNow={onSyncNow}
-            onRerunWithProject={onRerunWithProject}
-            onOpenThreadForOrigin={onOpenThreadForOrigin}
-          />
-        ) : null}
-
-        {/* 分岐フッタ（親会話の分岐可能な確定発言のみ） */}
-        {branchable && (hasExistingThread || !isArchived) && onToggleThread ? (
-          <footer className="mt-2 flex flex-wrap items-center gap-2 border-t border-border pt-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              data-testid={`thread-toggle-${row.message_id}`}
-              onClick={() => onToggleThread(row.message_id)}
-            >
-              {hasExistingThread
-                ? `返信 ${threadInfo.reply_count}件${isThreadExpanded ? "（閉じる）" : ""}`
-                : "スレッドを作成"}
-            </Button>
-          </footer>
-        ) : null}
+            {details}
+          </>
+        )}
       </div>
 
       {/* インライン展開スレッド */}

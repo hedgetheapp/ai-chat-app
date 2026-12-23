@@ -23,6 +23,7 @@ import {
 import "../tasks/style.css";
 
 type Props = {
+  stageOne?: boolean;
   id: string;
   proposal: Proposal;
   conversation: string;
@@ -64,7 +65,7 @@ function draftRequest(root: HTMLElement | null, conversation: string, text: stri
   if (!root) return false;
   const editors = Array.from(document.querySelectorAll<HTMLTextAreaElement>("textarea")).filter(
     (el) =>
-      (el.dataset.testid === "composer-input-" + conversation ||
+      (el.dataset.testid === `composer-input-${conversation}` ||
         (!el.dataset.testid &&
           el.closest<HTMLElement>("[data-conversation]")?.dataset.conversation === conversation)) &&
       el.getClientRects().length &&
@@ -83,6 +84,7 @@ function draftRequest(root: HTMLElement | null, conversation: string, text: stri
 export function ProposalCard({
   id,
   proposal: p,
+  stageOne = false,
   conversation,
   project,
   projects,
@@ -97,7 +99,9 @@ export function ProposalCard({
     journal.subscribe,
     journal.snapshot,
   );
-  const [selected, setSelection] = useState<Set<string> | null>(null);
+  const [selected, setSelection] = useState<Set<string> | null>(() =>
+    stageOne ? new Set<string>() : null,
+  );
   const [hint, setHint] = useState(""),
     [draft, setDraft] = useState("");
   const [generation, setGeneration] = useState(0);
@@ -155,8 +159,8 @@ export function ProposalCard({
         rejected,
         rejected
           ? pending
-            ? "前回の操作の結果確認に失敗しました：" + e.code
-            : "反映を開始できませんでした：" + e.code
+            ? `前回の操作の結果確認に失敗しました：${e.code}`
+            : `反映を開始できませんでした：${e.code}`
           : "反映結果を確認中",
       );
       check();
@@ -213,7 +217,7 @@ export function ProposalCard({
           <summary>反映後の順序を表示</summary>
           <ol className="list-decimal pl-6">
             {item.ordered_tasks.map((r) => (
-              <li key={"task_id" in r ? "t:" + r.task_id : "k:" + r.item_key}>{reference(r)}</li>
+              <li key={"task_id" in r ? `t:${r.task_id}` : `k:${r.item_key}`}>{reference(r)}</li>
             ))}
           </ol>
         </details>
@@ -222,8 +226,7 @@ export function ProposalCard({
       const doc = view.docs.find((x) => x.id === item.document_id);
       return (
         <div>
-          {reference(item.task)} →{" "}
-          {doc?.title ?? "ノート名を取得できません（" + item.document_id + "）"}
+          {reference(item.task)} → {doc?.title ?? `ノート名を取得できません（${item.document_id}）`}
         </div>
       );
     }
@@ -244,6 +247,7 @@ export function ProposalCard({
   return (
     <section
       ref={card}
+      data-cv-proposal={stageOne || undefined}
       aria-label="整理案"
       className="t25-proposal mt-3 rounded-[var(--radius-md)] border border-border bg-background"
       data-proposal-id={id}
@@ -267,29 +271,35 @@ export function ProposalCard({
         </p>
       )}
       <div className="flex flex-wrap gap-2">
+        {!stageOne && (
+          <button
+            type="button"
+            className="t25-control"
+            disabled={lock}
+            aria-pressed={active === null}
+            onClick={() => {
+              setSelection(null);
+              setHint("");
+            }}
+          >
+            一括
+          </button>
+        )}
         <button
           type="button"
-          className="t25-control"
-          disabled={lock}
-          aria-pressed={active === null}
-          onClick={() => {
-            setSelection(null);
-            setHint("");
-          }}
-        >
-          一括
-        </button>
-        <button
-          type="button"
-          className="t25-control"
+          className={stageOne ? "cv-secondary" : "t25-control"}
           disabled={lock}
           aria-pressed={active !== null}
           onClick={() => {
-            setSelection(new Set());
+            if (stageOne)
+              card.current
+                ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
+                ?.focus();
+            else setSelection(new Set());
             setHint("");
           }}
         >
-          項目選択
+          {stageOne ? "調整" : "項目選択"}
         </button>
       </div>
       <ul>
@@ -322,7 +332,7 @@ export function ProposalCard({
                   checked={picks.has(k)}
                   disabled={lock || !selected || status !== "承認可能"}
                   onChange={(e) => toggle(k, e.target.checked)}
-                  aria-label={name + "：" + ("title" in item ? item.title : k)}
+                  aria-label={`${name}：${"title" in item ? item.title : k}`}
                 />{" "}
                 {name}
               </label>
@@ -348,7 +358,7 @@ export function ProposalCard({
                         "」の" +
                         (parent?.kind === "delegate" ? "委任" : "追加") +
                         "を選択してください"
-                      : "依存先：「" + title + "」"}
+                      : `依存先：「${title}」`}
                   </p>
                 );
               })}
@@ -356,7 +366,7 @@ export function ProposalCard({
                 <div>
                   <p>
                     {resultLabel[r.status]}
-                    {r.reason ? "：" + r.reason : ""}
+                    {r.reason ? `：${r.reason}` : ""}
                   </p>
                   {item.kind === "link" &&
                     r.status === "invalid_item" &&
@@ -492,11 +502,11 @@ export function ProposalCard({
           </p>
           <button
             type="button"
-            className="t25-control font-semibold"
+            className={stageOne ? "cv-primary" : "t25-control font-semibold"}
             disabled={lock || !picks.size}
             onClick={() => void approve()}
           >
-            {selected ? "選択した項目を反映" : "すべて反映"}
+            {stageOne ? "今日のタスクへ追加" : selected ? "選択した項目を反映" : "すべて反映"}
           </button>
         </>
       )}

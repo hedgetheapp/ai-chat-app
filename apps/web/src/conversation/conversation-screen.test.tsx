@@ -3225,8 +3225,9 @@ describe("Conversation screen & component tests (T-23)", () => {
     await advance(150);
     expect(screen.getByTestId("thread-toggle-a")).toHaveTextContent("返信 2件");
     // 往復2残件Dで、エンジン側に新しい確定行が現れた子は所有者として一度だけ再照会する。
-    // そのため増加は「子の再照会1回＋親の集約リフレッシュ1回」の2回（意図的な変更）。
-    expect(calls).toHaveLength(both + 2);
+    // そのため増加は「子の再照会1回＋親の集約リフレッシュ1回＋usePreview の count 依存による
+    // 返信件数増加時のプレビュー再取得1回」の3回（意図的な変更）。
+    expect(calls).toHaveLength(both + 3);
     auto = true;
     await act(async () => {
       window.dispatchEvent(new Event("online"));

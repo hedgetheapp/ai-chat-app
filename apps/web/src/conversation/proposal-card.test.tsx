@@ -64,3 +64,58 @@ it("only explicit card approval writes, base is immutable, replay is identical",
     selection: { mode: "all" },
   });
 });
+
+it("stage 1: only checked additions are submitted and only after the explicit action", async () => {
+  const inputs: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_path: string, init: RequestInit) => {
+      if (init.method === "GET")
+        return Response.json({ date: "2026-12-16", list_version: 1, tasks: [] });
+      inputs.push(String(init.body));
+      return Response.json({
+        ...JSON.parse(String(init.body)),
+        target_date: "2026-12-16",
+        list_version: 2,
+        results: [{ item_key: "a", status: "applied" }],
+      });
+    }),
+  );
+  const p = parseProposal(
+    JSON.stringify({
+      target_date: "2026-12-16",
+      base_list_version: 1,
+      add_user_tasks: [
+        { item_key: "a", title: "甲" },
+        { item_key: "b", title: "乙" },
+      ],
+      reorder_user_tasks: [],
+      delegate_ai_tasks: [],
+      link_documents: [],
+    }),
+  );
+  if (!p) throw new Error("Invalid fixture");
+  render(
+    <ProposalCard
+      stageOne
+      proposal={p}
+      id="stage1-card-select"
+      project={null}
+      conversation="c"
+      projects={[]}
+      members={new Map()}
+      blocked={false}
+      sync={async () => true}
+      openJob={() => {}}
+    />,
+  );
+  const action = screen.getByRole("button", { name: "今日のタスクへ追加" });
+  expect((action as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("checkbox", { name: /甲/ }));
+  expect(inputs).toHaveLength(0);
+  fireEvent.click(action);
+  await waitFor(() => expect(inputs).toHaveLength(1));
+  const first = inputs[0];
+  if (!first) throw new Error("Expected POST");
+  expect(JSON.parse(first).selection.item_keys).toEqual(["a"]);
+});
