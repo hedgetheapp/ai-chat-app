@@ -1101,6 +1101,7 @@ export function ConversationView({
                       row.kind === "confirmed" && expandedThread ? (
                         <InlineThread
                           key={expandedThread.threadConversationId}
+                          stageOne={!isInWindow}
                           landingChild={landingChild}
                           verifiedParent={
                             threadInfo?.conversation_id === expandedThread.threadConversationId ||
