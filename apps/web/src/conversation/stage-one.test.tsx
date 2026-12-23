@@ -720,6 +720,11 @@ function ruleBody(css: string, selector: string): string {
   return css.slice(open + 1, close);
 }
 
+it("stage-one stylesheet keeps the composer tools right-aligned when they wrap", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  expect(ruleBody(css, ".cv-tools")).toMatch(/margin-left:\s*auto;/);
+});
+
 // 項目6：共通ブロックに適用される値をスタイルシート側で静的に照合する。
 it("stage-one stylesheet collates the shared message-block, name and body values", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
