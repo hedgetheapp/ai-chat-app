@@ -2498,7 +2498,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
       const view = await screen.findByTestId("conversation-view-stream-proj-beta");
       await act(async () => release());
-      expect(view).toHaveTextContent("Beta プロジェクト");
+      expect(within(view).getByLabelText("Beta プロジェクトへのメッセージ")).toBeInTheDocument();
       expect(screen.queryByTestId("conversation-view-stream-proj-alpha")).toBeNull();
       const member = await within(view).findByRole("option", { name: "ボブ" });
       fireEvent.change(within(view).getByLabelText("指名先メンバー"), {

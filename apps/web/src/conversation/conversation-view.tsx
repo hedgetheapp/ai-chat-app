@@ -833,7 +833,6 @@ export function ConversationView({
       {/* 会話ヘッダ */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 className="truncate text-base font-semibold text-foreground">{displayTitle}</h2>
           {isArchived ? (
             <span className="text-xs font-medium text-muted-foreground">アーカイブ済み</span>
           ) : null}
