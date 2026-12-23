@@ -295,7 +295,7 @@ export function MessageRow({
     <>
       {proposal ? (
         <ProposalCard
-          stageOne={stageOne}
+          stageOne={stageOne && !isThread}
           key={row.message_id}
           id={row.message_id}
           proposal={proposal}
@@ -312,7 +312,7 @@ export function MessageRow({
       {/* 起点投稿直下のジョブ現状態欄 */}
       {jobsForOrigin.length > 0 ? (
         <JobStatusBar
-          stageOne={stageOne}
+          stageOne={stageOne && !isThread}
           originMessage={row.message}
           jobs={jobsForOrigin}
           confirmedRows={allRows}

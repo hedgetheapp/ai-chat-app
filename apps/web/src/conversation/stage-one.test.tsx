@@ -414,7 +414,7 @@ it("matches asynchronous results to origin job, conversation and intervening req
     reply = row("a1", 3, true);
   expect(previousOrigin(reply, [origin, later, reply], [job], "T")?.message.id).toBe("r1");
   expect(previousOrigin(reply, [origin, later, reply], [job], "B")).toBeNull();
-  expect(previousOrigin(reply, [origin, reply], [job], "T")).toBeNull();
+  expect(previousOrigin(reply, [origin, reply], [job], "T")?.message.id).toBe("r1");
   expect(
     previousOrigin(reply, [origin, later, reply], [{ ...job, job_id: "other" }], "T"),
   ).toBeNull();
@@ -837,7 +837,7 @@ it("stage-one inline thread rows use the thread dimensions", () => {
   const row = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] [data-cv-row]");
   expect(row).toContain("padding: var(--cv-thread-padding);");
   expect(row).toContain("border-radius: var(--cv-thread-radius);");
-  expect(row).toContain("border-inline-start-width: var(--cv-thread-line);");
+  expect(row).toContain("--cv-bar-width: var(--cv-thread-line);");
   const avatar = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] .cv-avatar");
   expect(avatar).toContain("width: var(--cv-thread-avatar);");
   expect(avatar).toContain("height: var(--cv-thread-avatar);");

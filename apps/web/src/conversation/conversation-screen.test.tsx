@@ -1392,6 +1392,51 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
     });
 
+    it("ボードから本文取得済みの完了ジョブに移動すると、状態欄のない起点行に着地する", async () => {
+      vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue({
+        length: 1,
+      } as DOMRectList);
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 320, 80),
+      );
+      const engine = createTestEngine("board-completed-origin");
+      enginesToStop.push(engine);
+      const answer = makeMessage({
+        id: "answer",
+        server_seq: 2,
+        sender_type: "ai_member",
+        sender_member_id: "mem-ai-1",
+        delivery_status: "completed",
+        job_id: "job-1",
+        content_md: "返答",
+      });
+      const job = makeJob({ status: "completed", result_message_id: answer.id });
+      let initial = true;
+      installMainRead(() => {
+        const messages = initial ? [makeMessage(), answer] : [];
+        initial = false;
+        return jsonResponse(
+          makeSyncResponse({ boundary_seq: 2, applied_last_seq: 2, messages, job_snapshot: [job] }),
+        );
+      });
+      const { router } = renderWithRouter("/", engine);
+      const origin = await screen.findByTestId("message-row-msg-1");
+      const pane = screen.getByTestId("screen-s8-main-conversation");
+      expect(origin.querySelector("[data-board-job]")).toBeNull();
+      const go = navigationTo(router.navigate, undefined, () => router.history.location.href);
+      await act(async () => {
+        go({
+          projectId: null,
+          conversationId: "conv-main",
+          messageId: job.message_id,
+          jobId: job.job_id,
+        });
+      });
+      await waitFor(() => expect(pane.dataset.landingPhase).toBe("settled"));
+      expect(origin).toHaveFocus();
+      expect(screen.queryByText("会話の該当箇所を取得できませんでした")).toBeNull();
+    });
+
     it("lands on message parameter directly (focusing job status bar when origin) and expands thread when target is inside a thread", async () => {
       vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
         new DOMRect(0, 0, 320, 80),

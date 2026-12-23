@@ -248,7 +248,7 @@ export function ThreadEntrance({
   );
 }
 
-// 同一所属の確定済み依頼・結果・後続の依頼の順序を要求する。
+// 同じ会話の確定済み依頼と返信を、完了したジョブで対応付ける。
 // 閲覧位置や下書きは結果の表現形式に影響しない。
 export function previousOrigin(
   result: ConversationDisplayRow,
@@ -278,15 +278,7 @@ export function previousOrigin(
       r.message.sender_type === "user",
   );
   if (origin?.kind !== "confirmed") return null;
-  const later = rows.some(
-    (r) =>
-      r.kind === "confirmed" &&
-      r.message.conversation_id === conversation &&
-      r.message.sender_type === "user" &&
-      r.message.server_seq > origin.message.server_seq &&
-      r.message.server_seq < result.message.server_seq,
-  );
-  return later ? { message: origin.message, job } : null;
+  return { message: origin.message, job };
 }
 
 export function CompletedCard({

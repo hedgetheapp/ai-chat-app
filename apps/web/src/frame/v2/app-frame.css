@@ -102,7 +102,7 @@
   border-top: 1px solid var(--color-border);
 }
 @media (max-width: 959px) {
-  .v2-center:has([data-testid^="composer-input-"]:focus) .v2-bottom {
+  .v2-center:has([data-cv-pane] [data-testid^="composer-input-"]:focus) .v2-bottom {
     display: none;
   }
 }

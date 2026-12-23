@@ -639,7 +639,7 @@
 [data-cv-pane] [data-cv-thread] [data-cv-row] {
   padding: var(--cv-thread-padding);
   border-radius: var(--cv-thread-radius);
-  border-inline-start-width: var(--cv-thread-line);
+  --cv-bar-width: var(--cv-thread-line);
 }
 [data-cv-pane] [data-cv-thread] .cv-avatar {
   width: var(--cv-thread-avatar);

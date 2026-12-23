@@ -24,7 +24,7 @@ it("モバイルではキーボードに合わせて表示領域を縮め、会�
   const css = readFileSync(resolve(import.meta.dirname, "app-frame.css"), "utf-8");
   const mobile = css.match(/@media\s*\(max-width:\s*959px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/)?.[1];
   expect(mobile).toMatch(
-    /:has\([^(){}]*composer-input-[^(){}]*:focus\)\s+\.v2-bottom\s*\{[^{}]*\bdisplay:\s*none;/,
+    /\.v2-center:has\(\[data-cv-pane\]\s+\[data-testid\^="composer-input-"\]:focus\)\s+\.v2-bottom\s*\{[^{}]*\bdisplay:\s*none;/,
   );
 });
 

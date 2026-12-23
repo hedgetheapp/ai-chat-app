@@ -219,6 +219,11 @@ export function ConversationComposer({
           </label>
         </div>
 
+        {membersError && onRetryMembers ? (
+          <Button variant="ghost" type="button" size="sm" onClick={onRetryMembers}>
+            メンバーを再取得
+          </Button>
+        ) : null}
         {stageOne ? (
           <div className="cv-tools">
             {(["添付", "音声入力"] as const).map((label) => (
@@ -241,11 +246,6 @@ export function ConversationComposer({
               </button>
             ))}
           </div>
-        ) : null}
-        {membersError && onRetryMembers ? (
-          <Button variant="ghost" type="button" size="sm" onClick={onRetryMembers}>
-            メンバーを再取得
-          </Button>
         ) : null}
       </div>
 
