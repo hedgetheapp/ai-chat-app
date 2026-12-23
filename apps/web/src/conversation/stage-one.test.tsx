@@ -866,3 +866,69 @@ it("stage-one inline thread rows use the thread dimensions", () => {
   expect(avatar).toContain("width: var(--cv-thread-avatar);");
   expect(avatar).toContain("height: var(--cv-thread-avatar);");
 });
+
+/** 指定セレクタを単独で含む宣言ブロックを、@media 内の規則も含めてすべて列挙する。 */
+function selectorListRuleBodies(css: string, selector: string): string[] {
+  const flat = css.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\s+/g, " ");
+  const bodies: string[] = [];
+  for (const match of flat.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = (match[1] ?? "").split(",").map((part) => part.trim());
+    if (selectors.includes(selector)) bodies.push(match[2] ?? "");
+  }
+  return bodies;
+}
+
+// AI（メンバー）発言は背景ボックスを持たない。アバター・話者名・本文はキャンバス上に直接置き、
+// 左バー（--cv-ink）だけを残す。自発言の塗りバブル（#f1f3f4）だけが背景を持つ。
+it("stage-one stylesheet gives AI rows no background box, only the member-colored left bar", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const ai = selectorListRuleBody(css, '[data-cv-row="ai"]');
+  expect(ai).not.toMatch(/background/);
+  expect(ai).toMatch(/--cv-ink:\s*var\(--color-member-blue\);/);
+  // どの @media 内を含め、AI 行に背景を与える規則は存在しない。
+  for (const selector of ['[data-cv-row="ai"]', '[data-cv-row="ai"]:hover']) {
+    const bodies = selectorListRuleBodies(css, selector);
+    expect(bodies.length).toBeGreaterThan(0);
+    for (const body of bodies) expect(body).not.toMatch(/background/);
+  }
+});
+
+// 共有の [data-cv-row] 規則が background: transparent を宣言するため、Tailwind の
+// bg-surface（@layer utilities）は打ち消され、AI 行は基本幅・hover・960px 以上・
+// スレッド内のいずれでも背景を持たない。自発言は後方の [data-cv-row="self"] が
+// 同特異性で上書きし、塗りバブル（#f1f3f4）を保つ。
+it("stage-one stylesheet cancels the row utility background on the shared row rule", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  expect(selectorListRuleBody(css, "[data-cv-row]")).toMatch(/background:\s*transparent;/);
+  // 自発言の塗りを上書きする self 規則が、共有規則より後方にあることも固定する。
+  const flat = css.replace(/\/\*[\s\S]*?\*\//g, " ");
+  const shared = flat.indexOf("[data-cv-row] {");
+  const self = flat.indexOf('[data-cv-row="self"] {');
+  expect(shared).toBeGreaterThanOrEqual(0);
+  expect(self).toBeGreaterThan(shared);
+});
+
+// AI 行の水平インセットは自発言バブル（11px / 12px）と揃え、行間はメッセージリストの
+// gap（20px）が担うため垂直パディングは 0。hover でも基本幅では padding は変わらない。
+it("stage-one stylesheet gives AI rows zero vertical padding with the self row inset", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const ai = selectorListRuleBody(css, '[data-cv-row="ai"]');
+  expect(ai).toMatch(/padding:\s*0 11px;/);
+  expect(ai).not.toMatch(/padding:\s*7px/);
+  const desktop = css.slice(css.indexOf("@media (min-width: 960px)"));
+  expect(ruleBody(desktop, '[data-cv-row="ai"]')).toMatch(/padding:\s*0 12px;/);
+  expect(ruleBody(desktop, '[data-cv-row="ai"]:hover')).toMatch(/padding:\s*0 12px;/);
+  // 上の 2 つの ruleBody は desktop 幅区分（960px 以上）の 0 12px を固定する。
+  // こちらの selectorListRuleBody が返すのは最初に一致する宣言ブロック、すなわち
+  // 基本幅の併記規則 [data-cv-row="ai"], [data-cv-row="ai"]:hover の 0 11px だけを固定する
+  // （幅区分を問わない、という意味ではない）。
+  expect(selectorListRuleBody(css, '[data-cv-row="ai"]:hover')).toMatch(/padding:\s*0 11px;/);
+});
+
+// 自発言の塗りバブルは変更しない。
+it("stage-one stylesheet keeps the self row filled bubble unchanged", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const self = selectorListRuleBody(css, '[data-cv-row="self"]');
+  expect(self).toMatch(/background:\s*#f1f3f4;/);
+  expect(self).toMatch(/padding:\s*8px 11px;/);
+});

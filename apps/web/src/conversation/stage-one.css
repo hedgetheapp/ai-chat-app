@@ -172,6 +172,7 @@
   margin-inline-start: 8px;
   text-decoration: underline;
 }
+/* Tailwind の bg-surface（@layer utilities）を打ち消す。自発言は後方の self 規則が上書きする。 */
 [data-cv-row] {
   --cv-bar-width: 3px;
   --cv-bar-gap: 4px;
@@ -180,6 +181,7 @@
   margin-inline-start: calc(var(--cv-bar-width) + var(--cv-bar-gap));
   border: 0;
   border-radius: 12px;
+  background: transparent;
 }
 [data-cv-row]::before {
   content: "";
@@ -193,8 +195,7 @@
 [data-cv-row="ai"],
 [data-cv-row="ai"]:hover {
   --cv-ink: var(--color-member-blue);
-  background: #fff;
-  padding: 7px 11px;
+  padding: 0 11px;
 }
 [data-cv-row="self"] {
   --cv-ink: #1f1f1f;
@@ -556,7 +557,7 @@
     max-width: var(--container-chat-max);
   }
   [data-cv-row="ai"] {
-    padding: 7px 12px;
+    padding: 0 12px;
   }
   [data-cv-row="self"] {
     padding: 9px 12px;
@@ -609,7 +610,7 @@
 }
 @media (min-width: 960px) {
   [data-cv-row="ai"]:hover {
-    padding: 7px 12px;
+    padding: 0 12px;
   }
 }
 @media (max-width: 959px) {
