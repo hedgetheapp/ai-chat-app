@@ -202,6 +202,10 @@ describe("G2 HTTP boundary and credit (isolated fixture; never production)", () 
           ).status,
         ).toBe(200);
       }),
+    // Timeout headroom only: this case spins up the isolated fixture and runs
+    // many sequential requests, so the 5s default is too tight under parallel
+    // full-suite load (measured up to ~18s on a loaded VM). Assertions unchanged.
+    120_000,
   );
   it("rejects a foreign queued chat job without a result even with a human and canonical document", async () =>
     using(async (f) => {
