@@ -38,6 +38,8 @@ export type GeminiAgyAdapterOptions = {
   trialRootDir: string;
   /** 総時間予算（ms）。--print-timeout はこの範囲内に収める。 */
   timeoutMs: number;
+  /** 上流からの受信がこの時間（ms）途絶えたら打ち切る。未指定時は 60_000。 */
+  streamSilenceMs?: number;
   /** 子プロセス用の固定 PATH。 */
   childPath?: string;
   /** 子プロセス用の固定ロケール。 */

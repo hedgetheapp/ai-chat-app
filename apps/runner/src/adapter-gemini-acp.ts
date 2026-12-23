@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ExecutionHandle, ExecutionInput, ExecutionOutcome, ProviderAdapter } from "./adapter";
 import { GeminiAgyAdapter, type GeminiAgyAdapterOptions } from "./adapter-gemini";
 import {
+  analyzeSessionHistory,
   buildChildEnv,
   buildPreparationFailure,
   DEFAULT_ARG_TRANSPORT_LIMIT_BYTES,
@@ -18,10 +19,11 @@ import {
   formatFailureDiagnostic,
   immediateFailureHandle,
   isExecutableFile,
+  mergeAppendedIds,
   serializeAuxiliaryContext,
   serializeCurrentTurn,
   serializeSelectedDocuments,
-  serializeStructuredHistory,
+  serializeStructuredHistoryWithInclusion,
   type TurnExtraction,
   toNonNegativeInt,
   utf8ByteLength,
@@ -32,6 +34,11 @@ import type { HistoryEntry, SessionOutcome } from "./worker-api";
 
 type Obj = Record<string, unknown>;
 type Turn = Extract<TurnExtraction, { ok: true }>;
+
+/** 上流からの受信が途絶えたとみなすまでの既定時間（streamSilenceMs 未指定時）。 */
+const DEFAULT_STREAM_SILENCE_MS = 60_000;
+/** 無音検知のための待機スライス幅。 */
+const STREAM_POLL_SLICE_MS = 50;
 type Session = {
   sessionId: string;
   conversationId: string;
@@ -41,6 +48,7 @@ type Session = {
   customPromptHash: string;
   creationPriorIds: string[];
   absorbed: { messageId: string; responseMd: string }[];
+  appendedIds: string[];
   createdAtMs: number;
   lastUsedAtMs: number;
   turnCount: number;
@@ -101,6 +109,9 @@ function isSession(value: unknown): value is Session {
       (pair: unknown) =>
         typeof object(pair)?.messageId === "string" && typeof object(pair)?.responseMd === "string",
     ) &&
+    // 旧形式のセッションファイルには appendedIds が無い。欠落は [] として扱う。
+    (s.appendedIds === undefined ||
+      (Array.isArray(s.appendedIds) && s.appendedIds.every((id) => typeof id === "string"))) &&
     toNonNegativeInt(s.turnCount) !== undefined &&
     toNonNegativeInt(s.createdAtMs) !== undefined &&
     toNonNegativeInt(s.lastUsedAtMs) !== undefined &&
@@ -108,24 +119,12 @@ function isSession(value: unknown): value is Session {
   );
 }
 
-function matches(s: Session, prior: readonly HistoryEntry[], promptHash: string): boolean {
-  const base = s.creationPriorIds.length;
+function reusable(s: Session, promptHash: string): boolean {
   return (
     s.turnCount < 50 &&
     s.turnCount === s.absorbed.length &&
     Date.now() - s.createdAtMs < 86_400_000 &&
-    s.customPromptHash === promptHash &&
-    prior.length === base + 2 * s.absorbed.length &&
-    s.creationPriorIds.every((id, i) => prior[i]?.id === id) &&
-    s.absorbed.every(({ messageId, responseMd }, i) => {
-      const index = base + 2 * i;
-      const reply = prior[index + 1];
-      return (
-        prior[index]?.id === messageId &&
-        reply?.sender_member_id === s.memberId &&
-        reply.content_md === responseMd
-      );
-    })
+    s.customPromptHash === promptHash
   );
 }
 
@@ -250,6 +249,7 @@ export class AcpHost {
   private readonly pending = new Map<number, Pending>();
   private readonly exit: Promise<void>;
   private termination?: Promise<void>;
+  private activityMs = Date.now();
   alive = true;
   stream?: { sessionId: string; chunk: (text: string) => void };
 
@@ -283,6 +283,16 @@ export class AcpHost {
     return (
       this.child.pid === undefined || this.child.exitCode !== null || this.child.signalCode !== null
     );
+  }
+
+  /** 子プロセスから最後に 1 行でも受信した時刻（ms）。 */
+  get lastActivityMs(): number {
+    return this.activityMs;
+  }
+
+  /** 送信時点などを「活動あり」として基準を更新する。 */
+  markActivity(): void {
+    this.activityMs = Date.now();
   }
 
   async waitForExit(ms: number): Promise<boolean> {
@@ -325,6 +335,8 @@ export class AcpHost {
 
   private receive(line: string): void {
     if (!this.alive) return;
+    // 解析可否に関わらず、受信した行そのものを活動として数える。
+    this.activityMs = Date.now();
     let msg: Obj | undefined;
     try {
       msg = object(JSON.parse(line));
@@ -450,10 +462,25 @@ function preparePrompt(
   input: ExecutionInput,
   turn: Turn,
   fresh: boolean,
+  delta: readonly HistoryEntry[],
   options: GeminiAgyAdapterOptions,
 ) {
-  const history = fresh ? serializeStructuredHistory(turn.priorHistory) : "";
+  const limits = options.limits;
+  const historyLimitBytes = limits?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES;
+  // 補助コンテキストは履歴と同じ上限に合算で計測される。履歴の直列化上限は
+  // 補助コンテキストの実バイト数を差し引いた残りにする（0 未満にはしない）。
+  // 差分パスでは補助コンテキストが空なので上限は変わらない。
   const auxiliary = fresh ? serializeAuxiliaryContext(input.claim.auxiliary_context) : "";
+  const auxiliaryBytes = utf8ByteLength(auxiliary);
+  const historyCapBytes = Math.max(0, historyLimitBytes - auxiliaryBytes);
+  const historySerialization = fresh
+    ? serializeStructuredHistoryWithInclusion(turn.priorHistory, historyCapBytes)
+    : { text: "", included: [] as readonly HistoryEntry[] };
+  const history = historySerialization.text;
+  const deltaSerialization = fresh
+    ? { text: "", included: [] as readonly HistoryEntry[] }
+    : serializeStructuredHistoryWithInclusion(delta, historyCapBytes);
+  const historyDelta = deltaSerialization.text;
   const documents = fresh ? serializeSelectedDocuments(options.documents ?? []) : "";
   const text = serializeCurrentTurn(turn.currentTurn);
   const prompt: Obj[] = [];
@@ -462,19 +489,18 @@ function preparePrompt(
     prompt.push({ type: "resource", resource: { uri, mimeType: "text/markdown", text: body } });
   };
   resource("context://history.md", history);
+  resource("context://history-delta.md", historyDelta);
   resource("context://auxiliary.md", auxiliary);
   resource("context://documents.md", documents);
   prompt.push({ type: "text", text });
   const frame = host.frame("session/prompt", { sessionId: s.sessionId, prompt });
-  const historyBytes = utf8ByteLength(history);
-  const auxiliaryBytes = utf8ByteLength(auxiliary);
+  const historyBytes = utf8ByteLength(history) + utf8ByteLength(historyDelta);
   const currentTurnBytes = utf8ByteLength(text);
-  const limits = options.limits;
   const measurement = evaluatePreSendMeasurements({
     historyBytes,
     auxiliaryBytes,
-    checkHistory: fresh && turn.priorHistory.length > 0,
-    historyLimitBytes: limits?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES,
+    checkHistory: (fresh && turn.priorHistory.length > 0) || historyDelta.length > 0,
+    historyLimitBytes,
     currentTurnBytes,
     currentTurnLimitBytes: limits?.currentTurnBytes ?? DEFAULT_CURRENT_TURN_LIMIT_BYTES,
     totalBudgetBytes: historyBytes + auxiliaryBytes + utf8ByteLength(documents) + currentTurnBytes,
@@ -482,7 +508,12 @@ function preparePrompt(
     transportBytes: utf8ByteLength(frame.json),
     transportLimitBytes: limits?.transportBytes ?? DEFAULT_ARG_TRANSPORT_LIMIT_BYTES,
   });
-  return { frame, measurement };
+  return {
+    frame,
+    measurement,
+    includedDelta: deltaSerialization.included,
+    includedFresh: historySerialization.included,
+  };
 }
 
 function usage(value: unknown): SessionOutcome["usage"] {
@@ -528,7 +559,7 @@ type Run = {
 };
 
 function failure(run: Run, reason: string, host?: AcpHost): ExecutionOutcome {
-  const timeout = reason === "print_timeout";
+  const timeout = reason === "print_timeout" || reason === "stream_silence";
   const stopped = reason === "cancelled";
   if (stopped && !host) return buildPreparationFailure(reason, "EXECUTION_STOPPED");
   const known = !!run.terminalReply && !timeout;
@@ -607,7 +638,11 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       if (!isSession(s) || key !== `${s.conversationId}\n${s.memberId}`) continue;
       // プロセス再起動後に古い世代と衝突させない。
       this.generation = Math.max(this.generation, s.hostGeneration);
-      this.sessions.set(key, s);
+      // appendedIds を持たない旧形式のレコードは [] として読み込む。
+      this.sessions.set(key, {
+        ...s,
+        appendedIds: Array.isArray(s.appendedIds) ? s.appendedIds : [],
+      });
     }
   }
 
@@ -703,12 +738,22 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       return { cwd, mcpServers: [] };
     };
     let s = this.sessions.get(key);
-    if (
+    const analysis =
       s &&
-      (s.conversationId !== conversationId ||
-        s.memberId !== memberId ||
-        !matches(s, turn.priorHistory, customPromptHash))
-    ) {
+      s.conversationId === conversationId &&
+      s.memberId === memberId &&
+      reusable(s, customPromptHash)
+        ? analyzeSessionHistory(
+            {
+              creationPriorIds: s.creationPriorIds,
+              absorbed: s.absorbed,
+              memberId,
+              appendedIds: s.appendedIds,
+            },
+            turn.priorHistory,
+          )
+        : undefined;
+    if (s && !analysis?.ok) {
       this.sessions.delete(key);
       host.close(s.sessionId);
       this.save();
@@ -727,6 +772,8 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       }
     }
     const fresh = !s;
+    // 再利用しない（新規セッション）場合、差分は破棄済みセッションのものなので送らない。
+    const delta = fresh || !analysis?.ok ? [] : analysis.delta;
     if (!s) {
       const { sessionId } = await host.request("session/new", workspace());
       if (typeof sessionId !== "string" || !sessionId.trim()) throw new Error("no_session");
@@ -740,6 +787,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
         customPromptHash,
         creationPriorIds: turn.priorHistory.map((entry) => entry.id),
         absorbed: [],
+        appendedIds: [],
         createdAtMs: now,
         lastUsedAtMs: now,
         turnCount: 0,
@@ -750,7 +798,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       if (fresh || resume || s.model !== model || s.thoughtLevel !== effort) {
         await configure(host, s, model, effort);
       }
-      return { key, s, fresh };
+      return { key, s, fresh, delta };
     } catch (error) {
       host.close(s.sessionId);
       if (this.sessions.delete(key)) this.save();
@@ -772,7 +820,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
     };
 
     let host: AcpHost;
-    let session: { key: string; s: Session; fresh: boolean };
+    let session: { key: string; s: Session; fresh: boolean; delta: HistoryEntry[] };
     try {
       host = await this.ensureHost();
       if (run.stopped || this.closed) return failure(run, "cancelled");
@@ -781,13 +829,21 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       return fallback();
     }
 
-    const { key, s, fresh } = session;
+    const { key, s, fresh, delta } = session;
     const { sessionId } = s;
     let sent = false;
     let keep = false;
     try {
       if (run.stopped || this.closed) return failure(run, "cancelled");
-      const { frame, measurement } = preparePrompt(host, s, input, turn, fresh, this.options);
+      const { frame, measurement, includedDelta, includedFresh } = preparePrompt(
+        host,
+        s,
+        input,
+        turn,
+        fresh,
+        delta,
+        this.options,
+      );
       if (!measurement.ok) return measurement.outcome;
       if (!host.alive) throw new Error("host_exited");
 
@@ -803,8 +859,43 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       };
       sent = true;
       run.sentHost = host;
+      // 送信時点を活動として扱う。待機前に無音だったホストで即断しない。
+      host.markActivity();
       const pending = host.send(frame);
-      if (!(await settled(pending, this.options.timeoutMs))) {
+      let answered = false;
+      void pending.then(
+        (result) => {
+          answered = true;
+          // 端末応答の確定はポーリングループの目覚めを待たず、プロミスの継続で
+          // 即座に記録する。stop() の猶予がポーリング間隔より短くても、確定済みの
+          // 端末応答を「未確定」と誤認してホストを終了しない。
+          if (terminalStop(result.stopReason)) run.terminalReply = true;
+        },
+        () => {
+          answered = true;
+        },
+      );
+      const deadline = Date.now() + this.options.timeoutMs;
+      const streamSilenceMs = this.options.streamSilenceMs ?? DEFAULT_STREAM_SILENCE_MS;
+      let timedOut: "print_timeout" | "stream_silence" | undefined;
+      while (!answered) {
+        const now = Date.now();
+        if (now >= deadline) {
+          timedOut = "print_timeout";
+          break;
+        }
+        const silenceDeadline = host.lastActivityMs + streamSilenceMs;
+        if (now >= silenceDeadline) {
+          timedOut = "stream_silence";
+          break;
+        }
+        // 待機スライスは全体期限だけでなく無音期限でも打ち切る。閾値を越えてから
+        // 次のポーリングで気付くまでの遅れで、遅れて届いた応答を正常完了にしない。
+        await delay(
+          Math.max(1, Math.min(STREAM_POLL_SLICE_MS, deadline - now, silenceDeadline - now)),
+        );
+      }
+      if (timedOut) {
         host.notify("session/cancel", { sessionId });
         if (await settled(pending, 5_000)) {
           const end = await pending.catch(() => undefined);
@@ -814,7 +905,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
           run.forced = host;
           void host.terminate().catch(() => undefined);
         }
-        return failure(run, "print_timeout", host);
+        return failure(run, timedOut, host);
       }
 
       const result = await pending;
@@ -835,6 +926,15 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       if (!final) return failure(run, "empty_response", host);
       run.text = final;
       s.absorbed.push({ messageId: input.claim.job.message_id, responseMd: final });
+      // 実際に直列化して送信した entry のみを記録する。上限で落とされた entry は
+      // 未送信なので、作成時履歴にも追記済みにも入れず次ターンで差分として再送する。
+      if (fresh) {
+        s.creationPriorIds = includedFresh.map((entry) => entry.id);
+      } else {
+        // 追記済み id は送信順ではなく正本の履歴順で記録する（順序の食い違いで
+        // 次ターンの再利用が不要に落ちるのを防ぐ）。
+        s.appendedIds = mergeAppendedIds(s.appendedIds, includedDelta, turn.priorHistory);
+      }
       s.turnCount++;
       s.lastUsedAtMs = Date.now();
       if (host.alive && !run.stopped) {

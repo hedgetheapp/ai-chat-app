@@ -9,7 +9,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecutionHandle, ExecutionInput } from "./adapter";
 import { GeminiAgyAdapter, type GeminiAgyAdapterOptions } from "./adapter-gemini";
 import { AcpHost, GeminiAcpAdapter, reapAcpHost } from "./adapter-gemini-acp";
-import { serializeCurrentTurn, serializeSelectedDocuments } from "./adapter-runtime";
+import {
+  serializeAuxiliaryContext,
+  serializeCurrentTurn,
+  serializeSelectedDocuments,
+  serializeStructuredHistory,
+  utf8ByteLength,
+} from "./adapter-runtime";
 import { ChildrenRegistry } from "./children";
 import { loadConfig } from "./config";
 import { JobExecutor, trackExecutionChild } from "./executor";
@@ -70,6 +76,15 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       process.on("SIGTERM", () => {}); setInterval(() => {}, 500);
       process.stdout.end(); return;
     }
+    if (scenario.startsWith("slow_reply")) return;
+    if (scenario === "cancel_replies_end_turn") {
+      // stop() の cancel を契機に、猶予内に端末応答が届く競合を再現する。
+      // prompt 時刻基準のタイマーだと並列負荷で子プロセスのスケジューリングが
+      // 遅れて前提が崩れるため、cancel 到着時刻にアンカーし、遅延も置かない
+      // （往復の実時間だけで競合させる）。
+      setTimeout(() => { chunk("late"); finish("end_turn"); }, 0);
+      return;
+    }
     if (scenario !== "silent") finish("cancelled");
     return;
   }
@@ -86,6 +101,23 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   }
   if (scenario === "die" && params.prompt.at(-1).text.includes("crash-now")) process.exit(3);
   if (scenario === "silent" || scenario === "timeout") return;
+  if (scenario === "cancel_replies_end_turn") return;
+  const slowReply = /^slow_reply(?:_(\d+))?$/.exec(scenario);
+  if (slowReply) {
+    // 端末応答を指定ミリ秒後（既定 30ms）に返す。無音閾値より後、ポーリングの
+    // スライス（50ms）より前のどこかで届く。
+    setTimeout(() => { chunk("late"); finish(); }, Number(slowReply[1] ?? 30));
+    return;
+  }
+  if (scenario === "drip") {
+    let n = 0;
+    const timer = setInterval(() => {
+      n += 1;
+      chunk("d" + n);
+      if (n >= 6) { clearInterval(timer); finish(); }
+    }, 120);
+    return;
+  }
   if (scenario === "rpc") return fail();
   if (scenario === "missing_method") return send({ id, error: { code: -32601, message: "missing" } });
   if (scenario === "malformed") return send({ id, result: null });
@@ -449,6 +481,417 @@ describe("GeminiAcpAdapter", () => {
     expect(calls("session/prompt")).toHaveLength(0);
     expect(calls("print")).toHaveLength(0);
   });
+
+  it("reuses the session when another member's exchange is interleaved and sends only the delta", async () => {
+    const a = adapter();
+    expect((await a.start(input()).completion).kind).toBe("completed");
+    const next = input(true);
+    // [prior, m1, a1, m2] の a1 と m2 の間に他メンバーの交換を挟む。
+    next.claim.confirmed_history.splice(
+      3,
+      0,
+      entry("ext1", 5, "other member question"),
+      entry("ext2", 6, "other member answer", "other"),
+    );
+    expect(await a.start(next).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/new")).toHaveLength(1);
+    const prompts = calls("session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.params?.prompt).toEqual([
+      {
+        type: "resource",
+        resource: {
+          uri: "context://history-delta.md",
+          mimeType: "text/markdown",
+          text: serializeStructuredHistory([
+            entry("ext1", 5, "other member question"),
+            entry("ext2", 6, "other member answer", "other"),
+          ]),
+        },
+      },
+      { type: "text", text: serializeCurrentTurn(entry("m2", 4)) },
+    ]);
+    const deltaText = (prompts[1]?.params?.prompt?.[0] as { resource?: { text?: string } })
+      ?.resource?.text;
+    expect(deltaText).toContain("other member question");
+    expect(deltaText).toContain("other member answer");
+  });
+
+  it("does not resend already appended entries on the following turn", async () => {
+    const a = adapter();
+    await a.start(input()).completion;
+    const second = input(true);
+    second.claim.confirmed_history.splice(
+      3,
+      0,
+      entry("ext1", 5, "other member question"),
+      entry("ext2", 6, "other member answer", "other"),
+    );
+    expect((await a.start(second).completion).kind).toBe("completed");
+    const third = input(true);
+    third.claim.job.message_id = "m3";
+    third.claim.job.turn_seq = 8;
+    third.claim.confirmed_history = [
+      entry("prior", 1),
+      entry("m1", 2),
+      entry("a1", 3, "答え\n", "member"),
+      entry("ext1", 5, "other member question"),
+      entry("ext2", 6, "other member answer", "other"),
+      entry("m2", 4),
+      entry("a2", 5, "答え\n", "member"),
+      entry("m3", 8),
+    ];
+    expect(await a.start(third).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/new")).toHaveLength(1);
+    const prompts = calls("session/prompt");
+    expect(prompts).toHaveLength(3);
+    expect(prompts[2]?.params?.prompt).toEqual([
+      { type: "text", text: serializeCurrentTurn(entry("m3", 8)) },
+    ]);
+  });
+
+  it("does not record a discarded session's delta on the fresh session created after a failed resume", async () => {
+    const a = adapter();
+    expect((await a.start(input()).completion).kind).toBe("completed");
+    await a.shutdown();
+    // 新しいホスト世代で session/resume が失敗すると、既存セッションは破棄され新規作成になる。
+    const b = adapter("no_resume");
+    const second = input(true);
+    second.claim.confirmed_history.splice(
+      3,
+      0,
+      entry("ext1", 5, "other member question"),
+      entry("ext2", 6, "other member answer", "other"),
+    );
+    expect(await b.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "fresh_with_history" },
+    });
+    expect(calls("session/new")).toHaveLength(2);
+    // 新規セッションには履歴全体が送られる（差分の resource は付かない）。
+    const prompt = calls("session/prompt")[1]?.params?.prompt ?? [];
+    const history = (prompt[0] as { resource?: { uri?: string; text?: string } })?.resource;
+    expect(history?.uri).toBe("context://history.md");
+    expect(history?.text).toContain("other member question");
+    expect(prompt.some((item) => JSON.stringify(item).includes("history-delta"))).toBe(false);
+    const saved = JSON.parse(readFileSync(join(home, "acp-sessions.json"), "utf8"));
+    expect(saved.sessions["c\nmember"].appendedIds).toEqual([]);
+  });
+
+  it("does not reuse a session whose absorbed request id is missing from prior", async () => {
+    const a = adapter();
+    await a.start(input()).completion;
+    const next = input(true);
+    next.claim.confirmed_history = [
+      entry("prior", 1),
+      entry("a1", 3, "答え\n", "member"),
+      entry("m2", 4),
+    ];
+    expect(await a.start(next).completion).toMatchObject({
+      sessionOutcome: { mode: "fresh_with_history" },
+    });
+    expect(calls("session/new")).toHaveLength(2);
+    expect(calls("session/close")).toHaveLength(1);
+  });
+
+  it("loads a session file that predates appendedIds and keeps working", async () => {
+    const a = adapter();
+    await a.start(input()).completion;
+    await a.shutdown();
+    const tablePath = join(home, "acp-sessions.json");
+    const data = JSON.parse(readFileSync(tablePath, "utf8"));
+    delete data.sessions["c\nmember"].appendedIds;
+    await writeFile(tablePath, JSON.stringify(data));
+    const b = adapter();
+    expect(await b.start(input(true)).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/resume")).toHaveLength(1);
+    const saved = JSON.parse(readFileSync(tablePath, "utf8"));
+    expect(saved.sessions["c\nmember"].appendedIds).toEqual([]);
+  });
+
+  it("caps the re-sent history to the configured history limit", async () => {
+    const a = adapter("normal", { limits: { historyBytes: 600 } });
+    const job = input();
+    job.claim.confirmed_history = [
+      entry("old", 1, "x".repeat(200)),
+      entry("prior", 2, "y".repeat(200)),
+      entry("m1", 3),
+    ];
+    expect(await a.start(job).completion).toMatchObject({ kind: "completed" });
+    const prompt = calls("session/prompt")[0]?.params?.prompt ?? [];
+    const history = (prompt[0] as { resource?: { text?: string } })?.resource?.text ?? "";
+    expect(utf8ByteLength(history)).toBeLessThanOrEqual(600);
+    expect(history).toContain("[older history omitted: 1 entries]");
+    expect(history).not.toContain("x".repeat(200));
+    expect(history).toContain("y".repeat(200));
+  });
+
+  it("records only the delta entries that survived the cap and re-sends the dropped ones", async () => {
+    const a = adapter("normal", { limits: { historyBytes: 600 } });
+    expect((await a.start(input()).completion).kind).toBe("completed");
+    const second = input(true);
+    second.claim.confirmed_history.splice(
+      3,
+      0,
+      entry("ext1", 5, "e".repeat(400)),
+      entry("ext2", 6, "f".repeat(400)),
+    );
+    expect(await a.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    type Resource = { resource?: { uri?: string; text?: string } };
+    const deltaPrompt = (calls("session/prompt")[1]?.params?.prompt ?? []) as Resource[];
+    const deltaText = deltaPrompt[0]?.resource?.text ?? "";
+    expect(deltaPrompt[0]?.resource?.uri).toBe("context://history-delta.md");
+    expect(utf8ByteLength(deltaText)).toBeLessThanOrEqual(600);
+    expect(deltaText).toContain("[older history omitted: 1 entries]");
+    expect(deltaText).toContain("f".repeat(400));
+    expect(deltaText).not.toContain("e".repeat(400));
+    // 上限で落ちた ext1 は送信されていないので追記済みとして記録しない。
+    const saved = JSON.parse(readFileSync(join(home, "acp-sessions.json"), "utf8"));
+    expect(saved.sessions["c\nmember"].appendedIds).toEqual(["ext2"]);
+
+    // 次ターンでは未送信の ext1 だけが差分として再送される。
+    const third = input(true);
+    third.claim.job.message_id = "m3";
+    third.claim.job.turn_seq = 8;
+    third.claim.confirmed_history = [
+      entry("prior", 1),
+      entry("m1", 2),
+      entry("a1", 3, "答え\n", "member"),
+      entry("ext1", 5, "e".repeat(400)),
+      entry("ext2", 6, "f".repeat(400)),
+      entry("m2", 4),
+      entry("a2", 5, "答え\n", "member"),
+      entry("m3", 8),
+    ];
+    expect(await a.start(third).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    const prompts = calls("session/prompt");
+    expect(prompts).toHaveLength(3);
+    const thirdPrompt = (prompts[2]?.params?.prompt ?? []) as Resource[];
+    expect(thirdPrompt[0]?.resource?.uri).toBe("context://history-delta.md");
+    expect(thirdPrompt[0]?.resource?.text).toContain("e".repeat(400));
+    expect(thirdPrompt[0]?.resource?.text).not.toContain("f".repeat(400));
+    // 追記済み id は送信順ではなく正本の履歴順で記録される。
+    const savedAfterRetry = JSON.parse(readFileSync(join(home, "acp-sessions.json"), "utf8"));
+    expect(savedAfterRetry.sessions["c\nmember"].appendedIds).toEqual(["ext1", "ext2"]);
+
+    // 4 ターン目は再利用でき、既に送信済みの ext1 / ext2 を再送しない。
+    const fourth = input(true);
+    fourth.claim.job.message_id = "m4";
+    fourth.claim.job.turn_seq = 10;
+    fourth.claim.confirmed_history = [
+      entry("prior", 1),
+      entry("m1", 2),
+      entry("a1", 3, "答え\n", "member"),
+      entry("ext1", 5, "e".repeat(400)),
+      entry("ext2", 6, "f".repeat(400)),
+      entry("m2", 4),
+      entry("a2", 5, "答え\n", "member"),
+      entry("m3", 8),
+      entry("a3", 9, "答え\n", "member"),
+      entry("m4", 10),
+    ];
+    expect(await a.start(fourth).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/new")).toHaveLength(1);
+    const allPrompts = calls("session/prompt");
+    expect(allPrompts).toHaveLength(4);
+    const fourthPrompt = (allPrompts[3]?.params?.prompt ?? []) as Resource[];
+    const fourthJson = JSON.stringify(fourthPrompt);
+    expect(fourthJson).not.toContain("e".repeat(400));
+    expect(fourthJson).not.toContain("f".repeat(400));
+  });
+
+  it("records only the fresh entries that survived the cap and re-sends the dropped ones", async () => {
+    type Resource = { resource?: { uri?: string; text?: string } };
+    const priorHistory = [entry("old", 1, "x".repeat(400)), entry("prior", 2, "y".repeat(400))];
+    const full = utf8ByteLength(serializeStructuredHistory(priorHistory));
+    // 履歴単体では 1 entry だけ落ちる上限（古い old が落ち、prior が残る）。
+    const a = adapter("normal", { limits: { historyBytes: full - 1 } });
+    const job = input();
+    job.claim.confirmed_history = [...priorHistory, entry("m1", 3)];
+    expect(await a.start(job).completion).toMatchObject({ kind: "completed" });
+    const historyPrompt = (calls("session/prompt")[0]?.params?.prompt ?? []) as Resource[];
+    expect(historyPrompt[0]?.resource?.uri).toBe("context://history.md");
+    expect(historyPrompt[0]?.resource?.text).toBe(
+      serializeStructuredHistory(priorHistory, full - 1),
+    );
+    expect(historyPrompt[0]?.resource?.text).not.toContain("x".repeat(400));
+    // 実際に送信した entry のみが作成時履歴として記録される。
+    const tablePath = join(home, "acp-sessions.json");
+    const saved = JSON.parse(readFileSync(tablePath, "utf8"));
+    expect(saved.sessions["c\nmember"].creationPriorIds).toEqual(["prior"]);
+
+    // 2 ターン目は再利用し、作成時に落ちた old の本文を差分として送り直す。
+    const second = input(true);
+    second.claim.confirmed_history = [
+      ...priorHistory,
+      entry("m1", 3),
+      entry("a1", 4, "答え\n", "member"),
+      entry("m2", 5),
+    ];
+    expect(await a.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/new")).toHaveLength(1);
+    const deltaPrompt = (calls("session/prompt")[1]?.params?.prompt ?? []) as Resource[];
+    expect(deltaPrompt[0]?.resource?.uri).toBe("context://history-delta.md");
+    expect(deltaPrompt[0]?.resource?.text).toContain("x".repeat(400));
+    const savedAfterDelta = JSON.parse(readFileSync(tablePath, "utf8"));
+    expect(savedAfterDelta.sessions["c\nmember"].creationPriorIds).toEqual(["prior"]);
+    expect(savedAfterDelta.sessions["c\nmember"].appendedIds).toEqual(["old"]);
+
+    // 3 ターン目は落ちていた entry を再送しない。
+    const third = input(true);
+    third.claim.job.message_id = "m3";
+    third.claim.job.turn_seq = 8;
+    third.claim.confirmed_history = [
+      ...priorHistory,
+      entry("m1", 3),
+      entry("a1", 4, "答え\n", "member"),
+      entry("m2", 5),
+      entry("a2", 6, "答え\n", "member"),
+      entry("m3", 7),
+    ];
+    expect(await a.start(third).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/new")).toHaveLength(1);
+    const prompts = calls("session/prompt");
+    expect(prompts).toHaveLength(3);
+    const thirdPrompt = (prompts[2]?.params?.prompt ?? []) as Resource[];
+    expect(thirdPrompt).toEqual([{ type: "text", text: serializeCurrentTurn(entry("m3", 7)) }]);
+  });
+
+  it("charges the auxiliary context against the fresh history cap", async () => {
+    const priorHistory = [entry("old", 1, "x".repeat(600)), entry("prior", 2, "y".repeat(600))];
+    const aux = { root_message: entry("root", 0, "a".repeat(200)) };
+    const auxBytes = utf8ByteLength(serializeAuxiliaryContext(aux));
+    // 履歴単体は上限に収まるが、補助コンテキストと合算すると上限を超える。
+    const full = serializeStructuredHistory(priorHistory);
+    const limit = utf8ByteLength(full);
+    expect(limit + auxBytes).toBeGreaterThan(limit);
+    const a = adapter("normal", { limits: { historyBytes: limit } });
+    const job = input();
+    job.claim.confirmed_history = [...priorHistory, entry("m1", 3)];
+    job.claim.auxiliary_context = aux;
+    expect(await a.start(job).completion).toMatchObject({ kind: "completed" });
+    type Resource = { resource?: { uri?: string; text?: string } };
+    const prompt = (calls("session/prompt")[0]?.params?.prompt ?? []) as Resource[];
+    const history = prompt.find((item) => item.resource?.uri === "context://history.md");
+    const historyText = history?.resource?.text ?? "";
+    expect(utf8ByteLength(historyText)).toBeLessThanOrEqual(limit - auxBytes);
+    expect(historyText).toBe(serializeStructuredHistory(priorHistory, limit - auxBytes));
+    expect(historyText).toContain("[older history omitted: 1 entries]");
+    expect(historyText).not.toContain("x".repeat(600));
+    expect(historyText).toContain("y".repeat(600));
+    const auxResource = prompt.find((item) => item.resource?.uri === "context://auxiliary.md");
+    expect(utf8ByteLength(auxResource?.resource?.text ?? "")).toBe(auxBytes);
+  });
+
+  it("fails a silent stream with stream_silence well before the overall timeout", async () => {
+    const a = adapter("silent", { timeoutMs: 30_000, streamSilenceMs: 200 });
+    const startedAt = Date.now();
+    const outcome = await a.start(input()).completion;
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      errorCode: "CLI_TIMEOUT",
+      outcomeUnknown: true,
+      sessionDirty: true,
+    });
+    const message = outcome.kind === "failed" ? (outcome.errorMessage ?? "") : "";
+    expect(message).toContain("stream_silence");
+    expect(message).not.toContain("print_timeout");
+    expect(JSON.parse(message)).toMatchObject({
+      stage: "collect",
+      reason: "stream_silence",
+      provider_status: "TIMEOUT",
+    });
+    expect(Date.now() - startedAt).toBeLessThan(15_000);
+    expect(calls("session/cancel")).toHaveLength(1);
+    expect(calls("print")).toHaveLength(0);
+  }, 25_000);
+
+  it("takes the cancel/settle path on stream silence and keeps a terminal reply", async () => {
+    const a = adapter("hold", { timeoutMs: 30_000, streamSilenceMs: 200 });
+    const startedAt = Date.now();
+    const outcome = await a.start(input()).completion;
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      errorCode: "CLI_TIMEOUT",
+      partialContentMd: "答え",
+    });
+    const message = outcome.kind === "failed" ? (outcome.errorMessage ?? "") : "";
+    expect(JSON.parse(message)).toMatchObject({ reason: "stream_silence" });
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    expect(calls("session/cancel")).toHaveLength(1);
+  }, 20_000);
+
+  it("completes a chunking turn with the same silence settings", async () => {
+    const a = adapter("normal", { timeoutMs: 30_000, streamSilenceMs: 200 });
+    expect(await a.start(input()).completion).toMatchObject({
+      kind: "completed",
+      contentMd: "答え\n",
+    });
+  }, 20_000);
+
+  it("takes the silence path when the reply lands after the threshold but inside the poll slice", async () => {
+    // 無音閾値 10ms、ポーリングのスライス 50ms、端末応答は約 30ms 後に到着する。
+    const a = adapter("slow_reply", { timeoutMs: 30_000, streamSilenceMs: 10 });
+    const outcome = await a.start(input()).completion;
+    expect(outcome).toMatchObject({ kind: "failed", errorCode: "CLI_TIMEOUT" });
+    const message = outcome.kind === "failed" ? (outcome.errorMessage ?? "") : "";
+    expect(JSON.parse(message)).toMatchObject({
+      stage: "collect",
+      reason: "stream_silence",
+      provider_status: "TIMEOUT",
+    });
+  }, 20_000);
+
+  it("does not terminate the host when the terminal reply lands inside a poll sleep", async () => {
+    const a = adapter("cancel_replies_end_turn", { timeoutMs: 30_000 });
+    const h = a.start(input());
+    await vi.waitFor(() => expect(calls("session/prompt")).toHaveLength(1), {
+      timeout: 2_000,
+      interval: 1,
+    });
+    const pid = calls("spawn")[0]?.pid ?? 0;
+    expect(pid).toBeGreaterThan(1);
+    // 端末応答は stop() の cancel の直後に届き、ポーリングは約 50ms 後に
+    // 目覚める。猶予 30ms はその間で切れるため、端末状態をポーリングループ
+    // 任せにすると stop() が「未確定」と誤認してホストを終了してしまう。
+    expect(await h.stop(30, 50)).toBe("exited");
+    expect(h.isStopConfirmed?.()).toBe(true);
+    expect(h.cancellationOutcomeUnknown?.()).toBe(false);
+    expect(await h.completion).toMatchObject({ kind: "completed" });
+    expect(() => process.kill(pid, 0)).not.toThrow();
+  }, 20_000);
+
+  it("never trips stream silence while chunks keep arriving", async () => {
+    const a = adapter("drip", { timeoutMs: 30_000, streamSilenceMs: 400 });
+    const startedAt = Date.now();
+    expect(await a.start(input()).completion).toMatchObject({ kind: "completed" });
+    // 総時間は無音閾値を超えるが、受信が続くため検知されない。
+    expect(Date.now() - startedAt).toBeGreaterThan(400);
+  }, 20_000);
 });
 
 it("resolves the opt-in from env or the selected provider home and switches the factory", async () => {
