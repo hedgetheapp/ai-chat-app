@@ -351,6 +351,34 @@ it("shows no reply chip for zero replies", () => {
   );
   expect(screen.queryByRole("button")).toBeNull();
 });
+it.each([false, true])("reply preview: one header toggle when selected=%s", (selected) => {
+  const toggle = vi.fn();
+  const testId = `thread-toggle-${ROOT_ID}`;
+  const { container } = render(
+    <ThreadEntrance
+      info={{ conversation_id: THREAD_ID, root_message_id: ROOT_ID, reply_count: 3 }}
+      selected={selected}
+      title="起点の依頼"
+      previews={{ items: [], status: "pending" }}
+      testId={testId}
+      toggle={toggle}
+    />,
+  );
+  const header = container.querySelector(".cv-preview > header:first-child");
+  expect(header?.firstElementChild).toBe(screen.getByText("↩ 3件の返信"));
+  const button = screen.getByTestId(testId);
+  expect(header?.lastElementChild).toBe(button);
+  expect(screen.getByRole("button")).toBe(button);
+  const label = selected ? "返信 3件（閉じる）" : "返信 3件";
+  expect(button.textContent).toContain(label);
+  expect(button).toHaveAccessibleName(label);
+  expect(button).toHaveAttribute("aria-expanded", String(selected));
+  expect(screen.getByText(selected ? "閉じる" : "開く ›")).toBeVisible();
+  expect(screen.queryByText(/スレッドで返信/)).toBeNull();
+  fireEvent.click(button);
+  expect(toggle).toHaveBeenCalledTimes(1);
+});
+
 it("holds arrivals while reading history, drafting, focused, or offline", () => {
   expect(holdNew(true, false, false, false)).toBe(false);
   expect(holdNew(false, false, false, false)).toBe(true);
@@ -797,4 +825,15 @@ it("stage-one stylesheet highlights the open thread preview without a direct-chi
   );
   expect(highlight).toMatch(/border-color:\s*#c2d7fa;/);
   expect(highlight).toMatch(/background:\s*#f4f8ff;/);
+});
+
+it("stage-one inline thread rows use the thread dimensions", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const row = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] [data-cv-row]");
+  expect(row).toContain("padding: var(--cv-thread-padding);");
+  expect(row).toContain("border-radius: var(--cv-thread-radius);");
+  expect(row).toContain("border-inline-start-width: var(--cv-thread-line);");
+  const avatar = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] .cv-avatar");
+  expect(avatar).toContain("width: var(--cv-thread-avatar);");
+  expect(avatar).toContain("height: var(--cv-thread-avatar);");
 });

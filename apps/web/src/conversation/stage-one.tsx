@@ -219,10 +219,16 @@ export function ThreadEntrance({
   if (info.reply_count < 1) return null;
   return (
     <div className="cv-replies">
-      <button type="button" data-testid={testId} aria-expanded={selected} onClick={toggle}>
-        返信 {info.reply_count}件{selected ? "（閉じる）" : " ›"}
-      </button>
       <div className="cv-preview" data-open={selected || undefined}>
+        <header>
+          <span>↩ {info.reply_count}件の返信</span>
+          <button type="button" data-testid={testId} aria-expanded={selected} onClick={toggle}>
+            <span className="sr-only">
+              返信 {info.reply_count}件{selected ? "（閉じる）" : ""}
+            </span>
+            <span aria-hidden="true">{selected ? "閉じる" : "開く ›"}</span>
+          </button>
+        </header>
         {previews.items.map((p) => (
           <div key={p.id} className="cv-preview-row" data-own={p.own || undefined}>
             <span role="img" aria-label={p.sender} className="cv-small-avatar">
@@ -237,9 +243,6 @@ export function ThreadEntrance({
             返信の内容を取得できませんでした
           </p>
         ) : null}
-        <button type="button" onClick={toggle} aria-expanded={selected}>
-          スレッドで返信 ›
-        </button>
       </div>
     </div>
   );

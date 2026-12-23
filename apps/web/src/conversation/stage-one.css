@@ -293,6 +293,13 @@
   align-items: stretch;
   gap: 5px;
 }
+[data-cv-row]:has(> section[data-thread-ready="true"])
+  [data-scroll-content]
+  .cv-replies
+  .cv-preview[data-open] {
+  border-color: #c2d7fa;
+  background: #f4f8ff;
+}
 .cv-preview-row {
   display: flex;
   align-items: center;
@@ -333,6 +340,7 @@
   display: grid;
   gap: 7px;
 }
+.cv-preview > header,
 .cv-autonomous :is(header, footer) {
   display: flex;
   align-items: center;
@@ -563,13 +571,6 @@
     opacity: 1;
     pointer-events: auto;
   }
-  [data-cv-row]:has(> section[data-thread-ready="true"])
-    [data-scroll-content]
-    .cv-replies
-    .cv-preview[data-open] {
-    border-color: #c2d7fa;
-    background: #f4f8ff;
-  }
 }
 
 [data-cv-row][data-row-kind="local"] {
@@ -597,10 +598,19 @@
   }
 }
 
-/* Stage-2 measurements only: no selector applies these to the dedicated thread screen. */
+/* インラインスレッドの確定行・送信箱行にだけスレッド寸法を適用する。 */
 [data-cv-pane] {
   --cv-thread-avatar: 24px;
   --cv-thread-line: 2.5px;
   --cv-thread-radius: 4px 10px 10px 4px;
   --cv-thread-padding: 5px 8px;
+}
+[data-cv-pane] [data-cv-thread] [data-cv-row] {
+  padding: var(--cv-thread-padding);
+  border-radius: var(--cv-thread-radius);
+  border-inline-start-width: var(--cv-thread-line);
+}
+[data-cv-pane] [data-cv-thread] .cv-avatar {
+  width: var(--cv-thread-avatar);
+  height: var(--cv-thread-avatar);
 }
