@@ -996,6 +996,67 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(within(stopped).queryByRole("button", { name: "停止" })).not.toBeInTheDocument();
       expect(within(stopped).getByRole("button", { name: "操作結果を再照会" })).toBeEnabled();
     });
+
+    it("wraps a long unbroken reason and keeps the message list from scrolling sideways", async () => {
+      const engine = createTestEngine("hscroll-guard");
+      enginesToStop.push(engine);
+      // 本番の error_message は JSON 形状の診断文で、空白も改行もない長い連続トークンを含む。
+      const longToken = `upstream_response_invalid_${"x".repeat(150)}`;
+      const errorMessage = JSON.stringify({
+        error_code: "CLI_RESPONSE_INVALID",
+        detail: longToken,
+      });
+      const origin = makeMessage({ id: "msg-origin", conversation_id: "conv-main" });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/members")) return jsonResponse({ members: MEMBERS });
+        if (url.includes("/api/v1/conversations/conv-main/sync")) {
+          return jsonResponse(
+            makeSyncResponse({
+              conversation_id: "conv-main",
+              boundary_seq: 1,
+              applied_last_seq: 1,
+              messages: [origin],
+              job_snapshot: [
+                makeJob({
+                  job_id: "job-failed",
+                  message_id: "msg-origin",
+                  status: "failed",
+                  error_code: "CLI_RESPONSE_INVALID",
+                  error_message: errorMessage,
+                  ended_at: "2026-12-15T01:02:05.000Z",
+                }),
+              ],
+            }),
+          );
+        }
+        return jsonResponse({}, 404);
+      });
+
+      renderInProviders(
+        <ConversationView
+          conversationId="conv-main"
+          displayTitle="メイン会話"
+          isMainConversation
+          projectId={null}
+          isArchived={false}
+          isInWindow
+        />,
+        engine,
+      );
+
+      // 理由は切り詰めずに全文を出す（表示文言は変えない）まま、折り返し制御だけを持たせる。
+      const reasonParagraph = await screen.findByText(/^理由：/, { selector: "p" });
+      expect(reasonParagraph).toHaveTextContent(longToken);
+      expect(reasonParagraph.className).toContain("[overflow-wrap:anywhere]");
+
+      // メッセージ列は横スクロールの箱にならない（縦スクロールと既存指定は保つ）。
+      const list = screen.getByTestId("message-list-conv-main");
+      expect(list.className).toContain("[overflow-x:clip]");
+      expect(list.className).toContain("overflow-y-auto");
+      expect(list.className).toContain("[overflow-anchor:none]");
+    });
   });
 
   it.each(["lost", "failed-sync", "refused"] as const)(
