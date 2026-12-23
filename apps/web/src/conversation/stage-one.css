@@ -1,6 +1,6 @@
 /* Opt in only the main and project conversation pane, not mini windows or nested editors. */
 [data-cv-pane] {
-  min-width: 360px;
+  min-width: 0;
   height: 100%;
   border: 0;
   border-radius: 0;
@@ -54,18 +54,32 @@
 [data-cv-composer] > * {
   margin-block: 0;
 }
-[data-cv-composer] select {
+.cv-recipient {
+  display: inline-flex;
+  align-items: center;
   max-width: 100%;
-  min-height: 0;
   height: 24px;
-  border: 0;
   border-radius: 9999px;
   background: white;
-  padding: 0 9px;
+  padding-inline-start: 9px;
+  white-space: nowrap;
   font-size: 11.5px;
   font-weight: 500;
   color: #1f1f1f;
   box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+}
+.cv-recipient > select {
+  field-sizing: content;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  padding: 0 9px 0 0;
+  font: inherit;
+  color: inherit;
+  text-overflow: ellipsis;
 }
 .cv-tools {
   display: flex;
@@ -158,11 +172,22 @@
   text-decoration: underline;
 }
 [data-cv-row] {
+  --cv-bar-width: 3px;
+  --cv-bar-gap: 4px;
   position: relative;
   min-width: 0;
+  margin-inline-start: calc(var(--cv-bar-width) + var(--cv-bar-gap));
   border: 0;
-  border-inline-start: 3px solid var(--cv-ink);
-  border-radius: 4px 12px 12px 4px;
+  border-radius: 12px;
+}
+[data-cv-row]::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: calc(100% + var(--cv-bar-gap));
+  width: var(--cv-bar-width);
+  border-radius: 9999px;
+  background: var(--cv-ink);
 }
 [data-cv-row="ai"],
 [data-cv-row="ai"]:hover {
@@ -193,7 +218,7 @@
 .cv-name {
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--cv-ink);
+  color: #1f1f1f;
 }
 .cv-speaker {
   display: flex;
@@ -205,7 +230,7 @@
 .cv-speaker > strong {
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--cv-ink);
+  color: #1f1f1f;
 }
 .cv-speaker > small,
 .cv-time,
@@ -223,6 +248,11 @@
   border-radius: 9999px;
   background: #fff;
   overflow: hidden;
+}
+[data-cv-row="self"] > .cv-msg > .cv-avatar,
+[data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-avatar {
+  background: #1f1f1f;
+  color: #ffffff;
 }
 .cv-avatar > * {
   width: 100%;
