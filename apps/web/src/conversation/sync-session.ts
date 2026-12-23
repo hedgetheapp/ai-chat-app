@@ -20,8 +20,14 @@ import type {
   ThreadReplyCountEntry,
 } from "./types";
 
-/** 画面側の短間隔ポーリング値（判断2：実環境での確定は T-32 の範囲） */
-export const ACTIVE_SYNC_POLL_INTERVAL_MS = 5_000;
+/** 進行中ポーリングの速い相（活動直後）の間隔 */
+export const ACTIVE_SYNC_POLL_FAST_MS = 1_000;
+/** 進行中ポーリングの遅い相（活動から時間が経った後）の間隔 */
+export const ACTIVE_SYNC_POLL_SLOW_MS = 2_000;
+/** 活動からこの時間内は速い相にする */
+export const ACTIVE_SYNC_POLL_FAST_WINDOW_MS = 20_000;
+/** 自分の投稿の ack 受領後、summary フラグに依らずポーリングを続ける安全弁の長さ */
+export const OWN_POST_POLL_GUARD_MS = 30_000;
 const MAX_CATCHUP_PAGES = 50;
 
 const WORKING_STATUSES = new Set(["queued", "running", "handoff"]);
@@ -199,7 +205,13 @@ class Session {
   private running: AbortController | null = null;
   private queued: Batch | null = null;
   private committing = false;
-  private poll: number | undefined;
+  private pollTimer: number | undefined;
+  private pollDueAt = 0;
+  private lastPollFiredAt = 0;
+  private lastActivityAt = 0;
+  private ownPostGuardUntil = 0;
+  private jobStatusStamp = "";
+  private summaryStamp = "";
   private timer: number | undefined;
   private deferredReceipt = false;
   private retryCount = 0;
@@ -243,6 +255,7 @@ class Session {
     this.state = { ...next, pendingBodies: !!missing, bodyReadActive: !!missing && next.isSyncing };
     for (const notify of this.listeners) notify();
     this.schedule();
+    this.schedulePoll();
   }
 
   private schedule() {
@@ -262,6 +275,49 @@ class Session {
       this.retryCount++;
       void this.request();
     }, BODY_INTERVAL);
+  }
+
+  // ポーリングを続ける条件：進行中フラグ／手元の未完ジョブ／自分の投稿直後の安全弁のいずれか。
+  private pollWanted() {
+    if (this.state.summary.auto_progressing) return true;
+    if (Date.now() < this.ownPostGuardUntil) return true;
+    return this.state.jobSnapshots.some((job) => WORKING_STATUSES.has(job.status));
+  }
+
+  private noteActivity() {
+    this.lastActivityAt = Date.now();
+  }
+
+  // 自己再予約型の駆動。発火予定は前回の発火時刻に錨止めし、update() のたびの
+  // 張り替えで後ろへずらさない（張り替えは前倒しと解除のときだけ）。
+  private schedulePoll() {
+    if (!this.observers.size || !this.pollWanted()) {
+      window.clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+      this.pollDueAt = 0;
+      this.lastPollFiredAt = 0;
+      return;
+    }
+    const now = Date.now();
+    const elapsed = now - this.lastActivityAt;
+    const delay =
+      elapsed < ACTIVE_SYNC_POLL_FAST_WINDOW_MS
+        ? ACTIVE_SYNC_POLL_FAST_MS
+        : ACTIVE_SYNC_POLL_SLOW_MS;
+    // 前倒し先が過去になる場合は now にそろえ、比較と保存で同じ値を使う
+    // （補正前の値と比べると、即時タイマーを保持できず更新のたびに張り替えてしまう）。
+    const dueAt = Math.max((this.lastPollFiredAt || now) + delay, now);
+    // 既存の発火予定の方が早ければ保持する（応答や連続更新で間隔が伸びないように）。
+    if (this.pollTimer !== undefined && this.pollDueAt <= dueAt) return;
+    window.clearTimeout(this.pollTimer);
+    this.pollDueAt = dueAt;
+    this.pollTimer = window.setTimeout(() => {
+      this.pollTimer = undefined;
+      this.pollDueAt = 0;
+      this.lastPollFiredAt = Date.now();
+      if (this.visible() && this.pollWanted() && !this.running) void this.request();
+      this.schedulePoll();
+    }, dueAt - now);
   }
 
   dismiss = (jobId: string) => {
@@ -375,6 +431,8 @@ class Session {
         row.syncing_after_remote_delete,
       ]);
       if (this.receipts.get(row.message_id) !== key) {
+        this.ownPostGuardUntil = Date.now() + OWN_POST_POLL_GUARD_MS;
+        this.noteActivity();
         this.receipts.set(row.message_id, key);
         wake = true;
       }
@@ -421,11 +479,7 @@ class Session {
     if (this.observers.size === 1) {
       document.addEventListener("visibilitychange", this.resume);
       window.addEventListener("online", this.resume);
-      this.poll = window.setInterval(() => {
-        if (this.visible() && this.state.summary.auto_progressing && !this.running) {
-          void this.request();
-        }
-      }, ACTIVE_SYNC_POLL_INTERVAL_MS);
+      this.schedulePoll();
       this.deferredReceipt = false;
       void this.request();
     }
@@ -435,7 +489,8 @@ class Session {
       if (!this.observers.size) {
         document.removeEventListener("visibilitychange", this.resume);
         window.removeEventListener("online", this.resume);
-        window.clearInterval(this.poll);
+        window.clearTimeout(this.pollTimer);
+        this.pollTimer = undefined;
         window.clearTimeout(this.scrollTimer);
         this.scrollDue = false;
         window.clearTimeout(this.timer);
@@ -714,6 +769,20 @@ class Session {
     const priorProposalCursor = this.proposalCursor;
     const receiptGeneration = this.generation;
     this.proposalCursor = next;
+    const statusStamp = [...snapshots.values()]
+      .map((job) => `${job.job_id}:${job.status}`)
+      .sort()
+      .join("|");
+    const summaryStamp = `${res.summary.auto_progressing}/${res.summary.needs_attention}`;
+    if (
+      messages.length > 0 ||
+      statusStamp !== this.jobStatusStamp ||
+      summaryStamp !== this.summaryStamp
+    ) {
+      this.noteActivity();
+    }
+    this.jobStatusStamp = statusStamp;
+    this.summaryStamp = summaryStamp;
     this.update({
       displayState,
       jobSnapshots: [...snapshots.values()],
