@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { OutboxProvider, UnsavedChangesProvider } from "../frame";
+import { OutboxProvider, type ProjectSummary, UnsavedChangesProvider } from "../frame";
 import {
   type ConfirmedMessage,
   type ConversationDisplayRow,
@@ -51,6 +51,10 @@ const MEMBERS: readonly ConversationMember[] = [
 const MEMBERS_BY_ID = new Map(MEMBERS.map((m) => [m.id, m]));
 const PROJECTS = [
   { id: "proj-alpha", name: "Alpha プロジェクト", status: "active" as const, sort_order: 1 },
+];
+const PROJECTS_WITH_BETA: readonly ProjectSummary[] = [
+  ...PROJECTS,
+  { id: "proj-beta", name: "Beta プロジェクト", status: "active", sort_order: 2 },
 ];
 
 const THREAD_ID = "thread-1";
@@ -168,13 +172,14 @@ function localRow(entry: OutboxEntry): ConversationDisplayRow {
   };
 }
 
-function rowElement(
-  row: ConversationDisplayRow,
-  extra: {
-    readonly threadInfo?: ThreadReplyCountEntry;
-    readonly onToggleThread?: (rootMessageId: string) => void;
-  } = {},
-) {
+interface RowExtra {
+  readonly threadInfo?: ThreadReplyCountEntry;
+  readonly onToggleThread?: (rootMessageId: string) => void;
+  readonly viewProjectId?: string | null;
+  readonly projects?: readonly ProjectSummary[];
+}
+
+function rowElement(row: ConversationDisplayRow, extra: RowExtra = {}) {
   return (
     <UnsavedChangesProvider>
       <WindowsProvider>
@@ -184,8 +189,9 @@ function rowElement(
           allRows={[row]}
           jobsForOrigin={[]}
           membersById={MEMBERS_BY_ID}
-          projects={PROJECTS}
+          projects={extra.projects ?? PROJECTS}
           isMainConversation={false}
+          viewProjectId={extra.viewProjectId ?? null}
           isThread={false}
           isArchived={false}
           hasZeroEnabledProviders={false}
@@ -201,13 +207,7 @@ function rowElement(
   );
 }
 
-function renderRow(
-  row: ConversationDisplayRow,
-  extra: {
-    readonly threadInfo?: ThreadReplyCountEntry;
-    readonly onToggleThread?: (rootMessageId: string) => void;
-  } = {},
-) {
+function renderRow(row: ConversationDisplayRow, extra: RowExtra = {}) {
   return render(rowElement(row, extra));
 }
 
@@ -710,6 +710,30 @@ it("stage-1 outbox row and confirmed row share the common message-block structur
   expect(confirmedArticle?.getAttribute("data-cv-row")).toBe("self");
   expectCommonMessageBlock(confirmedArticle as Element);
 });
+
+// 行先バッジ：表示中の会話と同じ宛先なら出さず、異なる宛先のときだけ出す（本人発言の行で確認）。
+it.each([
+  { view: null, destination: null, expected: null },
+  { view: null, destination: "proj-alpha", expected: "Alpha プロジェクト" },
+  { view: "proj-alpha", destination: "proj-alpha", expected: null },
+  { view: "proj-alpha", destination: null, expected: "メイン会話" },
+  { view: "proj-alpha", destination: "proj-beta", expected: "Beta プロジェクト" },
+])(
+  "stage-1 destination badge: view=$view message=$destination shows $expected",
+  ({ view, destination, expected }) => {
+    const { container } = renderRow(
+      confirmedRow(makeMessage({ id: "msg-destination", project_id: destination })),
+      { viewProjectId: view, projects: PROJECTS_WITH_BETA },
+    );
+    const badge = container.querySelector(".cv-destination");
+    if (expected === null) {
+      expect(badge).toBeNull();
+    } else {
+      expect(badge).not.toBeNull();
+      expect(badge?.textContent).toBe(expected);
+    }
+  },
+);
 
 /** 指定セレクタの最初の宣言ブロックを取り出す（整形の改行・字下げに依存しない）。 */
 function ruleBody(css: string, selector: string): string {

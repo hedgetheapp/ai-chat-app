@@ -52,6 +52,8 @@ export interface MessageRowProps {
   readonly membersById: ReadonlyMap<string, ConversationMember>;
   readonly projects: readonly ProjectSummary[];
   readonly isMainConversation: boolean;
+  /** 表示中の会話のプロジェクト（null はメイン会話を表示中）。 */
+  readonly viewProjectId: string | null;
   readonly isThread: boolean;
   readonly isArchived: boolean;
   readonly hasZeroEnabledProviders: boolean;
@@ -86,6 +88,7 @@ export function MessageRow({
   membersById,
   projects,
   isMainConversation,
+  viewProjectId,
   isThread,
   isArchived,
   hasZeroEnabledProviders,
@@ -437,7 +440,7 @@ export function MessageRow({
                 <strong className="cv-name">{senderName}</strong>
                 {senderMember?.role_title && <small>{senderMember.role_title}</small>}
                 {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
-                {isMainConversation && (
+                {row.message.project_id !== viewProjectId && (
                   <small className="cv-destination">{destination(row.message.project_id)}</small>
                 )}
               </header>

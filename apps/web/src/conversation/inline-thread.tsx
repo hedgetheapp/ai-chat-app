@@ -22,6 +22,8 @@ export interface InlineThreadProps {
   readonly threadIsArchived: boolean;
   readonly parentIsArchived: boolean;
   readonly isMainConversation: boolean;
+  /** 表示中の会話のプロジェクト（null はメイン会話を表示中）。 */
+  readonly viewProjectId: string | null;
   readonly rootMessage: ConfirmedMessage;
   readonly membersById: ReadonlyMap<string, ConversationMember>;
   readonly candidateMembers: readonly ConversationMember[];
@@ -49,6 +51,7 @@ export function InlineThread({
   threadIsArchived: archivedHint,
   parentIsArchived,
   isMainConversation,
+  viewProjectId,
   rootMessage,
   membersById,
   candidateMembers,
@@ -303,6 +306,7 @@ export function InlineThread({
                   membersById={membersById}
                   projects={projects}
                   isMainConversation={isMainConversation}
+                  viewProjectId={viewProjectId}
                   isThread={true}
                   isArchived={isArchived}
                   hasZeroEnabledProviders={hasZeroEnabledProviders}

@@ -1084,6 +1084,7 @@ export function ConversationView({
                     membersById={membersById}
                     projects={projects}
                     isMainConversation={isMainConversation}
+                    viewProjectId={projectId}
                     isThread={false}
                     isArchived={isArchived}
                     hasZeroEnabledProviders={hasZeroEnabledProviders}
@@ -1112,6 +1113,7 @@ export function ConversationView({
                           threadIsArchived={expandedThread.isArchived}
                           parentIsArchived={isArchived}
                           isMainConversation={isMainConversation}
+                          viewProjectId={projectId}
                           rootMessage={row.message}
                           membersById={membersById}
                           candidateMembers={candidateMembers}
