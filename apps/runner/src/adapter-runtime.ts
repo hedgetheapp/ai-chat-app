@@ -283,6 +283,122 @@ export function extractTurnInput(claim: ClaimResponse): TurnExtraction {
   };
 }
 
+export type SessionHistoryState = {
+  creationPriorIds: readonly string[];
+  absorbed: readonly { messageId: string; responseMd: string }[];
+  memberId: string;
+  appendedIds: readonly string[];
+};
+
+export type SessionHistoryAnalysis = { ok: true; delta: HistoryEntry[] } | { ok: false };
+
+/**
+ * 保持済みセッションを再利用できるか、再利用できる場合に追加送信が必要な差分は何かを判定する。
+ * `creationPriorIds` はセッション作成時に実際に送信した履歴 entry の id 列を表す。
+ * 履歴の上限で古い側から entry が落とされるため、送信済み entry は作成時履歴の
+ * 連続した区間（末尾側の suffix）を成す。その区間より前の entry は作成時に送られて
+ * いないので、追記済み（後続ターンで送信済み）でない限り差分として送り直す。
+ * 区間以降は「自分自身の (依頼, 応答) ペア」「前ターンで差分追記済みの entry」「新規 entry」の
+ * 3 種のみを許容する。それ以外の並び（他メンバーの発言混入による順序破壊など）は再利用不可とする。
+ * 追記済み entry は `appendedIds` の記録順に消費しなければならない（順序が入れ替わって
+ * いれば provider 側の時系列と食い違うため再利用不可）。
+ */
+export function analyzeSessionHistory(
+  state: SessionHistoryState,
+  prior: readonly HistoryEntry[],
+): SessionHistoryAnalysis {
+  const { creationPriorIds, absorbed, memberId, appendedIds } = state;
+  // 作成時に送信した区間の開始位置。空なら先頭から（従来どおり）。
+  let blockStart = 0;
+  if (creationPriorIds.length > 0) {
+    const found = prior.findIndex((entry) => entry.id === creationPriorIds[0]);
+    if (found === -1) return { ok: false };
+    blockStart = found;
+    for (let index = 0; index < creationPriorIds.length; index += 1) {
+      if (prior[blockStart + index]?.id !== creationPriorIds[index]) return { ok: false };
+    }
+  }
+
+  let absorbedIndex = 0;
+  let appendedIndex = 0;
+  const delta: HistoryEntry[] = [];
+  // 作成時に上限で落とされた entry を先に処理する。追記済み（後続ターンで送信済み）
+  // なら消費し、そうでなければ未送信なので差分として送り直す。
+  for (let index = 0; index < blockStart; index += 1) {
+    const entry = prior[index];
+    if (!entry) return { ok: false };
+    if (appendedIds.includes(entry.id)) {
+      if (appendedIds[appendedIndex] !== entry.id) return { ok: false };
+      appendedIndex += 1;
+      continue;
+    }
+    delta.push(entry);
+  }
+  let cursor = blockStart + creationPriorIds.length;
+  while (cursor < prior.length) {
+    const entry = prior[cursor];
+    if (!entry) return { ok: false };
+    const expected = absorbedIndex < absorbed.length ? absorbed[absorbedIndex] : undefined;
+    if (expected && entry.id === expected.messageId) {
+      const reply = prior[cursor + 1];
+      if (
+        !reply ||
+        reply.sender_member_id !== memberId ||
+        reply.content_md !== expected.responseMd
+      ) {
+        return { ok: false };
+      }
+      absorbedIndex += 1;
+      cursor += 2;
+      continue;
+    }
+    const outOfOrderOwnRequest = absorbed.some(
+      (pair, index) => index !== absorbedIndex && pair.messageId === entry.id,
+    );
+    if (outOfOrderOwnRequest) return { ok: false };
+    if (appendedIds.includes(entry.id)) {
+      // 追記済み entry は記録順に消費する。記録順と食い違う entry（記録より後ろの
+      // 追記済み id や、既に消費済みの id）が現れた場合は順序破壊とみなし再利用不可。
+      if (appendedIds[appendedIndex] !== entry.id) return { ok: false };
+      appendedIndex += 1;
+      cursor += 1;
+      continue;
+    }
+    delta.push(entry);
+    cursor += 1;
+  }
+
+  if (absorbedIndex !== absorbed.length) return { ok: false };
+  if (appendedIndex !== appendedIds.length) return { ok: false };
+  return { ok: true, delta };
+}
+
+/**
+ * 追記済み id の集合（既存 + 今回送信した entry）を、正本の履歴順（prior の順序）に
+ * 並べ直して返す。上限で落とされた entry は後のターンで送信されるため、送信順のまま
+ * 記録すると正本の履歴順と食い違い、次ターンの順序付き消費が不要な再構築に落ちる。
+ * prior に現れない id（正常なウォークの後では起こらない）は記録順のまま末尾に置く。
+ */
+export function mergeAppendedIds(
+  existing: readonly string[],
+  included: readonly HistoryEntry[],
+  prior: readonly HistoryEntry[],
+): string[] {
+  const wanted = new Set<string>(existing);
+  for (const entry of included) wanted.add(entry.id);
+  const ordered: string[] = [];
+  for (const entry of prior) {
+    if (!wanted.has(entry.id)) continue;
+    ordered.push(entry.id);
+    wanted.delete(entry.id);
+  }
+  const tail: string[] = [];
+  for (const id of [...existing, ...included.map((entry) => entry.id)]) {
+    if (wanted.delete(id)) tail.push(id);
+  }
+  return [...ordered, ...tail];
+}
+
 /**
  * 試行 cwd と試行専用 TMPDIR を Runner 管理ルート配下に 0700 で作成する。
  * パス成分は検証済みの内部識別子のみ許可する。
@@ -452,28 +568,88 @@ export function escapeSectionContent(content: string, boundaryToken: string): st
   return content.replaceAll(boundaryToken, "[escaped-boundary-token]");
 }
 
-export function serializeStructuredHistory(entries: readonly HistoryEntry[]): string {
-  if (entries.length === 0) return "";
+const HISTORY_HEADER = "# Confirmed Conversation History";
+
+function serializeHistoryEntryChunk(entry: HistoryEntry): string {
   const boundary = "<<<AI_CHAT_HISTORY_ENTRY>>>";
   const endBoundary = "<<<END_AI_CHAT_HISTORY_ENTRY>>>";
-  const lines: string[] = ["# Confirmed Conversation History", ""];
-  for (const entry of entries) {
-    const speaker =
-      entry.sender_type === "ai_member" && entry.sender_member_id
-        ? `ai_member:${entry.sender_member_id}`
-        : entry.sender_type;
-    const escapedBody = escapeSectionContent(
-      escapeSectionContent(entry.content_md, boundary),
-      endBoundary,
-    );
-    lines.push(
-      `${boundary} turn_seq=${entry.turn_seq} server_seq=${entry.server_seq} role=${entry.sender_type} speaker=${speaker}`,
-    );
-    lines.push(escapedBody);
-    lines.push(endBoundary);
-    lines.push("");
+  const speaker =
+    entry.sender_type === "ai_member" && entry.sender_member_id
+      ? `ai_member:${entry.sender_member_id}`
+      : entry.sender_type;
+  const escapedBody = escapeSectionContent(
+    escapeSectionContent(entry.content_md, boundary),
+    endBoundary,
+  );
+  return [
+    `${boundary} turn_seq=${entry.turn_seq} server_seq=${entry.server_seq} role=${entry.sender_type} speaker=${speaker}`,
+    escapedBody,
+    endBoundary,
+    "",
+  ].join("\n");
+}
+
+function buildStructuredHistory(chunks: readonly string[], droppedCount: number): string {
+  const header = [HISTORY_HEADER];
+  if (droppedCount > 0) header.push(`[older history omitted: ${droppedCount} entries]`);
+  header.push("");
+  return `${header.join("\n")}\n${chunks.join("\n")}`;
+}
+
+/**
+ * 構造化履歴を直列化し、実際に出力へ含まれた entry も併せて返す。
+ * maxBytes が指定された場合は全体が上限に収まるよう古い側から entry 単位で丸ごと落とす
+ * （entry の途中では切らない）。最新 entry は必ず残すため、それ単体で上限を超える場合は
+ * そのまま返す。
+ */
+export function serializeStructuredHistoryWithInclusion(
+  entries: readonly HistoryEntry[],
+  maxBytes?: number,
+): { text: string; included: readonly HistoryEntry[] } {
+  if (entries.length === 0) return { text: "", included: [] };
+  const chunks = entries.map(serializeHistoryEntryChunk);
+  const full = buildStructuredHistory(chunks, 0);
+  if (maxBytes === undefined) return { text: full, included: entries };
+  if (utf8ByteLength(full) <= maxBytes) return { text: full, included: entries };
+  // 最新 entry は必ず残す。entry が 1 件しかない場合、落とせる entry が無いので
+  // 上限を超えていてもそのまま返す（entry の途中では切らない）。
+  if (entries.length === 1) return { text: full, included: entries };
+
+  // Entry 単位のバイト数から落とす件数を算出する（結合子 "\n" 1 バイトを含む）。
+  const chunkBytes = chunks.map((chunk) => utf8ByteLength(chunk));
+  let remainingBytes = chunkBytes.reduce((sum, bytes) => sum + bytes, 0) - (chunkBytes[0] ?? 0);
+  const headerBytes = utf8ByteLength(HISTORY_HEADER);
+  const fits = (count: number, bytes: number): boolean => {
+    const markerBytes = utf8ByteLength(`[older history omitted: ${count} entries]`);
+    const separators = chunks.length - count - 1;
+    // header 行 + マーカー行 + 空行 + 各区画 + 区画間の結合子。
+    return headerBytes + 1 + markerBytes + 1 + 1 + bytes + separators <= maxBytes;
+  };
+  let dropped = 1;
+  while (dropped < entries.length - 1 && !fits(dropped, remainingBytes)) {
+    remainingBytes -= chunkBytes[dropped] ?? 0;
+    dropped += 1;
   }
-  return lines.join("\n");
+
+  let serialized = buildStructuredHistory(chunks.slice(dropped), dropped);
+  // 算術結果の安全確認（通常は 1 回も実行されない）。
+  while (dropped < entries.length - 1 && utf8ByteLength(serialized) > maxBytes) {
+    dropped += 1;
+    serialized = buildStructuredHistory(chunks.slice(dropped), dropped);
+  }
+  return { text: serialized, included: entries.slice(dropped) };
+}
+
+/**
+ * 構造化履歴を直列化する。maxBytes が指定された場合は全体が上限に収まるよう
+ * 古い側から entry 単位で丸ごと落とす（entry の途中では切らない）。
+ * 最新 entry は必ず残すため、それ単体で上限を超える場合はそのまま返す。
+ */
+export function serializeStructuredHistory(
+  entries: readonly HistoryEntry[],
+  maxBytes?: number,
+): string {
+  return serializeStructuredHistoryWithInclusion(entries, maxBytes).text;
 }
 
 export function serializeSelectedDocuments(documents: readonly SelectedDocument[]): string {

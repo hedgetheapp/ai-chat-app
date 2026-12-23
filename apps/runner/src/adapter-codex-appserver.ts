@@ -12,6 +12,7 @@ import {
   type CodexExecAdapterOptions,
 } from "./adapter-codex";
 import {
+  analyzeSessionHistory,
   buildChildEnv,
   buildPreparationFailure,
   DEFAULT_CURRENT_TURN_LIMIT_BYTES,
@@ -22,17 +23,18 @@ import {
   extractTurnInput,
   immediateFailureHandle,
   isExecutableFile,
+  mergeAppendedIds,
   serializeAuxiliaryContext,
   serializeCurrentTurn,
   serializeSelectedDocuments,
-  serializeStructuredHistory,
+  serializeStructuredHistoryWithInclusion,
   type TurnExtraction,
   toNonNegativeInt,
   utf8ByteLength,
   writeReadOnlyFileSync,
 } from "./adapter-runtime";
 import { readProcStartTicks } from "./state-files";
-import type { HistoryEntry, SessionOutcome } from "./worker-api";
+import type { SessionOutcome } from "./worker-api";
 
 type Obj = Record<string, unknown>;
 type Turn = Extract<TurnExtraction, { ok: true }>;
@@ -45,6 +47,7 @@ type Session = {
   customPromptHash: string;
   creationPriorIds: string[];
   absorbed: { messageId: string; responseMd: string }[];
+  appendedIds: string[];
   createdAtMs: number;
   lastUsedAtMs: number;
   turnCount: number;
@@ -105,6 +108,9 @@ function isSession(value: unknown): value is Session {
       (pair: unknown) =>
         typeof object(pair)?.messageId === "string" && typeof object(pair)?.responseMd === "string",
     ) &&
+    // 旧形式のセッションファイルには appendedIds が無い。欠落は [] として扱う。
+    (s.appendedIds === undefined ||
+      (Array.isArray(s.appendedIds) && s.appendedIds.every((id) => typeof id === "string"))) &&
     toNonNegativeInt(s.turnCount) !== undefined &&
     toNonNegativeInt(s.createdAtMs) !== undefined &&
     toNonNegativeInt(s.lastUsedAtMs) !== undefined &&
@@ -112,25 +118,13 @@ function isSession(value: unknown): value is Session {
   );
 }
 
-function matches(s: Session, prior: readonly HistoryEntry[], promptHash: string): boolean {
-  const base = s.creationPriorIds.length;
+function reusable(s: Session, promptHash: string): boolean {
   return (
     s.turnCount < 50 &&
     s.turnCount === s.absorbed.length &&
     Date.now() >= s.createdAtMs &&
     Date.now() - s.createdAtMs < 86_400_000 &&
-    s.customPromptHash === promptHash &&
-    prior.length === base + 2 * s.absorbed.length &&
-    s.creationPriorIds.every((id, i) => prior[i]?.id === id) &&
-    s.absorbed.every(({ messageId, responseMd }, i) => {
-      const index = base + 2 * i;
-      const reply = prior[index + 1];
-      return (
-        prior[index]?.id === messageId &&
-        reply?.sender_member_id === s.memberId &&
-        reply.content_md === responseMd
-      );
-    })
+    s.customPromptHash === promptHash
   );
 }
 
@@ -442,6 +436,26 @@ function readUsage(last: unknown): SessionOutcome["usage"] {
   return Object.keys(out).length ? out : null;
 }
 type Terminal = "completed" | "failed" | "interrupted";
+type TurnError = { message: string; codexErrorInfo?: string };
+
+/** turn/completed の turn.error を { message, codexErrorInfo? } へ正規化する。 */
+function readTurnError(value: unknown): TurnError | undefined {
+  const raw = object(value);
+  if (!raw) return undefined;
+  const message = raw.message;
+  if (typeof message !== "string") return undefined;
+  const info = raw.codexErrorInfo;
+  let codexErrorInfo: string | undefined;
+  if (typeof info === "string") {
+    if (info.trim()) codexErrorInfo = info;
+  } else {
+    // オブジェクト形式は最初のキーを識別子として採用する（例: httpConnectionFailed）。
+    const infoObject = object(info);
+    if (infoObject) codexErrorInfo = Object.keys(infoObject)[0];
+  }
+  return codexErrorInfo ? { message, codexErrorInfo } : { message };
+}
+
 class ActiveTurn implements WireListener {
   readonly done = deferred<Terminal>();
   private buffered: { m: string; p: Obj }[] = [];
@@ -451,6 +465,7 @@ class ActiveTurn implements WireListener {
   usage: SessionOutcome["usage"] = null;
   turnId?: string;
   terminal?: Terminal;
+  turnError?: TurnError;
   activity = false;
   private interruptSent = false;
   interruptRequested = false;
@@ -540,6 +555,10 @@ class ActiveTurn implements WireListener {
       m === "turn/completed" &&
       (status === "completed" || status === "failed" || status === "interrupted")
     ) {
+      if (status !== "completed") {
+        const error = readTurnError(turn?.error);
+        if (error) this.turnError = error;
+      }
       this.terminal = status;
       this.done.resolve(status);
     }
@@ -552,12 +571,66 @@ type Run = {
   active?: ActiveTurn;
   deadline: number;
 };
+const AUTH_TURN_ERROR_RE = /refresh token was already used|access token could not be refreshed/i;
+const TURN_ERROR_DETAIL_LIMIT = 200;
+
+/**
+ * 制御文字と改行を落として 1 行化する。
+ * C0 (0x00-0x1F) に加えて DEL と C1 制御文字 (0x7F-0x9F)、および Unicode の
+ * 行区切り (U+2028 / U+2029) も除去し、provider 由来のテキストが診断の行を
+ * 追加できないようにする。
+ */
+function singleLine(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function failed(r: Run, reason: string): ExecutionOutcome {
   if (!r.sent || r.refused)
     return buildPreparationFailure(
       reason,
       r.stop ? "EXECUTION_STOPPED" : "PROVIDER_CONFIG_INVALID",
     );
+  const turnError = reason === "failed" ? r.active?.turnError : undefined;
+  if (turnError) {
+    if (turnError.codexErrorInfo === "unauthorized" || AUTH_TURN_ERROR_RE.test(turnError.message)) {
+      return {
+        kind: "failed",
+        errorCode: "PROVIDER_AUTH_REQUIRED",
+        errorMessage: "stage=collect reason=auth_required",
+        sessionDirty: true,
+        outcomeUnknown: false,
+        partialContentMd: r.active?.text || null,
+      };
+    }
+    if (turnError.codexErrorInfo === "usageLimitExceeded") {
+      return {
+        kind: "failed",
+        errorCode: "CLI_RESPONSE_INVALID",
+        errorMessage: "stage=collect reason=usage_limit_exceeded",
+        sessionDirty: true,
+        outcomeUnknown: false,
+        partialContentMd: r.active?.text || null,
+      };
+    }
+    const providerError = turnError.codexErrorInfo ? singleLine(turnError.codexErrorInfo) : "none";
+    const detail = singleLine(turnError.message).slice(0, TURN_ERROR_DETAIL_LIMIT);
+    return {
+      kind: "failed",
+      errorCode: "CLI_RESPONSE_INVALID",
+      errorMessage: `stage=collect reason=failed provider_error=${providerError || "none"} detail=${detail}`,
+      sessionDirty: true,
+      outcomeUnknown: false,
+      partialContentMd: r.active?.text || null,
+    };
+  }
   return {
     kind: "failed",
     errorCode:
@@ -612,7 +685,11 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     if (raw?.version === 1) {
       for (const [k, s] of Object.entries(object(raw.sessions) ?? {})) {
         if (isSession(s) && k === JSON.stringify([s.conversationId, s.memberId])) {
-          this.sessions.set(k, s);
+          // appendedIds を持たない旧形式のレコードは [] として読み込む。
+          this.sessions.set(k, {
+            ...s,
+            appendedIds: Array.isArray(s.appendedIds) ? s.appendedIds : [],
+          });
           this.generation = Math.max(this.generation, s.hostGeneration);
         }
       }
@@ -724,10 +801,23 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     const cwd = this.workPath(cid, mid);
     const params = { cwd, model, sandbox: CODEX_SANDBOX_MODE, approvalPolicy: "never" };
     let s = this.sessions.get(k);
-    if (s && (s.model !== model || !matches(s, t.priorHistory, ph))) {
+    const analysis =
+      s && s.model === model && reusable(s, ph)
+        ? analyzeSessionHistory(
+            {
+              creationPriorIds: s.creationPriorIds,
+              absorbed: s.absorbed,
+              memberId: mid,
+              appendedIds: s.appendedIds,
+            },
+            t.priorHistory,
+          )
+        : undefined;
+    if (s && !analysis?.ok) {
       this.forget(k, s);
       s = undefined;
     }
+    const delta = analysis?.ok ? analysis.delta : [];
     if (s && s.hostGeneration !== h.generation) {
       let resumed: Obj | undefined;
       const resumeDeadline = Date.now() + Math.max(1, Math.floor(this.check(r) / 2));
@@ -754,7 +844,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       }
     }
     this.check(r);
-    if (s) return { s, k, h, fresh: false };
+    if (s) return { s, k, h, fresh: false, delta };
     // No surviving table entry grants reuse. Clean only this key's private cwd.
     rmSync(cwd, { recursive: true, force: true });
     directory(cwd);
@@ -774,12 +864,13 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         customPromptHash: ph,
         creationPriorIds: t.priorHistory.map((x) => x.id),
         absorbed: [],
+        appendedIds: [],
         createdAtMs: now,
         lastUsedAtMs: now,
         turnCount: 0,
         hostGeneration: h.generation,
       };
-      return { s: session, k, h, fresh: true };
+      return { s: session, k, h, fresh: true, delta: [] };
     } catch (e) {
       rmSync(cwd, { recursive: true, force: true });
       throw e;
@@ -795,16 +886,27 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       keep = false;
     try {
       prep = await this.prepare(input, t, model, r);
-      const { s, h, k, fresh } = prep;
+      const { s, h, k, fresh, delta } = prep;
       this.check(r);
+      const l = this.options.limits;
+      const historyLimitBytes = l?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES;
       // Normalize all serialized text sections once, before both accounting and framing.
       // In Unicode mode a valid pair is one supplementary code point, outside this range.
-      const [history = "", aux = "", docs = "", current = ""] = [
-        fresh ? serializeStructuredHistory(t.priorHistory) : "",
-        fresh ? serializeAuxiliaryContext(input.claim.auxiliary_context) : "",
-        fresh ? serializeSelectedDocuments(this.options.documents ?? []) : "",
-        serializeCurrentTurn(t.currentTurn),
-      ].map((text) => text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD"));
+      const normalize = (text: string) => text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+      // 補助コンテキストは履歴と同じ上限に合算で計測される。履歴の直列化上限は
+      // 補助コンテキストの実バイト数を差し引いた残りにする（0 未満にはしない）。
+      // 差分パスでは補助コンテキストが空なので上限は変わらない。
+      const aux = fresh ? normalize(serializeAuxiliaryContext(input.claim.auxiliary_context)) : "";
+      const historyCapBytes = Math.max(0, historyLimitBytes - utf8ByteLength(aux));
+      // 新規セッションでは作成時履歴、再利用では差分を直列化する。どちらも上限で
+      // 古い側から落ちるため、実際に出力へ含まれた entry を併せて受け取る。
+      const historySerialization = serializeStructuredHistoryWithInclusion(
+        fresh ? t.priorHistory : delta,
+        historyCapBytes,
+      );
+      const history = normalize(historySerialization.text);
+      const docs = fresh ? normalize(serializeSelectedDocuments(this.options.documents ?? [])) : "";
+      const current = normalize(serializeCurrentTurn(t.currentTurn));
       const prompt = [history, aux, docs, current].filter(Boolean).join("\n\n");
       const effort = input.claim.job.effective_effort?.trim();
       const f = h.frame("turn/start", {
@@ -812,12 +914,11 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         input: [{ type: "text", text: prompt }],
         ...(effort ? { effort } : {}),
       });
-      const l = this.options.limits;
       const measured = evaluatePreSendMeasurements({
         historyBytes: utf8ByteLength(history),
         auxiliaryBytes: utf8ByteLength(aux),
-        checkHistory: fresh && t.priorHistory.length > 0,
-        historyLimitBytes: l?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES,
+        checkHistory: (fresh && t.priorHistory.length > 0) || (!fresh && delta.length > 0),
+        historyLimitBytes,
         currentTurnBytes: utf8ByteLength(current),
         currentTurnLimitBytes: l?.currentTurnBytes ?? DEFAULT_CURRENT_TURN_LIMIT_BYTES,
         totalBudgetBytes: utf8ByteLength(prompt),
@@ -869,6 +970,19 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       const final = active.final;
       if (!final.trim()) return failed(r, "empty_response");
       s.absorbed.push({ messageId: input.claim.job.message_id, responseMd: final });
+      // 実際に直列化して送信した entry のみを記録する。上限で落とされた entry は
+      // 未送信なので、作成時履歴にも追記済みにも入れず次ターンで差分として再送する。
+      if (fresh) {
+        s.creationPriorIds = historySerialization.included.map((entry) => entry.id);
+      } else {
+        // 追記済み id は送信順ではなく正本の履歴順で記録する（順序の食い違いで
+        // 次ターンの再利用が不要に落ちるのを防ぐ）。
+        s.appendedIds = mergeAppendedIds(
+          s.appendedIds,
+          historySerialization.included,
+          t.priorHistory,
+        );
+      }
       s.turnCount++;
       s.lastUsedAtMs = Date.now();
       this.sessions.set(k, s);

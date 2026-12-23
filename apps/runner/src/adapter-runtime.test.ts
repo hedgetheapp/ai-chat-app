@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  analyzeSessionHistory,
   buildChildEnv,
   buildPreparationFailure,
   createTrialWorkspace,
@@ -16,13 +17,14 @@ import {
   isExecutableFile,
   isSafeInternalIdentifier,
   managedProcessHandle,
+  mergeAppendedIds,
   serializeAuxiliaryContext,
   serializeStructuredHistory,
   utf8ByteLength,
 } from "./adapter-runtime";
 import { loadConfig, resolveAdapterConfig } from "./config";
 import { createDefaultAdapters } from "./runner";
-import type { ClaimResponse } from "./worker-api";
+import type { ClaimResponse, HistoryEntry } from "./worker-api";
 
 function makeClaim(overrides?: Partial<ClaimResponse>): ClaimResponse {
   return {
@@ -68,6 +70,23 @@ function makeClaim(overrides?: Partial<ClaimResponse>): ClaimResponse {
       },
     ],
     ...overrides,
+  };
+}
+
+function historyEntry(
+  id: string,
+  turnSeq: number,
+  contentMd: string,
+  senderType: HistoryEntry["sender_type"] = "user",
+  senderMemberId: string | null = null,
+): HistoryEntry {
+  return {
+    id,
+    turn_seq: turnSeq,
+    server_seq: turnSeq,
+    sender_type: senderType,
+    sender_member_id: senderMemberId,
+    content_md: contentMd,
   };
 }
 
@@ -764,5 +783,350 @@ describe("adapter-runtime", () => {
     expect(serialized).toContain(
       'name="Proj [escaped-boundary-token] [escaped-boundary-token] name"',
     );
+  });
+
+  it("caps serialized history by dropping whole oldest entries and keeps the newest one", () => {
+    const entries = [
+      historyEntry("m1", 1, "a".repeat(400)),
+      historyEntry("m2", 2, "b".repeat(400)),
+      historyEntry("m3", 3, "c".repeat(400)),
+    ];
+
+    // Without a cap the output is unchanged.
+    expect(serializeStructuredHistory(entries)).toBe(
+      serializeStructuredHistory(entries, 1_000_000),
+    );
+
+    const full = serializeStructuredHistory(entries);
+    const capped = serializeStructuredHistory(entries, utf8ByteLength(full) - 1);
+    expect(utf8ByteLength(capped)).toBeLessThanOrEqual(utf8ByteLength(full) - 1);
+    expect(capped).toContain("[older history omitted: 1 entries]");
+    expect(capped).not.toContain("a".repeat(400));
+    expect(capped).toContain("b".repeat(400));
+    expect(capped).toContain("c".repeat(400));
+
+    const tighter = serializeStructuredHistory(entries, 1_000);
+    expect(utf8ByteLength(tighter)).toBeLessThanOrEqual(1_000);
+    expect(tighter).toContain("[older history omitted: 2 entries]");
+    expect(tighter).not.toContain("b".repeat(400));
+    expect(tighter).toContain("c".repeat(400));
+    expect(
+      tighter.startsWith("# Confirmed Conversation History\n[older history omitted: 2 entries]\n"),
+    ).toBe(true);
+  });
+
+  it("returns a single oversize newest entry whole even when the cap is exceeded", () => {
+    const entries = [historyEntry("m1", 1, "small"), historyEntry("m2", 2, "x".repeat(2_000))];
+    const capped = serializeStructuredHistory(entries, 100);
+    expect(capped).toContain("[older history omitted: 1 entries]");
+    expect(capped).toContain("x".repeat(2_000));
+    expect(capped).not.toContain("small");
+
+    // The newest entry is the only entry: it is returned whole, never dropped.
+    const only = [historyEntry("m1", 1, "x".repeat(2_000))];
+    expect(serializeStructuredHistory(only, 100)).toBe(serializeStructuredHistory(only));
+  });
+
+  it("analyzes session history delta append with interleaved other-member entries", () => {
+    const prior = [
+      historyEntry("c1", 1, "creation prompt"),
+      historyEntry("c2", 2, "creation reply"),
+      historyEntry("own-1", 3, "own request 1", "user", null),
+      historyEntry("own-1-reply", 4, "own reply 1", "ai_member", "member-1"),
+      historyEntry("other", 5, "other member request", "user", null),
+      historyEntry("other-reply", 6, "other member reply", "ai_member", "member-2"),
+      historyEntry("own-2", 7, "own request 2", "user", null),
+      historyEntry("own-2-reply", 8, "own reply 2", "ai_member", "member-1"),
+    ];
+    const analysis = analyzeSessionHistory(
+      {
+        creationPriorIds: ["c1", "c2"],
+        absorbed: [
+          { messageId: "own-1", responseMd: "own reply 1" },
+          { messageId: "own-2", responseMd: "own reply 2" },
+        ],
+        memberId: "member-1",
+        appendedIds: [],
+      },
+      prior,
+    );
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) {
+      expect(analysis.delta.map((entry) => entry.id)).toEqual(["other", "other-reply"]);
+    }
+  });
+
+  it("rejects reuse when an absorbed reply body differs or an absorbed request is missing", () => {
+    const prior = [
+      historyEntry("c1", 1, "creation prompt"),
+      historyEntry("own-1", 2, "own request 1", "user", null),
+      historyEntry("own-1-reply", 3, "edited reply", "ai_member", "member-1"),
+    ];
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["c1"],
+          absorbed: [{ messageId: "own-1", responseMd: "own reply 1" }],
+          memberId: "member-1",
+          appendedIds: [],
+        },
+        prior,
+      ).ok,
+    ).toBe(false);
+
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["c1"],
+          absorbed: [
+            { messageId: "own-1", responseMd: "own reply 1" },
+            { messageId: "own-missing", responseMd: "own reply 2" },
+          ],
+          memberId: "member-1",
+          appendedIds: [],
+        },
+        [historyEntry("c1", 1, "creation prompt"), historyEntry("other", 2, "other")],
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("rejects reuse when appended ids appear in a different order than recorded", () => {
+    // 記録は ["other", "other-reply"] だが prior は逆順（provider 側の時系列と食い違う）。
+    const swapped = [
+      historyEntry("c1", 1, "creation prompt"),
+      historyEntry("other-reply", 2, "other member reply", "ai_member", "member-2"),
+      historyEntry("other", 3, "other member request"),
+    ];
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["c1"],
+          absorbed: [],
+          memberId: "member-1",
+          appendedIds: ["other", "other-reply"],
+        },
+        swapped,
+      ).ok,
+    ).toBe(false);
+
+    // 記録より後ろの追記済み id が先に現れる場合も順序破壊として拒否する。
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["c1"],
+          absorbed: [],
+          memberId: "member-1",
+          appendedIds: ["other", "other-reply"],
+        },
+        [
+          historyEntry("c1", 1, "creation prompt"),
+          historyEntry("other-reply", 2, "other member reply", "ai_member", "member-2"),
+          historyEntry("other", 3, "other member request"),
+          historyEntry("later", 4, "another member request"),
+        ],
+      ).ok,
+    ).toBe(false);
+
+    // 消費済みの追記済み id が再出現する場合も拒否する（重複は記録に無い）。
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["c1"],
+          absorbed: [],
+          memberId: "member-1",
+          appendedIds: ["other", "other-reply"],
+        },
+        [
+          historyEntry("c1", 1, "creation prompt"),
+          historyEntry("other", 2, "other member request"),
+          historyEntry("other-reply", 3, "other member reply", "ai_member", "member-2"),
+          historyEntry("other", 4, "other member request again"),
+        ],
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("requires appended ids to be present in order and consumes them without re-delta", () => {
+    const prior = [
+      historyEntry("c1", 1, "creation prompt"),
+      historyEntry("other", 2, "other member request"),
+      historyEntry("other-reply", 3, "other member reply", "ai_member", "member-2"),
+      historyEntry("later", 4, "another member request"),
+    ];
+    const reused = analyzeSessionHistory(
+      {
+        creationPriorIds: ["c1"],
+        absorbed: [],
+        memberId: "member-1",
+        appendedIds: ["other", "other-reply"],
+      },
+      prior,
+    );
+    expect(reused.ok).toBe(true);
+    if (reused.ok) {
+      expect(reused.delta.map((entry) => entry.id)).toEqual(["later"]);
+    }
+
+    // An appended id that is no longer in prior invalidates the session.
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["c1"],
+          absorbed: [],
+          memberId: "member-1",
+          appendedIds: ["other", "other-reply", "vanished"],
+        },
+        prior,
+      ).ok,
+    ).toBe(false);
+
+    // A creation prior that no longer matches invalidates the session.
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["c1", "c2"],
+          absorbed: [],
+          memberId: "member-1",
+          appendedIds: [],
+        },
+        prior,
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("locates the creation block and re-sends the entries dropped from it at creation", () => {
+    const prior = [
+      historyEntry("omitted", 1, "dropped at creation"),
+      historyEntry("inc1", 2, "creation prompt"),
+      historyEntry("inc2", 3, "creation reply"),
+      historyEntry("own-1", 4, "own request 1", "user", null),
+      historyEntry("own-1-reply", 5, "own reply 1", "ai_member", "member-1"),
+      historyEntry("new-entry", 6, "another member request"),
+    ];
+    const analysis = analyzeSessionHistory(
+      {
+        creationPriorIds: ["inc1", "inc2"],
+        absorbed: [{ messageId: "own-1", responseMd: "own reply 1" }],
+        memberId: "member-1",
+        appendedIds: [],
+      },
+      prior,
+    );
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) {
+      // 作成時に上限で落ちた entry は未送信なので、新しい entry より先に送り直す。
+      expect(analysis.delta.map((entry) => entry.id)).toEqual(["omitted", "new-entry"]);
+    }
+  });
+
+  it("consumes an entry dropped at creation once a later turn appended it", () => {
+    const prior = [
+      historyEntry("omitted", 1, "dropped at creation"),
+      historyEntry("inc1", 2, "creation prompt"),
+      historyEntry("inc2", 3, "creation reply"),
+      historyEntry("own-1", 4, "own request 1", "user", null),
+      historyEntry("own-1-reply", 5, "own reply 1", "ai_member", "member-1"),
+      historyEntry("new-entry", 6, "another member request"),
+    ];
+    const analysis = analyzeSessionHistory(
+      {
+        creationPriorIds: ["inc1", "inc2"],
+        absorbed: [{ messageId: "own-1", responseMd: "own reply 1" }],
+        memberId: "member-1",
+        appendedIds: ["omitted"],
+      },
+      prior,
+    );
+    expect(analysis.ok).toBe(true);
+    if (analysis.ok) {
+      expect(analysis.delta.map((entry) => entry.id)).toEqual(["new-entry"]);
+    }
+
+    // ブロック前の entry も追記済みの記録順（共有ポインタ）で消費しなければならない。
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["inc1", "inc2"],
+          absorbed: [{ messageId: "own-1", responseMd: "own reply 1" }],
+          memberId: "member-1",
+          appendedIds: ["new-entry", "omitted"],
+        },
+        prior,
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("rejects reuse when the creation block is absent from prior or not contiguous", () => {
+    const prior = [
+      historyEntry("inc1", 1, "creation prompt"),
+      historyEntry("other", 2, "other member request"),
+      historyEntry("inc2", 3, "creation reply"),
+    ];
+    // creationPriorIds[0] が prior に無い。
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["gone", "inc2"],
+          absorbed: [],
+          memberId: "member-1",
+          appendedIds: [],
+        },
+        prior,
+      ).ok,
+    ).toBe(false);
+    // 先頭は見つかるがブロックが連続していない。
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["inc1", "inc2"],
+          absorbed: [],
+          memberId: "member-1",
+          appendedIds: [],
+        },
+        prior,
+      ).ok,
+    ).toBe(false);
+    // ブロックが prior の末尾を越える。
+    expect(
+      analyzeSessionHistory(
+        {
+          creationPriorIds: ["inc2", "inc3"],
+          absorbed: [],
+          memberId: "member-1",
+          appendedIds: [],
+        },
+        [historyEntry("inc1", 1, "creation prompt"), historyEntry("inc2", 2, "creation reply")],
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("merges appended ids in canonical history order", () => {
+    const prior = [
+      historyEntry("prior", 1, "creation prompt"),
+      historyEntry("ext1", 2, "other member question"),
+      historyEntry("ext2", 3, "other member answer"),
+    ];
+    // 送信順（ext2 → ext1）でも正本の履歴順に並べ直す。
+    expect(
+      mergeAppendedIds(["ext2"], [historyEntry("ext1", 2, "other member question")], prior),
+    ).toEqual(["ext1", "ext2"]);
+    expect(
+      mergeAppendedIds(
+        [],
+        [
+          historyEntry("ext2", 3, "other member answer"),
+          historyEntry("ext1", 2, "other member question"),
+        ],
+        prior,
+      ),
+    ).toEqual(["ext1", "ext2"]);
+    // prior に現れない id は記録順のまま末尾に置く。
+    expect(
+      mergeAppendedIds(["gone"], [historyEntry("ext2", 3, "other member answer")], prior),
+    ).toEqual(["ext2", "gone"]);
+    // 既存と今回分は和集合として 1 度だけ記録する。
+    expect(
+      mergeAppendedIds(["ext1"], [historyEntry("ext1", 2, "other member question")], prior),
+    ).toEqual(["ext1"]);
   });
 });

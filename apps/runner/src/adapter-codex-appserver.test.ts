@@ -7,7 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecutionInput } from "./adapter";
 import { CodexExecAdapter, type CodexExecAdapterOptions } from "./adapter-codex";
 import { CodexAppServerAdapter } from "./adapter-codex-appserver";
-import { serializeCurrentTurn } from "./adapter-runtime";
+import {
+  serializeAuxiliaryContext,
+  serializeCurrentTurn,
+  serializeStructuredHistory,
+  utf8ByteLength,
+} from "./adapter-runtime";
 import { loadConfig } from "./config";
 import { createDefaultAdapters } from "./runner";
 import type { HistoryEntry } from "./worker-api";
@@ -21,9 +26,9 @@ if(argv.join(" ")!=="app-server --listen stdio://"){log({method:"exec"});process
 log({method:"spawn",pid:process.pid,argv});
 let next=0,nturn=0,thread,turn;
 const mode=process.env.FAKE_CODEX_MODE;
-const send=x=>console.log(JSON.stringify(x)); // server may omit jsonrpc
+const send=x=>console.log(JSON.stringify(x).replace(/\u2028/g,"\\u2028").replace(/\u2029/g,"\\u2029")); // server may omit jsonrpc
 const notif=(method,params)=>send({method,params});
-const end=status=>notif("turn/completed",{threadId:thread,turn:{id:turn,status}});
+const end=(status,error)=>notif("turn/completed",{threadId:thread,turn:{id:turn,status,...(error?{error}:{})}});
 require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
  const x=JSON.parse(line);log(x);
  const {method,params:p,id}=x;
@@ -60,6 +65,12 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
  if(mode!=="early")delta(base,"答え");
  if(mode==="die")return process.exit(2);
  if(mode==="failed")return end("failed");
+ if(mode==="failed_unauthorized")return end("failed",{message:"Unauthorized",codexErrorInfo:"unauthorized"});
+ if(mode==="failed_refresh")return end("failed",{message:"Your refresh token was already used. Please sign in again."});
+ if(mode==="failed_usage")return end("failed",{message:"Usage limit reached",codexErrorInfo:"usageLimitExceeded"});
+ if(mode==="failed_object_info")return end("failed",{message:"boom\nline2\twith control chars "+"z".repeat(300),codexErrorInfo:{httpConnectionFailed:{httpStatusCode:502}}});
+ if(mode==="failed_nocode")return end("failed",{message:"something broke"});
+ if(mode==="failed_unicode_separators")return end("failed",{message:"first\u0085second\u2028third\u2029fourth\u009b fifth"});
  if(["hold","silent","lost","timeout","natural-completed","natural-failed"].includes(mode))return;
  notif("thread/tokenUsage/updated",{...base,tokenUsage:{last:{inputTokens:7,outputTokens:2,reasoningOutputTokens:1,totalTokens:9}}});
  notif("item/completed",{...base,item:{type:"agentMessage",id:"answer",text:"答え\n"}});
@@ -420,6 +431,341 @@ describe("CodexAppServerAdapter", () => {
     const a = adapter("normal", { limits: { currentTurnBytes: 1 } });
     expect(await a.start(input()).completion).toMatchObject({ kind: "failed" });
     expect(calls("turn/start")).toHaveLength(0);
+  });
+  it.each([
+    ["failed_unauthorized", "PROVIDER_AUTH_REQUIRED", "stage=collect reason=auth_required"],
+    ["failed_refresh", "PROVIDER_AUTH_REQUIRED", "stage=collect reason=auth_required"],
+    ["failed_usage", "CLI_RESPONSE_INVALID", "stage=collect reason=usage_limit_exceeded"],
+  ])("classifies the turn error of a failed turn: %s", async (mode, errorCode, errorMessage) => {
+    const outcome = await adapter(mode).start(input()).completion;
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      errorCode,
+      errorMessage,
+      sessionDirty: true,
+      outcomeUnknown: false,
+      partialContentMd: "答え",
+    });
+    expect(calls("turn/start")).toHaveLength(1);
+  });
+  it("reports provider_error and a single-line truncated detail for other turn errors", async () => {
+    const outcome = await adapter("failed_object_info").start(input()).completion;
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      errorCode: "CLI_RESPONSE_INVALID",
+      outcomeUnknown: false,
+    });
+    const message = outcome.kind === "failed" ? (outcome.errorMessage ?? "") : "";
+    expect(message).toContain(
+      "stage=collect reason=failed provider_error=httpConnectionFailed detail=",
+    );
+    expect(message).not.toContain("\n");
+    expect(message).not.toContain("\t");
+    const detail = message.split(" detail=")[1] ?? "";
+    expect(detail).toHaveLength(200);
+    expect(detail.startsWith("boomline2with control chars ")).toBe(true);
+  });
+  it("reports provider_error=none when the failed turn carries no codexErrorInfo", async () => {
+    const outcome = await adapter("failed_nocode").start(input()).completion;
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      errorCode: "CLI_RESPONSE_INVALID",
+      errorMessage: "stage=collect reason=failed provider_error=none detail=something broke",
+      outcomeUnknown: false,
+    });
+  });
+  it("strips C1 controls and Unicode line separators from the recorded detail", async () => {
+    const outcome = await adapter("failed_unicode_separators").start(input()).completion;
+    expect(outcome).toMatchObject({
+      kind: "failed",
+      errorCode: "CLI_RESPONSE_INVALID",
+      outcomeUnknown: false,
+    });
+    const message = outcome.kind === "failed" ? (outcome.errorMessage ?? "") : "";
+    // U+0085 (NEL), U+2028, U+2029 と C1 制御文字 U+009B は全て落ちる。
+    expect(message).not.toContain("\u0085");
+    expect(message).not.toContain("\u2028");
+    expect(message).not.toContain("\u2029");
+    expect(message).not.toContain("\u009b");
+    expect(message).toBe(
+      "stage=collect reason=failed provider_error=none detail=firstsecondthirdfourth fifth",
+    );
+    expect(message.split(/[\u2028\u2029\u0085]/u)).toHaveLength(1);
+  });
+  it("reuses the thread across another member's interleaved exchange and sends only the delta", async () => {
+    const a = adapter();
+    expect((await a.start(input()).completion).kind).toBe("completed");
+    const next = input(true);
+    next.claim.confirmed_history.splice(
+      3,
+      0,
+      entry("ext1", 5, "other member question"),
+      entry("ext2", 6, "other member answer", "other"),
+    );
+    expect(await a.start(next).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("thread/start")).toHaveLength(1);
+    const turns = calls("turn/start");
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.params?.input?.[0]?.text).toBe(
+      [
+        serializeStructuredHistory([
+          entry("ext1", 5, "other member question"),
+          entry("ext2", 6, "other member answer", "other"),
+        ]),
+        serializeCurrentTurn(entry("m2", 4)),
+      ].join("\n\n"),
+    );
+    expect(turns[1]?.params?.input?.[0]?.text).toContain("other member question");
+  });
+  it("does not resend already appended entries on the following turn", async () => {
+    const a = adapter();
+    await a.start(input()).completion;
+    const second = input(true);
+    second.claim.confirmed_history.splice(
+      3,
+      0,
+      entry("ext1", 5, "other member question"),
+      entry("ext2", 6, "other member answer", "other"),
+    );
+    expect((await a.start(second).completion).kind).toBe("completed");
+    const third = input(true);
+    third.claim.job.message_id = "m3";
+    third.claim.job.turn_seq = 8;
+    third.claim.confirmed_history = [
+      entry("prior", 1),
+      entry("m1", 2),
+      entry("a1", 3, "答え\n", "member"),
+      entry("ext1", 5, "other member question"),
+      entry("ext2", 6, "other member answer", "other"),
+      entry("m2", 4),
+      entry("a2", 5, "答え\n", "member"),
+      entry("m3", 8),
+    ];
+    expect(await a.start(third).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("thread/start")).toHaveLength(1);
+    const turns = calls("turn/start");
+    expect(turns).toHaveLength(3);
+    expect(turns[2]?.params?.input?.[0]?.text).toBe(serializeCurrentTurn(entry("m3", 8)));
+  });
+  it("does not reuse a thread whose absorbed request id is missing from prior", async () => {
+    const a = adapter();
+    await a.start(input()).completion;
+    const next = input(true);
+    next.claim.confirmed_history = [
+      entry("prior", 1),
+      entry("a1", 3, "答え\n", "member"),
+      entry("m2", 4),
+    ];
+    expect(await a.start(next).completion).toMatchObject({
+      sessionOutcome: { mode: "fresh_with_history" },
+    });
+    expect(calls("thread/start")).toHaveLength(2);
+  });
+  it("loads a session table written before appendedIds existed", async () => {
+    const a = adapter();
+    await a.start(input()).completion;
+    await a.shutdown();
+    const tablePath = join(home, "appserver-sessions.json");
+    const table = JSON.parse(readFileSync(tablePath, "utf8"));
+    const key = JSON.stringify(["c", "member"]);
+    delete table.sessions[key].appendedIds;
+    await writeFile(tablePath, JSON.stringify(table));
+    const b = adapter();
+    expect(await b.start(input(true)).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("thread/resume")).toHaveLength(1);
+    const saved = JSON.parse(readFileSync(tablePath, "utf8"));
+    expect(saved.sessions[key].appendedIds).toEqual([]);
+  });
+  it("caps the re-sent history to the configured history limit", async () => {
+    const a = adapter("normal", { limits: { historyBytes: 600 } });
+    const job = input();
+    job.claim.confirmed_history = [
+      entry("old", 1, "x".repeat(200)),
+      entry("prior", 2, "y".repeat(200)),
+      entry("m1", 3),
+    ];
+    expect(await a.start(job).completion).toMatchObject({ kind: "completed" });
+    const text = calls("turn/start")[0]?.params?.input?.[0]?.text ?? "";
+    const history = text.slice(0, text.indexOf(serializeCurrentTurn(entry("m1", 3))));
+    expect(history).toContain("[older history omitted: 1 entries]");
+    expect(history).not.toContain("x".repeat(200));
+    expect(history).toContain("y".repeat(200));
+  });
+  it("records only the delta entries that survived the cap and re-sends the dropped ones", async () => {
+    const a = adapter("normal", { limits: { historyBytes: 600 } });
+    expect((await a.start(input()).completion).kind).toBe("completed");
+    const second = input(true);
+    second.claim.confirmed_history.splice(
+      3,
+      0,
+      entry("ext1", 5, "e".repeat(400)),
+      entry("ext2", 6, "f".repeat(400)),
+    );
+    expect(await a.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    const key = JSON.stringify(["c", "member"]);
+    const tablePath = join(home, "appserver-sessions.json");
+    const saved = JSON.parse(readFileSync(tablePath, "utf8"));
+    // 上限で落ちた ext1 は送信されていないので追記済みとして記録しない。
+    expect(saved.sessions[key].appendedIds).toEqual(["ext2"]);
+    const secondText = calls("turn/start")[1]?.params?.input?.[0]?.text ?? "";
+    expect(secondText).toContain("[older history omitted: 1 entries]");
+    expect(secondText).toContain("f".repeat(400));
+    expect(secondText).not.toContain("e".repeat(400));
+
+    // 次ターンでは未送信の ext1 だけが差分として再送される。
+    const third = input(true);
+    third.claim.job.message_id = "m3";
+    third.claim.job.turn_seq = 8;
+    third.claim.confirmed_history = [
+      entry("prior", 1),
+      entry("m1", 2),
+      entry("a1", 3, "答え\n", "member"),
+      entry("ext1", 5, "e".repeat(400)),
+      entry("ext2", 6, "f".repeat(400)),
+      entry("m2", 4),
+      entry("a2", 5, "答え\n", "member"),
+      entry("m3", 8),
+    ];
+    expect(await a.start(third).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    const turns = calls("turn/start");
+    expect(turns).toHaveLength(3);
+    const thirdText = turns[2]?.params?.input?.[0]?.text ?? "";
+    expect(thirdText).toContain("e".repeat(400));
+    expect(thirdText).not.toContain("f".repeat(400));
+    // 追記済み id は送信順ではなく正本の履歴順で記録される。
+    expect(JSON.parse(readFileSync(tablePath, "utf8")).sessions[key].appendedIds).toEqual([
+      "ext1",
+      "ext2",
+    ]);
+
+    // 4 ターン目は再利用でき、既に送信済みの ext1 / ext2 を再送しない。
+    const fourth = input(true);
+    fourth.claim.job.message_id = "m4";
+    fourth.claim.job.turn_seq = 10;
+    fourth.claim.confirmed_history = [
+      entry("prior", 1),
+      entry("m1", 2),
+      entry("a1", 3, "答え\n", "member"),
+      entry("ext1", 5, "e".repeat(400)),
+      entry("ext2", 6, "f".repeat(400)),
+      entry("m2", 4),
+      entry("a2", 5, "答え\n", "member"),
+      entry("m3", 8),
+      entry("a3", 9, "答え\n", "member"),
+      entry("m4", 10),
+    ];
+    expect(await a.start(fourth).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("thread/start")).toHaveLength(1);
+    const allTurns = calls("turn/start");
+    expect(allTurns).toHaveLength(4);
+    const fourthText = allTurns[3]?.params?.input?.[0]?.text ?? "";
+    expect(fourthText).not.toContain("e".repeat(400));
+    expect(fourthText).not.toContain("f".repeat(400));
+  });
+  it("records only the fresh entries that survived the cap and re-sends the dropped ones", async () => {
+    const priorHistory = [entry("old", 1, "x".repeat(400)), entry("prior", 2, "y".repeat(400))];
+    const full = utf8ByteLength(serializeStructuredHistory(priorHistory));
+    // 履歴単体では 1 entry だけ落ちる上限（古い old が落ち、prior が残る）。
+    const a = adapter("normal", { limits: { historyBytes: full - 1 } });
+    const job = input();
+    job.claim.confirmed_history = [...priorHistory, entry("m1", 3)];
+    expect(await a.start(job).completion).toMatchObject({ kind: "completed" });
+    const key = JSON.stringify(["c", "member"]);
+    const tablePath = join(home, "appserver-sessions.json");
+    const firstText = calls("turn/start")[0]?.params?.input?.[0]?.text ?? "";
+    expect(firstText).toContain("[older history omitted: 1 entries]");
+    expect(firstText).not.toContain("x".repeat(400));
+    // 実際に送信した entry のみが作成時履歴として記録される。
+    expect(JSON.parse(readFileSync(tablePath, "utf8")).sessions[key].creationPriorIds).toEqual([
+      "prior",
+    ]);
+
+    // 2 ターン目は再利用し、作成時に落ちた old の本文を差分として送り直す。
+    const second = input(true);
+    second.claim.confirmed_history = [
+      ...priorHistory,
+      entry("m1", 3),
+      entry("a1", 4, "答え\n", "member"),
+      entry("m2", 5),
+    ];
+    expect(await a.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("thread/start")).toHaveLength(1);
+    const turns = calls("turn/start");
+    expect(turns).toHaveLength(2);
+    const secondText = turns[1]?.params?.input?.[0]?.text ?? "";
+    expect(secondText).toContain("x".repeat(400));
+    expect(secondText).toContain(serializeCurrentTurn(entry("m2", 5)));
+    const savedAfterDelta = JSON.parse(readFileSync(tablePath, "utf8"));
+    expect(savedAfterDelta.sessions[key].creationPriorIds).toEqual(["prior"]);
+    expect(savedAfterDelta.sessions[key].appendedIds).toEqual(["old"]);
+
+    // 3 ターン目は落ちていた entry を再送しない。
+    const third = input(true);
+    third.claim.job.message_id = "m3";
+    third.claim.job.turn_seq = 8;
+    third.claim.confirmed_history = [
+      ...priorHistory,
+      entry("m1", 3),
+      entry("a1", 4, "答え\n", "member"),
+      entry("m2", 5),
+      entry("a2", 6, "答え\n", "member"),
+      entry("m3", 7),
+    ];
+    expect(await a.start(third).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("thread/start")).toHaveLength(1);
+    const allTurns = calls("turn/start");
+    expect(allTurns).toHaveLength(3);
+    expect(allTurns[2]?.params?.input?.[0]?.text).toBe(serializeCurrentTurn(entry("m3", 7)));
+  });
+  it("charges the auxiliary context against the fresh history cap", async () => {
+    const priorHistory = [entry("old", 1, "x".repeat(600)), entry("prior", 2, "y".repeat(600))];
+    const aux = { root_message: entry("root", 0, "a".repeat(200)) };
+    const auxBytes = utf8ByteLength(serializeAuxiliaryContext(aux));
+    // 履歴単体は上限に収まるが、補助コンテキストと合算すると上限を超える。
+    const full = serializeStructuredHistory(priorHistory);
+    const limit = utf8ByteLength(full);
+    expect(limit + auxBytes).toBeGreaterThan(limit);
+    const a = adapter("normal", { limits: { historyBytes: limit } });
+    const job = input();
+    job.claim.confirmed_history = [...priorHistory, entry("m1", 3)];
+    job.claim.auxiliary_context = aux;
+    expect(await a.start(job).completion).toMatchObject({ kind: "completed" });
+    const text = calls("turn/start")[0]?.params?.input?.[0]?.text ?? "";
+    const current = serializeCurrentTurn(entry("m1", 3));
+    expect(text.endsWith(current)).toBe(true);
+    const head = text.slice(0, text.length - current.length - 2);
+    const auxText = serializeAuxiliaryContext(aux);
+    expect(head.endsWith(auxText)).toBe(true);
+    const history = head.slice(0, head.length - auxText.length - 2);
+    expect(utf8ByteLength(history)).toBeLessThanOrEqual(limit - auxBytes);
+    expect(history).toBe(serializeStructuredHistory(priorHistory, limit - auxBytes));
+    expect(history).toContain("[older history omitted: 1 entries]");
+    expect(history).not.toContain("x".repeat(600));
+    expect(history).toContain("y".repeat(600));
   });
   it("uses load-time flag or development env; OFF keeps original factory adapter", async () => {
     const env = {
