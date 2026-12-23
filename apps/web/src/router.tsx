@@ -15,6 +15,7 @@ import {
 import { DetailRoute } from "./documents/document-detail-screen";
 import { RevisionReviewRoute } from "./documents/revision-review-screen";
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
+import { AppFrame } from "./frame/v2/app-frame";
 import type { PreviewHost } from "./frame/v2/preview-boundary";
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
@@ -67,12 +68,13 @@ function PreviewOrNormalRoot({ normal: Normal }: { normal: () => ReactNode }): R
 }
 
 function buildRouteTree(options?: AppRouterOptions) {
+  const Frame = import.meta.env.VITE_APP_FRAME === "common" ? CommonFrame : AppFrame;
   const normalFrame = () => (
     <OutboxProvider engine={options?.outboxEngine}>
       <UnsavedChangesProvider>
         <WindowsProvider>
           <ProjectsProvider>
-            <CommonFrame />
+            <Frame />
           </ProjectsProvider>
         </WindowsProvider>
       </UnsavedChangesProvider>

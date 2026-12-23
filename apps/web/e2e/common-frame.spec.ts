@@ -4,6 +4,7 @@ type RunnerMockMode = "ok" | "empty" | "fail";
 
 interface MockApiOptions {
   readonly runnerHeartbeatOffsetSec?: number;
+  readonly runnerJudgedAtMs?: number;
   readonly onlineWindowSec?: number;
   readonly enabledProvidersCount?: number;
   readonly runnerMode?: RunnerMockMode;
@@ -40,7 +41,7 @@ async function installFrameApiMocks(
       });
       return;
     }
-    const now = Date.now();
+    const now = options.runnerJudgedAtMs ?? Date.now();
     const heartbeatIso = new Date(now - offsetSec * 1000).toISOString();
     await route.fulfill({
       status: 200,
@@ -188,61 +189,76 @@ async function installFrameApiMocks(
   };
 }
 
-function getDetailRowValue(detail: Locator, label: string): Locator {
-  return detail
-    .locator("dt")
-    .filter({ hasText: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) })
-    .locator("xpath=following-sibling::dd[1]");
+// PresenceDot receives a label; unlike the legacy runner trigger it is not a button.
+// Accept the component's visible/assistive text or its explicit label, scoped to one header.
+function presenceLabel(header: Locator, label: string): Locator {
+  return header.getByText(label, { exact: true }).or(
+    header.locator('[aria-label=' + JSON.stringify(label) + '], [title=' + JSON.stringify(label) + ']'),
+  ).first();
 }
 
-async function verifyAndroidRunnerDetailPopover(
+function statePane(page: Page): Locator {
+  return page.locator('aside[aria-label="稼働状態"]');
+}
+
+function detailOf(scope: Locator): Locator {
+  return scope.locator("details").filter({ has: scope.page().locator("summary", { hasText: "稼働情報の詳細" }) });
+}
+
+async function verifyAndroidRunnerDetail(
   page: Page,
   params: { readonly viewportWidth: number; readonly initialMode: "empty" | "fail" },
 ): Promise<void> {
   const { viewportWidth, initialMode } = params;
-  const expectedLabel = initialMode === "empty" ? "報告未受信" : "接続状態を取得できません";
-
+  const label = initialMode === "empty" ? "報告未受信" : "未取得";
   const mocks = await installFrameApiMocks(page, { runnerMode: initialMode });
   await page.goto("/");
+  const topbar = page.getByTestId("c1-topbar");
+  await expect(presenceLabel(topbar, label)).toBeVisible();
+  if (initialMode === "fail") {
+    await expect(page.getByTestId("c1-banners").getByRole("status")
+      .filter({ hasText: "稼働状態の初回取得に失敗しました" })).toBeVisible();
+  }
+  await topbar.getByRole("button", { name: "メニューを開く" }).click();
+  const menu = page.getByRole("dialog", { name: "メニュー", exact: true });
+  await expect(menu).toBeVisible();
+  await expect(presenceLabel(menu.locator("header"), label)).toBeVisible();
+  const detail = detailOf(menu);
+  await detail.locator("summary").click();
+  await expect(detail).toHaveJSProperty("open", true);
+  const retry = detail.getByRole("button", { name: "稼働状態を再取得" });
+  await expect(retry).toBeVisible();
 
-  const statusRow = page.getByTestId("android-status-row");
-  const trigger = statusRow.getByTestId("runner-status-trigger");
-  await expect(trigger).toContainText(expectedLabel);
-  await trigger.click();
-
-  const detail = statusRow.getByTestId("runner-status-detail");
-  await expect(detail).toBeVisible();
-
-  const box = await detail.boundingBox();
-  expect(box).not.toBeNull();
-  if (box) {
+  for (const element of [detail, retry]) {
+    const box = await element.boundingBox();
+    if (!box) throw new Error("展開済みの稼働詳細または再取得ボタンの寸法が取れない");
     expect(box.x).toBeGreaterThanOrEqual(0);
     expect(box.x + box.width).toBeLessThanOrEqual(viewportWidth);
   }
-
-  await expect(getDetailRowValue(detail, "状態")).toHaveText(expectedLabel);
+  const lastHeartbeat = detail.locator("p").filter({ hasText: /^最終応答/ });
+  const lastFetched = detail.locator("p").filter({ hasText: /^最終取得/ });
+  await expect(lastHeartbeat).toHaveCount(0);
   if (initialMode === "empty") {
-    await expect(getDetailRowValue(detail, "最終応答")).toHaveText("—");
-    const lastFetched = getDetailRowValue(detail, "最終取得");
     await expect(lastFetched.locator("time")).toHaveCount(1);
-    await expect(lastFetched).toHaveText(/^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}:\d{2}$/);
+    await expect(lastFetched.locator("time")).toHaveText(/^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}:\d{2}$/);
   } else {
-    await expect(getDetailRowValue(detail, "最終応答（履歴）")).toHaveText("—");
-    await expect(getDetailRowValue(detail, "最終取得")).toHaveText("—");
+    await expect(lastFetched).toHaveCount(0);
   }
 
-  // モックを成功へ切り替えて再取得し、新しい照会と状態変化を確認
-  const requestsBeforeRetry = mocks.getRunnerRequestCount();
+  const before = mocks.getRunnerRequestCount();
   mocks.setRunnerMode("ok");
-  await detail.getByRole("button", { name: "再取得" }).click();
-  await expect.poll(() => mocks.getRunnerRequestCount()).toBeGreaterThan(requestsBeforeRetry);
-
-  await expect(trigger).toContainText("オンライン");
-  await expect(getDetailRowValue(detail, "状態")).toHaveText("オンライン");
-  await expect(getDetailRowValue(detail, "実行環境")).toHaveText("vm-e2e-01");
-
-  await detail.getByRole("button", { name: "閉じる" }).click();
-  await expect(detail).toHaveCount(0);
+  await retry.click();
+  await expect.poll(() => mocks.getRunnerRequestCount()).toBeGreaterThan(before);
+  await expect(presenceLabel(menu.locator("header"), "オンライン")).toBeVisible();
+  await expect(menu.getByText(/実行側 VM.*vm-e2e-01/)).toBeVisible();
+  await expect(lastHeartbeat.locator("time")).toBeVisible();
+  await expect(lastFetched.locator("time")).toBeVisible();
+  await detail.locator("summary").click();
+  await expect(detail).toHaveJSProperty("open", false);
+  await expect(retry).toBeHidden();
+  await menu.getByRole("button", { name: "メニューを閉じる" }).click();
+  await expect(menu).toHaveCount(0);
+  await expect(presenceLabel(topbar, "オンライン")).toBeVisible();
 }
 
 async function seedAuthPausedState(page: Page, pendingEntryCount: number): Promise<void> {
@@ -319,7 +335,8 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     await installFrameApiMocks(page);
     await page.goto("/");
 
-    const sidebar = page.getByTestId("c1-sidebar");
+    await expect(page.getByTestId("ui-v2-app-frame")).toBeVisible();
+    const sidebar = page.locator('aside[aria-label="サイドバー"][data-testid="c1-sidebar"]');
     await expect(sidebar).toBeVisible();
     await expect(page.getByTestId("c1-bottomnav")).toBeHidden();
     await expect(page.getByTestId("screen-s8-main-conversation")).toBeVisible();
@@ -345,8 +362,12 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     await expect(page.getByTestId("screen-s3")).toBeVisible();
 
     const pcTopbar = page.getByTestId("c1-topbar");
-    const outboxLink = pcTopbar.getByTestId("outbox-status-link").first();
-    await expect(outboxLink).toContainText("送信箱 未達 0件");
+    // v2: 件数の取得完了を常設の詳細リンクで確認してから、一時バッジの不在を検証。
+    const state = statePane(page);
+    await expect(state.getByRole("link", { name: /(?:^|\D)0\s*件/ })).toHaveAttribute("href", "/outbox");
+    await expect(pcTopbar.getByTestId("outbox-status-link")).toHaveCount(0);
+    const outboxLink = mainNav.getByRole("link", { name: "送信箱", exact: true });
+    await expect(outboxLink).toHaveAttribute("href", "/outbox");
     await outboxLink.click();
     await expect(page).toHaveURL(/\/outbox$/);
     await expect(page.getByTestId("outbox-screen")).toBeVisible();
@@ -376,22 +397,31 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
   test("transitions runner indicator from online to offline at the 150s boundary without waiting for next poll", async ({
     page,
   }) => {
-    // 148 秒前の心拍を返却 → 約 2 秒後にタイマーで自動切替される
-    await installFrameApiMocks(page, { runnerHeartbeatOffsetSec: 148, onlineWindowSec: 150 });
+    // ブラウザ時計とモックの judged_at を一致させ、負荷による実時間の揺れを除く。
+    const t0 = new Date("2026-12-23T00:00:10Z");
+    await page.clock.install({ time: new Date(t0.getTime() - 10_000) });
+    await page.clock.pauseAt(t0);
+    const mocks = await installFrameApiMocks(page, {
+      runnerJudgedAtMs: t0.getTime(), runnerHeartbeatOffsetSec: 148, onlineWindowSec: 150,
+    });
     await page.goto("/");
-
-    const trigger = page.getByTestId("c1-topbar").getByTestId("runner-status-trigger").first();
-    await expect(trigger).toContainText("オンライン");
-
-    // 詳細ポップオーバーが開けることも確認
-    await trigger.click();
-    const detail = page.getByTestId("runner-status-detail").first();
-    await expect(detail).toBeVisible();
-    await expect(detail).toContainText("vm-e2e-01");
-    await detail.getByRole("button", { name: "閉じる" }).click();
-
-    // 次の 30 秒ポーリングを待たず、150 秒境界のタイマー再評価でオフラインに切り替わる
-    await expect(trigger).toContainText("オフライン", { timeout: 6_000 });
+    const pane = statePane(page);
+    const header = pane.locator("header");
+    await expect(presenceLabel(header, "オンライン")).toBeVisible();
+    const count = mocks.getRunnerRequestCount();
+    expect(count).toBeGreaterThan(0);
+    const detail = detailOf(pane);
+    await detail.locator("summary").click();
+    await expect(pane.getByText(/実行側 VM.*vm-e2e-01/)).toBeVisible();
+    await expect(detail.locator("p").filter({ hasText: /^最終応答/ }).locator("time")).toBeVisible();
+    await detail.locator("summary").click();
+    await expect(detail).toHaveJSProperty("open", false);
+    await page.clock.runFor(1_900); // まだ149.9秒
+    await expect(presenceLabel(header, "オンライン")).toBeVisible();
+    await page.clock.runFor(1_100); // 150秒を越えた後のタイマー評価。次の30秒照会より前。
+    await expect(presenceLabel(header, "オフライン")).toBeVisible();
+    await expect(page.getByTestId("c1-banners")).toContainText("実行側VMがオフラインです");
+    expect(mocks.getRunnerRequestCount()).toBe(count);
   });
 
   test("shows P4-2 auth paused banner when outbox meta.auth_paused is true and navigates to /login", async ({
@@ -399,60 +429,63 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
   }) => {
     await installFrameApiMocks(page);
     await page.goto("/");
+    const badge = page.getByTestId("c1-topbar").getByTestId("outbox-status-link");
+    const banner = page.getByTestId("c1-banners").getByTestId("auth-paused-banner");
+    // 負の期待値だけでIDB初期化を判断しない。
+    await expect(statePane(page).getByRole("link", { name: /(?:^|\D)0\s*件/ })).toBeVisible();
+    await expect(badge).toHaveCount(0);
+    await expect(banner).toHaveCount(0);
 
-    // OutboxEngine の初回起動完了（送信箱 未達 0件）を確認してから IDB を更新
-    const pcOutboxLink = page.getByTestId("c1-topbar").getByTestId("outbox-status-link").first();
-    await expect(pcOutboxLink).toContainText("送信箱 未達 0件");
-    await expect(page.getByTestId("auth-paused-banner")).toHaveCount(0);
-
-    // 未達 0 件での認証停止帯
     await seedAuthPausedState(page, 0);
     await page.reload();
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("セッションの有効期限が切れました。再ログインすると最新の状態へ復帰します");
+    await expect(banner.getByRole("link", { name: "送信箱を開く" })).toHaveCount(0);
+    await expect(badge).toHaveText("0");
+    await expect(badge).toHaveAttribute("href", "/outbox");
+    await expect(badge).toHaveAccessibleName(/(?:^|\D)0\s*件/);
 
-    const bannerZero = page.getByTestId("auth-paused-banner");
-    await expect(bannerZero).toBeVisible();
-    await expect(bannerZero).toContainText(
-      "セッションの有効期限が切れました。再ログインすると最新の状態へ復帰します",
-    );
-    await expect(bannerZero.getByRole("link", { name: "送信箱を開く" })).toHaveCount(0);
-
-    // 未達 1 件での認証停止帯（送信箱を開くリンク＋件数表示）
     await seedAuthPausedState(page, 1);
     await page.reload();
-
-    const bannerPending = page.getByTestId("auth-paused-banner");
-    await expect(bannerPending).toBeVisible();
-    await expect(bannerPending).toContainText(
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText(
       "セッションの有効期限が切れました。送信箱の未達（1件）は保持されています。再ログインすると投入順で自動再開します",
     );
-    await expect(bannerPending.getByRole("link", { name: "送信箱を開く" })).toBeVisible();
-    await expect(pcOutboxLink).toContainText("送信箱 未達 1件");
+    await expect(banner.getByRole("link", { name: "送信箱を開く" })).toBeVisible();
+    await expect(badge).toHaveText("1");
+    await expect(badge).toHaveAccessibleName(/(?:^|\D)1\s*件/);
 
-    // 再ログイン押下で /login へ遷移（C1 外枠なし）
-    await bannerPending.getByRole("button", { name: "再ログイン" }).click();
+    await banner.getByRole("button", { name: "再ログイン" }).click();
     await expect(page).toHaveURL(/\/login\?redirect=/);
     await expect(page.getByTestId("screen-s1")).toBeVisible();
-    await expect(page.getByTestId("c1-common-frame")).toHaveCount(0);
+    await expect(page.getByTestId("ui-v2-app-frame")).toHaveCount(0);
   });
 });
 
 test.describe("T-20 Common Frame (Android viewport)", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test("renders bottom nav, status row, and switches projects via Android sheet", async ({
+  test("renders bottom nav, v2 status, and switches projects via Android sheet", async ({
     page,
   }) => {
     await installFrameApiMocks(page);
     await page.goto("/");
 
-    const bottomNav = page.getByTestId("c1-bottomnav");
+    const bottomNav = page.getByRole("navigation", { name: "下部ナビ", exact: true });
     await expect(bottomNav).toBeVisible();
     await expect(page.getByTestId("c1-sidebar")).toBeHidden();
 
-    const statusRow = page.getByTestId("android-status-row");
-    await expect(statusRow).toBeVisible();
-    await expect(statusRow.getByTestId("runner-status-trigger")).toContainText("オンライン");
-    await expect(statusRow.getByTestId("outbox-status-link")).toContainText("送信箱 0件");
+    const topbar = page.getByTestId("c1-topbar");
+    await expect(presenceLabel(topbar, "オンライン")).toBeVisible();
+    await expect(bottomNav.getByRole("link", { name: "メイン会話" })).toBeVisible();
+    await expect(bottomNav.getByRole("link", { name: "設定" })).toBeVisible();
+    await expect(bottomNav.getByRole("link", { name: "送信箱" })).toHaveCount(0);
+    await topbar.getByRole("button", { name: "メニューを開く" }).click();
+    const menu = page.getByRole("dialog", { name: "メニュー", exact: true });
+    await expect(menu.getByRole("link", { name: /(?:^|\D)0\s*件/ })).toHaveAttribute("href", "/outbox");
+    await menu.getByRole("button", { name: "メニューを閉じる" }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(topbar.getByTestId("outbox-status-link")).toHaveCount(0);
 
     // 下部ナビ切替
     await bottomNav.getByRole("link", { name: "タスク" }).click();
@@ -484,10 +517,10 @@ test.describe("T-20 Common Frame (Android viewport)", () => {
   });
 
   for (const mode of ["empty", "fail"] as const) {
-    test(`R2-I-2: runner detail popover stays within 390px viewport and refetches (${mode})`, async ({
+    test(`R2-I-2: runner details in menu stay within 390px viewport and refetches (${mode})`, async ({
       page,
     }) => {
-      await verifyAndroidRunnerDetailPopover(page, {
+      await verifyAndroidRunnerDetail(page, {
         viewportWidth: 390,
         initialMode: mode,
       });
@@ -500,7 +533,7 @@ test.describe("T-20 Common Frame (Android viewport)", () => {
     await installFrameApiMocks(page);
     await page.goto("/");
 
-    const bottomNav = page.getByTestId("c1-bottomnav");
+    const bottomNav = page.getByRole("navigation", { name: "下部ナビ", exact: true });
     await expect(bottomNav).toBeVisible();
     await bottomNav.getByRole("button", { name: "プロジェクト" }).click();
 
@@ -549,10 +582,10 @@ test.describe("T-20 Common Frame (Android 360px viewport)", () => {
   test.use({ viewport: { width: 360, height: 800 } });
 
   for (const mode of ["empty", "fail"] as const) {
-    test(`R2-I-2: runner detail popover stays within 360px viewport and refetches (${mode})`, async ({
+    test(`R2-I-2: runner details in menu stay within 360px viewport and refetches (${mode})`, async ({
       page,
     }) => {
-      await verifyAndroidRunnerDetailPopover(page, {
+      await verifyAndroidRunnerDetail(page, {
         viewportWidth: 360,
         initialMode: mode,
       });
