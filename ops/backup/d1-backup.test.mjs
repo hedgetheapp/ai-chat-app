@@ -1601,6 +1601,50 @@ test("schema: only pinned read shapes precede the first table scan", async (t) =
   }
 });
 
+// Contract (ii) at queryReadBatch: issue the entire first group, but never
+// interpret a partial group or allow a subsequent command/publication.
+for (const [label, missingDdl, reason] of [
+  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008 と一致しません"],
+  ["history-mismatch-no-ddl", true, "D1 束ねの正常応答を確認できません"],
+]) {
+  test("schema: first batch contract (ii): " + label, async (t) => {
+    const r = await rig(t, false);
+    const issued = [];
+    const history = {
+      success: true,
+      results: [...MIGRATIONS, "fixture-extra"].map((name) => ({ name })),
+    };
+    const ddl = { success: true, results: r.db.prepare(ddlRead).all() };
+    delete r.deps.execute;
+    delete r.deps.resolveIdentity;
+    r.deps.invokeWrangler = async (args) => {
+      issued.push(args);
+      return missingDdl ? [history] : [history, ddl];
+    };
+
+    await r.cli(["extract", "--env", "staging", "--label", label], 1);
+    assert.deepEqual(issued, [
+      [
+        "-y",
+        "wrangler@4.171.1",
+        "d1",
+        "execute",
+        APP_DATABASES.staging,
+        "--remote",
+        "--json",
+        "--command",
+        historyRead + "\n" + ddlRead,
+      ],
+    ]);
+    const gen = incompleteGen(r, label);
+    const prefix =
+      "extract schema 失敗・未完了／完了未確認（新規世代 " + path.basename(gen) + "）: ";
+    assert.deepEqual(r.err, [prefix + reason]);
+    assert.deepEqual(await readdir(gen), [".incomplete"]);
+    assert.deepEqual(r.drive.log, []);
+  });
+}
+
 for (const mode of ["changed", "unreadable"]) {
   test("schema: final history " + mode + " prevents publication", async (t) => {
     const r = await rig(t, false);

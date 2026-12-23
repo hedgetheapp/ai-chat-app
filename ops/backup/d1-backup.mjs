@@ -672,6 +672,7 @@ function batchRows(response, count) {
   return rows;
 }
 
+// 正常時の全文列は同一。異常時は同じ束の固定読み取りに限り先行可、完全応答なしなら原因不明で拒否、次の束・書込み・公開は禁止
 export async function queryReadBatch(env, sqls, deps = {}, target = null, beforeIssue) {
   const db = resolveDatabase(env);
   if (target) checkFixedTarget(db, target);
