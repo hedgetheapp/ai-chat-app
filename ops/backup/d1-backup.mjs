@@ -281,6 +281,9 @@ function makeContext(deps) {
     testTrust: deps.trust ?? null,
     syncStart: deps.syncStart ?? directorySync,
     syncTerminal: deps.syncTerminal ?? directorySync,
+    queryBatch(env, sqls, beforeIssue) {
+      return queryReadBatch(env, sqls, deps, env === "prod" ? this.target : null, beforeIssue);
+    },
     async query(env, sql, beforeIssue) {
       const db = resolveDatabase(env);
       requireThat(Buffer.byteLength(sql) <= SQL_LIMIT, "SQL が単文の安全なサイズ上限を超過");
@@ -622,15 +625,89 @@ function counter(data) {
   return data[0].n;
 }
 
+const HISTORY_SQL = 'SELECT "name" FROM "d1_migrations" ORDER BY "id";';
 async function migrations(ctx, env) {
-  const rows = await ctx.query(env, 'SELECT "name" FROM "d1_migrations" ORDER BY "id";');
+  return checkedMigrations(await ctx.query(env, HISTORY_SQL));
+}
+function checkedMigrations(rows) {
   const names = rows.map((r) => r.name);
-  requireThat(same(names, MIGRATIONS), "マイグレーションは固定 app 0001〜0005 と一致しません");
+  requireThat(same(names, MIGRATIONS), "マイグレーションは固定 app 0001〜0008 と一致しません");
   return names;
 }
 
 const SCHEMA_SQL =
   "SELECT name, type, tbl_name, sql FROM sqlite_schema WHERE type IN ('table', 'index', 'trigger', 'view');";
+// Batch only the fixed reads the caller actually uses. A PRAGMA prefix alone
+// does not imply read-only; neither a second statement nor a changed projection is valid.
+const fixedBatchReads = new Set([
+  HISTORY_SQL,
+  SCHEMA_SQL,
+  ...TABLE_NAMES.flatMap((t) => [
+    "PRAGMA table_xinfo(" + q(t) + ");",
+    "PRAGMA index_list(" + q(t) + ");",
+    "PRAGMA foreign_key_list(" + q(t) + ");",
+    "SELECT COUNT(*) AS n FROM " + q(t) + ";",
+    selectPage(t, 0),
+  ]),
+]);
+const safeIndexName = (s) =>
+  typeof s === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/u.exec(s)?.[0] === s;
+function allowedBatchRead(s) {
+  if (typeof s !== "string" || !/^(?:SELECT|PRAGMA) /u.test(s)) return false;
+  if (fixedBatchReads.has(s)) return true;
+  const name = /^PRAGMA index_info\("([A-Za-z_][A-Za-z0-9_]*)"\);$/u.exec(s);
+  return name !== null && name[0] === s;
+}
+function batchRows(response, count) {
+  const error = "D1 束ねの正常応答を確認できません";
+  requireThat(Array.isArray(response) && response.length === count, error);
+  const rows = [];
+  for (const item of response) {
+    requireThat(
+      item?.success === true && Array.isArray(item.results) && !own(item, "error"),
+      error,
+    );
+    rows.push(item.results);
+  }
+  return rows;
+}
+
+// 正常時の全文列は同一。異常時は同じ束の固定読み取りに限り先行可、完全応答なしなら原因不明で拒否、次の束・書込み・公開は禁止
+export async function queryReadBatch(env, sqls, deps = {}, target = null, beforeIssue) {
+  const db = resolveDatabase(env);
+  if (target) checkFixedTarget(db, target);
+  requireThat(Array.isArray(sqls) && sqls.length > 0, "空または不正な読み取り束ね");
+  const statements = Array.from(sqls);
+  requireThat(statements.every(allowedBatchRead), "許可外の束ね読み取り文");
+  const command = statements.join("\n");
+  requireThat(Buffer.byteLength(command) <= SQL_LIMIT, "SQL 束ねが安全なサイズ上限を超過");
+  try {
+    if (deps.execute) {
+      if (target) {
+        requireThat(deps.resolveIdentity, "固定接続先の模擬証拠が必要");
+        matchDatabaseList(await deps.resolveIdentity(db, target), db, target);
+      }
+      beforeIssue?.();
+      const rows = [];
+      for (const sql of statements) {
+        rows.push(batchRows(await deps.execute(db, sql, target), 1)[0]);
+      }
+      return rows;
+    }
+    const response = await executeWrangler(
+      db,
+      command,
+      target,
+      beforeIssue,
+      deps.invokeWrangler ?? runWrangler,
+    );
+    return batchRows(response, statements.length);
+  } catch (e) {
+    if (e instanceof BackupError) throw e;
+    throw new BackupError("D1 の応答なし／結果不明（値・SQL 非表示）");
+  }
+}
+
 const SQLITE_META_TABLES = new Set(["d1_migrations", "sqlite_sequence", "_cf_KV"]);
 let expectedSqlSchema;
 
@@ -681,16 +758,32 @@ async function migrationDdl() {
   return expectedSqlSchema;
 }
 
+// Compare the DDL visible at this read with the canonical migrated schema.
+// A transient change absent from a probe's output and the surrounding reads
+// is not excluded: matching observations do not prove interval stability.
+async function assertSchemaIntact(rows, message) {
+  const remote = projectDdl(rows, true);
+  requireThat(same(remote, await migrationDdl()), message);
+}
+
+const DDL_MISMATCH = "対象DBの固定APP DDLが不一致（生成列・CHECK・既定値・索引を含む）。削除なし";
+const DDL_CHANGED =
+  "対象DBの固定APP DDLが照合中に変化（生成列・CHECK・既定値・索引を含む）。削除なし";
+
 export async function inspectSchema(ctx, env) {
-  const mig = await migrations(ctx, env);
-  const remote = projectDdl(await ctx.query(env, SCHEMA_SQL), true);
-  requireThat(
-    same(remote, await migrationDdl()),
-    "対象DBの固定APP DDLが不一致（生成列・CHECK・既定値・索引を含む）。削除なし",
-  );
+  const [startHistory, startDdl] = await ctx.queryBatch(env, [HISTORY_SQL, SCHEMA_SQL]);
+  const mig = checkedMigrations(startHistory);
+  await assertSchemaIntact(startDdl, DDL_MISMATCH);
+  let uniqueMismatch = null;
   for (const t of TABLE_NAMES) {
     const d = TABLES[t];
-    const cols = await ctx.query(env, "PRAGMA table_xinfo(" + q(t) + ");");
+    const [cols, colsDdl, indexList, listDdl] = await ctx.queryBatch(env, [
+      "PRAGMA table_xinfo(" + q(t) + ");",
+      SCHEMA_SQL,
+      "PRAGMA index_list(" + q(t) + ");",
+      SCHEMA_SQL,
+    ]);
+    await assertSchemaIntact(colsDdl, DDL_CHANGED);
     const observed = cols.map((r) => [r.name, r.type, r.notnull, r.pk, r.hidden]);
     const expected = d.columns.map((c) => [
       c,
@@ -700,29 +793,57 @@ export async function inspectSchema(ctx, env) {
       0,
     ]);
     requireThat(same(observed, expected), "対象DBの許可列・型・主キーが相違: " + t);
-    const indexList = await ctx.query(env, "PRAGMA index_list(" + q(t) + ");");
-    const keys = [];
+    await assertSchemaIntact(listDdl, DDL_CHANGED);
+    // Build only the valid prefix. Do not report a later malformed index before
+    // checking the DDL observed after each preceding index.
+    const indexes = [];
+    const reads = [];
+    let invalidIndex = false;
     for (const r of indexList) {
-      if (r.unique === 0) continue;
+      if (r?.unique === 0) continue;
       const safeAuto =
-        typeof r.name === "string" &&
+        typeof r?.name === "string" &&
         r.name.startsWith("sqlite_autoindex_" + t + "_") &&
         /^\d+$/.test(r.name.slice(("sqlite_autoindex_" + t + "_").length));
-      requireThat(
-        r.unique === 1 && r.partial === 0 && ["pk", "u"].includes(r.origin) && safeAuto,
-        "未確認の一意制約: " + t,
-      );
-      const ic = await ctx.query(env, "PRAGMA index_info(" + q(r.name) + ");");
+      const declaredPartialUnique = r?.origin === "c" && r.partial === 1;
+      if (
+        r?.unique !== 1 ||
+        !safeIndexName(r.name) ||
+        !((r.partial === 0 && ["pk", "u"].includes(r.origin) && safeAuto) || declaredPartialUnique)
+      ) {
+        invalidIndex = true;
+        break;
+      }
+      indexes.push(r);
+      reads.push("PRAGMA index_info(" + q(r.name) + ");", SCHEMA_SQL);
+    }
+    if (!invalidIndex) reads.push("PRAGMA foreign_key_list(" + q(t) + ");", SCHEMA_SQL);
+    const observations = reads.length ? await ctx.queryBatch(env, reads) : [];
+    const keys = [];
+    for (const [i, r] of indexes.entries()) {
+      const declaredPartialUnique = r.origin === "c" && r.partial === 1;
+      const ic = observations[2 * i];
+      await assertSchemaIntact(observations[2 * i + 1], DDL_CHANGED);
+      const cols = ic.sort((a, b) => a.seqno - b.seqno).map((x) => x.name);
+      // Declared partial unique indexes are pinned by their canonical name as
+      // well as their columns: a same-column index under another name is not
+      // the canon index, whatever its WHERE clause says.
       keys.push(
-        JSON.stringify([r.origin, ic.sort((a, b) => a.seqno - b.seqno).map((x) => x.name)]),
+        declaredPartialUnique
+          ? JSON.stringify(["c", r.name, cols])
+          : JSON.stringify([r.origin, cols]),
       );
     }
+    requireThat(!invalidIndex, "未確認の一意制約: " + t);
     const expectedKeys = [
       ...d.unique.map((cols) => JSON.stringify(["u", cols])),
+      ...d.partialUnique.map(([name, cols]) => JSON.stringify(["c", name, cols])),
       ...(d.pk.length ? [JSON.stringify(["pk", d.pk])] : []),
     ];
-    requireThat(same(sorted(keys), sorted(expectedKeys)), "対象DBの一意制約が相違: " + t);
-    const fks = await ctx.query(env, "PRAGMA foreign_key_list(" + q(t) + ");");
+    // Keep the first mismatch, but report intervening DDL changes first.
+    if (!same(sorted(keys), sorted(expectedKeys))) uniqueMismatch ??= t;
+    const fks = observations.at(-2);
+    await assertSchemaIntact(observations.at(-1), DDL_CHANGED);
     const shape = fks.map((r) => {
       requireThat(r.seq === 0 && r.on_update === "NO ACTION", "未確認の参照関係: " + t);
       return JSON.stringify([r.from, r.table, r.to, r.on_delete]);
@@ -732,6 +853,13 @@ export async function inspectSchema(ctx, env) {
       "対象DBの参照関係が相違: " + t,
     );
   }
+  // Check the final DDL, then compare migration history at the two endpoints.
+  // Neither check asserts that the schema was unchanged between observations.
+  const [endDdl, endHistory] = await ctx.queryBatch(env, [SCHEMA_SQL, HISTORY_SQL]);
+  await assertSchemaIntact(endDdl, DDL_CHANGED);
+  const finalMig = checkedMigrations(endHistory);
+  requireThat(same(finalMig, mig), "照合中のマイグレーション履歴が不一致");
+  requireThat(uniqueMismatch === null, "対象DBの一意制約が相違: " + uniqueMismatch);
   return mig;
 }
 
@@ -813,11 +941,13 @@ async function fetchRows(ctx, env) {
   const out = {};
   let budget = Buffer.byteLength(HEADER);
   for (const t of TABLE_NAMES) {
-    const start = counter(await ctx.query(env, "SELECT COUNT(*) AS n FROM " + q(t) + ";"));
+    const countSql = "SELECT COUNT(*) AS n FROM " + q(t) + ";";
+    const [firstCount, firstPage] = await ctx.queryBatch(env, [countSql, selectPage(t, 0)]);
+    const start = counter(firstCount);
     const rows = [];
     let offset = 0;
+    let batch = firstPage;
     for (;;) {
-      const batch = await ctx.query(env, selectPage(t, offset));
       requireThat(batch.length <= PAGE_SIZE, "ページ上限超過: " + t);
       for (const row of batch) {
         const ar = arrayRow(t, row);
@@ -827,8 +957,9 @@ async function fetchRows(ctx, env) {
       }
       if (batch.length < PAGE_SIZE) break;
       offset += PAGE_SIZE;
+      batch = await ctx.query(env, selectPage(t, offset));
     }
-    const after = counter(await ctx.query(env, "SELECT COUNT(*) AS n FROM " + q(t) + ";"));
+    const after = counter(await ctx.query(env, countSql));
     requireThat(start === after && after === rows.length, "取得中に件数が一致しません: " + t);
     out[t] = rows;
   }
@@ -1261,18 +1392,65 @@ async function extract(ctx, env, dir, label) {
   }
 }
 
+// A self-reference column bound by a CHECK constraint (memories_and_rules.replaced_by_id:
+// status='superseded' requires it NOT NULL) cannot use the null-then-relink deferral.
+// Rows are inserted in dependency order of those declared columns with values intact;
+// the remaining self references (e.g. revised_from_id, which points back at the
+// superseded row) still go through null-then-relink, so the mutual reference pair a
+// lesson revision creates does not form a cycle here.
+function dependencyOrder(t, d, tableRows, self) {
+  requireThat(d.pk.length === 1, "依存順の対象は単一列PKのみ: " + t);
+  requireThat(
+    self.every(([, , to]) => to === d.pk[0]),
+    "自己参照の参照先がPKではありません: " + t,
+  );
+  const pkAt = d.columns.indexOf(d.pk[0]);
+  const at = new Map(tableRows.map((row, i) => [JSON.stringify(row[pkAt]), i]));
+  const deps = tableRows.map((row) => {
+    const out = new Set();
+    for (const [column] of self) {
+      const v = row[d.columns.indexOf(column)];
+      if (v === null) continue;
+      const j = at.get(JSON.stringify(v));
+      requireThat(j !== undefined, "自己参照の対象行がバックアップ内にありません: " + t);
+      out.add(j);
+    }
+    return out;
+  });
+  const done = new Array(tableRows.length).fill(false);
+  const order = [];
+  while (order.length < tableRows.length) {
+    let progressed = false;
+    for (let i = 0; i < tableRows.length; i++) {
+      if (done[i] || ![...deps[i]].every((j) => done[j])) continue;
+      done[i] = true;
+      order.push(tableRows[i]);
+      progressed = true;
+    }
+    requireThat(progressed, "自己参照に循環があり復元順序を決められません: " + t);
+  }
+  return order;
+}
+
 export function planRestore(rows) {
   const fill = [];
   const relink = [];
   for (const t of TABLE_NAMES) {
     const d = TABLES[t];
     const self = d.foreign.filter(([, n]) => n === t);
+    const intactSelf = self.filter(([column]) => d.orderedSelfRefs.includes(column));
+    requireThat(
+      intactSelf.length === d.orderedSelfRefs.length,
+      "依存順の対象列が自己参照ではありません: " + t,
+    );
+    const deferredSelf = self.filter(([column]) => !d.orderedSelfRefs.includes(column));
+    const ordered = intactSelf.length ? dependencyOrder(t, d, rows[t], intactSelf) : rows[t];
     let line = insertPrefix(t);
     let count = 0;
-    for (const original of rows[t]) {
+    for (const original of ordered) {
       const copy = [...original];
       const sets = [];
-      for (const [column] of self) {
+      for (const [column] of deferredSelf) {
         const i = d.columns.indexOf(column);
         if (original[i] !== null) {
           requireThat(!d.notNull.includes(column), "自己参照を保留できません: " + t);

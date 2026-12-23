@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  ALLOWLIST_VERSION,
   APP_DATABASES,
   APP_MIGRATION_SQL,
   MIGRATIONS,
@@ -16,6 +17,8 @@ import {
 } from "./backup-allowlist.mjs";
 import {
   olderThan,
+  planRestore,
+  queryReadBatch,
   RESTORE_SCOPE_SHA256,
   resolveDatabase,
   runCli,
@@ -32,6 +35,9 @@ const expectedMigrationShas = Object.freeze([
   "fe38b9af493820092569c1507f49a1c3e85312017d3aca5e8cfa1867712dfde2",
   "21558f4a29ecdef9915517c7758a40c732e9d4ae9412b22174d0c749d51b0fa6",
   "23f9dc96093ef3872c1a37b47b54d025efc0ae2cdedff35563262237ee99f5cc",
+  "0c7690fda7c672544e85580a9053910bbc9dcee30ae47517c426eec92b1dc275",
+  "6748a5627a4314b9182e30197ade6ff5f867c96aaf2b1febae0cb8e7cccff8e5",
+  "f87312f27572968d375c07b7c20f9acacd4399bae5342a3ed5ff94d927ac79b8",
 ]);
 function database() {
   assert.deepEqual(APP_MIGRATION_SQL.map(checksum), expectedMigrationShas);
@@ -290,7 +296,7 @@ test("database enum rejects AUTH / arbitrary names / prototype names", () => {
     "prod;DELETE",
   ])
     assert.throws(() => resolveDatabase(s));
-  assert.equal(TABLE_NAMES.length, 19);
+  assert.equal(TABLE_NAMES.length, 27);
 });
 test("SQL: explicit columns and NULL projection; no extra columns, no arbitrary table or offsets", () => {
   const sql = selectPage("ai_jobs", 500);
@@ -310,7 +316,7 @@ test("extract and verify: bona fide round trip, private files, two nullification
   const x = await extract(r);
   const v = await verifyBackup(x.backup);
   assert.equal(v.manifest.env, "staging");
-  assert.equal(v.manifest.tables.length, 19);
+  assert.equal(v.manifest.tables.length, 27);
   assert.equal(v.rows.ai_jobs[0][TABLES.ai_jobs.columns.indexOf("lease_token")], null);
   assert.equal(
     v.rows.ai_execution_sessions[0][
@@ -807,7 +813,7 @@ test("remote audited but local terminal directory sync fails: guard kept, no bli
   assert.equal(pending.must_keep_stopped, true);
   assert.match(r.err.at(-1), /ローカル終端保存未確認/);
   assert.doesNotMatch(r.err.at(-1), /反映範囲不明/);
-  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 19);
+  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 27);
   const hold = JSON.parse(await readFile(holdPath(r), "utf8"));
   const visible = path.join(r.dir, r.env, ".restore-terminal-" + hold.attempt + ".json");
   assert.ok(await lstat(visible));
@@ -894,11 +900,16 @@ function mockBoundTransport(r, trust, listRows) {
     assert.equal(calls.at(-1)?.config, file);
     const sql = args[8];
     calls.push({ kind: "sql", sql, config: file });
-    return executeSql(trust.database_name, sql, {
+    const target = {
       databaseName: config.d1_databases[0].database_name,
       databaseId: config.d1_databases[0].database_id,
       accountId: config.account_id,
-    });
+    };
+    const responses = [];
+    for (const statement of splitFixtureCommand(sql)) {
+      responses.push(...(await executeSql(trust.database_name, statement, target)));
+    }
+    return responses;
   };
   return calls;
 }
@@ -994,11 +1005,21 @@ test("durable in-window restore uses the signed account and real-ID binding for 
   assert.equal(result.local_terminal_saved, true);
   assert.equal(result.resume_authorized, false);
   const writes = mutations(r);
-  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 19);
+  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 27);
   assert.ok(writes.some(({ sql }) => sql.startsWith("INSERT")));
   assert.ok(writes.some(({ sql }) => sql.startsWith("UPDATE")));
   assert.equal(result.submitted, writes.length);
-  assert.equal(calls.length, 2 * r.log.length);
+  const commands = calls.filter((entry) => entry.kind === "sql");
+  assert.equal(calls.length, 2 * commands.length);
+  assert.ok(commands.length < r.log.length);
+  assert.deepEqual(
+    commands.flatMap(({ sql }) => splitFixtureCommand(sql)),
+    r.log.map(({ sql }) => sql),
+  );
+  assert.deepEqual(
+    commands.filter(({ sql }) => /^(DELETE|UPDATE|INSERT) /u.test(sql)).map(({ sql }) => sql),
+    writes.map(({ sql }) => sql),
+  );
   assert.ok(r.log.some(({ sql }) => sql.includes("sqlite_schema")));
   const finalWrite = r.log.findLastIndex(({ sql }) => /^(DELETE|UPDATE|INSERT) /u.test(sql));
   assert.ok(r.log.slice(finalWrite + 1).some(({ sql }) => sql.includes("sqlite_schema")));
@@ -1039,7 +1060,7 @@ test("Wrangler child preserves JSON stdout and does not expose stderr", async (t
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const command = path.join(dir, "npx");
   // PATH has no fallback. Mimic the pinned Wrangler's log-level behaviour;
-  // use a deliberately malformed *second* response to prove both reads were parsed.
+  // use a malformed DDL response to prove the preceding reads were parsed.
   const stub = [
     "#!" + process.execPath,
     'process.stderr.write("t29-fixture-private-stderr\\n");',
@@ -1047,14 +1068,16 @@ test("Wrangler child preserves JSON stdout and does not expose stderr", async (t
     'const args = process.argv.slice(2), idx = args.indexOf("--command");',
     'if (args[2] !== "d1" || args[3] !== "execute" || !args.includes("--json") || idx < 0) process.exit(3);',
     'if (["none", "error", "warn"].includes(process.env.WRANGLER_LOG)) process.exit(0);',
-    "const sql = args[idx + 1];",
+    'const result = args[idx + 1].split("\\n").map((sql) => {',
     "let rows;",
     "if (sql.includes('FROM \"d1_migrations\"')) rows = " +
       JSON.stringify(MIGRATIONS.map((name) => ({ name }))) +
       ";",
     'else if (sql.includes("FROM sqlite_schema")) rows = [{ unexpected: true }];',
     "else process.exit(4);",
-    "process.stdout.write(JSON.stringify([{ success: true, results: rows }]));",
+    "return { success: true, results: rows };",
+    "});",
+    "process.stdout.write(JSON.stringify(result));",
   ].join("\n");
   await writeFile(command, stub + "\n", { flag: "wx", mode: 0o700 });
   const cli = fileURLToPath(new URL("./d1-backup.mjs", import.meta.url));
@@ -1251,4 +1274,554 @@ test("upload: modified incomplete generation fails local verification before any
   await r.cli(["upload", "--backup", gen], 1);
   assert.deepEqual(r.drive.log, []);
   assert.ok((await lstat(path.join(gen, ".incomplete"))).isFile());
+});
+
+test("scope: canon is app 0001–0008 with the eight appended tables", () => {
+  assert.equal(ALLOWLIST_VERSION, "app-0001-0008.t29.v3");
+  assert.deepEqual(MIGRATIONS, [
+    "0001_phase1_initial.sql",
+    "0002_task_organization.sql",
+    "0003_document_base_revision.sql",
+    "0004_runner_heartbeats.sql",
+    "0005_member_icon_preset.sql",
+    "0006_sync_read_indexes.sql",
+    "0007_loop_lessons.sql",
+    "0008_mcp_connections.sql",
+  ]);
+  assert.deepEqual(TABLE_NAMES.slice(19), [
+    "memories_and_rules",
+    "lesson_sources",
+    "lesson_claim_selections",
+    "lesson_references",
+    "lesson_outcomes",
+    "lesson_check_pending",
+    "mcp_connections",
+    "mcp_connection_project_grants",
+  ]);
+  // The 0007 and 0008 tables carry no nullified identifier columns.
+  for (const t of TABLE_NAMES.slice(19)) assert.deepEqual(TABLES[t].redact, []);
+  assert.deepEqual(TABLES.mcp_connections.redact, []);
+  assert.deepEqual(TABLES.mcp_connections.partialUnique, []);
+  assert.deepEqual(TABLES.mcp_connection_project_grants.partialUnique, []);
+  assert.deepEqual(TABLES.mcp_connection_project_grants.unique, [["connection_id", "project_id"]]);
+  assert.deepEqual(TABLES.lesson_references.partialUnique, [
+    [
+      "idx_lesson_references_job_unique",
+      ["lesson_id", "job_id", "attempt_generation", "reference_kind"],
+    ],
+    [
+      "idx_lesson_references_consultation_unique",
+      ["lesson_id", "conversation_id", "read_event_id"],
+    ],
+  ]);
+  for (const t of TABLE_NAMES.slice(0, 19)) assert.deepEqual(TABLES[t].partialUnique, []);
+  // Only memories_and_rules.replaced_by_id inserts intact, in dependency order:
+  // its status CHECK forbids the null-then-relink deferral for that column.
+  assert.deepEqual(TABLES.memories_and_rules.orderedSelfRefs, ["replaced_by_id"]);
+  for (const t of TABLE_NAMES.filter((n) => n !== "memories_and_rules"))
+    assert.deepEqual(TABLES[t].orderedSelfRefs, [], t);
+});
+
+test("extract and verify: 0007 lesson rows round trip without nullification", async (t) => {
+  const r = await rig(t);
+  put(r.db, "memories_and_rules", {
+    id: "les1",
+    status: "draft",
+    revision: 1,
+    proposed_by_member_id: "m",
+    title: "fixture-lesson",
+  });
+  put(r.db, "lesson_sources", { lesson_id: "les1", source_kind: "document", source_id: "d1" });
+  put(r.db, "lesson_claim_selections", {
+    id: "lcs1",
+    lesson_id: "les1",
+    lesson_revision: 1,
+    job_id: "job",
+    attempt_generation: 0,
+    decision: "selected",
+    selection_reason: "fixture-reason",
+  });
+  put(r.db, "lesson_references", {
+    id: "lref1",
+    lesson_id: "les1",
+    lesson_revision: 1,
+    reference_kind: "auto_presented",
+    job_id: "job",
+    attempt_generation: 0,
+    reader_type: "ai_member",
+    reader_id: "m",
+  });
+  put(r.db, "lesson_outcomes", {
+    id: "lo1",
+    lesson_id: "les1",
+    lesson_revision: 1,
+    job_id: "job",
+    attempt_generation: 0,
+    usage_status: "used",
+  });
+  put(r.db, "lesson_check_pending", {
+    id: "lcp1",
+    lesson_id: "les1",
+    source_kind: "document",
+    source_id: "d1",
+    drift_kind: "update",
+  });
+  const x = await extract(r);
+  const v = await verifyBackup(x.backup);
+  // This 0007 fixture seeds only the six lesson tables; the 0008 tables are
+  // covered by their own round-trip test below.
+  const lessonTables = [
+    "memories_and_rules",
+    "lesson_sources",
+    "lesson_claim_selections",
+    "lesson_references",
+    "lesson_outcomes",
+    "lesson_check_pending",
+  ];
+  for (const name of lessonTables) assert.equal(v.rows[name].length, 1, name);
+  const titleAt = TABLES.memories_and_rules.columns.indexOf("title");
+  assert.equal(v.rows.memories_and_rules[0][titleAt], "fixture-lesson");
+  const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
+  for (const name of lessonTables) assert.equal(counts[name], 1, name);
+});
+
+test("extract and verify: 0008 mcp rows round trip with secret hashes intact", async (t) => {
+  const r = await rig(t);
+  const current = "a".repeat(64);
+  const next = "b".repeat(64);
+  const at = "2026-12-23T00:00:00.000Z";
+  put(r.db, "mcp_connections", {
+    id: "mc1",
+    display_name: "fixture-viewer",
+    member_id: "m",
+    qualification: "viewer",
+    status: "active",
+    include_main: 0,
+    secret_hash_current: current,
+    secret_hash_next: next,
+    created_at: at,
+    updated_at: at,
+  });
+  put(r.db, "mcp_connection_project_grants", {
+    id: "mg1",
+    connection_id: "mc1",
+    project_id: "proj",
+    is_active: 1,
+    created_at: at,
+    updated_at: at,
+  });
+  const x = await extract(r);
+  const v = await verifyBackup(x.backup);
+  const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
+  for (const name of ["mcp_connections", "mcp_connection_project_grants"]) {
+    assert.equal(v.rows[name].length, 1, name);
+    assert.equal(counts[name], 1, name);
+  }
+  const columns = TABLES.mcp_connections.columns;
+  assert.equal(v.rows.mcp_connections[0][columns.indexOf("secret_hash_current")], current);
+  assert.equal(v.rows.mcp_connections[0][columns.indexOf("secret_hash_next")], next);
+  const grant = TABLES.mcp_connection_project_grants.columns;
+  assert.equal(v.rows.mcp_connection_project_grants[0][grant.indexOf("connection_id")], "mc1");
+  assert.equal(v.rows.mcp_connection_project_grants[0][grant.indexOf("project_id")], "proj");
+});
+
+// Independent statement contract for the fixture; not proof of real D1 compatibility.
+const historyRead = 'SELECT "name" FROM "d1_migrations" ORDER BY "id";';
+const ddlRead =
+  "SELECT name, type, tbl_name, sql FROM sqlite_schema WHERE type IN ('table', 'index', 'trigger', 'view');";
+const probeSql =
+  /^PRAGMA (table_xinfo|index_list|index_info|foreign_key_list)\("[A-Za-z_][A-Za-z_0-9]*"\);$/;
+
+function inspectKind(sql) {
+  if (sql === historyRead) return "history";
+  if (sql === ddlRead) return "ddl";
+  const match = probeSql.exec(sql);
+  return match && match[0] === sql ? match[1] : null;
+}
+
+// Only the fixtures' explicitly batched read commands use this separator.
+function splitFixtureCommand(command) {
+  return /^(?:SELECT|PRAGMA) /u.test(command) ? command.split("\n") : [command];
+}
+
+function expectedInspection(db) {
+  const ordered = [historyRead, ddlRead];
+  for (const table of TABLE_NAMES) {
+    const xinfo = "PRAGMA table_xinfo(" + q(table) + ");";
+    const list = "PRAGMA index_list(" + q(table) + ");";
+    ordered.push(xinfo, ddlRead, list, ddlRead);
+    for (const index of db.prepare(list).all()) {
+      if (index.unique === 1) ordered.push("PRAGMA index_info(" + q(index.name) + ");", ddlRead);
+    }
+    ordered.push("PRAGMA foreign_key_list(" + q(table) + ");", ddlRead);
+  }
+  ordered.push(ddlRead, historyRead);
+  return ordered;
+}
+
+test("batch: real transport receives exact pinned reads; row sets stay ordered", async () => {
+  const calls = [];
+  const deps = {
+    invokeWrangler: async (args) => {
+      calls.push(args.slice(-2));
+      return [
+        { success: true, results: [{ n: 12 }] },
+        { success: true, results: [{ n: 34 }] },
+      ];
+    },
+  };
+  const rows = await queryReadBatch("staging", [historyRead, ddlRead], deps);
+  assert.deepEqual(rows, [[{ n: 12 }], [{ n: 34 }]]);
+  assert.deepEqual(calls, [["--command", [historyRead, ddlRead].join("\n")]]);
+});
+
+test("batch: incomplete, surplus or unsuccessful results reject the whole response", async () => {
+  const ok = { success: true, results: [] };
+  for (const response of [
+    [],
+    [ok],
+    [ok, ok, ok],
+    [ok, { success: false, results: [] }],
+    [ok, { success: true }],
+    [ok, { success: true, results: [], error: "fixture-private" }],
+    [ok, { success: true, results: [], error: null }],
+  ]) {
+    const deps = { invokeWrangler: async () => response };
+    await assert.rejects(queryReadBatch("staging", [ddlRead, historyRead], deps), {
+      message: "D1 束ねの正常応答を確認できません",
+    });
+  }
+});
+
+test("batch: reject empty, oversized and noncanonical input before any call", async () => {
+  let calls = 0;
+  const fail = () => {
+    calls++;
+    throw Error("fixture must never issue");
+  };
+  const deps = { invokeWrangler: fail };
+  for (const sqls of [
+    [],
+    [ddlRead, "DELETE FROM fixture;"],
+    ["UPDATE fixture SET n=1;", ddlRead],
+    [historyRead, "INSERT INTO fixture VALUES (1);"],
+    [historyRead + "\n" + ddlRead],
+    ["PRAGMA user_version=9;"],
+    ["SELECT * FROM fixture;"],
+    Array(Math.ceil((80 * 1024) / ddlRead.length)).fill(ddlRead),
+  ]) {
+    await assert.rejects(queryReadBatch("staging", sqls, deps, null, fail), /束ね/);
+  }
+  assert.equal(calls, 0);
+});
+
+test("batch: targeted mock checks identity and beforeIssue once, rejects partial results", async () => {
+  const target = {
+    databaseName: APP_DATABASES.prod,
+    accountId: "a".repeat(32),
+    databaseId: "aaaaaaaa-1111-2222-3333-444444444444",
+  };
+  const seen = [];
+  const deps = {
+    resolveIdentity: (db, bound) => {
+      assert.equal(bound, target);
+      seen.push("list");
+      return [{ name: db, uuid: bound.databaseId, account_id: bound.accountId }];
+    },
+    execute: async (_db, sql, bound) => {
+      assert.equal(bound, target);
+      seen.push(sql);
+      return [{ success: sql !== ddlRead, results: [] }];
+    },
+  };
+  await assert.rejects(
+    queryReadBatch("prod", [historyRead, ddlRead, historyRead], deps, target, () => {
+      seen.push("beforeIssue");
+    }),
+    /束ねの正常応答/,
+  );
+  assert.deepEqual(seen, ["list", "beforeIssue", historyRead, ddlRead]);
+});
+
+test("schema: joined commands match the legacy probe order and data scan boundaries", async (t) => {
+  const r = await rig(t, false);
+  const expected = expectedInspection(r.db);
+  const execute = r.deps.execute;
+  delete r.deps.execute;
+  delete r.deps.resolveIdentity;
+  const groups = [];
+  r.deps.invokeWrangler = async (args) => {
+    assert.equal(args.at(-2), "--command");
+    const group = args.at(-1).split("\n");
+    groups.push(group);
+    const response = [];
+    for (const sql of group) response.push(...(await execute(APP_DATABASES.staging, sql)));
+    return response;
+  };
+  assert.equal((await extract(r)).storage_status, "保存完了");
+  const schemaCalls = 2 + 2 * TABLE_NAMES.length;
+  assert.deepEqual(groups.slice(0, schemaCalls).flat(), expected);
+  assert.ok(expected.every((sql) => inspectKind(sql) !== null));
+  const scan = [];
+  for (const t of TABLE_NAMES) {
+    const count = "SELECT COUNT(*) AS n FROM " + q(t) + ";";
+    scan.push([count, selectPage(t, 0)], [count]);
+  }
+  assert.deepEqual(groups.slice(schemaCalls), [...scan, [historyRead]]);
+});
+
+test("schema: only pinned read shapes precede the first table scan", async (t) => {
+  const r = await rig(t, false);
+  assert.equal((await extract(r)).storage_status, "保存完了");
+  const sql = r.log.map((entry) => entry.sql);
+  const scan = sql.indexOf('SELECT COUNT(*) AS n FROM "' + TABLE_NAMES[0] + '";');
+  assert.ok(scan > 0, "first data read not found");
+  const prefix = sql.slice(0, scan);
+  assert.deepEqual(prefix, expectedInspection(r.db));
+  assert.equal(prefix[0], historyRead);
+  assert.equal(prefix.at(-1), historyRead);
+  const kinds = new Set();
+  for (const statement of prefix) {
+    const kind = inspectKind(statement);
+    assert.notEqual(kind, null, statement);
+    kinds.add(kind);
+  }
+  assert.deepEqual(
+    kinds,
+    new Set(["history", "ddl", "table_xinfo", "index_list", "index_info", "foreign_key_list"]),
+  );
+  for (const rejected of [
+    "PRAGMA schema_version;",
+    "PRAGMA user_version;",
+    "SELECT * FROM pragma_table_info('x');",
+    "UPDATE fixture SET n=1;",
+    "PRAGMA foreign_keys=ON;",
+  ]) {
+    assert.equal(inspectKind(rejected), null, rejected);
+  }
+});
+
+// Contract (ii) at queryReadBatch: issue the entire first group, but never
+// interpret a partial group or allow a subsequent command/publication.
+for (const [label, missingDdl, reason] of [
+  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008 と一致しません"],
+  ["history-mismatch-no-ddl", true, "D1 束ねの正常応答を確認できません"],
+]) {
+  test("schema: first batch contract (ii): " + label, async (t) => {
+    const r = await rig(t, false);
+    const issued = [];
+    const history = {
+      success: true,
+      results: [...MIGRATIONS, "fixture-extra"].map((name) => ({ name })),
+    };
+    const ddl = { success: true, results: r.db.prepare(ddlRead).all() };
+    delete r.deps.execute;
+    delete r.deps.resolveIdentity;
+    r.deps.invokeWrangler = async (args) => {
+      issued.push(args);
+      return missingDdl ? [history] : [history, ddl];
+    };
+
+    await r.cli(["extract", "--env", "staging", "--label", label], 1);
+    assert.deepEqual(issued, [
+      [
+        "-y",
+        "wrangler@4.171.1",
+        "d1",
+        "execute",
+        APP_DATABASES.staging,
+        "--remote",
+        "--json",
+        "--command",
+        historyRead + "\n" + ddlRead,
+      ],
+    ]);
+    const gen = incompleteGen(r, label);
+    const prefix =
+      "extract schema 失敗・未完了／完了未確認（新規世代 " + path.basename(gen) + "）: ";
+    assert.deepEqual(r.err, [prefix + reason]);
+    assert.deepEqual(await readdir(gen), [".incomplete"]);
+    assert.deepEqual(r.drive.log, []);
+  });
+}
+
+for (const mode of ["changed", "unreadable"]) {
+  test("schema: final history " + mode + " prevents publication", async (t) => {
+    const r = await rig(t, false);
+    const previous = await extract(r, "baseline");
+    const oldManifest = await readFile(manifestPath(previous.backup));
+    const oldSql = await readFile(sqlPath(previous.backup));
+    const driveCalls = r.drive.log.length;
+    let reads = 0;
+    let lateProbe = false;
+    const lastFkProbe = "PRAGMA foreign_key_list(" + q(TABLE_NAMES.at(-1)) + ");";
+    r.hook((sql) => {
+      if (sql === lastFkProbe) {
+        lateProbe = true;
+        if (mode === "changed") {
+          r.db.prepare("INSERT INTO d1_migrations(name) VALUES (?)").run("fixture-extra");
+        }
+      }
+      if (sql === historyRead) {
+        reads++;
+        if (mode === "unreadable" && reads === 2) throw Error("fixture read failure");
+      }
+    });
+    await r.cli(["extract", "--env", r.env, "--label", mode], 1);
+    assert.equal(lateProbe, true);
+    assert.equal(reads, 2);
+    assert.match(r.err.at(-1), /extract schema 失敗/);
+    assert.match(r.err.at(-1), mode === "changed" ? /マイグレーション/ : /D1 の応答なし/);
+    assert.deepEqual(await readdir(incompleteGen(r, mode)), [".incomplete"]);
+    assert.equal(r.drive.log.length, driveCalls);
+    assert.deepEqual(await readFile(manifestPath(previous.backup)), oldManifest);
+    assert.deepEqual(await readFile(sqlPath(previous.backup)), oldSql);
+    await assert.rejects(lstat(path.join(previous.backup, ".incomplete")), { code: "ENOENT" });
+  });
+}
+
+test("schema: dropping a declared partial unique index is rejected", async (t) => {
+  const r = await rig(t);
+  r.db.exec("DROP INDEX idx_lesson_references_job_unique");
+  await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
+  assert.match(r.err.at(-1), /固定APP DDLが不一致/);
+});
+
+test("schema: partial unique index swapped mid-inspection (same name, different WHERE) is rejected", async (t) => {
+  const r = await rig(t);
+  let swapped = false;
+  r.hook((sql) => {
+    if (swapped || !sql.startsWith('PRAGMA index_list("lesson_references")')) return;
+    swapped = true;
+    r.db.exec("DROP INDEX idx_lesson_references_job_unique");
+    r.db.exec(
+      "CREATE UNIQUE INDEX idx_lesson_references_job_unique ON lesson_references(lesson_id, job_id, attempt_generation, reference_kind) WHERE job_id IS NOT NULL",
+    );
+  });
+  await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
+  assert.match(r.err.at(-1), /固定APP DDLが照合中に変化/);
+  assert.equal(mutations(r).length, 0);
+});
+
+test("schema: partial unique index swapped mid-inspection (different name) is rejected", async (t) => {
+  const r = await rig(t);
+  let swapped = false;
+  r.hook((sql) => {
+    if (swapped || !sql.startsWith('PRAGMA index_list("lesson_references")')) return;
+    swapped = true;
+    r.db.exec("DROP INDEX idx_lesson_references_job_unique");
+    r.db.exec(
+      "CREATE UNIQUE INDEX idx_lesson_references_job_unique_evil ON lesson_references(lesson_id, job_id, attempt_generation, reference_kind) WHERE job_id IS NOT NULL AND reference_kind != 'consultation_read'",
+    );
+  });
+  await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
+  assert.match(r.err.at(-1), /一意制約が相違|固定APP DDLが/);
+  assert.equal(mutations(r).length, 0);
+});
+
+for (const [variant, replacement, predicate] of [
+  ["same name, WHERE 0", "idx_lesson_references_job_unique", "0"],
+  [
+    "different name",
+    "idx_lesson_references_job_unique_evil",
+    "job_id IS NOT NULL AND reference_kind != 'consultation_read'",
+  ],
+]) {
+  test(`schema: partial unique index swapped and restored mid-inspection (${variant}) is rejected`, async (t) => {
+    const r = await rig(t);
+    const original = r.db
+      .prepare("SELECT sql FROM sqlite_schema WHERE name = 'idx_lesson_references_job_unique'")
+      .get().sql;
+    let swapped = false;
+    let restored = false;
+    r.hook((sql) => {
+      if (!swapped && sql.startsWith('PRAGMA index_list("lesson_references")')) {
+        swapped = true;
+        r.db.exec("DROP INDEX idx_lesson_references_job_unique");
+        r.db.exec(
+          `CREATE UNIQUE INDEX ${replacement} ON lesson_references(lesson_id, job_id, attempt_generation, reference_kind) WHERE ${predicate}`,
+        );
+      }
+      if (swapped && !restored && sql.startsWith('PRAGMA foreign_key_list("lesson_references")')) {
+        restored = true;
+        r.db.exec("DROP INDEX " + replacement);
+        r.db.exec(original);
+      }
+    });
+    await r.cli(["extract", "--env", "staging", "--label", "auto"], 1);
+    // The fingerprint check fires immediately after `index_list`, so the
+    // restore hook never runs: the swap is caught while it is still live.
+    assert.match(r.err.at(-1), /固定APP DDLが照合中に変化/);
+    assert.equal(mutations(r).length, 0);
+  });
+}
+
+test("restore: superseded lesson rows restore in dependency order", async (t) => {
+  const r = await rig(t);
+  // The shape reviseLesson leaves behind: the successor points back with
+  // revised_from_id while the superseded original points at it with
+  // replaced_by_id. Only replaced_by_id is CHECK-bound, so revised_from_id
+  // still restores through null-then-relink.
+  put(r.db, "memories_and_rules", { id: "zNew", status: "draft", title: "new", revision: 1 });
+  put(r.db, "memories_and_rules", {
+    id: "aOld",
+    status: "superseded",
+    title: "old",
+    revision: 1,
+    replaced_by_id: "zNew",
+  });
+  r.db.exec("UPDATE memories_and_rules SET revised_from_id='aOld' WHERE id='zNew'");
+  put(r.db, "memories_and_rules", {
+    id: "mMid",
+    status: "superseded",
+    title: "mid",
+    revision: 1,
+    replaced_by_id: "aOld",
+  });
+  put(r.db, "memories_and_rules", {
+    id: "lesC",
+    status: "draft",
+    title: "rev",
+    revision: 1,
+    revised_from_id: "zNew",
+  });
+  const x = await extract(r, "lessons");
+  r.db.exec("DELETE FROM memories_and_rules");
+  const s = await r.cli([
+    "restore",
+    "--backup",
+    x.backup,
+    "--env",
+    "staging",
+    "--pre-backup-label",
+    "preserve",
+  ]);
+  assert.equal(s.remote_audit_ok, true);
+  const rows = r.db
+    .prepare(
+      "SELECT id, status, replaced_by_id, revised_from_id FROM memories_and_rules ORDER BY id",
+    )
+    .all();
+  assert.deepEqual(
+    rows.map((row) => [row.id, row.status, row.replaced_by_id, row.revised_from_id]),
+    [
+      ["aOld", "superseded", "zNew", null],
+      ["lesC", "draft", null, "zNew"],
+      ["mMid", "superseded", "aOld", null],
+      ["zNew", "draft", null, "aOld"],
+    ],
+  );
+});
+
+test("plan: a self-reference cycle in a dependency-ordered table is refused", () => {
+  const rows = Object.fromEntries(TABLE_NAMES.map((t) => [t, []]));
+  const lesson = (id, replaced) => {
+    const values = TABLES.memories_and_rules.columns.map(() => null);
+    values[TABLES.memories_and_rules.columns.indexOf("id")] = id;
+    values[TABLES.memories_and_rules.columns.indexOf("status")] = "superseded";
+    values[TABLES.memories_and_rules.columns.indexOf("replaced_by_id")] = replaced;
+    return values;
+  };
+  rows.memories_and_rules = [lesson("cycA", "cycB"), lesson("cycB", "cycA")];
+  assert.throws(() => planRestore(rows), /循環/);
 });
