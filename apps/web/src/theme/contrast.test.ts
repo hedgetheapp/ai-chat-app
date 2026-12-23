@@ -25,7 +25,7 @@ const DESIGN_COLORS = {
   "--color-state-idle-background": "#f0f4f9",
   "--color-state-working-foreground": "#137333",
   "--color-state-working-background": "#e6f4ea",
-  "--color-state-awaiting-foreground": "#b06000",
+  "--color-state-awaiting-foreground": "#a45800",
   "--color-state-awaiting-background": "#fef7e0",
   "--color-state-awaiting-border": "#fcd34d",
   "--color-state-failed-foreground": "#c5221f",
@@ -166,6 +166,7 @@ describe("DESIGN-v2: canonical colors, semantic roles and contrast", () => {
     ["--color-state-failed-foreground", "--color-state-failed-background"],
     ["--color-state-complete-foreground", "--color-state-complete-background"],
     ["--color-foreground", "--color-state-awaiting-background"],
+    ["--color-state-awaiting-foreground", "--color-state-awaiting-background"],
     ["--color-state-failed-foreground", "--color-background"],
     ["--color-state-failed-foreground", "--color-surface"],
     ["--color-member-blue", "--color-member-blue-soft"],
@@ -186,16 +187,16 @@ describe("DESIGN-v2: canonical colors, semantic roles and contrast", () => {
     expect(ratio(fg, bg)).toBeGreaterThanOrEqual(4.5);
   });
 
-  it.each([
-    ["--color-state-awaiting-foreground", "--color-state-awaiting-background"],
-    ["--color-member-amber", "--color-member-amber-soft"],
-  ] as const)("keeps %s on %s measured, not approved as text", (fg, bg) => {
-    // §2.1 fixes the amber hex but forbids it as small text on this tint.
-    // Use the explicit *-label alias (foreground) as verified above; amber is for marks.
-    expect(ratio(fg, bg)).toBeCloseTo(4.33594, 4);
-    expect(ratio(fg, bg)).toBeLessThan(4.5);
-    expect(ratio("--color-foreground", bg)).toBeGreaterThanOrEqual(4.5);
-  });
+  it.each([["--color-member-amber", "--color-member-amber-soft"]] as const)(
+    "keeps %s on %s measured, not approved as text",
+    (fg, bg) => {
+      // §2.1 fixes the amber hex but forbids it as small text on this tint.
+      // Use the explicit *-label alias (foreground) as verified above; amber is for marks.
+      expect(ratio(fg, bg)).toBeCloseTo(4.33594, 4);
+      expect(ratio(fg, bg)).toBeLessThan(4.5);
+      expect(ratio("--color-foreground", bg)).toBeGreaterThanOrEqual(4.5);
+    },
+  );
 
   it("measures decorative borders without calling them 3:1 component boundaries", () => {
     const strong = ratio("--color-border-strong", "--color-surface");

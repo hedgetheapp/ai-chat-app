@@ -14,6 +14,7 @@ export interface ConversationComposerProps {
   readonly isArchived: boolean;
   readonly hasZeroEnabledProviders: boolean;
   readonly compact?: boolean;
+  readonly stageOne?: boolean;
   readonly onEnqueued?: () => void;
 }
 
@@ -34,6 +35,7 @@ export function ConversationComposer({
   isArchived,
   hasZeroEnabledProviders,
   compact = false,
+  stageOne = false,
   onEnqueued,
 }: ConversationComposerProps) {
   const engine = useOutboxEngine();
@@ -56,6 +58,28 @@ export function ConversationComposer({
     () => conversationSessionStore.getViewState(conversationId),
   );
   const draft = viewState.composerDraft;
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  useLayoutEffect(() => {
+    const node = editor.current;
+    if (!node || !stageOne || isArchived) return;
+    const content = draft.content;
+    const resize = () => {
+      if (node.value !== content) return;
+      node.style.height = "auto";
+      node.style.height = `${Math.max(30, Math.min(node.scrollHeight, 120))}px`;
+    };
+    resize();
+    let previousWidth = node.clientWidth;
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (node.clientWidth === previousWidth) return;
+      previousWidth = node.clientWidth;
+      resize();
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [stageOne, isArchived, draft.content]);
 
   // 保存失敗後の再試行用に直近の失敗ペイロードを会話単位で保持しないよう、draft を直接使う
   const activeCandidates = candidateMembers.filter((m) => !m.is_archived);
@@ -149,11 +173,12 @@ export function ConversationComposer({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    void submitDraft();
+    if (!composing.current) void submitDraft();
   };
 
   return (
     <form
+      data-cv-composer={stageOne || undefined}
       onSubmit={handleSubmit}
       data-testid={`conversation-composer-${conversationId}`}
       className={
@@ -191,6 +216,29 @@ export function ConversationComposer({
           </label>
         </div>
 
+        {stageOne ? (
+          <div className="cv-tools">
+            {(["添付", "音声入力"] as const).map((label) => (
+              <button key={label} type="button" disabled aria-label={label}>
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                >
+                  <path
+                    d={
+                      label === "添付"
+                        ? "M8 13l7-7a3 3 0 014 4l-9 9a5 5 0 01-7-7l10-10"
+                        : "M9 6a3 3 0 016 0v5a3 3 0 01-6 0z M5 11a7 7 0 0014 0 M12 18v4"
+                    }
+                  />
+                </svg>
+              </button>
+            ))}
+          </div>
+        ) : null}
         {membersError && onRetryMembers ? (
           <Button variant="ghost" type="button" size="sm" onClick={onRetryMembers}>
             メンバーを再取得
@@ -212,7 +260,14 @@ export function ConversationComposer({
         <textarea
           aria-label={`${targetLabel}へのメッセージ`}
           data-testid={`composer-input-${conversationId}`}
-          rows={compact ? 2 : 3}
+          ref={editor}
+          rows={stageOne ? 1 : compact ? 2 : 3}
+          onCompositionStart={() => {
+            composing.current = true;
+          }}
+          onCompositionEnd={() => {
+            composing.current = false;
+          }}
           value={draft.content}
           onChange={(event) =>
             conversationSessionStore.setComposerDraft(conversationId, {
@@ -223,6 +278,7 @@ export function ConversationComposer({
           className="min-h-[44px] w-full flex-1 resize-y rounded-[var(--radius-md)] border border-input bg-surface px-3 py-2 text-sm leading-[var(--density-message-leading)] text-foreground placeholder:text-muted-foreground"
         />
         <Button
+          aria-label={stageOne ? "送信" : undefined}
           type="submit"
           variant="default"
           size="default"
@@ -230,7 +286,15 @@ export function ConversationComposer({
           disabled={!canSubmit}
           className="min-h-[var(--size-touch-target-min)] shrink-0"
         >
-          {submitting ? "保存中…" : "送信"}
+          {stageOne ? (
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M2 3l20 9-20 9 3-8 10-1-10-1z" />
+            </svg>
+          ) : submitting ? (
+            "保存中…"
+          ) : (
+            "送信"
+          )}
         </Button>
       </div>
 

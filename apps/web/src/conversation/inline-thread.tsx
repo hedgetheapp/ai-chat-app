@@ -181,6 +181,7 @@ export function InlineThread({
     <section
       ref={sectionRef}
       tabIndex={-1}
+      data-thread-ready={(detail?.id === threadConversationId && !failed) || undefined}
       data-thread-scroll-anchor={rootId}
       aria-label={`スレッド：${title || "スレッド"}`}
       data-testid={`inline-thread-${threadConversationId}`}

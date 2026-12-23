@@ -16,10 +16,12 @@ import {
   publicJobReason,
   summarizeJobsForOrigin,
 } from "./labels";
+import { StageFields, stageFieldsOf } from "./stage-one";
 import { conversationSession, type JobOperationOutcome } from "./sync-session";
 import type { ConversationMember, SyncJobSnapshot } from "./types";
 
 export interface JobStatusBarProps {
+  readonly stageOne?: boolean;
   readonly originMessage: ConfirmedMessage;
   readonly jobs: readonly SyncJobSnapshot[];
   readonly confirmedRows: readonly ConversationDisplayRow[];
@@ -71,6 +73,7 @@ export function originalRecipient(raw: string | null | undefined) {
  */
 export function JobStatusBar({
   originMessage,
+  stageOne = false,
   jobs,
   confirmedRows,
   membersById,
@@ -356,6 +359,11 @@ export function JobStatusBar({
               key={job.job_id}
               data-testid={`job-status-item-${job.job_id}`}
               tabIndex={-1}
+              data-cv-running={
+                (stageOne &&
+                  (job.status === "running" || (job.status === "handoff" && !job.ended_at))) ||
+                undefined
+              }
               data-board-job={job.job_id}
               data-board-origin={originMessage.id}
               data-board-conversation={originMessage.conversation_id}
@@ -367,6 +375,13 @@ export function JobStatusBar({
               <span data-board-notice="" className="empty:hidden" />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  {stageOne &&
+                    (job.status === "running" || (job.status === "handoff" && !job.ended_at)) && (
+                      <span className="cv-run-title">
+                        <i aria-hidden="true" />
+                        {pres.label}
+                      </span>
+                    )}
                   {jobs.length > 1 || canApproveReject ? (
                     <span className="break-all text-muted-foreground">
                       ジョブ：{job.job_id}
@@ -474,6 +489,8 @@ export function JobStatusBar({
                 </div>
               </div>
 
+              {/* 段階情報（L/S/I）は現行契約から取得できない。取得できた値だけを渡す。 */}
+              {stageOne && job.status === "running" && <StageFields {...stageFieldsOf(job)} />}
               {jobReason ? <p className="text-foreground">理由：{jobReason}</p> : null}
 
               {canApproveReject ? (
