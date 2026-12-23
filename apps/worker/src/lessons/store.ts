@@ -23,6 +23,7 @@ import {
   LessonDataError,
   type LessonDriftKind,
   type LessonFlag,
+  type LessonProposerType,
   type LessonResolution,
   type LessonRow,
   type LessonSourceKind,
@@ -200,19 +201,94 @@ async function assertProjectExists(db: D1Database, projectId: string): Promise<v
   }
 }
 
-async function assertMemberExists(db: D1Database, memberId: string): Promise<void> {
-  const member = await db
-    .prepare("SELECT id FROM ai_members WHERE id = ?")
-    .bind(memberId)
-    .first<{ id: string }>();
-  if (!member) {
+type Proposer = { type: LessonProposerType; id: string } | null;
+
+export function assertEstablishedProposer(kind: LessonProposerType | null | undefined) {
+  if (kind === "system") {
     throw new LessonDataError(
-      "not_found",
-      "proposer_not_found",
-      `Proposer member '${memberId}' does not exist`,
-      { proposed_by_member_id: memberId },
+      "validation_error",
+      "system_proposer_not_established",
+      "System proposal provenance is not established",
     );
   }
+}
+
+export function resolveProposer(
+  input: Pick<
+    CreateLessonDraftInput,
+    "proposed_by_member_id" | "proposed_by_type" | "proposed_by_id"
+  >,
+  original?: LessonRow,
+): Proposer {
+  assertEstablishedProposer(original?.proposed_by_type);
+  assertEstablishedProposer(input.proposed_by_type);
+  const legacy = input.proposed_by_member_id;
+  const kind = input.proposed_by_type;
+  const id = input.proposed_by_id;
+  if (kind === undefined && id === undefined) {
+    if (legacy !== undefined) {
+      const normalized = optionalTrimmedString(legacy);
+      return normalized === null ? null : { type: "ai_member", id: normalized };
+    }
+    if (!original || (original.proposed_by_type === null && original.proposed_by_id === null))
+      return null;
+    return resolveProposer({
+      proposed_by_member_id: original.proposed_by_member_id,
+      proposed_by_type: original.proposed_by_type,
+      proposed_by_id: original.proposed_by_id,
+    });
+  }
+  if (kind === null && id === null && legacy == null) return null;
+  if (
+    (kind !== "ai_member" && kind !== "user" && kind !== "system") ||
+    typeof id !== "string" ||
+    !id.trim()
+  ) {
+    throw new LessonDataError(
+      "validation_error",
+      "invalid_proposer",
+      "Specify a valid proposer type and id together",
+    );
+  }
+  const value = id.trim();
+  if (legacy !== undefined && (kind === "ai_member" ? legacy?.trim() !== value : legacy !== null)) {
+    throw new LessonDataError(
+      "validation_error",
+      "proposer_mismatch",
+      "Legacy proposer and typed proposer differ",
+    );
+  }
+  return { type: kind, id: value };
+}
+
+async function assertProposerExists(db: D1Database, p: NonNullable<Proposer>): Promise<void> {
+  assertEstablishedProposer(p.type);
+  const query =
+    p.type === "ai_member"
+      ? "SELECT id FROM ai_members WHERE id = ?"
+      : "SELECT id FROM app_users WHERE id = ?";
+  if (!(await db.prepare(query).bind(p.id).first())) {
+    throw new LessonDataError("not_found", "proposer_not_found", "Proposer does not exist", {
+      proposed_by_type: p.type,
+      proposed_by_id: p.id,
+    });
+  }
+}
+
+const proposerCommitSql = `proposed_by_type = ? AND proposed_by_id = ? AND (
+  (proposed_by_type = 'ai_member' AND proposed_by_member_id = proposed_by_id AND EXISTS
+    (SELECT 1 FROM ai_members am WHERE am.id = memories_and_rules.proposed_by_id))
+  OR (proposed_by_type = 'user' AND proposed_by_member_id IS NULL AND EXISTS
+    (SELECT 1 FROM app_users u WHERE u.id = memories_and_rules.proposed_by_id))
+)`;
+
+// Migration 0011 remains unchanged; the data boundary no longer admits system candidates.
+function writeDraftBatch(
+  db: D1Database,
+  writes: D1PreparedStatement[],
+  sources: D1PreparedStatement[],
+) {
+  return db.batch<LessonRow>([...writes, ...sources]);
 }
 
 /**
@@ -406,12 +482,12 @@ export async function createLessonDraft(
   const sourceType = validateSourceType(input.source_type);
   const category = validateCategory(input.category);
   const autoInclude = normalizeFlag(input.auto_include, "auto_include");
-  const proposedBy = optionalTrimmedString(input.proposed_by_member_id);
+  const proposedBy = resolveProposer(input);
   const validatedSources = validateSourceListInput(input.sources ?? []);
 
   await assertProjectExists(db, scopeId);
   if (proposedBy !== null) {
-    await assertMemberExists(db, proposedBy);
+    await assertProposerExists(db, proposedBy);
   }
 
   const { timestampMs, nowIso } = resolveNow(options);
@@ -425,14 +501,14 @@ export async function createLessonDraft(
         `INSERT INTO memories_and_rules (
            id, scope_type, scope_id, category, title, content_md,
            status, is_active, revision,
-           approved_by, approved_at, approval_ref, proposed_by_member_id,
+           approved_by, approved_at, approval_ref, proposed_by_member_id, proposed_by_type, proposed_by_id,
            source_type, apply_target, apply_stage, auto_include,
            index_topic, index_summary,
            needs_check, needs_check_reason,
            revised_from_id, replaced_by_id,
            created_at, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?)
          RETURNING *`,
       )
       .bind(
@@ -444,7 +520,9 @@ export async function createLessonDraft(
         contentMd,
         status,
         isActive,
-        proposedBy,
+        proposedBy?.type === "ai_member" ? proposedBy.id : null,
+        proposedBy?.type ?? null,
+        proposedBy?.id ?? null,
         sourceType,
         optionalTrimmedString(input.apply_target),
         optionalTrimmedString(input.apply_stage),
@@ -456,8 +534,9 @@ export async function createLessonDraft(
       ),
   ];
 
+  const sourceStatements: D1PreparedStatement[] = [];
   for (const source of validatedSources) {
-    statements.push(
+    sourceStatements.push(
       db
         .prepare(
           `INSERT INTO lesson_sources (
@@ -477,7 +556,7 @@ export async function createLessonDraft(
     );
   }
 
-  const [insertResult] = await db.batch<LessonRow>(statements);
+  const [insertResult] = await writeDraftBatch(db, statements, sourceStatements);
   const created = insertResult?.results[0];
   if (!created) {
     throw new Error("Lesson draft insert returned no row");
@@ -498,6 +577,8 @@ export async function reviseLesson(
   options?: LessonClockOptions,
 ): Promise<{ original: LessonRow; successor: LessonRow }> {
   const original = await requireLesson(db, originalLessonId);
+  assertEstablishedProposer(original.proposed_by_type);
+  assertEstablishedProposer(input.proposed_by_type);
   if (original.status !== "draft" && original.status !== "approved") {
     throw new LessonDataError(
       "invalid_transition",
@@ -550,20 +631,23 @@ export async function reviseLesson(
     input.index_summary !== undefined
       ? optionalTrimmedString(input.index_summary)
       : original.index_summary;
-  const proposedBy =
-    input.proposed_by_member_id !== undefined
-      ? optionalTrimmedString(input.proposed_by_member_id)
-      : original.proposed_by_member_id;
-
-  if (proposedBy !== null) {
-    await assertMemberExists(db, proposedBy);
-  }
+  const proposedBy = resolveProposer(input, original);
 
   const validatedSources = input.sources ? validateSourceListInput(input.sources) : null;
+  if (proposedBy !== null) {
+    await assertProposerExists(db, proposedBy);
+  }
   const { timestampMs, nowIso } = resolveNow(options);
   const successorId = newLessonId(timestampMs);
   const draftStatus: LessonStatus = "draft";
   const draftIsActive = deriveIsActive(draftStatus);
+  const canRevise = `EXISTS (
+    SELECT 1 FROM memories_and_rules orig
+    WHERE orig.id = ? AND orig.status = ? AND orig.revision = ?
+      AND orig.replaced_by_id IS NULL
+      AND ${lessonRowSqlCondition("orig")}
+  )`;
+  const revisionBinds = [original.id, original.status, original.revision];
 
   const statements: D1PreparedStatement[] = [
     db
@@ -571,7 +655,7 @@ export async function reviseLesson(
         `INSERT INTO memories_and_rules (
            id, scope_type, scope_id, category, title, content_md,
            status, is_active, revision,
-           approved_by, approved_at, approval_ref, proposed_by_member_id,
+           approved_by, approved_at, approval_ref, proposed_by_member_id, proposed_by_type, proposed_by_id,
            source_type, apply_target, apply_stage, auto_include,
            index_topic, index_summary,
            needs_check, needs_check_reason,
@@ -579,18 +663,13 @@ export async function reviseLesson(
            created_at, updated_at
          )
          SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1,
-                NULL, NULL, NULL, ?,
+                NULL, NULL, NULL, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?,
                 0, NULL,
                 ?, NULL,
                 ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM memories_and_rules orig
-           WHERE orig.id = ? AND orig.status = ? AND orig.revision = ?
-             AND orig.replaced_by_id IS NULL
-             AND ${lessonRowSqlCondition("orig")}
-         )
+         WHERE ${canRevise}
          RETURNING *`,
       )
       .bind(
@@ -602,7 +681,9 @@ export async function reviseLesson(
         contentMd,
         draftStatus,
         draftIsActive,
-        proposedBy,
+        proposedBy?.type === "ai_member" ? proposedBy.id : null,
+        proposedBy?.type ?? null,
+        proposedBy?.id ?? null,
         sourceType,
         applyTarget,
         applyStage,
@@ -612,9 +693,7 @@ export async function reviseLesson(
         original.id,
         nowIso,
         nowIso,
-        original.id,
-        original.status,
-        original.revision,
+        ...revisionBinds,
       ),
   ];
 
@@ -662,9 +741,14 @@ export async function reviseLesson(
     );
   }
 
+  const sourceGuard = {
+    sql: "EXISTS (SELECT 1 FROM memories_and_rules WHERE id = ?)",
+    binds: [successorId],
+  };
+  const sourceStatements: D1PreparedStatement[] = [];
   if (validatedSources !== null) {
     for (const source of validatedSources) {
-      statements.push(
+      sourceStatements.push(
         db
           .prepare(
             `INSERT INTO lesson_sources (
@@ -672,7 +756,7 @@ export async function reviseLesson(
                last_checked_revision, last_checked_at, created_at
              )
              SELECT ?, ?, ?, ?, ?, NULL, ?
-             WHERE EXISTS (SELECT 1 FROM memories_and_rules WHERE id = ?)`,
+             WHERE ${sourceGuard.sql}`,
           )
           .bind(
             successorId,
@@ -681,13 +765,13 @@ export async function reviseLesson(
             source.source_revision,
             source.last_checked_revision,
             nowIso,
-            successorId,
+            ...sourceGuard.binds,
           ),
       );
     }
   } else {
     // 明示指定が無い場合は改稿元の根拠参照を引き継ぐ。
-    statements.push(
+    sourceStatements.push(
       db
         .prepare(
           `INSERT INTO lesson_sources (
@@ -698,15 +782,15 @@ export async function reviseLesson(
                   last_checked_revision, last_checked_at, ?
            FROM lesson_sources
            WHERE lesson_id = ?
-             AND EXISTS (SELECT 1 FROM memories_and_rules WHERE id = ?)`,
+             AND ${sourceGuard.sql}`,
         )
-        .bind(successorId, nowIso, original.id, successorId),
+        .bind(successorId, nowIso, original.id, ...sourceGuard.binds),
     );
   }
 
   let results: D1Result<LessonRow>[];
   try {
-    results = await db.batch<LessonRow>(statements);
+    results = await writeDraftBatch(db, statements, sourceStatements);
   } catch (error) {
     if (error instanceof Error && error.message.includes("CHECK constraint failed")) {
       throw new LessonDataError(
@@ -745,15 +829,12 @@ export async function reviseLesson(
   return { original, successor };
 }
 
-/**
- * 義務1: 承認対象の全登録根拠について、種別ごとの実在・プロジェクト帰属・現行版・後継正本を検証する。
- */
-async function verifyRegisteredSourcesForApproval(
-  db: D1Database,
+// Shared with the HTTP boundary, including retries of an already committed approval.
+export function assertExpectedSources(
   lesson: LessonRow,
   sources: readonly LessonSourceRow[],
   expected: ApproveLessonInput["expected_sources"],
-): Promise<void> {
+): void {
   if (sources.length === 0) {
     throw new LessonDataError(
       "validation_error",
@@ -824,7 +905,18 @@ async function verifyRegisteredSourcesForApproval(
       "Displayed source set omits registered material",
     );
   }
+}
 
+/**
+ * 義務1: 承認対象の全登録根拠について、種別ごとの実在・プロジェクト帰属・現行版・後継正本を検証する。
+ */
+export async function verifyRegisteredSourcesForApproval(
+  db: D1Database,
+  lesson: LessonRow,
+  sources: readonly LessonSourceRow[],
+  expected: ApproveLessonInput["expected_sources"],
+): Promise<void> {
+  assertExpectedSources(lesson, sources, expected);
   for (const source of sources) {
     if (source.source_kind === "document") {
       if (source.source_revision === null) {
@@ -1072,6 +1164,7 @@ export async function approveLesson(
       { lesson_id: lessonId },
     );
   }
+  assertEstablishedProposer(current.proposed_by_type);
   assertAllowedLessonTransition(current.status, "approved");
 
   if (current.revision !== expectedRevision) {
@@ -1090,18 +1183,18 @@ export async function approveLesson(
   validateSourceType(current.source_type);
   validateCategory(current.category);
 
-  if (current.proposed_by_member_id === null || current.proposed_by_member_id.trim().length === 0) {
+  const proposer = resolveProposer({}, current);
+  if (!proposer) {
     throw new LessonDataError(
       "validation_error",
       "proposer_required",
-      `Lesson '${lessonId}' must be bound to an existing proposed_by_member_id before approval`,
+      "An identified proposer is required for approval",
       { lesson_id: lessonId },
     );
   }
-  await assertMemberExists(db, current.proposed_by_member_id);
-
   // 全登録根拠を種別ごとに検証する（義務1）
   const registeredSources = await listLessonSources(db, lessonId);
+  await assertProposerExists(db, proposer);
   await verifyRegisteredSourcesForApproval(db, current, registeredSources, input.expected_sources);
 
   // 改稿祖先チェーンを辿り、置換対象の approved 祖先を確定する（義務3）
@@ -1221,11 +1314,7 @@ export async function approveLesson(
            AND revision = ?
            AND replaced_by_id IS NULL
            AND ${lessonRowSqlCondition("memories_and_rules")}
-           AND proposed_by_member_id = ?
-           AND EXISTS (
-             SELECT 1 FROM ai_members am
-             WHERE am.id = memories_and_rules.proposed_by_member_id
-           )
+           AND ${proposerCommitSql}
            AND ${ancestryClauses.join("\n           AND ")}
            AND ${sourcesGuard.sql}
          RETURNING *`,
@@ -1239,7 +1328,8 @@ export async function approveLesson(
         nowIso,
         current.id,
         current.revision,
-        current.proposed_by_member_id,
+        proposer.type,
+        proposer.id,
         ...ancestryBinds,
         ...sourcesGuard.binds,
       )
@@ -1277,11 +1367,7 @@ export async function approveLesson(
              AND revision = ?
              AND replaced_by_id IS NULL
              AND ${lessonRowSqlCondition("memories_and_rules")}
-             AND proposed_by_member_id = ?
-             AND EXISTS (
-               SELECT 1 FROM ai_members am
-               WHERE am.id = memories_and_rules.proposed_by_member_id
-             )
+             AND ${proposerCommitSql}
              AND ${ancestryClauses.join("\n             AND ")}
              AND ${sourcesGuard.sql}
              AND EXISTS (
@@ -1305,7 +1391,8 @@ export async function approveLesson(
           nowIso,
           current.id,
           current.revision,
-          current.proposed_by_member_id,
+          proposer.type,
+          proposer.id,
           ...ancestryBinds,
           ...sourcesGuard.binds,
           predecessorToSupersede.id,

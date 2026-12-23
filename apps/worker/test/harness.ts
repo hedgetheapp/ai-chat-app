@@ -19,18 +19,32 @@ export type Harness = {
   dispose: () => Promise<void>;
 };
 
+// CREATE TRIGGER ... BEGIN ... END は内部の ";" で分割せず、END; までを1文として保つ。
+// （0011 がトリガーを含む初のマイグレーションのため、調整役がテスト基盤側を修理した）
+export function splitSqlStatements(sql: string): string[] {
+  const out: string[] = [];
+  let pending = "";
+  for (const line of sql.split(/\r?\n/)) {
+    if (!line.trim() || line.trimStart().startsWith("--")) continue;
+    pending += line + "\n";
+    if (
+      /;\s*$/.test(line) &&
+      (!/^\s*CREATE\s+TRIGGER\b/i.test(pending) || /^\s*END;\s*$/i.test(line))
+    ) {
+      out.push(pending.trim());
+      pending = "";
+    }
+  }
+  if (pending.trim()) throw new Error("Incomplete migration SQL");
+  return out;
+}
+
 async function applyMigrations(db: D1Database, directory: URL): Promise<void> {
   const filenames = (await readdir(directory)).filter((name) => name.endsWith(".sql")).sort();
 
   for (const filename of filenames) {
     const sql = await readFile(new URL(filename, directory), "utf8");
-    const statements = sql
-      .split(/\r?\n/)
-      .filter((line) => !line.trimStart().startsWith("--"))
-      .join("\n")
-      .split(";")
-      .map((statement) => statement.trim())
-      .filter(Boolean);
+    const statements = splitSqlStatements(sql);
 
     if (statements.length > 0) {
       await db.batch(statements.map((statement) => db.prepare(statement)));

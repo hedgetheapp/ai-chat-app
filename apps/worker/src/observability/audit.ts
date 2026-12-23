@@ -2,6 +2,10 @@ import { generateUuidV7 } from "@ai-chat-app/shared";
 import type { BudgetTracker } from "./budget";
 
 export const AUDIT_EVENT_TYPES = {
+  lessonApproved: "lesson.approved",
+  lessonRejected: "lesson.rejected",
+  lessonRevised: "lesson.revised",
+  lessonDeactivated: "lesson.deactivated",
   manualCancel: "job.manual_cancel",
   dispositionConfirmed: "job.disposition_confirmed",
   leaseSweep: "job.lease_sweep",

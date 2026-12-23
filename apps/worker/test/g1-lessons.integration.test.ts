@@ -30,18 +30,15 @@ import {
   reviseLesson,
   validateLessonReplacement,
 } from "../src/lessons";
+import { splitSqlStatements } from "./harness";
 
 const APP_MIGRATIONS_DIR = new URL("../../../migrations/app/", import.meta.url);
 
 async function applySqlFile(db: D1Database, filename: string): Promise<void> {
   const sql = await readFile(new URL(filename, APP_MIGRATIONS_DIR), "utf8");
-  const statements = sql
-    .split(/\r?\n/)
-    .filter((line) => !line.trimStart().startsWith("--"))
-    .join("\n")
-    .split(";")
-    .map((statement) => statement.trim())
-    .filter(Boolean);
+  // 0011 の CREATE TRIGGER を内部の ";" で割らないよう、トリガー対応の分割を使う
+  // （テスト基盤の修理。G1 の検証内容・期待値は変更していない）
+  const statements = splitSqlStatements(sql);
 
   if (statements.length > 0) {
     await db.batch(statements.map((statement) => db.prepare(statement)));

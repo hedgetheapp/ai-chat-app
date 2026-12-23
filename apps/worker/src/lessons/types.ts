@@ -37,6 +37,8 @@ export type LessonUsageStatus = (typeof LESSON_USAGE_STATUSES)[number];
 export const LESSON_OUTCOMES = ["success", "failed", "corrected"] as const;
 export type LessonOutcome = (typeof LESSON_OUTCOMES)[number];
 
+export type LessonProposerType = "ai_member" | "user" | "system";
+
 export type LessonRow = {
   id: string;
   scope_type: LessonScopeType;
@@ -51,6 +53,8 @@ export type LessonRow = {
   approved_at: string | null;
   approval_ref: string | null;
   proposed_by_member_id: string | null;
+  proposed_by_type: LessonProposerType | null;
+  proposed_by_id: string | null;
   source_type: LessonSourceType | null;
   apply_target: string | null;
   apply_stage: string | null;
@@ -186,6 +190,8 @@ export type CreateLessonDraftInput = {
   content_md: string;
   source_type: LessonSourceType;
   proposed_by_member_id?: string | null;
+  proposed_by_type?: LessonProposerType | null;
+  proposed_by_id?: string | null;
   apply_target?: string | null;
   apply_stage?: string | null;
   auto_include?: boolean | LessonFlag;
@@ -200,6 +206,8 @@ export type ReviseLessonInput = {
   category?: LessonCategory;
   source_type?: LessonSourceType;
   proposed_by_member_id?: string | null;
+  proposed_by_type?: LessonProposerType | null;
+  proposed_by_id?: string | null;
   apply_target?: string | null;
   apply_stage?: string | null;
   auto_include?: boolean | LessonFlag;
