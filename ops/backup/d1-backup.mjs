@@ -625,7 +625,7 @@ function counter(data) {
 async function migrations(ctx, env) {
   const rows = await ctx.query(env, 'SELECT "name" FROM "d1_migrations" ORDER BY "id";');
   const names = rows.map((r) => r.name);
-  requireThat(same(names, MIGRATIONS), "マイグレーションは固定 app 0001〜0007 と一致しません");
+  requireThat(same(names, MIGRATIONS), "マイグレーションは固定 app 0001〜0008 と一致しません");
   return names;
 }
 

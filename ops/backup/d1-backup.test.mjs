@@ -36,6 +36,7 @@ const expectedMigrationShas = Object.freeze([
   "23f9dc96093ef3872c1a37b47b54d025efc0ae2cdedff35563262237ee99f5cc",
   "0c7690fda7c672544e85580a9053910bbc9dcee30ae47517c426eec92b1dc275",
   "6748a5627a4314b9182e30197ade6ff5f867c96aaf2b1febae0cb8e7cccff8e5",
+  "f87312f27572968d375c07b7c20f9acacd4399bae5342a3ed5ff94d927ac79b8",
 ]);
 function database() {
   assert.deepEqual(APP_MIGRATION_SQL.map(checksum), expectedMigrationShas);
@@ -294,7 +295,7 @@ test("database enum rejects AUTH / arbitrary names / prototype names", () => {
     "prod;DELETE",
   ])
     assert.throws(() => resolveDatabase(s));
-  assert.equal(TABLE_NAMES.length, 25);
+  assert.equal(TABLE_NAMES.length, 27);
 });
 test("SQL: explicit columns and NULL projection; no extra columns, no arbitrary table or offsets", () => {
   const sql = selectPage("ai_jobs", 500);
@@ -314,7 +315,7 @@ test("extract and verify: bona fide round trip, private files, two nullification
   const x = await extract(r);
   const v = await verifyBackup(x.backup);
   assert.equal(v.manifest.env, "staging");
-  assert.equal(v.manifest.tables.length, 25);
+  assert.equal(v.manifest.tables.length, 27);
   assert.equal(v.rows.ai_jobs[0][TABLES.ai_jobs.columns.indexOf("lease_token")], null);
   assert.equal(
     v.rows.ai_execution_sessions[0][
@@ -811,7 +812,7 @@ test("remote audited but local terminal directory sync fails: guard kept, no bli
   assert.equal(pending.must_keep_stopped, true);
   assert.match(r.err.at(-1), /ローカル終端保存未確認/);
   assert.doesNotMatch(r.err.at(-1), /反映範囲不明/);
-  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 25);
+  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 27);
   const hold = JSON.parse(await readFile(holdPath(r), "utf8"));
   const visible = path.join(r.dir, r.env, ".restore-terminal-" + hold.attempt + ".json");
   assert.ok(await lstat(visible));
@@ -998,7 +999,7 @@ test("durable in-window restore uses the signed account and real-ID binding for 
   assert.equal(result.local_terminal_saved, true);
   assert.equal(result.resume_authorized, false);
   const writes = mutations(r);
-  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 25);
+  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 27);
   assert.ok(writes.some(({ sql }) => sql.startsWith("INSERT")));
   assert.ok(writes.some(({ sql }) => sql.startsWith("UPDATE")));
   assert.equal(result.submitted, writes.length);
@@ -1257,8 +1258,8 @@ test("upload: modified incomplete generation fails local verification before any
   assert.ok((await lstat(path.join(gen, ".incomplete"))).isFile());
 });
 
-test("scope: canon is app 0001–0007 with the six lesson tables appended", () => {
-  assert.equal(ALLOWLIST_VERSION, "app-0001-0007.t29.v2");
+test("scope: canon is app 0001–0008 with the eight appended tables", () => {
+  assert.equal(ALLOWLIST_VERSION, "app-0001-0008.t29.v3");
   assert.deepEqual(MIGRATIONS, [
     "0001_phase1_initial.sql",
     "0002_task_organization.sql",
@@ -1267,6 +1268,7 @@ test("scope: canon is app 0001–0007 with the six lesson tables appended", () =
     "0005_member_icon_preset.sql",
     "0006_sync_read_indexes.sql",
     "0007_loop_lessons.sql",
+    "0008_mcp_connections.sql",
   ]);
   assert.deepEqual(TABLE_NAMES.slice(19), [
     "memories_and_rules",
@@ -1275,9 +1277,15 @@ test("scope: canon is app 0001–0007 with the six lesson tables appended", () =
     "lesson_references",
     "lesson_outcomes",
     "lesson_check_pending",
+    "mcp_connections",
+    "mcp_connection_project_grants",
   ]);
-  // The 0007 tables carry no nullified identifier columns.
+  // The 0007 and 0008 tables carry no nullified identifier columns.
   for (const t of TABLE_NAMES.slice(19)) assert.deepEqual(TABLES[t].redact, []);
+  assert.deepEqual(TABLES.mcp_connections.redact, []);
+  assert.deepEqual(TABLES.mcp_connections.partialUnique, []);
+  assert.deepEqual(TABLES.mcp_connection_project_grants.partialUnique, []);
+  assert.deepEqual(TABLES.mcp_connection_project_grants.unique, [["connection_id", "project_id"]]);
   assert.deepEqual(TABLES.lesson_references.partialUnique, [
     [
       "idx_lesson_references_job_unique",
@@ -1342,11 +1350,61 @@ test("extract and verify: 0007 lesson rows round trip without nullification", as
   });
   const x = await extract(r);
   const v = await verifyBackup(x.backup);
-  for (const name of TABLE_NAMES.slice(19)) assert.equal(v.rows[name].length, 1, name);
+  // This 0007 fixture seeds only the six lesson tables; the 0008 tables are
+  // covered by their own round-trip test below.
+  const lessonTables = [
+    "memories_and_rules",
+    "lesson_sources",
+    "lesson_claim_selections",
+    "lesson_references",
+    "lesson_outcomes",
+    "lesson_check_pending",
+  ];
+  for (const name of lessonTables) assert.equal(v.rows[name].length, 1, name);
   const titleAt = TABLES.memories_and_rules.columns.indexOf("title");
   assert.equal(v.rows.memories_and_rules[0][titleAt], "fixture-lesson");
   const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
-  for (const name of TABLE_NAMES.slice(19)) assert.equal(counts[name], 1, name);
+  for (const name of lessonTables) assert.equal(counts[name], 1, name);
+});
+
+test("extract and verify: 0008 mcp rows round trip with secret hashes intact", async (t) => {
+  const r = await rig(t);
+  const current = "a".repeat(64);
+  const next = "b".repeat(64);
+  const at = "2026-12-23T00:00:00.000Z";
+  put(r.db, "mcp_connections", {
+    id: "mc1",
+    display_name: "fixture-viewer",
+    member_id: "m",
+    qualification: "viewer",
+    status: "active",
+    include_main: 0,
+    secret_hash_current: current,
+    secret_hash_next: next,
+    created_at: at,
+    updated_at: at,
+  });
+  put(r.db, "mcp_connection_project_grants", {
+    id: "mg1",
+    connection_id: "mc1",
+    project_id: "proj",
+    is_active: 1,
+    created_at: at,
+    updated_at: at,
+  });
+  const x = await extract(r);
+  const v = await verifyBackup(x.backup);
+  const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
+  for (const name of ["mcp_connections", "mcp_connection_project_grants"]) {
+    assert.equal(v.rows[name].length, 1, name);
+    assert.equal(counts[name], 1, name);
+  }
+  const columns = TABLES.mcp_connections.columns;
+  assert.equal(v.rows.mcp_connections[0][columns.indexOf("secret_hash_current")], current);
+  assert.equal(v.rows.mcp_connections[0][columns.indexOf("secret_hash_next")], next);
+  const grant = TABLES.mcp_connection_project_grants.columns;
+  assert.equal(v.rows.mcp_connection_project_grants[0][grant.indexOf("connection_id")], "mc1");
+  assert.equal(v.rows.mcp_connection_project_grants[0][grant.indexOf("project_id")], "proj");
 });
 
 // Independent statement contract for the fixture; not proof of real D1 compatibility.
