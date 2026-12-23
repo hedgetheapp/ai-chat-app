@@ -69,6 +69,7 @@
 }
 .cv-tools {
   display: flex;
+  margin-left: auto;
   align-items: center;
   gap: 2px;
 }

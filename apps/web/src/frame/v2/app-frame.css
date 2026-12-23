@@ -101,6 +101,11 @@
   background: var(--color-chrome);
   border-top: 1px solid var(--color-border);
 }
+@media (max-width: 959px) {
+  .v2-center:has([data-testid^="composer-input-"]:focus) .v2-bottom {
+    display: none;
+  }
+}
 .v2-bottom .v2-item {
   flex-direction: column;
   justify-content: center;

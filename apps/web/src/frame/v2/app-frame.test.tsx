@@ -1,4 +1,6 @@
 import "fake-indexeddb/auto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +12,21 @@ import {
 } from "../../lib/outbox";
 import { createAppRouter } from "../../router";
 import { loadPanes, PANE_KEY } from "./panes";
+
+it("モバイルではキーボードに合わせて表示領域を縮め、会話入力中は下部ナビを隠す", () => {
+  const html = readFileSync(resolve(import.meta.dirname, "../../../index.html"), "utf-8");
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const viewport = doc.querySelector<HTMLMetaElement>('meta[name="viewport"]');
+  expect(viewport?.content.split(",").map((part) => part.trim())).toContain(
+    "interactive-widget=resizes-content",
+  );
+
+  const css = readFileSync(resolve(import.meta.dirname, "app-frame.css"), "utf-8");
+  const mobile = css.match(/@media\s*\(max-width:\s*959px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/)?.[1];
+  expect(mobile).toMatch(
+    /:has\([^(){}]*composer-input-[^(){}]*:focus\)\s+\.v2-bottom\s*\{[^{}]*\bdisplay:\s*none;/,
+  );
+});
 
 describe("通常ルートのフレーム", () => {
   let engine: OutboxEngine;
