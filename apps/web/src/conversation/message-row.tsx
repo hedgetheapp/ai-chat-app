@@ -171,9 +171,9 @@ export function MessageRow({
             </span>
             <div className="cv-msg-main">
               <header className="cv-speaker">
+                <StageTime value={row.entry.enqueued_at} testId={`stage-time-${row.message_id}`} />
                 <strong className="cv-name">清志</strong>
                 {recipientMember ? <small>→ {recipientMember.name}</small> : null}
-                <StageTime value={row.entry.enqueued_at} testId={`stage-time-${row.message_id}`} />
                 <StateBadge state={status.tone} label={status.label} />
                 {row.is_conflict_separate ? (
                   <small className="text-state-failed-foreground">重複競合（別枠保持）</small>
@@ -433,9 +433,9 @@ export function MessageRow({
             </span>
             <div className="cv-msg-main">
               <header className="cv-speaker">
+                <StageTime value={row.message.created_at} testId={`stage-time-${row.message_id}`} />
                 <strong className="cv-name">{senderName}</strong>
                 {senderMember?.role_title && <small>{senderMember.role_title}</small>}
-                <StageTime value={row.message.created_at} testId={`stage-time-${row.message_id}`} />
                 {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
                 {isMainConversation && (
                   <small className="cv-destination">{destination(row.message.project_id)}</small>
