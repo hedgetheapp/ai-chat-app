@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useOpenJobDetail } from "../board";
 import { bindRow } from "../board/pane";
 import { Markdown } from "../components/markdown";
@@ -28,6 +28,19 @@ import {
   usePreview,
 } from "./stage-one";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
+
+/** 行タップでのメニュー開閉から除外する操作要素（クリックは各要素自身が扱う）。 */
+const ROW_MENU_IGNORE_SELECTOR =
+  'a, button, summary, label, select, input, textarea, [role="button"], [contenteditable="true"], .cv-actions';
+
+/**
+ * インライン展開スレッド（`[data-cv-thread]`）の内側か。
+ * スレッドは親と同じ `<article>` の中に描画されるため、この判定をしないと
+ * スレッド内のタップ・長押しが親行のメニュー開閉へ吸われてしまう。
+ */
+function insideInlineThread(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest("[data-cv-thread]") !== null;
+}
 
 function MessageTimestamp({ value }: { readonly value: string | number }) {
   const [showFull, setShowFull] = useState(false);
@@ -115,6 +128,39 @@ export function MessageRow({
     threadInfo?.reply_count ?? 0,
     membersById,
   );
+  // 分岐フッタの可否は行種別に依存しない純粋な判定なので、早期 return より前に確定する
+  // （行タップでメニューを開閉するハンドラの登録条件にも使う）。
+  const branchable = !isThread && isMessageBranchable(row);
+  const hasExistingThread = threadInfo !== null;
+  // ⋯ トリガを常設しない代わりに、スレッド未作成（返信 0 件）の分岐可能行だけ
+  // 行タップ／長押しでスレッド操作を開く。返信がある行の操作は ThreadEntrance が持つ。
+  const rowMenuEnabled =
+    stageOne &&
+    branchable &&
+    Boolean(onToggleThread) &&
+    (hasExistingThread || !isArchived) &&
+    !(threadInfo && threadInfo.reply_count > 0);
+  const rowRef = useRef<HTMLElement | null>(null);
+
+  // メニューを開いている間だけ、Escape と行外のポインタ押下で閉じる。
+  useEffect(() => {
+    if (!rowMenuEnabled || !menu) return;
+    const closeOnKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenu(false);
+    };
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      const node = rowRef.current;
+      if (node && event.target instanceof Node && node.contains(event.target)) return;
+      setMenu(false);
+    };
+    document.addEventListener("keydown", closeOnKey);
+    document.addEventListener("pointerdown", closeOnOutsidePointer);
+    return () => {
+      document.removeEventListener("keydown", closeOnKey);
+      document.removeEventListener("pointerdown", closeOnOutsidePointer);
+    };
+  }, [menu, rowMenuEnabled]);
+
   const destination = (id: string | null) =>
     id ? (projects.find((p) => p.id === id)?.name ?? id) : "メイン会話";
 
@@ -281,9 +327,6 @@ export function MessageRow({
     : "清志";
   const isPartialCancelled = row.display_category === "partial_cancelled";
   const proposal = isPartialCancelled ? null : proposalFromResponse(row.message);
-  const branchable = !isThread && isMessageBranchable(row);
-  const hasExistingThread = threadInfo !== null;
-
   const body = completion ? (
     <CompletedCard
       origin={completion}
@@ -349,26 +392,18 @@ export function MessageRow({
         ) : (
           <div className="cv-actions">
             <button
-              className="cv-trigger"
-              aria-label="発言の操作"
-              aria-expanded={menu}
-              type="button"
-              onClick={() => setMenu((v) => !v)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setMenu(true);
-              }}
-            >
-              ⋯
-            </button>
-            <button
               className="cv-branch"
               type="button"
               aria-label={hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
               data-testid={`thread-toggle-${row.message_id}`}
-              onClick={() => {
+              onClick={(event) => {
                 setMenu(false);
                 onToggleThread(row.message_id);
+                // ポインタ操作（detail >= 1）ではボタンに DOM フォーカスが残り、
+                // `.cv-actions:focus-within .cv-branch` の開示ルールがメニューを閉じた後も
+                // ボタンを見せ続ける。ポインタ起点のときだけフォーカスを解放する。
+                // キーボード起動（Enter／Space、detail === 0）はフォーカスを保つ（C6）。
+                if (event.detail !== 0) event.currentTarget.blur();
               }}
             >
               {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
@@ -392,12 +427,39 @@ export function MessageRow({
     </>
   );
 
+  // ⋯ トリガを常設しない代わりに、スレッド操作メニューは行の長押し（contextmenu）と
+  // 行タップで開閉する。操作要素のクリック・文字選択中・行内スレッドの内側では開閉しない。
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: 行は静的なコンテナでキーボード操作の対象にしない（キーボード利用者は常時フォーカス可能なスレッド操作ボタンから同じ操作に到達する）
     <article
       {...proof}
+      ref={(node) => {
+        rowRef.current = node;
+        proof.ref(node);
+      }}
       data-cv-row={stageOne ? (isAi ? "ai" : "self") : undefined}
       data-menu={(stageOne && menu) || undefined}
       data-board-kind={isAi ? "result" : "message"}
+      onContextMenu={
+        rowMenuEnabled
+          ? (e) => {
+              if (insideInlineThread(e.target)) return;
+              e.preventDefault();
+              setMenu(true);
+            }
+          : undefined
+      }
+      onClick={
+        rowMenuEnabled
+          ? (e) => {
+              const target = e.target;
+              if (insideInlineThread(target)) return;
+              if (target instanceof Element && target.closest(ROW_MENU_IGNORE_SELECTOR)) return;
+              if ((window.getSelection()?.toString() ?? "") !== "") return;
+              setMenu((v) => !v);
+            }
+          : undefined
+      }
       onFocus={
         proposal
           ? (e) => {

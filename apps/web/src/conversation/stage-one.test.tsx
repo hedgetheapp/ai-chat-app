@@ -3,6 +3,7 @@ import "fake-indexeddb/auto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { OutboxProvider, type ProjectSummary, UnsavedChangesProvider } from "../frame";
 import {
@@ -177,6 +178,7 @@ interface RowExtra {
   readonly onToggleThread?: (rootMessageId: string) => void;
   readonly viewProjectId?: string | null;
   readonly projects?: readonly ProjectSummary[];
+  readonly threadSlot?: ReactNode;
 }
 
 function rowElement(row: ConversationDisplayRow, extra: RowExtra = {}) {
@@ -200,6 +202,7 @@ function rowElement(row: ConversationDisplayRow, extra: RowExtra = {}) {
           frozenNowMs={null}
           threadInfo={extra.threadInfo ?? null}
           onToggleThread={extra.onToggleThread}
+          threadSlot={extra.threadSlot}
           onSyncNow={async () => true}
         />
       </WindowsProvider>
@@ -734,6 +737,200 @@ it.each([
     }
   },
 );
+
+// §1.2：スレッド作成の常設行を置かない。返信の無い分岐可能行は ⋯ トリガを出さず、
+// スレッド操作ボタンだけを DOM に残す（開閉は行タップ／長押しが担う）。
+it("stage-1 branchable row without replies renders no permanent trigger, only the thread action", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-actions" })), { onToggleThread: () => {} });
+  expect(screen.queryByRole("button", { name: "発言の操作" })).toBeNull();
+  expect(document.querySelector(".cv-trigger")).toBeNull();
+  const action = screen.getByTestId("thread-toggle-msg-actions");
+  expect(action.getAttribute("aria-label")).toBe("スレッドを作成");
+  expect(action.textContent).toBe("スレッドを作成");
+});
+
+// §1.2：既存スレッドがある行は、返信が 0 件でも従来どおり「スレッドを開く」を出す。
+it("stage-1 row with an existing empty thread keeps the open-thread label and no trigger", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-open" })), {
+    threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-open", reply_count: 0 },
+    onToggleThread: () => {},
+  });
+  expect(screen.queryByRole("button", { name: "発言の操作" })).toBeNull();
+  const action = screen.getByTestId("thread-toggle-msg-open");
+  expect(action.getAttribute("aria-label")).toBe("スレッドを開く");
+  expect(action.textContent).toBe("スレッドを開く");
+});
+
+// §1.2：長押し（contextmenu）で行の操作メニューを開く。既定動作（ネイティブの
+// コンテキストメニュー）は抑止する（fireEvent は preventDefault されると false を返す）。
+it("stage-1 row context menu opens the thread action menu", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-ctx" })), { onToggleThread: () => {} });
+  const article = screen.getByTestId("message-row-msg-ctx");
+  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(fireEvent.contextMenu(article)).toBe(false);
+  expect(article.getAttribute("data-menu")).toBe("true");
+});
+
+// §1.2：行タップで開閉するが、操作要素のクリックでは開閉しない。
+it("stage-1 row tap toggles the thread action menu except on interactive children", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-tap" })), { onToggleThread: () => {} });
+  const article = screen.getByTestId("message-row-msg-tap");
+  const body = article.querySelector(".cv-body");
+  expect(body).toBeTruthy();
+  fireEvent.click(body as Element);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  fireEvent.click(body as Element);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  // 時刻トグル（button）は自身の操作だけを行い、メニューは開閉しない。
+  fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
+  expect(article.getAttribute("data-menu")).toBeNull();
+});
+
+// §1.2：スレッド操作ボタンは従来どおりハンドラを呼び、メニューを閉じる。
+it("stage-1 thread action button calls the toggle handler and closes the menu", () => {
+  const toggle = vi.fn();
+  renderRow(confirmedRow(makeMessage({ id: "msg-act" })), { onToggleThread: toggle });
+  const article = screen.getByTestId("message-row-msg-act");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  fireEvent.click(screen.getByTestId("thread-toggle-msg-act"));
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledWith("msg-act");
+  expect(article.getAttribute("data-menu")).toBeNull();
+});
+
+// §1.2／C2・C3：ポインタ起点のクリック（detail >= 1）では、メニューを閉じた後に
+// ボタンへ残る DOM フォーカスを解放する。残ったままだと :focus-within の開示ルールが
+// 効き続け、メニューが閉じても操作ボタンが見えたままになる。
+it("stage-1 thread action button releases focus after a pointer click", () => {
+  const toggle = vi.fn();
+  renderRow(confirmedRow(makeMessage({ id: "msg-pointer" })), { onToggleThread: toggle });
+  const article = screen.getByTestId("message-row-msg-pointer");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  const action = screen.getByTestId("thread-toggle-msg-pointer");
+  action.focus();
+  expect(document.activeElement).toBe(action);
+  fireEvent.click(action, { detail: 1 });
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledWith("msg-pointer");
+  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(document.activeElement).not.toBe(action);
+});
+
+// §1.2／C6：キーボード起動（Enter／Space は detail === 0 の click になる）では
+// フォーカスを保持し、focus-within による可視化＝到達性を損なわない。
+it("stage-1 thread action button keeps focus on keyboard activation", () => {
+  const toggle = vi.fn();
+  renderRow(confirmedRow(makeMessage({ id: "msg-key" })), { onToggleThread: toggle });
+  const article = screen.getByTestId("message-row-msg-key");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  const action = screen.getByTestId("thread-toggle-msg-key");
+  action.focus();
+  expect(document.activeElement).toBe(action);
+  fireEvent.click(action, { detail: 0 });
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledWith("msg-key");
+  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(document.activeElement).toBe(action);
+});
+
+// §1.2：開いたメニューは Escape と行外のポインタ押下でも閉じる。
+it("stage-1 row menu closes on Escape and on pointer-down outside the row", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-close" })), { onToggleThread: () => {} });
+  const article = screen.getByTestId("message-row-msg-close");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(article.getAttribute("data-menu")).toBeNull();
+
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  fireEvent.pointerDown(document.body);
+  expect(article.getAttribute("data-menu")).toBeNull();
+});
+
+// §1.2：返信がある行（ThreadEntrance）と、ゲート外の行には行タップの開閉を付けない。
+it("stage-1 rows without the thread action gate get no row tap menu", () => {
+  mockThreadFetch(false);
+  renderRow(confirmedRow(makeMessage({ id: "msg-replies" })), {
+    threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-replies", reply_count: 3 },
+    onToggleThread: () => {},
+  });
+  const withReplies = screen.getByTestId("message-row-msg-replies");
+  fireEvent.click(withReplies.querySelector(".cv-body") as Element);
+  expect(withReplies.getAttribute("data-menu")).toBeNull();
+  cleanup();
+
+  // onToggleThread が無い行（ゲート外）は操作もタップ開閉も持たない。
+  renderRow(confirmedRow(makeMessage({ id: "msg-gated" })));
+  const gated = screen.getByTestId("message-row-msg-gated");
+  expect(screen.queryByTestId("thread-toggle-msg-gated")).toBeNull();
+  fireEvent.click(gated.querySelector(".cv-body") as Element);
+  expect(gated.getAttribute("data-menu")).toBeNull();
+});
+
+// §1.2：ProposalCard の <label> と <details><summary> は操作要素なので、そのクリックで
+// 行のメニューを開閉しない（label の文字を押すと target は label、開閉は summary が受ける）。
+it("stage-1 row tap ignores label and summary inside a proposal card", () => {
+  const proposal = JSON.stringify({
+    target_date: "2026-12-16",
+    base_list_version: 1,
+    add_user_tasks: [{ item_key: "item-1", title: "原稿の推敲" }],
+    reorder_user_tasks: [{ item_key: "order-1", ordered_tasks: [{ item_key: "item-1" }] }],
+    delegate_ai_tasks: [],
+    link_documents: [],
+  });
+  renderRow(
+    confirmedRow(
+      makeMessage({
+        id: "msg-proposal",
+        sender_type: "ai_member",
+        sender_member_id: "mem-ai-1",
+        delivery_status: "completed",
+        content_md: "整理案を提案します",
+        structured_actions_json: proposal,
+      }),
+    ),
+    { onToggleThread: () => {} },
+  );
+  const article = screen.getByTestId("message-row-msg-proposal");
+  const label = article.querySelector("label");
+  expect(label).toBeTruthy();
+  fireEvent.click(label as Element);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  const summary = article.querySelector("summary");
+  expect(summary).toBeTruthy();
+  fireEvent.click(summary as Element);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  // 非インタラクティブ領域（本文）のタップでは従来どおり開閉する。
+  fireEvent.click(article.querySelector(".cv-body") as Element);
+  expect(article.getAttribute("data-menu")).toBe("true");
+});
+
+// §1.2：インライン展開スレッドは親と同じ <article> の中に描画されるため、スレッド内の
+// タップ・右クリックを親行のメニュー開閉へ継承させない（スレッド自身の行が扱う）。
+it("stage-1 row tap and context menu ignore the inside of an inline thread", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-inline" })), {
+    onToggleThread: () => {},
+    threadSlot: (
+      <div data-cv-thread="">
+        <p data-testid="inline-thread-body">スレッドの返信</p>
+      </div>
+    ),
+  });
+  const article = screen.getByTestId("message-row-msg-inline");
+  const inside = screen.getByTestId("inline-thread-body");
+  fireEvent.click(inside);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  // スレッド内ではネイティブのコンテキストメニューを抑止しない。
+  expect(fireEvent.contextMenu(inside)).toBe(true);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  // 親行の本文タップは従来どおり開閉する。
+  fireEvent.click(article.querySelector(".cv-body") as Element);
+  expect(article.getAttribute("data-menu")).toBe("true");
+});
 
 /** 指定セレクタの最初の宣言ブロックを取り出す（整形の改行・字下げに依存しない）。 */
 function ruleBody(css: string, selector: string): string {
