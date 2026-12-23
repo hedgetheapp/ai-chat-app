@@ -9,7 +9,6 @@ import {
   isFlag,
   mergeOverrides,
   newId,
-  nextTimestamp,
   optionalString,
   prepareMember,
   readConnection,
@@ -25,6 +24,7 @@ import type { ProjectRow } from "./projects";
 import { getProject } from "./projects";
 import type { EffectiveSettings, MemberDefaults, ProjectOverrides } from "./resolve";
 import { resolveEffectiveSettings } from "./resolve";
+import { nextTimestamp } from "./timestamps";
 
 const path = "/api/v1/projects/:projectId/members";
 
