@@ -192,9 +192,10 @@ async function installFrameApiMocks(
 // PresenceDot receives a label; unlike the legacy runner trigger it is not a button.
 // Accept the component's visible/assistive text or its explicit label, scoped to one header.
 function presenceLabel(header: Locator, label: string): Locator {
-  return header.getByText(label, { exact: true }).or(
-    header.locator('[aria-label=' + JSON.stringify(label) + '], [title=' + JSON.stringify(label) + ']'),
-  ).first();
+  return header
+    .getByText(label, { exact: true })
+    .or(header.locator(`[aria-label=${JSON.stringify(label)}], [title=${JSON.stringify(label)}]`))
+    .first();
 }
 
 function statePane(page: Page): Locator {
@@ -202,7 +203,9 @@ function statePane(page: Page): Locator {
 }
 
 function detailOf(scope: Locator): Locator {
-  return scope.locator("details").filter({ has: scope.page().locator("summary", { hasText: "稼働情報の詳細" }) });
+  return scope
+    .locator("details")
+    .filter({ has: scope.page().locator("summary", { hasText: "稼働情報の詳細" }) });
 }
 
 async function verifyAndroidRunnerDetail(
@@ -216,8 +219,12 @@ async function verifyAndroidRunnerDetail(
   const topbar = page.getByTestId("c1-topbar");
   await expect(presenceLabel(topbar, label)).toBeVisible();
   if (initialMode === "fail") {
-    await expect(page.getByTestId("c1-banners").getByRole("status")
-      .filter({ hasText: "稼働状態の初回取得に失敗しました" })).toBeVisible();
+    await expect(
+      page
+        .getByTestId("c1-banners")
+        .getByRole("status")
+        .filter({ hasText: "稼働状態の初回取得に失敗しました" }),
+    ).toBeVisible();
   }
   await topbar.getByRole("button", { name: "メニューを開く" }).click();
   const menu = page.getByRole("dialog", { name: "メニュー", exact: true });
@@ -240,7 +247,9 @@ async function verifyAndroidRunnerDetail(
   await expect(lastHeartbeat).toHaveCount(0);
   if (initialMode === "empty") {
     await expect(lastFetched.locator("time")).toHaveCount(1);
-    await expect(lastFetched.locator("time")).toHaveText(/^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}:\d{2}$/);
+    await expect(lastFetched.locator("time")).toHaveText(
+      /^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}:\d{2}$/,
+    );
   } else {
     await expect(lastFetched).toHaveCount(0);
   }
@@ -364,7 +373,10 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     const pcTopbar = page.getByTestId("c1-topbar");
     // v2: 件数の取得完了を常設の詳細リンクで確認してから、一時バッジの不在を検証。
     const state = statePane(page);
-    await expect(state.getByRole("link", { name: /(?:^|\D)0\s*件/ })).toHaveAttribute("href", "/outbox");
+    await expect(state.getByRole("link", { name: /(?:^|\D)0\s*件/ })).toHaveAttribute(
+      "href",
+      "/outbox",
+    );
     await expect(pcTopbar.getByTestId("outbox-status-link")).toHaveCount(0);
     const outboxLink = mainNav.getByRole("link", { name: "送信箱", exact: true });
     await expect(outboxLink).toHaveAttribute("href", "/outbox");
@@ -402,7 +414,9 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     await page.clock.install({ time: new Date(t0.getTime() - 10_000) });
     await page.clock.pauseAt(t0);
     const mocks = await installFrameApiMocks(page, {
-      runnerJudgedAtMs: t0.getTime(), runnerHeartbeatOffsetSec: 148, onlineWindowSec: 150,
+      runnerJudgedAtMs: t0.getTime(),
+      runnerHeartbeatOffsetSec: 148,
+      onlineWindowSec: 150,
     });
     await page.goto("/");
     const pane = statePane(page);
@@ -413,7 +427,12 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     const detail = detailOf(pane);
     await detail.locator("summary").click();
     await expect(pane.getByText(/実行側 VM.*vm-e2e-01/)).toBeVisible();
-    await expect(detail.locator("p").filter({ hasText: /^最終応答/ }).locator("time")).toBeVisible();
+    await expect(
+      detail
+        .locator("p")
+        .filter({ hasText: /^最終応答/ })
+        .locator("time"),
+    ).toBeVisible();
     await detail.locator("summary").click();
     await expect(detail).toHaveJSProperty("open", false);
     await page.clock.runFor(1_900); // まだ149.9秒
@@ -439,7 +458,9 @@ test.describe("T-20 Common Frame (PC viewport)", () => {
     await seedAuthPausedState(page, 0);
     await page.reload();
     await expect(banner).toBeVisible();
-    await expect(banner).toContainText("セッションの有効期限が切れました。再ログインすると最新の状態へ復帰します");
+    await expect(banner).toContainText(
+      "セッションの有効期限が切れました。再ログインすると最新の状態へ復帰します",
+    );
     await expect(banner.getByRole("link", { name: "送信箱を開く" })).toHaveCount(0);
     await expect(badge).toHaveText("0");
     await expect(badge).toHaveAttribute("href", "/outbox");
@@ -482,7 +503,10 @@ test.describe("T-20 Common Frame (Android viewport)", () => {
     await expect(bottomNav.getByRole("link", { name: "送信箱" })).toHaveCount(0);
     await topbar.getByRole("button", { name: "メニューを開く" }).click();
     const menu = page.getByRole("dialog", { name: "メニュー", exact: true });
-    await expect(menu.getByRole("link", { name: /(?:^|\D)0\s*件/ })).toHaveAttribute("href", "/outbox");
+    await expect(menu.getByRole("link", { name: /(?:^|\D)0\s*件/ })).toHaveAttribute(
+      "href",
+      "/outbox",
+    );
     await menu.getByRole("button", { name: "メニューを閉じる" }).click();
     await expect(menu).toHaveCount(0);
     await expect(topbar.getByTestId("outbox-status-link")).toHaveCount(0);
