@@ -1000,7 +1000,7 @@ export function ConversationView({
         onScroll={handleScroll}
         data-testid={`message-list-${conversationId}`}
         className={cn(
-          "flex-1 overflow-y-auto px-4 py-4 [overflow-anchor:none]",
+          "flex-1 overflow-y-auto px-4 py-4 [overflow-anchor:none] [overflow-x:clip]",
           isInWindow ? "min-h-16" : "min-h-0",
         )}
       >

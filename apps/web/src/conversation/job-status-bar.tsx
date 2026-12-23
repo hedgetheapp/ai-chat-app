@@ -512,7 +512,9 @@ export function JobStatusBar({
 
               {/* 段階情報（L/S/I）は現行契約から取得できない。取得できた値だけを渡す。 */}
               {stageOne && job.status === "running" && <StageFields {...stageFieldsOf(job)} />}
-              {jobReason ? <p className="text-foreground">理由：{jobReason}</p> : null}
+              {jobReason ? (
+                <p className="text-foreground [overflow-wrap:anywhere]">理由：{jobReason}</p>
+              ) : null}
 
               {canApproveReject ? (
                 // 横断参照先や自由文から、書込の対象・理由を推定しない。
@@ -521,7 +523,11 @@ export function JobStatusBar({
                 </p>
               ) : null}
 
-              {refusal ? <p role="status">操作は拒否されました：{refusal}</p> : null}
+              {refusal ? (
+                <p role="status" className="[overflow-wrap:anywhere]">
+                  操作は拒否されました：{refusal}
+                </p>
+              ) : null}
               {jobFeedback ? (
                 <div className="space-y-1">
                   {!outcome ? (
@@ -615,12 +621,18 @@ export function JobStatusBar({
                     </div>
                   ) : null}
                   {rerunFeedback ? (
-                    <p role="alert" className="font-medium text-state-failed-foreground">
+                    <p
+                      role="alert"
+                      className="font-medium text-state-failed-foreground [overflow-wrap:anywhere]"
+                    >
                       {rerunFeedback}
                     </p>
                   ) : null}
                   {threadFeedback ? (
-                    <p role="alert" className="font-medium text-state-failed-foreground">
+                    <p
+                      role="alert"
+                      className="font-medium text-state-failed-foreground [overflow-wrap:anywhere]"
+                    >
                       {threadFeedback}
                     </p>
                   ) : null}
