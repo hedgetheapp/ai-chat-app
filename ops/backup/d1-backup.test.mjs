@@ -1349,6 +1349,85 @@ test("extract and verify: 0007 lesson rows round trip without nullification", as
   for (const name of TABLE_NAMES.slice(19)) assert.equal(counts[name], 1, name);
 });
 
+// Independent statement contract for the fixture; not proof of real D1 compatibility.
+const historyRead = 'SELECT "name" FROM "d1_migrations" ORDER BY "id";';
+const ddlRead =
+  "SELECT name, type, tbl_name, sql FROM sqlite_schema WHERE type IN ('table', 'index', 'trigger', 'view');";
+const probeSql =
+  /^PRAGMA (table_xinfo|index_list|index_info|foreign_key_list)\("[A-Za-z_][A-Za-z_0-9]*"\);$/;
+
+function inspectKind(sql) {
+  if (sql === historyRead) return "history";
+  if (sql === ddlRead) return "ddl";
+  const match = probeSql.exec(sql);
+  return match && match[0] === sql ? match[1] : null;
+}
+
+test("schema: only pinned read shapes precede the first table scan", async (t) => {
+  const r = await rig(t, false);
+  assert.equal((await extract(r)).storage_status, "保存完了");
+  const sql = r.log.map((entry) => entry.sql);
+  const scan = sql.indexOf('SELECT COUNT(*) AS n FROM "' + TABLE_NAMES[0] + '";');
+  assert.ok(scan > 0, "first data read not found");
+  const prefix = sql.slice(0, scan);
+  assert.equal(prefix[0], historyRead);
+  assert.equal(prefix.at(-1), historyRead);
+  const kinds = new Set();
+  for (const statement of prefix) {
+    const kind = inspectKind(statement);
+    assert.notEqual(kind, null, statement);
+    kinds.add(kind);
+  }
+  assert.deepEqual(
+    kinds,
+    new Set(["history", "ddl", "table_xinfo", "index_list", "index_info", "foreign_key_list"]),
+  );
+  for (const rejected of [
+    "PRAGMA schema_version;",
+    "PRAGMA user_version;",
+    "SELECT * FROM pragma_table_info('x');",
+    "UPDATE fixture SET n=1;",
+    "PRAGMA foreign_keys=ON;",
+  ]) {
+    assert.equal(inspectKind(rejected), null, rejected);
+  }
+});
+
+for (const mode of ["changed", "unreadable"]) {
+  test("schema: final history " + mode + " prevents publication", async (t) => {
+    const r = await rig(t, false);
+    const previous = await extract(r, "baseline");
+    const oldManifest = await readFile(manifestPath(previous.backup));
+    const oldSql = await readFile(sqlPath(previous.backup));
+    const driveCalls = r.drive.log.length;
+    let reads = 0;
+    let lateProbe = false;
+    const lastFkProbe = "PRAGMA foreign_key_list(" + q(TABLE_NAMES.at(-1)) + ");";
+    r.hook((sql) => {
+      if (sql === lastFkProbe) {
+        lateProbe = true;
+        if (mode === "changed") {
+          r.db.prepare("INSERT INTO d1_migrations(name) VALUES (?)").run("fixture-extra");
+        }
+      }
+      if (sql === historyRead) {
+        reads++;
+        if (mode === "unreadable" && reads === 2) throw Error("fixture read failure");
+      }
+    });
+    await r.cli(["extract", "--env", r.env, "--label", mode], 1);
+    assert.equal(lateProbe, true);
+    assert.equal(reads, 2);
+    assert.match(r.err.at(-1), /extract schema 失敗/);
+    assert.match(r.err.at(-1), mode === "changed" ? /マイグレーション/ : /D1 の応答なし/);
+    assert.deepEqual(await readdir(incompleteGen(r, mode)), [".incomplete"]);
+    assert.equal(r.drive.log.length, driveCalls);
+    assert.deepEqual(await readFile(manifestPath(previous.backup)), oldManifest);
+    assert.deepEqual(await readFile(sqlPath(previous.backup)), oldSql);
+    await assert.rejects(lstat(path.join(previous.backup, ".incomplete")), { code: "ENOENT" });
+  });
+}
+
 test("schema: dropping a declared partial unique index is rejected", async (t) => {
   const r = await rig(t);
   r.db.exec("DROP INDEX idx_lesson_references_job_unique");

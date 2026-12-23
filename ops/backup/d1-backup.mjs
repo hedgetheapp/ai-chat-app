@@ -681,10 +681,9 @@ async function migrationDdl() {
   return expectedSqlSchema;
 }
 
-// Re-read the whole DDL and compare it against the canonical migrated schema.
-// D1 has no compatible version-counter pragma, so change detection re-observes
-// this full fingerprint instead: any DDL state a probe observes is re-observed
-// immediately after that probe, before it can be used or restored.
+// Compare the DDL visible at this read with the canonical migrated schema.
+// A transient change absent from a probe's output and the surrounding reads
+// is not excluded: matching observations do not prove interval stability.
 async function assertSchemaIntact(ctx, env, message) {
   const remote = projectDdl(await ctx.query(env, SCHEMA_SQL), true);
   requireThat(same(remote, await migrationDdl()), message);
@@ -757,10 +756,11 @@ export async function inspectSchema(ctx, env) {
       "対象DBの参照関係が相違: " + t,
     );
   }
-  // The PRAGMA probes above are separate queries, so the fingerprint is
-  // re-checked after every one of them and once more here: any change during
-  // inspection fails closed.
+  // Check the final DDL, then compare migration history at the two endpoints.
+  // Neither check asserts that the schema was unchanged between observations.
   await assertSchemaIntact(ctx, env, DDL_CHANGED);
+  const finalMig = await migrations(ctx, env);
+  requireThat(same(finalMig, mig), "照合中のマイグレーション履歴が不一致");
   requireThat(uniqueMismatch === null, "対象DBの一意制約が相違: " + uniqueMismatch);
   return mig;
 }
