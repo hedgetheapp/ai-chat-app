@@ -18,6 +18,7 @@ import {
 import {
   olderThan,
   planRestore,
+  queryReadBatch,
   RESTORE_SCOPE_SHA256,
   resolveDatabase,
   runCli,
@@ -899,11 +900,16 @@ function mockBoundTransport(r, trust, listRows) {
     assert.equal(calls.at(-1)?.config, file);
     const sql = args[8];
     calls.push({ kind: "sql", sql, config: file });
-    return executeSql(trust.database_name, sql, {
+    const target = {
       databaseName: config.d1_databases[0].database_name,
       databaseId: config.d1_databases[0].database_id,
       accountId: config.account_id,
-    });
+    };
+    const responses = [];
+    for (const statement of splitFixtureCommand(sql)) {
+      responses.push(...(await executeSql(trust.database_name, statement, target)));
+    }
+    return responses;
   };
   return calls;
 }
@@ -1003,7 +1009,17 @@ test("durable in-window restore uses the signed account and real-ID binding for 
   assert.ok(writes.some(({ sql }) => sql.startsWith("INSERT")));
   assert.ok(writes.some(({ sql }) => sql.startsWith("UPDATE")));
   assert.equal(result.submitted, writes.length);
-  assert.equal(calls.length, 2 * r.log.length);
+  const commands = calls.filter((entry) => entry.kind === "sql");
+  assert.equal(calls.length, 2 * commands.length);
+  assert.ok(commands.length < r.log.length);
+  assert.deepEqual(
+    commands.flatMap(({ sql }) => splitFixtureCommand(sql)),
+    r.log.map(({ sql }) => sql),
+  );
+  assert.deepEqual(
+    commands.filter(({ sql }) => /^(DELETE|UPDATE|INSERT) /u.test(sql)).map(({ sql }) => sql),
+    writes.map(({ sql }) => sql),
+  );
   assert.ok(r.log.some(({ sql }) => sql.includes("sqlite_schema")));
   const finalWrite = r.log.findLastIndex(({ sql }) => /^(DELETE|UPDATE|INSERT) /u.test(sql));
   assert.ok(r.log.slice(finalWrite + 1).some(({ sql }) => sql.includes("sqlite_schema")));
@@ -1052,14 +1068,16 @@ test("Wrangler child preserves JSON stdout and does not expose stderr", async (t
     'const args = process.argv.slice(2), idx = args.indexOf("--command");',
     'if (args[2] !== "d1" || args[3] !== "execute" || !args.includes("--json") || idx < 0) process.exit(3);',
     'if (["none", "error", "warn"].includes(process.env.WRANGLER_LOG)) process.exit(0);',
-    "const sql = args[idx + 1];",
+    'const result = args[idx + 1].split("\\n").map((sql) => {',
     "let rows;",
     "if (sql.includes('FROM \"d1_migrations\"')) rows = " +
       JSON.stringify(MIGRATIONS.map((name) => ({ name }))) +
       ";",
     'else if (sql.includes("FROM sqlite_schema")) rows = [{ unexpected: true }];',
     "else process.exit(4);",
-    "process.stdout.write(JSON.stringify([{ success: true, results: rows }]));",
+    "return { success: true, results: rows };",
+    "});",
+    "process.stdout.write(JSON.stringify(result));",
   ].join("\n");
   await writeFile(command, stub + "\n", { flag: "wx", mode: 0o700 });
   const cli = fileURLToPath(new URL("./d1-backup.mjs", import.meta.url));
@@ -1421,6 +1439,137 @@ function inspectKind(sql) {
   return match && match[0] === sql ? match[1] : null;
 }
 
+// Only the fixtures' explicitly batched read commands use this separator.
+function splitFixtureCommand(command) {
+  return /^(?:SELECT|PRAGMA) /u.test(command) ? command.split("\n") : [command];
+}
+
+function expectedInspection(db) {
+  const ordered = [historyRead, ddlRead];
+  for (const table of TABLE_NAMES) {
+    const xinfo = "PRAGMA table_xinfo(" + q(table) + ");";
+    const list = "PRAGMA index_list(" + q(table) + ");";
+    ordered.push(xinfo, ddlRead, list, ddlRead);
+    for (const index of db.prepare(list).all()) {
+      if (index.unique === 1) ordered.push("PRAGMA index_info(" + q(index.name) + ");", ddlRead);
+    }
+    ordered.push("PRAGMA foreign_key_list(" + q(table) + ");", ddlRead);
+  }
+  ordered.push(ddlRead, historyRead);
+  return ordered;
+}
+
+test("batch: real transport receives exact pinned reads; row sets stay ordered", async () => {
+  const calls = [];
+  const deps = {
+    invokeWrangler: async (args) => {
+      calls.push(args.slice(-2));
+      return [
+        { success: true, results: [{ n: 12 }] },
+        { success: true, results: [{ n: 34 }] },
+      ];
+    },
+  };
+  const rows = await queryReadBatch("staging", [historyRead, ddlRead], deps);
+  assert.deepEqual(rows, [[{ n: 12 }], [{ n: 34 }]]);
+  assert.deepEqual(calls, [["--command", [historyRead, ddlRead].join("\n")]]);
+});
+
+test("batch: incomplete, surplus or unsuccessful results reject the whole response", async () => {
+  const ok = { success: true, results: [] };
+  for (const response of [
+    [],
+    [ok],
+    [ok, ok, ok],
+    [ok, { success: false, results: [] }],
+    [ok, { success: true }],
+    [ok, { success: true, results: [], error: "fixture-private" }],
+    [ok, { success: true, results: [], error: null }],
+  ]) {
+    const deps = { invokeWrangler: async () => response };
+    await assert.rejects(queryReadBatch("staging", [ddlRead, historyRead], deps), {
+      message: "D1 束ねの正常応答を確認できません",
+    });
+  }
+});
+
+test("batch: reject empty, oversized and noncanonical input before any call", async () => {
+  let calls = 0;
+  const fail = () => {
+    calls++;
+    throw Error("fixture must never issue");
+  };
+  const deps = { invokeWrangler: fail };
+  for (const sqls of [
+    [],
+    [ddlRead, "DELETE FROM fixture;"],
+    ["UPDATE fixture SET n=1;", ddlRead],
+    [historyRead, "INSERT INTO fixture VALUES (1);"],
+    [historyRead + "\n" + ddlRead],
+    ["PRAGMA user_version=9;"],
+    ["SELECT * FROM fixture;"],
+    Array(Math.ceil((80 * 1024) / ddlRead.length)).fill(ddlRead),
+  ]) {
+    await assert.rejects(queryReadBatch("staging", sqls, deps, null, fail), /束ね/);
+  }
+  assert.equal(calls, 0);
+});
+
+test("batch: targeted mock checks identity and beforeIssue once, rejects partial results", async () => {
+  const target = {
+    databaseName: APP_DATABASES.prod,
+    accountId: "a".repeat(32),
+    databaseId: "aaaaaaaa-1111-2222-3333-444444444444",
+  };
+  const seen = [];
+  const deps = {
+    resolveIdentity: (db, bound) => {
+      assert.equal(bound, target);
+      seen.push("list");
+      return [{ name: db, uuid: bound.databaseId, account_id: bound.accountId }];
+    },
+    execute: async (_db, sql, bound) => {
+      assert.equal(bound, target);
+      seen.push(sql);
+      return [{ success: sql !== ddlRead, results: [] }];
+    },
+  };
+  await assert.rejects(
+    queryReadBatch("prod", [historyRead, ddlRead, historyRead], deps, target, () => {
+      seen.push("beforeIssue");
+    }),
+    /束ねの正常応答/,
+  );
+  assert.deepEqual(seen, ["list", "beforeIssue", historyRead, ddlRead]);
+});
+
+test("schema: joined commands match the legacy probe order and data scan boundaries", async (t) => {
+  const r = await rig(t, false);
+  const expected = expectedInspection(r.db);
+  const execute = r.deps.execute;
+  delete r.deps.execute;
+  delete r.deps.resolveIdentity;
+  const groups = [];
+  r.deps.invokeWrangler = async (args) => {
+    assert.equal(args.at(-2), "--command");
+    const group = args.at(-1).split("\n");
+    groups.push(group);
+    const response = [];
+    for (const sql of group) response.push(...(await execute(APP_DATABASES.staging, sql)));
+    return response;
+  };
+  assert.equal((await extract(r)).storage_status, "保存完了");
+  const schemaCalls = 2 + 2 * TABLE_NAMES.length;
+  assert.deepEqual(groups.slice(0, schemaCalls).flat(), expected);
+  assert.ok(expected.every((sql) => inspectKind(sql) !== null));
+  const scan = [];
+  for (const t of TABLE_NAMES) {
+    const count = "SELECT COUNT(*) AS n FROM " + q(t) + ";";
+    scan.push([count, selectPage(t, 0)], [count]);
+  }
+  assert.deepEqual(groups.slice(schemaCalls), [...scan, [historyRead]]);
+});
+
 test("schema: only pinned read shapes precede the first table scan", async (t) => {
   const r = await rig(t, false);
   assert.equal((await extract(r)).storage_status, "保存完了");
@@ -1428,6 +1577,7 @@ test("schema: only pinned read shapes precede the first table scan", async (t) =
   const scan = sql.indexOf('SELECT COUNT(*) AS n FROM "' + TABLE_NAMES[0] + '";');
   assert.ok(scan > 0, "first data read not found");
   const prefix = sql.slice(0, scan);
+  assert.deepEqual(prefix, expectedInspection(r.db));
   assert.equal(prefix[0], historyRead);
   assert.equal(prefix.at(-1), historyRead);
   const kinds = new Set();
