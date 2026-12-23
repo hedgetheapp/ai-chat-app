@@ -16,7 +16,14 @@ import {
 import { WindowsProvider } from "../windows";
 import { JobStatusBar } from "./job-status-bar";
 import { MessageRow } from "./message-row";
-import { holdNew, LiveMembers, previousOrigin, StageFields, ThreadEntrance } from "./stage-one";
+import {
+  CompletedCard,
+  holdNew,
+  LiveMembers,
+  previousOrigin,
+  StageFields,
+  ThreadEntrance,
+} from "./stage-one";
 import type {
   ConversationDetail,
   ConversationMember,
@@ -344,6 +351,34 @@ it("shows no reply chip for zero replies", () => {
   );
   expect(screen.queryByRole("button")).toBeNull();
 });
+it.each([false, true])("reply preview: one header toggle when selected=%s", (selected) => {
+  const toggle = vi.fn();
+  const testId = `thread-toggle-${ROOT_ID}`;
+  const { container } = render(
+    <ThreadEntrance
+      info={{ conversation_id: THREAD_ID, root_message_id: ROOT_ID, reply_count: 3 }}
+      selected={selected}
+      title="起点の依頼"
+      previews={{ items: [], status: "pending" }}
+      testId={testId}
+      toggle={toggle}
+    />,
+  );
+  const header = container.querySelector(".cv-preview > header:first-child");
+  expect(header?.firstElementChild).toBe(screen.getByText("↩ 3件の返信"));
+  const button = screen.getByTestId(testId);
+  expect(header?.lastElementChild).toBe(button);
+  expect(screen.getByRole("button")).toBe(button);
+  const label = selected ? "返信 3件（閉じる）" : "返信 3件";
+  expect(button.textContent).toContain(label);
+  expect(button).toHaveAccessibleName(label);
+  expect(button).toHaveAttribute("aria-expanded", String(selected));
+  expect(screen.getByText(selected ? "閉じる" : "開く ›")).toBeVisible();
+  expect(screen.queryByText(/スレッドで返信/)).toBeNull();
+  fireEvent.click(button);
+  expect(toggle).toHaveBeenCalledTimes(1);
+});
+
 it("holds arrivals while reading history, drafting, focused, or offline", () => {
   expect(holdNew(true, false, false, false)).toBe(false);
   expect(holdNew(false, false, false, false)).toBe(true);
@@ -379,10 +414,57 @@ it("matches asynchronous results to origin job, conversation and intervening req
     reply = row("a1", 3, true);
   expect(previousOrigin(reply, [origin, later, reply], [job], "T")?.message.id).toBe("r1");
   expect(previousOrigin(reply, [origin, later, reply], [job], "B")).toBeNull();
-  expect(previousOrigin(reply, [origin, reply], [job], "T")).toBeNull();
+  expect(previousOrigin(reply, [origin, reply], [job], "T")?.message.id).toBe("r1");
   expect(
     previousOrigin(reply, [origin, later, reply], [{ ...job, job_id: "other" }], "T"),
   ).toBeNull();
+});
+
+it("完了カードの先頭行に元依頼と278秒の実績を並べ、末尾のボタンで全文を開閉する", () => {
+  const message = makeMessage({ content_md: "設計の確認\r\n依頼の補足" });
+  const job = makeJob({
+    status: "completed",
+    started_at: "2026-12-15T01:03:00.000Z",
+    ended_at: "2026-12-15T01:07:38.000Z",
+  });
+  const text = "結果1\n結果2\n結果3";
+  const { container } = render(
+    <CompletedCard origin={{ message, job }} text={text} full={<div>{text}</div>} />,
+  );
+  const header = container.querySelector(".cv-completed > .cv-completed-header:first-child");
+  expect(header?.querySelector(":scope > .cv-completed-ref")?.textContent).toBe(
+    `↪ ${hourMinute(message.created_at)} の依頼（設計の確認）`,
+  );
+  expect(header?.querySelector(":scope > .cv-completed-pill")?.textContent).toBe("完了・4分38秒");
+
+  const button = screen.getByRole("button", { name: "差分・全文を開く ›", expanded: false });
+  expect(container.querySelector(".cv-completed > .cv-completed-footer:last-child > button")).toBe(
+    button,
+  );
+  expect(container.querySelector(".cv-excerpt")?.textContent).toBe("結果1\n結果2");
+  expect(container.textContent).not.toContain("結果3");
+  fireEvent.click(button);
+  expect(button.getAttribute("aria-expanded")).toBe("true");
+  expect(button.textContent).toBe("全文を閉じる");
+  expect(container.querySelector(".cv-excerpt")).toBeNull();
+  expect(container.textContent).toContain(text);
+  fireEvent.click(button);
+  expect(button.getAttribute("aria-expanded")).toBe("false");
+  expect(button.textContent).toBe("差分・全文を開く ›");
+  expect(container.querySelector(".cv-excerpt")?.textContent).toBe("結果1\n結果2");
+  expect(container.textContent).not.toContain("結果3");
+});
+
+it("完了カードは空の依頼先頭行を補わず、終了時刻がなければ完了のみを表示する", () => {
+  const message = makeMessage({ content_md: "\n依頼の補足" });
+  const job = makeJob({ status: "completed", ended_at: null });
+  const { container } = render(
+    <CompletedCard origin={{ message, job }} text="結果" full={<div>結果</div>} />,
+  );
+  expect(container.querySelector(".cv-completed-ref")?.textContent).toBe(
+    `↪ ${hourMinute(message.created_at)} の依頼（）`,
+  );
+  expect(container.querySelector(".cv-completed-pill")?.textContent).toBe("完了");
 });
 
 // 項目1：現行契約で取得できるのは「L / S / I がすべて不在」の組み合わせだけ。
@@ -638,6 +720,11 @@ function ruleBody(css: string, selector: string): string {
   return css.slice(open + 1, close);
 }
 
+it("stage-one stylesheet keeps the composer tools right-aligned when they wrap", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  expect(ruleBody(css, ".cv-tools")).toMatch(/margin-left:\s*auto;/);
+});
+
 // 項目6：共通ブロックに適用される値をスタイルシート側で静的に照合する。
 it("stage-one stylesheet collates the shared message-block, name and body values", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
@@ -696,6 +783,26 @@ function flatRuleBody(css: string, selectorFragment: string): string {
   return flat.slice(open + 1, close);
 }
 
+it("完了カードは依頼だけを1行省略し、完了ピルとフッター操作を右端に置く", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const header = flatRuleBody(css, ".cv-completed-header");
+  expect(header).toMatch(/display:\s*flex;/);
+  expect(header).toMatch(/flex-wrap:\s*nowrap;/);
+  expect(header).toMatch(/justify-content:\s*space-between;/);
+  const ref = flatRuleBody(css, ".cv-completed-ref");
+  expect(ref).toMatch(/min-width:\s*0;/);
+  expect(ref).toMatch(/overflow:\s*hidden;/);
+  expect(ref).toMatch(/text-overflow:\s*ellipsis;/);
+  expect(ref).toMatch(/white-space:\s*nowrap;/);
+  const pill = flatRuleBody(css, ".cv-completed-pill");
+  expect(pill).toMatch(/flex:\s*none;/);
+  expect(pill).toMatch(/white-space:\s*nowrap;/);
+  const footer = flatRuleBody(css, ".cv-completed-footer");
+  expect(footer).toMatch(/border-top:\s*1px solid #a8dab5;/);
+  expect(footer).toMatch(/display:\s*flex;/);
+  expect(footer).toMatch(/justify-content:\s*flex-end;/);
+});
+
 // 修正1・2：共通メッセージブロック化で .cv-actions / .cv-replies は [data-scroll-content] の
 // 直下子ではなくなったため、行ホバーでの分岐ボタン表示と開いているプレビューの強調は
 // 直下子結合子ではなく子孫として照合する（旧アンカーは一致しないので残さない）。
@@ -723,4 +830,15 @@ it("stage-one stylesheet highlights the open thread preview without a direct-chi
   );
   expect(highlight).toMatch(/border-color:\s*#c2d7fa;/);
   expect(highlight).toMatch(/background:\s*#f4f8ff;/);
+});
+
+it("stage-one inline thread rows use the thread dimensions", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const row = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] [data-cv-row]");
+  expect(row).toContain("padding: var(--cv-thread-padding);");
+  expect(row).toContain("border-radius: var(--cv-thread-radius);");
+  expect(row).toContain("--cv-bar-width: var(--cv-thread-line);");
+  const avatar = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] .cv-avatar");
+  expect(avatar).toContain("width: var(--cv-thread-avatar);");
+  expect(avatar).toContain("height: var(--cv-thread-avatar);");
 });

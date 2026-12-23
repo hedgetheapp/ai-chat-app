@@ -780,6 +780,59 @@ describe("Conversation screen & component tests (T-23)", () => {
   });
 
   describe("JobStatusBar (状態別操作・結果不明の非完了扱い・経過時計の整形と保持停止・S8 unresumable)", () => {
+    it.each([
+      { resolved: false, stageOne: true, focused: false, hasSyncError: false, visible: true },
+      { resolved: true, stageOne: true, focused: false, hasSyncError: false, visible: false },
+      { resolved: true, stageOne: true, focused: true, hasSyncError: false, visible: true },
+      { resolved: true, stageOne: true, focused: false, hasSyncError: true, visible: true },
+      { resolved: true, stageOne: false, focused: false, hasSyncError: false, visible: true },
+    ])(
+      "完了した起点の状態欄 resolved=$resolved stageOne=$stageOne focused=$focused error=$hasSyncError",
+      ({ resolved, stageOne, focused, hasSyncError, visible }) => {
+        const answer = makeMessage({
+          id: "answer",
+          server_seq: 2,
+          sender_type: "ai_member",
+          sender_member_id: "mem-ai-1",
+          delivery_status: "completed",
+          job_id: "job-1",
+          content_md: "返答",
+        });
+        const row: ConversationDisplayRow = {
+          kind: "confirmed",
+          message_id: answer.id,
+          server_seq: answer.server_seq,
+          message: answer,
+          display_category: "normal",
+          has_body: true,
+          local_outbox: null,
+        };
+        renderInProviders(
+          <JobStatusBar
+            stageOne={stageOne}
+            focused={focused}
+            originMessage={makeMessage()}
+            jobs={[makeJob({ status: "completed", result_message_id: answer.id })]}
+            confirmedRows={resolved ? [row] : []}
+            membersById={new Map(MEMBERS.map((m) => [m.id, m]))}
+            projects={PROJECTS}
+            isMainConversation
+            isArchived={false}
+            hasZeroEnabledProviders={false}
+            hasCaughtUpToBoundary
+            hasSyncError={hasSyncError}
+            frozenNowMs={null}
+            onSyncNow={async () => true}
+          />,
+          createTestEngine("completed-origin"),
+        );
+        const bar = screen.queryByTestId("job-status-bar-msg-1");
+        if (visible) expect(bar).toBeInTheDocument();
+        else expect(bar).toBeNull();
+        if (!resolved) expect(bar).toHaveTextContent("本文未取得");
+      },
+    );
+
     it("shows state-specific action buttons, handles uncertain action errors without completing, and manages elapsed clock", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date("2026-12-15T01:02:30.000Z"));
@@ -1337,6 +1390,51 @@ describe("Conversation screen & component tests (T-23)", () => {
         expect(router.state.location.pathname).toBe("/documents/unaffiliated");
         expect(screen.getByRole("heading", { name: "未所属ノート" })).toBeInTheDocument();
       });
+    });
+
+    it("ボードから本文取得済みの完了ジョブに移動すると、状態欄のない起点行に着地する", async () => {
+      vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue({
+        length: 1,
+      } as DOMRectList);
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 320, 80),
+      );
+      const engine = createTestEngine("board-completed-origin");
+      enginesToStop.push(engine);
+      const answer = makeMessage({
+        id: "answer",
+        server_seq: 2,
+        sender_type: "ai_member",
+        sender_member_id: "mem-ai-1",
+        delivery_status: "completed",
+        job_id: "job-1",
+        content_md: "返答",
+      });
+      const job = makeJob({ status: "completed", result_message_id: answer.id });
+      let initial = true;
+      installMainRead(() => {
+        const messages = initial ? [makeMessage(), answer] : [];
+        initial = false;
+        return jsonResponse(
+          makeSyncResponse({ boundary_seq: 2, applied_last_seq: 2, messages, job_snapshot: [job] }),
+        );
+      });
+      const { router } = renderWithRouter("/", engine);
+      const origin = await screen.findByTestId("message-row-msg-1");
+      const pane = screen.getByTestId("screen-s8-main-conversation");
+      expect(origin.querySelector("[data-board-job]")).toBeNull();
+      const go = navigationTo(router.navigate, undefined, () => router.history.location.href);
+      await act(async () => {
+        go({
+          projectId: null,
+          conversationId: "conv-main",
+          messageId: job.message_id,
+          jobId: job.job_id,
+        });
+      });
+      await waitFor(() => expect(pane.dataset.landingPhase).toBe("settled"));
+      expect(origin).toHaveFocus();
+      expect(screen.queryByText("会話の該当箇所を取得できませんでした")).toBeNull();
     });
 
     it("lands on message parameter directly (focusing job status bar when origin) and expands thread when target is inside a thread", async () => {

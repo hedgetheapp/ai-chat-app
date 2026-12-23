@@ -27,6 +27,7 @@ export interface InlineThreadProps {
   readonly candidateMembers: readonly ConversationMember[];
   readonly projects: readonly ProjectSummary[];
   readonly hasZeroEnabledProviders: boolean;
+  readonly stageOne?: boolean;
   readonly visible?: boolean;
   readonly verifiedParent?: boolean;
   readonly landingChild?: RefObject<string | null>;
@@ -53,6 +54,7 @@ export function InlineThread({
   candidateMembers,
   projects,
   hasZeroEnabledProviders,
+  stageOne = false,
   visible = true,
   verifiedParent = false,
   landingChild,
@@ -181,6 +183,7 @@ export function InlineThread({
     <section
       ref={sectionRef}
       tabIndex={-1}
+      data-cv-thread={stageOne || undefined}
       data-thread-ready={(detail?.id === threadConversationId && !failed) || undefined}
       data-thread-scroll-anchor={rootId}
       aria-label={`スレッド：${title || "スレッド"}`}
@@ -291,6 +294,7 @@ export function InlineThread({
               {session.displayState.rows.map((row) => (
                 <MessageRow
                   key={`${row.kind}:${row.message_id}`}
+                  stageOne={stageOne}
                   row={row}
                   allRows={session.displayState.rows}
                   jobsForOrigin={
@@ -315,6 +319,7 @@ export function InlineThread({
 
       {/* スレッド用コンポーザ */}
       <ConversationComposer
+        stageOne={stageOne}
         conversationId={threadConversationId}
         targetLabel={title.trim() || "スレッド"}
         candidateMembers={candidateMembers}

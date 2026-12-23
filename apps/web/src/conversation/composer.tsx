@@ -188,12 +188,15 @@ export function ConversationComposer({
       }
     >
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <div className="flex flex-wrap items-center gap-2">
-          <span>
-            投稿先：<strong className="font-medium text-foreground">{targetLabel}</strong>
-          </span>
-          <label className="inline-flex items-center gap-1.5">
-            <span>指名先：</span>
+        <div className={stageOne ? "min-w-0 flex-1" : "flex flex-wrap items-center gap-2"}>
+          {!stageOne && (
+            <span>
+              投稿先：<strong className="font-medium text-foreground">{targetLabel}</strong>
+            </span>
+          )}
+          <label className={stageOne ? "cv-recipient" : "inline-flex items-center gap-1.5"}>
+            {!stageOne && <span>指名先：</span>}
+            {stageOne && selectedMember && <span aria-hidden="true">宛先：</span>}
             <select
               aria-label="指名先メンバー"
               data-testid={`composer-recipient-${conversationId}`}
@@ -216,6 +219,11 @@ export function ConversationComposer({
           </label>
         </div>
 
+        {membersError && onRetryMembers ? (
+          <Button variant="ghost" type="button" size="sm" onClick={onRetryMembers}>
+            メンバーを再取得
+          </Button>
+        ) : null}
         {stageOne ? (
           <div className="cv-tools">
             {(["添付", "音声入力"] as const).map((label) => (
@@ -238,11 +246,6 @@ export function ConversationComposer({
               </button>
             ))}
           </div>
-        ) : null}
-        {membersError && onRetryMembers ? (
-          <Button variant="ghost" type="button" size="sm" onClick={onRetryMembers}>
-            メンバーを再取得
-          </Button>
         ) : null}
       </div>
 

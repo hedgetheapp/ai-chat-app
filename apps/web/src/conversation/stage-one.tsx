@@ -219,10 +219,16 @@ export function ThreadEntrance({
   if (info.reply_count < 1) return null;
   return (
     <div className="cv-replies">
-      <button type="button" data-testid={testId} aria-expanded={selected} onClick={toggle}>
-        返信 {info.reply_count}件{selected ? "（閉じる）" : " ›"}
-      </button>
       <div className="cv-preview" data-open={selected || undefined}>
+        <header>
+          <span>↩ {info.reply_count}件の返信</span>
+          <button type="button" data-testid={testId} aria-expanded={selected} onClick={toggle}>
+            <span className="sr-only">
+              返信 {info.reply_count}件{selected ? "（閉じる）" : ""}
+            </span>
+            <span aria-hidden="true">{selected ? "閉じる" : "開く ›"}</span>
+          </button>
+        </header>
         {previews.items.map((p) => (
           <div key={p.id} className="cv-preview-row" data-own={p.own || undefined}>
             <span role="img" aria-label={p.sender} className="cv-small-avatar">
@@ -237,15 +243,12 @@ export function ThreadEntrance({
             返信の内容を取得できませんでした
           </p>
         ) : null}
-        <button type="button" onClick={toggle} aria-expanded={selected}>
-          スレッドで返信 ›
-        </button>
       </div>
     </div>
   );
 }
 
-// 同一所属の確定済み依頼・結果・後続の依頼の順序を要求する。
+// 同じ会話の確定済み依頼と返信を、完了したジョブで対応付ける。
 // 閲覧位置や下書きは結果の表現形式に影響しない。
 export function previousOrigin(
   result: ConversationDisplayRow,
@@ -275,15 +278,7 @@ export function previousOrigin(
       r.message.sender_type === "user",
   );
   if (origin?.kind !== "confirmed") return null;
-  const later = rows.some(
-    (r) =>
-      r.kind === "confirmed" &&
-      r.message.conversation_id === conversation &&
-      r.message.sender_type === "user" &&
-      r.message.server_seq > origin.message.server_seq &&
-      r.message.server_seq < result.message.server_seq,
-  );
-  return later ? { message: origin.message, job } : null;
+  return { message: origin.message, job };
 }
 
 export function CompletedCard({
@@ -297,16 +292,29 @@ export function CompletedCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const elapsed = jobElapsedSeconds(origin.job);
+  const requestName = origin.message.content_md.split(/\r?\n/, 1)[0];
   return (
     <div className="cv-completed">
-      <p>↪ {shortTime(origin.message.created_at)} の依頼</p>
-      <strong>{origin.message.content_md.split(/\r?\n/, 1)[0]}</strong>
-      <p>完了{elapsed !== null ? ` ・ ${elapsed}秒` : ""}</p>
+      <div className="cv-completed-header">
+        <span className="cv-completed-ref">
+          ↪ {shortTime(origin.message.created_at)} の依頼（{requestName}）
+        </span>
+        <span className="cv-completed-pill">
+          完了
+          {elapsed !== null && (
+            <>
+              ・<ActualDuration seconds={elapsed} />
+            </>
+          )}
+        </span>
+      </div>
       {!expanded && <p className="cv-excerpt">{text.split(/\r?\n/).slice(0, 2).join("\n")}</p>}
-      <button type="button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
-        {expanded ? "全文を閉じる" : "差分・全文を開く ›"}
-      </button>
       {expanded && full}
+      <div className="cv-completed-footer">
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+          {expanded ? "全文を閉じる" : "差分・全文を開く ›"}
+        </button>
+      </div>
     </div>
   );
 }
