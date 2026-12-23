@@ -799,6 +799,43 @@ it("stage-1 thread action button calls the toggle handler and closes the menu", 
   expect(article.getAttribute("data-menu")).toBeNull();
 });
 
+// §1.2／C2・C3：ポインタ起点のクリック（detail >= 1）では、メニューを閉じた後に
+// ボタンへ残る DOM フォーカスを解放する。残ったままだと :focus-within の開示ルールが
+// 効き続け、メニューが閉じても操作ボタンが見えたままになる。
+it("stage-1 thread action button releases focus after a pointer click", () => {
+  const toggle = vi.fn();
+  renderRow(confirmedRow(makeMessage({ id: "msg-pointer" })), { onToggleThread: toggle });
+  const article = screen.getByTestId("message-row-msg-pointer");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  const action = screen.getByTestId("thread-toggle-msg-pointer");
+  action.focus();
+  expect(document.activeElement).toBe(action);
+  fireEvent.click(action, { detail: 1 });
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledWith("msg-pointer");
+  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(document.activeElement).not.toBe(action);
+});
+
+// §1.2／C6：キーボード起動（Enter／Space は detail === 0 の click になる）では
+// フォーカスを保持し、focus-within による可視化＝到達性を損なわない。
+it("stage-1 thread action button keeps focus on keyboard activation", () => {
+  const toggle = vi.fn();
+  renderRow(confirmedRow(makeMessage({ id: "msg-key" })), { onToggleThread: toggle });
+  const article = screen.getByTestId("message-row-msg-key");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  const action = screen.getByTestId("thread-toggle-msg-key");
+  action.focus();
+  expect(document.activeElement).toBe(action);
+  fireEvent.click(action, { detail: 0 });
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledWith("msg-key");
+  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(document.activeElement).toBe(action);
+});
+
 // §1.2：開いたメニューは Escape と行外のポインタ押下でも閉じる。
 it("stage-1 row menu closes on Escape and on pointer-down outside the row", () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-close" })), { onToggleThread: () => {} });

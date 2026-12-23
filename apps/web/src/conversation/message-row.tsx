@@ -396,9 +396,14 @@ export function MessageRow({
               type="button"
               aria-label={hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
               data-testid={`thread-toggle-${row.message_id}`}
-              onClick={() => {
+              onClick={(event) => {
                 setMenu(false);
                 onToggleThread(row.message_id);
+                // ポインタ操作（detail >= 1）ではボタンに DOM フォーカスが残り、
+                // `.cv-actions:focus-within .cv-branch` の開示ルールがメニューを閉じた後も
+                // ボタンを見せ続ける。ポインタ起点のときだけフォーカスを解放する。
+                // キーボード起動（Enter／Space、detail === 0）はフォーカスを保つ（C6）。
+                if (event.detail !== 0) event.currentTarget.blur();
               }}
             >
               {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
