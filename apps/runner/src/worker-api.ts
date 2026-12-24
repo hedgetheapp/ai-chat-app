@@ -102,12 +102,25 @@ export type SessionOutcome = {
   } | null;
 };
 
+/** 完了時に同梱する公開ステップ（思考表示）。Worker 側の検証・正規化と形を一致させる。 */
+export type PublicStepsPayload = {
+  v: 1;
+  items: { kind: "thought" | "summary"; text: string }[];
+};
+
 export type CompleteBody = Ownership & {
   result_id: string;
   payload_hash: string;
-  payload: { content_md: string };
+  payload: { content_md: string; public_steps?: PublicStepsPayload };
   session_outcome: SessionOutcome;
   runtime_env_id: string | null;
+};
+
+export type ProgressReportBody = {
+  seq: number;
+  kind: "phase" | "public_summary";
+  phase?: string;
+  text?: string;
 };
 
 export type LimitBreakdown = {
@@ -370,6 +383,26 @@ export class WorkerApi {
       status: result.body.status,
       retryPending: result.body.retry_pending,
     };
+  }
+
+  /**
+   * 実行中イベントの専用口。Worker は所有権が一致しなければ accepted=false を
+   * 200 で返す（競合ではない）。呼び出し側は失敗をジョブ本体へ伝播させない。
+   */
+  async reportProgress(
+    jobId: string,
+    ownership: Ownership,
+    body: ProgressReportBody,
+  ): Promise<{ accepted: boolean }> {
+    const response = await this.post(`${jobsPath}/${encodeURIComponent(jobId)}/progress`, {
+      ...wireOwnership(ownership),
+      seq: body.seq,
+      kind: body.kind,
+      ...(body.phase !== undefined ? { phase: body.phase } : {}),
+      ...(body.text !== undefined ? { text: body.text } : {}),
+    });
+    if (response.status !== 200) unexpectedResponse(response);
+    return { accepted: response.body?.accepted === true };
   }
 
   async cancelled(

@@ -147,6 +147,19 @@ function parseConversationDetail(raw: unknown): ConversationDetail | null {
   };
 }
 
+function parsePublicSteps(raw: unknown): ConfirmedMessage["public_steps"] {
+  if (!isRecord(raw) || raw.v !== 1 || !Array.isArray(raw.items)) return null;
+  if (typeof raw.truncated !== "boolean") return null;
+  const items: { kind: "thought" | "summary"; text: string }[] = [];
+  for (const item of raw.items) {
+    if (!isRecord(item)) return null;
+    if (item.kind !== "thought" && item.kind !== "summary") return null;
+    if (typeof item.text !== "string") return null;
+    items.push({ kind: item.kind, text: item.text });
+  }
+  return { v: 1, items, truncated: raw.truncated };
+}
+
 function parseConfirmedMessage(raw: unknown): ConfirmedMessage | null {
   if (!isRecord(raw)) return null;
   const id = asNonEmptyString(raw.id);
@@ -202,6 +215,7 @@ function parseConfirmedMessage(raw: unknown): ConfirmedMessage | null {
     delivery_status: deliveryStatus,
     job_id: jobId,
     structured_actions_json: structuredActionsJson,
+    public_steps: raw.public_steps === undefined ? null : parsePublicSteps(raw.public_steps),
     created_at: createdAt,
     updated_at: updatedAt,
   };
@@ -261,6 +275,10 @@ function parseSyncJobSnapshot(raw: unknown): SyncJobSnapshot | null {
     started_at: startedAt,
     ended_at: endedAt,
     updated_at: updatedAt,
+    // 旧 Worker は送らないため、欠落・不正は null として寛容に扱う。
+    live_phase: asNullableString(raw.live_phase) ?? null,
+    live_summary: asNullableString(raw.live_summary) ?? null,
+    target_member_id: asNullableString(raw.target_member_id) ?? null,
   };
 }
 

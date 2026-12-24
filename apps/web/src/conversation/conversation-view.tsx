@@ -23,6 +23,7 @@ import {
   fetchProjectMembers,
 } from "./api";
 import { ConversationComposer } from "./composer";
+import { ConversationStopBar } from "./conversation-stop";
 import { holdNew, LiveMembers, previousOrigin, shortTime } from "./stage-one";
 import "./stage-one.css";
 import { InlineThread } from "./inline-thread";
@@ -1158,6 +1159,17 @@ export function ConversationView({
               新着へ移動
             </Button>
           </div>
+        ) : null}
+
+        {/* 会話全体で1個の共通停止（考え中表示の契約。待機中が無ければ出ない） */}
+        {!isInWindow ? (
+          <ConversationStopBar
+            conversationId={conversationId}
+            jobs={session.jobSnapshots}
+            hasCaughtUpToBoundary={session.hasCaughtUpToBoundary}
+            hasSyncError={session.syncError !== null}
+            onSyncNow={session.syncNow}
+          />
         ) : null}
 
         {/* コンポーザ */}

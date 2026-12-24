@@ -12,6 +12,7 @@ import type { ConversationDisplayRow } from "../lib/outbox";
 import { cn } from "../lib/utils";
 import { JobStatusBar } from "./job-status-bar";
 import {
+  evaluateReplyBodySyncState,
   getJobStatusPresentation,
   getLocalOutboxRowLabel,
   isMessageBranchable,
@@ -27,6 +28,8 @@ import {
   ThreadEntrance,
   usePreview,
 } from "./stage-one";
+import { ThinkingBar } from "./thinking-bar";
+import { ThoughtSteps } from "./thought-steps";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
 
 /** 行タップでのメニュー開閉から除外する操作要素（クリックは各要素自身が扱う）。 */
@@ -337,6 +340,36 @@ export function MessageRow({
     <Markdown content={row.message.content_md} />
   );
 
+  // 会話の返信待ち行だけ考え中表示へ置き換える（スレッド／ボード側は従来のまま）。
+  // 要対応（承認待ち・要確認・再開不能）と終端済みは従来欄が担う。
+  const useThinking = stageOne && !isThread;
+  const isThinkingJob = (job: SyncJobSnapshot): boolean => {
+    if (
+      job.status === "waiting_approval" ||
+      job.status === "manual_review" ||
+      job.status === "unresumable" ||
+      // AI 間連携は「連携確認」の操作を従来欄が担うため、今回は従来欄に残す。
+      job.status === "handoff"
+    ) {
+      return false;
+    }
+    if (!getJobStatusPresentation(job.status).isTerminal) return true;
+    if (job.status === "completed") {
+      const bodySync = evaluateReplyBodySyncState({
+        job,
+        confirmedRows: allRows,
+        hasCaughtUpToBoundary,
+        hasSyncError,
+      });
+      return bodySync === "syncing_body" || bodySync === "waiting_reply";
+    }
+    return false;
+  };
+  const thinkingJobs = useThinking ? jobsForOrigin.filter(isThinkingJob) : [];
+  const legacyJobs = useThinking
+    ? jobsForOrigin.filter((job) => !isThinkingJob(job))
+    : jobsForOrigin;
+
   const details = (
     <>
       {proposal ? (
@@ -355,12 +388,25 @@ export function MessageRow({
         />
       ) : null}
 
-      {/* 起点投稿直下のジョブ現状態欄 */}
-      {jobsForOrigin.length > 0 ? (
+      {/* 会話の返信待ち行：考え中表示（パッケージ形） */}
+      {thinkingJobs.length > 0 ? (
+        <ThinkingBar
+          originMessage={row.message}
+          jobs={thinkingJobs}
+          membersById={membersById}
+          hasCaughtUpToBoundary={hasCaughtUpToBoundary}
+          hasSyncError={hasSyncError}
+          onSyncNow={onSyncNow}
+        />
+      ) : null}
+
+      {/* 起点投稿直下のジョブ現状態欄（残りの状態は従来欄） */}
+      {legacyJobs.length > 0 ? (
         <JobStatusBar
           stageOne={stageOne && !isThread}
+          sharedStop={stageOne && !isThread}
           originMessage={row.message}
-          jobs={jobsForOrigin}
+          jobs={legacyJobs}
           confirmedRows={allRows}
           membersById={membersById}
           projects={projects}
@@ -506,6 +552,16 @@ export function MessageRow({
                   <small className="cv-destination">{destination(row.message.project_id)}</small>
                 )}
               </header>
+
+              {/* 保存済み思考ステップのバッジとパネル（ヘッダーと本文の間） */}
+              {isAi && row.message.public_steps ? (
+                <ThoughtSteps
+                  steps={row.message.public_steps}
+                  memberId={row.message.sender_member_id}
+                  memberName={senderName}
+                  interrupted={row.message.delivery_status === "cancelled"}
+                />
+              ) : null}
 
               {/* 本文（content_md のみサニタイズ済み Markdown で描画） */}
               <div className="cv-body">{body}</div>

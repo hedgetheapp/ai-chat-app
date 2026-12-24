@@ -41,6 +41,20 @@ const DEFAULT_STREAM_SILENCE_MS = 60_000;
 const STREAM_POLL_SLICE_MS = 50;
 /** 補助コンテキストが空であることを表す直列化テキストのハッシュ。 */
 const EMPTY_AUXILIARY_HASH = hash("");
+/**
+ * 思考表示のために送信ペイロードへだけ付ける日本語思考の指示。
+ * 履歴リソース・保存済み会話・補助コンテキストには入れない（preparePrompt 参照）。
+ * 文面は言語ラウンド条件 B の全文。効いている本体は否定文「英語で考えないでください」で、
+ * 短文（「思考過程も必ず日本語で考えて」）だけでは日本語比 0.0〜0.228 に留まることを
+ * 2026-12-24 の対照実験で確認済み（u7-japanese-cause-20261224）。
+ */
+const GEMINI_THOUGHT_JAPANESE_INSTRUCTION =
+  "思考過程（考えている内容）も、必ず日本語で考えて、日本語で出力してください。英語で考えないでください。";
+
+/** ライブ表示用に思考チャンクの改行を空白へ畳む。 */
+function collapseThoughtText(text: string): string {
+  return text.replace(/\s*\r?\n\s*/g, " ");
+}
 type Session = {
   sessionId: string;
   conversationId: string;
@@ -259,7 +273,7 @@ export class AcpHost {
   private termination?: Promise<void>;
   private activityMs = Date.now();
   alive = true;
-  stream?: { sessionId: string; chunk: (text: string) => void };
+  stream?: { sessionId: string; chunk: (text: string) => void; thought?: (text: string) => void };
 
   constructor(
     readonly child: ChildProcessWithoutNullStreams,
@@ -363,12 +377,14 @@ export class AcpHost {
       } else if (method === "session/update" && this.stream) {
         const params = object(msg.params);
         const update = object(params?.update);
-        if (
-          params?.sessionId === this.stream.sessionId &&
-          update?.sessionUpdate === "agent_message_chunk"
-        ) {
-          const text = object(update.content)?.text;
-          this.stream.chunk(typeof text === "string" ? text : "");
+        if (params?.sessionId === this.stream.sessionId) {
+          if (update?.sessionUpdate === "agent_message_chunk") {
+            const text = object(update.content)?.text;
+            this.stream.chunk(typeof text === "string" ? text : "");
+          } else if (update?.sessionUpdate === "agent_thought_chunk" && this.stream.thought) {
+            const text = object(update.content)?.text;
+            if (typeof text === "string") this.stream.thought(text);
+          }
         }
       }
       return;
@@ -498,7 +514,12 @@ function preparePrompt(
     : serializeStructuredHistoryWithInclusion(delta, historyCapBytes);
   const historyDelta = deltaSerialization.text;
   const documents = fresh ? serializeSelectedDocuments(options.documents ?? []) : "";
-  const text = serializeCurrentTurn(turn.currentTurn);
+  // 進捗の受け口がある時だけ、ターンの新規入力の先頭に日本語思考の指示を付ける。
+  // これは送信ペイロード専用で、履歴リソース等の他の機構には混ぜない。
+  const turnText = serializeCurrentTurn(turn.currentTurn);
+  const text = input.onProgress
+    ? `${GEMINI_THOUGHT_JAPANESE_INSTRUCTION}\n\n${turnText}`
+    : turnText;
   const prompt: Obj[] = [];
   const resource = (uri: string, body: string) => {
     if (!body) return;
@@ -895,6 +916,15 @@ export class GeminiAcpAdapter implements ProviderAdapter {
         chunk: (text) => {
           run.sawChunk = true;
           run.text += text;
+        },
+        thought: (text) => {
+          const collapsed = collapseThoughtText(text);
+          if (!collapsed.trim()) return;
+          input.onProgress?.({
+            kind: "public_summary",
+            text: collapsed,
+            stepKind: "thought",
+          });
         },
       };
       sent = true;
