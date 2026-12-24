@@ -11,7 +11,9 @@ import type {
 } from "../lib/outbox";
 import { isFingerprintConflict } from "../lib/outbox/fingerprint-conflict";
 import { cn } from "../lib/utils";
+import { APP_NAME } from "../settings/app-name";
 import type { OutboxMemberSummary } from "./api";
+import { localDiscardAction, outboxStateChip } from "./g8-presentation";
 import {
   canCancelOutboxEntry,
   canMutateOutbox,
@@ -48,9 +50,8 @@ interface ReplaceConfirmContext {
 const ACCEPTANCE_UNKNOWN_NOTICE = "過去の試行がすでにサーバーで受付済みである可能性があります";
 
 const CANCEL_UNTIED_MESSAGE = "この未送信メッセージを取り消しますか？";
-const CANCEL_FAILED_MESSAGE = "この送信失敗メッセージを取り消しますか？";
-const CANCEL_ACCEPTANCE_UNKNOWN_EXTRA =
-  "過去の試行がすでにサーバーで受付済みである可能性があります。取り消すのは端末の再送待ち行のみです。受付済みのジョブを止める場合は、会話または議場ボードから手動停止を行ってください";
+const CANCEL_FAILED_MESSAGE = "この送信失敗の端末側メッセージを破棄しますか？";
+const CANCEL_ACCEPTANCE_UNKNOWN_EXTRA = `過去の試行がすでにサーバーで受付済みである可能性があります。取り消す（破棄する）のは端末の再送待ち行のみです。受付済みのジョブを止める場合は、会話または${APP_NAME}のボードから手動停止を行ってください`;
 
 const REPLACE_ACCEPTANCE_UNKNOWN_MESSAGE =
   "過去の試行がすでにサーバーで受付済みである可能性があります。修正して再送すると新しい送信操作として処理され、元の受付やジョブは取り消されません。続けますか？";
@@ -544,16 +545,24 @@ export function OutboxEntryRow({
   return (
     <li
       data-testid={`outbox-row-${entry.message_id}`}
-      className="flex flex-col gap-[var(--outbox-row-gap)] px-[var(--outbox-row-padding-inline)] py-[var(--outbox-row-padding-block)]"
+      className="flex flex-col gap-[var(--outbox-row-gap)] rounded-[12px] border border-border bg-surface px-[var(--outbox-row-padding-inline)] py-[var(--outbox-row-padding-block)]"
     >
-      {/* 上段：状態文言 + 会話名・宛先 */}
+      {/* 会話名はカード見出しとして優先。状態・理由は省略しない。 */}
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <div className="min-w-0 text-sm font-semibold">
+          <ConversationLink info={conversationInfo} className="text-foreground" />
+        </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
           <span
             data-testid={`outbox-row-state-${entry.message_id}`}
             className={cn(
-              "inline-flex items-center gap-1.5 font-semibold",
-              TONE_TEXT_CLASSES[statusDisplay.tone],
+              "inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-semibold",
+              entry.state === "paused_auth"
+                ? "bg-[var(--color-member-amber-soft)] text-foreground"
+                : entry.state === "failed_permanent"
+                  ? "bg-[var(--color-state-failed-background)]"
+                  : "bg-background",
+              entry.state !== "paused_auth" && TONE_TEXT_CLASSES[statusDisplay.tone],
             )}
           >
             {entry.state === "sending" ? (
@@ -562,8 +571,11 @@ export function OutboxEntryRow({
                 className="inline-block size-2 animate-pulse rounded-full bg-state-working-foreground"
               />
             ) : null}
-            {statusDisplay.label}
+            {outboxStateChip(entry.state, statusDisplay.label)}
           </span>
+          {(entry.state === "paused_auth" || entry.state === "failed_permanent") && (
+            <span className="text-xs text-muted-foreground">{statusDisplay.label}</span>
+          )}
           {entry.replaces_message_id ? (
             <span className="text-xs text-muted-foreground">
               修正後の再送（元の順序を引き継ぎ）
@@ -572,10 +584,6 @@ export function OutboxEntryRow({
         </div>
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-          <span>
-            会話：
-            <ConversationLink info={conversationInfo} className="text-foreground" />
-          </span>
           <span>
             宛先：
             <span className="text-foreground">
@@ -789,7 +797,7 @@ export function OutboxEntryRow({
               再ログイン
             </Button>
             <span className="text-xs text-muted-foreground">
-              この操作で解除できるのは認証停止のみです
+              この操作で解除できるのは認証停止のみです。認証停止中の修正再送・取消はできません。
             </span>
           </>
         ) : null}
@@ -813,7 +821,7 @@ export function OutboxEntryRow({
               disabled={!canCancel || isCancelling || isReplacing}
               onClick={openCancelDialog}
             >
-              取り消し
+              破棄
             </Button>
           </>
         ) : null}
@@ -852,7 +860,7 @@ export function OutboxEntryRow({
               disabled={!canCancel || isCancelling || isReplacing}
               onClick={openCancelDialog}
             >
-              取り消し
+              破棄
             </Button>
           </>
         ) : null}
@@ -876,7 +884,7 @@ export function OutboxEntryRow({
               disabled={!canCancel || isCancelling || isReplacing}
               onClick={openCancelDialog}
             >
-              このローカル行を取り消す
+              このローカル行を破棄する
             </Button>
             <Button
               variant="outline"
@@ -1057,14 +1065,16 @@ export function OutboxEntryRow({
       {/* 取り消し確認ダイアログ */}
       <OutboxConfirmDialog
         open={cancelDialog !== null}
-        title="メッセージの取り消し"
+        title={
+          cancelDialog?.openedUntriedQueued ? "メッセージの取り消し" : "端末側メッセージの破棄"
+        }
         message={cancelDialog?.openedUntriedQueued ? CANCEL_UNTIED_MESSAGE : CANCEL_FAILED_MESSAGE}
         extraNotice={
           entry.state === "failed_permanent" && cancelDialog?.openedAcceptanceUnknown
             ? CANCEL_ACCEPTANCE_UNKNOWN_EXTRA
             : null
         }
-        confirmLabel="取り消す"
+        confirmLabel={localDiscardAction(cancelDialog?.openedUntriedQueued === true)}
         busy={isCancelling}
         confirmDisabled={cancelInvalidReason !== null}
         onConfirm={() => void handleConfirmCancel()}

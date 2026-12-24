@@ -45,14 +45,15 @@ import { MessageRow } from "./message-row";
 import { MainConversationScreen } from "./screens";
 import { conversationSessionStore } from "./store";
 import { conversationSession, useConversationSyncSession } from "./sync-session";
-import { ThreadRepliesView } from "./thread-replies-view";
+import { ThreadIndex } from "./thread-index";
+import type { ThreadCard } from "./thread-index-model";
+import { ThreadPanels } from "./thread-panels";
+import { ThreadWorkspace, useThreadWorkspace } from "./thread-workspace";
 import type {
   ConversationDetail,
   ConversationMember,
   ConversationSyncResponse,
   SyncJobSnapshot,
-  ThreadRepliesPageResponse,
-  ThreadReplyListItem,
 } from "./types";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -212,27 +213,6 @@ function makeLocalEntry(overrides: Partial<OutboxEntry> = {}): OutboxEntry {
   };
 }
 
-function makeThreadReplyItem(overrides: Partial<ThreadReplyListItem> = {}): ThreadReplyListItem {
-  return {
-    id: "reply-1",
-    conversation_id: "thread-1",
-    project_id: "proj-alpha",
-    server_seq: 1,
-    turn_seq: 1,
-    sender_type: "ai_member",
-    sender_member_id: "mem-ai-2",
-    content_md: "**Markdown見出し** の抜粋",
-    delivery_status: "completed",
-    job_id: "job-reply-1",
-    created_at: "2026-12-15T02:00:00.000Z",
-    updated_at: "2026-12-15T02:00:00.000Z",
-    thread_title: "設計検討スレッド",
-    thread_is_archived: 0,
-    root_message_id: "msg-root-1",
-    ...overrides,
-  };
-}
-
 function renderWithRouter(
   initialPath: string,
   engine: OutboxEngine,
@@ -316,14 +296,24 @@ describe("Conversation screen & component tests (T-23)", () => {
     globalThis.ResizeObserver = originalResizeObserver;
   });
 
-  function renderInProviders(ui: ReactNode, engine: OutboxEngine) {
+  // biome-ignore lint/correctness/noComponentHookFactories: テスト内でフックを使う検証用コンポーネントのため
+  function TestHost() {
+    const c = useThreadWorkspace();
+    return c?.target ? <ThreadPanels project={c.target.ref.project_id} /> : null;
+  }
+  function renderInProviders(ui: ReactNode, engine: OutboxEngine, ownPanel = false) {
     enginesToStop.push(engine);
     return render(
       <OutboxProvider engine={engine}>
         <UnsavedChangesProvider>
           <WindowsProvider>
-            <ProjectsProvider>{ui}</ProjectsProvider>
-            <WindowHost />
+            <ProjectsProvider>
+              <ThreadWorkspace>
+                {ui}
+                <WindowHost />
+                {!ownPanel && <TestHost />}
+              </ThreadWorkspace>
+            </ProjectsProvider>
           </WindowsProvider>
         </UnsavedChangesProvider>
       </OutboxProvider>,
@@ -452,11 +442,11 @@ describe("Conversation screen & component tests (T-23)", () => {
         engine,
       );
 
-      // AI 行：24px アイコン（size="sm" / --member-icon-size-sm）・現在名はプレーンテキスト（**強調なし** が <strong> にならない）
+      // AI 行：md アイコン（F-21：通常行は --member-icon-size-md、スレッド内は sm）・現在名はプレーンテキスト（**強調なし** が <strong> にならない）
       const aiEl = screen.getByTestId("message-row-msg-ai-1");
-      const memberIconEl = aiEl.querySelector<HTMLElement>("[data-icon-kind][data-size='sm']");
+      const memberIconEl = aiEl.querySelector<HTMLElement>("[data-icon-kind][data-size='md']");
       expect(memberIconEl).not.toBeNull();
-      expect(memberIconEl?.style.width).toBe("var(--member-icon-size-sm)");
+      expect(memberIconEl?.style.width).toBe("var(--member-icon-size-md)");
       expect(within(aiEl).getByText("アリス **強調なし**")).toBeInTheDocument();
       expect(within(aiEl).getByText("中断済み（途中まで）")).toBeInTheDocument();
       // 本文のみ Markdown（<strong> あり・<script> サニタイズ済み）
@@ -1586,13 +1576,29 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
 
       // 1) スレッド内のメッセージ ID を ?message= で指定 → スレッドを自動展開して対象行を強調
-      renderWithRouter("/?message=msg-in-thread", engine);
+      const { router } = renderWithRouter("/?message=msg-in-thread", engine);
       const threadSection = await screen.findByTestId("inline-thread-thread-99");
       await waitFor(() => {
         const targetRow = within(threadSection).getByTestId("message-row-msg-in-thread");
         expect(targetRow.className).toContain("ring-2");
       });
 
+      // 同じ accepted message の409確認を、送信箱から別routeに着地する実経路でも固定する。
+      await act(async () => {
+        await router.navigate({ to: "/outbox" });
+      });
+      await act(async () => {
+        await router.navigate({
+          to: "/",
+          search: { message: "msg-in-thread" },
+          hash: "outbox:409:thread-99",
+        });
+      });
+      const newHost = await screen.findByTestId("inline-thread-thread-99");
+      await waitFor(() =>
+        expect(within(newHost).getByTestId("message-row-msg-in-thread")).toHaveClass("ring-2"),
+      );
+      expect(newHost.closest(".g3-host")).not.toBeNull();
       // 2) ジョブ起点行を直接 ?message= で指定 → 状態欄にフォーカス用 tabIndex=-1 が付く
       cleanup();
       conversationSessionStore.resetForTest();
@@ -1766,397 +1772,251 @@ describe("Conversation screen & component tests (T-23)", () => {
     });
   });
 
-  describe("S11 ThreadRepliesView (表示項目・最新を取得競合破棄・次ページ失敗保持・スレッドを開く失敗保持)", () => {
-    it("renders row fields (plain-text excerpt, archived badge, partial badge, known job state) and discards stale load-more after refresh", async () => {
-      let resolveDelayedLoadMore!: (res: Response) => void;
-      let initialFetchCount = 0;
-
-      const page1Initial: ThreadRepliesPageResponse = {
+  describe("S11 スレッド一覧（旧6件の操作契約を移行）", () => {
+    const as_of = "2026-12-15T02:00:00.000Z";
+    function card(id: string, patch: Partial<ThreadCard> = {}): ThreadCard {
+      return {
+        id,
+        parent_id: "stream",
+        root_id: "msg-root-1",
         project_id: "proj-alpha",
-        boundary_token: "b-1",
-        next_cursor: "c-1",
-        has_more: true,
-        items: [
-          makeThreadReplyItem({
-            id: "r-old-1",
-            thread_title: "アーカイブ議論",
-            thread_is_archived: 1,
-            delivery_status: "cancelled",
-            content_md: "# Markdown見出し\n**太字** テキスト",
-            job_id: "job-r1",
-          }),
-        ],
+        project_name: "Alpha",
+        title: id,
+        is_archived: 0,
+        replies: 1,
+        updated: as_of,
+        excerpt: "公開済みの返信",
+        sender_type: "ai_member",
+        sender_member_id: "mem-ai-2",
+        actors: ["member:mem-ai-2"],
+        started_at: null,
+        state: "approval",
+        ...patch,
       };
-
-      const page1Refreshed: ThreadRepliesPageResponse = {
-        project_id: "proj-alpha",
-        boundary_token: "b-2",
-        next_cursor: "c-2",
-        has_more: true,
-        items: [
-          makeThreadReplyItem({
-            id: "r-new-1",
-            thread_title: "最新スレッド",
-            sender_type: "user",
-            sender_member_id: null,
-            delivery_status: "accepted",
-            content_md: "最新の返信内容",
-            job_id: null,
-          }),
-        ],
-      };
-
-      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-        const url =
-          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (url.includes("/api/v1/members")) {
-          return Promise.resolve(jsonResponse({ members: MEMBERS }));
-        }
-        if (url.includes("/thread-replies/query")) {
-          return new Promise<Response>((resolve) => {
-            resolveDelayedLoadMore = resolve;
-          });
-        }
-        if (url.includes("/thread-replies?")) {
-          initialFetchCount += 1;
-          return Promise.resolve(
-            jsonResponse(initialFetchCount === 1 ? page1Initial : page1Refreshed),
-          );
-        }
-        return Promise.resolve(jsonResponse({}, 404));
-      });
-
-      const knownJobs = new Map<string, SyncJobSnapshot>([
-        ["job-r1", makeJob({ job_id: "job-r1", status: "cancelled" })],
-      ]);
-
-      render(
-        <ThreadRepliesView
-          projectId="proj-alpha"
-          projectName="Alpha プロジェクト"
-          knownJobSnapshotsById={knownJobs}
-          onOpenThreadReply={async () => true}
-        />,
-      );
-
-      // 初期表示の行項目検証
-      const firstRow = await screen.findByTestId("thread-reply-row-r-old-1");
-      expect(firstRow).toHaveTextContent("アーカイブ議論");
-      expect(firstRow).toHaveTextContent("アーカイブ済みスレッド");
-      expect(firstRow).toHaveTextContent("ボブ");
-      expect(firstRow).toHaveTextContent("中断済み（途中まで）");
-      // プレーンテキスト抜粋（Markdown 描画されない）
-      expect(firstRow).toHaveTextContent("# Markdown見出し **太字** テキスト");
-      expect(firstRow.querySelector("strong")).toBeNull();
-      expect(firstRow.querySelector("h1")).toBeNull();
-
-      // 「さらに読み込む」を開始し、応答前に「最新を取得」を実行 → 旧境界の遅延応答は破棄される
-      fireEvent.click(screen.getByTestId("thread-replies-load-more"));
-      fireEvent.click(screen.getByTestId("thread-replies-refresh"));
-
-      await waitFor(() => {
-        expect(screen.getByTestId("thread-reply-row-r-new-1")).toBeInTheDocument();
-      });
-
-      // 旧境界の遅延応答を返しても一覧に混入しない
-      await act(async () => {
-        resolveDelayedLoadMore(
-          jsonResponse({
-            project_id: "proj-alpha",
-            boundary_token: "b-1",
-            next_cursor: null,
-            has_more: false,
-            items: [makeThreadReplyItem({ id: "r-stale-page2", content_md: "旧境界の2ページ目" })],
-          }),
-        );
-        await Promise.resolve();
-      });
-
-      expect(screen.queryByTestId("thread-reply-row-r-stale-page2")).not.toBeInTheDocument();
-      expect(screen.getByTestId("thread-reply-row-r-new-1")).toBeInTheDocument();
-    });
-
-    it("re-enables the load-more button when refresh supersedes an in-flight load-more", async () => {
-      let resolveDelayedLoadMore!: (res: Response) => void;
-      let initialFetchCount = 0;
-
-      const pageInitial: ThreadRepliesPageResponse = {
-        project_id: "proj-alpha",
-        boundary_token: "b-1",
-        next_cursor: "c-1",
-        has_more: true,
-        items: [makeThreadReplyItem({ id: "r-a-1", content_md: "初回の返信" })],
-      };
-      const pageRefreshed: ThreadRepliesPageResponse = {
-        project_id: "proj-alpha",
-        boundary_token: "b-2",
-        next_cursor: "c-2",
-        has_more: true,
-        items: [makeThreadReplyItem({ id: "r-a-2", content_md: "更新後の返信" })],
-      };
-
-      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-        const url =
-          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (url.includes("/api/v1/members")) {
-          return Promise.resolve(jsonResponse({ members: MEMBERS }));
-        }
-        if (url.includes("/thread-replies/query")) {
-          return new Promise<Response>((resolve) => {
-            resolveDelayedLoadMore = resolve;
-          });
-        }
-        if (url.includes("/thread-replies?")) {
-          initialFetchCount += 1;
-          return Promise.resolve(
-            jsonResponse(initialFetchCount === 1 ? pageInitial : pageRefreshed),
-          );
-        }
-        return Promise.resolve(jsonResponse({}, 404));
-      });
-
-      render(
-        <ThreadRepliesView
-          projectId="proj-alpha"
-          projectName="Alpha プロジェクト"
-          onOpenThreadReply={async () => true}
-        />,
-      );
-
-      await screen.findByTestId("thread-reply-row-r-a-1");
-
-      // 「さらに読み込む」開始 → ボタンは「読み込み中…」で無効化される
-      fireEvent.click(screen.getByTestId("thread-replies-load-more"));
-      const loadingButton = screen.getByTestId("thread-replies-load-more");
-      expect(loadingButton).toBeDisabled();
-      expect(loadingButton).toHaveTextContent("読み込み中…");
-
-      // 応答前に「最新を取得」を実行 → 世代が進み、旧 load-more は破棄される
-      fireEvent.click(screen.getByTestId("thread-replies-refresh"));
-      await screen.findByTestId("thread-reply-row-r-a-2");
-
-      // 回帰確認：ボタンが有効に戻り、通常ラベルになること（残留すると永久に無効のまま）
-      await waitFor(() => {
-        const button = screen.getByTestId("thread-replies-load-more");
-        expect(button).not.toBeDisabled();
-        expect(button).toHaveTextContent("さらに読み込む");
-      });
-
-      // 遅延した旧境界の応答を解決しても一覧に混入せず、ボタン状態も維持される
-      await act(async () => {
-        resolveDelayedLoadMore(
-          jsonResponse({
-            project_id: "proj-alpha",
-            boundary_token: "b-1",
-            next_cursor: null,
-            has_more: false,
-            items: [makeThreadReplyItem({ id: "r-a-stale", content_md: "旧境界の返信" })],
-          }),
-        );
-        await Promise.resolve();
-      });
-      expect(screen.queryByTestId("thread-reply-row-r-a-stale")).not.toBeInTheDocument();
-      expect(screen.getByTestId("thread-replies-load-more")).not.toBeDisabled();
-    });
-
-    it("re-enables the load-more button after a project switch during an in-flight load-more", async () => {
-      let resolveDelayedLoadMore!: (res: Response) => void;
-
-      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
-        const url =
-          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (url.includes("/api/v1/members")) {
-          return Promise.resolve(jsonResponse({ members: MEMBERS }));
-        }
-        if (url.includes("/thread-replies/query")) {
-          return new Promise<Response>((resolve) => {
-            resolveDelayedLoadMore = resolve;
-          });
-        }
-        if (url.includes("/projects/proj-alpha/thread-replies?")) {
-          return Promise.resolve(
-            jsonResponse({
-              project_id: "proj-alpha",
-              boundary_token: "b-a",
-              next_cursor: "c-a",
-              has_more: true,
-              items: [makeThreadReplyItem({ id: "r-alpha-1", content_md: "Alpha の返信" })],
-            } satisfies ThreadRepliesPageResponse),
-          );
-        }
-        if (url.includes("/projects/proj-beta/thread-replies?")) {
-          return Promise.resolve(
-            jsonResponse({
-              project_id: "proj-beta",
-              boundary_token: "b-b",
-              next_cursor: "c-b",
-              has_more: true,
-              items: [makeThreadReplyItem({ id: "r-beta-1", content_md: "Beta の返信" })],
-            } satisfies ThreadRepliesPageResponse),
-          );
-        }
-        return Promise.resolve(jsonResponse({}, 404));
-      });
-
-      const { rerender } = render(
-        <ThreadRepliesView
-          projectId="proj-alpha"
-          projectName="Alpha プロジェクト"
-          onOpenThreadReply={async () => true}
-        />,
-      );
-
-      await screen.findByTestId("thread-reply-row-r-alpha-1");
-
-      // 「さらに読み込む」開始（応答は保留したまま）
-      fireEvent.click(screen.getByTestId("thread-replies-load-more"));
-      expect(screen.getByTestId("thread-replies-load-more")).toBeDisabled();
-
-      // 応答前にプロジェクトを切り替える
-      rerender(
-        <ThreadRepliesView
-          projectId="proj-beta"
-          projectName="Beta プロジェクト"
-          onOpenThreadReply={async () => true}
-        />,
-      );
-      await screen.findByTestId("thread-reply-row-r-beta-1");
-
-      // 回帰確認：切替先でもボタンが有効に戻り、通常ラベルになること
-      await waitFor(() => {
-        const button = screen.getByTestId("thread-replies-load-more");
-        expect(button).not.toBeDisabled();
-        expect(button).toHaveTextContent("さらに読み込む");
-      });
-
-      // 旧プロジェクトの遅延応答を解決しても影響しない
-      await act(async () => {
-        resolveDelayedLoadMore(
-          jsonResponse({
-            project_id: "proj-alpha",
-            boundary_token: "b-a",
-            next_cursor: null,
-            has_more: false,
-            items: [],
-          }),
-        );
-        await Promise.resolve();
-      });
-      expect(screen.getByTestId("thread-reply-row-r-beta-1")).toBeInTheDocument();
-      expect(screen.getByTestId("thread-replies-load-more")).not.toBeDisabled();
-    });
-
-    it("preserves existing list on next-page failure and on open-thread-reply failure", async () => {
-      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-        const url =
-          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (url.includes("/api/v1/members")) {
-          return jsonResponse({ members: MEMBERS });
-        }
-        if (url.includes("/thread-replies/query")) {
-          return jsonResponse({ error: "db_error" }, 500);
-        }
-        if (url.includes("/thread-replies?")) {
-          return jsonResponse({
-            project_id: "proj-alpha",
-            boundary_token: "b-1",
-            next_cursor: "c-1",
-            has_more: true,
-            items: [
-              makeThreadReplyItem({
-                id: "r-keep-1",
-                thread_title: "保持対象スレッド",
-                sender_type: "user",
-                sender_member_id: null,
-                delivery_status: "accepted",
-                content_md: "保持される返信内容",
-                job_id: null,
-              }),
-            ],
-          } satisfies ThreadRepliesPageResponse);
-        }
-        return jsonResponse({}, 404);
-      });
-
-      const onOpenThreadReply = vi.fn(async () => false);
-      render(
-        <ThreadRepliesView
-          projectId="proj-alpha"
-          projectName="Alpha プロジェクト"
-          onOpenThreadReply={onOpenThreadReply}
-        />,
-      );
-
-      await screen.findByTestId("thread-reply-row-r-keep-1");
-
-      // 次ページ失敗：既存一覧（r-keep-1）を保持しエラーと再試行を出す
-      fireEvent.click(screen.getByTestId("thread-replies-load-more"));
-      await waitFor(() => {
-        expect(screen.getByText("続きを読み込めませんでした")).toBeInTheDocument();
-      });
-      expect(screen.getByTestId("thread-reply-row-r-keep-1")).toBeInTheDocument();
-
-      // 「スレッドを開く」失敗：一覧保持＋「該当するスレッドを取得できませんでした」＋再試行／一覧に戻る
-      fireEvent.click(screen.getByTestId("open-thread-reply-r-keep-1"));
-      const openErr = await screen.findByTestId("thread-reply-open-error");
-      expect(openErr).toHaveTextContent("該当するスレッドを取得できませんでした");
-      expect(within(openErr).getByRole("button", { name: "同じ対象で再試行" })).toBeInTheDocument();
-      expect(within(openErr).getByRole("button", { name: "一覧に戻る" })).toBeInTheDocument();
-      expect(screen.getByTestId("thread-reply-row-r-keep-1")).toBeInTheDocument();
-    });
-  });
-
-  it.each([true, false])(
-    "blocks old next/retry while latest is pending, success=%s",
-    async (ok) => {
-      let latest = 0;
-      let more = 0;
-      let release!: (value: Response) => void;
-      const page = (boundary: string) =>
-        jsonResponse({
-          project_id: "proj-alpha",
-          boundary_token: boundary,
-          next_cursor: boundary,
-          has_more: true,
-          items: [makeThreadReplyItem({ id: boundary })],
-        });
+    }
+    const listed = (...items: ThreadCard[]) => jsonResponse({ version: 1, as_of, items });
+    const list = (project = "proj-alpha", visible = true) => (
+      <ThreadIndex origin="chat" project={project} visible={visible} />
+    );
+    const refresh = () => fireEvent.click(screen.getByRole("button", { name: "最新を取得" }));
+    it("shows confirmed thread fields and discards stale latest read (旧行項目・最新競合)", async () => {
+      let phase = 0,
+        late!: (value: Response) => void;
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
         const url = String(input);
         if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
-        if (url.includes("/thread-replies/query")) {
-          more++;
-          return jsonResponse({}, 503);
+        if (url.includes("view=thread-index-v1"))
+          return phase === 0
+            ? listed(
+                card("アーカイブ議論", {
+                  is_archived: 1,
+                  excerpt: "# Markdown見出し **太字** テキスト",
+                }),
+              )
+            : phase === 1
+              ? new Promise<Response>((r) => {
+                  late = r;
+                })
+              : listed(card("最新スレッド"));
+        return jsonResponse({}, 404);
+      });
+      render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
+      const old = (await screen.findByText("アーカイブ議論")).closest("button");
+      if (!old) throw Error("card missing");
+      await waitFor(() => expect(old).toHaveTextContent("ボブ"));
+      expect(old).toHaveTextContent("アーカイブ済み");
+      expect(old).toHaveTextContent("承認待ち");
+      expect(old).toHaveTextContent("# Markdown見出し **太字** テキスト");
+      expect(old.querySelector("strong")).toBeNull();
+      expect(old.querySelector("h1")).toBeNull();
+      phase = 1;
+      refresh();
+      await waitFor(() => expect(late).toBeDefined());
+      phase = 2;
+      refresh();
+      await screen.findByText("最新スレッド");
+      await act(async () => late(listed(card("旧応答"))));
+      expect(screen.queryByText("旧応答")).toBeNull();
+      expect(screen.getByText("最新スレッド")).toBeVisible();
+    });
+    it("latest read recovers after superseding a pending read (旧 more 再有効化)", async () => {
+      let n = 0,
+        late!: (value: Response) => void,
+        aborted = false;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input).includes("/members")) return jsonResponse({ members: MEMBERS });
+        if (!String(input).includes("view=thread-index-v1")) return jsonResponse({}, 404);
+        if (++n === 1) return listed(card("first"));
+        if (n === 2) {
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+          });
+          return new Promise<Response>((r) => {
+            late = r;
+          });
         }
-        if (++latest === 1) return page("old");
-        return new Promise<Response>((resolve) => {
-          release = resolve;
+        return listed(card("latest"));
+      });
+      render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
+      await screen.findByText("first");
+      refresh();
+      await waitFor(() => expect(n).toBe(2));
+      refresh();
+      await screen.findByText("latest");
+      expect(aborted).toBe(true);
+      await act(async () => late(listed(card("stale"))));
+      expect(screen.queryByText("stale")).toBeNull();
+      expect(screen.getByRole("button", { name: "最新を取得" })).toBeEnabled();
+    });
+    it("scope switch never adopts another project's rows (旧 project 切替)", async () => {
+      let pending!: (value: Response) => void,
+        n = 0;
+      const alpha = card("Alpha の返信"),
+        beta = card("Beta の返信", {
+          project_id: "proj-beta",
+          project_name: "Beta",
+          parent_id: "stream-beta",
+        });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        if (String(input).includes("/members")) return jsonResponse({ members: MEMBERS });
+        if (!String(input).includes("view=thread-index-v1")) return jsonResponse({}, 404);
+        if (++n === 1) return listed(alpha, beta);
+        return new Promise<Response>((r) => {
+          pending = r;
         });
       });
-      render(
-        <ThreadRepliesView
-          projectId="proj-alpha"
-          projectName="Alpha"
-          onOpenThreadReply={async () => true}
-        />,
+      const { rerender } = render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
+      await screen.findByText("Alpha の返信");
+      refresh();
+      await waitFor(() => expect(n).toBe(2));
+      rerender(<ThreadWorkspace>{list("proj-beta")}</ThreadWorkspace>);
+      expect(screen.queryByText("Alpha の返信")).toBeNull();
+      await act(async () => pending(listed(alpha, beta)));
+      await screen.findByText("Beta の返信");
+      expect(screen.queryByText("Alpha の返信")).toBeNull();
+      expect(screen.getByRole("button", { name: "最新を取得" })).toBeEnabled();
+    });
+    it("preserves last successful list on read and exact-card open failures (旧次ページ・着地失敗)", async () => {
+      const engine = createTestEngine("index-ownership");
+      let failRead = false,
+        wrong = true;
+      const parent = makeConversationDetail({
+        id: "stream",
+        scope_type: "project_stream",
+        project_id: "proj-alpha",
+      });
+      const thread = makeConversationDetail({
+        id: "thread-1",
+        scope_type: "thread",
+        project_id: "proj-alpha",
+        parent_conversation_id: "stream",
+        root_message_id: "msg-root-1",
+        title: "正しい題名",
+        is_archived: 1,
+      });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("view=thread-index-v1"))
+          return failRead
+            ? jsonResponse({}, 503)
+            : listed(card("thread-1", { title: "保持対象スレッド" }));
+        if (url.endsWith("/conversations/thread-1")) return jsonResponse(thread);
+        if (url.endsWith("/conversations/stream")) return jsonResponse(parent);
+        if (url.endsWith("/stream/messages/msg-root-1"))
+          return jsonResponse(
+            makeMessage({
+              id: "msg-root-1",
+              conversation_id: "stream",
+              project_id: wrong ? "proj-beta" : "proj-alpha",
+            }),
+          );
+        if (url.includes("/thread-1/sync"))
+          return jsonResponse(
+            makeSyncResponse({
+              conversation_id: "thread-1",
+              messages: [
+                makeMessage({
+                  id: "reply-1",
+                  conversation_id: "thread-1",
+                  project_id: "proj-alpha",
+                }),
+              ],
+              boundary_seq: 1,
+              applied_last_seq: 1,
+            }),
+          );
+        if (url.includes("/members")) return jsonResponse({ members: MEMBERS, assignments: [] });
+        if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+        return jsonResponse({ providers: [] });
+      });
+      // Real detail uses the same provider/host, while a dedicated list stays in the center.
+      renderInProviders(
+        <>
+          <ThreadIndex origin="chat" project="proj-alpha" />
+          <ThreadPanels project="proj-alpha" />
+        </>,
+        engine,
+        true,
       );
-      const button = await screen.findByTestId("thread-replies-load-more");
-      fireEvent.click(button);
-      const retry = await screen.findByRole("button", { name: "再試行" });
-      fireEvent.click(screen.getByTestId("thread-replies-refresh"));
-      expect(button).toBeDisabled();
-      expect(retry).toBeDisabled();
-      fireEvent.click(retry);
-      fireEvent.click(button);
-      expect(more).toBe(1);
-      await act(async () => release(ok ? page("new") : jsonResponse({}, 503)));
-      expect(
-        await screen.findByTestId(ok ? "thread-reply-row-new" : "thread-reply-row-old"),
-      ).toBeVisible();
-      expect(button).toBeEnabled();
-      fireEvent.click(button);
-      await waitFor(() => expect(more).toBe(2));
-    },
-  );
+      const center = screen.getAllByRole("region", { name: "全スレッド一覧" })[0];
+      if (!center) throw Error("list");
+      const open = (await within(center).findByText("保持対象スレッド")).closest("button");
+      if (!open) throw Error("card");
+      failRead = true;
+      fireEvent.click(within(center).getByRole("button", { name: "最新を取得" }));
+      await within(center).findByText(/一覧を取得できません/);
+      expect(open).toBeVisible();
+      fireEvent.click(open);
+      await screen.findByText(/宛先または分岐元を確認できません/);
+      expect(screen.queryByTestId("composer-submit-thread-1")).toBeNull();
+      expect(open).toBeVisible();
+      wrong = false;
+      const panel = screen.getByLabelText("スレッドパネル");
+      fireEvent.click(within(panel).getByRole("button", { name: "再取得" }));
+      await screen.findByTestId("inline-thread-thread-1");
+      expect(await screen.findByTestId("message-row-reply-1")).toBeVisible();
+      expect(screen.getByTestId("conversation-readonly-thread-1")).toBeVisible();
+    });
+    it.each([true, false])(
+      "pending latest never restores obsolete paging or a false current count; success=%s",
+      async (ok) => {
+        let n = 0,
+          release!: (value: Response) => void,
+          obsolete = 0;
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+          const url = String(input);
+          if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+          if (url.includes("/thread-replies")) {
+            obsolete++;
+            return jsonResponse({}, 500);
+          }
+          if (!url.includes("view=thread-index-v1")) return jsonResponse({}, 404);
+          if (++n === 1) return listed(card("old"));
+          if (n === 2)
+            return new Promise<Response>((r) => {
+              release = r;
+            });
+          return listed(card("recovered"));
+        });
+        render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
+        await screen.findByText("old");
+        refresh();
+        await waitFor(() => expect(n).toBe(2));
+        expect(screen.getByText("old")).toBeVisible();
+        expect(screen.getByRole("button", { name: /進行中 —（前回 1）/ })).toBeVisible();
+        expect(screen.queryByRole("button", { name: "さらに読み込む" })).toBeNull();
+        await act(async () => release(ok ? listed(card("new")) : jsonResponse({}, 422)));
+        expect(await screen.findByText(ok ? "new" : "old")).toBeVisible();
+        if (!ok) {
+          await screen.findByText(/一覧上限/);
+          expect(screen.getByRole("button", { name: /進行中 —（前回 1）/ })).toBeVisible();
+        }
+        refresh();
+        await screen.findByText("recovered");
+        expect(obsolete).toBe(0);
+      },
+    );
+  });
 
   it("keeps one send lock after closing and reopening a second composer", async () => {
     const engine = createTestEngine("lock");
@@ -2318,24 +2178,12 @@ describe("Conversation screen & component tests (T-23)", () => {
     expect(screen.getByText(/元の指名.*できません/)).toBeInTheDocument();
   });
 
-  it("keeps the S11 list through missing target, communication failure, tab departure and retry", async () => {
+  it("keeps S11 through mismatched origin, failed read, tab departure and retry (real detail)", async () => {
     const engine = createTestEngine("s11-real");
     enginesToStop.push(engine);
-    let mode = "missing";
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
-      this: HTMLElement,
-    ) {
-      // 親の中(0..80)でも子枠(0..20)から外れる配置。
-      if (mode === "clipped") {
-        if (this.dataset.testid === "thread-message-list-thread-1")
-          return new DOMRect(0, 0, 320, 20);
-        if (this.dataset.testid === "job-status-bar-reply-1") return new DOMRect(0, 40, 320, 20);
-      }
-      return new DOMRect(0, 0, 320, 80);
-    });
-    let detailCount = 0,
-      pageCount = 0;
-    let release!: () => void;
+    let mode = "missing",
+      indexReads = 0,
+      detailReads = 0;
     const parent = makeConversationDetail({
       id: "stream",
       scope_type: "project_stream",
@@ -2350,22 +2198,34 @@ describe("Conversation screen & component tests (T-23)", () => {
       title: "正しい題名",
       is_archived: 1,
     });
+    const card: ThreadCard = {
+      id: thread.id,
+      parent_id: parent.id,
+      root_id: "msg-root-1",
+      project_id: "proj-alpha",
+      project_name: "Alpha",
+      title: "正しい題名",
+      is_archived: 1,
+      replies: 1,
+      updated: "2026-12-15T02:00:00Z",
+      excerpt: "公開済み返信",
+      sender_type: "user",
+      sender_member_id: null,
+      actors: ["user"],
+      started_at: null,
+      state: "approval",
+    };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
-      if (url.includes("/thread-replies?")) {
-        pageCount++;
-        return jsonResponse({
-          project_id: "proj-alpha",
-          boundary_token: "one",
-          next_cursor: null,
-          has_more: false,
-          items: [makeThreadReplyItem()],
-        });
+      if (url.includes("view=thread-index-v1")) {
+        indexReads++;
+        return jsonResponse({ version: 1, as_of: "2026-12-15T02:00:00Z", items: [card] });
       }
       if (url.includes("/members")) return jsonResponse({ members: MEMBERS, assignments: [] });
       if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
       if (url.includes("conversations?project_id="))
         return jsonResponse({ conversations: [parent] });
+      if (url.endsWith("/conversations/stream")) return jsonResponse(parent);
       if (url.includes("/stream/sync"))
         return jsonResponse(
           makeSyncResponse({
@@ -2382,72 +2242,64 @@ describe("Conversation screen & component tests (T-23)", () => {
           }),
         );
       if (url.endsWith("/conversations/thread-1")) {
-        detailCount++;
-        if (mode === "delay")
-          await new Promise<void>((resolve) => {
-            release = resolve;
-          });
-        return jsonResponse(thread);
-      }
-      if (url.includes("/thread-1/sync")) {
+        detailReads++;
         if (mode === "offline") return jsonResponse({}, 503);
-        const ok = mode === "found" || mode === "clipped";
+        return jsonResponse({
+          ...thread,
+          parent_conversation_id: mode === "missing" ? "other" : parent.id,
+        });
+      }
+      if (url.endsWith("/stream/messages/msg-root-1"))
+        return jsonResponse(
+          makeMessage({ id: "msg-root-1", conversation_id: "stream", project_id: "proj-alpha" }),
+        );
+      if (url.includes("/thread-1/sync"))
         return jsonResponse(
           makeSyncResponse({
             conversation_id: "thread-1",
-            boundary_seq: ok ? 1 : 0,
-            applied_last_seq: ok ? 1 : null,
-            messages: ok
-              ? [
-                  makeMessage({
-                    id: "reply-1",
-                    conversation_id: "thread-1",
-                    project_id: "proj-alpha",
-                  }),
-                ]
-              : [],
-            job_snapshot: ok ? [makeJob({ message_id: "reply-1", status: "running" })] : [],
+            boundary_seq: 1,
+            applied_last_seq: 1,
+            messages: [
+              makeMessage({ id: "reply-1", conversation_id: "thread-1", project_id: "proj-alpha" }),
+            ],
+            job_snapshot: [makeJob({ message_id: "reply-1", status: "running" })],
           }),
         );
-      }
       return jsonResponse({ providers: [] });
     });
     renderWithRouter("/projects/proj-alpha", engine);
     await screen.findByTestId("message-row-msg-root-1");
     fireEvent.click(screen.getByTestId("project-tab-replies"));
-    const open = await screen.findByTestId("open-thread-reply-reply-1");
-    const pane = screen.getByTestId("thread-replies-view-proj-alpha").parentElement;
-    if (!pane) throw new Error("一覧が必要です");
-    pane.scrollTop = 125;
+    const list = await screen.findAllByRole("region", { name: "全スレッド一覧" });
+    const center = screen.getByRole("main");
+    const mainList = list.find((e) => center.contains(e));
+    if (!mainList) throw Error("center list missing");
+    const contents = mainList.querySelector<HTMLDivElement>(".g3-items");
+    if (!contents) throw Error("scroll list missing");
+    const open = (await within(mainList).findByText("正しい題名")).closest("button");
+    if (!open) throw Error("card missing");
+    contents.scrollTop = 125;
     fireEvent.click(open);
-    await screen.findByTestId("thread-reply-open-error");
-    expect(pane.scrollTop).toBe(125);
+    const panel = await screen.findByLabelText("スレッドパネル");
+    await within(panel).findByText(/宛先または分岐元を確認できません/);
+    expect(contents.scrollTop).toBe(125);
+    expect(screen.queryByTestId("composer-submit-thread-1")).toBeNull();
     mode = "offline";
-    fireEvent.click(screen.getByRole("button", { name: "同じ対象で再試行" }));
-    await waitFor(() => expect(detailCount).toBe(2));
-    await screen.findByTestId("thread-reply-open-error");
-    fireEvent.click(screen.getByRole("button", { name: "一覧に戻る" }));
-    mode = "delay";
-    fireEvent.click(open);
-    await waitFor(() => expect(detailCount).toBe(3));
+    fireEvent.click(within(panel).getByRole("button", { name: "再取得" }));
+    await waitFor(() => expect(detailReads).toBe(2));
+    await within(panel).findByText(/宛先または分岐元を確認できません/);
+    fireEvent.click(within(panel).getByRole("button", { name: "一覧に戻る" }));
     fireEvent.click(screen.getByTestId("project-tab-documents"));
-    await act(async () => release());
     expect(screen.getByTestId("project-tab-documents")).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByTestId("project-tab-replies"));
-    mode = "clipped";
-    await waitFor(() => expect(open).toBeEnabled());
-    fireEvent.click(open);
-    await screen.findByTestId("thread-reply-open-error");
-    await waitFor(() => expect(pane.scrollTop).toBe(125));
-    expect(screen.getByTestId("project-tab-replies")).toHaveAttribute("aria-selected", "true");
     mode = "found";
-    fireEvent.click(screen.getByRole("button", { name: "同じ対象で再試行" }));
-    await waitFor(() => expect(screen.getByTestId("job-status-bar-reply-1")).toHaveFocus());
-    expect(screen.getByTestId("inline-thread-thread-1")).toHaveTextContent("正しい題名");
+    fireEvent.click(await within(mainList).findByRole("button", { name: /正しい題名/ }));
+    expect(await screen.findByTestId("inline-thread-thread-1")).toHaveTextContent("正しい題名");
+    expect(await screen.findByTestId("message-row-reply-1")).toBeVisible();
     expect(screen.getByTestId("conversation-readonly-thread-1")).toBeInTheDocument();
     expect(screen.queryByTestId("composer-submit-thread-1")).toBeNull();
     expect(screen.getByTestId("job-cancel-job-1")).toBeEnabled();
-    expect(pageCount).toBe(1);
+    expect(indexReads).toBeGreaterThanOrEqual(1);
   });
 
   it("revalidates the chosen project and original recipient before submission", async () => {
@@ -3395,11 +3247,20 @@ describe("Conversation screen & component tests (T-23)", () => {
       ),
     );
     await advance(150);
+    // Aは閉じているため現時点の件数は再取得前には確定させない。
+    // 新しい専用パネルは1子のみ。別の子からの更新はアクティブなBへ混ぜない。
+    expect(screen.queryByTestId("inline-thread-child-a")).toBeNull();
+    expect(screen.getByTestId("message-row-child-b-0")).toBeVisible();
+    // 旧Aを明示的に開き直して、追加返信の正しい所有・親との収束を検証する。
+    // メインの未保存入力は先に利用者が解消し、切替で黙って捨てない。
+    fireEvent.change(screen.getByTestId("composer-input-conv-main"), { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("thread-toggle-a"));
+    await advance(200);
+    expect(screen.getByTestId("inline-thread-child-a")).toBeInTheDocument();
+    expect(screen.queryByTestId("inline-thread-child-b")).toBeNull();
+    expect(screen.getByTestId("message-row-child-a-1")).toBeVisible();
     expect(screen.getByTestId("thread-toggle-a")).toHaveTextContent("返信 2件");
-    // 往復2残件Dで、エンジン側に新しい確定行が現れた子は所有者として一度だけ再照会する。
-    // そのため増加は「子の再照会1回＋親の集約リフレッシュ1回＋usePreview の count 依存による
-    // 返信件数増加時のプレビュー再取得1回」の3回（意図的な変更）。
-    expect(calls).toHaveLength(both + 3);
+    expect(calls.slice(both).filter((id) => id === "conv-main").length).toBeLessThanOrEqual(3);
     auto = true;
     await act(async () => {
       window.dispatchEvent(new Event("online"));

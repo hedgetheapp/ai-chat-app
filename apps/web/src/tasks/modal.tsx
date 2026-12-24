@@ -25,13 +25,13 @@ export function Modal({
     },
   });
   return createPortal(
-    <div className="fixed inset-0 z-50 grid place-items-center bg-background/80 p-3">
+    <div className="t25-sheet-backdrop fixed inset-0 z-50 grid bg-background/80">
       <div
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="t25-dialog bg-surface text-foreground rounded-[var(--radius-lg)] border border-border p-4 shadow-lg"
+        className="t25-dialog t25-sheet bg-surface text-foreground rounded-[var(--radius-lg)] border border-border p-4 shadow-lg"
         ref={box}
       >
         <h2 className="text-lg font-semibold">{title}</h2>

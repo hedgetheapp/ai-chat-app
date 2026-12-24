@@ -25,7 +25,8 @@
 
   /* アクセント（1色系統：Google Blue） */
   --color-accent: #0b57d0; /* 主操作・リンク・送信アイコン */
-  --color-accent-hover: #0842a0; /* 主操作ホバー */
+  --color-accent-hover: #0842a0;
+  --color-accent-active: #062e6f; /* 主操作ホバー */
   --color-accent-foreground: #ffffff; /* 主操作上の文字 */
   --color-accent-soft: #d3e3fd; /* アクティブナビピル（M3） */
   --color-accent-soft-fg: #041e49; /* アクティブナビピル上の文字 */
@@ -38,7 +39,7 @@
   --color-state-idle-background: #f0f4f9;
   --color-state-working-foreground: #137333;
   --color-state-working-background: #e6f4ea;
-  --color-state-awaiting-foreground: #a45800;
+  --color-state-awaiting-foreground: #b06000;
   --color-state-awaiting-background: #fef7e0;
   --color-state-awaiting-border: #fcd34d;
   --color-state-failed-foreground: #c5221f;
@@ -50,6 +51,8 @@
   --color-destructive-foreground: #c5221f;
   --color-destructive-background: #ffffff;
   --color-destructive-border: #f28b82;
+  --color-destructive-hover: #fce8e6;
+  --color-destructive-active: #fad2cf;
 
   /* 稼働インジケータ */
   --color-presence-connected: #1e8e3e;
@@ -231,7 +234,7 @@
   --settings-row-padding-inline: 16px;
   --settings-dialog-max-width: 560px;
   --member-icon-size-sm: 24px;
-  --member-icon-size-md: 32px;
+  --member-icon-size-md: 28px;
   --member-icon-gap: 8px;
 
   /* ==========================================================================
@@ -297,6 +300,13 @@
   }
 }
 
+@media (min-width: 960px) {
+  :root,
+  :host {
+    --member-icon-size-md: 30px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -306,4 +316,26 @@
     transition-duration: 0.01ms;
     scroll-behavior: auto;
   }
+}
+
+/* A-04: actual disabled colors, including asChild links. Avoid opacity-based colors. */
+[data-ui-button-variant]:is(:disabled, [aria-disabled="true"]) {
+  pointer-events: none;
+  background: #f6f8fc;
+  color: #9aa0a6;
+  border-color: var(--color-border-strong);
+}
+[data-ui-button-variant="default"]:is(:disabled, [aria-disabled="true"]) {
+  background: #e3e7ed;
+  color: #85858f;
+  border-color: transparent;
+}
+[data-ui-button-variant="ghost"]:is(:disabled, [aria-disabled="true"]) {
+  background: transparent;
+  color: #bdc1c6;
+  border-color: transparent;
+}
+[data-ui-button-variant="destructive"]:focus-visible {
+  outline: 2px solid var(--color-destructive-foreground);
+  outline-offset: 2px;
 }

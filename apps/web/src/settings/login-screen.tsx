@@ -5,6 +5,7 @@ import { Button } from "../components/ui/button";
 import { useOutboxEngine } from "../frame";
 import { parseEnabledProvidersCount } from "../frame/providers-status";
 import { sanitizeRelativeRedirect } from "../lib/redirect";
+import { APP_NAME } from "./app-name";
 import {
   isValidMeResponse,
   type LoginErrorPresentation,
@@ -265,11 +266,13 @@ export function LoginScreen() {
   return (
     <main
       data-testid="screen-s1"
-      className="flex min-h-dvh items-center justify-center overflow-y-auto bg-background p-[var(--density-frame-padding)] text-foreground"
+      className="flex min-h-dvh items-center justify-center overflow-y-auto bg-chrome p-[var(--density-frame-padding)] text-foreground"
     >
-      <section className="w-full max-w-[var(--settings-auth-max-width)] rounded-[var(--radius-lg)] border border-border bg-surface p-6">
-        <p className="text-sm font-medium text-muted-foreground">議場</p>
-        <h1 className="mt-1 text-lg font-semibold text-foreground">ログイン</h1>
+      <section className="w-full max-w-[var(--settings-auth-max-width)] rounded-[12px] border border-border bg-surface p-6">
+        <h1 className="text-xl font-semibold text-foreground">{APP_NAME}</h1>
+        <p className="mt-1 text-sm text-muted-foreground">
+          個人用AIワークスペースへログインします。
+        </p>
 
         {redirect ? (
           <div
@@ -416,6 +419,9 @@ export function LoginScreen() {
             {submitting ? "ログイン中…" : "ログイン"}
           </Button>
         </form>
+        <p className="mt-4 text-xs text-muted-foreground">
+          許可された本人アカウントのみログイン可能（新規登録は無効）
+        </p>
       </section>
     </main>
   );

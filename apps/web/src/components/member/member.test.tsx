@@ -146,3 +146,27 @@ describe("S7 MemberStatusSummary", () => {
     expect(screen.getAllByText("育成・戦歴を取得できません")).toHaveLength(2);
   });
 });
+it("uses the same public palette for presets and initials; wraps stage-one icons without forcing 24px", () => {
+  const { container, rerender } = render(
+    <MemberIcon memberId="B" iconPresetId="prism" name="名" size="md" />,
+  );
+  expect(container.firstElementChild).toHaveAttribute("data-member-theme", "green");
+  // jsdom resolves an undefined CSS var to "auto" in computed style, so assert
+  // the inline declaration itself (coordinator correction; value unchanged).
+  expect((container.firstElementChild as HTMLElement).style.width).toBe(
+    "var(--member-icon-size-md)",
+  );
+  rerender(
+    <MemberIcon
+      memberId="B"
+      themeColor="rose"
+      iconPresetId={null}
+      name="名"
+      size="sm"
+      fillContainer
+    />,
+  );
+  expect(container.firstElementChild).toHaveAttribute("data-member-theme", "rose");
+  expect(container.firstElementChild).toHaveTextContent("名");
+  expect(container.firstElementChild).toHaveStyle({ width: "100%", height: "100%" });
+});

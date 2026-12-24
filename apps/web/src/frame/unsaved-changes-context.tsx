@@ -3,14 +3,17 @@ import {
   type ReactNode,
   useCallback,
   useContext,
-  useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
 interface UnsavedChangesContextValue {
   readonly hasUnsavedChanges: boolean;
   readonly dirtyIds: ReadonlySet<string>;
+  /** Action-time guard: do not wait for the next React render to observe a registration. */
+  hasUnsavedChangesNow(): boolean;
   setDirty(id: string, dirty: boolean): void;
   register(id: string): () => void;
 }
@@ -26,21 +29,23 @@ export interface UnsavedChangesProviderProps {
  * 認証停止帯の「再ログイン」押下時に未保存確認ダイアログを出すために使用する。
  */
 export function UnsavedChangesProvider({ children }: UnsavedChangesProviderProps) {
-  const [dirtyIds, setDirtyIds] = useState<ReadonlySet<string>>(() => new Set());
+  // The ref is the same registered set, not an independent second source of truth.
+  // Publish immutable snapshots for rendering, but use the current set for an action
+  // that would lose a draft. A pending state render must not allow that action.
+  const live = useRef<ReadonlySet<string>>(new Set());
+  const [dirtyIds, setDirtyIds] = useState<ReadonlySet<string>>(() => live.current);
 
   const setDirty = useCallback((id: string, dirty: boolean) => {
-    setDirtyIds((prev) => {
-      const exists = prev.has(id);
-      if (dirty === exists) return prev;
-      const next = new Set(prev);
-      if (dirty) {
-        next.add(id);
-      } else {
-        next.delete(id);
-      }
-      return next;
-    });
+    const prev = live.current;
+    const exists = prev.has(id);
+    if (dirty === exists) return;
+    const next = new Set(prev);
+    if (dirty) next.add(id);
+    else next.delete(id);
+    live.current = next;
+    setDirtyIds(next);
   }, []);
+  const hasUnsavedChangesNow = useCallback(() => live.current.size > 0, []);
 
   const register = useCallback(
     (id: string) => {
@@ -56,10 +61,11 @@ export function UnsavedChangesProvider({ children }: UnsavedChangesProviderProps
     () => ({
       hasUnsavedChanges: dirtyIds.size > 0,
       dirtyIds,
+      hasUnsavedChangesNow,
       setDirty,
       register,
     }),
-    [dirtyIds, setDirty, register],
+    [dirtyIds, hasUnsavedChangesNow, setDirty, register],
   );
 
   return <UnsavedChangesContext.Provider value={value}>{children}</UnsavedChangesContext.Provider>;
@@ -79,7 +85,9 @@ export function useUnsavedChanges(): UnsavedChangesContextValue {
 export function useRegisterUnsavedChanges(id: string, isDirty: boolean): void {
   const { setDirty } = useUnsavedChanges();
 
-  useEffect(() => {
+  // Register in the commit that mounts/updates the form, before its visible controls
+  // can be used. Passive effects can leave a newly rendered dirty form unregistered.
+  useLayoutEffect(() => {
     setDirty(id, isDirty);
     return () => {
       setDirty(id, false);
