@@ -1,24 +1,27 @@
 import type { RpgFrameTier } from "@ai-chat-app/shared";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { findMemberIconPreset } from "../components/member/member-icon-presets";
+import { isMemberThemeColor } from "../components/member/member-theme-color";
 import { fetchProvidersList, parseIsoDateTimeMs } from "./providers-api";
-import type { BinaryFlag, ProviderItem } from "./types";
+import type { BinaryFlag, MemberThemePreference, ProviderItem } from "./types";
 
 export type Defaults = {
   default_model: string | null;
   default_effort: string | null;
   default_custom_prompt: string | null;
 };
-export type Profile = Defaults & {
-  name: string;
-  role_title: string;
-  icon_preset_id: string | null;
-  provider_id: string;
-};
+export type Profile = Defaults &
+  MemberThemePreference & {
+    name: string;
+    role_title: string;
+    icon_preset_id: string | null;
+    provider_id: string;
+  };
 export const emptyProfile: Profile = {
   name: "",
   role_title: "",
   icon_preset_id: null,
+  theme_color: null,
   provider_id: "",
   default_model: null,
   default_effort: null,
@@ -243,6 +246,12 @@ export function parseMember(x: unknown): Member {
     name: nonempty(o.name),
     role_title: str(o.role_title),
     icon_preset_id: nullable(o.icon_preset_id),
+    // Preserve absence in legacy responses, never accept arbitrary CSS strings.
+    theme_color: isMemberThemeColor(o.theme_color)
+      ? o.theme_color
+      : o.theme_color === null
+        ? null
+        : undefined,
     provider_id: id(o.provider_id),
     provider_display_name: nonempty(o.provider_display_name),
     default_model: nullable(o.default_model),
@@ -286,6 +295,7 @@ export function toProfile(m: Member): Profile {
     name: m.name,
     role_title: m.role_title,
     provider_id: m.provider_id,
+    theme_color: m.theme_color ?? null,
     icon_preset_id: findMemberIconPreset(m.icon_preset_id)?.id ?? null,
     default_model: m.default_model,
     default_effort: m.default_effort,
@@ -329,6 +339,10 @@ export function profilePatch(v: Profile, p: ProviderItem, saved?: Member) {
   if (v.name.trim() !== saved?.name) patch.name = v.name.trim();
   if (v.role_title !== saved?.role_title) patch.role_title = v.role_title;
   if (v.icon_preset_id !== saved?.icon_preset_id) patch.icon_preset_id = v.icon_preset_id;
+  const theme = v.theme_color;
+  if (theme !== undefined && theme !== null && !isMemberThemeColor(theme))
+    throw new Problem("rejected", "有効なテーマカラーを選択してください");
+  if (theme !== undefined && theme !== (saved?.theme_color ?? null)) patch.theme_color = theme;
   for (const k of ["default_model", "default_effort", "default_custom_prompt"] as const)
     if (v[k] !== saved?.[k]) patch[k] = v[k];
   verifyValues(
@@ -350,6 +364,9 @@ export function saveMember(patch: Partial<Profile>, s: AbortSignal, saved?: Memb
           ? m.id === saved.id && m.provider_id === saved.provider_id
           : m.provider_id === patch.provider_id,
       );
+      // Old servers may ignore unknown fields: a 2xx without an explicit echo
+      // (including null on clear) is not proof that the preference was saved.
+      if (patch.theme_color !== undefined) check(o.theme_color === patch.theme_color);
       return m;
     },
     s,

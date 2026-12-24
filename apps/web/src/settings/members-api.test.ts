@@ -6,6 +6,7 @@ import {
   members,
   parseMember,
   profilePatch,
+  saveMember,
   switchProvider,
   toProfile,
 } from "./members-api";
@@ -186,4 +187,25 @@ it("差し替えのプレビューは confirm を送らず、一括確定のみ 
   await switchProvider(m, payload, s);
   await switchProvider(m, payload, s, true);
   expect(calls).toEqual([payload, { ...payload, confirm: true }]);
+});
+it("old/missing public colors stay automatic; only actual preference changes are sent", () => {
+  expect(toProfile(m).theme_color).toBeNull();
+  expect(profilePatch(v, provider, m)).not.toHaveProperty("theme_color");
+  expect(profilePatch({ ...v, theme_color: "rose" }, provider, m)).toEqual({ theme_color: "rose" });
+  const saved = parseMember({ ...m, theme_color: "rose" });
+  expect(toProfile(saved).theme_color).toBe("rose");
+  expect(profilePatch({ ...toProfile(saved), theme_color: null }, provider, saved)).toEqual({
+    theme_color: null,
+  });
+  expect(toProfile(parseMember({ ...m, theme_color: "invalid" })).theme_color).toBeNull();
+});
+it("treats ignored theme edits and unconfirmed resets as uncertain, not success", async () => {
+  const signal = new AbortController().signal;
+  vi.stubGlobal("fetch", async () => Response.json(m));
+  await expect(saveMember({ theme_color: "purple" }, signal, m)).rejects.toBeDefined();
+  await expect(saveMember({ theme_color: null }, signal, m)).rejects.toBeDefined();
+  vi.stubGlobal("fetch", async () => Response.json({ ...m, theme_color: "purple" }));
+  await expect(saveMember({ theme_color: "purple" }, signal, m)).resolves.toMatchObject({
+    theme_color: "purple",
+  });
 });

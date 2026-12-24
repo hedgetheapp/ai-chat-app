@@ -53,6 +53,7 @@ const labels: Record<keyof Profile, string> = {
   name: "名前",
   role_title: "役職",
   icon_preset_id: "アイコン",
+  theme_color: "テーマカラー",
   provider_id: "接続先",
   default_model: "既定モデル",
   default_effort: "既定推論レベル",

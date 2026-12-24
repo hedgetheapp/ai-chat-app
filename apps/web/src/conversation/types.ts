@@ -4,6 +4,7 @@ import type {
   MessageDeliveryStatus,
   MessageSenderType,
 } from "@ai-chat-app/shared";
+import type { MemberThemeColor } from "../components/member/member-theme-color";
 import type { ConfirmedMessage } from "../lib/outbox";
 
 export interface ConversationDetail {
@@ -102,6 +103,7 @@ export interface ConversationMember {
   readonly name: string;
   readonly role_title: string;
   readonly icon_preset_id: string | null;
+  readonly theme_color?: MemberThemeColor | null;
   readonly is_archived: boolean;
 }
 

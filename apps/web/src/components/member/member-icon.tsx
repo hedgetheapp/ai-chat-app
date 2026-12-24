@@ -5,6 +5,7 @@ import {
   MEMBER_ICON_PRESETS,
   type MemberIconPreset,
 } from "./member-icon-presets";
+import { type MemberThemeColor, memberThemeColor, memberThemePaint } from "./member-theme-color";
 
 export type MemberIconSize = "sm" | "md";
 
@@ -34,6 +35,10 @@ export interface MemberIconProps {
   readonly iconPresetId: string | null;
   readonly name: string | null;
   readonly size: MemberIconSize;
+  readonly memberId?: string | null;
+  readonly themeColor?: MemberThemeColor | null;
+  /** Conversation row wrapper sets regular vs thread dimensions. */
+  readonly fillContainer?: boolean;
   /** カタログ差し替え用（既定は MEMBER_ICON_PRESETS） */
   readonly presets?: ReadonlyArray<MemberIconPreset>;
   readonly className?: string;
@@ -59,6 +64,9 @@ export function MemberIcon({
   iconPresetId,
   name,
   size,
+  memberId,
+  themeColor,
+  fillContainer = false,
   presets = MEMBER_ICON_PRESETS,
   className,
 }: MemberIconProps) {
@@ -66,21 +74,24 @@ export function MemberIcon({
   const preset = findMemberIconPreset(iconPresetId, presets);
   const initial = preset ? null : getFirstCharacter(name);
 
+  const color = memberThemeColor(memberId ?? "", themeColor);
   const kind = preset ? "preset" : initial ? "initial" : "generic";
 
   return (
     <span
       aria-hidden="true"
       data-icon-kind={kind}
+      data-member-theme={color}
       data-icon-preset={preset?.id}
       data-size={size}
       className={cn(
-        "inline-flex shrink-0 items-center justify-center rounded-[var(--radius-full)] border border-border-strong bg-background font-medium text-foreground select-none",
+        "inline-flex shrink-0 items-center justify-center rounded-[var(--radius-full)] font-medium select-none",
         className,
       )}
       style={{
-        width: config.outerSizeVar,
-        height: config.outerSizeVar,
+        width: fillContainer ? "100%" : config.outerSizeVar,
+        height: fillContainer ? "100%" : config.outerSizeVar,
+        ...memberThemePaint(color),
       }}
     >
       {preset ? (

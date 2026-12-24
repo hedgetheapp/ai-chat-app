@@ -1,9 +1,10 @@
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
 import { useOpenJobDetail } from "../board";
 import { bindRow } from "../board/pane";
 import { Markdown } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
+import { memberThemeColor, memberThemePaint } from "../components/member/member-theme-color";
 import { ContextualDateTime, FullDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
@@ -204,6 +205,7 @@ export function MessageRow({
 
     return (
       <article
+        data-cv-icon-thread={(stageOne && isThread) || undefined}
         data-cv-row={stageOne ? "self" : undefined}
         data-conversation={row.entry.conversation_id}
         data-row-kind={row.kind}
@@ -325,6 +327,11 @@ export function MessageRow({
     isAi && row.message.sender_member_id
       ? (membersById.get(row.message.sender_member_id) ?? null)
       : null;
+  const senderTheme = memberThemeColor(
+    row.message.sender_member_id ?? "",
+    senderMember?.theme_color,
+  );
+  const senderPaint = memberThemePaint(senderTheme);
   const senderName = isAi
     ? (senderMember?.name ?? row.message.sender_member_id?.slice(0, 8) ?? "AI メンバー")
     : "清志";
@@ -483,6 +490,10 @@ export function MessageRow({
         rowRef.current = node;
         proof.ref(node);
       }}
+      style={
+        stageOne && isAi ? ({ "--cv-member-ink": senderPaint.color } as CSSProperties) : undefined
+      }
+      data-cv-icon-thread={(stageOne && isThread) || undefined}
       data-cv-row={stageOne ? (isAi ? "ai" : "self") : undefined}
       data-menu={(stageOne && menu) || undefined}
       data-board-kind={isAi ? "result" : "message"}
@@ -534,9 +545,12 @@ export function MessageRow({
             <span className="cv-avatar" aria-hidden="true">
               {isAi ? (
                 <MemberIcon
+                  memberId={row.message.sender_member_id}
+                  themeColor={senderTheme}
                   iconPresetId={senderMember?.icon_preset_id ?? null}
                   name={senderName}
-                  size="sm"
+                  size={isThread ? "sm" : "md"}
+                  fillContainer
                 />
               ) : (
                 "清"
@@ -576,12 +590,19 @@ export function MessageRow({
               <div className="flex items-center gap-[var(--member-icon-gap)]">
                 {isAi ? (
                   <MemberIcon
+                    memberId={row.message.sender_member_id}
+                    themeColor={senderTheme}
                     iconPresetId={senderMember?.icon_preset_id ?? null}
                     name={senderName}
-                    size="sm"
+                    size={isThread ? "sm" : "md"}
                   />
                 ) : null}
-                <span className="text-sm font-semibold text-foreground">{senderName}</span>
+                <span
+                  className="text-sm font-semibold text-foreground"
+                  style={isAi ? { color: senderPaint.color } : undefined}
+                >
+                  {senderName}
+                </span>
                 {isPartialCancelled ? (
                   <StateBadge state="idle" label="中断済み（途中まで）" />
                 ) : null}
