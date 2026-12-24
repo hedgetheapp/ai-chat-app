@@ -1,5 +1,5 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
@@ -57,7 +57,7 @@ function sanitizeRelativeRedirect(path: string): string {
 export function AuthPausedBanner() {
   const snapshot = useOutboxSnapshot();
   const pendingCount = useOutboxPendingCount();
-  const { hasUnsavedChanges } = useUnsavedChanges();
+  const { hasUnsavedChangesNow } = useUnsavedChanges();
   const navigate = useNavigate();
   const currentHref = useRouterState({
     select: (s) => `${s.location.pathname}${s.location.searchStr}`,
@@ -67,7 +67,7 @@ export function AuthPausedBanner() {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const isAuthPaused = snapshot.meta?.auth_paused === true;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isAuthPaused) {
       setConfirmOpen(false);
     }
@@ -94,7 +94,9 @@ export function AuthPausedBanner() {
   };
 
   const handleReloginClick = () => {
-    if (hasUnsavedChanges) {
+    // Read the registered state at the action boundary, including a registration
+    // completed in the current commit but not yet reflected in a rendered snapshot.
+    if (hasUnsavedChangesNow()) {
       setConfirmOpen(true);
       return;
     }

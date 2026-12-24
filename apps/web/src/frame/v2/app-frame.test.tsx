@@ -97,8 +97,9 @@ describe("通常ルートのフレーム", () => {
       screen.getByTestId("screen-s8-main-conversation"),
     );
     expect(within(frame).getByTestId("window-host")).toBeInTheDocument();
-    const right = within(frame).getByRole("complementary", { name: "稼働状態" });
+    const right = within(frame).getByRole("complementary", { name: "会話コンパニオン" });
     expect(await within(right).findByText("オンライン")).toBeVisible();
+    fireEvent.click(within(right).getByText("稼働状態", {exact:true}));
     expect(within(right).getByText("送信箱 未達 0件")).toBeVisible();
     expect(screen.queryByTestId("outbox-status-link")).toBeNull();
     expect(screen.queryByText("表示確認用の合成状態")).toBeNull();
@@ -185,6 +186,9 @@ describe("通常ルートのフレーム", () => {
     fail = true;
     fireEvent(window, new Event("online"));
     expect(await screen.findByText(/最新状態の取得に失敗/)).toBeVisible();
-    expect(screen.getByText("前回 オフライン")).toBeVisible();
+    const right=screen.getByRole("complementary",{name:"会話コンパニオン"});
+    expect(within(right).getByText("前回 オフライン")).toBeVisible();
+    fireEvent.click(within(right).getByText("稼働状態",{exact:true}));
+    expect(within(right).getByText("稼働情報の詳細")).toBeVisible();
   });
 });

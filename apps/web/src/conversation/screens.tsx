@@ -567,7 +567,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
             hidden={!showingReplies}
             className="min-h-0 w-full flex-1 overflow-y-auto"
           >
-            <ThreadIndex key={projectId} origin="chat" project={projectId} />
+            <ThreadIndex key={projectId} origin="chat" project={projectId} visible={showingReplies} />
           </div>
         ) : null}
 

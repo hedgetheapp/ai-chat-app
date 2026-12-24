@@ -5,7 +5,7 @@ WITH threads AS (
  SELECT t.id, t.title, t.project_id, p.name AS project_name, t.parent_conversation_id AS parent_id,
         t.root_message_id AS root_id, t.created_at, t.is_archived
  FROM conversations t JOIN conversations parent ON parent.id=t.parent_conversation_id
- JOIN messages root ON root.id=t.root_message_id AND root.conversation_id=parent.id
+ JOIN messages root ON root.id=t.root_message_id AND root.conversation_id=parent.id AND root.project_id IS t.project_id
  LEFT JOIN projects p ON p.id=t.project_id
  WHERE t.scope_type='thread' AND parent.project_id IS t.project_id
  AND ((parent.scope_type='main' AND t.project_id IS NULL)
@@ -30,6 +30,8 @@ WITH threads AS (
  max(j.status IN ('running','queued','handoff')) AS active,
  min(CASE WHEN j.status='running' THEN j.started_at END) AS started_at,
  max(j.status='running') AS running,
+ max(CASE WHEN j.status IS NULL OR j.status NOT IN ('queued','running','handoff','waiting_approval','manual_review','unresumable','completed','failed','cancelled') THEN 1 ELSE 0 END) AS unknown_status,
+ max(CASE WHEN o.id IS NULL THEN 1 ELSE 0 END) AS unmatched_request,
  sum(CASE WHEN o.server_seq=req.seq AND j.message_id=o.id THEN 1 ELSE 0 END) AS last_jobs,
  sum(CASE WHEN o.server_seq=req.seq AND j.status='completed' AND r.id IS NOT NULL THEN 1 ELSE 0 END) AS last_proven
  FROM ai_jobs j JOIN threads t ON t.id=j.conversation_id
@@ -51,6 +53,7 @@ SELECT t.id,t.parent_id,t.root_id,t.title,t.project_id,t.project_name,t.is_archi
  n.excerpt,n.sender_type,n.sender_member_id,COALESCE(a.actor_json,'[]') AS actor_json,j.started_at,
  CASE WHEN j.approval=1 THEN 'approval' WHEN j.attention=1 THEN 'attention'
  WHEN j.running=1 THEN 'running' WHEN j.active=1 THEN 'queued'
+ WHEN j.unknown_status=1 OR j.unmatched_request=1 THEN 'unknown'
  WHEN j.last_jobs>0 AND j.last_proven=j.last_jobs AND n.delivery_status='completed'
  AND n.sender_type='ai_member' AND EXISTS (
  SELECT 1 FROM ai_jobs lastj JOIN pub reqm ON reqm.id=lastj.message_id AND reqm.conversation_id=t.id AND reqm.sender_type='user'

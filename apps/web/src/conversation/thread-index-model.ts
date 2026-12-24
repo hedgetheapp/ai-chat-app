@@ -10,10 +10,11 @@ export interface ThreadCard extends ThreadRef {
 const record=(v:unknown):v is Record<string,unknown>=>!!v && typeof v==='object' && !Array.isArray(v);
 const str=(v:unknown):v is string=>typeof v==='string' && !!v.trim();
 const nullable=(v:unknown)=>v===null||typeof v==='string';
-export function parseIndex(raw:unknown):ThreadCard[] {
- if (!record(raw)||raw.version!==1||!str(raw.as_of)||!Number.isFinite(Date.parse(raw.as_of))||!Array.isArray(raw.items)) throw Error('不正なスレッド一覧');
+export interface IndexSnapshot { items:ThreadCard[]; as_of:string }
+export function parseIndex(raw:unknown):IndexSnapshot {
+ if (!record(raw)||raw.version!==1||!str(raw.as_of)||!Number.isFinite(Date.parse(raw.as_of))||!Array.isArray(raw.items)||raw.items.length>1000) throw Error('不正なスレッド一覧');
  const ids=new Set<string>();
- return raw.items.map((r:unknown)=>{
+ const items=raw.items.map((r:unknown)=>{
    if (!record(r)||!str(r.id)||ids.has(r.id)||!str(r.parent_id)||!str(r.root_id)||!nullable(r.project_id)||
     (r.project_id===null?r.project_name!==null:!str(r.project_id)||!str(r.project_name))||
     typeof r.title!=='string'||(r.is_archived!==0&&r.is_archived!==1)||
@@ -22,9 +23,10 @@ export function parseIndex(raw:unknown):ThreadCard[] {
     !nullable(r.excerpt)||!nullable(r.started_at)||!nullable(r.sender_member_id)||
     ![null,'user','ai_member'].some(v=>v===r.sender_type)||!Array.isArray(r.actors)||
     !r.actors.every(a=>typeof a==='string'&&(a==='user'||/^member:.+/.test(a)))||
-    !['approval','running','queued','attention','complete','unknown'].includes(String(r.state))) throw Error('不正なスレッド項目');
+    typeof r.state!=='string'||!['approval','running','queued','attention','complete','unknown'].includes(r.state)) throw Error('不正なスレッド項目');
    ids.add(r.id); return r as unknown as ThreadCard;
  });
+ return {items,as_of:raw.as_of};
 }
 export function groupCards(rows:readonly ThreadCard[],scope:Scope,project:string|null|undefined){
  const visible=rows.filter(r=>scope==='all'||r.project_id===project);
@@ -32,7 +34,7 @@ export function groupCards(rows:readonly ThreadCard[],scope:Scope,project:string
 }
 export const initialScope=(origin:'nav'|'chat'):Scope=>origin==='nav'?'all':'chat';
 export const affiliation=(r:ThreadCard)=>r.project_id===null?'# メイン会話':'# '+r.project_name;
-export async function requestIndex(signal:AbortSignal):Promise<ThreadCard[]>{
+export async function requestIndex(signal:AbortSignal):Promise<IndexSnapshot>{
  const res=await fetch('/api/v1/conversations?view=thread-index-v1',{method:'GET',credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'},signal});
  if(!res.ok) throw Error(res.status===422?'一覧上限を超えました。部分的な件数は表示しません。':'一覧を取得できません ('+res.status+')');
  return parseIndex(await res.json());

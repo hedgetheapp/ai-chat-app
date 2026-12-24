@@ -15,6 +15,8 @@ import {
 import { DetailRoute } from "./documents/document-detail-screen";
 import { RevisionReviewRoute } from "./documents/revision-review-screen";
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
+import { useUnsavedChanges } from "./frame/unsaved-changes-context";
+import { useOutboxSnapshot } from "./frame/outbox-context";
 import { ThreadIndexRoute } from "./conversation/thread-index";
 import { ThreadWorkspace, useThreadWorkspace } from "./conversation/thread-workspace";
 import { ThreadPanels } from "./conversation/thread-panels";
@@ -78,8 +80,10 @@ function buildRouteTree(options?: AppRouterOptions) {
   const Frame = import.meta.env.VITE_APP_FRAME === "common" ? CommonFrame : AppFrame;
   function AppWithThreads() {
     const path = useRouterState({ select:s=>s.location.pathname });
+    const {hasUnsavedChanges,hasUnsavedChangesNow}=useUnsavedChanges();
+    const authPaused=useOutboxSnapshot().meta?.auth_paused===true;
     if (path === "/login") return <Frame/>;
-    return <ThreadWorkspace><Frame/>{Frame===CommonFrame && <CommonThreadFallback/>}</ThreadWorkspace>;
+    return <ThreadWorkspace path={path.replace(/\/+$/, '')||'/'} dirty={hasUnsavedChanges} isDirtyNow={hasUnsavedChangesNow} authPaused={authPaused}><Frame/>{Frame===CommonFrame && <CommonThreadFallback/>}</ThreadWorkspace>;
   }
   const normalFrame = () => (
     <OutboxProvider engine={options?.outboxEngine}>

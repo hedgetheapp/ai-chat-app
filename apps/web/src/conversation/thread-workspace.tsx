@@ -1,57 +1,186 @@
 import {createContext,useCallback,useContext,useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
 import {fetchMembers} from './api';
+import {ThreadCardDetail} from './thread-card-detail';
 import type {ConversationMember} from './types';
-import {requestIndex,type ThreadCard,type ThreadRef} from './thread-index-model';
+import {requestIndex,type IndexSnapshot,type ThreadRef} from './thread-index-model';
 
 export type PanelTab='thread'|'list'|'board';
-type Target={kind:'card';ref:ThreadRef}|{kind:'origin';ref:ThreadRef;owner:symbol;dismiss:()=>void};
+type TargetInput={kind:'card';ref:ThreadRef}|{kind:'origin';ref:ThreadRef;owner:symbol;surface:symbol;mini:boolean;dismiss:()=>void};
+type Target=TargetInput&{path:string;generation:number};
+export type IndexState='idle'|'loading'|'ready'|'error';
+const equal=(a:ThreadRef,b:ThreadRef)=>a.id===b.id&&a.parent_id===b.parent_id&&a.root_id===b.root_id&&a.project_id===b.project_id;
 type Workspace={
- tab:PanelTab;setTab:(t:PanelTab)=>void;target:Target|null;open:(t:Target)=>void;release:(id:symbol)=>void;close:()=>void;
- host:HTMLDivElement|null;setHost:(e:HTMLDivElement|null)=>void;
- rows:ThreadCard[]|null;members:ConversationMember[];error:string|null;reload:()=>void;
+ tab:PanelTab;setTab:(t:PanelTab)=>void;target:Target|null;open:(t:TargetInput)=>boolean;release:(id:symbol)=>void;close:()=>boolean;closePath:(path:string)=>void;
+ path:string;host:HTMLDivElement|null;setHost:(owner:symbol,e:HTMLDivElement|null)=>void;portal:HTMLDivElement|null;
+ showLanding:(surface:symbol,parent:string,project:string|null,thread:string)=>void;
+ getLandingHost:(surface:symbol,parent:string,project:string|null,thread:string)=>HTMLDivElement|null;
+ snapshot:IndexSnapshot|null;indexState:IndexState;members:readonly ConversationMember[];error:string|null;reload:()=>void;
+ subscribeIndex:()=>()=>void;registerMemberSource:()=>()=>void;publishMembers:(members:readonly ConversationMember[])=>void;
+ notice:string|null;
 };
 const Context=createContext<Workspace|null>(null);
 export const useThreadWorkspace=()=>useContext(Context);
-export function ThreadWorkspace({children}:{children:ReactNode}){
+export function useIndexConsumer(active:boolean){
+ const c=useThreadWorkspace(),subscribe=c?.subscribeIndex;
+ useLayoutEffect(()=>active&&subscribe?subscribe():undefined,[active,subscribe]);
+}
+/** Names for cards reuse the ordinary conversation's read; never a recipient/permission decision. */
+export function useThreadMemberSource(){
+ const c=useThreadWorkspace(),register=c?.registerMemberSource;
+ useLayoutEffect(()=>register?.(),[register]);
+ return c?.publishMembers;
+}
+export function ThreadWorkspace({children,path='/',dirty=false,isDirtyNow,authPaused=false}:{children:ReactNode;path?:string;dirty?:boolean;isDirtyNow?:()=>boolean;authPaused?:boolean}){
  const [tab,setTab]=useState<PanelTab>('list'),[target,setTarget]=useState<Target|null>(null);
- const ref=useRef<Target|null>(null);
- const [host,setHost]=useState<HTMLDivElement|null>(null);
- const [rows,setRows]=useState<ThreadCard[]|null>(null),[members,setMembers]=useState<ConversationMember[]>([]);
- const [error,setError]=useState<string|null>(null),[seq,setSeq]=useState(0);
- const reload=useCallback(()=>setSeq(n=>n+1),[]);
+ const targetRef=useRef<Target|null>(null),generation=useRef(0);
+ const pathRef=useRef(path),dirtyRef=useRef(dirty),dirtyNowRef=useRef(isDirtyNow);
+ pathRef.current=path;dirtyRef.current=dirty;dirtyNowRef.current=isDirtyNow;
+ const [host,setHostState]=useState<HTMLDivElement|null>(null);
+ const hostRef=useRef<HTMLDivElement|null>(null),hostOwner=useRef<symbol|null>(null);
+ const [portal]=useState(()=>{
+   if(typeof document==='undefined')return null;
+   const e=document.createElement('div');e.style.cssText='display:flex;flex:1;min-width:0;min-height:0;flex-direction:column';return e;
+ });
+ const [notice,setNotice]=useState<string|null>(null);
+ // The slot owns the attachment. Ref callbacks run before component layout effects.
+ // The former delayed parent effect could leave a mounted child in a detached portal
+ // while the landing lookup was trying to synchronise it. A late null callback from
+ // the replaced desktop/sheet slot must not detach the new slot's portal.
+ const setHost=useCallback((owner:symbol,node:HTMLDivElement|null)=>{
+   if(node){
+     hostOwner.current=owner;
+     hostRef.current=node;
+     if(portal&&portal.parentNode!==node)node.appendChild(portal);
+     setHostState(node);
+   }else if(hostOwner.current===owner){
+     if(portal?.parentNode===hostRef.current)portal?.remove();
+     hostOwner.current=null;hostRef.current=null;setHostState(null);
+   }
+ },[portal]);
+ const connected=!!host&&!!portal&&portal.parentNode===host&&host.isConnected;
+ const mountedCard=useRef<number|null>(null);
+ useLayoutEffect(()=>{
+   if(target?.kind!=='card')mountedCard.current=null;
+   else if(connected)mountedCard.current=target.generation;
+ },[target,connected]);
+ const [snapshot,setSnapshot]=useState<IndexSnapshot|null>(null);
+ const [members,setMembers]=useState<readonly ConversationMember[]>([]);
+ const [indexState,setIndexState]=useState<IndexState>('idle'),[error,setError]=useState<string|null>(null),[seq,setSeq]=useState(0);
+ const [consumers,setConsumers]=useState(0),[memberSources,setMemberSources]=useState(0);
+ const subscribeIndex=useCallback(()=>{setConsumers(n=>n+1);return()=>setConsumers(n=>n-1)},[]);
+ const registerMemberSource=useCallback(()=>{setMemberSources(n=>n+1);return()=>setMemberSources(n=>n-1)},[]);
+ const publishMembers=useCallback((m:readonly ConversationMember[])=>setMembers(m),[]);
+ const requestOwner=useRef<AbortController|null>(null);
+ const reload=useCallback(()=>{requestOwner.current?.abort();setSeq(n=>n+1)},[]);
+ const [available,setAvailable]=useState(()=>typeof document!=='undefined'&&document.visibilityState!=='hidden'&&navigator.onLine);
  useEffect(()=>{
-   const ac=new AbortController();let timer:number|undefined;
+   const read=()=>setAvailable(document.visibilityState!=='hidden'&&navigator.onLine);
+   document.addEventListener('visibilitychange',read);window.addEventListener('online',read);window.addEventListener('offline',read);
+   return()=>{document.removeEventListener('visibilitychange',read);window.removeEventListener('online',read);window.removeEventListener('offline',read)};
+ },[]);
+ const reading=consumers>0&&available&&!authPaused;
+ // One shared, all-scope snapshot. Each visible consumer filters it locally. No route-only requests.
+ useLayoutEffect(()=>{
+   if(!reading){setIndexState('idle');return}
+   const ac=new AbortController();requestOwner.current=ac;let timer:number|undefined;
    const read=async()=>{
-     try {const next=await requestIndex(ac.signal);if(!ac.signal.aborted){setRows(next);setError(null)}}
-     catch(e){if(!ac.signal.aborted){setRows(null);setError(e instanceof Error?e.message:'取得失敗')}}
+     setIndexState('loading');
+     try {const next=await requestIndex(ac.signal);if(!ac.signal.aborted){setSnapshot(next);setError(null);setIndexState('ready')}}
+     catch(e){if(!ac.signal.aborted){setError(e instanceof Error?e.message:'取得失敗');setIndexState('error')}}
      finally{if(!ac.signal.aborted)timer=window.setTimeout(read,30000)}
    };
-   void read(); void fetchMembers(true,ac.signal).then(m=>{if(!ac.signal.aborted)setMembers([...m])},()=>{if(!ac.signal.aborted)setMembers([])});
-   return()=>{ac.abort();window.clearTimeout(timer)};
- },[seq]);
- const close=useCallback(()=>{const old=ref.current;ref.current=null;setTarget(null);if(old?.kind==='origin')old.dismiss()},[]);
- const open=useCallback((t:Target)=>{
-   const old=ref.current;
-   ref.current=t;setTarget(t);setTab('thread');
-   if(old?.kind==='origin' && (t.kind!=='origin'||old.owner!==t.owner))old.dismiss();
+   void read();
+   return()=>{ac.abort();if(requestOwner.current===ac)requestOwner.current=null;window.clearTimeout(timer)};
+ },[reading,seq]);
+ const needMembers=reading&&memberSources===0;
+ useEffect(()=>{
+   if(!needMembers)return;
+   const ac=new AbortController();
+   void fetchMembers(true,ac.signal).then(m=>{if(!ac.signal.aborted)setMembers(m)},()=>{/* Display identifiers only on failure; do not infer eligibility. */});
+   return()=>ac.abort();
+ },[needMembers,seq]);
+ const allowed=useCallback(()=>{
+   if(!(dirtyNowRef.current?.()??dirtyRef.current))return true;
+   setNotice('未保存の入力があります。元のスレッドで保存するか既存の編集操作で取り消してから切り替えてください。');
+   setTab('thread');return false;
  },[]);
- const release=useCallback((id:symbol)=>{if(ref.current?.kind==='origin'&&ref.current.owner===id){ref.current=null;setTarget(null)}},[]);
- const v=useMemo(()=>({tab,setTab,target,open,release,close,host,setHost,rows,members,error,reload}),[tab,target,open,release,close,host,rows,members,error,reload]);
- return <Context.Provider value={v}>{children}</Context.Provider>
+ const clear=useCallback((old:Target)=>{
+   if(targetRef.current!==old)return;
+   targetRef.current=null;setTarget(null);setNotice(null);
+   if(old.kind==='origin')old.dismiss();
+ },[]);
+ const close=useCallback(()=>{
+   const old=targetRef.current;
+   if(!old)return true;
+   if(!allowed())return false;
+   clear(old);setTab('list');return true;
+ },[allowed,clear]);
+ const closePath=useCallback((oldPath:string)=>{
+   const old=targetRef.current;
+   if(old?.path===oldPath){if(!allowed())return;clear(old);setTab('list')}
+ },[allowed,clear]);
+ const previousPath=useRef(path);
+ useLayoutEffect(()=>{if(previousPath.current!==path){const old=previousPath.current;previousPath.current=path;closePath(old)}},[path,closePath]);
+ const open=useCallback((t:TargetInput)=>{
+   const old=targetRef.current;
+   if(old&&old.path===pathRef.current&&equal(old.ref,t.ref)){
+     if(old.kind==='origin'&&t.kind==='origin'&&old.owner!==t.owner){
+       // Mini/window and main can share one expanded store. The existing owner is authoritative;
+       // a second surface never replaces it merely because it rendered.
+       if(!old.mini||t.mini)return false;
+       if(!allowed())return false;
+       // Same public thread, now primary surface. Do not collapse the shared expansion.
+       const next:Target={...t,path:pathRef.current,generation:++generation.current};
+       targetRef.current=next;setTarget(next);setTab('thread');setNotice(null);return true;
+     }
+     if(old.kind===t.kind||t.kind==='card'){setTab('thread');return true}
+   }
+   if(old&&!allowed())return false;
+   const next:Target={...t,path:pathRef.current,generation:++generation.current};
+   targetRef.current=next;setTarget(next);setTab('thread');setNotice(null);
+   if(old?.kind==='origin'&&(t.kind!=='origin'||old.owner!==t.owner))old.dismiss();
+   return true;
+ },[allowed]);
+ const release=useCallback((id:symbol)=>{
+   const old=targetRef.current;
+   if(old?.kind==='origin'&&old.owner===id){targetRef.current=null;setTarget(null);setNotice(null);setTab('list')}
+ },[]);
+ // This is called after the landing lookup; no document-wide selector or mini-window alias.
+ const showLanding=useCallback((surface:symbol,parent:string,project:string|null,thread:string)=>{
+   const t=targetRef.current;
+   if(t?.kind==='origin'&&t.path===pathRef.current&&t.surface===surface&&t.ref.parent_id===parent&&t.ref.project_id===project&&t.ref.id===thread)setTab('thread');
+ },[]);
+ const getLandingHost=useCallback((surface:symbol,parent:string,project:string|null,thread:string)=>{
+   const t=targetRef.current,h=hostRef.current;
+   if(!t||t.kind!=='origin'||t.path!==pathRef.current||t.surface!==surface||t.ref.parent_id!==parent||t.ref.project_id!==project||t.ref.id!==thread||!h?.isConnected||h.closest('[hidden]')!==null||!portal||portal.parentNode!==h)return null;
+   const detail=Array.from(portal.children).find((e):e is HTMLDivElement=>e instanceof HTMLDivElement&&e.dataset.g3Generation===String(t.generation)&&e.dataset.g3Verified==='true'&&e.dataset.g3Root===t.ref.root_id&&e.dataset.g3Parent===parent&&e.dataset.g3Thread===thread);
+   return detail&&detail.closest('[hidden]')===null?detail:null;
+ },[portal]);
+ const v=useMemo(()=>({tab,setTab,target,open,release,close,closePath,path,host,setHost,portal,getLandingHost,showLanding,snapshot,indexState:reading?indexState:'idle' as const,members,error,reload,subscribeIndex,registerMemberSource,publishMembers,notice}),[tab,target,open,release,close,closePath,path,host,setHost,portal,getLandingHost,showLanding,snapshot,indexState,reading,members,error,reload,subscribeIndex,registerMemberSource,publishMembers,notice]);
+ return <Context.Provider value={v}>{children}{portal&&target?.kind==='card'&&(connected||mountedCard.current===target.generation)&&createPortal(<ThreadCardDetail key={target.generation} target={target.ref} visible={tab==='thread'&&connected&&target.path===path} onClose={close}/>,portal)}</Context.Provider>
 }
 
-/** Moves the original pane, not a clone: there is only one editor/sync session. */
-export function ThreadHandoff({thread,visible,dismiss,children}:{thread:ThreadRef;visible:boolean;dismiss:()=>void;children:ReactNode}){
+export function ThreadHandoff({thread,visible,dismiss,children,surface,mini=false,verified=true}:{thread:ThreadRef;visible:boolean;dismiss:()=>void;children:ReactNode|((visible:boolean)=>ReactNode);surface?:symbol;mini?:boolean;verified?:boolean}){
  const c=useThreadWorkspace(),owner=useRef(Symbol('origin')),callback=useRef(dismiss);
+ const surfaceRef=useRef(surface??Symbol('surface'));
  useLayoutEffect(()=>{callback.current=dismiss},[dismiss]);
- const {id,parent_id,root_id,project_id}=thread, open=c?.open,release=c?.release;
+ const {id,parent_id,root_id,project_id}=thread,open=c?.open,release=c?.release;
+ // Register at activation; tab changes and temporary hiding do not release the owner.
  useLayoutEffect(()=>{
-   if(!visible||!open||!release)return;
-   const token=owner.current;
-   open({kind:'origin',ref:{id,parent_id,root_id,project_id},owner:token,dismiss:()=>callback.current()});
-   return ()=>release(token);
- },[visible,id,parent_id,root_id,project_id,open,release]);
- return c?.target?.kind==='origin'&&c.target.owner===owner.current&&c.tab==='thread'&&visible&&c.host?
-  createPortal(<div className="g3-detail" data-g3-parent={parent_id} data-g3-thread={id}>{children}</div>,c.host):null;
+   if(!visible||!open)return;
+   open({kind:'origin',ref:{id,parent_id,root_id,project_id},owner:owner.current,surface:surfaceRef.current,mini,dismiss:()=>callback.current()});
+ },[visible,id,parent_id,root_id,project_id,open,mini]);
+ useLayoutEffect(()=>{const token=owner.current;return()=>release?.(token)},[release,id,parent_id,root_id,project_id]);
+ const t=c?.target,owned=t?.kind==='origin'&&t.owner===owner.current&&equal(t.ref,thread);
+ const connected=!!c?.host&&!!c.portal&&c.portal.parentNode===c.host&&c.host.isConnected;
+ // Mount the one native editor only once its host exists; keep the same subtree
+ // across list/board and temporary slot handoff. Never start a new detached editor.
+ const mounted=useRef(false);
+ useLayoutEffect(()=>{if(!owned)mounted.current=false;else if(connected)mounted.current=true},[owned,connected]);
+ const shown=owned&&connected&&visible&&t?.path===c?.path&&c?.tab==='thread';
+ return <>
+  {(!c||!connected||!owned)&&visible&&<p role="status" className="g3-detail">専用スレッドパネルに接続できません。{c?.notice??'別の表示で開いている場合はそのパネルをご確認ください。'}</p>}
+  {owned&&c?.portal&&(connected||mounted.current)&&createPortal(<div className="g3-detail" data-g3-parent={parent_id} data-g3-thread={id} data-g3-root={root_id} data-g3-generation={t?.generation} data-g3-verified={verified} hidden={!visible}>{typeof children==='function'?children(!!shown):children}</div>,c.portal)}
+ </>;
 }

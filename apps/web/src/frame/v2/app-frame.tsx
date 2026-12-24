@@ -124,14 +124,14 @@ function Workspace({ pathname }: { pathname: string }) {
   const chat=inProject||pathname==="/";
   const [sheet,setSheet]=useState(false);
   const currentProjectKey=projectId??null;
-  const groups=groupCards(c?.rows??[], "chat", currentProjectKey);
-  const attention=c?.rows?.filter(item=>item.state==='approval'||item.state==='attention').length;
+  const groups=groupCards(c?.snapshot?.items??[], "chat", currentProjectKey);
+  const attention=c?.snapshot?.items?.filter(item=>item.state==='approval'||item.state==='attention').length;
   const rightAction=useRef(openRight);rightAction.current=openRight;
   const focusTarget=c?.target;
   useLayoutEffect(()=>{if(focusTarget&&!mobile)rightAction.current()},[focusTarget,mobile]);
   const priorPath=useRef(pathname);
-  const reset=c?.close,resetTab=c?.setTab;
-  useLayoutEffect(()=>{if(priorPath.current!==pathname){priorPath.current=pathname;setSheet(false);reset?.();resetTab?.("list")}},[pathname,reset,resetTab]);
+  // Target release is pathname-bound in ThreadWorkspace (also for CommonFrame).
+  useLayoutEffect(()=>{if(priorPath.current!==pathname){priorPath.current=pathname;setSheet(false)}},[pathname]);
   const panelActive=chat||pathname==="/threads"||!!focusTarget;
   const top = inProject || pathname === "/" || pathname === "/tasks";
   const title = inProject
@@ -199,8 +199,8 @@ function Workspace({ pathname }: { pathname: string }) {
           />
         )}
       </div>
-      {!bottom&&<Link className="v2-item" to="/threads" search={currentProjectKey?{chat:currentProjectKey}:{}} onClick={()=>{close();c?.close()}}>
-        全スレッド <span aria-label="要対応件数">{attention??'—'}</span>
+      {!bottom&&<Link className="v2-item" to="/threads" search={currentProjectKey?{chat:currentProjectKey}:{}} onClick={e=>{if(c?.close()===false)e.preventDefault();else close()}}>
+        全スレッド <span aria-label="要対応件数" title={c?.snapshot?.as_of}>{attention===undefined?'—':c?.indexState==='ready'?attention:'—（前回 '+attention+'）'}</span>
       </Link>}
       <Link className="v2-item" to="/tasks" onClick={close}>
         <span>
@@ -276,7 +276,7 @@ function Workspace({ pathname }: { pathname: string }) {
           {inProject && currentProject?.status === "archived" && (
             <span className="text-xs">アーカイブ済み</span>
           )}
-          {mobile&&chat&&<button type="button" aria-label={'スレッド一覧 進行中 '+(c?.rows?groups.active.length:'未確認')} onClick={()=>{c?.setTab('list');setSheet(true)}}>💬 {c?.rows?groups.active.length:'—'}</button>}
+          {mobile&&chat&&<button type="button" aria-label={'スレッド一覧 進行中 '+(c?.indexState==='ready'?groups.active.length:'未確認')} title={c?.snapshot?.as_of} onClick={()=>{c?.setTab('list');setSheet(true)}}>💬 {c?.indexState==='ready'?groups.active.length:c?.snapshot?'—（前回 '+groups.active.length+'）':'—'}</button>}
           {!view.right && status.presence}
           {status.badge}
           {view.desktop && !view.right && toggle("right")}
@@ -294,10 +294,10 @@ function Workspace({ pathname }: { pathname: string }) {
           <aside id="c1-right" aria-label={panelActive?"会話コンパニオン":"稼働状態"} className="v2-side">
             <header className="v2-bar">
               <strong className="flex-1">{panelActive?"会話コンパニオン":"稼働状態"}</strong>
-              {!panelActive&&status.presence}
+              {status.presence}
               {toggle("right")}
             </header>
-            {panelActive?<ThreadPanels project={currentProjectKey}/>:status.details}
+            {panelActive?<><ThreadPanels project={currentProjectKey}/>{/* G3 temporary: remove only when G2 A-13 preserves this same status exit. */}<details className="shrink-0"><summary>稼働状態</summary>{status.details}</details></>:status.details}
           </aside>
         </>
       )}
