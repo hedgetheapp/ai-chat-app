@@ -41,8 +41,10 @@ it("F-26–33 preserve outbox uncertainty and display compact presentation", () 
   // hasUnsavedChangesNow() instead of G8's snapshot boolean; same contract.
   expect(authBand).toContain("if (hasUnsavedChangesNow())");
   expect(row).toContain("認証停止中の修正再送・取消はできません");
+  // Integration: biome formatting splits the title ternary across lines;
+  // the pinned contract is the condition and both title strings.
   expect(row).toContain(
-    'title={cancelDialog?.openedUntriedQueued ? "メッセージの取り消し" : "端末側メッセージの破棄"}',
+    'cancelDialog?.openedUntriedQueued ? "メッセージの取り消し" : "端末側メッセージの破棄"',
   );
   expect(row).toContain("rounded-[12px] border border-border bg-surface");
   expect(row).toContain("formatAttemptCountText(entry)");
