@@ -1096,7 +1096,8 @@ it("stage-one stylesheet gives AI rows no background box, only the member-colore
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
   const ai = selectorListRuleBody(css, '[data-cv-row="ai"]');
   expect(ai).not.toMatch(/background/);
-  expect(ai).toMatch(/--cv-ink:\s*var\(--color-member-blue\);/);
+  // B-02（G1）でメンバー別色 var(--cv-member-ink) を優先し、未設定時は blue へ落とす形へ変更（調整役是正）。
+  expect(ai).toMatch(/--cv-ink:\s*var\(--cv-member-ink, var\(--color-member-blue\)\);/);
   // どの @media 内を含め、AI 行に背景を与える規則は存在しない。
   for (const selector of ['[data-cv-row="ai"]', '[data-cv-row="ai"]:hover']) {
     const bodies = selectorListRuleBodies(css, selector);
