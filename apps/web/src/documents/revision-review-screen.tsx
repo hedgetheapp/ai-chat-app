@@ -1,6 +1,6 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Markdown } from "../components/markdown";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { DocumentMarkdown as Markdown } from "./document-markdown";
 import { FullDateTime } from "../components/time";
 import { useProjects } from "../frame/projects-context";
 import { Refusal } from "../tasks/api";
@@ -18,6 +18,7 @@ import {
   statusNames,
   write,
 } from "./documents-api";
+import { matchingPeek } from "./g7-view-state";
 import { offlineReason, useOnline } from "./resource";
 import { approvalNotices, type RevisionIssue, revisionIssue } from "./revision-state";
 import "./style.css";
@@ -35,15 +36,15 @@ type Snapshot = Comparison & {
   directSuccessorId: string | null;
   time: string;
 };
-type View = "raw" | "proposal" | "base";
+type View = "raw" | "proposal";
 export function RevisionReviewRoute() {
   const { documentId } = useParams({ from: "/documents/$documentId/revision-review" });
   return <RevisionReview key={documentId} documentId={documentId} />;
 }
-function DiffRow({ line, n }: { line: DiffLine; n: number }) {
+function DiffRow({ line, n, prefix }: { line: DiffLine; n: number; prefix: string }) {
   const mark = line.kind === "add" ? "+" : line.kind === "remove" ? "-" : " ";
   return (
-    <div id={`revision-line-${n}`} className={`doc-diff-row doc-diff-${line.kind}`} tabIndex={-1}>
+    <div id={`${prefix}-line-${n}`} className={`doc-diff-row doc-diff-${line.kind}`} tabIndex={-1}>
       <span aria-hidden="true">{mark}</span>
       {line.kind !== "same" && (
         <span className="sr-only">{line.kind === "add" ? "追加" : "削除"}</span>
@@ -52,7 +53,8 @@ function DiffRow({ line, n }: { line: DiffLine; n: number }) {
     </div>
   );
 }
-function Difference({ snap }: { snap: Snapshot }) {
+function Difference({ snap }: { snap: Comparison }) {
+  const prefix = useId();
   const [view, setView] = useState<View>("raw");
   const [all, setAll] = useState(false),
     [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
@@ -76,25 +78,24 @@ function Difference({ snap }: { snap: Snapshot }) {
     const n = positions[next];
     if (n === undefined) return;
     setPosition(next);
-    const row = document.getElementById(`revision-line-${n}`);
+    const row = document.getElementById(`${prefix}-line-${n}`);
     row?.scrollIntoView({ block: "nearest" });
     row?.focus({ preventScroll: true });
   }
   return (
     <>
-      <fieldset>
+      <fieldset className="doc-review-segments">
         <legend>表示切替</legend>
         {(
           [
-            ["raw", "差分（原文）"],
-            ["proposal", "改訂案プレビュー"],
-            ["base", "元正本プレビュー"],
+            ["raw", "差分"],
+            ["proposal", "プレビュー"],
           ] as const
         ).map(([value, label]) => (
           <label key={value}>
             <input
               type="radio"
-              name="revision-view"
+              name={`${prefix}-view`}
               checked={view === value}
               onChange={() => setView(value)}
             />{" "}
@@ -107,8 +108,8 @@ function Difference({ snap }: { snap: Snapshot }) {
           {titleChanged && (
             <section aria-label="タイトル差分">
               <h2>タイトル差分</h2>
-              <DiffRow line={{ kind: "remove", text: snap.base.title }} n={-2} />
-              <DiffRow line={{ kind: "add", text: snap.proposal.title }} n={-1} />
+              <DiffRow prefix={prefix} line={{ kind: "remove", text: snap.base.title }} n={-2} />
+              <DiffRow prefix={prefix} line={{ kind: "add", text: snap.proposal.title }} n={-1} />
             </section>
           )}
           {!titleChanged && positions.length === 0 && (
@@ -150,7 +151,7 @@ function Difference({ snap }: { snap: Snapshot }) {
                   ) : (
                     <div key={part.start}>
                       {part.rows.map(({ line, n }) => (
-                        <DiffRow key={n} line={line} n={n} />
+                        <DiffRow prefix={prefix} key={n} line={line} n={n} />
                       ))}
                     </div>
                   ),
@@ -160,12 +161,96 @@ function Difference({ snap }: { snap: Snapshot }) {
           )}
         </section>
       ) : (
-        <Markdown content={(view === "proposal" ? snap.proposal : snap.base).content_md} />
+        <Markdown content={snap.proposal.content_md} />
       )}
     </>
   );
 }
-function RevisionReview({ documentId }: { documentId: string }) {
+// The host mounts a single surface per proposal. Route and panel share guard logic.
+export function RevisionReviewPanel({ documentId }: { documentId: string }) {
+  return <RevisionReview key={documentId} documentId={documentId} panel />;
+}
+// This is a read-only comparison surface. A request is tied to the actual
+// confirmed document observation (including its revision), not the draft.
+export function RevisionPeek({
+  proposalId, baseId, baseRevision, projectId, baseWitness, enabled,
+}: {
+  proposalId: string;
+  baseId: string;
+  baseRevision: number;
+  projectId: string | null;
+  baseWitness: object;
+  enabled: boolean;
+}) {
+  const online = useOnline();
+  const [refreshNo, refresh] = useState(0);
+  const request = useMemo(() => ({
+    proposalId, baseId, baseRevision, projectId, baseWitness, refreshNo, enabled, online,
+  }), [proposalId, baseId, baseRevision, projectId, baseWitness, refreshNo, enabled, online]);
+  const [observation, setObservation] = useState<{
+    request: typeof request;
+    snapshot?: Comparison;
+    receivedAt?: string;
+    failed?: string;
+  } | null>(null);
+  useEffect(() => {
+    if (!request.enabled || !request.online) return;
+    const abort = new AbortController();
+    void comparison(request.proposalId, abort.signal).then((v) => {
+      if (abort.signal.aborted) return;
+      if (!matchingPeek(request, v)) {
+        setObservation({ request, failed: "現在の確認済み版または比較対象と一致しません。正本を再読み込みしてください。" });
+        return;
+      }
+      setObservation({ request, snapshot: v, receivedAt: new Date().toISOString() });
+    }).catch(() => {
+      if (!abort.signal.aborted) setObservation({ request, failed: "比較内容を確認できません。" });
+    });
+    return () => abort.abort();
+  }, [request]);
+  useEffect(() => {
+    const visible = () => {
+      if (document.visibilityState === "visible") refresh((n) => n + 1);
+    };
+    const reconnect = () => refresh((n) => n + 1);
+    document.addEventListener("visibilitychange", visible);
+    window.addEventListener("online", reconnect);
+    return () => {
+      document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("online", reconnect);
+    };
+  }, []);
+  // Invalidate old data on render, before passive effects run; also reject a
+  // late response from a previous request even when its document IDs match.
+  const current = observation?.request === request ? observation : null;
+  const snap = enabled && online && current?.snapshot &&
+    matchingPeek(request, current.snapshot) ? current.snapshot : null;
+  return (
+    <section aria-label="改訂案の差分">
+      <h2>AIからの改訂案</h2>
+      <p>正本の参照版：{baseRevision}{(!enabled || !online) && "（現在の状態は未確認）"}</p>
+      {snap ? (
+        <>
+          <p>比較確認済み：正本 版 {snap.base.revision} ／ 改訂案 版 {snap.proposal.revision}</p>
+          {current?.receivedAt && <p>取得：<FullDateTime value={current.receivedAt} /></p>}
+          {snap.proposal.base_document_revision !== snap.base.revision && (
+            <p className="doc-warning">起案時の基準版は{snap.proposal.base_document_revision ?? "未確認"}です。
+              この比較だけでは承認可能とは判断できません。</p>
+          )}
+          <Difference key={JSON.stringify([proposalId, baseRevision, snap.proposal.revision, refreshNo])} snap={snap} />
+        </>
+      ) : (
+        <p role="status">{!enabled || !online
+          ? "正本の現行状態を確認できないため、比較を保留しています。"
+          : current?.failed ?? "比較内容を取得中"}</p>
+      )}
+      <button type="button" disabled={!enabled || !online} onClick={() => refresh((n) => n + 1)}>
+        比較を再読み込み
+      </button>
+    </section>
+  );
+}
+function RevisionReview({ documentId, panel = false }: { documentId: string; panel?: boolean }) {
   const navigate = useNavigate();
   const online = useOnline();
   // A keyed screen must never navigate on behalf of a completed, departed operation.
@@ -386,8 +471,11 @@ function RevisionReview({ documentId }: { documentId: string }) {
       await refresh();
     }
   }
+  const rejectHint = useId();
+  const Surface = panel ? "section" : "main";
   return (
-    <main className="doc">
+    <Surface className="doc doc-review" aria-label="改訂案の比較・承認">
+      <div className="doc-review-scroll">
       <nav>
         <Link to="/documents/$documentId" params={{ documentId }}>
           この文書を開く
@@ -455,7 +543,9 @@ function RevisionReview({ documentId }: { documentId: string }) {
                 "未所属"}
             </p>
           </section>
+          <aside className="doc-warning" aria-label="旧版リンクへの影響">既存タスクからのリンク（{value.links}件）は旧版を指し続けます。承認後に、新しい正本へ必要なリンクを手動で作成できます。</aside>
           <Difference key={`${value.base.revision}:${value.proposal.revision}`} snap={value} />
+          <Link to="/documents/$documentId" params={{ documentId: value.base.id }}>元文書の全文を開く</Link>
           {issue && (
             <aside aria-label="承認の競合">
               <p>{issueCopy[issue]}</p>
@@ -518,39 +608,7 @@ function RevisionReview({ documentId }: { documentId: string }) {
                 承認すると、この改訂案が新しい正本になり、元の正本『{value.base.title}
                 』はアーカイブ（読み取り専用）になります。Phase 1 では復元できません。
               </p>
-              {value.base.is_pinned_context ? (
-                <fieldset disabled={busy || unknown}>
-                  <legend>自動参照の扱い</legend>
-                  <label>
-                    <input
-                      type="radio"
-                      name="revision-pin"
-                      checked={inherit}
-                      onChange={() => setInherit(true)}
-                    />
-                    引き継ぐ（新しい正本の自動参照は ON）
-                  </label>
-                  <br />
-                  <label>
-                    <input
-                      type="radio"
-                      name="revision-pin"
-                      checked={!inherit}
-                      onChange={() => setInherit(false)}
-                    />
-                    引き継がない（新しい正本の自動参照は OFF）
-                  </label>
-                </fieldset>
-              ) : (
-                <p>新しい正本は自動参照 OFF で作成されます。</p>
-              )}
-              <p>
-                元の正本に紐づいている既存タスクリンク（{value.links}
-                件）は、履歴として旧版（アーカイブ）を指したまま残ります。新しい正本へ自動では付け替わりません。必要な場合は承認後に新しい正本からリンクを作成してください。
-              </p>
-              <button type="button" disabled={disabled} onClick={() => void submit()}>
-                この改訂案を承認して正本にする
-              </button>{" "}
+
             </section>
           )}
           {value.proposal.doc_status === "proposal" && issue !== "processed" && !returned && (
@@ -601,6 +659,22 @@ function RevisionReview({ documentId }: { documentId: string }) {
           )}
         </>
       )}
-    </main>
+      </div>
+      {value && issue !== "processed" && !returned && (
+        <footer className="doc-review-actions">
+          <label>
+            <input type="checkbox" checked={!!value.base.is_pinned_context && inherit}
+              disabled={!value.base.is_pinned_context || disabled} onChange={(e) => setInherit(e.target.checked)} />
+            自動参照（📌）を新しい正本へ引き継ぐ
+          </label>
+          {!value.base.is_pinned_context && <small>元正本が OFF のため引き継ぎません。</small>}
+          <div>
+            <button type="button" disabled aria-describedby={rejectHint}>却下</button>
+            <button type="button" className="doc-primary" disabled={disabled} onClick={() => void submit()}>正本として承認</button>
+          </div>
+          <small id={rejectHint}>却下は未対応です。アーカイブは別操作です。</small>
+        </footer>
+      )}
+    </Surface>
   );
 }

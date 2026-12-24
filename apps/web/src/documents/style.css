@@ -143,7 +143,8 @@
   position: absolute;
   left: 0;
   right: 0;
-  overflow: hidden;
+  height: auto;
+  overflow: visible;
 }
 .doc-render div,
 .doc-render p,
@@ -285,4 +286,87 @@
     margin: 0;
     border-radius: 0;
   }
+}
+/* G7 only. The frame owns panel geometry and S18/S19 bottom bars. */
+.doc-title-row,.doc-meta-bar,.doc-row-byline { display:flex; align-items:center; gap:.5rem; min-inline-size:0; }
+.doc-title-row { justify-content:space-between; }
+.doc-title-row > :first-child,.doc-meta-bar > span:nth-child(2) { min-inline-size:0; overflow-wrap:anywhere; }
+.doc-meta-bar > span:nth-child(2) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.doc-meta-bar .doc-pin { margin-inline-start:auto; }
+.doc-pin,.doc-proposal-pill { white-space:nowrap; border-radius:1rem; padding:.12rem .5rem; }
+.doc-pin { color:#174ea6; background:#e8f0fe; }
+.doc-proposal-pill,.doc-warning { background:#fef7e0; color:#704b00; }
+.doc-warning { padding:.65rem .8rem; margin-block:.7rem; border-inline-start:3px solid #a55a00; }
+.doc .doc-result-row,.doc .doc-task-card { list-style:none; }
+.doc .doc-task-card { margin-block:.4rem; border:1px solid var(--color-border); border-radius:var(--radius-md); padding:.5rem; }
+.doc-task-state { display:inline-block; float:inline-end; padding:.2rem .45rem; color:var(--color-foreground); background:var(--color-surface); }
+.doc .doc-md,.doc .doc-md > div,.doc-surface textarea,.doc-layer { font-size:14px; line-height:20px; }
+.doc .doc-md :is(p,li,pre,blockquote) { font-size:14px; line-height:20px; }
+.doc h1,.doc .doc-md h1 { font-size:20px; line-height:1.35; font-weight:600; }
+.doc .doc-md h2 { font-size:15.5px; line-height:1.35; font-weight:600; }
+.doc .doc-render .doc-md h1,.doc .doc-render .doc-md h2 { margin:0; }
+.doc-render { overflow:visible; overflow-wrap:anywhere; }
+.doc-current-line { background:#f0f4f9; box-shadow:inset 2px 0 #0b57d0; box-decoration-break:clone; }
+::highlight(g7-document-wiki) { color:#0b57d0; background-color:#e8f0fe; }
+.doc .doc-tools { flex-wrap:nowrap; gap:.15rem; }
+.doc .doc-tools button { min-width:44px; }
+.doc .doc-tools .doc-primary { margin-inline-start:auto; }
+.doc .doc-primary:not(:disabled) { background:#0b57d0; color:white; }
+.doc-review { display:flex; flex-direction:column; overflow:hidden; }
+.doc-review-scroll { flex:1 1 auto; overflow:auto; min-height:0; overscroll-behavior:contain; }
+.doc-review-actions { flex:none; background:var(--color-surface); border-top:1px solid var(--color-border); padding:.25rem .5rem max(.25rem,env(safe-area-inset-bottom)); max-height:45%; overflow:auto; }
+.doc-review-actions > div { display:flex; justify-content:space-between; gap:.4rem; }
+.doc-review-segments label { border:1px solid var(--color-border); padding:0 .6rem; border-radius:var(--radius-md); }
+.doc-review-segments label:has(:checked) { background:#e8f0fe; color:#174ea6; }
+.doc-link-dialog { position:fixed; inset:0; margin:auto; height:fit-content; max-height:calc(100dvh - 2rem); max-width:min(92vw, var(--doc-link-dialog-max-width, 35rem)); border-radius:var(--radius-lg); }
+.doc-link-dialog h3 { padding-inline-end:3rem; }
+.doc-link-dialog .doc-dialog-x { position:absolute; inset-block-start:.4rem; inset-inline-end:.4rem; width:44px; min-height:44px; }
+
+.doc-line-band { position:absolute; inset-inline:0; border-inline-start:2px solid #0b57d0; background:#f0f4f9; }
+.doc-raw { position:relative; }
+.doc-current-line { background:transparent; box-shadow:none; }
+
+/* G7 display coordinates. The editor's source grid stays at 14/20,
+   while each rendered Markdown unit occupies its measured natural height. */
+.doc-empty-line {
+  display: inline-block;
+  width: 0;
+  height: 20px;
+  line-height: 20px;
+  vertical-align: top;
+  overflow: hidden;
+}
+.doc-render-content {
+  display: flow-root;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.doc-render-content pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.doc-grid-spacer { pointer-events: none; }
+.doc-surface.doc-transformed-indicator textarea { caret-color: transparent; }
+.doc-surface.doc-transformed-indicator textarea::selection {
+  background: transparent;
+  color: transparent;
+}
+.doc-display-selection {
+  position: absolute;
+  background: rgb(11 87 208 / 0.24);
+  pointer-events: none;
+}
+.doc-caret-layer { z-index: 1; }
+.doc-display-caret {
+  position: absolute;
+  width: 2px;
+  background: var(--color-foreground);
+  pointer-events: none;
+  animation: doc-caret-blink 1s step-end infinite;
+}
+@keyframes doc-caret-blink {
+  50% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .doc-display-caret { animation: none; }
 }

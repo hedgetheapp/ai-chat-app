@@ -12,8 +12,9 @@ import {
   linkedRequest,
   listing,
   visible,
+  validPending,
 } from "./documents-api";
-import { blocks, insertMark, marks, selected } from "./live-preview";
+import { blocks, editUnits, sourceLine, insertMark, marks, selected } from "./live-preview";
 import { revisionIssue } from "./revision-state";
 
 const doc: Doc = {
@@ -258,4 +259,28 @@ it("FIX2 I3: 750 paragraphs retain every unchanged blank separator", () => {
   expect(diff.filter((line) => line.kind === "same" && line.text === "")).toHaveLength(749);
   expect(diff.filter((line) => line.kind !== "add").map((line) => line.text)).toEqual(before);
   expect(diff.filter((line) => line.kind !== "remove").map((line) => line.text)).toEqual(after);
+});
+describe("G7 E05–E11", () => {
+  it("validates a complete proposal list; missing, duplicate, or self ID is not an empty list", () => {
+    expect(validPending([], "b")).toBe(true);
+    expect(validPending(undefined, "b")).toBe(false);
+    expect(validPending([{id:"p",title:"新案"}], "b")).toBe(true);
+    expect(validPending([{id:"p",title:"X"}, {id:"p",title:"Y"}], "b")).toBe(false);
+    expect(validPending([{id:"b",title:"self"}], "b")).toBe(false);
+  });
+  it("edits physical lines without modifying the source or breaking a multiline construct", () => {
+    const s = "甲\n乙\n\n```ts\nconst n = 1;\n```";
+    const parts = editUnits(s);
+    expect(parts.filter(p => !p.blank).map(p => p.text)).toEqual(["甲","乙","```ts\nconst n = 1;\n```"]);
+    expect(parts.map(p => p.text).join("")).toBe(s);
+    expect(sourceLine(s, 2)).toEqual({start:2,end:3});
+    expect(sourceLine("\n", 0)).toEqual({start:0,end:0});
+    expect(sourceLine("x\n", 2)).toEqual({start:2,end:2});
+  });
+  it("keeps the four insertion buttons and wraps wiki text, not an external URL", () => {
+    expect(marks.map(m => m[0])).toEqual(["見出し2","太字","チェックリスト","内部リンク"]);
+    const n = document.createElement("textarea"); n.value="私のノート"; n.setSelectionRange(2,5);
+    insertMark(n,"[[","]]");
+    expect(n.value).toBe("私の[[ノート]]");
+  });
 });

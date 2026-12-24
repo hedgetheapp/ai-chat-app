@@ -21,6 +21,7 @@ import {
   updateTaskViews,
   useLinkProjects,
 } from "./link-dialog";
+import { countView } from "./g7-view-state";
 import { LocalFailure, offlineReason, useOnline, useResource } from "./resource";
 
 export function RelatedTasks({
@@ -66,7 +67,7 @@ export function RelatedTasks({
   const candidates = useResource(loadCandidates);
   const archived = doc.doc_status === "archived" || archivedElsewhere;
   const canWrite =
-    online && !projects.readonly(doc.project_id) && !data.error && !!data.value && !stale;
+    online && !projects.readonly(doc.project_id) && !data.error && !data.loading && !!data.value && !stale;
   useEffect(() => {
     if (openPicker && !archived && canWrite) {
       setPick(true);
@@ -153,9 +154,10 @@ export function RelatedTasks({
     t.owner_type === "user"
       ? "清志"
       : (people.value?.find((p) => p.id === t.owner_member_id)?.name ?? "AI 担当");
+  const observed = countView(data.value, { stale, loading: data.loading, error: !!data.error, busy, online });
   return (
     <section id="related-tasks" aria-label="関連タスク">
-      <h2>関連タスク</h2>
+      <h2>このノートに紐づくタスク{observed.current ? `（${observed.count}）` : "（件数未確認）"}</h2>
       <LocalFailure label="関連タスク" {...data} retry={() => void refresh()} />
       {!online && !pick && <p>{offlineReason}</p>}
       {!pick && <p role="status">{message}</p>}
@@ -165,10 +167,11 @@ export function RelatedTasks({
           再読み込み
         </button>
       )}
-      {data.value?.length === 0 && <p>紐づいているタスクはありません</p>}
+      {observed.retained && <p>以下は前回取得時の記録です（現在の件数・紐づけは未確認）。前回 {data.value?.length}件。</p>}
+      {observed.current && observed.count === 0 && <p>紐づいているタスクはありません</p>}
       <ul>
         {data.value?.map((t) => (
-          <li key={t.id}>
+          <li className="doc-task-card" key={t.id}>
             {t.owner_type === "user" ? (
               <Link
                 to="/tasks"
@@ -197,7 +200,8 @@ export function RelatedTasks({
             ) : (
               <>{t.title}（移動先を確認できません）</>
             )}{" "}
-            担当：{name(t)} · {statuses[t.task_status]} ·{" "}
+            <span className="doc-task-state">{statuses[t.task_status]}{(t.owner_type === "user" || t.linked_job_id || (t.project_id && t.owner_member_id)) && <span aria-hidden="true"> ›</span>}</span>{" "}
+            担当：{name(t)} ·{" "}
             {t.scheduled_date ? <AbsoluteDate value={t.scheduled_date} /> : "日付未指定"} ·{" "}
             {projects.name(t.project_id)}
             {t.project_id !== doc.project_id && " · 別所属"}
@@ -224,9 +228,7 @@ export function RelatedTasks({
       )}
       {pick && !archived && (
         <Dialog title="既存タスクを紐づける" close={close} className="doc-link-dialog">
-          <button type="button" disabled={busy} onClick={close}>
-            閉じる
-          </button>
+          <button className="doc-dialog-x" type="button" aria-label="閉じる" disabled={busy} onClick={close}>×</button>
           <label>
             所属{" "}
             <select
@@ -308,7 +310,7 @@ export function RelatedTasks({
                       onClick={() => choose(t)}
                     >
                       {t.title}（{projects.name(t.project_id)}／{name(t)}）
-                      {linked ? " 紐づけ済み" : ""}
+                      {linked ? (observed.current ? " 紐づけ済み" : " 前回の紐づけ（現状未確認）") : ""}
                     </button>
                   </li>
                 );

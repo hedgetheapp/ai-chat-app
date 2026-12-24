@@ -1,6 +1,8 @@
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { Markdown } from "../components/markdown";
+import { createPortal } from "react-dom";
+import { DocumentMarkdown as Markdown } from "./document-markdown";
+import { RevisionPeek } from "./revision-review-screen";
 import { FullDateTime } from "../components/time";
 import { useProjects } from "../frame";
 import { useRegisterUnsavedChanges, useUnsavedChanges } from "../frame/unsaved-changes-context";
@@ -94,7 +96,7 @@ function Back({ project, content }: { project?: string | null; content?: WindowC
     </Link>
   );
 }
-export function DocumentDetail({ id, content }: { id: string; content?: WindowContentProps }) {
+export function DocumentDetail({ id, content, companionTarget }: { id: string; content?: WindowContentProps; companionTarget?: HTMLElement | null }) {
   const confirmed = useRef<Detail | null>(null);
   const unverifiedPatch = useRef(false);
   const load = useCallback(
@@ -118,7 +120,7 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
   const readOnly =
     !doc ||
     doc.doc_status === "archived" ||
-    (!!doc.project_id && (project?.status !== "active" || projects.error));
+    (!!doc.project_id && (project?.status !== "active" || projects.isLoading || projects.error));
   const dirtyIds = useUnsavedChanges().dirtyIds;
   const wm = useWindows(),
     nav = useNavigate(),
@@ -127,11 +129,16 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
   const [session] = useState<Session>(
     () => handoffs.get(id) ?? { draft: null, pos: { a: 0, z: 0, top: 0 }, scroll: 0 },
   );
-  const [draft, setDraft] = useState<Draft | null>(session.draft),
+  const [editOpen, setEditOpen] = useState(true);
+  const [panelChoice, pickPanel] = useState("");
+  const [savedDraft, setDraft] = useState<Draft | null>(session.draft),
     [latest, peek] = useState<Detail | null>(null),
     [busy, B] = useState(false),
     [message, M] = useState(""),
     [copyNew, C] = useState(false);
+  // Virtual untouched draft follows the last confirmed read; no write or dirty flag on open.
+  const draft: Draft | null = savedDraft ?? (doc && !readOnly && !data.error && editOpen
+    ? { base: doc, title: doc.title, body: doc.content_md, state: "normal" } : null);
   const [notice] = useState(() => (content ? undefined : approvalNotices.get(id)));
   const [openRelated, setOpenRelated] = useState(false);
   const consumeRelated = useCallback(() => setOpenRelated(false), []);
@@ -170,7 +177,7 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
   const register = copyPane ? undefined : content?.registerSaveHandler;
   useEffect(() => register?.(() => saveRef.current()), [register]);
   async function save(snapshot?: Detail) {
-    if (!draft || readOnly || lock.current || !draft.title.trim() || draft.state === "archived")
+    if (!draft || readOnly || data.error || lock.current || !draft.title.trim() || draft.state === "archived")
       return false;
     if (!snapshot && (draft.state !== "normal" || doc?.revision !== draft.base.revision))
       return false;
@@ -281,6 +288,26 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
         : nav({ to: "/documents/unaffiliated" }));
     }
   }
+  const proposals = doc.doc_status === "canonical" ? doc.pending_revisions : undefined;
+  const selectedProposal = proposals?.find((x) => x.id === panelChoice) ??
+    (proposals?.length === 1 ? proposals[0] : undefined);
+  const companion = <div className={companionTarget ? "doc doc-companion" : "doc-companion"}>
+    {companionTarget && proposals && proposals.length > 1 && <label>比較する改訂案
+      <select value={selectedProposal?.id ?? ""} onChange={(e) => pickPanel(e.target.value)}>
+        <option value="">選択してください</option>
+        {proposals.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+      </select></label>}
+    {companionTarget && selectedProposal && <RevisionPeek key={selectedProposal.id}
+      proposalId={selectedProposal.id}
+      baseId={doc.id}
+      baseRevision={doc.revision}
+      projectId={doc.project_id}
+      baseWitness={doc}
+      enabled={!busy && !data.loading && !data.error && !unverifiedPatch.current && !conflict &&
+        !archived && doc.doc_status === "canonical"}
+    />}
+    <RelatedTasks doc={doc} openPicker={openRelated} consumePicker={consumeRelated} />
+  </div>;
   return (
     <section
       className="doc doc-detail"
@@ -348,11 +375,22 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
           </a>
         </aside>
       )}
-      <h1>{doc.title}</h1>
-      <p>
-        {statusNames[doc.doc_status]} · {kindNames[doc.doc_kind]} ·{" "}
-        {project?.name ?? doc.project_id ?? "未所属"} · {authorText(doc.author)}
-      </p>
+      <header>
+        <div className="doc-meta-bar">
+          <span className={`doc-badge ${doc.doc_status}`}>{statusNames[doc.doc_status]}</span>
+          <span>作成：{authorText(doc.author)}</span>
+          {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context &&
+            <span className="doc-pin">📌 自動参照中</span>}
+        </div>
+        <div className="doc-title-row"><h1>{doc.title}</h1>
+          {proposals?.length === 1 && proposals[0] && <Link className="doc-proposal-pill"
+            to="/documents/$documentId/revision-review" params={{ documentId: proposals[0].id }}>改訂案 1件 ›</Link>}
+          {proposals && proposals.length > 1 && <details><summary className="doc-proposal-pill">
+            改訂案 {proposals.length}件 ›</summary><ul>{proposals.map((p) =>
+              <li key={p.id}><Link to="/documents/$documentId/revision-review" params={{ documentId: p.id }}>{p.title}</Link></li>)}</ul></details>}
+        </div>
+      </header>
+      <small>{kindNames[doc.doc_kind]} · {project?.name ?? doc.project_id ?? "未所属"}</small>
       <p>
         作成 <FullDateTime value={doc.created_at} /> · 更新 <FullDateTime value={doc.updated_at} />
       </p>
@@ -361,12 +399,14 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
           改訂前の旧版（{statusNames[doc.base_document.doc_status]}）を開く
         </Related>
       )}
+      <Actions doc={doc} readonly={!!readOnly || dirty || !!archived || !!conflict || !!missing || !!data.error} refresh={data.refresh} />
       {!draft ? (
         <>
-          {!readOnly && (
+          {!readOnly && !data.error && (
             <button
               type="button"
               onClick={() => {
+                setEditOpen(true);
                 change({ base: doc, title: doc.title, body: doc.content_md, state: "normal" });
                 M("");
               }}
@@ -374,7 +414,6 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
               編集
             </button>
           )}
-          <Actions doc={doc} readonly={readOnly} refresh={data.refresh} />
           {doc.content_md ? <Markdown content={doc.content_md} /> : <p>本文はまだありません</p>}
         </>
       ) : (
@@ -431,24 +470,10 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
           )}
           <button
             type="button"
-            disabled={
-              busy ||
-              !dirty ||
-              !draft.title.trim() ||
-              readOnly ||
-              !!conflict ||
-              !!archived ||
-              missing
-            }
-            onClick={() => void save()}
-          >
-            保存
-          </button>
-          <button
-            type="button"
             disabled={busy}
             onClick={() =>
               leave.ask(() => {
+                setEditOpen(false);
                 change(null);
                 M("");
               })
@@ -457,6 +482,8 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
             キャンセル
           </button>
           <Editor
+            save={() => void save()}
+            saveDisabled={busy || !dirty || !draft.title.trim() || !!readOnly || !!conflict || !!archived || missing || !!data.error}
             disabled={busy}
             readOnly={!!readOnly || !!archived}
             title={draft.title}
@@ -486,7 +513,7 @@ export function DocumentDetail({ id, content }: { id: string; content?: WindowCo
         </Dialog>
       )}
       <p role="status">{message}</p>
-      <RelatedTasks doc={doc} openPicker={openRelated} consumePicker={consumeRelated} />
+      {companionTarget ? createPortal(companion, companionTarget) : companion}
     </section>
   );
 }
