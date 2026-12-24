@@ -9,8 +9,10 @@ import { processPendingHandoffs } from "../src/jobs/baton";
 import { registerRunnerJobRoutes } from "../src/jobs/runner-api";
 import { runLeaseSweep } from "../src/jobs/sweep";
 import { auditInsertStatement, AUDIT_EVENT_TYPES } from "../src/observability/audit";
+import { projectSqlSummary, projectSummary } from "../src/observability/audit-projection";
 import { createBudgetTracker } from "../src/observability/budget";
 import { createDenialAggregator } from "../src/observability/denial-aggregation";
+import { publicId } from "../src/observability/diagnostics";
 
 const iso = "2026-08-01T00:00:00.000Z";
 const id = "00000000-0000-7000-8000-000000000001";
@@ -272,6 +274,67 @@ describe("T-31: bound storage, captured logs and outgoing HTTP bodies; no live s
     expect(body).toContain("実行結果を確認できません。");
     assertNoRaw(body);
   });
+
+  it("digit-leading 32-char Better Auth IDs survive as audit actor and target; other digit-leading tokens do not", async () => {
+    const digitId = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d";
+    expect(publicId(digitId)).toBe(digitId);
+    expect(publicId("a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6")).toBe("a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6");
+    expect(publicId("123abc")).toBeNull();
+    const f = fake();
+    await auditInsertStatement(f.db, { actorType: "user", actorId: digitId, targetType: "app_user", targetId: digitId,
+      traceId: id, eventType: AUDIT_EVENT_TYPES.deniedAggregated,
+      summary: { operation: "require_single_user", reason: "single_user_mismatch", count: 1, window_start: iso, window_end: iso } }, iso).run();
+    expect(f.writes[0]?.args.slice(1, 7)).toEqual(["user", digitId, "authz.denied_aggregated", "app_user", digitId, id]);
+    expect(JSON.parse(String(f.writes[0]?.args[7]))).toEqual({
+      operation: "require_single_user", reason: "single_user_mismatch", count: 1, window_start: iso, window_end: iso,
+    });
+  });
+
+  it("SQL and JS audit projections agree on task item keys (isolated D1)", async () => {
+    const { Miniflare } = await import("miniflare");
+    const mf = new Miniflare({
+      modules: true,
+      script: "export default { fetch() { return new Response('ok') } }",
+      d1Databases: { DB: "secret-egress-projection" },
+    });
+    const d1 = await mf.getD1Database("DB");
+    try {
+      const sqlSummary = async (rawDoc: Record<string, unknown>): Promise<Record<string, unknown>> => {
+        const row = await d1
+          .prepare("SELECT " + projectSqlSummary("task.organization_applied", "?") + " AS summary")
+          .bind(JSON.stringify(rawDoc))
+          .first<{ summary: string }>();
+        return JSON.parse(String(row?.summary)) as Record<string, unknown>;
+      };
+      const baseDoc = {
+        operation_id: id, target_date: "2026-08-01", approval_basis_kind: "card", approved_at: iso,
+      };
+      const mixed: Record<string, unknown> = { ...baseDoc, applied_item_keys: [
+        "add-1", "sk-dummy123456", "SK-DUMMY123456", "ghp_dummy123456", "AKIA1234567890ABCDEF",
+        "akia1234567890abcdef", "ab-sk-dummy1234", "AKIA1234567890ABCDEF-x", "_lead", "-lead",
+        "has space", "with.dot", "a".repeat(65), 42, "sk-abcde-", "AKIA1234567890ABCDEFG",
+        "xghp_dummy123456", "add-2",
+      ] };
+      const cases: Record<string, unknown>[] = [
+        { ...baseDoc, applied_item_keys: ["add-1", "add-2", "reorder-3"] },
+        { ...baseDoc, applied_item_keys: ["add-1", "add-1", "add-2"] },
+        { ...baseDoc, applied_item_keys: [] },
+        mixed,
+        { ...baseDoc },
+        { ...baseDoc, applied_item_keys: "add-1" },
+      ];
+      for (const rawDoc of cases) {
+        expect(await sqlSummary(rawDoc)).toEqual(projectSummary("task.organization_applied", rawDoc));
+      }
+      // Credential-shaped and malformed keys are absent from BOTH summaries;
+      // the boundary-exact shapes the JS credential filter keeps are kept by both.
+      const expectedKept = ["add-1", "sk-abcde-", "AKIA1234567890ABCDEFG", "xghp_dummy123456", "add-2"];
+      expect(projectSummary("task.organization_applied", mixed).applied_item_keys).toEqual(expectedKept);
+      expect((await sqlSummary(mixed)).applied_item_keys).toEqual(expectedKept);
+    } finally {
+      await mf.dispose();
+    }
+  }, 60_000);
 
   it("opaque runner code is not persisted; replay distinguishes different unknown reports", async () => {
     let state: Record<string, unknown> = { ...base, status:"running", max_attempts:1 };

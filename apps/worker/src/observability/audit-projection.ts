@@ -63,6 +63,41 @@ function isItemKey(v: unknown): v is string {
     && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(v) && v === redactCredentials(v);
 }
 
+// The SQL projection below must accept exactly the item keys isItemKey
+// accepts. Within the item-key charset (no whitespace, ":", "=" or "."), the
+// only redactCredentials patterns that can match are three credential shapes
+// anchored at a word boundary (the start of the value or right after "-"):
+// "sk-" followed by >=6 charset chars, "gh[pousr]_" followed by >=6 word
+// chars, and "AKIA" followed by exactly 16 alphanumerics ending the value or
+// followed by "-". D1's SQLite rejects GLOB patterns of even moderate
+// complexity ("LIKE or GLOB pattern too complex", measured on Miniflare), so
+// the shapes are checked with substr / instr arithmetic instead:
+// - "sk-": only the earliest boundary occurrence can match (a later
+//   occurrence's tail is a suffix of the earliest one's tail, and the regex
+//   tail condition is monotone in the tail). For that tail t the regex
+//   matches iff length(t) >= 6 and some word char at offset >=5 ends the
+//   value or is immediately followed by "-"; the latter is equivalent to
+//   ltrim(substr(t, 6), '-') still containing a "-".
+// - "gh[pousr]_" / "AKIA": checked per "-"-separated segment (a recursive
+//   CTE splits the value), where a segment is a maximal word-char run, so a
+//   segment-anchored prefix plus the segment length is the whole condition.
+const skTailExpr =
+  "(CASE WHEN lower(substr(e.value, 1, 3)) = 'sk-' THEN substr(e.value, 4)" +
+  " WHEN instr(lower(e.value), '-sk-') > 0 THEN substr(e.value, instr(lower(e.value), '-sk-') + 4) END)";
+const skCredentialTest =
+  "(" + skTailExpr + " IS NOT NULL AND length(" + skTailExpr + ") >= 6 AND (substr(" + skTailExpr + ", -1) <> '-'" +
+  " OR instr(ltrim(substr(" + skTailExpr + ", 6), '-'), '-') > 0))";
+const segmentCredentialTest =
+  "NOT EXISTS (WITH RECURSIVE split(seg, rest, n) AS (" +
+  "SELECT '', e.value || '-', 0 UNION ALL " +
+  "SELECT substr(rest, 1, instr(rest, '-') - 1), substr(rest, instr(rest, '-') + 1), n + 1 FROM split WHERE rest <> '') " +
+  "SELECT 1 FROM split WHERE n >= 1 AND (" +
+  "(length(seg) >= 10 AND lower(substr(seg, 1, 2)) = 'gh' AND instr('pousr', lower(substr(seg, 3, 1))) > 0 AND substr(seg, 4, 1) = '_')" +
+  " OR (length(seg) = 20 AND lower(substr(seg, 1, 4)) = 'akia' AND substr(seg, 5, 16) NOT GLOB '*[^A-Za-z0-9]*')))";
+const itemKeySqlFilter =
+  "e.type='text' AND length(e.value) BETWEEN 1 AND 64 AND e.value NOT GLOB '*[^A-Za-z0-9_-]*'" +
+  " AND e.value NOT GLOB '[^A-Za-z0-9]*' AND NOT " + skCredentialTest + " AND " + segmentCredentialTest;
+
 export function projectSummary(event: AuditEventType, raw: Record<string, unknown>): Record<string, unknown> {
   const clean: Record<string, unknown> = {};
   for (const [key, rule] of Object.entries(schemas[event] ?? {})) {
@@ -103,10 +138,11 @@ export function projectSqlSummary(event: AuditEventType, expression: string): st
   for (const [key, rule] of Object.entries(schema ?? {})) {
     if (rule === "keys") {
       // Array values have no scalar atom in json_each; rebuild the array text from
-      // the surviving item-key tokens (same character class as the JS projection)
-      // and mark it so the aggregate re-parses it as JSON instead of a string.
+      // the surviving item-key tokens (exactly the isItemKey rule: length, charset,
+      // alphanumeric first character and no credential shape) and mark it so the
+      // aggregate re-parses it as JSON instead of a string.
       branches.push(
-        "SELECT " + literal(key) + " AS k, (SELECT '[' || COALESCE(group_concat(json_quote(e.value), ',' ORDER BY e.key), '') || ']' FROM json_each(j.value) AS e WHERE e.type='text' AND length(e.value) BETWEEN 1 AND 64 AND e.value NOT GLOB '*[^A-Za-z0-9_-]*') AS v, 1 AS isjson FROM raw, json_each(" + doc + ") AS j WHERE j.key=" + literal(key) + " AND j.type='array'",
+        "SELECT " + literal(key) + " AS k, (SELECT '[' || COALESCE(group_concat(json_quote(e.value), ',' ORDER BY e.key), '') || ']' FROM json_each(j.value) AS e WHERE " + itemKeySqlFilter + ") AS v, 1 AS isjson FROM raw, json_each(" + doc + ") AS j WHERE j.key=" + literal(key) + " AND j.type='array'",
       );
       continue;
     }

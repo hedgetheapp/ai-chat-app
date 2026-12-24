@@ -53,7 +53,10 @@ export function explanation(v: unknown): string {
 // against redactCredentials above the pattern test.
 export function publicId(v: unknown): string | null {
   if (typeof v !== "string" || v.length > 64 || v !== redactCredentials(v)) return null;
-  return /^(?:[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[A-Za-z][A-Za-z\d_-]{0,63})$/i.test(v)
+  // The 32-alphanumeric branch is independent of the business-token branch:
+  // a legitimate Better Auth subject ID may start with a digit, while other
+  // digit-leading tokens are not an ID shape any issuer generates.
+  return /^(?:[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[A-Za-z\d]{32}|[A-Za-z][A-Za-z\d_-]{0,63})$/i.test(v)
     ? v : null;
 }
 
