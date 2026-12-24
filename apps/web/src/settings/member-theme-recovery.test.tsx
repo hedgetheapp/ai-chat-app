@@ -103,7 +103,8 @@ afterEach(() => {
 
 async function openEditor() {
   render(<MembersScreen />);
-  const edit = await screen.findByRole("button", { name: "編集" });
+  // Integration: G8 added the " ›" affordance to the member row action.
+  const edit = await screen.findByRole("button", { name: "編集 ›" });
   await waitFor(() => expect(edit).toBeEnabled());
   fireEvent.click(edit);
   return screen.getByRole("button", { name: "保存する" });

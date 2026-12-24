@@ -152,7 +152,7 @@ describe("buildProviderCapabilitySummary", () => {
     });
 
     expect(buildProviderCapabilitySummary(museProvider)).toEqual({
-      observedModelOnlyNote: "モデル・推論レベル・カスタムプロンプトは非対応",
+      observedModelOnlyNote: "モデル・推論レベル・カスタムプロンプト：この接続は非対応",
       items: [
         { label: "モデル選択", supported: false },
         { label: "推論レベル", supported: false },

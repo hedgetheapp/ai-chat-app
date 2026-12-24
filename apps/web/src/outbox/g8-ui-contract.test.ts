@@ -32,8 +32,12 @@ it("F-26–33 preserve outbox uncertainty and display compact presentation", () 
   expect(outbox).not.toContain("通信断やエラーで送信が完了していないメッセージがここに表示されます");
   expect(outbox).toContain("snapshot.pendingAckCommitCount === 0");
   expect(authBand).toContain("認証が期限切れのため送信を停止しています（未達 0件）");
-  expect(authBand).toContain("未達件数：取得不可");
-  expect(authBand).toContain("if (hasUnsavedChanges)");
+  // Integration: the banner wording follows G2's A19 contract (loading and
+  // unavailable counts stay distinct) instead of G8's single fixed phrase.
+  expect(authBand).toContain('pendingCount.status === "loading" ? "確認中" : "取得不可"');
+  // Integration: G2's banner checks unsaved changes at click time via
+  // hasUnsavedChangesNow() instead of G8's snapshot boolean; same contract.
+  expect(authBand).toContain("if (hasUnsavedChangesNow())");
   expect(row).toContain("認証停止中の修正再送・取消はできません");
   expect(row).toContain('title={cancelDialog?.openedUntriedQueued ? "メッセージの取り消し" : "端末側メッセージの破棄"}');
   expect(row).toContain("rounded-[12px] border border-border bg-surface");
