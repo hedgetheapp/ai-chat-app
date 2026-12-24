@@ -45,8 +45,15 @@ it("keeps input and never infers an interrupted add from an empty list", async (
     history: createMemoryHistory({ initialEntries: ["/tasks"] }),
   });
   render(<RouterProvider router={router} />);
-  await screen.findByText("タスクはまだありません");
-  fireEvent.click(screen.getByText("タスクを追加"));
+  await screen.findByText(
+    "この日のタスクはありません。右上の「＋ 追加」またはチャットからAI整理で追加できます。",
+  );
+  expect(screen.getByRole("heading", { name: "今日のタスク" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "進行中・未着手（0）" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "完了（0）" })).toBeTruthy();
+  expect(screen.getByText("承認待ち件数は未確認です")).toBeTruthy();
+  expect(operations).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "タスクを追加" }));
   const modal = within(screen.getByRole("dialog"));
   fireEvent.change(modal.getByLabelText("タイトル"), { target: { value: "A" } });
   fireEvent.click(modal.getByText("追加"));

@@ -1,17 +1,20 @@
-import { Link, useSearch } from "@tanstack/react-router";
+import { useSearch } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { projects as getProjects } from "./api";
 import { DatePicker, useTokyo } from "./date-picker";
+import { groupedMove, taskGroups } from "./grouping";
 import { Modal } from "./modal";
 import { NoteLinks } from "./note-links";
 import { subscribeProposalArrival } from "./proposal-arrival";
 import { SortableList } from "./sortable-list";
-import { canSort, empty, label, needsZone, shift, tasks, today } from "./store";
+import { canSort, empty, label, needsZone, shift, tasks } from "./store";
+import { ApprovalPanel, type TaskChatNavigation } from "./task-chat-panel";
 import { TaskEditDialog } from "./task-edit-dialog";
 import { TaskRow } from "./task-row";
 import { type Day, isDay, type Option, type Task } from "./types";
 import "./style.css";
-export function TaskListScreen() {
+export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
+  const [showReorderDraft, setShowReorderDraft] = useState(false);
   const state = useSyncExternalStore(tasks.subscribe, tasks.snapshot);
   const {
     day,
@@ -142,75 +145,51 @@ export function TaskListScreen() {
       aria-label="日付別タスク"
       className="t25-page mx-auto max-w-[var(--container-conversation)] bg-surface text-foreground rounded-[var(--radius-lg)] p-3 border border-border"
     >
-      <h1 className="text-xl font-semibold">{label(day)}</h1>
-      <Link to="/documents/unaffiliated" search={{ fromTasks: true }}>
-        未所属ノート
-      </Link>
-      <nav
-        aria-label="表示日"
-        className="flex flex-wrap items-center gap-[var(--task-date-nav-gap)]"
-      >
-        {day !== null ? (
+      <header className="t25-header">
+        <h1 className="text-xl font-semibold">今日のタスク</h1>
+        <button
+          type="button"
+          className="t25-control t25-primary"
+          aria-label="タスクを追加"
+          disabled={!data || busy || !!failed}
+          onClick={() => open("edit", null)}
+        >
+          ＋ <span className="t25-wide">タスクを</span>追加
+        </button>
+      </header>
+      <nav aria-label="表示日" className="t25-datebar">
+        <span className="t25-datepill">
           <button
-            type="button"
             className="t25-control"
+            type="button"
+            aria-label="前日"
             disabled={saving}
-            onClick={() => select(shift(day, -1))}
+            onClick={() => select(shift(day ?? clock, -1))}
           >
-            前日
+            ‹
           </button>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="t25-control"
-              disabled={saving}
-              onClick={() => select(today())}
-            >
-              今日
-            </button>
-            <button
-              type="button"
-              className="t25-control"
-              disabled={saving}
-              onClick={() => select(shift(today(), 1))}
-            >
-              明日
-            </button>
-          </>
-        )}
-        <DatePicker value={day} change={select} disabled={saving} />
-        {day !== null && (
-          <>
-            <button
-              type="button"
-              className="t25-control"
-              disabled={saving}
-              onClick={() => select(shift(day, 1))}
-            >
-              翌日
-            </button>
-            <button
-              type="button"
-              className="t25-control"
-              disabled={saving}
-              onClick={() => select(null)}
-            >
-              日付未指定
-            </button>
-          </>
-        )}
+          <DatePicker value={day ?? clock} change={select} disabled={saving} />
+          <button
+            className="t25-control"
+            type="button"
+            aria-label="翌日"
+            disabled={saving}
+            onClick={() => select(shift(day ?? clock, 1))}
+          >
+            ›
+          </button>
+        </span>
+        <button
+          type="button"
+          className="t25-control t25-pill"
+          aria-pressed={day === null}
+          disabled={saving}
+          onClick={() => select(null)}
+        >
+          日付未指定
+        </button>
       </nav>
       {needsZone() && <p className="text-sm">日本時間（Asia/Tokyo）の日付で表示しています</p>}
-      <p className="text-sm text-muted-foreground">AI 担当タスクはプロジェクトの議場ボードで確認</p>
-      <button
-        type="button"
-        className="t25-control font-semibold"
-        disabled={!data || busy || !!failed}
-        onClick={() => open("edit", null)}
-      >
-        タスクを追加
-      </button>
       {noProjects && (
         <p>
           所属名を取得できません{" "}
@@ -262,64 +241,111 @@ export function TaskListScreen() {
             <p>この日に対象のタスクを確認できません</p>
           )}
       </div>
-      <div
-        key={day ?? "undated"}
-        ref={box}
-        className="overflow-auto max-h-[65dvh] overscroll-contain"
-        onScroll={(e) => tasks.remember(e.currentTarget.scrollTop)}
-        data-today={clock}
-      >
-        {data && !rows.length && !belowFloor && (
-          <>
-            <p className="py-6">{empty(data)}</p>
-            {day !== null && data.undated > 0 && (
-              <button type="button" className="t25-control" onClick={() => select(null)}>
-                日付未指定を開く
-              </button>
-            )}
-          </>
-        )}
-        {day === null ? (
-          <ul>
-            {rows.map((r) => (
-              <li key={r.id} data-task-id={r.id} className="t25-row border-border">
-                <div>
-                  <TaskRow
-                    row={r}
-                    projects={projects}
-                    disabled={busy || failed}
-                    open={(mode) => open(mode, r)}
-                  />
-                </div>
-              </li>
+      <div className="t25-columns">
+        <div
+          key={day ?? "undated"}
+          ref={box}
+          className="overflow-auto max-h-[65dvh] overscroll-contain"
+          onScroll={(e) => tasks.remember(e.currentTarget.scrollTop)}
+          data-today={clock}
+        >
+          {data && !rows.length && !belowFloor && (
+            <>
+              <p className="py-6">
+                {day === null
+                  ? empty(data)
+                  : "この日のタスクはありません。右上の「＋ 追加」またはチャットからAI整理で追加できます。"}
+              </p>
+              {day !== null && (!data.any || data.undated > 0) && <p>{empty(data)}</p>}
+              {day !== null && data.undated > 0 && (
+                <button type="button" className="t25-control" onClick={() => select(null)}>
+                  日付未指定を開く
+                </button>
+              )}
+            </>
+          )}
+          {data &&
+            taskGroups(rows).map((group) => (
+              <section key={group.key} aria-label={group.title}>
+                <header className="t25-header">
+                  <h2>
+                    {group.title}（{group.rows.length}）
+                  </h2>
+                  {group.key === "active" && day !== null && (
+                    <button
+                      type="button"
+                      className="t25-text-action"
+                      disabled={busy || !!failed}
+                      onClick={() => setShowReorderDraft(true)}
+                    >
+                      AIに並び替えを依頼
+                    </button>
+                  )}
+                </header>
+                <SortableList
+                  rows={group.rows}
+                  resolveMove={(key, to) => groupedMove(rows, key, to)}
+                  disabled={!canSort(state) || group.rows.length < 2}
+                  settling={saving || loading || (!failed && syncing)}
+                  onGrab={(owner) => {
+                    if (!tasks.lock("drag", owner)) return false;
+                    setProposalArrived(false);
+                    return true;
+                  }}
+                  onCancel={(owner) => {
+                    if (tasks.unlock(owner)) setProposalArrived(false);
+                  }}
+                  onCommit={(move, owner) => void tasks.sort(move, owner)}
+                >
+                  {(r) => (
+                    <TaskRow
+                      row={r}
+                      projects={projects}
+                      disabled={busy || failed}
+                      open={(mode) => open(mode, r)}
+                    />
+                  )}
+                </SortableList>
+              </section>
             ))}
-          </ul>
-        ) : (
-          <SortableList
-            rows={rows}
-            disabled={!canSort(state)}
-            settling={saving || loading || (!failed && syncing)}
-            onGrab={(owner) => {
-              if (!tasks.lock("drag", owner)) return false;
-              setProposalArrived(false);
-              return true;
-            }}
-            onCancel={(owner) => {
-              if (tasks.unlock(owner)) setProposalArrived(false);
-            }}
-            onCommit={(move, owner) => void tasks.sort(move, owner)}
-          >
-            {(r) => (
-              <TaskRow
-                row={r}
-                projects={projects}
-                disabled={busy || failed}
-                open={(mode) => open(mode, r)}
-              />
-            )}
-          </SortableList>
-        )}
+        </div>
+        <ApprovalPanel chat={chat} />
       </div>
+      {showReorderDraft && (
+        <Modal
+          title="AIに並び替えを依頼"
+          locked={false}
+          fresh={false}
+          proposalArrived={false}
+          onClose={() => setShowReorderDraft(false)}
+        >
+          <label>
+            チャット用の依頼文（未送信）
+            <textarea
+              className="t25-field"
+              readOnly
+              value={
+                label(day) +
+                "の未完了タスクの並び替え案を提示してください。承認するまで反映しないでください。"
+              }
+              onFocus={(e) => e.target.select()}
+            />
+          </label>
+          {chat?.openChat ? (
+            <button
+              type="button"
+              onClick={() => {
+                setShowReorderDraft(false);
+                chat.openChat();
+              }}
+            >
+              チャットを開く
+            </button>
+          ) : (
+            <p>依頼文をコピーし、依頼先のチャットで確認してください。</p>
+          )}
+        </Modal>
+      )}
       {locked === "notes" && row && <NoteLinks initial={row} close={close} />}
       {data && locked === "edit" && (
         <Modal
@@ -329,7 +355,19 @@ export function TaskListScreen() {
           fresh={state.fresh}
           proposalArrived={proposalArrived}
         >
-          <TaskEditDialog row={row} source={data} projects={projects} busy={saving} />
+          <TaskEditDialog
+            row={row}
+            source={data}
+            projects={projects}
+            busy={saving}
+            manageNotes={
+              row
+                ? () => {
+                    if (tasks.unlock()) open("notes", row);
+                  }
+                : undefined
+            }
+          />
         </Modal>
       )}
     </section>
