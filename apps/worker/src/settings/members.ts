@@ -5,7 +5,7 @@ import type { AppEnv } from "../env";
 import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
 import type { BudgetTracker } from "../observability/budget";
 import { countJobsByMember, countJobsForMember } from "./jobs-summary";
-import type { ProviderRow } from "./providers";
+import type { ProviderRow } from "./provider-row";
 import type {
   Adjustment,
   EffectiveSettings,
@@ -15,6 +15,9 @@ import type {
   SettingsProvider,
 } from "./resolve";
 import { resolveEffectiveSettings, validateMemberSettings } from "./resolve";
+import { nextTimestamp } from "./timestamps";
+
+export { nextTimestamp };
 
 export type Flag = 0 | 1;
 export type RouteOptions = { now?: () => number; budget?: BudgetTracker };
@@ -134,10 +137,6 @@ export function readTransition<T extends string | number>(
 
 export function newId(timestampMs: number): string {
   return generateUuidV7({ timestampMs, randomBytes: crypto.getRandomValues(new Uint8Array(10)) });
-}
-
-export function nextTimestamp(now: () => number, previous: string): string {
-  return new Date(Math.max(now(), Date.parse(previous) + 1)).toISOString();
 }
 
 // 呼び出し元で定義した列のみを渡す。undefined は更新対象から除外する。

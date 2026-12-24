@@ -4,28 +4,13 @@ import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
 import type { BudgetTracker } from "../observability/budget";
 import { ONLINE_WINDOW_SEC } from "../runner-status";
 import { countJobsByProvider } from "./jobs-summary";
-import { nextTimestamp } from "./members";
-import type { SettingsModel, SettingsProvider } from "./resolve";
+import type { ProviderRow, ProviderState } from "./provider-row";
+import type { SettingsModel } from "./resolve";
+import { nextTimestamp } from "./timestamps";
+
+export type { ProviderRow } from "./provider-row";
 
 type Flag = 0 | 1;
-
-type ProviderState = {
-  is_enabled: Flag;
-  updated_at: string;
-};
-
-export type ProviderRow = SettingsProvider &
-  ProviderState & {
-    provider_key: string;
-    display_name: string;
-    adapter_type: string;
-    supports_usage_reporting: Flag;
-    supports_server_session: Flag;
-    supports_file_injection: Flag;
-    supports_streaming: Flag;
-    observed_model_only: Flag;
-    capabilities_meta_json: string | null;
-  };
 
 type ProviderListRow = ProviderRow & {
   member_count: number;
