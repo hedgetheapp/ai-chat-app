@@ -204,6 +204,18 @@ describe("考え中表示 U2 進捗の専用口と同期露出", () => {
   );
 
   test(
+    "同期スナップショットに実行席（target_member_id）が出る",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture, fixture.members[1]);
+      const sync = await syncConversation(fixture.conversation);
+      const snapshot = sync.job_snapshot.find((job) => job.job_id === jobId);
+      expect(snapshot?.target_member_id).toBe(fixture.members[1]);
+    },
+    testTimeout,
+  );
+
+  test(
     "public_summary の進捗が live_summary に出て、古い seq は受理されない",
     async () => {
       const fixture = await seed();

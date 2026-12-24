@@ -246,6 +246,7 @@ function toJobSnapshot(row: SyncJobSnapshotRow, progress?: JobLiveProgressRow): 
   return {
     job_id: row.id,
     message_id: row.message_id,
+    target_member_id: row.target_member_id,
     turn_seq: row.turn_seq,
     status: row.status,
     cancel_requested: row.cancel_requested === 1,
@@ -293,7 +294,7 @@ function compareSyncSqliteText(a: string | null, b: string | null): number {
   return left.length - right.length;
 }
 
-const SELECT_SYNC_JOB_COLUMNS = `id, message_id, turn_seq, status, cancel_requested,
+const SELECT_SYNC_JOB_COLUMNS = `id, message_id, target_member_id, turn_seq, status, cancel_requested,
        baton_source_type, baton_source_member_id, baton_source_job_id,
        result_message_id, error_code, error_message,
        started_at, ended_at, updated_at, created_at`;

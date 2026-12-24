@@ -11,7 +11,6 @@ import {
   OutboxEngine,
 } from "../lib/outbox";
 import { WindowsProvider } from "../windows";
-import { cancelJobApi } from "./api";
 import { MessageRow } from "./message-row";
 import { ThinkingBar } from "./thinking-bar";
 import { ThoughtSteps } from "./thought-steps";
@@ -35,6 +34,20 @@ const MEMBERS: readonly ConversationMember[] = [
     name: "アリス",
     role_title: "設計担当",
     icon_preset_id: "preset-01",
+    is_archived: false,
+  },
+  {
+    id: "mem-ai-2",
+    name: "ボブ",
+    role_title: "実装担当",
+    icon_preset_id: "preset-02",
+    is_archived: false,
+  },
+  {
+    id: "mem-ai-3",
+    name: "カリン",
+    role_title: "検証担当",
+    icon_preset_id: "preset-03",
     is_archived: false,
   },
 ];
@@ -91,6 +104,7 @@ function makeJob(overrides: Partial<SyncJobSnapshot> = {}): SyncJobSnapshot {
     started_at: "2026-12-15T01:02:00.000Z",
     ended_at: null,
     updated_at: "2026-12-15T01:02:10.000Z",
+    target_member_id: "mem-ai-1",
     ...overrides,
   };
 }
@@ -178,10 +192,8 @@ describe("ThinkingBar", () => {
     expect(item).toHaveTextContent("確認中...");
     expect(item).toHaveTextContent("前提を確認している");
     expect(item.querySelector(".cv-dots")?.getAttribute("data-animated")).toBe("true");
-    expect(screen.getByTestId("thinking-stop-msg-1")).toHaveAttribute(
-      "aria-label",
-      "停止（対象1件）",
-    );
+    // 停止ボタンは考え中表示の行には置かない（会話全体で1個、ConversationStopBar が担う）。
+    expect(screen.queryByRole("button", { name: /停止（対象/ })).toBeNull();
   });
 
   it("running without live info: falls back to 考え中... and no live line", () => {
@@ -200,11 +212,10 @@ describe("ThinkingBar", () => {
     expect(item.querySelector(".cv-dots")?.hasAttribute("data-animated")).toBe(false);
   });
 
-  it("cancel_requested: shows 停止要求中 and no stop button", () => {
+  it("cancel_requested: shows 停止要求中", () => {
     const engine = createTestEngine("cancel-requested");
     renderThinkingBar(engine, [makeJob({ cancel_requested: true })]);
     expect(screen.getByTestId("thinking-item-job-1")).toHaveTextContent("停止要求中");
-    expect(screen.queryByTestId("thinking-stop-msg-1")).toBeNull();
   });
 
   it("sync error: shows 状態を確認できません and stops the dots", () => {
@@ -226,21 +237,73 @@ describe("ThinkingBar", () => {
       }),
     ]);
     expect(screen.getByTestId("thinking-item-job-1")).toHaveTextContent("回答の反映待ち");
-    expect(screen.queryByTestId("thinking-stop-msg-1")).toBeNull();
+  });
+});
+
+describe("ThinkingBar member identity (per job)", () => {
+  it("one origin, three seats: each row shows its own job's member name and color", () => {
+    const engine = createTestEngine("identity-three");
+    renderThinkingBar(engine, [
+      makeJob({ job_id: "job-1", target_member_id: "mem-ai-1" }),
+      makeJob({ job_id: "job-2", target_member_id: "mem-ai-2" }),
+      makeJob({ job_id: "job-3", target_member_id: "mem-ai-3" }),
+    ]);
+    // 起点投稿の指名先は mem-ai-1 だけだが、行は実行席ごとに表示する。
+    const first = screen.getByTestId("thinking-item-job-1");
+    const second = screen.getByTestId("thinking-item-job-2");
+    const third = screen.getByTestId("thinking-item-job-3");
+    expect(first).toHaveTextContent("アリス");
+    expect(second).toHaveTextContent("ボブ");
+    expect(second).not.toHaveTextContent("アリス");
+    expect(third).toHaveTextContent("カリン");
+    expect(third).not.toHaveTextContent("アリス");
+    const colors = new Set([
+      first.getAttribute("data-color"),
+      second.getAttribute("data-color"),
+      third.getAttribute("data-color"),
+    ]);
+    expect(colors.size).toBe(3);
   });
 
-  it("shared stop: one button fixes the target set at press time and cancels every target", async () => {
-    const engine = createTestEngine("shared-stop");
-    renderThinkingBar(engine, [
-      makeJob({ job_id: "job-1" }),
-      makeJob({ job_id: "job-2", turn_seq: 2 }),
+  it("rows keep their own member regardless of order and partial completion", () => {
+    const engine = createTestEngine("identity-order");
+    const { rerender } = renderThinkingBar(engine, [
+      makeJob({ job_id: "job-2", target_member_id: "mem-ai-2" }),
+      makeJob({ job_id: "job-1", target_member_id: "mem-ai-1" }),
     ]);
-    const stop = screen.getByTestId("thinking-stop-msg-1");
-    expect(stop).toHaveAttribute("aria-label", "停止（対象2件）");
-    fireEvent.click(stop);
-    await waitFor(() => expect(cancelJobApi).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(cancelJobApi).mock.calls.map((call) => call[0])).toEqual(["job-1", "job-2"]);
-    await screen.findByText("停止を受け付けました");
+    expect(screen.getByTestId("thinking-item-job-1")).toHaveTextContent("アリス");
+    expect(screen.getByTestId("thinking-item-job-2")).toHaveTextContent("ボブ");
+    // 片方が先に終わって行が外れても、残りの行の担当は入れ替わらない。
+    rerender(
+      wrap(
+        engine,
+        <ThinkingBar
+          originMessage={makeMessage()}
+          jobs={[makeJob({ job_id: "job-2", target_member_id: "mem-ai-2" })]}
+          membersById={MEMBERS_BY_ID}
+          hasCaughtUpToBoundary={true}
+          hasSyncError={false}
+          onSyncNow={async () => true}
+        />,
+      ),
+    );
+    const remaining = screen.getByTestId("thinking-item-job-2");
+    expect(remaining).toHaveTextContent("ボブ");
+    expect(remaining).not.toHaveTextContent("アリス");
+  });
+
+  it("unidentified target: shows 担当未確認 instead of borrowing another seat", () => {
+    const engine = createTestEngine("identity-unknown");
+    renderThinkingBar(engine, [
+      makeJob({ job_id: "job-1", target_member_id: null }),
+      makeJob({ job_id: "job-2", target_member_id: "mem-ghost" }),
+    ]);
+    for (const jobId of ["job-1", "job-2"]) {
+      const item = screen.getByTestId(`thinking-item-${jobId}`);
+      expect(item).toHaveTextContent("担当未確認");
+      expect(item).not.toHaveTextContent("アリス");
+      expect(item.getAttribute("data-color")).toBe("unknown");
+    }
   });
 });
 

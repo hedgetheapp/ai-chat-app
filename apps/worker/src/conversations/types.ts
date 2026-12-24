@@ -54,6 +54,7 @@ export type MessageWithPublicSteps = MessageRow & {
 export type SyncJobSnapshotRow = {
   id: string;
   message_id: string;
+  target_member_id: string;
   turn_seq: number;
   status: JobStatus;
   cancel_requested: 0 | 1;
@@ -71,6 +72,7 @@ export type SyncJobSnapshotRow = {
 export type SyncJobSnapshot = {
   job_id: string;
   message_id: string;
+  target_member_id: string;
   turn_seq: number;
   status: JobStatus;
   cancel_requested: boolean;

@@ -1,14 +1,11 @@
-import { useContext, useEffect, useState, useSyncExternalStore } from "react";
-import { BoardProject } from "../board/pane";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { beginRead, operationsFor } from "../board/store";
 import { MemberIcon } from "../components/member/member-icon";
 import { memberThemeColor } from "../components/member/member-theme-color";
 import { useOutboxEngine } from "../frame";
 import type { ConfirmedMessage } from "../lib/outbox";
-import { cancelJobApi, isExplicitJobRefusal } from "./api";
-import { originalRecipient } from "./job-status-bar";
 import { getJobStatusPresentation } from "./labels";
-import { conversationSession, type JobOperationOutcome } from "./sync-session";
+import { conversationSession } from "./sync-session";
 import type { ConversationMember, SyncJobSnapshot } from "./types";
 
 export interface ThinkingBarProps {
@@ -71,16 +68,34 @@ function thinkingRowState(
   }
 }
 
-function isCancellable(job: SyncJobSnapshot): boolean {
-  return (
-    (job.status === "queued" || job.status === "running" || job.status === "handoff") &&
-    !job.cancel_requested
-  );
+type JobMemberIdentity = {
+  readonly name: string;
+  readonly iconPresetId: string | null;
+  readonly color: string;
+};
+
+/**
+ * 行の担当は実行席（ジョブの target_member_id）で決める。起点投稿の指名先で
+ * 代表させない。同定できない行は他席を割り当てず「担当未確認」と区別する。
+ */
+function jobMemberIdentity(
+  job: SyncJobSnapshot,
+  membersById: ReadonlyMap<string, ConversationMember>,
+): JobMemberIdentity {
+  const member = job.target_member_id ? membersById.get(job.target_member_id) : undefined;
+  if (member) {
+    return {
+      name: member.name,
+      iconPresetId: member.icon_preset_id,
+      color: memberThemeColor(member.id),
+    };
+  }
+  return { name: "担当未確認", iconPresetId: null, color: "unknown" };
 }
 
 /**
- * 会話の返信待ち行の考え中表示（パッケージ形）。
- * 停止は共通ボタン1個で、押下時点の対象キー集合を固定して依頼する。
+ * 会話の返信待ち行の考え中表示（パッケージ形）。行の表示専用で、停止操作は
+ * 会話全体で1個の ConversationStopBar が担う（起点ごとに置かない）。
  * 操作の受理確認は JobStatusBar と同じ「操作後の置き換えスナップショット」方式で照合する。
  * スレッド／ボード側の JobStatusBar は変更しない（呼び出し側で出し分ける）。
  */
@@ -93,15 +108,7 @@ export function ThinkingBar({
   onSyncNow,
 }: ThinkingBarProps) {
   const engine = useOutboxEngine();
-  const project = useContext(BoardProject);
-  const { beginCancel, finishCancel, permits, subscribeOperation, confirmConversation } =
-    operationsFor(engine);
-  const guarded = (job: SyncJobSnapshot) => !permits(job.job_id, job.status, job);
-  useSyncExternalStore(
-    subscribeOperation,
-    () => jobs.map((job) => Number(guarded(job))).join(""),
-    () => "",
-  );
+  const { confirmConversation } = operationsFor(engine);
   const channel = conversationSession(engine, originMessage.conversation_id);
   const { pendingOperations, jobRefusals, isSyncing } = useSyncExternalStore(
     channel.subscribe,
@@ -135,9 +142,6 @@ export function ThinkingBar({
     setProof(undefined);
   }, [proof, jobs, hasSyncError, hasCaughtUpToBoundary, isSyncing, confirmConversation]);
 
-  const [stopBusy, setStopBusy] = useState(false);
-  const [stopNote, setStopNote] = useState<string | null>(null);
-
   if (jobs.length === 0) return null;
 
   const displayedJobs = jobs.map((job) => {
@@ -152,63 +156,6 @@ export function ThinkingBar({
     };
   });
 
-  // 実行席はスナップショットに無いため、起点の単一指名先で代表する。
-  const recipientId = originalRecipient(originMessage.structured_actions_json);
-  const recipientMember = recipientId ? membersById.get(recipientId) : undefined;
-  const memberName = recipientMember?.name ?? "AIメンバー";
-  const color = memberThemeColor(recipientMember?.id ?? originMessage.id);
-
-  const cancellableJobs = displayedJobs.filter(isCancellable);
-  const pressTargets = cancellableJobs.filter(
-    (job) => !pendingOperations.has(job.job_id) && !guarded(job),
-  );
-
-  const runCancel = async (job: SyncJobSnapshot): Promise<boolean> => {
-    const operation = channel.beginOperation(job, "cancel");
-    if (!operation) return false;
-    beginCancel(job.job_id, job.status);
-    let outcome: JobOperationOutcome;
-    try {
-      outcome = { kind: "accepted", cancellation: await cancelJobApi(job.job_id) };
-    } catch (error) {
-      outcome = isExplicitJobRefusal(error)
-        ? { kind: "refused", reason: error.message }
-        : { kind: "unknown" };
-    }
-    operation.finish(outcome);
-    finishCancel(
-      project,
-      job.job_id,
-      job.status,
-      outcome.kind === "accepted" ? (outcome.cancellation ?? "unknown") : outcome.kind,
-    );
-    try {
-      if (!(await syncAction(job))) operation.syncFailed();
-    } catch {
-      operation.syncFailed();
-    }
-    return outcome.kind === "accepted";
-  };
-
-  const handleSharedStop = async () => {
-    if (stopBusy) return;
-    // 押下時点の対象集合を固定し、以後はその集合にだけ依頼する。
-    const targets = pressTargets;
-    if (targets.length === 0) return;
-    setStopBusy(true);
-    setStopNote(null);
-    let accepted = 0;
-    for (const job of targets) {
-      if (await runCancel(job)) accepted++;
-    }
-    setStopNote(
-      accepted === targets.length
-        ? "停止を受け付けました"
-        : "一部の停止結果を確認できませんでした。再同期して確認してください",
-    );
-    setStopBusy(false);
-  };
-
   return (
     <div className="cv-thinking" data-testid={`thinking-bar-${originMessage.id}`}>
       <ul className="cv-thinking-list">
@@ -220,23 +167,20 @@ export function ThinkingBar({
             operation !== undefined && operation.outcome === undefined,
           );
           const refusal = jobRefusals.get(job.job_id);
+          const identity = jobMemberIdentity(job, membersById);
           return (
             <li
               key={job.job_id}
               className="cv-thinking-row"
-              data-color={color}
+              data-color={identity.color}
               data-testid={`thinking-item-${job.job_id}`}
             >
               <span className="cv-thinking-avatar" aria-hidden="true">
-                <MemberIcon
-                  iconPresetId={recipientMember?.icon_preset_id ?? null}
-                  name={memberName}
-                  size="sm"
-                />
+                <MemberIcon iconPresetId={identity.iconPresetId} name={identity.name} size="sm" />
               </span>
               <div className="cv-thinking-main">
                 <div className="cv-thinking-head">
-                  <strong className="cv-name">{memberName}</strong>
+                  <strong className="cv-name">{identity.name}</strong>
                   {state.showDots ? (
                     <span
                       className="cv-dots"
@@ -274,25 +218,6 @@ export function ThinkingBar({
           );
         })}
       </ul>
-      {cancellableJobs.length > 0 ? (
-        <div className="cv-thinking-actions">
-          <button
-            type="button"
-            className="cv-thinking-stop"
-            data-testid={`thinking-stop-${originMessage.id}`}
-            aria-label={`停止（対象${pressTargets.length}件）`}
-            disabled={stopBusy || pressTargets.length === 0}
-            onClick={() => void handleSharedStop()}
-          >
-            停止
-          </button>
-        </div>
-      ) : null}
-      {stopNote ? (
-        <p className="cv-thinking-note" role="status">
-          {stopNote}
-        </p>
-      ) : null}
     </div>
   );
 }

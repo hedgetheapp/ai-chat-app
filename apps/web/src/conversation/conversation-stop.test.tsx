@@ -1,0 +1,257 @@
+// @vitest-environment jsdom
+import "fake-indexeddb/auto";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { OutboxProvider, UnsavedChangesProvider } from "../frame";
+import {
+  type ConfirmedMessage,
+  type ConversationDisplayRow,
+  InMemoryBroadcastBus,
+  InMemoryLockManager,
+  OutboxEngine,
+} from "../lib/outbox";
+import { WindowsProvider } from "../windows";
+import { cancelJobApi } from "./api";
+import { ConversationStopBar } from "./conversation-stop";
+import { MessageRow } from "./message-row";
+import type { ConversationMember, SyncJobSnapshot } from "./types";
+
+vi.mock("./api", async (importActual) => {
+  const actual = await importActual<typeof import("./api")>();
+  return {
+    ...actual,
+    cancelJobApi: vi.fn(async () => ({ status: "running" as const, cancel_requested: true })),
+  };
+});
+
+const engines: OutboxEngine[] = [];
+afterEach(() => {
+  cleanup();
+  for (const engine of engines.splice(0)) engine.stop();
+  vi.clearAllMocks();
+});
+
+const MEMBERS: readonly ConversationMember[] = [
+  {
+    id: "mem-ai-1",
+    name: "アリス",
+    role_title: "設計担当",
+    icon_preset_id: "preset-01",
+    is_archived: false,
+  },
+  {
+    id: "mem-ai-2",
+    name: "ボブ",
+    role_title: "実装担当",
+    icon_preset_id: "preset-02",
+    is_archived: false,
+  },
+];
+const MEMBERS_BY_ID = new Map(MEMBERS.map((m) => [m.id, m]));
+const PROJECTS = [
+  { id: "proj-alpha", name: "Alpha プロジェクト", status: "active" as const, sort_order: 1 },
+];
+
+function createTestEngine(suffix: string): OutboxEngine {
+  const bus = new InMemoryBroadcastBus();
+  const engine = new OutboxEngine({
+    dbName: `t_conv_stop_${suffix}_${Math.random().toString(36).slice(2)}`,
+    lockManager: new InMemoryLockManager(),
+    broadcastChannel: bus.createChannel(),
+    transport: { sendMessage: async () => ({ status: 503, body: { error: "unavailable" } }) },
+    pollIntervalMs: 600_000,
+  });
+  engines.push(engine);
+  return engine;
+}
+
+function makeMessage(overrides: Partial<ConfirmedMessage> = {}): ConfirmedMessage {
+  return {
+    id: "msg-1",
+    conversation_id: "conv-main",
+    project_id: null,
+    server_seq: 1,
+    turn_seq: 1,
+    sender_type: "user",
+    sender_member_id: null,
+    content_md: "ユーザー発言",
+    delivery_status: "accepted",
+    job_id: null,
+    structured_actions_json: JSON.stringify({ recipients: [{ member_id: "mem-ai-1" }] }),
+    created_at: "2026-12-15T01:02:03.000Z",
+    updated_at: "2026-12-15T01:02:03.000Z",
+    ...overrides,
+  };
+}
+
+function makeJob(overrides: Partial<SyncJobSnapshot> = {}): SyncJobSnapshot {
+  return {
+    job_id: "job-1",
+    message_id: "msg-1",
+    turn_seq: 1,
+    status: "running",
+    cancel_requested: false,
+    baton_source_type: "user_instruction",
+    baton_source_member_id: null,
+    baton_source_job_id: null,
+    result_message_id: null,
+    error_code: null,
+    error_message: null,
+    started_at: "2026-12-15T01:02:00.000Z",
+    ended_at: null,
+    updated_at: "2026-12-15T01:02:10.000Z",
+    target_member_id: "mem-ai-1",
+    ...overrides,
+  };
+}
+
+function confirmedRow(message: ConfirmedMessage): ConversationDisplayRow {
+  return {
+    kind: "confirmed",
+    message_id: message.id,
+    server_seq: message.server_seq,
+    message,
+    display_category: "normal",
+    has_body: true,
+    local_outbox: null,
+  };
+}
+
+function wrap(engine: OutboxEngine, node: React.ReactNode) {
+  return (
+    <OutboxProvider engine={engine}>
+      <UnsavedChangesProvider>
+        <WindowsProvider>{node}</WindowsProvider>
+      </UnsavedChangesProvider>
+    </OutboxProvider>
+  );
+}
+
+function stopBar(engine: OutboxEngine, jobs: readonly SyncJobSnapshot[]) {
+  return (
+    <ConversationStopBar
+      conversationId="conv-main"
+      jobs={jobs}
+      hasCaughtUpToBoundary={true}
+      hasSyncError={false}
+      onSyncNow={async () => true}
+    />
+  );
+}
+
+function renderRow(
+  engine: OutboxEngine,
+  row: ConversationDisplayRow,
+  jobs: readonly SyncJobSnapshot[],
+) {
+  return (
+    <MessageRow
+      stageOne
+      row={row}
+      allRows={[row]}
+      jobsForOrigin={jobs}
+      membersById={MEMBERS_BY_ID}
+      projects={PROJECTS}
+      isMainConversation
+      viewProjectId={null}
+      isThread={false}
+      isArchived={false}
+      hasZeroEnabledProviders={false}
+      hasCaughtUpToBoundary
+      hasSyncError={false}
+      frozenNowMs={null}
+      onSyncNow={async () => true}
+    />
+  );
+}
+
+describe("ConversationStopBar", () => {
+  it("one button for the whole conversation: targets span origins and both bars", async () => {
+    const engine = createTestEngine("whole");
+    const origin1 = makeMessage({ id: "msg-1" });
+    const origin2 = makeMessage({
+      id: "msg-2",
+      server_seq: 2,
+      turn_seq: 2,
+      structured_actions_json: JSON.stringify({ recipients: [{ member_id: "mem-ai-2" }] }),
+    });
+    // job-1 は考え中表示（running）、job-2 は従来欄に出る handoff。どちらも停止対象。
+    const job1 = makeJob({ job_id: "job-1", message_id: "msg-1", target_member_id: "mem-ai-1" });
+    const job2 = makeJob({
+      job_id: "job-2",
+      message_id: "msg-2",
+      turn_seq: 2,
+      status: "handoff",
+      target_member_id: "mem-ai-2",
+    });
+    render(
+      wrap(
+        engine,
+        <>
+          {renderRow(engine, confirmedRow(origin1), [job1])}
+          {renderRow(engine, confirmedRow(origin2), [job2])}
+          {stopBar(engine, [job1, job2])}
+        </>,
+      ),
+    );
+    const buttons = screen.getAllByRole("button", { name: /停止（対象/ });
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toHaveAttribute("aria-label", "停止（対象2件）");
+    fireEvent.click(buttons[0] as HTMLElement);
+    await waitFor(() => expect(cancelJobApi).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(cancelJobApi).mock.calls.map((call) => call[0])).toEqual(["job-1", "job-2"]);
+    await screen.findByText("停止を受け付けました");
+  });
+
+  it("press-time fixing: a job that arrives after the press is not cancelled", async () => {
+    const engine = createTestEngine("fixing");
+    let release: ((value: { status: "running"; cancel_requested: boolean }) => void) | undefined;
+    vi.mocked(cancelJobApi).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const job1 = makeJob({ job_id: "job-1" });
+    const job2 = makeJob({ job_id: "job-2", message_id: "msg-2", turn_seq: 2 });
+    const { rerender } = render(wrap(engine, stopBar(engine, [job1])));
+    fireEvent.click(screen.getByTestId("conversation-stop-conv-main"));
+    // 押下後に届いた job-2 は対象集合に入らない。
+    rerender(wrap(engine, stopBar(engine, [job1, job2])));
+    release?.({ status: "running", cancel_requested: true });
+    await screen.findByText("停止を受け付けました");
+    expect(vi.mocked(cancelJobApi).mock.calls.map((call) => call[0])).toEqual(["job-1"]);
+  });
+
+  it("partial failure: every target is requested once and the note says partial", async () => {
+    const engine = createTestEngine("partial");
+    vi.mocked(cancelJobApi).mockImplementation(async (jobId: string) => {
+      if (jobId === "job-2") throw new Error("network lost");
+      return { status: "running" as const, cancel_requested: true };
+    });
+    const job1 = makeJob({ job_id: "job-1" });
+    const job2 = makeJob({ job_id: "job-2", message_id: "msg-2", turn_seq: 2 });
+    render(wrap(engine, stopBar(engine, [job1, job2])));
+    fireEvent.click(screen.getByTestId("conversation-stop-conv-main"));
+    await screen.findByText("一部の停止結果を確認できませんでした。再同期して確認してください");
+    expect(vi.mocked(cancelJobApi).mock.calls.map((call) => call[0])).toEqual(["job-1", "job-2"]);
+  });
+
+  it("no cancellable jobs: renders no button", () => {
+    const engine = createTestEngine("none");
+    render(
+      wrap(
+        engine,
+        stopBar(engine, [
+          makeJob({ job_id: "job-1", cancel_requested: true }),
+          makeJob({
+            job_id: "job-2",
+            status: "completed",
+            ended_at: "2026-12-15T01:03:00.000Z",
+          }),
+        ]),
+      ),
+    );
+    expect(screen.queryByRole("button", { name: /停止（対象/ })).toBeNull();
+  });
+});

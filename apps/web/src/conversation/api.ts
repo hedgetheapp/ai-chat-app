@@ -278,6 +278,7 @@ function parseSyncJobSnapshot(raw: unknown): SyncJobSnapshot | null {
     // 旧 Worker は送らないため、欠落・不正は null として寛容に扱う。
     live_phase: asNullableString(raw.live_phase) ?? null,
     live_summary: asNullableString(raw.live_summary) ?? null,
+    target_member_id: asNullableString(raw.target_member_id) ?? null,
   };
 }
 

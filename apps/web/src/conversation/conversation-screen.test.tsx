@@ -2664,8 +2664,8 @@ describe("Conversation screen & component tests (T-23)", () => {
       },
     );
     renderWithRouter("/", engine);
-    // 会話の返信待ち行では、cancel は考え中表示の共通停止ボタンが担う。
-    const buttonId = action === "cancel" ? "thinking-stop-msg-1" : `job-${action}-job-1`;
+    // 会話の返信待ち行では、cancel は会話全体で1個の共通停止ボタンが担う。
+    const buttonId = action === "cancel" ? "conversation-stop-conv-main" : `job-${action}-job-1`;
     const button = await screen.findByTestId(buttonId);
     const item = screen.getByTestId(
       action === "cancel" ? "thinking-item-job-1" : "job-status-item-job-1",

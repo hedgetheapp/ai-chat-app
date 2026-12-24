@@ -677,6 +677,12 @@
   --agent-bg: #fdecea;
   --agent-text: #a50e0a;
 }
+/* 実行席を同定できない行専用の中立色（他席の色を借りない）。 */
+[data-color="unknown"] {
+  --agent-color: #808a9a;
+  --agent-bg: #eef1f5;
+  --agent-text: #596575;
+}
 
 .cv-thinking {
   margin-top: 6px;
@@ -738,6 +744,14 @@
 .cv-thinking-actions {
   display: flex;
   justify-content: flex-end;
+}
+/* 会話全体で1個の共通停止（コンポーザ直上）。 */
+.cv-conversation-stop {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 6px 16px 0;
 }
 .cv-thinking-stop {
   position: relative;

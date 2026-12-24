@@ -44,6 +44,8 @@ export interface SyncJobSnapshot {
   /** ライブ進捗（job_live_progress の最新行）。旧 Worker では欠落しうるため任意。 */
   readonly live_phase?: string | null;
   readonly live_summary?: string | null;
+  /** 実行席（そのジョブを担当するメンバー）。旧 Worker では欠落しうるため任意。 */
+  readonly target_member_id?: string | null;
 }
 
 export interface SyncSummary {
