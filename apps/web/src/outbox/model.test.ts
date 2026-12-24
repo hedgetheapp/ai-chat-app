@@ -548,12 +548,20 @@ describe("outbox/model pure functions", () => {
 
     it("shows only a fingerprint mismatch as a separate duplicate-conflict row", () => {
       const cases = [
-        ["fingerprint_mismatch", "同じメッセージ ID で別の内容がすでにサーバーで受付済みです", true],
+        [
+          "fingerprint_mismatch",
+          "同じメッセージ ID で別の内容がすでにサーバーで受付済みです",
+          true,
+        ],
         ["member_not_nominatable", "宛先のメンバーは現在利用できないため、送信できません", false],
         ["conversation_archived", "この会話はアーカイブ済みのため、送信できません", false],
         ["project_archived", "このプロジェクトはアーカイブ済みのため、送信できません", false],
         ["settings_require_adjustment", "送信するには宛先の設定を調整する必要があります", false],
-        ["acceptance_conditions_changed", "受付条件が変わったため、送信を受け付けられませんでした", false],
+        [
+          "acceptance_conditions_changed",
+          "受付条件が変わったため、送信を受け付けられませんでした",
+          false,
+        ],
         ["future_code", "送信を受け付けられませんでした", false],
         [null, "送信を受け付けられませんでした", false],
       ] as const;
