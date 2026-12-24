@@ -1,12 +1,17 @@
+import { isTerminalJobStatus } from "@ai-chat-app/shared";
 import { displayError, safeSystemMessage } from "../observability/diagnostics";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import { parseStoredPublicSteps } from "../jobs/public-steps";
 import { nextUpdatedAtSql } from "../jobs/shared";
 import { newId as generateId, invalid, readInput } from "../settings/members";
+import { readThreadIndex } from "./thread-index";
 import type {
   ConversationDetail,
   ConversationWithProjectRow,
+  JobLiveProgressRow,
   MessageRow,
+  MessageWithPublicSteps,
   SyncJobSnapshot,
   SyncJobSnapshotRow,
   ThreadReplyCountEntry,
@@ -238,11 +243,13 @@ function computeSyncSummary(jobs: readonly SyncJobSnapshotRow[]): {
   return { needs_attention: needsAttention, auto_progressing: autoProgressing };
 }
 
-function toJobSnapshot(row: SyncJobSnapshotRow): SyncJobSnapshot {
+function toJobSnapshot(row: SyncJobSnapshotRow, progress?: JobLiveProgressRow): SyncJobSnapshot {
   const error = displayError(row.error_code, row.error_message);
+  const live = progress && !isTerminalJobStatus(row.status) ? progress : undefined;
   return {
     job_id: row.id,
     message_id: row.message_id,
+    target_member_id: row.target_member_id,
     turn_seq: row.turn_seq,
     status: row.status,
     cancel_requested: row.cancel_requested === 1,
@@ -255,7 +262,19 @@ function toJobSnapshot(row: SyncJobSnapshotRow): SyncJobSnapshot {
     started_at: row.started_at,
     ended_at: row.ended_at,
     updated_at: row.updated_at,
+    live_phase: live?.kind === "phase" ? live.phase : null,
+    live_summary: live?.kind === "public_summary" ? live.live_text : null,
   };
+}
+
+type MessageRowWithStepsJson = MessageRow & { public_steps_json?: string | null };
+
+// 保存済みステップがある発言にだけ public_steps を付け、生の JSON は応答に残さない。
+function attachPublicSteps(row: MessageRowWithStepsJson): MessageWithPublicSteps {
+  const { public_steps_json: stepsJson, ...rest } = row;
+  if (!stepsJson) return rest;
+  const parsed = parseStoredPublicSteps(stepsJson);
+  return parsed ? { ...rest, public_steps: parsed } : rest;
 }
 
 type OrderedSyncJobRow = SyncJobSnapshotRow & { created_at: string | null };
@@ -278,7 +297,7 @@ function compareSyncSqliteText(a: string | null, b: string | null): number {
   return left.length - right.length;
 }
 
-const SELECT_SYNC_JOB_COLUMNS = `id, message_id, turn_seq, status, cancel_requested,
+const SELECT_SYNC_JOB_COLUMNS = `id, message_id, target_member_id, turn_seq, status, cancel_requested,
        baton_source_type, baton_source_member_id, baton_source_job_id,
        result_message_id, error_code, error_message,
        started_at, ended_at, updated_at, created_at`;
@@ -310,6 +329,11 @@ const SELECT_MESSAGE_COLUMNS = `
   sender_type, sender_member_id, content_md, delivery_status,
   job_id, structured_actions_json, created_at, updated_at
 `;
+
+// message_public_steps と JOIN するクエリ用（created_at 等の曖昧さを避ける）。
+const SELECT_MESSAGE_COLUMNS_QUALIFIED = SELECT_MESSAGE_COLUMNS.split(",")
+  .map((column) => `messages.${column.trim()}`)
+  .join(", ");
 
 export function registerConversationRoutes(
   app: Hono<AppEnv>,
@@ -364,6 +388,14 @@ export function registerConversationRoutes(
 
   // GET /api/v1/conversations — 一覧（parent_conversation_id / project_id で絞込可能）
   app.get("/api/v1/conversations", async (c) => {
+    if (c.req.query("view") === "thread-index-v1") {
+      if (
+        c.req.query("project_id") !== undefined ||
+        c.req.query("parent_conversation_id") !== undefined
+      )
+        return invalid("view", "thread_index_has_fixed_scope");
+      return readThreadIndex(c.env.APP_DB, now);
+    }
     const parentId = c.req.query("parent_conversation_id");
     const projectId = c.req.query("project_id");
     const conditions: string[] = [];
@@ -564,23 +596,25 @@ export function registerConversationRoutes(
     const visibleTurnsBinds = visibleTurnSeqs.length > 0 ? [JSON.stringify(visibleTurnSeqs)] : [];
     const db = c.env.APP_DB;
 
-    const [convRes, msgRes, activeJobsRes, pageJobsRes, threadCountsRes] = await db.batch([
-      db.prepare("SELECT id, last_server_seq FROM conversations WHERE id = ?").bind(id),
-      db
-        .prepare(
-          `SELECT ${SELECT_MESSAGE_COLUMNS}
+    const [convRes, msgRes, activeJobsRes, pageJobsRes, threadCountsRes, progressRes] =
+      await db.batch([
+        db.prepare("SELECT id, last_server_seq FROM conversations WHERE id = ?").bind(id),
+        db
+          .prepare(
+            `SELECT ${SELECT_MESSAGE_COLUMNS_QUALIFIED}, message_public_steps.steps_json AS public_steps_json
            FROM messages
+           LEFT JOIN message_public_steps ON message_public_steps.message_id = messages.id
            WHERE conversation_id = ?
              AND server_seq > ?
              AND server_seq <= (SELECT last_server_seq FROM conversations WHERE id = ?)
            ORDER BY server_seq ASC
            LIMIT ?`,
-        )
-        .bind(id, afterSeq, id, SYNC_PAGE_LIMIT + 1),
-      db.prepare(conversationSyncPlanSql.activeJobs).bind(id),
-      db
-        .prepare(
-          `SELECT ${SELECT_SYNC_JOB_COLUMNS}
+          )
+          .bind(id, afterSeq, id, SYNC_PAGE_LIMIT + 1),
+        db.prepare(conversationSyncPlanSql.activeJobs).bind(id),
+        db
+          .prepare(
+            `SELECT ${SELECT_SYNC_JOB_COLUMNS}
            FROM ai_jobs
            WHERE conversation_id = ?
              AND turn_seq IN (
@@ -595,10 +629,18 @@ export function registerConversationRoutes(
                ${visibleTurnsUnion}
              )
            ORDER BY turn_seq ASC, created_at ASC, id ASC`,
-        )
-        .bind(id, id, afterSeq, id, SYNC_PAGE_LIMIT, ...visibleTurnsBinds),
-      db.prepare(conversationSyncPlanSql.threadReplyCounts).bind(id),
-    ]);
+          )
+          .bind(id, id, afterSeq, id, SYNC_PAGE_LIMIT, ...visibleTurnsBinds),
+        db.prepare(conversationSyncPlanSql.threadReplyCounts).bind(id),
+        db
+          .prepare(
+            `SELECT p.job_id AS job_id, p.kind AS kind, p.phase AS phase, p.live_text AS live_text
+           FROM job_live_progress p
+           JOIN ai_jobs j ON j.id = p.job_id
+           WHERE j.conversation_id = ?`,
+          )
+          .bind(id),
+      ]);
 
     const conv = (convRes?.results[0] ?? null) as { id: string; last_server_seq: number } | null;
     if (!conv) {
@@ -620,7 +662,11 @@ export function registerConversationRoutes(
         compareSyncSqliteText(a.id, b.id),
     );
     const summary = computeSyncSummary(rawJobs);
-    const jobSnapshot = rawJobs.map(toJobSnapshot);
+    const progressByJobId = new Map<string, JobLiveProgressRow>();
+    for (const row of (progressRes?.results ?? []) as JobLiveProgressRow[]) {
+      progressByJobId.set(row.job_id, row);
+    }
+    const jobSnapshot = rawJobs.map((row) => toJobSnapshot(row, progressByJobId.get(row.id)));
     const threadReplyCounts = (threadCountsRes?.results ?? []) as ThreadReplyCountEntry[];
 
     if (afterSeq > boundarySeq) {
@@ -637,9 +683,11 @@ export function registerConversationRoutes(
       });
     }
 
-    const fetchedMessages = (msgRes?.results ?? []) as MessageRow[];
+    const fetchedMessages = (msgRes?.results ?? []) as MessageRowWithStepsJson[];
     const hasMore = fetchedMessages.length > SYNC_PAGE_LIMIT;
-    const pageMessages = hasMore ? fetchedMessages.slice(0, SYNC_PAGE_LIMIT) : fetchedMessages;
+    const pageMessages = (
+      hasMore ? fetchedMessages.slice(0, SYNC_PAGE_LIMIT) : fetchedMessages
+    ).map(attachPublicSteps);
     const appliedLastSeq = hasMore
       ? (pageMessages[pageMessages.length - 1]?.server_seq ?? afterSeq)
       : boundarySeq;
@@ -678,8 +726,9 @@ export function registerConversationRoutes(
       db.prepare("SELECT id FROM conversations WHERE id = ?").bind(id),
       db
         .prepare(
-          `SELECT ${SELECT_MESSAGE_COLUMNS}
+          `SELECT ${SELECT_MESSAGE_COLUMNS_QUALIFIED}, message_public_steps.steps_json AS public_steps_json
            FROM messages
+           LEFT JOIN message_public_steps ON message_public_steps.message_id = messages.id
            WHERE conversation_id = ? AND server_seq < ?
            ORDER BY server_seq DESC
            LIMIT ?`,
@@ -691,9 +740,9 @@ export function registerConversationRoutes(
       return c.json({ error: "not_found" }, 404);
     }
 
-    const rows = (msgRes?.results ?? []) as MessageRow[];
+    const rows = (msgRes?.results ?? []) as MessageRowWithStepsJson[];
     const hasMore = rows.length > limit;
-    const messages = (hasMore ? rows.slice(0, limit) : rows).reverse();
+    const messages = (hasMore ? rows.slice(0, limit) : rows).reverse().map(attachPublicSteps);
 
     return c.json({
       conversation_id: id,

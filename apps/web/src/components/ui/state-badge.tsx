@@ -24,9 +24,9 @@ const STATE_STYLES: Readonly<
     borderColor: "color-mix(in srgb, var(--color-state-working-foreground) 20%, transparent)",
   },
   awaiting: {
-    color: "var(--color-state-awaiting-foreground)",
+    color: "var(--color-state-awaiting-label)",
     backgroundColor: "var(--color-state-awaiting-background)",
-    borderColor: "color-mix(in srgb, var(--color-state-awaiting-foreground) 20%, transparent)",
+    borderColor: "var(--color-state-awaiting-border)",
   },
   failed: {
     color: "var(--color-state-failed-foreground)",

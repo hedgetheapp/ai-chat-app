@@ -5,6 +5,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useSyncExternalStore,
 } from "react";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
 import { cn } from "../lib/utils";
@@ -34,10 +35,25 @@ import {
 import { SHEET_PANEL_CLASS, SHEET_PANEL_Z_INDEX, WindowSheetHeader } from "./window-sheet";
 import { useWindows } from "./windows-context";
 
+export const S13_WIDE = "(min-width: 960px)";
+function watchS13Width(notify: () => void) {
+  const media = window.matchMedia?.(S13_WIDE);
+  media?.addEventListener("change", notify);
+  return () => media?.removeEventListener("change", notify);
+}
+function getS13Narrow() {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    !window.matchMedia(S13_WIDE).matches
+  );
+}
+
 type ShellForm = EffectiveWindowForm | "hidden";
 
 interface WindowShellProps {
   readonly win: WindowInstance;
+  readonly canonicalDrawer?: boolean;
   readonly shellForm: ShellForm;
   readonly hostSize: HostSize;
   readonly isConfirmOpen: boolean;
@@ -63,6 +79,7 @@ interface WindowShellProps {
  */
 function WindowShell({
   win,
+  canonicalDrawer = false,
   shellForm,
   hostSize,
   isConfirmOpen,
@@ -156,7 +173,13 @@ function WindowShell({
     panelStyle = undefined;
   } else if (shellForm === "drawer") {
     panelClassName = DRAWER_PANEL_CLASS;
-    panelStyle = { zIndex: DRAWER_PANEL_Z_INDEX };
+    panelStyle = canonicalDrawer
+      ? {
+          zIndex: DRAWER_PANEL_Z_INDEX,
+          width: "min(100%, var(--job-detail-width))",
+          maxWidth: "var(--job-detail-width)",
+        }
+      : { zIndex: DRAWER_PANEL_Z_INDEX };
   } else if (shellForm === "sheet") {
     panelClassName = SHEET_PANEL_CLASS;
     panelStyle = { zIndex: SHEET_PANEL_Z_INDEX };
@@ -182,6 +205,7 @@ function WindowShell({
         aria-modal={isModal ? "true" : "false"}
         aria-label={win.title}
         data-testid={`window-panel-${win.key}`}
+        data-frame-detail={canonicalDrawer && shellForm === "drawer" ? "" : undefined}
         style={panelStyle}
         onPointerDown={() => {
           if (isFloating) {
@@ -195,7 +219,20 @@ function WindowShell({
         }}
         className={panelClassName}
       >
-        {shellForm === "drawer" ? (
+        {win.presentation === "single-job-detail" && !isHidden ? (
+          <header className="flex min-h-[44px] shrink-0 items-center justify-between gap-2 border-b border-border px-3">
+            <h2 className="truncate text-sm font-semibold">{win.title}</h2>
+            <button
+              type="button"
+              className="min-h-[44px] min-w-[44px]"
+              aria-label="閉じる"
+              data-testid={`window-close-${win.key}`}
+              onClick={handleRequestClose}
+            >
+              ×
+            </button>
+          </header>
+        ) : shellForm === "drawer" ? (
           <WindowDrawerHeader
             win={win}
             onSwitchToFloating={() => onSwitchForm(win.key, "floating")}
@@ -245,7 +282,11 @@ function WindowShell({
  * CommonFrame 右カラム（操作領域）内に絶対配置するウィンドウ層。
  * ホストのリサイズ監視、IME/フォーカス連動 Esc、未保存閉鎖確認ダイアログを束ねる。
  */
-export function WindowHost() {
+export function WindowHost({
+  canonicalDrawer = false,
+}: {
+  readonly canonicalDrawer?: boolean;
+} = {}) {
   const {
     windows,
     isNarrow,
@@ -266,6 +307,7 @@ export function WindowHost() {
     saveAndClosePending,
   } = useWindows();
 
+  const s13Narrow = useSyncExternalStore(watchS13Width, getS13Narrow, () => false);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const panelRefsMap = useRef<Map<WindowKey, HTMLDivElement>>(new Map());
   const isComposingRef = useRef(false);
@@ -377,6 +419,9 @@ export function WindowHost() {
   }, [windows, isNarrow, pendingClose, requestClose]);
 
   const topWindowKey = findFrontmostWindow(windows)?.key ?? null;
+  const topDrawerKey = canonicalDrawer
+    ? (findFrontmostWindow(windows.filter((w) => w.form === "drawer"))?.key ?? null)
+    : null;
 
   return (
     <>
@@ -386,16 +431,20 @@ export function WindowHost() {
         className="pointer-events-none absolute inset-0 z-40 overflow-hidden"
       >
         {windows.map((win) => {
-          const shellForm: ShellForm = isNarrow
-            ? win.key === topWindowKey
-              ? "sheet"
-              : "hidden"
-            : win.form;
+          const shellForm: ShellForm =
+            isNarrow || (win.presentation === "single-job-detail" && s13Narrow)
+              ? win.key === topWindowKey
+                ? "sheet"
+                : "hidden"
+              : canonicalDrawer && win.form === "drawer" && win.key !== topDrawerKey
+                ? "hidden"
+                : win.form;
 
           return (
             <WindowShell
               key={win.key}
               win={win}
+              canonicalDrawer={canonicalDrawer}
               shellForm={shellForm}
               hostSize={hostSize}
               isConfirmOpen={pendingClose !== null}

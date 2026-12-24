@@ -39,7 +39,9 @@ export type Doc = {
     effort_snapshot: string | null;
   };
 };
+export type PendingRevision = { id: string; title: string };
 export type Detail = Doc & {
+  pending_revisions?: PendingRevision[];
   base_document: { id: string; revision: number; doc_status: Doc["doc_status"] } | null;
   successor_document_id: string | null;
   latest_canonical_document_id: string | null;
@@ -88,11 +90,27 @@ export async function listing(project: string | null, archived: boolean, signal:
     return invalid();
   return x.documents;
 }
+export function validPending(value: unknown, base: string): value is PendingRevision[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (p) =>
+        object(p) &&
+        typeof p.id === "string" &&
+        p.id.trim() !== "" &&
+        p.id !== base &&
+        typeof p.title === "string" &&
+        p.title.trim() !== "",
+    ) &&
+    new Set(value.map((p) => p.id)).size === value.length
+  );
+}
 export async function detail(key: string, signal?: AbortSignal) {
   const { document: d } = await request(docPath(key), signal);
   if (
     !row(d) ||
     d.id !== key ||
+    ("pending_revisions" in d && !validPending(d.pending_revisions, key)) ||
     !("base_document" in d) ||
     !("latest_canonical_document_id" in d) ||
     !("successor_document_id" in d) ||

@@ -186,7 +186,7 @@ it("I1 and I2: retry a rejected comparison without a second POST, display observ
   const { Refusal } = await import("../tasks/api");
   api.approve.mockRejectedValue(new Refusal(409, "base_not_canonical", null));
   render(<RevisionReviewRoute />);
-  const approve = await screen.findByRole("button", { name: "この改訂案を承認して正本にする" });
+  const approve = await screen.findByRole("button", { name: "正本として承認" });
   const header = within(screen.getByRole("region", { name: "比較の情報" }));
   expect(header.getByText("2025-11-01")).toBeVisible();
   expect(screen.getByLabelText("統合差分")).toHaveTextContent(/新しい正本.*元の正本.*アーカイブ/);
@@ -216,7 +216,7 @@ it("FIX2 I1: a read after refusal must not present the direct successor as curre
   const { Refusal } = await import("../tasks/api");
   api.approve.mockRejectedValue(new Refusal(409, "base_not_canonical", null));
   render(<RevisionReviewRoute />);
-  const approve = await screen.findByRole("button", { name: "この改訂案を承認して正本にする" });
+  const approve = await screen.findByRole("button", { name: "正本として承認" });
   fireEvent.click(approve);
   await screen.findByText(/現在の版・状態は未確認/);
 
@@ -281,7 +281,7 @@ it("I4 and I5: offline blocks both S19 controls; departed confirmation stays ava
     }),
   );
   const view = render(<RevisionReviewRoute />);
-  const approve = await screen.findByRole("button", { name: "この改訂案を承認して正本にする" });
+  const approve = await screen.findByRole("button", { name: "正本として承認" });
   connectivity(false);
   expect(approve).toBeDisabled();
   expect(btn("この改訂案をアーカイブする")).toBeDisabled();
@@ -368,4 +368,54 @@ it("I7: resolve a hash only against the current scope before opening S18", async
       }),
     ),
   );
+});
+it("E16–21: same approval gate in both views; reject cannot silently archive", async () => {
+  render(<RevisionReviewRoute />);
+  const approve = await screen.findByRole("button", { name: "正本として承認" });
+  const preview = screen.getByRole("radio", { name: "プレビュー" });
+  expect(screen.getAllByRole("radio")).toHaveLength(2);
+  fireEvent.click(preview);
+  expect(screen.queryByLabelText("統合差分")).toBeNull();
+  expect(screen.getByLabelText("旧版リンクへの影響")).toHaveTextContent("旧版");
+  expect(screen.getByRole("checkbox", { name: /新しい正本へ引き継ぐ/ })).toBeChecked();
+  expect(btn("却下")).toBeDisabled();
+  connectivity(false);
+  expect(approve).toBeDisabled();
+  expect(api.approve).not.toHaveBeenCalled();
+});
+it("E18: a reference disabled on the original cannot be enabled by approval", async () => {
+  const value = pair();
+  value.base.is_pinned_context = 0;
+  api.comparison.mockResolvedValue(value);
+  render(<RevisionReviewRoute />);
+  const pin = await screen.findByRole("checkbox", { name: /新しい正本へ引き継ぐ/ });
+  expect(pin).not.toBeChecked();
+  expect(pin).toBeDisabled();
+});
+it("E13/E24: count comes from task rows and modal close has an accessible name", async () => {
+  render(<RelatedTasks doc={doc("n")} consumePicker={() => {}} />);
+  expect(
+    await screen.findByRole("heading", { name: "このノートに紐づくタスク（1）" }),
+  ).toBeVisible();
+  await waitFor(() => expect(btn("既存タスクを紐づける")).toBeEnabled());
+  fireEvent.click(btn("既存タスクを紐づける"));
+  expect(
+    within(await screen.findByRole("dialog")).getByRole("button", { name: "閉じる" }),
+  ).toHaveTextContent("×");
+});
+
+it("E01–02: pinned canonical shows pin+author on second row, not a button on every row", async () => {
+  api.listing.mockResolvedValue([
+    { ...doc("a", "canonical"), project_id: "p", is_pinned_context: 1 },
+    { ...doc("b", "draft"), project_id: "p", is_pinned_context: 1 },
+  ]);
+  render(<DocumentList project="p" />);
+  const pin = await screen.findByText("📌 自動参照");
+  const row = pin.closest("li");
+  expect(row).not.toBeNull();
+  if (!row) throw new Error("missing row");
+  expect(within(row).getByText("正本")).toBeVisible();
+  expect(within(row).getByText("作成：本人")).toBeVisible();
+  expect(screen.getAllByText("📌 自動参照")).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "ペインで開く" })).toBeNull();
 });

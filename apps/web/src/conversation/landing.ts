@@ -1,4 +1,4 @@
-import type { OutboxEngine } from "../lib/outbox";
+import type { ConfirmedMessage, OutboxEngine } from "../lib/outbox";
 import { fetchConversationDetail, fetchConversations } from "./api";
 import type { ApprovalLandingFailure } from "./landing-feedback";
 import { isBoardApprovalRequest } from "./landing-feedback";
@@ -22,6 +22,39 @@ export function matchesThread(
     !!thread.root_message_id &&
     (!root || thread.root_message_id === root)
   );
+}
+
+/** The same branchability/public evidence is required by the dedicated host.
+ *  A confirmed-row wrapper alone is not evidence of a public origin. */
+export function isPublicThreadRoot(
+  message: Pick<
+    ConfirmedMessage,
+    "conversation_id" | "project_id" | "sender_type" | "delivery_status"
+  >,
+  parent: string,
+  project: string | null,
+) {
+  return (
+    message.conversation_id === parent &&
+    message.project_id === project &&
+    ((message.sender_type === "user" && message.delivery_status === "accepted") ||
+      (message.sender_type === "ai_member" && message.delivery_status === "completed"))
+  );
+}
+
+/** Exact membership of an explicitly targeted child in a fresh parent-scoped
+ *  response. Do not use another child, a partial match or a duplicate ID.
+ *  This proves only relationship; it does not grant edit or send permission. */
+export function exactScopedThread(
+  threads: readonly ConversationDetail[],
+  target: string,
+  parent: string,
+  project: string | null,
+  root?: string,
+): ConversationDetail | null {
+  const matches = threads.filter((thread) => thread.id === target);
+  const entry = matches.length === 1 ? matches[0] : undefined;
+  return entry && matchesThread(entry, parent, project, root) ? entry : null;
 }
 
 type Destination = {
@@ -90,11 +123,32 @@ export async function locate(
       return { id: target, kind, messageId };
     }
   }
-  const threads = request.threadDetail
-    ? [request.threadDetail]
-    : target
+  // A 409 outbox link means an already accepted/conflicting message, not an
+  // authorization to edit its thread. The direct-message route already reads
+  // the parent-scoped relationship and proves the child by sync. Use that
+  // SAME positive read witness for the explicit 409 target; do not add a
+  // separate detail prerequisite to this read-only landing lookup. This is
+  // NOT an error fallback: failed/denied scope reads and nonmatches stop.
+  // S11's supplied detail, 403/local and other explicit-detail paths stay as
+  // before; InlineThread still requires actual detail for editor availability.
+  const scoped409Target =
+    request.purpose === "409" && !request.threadDetail && target && target !== parent
+      ? target
+      : null;
+  let threads: readonly ConversationDetail[];
+  if (request.threadDetail) {
+    threads = [request.threadDetail];
+  } else if (scoped409Target) {
+    const scoped = await fetchConversations({ parentConversationId: parent }, signal);
+    if (signal.aborted) return null;
+    const exact = exactScopedThread(scoped, scoped409Target, parent, project, rootMessageId);
+    if (!exact) return missing(session);
+    threads = [exact];
+  } else {
+    threads = target
       ? [await fetchConversationDetail(target, signal)]
       : await fetchConversations({ parentConversationId: parent }, signal);
+  }
   for (const thread of threads) {
     if (signal.aborted) return null;
     const root = thread.root_message_id;
@@ -107,7 +161,13 @@ export async function locate(
     const hasRoot = () =>
       session
         .snapshot()
-        .displayState.rows.some((r) => r.kind === "confirmed" && r.message_id === root);
+        .displayState.rows.some(
+          (r) =>
+            r.kind === "confirmed" &&
+            r.message_id === root &&
+            (!scoped409Target ||
+              (r.message.id === root && isPublicThreadRoot(r.message, parent, project))),
+        );
     if (kind === "local" && !hasRoot()) {
       if (!(await session.request()) || signal.aborted) return null;
     }
@@ -118,6 +178,20 @@ export async function locate(
       continue;
     }
     if (signal.aborted || !hasRoot()) return null;
+    if (
+      scoped409Target &&
+      !child
+        .snapshot()
+        .displayState.rows.some(
+          (row) =>
+            row.kind === "confirmed" &&
+            row.message_id === messageId &&
+            row.message.id === messageId &&
+            row.message.conversation_id === thread.id &&
+            row.message.project_id === project,
+        )
+    )
+      return missing(child);
     beforeExpand?.(thread.id);
     conversationSessionStore.expandThread(parent, {
       verifiedParent: true,
@@ -159,7 +233,9 @@ export async function reach(
   const row = current();
   if (!row?.isConnected) return false;
   const status = Array.from(
-    row.querySelectorAll<HTMLElement>('[data-testid^="job-status-bar-"]'),
+    row.querySelectorAll<HTMLElement>(
+      '[data-testid^="job-status-bar-"], [data-testid^="thinking-bar-"]',
+    ),
   ).find((node) => node.closest("[data-row-kind]") === row);
   // Never cross into an expanded child or a different proposal.
   const proposal = Array.from(row.querySelectorAll<HTMLElement>("[data-proposal-heading]")).find(

@@ -1,5 +1,5 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
@@ -16,6 +16,7 @@ export const UNSAVED_RELOGIN_CONFIRM_MESSAGE =
 export interface AuthPausedBannerMessage {
   readonly text: string;
   readonly showOutboxLink: boolean;
+  readonly detail?: string;
 }
 
 /**
@@ -27,18 +28,20 @@ export function getAuthPausedBannerMessage(
   if (pendingCount.status === "ready" && pendingCount.state.available) {
     if (pendingCount.state.count > 0) {
       return {
-        text: `セッションの有効期限が切れました。送信箱の未達（${pendingCount.state.count}件）は保持されています。再ログインすると投入順で自動再開します`,
+        text: `認証が期限切れのため送信を停止しています（未達 ${pendingCount.state.count}件）`,
+        detail: "送信箱の未達は保持されています。再ログインすると投入順で自動再開します。",
         showOutboxLink: true,
       };
     }
     return {
-      text: "セッションの有効期限が切れました。再ログインすると最新の状態へ復帰します",
+      text: "認証が期限切れのため送信を停止しています（未達 0件）",
+      detail: "再ログインすると最新の状態へ復帰します。",
       showOutboxLink: false,
     };
   }
 
   return {
-    text: "セッションの有効期限が切れました。再ログインしてください",
+    text: `認証が期限切れのため送信を停止しています（未達 ${pendingCount.status === "loading" ? "確認中" : "取得不可"}）`,
     showOutboxLink: false,
   };
 }
@@ -57,7 +60,7 @@ function sanitizeRelativeRedirect(path: string): string {
 export function AuthPausedBanner() {
   const snapshot = useOutboxSnapshot();
   const pendingCount = useOutboxPendingCount();
-  const { hasUnsavedChanges } = useUnsavedChanges();
+  const { hasUnsavedChangesNow } = useUnsavedChanges();
   const navigate = useNavigate();
   const currentHref = useRouterState({
     select: (s) => `${s.location.pathname}${s.location.searchStr}`,
@@ -67,7 +70,7 @@ export function AuthPausedBanner() {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const isAuthPaused = snapshot.meta?.auth_paused === true;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isAuthPaused) {
       setConfirmOpen(false);
     }
@@ -94,7 +97,9 @@ export function AuthPausedBanner() {
   };
 
   const handleReloginClick = () => {
-    if (hasUnsavedChanges) {
+    // Read the registered state at the action boundary, including a registration
+    // completed in the current commit but not yet reflected in a rendered snapshot.
+    if (hasUnsavedChangesNow()) {
       setConfirmOpen(true);
       return;
     }
@@ -106,7 +111,7 @@ export function AuthPausedBanner() {
       <StatusBanner
         role="alert"
         data-testid="auth-paused-banner"
-        className="border-x-0 border-t-0"
+        className="border-x-0 border-t-0 bg-[var(--color-member-amber-soft)]"
         actions={
           <>
             <Button variant="default" size="sm" onClick={handleReloginClick}>
@@ -121,6 +126,7 @@ export function AuthPausedBanner() {
         }
       >
         <p className="text-foreground">{message.text}</p>
+        {message.detail && <p className="text-muted-foreground text-xs">{message.detail}</p>}
       </StatusBanner>
 
       {confirmOpen ? (

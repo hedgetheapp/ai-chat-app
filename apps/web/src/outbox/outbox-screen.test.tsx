@@ -233,12 +233,20 @@ function mockOutboxApis(options: MockLookupOptions = {}) {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 
-    if (url.includes("/api/v1/conversations")) {
+    const endpoint = new URL(url, "https://fixture.invalid");
+    if (
+      endpoint.pathname === "/api/v1/conversations" &&
+      endpoint.searchParams.get("view") === "thread-index-v1"
+    ) {
+      // A distinct GET cannot consume a screen-owned lookup response. On /outbox it must never occur.
+      return jsonResponse({ error: "unexpected_index_consumer" }, 500);
+    }
+    if (endpoint.pathname === "/api/v1/conversations") {
       return options.conversationsHandler
         ? await options.conversationsHandler()
         : jsonResponse({ conversations });
     }
-    if (url.includes("/api/v1/members")) {
+    if (endpoint.pathname === "/api/v1/members") {
       return options.membersHandler ? await options.membersHandler() : jsonResponse({ members });
     }
     if (url.includes("/api/v1/projects")) {
@@ -547,7 +555,9 @@ describe("S21 OutboxScreen", () => {
     renderOutboxScreen(stub);
 
     const screenEl = await screen.findByTestId("outbox-screen");
-    expect(within(screenEl).getByRole("heading", { level: 1, name: "送信箱" })).toBeTruthy();
+    expect(
+      within(screenEl).getByRole("heading", { level: 1, name: "送信箱（未達 3件）" }),
+    ).toBeTruthy();
     expect(screen.getByTestId("outbox-summary")).toHaveTextContent(
       "未達 3件（要対応 1件・再試行待ち 1件・未試行 1件）",
     );
@@ -841,7 +851,7 @@ describe("S21 OutboxScreen", () => {
         "/projects/proj-1?message=m-403#outbox:403:conv-proj-1",
       );
     });
-    expect(within(row).getByRole("button", { name: "取り消し" })).toBeTruthy();
+    expect(within(row).getByRole("button", { name: "破棄" })).toBeTruthy();
     expect(within(row).queryByRole("button", { name: "再ログイン" })).toBeNull();
     expect(within(row).queryByRole("button", { name: "修正して再送" })).toBeNull();
     expect(screen.getByTestId("outbox-row-reason-m-403")).toHaveTextContent(
@@ -857,6 +867,7 @@ describe("S21 OutboxScreen", () => {
       conversation_id: "conv-main",
       state: "failed_permanent",
       last_error_class: "http_409",
+      last_error_code: "fingerprint_mismatch",
       acceptance_unknown: true,
       attempt_count: 2,
     });
@@ -883,7 +894,7 @@ describe("S21 OutboxScreen", () => {
       .map((btn) => btn.textContent?.trim());
     expect(actionButtons).toEqual([
       "既存の受付メッセージを確認する",
-      "このローカル行を取り消す",
+      "このローカル行を破棄する",
       "新しいメッセージとして別に送信する",
     ]);
 
@@ -962,9 +973,7 @@ describe("S21 OutboxScreen", () => {
     const { router } = renderOutboxScreen(stub);
 
     const row = await screen.findByTestId("outbox-row-m-auth");
-    expect(screen.getByTestId("outbox-row-state-m-auth")).toHaveTextContent(
-      "未確認・再ログインが必要",
-    );
+    expect(screen.getByTestId("outbox-row-state-m-auth")).toHaveTextContent("認証停止");
     // C1 auth-paused-banner is present, S21 outbox-banners is absent
     expect(screen.getByTestId("auth-paused-banner")).toBeTruthy();
     expect(screen.queryByTestId("outbox-banners")).toBeNull();
@@ -1047,7 +1056,7 @@ describe("S21 OutboxScreen", () => {
       "disabled",
       true,
     );
-    expect(within(failedRow).getByRole("button", { name: "取り消し" })).toHaveProperty(
+    expect(within(failedRow).getByRole("button", { name: "破棄" })).toHaveProperty(
       "disabled",
       true,
     );
@@ -1158,7 +1167,7 @@ describe("S21 OutboxScreen", () => {
     renderOutboxScreen(stub);
 
     expect(await screen.findByTestId("outbox-empty-state")).toHaveTextContent(
-      "未達のメッセージはありません",
+      "未達の投稿はありません。",
     );
 
     act(() => {
@@ -1216,12 +1225,14 @@ describe("S21 OutboxScreen", () => {
 
     // normal acked row: no buttons
     const okRow = screen.getByTestId("outbox-acked-row-ack-ok");
-    expect(okRow).toHaveTextContent("サーバー受付済み（同期中）");
+    expect(okRow).toHaveTextContent("サーバー受付済み（応答記録を確認できません）・同期中");
     expect(within(okRow).queryAllByRole("button")).toHaveLength(0);
 
     // reconcile_failed row: notice + resync button + conversation link
     const ngRow = screen.getByTestId("outbox-acked-row-ack-ng");
-    expect(ngRow).toHaveTextContent("サーバーで受付済みですが、確定一覧との照合が完了していません");
+    expect(ngRow).toHaveTextContent(
+      "サーバー受付済み（応答記録を確認できません）・確定一覧との照合未完了",
+    );
     expect(within(ngRow).getByRole("link", { name: "対象会話を開く" }).getAttribute("href")).toBe(
       "/projects/proj-1?message=ack-ng#outbox:acked:conv-proj-1",
     );
@@ -1484,7 +1495,7 @@ describe("S21 OutboxScreen", () => {
       await waitFor(() => {
         expect(stub.replaceFailed).toHaveBeenCalledTimes(1);
         expect(
-          (within(row).getByRole("button", { name: "取り消し" }) as HTMLButtonElement).disabled,
+          (within(row).getByRole("button", { name: "破棄" }) as HTMLButtonElement).disabled,
         ).toBe(true);
       });
 
@@ -1495,12 +1506,12 @@ describe("S21 OutboxScreen", () => {
       // Start cancel -> replace entry button and form submit must be disabled
       await waitFor(() => {
         expect(
-          (within(row).getByRole("button", { name: "取り消し" }) as HTMLButtonElement).disabled,
+          (within(row).getByRole("button", { name: "破棄" }) as HTMLButtonElement).disabled,
         ).toBe(false);
       });
-      fireEvent.click(within(row).getByRole("button", { name: "取り消し" }));
+      fireEvent.click(within(row).getByRole("button", { name: "破棄" }));
       const cancelDialog = screen.getByTestId("outbox-cancel-dialog-m-i1-mutex");
-      fireEvent.click(within(cancelDialog).getByRole("button", { name: "取り消す" }));
+      fireEvent.click(within(cancelDialog).getByRole("button", { name: "破棄する" }));
 
       await waitFor(() => {
         expect(stub.cancel).toHaveBeenCalledTimes(1);
@@ -1701,7 +1712,7 @@ describe("S21 OutboxScreen", () => {
 
     it("I-2b: blocks replaceFailed when late-arriving members mark original recipient archived (even via confirm), then succeeds once after selecting another active member", async () => {
       let resolveMembers: ((res: Response) => void) | null = null;
-      mockOutboxApis({
+      const fetchSpy = mockOutboxApis({
         membersHandler: () =>
           new Promise<Response>((resolve) => {
             resolveMembers = resolve;
@@ -1734,6 +1745,12 @@ describe("S21 OutboxScreen", () => {
       // Attempt submit before members arrive (on pre-fix code this opens confirm dialog with fallback recipient)
       fireEvent.submit(form);
 
+      expect(
+        fetchSpy.mock.calls.filter(([url]) => String(url).includes("/api/v1/members")),
+      ).toHaveLength(1);
+      expect(
+        fetchSpy.mock.calls.some(([url]) => String(url).includes("view=thread-index-v1")),
+      ).toBe(false);
       // Members arrive late revealing mem-1 is archived
       await act(async () => {
         resolveMembers?.(
@@ -1990,6 +2007,7 @@ describe("S21 OutboxScreen", () => {
         conversation_id: "conv-main",
         state: "failed_permanent",
         last_error_class: "http_409",
+        last_error_code: "fingerprint_mismatch",
         attempt_count: 1,
         request: {
           message_id: "m-i3-409",
@@ -2151,6 +2169,7 @@ describe("S21 OutboxScreen", () => {
         conversation_id: "conv-proj-1",
         state: "failed_permanent",
         last_error_class: "http_409",
+        last_error_code: "fingerprint_mismatch",
         attempt_count: 1,
       });
       const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
@@ -2534,7 +2553,7 @@ describe("S21 OutboxScreen", () => {
       let conversationsCallCount = 0;
       let resolveStaleListFetch: ((res: Response) => void) | null = null;
 
-      mockOutboxApis({
+      const fetchSpy = mockOutboxApis({
         conversationsHandler: () => {
           conversationsCallCount += 1;
           if (conversationsCallCount === 1) {
@@ -2577,6 +2596,7 @@ describe("S21 OutboxScreen", () => {
         conversation_id: "conv-conflict",
         state: "failed_permanent",
         last_error_class: "http_409",
+        last_error_code: "fingerprint_mismatch",
         attempt_count: 1,
         acceptance_unknown: true,
       });
@@ -2644,6 +2664,9 @@ describe("S21 OutboxScreen", () => {
         );
       });
 
+      expect(
+        fetchSpy.mock.calls.some(([url]) => String(url).includes("view=thread-index-v1")),
+      ).toBe(false);
       // syncConversation の対象は採用済みの新しい一覧の会話だけで、古い一覧にだけある会話へは呼ばれない
       expect(stub.syncConversation).toHaveBeenCalledWith("conv-adopted-new");
       expect(stub.syncConversation).not.toHaveBeenCalledWith("conv-stale-only");
@@ -3282,9 +3305,9 @@ describe("S21 OutboxScreen", () => {
       renderOutboxScreen(stub);
 
       const row = await screen.findByTestId("outbox-row-m-r3-cancel-remount");
-      fireEvent.click(within(row).getByRole("button", { name: "取り消し" }));
+      fireEvent.click(within(row).getByRole("button", { name: "破棄" }));
       const dialog = screen.getByTestId("outbox-cancel-dialog-m-r3-cancel-remount");
-      fireEvent.click(within(dialog).getByRole("button", { name: "取り消す" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "破棄する" }));
 
       await waitFor(() => {
         expect(stub.cancel).toHaveBeenCalledTimes(1);
@@ -3310,7 +3333,7 @@ describe("S21 OutboxScreen", () => {
 
       // 旧取消が未決着の間は取消・置換ボタンともに無効で追加呼出し 0
       const cancelBtn = within(remountedRow).getByRole("button", {
-        name: "取り消し",
+        name: "破棄",
       }) as HTMLButtonElement;
       const replaceBtn = within(remountedRow).getByRole("button", {
         name: "修正して再送",
@@ -3332,7 +3355,7 @@ describe("S21 OutboxScreen", () => {
 
       await waitFor(() => {
         expect(
-          (within(remountedRow).getByRole("button", { name: "取り消し" }) as HTMLButtonElement)
+          (within(remountedRow).getByRole("button", { name: "破棄" }) as HTMLButtonElement)
             .disabled,
         ).toBe(false);
         expect(
@@ -3341,7 +3364,7 @@ describe("S21 OutboxScreen", () => {
         ).toBe(false);
       });
 
-      fireEvent.click(within(remountedRow).getByRole("button", { name: "取り消し" }));
+      fireEvent.click(within(remountedRow).getByRole("button", { name: "破棄" }));
       expect(screen.getByTestId("outbox-cancel-dialog-m-r3-cancel-remount")).toBeTruthy();
     });
 
@@ -3404,7 +3427,7 @@ describe("S21 OutboxScreen", () => {
 
       // 再表示後の行で取消・置換とも開始できず、追加呼出し 0
       const cancelBtn = within(remountedRow).getByRole("button", {
-        name: "取り消し",
+        name: "破棄",
       }) as HTMLButtonElement;
       const replaceBtn = within(remountedRow).getByRole("button", {
         name: "修正して再送",
@@ -3429,7 +3452,7 @@ describe("S21 OutboxScreen", () => {
 
       await waitFor(() => {
         expect(
-          (within(remountedRow).getByRole("button", { name: "取り消し" }) as HTMLButtonElement)
+          (within(remountedRow).getByRole("button", { name: "破棄" }) as HTMLButtonElement)
             .disabled,
         ).toBe(false);
         expect(
@@ -3478,10 +3501,10 @@ describe("S21 OutboxScreen", () => {
       const rowA = await screen.findByTestId("outbox-row-m-r3-row-a");
 
       // 行 A の取消を保留し、読取不可→回復を挟む
-      fireEvent.click(within(rowA).getByRole("button", { name: "取り消し" }));
+      fireEvent.click(within(rowA).getByRole("button", { name: "破棄" }));
       fireEvent.click(
         within(screen.getByTestId("outbox-cancel-dialog-m-r3-row-a")).getByRole("button", {
-          name: "取り消す",
+          name: "破棄する",
         }),
       );
       await waitFor(() => {
@@ -3504,16 +3527,14 @@ describe("S21 OutboxScreen", () => {
 
       // 行 A は無効だが、行 B は通常どおり操作できる
       expect(
-        (within(remountedA).getByRole("button", { name: "取り消し" }) as HTMLButtonElement)
-          .disabled,
+        (within(remountedA).getByRole("button", { name: "破棄" }) as HTMLButtonElement).disabled,
       ).toBe(true);
       expect(
         (within(remountedB).getByRole("button", { name: "修正して再送" }) as HTMLButtonElement)
           .disabled,
       ).toBe(false);
       expect(
-        (within(remountedB).getByRole("button", { name: "取り消し" }) as HTMLButtonElement)
-          .disabled,
+        (within(remountedB).getByRole("button", { name: "破棄" }) as HTMLButtonElement).disabled,
       ).toBe(false);
 
       // 行 A 保留中に行 B の置換を実行できる
@@ -3559,10 +3580,10 @@ describe("S21 OutboxScreen", () => {
         expect(stub.replaceFailed).toHaveBeenCalledTimes(2);
       });
 
-      fireEvent.click(within(remountedB).getByRole("button", { name: "取り消し" }));
+      fireEvent.click(within(remountedB).getByRole("button", { name: "破棄" }));
       fireEvent.click(
         within(screen.getByTestId("outbox-cancel-dialog-m-r3-row-b")).getByRole("button", {
-          name: "取り消す",
+          name: "破棄する",
         }),
       );
       await waitFor(() => {
@@ -3805,7 +3826,7 @@ describe("S21 OutboxScreen", () => {
       renderOutboxScreen(stub);
 
       const row = await screen.findByTestId("outbox-row-m-r3-confirm-cancel-unreadable");
-      fireEvent.click(within(row).getByRole("button", { name: "取り消し" }));
+      fireEvent.click(within(row).getByRole("button", { name: "破棄" }));
 
       // 取消確認ダイアログの表示を必ず観測する
       expect(

@@ -158,6 +158,7 @@ function messageStamp(m: ConfirmedMessage) {
     m.delivery_status,
     m.job_id,
     m.structured_actions_json,
+    m.public_steps ? JSON.stringify(m.public_steps) : null,
     m.created_at,
     m.updated_at,
   ]);

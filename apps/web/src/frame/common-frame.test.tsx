@@ -72,8 +72,9 @@ describe("Outbox pending count formatting and AuthPausedBanner messages", () => 
       status: "ready",
       state: { available: true, count: 2 },
     });
-    expect(withPending.text).toBe(
-      "セッションの有効期限が切れました。送信箱の未達（2件）は保持されています。再ログインすると投入順で自動再開します",
+    expect(withPending.text).toBe("認証が期限切れのため送信を停止しています（未達 2件）");
+    expect(withPending.detail).toBe(
+      "送信箱の未達は保持されています。再ログインすると投入順で自動再開します。",
     );
     expect(withPending.showOutboxLink).toBe(true);
 
@@ -81,16 +82,15 @@ describe("Outbox pending count formatting and AuthPausedBanner messages", () => 
       status: "ready",
       state: { available: true, count: 0 },
     });
-    expect(zeroPending.text).toBe(
-      "セッションの有効期限が切れました。再ログインすると最新の状態へ復帰します",
-    );
+    expect(zeroPending.text).toBe("認証が期限切れのため送信を停止しています（未達 0件）");
+    expect(zeroPending.detail).toBe("再ログインすると最新の状態へ復帰します。");
     expect(zeroPending.showOutboxLink).toBe(false);
 
     const unavailable = getAuthPausedBannerMessage({
       status: "ready",
       state: { available: false, reason: "read_error" },
     });
-    expect(unavailable.text).toBe("セッションの有効期限が切れました。再ログインしてください");
+    expect(unavailable.text).toBe("認証が期限切れのため送信を停止しています（未達 取得不可）");
     expect(unavailable.showOutboxLink).toBe(false);
   });
 });
@@ -189,7 +189,9 @@ describe("C1 CommonFrame integration (banners, nav, S12 preservation, unsaved di
     const navLabels = Array.from(sidebar.querySelectorAll("nav > a, nav > div > button")).map(
       (el) => el.textContent?.trim(),
     );
-    expect(navLabels).toEqual(["メイン会話", "プロジェクト", "タスク", "設定"]);
+    // Integrated order (canon): メイン会話／全スレッド／プロジェクト一覧／今日のタスク／設定.
+    // The project list is a <section>, so it is outside this selector's capture.
+    expect(navLabels).toEqual(["メイン会話", "全スレッド —", "今日のタスク", "設定"]);
   });
 
   it("does NOT show zero-providers banner when GET /api/v1/providers fails (P11 Principle 1)", async () => {
@@ -235,7 +237,10 @@ describe("C1 CommonFrame integration (banners, nav, S12 preservation, unsaved di
       expect(screen.getByTestId("auth-paused-banner")).toBeInTheDocument();
     });
     expect(screen.getByTestId("auth-paused-banner")).toHaveTextContent(
-      "セッションの有効期限が切れました。送信箱の未達（1件）は保持されています。",
+      "認証が期限切れのため送信を停止しています（未達 1件）",
+    );
+    expect(screen.getByTestId("auth-paused-banner")).toHaveTextContent(
+      "送信箱の未達は保持されています。再ログインすると投入順で自動再開します。",
     );
     expect(screen.getByRole("link", { name: "送信箱を開く" })).toHaveAttribute("href", "/outbox");
 
@@ -452,6 +457,73 @@ describe("C1 CommonFrame integration (banners, nav, S12 preservation, unsaved di
     });
     expect(screen.queryByTestId("unsaved-relogin-dialog")).not.toBeInTheDocument();
   });
+
+  it("does not lose a dirty registration between the action and its next render", async () => {
+    mockFrameApis();
+    const engine = createTestOutboxEngine("dirty_action_boundary");
+    enginesToStop.push(engine);
+    await engine.start();
+    await setAuthPausedInDb(engine, true);
+    const { AuthPausedBanner } = await import("./auth-paused-banner");
+    const { OutboxProvider } = await import("./outbox-context");
+    const { UnsavedChangesProvider, useUnsavedChanges } = await import("./unsaved-changes-context");
+    const { createRootRoute, createRoute, createRouter } = await import("@tanstack/react-router");
+    // biome-ignore lint/correctness/noComponentHookFactories: テスト内でフックを使う検証用コンポーネントのため
+    function SameEvent() {
+      const { setDirty } = useUnsavedChanges();
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            setDirty("newly-dirty", true);
+            // Trigger the visible existing relogin action in the same event, before
+            // the state render is guaranteed. This is a local fixture, not a new UI.
+            document
+              .querySelector<HTMLButtonElement>('[data-testid="auth-paused-banner"] button')
+              ?.click();
+          }}
+        >
+          入力と即再ログイン
+        </button>
+      );
+    }
+    const root = createRootRoute({
+      component: () => (
+        <OutboxProvider engine={engine}>
+          <UnsavedChangesProvider>
+            <AuthPausedBanner />
+            <SameEvent />
+          </UnsavedChangesProvider>
+        </OutboxProvider>
+      ),
+    });
+    const index = createRoute({ getParentRoute: () => root, path: "/", component: () => null });
+    const login = createRoute({
+      getParentRoute: () => root,
+      path: "/login",
+      component: () => null,
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([index, login]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+    await screen.findByRole("button", { name: "再ログイン" });
+    fireEvent.click(screen.getByRole("button", { name: "入力と即再ログイン" }));
+    expect(screen.getByTestId("unsaved-relogin-dialog")).toHaveTextContent(
+      UNSAVED_RELOGIN_CONFIRM_MESSAGE,
+    );
+    expect(router.state.location.pathname).toBe("/");
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    expect(router.state.location.pathname).toBe("/");
+  });
+
+  // The unchanged 88d7630 L-2 and modal/focus tests above exercise registered
+  // drafts, and the same-event test exercises the action-time boundary.
+  // The real conversation composer uses its own session draft and does not
+  // register with this context. Do not assert a confirmation for an
+  // unregistered composer; the coordinator cross-runs the original tests
+  // against the product tree rather than substituting this unrelated draft.
 
   it("shows offline banner independently when browser goes offline", async () => {
     mockFrameApis();

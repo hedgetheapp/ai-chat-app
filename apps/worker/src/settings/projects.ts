@@ -5,13 +5,13 @@ import type { RouteOptions } from "./members";
 import {
   invalid,
   newId,
-  nextTimestamp,
   optionalString,
   readInput,
   readTransition,
   requiredString,
   updateColumns,
 } from "./members";
+import { nextTimestamp } from "./timestamps";
 
 type Status = "active" | "archived";
 

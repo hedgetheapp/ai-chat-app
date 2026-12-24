@@ -8,6 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { useOpenJobDetail } from "../board";
 import { FetchErrorView, StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useProjects, useProvidersStatus } from "../frame";
@@ -22,12 +23,12 @@ import {
   fetchMembers,
   fetchProjectMembers,
 } from "./api";
-import { ConversationComposer } from "./composer";
-import { holdNew, LiveMembers, previousOrigin, shortTime } from "./stage-one";
+import { ConversationComposer, storageBlocked } from "./composer";
+import { ConversationStopBar } from "./conversation-stop";
 import "./stage-one.css";
 import { InlineThread } from "./inline-thread";
 import { originalRecipient } from "./job-status-bar";
-import { locate, matchesThread, reach } from "./landing";
+import { isPublicThreadRoot, locate, matchesThread, reach } from "./landing";
 import {
   type ApprovalLandingFailure,
   isBoardApprovalRequest,
@@ -35,9 +36,18 @@ import {
 } from "./landing-feedback";
 import { MessageRow } from "./message-row";
 import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
+import {
+  CompletionPills,
+  holdNew,
+  LiveMembers,
+  previousOrigin,
+  scopedThreadInfo,
+  shortTime,
+} from "./stage-one";
 import { conversationSessionStore } from "./store";
 import { conversationSession, useConversationSyncSession } from "./sync-session";
 import { SyncTools, useNoticeJump } from "./sync-tools";
+import { ThreadHandoff, useThreadMemberSource, useThreadWorkspace } from "./thread-workspace";
 import type {
   ConversationDetail,
   ConversationMember,
@@ -45,7 +55,53 @@ import type {
   SyncJobSnapshot,
 } from "./types";
 
+/**
+ * S8/S9 の着地対象。ルート側が同じ依頼を新しいオブジェクトで描画し直しても、
+ * 読み取りの所有者・失敗表示を無効化しない。同一性に必要な公開会話情報だけを使う。
+ */
+export function landingIdentity(
+  conversationId: string,
+  projectId: string | null,
+  request: LandingRequest | null,
+): string | null {
+  if (!request) return null;
+  const detail = request.threadDetail;
+  return JSON.stringify([
+    conversationId,
+    projectId,
+    request.messageId,
+    request.purpose,
+    request.targetConversationId,
+    request.threadConversationId,
+    request.rootMessageId,
+    request.archivedHint,
+    request.titleHint,
+    detail?.id,
+    detail?.scope_type,
+    detail?.parent_conversation_id,
+    detail?.root_message_id,
+    detail?.project_id,
+    detail?.is_archived,
+    detail?.project_is_archived,
+    detail?.project_status,
+    detail?.updated_at,
+  ]);
+}
+
 // 小窓は開いた時点の詳細を引き継ぐ。一覧と詳細が矛盾した場合だけ、同じ会話を再照合する。
+/** Do not use document-wide row selectors: same message can also be visible in a mini window. */
+async function dedicatedLandingViewport(
+  get: () => HTMLDivElement | null,
+  signal: AbortSignal,
+): Promise<HTMLDivElement | null> {
+  const end = Date.now() + 5000;
+  while (!signal.aborted && Date.now() < end) {
+    const host = get();
+    if (host) return host;
+    await new Promise((resolve) => setTimeout(resolve, 32));
+  }
+  return null;
+}
 function MiniConversation({
   initial,
   title,
@@ -128,7 +184,15 @@ export function ConversationView({
   onLandingFailed,
   className,
 }: ConversationViewProps) {
+  const openJob = useOpenJobDetail();
   const engine = useOutboxEngine();
+  const workspace = useThreadWorkspace();
+  const publishMembers = useThreadMemberSource();
+  const surface = useRef(Symbol("conversation-surface"));
+  const getLandingHost = workspace?.getLandingHost,
+    showLanding = workspace?.showLanding;
+  const activeWorkspace = useRef(workspace);
+  activeWorkspace.current = workspace;
   const { projects } = useProjects();
   const { hasZeroEnabledProviders } = useProvidersStatus(conversationId);
   const { open: openWindow } = useWindows();
@@ -188,6 +252,7 @@ export function ConversationView({
       const members = await fetchMembers(true, signal);
       if (signal?.aborted) return;
       setAllMembers(members);
+      publishMembers?.(members);
       if (projectId) {
         const assignments = await fetchProjectMembers(projectId, signal);
         if (signal?.aborted) return;
@@ -215,7 +280,7 @@ export function ConversationView({
         setMembersLoading(false);
       }
     }
-  }, [projectId]);
+  }, [projectId, publishMembers]);
 
   useLayoutEffect(() => {
     void loadMembers();
@@ -284,17 +349,31 @@ export function ConversationView({
   const unreadBaseline = useRef<{
     conversation: string;
     count: number;
-    notices: Set<string>;
     loaded: boolean;
   } | null>(null);
   const [hasUnreadNew, setHasUnreadNew] = useState(false);
   const [retryLanding, setRetryLanding] = useState(0);
-  const [failedRequest, setFailedRequest] = useState<LandingRequest | null>(null);
+  const landingKey = landingIdentity(conversationId, projectId, landingRequest);
+  const requestRef = useRef(landingRequest);
+  useLayoutEffect(() => {
+    requestRef.current = landingRequest;
+  }, [landingRequest]);
+  // Board-side requests may carry a distinct approval/landing identity. Keep
+  // their existing reference-based invalidation; never coalesce those requests.
+  const boardApprovalLanding = !!landingRequest && isBoardApprovalRequest(landingRequest);
+  const boardRequest =
+    boardApprovalLanding ||
+    (landingRequest && "fromBoard" in landingRequest && landingRequest.fromBoard === true)
+      ? landingRequest
+      : null;
+  // S11 explicit retry fetches a new verified thread detail. Its ownership
+  // is distinct even if the returned thread and message identifiers match.
+  const selectedThreadDetail = landingRequest?.threadDetail ?? null;
+  const [failedLandingKey, setFailedLandingKey] = useState<string | null>(null);
   const landingError =
-    landingRequest && failedRequest === landingRequest
+    landingKey !== null && failedLandingKey === landingKey
       ? "指定されたメッセージを取得できませんでした"
       : null;
-  const boardApprovalLanding = !!landingRequest && isBoardApprovalRequest(landingRequest);
   const positioning = useRef(false);
   const landingChild = useRef<string | null>(null);
   const initialPositionedRef = useRef(false);
@@ -311,16 +390,87 @@ export function ConversationView({
 
   useLayoutEffect(() => {
     void retryLanding;
-    setFailedRequest(null);
-    if (!landingRequest || !visible) return;
+    setFailedLandingKey(null);
+    const request = requestRef.current;
+    if (!request || !visible || landingKey === null) return;
     const owner = new AbortController();
     const { signal } = owner;
+    const currentRequest = () => {
+      const latest = requestRef.current;
+      if (
+        signal.aborted ||
+        !latest ||
+        (latest.threadDetail ?? null) !== selectedThreadDetail ||
+        (boardRequest
+          ? latest !== boardRequest
+          : landingIdentity(conversationId, projectId, latest) !== landingKey)
+      ) {
+        return null;
+      }
+      return latest;
+    };
     positioning.current = true;
-    landingChild.current =
-      landingRequest.threadConversationId ?? landingRequest.targetConversationId ?? null;
+    landingChild.current = request.threadConversationId ?? request.targetConversationId ?? null;
     cancelRestore();
     initialPositionedRef.current = true;
-    const boardApproval = isBoardApprovalRequest(landingRequest);
+    const boardApproval = isBoardApprovalRequest(request);
+    const requestPath = activeWorkspace.current?.path;
+    const ownsSurface = () =>
+      currentRequest() !== null && activeWorkspace.current?.path === requestPath;
+    // locate may need the child to mount/synchronise before it resolves. Wake only
+    // the currently owned matching surface as soon as that child is identified;
+    // this does not open or confirm a different/unknown thread.
+    const markChild = (id: string | null) => {
+      if (!id || !ownsSurface()) return;
+      landingChild.current = id;
+      if (id !== conversationId) showLanding?.(surface.current, conversationId, projectId, id);
+    };
+    if (landingChild.current) markChild(landingChild.current);
+    const publicRoot = (id: string) =>
+      engine
+        .getConversationDisplay(conversationId)
+        .rows.some(
+          (row) =>
+            row.kind === "confirmed" &&
+            row.message_id === id &&
+            isPublicThreadRoot(row.message, conversationId, projectId),
+        );
+    // An existing verified expansion is sufficient, but direct-URL landing may
+    // resolve a child before the ordinary reply-count projection exists. In that
+    // case re-read the existing authenticated parent-scoped list; do NOT waive
+    // verifiedParent or create a thread. The original public root must be present.
+    const ensureVerifiedExpansion = async (child: string) => {
+      const known = Object.entries(
+        conversationSessionStore.getViewState(conversationId).expandedThreads,
+      ).filter(
+        ([root, t]) =>
+          t.threadConversationId === child && t.rootMessageId === root && publicRoot(root),
+      );
+      if (known.length === 1 && known[0]?.[1].verifiedParent === true) return true;
+      const list = await fetchConversations({ parentConversationId: conversationId }, signal);
+      if (!ownsSurface()) return false;
+      const matches = list.filter(
+        (t) =>
+          t.id === child &&
+          !!t.root_message_id &&
+          matchesThread(t, conversationId, projectId, t.root_message_id),
+      );
+      if (matches.length !== 1) return false;
+      const verified = matches[0];
+      if (!verified?.root_message_id || !publicRoot(verified.root_message_id)) return false;
+      if (known.length > 0 && (known.length !== 1 || known[0]?.[0] !== verified.root_message_id))
+        return false;
+      // This only expands an existing, read-verified child under its public root.
+      // Workspace still owns selection; its dirty/owner checks cannot be bypassed.
+      conversationSessionStore.expandThread(conversationId, {
+        threadConversationId: verified.id,
+        rootMessageId: verified.root_message_id,
+        title: verified.title,
+        isArchived: verified.is_archived === 1,
+        verifiedParent: true,
+      });
+      return true;
+    };
     const run = async () => {
       let failure: ApprovalLandingFailure = "not_found";
       try {
@@ -328,29 +478,69 @@ export function ConversationView({
           engine,
           conversationId,
           projectId,
-          landingRequest,
+          request,
           signal,
-          (id) => {
-            landingChild.current = id;
-          },
+          markChild,
           boardApproval
             ? (reason) => {
                 failure = reason;
               }
             : undefined,
         );
-        if (signal.aborted) return;
+        if (!ownsSurface()) return;
+        const child = target && target.id !== conversationId ? target.id : null;
+        const requested = request.threadConversationId ?? request.targetConversationId ?? null;
+        const announced = landingChild.current;
+        const consistent =
+          !!target &&
+          (!requested || target.id === requested) &&
+          (!announced || announced === conversationId || announced === target.id);
+        if (child && consistent) {
+          const verified = await ensureVerifiedExpansion(child);
+          if (!ownsSurface()) return;
+          if (!verified) throw Error("分岐元を確認できません");
+          markChild(child);
+        }
+        const currentHost = () =>
+          child && getLandingHost
+            ? getLandingHost(surface.current, conversationId, projectId, child)
+            : null;
+        const viewport = consistent
+          ? child
+            ? await dedicatedLandingViewport(currentHost, signal)
+            : scrollContainerRef.current
+          : null;
+        const generation = child ? viewport?.dataset.g3Generation : null;
+        // Only the current verified owner host and generation can witness reach.
         if (
           target &&
-          (await reach(scrollContainerRef.current, target, signal, () => {
-            if ("fromBoard" in landingRequest && landingRequest.fromBoard === true)
-              reportApprovalLanding(landingRequest, "proposal");
-          })) &&
-          !signal.aborted
+          viewport &&
+          consistent &&
+          ownsSurface() &&
+          (await reach(viewport, target, signal)) &&
+          ownsSurface() &&
+          (!child ||
+            (viewport === currentHost() &&
+              !!generation &&
+              viewport.dataset.g3Generation === generation &&
+              Array.from(
+                viewport.querySelectorAll<HTMLElement>("[data-message-id][data-conversation]"),
+              ).some(
+                (row) =>
+                  row.dataset.messageId === target.messageId &&
+                  row.dataset.conversation === target.id &&
+                  row.closest("[hidden]") === null &&
+                  row.contains(document.activeElement),
+              ))) &&
+          (!!child || viewport === scrollContainerRef.current)
         ) {
+          const latest = currentRequest();
+          if (!latest) return;
+          if ("fromBoard" in latest && latest.fromBoard === true)
+            reportApprovalLanding(latest, "proposal");
           landingChild.current = null;
           positioning.current = false;
-          callbacks.current.onLandingHandled?.(landingRequest);
+          callbacks.current.onLandingHandled?.(latest);
           return;
         }
         // The ID was resolved, but we could not present the requested target.
@@ -362,14 +552,18 @@ export function ConversationView({
             ? "not_found"
             : "lookup_failed";
       }
-      if (signal.aborted) return;
+      const latest = currentRequest();
+      if (!latest) return;
       landingChild.current = null;
       positioning.current = false;
       if (boardApproval && callbacks.current.onLandingFailed) {
-        reportApprovalLanding(landingRequest, failure);
-        callbacks.current.onLandingFailed(landingRequest);
-      } else if (landingRequest.threadDetail) callbacks.current.onLandingFailed?.(landingRequest);
-      else setFailedRequest(landingRequest);
+        reportApprovalLanding(latest, failure);
+        callbacks.current.onLandingFailed(latest);
+      } else if (latest.threadDetail && callbacks.current.onLandingFailed) {
+        callbacks.current.onLandingFailed(latest);
+      } else {
+        setFailedLandingKey(landingKey);
+      }
     };
     void run();
     return () => {
@@ -377,7 +571,19 @@ export function ConversationView({
       landingChild.current = null;
       positioning.current = false;
     };
-  }, [landingRequest, retryLanding, visible, cancelRestore, engine, conversationId, projectId]);
+  }, [
+    landingKey,
+    boardRequest,
+    selectedThreadDetail,
+    retryLanding,
+    visible,
+    cancelRestore,
+    engine,
+    conversationId,
+    projectId,
+    getLandingHost,
+    showLanding,
+  ]);
 
   const [threadActionError, setThreadActionError] = useState<string | null>(null);
   const [threadComposerRequest, setThreadComposerRequest] = useState<{
@@ -416,15 +622,9 @@ export function ConversationView({
     const currentCount = session.displayState.rows.length;
 
     const before = unreadBaseline.current;
-    const notices = new Set(
-      session.completedNotices
-        .filter((n) => n.conversationId === conversationId)
-        .map((n) => n.jobId),
-    );
     unreadBaseline.current = {
       conversation: conversationId,
       count: currentCount,
-      notices,
       loaded: session.hasLoadedOnce,
     };
     if (!before || before.conversation !== conversationId) {
@@ -432,8 +632,9 @@ export function ConversationView({
       return;
     }
     if (positioning.current || !before.loaded) return;
-    const newNotice = !isInWindow && Array.from(notices).some((id) => !before.notices.has(id));
-    if (currentCount > before.count || newNotice) {
+    // 完了通知は独立した下端ピルが元の対象行へ移動する。通知だけの変化で
+    // 通常新着の自動スクロールを再発火しない（行増加は従来どおり扱う）。
+    if (currentCount > before.count) {
       if (
         !holdNew(
           viewState.followTail,
@@ -461,7 +662,6 @@ export function ConversationView({
     }
   }, [
     session.displayState.rows.length,
-    session.completedNotices,
     session.hasLoadedOnce,
     session.syncError,
     viewState.followTail,
@@ -572,7 +772,21 @@ export function ConversationView({
     async (rootMessageId: string, openOnly = false): Promise<string | null> => {
       setThreadActionError(null);
       if (conversationSessionStore.getViewState(conversationId).expandedThreads[rootMessageId]) {
-        if (openOnly) return null;
+        const existing =
+          conversationSessionStore.getViewState(conversationId).expandedThreads[rootMessageId];
+        const w = activeWorkspace.current;
+        const active = w?.target?.ref;
+        const owns =
+          existing &&
+          active?.id === existing.threadConversationId &&
+          active.parent_id === conversationId &&
+          active.root_id === rootMessageId &&
+          active.project_id === projectId;
+        if (openOnly) {
+          if (owns) w?.setTab("thread");
+          return null;
+        }
+        if (owns && w?.close() === false) return "未保存の入力があります";
         threadComposerOwner.current++;
         setThreadComposerRequest(null);
         conversationSessionStore.collapseThread(conversationId, rootMessageId);
@@ -580,6 +794,11 @@ export function ConversationView({
       }
 
       const known = session.threadReplyCounts[rootMessageId];
+      if (known && !scopedThreadInfo(known, conversationId, rootMessageId)) {
+        const message = "スレッドの分岐元を確認できません";
+        setThreadActionError(message);
+        return message;
+      }
       if (known) {
         conversationSessionStore.expandThread(conversationId, {
           threadConversationId: known.conversation_id,
@@ -663,6 +882,8 @@ export function ConversationView({
       readonly projectId: string;
     }): Promise<string | null> => {
       if (
+        storageBlocked(engine.getSnapshot()) ||
+        conversationSessionStore.getViewState(conversationId).composerDraft.saveOutcomeUnknown ||
         !isMainConversation ||
         projectId !== null ||
         isArchived ||
@@ -691,6 +912,8 @@ export function ConversationView({
         const latest = conversationSession(engine, conversationId).snapshot();
         if (
           controller.signal.aborted ||
+          storageBlocked(engine.getSnapshot()) ||
+          conversationSessionStore.getViewState(conversationId).composerDraft.saveOutcomeUnknown ||
           current.isArchived ||
           current.hasZeroEnabledProviders ||
           !latest.displayState.rows.some(
@@ -711,12 +934,22 @@ export function ConversationView({
         ) {
           return "元の指名先または対象プロジェクトが無効です";
         }
-        const result = await engine.enqueue({
-          conversation_id: conversationId,
-          content_md: params.contentMd,
-          recipients: [{ member_id: params.recipientMemberId }],
-          cross_reference_project_id: params.projectId,
-        });
+        const result = await engine
+          .enqueue({
+            conversation_id: conversationId,
+            content_md: params.contentMd,
+            recipients: [{ member_id: params.recipientMemberId }],
+            cross_reference_project_id: params.projectId,
+          })
+          .catch(() => {
+            conversationSessionStore.setComposerDraft(conversationId, {
+              saveError:
+                "送信箱への保存結果が未確認です。既存の送信箱記録を確認するまで再送しません。",
+              saveOutcomeUnknown: true,
+            });
+            return null;
+          });
+        if (result === null) return "送信箱への保存結果が未確認です";
         if (!result.ok) {
           return result.message || "再実行の送信に失敗しました";
         }
@@ -907,41 +1140,6 @@ export function ConversationView({
         </div>
       ) : null}
 
-      {/* 完了通知領域（判断4：aria-live＋対象行へ移動） */}
-      <div
-        aria-live="polite"
-        data-testid={`completed-notices-${conversationId}`}
-        className={cn(
-          "shrink-0 space-y-1.5 px-4 pt-2 empty:hidden",
-          isInWindow && "max-h-[min(6rem,24dvh)] overflow-y-auto overscroll-contain",
-        )}
-      >
-        {session.completedNotices
-          .filter((n) => isInWindow || n.conversationId === conversationId)
-          .map((notice) => (
-            <StatusBanner
-              key={notice.jobId}
-              role="status"
-              title="返答が完了しました"
-              className="rounded-[var(--radius-md)]"
-              actions={
-                <>
-                  <Button variant="outline" size="sm" onClick={() => void jump(notice)}>
-                    対象行へ移動
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => session.dismissCompletedNotice(notice.jobId)}
-                  >
-                    閉じる
-                  </Button>
-                </>
-              }
-            />
-          ))}
-      </div>
-
       <SyncTools session={session} />
 
       {/* 着地失敗・スレッド操作エラー */}
@@ -990,6 +1188,11 @@ export function ConversationView({
         <LiveMembers
           members={liveRoster.members}
           working={working}
+          jobs={session.jobSnapshots}
+          navigateTo={(_memberId, job, trigger) => {
+            if (job) openJob(job.job_id, "", trigger);
+            else conversationSessionStore.setActiveTab(projectId, "board");
+          }}
           stale={!!membersError || !!session.syncError}
         />
       )}
@@ -1018,7 +1221,7 @@ export function ConversationView({
         ) : (
           <div
             data-cv-column={!isInWindow || undefined}
-            className="flex flex-col gap-[var(--density-message-gap)]"
+            className="cv-message-list flex flex-col gap-[var(--density-message-gap)]"
           >
             {!boardApprovalLanding &&
             session.syncError &&
@@ -1059,7 +1262,13 @@ export function ConversationView({
                     : null;
                 const threadInfo =
                   row.kind === "confirmed"
-                    ? (session.threadReplyCounts[row.message_id] ?? null)
+                    ? scopedThreadInfo(
+                        session.threadReplyCounts[row.message_id],
+                        row.message.conversation_id,
+                        row.message_id,
+                        expandedThread?.threadConversationId,
+                        session.hasCaughtUpToBoundary && session.syncError === null,
+                      )
                     : null;
 
                 return (
@@ -1099,42 +1308,73 @@ export function ConversationView({
                     onOpenThreadForOrigin={handleContinueThread}
                     threadSlot={
                       row.kind === "confirmed" && expandedThread ? (
-                        <InlineThread
-                          key={expandedThread.threadConversationId}
-                          stageOne={!isInWindow}
-                          landingChild={landingChild}
-                          verifiedParent={
-                            threadInfo?.conversation_id === expandedThread.threadConversationId ||
-                            expandedThread.verifiedParent === true
+                        <ThreadHandoff
+                          surface={surface.current}
+                          mini={isInWindow}
+                          verified={
+                            isPublicThreadRoot(row.message, conversationId, projectId) &&
+                            (threadInfo?.conversation_id === expandedThread.threadConversationId ||
+                              expandedThread.verifiedParent === true)
                           }
+                          thread={{
+                            id: expandedThread.threadConversationId,
+                            parent_id: conversationId,
+                            root_id: row.message_id,
+                            project_id: projectId,
+                          }}
                           visible={visible}
-                          threadConversationId={expandedThread.threadConversationId}
-                          title={expandedThread.title}
-                          threadIsArchived={expandedThread.isArchived}
-                          parentIsArchived={isArchived}
-                          isMainConversation={isMainConversation}
-                          viewProjectId={projectId}
-                          rootMessage={row.message}
-                          membersById={membersById}
-                          candidateMembers={candidateMembers}
-                          projects={projects}
-                          hasZeroEnabledProviders={hasZeroEnabledProviders}
-                          onClose={() =>
+                          dismiss={() =>
                             conversationSessionStore.collapseThread(conversationId, row.message_id)
                           }
-                          onReplyCountSync={refreshCount}
-                          onKnownJobs={onKnownThreadJobs}
-                          composerRequest={
-                            threadComposerRequest?.rootId === row.message_id
-                              ? threadComposerRequest
-                              : null
-                          }
-                          onComposerRequestHandled={(request) =>
-                            setThreadComposerRequest((pending) =>
-                              pending === request ? null : pending,
-                            )
-                          }
-                        />
+                        >
+                          {(panelVisible) => (
+                            <InlineThread
+                              key={expandedThread.threadConversationId}
+                              stageOne={!isInWindow}
+                              limitState={threadInfo?.baton_limit_state}
+                              landingChild={landingChild}
+                              verifiedParent={
+                                threadInfo?.conversation_id ===
+                                  expandedThread.threadConversationId ||
+                                expandedThread.verifiedParent === true
+                              }
+                              visible={panelVisible}
+                              threadConversationId={expandedThread.threadConversationId}
+                              title={expandedThread.title}
+                              threadIsArchived={expandedThread.isArchived}
+                              parentIsArchived={isArchived}
+                              isMainConversation={isMainConversation}
+                              viewProjectId={projectId}
+                              rootMessage={row.message}
+                              membersById={membersById}
+                              candidateMembers={candidateMembers}
+                              membersLoading={membersLoading}
+                              membersError={membersError}
+                              projects={projects}
+                              hasZeroEnabledProviders={hasZeroEnabledProviders}
+                              onClose={() => {
+                                const w = activeWorkspace.current;
+                                if (w?.close() !== false)
+                                  conversationSessionStore.collapseThread(
+                                    conversationId,
+                                    row.message_id,
+                                  );
+                              }}
+                              onReplyCountSync={refreshCount}
+                              onKnownJobs={onKnownThreadJobs}
+                              composerRequest={
+                                threadComposerRequest?.rootId === row.message_id
+                                  ? threadComposerRequest
+                                  : null
+                              }
+                              onComposerRequestHandled={(request) =>
+                                setThreadComposerRequest((pending) =>
+                                  pending === request ? null : pending,
+                                )
+                              }
+                            />
+                          )}
+                        </ThreadHandoff>
                       ) : null
                     }
                   />
@@ -1147,6 +1387,15 @@ export function ConversationView({
 
       {/* 新着案内（メッセージ列の下端、コンポーザの直上・骨格 §3） */}
       <div data-cv-bottom={!isInWindow || undefined}>
+        <CompletionPills
+          notices={session.completedNotices}
+          ownerConversationId={conversationId}
+          isWindow={isInWindow}
+          jobs={session.jobSnapshots}
+          members={membersById}
+          jump={(notice) => void jump(notice)}
+          dismiss={(id) => session.dismissCompletedNotice(id)}
+        />
         {hasUnreadNew ? (
           <div className="flex shrink-0 justify-center border-t border-border bg-background py-1.5">
             <Button
@@ -1158,6 +1407,17 @@ export function ConversationView({
               新着へ移動
             </Button>
           </div>
+        ) : null}
+
+        {/* 会話全体で1個の共通停止（考え中表示の契約。待機中が無ければ出ない） */}
+        {!isInWindow ? (
+          <ConversationStopBar
+            conversationId={conversationId}
+            jobs={session.jobSnapshots}
+            hasCaughtUpToBoundary={session.hasCaughtUpToBoundary}
+            hasSyncError={session.syncError !== null}
+            onSyncNow={session.syncNow}
+          />
         ) : null}
 
         {/* コンポーザ */}

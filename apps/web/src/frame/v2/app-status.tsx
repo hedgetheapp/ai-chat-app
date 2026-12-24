@@ -11,7 +11,17 @@ import { formatOutboxPendingLabel } from "../outbox-status-link";
 import { useProvidersStatus } from "../providers-status";
 import { type EvaluatedRunnerStatus, useRunnerStatus } from "../runner-status";
 
-export function useFrameStatus(pathname: string, onNavigate: () => void) {
+export function shortLocalTime(value: string | number) {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime())
+    ? new Intl.DateTimeFormat("ja-JP", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).format(date)
+    : "不明";
+}
+export function useFrameStatus(pathname: string) {
   const online = useOnlineStatus();
   const { status, isSyncing, refetch } = useRunnerStatus();
   const { hasZeroEnabledProviders } = useProvidersStatus(pathname);
@@ -30,9 +40,14 @@ export function useFrameStatus(pathname: string, onNavigate: () => void) {
   const failed = status.kind === "fetch_failed";
   const vm = failed && last ? last : status;
   const retry = (
-    <Button variant="outline" size="sm" disabled={isSyncing} onClick={() => void refetch()}>
-      {isSyncing ? "取得中…" : "稼働状態を再取得"}
-    </Button>
+    <button
+      type="button"
+      className="v2-status-retry"
+      disabled={isSyncing}
+      onClick={() => void refetch()}
+    >
+      {isSyncing ? "再試行中…" : "再試行"}
+    </button>
   );
 
   return {
@@ -68,11 +83,9 @@ export function useFrameStatus(pathname: string, onNavigate: () => void) {
         {failed && (
           <div role="status" className="flex flex-wrap items-center gap-2 px-3 py-1 text-xs">
             {status.lastFetchedAt ? (
-              <span>
-                最新状態の取得に失敗（最終取得 <FullDateTime value={status.lastFetchedAt} />）
-              </span>
+              <span>最新状態の取得に失敗（最終取得 {shortLocalTime(status.lastFetchedAt)}）</span>
             ) : (
-              "稼働状態の初回取得に失敗しました"
+              "最新状態の取得に失敗（最終取得 不明・初回）"
             )}
             {retry}
           </div>
@@ -96,7 +109,7 @@ export function useFrameStatus(pathname: string, onNavigate: () => void) {
     details: (
       <div className="m-3 space-y-3 text-sm">
         <div className="rounded-card border border-border p-3">
-          <p className="break-all font-medium">実行側 VM{vm.hostLabel && ` · ${vm.hostLabel}`}</p>
+          <p className="font-medium">実行側 VM</p>
           <details className="mt-2 text-muted-foreground">
             <summary className="cursor-pointer py-2">稼働情報の詳細</summary>
             <p>{status.description}</p>
@@ -110,16 +123,9 @@ export function useFrameStatus(pathname: string, onNavigate: () => void) {
                 最終取得 <FullDateTime value={status.lastFetchedAt} />
               </p>
             )}
-            {retry}
+            {!failed && retry}
           </details>
         </div>
-        <Link
-          to="/outbox"
-          onClick={onNavigate}
-          className="flex min-h-11 items-center px-3 text-accent hover:underline"
-        >
-          {label}
-        </Link>
         {paused && <p>認証停止中</p>}
         {!online && <p>端末がオフラインです</p>}
         {hasZeroEnabledProviders && <p>有効な AI 接続先がありません。</p>}

@@ -157,6 +157,37 @@ describe("WorkerApi", () => {
     });
   });
 
+  it("posts progress to the dedicated endpoint with wire ownership fields", async () => {
+    const { api, fetchFn } = mockWorker(Response.json({ accepted: true }));
+
+    await expect(
+      api.reportProgress("job-1", ownership, {
+        seq: 2,
+        kind: "public_summary",
+        text: "考え中",
+      }),
+    ).resolves.toEqual({ accepted: true });
+    expect(fetchFn).toHaveBeenCalledExactlyOnceWith(
+      `${baseUrl}/api/v1/runner/jobs/job-1/progress`,
+      expect.objectContaining({ method: "POST" }),
+    );
+    const request = fetchFn.mock.calls[0]?.[1];
+    expect(JSON.parse(String(request?.body))).toEqual({
+      lease_token: "lease-1",
+      attempt_generation: 1,
+      seq: 2,
+      kind: "public_summary",
+      text: "考え中",
+    });
+  });
+
+  it("returns accepted=false from a 200 progress response without throwing", async () => {
+    const { api } = mockWorker(Response.json({ accepted: false }));
+    await expect(
+      api.reportProgress("job-1", ownership, { seq: 1, kind: "phase", phase: "作業中" }),
+    ).resolves.toEqual({ accepted: false });
+  });
+
   it("returns the report conflict reason", async () => {
     const { api } = mockWorker(
       Response.json({ error: "conflict", reason: "generation_superseded" }, { status: 409 }),

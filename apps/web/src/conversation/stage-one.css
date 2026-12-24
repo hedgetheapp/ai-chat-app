@@ -175,27 +175,18 @@
 /* Tailwind の bg-surface（@layer utilities）を打ち消す。自発言は後方の self 規則が上書きする。 */
 [data-cv-row] {
   --cv-bar-width: 3px;
-  --cv-bar-gap: 4px;
   position: relative;
   min-width: 0;
-  margin-inline-start: calc(var(--cv-bar-width) + var(--cv-bar-gap));
+  margin-inline-start: 0;
   border: 0;
-  border-radius: 12px;
+  border-left: var(--cv-bar-width) solid var(--cv-ink);
+  border-radius: 4px 12px 12px 4px;
   background: transparent;
-}
-[data-cv-row]::before {
-  content: "";
-  position: absolute;
-  inset-block: 0;
-  inset-inline-end: calc(100% + var(--cv-bar-gap));
-  width: var(--cv-bar-width);
-  border-radius: 9999px;
-  background: var(--cv-ink);
 }
 [data-cv-row="ai"],
 [data-cv-row="ai"]:hover {
-  --cv-ink: var(--color-member-blue);
-  padding: 0 11px;
+  --cv-ink: var(--cv-member-ink, var(--color-member-blue));
+  padding: 7px 11px;
 }
 [data-cv-row="self"] {
   --cv-ink: #1f1f1f;
@@ -234,6 +225,9 @@
   font-weight: 600;
   color: #1f1f1f;
 }
+.cv-speaker > strong.cv-name {
+  color: var(--cv-ink, #1f1f1f);
+}
 .cv-speaker > small,
 .cv-time,
 .cv-preview-row time {
@@ -243,12 +237,12 @@
 .cv-avatar {
   display: inline-grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: var(--member-icon-size-md);
+  height: var(--member-icon-size-md);
   margin-top: 2px;
   flex-shrink: 0;
   border-radius: 9999px;
-  background: #fff;
+  background: transparent;
   overflow: hidden;
 }
 [data-cv-row="self"] > .cv-msg > .cv-avatar,
@@ -262,7 +256,7 @@
 }
 .cv-time,
 .cv-preview-row time {
-  font-family: monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 .cv-body {
@@ -425,7 +419,7 @@
   padding-top: 6px;
 }
 .cv-autonomous [data-awaiting] {
-  color: var(--color-state-awaiting-foreground);
+  color: var(--color-state-awaiting-label);
   background: var(--color-state-awaiting-background);
   border: 1px solid var(--color-state-awaiting-border);
   border-radius: 9999px;
@@ -583,14 +577,10 @@
     max-width: var(--container-chat-max);
   }
   [data-cv-row="ai"] {
-    padding: 0 12px;
+    padding: 7px 12px;
   }
   [data-cv-row="self"] {
     padding: 9px 12px;
-  }
-  .cv-avatar {
-    width: 30px;
-    height: 30px;
   }
   .cv-msg {
     gap: 12px;
@@ -612,7 +602,7 @@
 }
 @media (min-width: 960px) {
   [data-cv-row="ai"]:hover {
-    padding: 0 12px;
+    padding: 7px 12px;
   }
 }
 @media (max-width: 959px) {
@@ -634,7 +624,7 @@
 
 /* インラインスレッドの確定行・送信箱行にだけスレッド寸法を適用する。 */
 [data-cv-pane] {
-  --cv-thread-avatar: 24px;
+  --cv-thread-avatar: var(--member-icon-size-sm);
   --cv-thread-line: 2.5px;
   --cv-thread-radius: 4px 10px 10px 4px;
   --cv-thread-padding: 5px 8px;
@@ -644,7 +634,388 @@
   border-radius: var(--cv-thread-radius);
   --cv-bar-width: var(--cv-thread-line);
 }
+[data-cv-row][data-cv-icon-thread] > [data-scroll-content] > .cv-msg > .cv-avatar {
+  width: var(--member-icon-size-sm);
+  height: var(--member-icon-size-sm);
+}
 [data-cv-pane] [data-cv-thread] .cv-avatar {
   width: var(--cv-thread-avatar);
   height: var(--cv-thread-avatar);
+}
+
+/* ===== 考え中表示（U3、パッケージ形） =====
+   担当カラーは正本パッケージの値。文字トークンは設計レビューの確定値
+   （閉じバッジ・補助文字 #596575、緑の開きバッジ文字 #166C42）を使う。 */
+[data-color="blue"] {
+  --agent-color: #1c62d2;
+  --agent-bg: #e9f1fd;
+  --agent-text: #1c62d2;
+}
+[data-color="green"] {
+  --agent-color: #228a56;
+  --agent-bg: #e8f6ee;
+  --agent-text: #166c42;
+}
+[data-color="purple"] {
+  --agent-color: #7525bc;
+  --agent-bg: #f3ebfc;
+  --agent-text: #7525bc;
+}
+[data-color="amber"] {
+  --agent-color: #b06000;
+  --agent-bg: #fef7e0;
+  --agent-text: #7a4a00;
+}
+[data-color="rose"] {
+  --agent-color: #c5221f;
+  --agent-bg: #fdecea;
+  --agent-text: #a50e0a;
+}
+/* 実行席を同定できない行専用の中立色（他席の色を借りない）。 */
+[data-color="unknown"] {
+  --agent-color: #808a9a;
+  --agent-bg: #eef1f5;
+  --agent-text: #596575;
+}
+
+.cv-thinking {
+  margin-top: 6px;
+  display: grid;
+  gap: 6px;
+}
+.cv-thinking-list {
+  display: grid;
+  gap: 8px;
+}
+.cv-thinking-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  border-left: 3px solid var(--agent-color, #1c62d2);
+  padding-left: 9px;
+}
+.cv-thinking-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  background: var(--agent-bg, #e9f1fd);
+  overflow: hidden;
+}
+.cv-thinking-avatar > * {
+  width: 100%;
+  height: 100%;
+}
+.cv-thinking-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.cv-thinking-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.cv-thinking-status {
+  color: #596575;
+  font-size: 12.5px;
+}
+.cv-thinking-live {
+  color: #596575;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cv-thinking-note {
+  color: #596575;
+  font-size: 12px;
+}
+.cv-thinking-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+/* 会話全体で1個の共通停止（コンポーザ直上）。 */
+.cv-conversation-stop {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 6px 16px 0;
+}
+.cv-thinking-stop {
+  position: relative;
+  min-height: 32px;
+  padding: 2px 14px;
+  background: #fff;
+  color: #c5221f;
+  border: 1px solid #dadce0;
+  border-radius: 9999px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.cv-thinking-stop:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* 3点ウェーブドット（正本パッケージの dotWave） */
+.cv-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.cv-dots > span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--agent-color, #1c62d2);
+  opacity: 0.26;
+}
+.cv-dots[data-animated] > span {
+  animation: cvDotWave 1.45s ease-in-out infinite;
+}
+.cv-dots[data-animated] > span:nth-child(2) {
+  animation-delay: 0.22s;
+}
+.cv-dots[data-animated] > span:nth-child(3) {
+  animation-delay: 0.44s;
+}
+@keyframes cvDotWave {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0) scale(0.94);
+    opacity: 0.26;
+  }
+  30% {
+    transform: translateY(-4px) scale(1.06);
+    opacity: 0.96;
+  }
+}
+
+/* 思考バッジとパネル */
+.cv-thought {
+  margin-top: 6px;
+  border-left: 3px solid var(--agent-color, #1c62d2);
+  padding-left: 9px;
+}
+.cv-thought-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9999px;
+  font-size: 13px;
+  line-height: 1;
+  background: #f1f4f9;
+  color: #596575;
+  cursor: pointer;
+  transition:
+    background-color 0.2s,
+    color 0.2s;
+}
+/* 見た目 24px のままタップ領域だけ広げる */
+.cv-thought-badge::after {
+  content: "";
+  position: absolute;
+  inset: -10px -6px;
+}
+.cv-thought-badge[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--agent-color, #1c62d2) 12%, white);
+  color: var(--agent-text, #1c62d2);
+}
+.cv-thought-badge:focus-visible,
+.cv-thinking-stop:focus-visible {
+  outline: 2px solid var(--agent-color, #1c62d2);
+  outline-offset: 2px;
+}
+.cv-thought-chevron {
+  display: inline-block;
+  transition: transform 0.25s ease-out;
+}
+.cv-thought-badge[aria-expanded="true"] .cv-thought-chevron {
+  transform: rotate(90deg);
+}
+.cv-thought-panel {
+  margin-top: 6px;
+  background: #f4f6fa;
+  border: 1px solid #e7ecf3;
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: #22262e;
+}
+.cv-thought-panel ol {
+  list-style: decimal;
+  padding-left: 20px;
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.cv-thought-note {
+  color: #596575;
+  font-size: 12px;
+  margin-top: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cv-dots[data-animated] > span {
+    animation: none;
+    opacity: 0.6;
+  }
+  .cv-thought-badge,
+  .cv-thought-chevron {
+    transition: none;
+  }
+}
+.cv-thinking-requery {
+  min-height: 28px;
+  padding: 2px 10px;
+  background: #fff;
+  color: #1c62d2;
+  border: 1px solid #dadce0;
+  border-radius: 9999px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* G4: vertical padding belongs to each message. Scope the gap to the main list. */
+[data-cv-column].cv-message-list {
+  gap: 6px;
+}
+.cv-picker {
+  color: #1f1f1f;
+}
+.cv-picker summary,
+.cv-picker fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.cv-picker summary {
+  cursor: pointer;
+  list-style: none;
+  min-height: 32px;
+}
+.cv-picker summary::-webkit-details-marker {
+  display: none;
+}
+.cv-picker .cv-recipient {
+  padding: 0 9px;
+}
+.cv-picker fieldset {
+  background: white;
+  padding: 6px;
+}
+.cv-picker fieldset button,
+.cv-picker fieldset label {
+  padding: 4px 6px;
+}
+.cv-members li[data-color],
+.cv-baton-chip,
+.cv-small-avatar[data-color] {
+  background: var(--agent-bg, #eef1f5);
+  color: var(--agent-text, #444746);
+}
+.cv-members li[data-awaiting] {
+  border: 1px solid #b06000;
+  background: #fef7e0;
+}
+.cv-members li button,
+.cv-stage-row,
+[data-cv-running] .cv-run-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.cv-stage-row {
+  display: flex;
+}
+.cv-stage-row > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cv-state,
+.cv-baton-chip {
+  padding: 1px 7px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.cv-state[data-state="waiting_approval"] {
+  background: #fef7e0;
+  color: #754200;
+}
+.cv-state[data-state="running"] {
+  background: #e6f4ea;
+  color: #137333;
+}
+.cv-state[data-state="completed"] {
+  background: #f1f3f4;
+  color: #444746;
+}
+.cv-small-avatar {
+  overflow: hidden;
+}
+.cv-small-avatar > * {
+  width: 18px;
+  height: 18px;
+}
+.cv-completed-footer > span {
+  margin-right: auto;
+}
+.cv-notice-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  margin-bottom: 8px;
+  max-height: min(6rem, 24dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.cv-notice-pills > div {
+  border-radius: 9999px;
+  color: white;
+  background: #1f1f1f;
+}
+.cv-notice-pills button {
+  padding: 6px 10px;
+}
+.cv-note-pill {
+  display: inline-block;
+  margin-inline: 6px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: #e8f0fe;
+  color: #174ea6;
+  font-size: 12px;
+}
+
+.cv-origin-fact,
+.cv-body-wait {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.cv-body-wait {
+  background: #f6f8fc;
+  color: #444746;
+  padding: 7px 10px;
+  border-radius: 8px;
 }

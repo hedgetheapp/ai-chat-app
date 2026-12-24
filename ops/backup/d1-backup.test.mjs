@@ -38,6 +38,11 @@ const expectedMigrationShas = Object.freeze([
   "0c7690fda7c672544e85580a9053910bbc9dcee30ae47517c426eec92b1dc275",
   "6748a5627a4314b9182e30197ade6ff5f867c96aaf2b1febae0cb8e7cccff8e5",
   "f87312f27572968d375c07b7c20f9acacd4399bae5342a3ed5ff94d927ac79b8",
+  "505564cf9d72f64943a81b316d3994a05a7d5244bad5a0309504bfb67a64b5b2",
+  "0bcdbbfddfffaa9cbbba4dc64fc60e8ce07999158308508e4d0fcfa47d9325b0",
+  "719b3f26d2a80c6d995f8eab54971d5fb2c1916fb6de14a6bf00713ec03ba532",
+  "0d4b727c95af034236e05ac2dd2d613e0f82d58a3f8a09904ecc6efca9648643",
+  "554fa2c706c20dcb8b9d0c1527f3059d828ddfe31a21bd3b751024514ed2af5c",
 ]);
 function database() {
   assert.deepEqual(APP_MIGRATION_SQL.map(checksum), expectedMigrationShas);
@@ -296,7 +301,7 @@ test("database enum rejects AUTH / arbitrary names / prototype names", () => {
     "prod;DELETE",
   ])
     assert.throws(() => resolveDatabase(s));
-  assert.equal(TABLE_NAMES.length, 27);
+  assert.equal(TABLE_NAMES.length, 31);
 });
 test("SQL: explicit columns and NULL projection; no extra columns, no arbitrary table or offsets", () => {
   const sql = selectPage("ai_jobs", 500);
@@ -316,7 +321,7 @@ test("extract and verify: bona fide round trip, private files, two nullification
   const x = await extract(r);
   const v = await verifyBackup(x.backup);
   assert.equal(v.manifest.env, "staging");
-  assert.equal(v.manifest.tables.length, 27);
+  assert.equal(v.manifest.tables.length, 31);
   assert.equal(v.rows.ai_jobs[0][TABLES.ai_jobs.columns.indexOf("lease_token")], null);
   assert.equal(
     v.rows.ai_execution_sessions[0][
@@ -813,7 +818,7 @@ test("remote audited but local terminal directory sync fails: guard kept, no bli
   assert.equal(pending.must_keep_stopped, true);
   assert.match(r.err.at(-1), /ローカル終端保存未確認/);
   assert.doesNotMatch(r.err.at(-1), /反映範囲不明/);
-  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 27);
+  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 31);
   const hold = JSON.parse(await readFile(holdPath(r), "utf8"));
   const visible = path.join(r.dir, r.env, ".restore-terminal-" + hold.attempt + ".json");
   assert.ok(await lstat(visible));
@@ -1005,7 +1010,7 @@ test("durable in-window restore uses the signed account and real-ID binding for 
   assert.equal(result.local_terminal_saved, true);
   assert.equal(result.resume_authorized, false);
   const writes = mutations(r);
-  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 27);
+  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 31);
   assert.ok(writes.some(({ sql }) => sql.startsWith("INSERT")));
   assert.ok(writes.some(({ sql }) => sql.startsWith("UPDATE")));
   assert.equal(result.submitted, writes.length);
@@ -1276,8 +1281,8 @@ test("upload: modified incomplete generation fails local verification before any
   assert.ok((await lstat(path.join(gen, ".incomplete"))).isFile());
 });
 
-test("scope: canon is app 0001–0008 with the eight appended tables", () => {
-  assert.equal(ALLOWLIST_VERSION, "app-0001-0008.t29.v3");
+test("scope: canon is app 0001–0008 plus 0011–0015 with twelve appended tables", () => {
+  assert.equal(ALLOWLIST_VERSION, "app-0001-0015.t29.v5");
   assert.deepEqual(MIGRATIONS, [
     "0001_phase1_initial.sql",
     "0002_task_organization.sql",
@@ -1287,6 +1292,11 @@ test("scope: canon is app 0001–0008 with the eight appended tables", () => {
     "0006_sync_read_indexes.sql",
     "0007_loop_lessons.sql",
     "0008_mcp_connections.sql",
+    "0011_lesson_proposer_type.sql",
+    "0012_lesson_approval_receipts.sql",
+    "0013_lesson_revision_receipts.sql",
+    "0014_job_adapter_observability.sql",
+    "0015_thinking_display.sql",
   ]);
   assert.deepEqual(TABLE_NAMES.slice(19), [
     "memories_and_rules",
@@ -1297,9 +1307,63 @@ test("scope: canon is app 0001–0008 with the eight appended tables", () => {
     "lesson_check_pending",
     "mcp_connections",
     "mcp_connection_project_grants",
+    "lesson_approval_receipts",
+    "lesson_revision_receipts",
+    "message_public_steps",
+    "job_live_progress",
   ]);
-  // The 0007 and 0008 tables carry no nullified identifier columns.
+  // All tables appended since 0007 carry no nullified identifier columns.
   for (const t of TABLE_NAMES.slice(19)) assert.deepEqual(TABLES[t].redact, []);
+  assert.deepEqual(TABLES.lesson_approval_receipts.pk, ["lesson_id"]);
+  assert.deepEqual(TABLES.lesson_approval_receipts.unique, []);
+  assert.deepEqual(TABLES.lesson_approval_receipts.foreign, [
+    ["lesson_id", "memories_and_rules", "id", "NO ACTION"],
+    ["app_user_id", "app_users", "id", "NO ACTION"],
+  ]);
+  assert.deepEqual(TABLES.lesson_revision_receipts.pk, ["original_id", "input_fingerprint"]);
+  assert.deepEqual(TABLES.lesson_revision_receipts.unique, [["successor_id"]]);
+  assert.deepEqual(TABLES.lesson_revision_receipts.foreign, [
+    ["original_id", "memories_and_rules", "id", "NO ACTION"],
+    ["successor_id", "memories_and_rules", "id", "NO ACTION"],
+  ]);
+  assert.deepEqual(TABLES.lesson_approval_receipts.partialUnique, []);
+  assert.deepEqual(TABLES.lesson_revision_receipts.partialUnique, []);
+  assert.deepEqual(TABLES.message_public_steps.columns, ["message_id", "steps_json", "created_at"]);
+  assert.deepEqual(TABLES.message_public_steps.notNull, ["steps_json", "created_at"]);
+  assert.deepEqual(TABLES.message_public_steps.pk, ["message_id"]);
+  assert.deepEqual(TABLES.message_public_steps.unique, []);
+  assert.deepEqual(TABLES.message_public_steps.partialUnique, []);
+  assert.deepEqual(TABLES.message_public_steps.foreign, [
+    ["message_id", "messages", "id", "CASCADE"],
+  ]);
+  assert.deepEqual(TABLES.job_live_progress.columns, [
+    "job_id",
+    "attempt_generation",
+    "accepted_seq",
+    "kind",
+    "phase",
+    "live_text",
+    "updated_at",
+  ]);
+  assert.deepEqual(TABLES.job_live_progress.types, {
+    job_id: "TEXT",
+    attempt_generation: "INTEGER",
+    accepted_seq: "INTEGER",
+    kind: "TEXT",
+    phase: "TEXT",
+    live_text: "TEXT",
+    updated_at: "TEXT",
+  });
+  assert.deepEqual(TABLES.job_live_progress.notNull, [
+    "attempt_generation",
+    "accepted_seq",
+    "kind",
+    "updated_at",
+  ]);
+  assert.deepEqual(TABLES.job_live_progress.pk, ["job_id"]);
+  assert.deepEqual(TABLES.job_live_progress.unique, []);
+  assert.deepEqual(TABLES.job_live_progress.partialUnique, []);
+  assert.deepEqual(TABLES.job_live_progress.foreign, []);
   assert.deepEqual(TABLES.mcp_connections.redact, []);
   assert.deepEqual(TABLES.mcp_connections.partialUnique, []);
   assert.deepEqual(TABLES.mcp_connection_project_grants.partialUnique, []);
@@ -1383,6 +1447,101 @@ test("extract and verify: 0007 lesson rows round trip without nullification", as
   assert.equal(v.rows.memories_and_rules[0][titleAt], "fixture-lesson");
   const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
   for (const name of lessonTables) assert.equal(counts[name], 1, name);
+});
+
+test("extract and verify: 0011–0014 preserve authorship, both receipts, and job observations", async (t) => {
+  const r = await rig(t);
+  const old = "fixture-v4-old",
+    next = "fixture-v4-new",
+    fp = "fixture-fingerprint";
+  const at = "2026-12-24T00:00:00.000Z";
+  put(r.db, "memories_and_rules", {
+    id: old,
+    status: "draft",
+    revision: 1,
+    proposed_by_type: "user",
+    proposed_by_id: "u",
+  });
+  put(r.db, "memories_and_rules", {
+    id: next,
+    status: "draft",
+    revision: 1,
+    proposed_by_member_id: "m",
+    proposed_by_type: "ai_member",
+    proposed_by_id: "m",
+  });
+  put(r.db, "lesson_approval_receipts", {
+    lesson_id: old,
+    app_user_id: "u",
+    member_id: "m",
+    created_at: at,
+  });
+  put(r.db, "lesson_revision_receipts", {
+    original_id: old,
+    input_fingerprint: fp,
+    successor_id: next,
+  });
+  r.db
+    .prepare(
+      "UPDATE ai_jobs SET adapter_start_form=?, adapter_start_reason=?, usage_cached_tokens=? WHERE id=?",
+    )
+    .run("fixture-form", "fixture-reason", 37, "job");
+  const v = await verifyBackup((await extract(r)).backup);
+  const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
+  assert.equal(counts.lesson_approval_receipts, 1);
+  assert.equal(counts.lesson_revision_receipts, 1);
+  assert.deepEqual(v.rows.lesson_approval_receipts, [[old, "u", "m", at]]);
+  assert.deepEqual(v.rows.lesson_revision_receipts, [[old, fp, next]]);
+  function values(table, id, ...wanted) {
+    const cols = TABLES[table].columns;
+    const row = v.rows[table].find((r) => r[cols.indexOf("id")] === id);
+    assert.ok(row, `missing ${table}/${id}`);
+    return wanted.map((c) => row[cols.indexOf(c)]);
+  }
+  assert.deepEqual(values("memories_and_rules", old, "proposed_by_type", "proposed_by_id"), [
+    "user",
+    "u",
+  ]);
+  assert.deepEqual(values("memories_and_rules", next, "proposed_by_type", "proposed_by_id"), [
+    "ai_member",
+    "m",
+  ]);
+  const obs = ["adapter_start_form", "adapter_start_reason", "usage_cached_tokens"];
+  assert.deepEqual(values("ai_jobs", "job", ...obs), ["fixture-form", "fixture-reason", 37]);
+  assert.deepEqual(values("ai_jobs", "job2", ...obs), [null, null, null]);
+});
+
+test("extract and verify: 0015 thinking display rows round trip intact", async (t) => {
+  const r = await rig(t);
+  const at = "2026-12-24T00:00:00.000Z";
+  const steps = JSON.stringify([{ text: "fixture-step" }, { text: "fixture-step-2" }]);
+  put(r.db, "message_public_steps", { message_id: "msg", steps_json: steps, created_at: at });
+  put(r.db, "job_live_progress", {
+    job_id: "job",
+    attempt_generation: 2,
+    accepted_seq: 7,
+    kind: "fixture-kind",
+    phase: "fixture-phase",
+    live_text: "fixture-live",
+    updated_at: at,
+  });
+  put(r.db, "job_live_progress", {
+    job_id: "job2",
+    attempt_generation: 0,
+    accepted_seq: 1,
+    kind: "fixture-kind",
+  });
+  const v = await verifyBackup((await extract(r)).backup);
+  const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
+  assert.equal(counts.message_public_steps, 1);
+  assert.equal(counts.job_live_progress, 2);
+  // No nullification applies to the 0015 tables: values round trip as stored,
+  // including the nullable phase / live_text staying NULL.
+  assert.deepEqual(v.rows.message_public_steps, [["msg", steps, at]]);
+  assert.deepEqual(v.rows.job_live_progress, [
+    ["job", 2, 7, "fixture-kind", "fixture-phase", "fixture-live", at],
+    ["job2", 0, 1, "fixture-kind", null, null, "fixture"],
+  ]);
 });
 
 test("extract and verify: 0008 mcp rows round trip with secret hashes intact", async (t) => {
@@ -1601,10 +1760,53 @@ test("schema: only pinned read shapes precede the first table scan", async (t) =
   }
 });
 
+// Same names as the v5 canon; the fixture moves 0008 to the end (in the
+// observed DB it was applied after 0014, and 0015 was applied last).
+const reorderedHistory = [...MIGRATIONS.slice(0, 7), ...MIGRATIONS.slice(8), MIGRATIONS[7]];
+function setFixtureHistory(db, names) {
+  // Only the in-memory fixture ledger changes; keep its final application DDL intact.
+  db.exec("DELETE FROM d1_migrations");
+  const insert = db.prepare("INSERT INTO d1_migrations(name) VALUES (?)");
+  for (const name of names) insert.run(name);
+}
+
+test("schema: reordered v5 ledger extracts a canonical manifest and verifies", async (t) => {
+  const r = await rig(t, false);
+  setFixtureHistory(r.db, reorderedHistory);
+  assert.notDeepEqual(reorderedHistory, MIGRATIONS);
+  const x = await extract(r, "reordered");
+  assert.equal(x.storage_status, "保存完了");
+  const manifest = JSON.parse(await readFile(manifestPath(x.backup), "utf8"));
+  assert.deepEqual(manifest.schema_version, MIGRATIONS);
+  assert.equal((await r.cli(["verify", "--backup", x.backup])).ok, true);
+  assert.deepEqual(mutations(r), []);
+});
+
+for (const [label, names] of [
+  ["reordered-missing", reorderedHistory.slice(1)],
+  ["reordered-extra", [...reorderedHistory, "9999_fixture_unknown.sql"]],
+  ["reordered-duplicate", [reorderedHistory[1], ...reorderedHistory.slice(1)]],
+]) {
+  test("schema: reject invalid v5 ledger: " + label, async (t) => {
+    const r = await rig(t, false);
+    setFixtureHistory(r.db, names);
+    await r.cli(["extract", "--env", r.env, "--label", label], 1);
+    const gen = incompleteGen(r, label);
+    const prefix =
+      "extract schema 失敗・未完了／完了未確認（新規世代 " + path.basename(gen) + "）: ";
+    assert.deepEqual(r.err, [
+      prefix + "マイグレーションは固定 app 0001〜0008＋0011〜0015 と一致しません",
+    ]);
+    assert.deepEqual(await readdir(gen), [".incomplete"]);
+    assert.deepEqual(mutations(r), []);
+    assert.deepEqual(r.drive.log, []);
+  });
+}
+
 // Contract (ii) at queryReadBatch: issue the entire first group, but never
 // interpret a partial group or allow a subsequent command/publication.
 for (const [label, missingDdl, reason] of [
-  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008 と一致しません"],
+  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008＋0011〜0015 と一致しません"],
   ["history-mismatch-no-ddl", true, "D1 束ねの正常応答を確認できません"],
 ]) {
   test("schema: first batch contract (ii): " + label, async (t) => {
@@ -1679,6 +1881,87 @@ for (const mode of ["changed", "unreadable"]) {
     await assert.rejects(lstat(path.join(previous.backup, ".incomplete")), { code: "ENOENT" });
   });
 }
+
+test("schema: the three canonical 0011 triggers permit extract and verify", async (t) => {
+  const r = await rig(t);
+  const triggers = r.db
+    .prepare("SELECT name, tbl_name FROM sqlite_schema WHERE type='trigger' ORDER BY name")
+    .all()
+    .map((row) => [row.name, row.tbl_name]);
+  assert.deepEqual(triggers, [
+    ["lesson_proposer_live_insert", "memories_and_rules"],
+    ["lesson_proposer_normalize_insert", "memories_and_rules"],
+    ["lesson_proposer_normalize_update", "memories_and_rules"],
+  ]);
+  const x = await extract(r, "canonical-triggers");
+  assert.equal(x.storage_status, "保存完了");
+  assert.equal((await r.cli(["verify", "--backup", x.backup])).ok, true);
+});
+
+for (const [label, ddl, reason] of [
+  [
+    "extra-trigger",
+    "CREATE TRIGGER fixture_extra AFTER INSERT ON memories_and_rules BEGIN SELECT 1; END;",
+    /想定外のビュー／トリガー。境界を確認できません/,
+  ],
+  [
+    "metadata-trigger",
+    "CREATE TRIGGER fixture_extra AFTER INSERT ON d1_migrations BEGIN SELECT 1; END;",
+    /想定外のビュー／トリガー。境界を確認できません/,
+  ],
+  [
+    "extra-view",
+    "CREATE VIEW fixture_view AS SELECT id FROM memories_and_rules;",
+    /想定外のビュー／トリガー。境界を確認できません/,
+  ],
+  [
+    "modified-trigger",
+    "DROP TRIGGER lesson_proposer_live_insert; CREATE TRIGGER lesson_proposer_live_insert BEFORE INSERT ON memories_and_rules BEGIN SELECT 1; END;",
+    /想定外のビュー／トリガー。境界を確認できません/,
+  ],
+  ["missing-trigger", "DROP TRIGGER lesson_proposer_live_insert;", /固定APP DDLが不一致/],
+]) {
+  test(
+    "schema: " + label + " refuses extraction, audit and restore before remote writes",
+    async (t) => {
+      const r = await rig(t);
+      const source = await extract(r, "trigger-baseline");
+      const driveCalls = r.drive.log.length;
+      const oldManifest = await readFile(manifestPath(source.backup));
+      const oldSql = await readFile(sqlPath(source.backup));
+      r.db.exec(ddl);
+      r.log.length = 0;
+      await r.cli(["extract", "--env", r.env, "--label", label], 1);
+      assert.match(r.err.at(-1), reason);
+      assert.deepEqual(await readdir(incompleteGen(r, label)), [".incomplete"]);
+      await r.cli(stagingAudit(source, "content"), 1);
+      assert.match(r.err.at(-1), reason);
+      await r.cli(stagingRestore(source), 1);
+      assert.match(r.err.at(-1), reason);
+      assert.equal(mutations(r).length, 0);
+      assert.equal(r.drive.log.length, driveCalls);
+      assert.deepEqual(await readFile(manifestPath(source.backup)), oldManifest);
+      assert.deepEqual(await readFile(sqlPath(source.backup)), oldSql);
+      await assert.rejects(lstat(path.join(source.backup, ".incomplete")), { code: "ENOENT" });
+    },
+  );
+}
+
+test("schema: loss of a canonical trigger during inspection prevents publication", async (t) => {
+  const r = await rig(t);
+  let changed = false;
+  r.hook((sql) => {
+    if (changed || sql !== 'PRAGMA table_xinfo("app_users");') return;
+    changed = true;
+    r.db.exec("DROP TRIGGER lesson_proposer_live_insert;");
+  });
+  await r.cli(["extract", "--env", r.env, "--label", "lost-trigger"], 1);
+  assert.equal(changed, true);
+  assert.match(r.err.at(-1), /固定APP DDLが照合中に変化/);
+  assert.deepEqual(await readdir(incompleteGen(r, "lost-trigger")), [".incomplete"]);
+  assert.deepEqual(r.drive.log, []);
+  assert.equal(mutations(r).length, 0);
+});
 
 test("schema: dropping a declared partial unique index is rejected", async (t) => {
   const r = await rig(t);

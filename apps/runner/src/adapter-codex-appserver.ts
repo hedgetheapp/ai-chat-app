@@ -456,10 +456,49 @@ function readTurnError(value: unknown): TurnError | undefined {
   return codexErrorInfo ? { message, codexErrorInfo } : { message };
 }
 
+// Narrow local view of the optional U4 input contract. This adapter only emits
+// provider-published summaries; it cannot create other progress/step kinds.
+type PublicProgress = (e: { kind: "public_summary"; text: string; stepKind?: "summary" }) => void;
+type SummaryInput = ExecutionInput & { onProgress?: PublicProgress };
+type SummarySignal =
+  | { op: "start" | "end"; turn: string; id: string; parts: string[] }
+  | { op: "delta"; turn: string; id: string; index: number; text: string };
+
+function summaryLine(s: string) {
+  return s
+    .replace(/\*{2,3}|_{2,3}/gu, "")
+    .replace(/(^|[\s([「『])[*_](?=\S)/gu, "$1")
+    .replace(/(\S)[*_](?=$|[\s.,!?;:)\]。、」』！？])/gu, "$1")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+function publicSignal(m: string, p: Obj, item?: Obj): SummarySignal | undefined {
+  if (typeof p.turnId !== "string") return;
+  if (m === "item/reasoning/summaryTextDelta") {
+    const i = p.summaryIndex;
+    if (typeof i !== "number" || !Number.isSafeInteger(i) || i < 0) return;
+    if (typeof p.itemId !== "string" || !p.itemId || typeof p.delta !== "string" || !p.delta)
+      return;
+    return { op: "delta", turn: p.turnId, id: p.itemId, index: i, text: p.delta };
+  }
+  if (item?.type !== "reasoning" || typeof item.id !== "string" || !item.id) return;
+  const parts = item.summary;
+  if (!Array.isArray(parts) || !parts.every((part): part is string => typeof part === "string"))
+    return;
+  return { op: m === "item/completed" ? "end" : "start", turn: p.turnId, id: item.id, parts };
+}
+
 class ActiveTurn implements WireListener {
   readonly done = deferred<Terminal>();
   private buffered: { m: string; p: Obj }[] = [];
   private bytes = 0;
+  // Separate allowance: optional progress must never evict or fail a normal turn.
+  private earlyPublic: { at: number; signal: SummarySignal }[] = [];
+  private publicBytes = 0;
+  private publicMuted = false;
+  private readonly sections = new Map<string, Map<number, string>>();
+  private readonly endedPublic = new Set<string>();
   readonly itemText = new Map<string, string>();
   readonly finals = new Map<string, string>();
   usage: SessionOutcome["usage"] = null;
@@ -472,6 +511,7 @@ class ActiveTurn implements WireListener {
   constructor(
     readonly threadId: string,
     readonly host: Host,
+    private readonly onProgress?: PublicProgress,
   ) {}
   get text() {
     return [...this.itemText.values()].join("\n");
@@ -485,7 +525,16 @@ class ActiveTurn implements WireListener {
   }
   accept(id: string) {
     this.turnId = id;
-    for (const v of this.buffered) this.apply(v.m, v.p);
+    let next = 0;
+    for (let i = 0; i <= this.buffered.length; i++) {
+      while (next < this.earlyPublic.length && this.earlyPublic[next]!.at === i) {
+        this.emitPublic(this.earlyPublic[next++]!.signal);
+      }
+      const v = this.buffered[i];
+      if (v) this.apply(v.m, v.p);
+    }
+    this.earlyPublic = [];
+    this.publicBytes = 0;
     this.buffered = [];
     this.bytes = 0;
     if (this.interruptRequested) this.interrupt();
@@ -502,7 +551,80 @@ class ActiveTurn implements WireListener {
       )
       .catch(() => undefined);
   }
+  private emitPublic(signal: SummarySignal) {
+    if (!this.onProgress || this.publicMuted || this.terminal || signal.turn !== this.turnId)
+      return;
+    try {
+      if (this.endedPublic.has(signal.id)) return;
+      let text: string;
+      if (signal.op === "delta") {
+        const parts = this.sections.get(signal.id) ?? new Map<number, string>();
+        parts.set(signal.index, (parts.get(signal.index) ?? "") + signal.text);
+        this.sections.set(signal.id, parts);
+        text = summaryLine(
+          [...parts.entries()]
+            .sort(([a], [b]) => a - b)
+            .map(([, v]) => v)
+            .join(" "),
+        );
+      } else if (signal.op === "start") {
+        if (!this.sections.has(signal.id))
+          this.sections.set(signal.id, new Map(signal.parts.map((v, i) => [i, v] as const)));
+        return;
+      } else {
+        this.sections.delete(signal.id);
+        this.endedPublic.add(signal.id);
+        // item/completed is authoritative; never save partial deltas as final.
+        text = summaryLine(signal.parts.join(" "));
+      }
+      if (text) {
+        const event = { kind: "public_summary" as const, text };
+        const ret = this.onProgress(
+          signal.op === "end" ? { ...event, stepKind: "summary" } : event,
+        );
+        void Promise.resolve(ret).catch(() => undefined);
+      }
+    } catch {
+      // Best effort observer. Never log payloads or change the primary outcome.
+    }
+  }
   event(m: string, p: Obj) {
+    if (this.terminal || p.threadId !== this.threadId) return;
+    const lifecycle = m === "item/started" || m === "item/completed";
+    const item = lifecycle ? object(p.item) : undefined;
+    if (m === "item/reasoning/summaryTextDelta" || (lifecycle && item?.type === "reasoning")) {
+      if (!this.turnId && lifecycle) this.activity = true; // Preserve pre-reply activity evidence.
+      if (!this.onProgress || this.publicMuted) return;
+      try {
+        const signal = publicSignal(m, p, item);
+        if (!signal) return;
+        if (this.turnId) {
+          this.emitPublic(signal);
+        } else {
+          const size = utf8ByteLength(JSON.stringify(signal)); // Projected public fields only.
+          if (this.earlyPublic.length >= 4096 || this.publicBytes + size > 4 * 1024 * 1024) {
+            this.earlyPublic = [];
+            this.publicMuted = true;
+            return;
+          }
+          this.publicBytes += size;
+          this.earlyPublic.push({ at: this.buffered.length, signal });
+        }
+      } catch {
+        // Malformed optional notification: do not interrupt message/terminal processing.
+      }
+      return;
+    }
+    // An early turn envelope may include an items snapshot. Do not retain or
+    // stringify it; the core handler only consumes id, status and error.
+    if (!this.turnId && (m === "turn/started" || m === "turn/completed")) {
+      const t = object(p.turn);
+      p = {
+        threadId: p.threadId,
+        turnId: p.turnId,
+        turn: t && { id: t.id, status: t.status, error: t.error },
+      };
+    }
     if (
       this.terminal ||
       p.threadId !== this.threadId ||
@@ -850,7 +972,11 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     directory(cwd);
     try {
       if (custom.trim()) writeReadOnlyFileSync(join(cwd, "AGENTS.md"), custom);
-      const a = await h.request("thread/start", params, r.deadline);
+      const a = await h.request(
+        "thread/start",
+        { ...params, config: { model_reasoning_summary: "detailed" } },
+        r.deadline,
+      );
       const id = object(a.thread)?.id;
       if (a.model !== model) throw new Error("model_mismatch");
       if (typeof id !== "string" || !id.trim()) throw new Error("thread_missing");
@@ -877,7 +1003,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     }
   }
   private async run(
-    input: ExecutionInput,
+    input: SummaryInput,
     t: Turn,
     model: string,
     r: Run,
@@ -912,6 +1038,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       const f = h.frame("turn/start", {
         threadId: s.threadId,
         input: [{ type: "text", text: prompt }],
+        summary: "detailed",
         ...(effort ? { effort } : {}),
       });
       const measured = evaluatePreSendMeasurements({
@@ -935,7 +1062,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       if (this.sessions.delete(k)) this.save();
       const ms = this.check(r);
       if (!h.alive) throw new Error("host_lost");
-      const active = new ActiveTurn(s.threadId, h);
+      const active = new ActiveTurn(s.threadId, h, input.onProgress);
       r.active = active;
       h.listener = active;
       r.sent = true;
@@ -1031,7 +1158,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       }
     }
   }
-  start(input: ExecutionInput): ExecutionHandle {
+  start(input: SummaryInput): ExecutionHandle {
     if (this.closed) return immediateFailureHandle(buildPreparationFailure("runner_stopped"));
     if (input.claim.job.job_type !== "chat_reply") return this.fallback.start(input);
     const t = extractTurnInput(input.claim);

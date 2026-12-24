@@ -155,6 +155,31 @@ describe("S3 ProvidersScreen key branches", () => {
     vi.restoreAllMocks();
   });
 
+  it("defaults provider details to closed and offers three settings destinations", async () => {
+    mockSettingsApis({
+      getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
+    });
+    renderSettings();
+    const row = await screen.findByTestId("provider-row-prov-1");
+    expect(row).toHaveClass("rounded-[12px]", "border");
+    expect(screen.queryByTestId("provider-details-prov-1")).not.toBeInTheDocument();
+    const toggle = screen.getByTestId("provider-details-toggle-prov-1");
+    expect(toggle).toHaveTextContent("詳細");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("provider-details-prov-1")).toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("provider-details-prov-1")).not.toBeInTheDocument();
+    const nav = within(screen.getByTestId("settings-tabs"));
+    expect(nav.getAllByRole("link").map((link) => link.textContent?.trim())).toEqual([
+      "メンバー名鑑",
+      "AI接続先",
+      "送信箱",
+    ]);
+    expect(nav.getByRole("link", { name: "送信箱" })).toHaveAttribute("href", "/outbox");
+  });
+
   it("shows stale-state alert and refetches the latest providers list on 409 without retrying POST", async () => {
     let providerState: ProviderItem = makeProvider({
       id: "prov-1",

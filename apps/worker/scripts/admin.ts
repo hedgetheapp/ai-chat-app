@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import { parseArgs } from "node:util";
 import { AdminStateError, bootstrapAdminUser, resetAdminPassword } from "../src/admin/core";
+import { manageGoogle } from "../src/admin/google";
 import { createFileAdminRecordStore } from "../src/admin/record";
 import { openLocalAdminEnv } from "./local-d1";
 
@@ -16,7 +17,11 @@ const commonOptions = {
 
 type CommonArgs = { persistDir: string; recordPath: string; publicOrigin: string };
 type AdminArgs = CommonArgs &
-  ({ command: "bootstrap"; email: string; displayName: string } | { command: "reset-password" });
+  (
+    | { command: "bootstrap"; email: string; displayName: string }
+    | { command: "reset-password" }
+    | { command: "google-register" | "google-revoke" }
+  );
 
 function resolveCommonArgs(values: {
   "persist-dir"?: string;
@@ -47,6 +52,11 @@ function readArgs(args: string[]): AdminArgs | undefined {
       displayName: values.name,
     };
   }
+  if (command === "google-register" || command === "google-revoke") {
+    const { values } = parseArgs({ args: options, options: commonOptions });
+    if (!values["persist-dir"] || !values.origin) return undefined;
+    return { ...resolveCommonArgs(values), command };
+  }
   if (command === "reset-password") {
     const { values } = parseArgs({ args: options, options: commonOptions });
     return { ...resolveCommonArgs(values), command };
@@ -58,12 +68,13 @@ function printUsage(): void {
   const options = "[--persist-dir <dir>] [--record <path>] [--origin <origin>]";
   process.stderr.write(
     `使い方\n` +
+      `  tsx scripts/admin.ts google-register|google-revoke --persist-dir <dir> --origin <origin> (承認済み照会番号を標準入力)\n` +
       `  tsx scripts/admin.ts bootstrap --email <email> --name <表示名> ${options}\n` +
       `  tsx scripts/admin.ts reset-password ${options}\n`,
   );
 }
 
-async function readPassword(): Promise<string | undefined> {
+async function readPassword(grant = false): Promise<string | undefined> {
   const { stdin, stderr } = process;
   const terminal = stdin.isTTY === true;
   const silentOutput = new Writable({
@@ -97,6 +108,7 @@ async function readPassword(): Promise<string | undefined> {
   }
 
   try {
+    if (grant) return await readLine("検証済み管理承認の照会番号 > ");
     const password = await readLine("パスワード > ");
     if (password === undefined) {
       return undefined;
@@ -127,7 +139,8 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  const password = await readPassword();
+  const googleCommand = args.command === "google-register" || args.command === "google-revoke";
+  const password = await readPassword(googleCommand);
   if (password === undefined) {
     process.stderr.write("空でない同じパスワードを2回入力してください。\n");
     return 1;
@@ -141,6 +154,14 @@ async function main(): Promise<number> {
 
   try {
     const deps = { env: local.env, store: createFileAdminRecordStore(args.recordPath) };
+    if (args.command === "google-register" || args.command === "google-revoke") {
+      const value = process.env.GOOGLE_CLIENT_ID;
+      if (!value) throw new Error("Google configuration unavailable");
+      const googleEnv = { ...local.env, GOOGLE_CLIENT_ID: value };
+      const outcome = await manageGoogle({ ...deps, env: googleEnv }, args.command, password);
+      process.stdout.write(JSON.stringify({ outcome }) + "\n");
+      return 0;
+    }
     const result =
       args.command === "bootstrap"
         ? await bootstrapAdminUser(deps, {
