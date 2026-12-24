@@ -270,15 +270,22 @@ export function previousOrigin(
       j.status === "completed",
   );
   if (!job) return null;
-  const origin = rows.find(
-    (r) =>
-      r.kind === "confirmed" &&
-      r.message_id === job.message_id &&
-      r.message.conversation_id === conversation &&
-      r.message.sender_type === "user",
-  );
-  if (origin?.kind !== "confirmed") return null;
-  return { message: origin.message, job };
+  // rows は表示順。元依頼からこの結果までの開区間でのみ、別の本人発言を数える。
+  let origin: ConfirmedMessage | null = null;
+  let interveningRequest = false;
+  for (const row of rows) {
+    if (row.kind !== "confirmed" || row.message.conversation_id !== conversation) continue;
+    if (row.message_id === result.message_id) {
+      return origin && interveningRequest ? { message: origin, job } : null;
+    }
+    if (row.message.sender_type !== "user") continue;
+    if (row.message_id === job.message_id) {
+      origin ??= row.message;
+    } else if (origin) {
+      interveningRequest = true;
+    }
+  }
+  return null;
 }
 
 export function CompletedCard({
