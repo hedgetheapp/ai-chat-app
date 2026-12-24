@@ -1,11 +1,8 @@
 import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { FullDateTime } from "../components/time";
 import { CreateForm } from "./document-create-form";
-import { useOpenNote } from "./document-detail-screen";
 import {
   authorText,
-  excerpt,
   type Filters,
   kindNames,
   listing,
@@ -34,8 +31,7 @@ export function DocumentList({
       pinned?: number;
       fromProject?: string;
       fromTasks?: boolean;
-    },
-    openNote = useOpenNote();
+    };
   const [filters, F] = useState<Filters>(() => ({
     ...initial(),
     ...memory.get(key)?.filters,
@@ -211,10 +207,9 @@ export function DocumentList({
       )}
       <ul>
         {rows.map((d) => {
-          const summary = excerpt(d.content_md);
           return (
-            <li key={d.id}>
-              <Link
+            <li key={d.id} className="doc-result-row">
+              <div className="doc-title-row"><Link
                 data-doc={d.id}
                 to="/documents/$documentId"
                 params={{ documentId: d.id }}
@@ -225,31 +220,17 @@ export function DocumentList({
               >
                 {d.title}
               </Link>{" "}
-              <span className={`doc-badge ${d.doc_status}`}>{statusNames[d.doc_status]}</span>{" "}
+              <span className={`doc-badge ${d.doc_status}`}>{statusNames[d.doc_status]}</span></div>
+              <div className="doc-row-byline">
+                {d.project_id && d.doc_status === "canonical" && !!d.is_pinned_context && <span className="doc-pin">📌 自動参照</span>}
+                <span>作成：{authorText(d.author)}</span>
+              </div>
               {d.doc_status === "proposal" && d.base_document_id && (
                 <>
                   改訂案{" "}
                   <a href={`/documents/${encodeURIComponent(d.id)}/revision-review`}>比較・承認</a>
                 </>
               )}{" "}
-              {project && d.doc_status === "canonical" && !!d.is_pinned_context && "自動参照"}{" "}
-              <button
-                type="button"
-                onClick={(e) => {
-                  focus.current = d.id;
-                  openNote(d.id, e.currentTarget);
-                }}
-              >
-                ペインで開く
-              </button>
-              <p className="doc-meta">
-                <span>{kindNames[d.doc_kind]}</span>
-                <span>{authorText(d.author)}</span>
-                <span>
-                  更新 <FullDateTime value={d.updated_at} />
-                </span>
-              </p>
-              {summary && <p className="doc-summary">{summary}</p>}
             </li>
           );
         })}
