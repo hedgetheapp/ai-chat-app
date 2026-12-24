@@ -80,7 +80,7 @@
   background: var(--color-state-complete-background);
 }
 .t25-state[data-tone="awaiting"] {
-  color: var(--color-state-awaiting-foreground);
+  color: var(--color-state-awaiting-label);
   background: var(--color-state-awaiting-background);
 }
 .t25-dialog {
@@ -227,7 +227,7 @@
   text-decoration: underline;
 }
 .t25-status-pill[data-wait="true"] {
-  color: var(--color-state-awaiting-foreground);
+  color: var(--color-state-awaiting-label);
   background: var(--color-state-awaiting-background);
 }
 .t25-text-action {

@@ -393,6 +393,10 @@ function ProposalBody({
               {stageOne && doc && <RelatedNotePill title={doc.title} href={noteHref(doc)} />}
 
               {Array.from(related).map((nid) => {
+                // Integration unification (toward G4's form): the primary note is
+                // already shown as the pill (stageOne) or anchor (!stageOne) above,
+                // so it must not appear again as a chip.
+                if (nid === noteId && doc) return null;
                 const n = view.docs.find((v) => v.id === nid);
                 return n ? (
                   <NoteChip key={nid} doc={n} />

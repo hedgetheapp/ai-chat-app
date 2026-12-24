@@ -82,7 +82,7 @@
   background: var(--color-state-complete-background);
 }
 .doc .proposal {
-  color: var(--color-state-awaiting-foreground);
+  color: var(--color-state-awaiting-label);
   background: var(--color-state-awaiting-background);
 }
 .doc .minutes {
