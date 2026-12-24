@@ -39,6 +39,8 @@ type Turn = Extract<TurnExtraction, { ok: true }>;
 const DEFAULT_STREAM_SILENCE_MS = 60_000;
 /** 無音検知のための待機スライス幅。 */
 const STREAM_POLL_SLICE_MS = 50;
+/** 補助コンテキストが空であることを表す直列化テキストのハッシュ。 */
+const EMPTY_AUXILIARY_HASH = hash("");
 type Session = {
   sessionId: string;
   conversationId: string;
@@ -49,6 +51,10 @@ type Session = {
   creationPriorIds: string[];
   absorbed: { messageId: string; responseMd: string }[];
   appendedIds: string[];
+  // プロバイダーセッションに最後に送った補助コンテキストの直列化テキストの sha256。
+  // 空文字列のハッシュは「補助コンテキストなし」を表す。旧形式のレコードには
+  // この項目が無く、「未記録」は空のハッシュとは区別して扱う。
+  auxiliaryHash?: string;
   createdAtMs: number;
   lastUsedAtMs: number;
   turnCount: number;
@@ -112,6 +118,8 @@ function isSession(value: unknown): value is Session {
     // 旧形式のセッションファイルには appendedIds が無い。欠落は [] として扱う。
     (s.appendedIds === undefined ||
       (Array.isArray(s.appendedIds) && s.appendedIds.every((id) => typeof id === "string"))) &&
+    // 旧形式のセッションファイルには auxiliaryHash が無い。欠落は「未記録」として許容する。
+    (s.auxiliaryHash === undefined || typeof s.auxiliaryHash === "string") &&
     toNonNegativeInt(s.turnCount) !== undefined &&
     toNonNegativeInt(s.createdAtMs) !== undefined &&
     toNonNegativeInt(s.lastUsedAtMs) !== undefined &&
@@ -469,8 +477,16 @@ function preparePrompt(
   const historyLimitBytes = limits?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES;
   // 補助コンテキストは履歴と同じ上限に合算で計測される。履歴の直列化上限は
   // 補助コンテキストの実バイト数を差し引いた残りにする（0 未満にはしない）。
-  // 差分パスでは補助コンテキストが空なので上限は変わらない。
-  const auxiliary = fresh ? serializeAuxiliaryContext(input.claim.auxiliary_context) : "";
+  // 新規セッションでは常に全量を送る。再利用時は、記録済みハッシュと異なる場合に
+  // 限り更新後の全量を同梱する（同一なら送らないので上限も変わらない）。
+  const auxField = input.claim.auxiliary_context;
+  const serializedAux = serializeAuxiliaryContext(auxField);
+  const auxiliaryHash = auxField === undefined ? undefined : hash(serializedAux);
+  const auxiliary = fresh
+    ? serializedAux
+    : auxiliaryHash !== undefined && serializedAux !== "" && s.auxiliaryHash !== auxiliaryHash
+      ? serializedAux
+      : "";
   const auxiliaryBytes = utf8ByteLength(auxiliary);
   const historyCapBytes = Math.max(0, historyLimitBytes - auxiliaryBytes);
   const historySerialization = fresh
@@ -513,6 +529,7 @@ function preparePrompt(
     measurement,
     includedDelta: deltaSerialization.included,
     includedFresh: historySerialization.included,
+    auxiliaryHash,
   };
 }
 
@@ -759,6 +776,21 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       this.save();
       s = undefined;
     }
+    // 補助コンテキストが空になったターンは、同梱した資源では既存セッションに残る
+    // 旧補助コンテキストを消せないため、セッションを破棄して新規に作り直す。
+    // フィールドの欠落は「指定なし」であって削除ではないので、この判定の対象にしない。
+    if (
+      s &&
+      input.claim.auxiliary_context !== undefined &&
+      serializeAuxiliaryContext(input.claim.auxiliary_context) === "" &&
+      s.auxiliaryHash !== undefined &&
+      s.auxiliaryHash !== EMPTY_AUXILIARY_HASH
+    ) {
+      this.sessions.delete(key);
+      host.close(s.sessionId);
+      this.save();
+      s = undefined;
+    }
     const resume = s && s.hostGeneration !== host.generation;
     if (s && resume) {
       try {
@@ -835,7 +867,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
     let keep = false;
     try {
       if (run.stopped || this.closed) return failure(run, "cancelled");
-      const { frame, measurement, includedDelta, includedFresh } = preparePrompt(
+      const { frame, measurement, includedDelta, includedFresh, auxiliaryHash } = preparePrompt(
         host,
         s,
         input,
@@ -937,6 +969,9 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       }
       s.turnCount++;
       s.lastUsedAtMs = Date.now();
+      // 送信を確定できたターンでのみ、実際に送った（または一致を確認した）補助
+      // コンテキストのハッシュを記録する。失敗ターンでは更新せず次ターンで再送する。
+      if (auxiliaryHash !== undefined) s.auxiliaryHash = auxiliaryHash;
       if (host.alive && !run.stopped) {
         this.sessions.set(key, s);
         try {
