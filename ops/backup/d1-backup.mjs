@@ -632,10 +632,11 @@ async function migrations(ctx, env) {
 function checkedMigrations(rows) {
   const names = rows.map((r) => r.name);
   requireThat(
-    same(names, MIGRATIONS),
+    same(sorted(names), sorted(MIGRATIONS)),
     "マイグレーションは固定 app 0001〜0008＋0011〜0014 と一致しません",
   );
-  return names;
+  // Publish the pinned order, not the database's migration application order.
+  return [...MIGRATIONS];
 }
 
 const SCHEMA_SQL =
