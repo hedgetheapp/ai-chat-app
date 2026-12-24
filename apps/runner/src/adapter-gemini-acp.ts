@@ -542,6 +542,7 @@ function usage(value: unknown): SessionOutcome["usage"] {
     ["output_tokens", "outputTokens"],
     ["thinking_tokens", "thoughtTokens"],
     ["total_tokens", "totalTokens"],
+    ["cached_tokens", "cachedReadTokens"],
   ] as const) {
     const count = toNonNegativeInt(raw[field]);
     if (count !== undefined) result[key] = count;
@@ -755,6 +756,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       return { cwd, mcpServers: [] };
     };
     let s = this.sessions.get(key);
+    let freshReason: NonNullable<SessionOutcome["adapter_start_reason"]> = "no_record";
     const analysis =
       s &&
       s.conversationId === conversationId &&
@@ -771,6 +773,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
           )
         : undefined;
     if (s && !analysis?.ok) {
+      freshReason = analysis === undefined ? "not_reusable" : "history_mismatch";
       this.sessions.delete(key);
       host.close(s.sessionId);
       this.save();
@@ -786,6 +789,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       s.auxiliaryHash !== undefined &&
       s.auxiliaryHash !== EMPTY_AUXILIARY_HASH
     ) {
+      freshReason = "not_reusable";
       this.sessions.delete(key);
       host.close(s.sessionId);
       this.save();
@@ -797,6 +801,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
         await host.request("session/resume", { sessionId: s.sessionId, ...workspace() });
         s.hostGeneration = host.generation;
       } catch {
+        freshReason = "resume_failed";
         this.sessions.delete(key);
         host.close(s.sessionId);
         this.save();
@@ -830,7 +835,10 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       if (fresh || resume || s.model !== model || s.thoughtLevel !== effort) {
         await configure(host, s, model, effort);
       }
-      return { key, s, fresh, delta };
+      const observation = fresh
+        ? ({ adapter_start_form: "fresh", adapter_start_reason: freshReason } as const)
+        : ({ adapter_start_form: resume ? "resumed" : "continued" } as const);
+      return { key, s, fresh, delta, observation };
     } catch (error) {
       host.close(s.sessionId);
       if (this.sessions.delete(key)) this.save();
@@ -852,7 +860,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
     };
 
     let host: AcpHost;
-    let session: { key: string; s: Session; fresh: boolean; delta: HistoryEntry[] };
+    let session: Awaited<ReturnType<GeminiAcpAdapter["session"]>>;
     try {
       host = await this.ensureHost();
       if (run.stopped || this.closed) return failure(run, "cancelled");
@@ -995,6 +1003,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
           provider_session_id: sessionId,
           actual_model: s.model,
           usage: usage(result.usage),
+          ...session.observation,
         },
       };
     } catch (error) {

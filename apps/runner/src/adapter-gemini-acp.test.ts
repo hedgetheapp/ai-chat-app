@@ -41,7 +41,10 @@ const send = (msg) => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
 let count = 0, pending, sessionId;
 let model = "default", effort = "low";
 const finish = (stopReason = "end_turn") => send({ id: pending, result: {
-  stopReason, usage: { inputTokens: 11, outputTokens: 4, thoughtTokens: 0, totalTokens: 15 }
+  stopReason, usage: { inputTokens: 11, outputTokens: 4, thoughtTokens: 0, totalTokens: 15,
+    ...(scenario === "cache_hit" ? { cachedReadTokens: 7 } :
+      scenario === "cache_zero" ? { cachedReadTokens: 0 } : {})
+  }
 } });
 function chunk(text) {
   send({ method: "session/update", params: { sessionId, update: {
@@ -232,6 +235,63 @@ function sha256(text: string): string {
 }
 
 describe("GeminiAcpAdapter", () => {
+  it.each([
+    ["continue", "continued", null],
+    ["restart", "resumed", null],
+    ["rotate", "fresh", "not_reusable"],
+    ["different_history", "fresh", "history_mismatch"],
+    ["refuse_resume", "fresh", "resume_failed"],
+  ] as const)(
+    "observes actual start after %s without changing selection",
+    async (scenario, form, reason) => {
+      const a = adapter();
+      expect(await a.start(input()).completion).toMatchObject({
+        kind: "completed",
+        sessionOutcome: {
+          mode: "fresh_with_history",
+          adapter_start_form: "fresh",
+          adapter_start_reason: "no_record",
+        },
+      });
+      const next = input(true);
+      let worker = a;
+      if (scenario === "different_history") next.claim.confirmed_history[0] = entry("changed", 1);
+      if (scenario === "rotate") next.claim.job.effective_custom_prompt = null;
+      if (scenario === "restart" || scenario === "refuse_resume") {
+        await a.shutdown();
+        worker = adapter(scenario === "restart" ? "normal" : "no_resume");
+      }
+      const result = await worker.start(next).completion;
+      expect(result).toMatchObject({
+        kind: "completed",
+        sessionOutcome: {
+          mode: form === "fresh" ? "fresh_with_history" : "reuse_provider_session",
+          adapter_start_form: form,
+          ...(reason === null ? {} : { adapter_start_reason: reason }),
+        },
+      });
+      if (reason === null) expect(result).not.toHaveProperty("sessionOutcome.adapter_start_reason");
+      if (scenario === "restart") {
+        expect(calls("session/resume")).toHaveLength(1);
+        expect(calls("session/set_config_option")).toHaveLength(4);
+      }
+    },
+  );
+
+  it.each([
+    ["cache_hit", 7],
+    ["cache_zero", 0],
+    ["normal", null],
+  ] as const)("distinguishes cached reads from missing usage in %s", async (scenario, cached) => {
+    const outcome = await adapter(scenario).start(input()).completion;
+    expect(outcome).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { usage: { input_tokens: 11 } },
+    });
+    if (cached === null) expect(outcome).not.toHaveProperty("sessionOutcome.usage.cached_tokens");
+    else expect(outcome).toHaveProperty("sessionOutcome.usage.cached_tokens", cached);
+  });
+
   it("sends resources once and reuses only an exact confirmed continuation", async () => {
     const a = adapter("normal", { documents: [{ id: "doc", displayName: "d", contentMd: "ref" }] });
     const first = input();
@@ -1302,6 +1362,78 @@ it("never reports TERM/KILL as confirmation without observing exit", async () =>
   fakeChild.emit("exit");
   await expect(h.terminate(true)).resolves.toBeUndefined();
 });
+
+it("keeps ACP observation fields in the Executor complete payload and hash", async () => {
+  const a = adapter("cache_hit");
+  const current = input();
+  const config = loadConfig({
+    WORKER_URL: "https://worker.invalid",
+    RUNNER_AUTH_TOKEN: "test",
+    RUNNER_ID: "runner",
+    RUNTIME_ENV_ID: "env",
+    RUNNER_STATE_DIR: root,
+    RUNNER_TMP_DIR: root,
+  });
+  let claimed = false;
+  const commits: {
+    session_outcome: Record<string, unknown>;
+    payload: { content_md: string };
+    runtime_env_id: string | null;
+    payload_hash: string;
+  }[] = [];
+  const api = new WorkerApi({
+    baseUrl: config.workerUrl,
+    authToken: "test",
+    async fetchFn(url, init) {
+      const action = new URL(String(url)).pathname.split("/").at(-1);
+      if (action === "claim") {
+        if (claimed) return new Response(null, { status: 204 });
+        claimed = true;
+        return Response.json(current.claim);
+      }
+      if (action === "started") return Response.json({ started_at: new Date().toISOString() });
+      if (action === "heartbeat")
+        return Response.json({
+          cancel_requested: false,
+          lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        });
+      if (action !== "complete") throw new Error(`unexpected worker method: ${action}`);
+      commits.push(JSON.parse(String(init?.body)));
+      return Response.json({ server_seq: 3, committed: true, result_id: "j1:1" });
+    },
+  });
+  const executor = new JobExecutor({
+    config,
+    api,
+    adapters: new Map([[a.providerId, a]]),
+    children: await ChildrenRegistry.load(config),
+    slots: new SlotManager({ maxTotal: 1, maxPerProvider: 1 }),
+  });
+  try {
+    await executor.start();
+    executor.requestClaim();
+    await vi.waitFor(() => expect(commits).toHaveLength(1), { timeout: 8_000 });
+    const commit = commits[0];
+    if (!commit) throw new Error("no complete");
+    expect(commit.session_outcome).toMatchObject({
+      adapter_start_form: "fresh",
+      adapter_start_reason: "no_record",
+      usage: { cached_tokens: 7 },
+    });
+    const expected = createHash("sha256")
+      .update(
+        JSON.stringify({
+          content_md: commit.payload.content_md,
+          runtime_env_id: commit.runtime_env_id,
+          session_outcome: commit.session_outcome,
+        }),
+      )
+      .digest("hex");
+    expect(commit.payload_hash).toBe(expected);
+  } finally {
+    await executor.stopAll();
+  }
+}, 15_000);
 
 describe("accepted cancellation: ACP through Executor to Worker", () => {
   it.each([
