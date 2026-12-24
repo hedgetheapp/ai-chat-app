@@ -9,6 +9,8 @@ import {
   type Option,
   record,
   type Snapshot,
+  type Status,
+  statuses,
   type Task,
   task,
 } from "./types";
@@ -44,8 +46,10 @@ export async function saveExisting(
   day: Day,
   target: number | null,
   partial: (next: Basis) => void,
+  status: Status = base.row.status,
 ) {
   const changes = diff(base.row, fields);
+  if (status !== base.row.status) changes.status = status;
   let current = base;
   if (Object.keys(changes).length) {
     const r = await api.patch(base.row, changes);
@@ -66,11 +70,13 @@ export function TaskEditDialog({
   source,
   projects,
   busy,
+  manageNotes,
 }: {
   row: Task | null;
   source: Snapshot;
   projects: readonly Option[];
   busy: boolean;
+  manageNotes?: (() => void) | undefined;
 }) {
   const [base, setBase] = useState<Basis | null>(() =>
     row ? { row, version: source.version } : null,
@@ -80,6 +86,11 @@ export function TaskEditDialog({
     [project, setProject] = useState(row?.project_id ?? "");
   const initialMinutes = row?.estimated_sec == null ? "" : String(row.estimated_sec / 60);
   const [minutes, setMinutes] = useState(initialMinutes);
+  const [initialStatus] = useState<Status>(() => row?.status ?? "todo");
+  // null means the user has not edited status; a concrete value is an explicit
+  // choice even if it equals the original status after a partial save.
+  const [statusIntent, setStatusIntent] = useState<Status | null>(null);
+  const status = statusIntent ?? base?.row.status ?? initialStatus;
   const [day, choose] = useState<Day>(() => valueDay(source, row));
   const [target, setTarget] = useState<Target | null>(null);
   const [generation, reload] = useState(0);
@@ -157,8 +168,13 @@ export function TaskEditDialog({
     if (!finish) return;
     pending.current = true;
     setError("");
+    const desiredStatus = statusIntent ?? base?.row.status;
     let afterPatch = base,
-      step = base ? (Object.keys(diff(base.row, values)).length ? "edit" : "move") : "add";
+      step = base
+        ? Object.keys(diff(base.row, values)).length || desiredStatus !== base.row.status
+          ? "edit"
+          : "move"
+        : "add";
     const dest = destNeeded ? (target?.version ?? null) : null;
     try {
       if (!base) {
@@ -172,13 +188,20 @@ export function TaskEditDialog({
           destination: day === source.day ? undefined : { day },
         });
       } else {
-        const saved = await saveExisting(base, values, day, dest, (next) => {
-          setPartial(true);
-          afterPatch = next;
-          setBase(next);
-          tasks.floor(next.row.scheduled_date, next.version);
-          step = "move";
-        });
+        const saved = await saveExisting(
+          base,
+          values,
+          day,
+          dest,
+          (next) => {
+            setPartial(true);
+            afterPatch = next;
+            setBase(next);
+            tasks.floor(next.row.scheduled_date, next.version);
+            step = "move";
+          },
+          desiredStatus,
+        );
         tasks.floor(base.row.scheduled_date, saved.source);
         tasks.floor(saved.day, saved.destination);
         finish({
@@ -260,6 +283,45 @@ export function TaskEditDialog({
             aria-required
           />
         </label>
+        {base && (
+          <label>
+            ステータス
+            <select
+              className="t25-field"
+              value={status}
+              onChange={(e) => setStatusIntent(e.target.value as Status)}
+            >
+              {Object.entries(statuses).map(([key, name]) => (
+                <option key={key} value={key}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {row && manageNotes && (
+          <>
+            <button
+              type="button"
+              className="t25-control"
+              disabled={
+                review ||
+                partial ||
+                uncertain ||
+                title !== row.title ||
+                desc !== (row.description_md ?? "") ||
+                project !== (row.project_id ?? "") ||
+                day !== row.scheduled_date ||
+                minutes !== initialMinutes ||
+                status !== row.status
+              }
+              onClick={manageNotes}
+            >
+              関連ノートを編集
+            </button>
+            <small>変更を保存してからノートを付け替えられます。</small>
+          </>
+        )}
         <label>
           説明
           <textarea
@@ -338,7 +400,8 @@ export function TaskEditDialog({
                 {projects.find((p) => p.id === latest.row.project_id)?.name ??
                   latest.row.project_id ??
                   "未所属"}
-                ／{latest.row.estimated_sec ?? "未設定"}秒
+                ／{latest.row.estimated_sec ?? "未設定"}秒／ステータス：
+                {statuses[latest.row.status]}
               </p>
               <button
                 type="button"

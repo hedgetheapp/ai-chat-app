@@ -30,6 +30,7 @@ export type MemberRow = MemberDefaults & {
   name: string;
   role_title: string;
   icon_preset_id: string | null;
+  theme_color: string | null;
   provider_id: string;
   rpg_level: number;
   rpg_exp: number;
@@ -303,11 +304,32 @@ function droppedSettings(
     .map((field) => ({ field, reason: droppedReason(field, after, provider) }));
 }
 
+// 表示設定のみ。Web の memberThemePalette と同じ5キーに限定し、CSS値や
+// 大文字小文字の変換・trimによる入力の補正は行わない。
+// undefined = PATCH 欠落（保持）、null = 明示解除。
+function readThemeColor(input: Input): string | null | undefined {
+  const value = input.theme_color;
+  if (value === undefined || value === null) {
+    return value;
+  }
+  if (
+    value === "blue" ||
+    value === "green" ||
+    value === "purple" ||
+    value === "amber" ||
+    value === "rose"
+  ) {
+    return value;
+  }
+  return invalid("theme_color", "invalid_theme_color");
+}
+
 function readProfile(input: Input) {
   return {
     name: input.name === undefined ? undefined : requiredString(input, "name"),
     role_title: optionalString(input, "role_title")?.trim(),
     icon_preset_id: nullableIdentifier(input, "icon_preset_id"),
+    theme_color: readThemeColor(input),
   };
 }
 
@@ -324,6 +346,7 @@ export async function prepareMember(db: D1Database, input: Input, timestampMs: n
     name,
     role_title: profile.role_title ?? "",
     icon_preset_id: profile.icon_preset_id ?? null,
+    theme_color: profile.theme_color ?? null,
     provider_id: providerId,
     ...defaults,
   };
@@ -338,9 +361,9 @@ export function insertMember(
   return db
     .prepare(
       `INSERT INTO ai_members
-         (id, name, role_title, icon_preset_id, provider_id, default_model, default_effort,
+         (id, name, role_title, icon_preset_id, theme_color, provider_id, default_model, default_effort,
           default_custom_prompt, created_at, updated_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
        WHERE ? IS NULL OR EXISTS (SELECT 1 FROM projects WHERE id = ? AND status = 'active')
        RETURNING *`,
     )
@@ -349,6 +372,7 @@ export function insertMember(
       member.name,
       member.role_title,
       member.icon_preset_id,
+      member.theme_color,
       member.provider_id,
       member.default_model,
       member.default_effort,

@@ -467,7 +467,7 @@ type SummarySignal =
 function summaryLine(s: string) {
   return s
     .replace(/\*{2,3}|_{2,3}/gu, "")
-    .replace(/(^|[\s(\[「『])[*_](?=\S)/gu, "$1")
+    .replace(/(^|[\s([「『])[*_](?=\S)/gu, "$1")
     .replace(/(\S)[*_](?=$|[\s.,!?;:)\]。、」』！？])/gu, "$1")
     .replace(/\s+/gu, " ")
     .trim();

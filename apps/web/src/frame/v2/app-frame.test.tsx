@@ -2,7 +2,7 @@ import "fake-indexeddb/auto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   InMemoryBroadcastBus,
@@ -11,6 +11,9 @@ import {
   OutboxEngine,
 } from "../../lib/outbox";
 import { createAppRouter } from "../../router";
+import { getAuthPausedBannerMessage } from "../auth-paused-banner";
+import { shortLocalTime } from "./app-status";
+import { showBottomNav, topTabFor } from "./frame-screen";
 import { loadPanes, PANE_KEY } from "./panes";
 
 it("モバイルではキーボードに合わせて表示領域を縮め、会話入力中は下部ナビを隠す", () => {
@@ -32,6 +35,7 @@ describe("通常ルートのフレーム", () => {
   let engine: OutboxEngine;
   let age: number;
   let fail: boolean;
+  let runnerRequestCount: number;
 
   beforeEach(async () => {
     vi.stubEnv("VITE_APP_FRAME", undefined);
@@ -39,9 +43,11 @@ describe("通常ルートのフレーム", () => {
     localStorage.removeItem(PANE_KEY);
     age = 1;
     fail = false;
+    runnerRequestCount = 0;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/runner/status")) {
+        runnerRequestCount += 1;
         if (fail) return new Response(null, { status: 503 });
         return Response.json({
           judged_at: new Date().toISOString(),
@@ -96,14 +102,26 @@ describe("通常ルートのフレーム", () => {
     expect(within(frame).getByRole("main")).toContainElement(
       screen.getByTestId("screen-s8-main-conversation"),
     );
-    expect(within(frame).getByTestId("window-host")).toBeInTheDocument();
-    const right = within(frame).getByRole("complementary", { name: "稼働状態" });
-    expect(await within(right).findByText("オンライン")).toBeVisible();
-    expect(within(right).getByText("送信箱 未達 0件")).toBeVisible();
+    expect(within(frame).queryByTestId("window-host")).toBeNull();
+    const right = within(frame).getByRole("complementary", { name: "コンパニオン" });
+    const sidebar = screen.getByTestId("c1-sidebar");
+    // A-13: the operating-status exit is the left-nav fold, not the right pane.
+    expect(await within(sidebar).findByText("オンライン")).toBeVisible();
+    expect(within(sidebar).getByText("指揮官 Lv. 未取得")).toBeVisible();
+    expect(within(right).queryByText("オンライン")).toBeNull();
+    // G3 companion content occupies the companion slot on conversation routes.
+    expect(right.querySelector("[data-frame-companion-slot]")).toBeNull();
+    expect(within(right).getByLabelText("スレッドパネル")).toBeInTheDocument();
     expect(screen.queryByTestId("outbox-status-link")).toBeNull();
     expect(screen.queryByText("表示確認用の合成状態")).toBeNull();
     const nav = within(screen.getByTestId("c1-sidebar"));
-    expect(nav.getByRole("link", { name: "送信箱" })).toHaveAttribute("href", "/outbox");
+    expect(nav.queryByRole("link", { name: "送信箱" })).toBeNull();
+    expect(await nav.findByText("案件A")).toBeVisible();
+    expect(within(sidebar).getByText("AIチャット")).toBeVisible();
+    expect(nav.getByTestId("project-item-p1")).toHaveTextContent("要対応 未取得");
+    expect(nav.getByTestId("project-item-p1")).toHaveAccessibleName("案件A 要対応 未取得");
+    expect(nav.getByRole("link", { name: "今日のタスク" })).toBeVisible();
+    expect(nav.getByTestId("frame-s12-create")).toBeDisabled();
     const left = screen.getByRole("separator", { name: "左ペインの幅" });
     fireEvent.keyDown(left, { key: "ArrowRight" });
     expect(loadPanes().left.width).toBe(240);
@@ -120,6 +138,7 @@ describe("通常ルートのフレーム", () => {
     vi.stubEnv("VITE_APP_FRAME", "common");
     mount();
     expect(await screen.findByTestId("c1-common-frame")).toBeInTheDocument();
+    expect(within(screen.getByTestId("c1-sidebar")).getByText("AIチャット")).toBeVisible();
     expect(screen.queryByTestId("ui-v2-app-frame")).toBeNull();
   });
 
@@ -136,14 +155,27 @@ describe("通常ルートのフレーム", () => {
     expect(screen.queryByTestId("window-host")).toBeNull();
   });
 
-  it("959px ではシートから切り替え、960px では左ペインを復元する", async () => {
+  it("959px では専用ドロワーから切り替え、960px では左ペインを復元する", async () => {
     vi.stubGlobal("innerWidth", 959);
     mount();
     const bottom = await screen.findByTestId("c1-bottomnav");
     expect(screen.queryAllByRole("separator")).toHaveLength(0);
-    fireEvent.click(within(bottom).getByRole("button", { name: "プロジェクト" }));
-    const sheet = await screen.findByTestId("android-project-sheet");
-    fireEvent.click(await within(sheet).findByTestId("project-item-p1"));
+    expect(within(bottom).getByRole("button", { name: "チャット" })).toBeVisible();
+    expect(within(bottom).getByRole("link", { name: "タスク" })).toBeVisible();
+    expect(within(bottom).getByRole("button", { name: "ボード" })).toBeVisible();
+    expect(within(bottom).getByRole("button", { name: "ノート" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "メニューを開く" }));
+    const drawer = screen.getByRole("dialog", { name: "メニュー" });
+    expect(screen.queryByTestId("c1-bottomnav")).toBeNull();
+    expect(within(drawer).getByRole("link", { name: "送信箱" })).toBeVisible();
+    expect(within(drawer).getByText("AIチャット")).toBeVisible();
+    const mode = within(drawer).getByRole("button", { name: "会社" });
+    fireEvent.click(mode);
+    expect(mode).toHaveAttribute("aria-pressed", "true");
+    const project = await within(drawer).findByTestId("project-item-p1");
+    expect(project).toHaveTextContent("要対応 未取得");
+    expect(project).toHaveAccessibleName("案件A 要対応 未取得");
+    fireEvent.click(project);
     expect(await screen.findByTestId("android-project-title-button")).toHaveTextContent("案件A");
     vi.stubGlobal("innerWidth", 960);
     fireEvent(window, new Event("resize"));
@@ -186,5 +218,108 @@ describe("通常ルートのフレーム", () => {
     fireEvent(window, new Event("online"));
     expect(await screen.findByText(/最新状態の取得に失敗/)).toBeVisible();
     expect(screen.getByText("前回 オフライン")).toBeVisible();
+
+    const frame = screen.getByTestId("ui-v2-app-frame");
+    const banners = screen.getByTestId("c1-banners");
+    const sidebar = screen.getByTestId("c1-sidebar");
+    const details = within(sidebar).getByText("稼働情報の詳細").closest("details");
+    const outerDetails = details?.parentElement?.closest("details");
+    if (!details || !outerDetails) throw new Error("VM details are missing");
+    // Expand both existing details so the test cannot pass merely because the duplicate is hidden.
+    outerDetails.open = true;
+    details.open = true;
+
+    const retry = await screen.findByRole("button", { name: "再試行" });
+    expect(retry).toBeEnabled();
+    expect(banners).toContainElement(retry);
+    expect(frame.querySelectorAll("button.v2-status-retry")).toHaveLength(1);
+    expect(within(details).queryByRole("button", { name: "再試行" })).not.toBeInTheDocument();
+
+    const beforeRetry = runnerRequestCount;
+    fail = false;
+    age = 1;
+    fireEvent.click(retry);
+
+    await waitFor(() => {
+      expect(screen.queryByText(/最新状態の取得に失敗/)).not.toBeInTheDocument();
+      expect(within(sidebar).getByText("オンライン")).toBeVisible();
+      expect(within(details).getByRole("button", { name: "再試行" })).toBeEnabled();
+    });
+    expect(runnerRequestCount - beforeRetry).toBe(1);
+    expect(frame.querySelectorAll("button.v2-status-retry")).toHaveLength(1);
+    expect(within(banners).queryByRole("button", { name: "再試行" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "再試行" })).toBe(
+      within(details).getByRole("button", { name: "再試行" }),
+    );
   });
+});
+
+it.each([
+  ["/", undefined, "chat"],
+  ["/tasks", undefined, "tasks"],
+  ["/projects/a", "board", "board"],
+  ["/projects/a", "documents", "notes"],
+  ["/documents/unaffiliated", undefined, "notes"],
+  ["/documents/d", undefined, "notes"],
+  ["/documents/d/revision-review", undefined, null],
+  ["/projects/a/thread/b", undefined, null],
+  ["/threads", undefined, null],
+  ["/outbox", undefined, null],
+  ["/settings", undefined, null],
+  ["/settings/setup", undefined, null],
+  ["/settings/members", undefined, null],
+  ["/login", undefined, null],
+] as const)("A14/A15/C11/E23/E25: %s tab %s => %s", (path, search, expected) => {
+  const tab = topTabFor(path, search);
+  expect(tab).toBe(expected);
+  expect(showBottomNav(tab, true, false, false)).toBe(expected !== null);
+  expect(showBottomNav(tab, true, true, false)).toBe(false);
+  expect(showBottomNav(tab, true, false, true)).toBe(false);
+  expect(showBottomNav(tab, false, false, false)).toBe(false);
+});
+
+it("A19: zero, positive, unknown counts stay distinct", () => {
+  expect(
+    getAuthPausedBannerMessage({ status: "ready", state: { available: true, count: 0 } }).text,
+  ).toBe("認証が期限切れのため送信を停止しています（未達 0件）");
+  const pending = getAuthPausedBannerMessage({
+    status: "ready",
+    state: { available: true, count: 3 },
+  });
+  expect(pending.text).toContain("（未達 3件）");
+  expect(pending.showOutboxLink).toBe(true);
+  expect(getAuthPausedBannerMessage({ status: "loading" }).text).toContain("（未達 確認中）");
+});
+it("A17: both frames use the same display-only brand in the fallback", () => {
+  const frame = readFileSync(resolve(import.meta.dirname, "app-frame.tsx"), "utf-8");
+  const legacy = readFileSync(resolve(import.meta.dirname, "../common-frame.tsx"), "utf-8");
+  const displayName = readFileSync(resolve(import.meta.dirname, "../display-name.ts"), "utf-8");
+  expect(displayName).toContain('export const APP_DISPLAY_NAME = "AIチャット"');
+  expect(frame).toContain(": APP_DISPLAY_NAME;");
+  expect(legacy).toContain("const APP_DISPLAY_TITLE = APP_DISPLAY_NAME;");
+  expect(legacy).toContain("return { title: APP_DISPLAY_TITLE };");
+  expect(frame).not.toContain("APP_NAME");
+  expect(legacy).not.toContain("APP_NAME");
+});
+
+it("A20: short valid time or explicitly unknown", () => {
+  expect(shortLocalTime("not-a-date")).toBe("不明");
+  expect(shortLocalTime("2026-12-24T12:03:04")).toBe("12:03");
+});
+it("A07/08/A15/A22: canonical icon/row states, child marker and no permanent host", () => {
+  // 調整役の統合補正（2026-12-25）：候補の CSS/TSX は biome 整形後の形が正本であり、
+  // 空白を除去して比較することで整形差を吸収する（検証する内容自体は変えない）。
+  const strip = (s: string) => s.replace(/\s+/g, "");
+  const css = strip(readFileSync(resolve(import.meta.dirname, "app-frame.css"), "utf-8"));
+  const frame = strip(readFileSync(resolve(import.meta.dirname, "app-frame.tsx"), "utf-8"));
+  const host = strip(
+    readFileSync(resolve(import.meta.dirname, "../../windows/window-host.tsx"), "utf-8"),
+  );
+  expect(css).toContain(strip(".v2-icon:active { background:#d3e3fd; }"));
+  expect(css).toContain(strip(".v2-item:hover { background:#f6f8fc; }"));
+  expect(css).toContain(strip(".v2-item:active { background:#eef3fc; }"));
+  expect(css).toContain("[data-frame-child]");
+  expect(frame).toContain(strip("hasWindow && <WindowHost canonicalDrawer />"));
+  expect(host).toContain(strip('maxWidth:"var(--job-detail-width)"'));
+  expect(host).toContain(strip('win.key !== topDrawerKey ? "hidden"'));
 });

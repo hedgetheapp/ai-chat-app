@@ -82,7 +82,9 @@ export function buildProviderCapabilitySummary(provider: ProviderItem): Provider
 
   return {
     observedModelOnlyNote:
-      provider.observed_model_only === 1 ? "モデル・推論レベル・カスタムプロンプトは非対応" : null,
+      provider.observed_model_only === 1
+        ? "モデル・推論レベル・カスタムプロンプト：この接続は非対応"
+        : null,
     items: [
       { label: "モデル選択", supported: provider.supports_model_selection === 1 },
       { label: "推論レベル", supported: provider.supports_effort_selection === 1 },

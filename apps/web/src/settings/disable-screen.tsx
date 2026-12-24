@@ -182,7 +182,7 @@ function Confirmation({ id, kind, back }: { id: string; kind: Kind; back: string
     );
   };
   return (
-    <SettingsShell testId="screen-s4">
+    <SettingsShell testId="screen-s4" standalone>
       <section className="space-y-4 break-words text-sm text-foreground">
         <a
           className={action}
