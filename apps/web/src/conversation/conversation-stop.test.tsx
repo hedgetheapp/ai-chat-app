@@ -11,7 +11,7 @@ import {
   OutboxEngine,
 } from "../lib/outbox";
 import { WindowsProvider } from "../windows";
-import { cancelJobApi } from "./api";
+import { cancelJobApi, confirmHandoffJobApi } from "./api";
 import { ConversationStopBar } from "./conversation-stop";
 import { MessageRow } from "./message-row";
 import { useConversationSyncSession } from "./sync-session";
@@ -22,6 +22,7 @@ vi.mock("./api", async (importActual) => {
   return {
     ...actual,
     cancelJobApi: vi.fn(async () => ({ status: "running" as const, cancel_requested: true })),
+    confirmHandoffJobApi: vi.fn(() => new Promise<never>(() => {})),
   };
 });
 
@@ -139,6 +140,40 @@ function LiveStopBar() {
       hasSyncError={session.syncError !== null}
       onSyncNow={session.syncNow}
     />
+  );
+}
+
+const ORIGIN1 = makeMessage({ id: "msg-1" });
+const ORIGIN2 = makeMessage({
+  id: "msg-2",
+  server_seq: 2,
+  turn_seq: 2,
+  structured_actions_json: JSON.stringify({ recipients: [{ member_id: "mem-ai-2" }] }),
+});
+
+/** 実セッションの最新スナップショットを行と共通停止の両方へ渡すハーネス（実画面の配線と同じ）。 */
+function LiveRowsAndStopBar({ engine }: { engine: OutboxEngine }) {
+  const session = useConversationSyncSession("conv-main");
+  return (
+    <>
+      {renderRow(
+        engine,
+        confirmedRow(ORIGIN1),
+        session.jobSnapshots.filter((job) => job.message_id === "msg-1"),
+      )}
+      {renderRow(
+        engine,
+        confirmedRow(ORIGIN2),
+        session.jobSnapshots.filter((job) => job.message_id === "msg-2"),
+      )}
+      <ConversationStopBar
+        conversationId="conv-main"
+        jobs={session.jobSnapshots}
+        hasCaughtUpToBoundary={session.hasCaughtUpToBoundary}
+        hasSyncError={session.syncError !== null}
+        onSyncNow={session.syncNow}
+      />
+    </>
   );
 }
 
@@ -362,6 +397,70 @@ describe("ConversationStopBar", () => {
       await waitFor(() => expect(cancelJobApi).toHaveBeenCalledTimes(2), { timeout: 8000 });
       expect(vi.mocked(cancelJobApi).mock.calls.map((call) => call[0])).toEqual(["job-1", "job-2"]);
       await screen.findByText("停止を受け付けました");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  }, 30000);
+
+  it("a target occupied by confirm-handoff during the press is unsent, not accepted", async () => {
+    const engine = createTestEngine("occupied");
+    let releaseFirst: (() => void) | undefined;
+    vi.mocked(cancelJobApi).mockImplementation((jobId: string) => {
+      if (jobId === "job-1") {
+        return new Promise((resolve) => {
+          releaseFirst = () => resolve({ status: "running" as const, cancel_requested: true });
+        });
+      }
+      return Promise.resolve({ status: "running" as const, cancel_requested: true });
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const body = {
+        conversation_id: "conv-main",
+        boundary_seq: 0,
+        applied_last_seq: null,
+        has_more: false,
+        reset_required: false,
+        messages: [],
+        job_snapshot: [
+          makeJob({ job_id: "job-1", message_id: "msg-1" }),
+          makeJob({
+            job_id: "job-2",
+            message_id: "msg-2",
+            turn_seq: 2,
+            status: "handoff",
+            target_member_id: "mem-ai-2",
+          }),
+        ],
+        summary: { needs_attention: false, auto_progressing: true },
+        thread_reply_counts: [],
+      };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    try {
+      render(wrap(engine, <LiveRowsAndStopBar engine={engine} />));
+      const stop = await screen.findByRole(
+        "button",
+        { name: "停止（対象2件）" },
+        { timeout: 10000 },
+      );
+      const confirmButton = await screen.findByTestId("job-confirm-handoff-job-2");
+      fireEvent.click(stop);
+      // 1件目の取消が送信中（応答待ち）の間に、利用者が job-2 の連携確認を押して占有する。
+      await waitFor(() => expect(cancelJobApi).toHaveBeenCalledWith("job-1"));
+      fireEvent.click(confirmButton);
+      await waitFor(() => expect(confirmHandoffJobApi).toHaveBeenCalledWith("job-2"));
+      releaseFirst?.();
+      // job-2 は未送信なので、成功注記ではなく未送信の注記になる。job-2 へは送らない。
+      await screen.findByText(
+        "一部の実行には停止を送れませんでした。再同期して確認してください",
+        undefined,
+        { timeout: 10000 },
+      );
+      expect(screen.queryByText("停止を受け付けました")).toBeNull();
+      expect(vi.mocked(cancelJobApi).mock.calls.map((call) => call[0])).toEqual(["job-1"]);
     } finally {
       fetchSpy.mockRestore();
     }

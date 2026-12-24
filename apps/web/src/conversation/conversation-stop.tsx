@@ -111,11 +111,13 @@ export function ConversationStopBar({
     (job) => !pendingOperations.has(job.job_id) && !guarded(job),
   );
 
-  // 戻り値：accepted＝この押下で受理、settled＝既に終局・取消要求済み・占有中で
-  // 重ねなかった（未送信だが停止の意図は既に満たされている）、failed＝拒否・不明。
+  // 戻り値：accepted＝この押下で受理、settled＝最新行で終局または取消要求済みが
+  // 実際に確認できたため重ねなかった、unconfirmed＝未送信・未確認（最新行で
+  // 確認できない変化・保護・別操作の占有など。取消の受理を証明しないため、
+  // 受理にも意図達成にも数えない）、failed＝送信後の拒否・不明。
   const runCancel = async (
     pressJob: SyncJobSnapshot,
-  ): Promise<"accepted" | "settled" | "failed"> => {
+  ): Promise<"accepted" | "settled" | "unconfirmed" | "failed"> => {
     // 押下時に固定したのは実行キーの集合だけ。スナップショットのオブジェクトは
     // 同期のたびに置き換わるため、各対象の開始判定にはセッションの最新行を使う
     // （押下時の参照を掴んだままでは、1件目の停止後の同期で置換が起きた時点で
@@ -126,11 +128,17 @@ export function ConversationStopBar({
     const latest = state.hasLoadedOnce
       ? state.jobSnapshots.find((item) => item.job_id === pressJob.job_id)
       : pressJob;
-    if (!latest) return "settled";
-    if (state.hasLoadedOnce && !isCancellable(latest)) return "settled";
-    if (guarded(latest)) return "settled";
+    if (!latest) return "unconfirmed";
+    // 終局・取消要求済みが最新行で実際に確認できた場合だけ、重ねずに済んだとする。
+    // 一覧から見つからない・取消可能でない別状態への変化・保護・別操作の占有は、
+    // いずれも取消の受理を証明しないため未確認として分ける。
+    if (latest.cancel_requested || getJobStatusPresentation(latest.status).isTerminal) {
+      return "settled";
+    }
+    if (state.hasLoadedOnce && !isCancellable(latest)) return "unconfirmed";
+    if (guarded(latest)) return "unconfirmed";
     const operation = channel.beginOperation(latest, "cancel");
-    if (!operation) return "settled";
+    if (!operation) return "unconfirmed";
     beginCancel(latest.job_id, latest.status);
     let outcome: JobOperationOutcome;
     try {
@@ -163,13 +171,22 @@ export function ConversationStopBar({
     setStopBusy(true);
     setStopNote(null);
     let failed = 0;
+    let unconfirmed = 0;
     for (const job of targets) {
-      if ((await runCancel(job)) === "failed") failed++;
+      const result = await runCancel(job);
+      if (result === "failed") failed++;
+      else if (result === "unconfirmed") unconfirmed++;
     }
+    // 成功注記は、全対象が受理または確認済みの決着だった場合だけ出す。
+    // 未送信（unconfirmed）と送信後の拒否・不明（failed）は分けて伝える。
     setStopNote(
-      failed === 0
+      failed === 0 && unconfirmed === 0
         ? "停止を受け付けました"
-        : "一部の停止結果を確認できませんでした。再同期して確認してください",
+        : failed > 0 && unconfirmed > 0
+          ? "一部の停止結果を確認できず、一部の実行には停止を送れませんでした。再同期して確認してください"
+          : unconfirmed > 0
+            ? "一部の実行には停止を送れませんでした。再同期して確認してください"
+            : "一部の停止結果を確認できませんでした。再同期して確認してください",
     );
     setStopBusy(false);
   };
