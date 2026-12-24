@@ -1,9 +1,9 @@
-import { displayError, publicId, publicTime, safeArrival } from "../observability/diagnostics";
 import { type ContinuityState, getJobStatusMeta, type JobStatus } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { getJob, type JobRow } from "../jobs/shared";
 import { AUDIT_EVENT_TYPES } from "../observability/audit";
+import { displayError, publicId, publicTime, safeArrival } from "../observability/diagnostics";
 
 type JobDetailRouteOptions = {
   now?: () => number;
@@ -512,8 +512,12 @@ export function registerJobDetailRoutes(
             audit_id: approvalAuditRow.id,
             actor_id: publicId(approvalAuditRow.actor_id) ?? "redacted",
             trace_id: publicId(approvalAuditRow.trace_id),
-            approval_message_id: publicId(approvalAuditSummary?.approval_message_id) ?? publicId(approvalAuditRow.trace_id),
-            approved_at: publicTime(approvalAuditSummary?.approved_at) ?? publicTime(approvalAuditRow.created_at),
+            approval_message_id:
+              publicId(approvalAuditSummary?.approval_message_id) ??
+              publicId(approvalAuditRow.trace_id),
+            approved_at:
+              publicTime(approvalAuditSummary?.approved_at) ??
+              publicTime(approvalAuditRow.created_at),
             successor_job_id: publicId(approvalAuditSummary?.successor_job_id),
             created_at: approvalAuditRow.created_at,
           }

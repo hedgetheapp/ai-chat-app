@@ -1,8 +1,8 @@
-import { displayError } from "../observability/diagnostics";
 import { getJobStatusMeta, type JobStatus, type TaskStatus } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import type { JobRow } from "../jobs/shared";
+import { displayError } from "../observability/diagnostics";
 import { type AssignmentRow, invalid, type MemberRow } from "../settings/members";
 import { getProject } from "../settings/projects";
 import {

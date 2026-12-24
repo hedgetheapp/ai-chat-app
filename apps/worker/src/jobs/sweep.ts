@@ -1,6 +1,6 @@
-import { displayError, logFailure } from "../observability/diagnostics";
 import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
 import type { BudgetTracker } from "../observability/budget";
+import { displayError, logFailure } from "../observability/diagnostics";
 import { newId } from "../settings/members";
 import {
   actualSecExprSql,
@@ -41,7 +41,9 @@ function buildSweepBatch(
       : null;
 
   const previous = displayError(job.error_code, job.error_message);
-  const diagnostic = previous.code ? `[${JSON.stringify(previous.code)}] ${previous.message ?? ""}`.trimEnd() : previous.message;
+  const diagnostic = previous.code
+    ? `[${JSON.stringify(previous.code)}] ${previous.message ?? ""}`.trimEnd()
+    : previous.message;
 
   const guard: GenerationGuard = {
     sql: `EXISTS (

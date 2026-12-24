@@ -1,4 +1,3 @@
-import { explanation, knownCode, publicCode, safeBreakdown } from "../observability/diagnostics";
 import {
   calculateJobCompletedExp,
   computeHistoryCutoffServerSeq,
@@ -27,6 +26,7 @@ import {
   type ExpCredit,
 } from "../exp";
 import type { BudgetTracker } from "../observability/budget";
+import { explanation, knownCode, publicCode, safeBreakdown } from "../observability/diagnostics";
 import {
   asInput,
   invalid,
@@ -1154,7 +1154,9 @@ function extractLimitBreakdown(
   if (typeof message === "string" && message.startsWith("{")) {
     try {
       return safeBreakdown(JSON.parse(message)?.measurement?.breakdown);
-    } catch { /* A diagnostic is not required to be JSON. */ }
+    } catch {
+      /* A diagnostic is not required to be JSON. */
+    }
   }
   return undefined;
 }
@@ -1165,9 +1167,17 @@ function extractLimitBreakdown(
 async function retryTag(raw: string, lease: string): Promise<string> {
   if (knownCode(raw)) return raw;
   const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", enc.encode(lease), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(lease),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
   const sig = await crypto.subtle.sign("HMAC", key, enc.encode("runner-fail-code-v1:" + raw));
-  return "opaque:" + Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("");
+  return (
+    "opaque:" + Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("")
+  );
 }
 
 function failReplay(
@@ -1186,7 +1196,8 @@ function failReplay(
   if (job.status === "running") {
     const marker = failurePrefix(tag);
     if (!knownCode(code) && !oldCode && !job.error_message?.startsWith(marker + " ")) return null;
-    if (job.error_message?.startsWith('["opaque:') && !job.error_message.startsWith(marker + " ")) return null;
+    if (job.error_message?.startsWith('["opaque:') && !job.error_message.startsWith(marker + " "))
+      return null;
     return job.lease_token === null
       ? Response.json({ status: job.status, retry_pending: true })
       : null;
@@ -1540,7 +1551,8 @@ export function registerRunnerJobRoutes(
       const disposition = classifyFailure(job, code, outcomeUnknown);
       const retry = disposition.status === "running";
       const unresumable = disposition.status === "unresumable";
-      const prefix = !knownCode(code) || disposition.prefix !== null ? failurePrefix(tag) + " " : "";
+      const prefix =
+        !knownCode(code) || disposition.prefix !== null ? failurePrefix(tag) + " " : "";
       const diagnostic = prefix + explanation(code);
       const limitBreakdown = extractLimitBreakdown(input, message);
       const guard = generationGuardNoCancel(id, ownership.leaseToken, ownership.generation);
@@ -1604,7 +1616,8 @@ export function registerRunnerJobRoutes(
       job = await getJob(db, id);
     }
     return (
-      failReplay(job, ownership.generation, code, outcomeUnknown, tag) ?? reportConflict(job, ownership)
+      failReplay(job, ownership.generation, code, outcomeUnknown, tag) ??
+      reportConflict(job, ownership)
     );
   });
 

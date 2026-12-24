@@ -1,9 +1,9 @@
 import { isTerminalJobStatus } from "@ai-chat-app/shared";
-import { displayError, safeSystemMessage } from "../observability/diagnostics";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { parseStoredPublicSteps } from "../jobs/public-steps";
 import { nextUpdatedAtSql } from "../jobs/shared";
+import { displayError, safeSystemMessage } from "../observability/diagnostics";
 import { newId as generateId, invalid, readInput } from "../settings/members";
 import { readThreadIndex } from "./thread-index";
 import type {

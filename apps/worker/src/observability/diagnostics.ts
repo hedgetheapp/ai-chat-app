@@ -26,15 +26,21 @@ const explanations = {
 
 export type DiagnosticCode = keyof typeof explanations;
 export function knownCode(value: unknown): value is DiagnosticCode {
-  return typeof value === "string" && Object.prototype.hasOwnProperty.call(explanations, value);
+  return typeof value === "string" && Object.hasOwn(explanations, value);
 }
 
 // Last line of defence. Callers never pass unbounded prose through even if no rule matches.
 export function redactCredentials(text: string): string {
   return text
     .replace(/\b(?:bearer|basic)\s+[^\s,;]+/gi, "[redacted]")
-    .replace(/(?:["']?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|token|password|passwd|client[-_]?secret|authorization|cookie)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi, "[redacted]")
-    .replace(/\b(?:sk-[a-z\d_-]{6,}|gh[pousr]_[a-z\d_]{6,}|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/gi, "[redacted]");
+    .replace(
+      /(?:["']?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|token|password|passwd|client[-_]?secret|authorization|cookie)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+      "[redacted]",
+    )
+    .replace(
+      /\b(?:sk-[a-z\d_-]{6,}|gh[pousr]_[a-z\d_]{6,}|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/gi,
+      "[redacted]",
+    );
 }
 
 export function publicCode(v: unknown): DiagnosticCode | null {
@@ -56,12 +62,16 @@ export function publicId(v: unknown): string | null {
   // The 32-alphanumeric branch is independent of the business-token branch:
   // a legitimate Better Auth subject ID may start with a digit, while other
   // digit-leading tokens are not an ID shape any issuer generates.
-  return /^(?:[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[A-Za-z\d]{32}|[A-Za-z][A-Za-z\d_-]{0,63})$/i.test(v)
-    ? v : null;
+  return /^(?:[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[A-Za-z\d]{32}|[A-Za-z][A-Za-z\d_-]{0,63})$/i.test(
+    v,
+  )
+    ? v
+    : null;
 }
 
 export function publicTime(v: unknown): string | null {
-  if (typeof v !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(v)) return null;
+  if (typeof v !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(v))
+    return null;
   return Number.isFinite(Date.parse(v)) ? redactCredentials(v) : null;
 }
 
@@ -73,9 +83,12 @@ export function displayError(code: unknown, diagnostic: unknown) {
     return { code: c, message: redactCredentials(diagnostic) };
   }
   // Recover only an enumerated cause from the canonical / legacy fail prefix, never its tail.
-  const prefix = typeof diagnostic === "string" ? /^\["([A-Z_]{1,48})"\](?: |$)/.exec(diagnostic)?.[1] : null;
-  const message = knownCode(prefix) && prefix !== c
-    ? "[" + JSON.stringify(prefix) + "] " + explanation(prefix) : explanation(c);
+  const prefix =
+    typeof diagnostic === "string" ? /^\["([A-Z_]{1,48})"\](?: |$)/.exec(diagnostic)?.[1] : null;
+  const message =
+    knownCode(prefix) && prefix !== c
+      ? "[" + JSON.stringify(prefix) + "] " + explanation(prefix)
+      : explanation(c);
   return { code: c, message: redactCredentials(message) };
 }
 
@@ -102,8 +115,14 @@ export function safeBreakdown(value: unknown): Record<string, unknown> | undefin
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const v = value as Record<string, unknown>;
   const { history, auxiliary, limit, unit } = v;
-  if (![history, auxiliary, limit].every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0)
-    || typeof unit !== "string" || !(breakdownUnits as readonly string[]).includes(unit)) return undefined;
+  if (
+    ![history, auxiliary, limit].every(
+      (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0,
+    ) ||
+    typeof unit !== "string" ||
+    !(breakdownUnits as readonly string[]).includes(unit)
+  )
+    return undefined;
   return { history, auxiliary, limit, unit: redactCredentials(unit) };
 }
 
@@ -146,8 +165,14 @@ export function isAcceptanceDetail(text: unknown): text is string {
 // follows the arrival generation contract (type / job_id / status / target_member_id /
 // approval_payload / ...) and is preserved as generated; the diagnostic values are
 // replaced by their enumerated forms and never pass through as free text.
-export function safeArrival(actions: Record<string, unknown> | null): Record<string, unknown> | null {
-  if (!actions || !("error_code" in actions || "error_message" in actions || "limit_breakdown" in actions)) return actions;
+export function safeArrival(
+  actions: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (
+    !actions ||
+    !("error_code" in actions || "error_message" in actions || "limit_breakdown" in actions)
+  )
+    return actions;
   const copy: Record<string, unknown> = { ...actions };
   let changed = false;
   if ("error_code" in actions) {
@@ -156,9 +181,10 @@ export function safeArrival(actions: Record<string, unknown> | null): Record<str
     copy.error_code = code;
   }
   if ("error_message" in actions) {
-    const message = actions.error_message == null
-      ? null
-      : displayError(actions.error_code, actions.error_message).message;
+    const message =
+      actions.error_message == null
+        ? null
+        : displayError(actions.error_code, actions.error_message).message;
     if (message !== actions.error_message) changed = true;
     copy.error_message = message;
   }
@@ -175,7 +201,9 @@ export function safeArrival(actions: Record<string, unknown> | null): Record<str
   return changed ? copy : actions;
 }
 
-export function safeSystemMessage<T extends { sender_type: string; content_md: string; structured_actions_json: string | null }>(row: T): T {
+export function safeSystemMessage<
+  T extends { sender_type: string; content_md: string; structured_actions_json: string | null },
+>(row: T): T {
   if (row.sender_type !== "system" || row.structured_actions_json == null) return row;
   try {
     const parsed: unknown = JSON.parse(row.structured_actions_json);

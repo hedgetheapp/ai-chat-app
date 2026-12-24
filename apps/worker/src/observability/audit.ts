@@ -1,7 +1,13 @@
-import { auditActor, auditTarget, auditTargetId, projectSqlSummary, projectSummary } from "./audit-projection";
-import { publicId } from "./diagnostics";
 import { generateUuidV7 } from "@ai-chat-app/shared";
+import {
+  auditActor,
+  auditTarget,
+  auditTargetId,
+  projectSqlSummary,
+  projectSummary,
+} from "./audit-projection";
 import type { BudgetTracker } from "./budget";
+import { publicId } from "./diagnostics";
 
 export const AUDIT_EVENT_TYPES = {
   lessonApproved: "lesson.approved",

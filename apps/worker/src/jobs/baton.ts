@@ -1,4 +1,3 @@
-import { acceptanceDetail, explanation } from "../observability/diagnostics";
 import {
   calculateJobCompletedExp,
   defaultWebCryptoSha256Hex,
@@ -9,6 +8,7 @@ import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { buildExpCreditStatements } from "../exp";
 import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
+import { acceptanceDetail, explanation } from "../observability/diagnostics";
 import { notifyJobQueued } from "../runner-hub";
 import { newId as generateId, invalid, readInput, requiredString } from "../settings/members";
 import { acceptanceGuard, checkMemberAcceptance, type RouteOptions } from "./acceptance";
@@ -414,12 +414,7 @@ export async function processPendingHandoffs(
         }
         break;
       case "payload_missing":
-        await recordHandoffConfirmDeferred(
-          db,
-          job,
-          timestampMs,
-          "HANDOFF_PAYLOAD_MISSING",
-        );
+        await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_PAYLOAD_MISSING");
         break;
       case "acceptance_failed": {
         await recordHandoffConfirmDeferred(
@@ -432,12 +427,7 @@ export async function processPendingHandoffs(
         break;
       }
       case "acceptance_changed":
-        await recordHandoffConfirmDeferred(
-          db,
-          job,
-          timestampMs,
-          "HANDOFF_ACCEPTANCE_CHANGED",
-        );
+        await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_ACCEPTANCE_CHANGED");
         break;
       case "hop_limit_exceeded":
       case "invalid_state":
