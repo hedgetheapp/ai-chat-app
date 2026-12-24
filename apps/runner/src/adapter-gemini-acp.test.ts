@@ -1,4 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -224,6 +225,10 @@ function calls(method?: string): Call[] {
     .split("\n")
     .map((line): Call => JSON.parse(line))
     .filter((call) => !method || call.method === method);
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
 }
 
 describe("GeminiAcpAdapter", () => {
@@ -805,6 +810,233 @@ describe("GeminiAcpAdapter", () => {
     expect(historyText).toContain("y".repeat(600));
     const auxResource = prompt.find((item) => item.resource?.uri === "context://auxiliary.md");
     expect(utf8ByteLength(auxResource?.resource?.text ?? "")).toBe(auxBytes);
+  });
+
+  it("bundles the updated auxiliary context on a reuse turn and records its hash", async () => {
+    type Resource = { resource?: { uri?: string; text?: string } };
+    const a = adapter();
+    const first = input();
+    const firstAux = { root_message: entry("root", 0, "first version") };
+    first.claim.auxiliary_context = firstAux;
+    expect(await a.start(first).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "fresh_with_history" },
+    });
+    const firstPrompt = (calls("session/prompt")[0]?.params?.prompt ?? []) as Resource[];
+    const firstAuxResource = firstPrompt.find(
+      (item) => item.resource?.uri === "context://auxiliary.md",
+    );
+    expect(firstAuxResource?.resource?.text).toBe(serializeAuxiliaryContext(firstAux));
+
+    const second = input(true);
+    const secondAux = { root_message: entry("root", 0, "second version") };
+    second.claim.auxiliary_context = secondAux;
+    expect(await a.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/new")).toHaveLength(1);
+    const secondPrompt = (calls("session/prompt")[1]?.params?.prompt ?? []) as Resource[];
+    const secondAuxResource = secondPrompt.find(
+      (item) => item.resource?.uri === "context://auxiliary.md",
+    );
+    expect(secondAuxResource?.resource?.text).toBe(serializeAuxiliaryContext(secondAux));
+    const saved = JSON.parse(readFileSync(join(home, "acp-sessions.json"), "utf8"));
+    expect(saved.sessions["c\nmember"].auxiliaryHash).toBe(
+      sha256(serializeAuxiliaryContext(secondAux)),
+    );
+  });
+
+  it("sends no auxiliary resource on a reuse turn when it is unchanged", async () => {
+    const a = adapter();
+    const first = input();
+    first.claim.auxiliary_context = { root_message: entry("root", 0, "same version") };
+    expect(await a.start(first).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "fresh_with_history" },
+    });
+    const second = input(true);
+    second.claim.auxiliary_context = { root_message: entry("root", 0, "same version") };
+    expect(await a.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/prompt")[1]?.params?.prompt).toEqual([
+      { type: "text", text: serializeCurrentTurn(entry("m2", 4)) },
+    ]);
+  });
+
+  it("discards the session when the auxiliary context serializes to empty", async () => {
+    const a = adapter();
+    const first = input();
+    first.claim.auxiliary_context = { root_message: entry("root", 0, "first version") };
+    expect(await a.start(first).completion).toMatchObject({ kind: "completed" });
+    const second = input(true);
+    second.claim.auxiliary_context = {};
+    expect(await a.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "fresh_with_history" },
+    });
+    expect(calls("session/new")).toHaveLength(2);
+    expect(calls("session/close")).toHaveLength(1);
+  });
+
+  it("keeps the session and the recorded hash when the auxiliary field is absent", async () => {
+    const a = adapter();
+    const aux = { root_message: entry("root", 0, "first version") };
+    const first = input();
+    first.claim.auxiliary_context = aux;
+    expect(await a.start(first).completion).toMatchObject({ kind: "completed" });
+    expect(await a.start(input(true)).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/prompt")[1]?.params?.prompt).toEqual([
+      { type: "text", text: serializeCurrentTurn(entry("m2", 4)) },
+    ]);
+    const saved = JSON.parse(readFileSync(join(home, "acp-sessions.json"), "utf8"));
+    expect(saved.sessions["c\nmember"].auxiliaryHash).toBe(sha256(serializeAuxiliaryContext(aux)));
+  });
+
+  it("bundles the auxiliary context when the record has no recorded hash", async () => {
+    type Resource = { resource?: { uri?: string; text?: string } };
+    const aux = { root_message: entry("root", 0, "unchanged version") };
+    const a = adapter();
+    const first = input();
+    first.claim.auxiliary_context = aux;
+    expect(await a.start(first).completion).toMatchObject({ kind: "completed" });
+    await a.shutdown();
+    const tablePath = join(home, "acp-sessions.json");
+    const data = JSON.parse(readFileSync(tablePath, "utf8"));
+    delete data.sessions["c\nmember"].auxiliaryHash;
+    await writeFile(tablePath, JSON.stringify(data));
+    const b = adapter();
+    const second = input(true);
+    second.claim.auxiliary_context = aux;
+    expect(await b.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/resume")).toHaveLength(1);
+    const secondPrompt = (calls("session/prompt")[1]?.params?.prompt ?? []) as Resource[];
+    const bundled = secondPrompt.find((item) => item.resource?.uri === "context://auxiliary.md");
+    expect(bundled?.resource?.text).toBe(serializeAuxiliaryContext(aux));
+    const saved = JSON.parse(readFileSync(tablePath, "utf8"));
+    expect(saved.sessions["c\nmember"].auxiliaryHash).toBe(sha256(serializeAuxiliaryContext(aux)));
+  });
+
+  it("charges the bundled auxiliary context against the delta history cap", async () => {
+    type Resource = { resource?: { uri?: string; text?: string } };
+    const firstAux = { root_message: entry("root", 0, "a".repeat(200)) };
+    const secondAux = { root_message: entry("root", 0, "b".repeat(200)) };
+    const auxBytes = utf8ByteLength(serializeAuxiliaryContext(secondAux));
+    const deltaEntries = [entry("ext1", 5, "e".repeat(400)), entry("ext2", 6, "f".repeat(400))];
+    const fullDelta = serializeStructuredHistory(deltaEntries);
+    // 差分単体は上限に収まるが、補助コンテキストと合算すると上限を超える。
+    const limit = auxBytes + utf8ByteLength(fullDelta) - 1;
+    const a = adapter("normal", { limits: { historyBytes: limit } });
+    const first = input();
+    first.claim.auxiliary_context = firstAux;
+    expect(await a.start(first).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "fresh_with_history" },
+    });
+
+    const second = input(true);
+    second.claim.auxiliary_context = secondAux;
+    second.claim.confirmed_history.splice(3, 0, ...deltaEntries);
+    expect(await a.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    const prompt = (calls("session/prompt")[1]?.params?.prompt ?? []) as Resource[];
+    const deltaResource = prompt.find(
+      (item) => item.resource?.uri === "context://history-delta.md",
+    );
+    const deltaText = deltaResource?.resource?.text ?? "";
+    expect(utf8ByteLength(deltaText)).toBeLessThanOrEqual(limit - auxBytes);
+    expect(deltaText).toBe(serializeStructuredHistory(deltaEntries, limit - auxBytes));
+    expect(deltaText).toContain("[older history omitted: 1 entries]");
+    expect(deltaText).not.toContain("e".repeat(400));
+    expect(deltaText).toContain("f".repeat(400));
+    const bundled = prompt.find((item) => item.resource?.uri === "context://auxiliary.md");
+    expect(bundled?.resource?.text).toBe(serializeAuxiliaryContext(secondAux));
+  });
+
+  it("records the empty auxiliary hash when an old-format record meets an empty auxiliary", async () => {
+    const aux = { root_message: entry("root", 0, "first version") };
+    const a = adapter();
+    const first = input();
+    first.claim.auxiliary_context = aux;
+    expect(await a.start(first).completion).toMatchObject({ kind: "completed" });
+    await a.shutdown();
+    const tablePath = join(home, "acp-sessions.json");
+    const data = JSON.parse(readFileSync(tablePath, "utf8"));
+    delete data.sessions["c\nmember"].auxiliaryHash;
+    await writeFile(tablePath, JSON.stringify(data));
+    const b = adapter();
+    const second = input(true);
+    second.claim.auxiliary_context = {};
+    expect(await b.start(second).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("session/prompt")[1]?.params?.prompt).toEqual([
+      { type: "text", text: serializeCurrentTurn(entry("m2", 4)) },
+    ]);
+    const saved = JSON.parse(readFileSync(tablePath, "utf8"));
+    expect(saved.sessions["c\nmember"].auxiliaryHash).toBe(sha256(""));
+  });
+
+  it("re-sends the auxiliary update in full on the turn after a failed bundled turn", async () => {
+    type Resource = { resource?: { uri?: string; text?: string } };
+    const a = adapter();
+    const first = input();
+    first.claim.auxiliary_context = { root_message: entry("root", 0, "first version") };
+    expect(await a.start(first).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "fresh_with_history" },
+    });
+    // ホストを穏当に終了させ、セッションレコードを表に残す（後続アダプタが同じ
+    // プロバイダーセッションを再開できるようにする）。
+    await a.shutdown();
+
+    // 2 ターン目は再利用ターンとして、更新後の補助コンテキストを同梱して送信するが、
+    // 空応答で失敗する。失敗ターンは記録済みハッシュを更新せず、セッションレコードも
+    // 残さない（送信前に削除され、成功時のみ再登録される）。
+    const b = adapter("empty");
+    const second = input(true);
+    const secondAux = { root_message: entry("root", 0, "second version") };
+    second.claim.auxiliary_context = secondAux;
+    expect(await b.start(second).completion).toMatchObject({
+      kind: "failed",
+      errorCode: "CLI_RESPONSE_INVALID",
+    });
+    // 2 ターン目は既存のプロバイダーセッションを再開して再利用している。
+    expect(calls("session/new")).toHaveLength(1);
+    expect(calls("session/resume")).toHaveLength(1);
+    // 失敗ターンも送信自体は行われており、更新後の補助コンテキストを同梱していた。
+    const secondPrompt = (calls("session/prompt")[1]?.params?.prompt ?? []) as Resource[];
+    const failedBundle = secondPrompt.find(
+      (item) => item.resource?.uri === "context://auxiliary.md",
+    );
+    expect(failedBundle?.resource?.text).toBe(serializeAuxiliaryContext(secondAux));
+    const tableAfterFailure = JSON.parse(readFileSync(join(home, "acp-sessions.json"), "utf8"));
+    expect(tableAfterFailure.sessions["c\nmember"]).toBeUndefined();
+    await b.shutdown();
+
+    // 3 ターン目は再利用ではなく新規セッションになり、更新後の補助コンテキストを
+    // 全量で送り直す（更新が失われない）。
+    const c = adapter();
+    const third = input(true);
+    third.claim.auxiliary_context = secondAux;
+    expect(await c.start(third).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "fresh_with_history" },
+    });
+    const thirdPrompt = (calls("session/prompt")[2]?.params?.prompt ?? []) as Resource[];
+    const bundled = thirdPrompt.find((item) => item.resource?.uri === "context://auxiliary.md");
+    expect(bundled?.resource?.text).toBe(serializeAuxiliaryContext(secondAux));
   });
 
   it("fails a silent stream with stream_silence well before the overall timeout", async () => {
