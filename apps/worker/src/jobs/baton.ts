@@ -1,3 +1,4 @@
+import { explanation } from "../observability/diagnostics";
 import {
   calculateJobCompletedExp,
   defaultWebCryptoSha256Hex,
@@ -306,28 +307,13 @@ type HandoffDeferReasonCode =
   | "HANDOFF_ACCEPTANCE_CHANGED"
   | "HANDOFF_CONFIRM_ERROR";
 
-async function readAcceptanceFailureDetail(response: Response): Promise<string> {
-  try {
-    const body = (await response.json()) as Record<string, unknown>;
-    if (typeof body.error === "string" && body.error.length > 0) {
-      if (typeof body.reason === "string" && body.reason.length > 0) {
-        return `${body.error} (${body.reason})`;
-      }
-      return body.error;
-    }
-  } catch {
-    // ignore parse failure
-  }
-  return "acceptance_failed";
-}
-
 async function recordHandoffConfirmDeferred(
   db: D1Database,
   job: JobRow,
   timestampMs: number,
   reasonCode: HandoffDeferReasonCode,
-  reasonDetail: string,
 ): Promise<void> {
+  const reasonDetail = explanation(reasonCode);
   try {
     const nowIso = new Date(timestampMs).toISOString();
     const prevMs = Date.parse(job.updated_at);
@@ -399,10 +385,8 @@ export async function processPendingHandoffs(
     let outcome: ConfirmHandoffResult;
     try {
       outcome = await confirmHandoffJob(db, job, timestampMs, newId);
-    } catch (error) {
-      const raw = error instanceof Error ? error.message : String(error);
-      const detail = (raw.trim() || "handoff_confirm_error").slice(0, 200);
-      await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_CONFIRM_ERROR", detail);
+    } catch {
+      await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_CONFIRM_ERROR");
       continue;
     }
 
@@ -424,17 +408,14 @@ export async function processPendingHandoffs(
           job,
           timestampMs,
           "HANDOFF_PAYLOAD_MISSING",
-          "引き継ぎペイロードが結果メッセージにありません",
         );
         break;
       case "acceptance_failed": {
-        const detail = await readAcceptanceFailureDetail(outcome.response);
         await recordHandoffConfirmDeferred(
           db,
           job,
           timestampMs,
           "HANDOFF_ACCEPTANCE_FAILED",
-          detail,
         );
         break;
       }
@@ -444,7 +425,6 @@ export async function processPendingHandoffs(
           job,
           timestampMs,
           "HANDOFF_ACCEPTANCE_CHANGED",
-          "受付条件が確定処理中に変わりました",
         );
         break;
       case "hop_limit_exceeded":

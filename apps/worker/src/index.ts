@@ -1,6 +1,8 @@
 import { APP_NAME } from "@ai-chat-app/shared";
 import type { Handler } from "hono";
 import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { logFailure } from "./observability/diagnostics";
 import type { Auth } from "./auth";
 import { createAuth } from "./auth";
 import { registerJobDetailRoutes } from "./board/job-detail";
@@ -54,8 +56,8 @@ export function createScheduledHandler({
     budget.recordRequest("sweep");
     try {
       await runLeaseSweep(env.APP_DB, { budget });
-    } catch (error) {
-      console.error("Lease sweep failed", error);
+    } catch {
+      logFailure("sweep");
     }
 
     try {
@@ -83,11 +85,11 @@ export function createScheduledHandler({
         );
         if (!saved) {
           denials.restore([entry]);
-          console.error("Aggregated denial audit failed; entry restored", entry.operation);
+          logFailure("denialRestore");
         }
       }
-    } catch (error) {
-      console.error("Denial aggregation flush failed", error);
+    } catch {
+      logFailure("denialFlush");
     }
   };
 }
@@ -103,6 +105,13 @@ export function createApp({
 }: AppOptions = {}) {
   const worker = new Hono<AppEnv>({
     getPath: (request) => new URL(request.url).pathname,
+  });
+  worker.onError((error, c) => {
+    // Typed HTTP validation responses remain unchanged; do not hand unexpected exceptions to Hono’s console logger.
+    if (error instanceof HTTPException) return error.getResponse();
+    const id = crypto.randomUUID();
+    logFailure("request", id);
+    return c.json({ error: "internal_error", trace_id: id }, 500);
   });
   const verifyOrigin = requireOrigin(failures);
 

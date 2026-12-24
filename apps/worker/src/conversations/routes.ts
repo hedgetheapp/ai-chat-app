@@ -1,3 +1,4 @@
+import { displayError, safeSystemMessage } from "../observability/diagnostics";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { nextUpdatedAtSql } from "../jobs/shared";
@@ -238,6 +239,7 @@ function computeSyncSummary(jobs: readonly SyncJobSnapshotRow[]): {
 }
 
 function toJobSnapshot(row: SyncJobSnapshotRow): SyncJobSnapshot {
+  const error = displayError(row.error_code, row.error_message);
   return {
     job_id: row.id,
     message_id: row.message_id,
@@ -248,8 +250,8 @@ function toJobSnapshot(row: SyncJobSnapshotRow): SyncJobSnapshot {
     baton_source_member_id: row.baton_source_member_id,
     baton_source_job_id: row.baton_source_job_id,
     result_message_id: row.result_message_id,
-    error_code: row.error_code,
-    error_message: row.error_message,
+    error_code: error.code,
+    error_message: error.message,
     started_at: row.started_at,
     ended_at: row.ended_at,
     updated_at: row.updated_at,
@@ -648,7 +650,7 @@ export function registerConversationRoutes(
       applied_last_seq: appliedLastSeq,
       has_more: hasMore,
       reset_required: false,
-      messages: pageMessages,
+      messages: pageMessages.map(safeSystemMessage),
       job_snapshot: jobSnapshot,
       summary,
       thread_reply_counts: threadReplyCounts,
@@ -695,7 +697,7 @@ export function registerConversationRoutes(
 
     return c.json({
       conversation_id: id,
-      messages,
+      messages: messages.map(safeSystemMessage),
       has_more: hasMore,
     });
   });
@@ -763,7 +765,7 @@ export function registerConversationRoutes(
       conversation_id: id,
       anchor_message_id: anchor.id,
       anchor_seq: anchor.server_seq,
-      messages: [...beforeRows, anchor, ...afterRows],
+      messages: [...beforeRows, anchor, ...afterRows].map(safeSystemMessage),
     });
   });
 
@@ -781,7 +783,7 @@ export function registerConversationRoutes(
     if (!row) {
       return c.json({ error: "not_found" }, 404);
     }
-    return c.json(row);
+    return c.json(safeSystemMessage(row));
   });
 
   async function queryThreadRepliesSubsequentPage(
