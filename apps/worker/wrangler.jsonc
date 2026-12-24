@@ -81,7 +81,10 @@
       "preview_urls": false,
       "triggers": { "crons": ["* * * * *"] },
       "vars": {
-        "PUBLIC_ORIGIN": "https://ai-chat-app-worker-prod.taskfulness-sync.workers.dev"
+        "PUBLIC_ORIGIN": "https://ai-chat-app-worker-prod.taskfulness-sync.workers.dev",
+        // T-31 項目4(c)（2026-12-24 本人決定）：Runner WS の最大接続時間を1か月（30日）にする。
+        // 未設定時はコード既定の24時間（runner-hub.ts の DEFAULT_MAX_CONNECTION_MS）。
+        "RUNNER_WS_MAX_CONNECTION_MS": "2592000000"
       },
       // 10 回 / 60 秒は判断3 で確定（2026-12-19）。
       "ratelimits": [
