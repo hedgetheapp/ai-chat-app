@@ -336,6 +336,30 @@ describe("T-31: bound storage, captured logs and outgoing HTTP bodies; no live s
     }
   }, 60_000);
 
+  it("drops whole out-of-alphabet keys and preserves valid neighbors in order (JS and isolated D1)", async () => {
+    const { Miniflare } = await import("miniflare");
+    const mf = new Miniflare({
+      modules: true, script: "export default { fetch() { return new Response('ok') } }",
+      d1Databases: { DB: "item-key-whole-value" },
+    });
+    try {
+      const db = await mf.getD1Database("DB");
+      const query = db.prepare("SELECT " + projectSqlSummary("task.organization_applied", "?") + " AS summary");
+      const boundary = "a".repeat(64);
+      const controls = Array.from({ length: 32 }, (_, n) => String.fromCharCode(n));
+      for (const ch of [...controls, String.fromCharCode(127), "あ"]) {
+        const input = { applied_item_keys: ["add-2", ch + "x", "add-2", "x" + ch + "y", boundary,
+          "x" + ch, "a".repeat(65), "add-1"] };
+        const expected = { applied_item_keys: ["add-2", "add-2", boundary, "add-1"] };
+        expect(projectSummary("task.organization_applied", input)).toEqual(expected);
+        const row = await query.bind(JSON.stringify(input)).first<{ summary: string }>();
+        expect(JSON.parse(String(row?.summary))).toEqual(expected);
+      }
+    } finally {
+      await mf.dispose();
+    }
+  }, 60_000);
+
   it("opaque runner code is not persisted; replay distinguishes different unknown reports", async () => {
     let state: Record<string, unknown> = { ...base, status:"running", max_attempts:1 };
     const f = fake((sql) => /FROM ai_jobs/.test(sql) ? [state] : []);

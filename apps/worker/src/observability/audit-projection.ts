@@ -95,7 +95,15 @@ const segmentCredentialTest =
   "(length(seg) >= 10 AND lower(substr(seg, 1, 2)) = 'gh' AND instr('pousr', lower(substr(seg, 3, 1))) > 0 AND substr(seg, 4, 1) = '_')" +
   " OR (length(seg) = 20 AND lower(substr(seg, 1, 4)) = 'akia' AND substr(seg, 5, 16) NOT GLOB '*[^A-Za-z0-9]*')))";
 const itemKeySqlFilter =
-  "e.type='text' AND length(e.value) BETWEEN 1 AND 64 AND e.value NOT GLOB '*[^A-Za-z0-9_-]*'" +
+  // Bound the complete UTF-8 bytes; TEXT length and GLOB alone can stop at NUL.
+  "e.type='text' AND length(CAST(e.value AS BLOB)) BETWEEN 1 AND 64" +
+  " AND instr(CAST(e.value AS BLOB), X'00')=0" +
+  // If this SQLite build truncates decoded JSON text, inspect this element's
+  // JSON spelling instead of trusting its prefix. The probe is uncorrelated.
+  // A literal backslash is never legal in a key, so no valid key is lost.
+  " AND CASE WHEN (SELECT hex(p.value) FROM json_each('[\"a\\u0000b\"]') AS p)='610062'" +
+  " THEN 1 ELSE instr((j.value -> e.key), char(92) || 'u0000')=0 END" +
+  " AND e.value NOT GLOB '*[^A-Za-z0-9_-]*'" +
   " AND e.value NOT GLOB '[^A-Za-z0-9]*' AND NOT " + skCredentialTest + " AND " + segmentCredentialTest;
 
 export function projectSummary(event: AuditEventType, raw: Record<string, unknown>): Record<string, unknown> {
