@@ -22,6 +22,12 @@ import type { ConversationMember, SyncJobSnapshot } from "./types";
 
 export interface JobStatusBarProps {
   readonly stageOne?: boolean;
+  /**
+   * 会話全体の共通停止（ConversationStopBar）が停止操作を担う文脈では true。
+   * この欄の個別停止は出さない（停止操作は会話で1個に保つ）。
+   * 連携確認などの専用操作は sharedStop でも維持する。スレッド／ボード側は false。
+   */
+  readonly sharedStop?: boolean;
   readonly originMessage: ConfirmedMessage;
   readonly jobs: readonly SyncJobSnapshot[];
   readonly confirmedRows: readonly ConversationDisplayRow[];
@@ -74,6 +80,7 @@ export function originalRecipient(raw: string | null | undefined) {
 export function JobStatusBar({
   originMessage,
   stageOne = false,
+  sharedStop = false,
   jobs,
   confirmedRows,
   membersById,
@@ -487,7 +494,7 @@ export function JobStatusBar({
                       状態を再確認
                     </Button>
                   )}
-                  {canCancel ? (
+                  {canCancel && !sharedStop ? (
                     <Button
                       variant="outline"
                       size="sm"

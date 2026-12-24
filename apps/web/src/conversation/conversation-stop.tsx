@@ -111,13 +111,30 @@ export function ConversationStopBar({
     (job) => !pendingOperations.has(job.job_id) && !guarded(job),
   );
 
-  const runCancel = async (job: SyncJobSnapshot): Promise<boolean> => {
-    const operation = channel.beginOperation(job, "cancel");
-    if (!operation) return false;
-    beginCancel(job.job_id, job.status);
+  // 戻り値：accepted＝この押下で受理、settled＝既に終局・取消要求済み・占有中で
+  // 重ねなかった（未送信だが停止の意図は既に満たされている）、failed＝拒否・不明。
+  const runCancel = async (
+    pressJob: SyncJobSnapshot,
+  ): Promise<"accepted" | "settled" | "failed"> => {
+    // 押下時に固定したのは実行キーの集合だけ。スナップショットのオブジェクトは
+    // 同期のたびに置き換わるため、各対象の開始判定にはセッションの最新行を使う
+    // （押下時の参照を掴んだままでは、1件目の停止後の同期で置換が起きた時点で
+    // beginOperation の参照同一性の保護に弾かれ、2件目以降が未送信になる）。
+    // 読み込み済みでないセッションでは beginOperation の保護自体が働かないため、
+    // 押下時の行をそのまま使う。
+    const state = channel.snapshot();
+    const latest = state.hasLoadedOnce
+      ? state.jobSnapshots.find((item) => item.job_id === pressJob.job_id)
+      : pressJob;
+    if (!latest) return "settled";
+    if (state.hasLoadedOnce && !isCancellable(latest)) return "settled";
+    if (guarded(latest)) return "settled";
+    const operation = channel.beginOperation(latest, "cancel");
+    if (!operation) return "settled";
+    beginCancel(latest.job_id, latest.status);
     let outcome: JobOperationOutcome;
     try {
-      outcome = { kind: "accepted", cancellation: await cancelJobApi(job.job_id) };
+      outcome = { kind: "accepted", cancellation: await cancelJobApi(latest.job_id) };
     } catch (error) {
       outcome = isExplicitJobRefusal(error)
         ? { kind: "refused", reason: error.message }
@@ -126,31 +143,31 @@ export function ConversationStopBar({
     operation.finish(outcome);
     finishCancel(
       project,
-      job.job_id,
-      job.status,
+      latest.job_id,
+      latest.status,
       outcome.kind === "accepted" ? (outcome.cancellation ?? "unknown") : outcome.kind,
     );
     try {
-      if (!(await syncAction(job))) operation.syncFailed();
+      if (!(await syncAction(latest))) operation.syncFailed();
     } catch {
       operation.syncFailed();
     }
-    return outcome.kind === "accepted";
+    return outcome.kind === "accepted" ? "accepted" : "failed";
   };
 
   const handleSharedStop = async () => {
     if (stopBusy) return;
-    // 押下時点の対象集合を固定し、以後はその集合にだけ依頼する。
+    // 押下時点の対象集合（実行キー）を固定し、以後はその集合にだけ依頼する。
     const targets = pressTargets;
     if (targets.length === 0) return;
     setStopBusy(true);
     setStopNote(null);
-    let accepted = 0;
+    let failed = 0;
     for (const job of targets) {
-      if (await runCancel(job)) accepted++;
+      if ((await runCancel(job)) === "failed") failed++;
     }
     setStopNote(
-      accepted === targets.length
+      failed === 0
         ? "停止を受け付けました"
         : "一部の停止結果を確認できませんでした。再同期して確認してください",
     );

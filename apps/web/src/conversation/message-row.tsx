@@ -404,6 +404,7 @@ export function MessageRow({
       {legacyJobs.length > 0 ? (
         <JobStatusBar
           stageOne={stageOne && !isThread}
+          sharedStop={stageOne && !isThread}
           originMessage={row.message}
           jobs={legacyJobs}
           confirmedRows={allRows}

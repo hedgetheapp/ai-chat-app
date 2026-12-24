@@ -14,6 +14,7 @@ import { WindowsProvider } from "../windows";
 import { cancelJobApi } from "./api";
 import { ConversationStopBar } from "./conversation-stop";
 import { MessageRow } from "./message-row";
+import { useConversationSyncSession } from "./sync-session";
 import type { ConversationMember, SyncJobSnapshot } from "./types";
 
 vi.mock("./api", async (importActual) => {
@@ -127,6 +128,20 @@ function wrap(engine: OutboxEngine, node: React.ReactNode) {
   );
 }
 
+/** 実セッションの最新スナップショットをそのまま共通停止へ渡すハーネス（実画面の配線と同じ）。 */
+function LiveStopBar() {
+  const session = useConversationSyncSession("conv-main");
+  return (
+    <ConversationStopBar
+      conversationId="conv-main"
+      jobs={session.jobSnapshots}
+      hasCaughtUpToBoundary={session.hasCaughtUpToBoundary}
+      hasSyncError={session.syncError !== null}
+      onSyncNow={session.syncNow}
+    />
+  );
+}
+
 function stopBar(engine: OutboxEngine, jobs: readonly SyncJobSnapshot[]) {
   return (
     <ConversationStopBar
@@ -237,6 +252,48 @@ describe("ConversationStopBar", () => {
     expect(vi.mocked(cancelJobApi).mock.calls.map((call) => call[0])).toEqual(["job-1", "job-2"]);
   });
 
+  it("handoff in the legacy bar adds no second stop operation in the main conversation", () => {
+    const engine = createTestEngine("single-stop");
+    const origin1 = makeMessage({ id: "msg-1" });
+    const origin2 = makeMessage({
+      id: "msg-2",
+      server_seq: 2,
+      turn_seq: 2,
+      structured_actions_json: JSON.stringify({ recipients: [{ member_id: "mem-ai-2" }] }),
+    });
+    const job1 = makeJob({ job_id: "job-1", message_id: "msg-1", target_member_id: "mem-ai-1" });
+    const job2 = makeJob({
+      job_id: "job-2",
+      message_id: "msg-2",
+      turn_seq: 2,
+      status: "handoff",
+      target_member_id: "mem-ai-2",
+    });
+    render(
+      wrap(
+        engine,
+        <>
+          {renderRow(engine, confirmedRow(origin1), [job1])}
+          {renderRow(engine, confirmedRow(origin2), [job2])}
+          {stopBar(engine, [job1, job2])}
+        </>,
+      ),
+    );
+    // 停止操作は、アクセシブル名の違う個別停止も含めて会話全体で1個だけ。
+    const stopButtons = screen
+      .getAllByRole("button")
+      .filter(
+        (button) =>
+          (button.textContent ?? "").includes("停止") ||
+          (button.getAttribute("aria-label") ?? "").includes("停止"),
+      );
+    expect(stopButtons).toHaveLength(1);
+    expect(stopButtons[0]).toHaveAttribute("aria-label", "停止（対象2件）");
+    expect(screen.queryByTestId("job-cancel-job-2")).toBeNull();
+    // 連携確認は専用操作として従来欄に残る。
+    expect(screen.getByTestId("job-confirm-handoff-job-2")).toBeInTheDocument();
+  });
+
   it("no cancellable jobs: renders no button", () => {
     const engine = createTestEngine("none");
     render(
@@ -254,4 +311,59 @@ describe("ConversationStopBar", () => {
     );
     expect(screen.queryByRole("button", { name: /停止（対象/ })).toBeNull();
   });
+
+  it("after the first stop, a sync that replaces snapshots still lets the second target be requested", async () => {
+    const engine = createTestEngine("replace");
+    const cancelled = new Set<string>();
+    vi.mocked(cancelJobApi).mockImplementation(async (jobId: string) => {
+      cancelled.add(jobId);
+      return { status: "running" as const, cancel_requested: true };
+    });
+    // 実セッションを使う：同期のたびに job_snapshot は新しいオブジェクトで置き換わり、
+    // 読み込み済みセッションの参照同一性の保護が実際に効く条件で確かめる。
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const body = {
+        conversation_id: "conv-main",
+        boundary_seq: 0,
+        applied_last_seq: null,
+        has_more: false,
+        reset_required: false,
+        messages: [],
+        job_snapshot: [
+          makeJob({
+            job_id: "job-1",
+            message_id: "msg-1",
+            cancel_requested: cancelled.has("job-1"),
+          }),
+          makeJob({
+            job_id: "job-2",
+            message_id: "msg-2",
+            turn_seq: 2,
+            cancel_requested: cancelled.has("job-2"),
+          }),
+        ],
+        summary: { needs_attention: false, auto_progressing: true },
+        thread_reply_counts: [],
+      };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    try {
+      render(wrap(engine, <LiveStopBar />));
+      const button = await screen.findByRole(
+        "button",
+        { name: "停止（対象2件）" },
+        { timeout: 10000 },
+      );
+      fireEvent.click(button);
+      // 1件目の停止後の同期で一覧が置き換わっても、2件目も1回ずつ依頼される。
+      await waitFor(() => expect(cancelJobApi).toHaveBeenCalledTimes(2), { timeout: 8000 });
+      expect(vi.mocked(cancelJobApi).mock.calls.map((call) => call[0])).toEqual(["job-1", "job-2"]);
+      await screen.findByText("停止を受け付けました");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  }, 30000);
 });
