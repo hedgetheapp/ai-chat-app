@@ -5,6 +5,7 @@ import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
 import { WindowHost } from "../windows";
 import { AuthPausedBanner } from "./auth-paused-banner";
+import { APP_DISPLAY_NAME } from "./display-name";
 import {
   ChatBubbleIcon,
   ChecklistIcon,
@@ -21,7 +22,7 @@ import { useProvidersStatus } from "./providers-status";
 import { useRunnerStatus } from "./runner-status";
 import { RunnerStatusIndicator } from "./runner-status-indicator";
 
-const APP_DISPLAY_TITLE = "議場";
+const APP_DISPLAY_TITLE = APP_DISPLAY_NAME;
 
 function extractProjectIdFromPath(pathname: string): string | null {
   const match = /^\/projects\/([^/]+)/.exec(pathname);

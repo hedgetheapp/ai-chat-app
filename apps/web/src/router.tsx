@@ -68,6 +68,7 @@ function PreviewOrNormalRoot({ normal: Normal }: { normal: () => ReactNode }): R
 }
 
 function buildRouteTree(options?: AppRouterOptions) {
+  // CommonFrame is retained as legacy fallback; it is not the canonical DESIGN-v2 frame.
   const Frame = import.meta.env.VITE_APP_FRAME === "common" ? CommonFrame : AppFrame;
   const normalFrame = () => (
     <OutboxProvider engine={options?.outboxEngine}>

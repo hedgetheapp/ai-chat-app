@@ -62,7 +62,9 @@
   width: 28px;
   line-height: 28px;
   border-radius: 8px;
-  background: var(--color-surface-subtle);
+  background: #e8f0fe;
+  border: 1px solid #b6cef8;
+  color: #0b57d0;
 }
 .v2-badge {
   gap: 4px;
@@ -88,9 +90,24 @@
   font-size: var(--text-body);
 }
 .v2-icon:hover,
-.v2-item:hover,
 .v2-badge:hover {
   background: var(--color-surface-subtle);
+}
+.v2-icon:active {
+  background: #d3e3fd;
+}
+.v2-item:hover {
+  background: #f6f8fc;
+}
+.v2-item:active {
+  background: #eef3fc;
+}
+.v2-item:focus-visible {
+  outline-offset: -2px;
+}
+.v2-item:disabled {
+  cursor: default;
+  color: var(--color-subtle-foreground);
 }
 .v2-bottom {
   display: grid;
@@ -161,4 +178,50 @@
 }
 .v2-app .c1-splitter:is(:focus-visible, :hover, :active) span {
   background: var(--color-accent);
+}
+
+#c1-left {
+  display: flex;
+  flex-direction: column;
+}
+.v2-nav-status {
+  margin-top: auto;
+  padding: 8px 12px;
+}
+.v2-nav-status summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  cursor: pointer;
+}
+.v2-nav-status details > div {
+  margin: 0;
+}
+.v2-status-retry {
+  color: var(--color-accent);
+  text-decoration: underline;
+}
+.v2-status-retry:disabled {
+  color: var(--color-subtle-foreground);
+}
+.v2-mode {
+  display: flex;
+  gap: 4px;
+}
+.v2-mode legend {
+  font-size: var(--text-meta);
+}
+.v2-mode [aria-pressed="true"] {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-soft-fg);
+}
+.v2-app .v2-bottom [aria-current="page"] span {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-soft-fg);
+}
+/* Current modal/sheet boundaries and G3/G5 dedicated child-screen marker.
+   S18's normal document route has no child marker; it retains bottom navigation. */
+.v2-app:has([data-frame-child], [role="dialog"][aria-modal="true"]) .v2-bottom {
+  display: none;
 }

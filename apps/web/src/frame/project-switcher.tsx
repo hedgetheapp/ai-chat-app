@@ -7,12 +7,17 @@ import { cn } from "../lib/utils";
 import { ChevronDownIcon } from "./nav-icons";
 import { type ProjectSummary, useProjects } from "./projects-context";
 
-interface ProjectListContentProps {
+export interface ProjectListContentProps {
+  readonly showAttention?: boolean;
   readonly onSelectProject: (project: ProjectSummary) => void;
   readonly isProjectRouteActive: boolean;
 }
 
-function ProjectListContent({ onSelectProject, isProjectRouteActive }: ProjectListContentProps) {
+export function ProjectListContent({
+  onSelectProject,
+  isProjectRouteActive,
+  showAttention = false,
+}: ProjectListContentProps) {
   const {
     projects,
     activeProjects,
@@ -64,7 +69,8 @@ function ProjectListContent({ onSelectProject, isProjectRouteActive }: ProjectLi
                         : "border-transparent text-foreground hover:bg-background",
                     )}
                   >
-                    <span className="truncate">{project.name}</span>
+                    <span className="truncate">{project.name}</span>{" "}
+                    {showAttention && <small>要対応 未取得</small>}
                   </button>
                 </li>
               );
@@ -202,6 +208,7 @@ export function SidebarProjectSwitcher({
 
 export interface ProjectSwitcherSheetProps {
   readonly open: boolean;
+  readonly targetTab?: "board" | "documents";
   readonly onClose: () => void;
   readonly isProjectRouteActive: boolean;
 }
@@ -211,6 +218,7 @@ export interface ProjectSwitcherSheetProps {
  */
 export function ProjectSwitcherSheet({
   open,
+  targetTab,
   onClose,
   isProjectRouteActive,
 }: ProjectSwitcherSheetProps) {
@@ -251,6 +259,7 @@ export function ProjectSwitcherSheet({
     void navigate({
       to: "/projects/$projectId",
       params: { projectId: project.id },
+      search: targetTab ? { tab: targetTab } : {},
     });
   };
 

@@ -6,7 +6,7 @@ export type StatusBannerTitleTone = "default" | "failed" | "awaiting";
 const TITLE_TONE_CLASSES: Readonly<Record<StatusBannerTitleTone, string>> = {
   default: "text-foreground",
   failed: "text-state-failed-foreground",
-  awaiting: "text-state-awaiting-foreground",
+  awaiting: "text-state-awaiting-label",
 };
 
 export interface StatusBannerProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
