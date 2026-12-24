@@ -269,6 +269,14 @@
     color: var(--color-foreground);
   }
 
+  /* Root scroller: never chain a scroll gesture to the browser's overscroll
+     effect (whole-screen bounce / pull-to-refresh). Scrollable regions keep
+     their own overscroll behavior and stop chaining at their edges instead. */
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+
   :focus-visible {
     outline: var(--focus-ring-width) solid var(--color-ring);
     outline-offset: var(--focus-ring-offset);
