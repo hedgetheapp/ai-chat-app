@@ -1687,6 +1687,48 @@ test("schema: only pinned read shapes precede the first table scan", async (t) =
   }
 });
 
+// Same names as the v4 canon; 0008 was applied after 0014 in the observed DB.
+const reorderedHistory = [...MIGRATIONS.slice(0, 7), ...MIGRATIONS.slice(8), MIGRATIONS[7]];
+function setFixtureHistory(db, names) {
+  // Only the in-memory fixture ledger changes; keep its final application DDL intact.
+  db.exec("DELETE FROM d1_migrations");
+  const insert = db.prepare("INSERT INTO d1_migrations(name) VALUES (?)");
+  for (const name of names) insert.run(name);
+}
+
+test("schema: reordered v4 ledger extracts a canonical manifest and verifies", async (t) => {
+  const r = await rig(t, false);
+  setFixtureHistory(r.db, reorderedHistory);
+  assert.notDeepEqual(reorderedHistory, MIGRATIONS);
+  const x = await extract(r, "reordered");
+  assert.equal(x.storage_status, "保存完了");
+  const manifest = JSON.parse(await readFile(manifestPath(x.backup), "utf8"));
+  assert.deepEqual(manifest.schema_version, MIGRATIONS);
+  assert.equal((await r.cli(["verify", "--backup", x.backup])).ok, true);
+  assert.deepEqual(mutations(r), []);
+});
+
+for (const [label, names] of [
+  ["reordered-missing", reorderedHistory.slice(1)],
+  ["reordered-extra", [...reorderedHistory, "9999_fixture_unknown.sql"]],
+  ["reordered-duplicate", [reorderedHistory[1], ...reorderedHistory.slice(1)]],
+]) {
+  test("schema: reject invalid v4 ledger: " + label, async (t) => {
+    const r = await rig(t, false);
+    setFixtureHistory(r.db, names);
+    await r.cli(["extract", "--env", r.env, "--label", label], 1);
+    const gen = incompleteGen(r, label);
+    const prefix =
+      "extract schema 失敗・未完了／完了未確認（新規世代 " + path.basename(gen) + "）: ";
+    assert.deepEqual(r.err, [
+      prefix + "マイグレーションは固定 app 0001〜0008＋0011〜0014 と一致しません",
+    ]);
+    assert.deepEqual(await readdir(gen), [".incomplete"]);
+    assert.deepEqual(mutations(r), []);
+    assert.deepEqual(r.drive.log, []);
+  });
+}
+
 // Contract (ii) at queryReadBatch: issue the entire first group, but never
 // interpret a partial group or allow a subsequent command/publication.
 for (const [label, missingDdl, reason] of [
