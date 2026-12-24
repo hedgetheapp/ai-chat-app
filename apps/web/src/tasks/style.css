@@ -285,3 +285,11 @@
 .t25-row[data-line]::after {
   pointer-events: none;
 }
+
+/* S15: keep the undated selection visible and distinct from the Tokyo date. */
+.t25-datebar .t25-pill[aria-pressed="true"] {
+  border-color: var(--color-primary, #0b57d0);
+  background: var(--color-primary, #0b57d0);
+  color: var(--color-primary-foreground, #fff);
+  font-weight: 600;
+}

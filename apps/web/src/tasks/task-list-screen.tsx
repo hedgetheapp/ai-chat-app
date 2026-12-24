@@ -168,7 +168,7 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
           >
             ‹
           </button>
-          <DatePicker value={day ?? clock} change={select} disabled={saving} />
+          <DatePicker value={day} change={select} disabled={saving} />
           <button
             className="t25-control"
             type="button"

@@ -86,7 +86,11 @@ export function TaskEditDialog({
     [project, setProject] = useState(row?.project_id ?? "");
   const initialMinutes = row?.estimated_sec == null ? "" : String(row.estimated_sec / 60);
   const [minutes, setMinutes] = useState(initialMinutes);
-  const [status, setStatus] = useState<Status>(row?.status ?? "todo");
+  const [initialStatus] = useState<Status>(() => row?.status ?? "todo");
+  // null means the user has not edited status; a concrete value is an explicit
+  // choice even if it equals the original status after a partial save.
+  const [statusIntent, setStatusIntent] = useState<Status | null>(null);
+  const status = statusIntent ?? base?.row.status ?? initialStatus;
   const [day, choose] = useState<Day>(() => valueDay(source, row));
   const [target, setTarget] = useState<Target | null>(null);
   const [generation, reload] = useState(0);
@@ -164,7 +168,7 @@ export function TaskEditDialog({
     if (!finish) return;
     pending.current = true;
     setError("");
-    const desiredStatus = row && status !== row.status ? status : base?.row.status;
+    const desiredStatus = statusIntent ?? base?.row.status;
     let afterPatch = base,
       step = base
         ? Object.keys(diff(base.row, values)).length || desiredStatus !== base.row.status
@@ -285,7 +289,7 @@ export function TaskEditDialog({
             <select
               className="t25-field"
               value={status}
-              onChange={(e) => setStatus(e.target.value as Status)}
+              onChange={(e) => setStatusIntent(e.target.value as Status)}
             >
               {Object.entries(statuses).map(([key, name]) => (
                 <option key={key} value={key}>
@@ -396,7 +400,8 @@ export function TaskEditDialog({
                 {projects.find((p) => p.id === latest.row.project_id)?.name ??
                   latest.row.project_id ??
                   "未所属"}
-                ／{latest.row.estimated_sec ?? "未設定"}秒
+                ／{latest.row.estimated_sec ?? "未設定"}秒／ステータス：
+                {statuses[latest.row.status]}
               </p>
               <button
                 type="button"

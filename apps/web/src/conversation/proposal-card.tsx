@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { dated, documents, members, Refusal, undated } from "../tasks/api";
+import { useTokyo } from "../tasks/date-picker";
 import { invalidateLinkCount } from "../tasks/link-count";
 import { NoteChip } from "../tasks/note-chip";
 import { noteHref, projectName } from "../tasks/presentation";
@@ -82,6 +83,46 @@ function draftRequest(root: HTMLElement | null, conversation: string, text: stri
   editor.focus();
   return true;
 }
+// Render precisely the selected scope; the pending branch passes the frozen
+// operation's keys, never a newly derived replacement approval.
+function approvalCopy(p: Proposal, picks: ReadonlySet<string>, clock: string) {
+  const counts: Record<Item["kind"], number> = { add: 0, delegate: 0, order: 0, link: 0 };
+  for (const item of p.items) {
+    if (picks.has(item.item_key)) counts[item.kind]++;
+  }
+  const total = counts.add + counts.delegate + counts.order + counts.link;
+  const effects = [
+    counts.add ? `本人タスクを追加 ${counts.add}件` : "",
+    counts.delegate ? `実行依頼を作成 ${counts.delegate}件` : "",
+    counts.order ? `並び替え ${counts.order}件` : "",
+    counts.link ? `ノートを紐づけ ${counts.link}件` : "",
+  ]
+    .filter(Boolean)
+    .join("・");
+  const todayAdd = total > 0 && p.target_date === clock && counts.add === total;
+  const date = label(p.target_date);
+  if (todayAdd) {
+    return {
+      heading: `今日のタスク追加案（${total}件）`,
+      action: "今日のタスクへ追加",
+      hint: `追加する項目を選び、最後に「今日のタスクへ追加」を押してください（選択${total}件）。`,
+      date,
+      effects,
+      total,
+    };
+  }
+  const action = total ? `${date}の選択${total}件を反映（${effects}）` : "反映する項目を選択";
+  return {
+    heading: `${date}の整理案（選択${total}件${effects ? "：" + effects : ""}）`,
+    action,
+    hint: total
+      ? `反映する項目を選び、対象日と効果を確認して「${action}」を押してください。`
+      : "反映する項目を選択してください。選択0件のままでは反映できません。",
+    date,
+    effects,
+    total,
+  };
+}
 export function ProposalCard(props: Props) {
   return (
     <ProposalBody key={JSON.stringify([props.id, props.conversation, props.proposal])} {...props} />
@@ -106,6 +147,8 @@ function ProposalBody({
     journal.snapshot,
   );
   const [selected, setSelection] = useState<Set<string> | null>(null);
+  const clock = useTokyo();
+  const [adjusting, setAdjusting] = useState(false);
   const [hint, setHint] = useState(""),
     [draft, setDraft] = useState("");
   const [generation, setGeneration] = useState(0);
@@ -129,6 +172,8 @@ function ProposalBody({
       : new Set(pending.selection.item_keys)
     : selected;
   const { states, current, card: state, selected: picks } = derive(p, history, active);
+  const scope = pending ? new Set(itemKeys(pending, p)) : picks;
+  const copy = approvalCopy(p, scope, clock);
   const attempted = attempt ? new Set(itemKeys(attempt.operation, p)) : null;
   const attemptLabel =
     attempt?.phase === "sending"
@@ -145,6 +190,7 @@ function ProposalBody({
     if (busy || blocked || (!pending && !picks.size)) return;
     const op = pending ?? operation(id, p, history, picks);
     if (!journal.start(history, op)) return;
+    setAdjusting(false);
     setHint("");
     try {
       const reply = await apply(p, op);
@@ -198,6 +244,7 @@ function ProposalBody({
       "、項目 " +
       item.item_key +
       "）";
+    setAdjusting(false);
     setDraft(draftRequest(card.current, conversation, text) ? "" : text);
     setHint("まだ送信していません。会話で内容を確認してから送信してください");
   }
@@ -257,7 +304,7 @@ function ProposalBody({
     >
       <header className="t25-proposal-head">
         <h3 className="font-semibold" data-proposal-heading={id} tabIndex={-1}>
-          今日のタスク追加案（{p.items.length}件）
+          {copy.heading}
         </h3>
         <span className="t25-status-pill" data-wait={state === "承認待ち"}>
           {busy ? "反映中" : pending ? "結果未確認" : state}
@@ -498,6 +545,7 @@ function ProposalBody({
         </label>
       )}
       <div aria-live="polite">
+        {adjusting && !pending && <p>{copy.hint}</p>}
         {hint && <p>{hint}</p>}
         {volatile && <p>操作履歴を端末に保存できません。この画面を閉じないでください</p>}
         {blocked && <p>会話を同期でき、編集可能なときだけ反映できます</p>}
@@ -507,6 +555,9 @@ function ProposalBody({
       {pending ? (
         <>
           <p>同じ操作を同じ内容で再送します。未処理の場合は反映されます。</p>
+          <p>
+            前回の操作：{copy.date}／{copy.total}件（{copy.effects}）
+          </p>
           <button
             type="button"
             className="t25-control"
@@ -525,7 +576,7 @@ function ProposalBody({
             disabled={lock || !picks.size}
             onClick={() => void approve()}
           >
-            今日のタスクへ追加
+            {copy.action}
           </button>
           <button
             type="button"
@@ -535,7 +586,8 @@ function ProposalBody({
               card.current
                 ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
                 ?.focus();
-              setHint("追加する項目を選び、最後に「今日のタスクへ追加」を押してください。");
+              setAdjusting(true);
+              setHint("");
             }}
           >
             調整
