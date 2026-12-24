@@ -5,20 +5,10 @@ import { fetchConversationDetail, fetchMembers } from "../conversation/api";
 import { getJobStatusPresentation } from "../conversation/labels";
 import { useOutboxEngine } from "../frame";
 import { useWindows } from "../windows";
-import type { WindowContentProps, WindowInstance, WindowKey } from "../windows/types";
+import type { WindowContentProps } from "../windows/types";
 import { fetchJobDetail } from "./api";
 import { useGoToConversation } from "./landing";
-import {
-  actionLabel,
-  BatonView,
-  CancelControl,
-  FetchFailure,
-  Records,
-  Section,
-  Settings,
-  Status,
-  Times,
-} from "./parts";
+import { BatonView, CancelControl, FetchFailure, Records, Section, Status, Times } from "./parts";
 import {
   beginRead,
   findTitle,
@@ -31,86 +21,20 @@ import {
 } from "./store";
 import type { Detail, Job } from "./types";
 
-type Route = { id: string; title: string; top: number };
-type Screen = { id: string; routeIds: string[]; backTo: (id: string) => void };
-const screens = new Map<WindowKey, Screen>();
-
-// 基盤の target は開いたときの ID のまま。辿った先の表示中 ID も検索対象にする。
-export function frontJob(manager: ReturnType<typeof useWindows>, id: string, except?: WindowKey) {
-  const canUse = (win: WindowInstance) => win.target.kind === "job" && win.key !== except;
-  const existing =
-    manager.windows.find((win) => canUse(win) && screens.get(win.key)?.id === id) ??
-    manager.windows.find((win) => canUse(win) && win.target.id === id) ??
-    manager.windows.find((win) => canUse(win) && screens.get(win.key)?.routeIds.includes(id));
-  if (!existing) return false;
-  const screen = screens.get(existing.key);
-  if (screen && screen.id !== id) screen.backTo(id);
-  if (existing.displayState === "minimized") manager.restore(existing.key);
-  manager.bringToFront(existing.key);
-  return true;
-}
-
+type Route = { id: string; title: string };
 export function JobDetail({ content, title }: { content: WindowContentProps; title: string }) {
   const manager = useWindows();
   const go = useGoToConversation();
-  const scroller = useRef<HTMLDivElement | null>(null);
-  const [stack, setStack] = useState<Route[]>(() => [{ id: content.target.id, title, top: 0 }]);
-  const route = stack[stack.length - 1];
-  const current = route?.id ?? content.target.id;
-  const key = content.windowKey;
-  useLayoutEffect(() => {
-    screens.set(key, {
-      id: current,
-      routeIds: stack.map((row) => row.id),
-      backTo: (id) =>
-        setStack((prev) => {
-          const index = prev.findIndex((row) => row.id === id);
-          return index < 0 ? prev : prev.slice(0, index + 1);
-        }),
-    });
-    return () => {
-      screens.delete(key);
-    };
-  }, [key, current, stack]);
-  if (!route) return null;
-
-  const follow = (id: string) => {
-    if (id === current || frontJob(manager, id, key)) return;
-    if (stack.some((row) => row.id === id)) {
-      screens.get(key)?.backTo(id);
-      return;
-    }
-    const top = scroller.current?.scrollTop ?? 0;
-    setStack((prev) => [...prev.slice(0, -1), { ...route, top }, { id, title: "", top: 0 }]);
-  };
   return (
     <section
-      ref={scroller}
-      data-testid={`s13-job-${current}`}
-      aria-label={`ジョブ詳細（${current}）`}
-      className="h-full min-h-0 space-y-3 overflow-y-auto overscroll-contain p-[var(--job-detail-padding)] text-sm [overflow-wrap:anywhere]"
+      data-testid={`s13-job-${content.target.id}`}
+      aria-label={`ジョブ詳細（${content.target.id}）`}
+      className="h-full min-h-0 text-sm [overflow-wrap:anywhere]"
     >
-      <Button
-        size="sm"
-        variant="ghost"
-        onClick={() => {
-          const previous = stack[stack.length - 2];
-          if (!previous) content.requestClose();
-          else if (!frontJob(manager, previous.id, key)) setStack((prev) => prev.slice(0, -1));
-        }}
-      >
-        {stack.length === 1 ? "遷移元へ戻る" : "前のジョブに戻る"}
-      </Button>
       <JobBody
-        key={current}
-        route={route}
-        follow={follow}
-        restore={() => {
-          if (scroller.current) scroller.current.scrollTop = route.top;
-        }}
-        visit={(target) => {
-          manager.requestClose(key, () => go(target));
-        }}
+        key={content.target.id}
+        route={{ id: content.target.id, title }}
+        visit={(target) => manager.requestClose(content.windowKey, () => go(target))}
       />
     </section>
   );
@@ -141,6 +65,7 @@ function useDetail(id: string, operations: Operations) {
       try {
         const detail = await fetchJobDetail(id, signal);
         if (signal.aborted) return;
+        if (detail.job.id !== id) throw new Error("different job");
         const { status } = detail.job;
         recordRead(detail.job, version, Date.now());
         void findTitle(detail.job, signal).catch(() => undefined);
@@ -192,14 +117,10 @@ export function representative(detail: Detail, title: string) {
 
 function JobBody({
   route,
-  follow,
   visit,
-  restore,
 }: {
   route: Route;
-  follow: (id: string) => void;
   visit: ReturnType<typeof useGoToConversation>;
-  restore: () => void;
 }) {
   const operations = operationsFor(useOutboxEngine());
   const { subscribeOperation, operationFor } = operations;
@@ -223,7 +144,6 @@ function JobBody({
     document.addEventListener("focusin", clear);
     return () => document.removeEventListener("focusin", clear);
   }, []);
-  const restored = useRef(false);
   const [sourceName, setSourceName] = useState<string>();
   const [parentName, setParentName] = useState("");
   const parentId = detail?.conversation?.parent_conversation_id;
@@ -254,10 +174,6 @@ function JobBody({
     return () => owner.abort();
   }, [source]);
   useLayoutEffect(() => {
-    if (detail && !restored.current) {
-      restored.current = true;
-      restore();
-    }
     const last = focusedAction.current;
     if (
       last !== null &&
@@ -268,7 +184,7 @@ function JobBody({
       focus.current?.focus({ preventScroll: true });
       focusedAction.current = null;
     }
-  }, [detail, restore, operation]);
+  }, [detail, operation]);
 
   if (!detail) {
     return error ? (
@@ -282,7 +198,7 @@ function JobBody({
       <p role="status">ジョブ詳細を取得中</p>
     );
   }
-  const { job, conversation, execution_session: session, predecessor_job: prior } = detail;
+  const { job, conversation, execution_session: session } = detail;
   const conv = job.conversation_id;
   const open = (messageId: string | null, origin = false, serverSeq?: number) => {
     if (conv)
@@ -298,157 +214,129 @@ function JobBody({
             : { row: "notice" as const, serverSeq }),
       });
   };
-  const label = actionLabel(job.status, job.message_id);
-  const hasSession =
-    session?.provider_session_id ||
-    session?.session_state_label ||
-    session?.session_state_reason ||
-    session?.actual_model ||
-    session?.actual_effort ||
-    session?.observed_model ||
-    job.accepted_settings?.effective_model ||
-    job.accepted_settings?.effective_effort;
   return (
     <div
-      className="space-y-4"
+      className="flex h-full min-h-0 flex-col"
       onFocusCapture={(event) => {
         focusedAction.current = event.target.closest<HTMLElement>("button,a");
       }}
     >
-      {error && <FetchFailure received={received} retry={retry} />}
-      <div className="space-y-2">
-        <h3 className="text-base font-semibold">{title}</h3>
-        <p className="text-xs text-muted-foreground">ジョブ ID：{job.id}</p>
-        <div ref={focus} tabIndex={-1} className="space-y-2">
-          <Status item={job} operations={operations} />
-          {changed && <p role="status">状態が更新されました</p>}
+      <div
+        data-testid="s13-scroll"
+        className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-[var(--job-detail-padding)]"
+      >
+        {error && <FetchFailure received={received} retry={retry} />}
+        <div className="space-y-2">
+          <h3 className="text-base font-semibold">{title}</h3>
+          <p className="text-xs text-muted-foreground">ジョブ ID：{job.id}</p>
+          <div ref={focus} tabIndex={-1} className="space-y-2">
+            <Status item={job} operations={operations} />
+            {changed && <p role="status">状態が更新されました</p>}
+          </div>
+          {job.target_member_name && <p>担当：{job.target_member_name}</p>}
+          <BatonView baton={job.baton} name={sourceName} />
         </div>
-        {job.target_member_name && <p>担当：{job.target_member_name}</p>}
-        <BatonView baton={job.baton} name={sourceName} onOpen={follow} />
-        <div className="flex flex-wrap items-center gap-2">
-          <CancelControl
-            operations={operations}
-            key={job.status}
-            project={job.project_id}
-            item={job}
-          />
-          {conv && job.message_id && (
-            <Button size="sm" onClick={() => open(job.message_id, true)}>
-              {label}
-            </Button>
-          )}
-          {prior && job.baton?.source_job_id !== prior.id && (
-            <Button variant="outline" size="sm" onClick={() => follow(prior.id)}>
-              前任ジョブを開く
-            </Button>
-          )}
-          {detail.successor_jobs.map((next) => (
-            <Button key={next.id} variant="outline" size="sm" onClick={() => follow(next.id)}>
-              後継ジョブを開く（{next.id}）
-            </Button>
-          ))}
-        </div>
-      </div>
-      {conv && (
-        <Section title="会話セッション">
-          {parentName && <p>会話名：{parentName}</p>}
-          {conversation?.title && (
+        <Section title="両セッション情報">
+          {parentName && <p>親会話：{parentName}</p>}
+          {conversation?.id === conv && conversation?.title && <p>会話名：{conversation.title}</p>}
+          <p>
+            会話セッションID：
+            {conv && conversation?.id === conv && conversation.project_id === projectId ? (
+              <button
+                type="button"
+                className="underline"
+                onClick={() => open(job.message_id, true)}
+              >
+                {conv} ›
+              </button>
+            ) : (
+              "未確認"
+            )}
+          </p>
+          <p>AI実行セッションID：未確認（公開用IDなし）</p>
+          <p>実使用モデル：{session?.actual_model || "未確認"}</p>
+          <p>推論レベル：{session?.actual_effort || "未確認"}</p>
+          {session?.session_state_label && <p>セッション状態：{session.session_state_label}</p>}
+          {(job.accepted_settings?.effective_model || job.accepted_settings?.effective_effort) && (
             <p>
-              {conversation.scope_type === "thread" ? "スレッド名" : "会話名"}：{conversation.title}
+              受付時設定：
+              {[job.accepted_settings.effective_model, job.accepted_settings.effective_effort]
+                .filter(Boolean)
+                .join(" / ")}
             </p>
           )}
-          {!job.message_id && (
-            <Button size="sm" variant="outline" onClick={() => open(null, true)}>
-              会話を開く
-            </Button>
-          )}
-          {job.message_id && (
-            <Button size="sm" variant="outline" onClick={() => open(job.message_id, true)}>
-              起点メッセージを開く
-            </Button>
-          )}
-          {job.result_message_id && (
+          {session?.observed_model && <p>観測モデル：{session.observed_model}</p>}
+          <Consumption detail={detail} />
+          {conv && job.result_message_id && (
             <Button size="sm" variant="outline" onClick={() => open(job.result_message_id)}>
               結果を開く
             </Button>
           )}
-          {job.status === "cancelled" &&
+          {conv &&
+            job.status === "cancelled" &&
             job.result_message_id &&
             job.status_label === "中断済み（途中出力）" && (
               <p>回収された途中出力は会話から確認できます。</p>
             )}
         </Section>
-      )}
-      {hasSession && (
-        <Section title="AI 実行セッション">
-          {session?.provider_session_id && <SessionId value={session.provider_session_id} />}
-          {session?.session_state_label && <p>セッション状態：{session.session_state_label}</p>}
-          {session?.session_state_reason && <p>{session.session_state_reason}</p>}
-          <Settings item={detailForSettings(job, session)} />
-        </Section>
-      )}
-      <Times
-        timing={job.timing}
-        measured={session?.app_measured_total_sec}
-        running={job.status === "running" || job.status === "handoff"}
-        detail
-        received={received}
-        held={error}
-      />
-      <Consumption detail={detail} />
-      <Records tasks={detail.related_tasks} notes={detail.related_notes} />
-      {!!detail.arrival_history.length && (
-        <Section title="状態到達の履歴">
-          <ol className="space-y-3">
-            {detail.arrival_history.map((entry) => (
-              <li key={entry.id} className="flex flex-wrap items-center gap-2">
-                <FullDateTime value={entry.created_at} />
-                <span>
-                  {entry.status ? getJobStatusPresentation(entry.status).label : "状態通知"}
-                </span>
-                {entry.error_code && <span>{entry.error_code}</span>}
-                {conv && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    data-record-id={entry.id}
-                    data-record-seq={entry.server_seq}
-                    onClick={() => open(entry.id, false, entry.server_seq)}
-                  >
-                    会話の通知を開く
-                  </Button>
-                )}
-              </li>
-            ))}
-          </ol>
-        </Section>
-      )}
-    </div>
-  );
-}
-
-function detailForSettings(job: Job, session: Detail["execution_session"]) {
-  return { accepted_settings: job.accepted_settings, execution_session: session };
-}
-
-function SessionId({ value }: { value: string }) {
-  const [message, setMessage] = useState("");
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setMessage("コピーしました");
-    } catch {
-      setMessage("コピーできませんでした。IDを選択してコピーしてください。");
-    }
-  };
-  return (
-    <div className="space-y-1">
-      <p>実行セッション ID（接続側）</p>
-      <code className="block select-text break-all font-mono">{value}</code>
-      <Button size="sm" variant="outline" onClick={() => void copy()}>
-        IDをコピー
-      </Button>
-      {message && <p role="status">{message}</p>}
+        <Times
+          timing={job.timing}
+          measured={session?.app_measured_total_sec}
+          running={job.status === "running" || job.status === "handoff"}
+          detail
+          received={received}
+          held={error}
+        />
+        <Records tasks={detail.related_tasks} notes={detail.related_notes} />
+        {!!detail.arrival_history.length && (
+          <Section title="状態到達の履歴">
+            <ol className="space-y-3">
+              {detail.arrival_history.map((entry) => (
+                <li key={entry.id} className="flex flex-wrap items-center gap-2">
+                  <FullDateTime value={entry.created_at} />
+                  <span>
+                    {entry.status ? getJobStatusPresentation(entry.status).label : "状態通知"}
+                  </span>
+                  {entry.error_code && <span>{entry.error_code}</span>}
+                  {conv && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      data-record-id={entry.id}
+                      data-record-seq={entry.server_seq}
+                      onClick={() => open(entry.id, false, entry.server_seq)}
+                    >
+                      会話の通知を開く
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </Section>
+        )}
+      </div>
+      <footer
+        data-testid="s13-actions"
+        className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-surface p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+      >
+        {isMoving(job.status) ? (
+          <CancelControl
+            confirmStop
+            label="手動停止"
+            operations={operations}
+            key={job.status}
+            project={job.project_id}
+            item={job}
+          />
+        ) : (
+          <Button size="sm" variant="outline" disabled>
+            手動停止
+          </Button>
+        )}
+        <Button size="sm" disabled={!conv} onClick={() => open(job.message_id, true)}>
+          元の会話を開く
+        </Button>
+      </footer>
     </div>
   );
 }
@@ -480,9 +368,11 @@ export function Consumption({ detail }: { detail: Detail }) {
   const committed = session?.committed_turn_count;
   const totals = measurements(session?.usage ?? null);
   const job = measurements(detail.job.usage);
-  if (reported == null && committed == null && !totals.length && !job.length) return null;
+  if (reported == null && committed == null && !totals.length && !job.length)
+    return <p>トークン消費量：未確認</p>;
   return (
-    <Section title="ターン数と消費量">
+    <section aria-label="ターン数とトークン消費量">
+      {!totals.length && !job.length && <p>トークン消費量：未確認</p>}
       {reported != null && <p>接続報告ターン数 {reported} 回</p>}
       {committed != null && <p>アプリ確定ターン数 {committed} 回</p>}
       {!!totals.length && (
@@ -497,6 +387,6 @@ export function Consumption({ detail }: { detail: Detail }) {
           {job}
         </div>
       )}
-    </Section>
+    </section>
   );
 }
