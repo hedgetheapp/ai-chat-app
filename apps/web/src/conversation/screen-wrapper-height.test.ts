@@ -12,9 +12,10 @@ const screensContent = readFileSync(screensPath, "utf-8");
  * identified by that marker.
  */
 function wrapperClassStrings(): string[] {
-  return Array.from(screensContent.matchAll(/className="([^"]*)"/g), (match) => match[1] ?? "").filter(
-    (literal) => literal.includes("min-h-[420px]"),
-  );
+  return Array.from(
+    screensContent.matchAll(/className="([^"]*)"/g),
+    (match) => match[1] ?? "",
+  ).filter((literal) => literal.includes("min-h-[420px]"));
 }
 
 describe("Conversation screen wrapper height (44px main overflow fix, plan A)", () => {
