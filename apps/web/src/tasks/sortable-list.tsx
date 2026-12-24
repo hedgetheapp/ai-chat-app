@@ -17,11 +17,12 @@ import {
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { type Adjacent, position } from "./store";
 
-type Row = { id: string; title: string };
+type Row = { id: string; title: string; status?: string };
 type Props<T extends Row> = {
   rows: readonly T[];
   disabled: boolean;
   settling?: boolean;
+  resolveMove?: (key: string, to: number) => Adjacent | null;
   onGrab: (owner: symbol) => boolean;
   onCancel: (owner: symbol) => void;
   onCommit: (move: Adjacent, owner?: symbol) => void;
@@ -56,12 +57,14 @@ function Item({
     <li
       ref={setNodeRef}
       data-task-id={row.id}
+      data-state={row.status}
       tabIndex={-1}
       data-line={line}
       className={
         "t25-row border-border " + (active ? "bg-background ring-2 ring-accent" : "bg-surface")
       }
     >
+      <div className="t25-main">{children}</div>
       <button
         type="button"
         ref={setActivatorNodeRef}
@@ -72,10 +75,9 @@ function Item({
         className="t25-grip"
         disabled={disabled}
       >
-        ⠿
+        ⋮⋮
       </button>
-      <div className="min-w-0 grow basis-44">{children}</div>
-      <div className="flex ml-auto">
+      <div className="t25-steps">
         {([-1, 1] as const).map((by) => (
           <button
             type="button"
@@ -97,6 +99,7 @@ export function SortableList<T extends Row>({
   rows,
   disabled,
   settling = false,
+  resolveMove,
   onGrab,
   onCancel,
   onCommit,
@@ -140,7 +143,7 @@ export function SortableList<T extends Row>({
     (control ?? (li instanceof HTMLElement ? li : list))?.focus({ preventScroll: true });
   }, [disabled, drag, ids, rows.length, settling]);
   const commit = (key: string, to: number, by: number, owner?: symbol) => {
-    const p = position(rows, key, to);
+    const p = resolveMove ? resolveMove(key, to) : position(rows, key, to);
     if (!p) {
       if (owner) onCancel(owner);
       return;

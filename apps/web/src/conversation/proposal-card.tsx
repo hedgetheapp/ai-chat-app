@@ -1,7 +1,9 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { dated, documents, members, Refusal, undated } from "../tasks/api";
+import { useTokyo } from "../tasks/date-picker";
 import { invalidateLinkCount } from "../tasks/link-count";
+import { NoteChip } from "../tasks/note-chip";
 import { noteHref, projectName } from "../tasks/presentation";
 import { label, tasks } from "../tasks/store";
 import type { DocumentInfo, Option, Task } from "../tasks/types";
@@ -81,7 +83,52 @@ function draftRequest(root: HTMLElement | null, conversation: string, text: stri
   editor.focus();
   return true;
 }
-export function ProposalCard({
+// Render precisely the selected scope; the pending branch passes the frozen
+// operation's keys, never a newly derived replacement approval.
+function approvalCopy(p: Proposal, picks: ReadonlySet<string>, clock: string) {
+  const counts: Record<Item["kind"], number> = { add: 0, delegate: 0, order: 0, link: 0 };
+  for (const item of p.items) {
+    if (picks.has(item.item_key)) counts[item.kind]++;
+  }
+  const total = counts.add + counts.delegate + counts.order + counts.link;
+  const effects = [
+    counts.add ? `本人タスクを追加 ${counts.add}件` : "",
+    counts.delegate ? `実行依頼を作成 ${counts.delegate}件` : "",
+    counts.order ? `並び替え ${counts.order}件` : "",
+    counts.link ? `ノートを紐づけ ${counts.link}件` : "",
+  ]
+    .filter(Boolean)
+    .join("・");
+  const todayAdd = total > 0 && p.target_date === clock && counts.add === total;
+  const date = label(p.target_date);
+  if (todayAdd) {
+    return {
+      heading: `今日のタスク追加案（${total}件）`,
+      action: "今日のタスクへ追加",
+      hint: `追加する項目を選び、最後に「今日のタスクへ追加」を押してください（選択${total}件）。`,
+      date,
+      effects,
+      total,
+    };
+  }
+  const action = total ? `${date}の選択${total}件を反映（${effects}）` : "反映する項目を選択";
+  return {
+    heading: `${date}の整理案（選択${total}件${effects ? "：" + effects : ""}）`,
+    action,
+    hint: total
+      ? `反映する項目を選び、対象日と効果を確認して「${action}」を押してください。`
+      : "反映する項目を選択してください。選択0件のままでは反映できません。",
+    date,
+    effects,
+    total,
+  };
+}
+export function ProposalCard(props: Props) {
+  return (
+    <ProposalBody key={JSON.stringify([props.id, props.conversation, props.proposal])} {...props} />
+  );
+}
+function ProposalBody({
   id,
   proposal: p,
   stageOne = false,
@@ -99,9 +146,9 @@ export function ProposalCard({
     journal.subscribe,
     journal.snapshot,
   );
-  const [selected, setSelection] = useState<Set<string> | null>(() =>
-    stageOne ? new Set<string>() : null,
-  );
+  const [selected, setSelection] = useState<Set<string> | null>(null);
+  const clock = useTokyo();
+  const [adjusting, setAdjusting] = useState(false);
   const [hint, setHint] = useState(""),
     [draft, setDraft] = useState("");
   const [generation, setGeneration] = useState(0);
@@ -125,6 +172,8 @@ export function ProposalCard({
       : new Set(pending.selection.item_keys)
     : selected;
   const { states, current, card: state, selected: picks } = derive(p, history, active);
+  const scope = pending ? new Set(itemKeys(pending, p)) : picks;
+  const copy = approvalCopy(p, scope, clock);
   const attempted = attempt ? new Set(itemKeys(attempt.operation, p)) : null;
   const attemptLabel =
     attempt?.phase === "sending"
@@ -139,8 +188,9 @@ export function ProposalCard({
   }
   async function approve() {
     if (busy || blocked || (!pending && !picks.size)) return;
-    const op = pending ?? operation(id, p, history, selected);
+    const op = pending ?? operation(id, p, history, picks);
     if (!journal.start(history, op)) return;
+    setAdjusting(false);
     setHint("");
     try {
       const reply = await apply(p, op);
@@ -168,8 +218,8 @@ export function ProposalCard({
     }
   }
   function toggle(key: string, checked: boolean) {
-    if (!selected || lock) return;
-    const next = new Set(selected);
+    if (lock) return;
+    const next = new Set(picks);
     if (checked) next.add(key);
     else next.delete(key);
     const allowed = derive(p, history, next).selected;
@@ -194,6 +244,7 @@ export function ProposalCard({
       "、項目 " +
       item.item_key +
       "）";
+    setAdjusting(false);
     setDraft(draftRequest(card.current, conversation, text) ? "" : text);
     setHint("まだ送信していません。会話で内容を確認してから送信してください");
   }
@@ -232,9 +283,8 @@ export function ProposalCard({
     }
     return (
       <div>
-        {item.title} /{" "}
-        {projectName(projects, item.project_id === undefined ? project : item.project_id)} /{" "}
-        {label(p.target_date)}
+        {" "}
+        {projectName(projects, item.project_id === undefined ? project : item.project_id)}
         {item.kind === "delegate" && (
           <p>
             委任先：{memberName(view.members, item.owner_member_id)}
@@ -249,59 +299,38 @@ export function ProposalCard({
       ref={card}
       data-cv-proposal={stageOne || undefined}
       aria-label="整理案"
-      className="t25-proposal mt-3 rounded-[var(--radius-md)] border border-border bg-background"
+      className="t25-proposal mt-3 rounded-[var(--radius-card,12px)] border border-border bg-background"
       data-proposal-id={id}
     >
-      <h3 className="font-semibold" data-proposal-heading={id} tabIndex={-1}>
-        整理案
-      </h3>
-      <p>
-        {state} ・ {label(p.target_date)}
-      </p>
-      <p className="text-sm">
-        {comparison(p.base_list_version, view.version)}{" "}
-        <button type="button" className="underline" onClick={check}>
-          参照先を再確認
-        </button>
-      </p>
-      {last && (
-        <p role="status">
-          {settledHere ? "今回の操作結果" : "前回の確定結果"}：反映済み {ok}件・未反映{" "}
-          {last.results.length - ok}件
-        </p>
+      <header className="t25-proposal-head">
+        <h3 className="font-semibold" data-proposal-heading={id} tabIndex={-1}>
+          {copy.heading}
+        </h3>
+        <span className="t25-status-pill" data-wait={state === "承認待ち"}>
+          {busy ? "反映中" : pending ? "結果未確認" : state}
+        </span>
+      </header>
+      {view.version !== undefined && p.base_list_version !== view.version && (
+        <p role="status">{comparison(p.base_list_version, view.version)}</p>
       )}
-      <div className="flex flex-wrap gap-2">
-        {!stageOne && (
-          <button
-            type="button"
-            className="t25-control"
-            disabled={lock}
-            aria-pressed={active === null}
-            onClick={() => {
-              setSelection(null);
-              setHint("");
-            }}
-          >
-            一括
+      <details>
+        <summary>提案の詳細・操作履歴</summary>
+        <p className="text-sm">
+          基準版 {p.base_list_version}：
+          {view.version === undefined || p.base_list_version === view.version
+            ? comparison(p.base_list_version, view.version)
+            : "一覧の更新はカード上部に表示"}{" "}
+          <button type="button" className="underline" onClick={check}>
+            参照先を再確認
           </button>
+        </p>
+        {last && (
+          <p role="status">
+            {settledHere ? "今回の操作結果" : "前回の確定結果"}：反映済み {ok}件・未反映{" "}
+            {last.results.length - ok}件
+          </p>
         )}
-        <button
-          type="button"
-          className={stageOne ? "cv-secondary" : "t25-control"}
-          disabled={lock}
-          aria-pressed={active !== null}
-          onClick={() => {
-            if (stageOne)
-              card.current
-                ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
-                ?.focus();
-            else setSelection(new Set());
-            setHint("");
-          }}
-        >
-          {stageOne ? "調整" : "項目選択"}
-        </button>
-      </div>
+      </details>
       <ul>
         {p.items.map((item) => {
           const k = item.item_key,
@@ -323,6 +352,19 @@ export function ProposalCard({
             : item.kind === "add" && r?.status === "applied"
               ? { day: p.target_date, label: "タスクを確認（追加した日）" }
               : null;
+          const related = new Set<string>();
+          if (noteId) related.add(noteId);
+          for (const link of p.items) {
+            if (link.kind === "link" && "item_key" in link.task && link.task.item_key === k)
+              related.add(link.document_id);
+          }
+          const title =
+            "title" in item
+              ? item.title
+              : item.kind === "link"
+                ? (resolveReference(item.task, p, view.rows, project)?.title ??
+                  "対象タスク（タイトル未確認）")
+                : "タスクの並び替え案";
           const invalidOrder = item.kind === "order" && r?.status === "invalid_item";
           return (
             <li key={k} className="border-t border-border pt-2">
@@ -330,38 +372,62 @@ export function ProposalCard({
                 <input
                   type="checkbox"
                   checked={picks.has(k)}
-                  disabled={lock || !selected || status !== "承認可能"}
+                  disabled={lock || status !== "承認可能"}
                   onChange={(e) => toggle(k, e.target.checked)}
                   aria-label={`${name}：${"title" in item ? item.title : k}`}
                 />{" "}
-                {name}
+                {title}
               </label>
+              <div className="text-sm text-muted-foreground">
+                {name}
+                {" · "}
+                {label(p.target_date)}
+                {!("title" in item) &&
+                  item.kind === "link" &&
+                  (() => {
+                    const t = resolveReference(item.task, p, view.rows, project);
+                    return t ? " · " + projectName(projects, t.project) : "";
+                  })()}
+              </div>
               {details(item)}
-              <div className="text-sm">現在：{status}</div>
-              {attempted && (
-                <p className="text-sm">今回：{attempted.has(k) ? attemptLabel : "未選択"}</p>
-              )}
-              {last && (
-                <p className="text-sm">
-                  {settledHere ? "今回" : "前回"}：
-                  {lastItem ? resultLabel[lastItem.status] : "未選択"}
-                </p>
-              )}
-              {dependencies(item).map((d) => {
-                const parent = p.items.find((i) => i.item_key === d);
-                const title = parent && "title" in parent ? parent.title : d;
-                return (
-                  <p key={d}>
-                    {status === "依存待ち" && !succeeded(current.get(d)) && !picks.has(d)
-                      ? "先に「" +
-                        title +
-                        "」の" +
-                        (parent?.kind === "delegate" ? "委任" : "追加") +
-                        "を選択してください"
-                      : `依存先：「${title}」`}
-                  </p>
+              {stageOne && doc && <RelatedNotePill title={doc.title} href={noteHref(doc)} />}
+
+              {Array.from(related).map((nid) => {
+                const n = view.docs.find((v) => v.id === nid);
+                return n ? (
+                  <NoteChip key={nid} doc={n} />
+                ) : (
+                  <small key={nid}>ノート名未確認（{nid}）</small>
                 );
               })}
+              <details open={status === "要再提案・再確認" || status === "依存待ち" || undefined}>
+                <summary>項目の状態・履歴</summary>
+                <div className="text-sm">現在：{status}</div>
+                {attempted && (
+                  <p className="text-sm">今回：{attempted.has(k) ? attemptLabel : "未選択"}</p>
+                )}
+                {last && (
+                  <p className="text-sm">
+                    {settledHere ? "今回" : "前回"}：
+                    {lastItem ? resultLabel[lastItem.status] : "未選択"}
+                  </p>
+                )}
+                {dependencies(item).map((d) => {
+                  const parent = p.items.find((i) => i.item_key === d);
+                  const title = parent && "title" in parent ? parent.title : d;
+                  return (
+                    <p key={d}>
+                      {status === "依存待ち" && !succeeded(current.get(d)) && !picks.has(d)
+                        ? "先に「" +
+                          title +
+                          "」の" +
+                          (parent?.kind === "delegate" ? "委任" : "追加") +
+                          "を選択してください"
+                        : `依存先：「${title}」`}
+                    </p>
+                  );
+                })}
+              </details>
               {r && (
                 <div>
                   <p>
@@ -421,7 +487,7 @@ export function ProposalCard({
                           ジョブ詳細
                         </button>
                       )}
-                      {doc && (
+                      {!stageOne && doc && (
                         <a className="underline" href={noteHref(doc)}>
                           関連ノート：{doc.title}
                         </a>
@@ -446,18 +512,21 @@ export function ProposalCard({
                       追加は反映済みで、並び替えは未反映です。最新の一覧で順序を提案し直してください。
                     </p>
                   )}
-                  <button
-                    type="button"
-                    className="t25-control"
-                    disabled={lock}
-                    onClick={() => again(item)}
-                  >
-                    {item.kind === "order" && !invalidOrder
-                      ? "最新の一覧で整理案を作り直す"
-                      : item.kind === "link"
-                        ? "新しいリンク提案を依頼"
-                        : "修正した整理案を依頼"}
-                  </button>
+                  <details>
+                    <summary>再提案する</summary>
+                    <button
+                      type="button"
+                      className="t25-control"
+                      disabled={lock}
+                      onClick={() => again(item)}
+                    >
+                      {item.kind === "order" && !invalidOrder
+                        ? "最新の一覧で整理案を作り直す"
+                        : item.kind === "link"
+                          ? "新しいリンク提案を依頼"
+                          : "修正した整理案を依頼"}
+                    </button>
+                  </details>
                 </>
               )}
             </li>
@@ -476,6 +545,7 @@ export function ProposalCard({
         </label>
       )}
       <div aria-live="polite">
+        {adjusting && !pending && <p>{copy.hint}</p>}
         {hint && <p>{hint}</p>}
         {volatile && <p>操作履歴を端末に保存できません。この画面を閉じないでください</p>}
         {blocked && <p>会話を同期でき、編集可能なときだけ反映できます</p>}
@@ -485,6 +555,9 @@ export function ProposalCard({
       {pending ? (
         <>
           <p>同じ操作を同じ内容で再送します。未処理の場合は反映されます。</p>
+          <p>
+            前回の操作：{copy.date}／{copy.total}件（{copy.effects}）
+          </p>
           <button
             type="button"
             className="t25-control"
@@ -495,21 +568,40 @@ export function ProposalCard({
           </button>
         </>
       ) : (
-        <>
-          <p>
-            選択 {picks.size}件
-            {last && picks.size > 0 ? "。未反映項目を再度反映するには新しい承認が必要です" : ""}
-          </p>
+        <div className="t25-footer">
+          {last && picks.size > 0 && <p>未反映項目を再度反映するには新しい承認が必要です</p>}
           <button
             type="button"
-            className={stageOne ? "cv-primary" : "t25-control font-semibold"}
+            className="t25-control t25-primary"
             disabled={lock || !picks.size}
             onClick={() => void approve()}
           >
-            {stageOne ? "今日のタスクへ追加" : selected ? "選択した項目を反映" : "すべて反映"}
+            {copy.action}
           </button>
-        </>
+          <button
+            type="button"
+            className="t25-control"
+            disabled={lock || !Array.from(states.values()).includes("承認可能")}
+            onClick={() => {
+              card.current
+                ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
+                ?.focus();
+              setAdjusting(true);
+              setHint("");
+            }}
+          >
+            調整
+          </button>
+        </div>
       )}
     </section>
+  );
+}
+
+export function RelatedNotePill({ title, href }: { title: string; href: string }) {
+  return (
+    <a className="cv-note-pill" href={href} aria-label={`関連ノート：${title}`}>
+      {title}
+    </a>
   );
 }

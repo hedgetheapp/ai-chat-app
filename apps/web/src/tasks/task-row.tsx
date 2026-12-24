@@ -1,17 +1,11 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { linked } from "./api";
 import { linkCountVersion, subscribeLinkCounts } from "./link-count";
+import { NoteChip } from "./note-chip";
 import { projectName } from "./presentation";
-import { tasks } from "./store";
-import { type Option, type Status, statuses, type Task } from "./types";
+import { type DocumentInfo, type Option, statuses, type Task } from "./types";
 
-const tones = {
-  todo: "idle",
-  in_progress: "working",
-  done: "complete",
-  deferred: "awaiting",
-  cancelled: "idle",
-} as const;
+const symbols = { todo: "○", in_progress: "◉", done: "✓", deferred: "◷", cancelled: "⊘" } as const;
 export function TaskRow({
   row,
   projects,
@@ -23,56 +17,83 @@ export function TaskRow({
   disabled: boolean;
   open: (kind: "edit" | "notes") => void;
 }) {
-  const [n, setN] = useState<number | null>(null);
+  const [refs, setRefs] = useState<{
+    id: string;
+    revision: number;
+    version: number;
+    docs: DocumentInfo[] | null;
+  }>();
   const version = useSyncExternalStore(subscribeLinkCounts, () => linkCountVersion(row.id));
-  // biome-ignore lint/correctness/useExhaustiveDependencies: 行 ID と版、紐づけ結果による明示無効化で再取得する。ポーリングによる同一行参照の置換では起動しない
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Query reads only row.id and invalidates by revision/link version.
   useEffect(() => {
     const c = new AbortController();
-    setN(null);
-    void linked(row, c.signal)
-      .then((xs) => {
-        if (!c.signal.aborted) setN(xs.length);
-      })
-      .catch(() => {});
+    const finish = (docs: DocumentInfo[] | null) => {
+      if (!c.signal.aborted) setRefs({ id: row.id, revision: row.revision, version, docs });
+    };
+    void linked(row, c.signal).then(finish, () => finish(null));
     return () => c.abort();
   }, [row.id, row.revision, version]);
+  const info =
+    refs?.id === row.id && refs.revision === row.revision && refs.version === version
+      ? refs
+      : undefined;
+  const press = useRef<{ x: number; y: number; timer: number } | null>(null);
+  const cancel = () => {
+    if (press.current) window.clearTimeout(press.current.timer);
+    press.current = null;
+  };
+  useEffect(
+    () => () => {
+      if (press.current) window.clearTimeout(press.current.timer);
+    },
+    [],
+  );
   return (
     <>
-      <div className="font-semibold [overflow-wrap:anywhere]">{row.title}</div>
-      <div className="flex flex-wrap items-center gap-[var(--task-row-gap)] text-sm text-muted-foreground">
-        <span>{projectName(projects, row.project_id)}</span>
-        {row.estimated_sec !== null && <span>見積 {row.estimated_sec / 60}分</span>}
-        <select
-          aria-label={row.title + "のステータス"}
-          className="t25-state"
-          data-tone={tones[row.status]}
-          disabled={disabled}
-          value={row.status}
-          onChange={(e) => void tasks.status(row, e.target.value as Status)}
-        >
-          {Object.entries(statuses).map(([key, name]) => (
-            <option key={key} value={key}>
-              {name}
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          className="t25-control"
-          disabled={disabled}
-          onClick={() => open("notes")}
-        >
-          関連ノート{n !== null ? " " + n + "件" : ""}
-        </button>
-        <button
-          type="button"
-          className="t25-control"
-          disabled={disabled}
-          onClick={() => open("edit")}
-        >
-          編集
-        </button>
-      </div>
+      <button
+        type="button"
+        className="t25-edit-hit"
+        disabled={disabled}
+        aria-label={row.title + "を編集、" + statuses[row.status]}
+        onClick={() => open("edit")}
+        onPointerDown={(e) => {
+          cancel();
+          if (e.button !== 0 || !e.isPrimary) return;
+          press.current = {
+            x: e.clientX,
+            y: e.clientY,
+            timer: window.setTimeout(() => {
+              press.current = null;
+              open("edit");
+            }, 520),
+          };
+        }}
+        onPointerMove={(e) => {
+          if (
+            press.current &&
+            Math.hypot(e.clientX - press.current.x, e.clientY - press.current.y) > 8
+          )
+            cancel();
+        }}
+        onPointerUp={cancel}
+        onPointerCancel={cancel}
+        onPointerLeave={cancel}
+        onBlur={cancel}
+      >
+        <span className="t25-symbol" aria-hidden="true">
+          {symbols[row.status]}
+        </span>
+        <span>
+          <strong>{row.title}</strong>
+          <small>
+            {projectName(projects, row.project_id)} · {statuses[row.status]}
+          </small>
+        </span>
+      </button>
+      {info?.docs?.map((doc) => (
+        <NoteChip key={doc.id} doc={doc} />
+      ))}
+      {info?.docs === null && <small>関連ノートを取得できません</small>}
     </>
   );
 }

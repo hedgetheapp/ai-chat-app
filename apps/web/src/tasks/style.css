@@ -114,3 +114,182 @@
 .t25-proposal li {
   margin-block: var(--task-proposal-item-gap);
 }
+
+.t25-header,
+.t25-proposal-head,
+.t25-footer,
+.t25-datebar,
+.t25-datepill {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.t25-header,
+.t25-proposal-head {
+  justify-content: space-between;
+  margin-block: 0.5rem;
+}
+.t25-page {
+  max-width: 100%;
+  min-width: 0;
+}
+.t25-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(12rem, 17rem);
+  gap: 1rem;
+}
+.t25-pending {
+  align-self: start;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card, 12px);
+  padding: 0.85rem;
+  background: var(--color-surface);
+}
+.t25-datebar {
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.t25-datepill,
+.t25-pill,
+.t25-footer .t25-control,
+.t25-primary {
+  border-radius: 999px;
+}
+.t25-datepill {
+  border: 1px solid var(--color-border);
+  gap: 0;
+  background: var(--color-surface);
+}
+.t25-datepill > .t25-control {
+  border: 0;
+  border-radius: 999px;
+}
+.t25-primary:not(:disabled) {
+  background: var(--color-primary, #0b57d0);
+  color: var(--color-primary-foreground, #fff);
+}
+.t25-row {
+  flex-wrap: nowrap;
+  padding: 0.5rem;
+  gap: 0.35rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card, 12px);
+  background: var(--color-surface);
+  margin-block: 0.45rem;
+}
+.t25-row[data-state="in_progress"] {
+  border-color: var(--color-state-working-foreground, #137333);
+  background: var(--color-state-working-background, #e6f4ea);
+}
+.t25-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+.t25-row .t25-grip {
+  order: 3;
+  flex-shrink: 0;
+}
+.t25-steps {
+  order: 2;
+  display: flex;
+  flex-shrink: 0;
+}
+.t25-edit-hit {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.55rem;
+  text-align: start;
+  min-height: 44px;
+}
+.t25-edit-hit small {
+  display: block;
+}
+.t25-symbol {
+  flex: none;
+  min-width: 1.2em;
+  text-align: center;
+  font-size: 1.2em;
+}
+.t25-note-chip,
+.t25-status-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0.12rem 0.62rem;
+  border: 1px solid var(--color-border);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.t25-note-chip {
+  margin: 0.12rem 0.25rem 0.12rem 0;
+  text-decoration: underline;
+}
+.t25-status-pill[data-wait="true"] {
+  color: var(--color-state-awaiting-foreground);
+  background: var(--color-state-awaiting-background);
+}
+.t25-text-action {
+  text-decoration: underline;
+}
+.t25-sheet-backdrop {
+  justify-items: end;
+  align-items: stretch;
+}
+.t25-dialog.t25-sheet {
+  width: min(100vw, 32rem);
+  max-height: 100dvh;
+  border-radius: 12px 0 0 12px;
+}
+.t25-proposal {
+  border-radius: var(--radius-card, 12px);
+}
+.t25-footer {
+  margin-top: 0.75rem;
+  flex-wrap: wrap;
+}
+@media (max-width: 700px) {
+  .t25-wide {
+    display: none;
+  }
+  .t25-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .t25-sheet-backdrop {
+    align-items: end;
+    justify-items: stretch;
+  }
+  .t25-dialog.t25-sheet {
+    width: 100%;
+    max-height: 90dvh;
+    border-radius: 12px 12px 0 0;
+  }
+}
+.t25-edit-hit::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.t25-main .t25-note-chip,
+.t25-steps,
+.t25-row .t25-grip {
+  position: relative;
+  z-index: 1;
+}
+.t25-edit-hit:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.t25-row[data-line]::after {
+  pointer-events: none;
+}
+
+/* S15: keep the undated selection visible and distinct from the Tokyo date. */
+.t25-datebar .t25-pill[aria-pressed="true"] {
+  border-color: var(--color-primary, #0b57d0);
+  background: var(--color-primary, #0b57d0);
+  color: var(--color-primary-foreground, #fff);
+  font-weight: 600;
+}
