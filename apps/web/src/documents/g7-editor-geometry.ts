@@ -1,5 +1,5 @@
 import { type Box, type DisplayLayout, lineRects } from "./g7-layout";
-import { type CharBox, type SourceHit, displayedHit, sourceHitFromRects } from "./g7-selection";
+import { type CharBox, displayedHit, type SourceHit, sourceHitFromRects } from "./g7-selection";
 
 type SourcePoint = { node: Text; offset: number };
 function sourceLeaves(span: HTMLElement): Text[] {
@@ -20,11 +20,13 @@ function pointAt(raw: HTMLElement, offset: number): SourcePoint | null {
   if (!validOffset(offset)) return null;
   const marker = emptyMarkers(raw).find((n) => Number(n.dataset.emptyOffset) === offset);
   if (marker?.firstChild instanceof Text) return { node: marker.firstChild, offset: 0 };
-  const span = Array.from(raw.querySelectorAll<HTMLElement>("[data-start]")).reverse().find((n) => {
-    const start = Number(n.dataset.start);
-    const end = Number(n.dataset.end);
-    return validOffset(start) && validOffset(end) && offset >= start && offset <= end;
-  });
+  const span = Array.from(raw.querySelectorAll<HTMLElement>("[data-start]"))
+    .reverse()
+    .find((n) => {
+      const start = Number(n.dataset.start);
+      const end = Number(n.dataset.end);
+      return validOffset(start) && validOffset(end) && offset >= start && offset <= end;
+    });
   if (!span) return null;
   let remaining = offset - Number(span.dataset.start);
   for (const node of sourceLeaves(span)) {
@@ -35,8 +37,8 @@ function pointAt(raw: HTMLElement, offset: number): SourcePoint | null {
 }
 function textRange(a: SourcePoint, z: SourcePoint) {
   const range = document.createRange();
-  range.setStart(a.node,a.offset);
-  range.setEnd(z.node,z.offset);
+  range.setStart(a.node, a.offset);
+  range.setEnd(z.node, z.offset);
   return range;
 }
 function rangeBoxes(range: Range): Box[] {
@@ -44,35 +46,47 @@ function rangeBoxes(range: Range): Box[] {
   return Array.from(range.getClientRects()).filter((r) => r.height > 0);
 }
 function finiteBox(r: Box | undefined): r is Box {
-  return !!r && [r.top,r.left,r.width,r.height].every(Number.isFinite) && r.height > 0;
+  return !!r && [r.top, r.left, r.width, r.height].every(Number.isFinite) && r.height > 0;
 }
 
 /** Screen coordinates: visualViewport and the overlay must use the same
  * transformed source, not the textarea's untransformed native caret. */
 export function caretBox(raw: HTMLElement, offset: number): Box | null {
   try {
-    const point = pointAt(raw,offset);
+    const point = pointAt(raw, offset);
     if (!point) return null;
     const marker = point.node.parentElement?.closest<HTMLElement>("[data-empty-offset]");
     if (marker) {
       const rect = marker.getBoundingClientRect();
-      if (finiteBox(rect)) return { top:rect.top,left:rect.left,height:rect.height,width:0 };
+      if (finiteBox(rect)) return { top: rect.top, left: rect.left, height: rect.height, width: 0 };
     }
-    const range = textRange(point,point);
-    const box = rangeBoxes(range).find(finiteBox) ??
-      (typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect() : undefined);
-    if (finiteBox(box)) return {top:box.top,left:box.left,width:0,height:box.height};
+    const range = textRange(point, point);
+    const box =
+      rangeBoxes(range).find(finiteBox) ??
+      (typeof range.getBoundingClientRect === "function"
+        ? range.getBoundingClientRect()
+        : undefined);
+    if (finiteBox(box)) return { top: box.top, left: box.left, width: 0, height: box.height };
     // Some engines return no collapsed rect at a line edge. Derive the
     // caret from an adjacent measured character, without editing the source.
     const text = point.node.data;
     const nextLen = Array.from(text.slice(point.offset))[0]?.length ?? 0;
-    const previousLen = Array.from(text.slice(0,point.offset)).at(-1)?.length ?? 0;
+    const previousLen = Array.from(text.slice(0, point.offset)).at(-1)?.length ?? 0;
     const before = nextLen === 0;
     if (!nextLen && !previousLen) return null;
-    const a = before ? point.offset-previousLen : point.offset;
-    const z = before ? point.offset : point.offset+nextLen;
-    const next = rangeBoxes(textRange({node:point.node,offset:a},{node:point.node,offset:z})).find(finiteBox);
-    return next ? {top:next.top,left:next.left+(before?next.width:0),width:0,height:next.height} : null;
+    const a = before ? point.offset - previousLen : point.offset;
+    const z = before ? point.offset : point.offset + nextLen;
+    const next = rangeBoxes(
+      textRange({ node: point.node, offset: a }, { node: point.node, offset: z }),
+    ).find(finiteBox);
+    return next
+      ? {
+          top: next.top,
+          left: next.left + (before ? next.width : 0),
+          width: 0,
+          height: next.height,
+        }
+      : null;
   } catch {
     return null;
   }
@@ -80,11 +94,13 @@ export function caretBox(raw: HTMLElement, offset: number): Box | null {
 export function selectionBoxes(raw: HTMLElement, a: number, z: number): Box[] {
   if (a === z) return [];
   try {
-    const start = pointAt(raw,Math.min(a,z));
-    const end = pointAt(raw,Math.max(a,z));
+    const start = pointAt(raw, Math.min(a, z));
+    const end = pointAt(raw, Math.max(a, z));
     if (!start || !end) return [];
     const base = raw.getBoundingClientRect();
-    return lineRects(base.top,base.left,rangeBoxes(textRange(start,end))).filter((r) => r.width > 0);
+    return lineRects(base.top, base.left, rangeBoxes(textRange(start, end))).filter(
+      (r) => r.width > 0,
+    );
   } catch {
     return [];
   }
@@ -96,13 +112,19 @@ function charBoxes(span: HTMLElement): CharBox[] {
     let local = 0;
     // Use Unicode code points, not arbitrary halves of a surrogate pair.
     for (const ch of node.data) {
-      const next = local+ch.length;
-      const range = textRange({node,offset:local},{node,offset:next});
+      const next = local + ch.length;
+      const range = textRange({ node, offset: local }, { node, offset: next });
       for (const rect of rangeBoxes(range)) {
-        if (finiteBox(rect)) out.push({
-          top:rect.top,left:rect.left,width:rect.width,height:rect.height,
-          start:offset+local,end:offset+next,lineBreak:ch==="\n",
-        });
+        if (finiteBox(rect))
+          out.push({
+            top: rect.top,
+            left: rect.left,
+            width: rect.width,
+            height: rect.height,
+            start: offset + local,
+            end: offset + next,
+            lineBreak: ch === "\n",
+          });
       }
       local = next;
     }
@@ -114,43 +136,49 @@ function charBoxes(span: HTMLElement): CharBox[] {
  * have more/fewer rows than the hidden mirror, so first invert the block's
  * Y interval, then do text-range hit testing on the corresponding raw row.
  * Missing geometry is not treated as a valid location. */
-export function hitSourcePoint(raw: HTMLElement, layout: DisplayLayout, x: number, y: number): SourceHit | null {
+export function hitSourcePoint(
+  raw: HTMLElement,
+  layout: DisplayLayout,
+  x: number,
+  y: number,
+): SourceHit | null {
   try {
     const base = raw.getBoundingClientRect();
-    const displayY = y-base.top;
-    if (![x,y,base.top,base.left].every(Number.isFinite)) return null;
+    const displayY = y - base.top;
+    if (![x, y, base.top, base.left].every(Number.isFinite)) return null;
     // The terminal/empty-document marker is outside every source span.
     // Its real display rectangle takes precedence even when the final
     // blank unit owns this grid slot. It represents the actual terminal
     // insertion point, not the preceding line separator's start.
     const standalone = emptyMarkers(raw).find((n) => {
       const r = n.getBoundingClientRect();
-      return !n.closest("[data-start]") && finiteBox(r) && y >= r.top && y < r.top+r.height;
+      return !n.closest("[data-start]") && finiteBox(r) && y >= r.top && y < r.top + r.height;
     });
     const standaloneOffset = Number(standalone?.dataset.emptyOffset);
-    if (validOffset(standaloneOffset)) return {offset:standaloneOffset,characterStart:null};
-    const transformed = displayedHit(layout,displayY);
+    if (validOffset(standaloneOffset)) return { offset: standaloneOffset, characterStart: null };
+    const transformed = displayedHit(layout, displayY);
     if (!transformed) {
       // Empty body or a trailing physical line can be a grid gap rather
       // than a Markdown block.
       const marker = emptyMarkers(raw).find((n) => {
         const r = n.getBoundingClientRect();
-        return finiteBox(r) && y >= r.top && y < r.top+r.height;
+        return finiteBox(r) && y >= r.top && y < r.top + r.height;
       });
       const offset = Number(marker?.dataset.emptyOffset);
-      return validOffset(offset) ? {offset,characterStart:null} : null;
+      return validOffset(offset) ? { offset, characterStart: null } : null;
     }
-    const span = Array.from(raw.querySelectorAll<HTMLElement>("[data-start]"))
-      .find((n) => Number(n.dataset.start) === transformed.unit.start);
+    const span = Array.from(raw.querySelectorAll<HTMLElement>("[data-start]")).find(
+      (n) => Number(n.dataset.start) === transformed.unit.start,
+    );
     if (!span) return null;
     const rawY = base.top + transformed.rawY;
     const marker = emptyMarkers(span).find((n) => {
       const r = n.getBoundingClientRect();
-      return finiteBox(r) && rawY >= r.top && rawY < r.top+r.height;
+      return finiteBox(r) && rawY >= r.top && rawY < r.top + r.height;
     });
     const emptyOffset = Number(marker?.dataset.emptyOffset);
-    if (validOffset(emptyOffset)) return {offset:emptyOffset,characterStart:null};
-    return sourceHitFromRects(charBoxes(span),x,rawY);
+    if (validOffset(emptyOffset)) return { offset: emptyOffset, characterStart: null };
+    return sourceHitFromRects(charBoxes(span), x, rawY);
   } catch {
     return null;
   }
@@ -158,6 +186,11 @@ export function hitSourcePoint(raw: HTMLElement, layout: DisplayLayout, x: numbe
 
 // Preserve the existing insertion-only contract for any callers that do
 // not need the word/line selection probe.
-export function hitSourceOffset(raw:HTMLElement,layout:DisplayLayout,x:number,y:number):number|null {
-  return hitSourcePoint(raw,layout,x,y)?.offset ?? null;
+export function hitSourceOffset(
+  raw: HTMLElement,
+  layout: DisplayLayout,
+  x: number,
+  y: number,
+): number | null {
+  return hitSourcePoint(raw, layout, x, y)?.offset ?? null;
 }

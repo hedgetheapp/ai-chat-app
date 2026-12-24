@@ -1,11 +1,11 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { DocumentMarkdown as Markdown } from "./document-markdown";
 import { FullDateTime } from "../components/time";
 import { useProjects } from "../frame/projects-context";
 import { Refusal } from "../tasks/api";
 import { changePositions, type DiffLine, diffLines, diffParts } from "./diff";
 import { Dialog } from "./document-actions";
+import { DocumentMarkdown as Markdown } from "./document-markdown";
 import {
   approve,
   authorText,
@@ -173,7 +173,12 @@ export function RevisionReviewPanel({ documentId }: { documentId: string }) {
 // This is a read-only comparison surface. A request is tied to the actual
 // confirmed document observation (including its revision), not the draft.
 export function RevisionPeek({
-  proposalId, baseId, baseRevision, projectId, baseWitness, enabled,
+  proposalId,
+  baseId,
+  baseRevision,
+  projectId,
+  baseWitness,
+  enabled,
 }: {
   proposalId: string;
   baseId: string;
@@ -184,9 +189,19 @@ export function RevisionPeek({
 }) {
   const online = useOnline();
   const [refreshNo, refresh] = useState(0);
-  const request = useMemo(() => ({
-    proposalId, baseId, baseRevision, projectId, baseWitness, refreshNo, enabled, online,
-  }), [proposalId, baseId, baseRevision, projectId, baseWitness, refreshNo, enabled, online]);
+  const request = useMemo(
+    () => ({
+      proposalId,
+      baseId,
+      baseRevision,
+      projectId,
+      baseWitness,
+      refreshNo,
+      enabled,
+      online,
+    }),
+    [proposalId, baseId, baseRevision, projectId, baseWitness, refreshNo, enabled, online],
+  );
   const [observation, setObservation] = useState<{
     request: typeof request;
     snapshot?: Comparison;
@@ -196,16 +211,22 @@ export function RevisionPeek({
   useEffect(() => {
     if (!request.enabled || !request.online) return;
     const abort = new AbortController();
-    void comparison(request.proposalId, abort.signal).then((v) => {
-      if (abort.signal.aborted) return;
-      if (!matchingPeek(request, v)) {
-        setObservation({ request, failed: "現在の確認済み版または比較対象と一致しません。正本を再読み込みしてください。" });
-        return;
-      }
-      setObservation({ request, snapshot: v, receivedAt: new Date().toISOString() });
-    }).catch(() => {
-      if (!abort.signal.aborted) setObservation({ request, failed: "比較内容を確認できません。" });
-    });
+    void comparison(request.proposalId, abort.signal)
+      .then((v) => {
+        if (abort.signal.aborted) return;
+        if (!matchingPeek(request, v)) {
+          setObservation({
+            request,
+            failed: "現在の確認済み版または比較対象と一致しません。正本を再読み込みしてください。",
+          });
+          return;
+        }
+        setObservation({ request, snapshot: v, receivedAt: new Date().toISOString() });
+      })
+      .catch(() => {
+        if (!abort.signal.aborted)
+          setObservation({ request, failed: "比較内容を確認できません。" });
+      });
     return () => abort.abort();
   }, [request]);
   useEffect(() => {
@@ -223,26 +244,45 @@ export function RevisionPeek({
   // Invalidate old data on render, before passive effects run; also reject a
   // late response from a previous request even when its document IDs match.
   const current = observation?.request === request ? observation : null;
-  const snap = enabled && online && current?.snapshot &&
-    matchingPeek(request, current.snapshot) ? current.snapshot : null;
+  const snap =
+    enabled && online && current?.snapshot && matchingPeek(request, current.snapshot)
+      ? current.snapshot
+      : null;
   return (
     <section aria-label="改訂案の差分">
       <h2>AIからの改訂案</h2>
-      <p>正本の参照版：{baseRevision}{(!enabled || !online) && "（現在の状態は未確認）"}</p>
+      <p>
+        正本の参照版：{baseRevision}
+        {(!enabled || !online) && "（現在の状態は未確認）"}
+      </p>
       {snap ? (
         <>
-          <p>比較確認済み：正本 版 {snap.base.revision} ／ 改訂案 版 {snap.proposal.revision}</p>
-          {current?.receivedAt && <p>取得：<FullDateTime value={current.receivedAt} /></p>}
-          {snap.proposal.base_document_revision !== snap.base.revision && (
-            <p className="doc-warning">起案時の基準版は{snap.proposal.base_document_revision ?? "未確認"}です。
-              この比較だけでは承認可能とは判断できません。</p>
+          <p>
+            比較確認済み：正本 版 {snap.base.revision} ／ 改訂案 版 {snap.proposal.revision}
+          </p>
+          {current?.receivedAt && (
+            <p>
+              取得：
+              <FullDateTime value={current.receivedAt} />
+            </p>
           )}
-          <Difference key={JSON.stringify([proposalId, baseRevision, snap.proposal.revision, refreshNo])} snap={snap} />
+          {snap.proposal.base_document_revision !== snap.base.revision && (
+            <p className="doc-warning">
+              起案時の基準版は{snap.proposal.base_document_revision ?? "未確認"}です。
+              この比較だけでは承認可能とは判断できません。
+            </p>
+          )}
+          <Difference
+            key={JSON.stringify([proposalId, baseRevision, snap.proposal.revision, refreshNo])}
+            snap={snap}
+          />
         </>
       ) : (
-        <p role="status">{!enabled || !online
-          ? "正本の現行状態を確認できないため、比較を保留しています。"
-          : current?.failed ?? "比較内容を取得中"}</p>
+        <p role="status">
+          {!enabled || !online
+            ? "正本の現行状態を確認できないため、比較を保留しています。"
+            : (current?.failed ?? "比較内容を取得中")}
+        </p>
       )}
       <button type="button" disabled={!enabled || !online} onClick={() => refresh((n) => n + 1)}>
         比較を再読み込み
@@ -476,201 +516,221 @@ function RevisionReview({ documentId, panel = false }: { documentId: string; pan
   return (
     <Surface className="doc doc-review" aria-label="改訂案の比較・承認">
       <div className="doc-review-scroll">
-      <nav>
-        <Link to="/documents/$documentId" params={{ documentId }}>
-          この文書を開く
-        </Link>
-      </nav>
-      <h1>改訂案の比較・承認</h1>
-      {!online && (
-        <p role="status">
-          {offlineReason}
-          {value && (
-            <>
-              {" "}
-              最終取得 <FullDateTime value={value.time} />
-            </>
-          )}
-        </p>
-      )}
-      {loading && <p role="status">比較内容を取得中</p>}
-      {loadError && (
-        <p role="alert">
-          {loadError === "not_a_revision_proposal"
-            ? "指定された文書は改訂案ではありません"
-            : loadError === "base_document_not_found"
-              ? "元の正本が見つかりません"
-              : loadError === "document_not_found"
-                ? "改訂案が見つかりません"
-                : !navigator.onLine
-                  ? "オフラインです"
-                  : "比較内容を取得できませんでした"}
-          {value && (
-            <>
-              。最後の表示を保持しています。最終取得 <FullDateTime value={value.time} />
-            </>
-          )}{" "}
-          <button
-            type="button"
-            disabled={busy || loading}
-            onClick={() => void (unknown ? reconcile() : refresh())}
-          >
-            再取得
-          </button>
-        </p>
-      )}
-      {value && (
-        <>
-          <section aria-label="比較の情報">
-            <h2>改訂案：{value.proposal.title}</h2>
-            <p>
-              作成者：{authorText(value.proposal.author)} · {statusNames[value.proposal.doc_status]}{" "}
-              · 版 {value.proposal.revision} · 起案{" "}
-              <FullDateTime value={value.proposal.created_at} /> · 更新{" "}
-              <FullDateTime value={value.proposal.updated_at} />
-            </p>
-            <h2>元の正本：{value.base.title}</h2>
-            <p>
-              作成者：{authorText(value.base.author)} · {statusNames[value.base.doc_status]} ·
-              起案時の基準版 {value.proposal.base_document_revision ?? "記録なし"} · 現在の版{" "}
-              {value.base.revision} · 自動参照 {value.base.is_pinned_context ? "ON" : "OFF"} ·
-              リンク {value.links} 件 · 更新 <FullDateTime value={value.base.updated_at} />
-            </p>
-            <p>
-              所属：
-              {projects.projects.find((p) => p.id === value.proposal.project_id)?.name ??
-                value.proposal.project_id ??
-                "未所属"}
-            </p>
-          </section>
-          <aside className="doc-warning" aria-label="旧版リンクへの影響">既存タスクからのリンク（{value.links}件）は旧版を指し続けます。承認後に、新しい正本へ必要なリンクを手動で作成できます。</aside>
-          <Difference key={`${value.base.revision}:${value.proposal.revision}`} snap={value} />
-          <Link to="/documents/$documentId" params={{ documentId: value.base.id }}>元文書の全文を開く</Link>
-          {issue && (
-            <aside aria-label="承認の競合">
-              <p>{issueCopy[issue]}</p>
-              {staleFacts ? (
-                <p>最後に取得した比較を表示しています。現在の版・状態は未確認です。</p>
-              ) : (
-                <>
-                  <p>
-                    元文書：{statusNames[value.base.doc_status]}／現在の版 {value.base.revision} ·
-                    改訂案：{statusNames[value.proposal.doc_status]}
-                  </p>
-                  <Link to="/documents/$documentId" params={{ documentId: value.base.id }}>
-                    {value.base.doc_status === "canonical"
-                      ? "現在の元正本を開く"
-                      : "元文書（旧版）を開く"}
-                  </Link>
-                </>
-              )}{" "}
-              {!staleFacts && value.latestCanonicalId && (
-                <Link to="/documents/$documentId" params={{ documentId: value.latestCanonicalId }}>
-                  現在の後継正本を開く
-                </Link>
-              )}{" "}
-              {!staleFacts &&
-                value.directSuccessorId &&
-                value.directSuccessorId !== value.latestCanonicalId && (
-                  <Link
-                    to="/documents/$documentId"
-                    params={{ documentId: value.directSuccessorId }}
-                  >
-                    直接の後継を履歴として開く（現在の正本ではありません）
-                  </Link>
-                )}{" "}
-              {value.proposal.project_id && (
-                <Link to="/projects/$projectId" params={{ projectId: value.proposal.project_id }}>
-                  プロジェクト会話へ戻る
-                </Link>
-              )}{" "}
-              {
-                <button
-                  type="button"
-                  disabled={loading || busy || unknown}
-                  onClick={() => void refresh()}
-                >
-                  最新の内容を読み直す
-                </button>
-              }
-            </aside>
-          )}
-          {readonly && (
-            <p>所属プロジェクトが閲覧専用、または状態を確認できないため変更できません。</p>
-          )}
-          {value.proposal.project_id !== value.base.project_id && (
-            <p>元の正本と改訂案の所属が異なるため承認できません。</p>
-          )}
-          {issue !== "processed" && !returned && (
-            <section aria-label="承認前の確認">
-              <h2>承認前の確認</h2>
-              <p>
-                承認すると、この改訂案が新しい正本になり、元の正本『{value.base.title}
-                』はアーカイブ（読み取り専用）になります。Phase 1 では復元できません。
-              </p>
-
-            </section>
-          )}
-          {value.proposal.doc_status === "proposal" && issue !== "processed" && !returned && (
+        <nav>
+          <Link to="/documents/$documentId" params={{ documentId }}>
+            この文書を開く
+          </Link>
+        </nav>
+        <h1>改訂案の比較・承認</h1>
+        {!online && (
+          <p role="status">
+            {offlineReason}
+            {value && (
+              <>
+                {" "}
+                最終取得 <FullDateTime value={value.time} />
+              </>
+            )}
+          </p>
+        )}
+        {loading && <p role="status">比較内容を取得中</p>}
+        {loadError && (
+          <p role="alert">
+            {loadError === "not_a_revision_proposal"
+              ? "指定された文書は改訂案ではありません"
+              : loadError === "base_document_not_found"
+                ? "元の正本が見つかりません"
+                : loadError === "document_not_found"
+                  ? "改訂案が見つかりません"
+                  : !navigator.onLine
+                    ? "オフラインです"
+                    : "比較内容を取得できませんでした"}
+            {value && (
+              <>
+                。最後の表示を保持しています。最終取得 <FullDateTime value={value.time} />
+              </>
+            )}{" "}
             <button
               type="button"
-              disabled={!online || busy || loading || readonly || unknown || staleFacts}
-              onClick={() => setArchive(true)}
+              disabled={busy || loading}
+              onClick={() => void (unknown ? reconcile() : refresh())}
             >
-              この改訂案をアーカイブする
+              再取得
             </button>
-          )}
-          {archive && (
-            <Dialog title="アーカイブの確認" close={() => setArchive(false)}>
+          </p>
+        )}
+        {value && (
+          <>
+            <section aria-label="比較の情報">
+              <h2>改訂案：{value.proposal.title}</h2>
               <p>
-                『{value.proposal.title}』をアーカイブします。通常一覧・新規リンク候補・AI
-                の自動参照から除外されます。Phase 1 では復元できません。
+                作成者：{authorText(value.proposal.author)} ·{" "}
+                {statusNames[value.proposal.doc_status]} · 版 {value.proposal.revision} · 起案{" "}
+                <FullDateTime value={value.proposal.created_at} /> · 更新{" "}
+                <FullDateTime value={value.proposal.updated_at} />
               </p>
-              <button type="button" onClick={() => setArchive(false)}>
-                キャンセル
-              </button>{" "}
+              <h2>元の正本：{value.base.title}</h2>
+              <p>
+                作成者：{authorText(value.base.author)} · {statusNames[value.base.doc_status]} ·
+                起案時の基準版 {value.proposal.base_document_revision ?? "記録なし"} · 現在の版{" "}
+                {value.base.revision} · 自動参照 {value.base.is_pinned_context ? "ON" : "OFF"} ·
+                リンク {value.links} 件 · 更新 <FullDateTime value={value.base.updated_at} />
+              </p>
+              <p>
+                所属：
+                {projects.projects.find((p) => p.id === value.proposal.project_id)?.name ??
+                  value.proposal.project_id ??
+                  "未所属"}
+              </p>
+            </section>
+            <aside className="doc-warning" aria-label="旧版リンクへの影響">
+              既存タスクからのリンク（{value.links}
+              件）は旧版を指し続けます。承認後に、新しい正本へ必要なリンクを手動で作成できます。
+            </aside>
+            <Difference key={`${value.base.revision}:${value.proposal.revision}`} snap={value} />
+            <Link to="/documents/$documentId" params={{ documentId: value.base.id }}>
+              元文書の全文を開く
+            </Link>
+            {issue && (
+              <aside aria-label="承認の競合">
+                <p>{issueCopy[issue]}</p>
+                {staleFacts ? (
+                  <p>最後に取得した比較を表示しています。現在の版・状態は未確認です。</p>
+                ) : (
+                  <>
+                    <p>
+                      元文書：{statusNames[value.base.doc_status]}／現在の版 {value.base.revision} ·
+                      改訂案：{statusNames[value.proposal.doc_status]}
+                    </p>
+                    <Link to="/documents/$documentId" params={{ documentId: value.base.id }}>
+                      {value.base.doc_status === "canonical"
+                        ? "現在の元正本を開く"
+                        : "元文書（旧版）を開く"}
+                    </Link>
+                  </>
+                )}{" "}
+                {!staleFacts && value.latestCanonicalId && (
+                  <Link
+                    to="/documents/$documentId"
+                    params={{ documentId: value.latestCanonicalId }}
+                  >
+                    現在の後継正本を開く
+                  </Link>
+                )}{" "}
+                {!staleFacts &&
+                  value.directSuccessorId &&
+                  value.directSuccessorId !== value.latestCanonicalId && (
+                    <Link
+                      to="/documents/$documentId"
+                      params={{ documentId: value.directSuccessorId }}
+                    >
+                      直接の後継を履歴として開く（現在の正本ではありません）
+                    </Link>
+                  )}{" "}
+                {value.proposal.project_id && (
+                  <Link to="/projects/$projectId" params={{ projectId: value.proposal.project_id }}>
+                    プロジェクト会話へ戻る
+                  </Link>
+                )}{" "}
+                {
+                  <button
+                    type="button"
+                    disabled={loading || busy || unknown}
+                    onClick={() => void refresh()}
+                  >
+                    最新の内容を読み直す
+                  </button>
+                }
+              </aside>
+            )}
+            {readonly && (
+              <p>所属プロジェクトが閲覧専用、または状態を確認できないため変更できません。</p>
+            )}
+            {value.proposal.project_id !== value.base.project_id && (
+              <p>元の正本と改訂案の所属が異なるため承認できません。</p>
+            )}
+            {issue !== "processed" && !returned && (
+              <section aria-label="承認前の確認">
+                <h2>承認前の確認</h2>
+                <p>
+                  承認すると、この改訂案が新しい正本になり、元の正本『{value.base.title}
+                  』はアーカイブ（読み取り専用）になります。Phase 1 では復元できません。
+                </p>
+              </section>
+            )}
+            {value.proposal.doc_status === "proposal" && issue !== "processed" && !returned && (
               <button
                 type="button"
-                disabled={!online || readonly || loading || staleFacts}
-                onClick={() => void archiveProposal()}
+                disabled={!online || busy || loading || readonly || unknown || staleFacts}
+                onClick={() => setArchive(true)}
               >
-                確定する
+                この改訂案をアーカイブする
               </button>
-            </Dialog>
-          )}
-          <p role="status">
-            {busy ? (pending.current ? "承認を処理中…" : "アーカイブを処理中…") : message}
-          </p>
-          {unknown && (
-            <button type="button" disabled={busy || loading} onClick={() => void reconcile()}>
-              最新の状態を確認する
-            </button>
-          )}
-          {returned && (
-            <p>
-              自動参照：{value.proposal.is_pinned_context ? "ON" : "OFF"}{" "}
-              <Link to="/documents/$documentId" params={{ documentId }}>
-                新しい正本を開く
-              </Link>{" "}
-              <Link to="/documents/$documentId" params={{ documentId: value.base.id }}>
-                アーカイブされた旧版を確認する
-              </Link>
+            )}
+            {archive && (
+              <Dialog title="アーカイブの確認" close={() => setArchive(false)}>
+                <p>
+                  『{value.proposal.title}』をアーカイブします。通常一覧・新規リンク候補・AI
+                  の自動参照から除外されます。Phase 1 では復元できません。
+                </p>
+                <button type="button" onClick={() => setArchive(false)}>
+                  キャンセル
+                </button>{" "}
+                <button
+                  type="button"
+                  disabled={!online || readonly || loading || staleFacts}
+                  onClick={() => void archiveProposal()}
+                >
+                  確定する
+                </button>
+              </Dialog>
+            )}
+            <p role="status">
+              {busy ? (pending.current ? "承認を処理中…" : "アーカイブを処理中…") : message}
             </p>
-          )}
-        </>
-      )}
+            {unknown && (
+              <button type="button" disabled={busy || loading} onClick={() => void reconcile()}>
+                最新の状態を確認する
+              </button>
+            )}
+            {returned && (
+              <p>
+                自動参照：{value.proposal.is_pinned_context ? "ON" : "OFF"}{" "}
+                <Link to="/documents/$documentId" params={{ documentId }}>
+                  新しい正本を開く
+                </Link>{" "}
+                <Link to="/documents/$documentId" params={{ documentId: value.base.id }}>
+                  アーカイブされた旧版を確認する
+                </Link>
+              </p>
+            )}
+          </>
+        )}
       </div>
       {value && issue !== "processed" && !returned && (
         <footer className="doc-review-actions">
           <label>
-            <input type="checkbox" checked={!!value.base.is_pinned_context && inherit}
-              disabled={!value.base.is_pinned_context || disabled} onChange={(e) => setInherit(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={!!value.base.is_pinned_context && inherit}
+              disabled={!value.base.is_pinned_context || disabled}
+              onChange={(e) => setInherit(e.target.checked)}
+            />
             自動参照（📌）を新しい正本へ引き継ぐ
           </label>
           {!value.base.is_pinned_context && <small>元正本が OFF のため引き継ぎません。</small>}
           <div>
-            <button type="button" disabled aria-describedby={rejectHint}>却下</button>
-            <button type="button" className="doc-primary" disabled={disabled} onClick={() => void submit()}>正本として承認</button>
+            <button type="button" disabled aria-describedby={rejectHint}>
+              却下
+            </button>
+            <button
+              type="button"
+              className="doc-primary"
+              disabled={disabled}
+              onClick={() => void submit()}
+            >
+              正本として承認
+            </button>
           </div>
           <small id={rejectHint}>却下は未対応です。アーカイブは別操作です。</small>
         </footer>

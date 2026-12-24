@@ -174,10 +174,7 @@ export function SetupScreen() {
               </div>
             ) : (
               <>
-                <ul
-                  data-testid="setup-provider-list"
-                  className="space-y-3"
-                >
+                <ul data-testid="setup-provider-list" className="space-y-3">
                   {providers.map((provider) => {
                     const checkState = connectionChecks[provider.id] ?? { status: "unchecked" };
                     const feedback = enableFeedback[provider.id] ?? { status: "idle" };

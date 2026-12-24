@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { StatusBanner } from "../components/anomaly";
-import { isValidSaveAck } from "../lib/outbox/types";
 import { FullDateTime, OngoingElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import type { OutboxEntry } from "../lib/outbox";
+import { isValidSaveAck } from "../lib/outbox/types";
 import type { ResolvedConversationInfo, ResolvedMemberInfo } from "./model";
 import { outboxMessageLink } from "./outbox-message-link";
 import type { OutboxLookupStatus } from "./use-outbox-lookups";
@@ -137,7 +137,9 @@ export function OutboxAckedSection({
               >
                 <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                   <strong className="text-sm text-foreground">{convInfo.label}</strong>
-                  <span className="rounded-full bg-[var(--color-member-green-soft)] px-2 py-1 text-xs font-semibold text-[var(--color-member-green)]">受付済み</span>
+                  <span className="rounded-full bg-[var(--color-member-green-soft)] px-2 py-1 text-xs font-semibold text-[var(--color-member-green)]">
+                    受付済み
+                  </span>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                     <span>
                       宛先：<span className="text-foreground">{memberInfo.label}</span>
@@ -146,8 +148,14 @@ export function OutboxAckedSection({
                 </div>
 
                 <p className="text-xs text-muted-foreground">
-                  {entry.last_attempt_at !== null && <>最終試行 <FullDateTime value={entry.last_attempt_at} />・</>}
-                  {isValidSaveAck(entry.save_ack, entry.message_id) ? "サーバー永続化完了" : "サーバー受付済み（応答記録を確認できません）"}
+                  {entry.last_attempt_at !== null && (
+                    <>
+                      最終試行 <FullDateTime value={entry.last_attempt_at} />・
+                    </>
+                  )}
+                  {isValidSaveAck(entry.save_ack, entry.message_id)
+                    ? "サーバー永続化完了"
+                    : "サーバー受付済み（応答記録を確認できません）"}
                   {entry.reconcile_failed ? "・確定一覧との照合未完了" : "・同期中"}
                 </p>
 

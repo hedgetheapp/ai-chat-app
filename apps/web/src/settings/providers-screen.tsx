@@ -318,10 +318,7 @@ export function ProvidersScreen() {
                 利用できる接続がまだ反映されていません。接続定義の追加・反映後に再読み込みしてください。
               </div>
             ) : (
-              <ul
-                data-testid="providers-list"
-                className="space-y-3"
-              >
+              <ul data-testid="providers-list" className="space-y-3">
                 {providers.map((provider) => {
                   const checkState = connectionChecks[provider.id] ?? { status: "unchecked" };
                   const feedback = enableFeedback[provider.id] ?? { status: "idle" };

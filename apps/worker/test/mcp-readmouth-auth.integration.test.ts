@@ -30,7 +30,7 @@ async function insertFixture(
   const { results: columns } = await db.prepare("PRAGMA table_info(" + table + ")").all<Column>();
   const available = new Set(columns.map((column) => column.name));
   for (const key of required) {
-    if (!available.has(key) || !Object.prototype.hasOwnProperty.call(values, key)) {
+    if (!available.has(key) || !Object.hasOwn(values, key)) {
       throw new Error("Fixture/schema mismatch: " + table + "." + key);
     }
   }

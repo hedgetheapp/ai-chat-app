@@ -1,4 +1,3 @@
-import { localDiscardAction, outboxHeading, outboxStateChip } from "./g8-presentation";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProjectSummary } from "../frame";
 import {
@@ -10,6 +9,7 @@ import {
   type OutboxStorageStatus,
 } from "../lib/outbox";
 import type { OutboxConversationSummary, OutboxMemberSummary } from "./api";
+import { localDiscardAction, outboxHeading, outboxStateChip } from "./g8-presentation";
 import {
   canCancelOutboxEntry,
   canMutateOutbox,

@@ -91,10 +91,19 @@ export async function listing(project: string | null, archived: boolean, signal:
   return x.documents;
 }
 export function validPending(value: unknown, base: string): value is PendingRevision[] {
-  return Array.isArray(value) && value.every((p) =>
-    object(p) && typeof p.id === "string" && p.id.trim() !== "" && p.id !== base &&
-    typeof p.title === "string" && p.title.trim() !== "") &&
-    new Set(value.map((p) => p.id)).size === value.length;
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (p) =>
+        object(p) &&
+        typeof p.id === "string" &&
+        p.id.trim() !== "" &&
+        p.id !== base &&
+        typeof p.title === "string" &&
+        p.title.trim() !== "",
+    ) &&
+    new Set(value.map((p) => p.id)).size === value.length
+  );
 }
 export async function detail(key: string, signal?: AbortSignal) {
   const { document: d } = await request(docPath(key), signal);

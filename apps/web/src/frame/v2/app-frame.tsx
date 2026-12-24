@@ -246,7 +246,18 @@ function Workspace({ pathname }: { pathname: string }) {
         }}
       >
         全スレッド{" "}
-        <span aria-label="要対応件数" title={c?.snapshot?.as_of}>
+        <span
+          role="img"
+          aria-label={
+            "要対応件数 " +
+            (attention === undefined
+              ? "—"
+              : c?.indexState === "ready"
+                ? String(attention)
+                : "—（前回 " + attention + "）")
+          }
+          title={c?.snapshot?.as_of}
+        >
           {attention === undefined
             ? "—"
             : c?.indexState === "ready"

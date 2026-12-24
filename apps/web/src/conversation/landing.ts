@@ -27,13 +27,19 @@ export function matchesThread(
 /** The same branchability/public evidence is required by the dedicated host.
  *  A confirmed-row wrapper alone is not evidence of a public origin. */
 export function isPublicThreadRoot(
-  message: Pick<ConfirmedMessage, "conversation_id" | "project_id" | "sender_type" | "delivery_status">,
+  message: Pick<
+    ConfirmedMessage,
+    "conversation_id" | "project_id" | "sender_type" | "delivery_status"
+  >,
   parent: string,
   project: string | null,
 ) {
-  return message.conversation_id === parent && message.project_id === project &&
+  return (
+    message.conversation_id === parent &&
+    message.project_id === project &&
     ((message.sender_type === "user" && message.delivery_status === "accepted") ||
-      (message.sender_type === "ai_member" && message.delivery_status === "completed"));
+      (message.sender_type === "ai_member" && message.delivery_status === "completed"))
+  );
 }
 
 /** Exact membership of an explicitly targeted child in a fresh parent-scoped
@@ -125,8 +131,10 @@ export async function locate(
   // NOT an error fallback: failed/denied scope reads and nonmatches stop.
   // S11's supplied detail, 403/local and other explicit-detail paths stay as
   // before; InlineThread still requires actual detail for editor availability.
-  const scoped409Target = request.purpose === "409" && !request.threadDetail &&
-    target && target !== parent ? target : null;
+  const scoped409Target =
+    request.purpose === "409" && !request.threadDetail && target && target !== parent
+      ? target
+      : null;
   let threads: readonly ConversationDetail[];
   if (request.threadDetail) {
     threads = [request.threadDetail];
@@ -153,8 +161,13 @@ export async function locate(
     const hasRoot = () =>
       session
         .snapshot()
-        .displayState.rows.some((r) => r.kind === "confirmed" && r.message_id === root &&
-          (!scoped409Target || (r.message.id === root && isPublicThreadRoot(r.message, parent, project))));
+        .displayState.rows.some(
+          (r) =>
+            r.kind === "confirmed" &&
+            r.message_id === root &&
+            (!scoped409Target ||
+              (r.message.id === root && isPublicThreadRoot(r.message, parent, project))),
+        );
     if (kind === "local" && !hasRoot()) {
       if (!(await session.request()) || signal.aborted) return null;
     }
@@ -165,11 +178,20 @@ export async function locate(
       continue;
     }
     if (signal.aborted || !hasRoot()) return null;
-    if (scoped409Target && !child.snapshot().displayState.rows.some((row) =>
-      row.kind === "confirmed" && row.message_id === messageId &&
-      row.message.id === messageId && row.message.conversation_id === thread.id &&
-      row.message.project_id === project,
-    )) return missing(child);
+    if (
+      scoped409Target &&
+      !child
+        .snapshot()
+        .displayState.rows.some(
+          (row) =>
+            row.kind === "confirmed" &&
+            row.message_id === messageId &&
+            row.message.id === messageId &&
+            row.message.conversation_id === thread.id &&
+            row.message.project_id === project,
+        )
+    )
+      return missing(child);
     beforeExpand?.(thread.id);
     conversationSessionStore.expandThread(parent, {
       verifiedParent: true,

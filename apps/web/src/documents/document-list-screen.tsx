@@ -209,20 +209,24 @@ export function DocumentList({
         {rows.map((d) => {
           return (
             <li key={d.id} className="doc-result-row">
-              <div className="doc-title-row"><Link
-                data-doc={d.id}
-                to="/documents/$documentId"
-                params={{ documentId: d.id }}
-                search={project ? {} : { fromProject: q.fromProject, fromTasks: q.fromTasks }}
-                onFocus={() => {
-                  focus.current = d.id;
-                }}
-              >
-                {d.title}
-              </Link>{" "}
-              <span className={`doc-badge ${d.doc_status}`}>{statusNames[d.doc_status]}</span></div>
+              <div className="doc-title-row">
+                <Link
+                  data-doc={d.id}
+                  to="/documents/$documentId"
+                  params={{ documentId: d.id }}
+                  search={project ? {} : { fromProject: q.fromProject, fromTasks: q.fromTasks }}
+                  onFocus={() => {
+                    focus.current = d.id;
+                  }}
+                >
+                  {d.title}
+                </Link>{" "}
+                <span className={`doc-badge ${d.doc_status}`}>{statusNames[d.doc_status]}</span>
+              </div>
               <div className="doc-row-byline">
-                {d.project_id && d.doc_status === "canonical" && !!d.is_pinned_context && <span className="doc-pin">📌 自動参照</span>}
+                {d.project_id && d.doc_status === "canonical" && !!d.is_pinned_context && (
+                  <span className="doc-pin">📌 自動参照</span>
+                )}
                 <span>作成：{authorText(d.author)}</span>
               </div>
               {d.doc_status === "proposal" && d.base_document_id && (

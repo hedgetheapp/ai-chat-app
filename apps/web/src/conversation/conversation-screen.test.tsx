@@ -46,9 +46,9 @@ import { MainConversationScreen } from "./screens";
 import { conversationSessionStore } from "./store";
 import { conversationSession, useConversationSyncSession } from "./sync-session";
 import { ThreadIndex } from "./thread-index";
-import { ThreadPanels } from "./thread-panels";
-import { ThreadWorkspace,useThreadWorkspace } from "./thread-workspace";
 import type { ThreadCard } from "./thread-index-model";
+import { ThreadPanels } from "./thread-panels";
+import { ThreadWorkspace, useThreadWorkspace } from "./thread-workspace";
 import type {
   ConversationDetail,
   ConversationMember,
@@ -296,17 +296,24 @@ describe("Conversation screen & component tests (T-23)", () => {
     globalThis.ResizeObserver = originalResizeObserver;
   });
 
-  function TestHost(){
-    const c=useThreadWorkspace();
-    return c?.target?<ThreadPanels project={c.target.ref.project_id}/>:null;
+  // biome-ignore lint/correctness/noComponentHookFactories: テスト内でフックを使う検証用コンポーネントのため
+  function TestHost() {
+    const c = useThreadWorkspace();
+    return c?.target ? <ThreadPanels project={c.target.ref.project_id} /> : null;
   }
-  function renderInProviders(ui: ReactNode, engine: OutboxEngine, ownPanel=false) {
+  function renderInProviders(ui: ReactNode, engine: OutboxEngine, ownPanel = false) {
     enginesToStop.push(engine);
     return render(
       <OutboxProvider engine={engine}>
         <UnsavedChangesProvider>
           <WindowsProvider>
-            <ProjectsProvider><ThreadWorkspace>{ui}<WindowHost/>{!ownPanel&&<TestHost/>}</ThreadWorkspace></ProjectsProvider>
+            <ProjectsProvider>
+              <ThreadWorkspace>
+                {ui}
+                <WindowHost />
+                {!ownPanel && <TestHost />}
+              </ThreadWorkspace>
+            </ProjectsProvider>
           </WindowsProvider>
         </UnsavedChangesProvider>
       </OutboxProvider>,
@@ -1569,7 +1576,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
 
       // 1) スレッド内のメッセージ ID を ?message= で指定 → スレッドを自動展開して対象行を強調
-      const {router}=renderWithRouter("/?message=msg-in-thread", engine);
+      const { router } = renderWithRouter("/?message=msg-in-thread", engine);
       const threadSection = await screen.findByTestId("inline-thread-thread-99");
       await waitFor(() => {
         const targetRow = within(threadSection).getByTestId("message-row-msg-in-thread");
@@ -1577,10 +1584,20 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
 
       // 同じ accepted message の409確認を、送信箱から別routeに着地する実経路でも固定する。
-      await act(async()=>{await router.navigate({to:"/outbox"})});
-      await act(async()=>{await router.navigate({to:"/",search:{message:"msg-in-thread"},hash:"outbox:409:thread-99"})});
-      const newHost=await screen.findByTestId("inline-thread-thread-99");
-      await waitFor(()=>expect(within(newHost).getByTestId("message-row-msg-in-thread")).toHaveClass("ring-2"));
+      await act(async () => {
+        await router.navigate({ to: "/outbox" });
+      });
+      await act(async () => {
+        await router.navigate({
+          to: "/",
+          search: { message: "msg-in-thread" },
+          hash: "outbox:409:thread-99",
+        });
+      });
+      const newHost = await screen.findByTestId("inline-thread-thread-99");
+      await waitFor(() =>
+        expect(within(newHost).getByTestId("message-row-msg-in-thread")).toHaveClass("ring-2"),
+      );
       expect(newHost.closest(".g3-host")).not.toBeNull();
       // 2) ジョブ起点行を直接 ?message= で指定 → 状態欄にフォーカス用 tabIndex=-1 が付く
       cleanup();
@@ -1756,122 +1773,249 @@ describe("Conversation screen & component tests (T-23)", () => {
   });
 
   describe("S11 スレッド一覧（旧6件の操作契約を移行）", () => {
-    const as_of="2026-12-15T02:00:00.000Z";
-    function card(id:string,patch:Partial<ThreadCard>={}):ThreadCard {
-      return {id,parent_id:"stream",root_id:"msg-root-1",project_id:"proj-alpha",project_name:"Alpha",
-        title:id,is_archived:0,replies:1,updated:as_of,excerpt:"公開済みの返信",sender_type:"ai_member",
-        sender_member_id:"mem-ai-2",actors:["member:mem-ai-2"],started_at:null,state:"approval",...patch};
+    const as_of = "2026-12-15T02:00:00.000Z";
+    function card(id: string, patch: Partial<ThreadCard> = {}): ThreadCard {
+      return {
+        id,
+        parent_id: "stream",
+        root_id: "msg-root-1",
+        project_id: "proj-alpha",
+        project_name: "Alpha",
+        title: id,
+        is_archived: 0,
+        replies: 1,
+        updated: as_of,
+        excerpt: "公開済みの返信",
+        sender_type: "ai_member",
+        sender_member_id: "mem-ai-2",
+        actors: ["member:mem-ai-2"],
+        started_at: null,
+        state: "approval",
+        ...patch,
+      };
     }
-    const listed=(...items:ThreadCard[])=>jsonResponse({version:1,as_of,items});
-    const list=(project="proj-alpha",visible=true)=><ThreadIndex origin="chat" project={project} visible={visible}/>;
-    const refresh=()=>fireEvent.click(screen.getByRole("button",{name:"最新を取得"}));
-    it("shows confirmed thread fields and discards stale latest read (旧行項目・最新競合)",async()=>{
-      let phase=0,late!:(value:Response)=>void;
-      vi.spyOn(globalThis,"fetch").mockImplementation(async input=>{
-        const url=String(input);
-        if(url.includes("/members"))return jsonResponse({members:MEMBERS});
-        if(url.includes("view=thread-index-v1"))return phase===0?listed(card("アーカイブ議論",{is_archived:1,excerpt:"# Markdown見出し **太字** テキスト"})):phase===1?new Promise<Response>(r=>{late=r}):listed(card("最新スレッド"));
-        return jsonResponse({},404);
+    const listed = (...items: ThreadCard[]) => jsonResponse({ version: 1, as_of, items });
+    const list = (project = "proj-alpha", visible = true) => (
+      <ThreadIndex origin="chat" project={project} visible={visible} />
+    );
+    const refresh = () => fireEvent.click(screen.getByRole("button", { name: "最新を取得" }));
+    it("shows confirmed thread fields and discards stale latest read (旧行項目・最新競合)", async () => {
+      let phase = 0,
+        late!: (value: Response) => void;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+        if (url.includes("view=thread-index-v1"))
+          return phase === 0
+            ? listed(
+                card("アーカイブ議論", {
+                  is_archived: 1,
+                  excerpt: "# Markdown見出し **太字** テキスト",
+                }),
+              )
+            : phase === 1
+              ? new Promise<Response>((r) => {
+                  late = r;
+                })
+              : listed(card("最新スレッド"));
+        return jsonResponse({}, 404);
       });
       render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
-      const old=(await screen.findByText("アーカイブ議論")).closest("button");
-      if(!old)throw Error("card missing");
-      await waitFor(()=>expect(old).toHaveTextContent("ボブ"));
-      expect(old).toHaveTextContent("アーカイブ済み");expect(old).toHaveTextContent("承認待ち");
+      const old = (await screen.findByText("アーカイブ議論")).closest("button");
+      if (!old) throw Error("card missing");
+      await waitFor(() => expect(old).toHaveTextContent("ボブ"));
+      expect(old).toHaveTextContent("アーカイブ済み");
+      expect(old).toHaveTextContent("承認待ち");
       expect(old).toHaveTextContent("# Markdown見出し **太字** テキスト");
-      expect(old.querySelector("strong")).toBeNull();expect(old.querySelector("h1")).toBeNull();
-      phase=1;refresh();await waitFor(()=>expect(late).toBeDefined());
-      phase=2;refresh();await screen.findByText("最新スレッド");
-      await act(async()=>late(listed(card("旧応答"))));
-      expect(screen.queryByText("旧応答")).toBeNull();expect(screen.getByText("最新スレッド")).toBeVisible();
+      expect(old.querySelector("strong")).toBeNull();
+      expect(old.querySelector("h1")).toBeNull();
+      phase = 1;
+      refresh();
+      await waitFor(() => expect(late).toBeDefined());
+      phase = 2;
+      refresh();
+      await screen.findByText("最新スレッド");
+      await act(async () => late(listed(card("旧応答"))));
+      expect(screen.queryByText("旧応答")).toBeNull();
+      expect(screen.getByText("最新スレッド")).toBeVisible();
     });
-    it("latest read recovers after superseding a pending read (旧 more 再有効化)",async()=>{
-      let n=0,late!:(value:Response)=>void,aborted=false;
-      vi.spyOn(globalThis,"fetch").mockImplementation(async(input,init)=>{
-        if(String(input).includes("/members"))return jsonResponse({members:MEMBERS});
-        if(!String(input).includes("view=thread-index-v1"))return jsonResponse({},404);
-        if(++n===1)return listed(card("first"));
-        if(n===2){init?.signal?.addEventListener("abort",()=>{aborted=true});return new Promise<Response>(r=>{late=r})}
+    it("latest read recovers after superseding a pending read (旧 more 再有効化)", async () => {
+      let n = 0,
+        late!: (value: Response) => void,
+        aborted = false;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input).includes("/members")) return jsonResponse({ members: MEMBERS });
+        if (!String(input).includes("view=thread-index-v1")) return jsonResponse({}, 404);
+        if (++n === 1) return listed(card("first"));
+        if (n === 2) {
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+          });
+          return new Promise<Response>((r) => {
+            late = r;
+          });
+        }
         return listed(card("latest"));
       });
       render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
-      await screen.findByText("first");refresh();await waitFor(()=>expect(n).toBe(2));
-      refresh();await screen.findByText("latest");expect(aborted).toBe(true);
-      await act(async()=>late(listed(card("stale"))));
-      expect(screen.queryByText("stale")).toBeNull();expect(screen.getByRole("button",{name:"最新を取得"})).toBeEnabled();
+      await screen.findByText("first");
+      refresh();
+      await waitFor(() => expect(n).toBe(2));
+      refresh();
+      await screen.findByText("latest");
+      expect(aborted).toBe(true);
+      await act(async () => late(listed(card("stale"))));
+      expect(screen.queryByText("stale")).toBeNull();
+      expect(screen.getByRole("button", { name: "最新を取得" })).toBeEnabled();
     });
-    it("scope switch never adopts another project's rows (旧 project 切替)",async()=>{
-      let pending!:(value:Response)=>void,n=0;
-      const alpha=card("Alpha の返信"),beta=card("Beta の返信",{project_id:"proj-beta",project_name:"Beta",parent_id:"stream-beta"});
-      vi.spyOn(globalThis,"fetch").mockImplementation(async input=>{
-        if(String(input).includes("/members"))return jsonResponse({members:MEMBERS});
-        if(!String(input).includes("view=thread-index-v1"))return jsonResponse({},404);
-        if(++n===1)return listed(alpha,beta);
-        return new Promise<Response>(r=>{pending=r});
+    it("scope switch never adopts another project's rows (旧 project 切替)", async () => {
+      let pending!: (value: Response) => void,
+        n = 0;
+      const alpha = card("Alpha の返信"),
+        beta = card("Beta の返信", {
+          project_id: "proj-beta",
+          project_name: "Beta",
+          parent_id: "stream-beta",
+        });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        if (String(input).includes("/members")) return jsonResponse({ members: MEMBERS });
+        if (!String(input).includes("view=thread-index-v1")) return jsonResponse({}, 404);
+        if (++n === 1) return listed(alpha, beta);
+        return new Promise<Response>((r) => {
+          pending = r;
+        });
       });
-      const {rerender}=render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
+      const { rerender } = render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
       await screen.findByText("Alpha の返信");
-      refresh();await waitFor(()=>expect(n).toBe(2));
+      refresh();
+      await waitFor(() => expect(n).toBe(2));
       rerender(<ThreadWorkspace>{list("proj-beta")}</ThreadWorkspace>);
       expect(screen.queryByText("Alpha の返信")).toBeNull();
-      await act(async()=>pending(listed(alpha,beta)));
-      await screen.findByText("Beta の返信");expect(screen.queryByText("Alpha の返信")).toBeNull();
-      expect(screen.getByRole("button",{name:"最新を取得"})).toBeEnabled();
+      await act(async () => pending(listed(alpha, beta)));
+      await screen.findByText("Beta の返信");
+      expect(screen.queryByText("Alpha の返信")).toBeNull();
+      expect(screen.getByRole("button", { name: "最新を取得" })).toBeEnabled();
     });
-    it("preserves last successful list on read and exact-card open failures (旧次ページ・着地失敗)",async()=>{
-      const engine=createTestEngine("index-ownership");
-      let failRead=false,wrong=true;
-      const parent=makeConversationDetail({id:"stream",scope_type:"project_stream",project_id:"proj-alpha"});
-      const thread=makeConversationDetail({id:"thread-1",scope_type:"thread",project_id:"proj-alpha",parent_conversation_id:"stream",root_message_id:"msg-root-1",title:"正しい題名",is_archived:1});
-      vi.spyOn(globalThis,"fetch").mockImplementation(async input=>{
-        const url=String(input);
-        if(url.includes("view=thread-index-v1"))return failRead?jsonResponse({},503):listed(card("thread-1",{title:"保持対象スレッド"}));
-        if(url.endsWith("/conversations/thread-1"))return jsonResponse(thread);
-        if(url.endsWith("/conversations/stream"))return jsonResponse(parent);
-        if(url.endsWith("/stream/messages/msg-root-1"))return jsonResponse(makeMessage({id:"msg-root-1",conversation_id:"stream",project_id:wrong?"proj-beta":"proj-alpha"}));
-        if(url.includes("/thread-1/sync"))return jsonResponse(makeSyncResponse({conversation_id:"thread-1",messages:[makeMessage({id:"reply-1",conversation_id:"thread-1",project_id:"proj-alpha"})],boundary_seq:1,applied_last_seq:1}));
-        if(url.includes("/members"))return jsonResponse({members:MEMBERS,assignments:[]});
-        if(url.includes("/projects"))return jsonResponse({projects:PROJECTS});
-        return jsonResponse({providers:[]});
+    it("preserves last successful list on read and exact-card open failures (旧次ページ・着地失敗)", async () => {
+      const engine = createTestEngine("index-ownership");
+      let failRead = false,
+        wrong = true;
+      const parent = makeConversationDetail({
+        id: "stream",
+        scope_type: "project_stream",
+        project_id: "proj-alpha",
+      });
+      const thread = makeConversationDetail({
+        id: "thread-1",
+        scope_type: "thread",
+        project_id: "proj-alpha",
+        parent_conversation_id: "stream",
+        root_message_id: "msg-root-1",
+        title: "正しい題名",
+        is_archived: 1,
+      });
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("view=thread-index-v1"))
+          return failRead
+            ? jsonResponse({}, 503)
+            : listed(card("thread-1", { title: "保持対象スレッド" }));
+        if (url.endsWith("/conversations/thread-1")) return jsonResponse(thread);
+        if (url.endsWith("/conversations/stream")) return jsonResponse(parent);
+        if (url.endsWith("/stream/messages/msg-root-1"))
+          return jsonResponse(
+            makeMessage({
+              id: "msg-root-1",
+              conversation_id: "stream",
+              project_id: wrong ? "proj-beta" : "proj-alpha",
+            }),
+          );
+        if (url.includes("/thread-1/sync"))
+          return jsonResponse(
+            makeSyncResponse({
+              conversation_id: "thread-1",
+              messages: [
+                makeMessage({
+                  id: "reply-1",
+                  conversation_id: "thread-1",
+                  project_id: "proj-alpha",
+                }),
+              ],
+              boundary_seq: 1,
+              applied_last_seq: 1,
+            }),
+          );
+        if (url.includes("/members")) return jsonResponse({ members: MEMBERS, assignments: [] });
+        if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+        return jsonResponse({ providers: [] });
       });
       // Real detail uses the same provider/host, while a dedicated list stays in the center.
-      renderInProviders(<><ThreadIndex origin="chat" project="proj-alpha"/><ThreadPanels project="proj-alpha"/></>,engine,true);
-      const center=screen.getAllByRole("region",{name:"全スレッド一覧"})[0];
-      if(!center)throw Error("list");
-      const open=(await within(center).findByText("保持対象スレッド")).closest("button");
-      if(!open)throw Error("card");
-      failRead=true;fireEvent.click(within(center).getByRole("button",{name:"最新を取得"}));
-      await within(center).findByText(/一覧を取得できません/);expect(open).toBeVisible();
+      renderInProviders(
+        <>
+          <ThreadIndex origin="chat" project="proj-alpha" />
+          <ThreadPanels project="proj-alpha" />
+        </>,
+        engine,
+        true,
+      );
+      const center = screen.getAllByRole("region", { name: "全スレッド一覧" })[0];
+      if (!center) throw Error("list");
+      const open = (await within(center).findByText("保持対象スレッド")).closest("button");
+      if (!open) throw Error("card");
+      failRead = true;
+      fireEvent.click(within(center).getByRole("button", { name: "最新を取得" }));
+      await within(center).findByText(/一覧を取得できません/);
+      expect(open).toBeVisible();
       fireEvent.click(open);
       await screen.findByText(/宛先または分岐元を確認できません/);
-      expect(screen.queryByTestId("composer-submit-thread-1")).toBeNull();expect(open).toBeVisible();
-      wrong=false;const panel=screen.getByLabelText("スレッドパネル");
-      fireEvent.click(within(panel).getByRole("button",{name:"再取得"}));
+      expect(screen.queryByTestId("composer-submit-thread-1")).toBeNull();
+      expect(open).toBeVisible();
+      wrong = false;
+      const panel = screen.getByLabelText("スレッドパネル");
+      fireEvent.click(within(panel).getByRole("button", { name: "再取得" }));
       await screen.findByTestId("inline-thread-thread-1");
       expect(await screen.findByTestId("message-row-reply-1")).toBeVisible();
       expect(screen.getByTestId("conversation-readonly-thread-1")).toBeVisible();
     });
-    it.each([true,false])("pending latest never restores obsolete paging or a false current count; success=%s",async ok=>{
-      let n=0,release!:(value:Response)=>void,obsolete=0;
-      vi.spyOn(globalThis,"fetch").mockImplementation(async input=>{
-        const url=String(input);
-        if(url.includes("/members"))return jsonResponse({members:MEMBERS});
-        if(url.includes("/thread-replies")){obsolete++;return jsonResponse({},500)}
-        if(!url.includes("view=thread-index-v1"))return jsonResponse({},404);
-        if(++n===1)return listed(card("old"));
-        if(n===2)return new Promise<Response>(r=>{release=r});
-        return listed(card("recovered"));
-      });
-      render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
-      await screen.findByText("old");refresh();await waitFor(()=>expect(n).toBe(2));
-      expect(screen.getByText("old")).toBeVisible();
-      expect(screen.getByRole("button",{name:/進行中 —（前回 1）/})).toBeVisible();
-      expect(screen.queryByRole("button",{name:"さらに読み込む"})).toBeNull();
-      await act(async()=>release(ok?listed(card("new")):jsonResponse({},422)));
-      expect(await screen.findByText(ok?"new":"old")).toBeVisible();
-      if(!ok){await screen.findByText(/一覧上限/);expect(screen.getByRole("button",{name:/進行中 —（前回 1）/})).toBeVisible()}
-      refresh();await screen.findByText("recovered");expect(obsolete).toBe(0);
-    });
+    it.each([true, false])(
+      "pending latest never restores obsolete paging or a false current count; success=%s",
+      async (ok) => {
+        let n = 0,
+          release!: (value: Response) => void,
+          obsolete = 0;
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+          const url = String(input);
+          if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+          if (url.includes("/thread-replies")) {
+            obsolete++;
+            return jsonResponse({}, 500);
+          }
+          if (!url.includes("view=thread-index-v1")) return jsonResponse({}, 404);
+          if (++n === 1) return listed(card("old"));
+          if (n === 2)
+            return new Promise<Response>((r) => {
+              release = r;
+            });
+          return listed(card("recovered"));
+        });
+        render(<ThreadWorkspace>{list()}</ThreadWorkspace>);
+        await screen.findByText("old");
+        refresh();
+        await waitFor(() => expect(n).toBe(2));
+        expect(screen.getByText("old")).toBeVisible();
+        expect(screen.getByRole("button", { name: /進行中 —（前回 1）/ })).toBeVisible();
+        expect(screen.queryByRole("button", { name: "さらに読み込む" })).toBeNull();
+        await act(async () => release(ok ? listed(card("new")) : jsonResponse({}, 422)));
+        expect(await screen.findByText(ok ? "new" : "old")).toBeVisible();
+        if (!ok) {
+          await screen.findByText(/一覧上限/);
+          expect(screen.getByRole("button", { name: /進行中 —（前回 1）/ })).toBeVisible();
+        }
+        refresh();
+        await screen.findByText("recovered");
+        expect(obsolete).toBe(0);
+      },
+    );
   });
 
   it("keeps one send lock after closing and reopening a second composer", async () => {
@@ -2034,47 +2178,122 @@ describe("Conversation screen & component tests (T-23)", () => {
     expect(screen.getByText(/元の指名.*できません/)).toBeInTheDocument();
   });
 
-  it("keeps S11 through mismatched origin, failed read, tab departure and retry (real detail)",async()=>{
-    const engine=createTestEngine("s11-real");
+  it("keeps S11 through mismatched origin, failed read, tab departure and retry (real detail)", async () => {
+    const engine = createTestEngine("s11-real");
     enginesToStop.push(engine);
-    let mode="missing",indexReads=0,detailReads=0;
-    const parent=makeConversationDetail({id:"stream",scope_type:"project_stream",project_id:"proj-alpha"});
-    const thread=makeConversationDetail({id:"thread-1",scope_type:"thread",project_id:"proj-alpha",parent_conversation_id:"stream",root_message_id:"msg-root-1",title:"正しい題名",is_archived:1});
-    const card:ThreadCard={id:thread.id,parent_id:parent.id,root_id:"msg-root-1",project_id:"proj-alpha",project_name:"Alpha",title:"正しい題名",is_archived:1,replies:1,updated:"2026-12-15T02:00:00Z",excerpt:"公開済み返信",sender_type:"user",sender_member_id:null,actors:["user"],started_at:null,state:"approval"};
-    vi.spyOn(globalThis,"fetch").mockImplementation(async input=>{
-      const url=String(input);
-      if(url.includes("view=thread-index-v1")){indexReads++;return jsonResponse({version:1,as_of:"2026-12-15T02:00:00Z",items:[card]})}
-      if(url.includes("/members"))return jsonResponse({members:MEMBERS,assignments:[]});
-      if(url.includes("/projects"))return jsonResponse({projects:PROJECTS});
-      if(url.includes("conversations?project_id="))return jsonResponse({conversations:[parent]});
-      if(url.endsWith("/conversations/stream"))return jsonResponse(parent);
-      if(url.includes("/stream/sync"))return jsonResponse(makeSyncResponse({conversation_id:"stream",boundary_seq:1,applied_last_seq:1,messages:[makeMessage({id:"msg-root-1",conversation_id:"stream",project_id:"proj-alpha"})]}));
-      if(url.endsWith("/conversations/thread-1")){detailReads++;if(mode==="offline")return jsonResponse({},503);return jsonResponse({...thread,parent_conversation_id:mode==="missing"?"other":parent.id})}
-      if(url.endsWith("/stream/messages/msg-root-1"))return jsonResponse(makeMessage({id:"msg-root-1",conversation_id:"stream",project_id:"proj-alpha"}));
-      if(url.includes("/thread-1/sync"))return jsonResponse(makeSyncResponse({conversation_id:"thread-1",boundary_seq:1,applied_last_seq:1,messages:[makeMessage({id:"reply-1",conversation_id:"thread-1",project_id:"proj-alpha"})],job_snapshot:[makeJob({message_id:"reply-1",status:"running"})]}));
-      return jsonResponse({providers:[]});
+    let mode = "missing",
+      indexReads = 0,
+      detailReads = 0;
+    const parent = makeConversationDetail({
+      id: "stream",
+      scope_type: "project_stream",
+      project_id: "proj-alpha",
     });
-    renderWithRouter("/projects/proj-alpha",engine);
+    const thread = makeConversationDetail({
+      id: "thread-1",
+      scope_type: "thread",
+      project_id: "proj-alpha",
+      parent_conversation_id: "stream",
+      root_message_id: "msg-root-1",
+      title: "正しい題名",
+      is_archived: 1,
+    });
+    const card: ThreadCard = {
+      id: thread.id,
+      parent_id: parent.id,
+      root_id: "msg-root-1",
+      project_id: "proj-alpha",
+      project_name: "Alpha",
+      title: "正しい題名",
+      is_archived: 1,
+      replies: 1,
+      updated: "2026-12-15T02:00:00Z",
+      excerpt: "公開済み返信",
+      sender_type: "user",
+      sender_member_id: null,
+      actors: ["user"],
+      started_at: null,
+      state: "approval",
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("view=thread-index-v1")) {
+        indexReads++;
+        return jsonResponse({ version: 1, as_of: "2026-12-15T02:00:00Z", items: [card] });
+      }
+      if (url.includes("/members")) return jsonResponse({ members: MEMBERS, assignments: [] });
+      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.includes("conversations?project_id="))
+        return jsonResponse({ conversations: [parent] });
+      if (url.endsWith("/conversations/stream")) return jsonResponse(parent);
+      if (url.includes("/stream/sync"))
+        return jsonResponse(
+          makeSyncResponse({
+            conversation_id: "stream",
+            boundary_seq: 1,
+            applied_last_seq: 1,
+            messages: [
+              makeMessage({
+                id: "msg-root-1",
+                conversation_id: "stream",
+                project_id: "proj-alpha",
+              }),
+            ],
+          }),
+        );
+      if (url.endsWith("/conversations/thread-1")) {
+        detailReads++;
+        if (mode === "offline") return jsonResponse({}, 503);
+        return jsonResponse({
+          ...thread,
+          parent_conversation_id: mode === "missing" ? "other" : parent.id,
+        });
+      }
+      if (url.endsWith("/stream/messages/msg-root-1"))
+        return jsonResponse(
+          makeMessage({ id: "msg-root-1", conversation_id: "stream", project_id: "proj-alpha" }),
+        );
+      if (url.includes("/thread-1/sync"))
+        return jsonResponse(
+          makeSyncResponse({
+            conversation_id: "thread-1",
+            boundary_seq: 1,
+            applied_last_seq: 1,
+            messages: [
+              makeMessage({ id: "reply-1", conversation_id: "thread-1", project_id: "proj-alpha" }),
+            ],
+            job_snapshot: [makeJob({ message_id: "reply-1", status: "running" })],
+          }),
+        );
+      return jsonResponse({ providers: [] });
+    });
+    renderWithRouter("/projects/proj-alpha", engine);
     await screen.findByTestId("message-row-msg-root-1");
     fireEvent.click(screen.getByTestId("project-tab-replies"));
-    const list=await screen.findAllByRole("region",{name:"全スレッド一覧"});
-    const center=screen.getByRole("main");
-    const mainList=list.find(e=>center.contains(e));
-    if(!mainList)throw Error("center list missing");
-    const contents=mainList.querySelector<HTMLDivElement>(".g3-items");
-    if(!contents)throw Error("scroll list missing");
-    const open=(await within(mainList).findByText("正しい題名")).closest("button");
-    if(!open)throw Error("card missing");contents.scrollTop=125;fireEvent.click(open);
-    const panel=await screen.findByLabelText("スレッドパネル");
+    const list = await screen.findAllByRole("region", { name: "全スレッド一覧" });
+    const center = screen.getByRole("main");
+    const mainList = list.find((e) => center.contains(e));
+    if (!mainList) throw Error("center list missing");
+    const contents = mainList.querySelector<HTMLDivElement>(".g3-items");
+    if (!contents) throw Error("scroll list missing");
+    const open = (await within(mainList).findByText("正しい題名")).closest("button");
+    if (!open) throw Error("card missing");
+    contents.scrollTop = 125;
+    fireEvent.click(open);
+    const panel = await screen.findByLabelText("スレッドパネル");
     await within(panel).findByText(/宛先または分岐元を確認できません/);
-    expect(contents.scrollTop).toBe(125);expect(screen.queryByTestId("composer-submit-thread-1")).toBeNull();
-    mode="offline";fireEvent.click(within(panel).getByRole("button",{name:"再取得"}));
-    await waitFor(()=>expect(detailReads).toBe(2));await within(panel).findByText(/宛先または分岐元を確認できません/);
-    fireEvent.click(within(panel).getByRole("button",{name:"一覧に戻る"}));
+    expect(contents.scrollTop).toBe(125);
+    expect(screen.queryByTestId("composer-submit-thread-1")).toBeNull();
+    mode = "offline";
+    fireEvent.click(within(panel).getByRole("button", { name: "再取得" }));
+    await waitFor(() => expect(detailReads).toBe(2));
+    await within(panel).findByText(/宛先または分岐元を確認できません/);
+    fireEvent.click(within(panel).getByRole("button", { name: "一覧に戻る" }));
     fireEvent.click(screen.getByTestId("project-tab-documents"));
-    expect(screen.getByTestId("project-tab-documents")).toHaveAttribute("aria-selected","true");
+    expect(screen.getByTestId("project-tab-documents")).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByTestId("project-tab-replies"));
-    mode="found";fireEvent.click(await within(mainList).findByRole("button",{name:/正しい題名/}));
+    mode = "found";
+    fireEvent.click(await within(mainList).findByRole("button", { name: /正しい題名/ }));
     expect(await screen.findByTestId("inline-thread-thread-1")).toHaveTextContent("正しい題名");
     expect(await screen.findByTestId("message-row-reply-1")).toBeVisible();
     expect(screen.getByTestId("conversation-readonly-thread-1")).toBeInTheDocument();
@@ -3034,14 +3253,14 @@ describe("Conversation screen & component tests (T-23)", () => {
     expect(screen.getByTestId("message-row-child-b-0")).toBeVisible();
     // 旧Aを明示的に開き直して、追加返信の正しい所有・親との収束を検証する。
     // メインの未保存入力は先に利用者が解消し、切替で黙って捨てない。
-    fireEvent.change(screen.getByTestId("composer-input-conv-main"),{target:{value:""}});
+    fireEvent.change(screen.getByTestId("composer-input-conv-main"), { target: { value: "" } });
     fireEvent.click(screen.getByTestId("thread-toggle-a"));
     await advance(200);
     expect(screen.getByTestId("inline-thread-child-a")).toBeInTheDocument();
     expect(screen.queryByTestId("inline-thread-child-b")).toBeNull();
     expect(screen.getByTestId("message-row-child-a-1")).toBeVisible();
     expect(screen.getByTestId("thread-toggle-a")).toHaveTextContent("返信 2件");
-    expect(calls.slice(both).filter(id=>id==="conv-main").length).toBeLessThanOrEqual(3);
+    expect(calls.slice(both).filter((id) => id === "conv-main").length).toBeLessThanOrEqual(3);
     auto = true;
     await act(async () => {
       window.dispatchEvent(new Event("online"));

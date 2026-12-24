@@ -130,13 +130,16 @@ describe("S2 SetupScreen review fixes (round 2)", () => {
   });
 
   it("renders setup standalone and names unsupported capabilities plainly", async () => {
-    mockSetupApis({ getProviders: async () => jsonResponse({providers: [makeProvider({id: "prov-a", supports_model_selection: 0})]}) });
+    mockSetupApis({
+      getProviders: async () =>
+        jsonResponse({ providers: [makeProvider({ id: "prov-a", supports_model_selection: 0 })] }),
+    });
     renderSetup();
     const row = await screen.findByTestId("setup-provider-row-prov-a");
     expect(row).toHaveClass("rounded-[12px]", "border");
     expect(row).toHaveTextContent("モデル選択：この接続は非対応");
     expect(screen.queryByTestId("settings-tabs")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button",{name:"ログアウト"})).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "ログアウト" })).not.toBeInTheDocument();
   });
 
   // レビュアー指定の追加テスト①-A：有効 0 件からの結果不明では完了にせず、

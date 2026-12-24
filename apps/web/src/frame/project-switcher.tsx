@@ -153,9 +153,7 @@ export interface SidebarProjectSwitcherProps {
 /**
  * PC サイドバー内「プロジェクト」直下の S12 切替入口（設計判断 11）。
  */
-export function SidebarProjectSwitcher({
-  isProjectRouteActive,
-}: SidebarProjectSwitcherProps) {
+export function SidebarProjectSwitcher({ isProjectRouteActive }: SidebarProjectSwitcherProps) {
   const { setCurrentProjectId } = useProjects();
   const navigate = useNavigate();
 
@@ -170,7 +168,10 @@ export function SidebarProjectSwitcher({
   return (
     <div className="mt-1 pl-3" data-testid="sidebar-project-switcher">
       <div className="max-h-72 overflow-y-auto p-1.5">
-        <ProjectListContent onSelectProject={handleSelect} isProjectRouteActive={isProjectRouteActive} />
+        <ProjectListContent
+          onSelectProject={handleSelect}
+          isProjectRouteActive={isProjectRouteActive}
+        />
       </div>
     </div>
   );

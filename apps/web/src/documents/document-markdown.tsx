@@ -15,10 +15,11 @@ export function wikiRanges(container: HTMLElement): Range[] {
   while (n) {
     if (!n.parentElement?.closest("a, code, pre, textarea, script, style, input, button")) {
       const value = n.textContent ?? "";
-      for (const match of value.matchAll(/\[\[([^\[\]\r\n]{1,256})\]\]/g)) {
+      for (const match of value.matchAll(/\[\[([^[\]\r\n]{1,256})\]\]/g)) {
         if (!match[1]?.trim() || match.index === undefined) continue;
         const r = document.createRange();
-        r.setStart(n, match.index); r.setEnd(n, match.index + match[0].length);
+        r.setStart(n, match.index);
+        r.setEnd(n, match.index + match[0].length);
         found.push(r);
       }
     }
@@ -31,7 +32,8 @@ export function DocumentMarkdown({ content }: { content: string }) {
   const box = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (!box.current || !content.includes("[[")) return;
-    const w = window as unknown as MarkWindow, registry = w.CSS?.highlights;
+    const w = window as unknown as MarkWindow,
+      registry = w.CSS?.highlights;
     if (!registry || !w.Highlight) return;
     const ranges = wikiRanges(box.current);
     if (!ranges.length) return;
@@ -43,5 +45,9 @@ export function DocumentMarkdown({ content }: { content: string }) {
       if (!marks.size && registry.get(markName) === marks) registry.delete(markName);
     };
   }, [content]);
-  return <div className="doc-md" ref={box}><Markdown content={content} /></div>;
+  return (
+    <div className="doc-md" ref={box}>
+      <Markdown content={content} />
+    </div>
+  );
 }

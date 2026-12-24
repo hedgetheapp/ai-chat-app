@@ -307,7 +307,15 @@ export function LinkDialog({
     <Dialog title="関連ノート" close={close} className="doc-link-dialog">
       {!online && <p>{offlineReason}</p>}
       <h4>{task?.title ?? taskTitle}</h4>
-      <button className="doc-dialog-x" type="button" aria-label="閉じる" disabled={busy} onClick={close}>×</button>
+      <button
+        className="doc-dialog-x"
+        type="button"
+        aria-label="閉じる"
+        disabled={busy}
+        onClick={close}
+      >
+        ×
+      </button>
       {versionIssue && <p role="alert">{versionIssue}</p>}
       {!task && !versionIssue && <p>タスクの版を取得中</p>}
       {(!task || stale || data.error || versionIssue) && (

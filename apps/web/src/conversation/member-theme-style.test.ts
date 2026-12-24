@@ -12,7 +12,9 @@ const tokens = readFileSync(resolve(import.meta.dirname, "../index.css"), "utf-8
 it("B-02/B-03 leaves line geometry alone and uses the row's own ink, including self", () => {
   // Integration: G4 replaced the ::before bar with a border-left on the row;
   // the contract (the bar uses the row's own ink) is unchanged.
-  expect(stage).toMatch(/\[data-cv-row\]\s*\{[^}]*border-left: var\(--cv-bar-width\) solid var\(--cv-ink\)/);
+  expect(stage).toMatch(
+    /\[data-cv-row\]\s*\{[^}]*border-left: var\(--cv-bar-width\) solid var\(--cv-ink\)/,
+  );
   expect(stage).toContain("--cv-ink: var(--cv-member-ink, var(--color-member-blue));");
   expect(stage).toMatch(/\[data-cv-row="self"\]\s*\{[^}]*--cv-ink: #1f1f1f;/);
   expect(stage).toMatch(/\.cv-speaker > strong\.cv-name\s*\{\s*color: var\(--cv-ink, #1f1f1f\)/);

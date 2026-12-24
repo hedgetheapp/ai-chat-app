@@ -404,11 +404,21 @@ export function MembersScreen() {
     </>
   );
   return (
-    <SettingsShell testId="screen-s5" headerAction={!editor && data ? (
-      <button type="button" className={primary.replace("rounded-md", "rounded-full")} disabled={blocked} onClick={() => begin()}>
-        ＋ 新規メンバー
-      </button>
-    ) : undefined}>
+    <SettingsShell
+      testId="screen-s5"
+      headerAction={
+        !editor && data ? (
+          <button
+            type="button"
+            className={primary.replace("rounded-md", "rounded-full")}
+            disabled={blocked}
+            onClick={() => begin()}
+          >
+            ＋ 新規メンバー
+          </button>
+        ) : undefined
+      }
+    >
       <div ref={root} className="space-y-4 break-words text-sm text-foreground">
         <h1 className="text-lg font-semibold">メンバー名鑑</h1>
         {!restore && feedback}
@@ -584,14 +594,20 @@ export function MembersScreen() {
                 <h2 className="text-base font-semibold">
                   {archived ? "アーカイブ済みメンバー" : "登録メンバー"}（表示 {list.length}人）
                 </h2>
-                <p className="text-xs text-muted-foreground">中身の接続先を差し替えてもLv・EXP・戦歴を維持します。</p>
+                <p className="text-xs text-muted-foreground">
+                  中身の接続先を差し替えてもLv・EXP・戦歴を維持します。
+                </p>
                 <ul className="space-y-3">
                   {list.map((m) => {
                     const p = data.connections.find((v) => v.id === m.provider_id),
                       links = activeFor(data.assignments, m.id);
                     if (!p) return <li key={m.id}>{m.name}：接続情報を取得できません</li>;
                     return (
-                      <li data-testid={"member-" + m.id} key={m.id} className="space-y-2 rounded-[12px] border border-border bg-surface p-4">
+                      <li
+                        data-testid={"member-" + m.id}
+                        key={m.id}
+                        className="space-y-2 rounded-[12px] border border-border bg-surface p-4"
+                      >
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
                             <MemberIcon name={m.name} iconPresetId={m.icon_preset_id} size="md" />
@@ -599,30 +615,45 @@ export function MembersScreen() {
                               <div className="flex flex-wrap items-center gap-2">
                                 <strong>{m.name}</strong>
                                 {m.rpg_level !== null && (
-                                  <span className="rounded-full bg-[var(--color-member-green-soft)] px-2 py-0.5 text-xs font-medium text-[var(--color-member-green)]">Lv{m.rpg_level}</span>
+                                  <span className="rounded-full bg-[var(--color-member-green-soft)] px-2 py-0.5 text-xs font-medium text-[var(--color-member-green)]">
+                                    Lv{m.rpg_level}
+                                  </span>
                                 )}
                               </div>
                               <p className="break-words text-xs text-muted-foreground">
-                                {m.role_title && m.role_title + "・"}{m.provider_display_name}
-                                {m.effective_settings.model && "（" + m.effective_settings.model + "）"}
+                                {m.role_title && m.role_title + "・"}
+                                {m.provider_display_name}
+                                {m.effective_settings.model &&
+                                  "（" + m.effective_settings.model + "）"}
                               </p>
                             </div>
                           </div>
-                          <button type="button" className={action + " shrink-0"} disabled={blocked} onClick={() => begin(m)}>
+                          <button
+                            type="button"
+                            className={action + " shrink-0"}
+                            disabled={blocked}
+                            onClick={() => begin(m)}
+                          >
                             {data.archived ? "詳細" : "編集"} ›
                           </button>
                         </div>
                         {p.is_enabled === 0 && <p>接続無効（新規指名不可）</p>}
                         {m.is_archived === 1 && <p>アーカイブ済み（新規指名不可）</p>}
                         <Adjustments value={m.effective_settings} />
-                        {p.observed_model_only === 1 && m.observed_model && <p>観測モデル（参考）：{m.observed_model}</p>}
+                        {p.observed_model_only === 1 && m.observed_model && (
+                          <p>観測モデル（参考）：{m.observed_model}</p>
+                        )}
                         <details>
                           <summary className="min-h-11">戦歴・既定値</summary>
                           <Growth member={m} />
                           <p className="text-muted-foreground">
-                            {p.supports_model_selection === 1 && "モデル：" + (m.default_model ?? "未指定") + " "}
-                            {p.supports_effort_selection === 1 && "推論レベル：" + (m.default_effort ?? "未指定") + " "}
-                            {p.supports_custom_prompt === 1 && "カスタムプロンプト：" + (m.default_custom_prompt === null ? "未設定" : "設定あり")}
+                            {p.supports_model_selection === 1 &&
+                              "モデル：" + (m.default_model ?? "未指定") + " "}
+                            {p.supports_effort_selection === 1 &&
+                              "推論レベル：" + (m.default_effort ?? "未指定") + " "}
+                            {p.supports_custom_prompt === 1 &&
+                              "カスタムプロンプト：" +
+                                (m.default_custom_prompt === null ? "未設定" : "設定あり")}
                           </p>
                         </details>
                         {links ? (

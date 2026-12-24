@@ -10,10 +10,10 @@ import type {
   ReplaceResult,
 } from "../lib/outbox";
 import { isFingerprintConflict } from "../lib/outbox/fingerprint-conflict";
-import { APP_NAME } from "../settings/app-name";
 import { cn } from "../lib/utils";
-import { localDiscardAction, outboxStateChip } from "./g8-presentation";
+import { APP_NAME } from "../settings/app-name";
 import type { OutboxMemberSummary } from "./api";
+import { localDiscardAction, outboxStateChip } from "./g8-presentation";
 import {
   canCancelOutboxEntry,
   canMutateOutbox,
@@ -51,8 +51,7 @@ const ACCEPTANCE_UNKNOWN_NOTICE = "過去の試行がすでにサーバーで受
 
 const CANCEL_UNTIED_MESSAGE = "この未送信メッセージを取り消しますか？";
 const CANCEL_FAILED_MESSAGE = "この送信失敗の端末側メッセージを破棄しますか？";
-const CANCEL_ACCEPTANCE_UNKNOWN_EXTRA =
-  `過去の試行がすでにサーバーで受付済みである可能性があります。取り消す（破棄する）のは端末の再送待ち行のみです。受付済みのジョブを止める場合は、会話または${APP_NAME}のボードから手動停止を行ってください`;
+const CANCEL_ACCEPTANCE_UNKNOWN_EXTRA = `過去の試行がすでにサーバーで受付済みである可能性があります。取り消す（破棄する）のは端末の再送待ち行のみです。受付済みのジョブを止める場合は、会話または${APP_NAME}のボードから手動停止を行ってください`;
 
 const REPLACE_ACCEPTANCE_UNKNOWN_MESSAGE =
   "過去の試行がすでにサーバーで受付済みである可能性があります。修正して再送すると新しい送信操作として処理され、元の受付やジョブは取り消されません。続けますか？";
@@ -550,13 +549,19 @@ export function OutboxEntryRow({
     >
       {/* 会話名はカード見出しとして優先。状態・理由は省略しない。 */}
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <div className="min-w-0 text-sm font-semibold"><ConversationLink info={conversationInfo} className="text-foreground" /></div>
+        <div className="min-w-0 text-sm font-semibold">
+          <ConversationLink info={conversationInfo} className="text-foreground" />
+        </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
           <span
             data-testid={`outbox-row-state-${entry.message_id}`}
             className={cn(
               "inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-semibold",
-              entry.state === "paused_auth" ? "bg-[var(--color-member-amber-soft)] text-foreground" : entry.state === "failed_permanent" ? "bg-[var(--color-state-failed-background)]" : "bg-background",
+              entry.state === "paused_auth"
+                ? "bg-[var(--color-member-amber-soft)] text-foreground"
+                : entry.state === "failed_permanent"
+                  ? "bg-[var(--color-state-failed-background)]"
+                  : "bg-background",
               entry.state !== "paused_auth" && TONE_TEXT_CLASSES[statusDisplay.tone],
             )}
           >
@@ -1060,7 +1065,9 @@ export function OutboxEntryRow({
       {/* 取り消し確認ダイアログ */}
       <OutboxConfirmDialog
         open={cancelDialog !== null}
-        title={cancelDialog?.openedUntriedQueued ? "メッセージの取り消し" : "端末側メッセージの破棄"}
+        title={
+          cancelDialog?.openedUntriedQueued ? "メッセージの取り消し" : "端末側メッセージの破棄"
+        }
         message={cancelDialog?.openedUntriedQueued ? CANCEL_UNTIED_MESSAGE : CANCEL_FAILED_MESSAGE}
         extraNotice={
           entry.state === "failed_permanent" && cancelDialog?.openedAcceptanceUnknown

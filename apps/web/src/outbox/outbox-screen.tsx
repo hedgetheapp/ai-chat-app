@@ -1,6 +1,5 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { SettingsTabs } from "../settings/settings-shell";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
 import type {
@@ -11,8 +10,9 @@ import type {
   OutboxStorageStatus,
   ReplaceResult,
 } from "../lib/outbox";
-import { outboxHeading } from "./g8-presentation";
+import { SettingsTabs } from "../settings/settings-shell";
 import type { OutboxConversationSummary } from "./api";
+import { outboxHeading } from "./g8-presentation";
 import {
   canMutateOutbox,
   canNavigateBackInApp,
@@ -626,11 +626,23 @@ export function OutboxScreen() {
             {outboxHeading(pendingCountAvailable, pendingSummary.total)}
           </h1>
         </div>
-        <SettingsTabs beforeNavigate={() => {
-          if (entryOperationsRef.current.size > 0 || isRetryingStorage || isRetryingAckCommit || isResumingProlonged) return false;
-          return Object.keys(editDraftsById).length === 0 ||
-            window.confirm("未保存の修正入力は失われます。送信箱の保存済みデータは保持されます。画面を移動しますか？");
-        }} />
+        <SettingsTabs
+          beforeNavigate={() => {
+            if (
+              entryOperationsRef.current.size > 0 ||
+              isRetryingStorage ||
+              isRetryingAckCommit ||
+              isResumingProlonged
+            )
+              return false;
+            return (
+              Object.keys(editDraftsById).length === 0 ||
+              window.confirm(
+                "未保存の修正入力は失われます。送信箱の保存済みデータは保持されます。画面を移動しますか？",
+              )
+            );
+          }}
+        />
         <div>
           <p
             data-testid="outbox-summary"
@@ -727,10 +739,7 @@ export function OutboxScreen() {
 
       {/* 空状態（件数利用可能かつ未達 0 件かつ acked 0 件かつ pendingAckCommitCount 0 件） */}
       {isEmpty ? (
-        <section
-          data-testid="outbox-empty-state"
-          className="py-8 text-center"
-        >
+        <section data-testid="outbox-empty-state" className="py-8 text-center">
           <p className="text-base text-foreground">未達の投稿はありません。</p>
         </section>
       ) : null}

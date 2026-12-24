@@ -1,8 +1,6 @@
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { DocumentMarkdown as Markdown } from "./document-markdown";
-import { RevisionPeek } from "./revision-review-screen";
 import { FullDateTime } from "../components/time";
 import { useProjects } from "../frame";
 import { useRegisterUnsavedChanges, useUnsavedChanges } from "../frame/unsaved-changes-context";
@@ -11,6 +9,7 @@ import { useWindows, type WindowContentProps } from "../windows";
 import { Actions, Dialog } from "./document-actions";
 import { CreateForm, useDocumentLeave } from "./document-create-form";
 import { Editor, type Position } from "./document-editor";
+import { DocumentMarkdown as Markdown } from "./document-markdown";
 import {
   authorText,
   changes,
@@ -23,6 +22,7 @@ import {
 } from "./documents-api";
 import { RelatedTasks } from "./related-tasks";
 import { Feedback, useResource } from "./resource";
+import { RevisionPeek } from "./revision-review-screen";
 import { approvalNotices } from "./revision-state";
 import "./style.css";
 
@@ -96,7 +96,15 @@ function Back({ project, content }: { project?: string | null; content?: WindowC
     </Link>
   );
 }
-export function DocumentDetail({ id, content, companionTarget }: { id: string; content?: WindowContentProps; companionTarget?: HTMLElement | null }) {
+export function DocumentDetail({
+  id,
+  content,
+  companionTarget,
+}: {
+  id: string;
+  content?: WindowContentProps;
+  companionTarget?: HTMLElement | null;
+}) {
   const confirmed = useRef<Detail | null>(null);
   const unverifiedPatch = useRef(false);
   const load = useCallback(
@@ -137,8 +145,11 @@ export function DocumentDetail({ id, content, companionTarget }: { id: string; c
     [message, M] = useState(""),
     [copyNew, C] = useState(false);
   // Virtual untouched draft follows the last confirmed read; no write or dirty flag on open.
-  const draft: Draft | null = savedDraft ?? (doc && !readOnly && !data.error && editOpen
-    ? { base: doc, title: doc.title, body: doc.content_md, state: "normal" } : null);
+  const draft: Draft | null =
+    savedDraft ??
+    (doc && !readOnly && !data.error && editOpen
+      ? { base: doc, title: doc.title, body: doc.content_md, state: "normal" }
+      : null);
   const [notice] = useState(() => (content ? undefined : approvalNotices.get(id)));
   const [openRelated, setOpenRelated] = useState(false);
   const consumeRelated = useCallback(() => setOpenRelated(false), []);
@@ -177,7 +188,14 @@ export function DocumentDetail({ id, content, companionTarget }: { id: string; c
   const register = copyPane ? undefined : content?.registerSaveHandler;
   useEffect(() => register?.(() => saveRef.current()), [register]);
   async function save(snapshot?: Detail) {
-    if (!draft || readOnly || data.error || lock.current || !draft.title.trim() || draft.state === "archived")
+    if (
+      !draft ||
+      readOnly ||
+      data.error ||
+      lock.current ||
+      !draft.title.trim() ||
+      draft.state === "archived"
+    )
       return false;
     if (!snapshot && (draft.state !== "normal" || doc?.revision !== draft.base.revision))
       return false;
@@ -289,25 +307,46 @@ export function DocumentDetail({ id, content, companionTarget }: { id: string; c
     }
   }
   const proposals = doc.doc_status === "canonical" ? doc.pending_revisions : undefined;
-  const selectedProposal = proposals?.find((x) => x.id === panelChoice) ??
+  const selectedProposal =
+    proposals?.find((x) => x.id === panelChoice) ??
     (proposals?.length === 1 ? proposals[0] : undefined);
-  const companion = <div className={companionTarget ? "doc doc-companion" : "doc-companion"}>
-    {companionTarget && proposals && proposals.length > 1 && <label>比較する改訂案
-      <select value={selectedProposal?.id ?? ""} onChange={(e) => pickPanel(e.target.value)}>
-        <option value="">選択してください</option>
-        {proposals.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
-      </select></label>}
-    {companionTarget && selectedProposal && <RevisionPeek key={selectedProposal.id}
-      proposalId={selectedProposal.id}
-      baseId={doc.id}
-      baseRevision={doc.revision}
-      projectId={doc.project_id}
-      baseWitness={doc}
-      enabled={!busy && !data.loading && !data.error && !unverifiedPatch.current && !conflict &&
-        !archived && doc.doc_status === "canonical"}
-    />}
-    <RelatedTasks doc={doc} openPicker={openRelated} consumePicker={consumeRelated} />
-  </div>;
+  const companion = (
+    <div className={companionTarget ? "doc doc-companion" : "doc-companion"}>
+      {companionTarget && proposals && proposals.length > 1 && (
+        <label>
+          比較する改訂案
+          <select value={selectedProposal?.id ?? ""} onChange={(e) => pickPanel(e.target.value)}>
+            <option value="">選択してください</option>
+            {proposals.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.title}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {companionTarget && selectedProposal && (
+        <RevisionPeek
+          key={selectedProposal.id}
+          proposalId={selectedProposal.id}
+          baseId={doc.id}
+          baseRevision={doc.revision}
+          projectId={doc.project_id}
+          baseWitness={doc}
+          enabled={
+            !busy &&
+            !data.loading &&
+            !data.error &&
+            !unverifiedPatch.current &&
+            !conflict &&
+            !archived &&
+            doc.doc_status === "canonical"
+          }
+        />
+      )}
+      <RelatedTasks doc={doc} openPicker={openRelated} consumePicker={consumeRelated} />
+    </div>
+  );
   return (
     <section
       className="doc doc-detail"
@@ -379,18 +418,40 @@ export function DocumentDetail({ id, content, companionTarget }: { id: string; c
         <div className="doc-meta-bar">
           <span className={`doc-badge ${doc.doc_status}`}>{statusNames[doc.doc_status]}</span>
           <span>作成：{authorText(doc.author)}</span>
-          {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context &&
-            <span className="doc-pin">📌 自動参照中</span>}
+          {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context && (
+            <span className="doc-pin">📌 自動参照中</span>
+          )}
         </div>
-        <div className="doc-title-row"><h1>{doc.title}</h1>
-          {proposals?.length === 1 && proposals[0] && <Link className="doc-proposal-pill"
-            to="/documents/$documentId/revision-review" params={{ documentId: proposals[0].id }}>改訂案 1件 ›</Link>}
-          {proposals && proposals.length > 1 && <details><summary className="doc-proposal-pill">
-            改訂案 {proposals.length}件 ›</summary><ul>{proposals.map((p) =>
-              <li key={p.id}><Link to="/documents/$documentId/revision-review" params={{ documentId: p.id }}>{p.title}</Link></li>)}</ul></details>}
+        <div className="doc-title-row">
+          <h1>{doc.title}</h1>
+          {proposals?.length === 1 && proposals[0] && (
+            <Link
+              className="doc-proposal-pill"
+              to="/documents/$documentId/revision-review"
+              params={{ documentId: proposals[0].id }}
+            >
+              改訂案 1件 ›
+            </Link>
+          )}
+          {proposals && proposals.length > 1 && (
+            <details>
+              <summary className="doc-proposal-pill">改訂案 {proposals.length}件 ›</summary>
+              <ul>
+                {proposals.map((p) => (
+                  <li key={p.id}>
+                    <Link to="/documents/$documentId/revision-review" params={{ documentId: p.id }}>
+                      {p.title}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
         </div>
       </header>
-      <small>{kindNames[doc.doc_kind]} · {project?.name ?? doc.project_id ?? "未所属"}</small>
+      <small>
+        {kindNames[doc.doc_kind]} · {project?.name ?? doc.project_id ?? "未所属"}
+      </small>
       <p>
         作成 <FullDateTime value={doc.created_at} /> · 更新 <FullDateTime value={doc.updated_at} />
       </p>
@@ -399,7 +460,11 @@ export function DocumentDetail({ id, content, companionTarget }: { id: string; c
           改訂前の旧版（{statusNames[doc.base_document.doc_status]}）を開く
         </Related>
       )}
-      <Actions doc={doc} readonly={!!readOnly || dirty || !!archived || !!conflict || !!missing || !!data.error} refresh={data.refresh} />
+      <Actions
+        doc={doc}
+        readonly={!!readOnly || dirty || !!archived || !!conflict || !!missing || !!data.error}
+        refresh={data.refresh}
+      />
       {!draft ? (
         <>
           {!readOnly && !data.error && (
@@ -483,7 +548,16 @@ export function DocumentDetail({ id, content, companionTarget }: { id: string; c
           </button>
           <Editor
             save={() => void save()}
-            saveDisabled={busy || !dirty || !draft.title.trim() || !!readOnly || !!conflict || !!archived || missing || !!data.error}
+            saveDisabled={
+              busy ||
+              !dirty ||
+              !draft.title.trim() ||
+              !!readOnly ||
+              !!conflict ||
+              !!archived ||
+              missing ||
+              !!data.error
+            }
             disabled={busy}
             readOnly={!!readOnly || !!archived}
             title={draft.title}

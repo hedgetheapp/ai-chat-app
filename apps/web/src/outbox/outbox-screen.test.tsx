@@ -234,9 +234,12 @@ function mockOutboxApis(options: MockLookupOptions = {}) {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 
     const endpoint = new URL(url, "https://fixture.invalid");
-    if (endpoint.pathname === "/api/v1/conversations" && endpoint.searchParams.get("view") === "thread-index-v1") {
+    if (
+      endpoint.pathname === "/api/v1/conversations" &&
+      endpoint.searchParams.get("view") === "thread-index-v1"
+    ) {
       // A distinct GET cannot consume a screen-owned lookup response. On /outbox it must never occur.
-      return jsonResponse({error:"unexpected_index_consumer"},500);
+      return jsonResponse({ error: "unexpected_index_consumer" }, 500);
     }
     if (endpoint.pathname === "/api/v1/conversations") {
       return options.conversationsHandler
@@ -552,7 +555,9 @@ describe("S21 OutboxScreen", () => {
     renderOutboxScreen(stub);
 
     const screenEl = await screen.findByTestId("outbox-screen");
-    expect(within(screenEl).getByRole("heading", { level: 1, name: "送信箱（未達 3件）" })).toBeTruthy();
+    expect(
+      within(screenEl).getByRole("heading", { level: 1, name: "送信箱（未達 3件）" }),
+    ).toBeTruthy();
     expect(screen.getByTestId("outbox-summary")).toHaveTextContent(
       "未達 3件（要対応 1件・再試行待ち 1件・未試行 1件）",
     );
@@ -968,9 +973,7 @@ describe("S21 OutboxScreen", () => {
     const { router } = renderOutboxScreen(stub);
 
     const row = await screen.findByTestId("outbox-row-m-auth");
-    expect(screen.getByTestId("outbox-row-state-m-auth")).toHaveTextContent(
-      "認証停止",
-    );
+    expect(screen.getByTestId("outbox-row-state-m-auth")).toHaveTextContent("認証停止");
     // C1 auth-paused-banner is present, S21 outbox-banners is absent
     expect(screen.getByTestId("auth-paused-banner")).toBeTruthy();
     expect(screen.queryByTestId("outbox-banners")).toBeNull();
@@ -1227,7 +1230,9 @@ describe("S21 OutboxScreen", () => {
 
     // reconcile_failed row: notice + resync button + conversation link
     const ngRow = screen.getByTestId("outbox-acked-row-ack-ng");
-    expect(ngRow).toHaveTextContent("サーバー受付済み（応答記録を確認できません）・確定一覧との照合未完了");
+    expect(ngRow).toHaveTextContent(
+      "サーバー受付済み（応答記録を確認できません）・確定一覧との照合未完了",
+    );
     expect(within(ngRow).getByRole("link", { name: "対象会話を開く" }).getAttribute("href")).toBe(
       "/projects/proj-1?message=ack-ng#outbox:acked:conv-proj-1",
     );
@@ -1707,7 +1712,7 @@ describe("S21 OutboxScreen", () => {
 
     it("I-2b: blocks replaceFailed when late-arriving members mark original recipient archived (even via confirm), then succeeds once after selecting another active member", async () => {
       let resolveMembers: ((res: Response) => void) | null = null;
-      const fetchSpy=mockOutboxApis({
+      const fetchSpy = mockOutboxApis({
         membersHandler: () =>
           new Promise<Response>((resolve) => {
             resolveMembers = resolve;
@@ -1740,8 +1745,12 @@ describe("S21 OutboxScreen", () => {
       // Attempt submit before members arrive (on pre-fix code this opens confirm dialog with fallback recipient)
       fireEvent.submit(form);
 
-      expect(fetchSpy.mock.calls.filter(([url])=>String(url).includes("/api/v1/members"))).toHaveLength(1);
-      expect(fetchSpy.mock.calls.some(([url])=>String(url).includes("view=thread-index-v1"))).toBe(false);
+      expect(
+        fetchSpy.mock.calls.filter(([url]) => String(url).includes("/api/v1/members")),
+      ).toHaveLength(1);
+      expect(
+        fetchSpy.mock.calls.some(([url]) => String(url).includes("view=thread-index-v1")),
+      ).toBe(false);
       // Members arrive late revealing mem-1 is archived
       await act(async () => {
         resolveMembers?.(
@@ -2544,7 +2553,7 @@ describe("S21 OutboxScreen", () => {
       let conversationsCallCount = 0;
       let resolveStaleListFetch: ((res: Response) => void) | null = null;
 
-      const fetchSpy=mockOutboxApis({
+      const fetchSpy = mockOutboxApis({
         conversationsHandler: () => {
           conversationsCallCount += 1;
           if (conversationsCallCount === 1) {
@@ -2655,7 +2664,9 @@ describe("S21 OutboxScreen", () => {
         );
       });
 
-      expect(fetchSpy.mock.calls.some(([url])=>String(url).includes("view=thread-index-v1"))).toBe(false);
+      expect(
+        fetchSpy.mock.calls.some(([url]) => String(url).includes("view=thread-index-v1")),
+      ).toBe(false);
       // syncConversation の対象は採用済みの新しい一覧の会話だけで、古い一覧にだけある会話へは呼ばれない
       expect(stub.syncConversation).toHaveBeenCalledWith("conv-adopted-new");
       expect(stub.syncConversation).not.toHaveBeenCalledWith("conv-stale-only");
@@ -3516,16 +3527,14 @@ describe("S21 OutboxScreen", () => {
 
       // 行 A は無効だが、行 B は通常どおり操作できる
       expect(
-        (within(remountedA).getByRole("button", { name: "破棄" }) as HTMLButtonElement)
-          .disabled,
+        (within(remountedA).getByRole("button", { name: "破棄" }) as HTMLButtonElement).disabled,
       ).toBe(true);
       expect(
         (within(remountedB).getByRole("button", { name: "修正して再送" }) as HTMLButtonElement)
           .disabled,
       ).toBe(false);
       expect(
-        (within(remountedB).getByRole("button", { name: "破棄" }) as HTMLButtonElement)
-          .disabled,
+        (within(remountedB).getByRole("button", { name: "破棄" }) as HTMLButtonElement).disabled,
       ).toBe(false);
 
       // 行 A 保留中に行 B の置換を実行できる

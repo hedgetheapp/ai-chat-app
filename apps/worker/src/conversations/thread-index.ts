@@ -66,10 +66,18 @@ ORDER BY updated DESC,t.id ASC LIMIT 1001`;
 
 export async function readThreadIndex(db: D1Database, now: () => number): Promise<Response> {
   const { results } = await db.prepare(threadIndexSql).all<Record<string, unknown>>();
-  const headers = { 'Cache-Control': 'private, no-store' };
-  if (results.length > 1000) return Response.json({error:'thread_index_too_large'}, {status:422,headers});
-  return Response.json({ version:1, as_of:new Date(now()).toISOString(), items:results.map(row=>{
-    const { actor_json, ...rest } = row;
-    return {...rest, actors:JSON.parse(String(actor_json))};
-  }) },{headers});
+  const headers = { "Cache-Control": "private, no-store" };
+  if (results.length > 1000)
+    return Response.json({ error: "thread_index_too_large" }, { status: 422, headers });
+  return Response.json(
+    {
+      version: 1,
+      as_of: new Date(now()).toISOString(),
+      items: results.map((row) => {
+        const { actor_json, ...rest } = row;
+        return { ...rest, actors: JSON.parse(String(actor_json)) };
+      }),
+    },
+    { headers },
+  );
 }

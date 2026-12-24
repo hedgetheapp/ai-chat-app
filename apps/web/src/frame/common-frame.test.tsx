@@ -458,39 +458,63 @@ describe("C1 CommonFrame integration (banners, nav, S12 preservation, unsaved di
     expect(screen.queryByTestId("unsaved-relogin-dialog")).not.toBeInTheDocument();
   });
 
-  it("does not lose a dirty registration between the action and its next render",async()=>{
+  it("does not lose a dirty registration between the action and its next render", async () => {
     mockFrameApis();
-    const engine=createTestOutboxEngine("dirty_action_boundary");
+    const engine = createTestOutboxEngine("dirty_action_boundary");
     enginesToStop.push(engine);
     await engine.start();
-    await setAuthPausedInDb(engine,true);
-    const {AuthPausedBanner}=await import("./auth-paused-banner");
-    const {OutboxProvider}=await import("./outbox-context");
-    const {UnsavedChangesProvider,useUnsavedChanges}=await import("./unsaved-changes-context");
-    const {createRootRoute,createRoute,createRouter}=await import("@tanstack/react-router");
-    function SameEvent(){
-      const {setDirty}=useUnsavedChanges();
-      return <button type="button" onClick={()=>{
-        setDirty("newly-dirty",true);
-        // Trigger the visible existing relogin action in the same event, before
-        // the state render is guaranteed. This is a local fixture, not a new UI.
-        document.querySelector<HTMLButtonElement>('[data-testid="auth-paused-banner"] button')?.click();
-      }}>入力と即再ログイン</button>;
+    await setAuthPausedInDb(engine, true);
+    const { AuthPausedBanner } = await import("./auth-paused-banner");
+    const { OutboxProvider } = await import("./outbox-context");
+    const { UnsavedChangesProvider, useUnsavedChanges } = await import("./unsaved-changes-context");
+    const { createRootRoute, createRoute, createRouter } = await import("@tanstack/react-router");
+    // biome-ignore lint/correctness/noComponentHookFactories: テスト内でフックを使う検証用コンポーネントのため
+    function SameEvent() {
+      const { setDirty } = useUnsavedChanges();
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            setDirty("newly-dirty", true);
+            // Trigger the visible existing relogin action in the same event, before
+            // the state render is guaranteed. This is a local fixture, not a new UI.
+            document
+              .querySelector<HTMLButtonElement>('[data-testid="auth-paused-banner"] button')
+              ?.click();
+          }}
+        >
+          入力と即再ログイン
+        </button>
+      );
     }
-    const root=createRootRoute({component:()=>(
-      <OutboxProvider engine={engine}>
-        <UnsavedChangesProvider><AuthPausedBanner/><SameEvent/></UnsavedChangesProvider>
-      </OutboxProvider>
-    )});
-    const index=createRoute({getParentRoute:()=>root,path:"/",component:()=>null});
-    const login=createRoute({getParentRoute:()=>root,path:"/login",component:()=>null});
-    const router=createRouter({routeTree:root.addChildren([index,login]),history:createMemoryHistory({initialEntries:["/"]})});
-    render(<RouterProvider router={router}/>);
-    await screen.findByRole("button",{name:"再ログイン"});
-    fireEvent.click(screen.getByRole("button",{name:"入力と即再ログイン"}));
-    expect(screen.getByTestId("unsaved-relogin-dialog")).toHaveTextContent(UNSAVED_RELOGIN_CONFIRM_MESSAGE);
+    const root = createRootRoute({
+      component: () => (
+        <OutboxProvider engine={engine}>
+          <UnsavedChangesProvider>
+            <AuthPausedBanner />
+            <SameEvent />
+          </UnsavedChangesProvider>
+        </OutboxProvider>
+      ),
+    });
+    const index = createRoute({ getParentRoute: () => root, path: "/", component: () => null });
+    const login = createRoute({
+      getParentRoute: () => root,
+      path: "/login",
+      component: () => null,
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([index, login]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+    await screen.findByRole("button", { name: "再ログイン" });
+    fireEvent.click(screen.getByRole("button", { name: "入力と即再ログイン" }));
+    expect(screen.getByTestId("unsaved-relogin-dialog")).toHaveTextContent(
+      UNSAVED_RELOGIN_CONFIRM_MESSAGE,
+    );
     expect(router.state.location.pathname).toBe("/");
-    fireEvent.click(screen.getByRole("button",{name:"キャンセル"}));
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
     expect(router.state.location.pathname).toBe("/");
   });
 

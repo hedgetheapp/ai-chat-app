@@ -27,15 +27,24 @@ describe("R3: exact accepted-message 409 parent-scope witness", () => {
   it("uses the unique current requested child, not another thread with the same root", () => {
     const exact = makeThread();
     const other = makeThread({ id: "other" });
-    expect(exactScopedThread([other, exact], "thread-99", "conv-main", null, "msg-root")).toBe(exact);
+    expect(exactScopedThread([other, exact], "thread-99", "conv-main", null, "msg-root")).toBe(
+      exact,
+    );
     expect(exactScopedThread([other], "thread-99", "conv-main", null, "msg-root")).toBeNull();
     expect(exactScopedThread([], "thread-99", "conv-main", null)).toBeNull();
   });
 
   it("rejects conflicting or repeated IDs before considering individual fields", () => {
     const exact = makeThread();
-    expect(exactScopedThread([exact, makeThread({ project_id: "other" })],
-      "thread-99", "conv-main", null, "msg-root")).toBeNull();
+    expect(
+      exactScopedThread(
+        [exact, makeThread({ project_id: "other" })],
+        "thread-99",
+        "conv-main",
+        null,
+        "msg-root",
+      ),
+    ).toBeNull();
     expect(exactScopedThread([exact, exact], "thread-99", "conv-main", null)).toBeNull();
   });
 
@@ -45,11 +54,11 @@ describe("R3: exact accepted-message 409 parent-scope witness", () => {
     { root_message_id: "other" },
     { root_message_id: null },
     { scope_type: "main" },
-  ] satisfies Partial<ConversationDetail>[])(
-    "rejects nonmatching membership %j", (override) => {
-      expect(exactScopedThread([makeThread(override)], "thread-99", "conv-main", null, "msg-root")).toBeNull();
-    },
-  );
+  ] satisfies Partial<ConversationDetail>[])("rejects nonmatching membership %j", (override) => {
+    expect(
+      exactScopedThread([makeThread(override)], "thread-99", "conv-main", null, "msg-root"),
+    ).toBeNull();
+  });
 
   it("checks the parent-scoped project's actual value as well as the target ID", () => {
     const witness = makeThread({ parent_conversation_id: "stream", project_id: "p" });
@@ -58,12 +67,37 @@ describe("R3: exact accepted-message 409 parent-scope witness", () => {
   });
 
   it("recognizes only the same parent/project public root", () => {
-    const root = { conversation_id: "conv-main", project_id: null, sender_type: "user", delivery_status: "accepted" } as const;
+    const root = {
+      conversation_id: "conv-main",
+      project_id: null,
+      sender_type: "user",
+      delivery_status: "accepted",
+    } as const;
     expect(isPublicThreadRoot(root, "conv-main", null)).toBe(true);
-    expect(isPublicThreadRoot({ ...root, sender_type: "ai_member", delivery_status: "completed" }, "conv-main", null)).toBe(true);
-    expect(isPublicThreadRoot({ ...root, conversation_id: "other" }, "conv-main", null)).toBe(false);
+    expect(
+      isPublicThreadRoot(
+        { ...root, sender_type: "ai_member", delivery_status: "completed" },
+        "conv-main",
+        null,
+      ),
+    ).toBe(true);
+    expect(isPublicThreadRoot({ ...root, conversation_id: "other" }, "conv-main", null)).toBe(
+      false,
+    );
     expect(isPublicThreadRoot({ ...root, project_id: "p" }, "conv-main", null)).toBe(false);
-    expect(isPublicThreadRoot({ ...root, sender_type: "user", delivery_status: "failed" }, "conv-main", null)).toBe(false);
-    expect(isPublicThreadRoot({ ...root, sender_type: "ai_member", delivery_status: "accepted" }, "conv-main", null)).toBe(false);
+    expect(
+      isPublicThreadRoot(
+        { ...root, sender_type: "user", delivery_status: "failed" },
+        "conv-main",
+        null,
+      ),
+    ).toBe(false);
+    expect(
+      isPublicThreadRoot(
+        { ...root, sender_type: "ai_member", delivery_status: "accepted" },
+        "conv-main",
+        null,
+      ),
+    ).toBe(false);
   });
 });

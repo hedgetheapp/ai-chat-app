@@ -18,11 +18,7 @@ import { DocumentList } from "../documents/document-list-screen";
 import { useOutboxEngine, useProjects } from "../frame";
 import { cn } from "../lib/utils";
 import { ProjectMembersScreen } from "../settings/project-members-screen";
-import {
-  ConversationApiError,
-  fetchConversations,
-  fetchMainConversation,
-} from "./api";
+import { ConversationApiError, fetchConversations, fetchMainConversation } from "./api";
 import { ConversationView } from "./conversation-view";
 import { conversationSessionStore } from "./store";
 import { ThreadIndex } from "./thread-index";
@@ -435,15 +431,23 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 
         {/* S6: プロジェクトのメンバー編成は既存の遷移契約を ⋯ から呼ぶ。 */}
         <details className="relative">
-          <summary className="flex min-h-11 cursor-pointer items-center px-3" aria-label="プロジェクトメニュー">
+          <summary
+            className="flex min-h-11 cursor-pointer items-center px-3"
+            aria-label="プロジェクトメニュー"
+          >
             ⋯
           </summary>
           <div className="absolute right-0 z-20 min-w-max rounded-[12px] border border-border bg-surface p-1 shadow-md">
-            <button type="button" className="min-h-11 px-3 text-sm" aria-current={workspace.activeTab === "members" ? "page" : undefined}
+            <button
+              type="button"
+              className="min-h-11 px-3 text-sm"
+              aria-current={workspace.activeTab === "members" ? "page" : undefined}
               onClick={(event) => {
                 event.currentTarget.closest("details")?.removeAttribute("open");
                 selectTab("members");
-              }} data-testid="project-members-menu-entry">
+              }}
+              data-testid="project-members-menu-entry"
+            >
               メンバー編成
             </button>
           </div>
@@ -582,7 +586,12 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
             hidden={!showingReplies}
             className="min-h-0 w-full flex-1 overflow-y-auto"
           >
-            <ThreadIndex key={projectId} origin="chat" project={projectId} visible={showingReplies} />
+            <ThreadIndex
+              key={projectId}
+              origin="chat"
+              project={projectId}
+              visible={showingReplies}
+            />
           </div>
         ) : null}
 

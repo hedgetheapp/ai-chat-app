@@ -156,7 +156,9 @@ describe("S3 ProvidersScreen key branches", () => {
   });
 
   it("defaults provider details to closed and offers three settings destinations", async () => {
-    mockSettingsApis({ getProviders: async () => jsonResponse({providers: [makeProvider({id: "prov-1"})]}) });
+    mockSettingsApis({
+      getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
+    });
     renderSettings();
     const row = await screen.findByTestId("provider-row-prov-1");
     expect(row).toHaveClass("rounded-[12px]", "border");
@@ -170,8 +172,12 @@ describe("S3 ProvidersScreen key branches", () => {
     fireEvent.click(toggle);
     expect(screen.queryByTestId("provider-details-prov-1")).not.toBeInTheDocument();
     const nav = within(screen.getByTestId("settings-tabs"));
-    expect(nav.getAllByRole("link").map(link => link.textContent?.trim())).toEqual(["メンバー名鑑", "AI接続先", "送信箱"]);
-    expect(nav.getByRole("link",{name:"送信箱"})).toHaveAttribute("href", "/outbox");
+    expect(nav.getAllByRole("link").map((link) => link.textContent?.trim())).toEqual([
+      "メンバー名鑑",
+      "AI接続先",
+      "送信箱",
+    ]);
+    expect(nav.getByRole("link", { name: "送信箱" })).toHaveAttribute("href", "/outbox");
   });
 
   it("shows stale-state alert and refetches the latest providers list on 409 without retrying POST", async () => {

@@ -1,13 +1,13 @@
 import { expect, it } from "vitest";
-import disable from "../settings/disable-screen.tsx?raw";
-import members from "../settings/members-screen.tsx?raw";
-import roleForm from "../settings/member-form.tsx?raw";
 import screen from "../conversation/screens.tsx?raw";
-import projects from "../frame/project-switcher.tsx?raw";
 import authBand from "../frame/auth-paused-banner.tsx?raw";
-import outbox from "./outbox-screen.tsx?raw";
-import row from "./outbox-entry-row.tsx?raw";
+import projects from "../frame/project-switcher.tsx?raw";
+import disable from "../settings/disable-screen.tsx?raw";
+import roleForm from "../settings/member-form.tsx?raw";
+import members from "../settings/members-screen.tsx?raw";
 import acked from "./outbox-acked-section.tsx?raw";
+import row from "./outbox-entry-row.tsx?raw";
+import outbox from "./outbox-screen.tsx?raw";
 
 // Structural checks on the changed view contracts; browser computed-style,
 // focus and event sequencing still need integration tests.
@@ -23,13 +23,15 @@ it("F-13 and F-15–18 show a standalone confirmation and one card per member", 
 it("F-19 and F-23 retain the navigation contract while moving the entry and breakpoint", () => {
   expect(screen).not.toContain('{ id: "members", label: "メンバー編成" }');
   expect(screen).toContain('selectTab("members")');
-  expect(screen).toContain('<ProjectMembersScreen');
+  expect(screen).toContain("<ProjectMembersScreen");
   expect(projects).toContain('matchMedia("(min-width: 960px)")');
-  expect(projects).toContain('min-[960px]:hidden');
+  expect(projects).toContain("min-[960px]:hidden");
 });
 it("F-26–33 preserve outbox uncertainty and display compact presentation", () => {
   expect(outbox).toContain("未達の投稿はありません。");
-  expect(outbox).not.toContain("通信断やエラーで送信が完了していないメッセージがここに表示されます");
+  expect(outbox).not.toContain(
+    "通信断やエラーで送信が完了していないメッセージがここに表示されます",
+  );
   expect(outbox).toContain("snapshot.pendingAckCommitCount === 0");
   expect(authBand).toContain("認証が期限切れのため送信を停止しています（未達 0件）");
   // Integration: the banner wording follows G2's A19 contract (loading and
@@ -39,7 +41,9 @@ it("F-26–33 preserve outbox uncertainty and display compact presentation", () 
   // hasUnsavedChangesNow() instead of G8's snapshot boolean; same contract.
   expect(authBand).toContain("if (hasUnsavedChangesNow())");
   expect(row).toContain("認証停止中の修正再送・取消はできません");
-  expect(row).toContain('title={cancelDialog?.openedUntriedQueued ? "メッセージの取り消し" : "端末側メッセージの破棄"}');
+  expect(row).toContain(
+    'title={cancelDialog?.openedUntriedQueued ? "メッセージの取り消し" : "端末側メッセージの破棄"}',
+  );
   expect(row).toContain("rounded-[12px] border border-border bg-surface");
   expect(row).toContain("formatAttemptCountText(entry)");
   expect(acked).toContain("最近受付済み（{ackedEntries.length}）");

@@ -64,7 +64,10 @@ export function insertMark(el: HTMLTextAreaElement, left: string, right: string)
 export function sourceLine(text: string, offset: number) {
   const pos = Math.max(0, Math.min(text.length, offset));
   const after = text.indexOf("\n", pos);
-  return { start: pos === 0 ? 0 : text.lastIndexOf("\n", pos - 1) + 1, end: after < 0 ? text.length : after };
+  return {
+    start: pos === 0 ? 0 : text.lastIndexOf("\n", pos - 1) + 1,
+    end: after < 0 ? text.length : after,
+  };
 }
 // Keep document-level reference definitions and the syntax context of tables,
 // code fences, and inline markup spanning lines. Never rewrite the editor value.
@@ -72,17 +75,32 @@ export function editUnits(value: string): Block[] {
   const source = blocks(value);
   const out: Block[] = [];
   for (const b of source) {
-    if (b.blank || !b.text.includes("\n")) { out.push(b); continue; }
+    if (b.blank || !b.text.includes("\n")) {
+      out.push(b);
+      continue;
+    }
     const node = parser.parse(b.text).children[0];
-    if (node?.type !== "paragraph" || b.preview || node.children.some((x) =>
-      x.type !== "text" && x.position?.start.line !== x.position?.end.line)) {
-      out.push(b); continue;
+    if (
+      node?.type !== "paragraph" ||
+      b.preview ||
+      node.children.some(
+        (x) => x.type !== "text" && x.position?.start.line !== x.position?.end.line,
+      )
+    ) {
+      out.push(b);
+      continue;
     }
     const rows = b.text.split("\n");
-    if (rows.some(row => row && parser.parse(row).children[0]?.type !== "paragraph")) { out.push(b); continue; }
+    if (rows.some((row) => row && parser.parse(row).children[0]?.type !== "paragraph")) {
+      out.push(b);
+      continue;
+    }
     let at = b.start;
     for (const row of rows) {
-      if (at !== b.start) { out.push({ start: at, end: at + 1, text: "\n", blank: true }); at++; }
+      if (at !== b.start) {
+        out.push({ start: at, end: at + 1, text: "\n", blank: true });
+        at++;
+      }
       if (row.length) out.push({ start: at, end: at + row.length, text: row, blank: false });
       at += row.length;
     }

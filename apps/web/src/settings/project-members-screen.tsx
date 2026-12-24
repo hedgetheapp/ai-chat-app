@@ -1,8 +1,8 @@
-import { APP_NAME } from "./app-name";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useOutboxEngine } from "../frame";
 import { SortableList } from "../tasks/sortable-list";
 import type { Adjacent } from "../tasks/store";
+import { APP_NAME } from "./app-name";
 import {
   Adjustments,
   action,
