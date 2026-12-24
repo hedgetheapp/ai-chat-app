@@ -631,7 +631,10 @@ async function migrations(ctx, env) {
 }
 function checkedMigrations(rows) {
   const names = rows.map((r) => r.name);
-  requireThat(same(names, MIGRATIONS), "マイグレーションは固定 app 0001〜0008 と一致しません");
+  requireThat(
+    same(names, MIGRATIONS),
+    "マイグレーションは固定 app 0001〜0008＋0011〜0014 と一致しません",
+  );
   return names;
 }
 
@@ -716,7 +719,11 @@ function buildAppSchema(db) {
   for (const sql of APP_MIGRATION_SQL) db.exec(sql);
 }
 
-function projectDdl(rows, excludeMetadata) {
+function ddlKey(row) {
+  return JSON.stringify([row.type, row.name, row.tbl_name, row.sql]);
+}
+
+function projectDdl(rows, excludeMetadata, fixedTriggers) {
   const app = [];
   for (const row of rows) {
     exactKeys(row, ["name", "type", "tbl_name", "sql"], "DB の DDL 応答形式が不明");
@@ -727,8 +734,10 @@ function projectDdl(rows, excludeMetadata) {
         !FORBIDDEN_TABLES.includes(row.tbl_name.toLowerCase()),
       "APP_DB のメタデータに禁止テーブル名",
     );
+    const key = ddlKey(row);
     requireThat(
-      ["table", "index"].includes(row.type),
+      ["table", "index"].includes(row.type) ||
+        (row.type === "trigger" && fixedTriggers.includes(key)),
       "想定外のビュー／トリガー。境界を確認できません",
     );
     if (excludeMetadata && SQLITE_META_TABLES.has(row.tbl_name)) continue;
@@ -739,7 +748,7 @@ function projectDdl(rows, excludeMetadata) {
           : row.sql === null || typeof row.sql === "string"),
       "許可外／実証不能なスキーマ実体",
     );
-    app.push(JSON.stringify([row.type, row.name, row.tbl_name, row.sql]));
+    app.push(key);
   }
   return sorted(app);
 }
@@ -750,7 +759,26 @@ async function migrationDdl() {
     const db = new DatabaseSync(":memory:");
     try {
       buildAppSchema(db);
-      expectedSqlSchema = Object.freeze(projectDdl(db.prepare(SCHEMA_SQL).all(), true));
+      const rows = db.prepare(SCHEMA_SQL).all();
+      // Only the trusted, locally migrated SQLite schema supplies trigger SQL.
+      // The v4 scope pins the three identities; no CREATE TRIGGER text is copied.
+      const triggers = rows.filter((row) => row.type === "trigger");
+      requireThat(
+        same(sorted(triggers.map((row) => row.name)), [
+          "lesson_proposer_live_insert",
+          "lesson_proposer_normalize_insert",
+          "lesson_proposer_normalize_update",
+        ]) &&
+          triggers.every(
+            (row) => row.tbl_name === "memories_and_rules" && typeof row.sql === "string",
+          ),
+        "想定外のビュー／トリガー。境界を確認できません",
+      );
+      const fixedTriggers = Object.freeze(triggers.map(ddlKey));
+      expectedSqlSchema = Object.freeze({
+        fixedTriggers,
+        ddl: Object.freeze(projectDdl(rows, true, fixedTriggers)),
+      });
     } finally {
       db.close();
     }
@@ -762,8 +790,9 @@ async function migrationDdl() {
 // A transient change absent from a probe's output and the surrounding reads
 // is not excluded: matching observations do not prove interval stability.
 async function assertSchemaIntact(rows, message) {
-  const remote = projectDdl(rows, true);
-  requireThat(same(remote, await migrationDdl()), message);
+  const expected = await migrationDdl();
+  const remote = projectDdl(rows, true, expected.fixedTriggers);
+  requireThat(same(remote, expected.ddl), message);
 }
 
 const DDL_MISMATCH = "対象DBの固定APP DDLが不一致（生成列・CHECK・既定値・索引を含む）。削除なし";

@@ -1,4 +1,4 @@
-/** T-29 APP_DB only. Columns, constraints and insertion order from bundled app 0001–0008. */
+/** T-29 APP_DB only. Columns, constraints and insertion order from bundled app 0001–0008 and 0011–0014. */
 function freeze(value) {
   if (value && typeof value === "object") {
     for (const child of Object.values(value)) freeze(child);
@@ -7,7 +7,7 @@ function freeze(value) {
   return value;
 }
 
-export const ALLOWLIST_VERSION = "app-0001-0008.t29.v3";
+export const ALLOWLIST_VERSION = "app-0001-0014.t29.v4";
 export const APP_DATABASES = freeze({
   staging: "ai-chat-app-app-staging",
   prod: "ai-chat-app-app-prod",
@@ -22,6 +22,10 @@ export const MIGRATIONS = freeze([
   "0006_sync_read_indexes.sql",
   "0007_loop_lessons.sql",
   "0008_mcp_connections.sql",
+  "0011_lesson_proposer_type.sql",
+  "0012_lesson_approval_receipts.sql",
+  "0013_lesson_revision_receipts.sql",
+  "0014_job_adapter_observability.sql",
 ]);
 
 export const TABLES = freeze({
@@ -576,6 +580,9 @@ export const TABLES = freeze({
       "error_message",
       "created_at",
       "updated_at",
+      "adapter_start_form",
+      "adapter_start_reason",
+      "usage_cached_tokens",
     ],
     types: {
       id: "TEXT",
@@ -624,6 +631,9 @@ export const TABLES = freeze({
       error_message: "TEXT",
       created_at: "TEXT",
       updated_at: "TEXT",
+      adapter_start_form: "TEXT",
+      adapter_start_reason: "TEXT",
+      usage_cached_tokens: "INTEGER",
     },
     notNull: [
       "message_id",
@@ -971,6 +981,8 @@ export const TABLES = freeze({
       "replaced_by_id",
       "created_at",
       "updated_at",
+      "proposed_by_type",
+      "proposed_by_id",
     ],
     types: {
       id: "TEXT",
@@ -998,6 +1010,8 @@ export const TABLES = freeze({
       replaced_by_id: "TEXT",
       created_at: "TEXT",
       updated_at: "TEXT",
+      proposed_by_type: "TEXT",
+      proposed_by_id: "TEXT",
     },
     notNull: [
       "scope_type",
@@ -1312,10 +1326,40 @@ export const TABLES = freeze({
     orderedSelfRefs: [],
     auditExclude: [],
   },
+  lesson_approval_receipts: {
+    columns: ["lesson_id", "app_user_id", "member_id", "created_at"],
+    types: { lesson_id: "TEXT", app_user_id: "TEXT", member_id: "TEXT", created_at: "TEXT" },
+    notNull: ["app_user_id", "member_id", "created_at"],
+    pk: ["lesson_id"],
+    unique: [],
+    partialUnique: [],
+    foreign: [
+      ["lesson_id", "memories_and_rules", "id", "NO ACTION"],
+      ["app_user_id", "app_users", "id", "NO ACTION"],
+    ],
+    redact: [],
+    orderedSelfRefs: [],
+    auditExclude: [],
+  },
+  lesson_revision_receipts: {
+    columns: ["original_id", "input_fingerprint", "successor_id"],
+    types: { original_id: "TEXT", input_fingerprint: "TEXT", successor_id: "TEXT" },
+    notNull: ["original_id", "input_fingerprint", "successor_id"],
+    pk: ["original_id", "input_fingerprint"],
+    unique: [["successor_id"]],
+    partialUnique: [],
+    foreign: [
+      ["original_id", "memories_and_rules", "id", "NO ACTION"],
+      ["successor_id", "memories_and_rules", "id", "NO ACTION"],
+    ],
+    redact: [],
+    orderedSelfRefs: [],
+    auditExclude: [],
+  },
 });
 export const TABLE_NAMES = freeze(Object.keys(TABLES));
 
-// Fixed APP 0001–0008 text, independently read and hashed from the migration files.
+// Fixed APP 0001–0008 and 0011–0014 text, independently read and hashed from the migration files.
 // This is the schema authority for SQLite rehearsal and sqlite_schema comparison;
 // it is not reconstructed from the table/column allowlist.
 export const APP_MIGRATION_SQL = freeze([
@@ -1327,4 +1371,8 @@ export const APP_MIGRATION_SQL = freeze([
   "-- APP_DB: Q-01 会話 sync の2本の読み取り用索引（Issue #84）。\nCREATE INDEX idx_conversations_sync_thread_counts\n  ON conversations(parent_conversation_id, scope_type, created_at, id);\n\nCREATE INDEX idx_ai_jobs_sync_active\n  ON ai_jobs(conversation_id, status, turn_seq, created_at, id);\n",
   "-- APP_DB 専用のループエンジニアリング初版マイグレーション（フェーズG / G1）。\n-- 設計書 v0.9 §3・§5・§6・§7・§23 および B8b 確定事項に基づき、以下の新規6テーブルを作成する。\n-- 1. memories_and_rules: 教訓本体（基本設計 §3.4 の列 + B8b 確定列 + 改稿元・提案者・承認証跡の参照列）\n-- 2. lesson_sources: 教訓の根拠参照（承認時点の版と再確認版を分離保持）\n-- 3. lesson_claim_selections: 利用記録①（claim 時の選定・選外記録）\n-- 4. lesson_references: 利用記録②（提示・参照時の記録）\n-- 5. lesson_outcomes: 利用記録③（終了・検証時の利用・遵守・結果記録）\n-- 6. lesson_check_pending: 根拠文書更新時の要確認未処理記録（付与の回復用）\n--\n-- 戻し手順（既存テーブル・既存データへの影響なし）：\n--   DROP TABLE IF EXISTS lesson_check_pending;\n--   DROP TABLE IF EXISTS lesson_outcomes;\n--   DROP TABLE IF EXISTS lesson_references;\n--   DROP TABLE IF EXISTS lesson_claim_selections;\n--   DROP TABLE IF EXISTS lesson_sources;\n--   DROP TABLE IF EXISTS memories_and_rules;\n\nCREATE TABLE memories_and_rules (\n  id TEXT PRIMARY KEY,\n  scope_type TEXT NOT NULL,\n  scope_id TEXT,\n  category TEXT NOT NULL DEFAULT 'memory',\n  title TEXT NOT NULL,\n  content_md TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'draft'\n    CHECK (status IN ('draft', 'approved', 'rejected', 'inactive', 'superseded')),\n  is_active INTEGER NOT NULL DEFAULT 0\n    CHECK (is_active IN (0, 1)),\n  revision INTEGER NOT NULL DEFAULT 1\n    CHECK (revision >= 1),\n  approved_by TEXT,\n  approved_at TEXT,\n  approval_ref TEXT,\n  proposed_by_member_id TEXT REFERENCES ai_members(id),\n  source_type TEXT\n    CHECK (source_type IS NULL OR source_type IN ('user_correction', 'verification', 'review')),\n  apply_target TEXT,\n  apply_stage TEXT,\n  auto_include INTEGER NOT NULL DEFAULT 0\n    CHECK (auto_include IN (0, 1)),\n  index_topic TEXT,\n  index_summary TEXT,\n  needs_check INTEGER NOT NULL DEFAULT 0\n    CHECK (needs_check IN (0, 1)),\n  needs_check_reason TEXT,\n  revised_from_id TEXT REFERENCES memories_and_rules(id),\n  replaced_by_id TEXT REFERENCES memories_and_rules(id),\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL,\n  CHECK (is_active = CASE WHEN status = 'approved' THEN 1 ELSE 0 END),\n  CHECK (\n    status != 'approved'\n    OR (\n      approved_by IS NOT NULL\n      AND approved_at IS NOT NULL\n      AND approval_ref IS NOT NULL\n      AND source_type IS NOT NULL\n    )\n  ),\n  CHECK (revised_from_id IS NULL OR revised_from_id != id),\n  CHECK (replaced_by_id IS NULL OR replaced_by_id != id),\n  CHECK (\n    (status = 'superseded' AND replaced_by_id IS NOT NULL)\n    OR (status != 'superseded' AND replaced_by_id IS NULL)\n  )\n);\n\nCREATE INDEX idx_memories_and_rules_scope_status\n  ON memories_and_rules(scope_type, scope_id, status, approved_at, id);\n\nCREATE INDEX idx_memories_and_rules_replaced_by\n  ON memories_and_rules(replaced_by_id)\n  WHERE replaced_by_id IS NOT NULL;\n\nCREATE TABLE lesson_sources (\n  lesson_id TEXT NOT NULL REFERENCES memories_and_rules(id),\n  source_kind TEXT NOT NULL\n    CHECK (source_kind IN ('document', 'job', 'message')),\n  source_id TEXT NOT NULL,\n  source_revision INTEGER,\n  last_checked_revision INTEGER,\n  last_checked_at TEXT,\n  created_at TEXT NOT NULL,\n  PRIMARY KEY (lesson_id, source_kind, source_id)\n);\n\nCREATE INDEX idx_lesson_sources_target\n  ON lesson_sources(source_kind, source_id);\n\nCREATE TABLE lesson_claim_selections (\n  id TEXT PRIMARY KEY,\n  lesson_id TEXT NOT NULL REFERENCES memories_and_rules(id),\n  lesson_revision INTEGER NOT NULL CHECK (lesson_revision >= 1),\n  job_id TEXT NOT NULL,\n  attempt_generation INTEGER NOT NULL CHECK (attempt_generation >= 0),\n  decision TEXT NOT NULL CHECK (decision IN ('selected', 'excluded')),\n  selection_reason TEXT NOT NULL CHECK (length(trim(selection_reason)) > 0),\n  is_relevant INTEGER CHECK (is_relevant IS NULL OR is_relevant IN (0, 1)),\n  created_at TEXT NOT NULL,\n  UNIQUE (lesson_id, job_id, attempt_generation)\n);\n\nCREATE INDEX idx_lesson_claim_selections_job\n  ON lesson_claim_selections(job_id, attempt_generation);\n\nCREATE TABLE lesson_references (\n  id TEXT PRIMARY KEY,\n  lesson_id TEXT NOT NULL REFERENCES memories_and_rules(id),\n  lesson_revision INTEGER NOT NULL CHECK (lesson_revision >= 1),\n  lesson_project_id TEXT,\n  reference_kind TEXT NOT NULL\n    CHECK (reference_kind IN ('auto_presented', 'index_opened', 'consultation_read')),\n  job_id TEXT,\n  attempt_generation INTEGER CHECK (attempt_generation IS NULL OR attempt_generation >= 0),\n  conversation_id TEXT,\n  read_event_id TEXT,\n  reader_type TEXT NOT NULL CHECK (reader_type IN ('ai_member', 'user', 'system')),\n  reader_id TEXT NOT NULL CHECK (length(trim(reader_id)) > 0),\n  referenced_at TEXT NOT NULL,\n  created_at TEXT NOT NULL,\n  CHECK (\n    (job_id IS NULL AND attempt_generation IS NULL)\n    OR (job_id IS NOT NULL AND attempt_generation IS NOT NULL)\n  ),\n  CHECK (reference_kind = 'consultation_read' OR job_id IS NOT NULL),\n  CHECK (\n    reference_kind != 'consultation_read'\n    OR (\n      conversation_id IS NOT NULL AND length(trim(conversation_id)) > 0\n      AND read_event_id IS NOT NULL AND length(trim(read_event_id)) > 0\n    )\n  )\n);\n\nCREATE UNIQUE INDEX idx_lesson_references_job_unique\n  ON lesson_references(lesson_id, job_id, attempt_generation, reference_kind)\n  WHERE job_id IS NOT NULL AND reference_kind != 'consultation_read';\n\nCREATE UNIQUE INDEX idx_lesson_references_consultation_unique\n  ON lesson_references(lesson_id, conversation_id, read_event_id)\n  WHERE reference_kind = 'consultation_read';\n\nCREATE INDEX idx_lesson_references_lesson\n  ON lesson_references(lesson_id, referenced_at DESC);\n\nCREATE INDEX idx_lesson_references_job\n  ON lesson_references(job_id, attempt_generation)\n  WHERE job_id IS NOT NULL;\n\nCREATE TABLE lesson_outcomes (\n  id TEXT PRIMARY KEY,\n  lesson_id TEXT NOT NULL REFERENCES memories_and_rules(id),\n  lesson_revision INTEGER NOT NULL CHECK (lesson_revision >= 1),\n  job_id TEXT NOT NULL,\n  attempt_generation INTEGER NOT NULL CHECK (attempt_generation >= 0),\n  usage_status TEXT NOT NULL DEFAULT 'unknown'\n    CHECK (usage_status IN ('used', 'not_used', 'misapplied', 'unknown')),\n  relevance_confirmed INTEGER NOT NULL DEFAULT 0\n    CHECK (relevance_confirmed IN (0, 1)),\n  followed INTEGER CHECK (followed IS NULL OR followed IN (0, 1)),\n  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('success', 'failed', 'corrected')),\n  recorded_at TEXT NOT NULL,\n  created_at TEXT NOT NULL,\n  CHECK (usage_status != 'not_used' OR relevance_confirmed = 1),\n  UNIQUE (lesson_id, job_id, attempt_generation)\n);\n\nCREATE INDEX idx_lesson_outcomes_job\n  ON lesson_outcomes(job_id, attempt_generation);\n\nCREATE INDEX idx_lesson_outcomes_lesson_recorded\n  ON lesson_outcomes(lesson_id, recorded_at DESC);\n\nCREATE TABLE lesson_check_pending (\n  id TEXT PRIMARY KEY,\n  lesson_id TEXT NOT NULL REFERENCES memories_and_rules(id),\n  source_kind TEXT NOT NULL\n    CHECK (source_kind IN ('document', 'job', 'message')),\n  source_id TEXT NOT NULL,\n  drift_kind TEXT NOT NULL\n    CHECK (drift_kind IN ('update', 'superseded', 'unreachable')),\n  observed_revision INTEGER,\n  successor_source_id TEXT,\n  detected_at TEXT NOT NULL,\n  resolved_at TEXT,\n  resolved_checked_revision INTEGER CHECK (resolved_checked_revision IS NULL OR resolved_checked_revision >= 1),\n  resolution TEXT CHECK (resolution IN ('still_valid', 'superseded', 'unclear')),\n  disposition_checked_at TEXT,\n  resolution_note TEXT,\n  created_at TEXT NOT NULL,\n  CHECK (\n    (resolved_at IS NULL AND resolved_checked_revision IS NULL AND (resolution IS NULL OR resolution = 'unclear'))\n    OR (resolved_at IS NOT NULL AND resolved_checked_revision IS NOT NULL AND resolution IS NOT NULL\n        AND resolution IN ('still_valid', 'superseded'))\n  ),\n  CHECK ((resolution IS NULL) = (disposition_checked_at IS NULL)),\n  CHECK (resolution IS NOT 'superseded' OR drift_kind = 'superseded')\n);\n\nCREATE INDEX idx_lesson_check_pending_lesson\n  ON lesson_check_pending(lesson_id, resolved_at, detected_at DESC);\n",
   "-- APP_DB 専用の MCP 読み口（第1段）マイグレーション。\n-- 設計案 `target-architecture-phase1-readmouth-design-2026-12-22.md` §3.3 に基づき、\n-- 認証方式に依存しない接続レコードと、接続×プロジェクトの付与表を作成する。\n-- 1. mcp_connections: 接続レコード（主体メンバー・資格・状態・main 会話許可・検証用ハッシュ）\n-- 2. mcp_connection_project_grants: 接続に付与したプロジェクト範囲（有効／取消を管理する）\n--\n-- 秘密そのものは保持しない。Bearer の検証用ハッシュ（SHA-256 小文字64桁 hex）だけを置く。\n-- `last_used_at` は意図的に持たない（読み取りリクエストでは D1 へ一切書き込まない。§3.4）。\n--\n-- 戻し手順（既存テーブル・既存データへの影響なし）：\n--   DROP TABLE IF EXISTS mcp_connection_project_grants;\n--   DROP TABLE IF EXISTS mcp_connections;\n\nCREATE TABLE mcp_connections (\n  id TEXT PRIMARY KEY,                      -- 公開 ID（UUIDv7）\n  display_name TEXT NOT NULL,               -- 管理表示名\n  member_id TEXT NOT NULL REFERENCES ai_members(id), -- 束縛する AI メンバー（1接続1メンバー）\n  qualification TEXT NOT NULL DEFAULT 'viewer'\n    CHECK (qualification IN ('viewer')),    -- 第1段は viewer のみ\n  status TEXT NOT NULL DEFAULT 'active'\n    CHECK (status IN ('active', 'suspended', 'revoked')),\n  include_main INTEGER NOT NULL DEFAULT 0   -- main 会話の読み取り許可\n    CHECK (include_main IN (0, 1)),\n  secret_hash_current TEXT NOT NULL,        -- 現在用の検証ハッシュ（SHA-256 hex）\n  secret_hash_next TEXT,                    -- ローテーション用の次期ハッシュ（NULL 可）\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL,\n  expires_at TEXT,                          -- 任意の失効期限（NULL は無期限）\n  CHECK (length(trim(display_name)) > 0),\n  CHECK (secret_hash_next IS NULL OR secret_hash_next != secret_hash_current),\n  CHECK (expires_at IS NULL OR expires_at > created_at)\n);\n\nCREATE INDEX idx_mcp_connections_secret_current\n  ON mcp_connections(secret_hash_current);\n\nCREATE INDEX idx_mcp_connections_secret_next\n  ON mcp_connections(secret_hash_next)\n  WHERE secret_hash_next IS NOT NULL;\n\nCREATE INDEX idx_mcp_connections_member\n  ON mcp_connections(member_id);\n\nCREATE TABLE mcp_connection_project_grants (\n  id TEXT PRIMARY KEY,                      -- UUIDv7\n  connection_id TEXT NOT NULL REFERENCES mcp_connections(id),\n  project_id TEXT NOT NULL REFERENCES projects(id),\n  is_active INTEGER NOT NULL DEFAULT 1      -- 1=有効、0=取消済み\n    CHECK (is_active IN (0, 1)),\n  revoked_at TEXT,                          -- 取消時刻（is_active=0 のとき必須）\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL,\n  UNIQUE (connection_id, project_id),\n  CHECK (\n    (is_active = 1 AND revoked_at IS NULL)\n    OR (is_active = 0 AND revoked_at IS NOT NULL)\n  )\n);\n\nCREATE INDEX idx_mcp_connection_project_grants_connection\n  ON mcp_connection_project_grants(connection_id, is_active, project_id);\n\nCREATE INDEX idx_mcp_connection_project_grants_project\n  ON mcp_connection_project_grants(project_id, is_active);\n",
+  "-- 0008 / APP_DB. Reverse on an isolated copy first; user/system authorship has no\n-- representation under G1 and must be exported before downgrade.\n-- DROP TRIGGER lesson_proposer_live_insert;\n-- DROP TRIGGER lesson_proposer_normalize_update;\n-- DROP TRIGGER lesson_proposer_normalize_insert;\n-- ALTER TABLE memories_and_rules DROP COLUMN proposed_by_id;\n-- ALTER TABLE memories_and_rules DROP COLUMN proposed_by_type;\nALTER TABLE memories_and_rules ADD COLUMN proposed_by_type TEXT\n  CHECK (proposed_by_type IS NULL OR proposed_by_type IN ('ai_member','user','system'));\nALTER TABLE memories_and_rules ADD COLUMN proposed_by_id TEXT\n  CHECK ((proposed_by_type IS NULL) = (proposed_by_id IS NULL)\n         AND (proposed_by_id IS NULL OR length(trim(proposed_by_id)) > 0));\n\nUPDATE memories_and_rules SET proposed_by_type='ai_member', proposed_by_id=proposed_by_member_id\nWHERE proposed_by_member_id IS NOT NULL;\n\n-- Backward compatibility for a G1 INSERT that specifies only the legacy column.\nCREATE TRIGGER lesson_proposer_normalize_insert AFTER INSERT ON memories_and_rules\nBEGIN\n  SELECT CASE WHEN\n    (NEW.proposed_by_type='ai_member' AND NEW.proposed_by_id IS NOT NEW.proposed_by_member_id)\n    OR (NEW.proposed_by_type IN ('user','system') AND NEW.proposed_by_member_id IS NOT NULL)\n    THEN RAISE(ABORT,'lesson_proposer_mismatch') END;\n  UPDATE memories_and_rules SET proposed_by_type='ai_member', proposed_by_id=NEW.proposed_by_member_id\n    WHERE id=NEW.id AND NEW.proposed_by_type IS NULL AND NEW.proposed_by_member_id IS NOT NULL;\nEND;\n\n-- A legacy-only member edit is mirrored, not interpreted as a typed-author change.\nCREATE TRIGGER lesson_proposer_normalize_update AFTER UPDATE OF\n  proposed_by_type, proposed_by_id, proposed_by_member_id ON memories_and_rules\nBEGIN\n  SELECT CASE WHEN NOT (\n    (NEW.proposed_by_type IS NULL AND NEW.proposed_by_member_id IS NULL)\n    OR (NEW.proposed_by_type IS 'ai_member' AND NEW.proposed_by_id IS NEW.proposed_by_member_id)\n    OR ((NEW.proposed_by_type IS 'user' OR NEW.proposed_by_type IS 'system') AND NEW.proposed_by_member_id IS NULL)\n    OR ((OLD.proposed_by_type IS NULL OR OLD.proposed_by_type IS 'ai_member')\n        AND NEW.proposed_by_type IS OLD.proposed_by_type AND NEW.proposed_by_id IS OLD.proposed_by_id\n        AND NEW.proposed_by_member_id IS NOT OLD.proposed_by_member_id)\n  ) THEN RAISE(ABORT,'lesson_proposer_mismatch') END;\n  UPDATE memories_and_rules SET\n    proposed_by_type=CASE WHEN NEW.proposed_by_member_id IS NULL THEN NULL ELSE 'ai_member' END,\n    proposed_by_id=NEW.proposed_by_member_id\n    WHERE id=NEW.id AND (OLD.proposed_by_type IS NULL OR OLD.proposed_by_type IS 'ai_member')\n      AND NEW.proposed_by_type IS OLD.proposed_by_type AND NEW.proposed_by_id IS OLD.proposed_by_id\n      AND NEW.proposed_by_member_id IS NOT OLD.proposed_by_member_id;\nEND;\n\n-- Avoid a delete between the caller's precheck and draft/successor INSERT.\nCREATE TRIGGER lesson_proposer_live_insert BEFORE INSERT ON memories_and_rules\nWHEN (NEW.proposed_by_type='user' AND NOT EXISTS(SELECT 1 FROM app_users WHERE id=NEW.proposed_by_id))\n  OR (NEW.proposed_by_type='system' AND NOT EXISTS(\n    SELECT 1 FROM ai_jobs j\n    JOIN lesson_sources s ON s.source_kind='job' AND s.source_id=j.id\n    WHERE j.id=NEW.proposed_by_id AND s.lesson_id=NEW.id\n      AND j.project_id=NEW.scope_id AND j.status='completed' AND j.result_message_id IS NOT NULL\n  ))\nBEGIN\n  SELECT RAISE(ABORT,'lesson_proposer_not_found');\nEND;\n",
+  "-- 0009 / APP_DB. Per-lesson receipt proving the lesson-approval EXP credit was\n-- committed. The receipt used to live in `operations` under\n-- operation_id = 'lesson_approved:<lesson_id>', but `operations` is user-writable\n-- (task-creation routes accept any client-supplied operation_id), so a foreign row\n-- with the same id blocked the receipt insert and made approval follow-up retries\n-- fail forever. This table is not reachable from any user-facing route.\n--\n-- Rollback (no impact on other tables or data):\n--   DROP TABLE lesson_approval_receipts;\nCREATE TABLE lesson_approval_receipts (\n  lesson_id TEXT PRIMARY KEY REFERENCES memories_and_rules(id),\n  app_user_id TEXT NOT NULL REFERENCES app_users(id),\n  member_id TEXT NOT NULL,\n  created_at TEXT NOT NULL\n);\n",
+  "-- 0010 / APP_DB. No user-facing operations table or general mutation API writes these receipts.\n-- Rollback: DROP TABLE lesson_revision_receipts;\nCREATE TABLE lesson_revision_receipts (\n  original_id TEXT NOT NULL REFERENCES memories_and_rules(id),\n  input_fingerprint TEXT NOT NULL,\n  successor_id TEXT NOT NULL UNIQUE REFERENCES memories_and_rules(id),\n  PRIMARY KEY (original_id, input_fingerprint)\n);\n",
+  "-- APP_DB: optional job-level observations; existing jobs stay NULL.\nALTER TABLE ai_jobs ADD COLUMN adapter_start_form TEXT;\nALTER TABLE ai_jobs ADD COLUMN adapter_start_reason TEXT;\nALTER TABLE ai_jobs ADD COLUMN usage_cached_tokens INTEGER;\n",
 ]);
