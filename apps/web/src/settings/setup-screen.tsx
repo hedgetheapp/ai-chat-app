@@ -32,7 +32,7 @@ export function SetupScreen() {
   const hasEnabledProvider = providers.some((provider) => provider.is_enabled === 1);
 
   return (
-    <SettingsShell testId="screen-s2">
+    <SettingsShell testId="screen-s2" standalone>
       <section aria-labelledby="setup-heading" className="space-y-5">
         <div>
           <h1 id="setup-heading" className="text-lg font-semibold text-foreground">
@@ -176,7 +176,7 @@ export function SetupScreen() {
               <>
                 <ul
                   data-testid="setup-provider-list"
-                  className="divide-y divide-border rounded-[var(--radius-lg)] border border-border bg-surface"
+                  className="space-y-3"
                 >
                   {providers.map((provider) => {
                     const checkState = connectionChecks[provider.id] ?? { status: "unchecked" };
@@ -189,7 +189,7 @@ export function SetupScreen() {
                       <li
                         key={provider.id}
                         data-testid={`setup-provider-row-${provider.id}`}
-                        className="px-[var(--settings-row-padding-inline)] py-[var(--settings-row-padding-block)]"
+                        className="rounded-[12px] border border-border bg-surface px-[var(--settings-row-padding-inline)] py-[var(--settings-row-padding-block)]"
                       >
                         <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
                           <div className="min-w-0 flex-1 space-y-2">
@@ -218,7 +218,7 @@ export function SetupScreen() {
                                 {summary.items
                                   .map(
                                     (item) =>
-                                      `${item.label}：${item.supported ? "対応" : "非対応"}`,
+                                      `${item.label}：${item.supported ? "対応" : "この接続は非対応"}`,
                                   )
                                   .join(" ／ ")}
                               </p>

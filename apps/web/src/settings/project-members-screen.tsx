@@ -1,3 +1,4 @@
+import { APP_NAME } from "./app-name";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useOutboxEngine } from "../frame";
 import { SortableList } from "../tasks/sortable-list";
@@ -547,7 +548,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
       className="mx-auto h-full w-full max-w-[var(--settings-content-max-width)] space-y-3 overflow-y-auto break-words bg-surface p-3 text-sm text-foreground"
     >
       <h2 className="text-lg font-semibold">{projectName}のメンバー編成</h2>
-      <p>ここでの並び順が、議場ボードのメンバー列の順になります</p>
+      <p>ここでの並び順が、{APP_NAME}のボードのメンバー列の順になります</p>
       {isArchived && <p>アーカイブ済みプロジェクトのためメンバー編成は変更できません</p>}
       {!view && feedback}
       {loading && !data && <p>編成を取得中</p>}

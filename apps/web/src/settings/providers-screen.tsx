@@ -189,11 +189,11 @@ export function ProvidersScreen() {
     refreshAfterUnknown,
   } = useProviders();
 
-  // 既定で展開。明示的に閉じた接続 ID のみ記録する。
-  const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
+  // 既定で閉じる。明示的に展開した接続 ID のみ記録する。
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const toggleDetails = (providerId: string) => {
-    setCollapsedIds((prev) => {
+    setExpandedIds((prev) => {
       const next = new Set(prev);
       if (next.has(providerId)) {
         next.delete(providerId);
@@ -214,7 +214,7 @@ export function ProvidersScreen() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5">
             <h1 id="providers-heading" className="text-lg font-semibold text-foreground">
-              接続設定
+              AI接続先
             </h1>
             {lastFetchedAt ? (
               <p data-testid="providers-last-fetched" className="text-xs text-muted-foreground">
@@ -320,20 +320,20 @@ export function ProvidersScreen() {
             ) : (
               <ul
                 data-testid="providers-list"
-                className="divide-y divide-border rounded-[var(--radius-lg)] border border-border bg-surface"
+                className="space-y-3"
               >
                 {providers.map((provider) => {
                   const checkState = connectionChecks[provider.id] ?? { status: "unchecked" };
                   const feedback = enableFeedback[provider.id] ?? { status: "idle" };
                   const isChecking = checkState.status === "checking";
                   const isSubmitting = feedback.status === "submitting";
-                  const isExpanded = !collapsedIds.has(provider.id);
+                  const isExpanded = expandedIds.has(provider.id);
 
                   return (
                     <li
                       key={provider.id}
                       data-testid={`provider-row-${provider.id}`}
-                      className="px-[var(--settings-row-padding-inline)] py-[var(--settings-row-padding-block)]"
+                      className="rounded-[12px] border border-border bg-surface px-[var(--settings-row-padding-inline)] py-[var(--settings-row-padding-block)]"
                     >
                       {/* 概要行 */}
                       <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
@@ -426,7 +426,7 @@ export function ProvidersScreen() {
                           onClick={() => toggleDetails(provider.id)}
                           className="inline-flex min-h-[var(--size-touch-target-min)] items-center gap-1.5 text-xs font-medium text-accent hover:underline"
                         >
-                          <span>{isExpanded ? "▾" : "▸"} 能力とモデルの詳細（読み取り専用）</span>
+                          <span>{isExpanded ? "▾" : "▸"} 詳細</span>
                         </button>
 
                         {isExpanded ? <ProviderDetailPanel provider={provider} /> : null}

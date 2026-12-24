@@ -426,10 +426,10 @@ export function MemberForm({
       </label>
       {!value.name.trim() && <p>名前を入力してください</p>}
       <label className={field}>
-        肩書きメモ
+        役割
         <input
           className={control}
-          aria-label="肩書きメモ"
+          aria-label="役割"
           value={value.role_title}
           onChange={(e) => set({ ...value, role_title: e.target.value })}
         />

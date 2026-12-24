@@ -1,5 +1,5 @@
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
@@ -155,12 +155,9 @@ export interface SidebarProjectSwitcherProps {
  */
 export function SidebarProjectSwitcher({
   isProjectRouteActive,
-  expanded,
-  onExpandedChange,
 }: SidebarProjectSwitcherProps) {
-  const { currentProject, setCurrentProjectId } = useProjects();
+  const { setCurrentProjectId } = useProjects();
   const navigate = useNavigate();
-  const listId = useId();
 
   const handleSelect = (project: ProjectSummary) => {
     setCurrentProjectId(project.id);
@@ -172,36 +169,9 @@ export function SidebarProjectSwitcher({
 
   return (
     <div className="mt-1 pl-3" data-testid="sidebar-project-switcher">
-      <button
-        type="button"
-        aria-expanded={expanded}
-        aria-controls={listId}
-        onClick={() => onExpandedChange(!expanded)}
-        data-testid="sidebar-project-toggle"
-        className="flex min-h-9 w-full items-center justify-between gap-2 rounded-[var(--radius-md)] border border-border-strong bg-surface px-2.5 py-1.5 text-left text-xs text-foreground transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)] hover:bg-background"
-      >
-        <span className="min-w-0 truncate">
-          {currentProject ? currentProject.name : "プロジェクトを選択"}
-        </span>
-        <ChevronDownIcon
-          className={cn(
-            "size-4 shrink-0 text-muted-foreground transition-transform duration-[var(--duration-short)] ease-[var(--ease-ui)]",
-            expanded && "rotate-180",
-          )}
-        />
-      </button>
-
-      {expanded ? (
-        <div
-          id={listId}
-          className="mt-1.5 max-h-72 overflow-y-auto rounded-[var(--radius-md)] border border-border bg-surface p-1.5"
-        >
-          <ProjectListContent
-            onSelectProject={handleSelect}
-            isProjectRouteActive={isProjectRouteActive}
-          />
-        </div>
-      ) : null}
+      <div className="max-h-72 overflow-y-auto p-1.5">
+        <ProjectListContent onSelectProject={handleSelect} isProjectRouteActive={isProjectRouteActive} />
+      </div>
     </div>
   );
 }
@@ -232,7 +202,7 @@ export function ProjectSwitcherSheet({
     if (!open) return;
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
 
-    const mediaQuery = window.matchMedia("(min-width: 768px)");
+    const mediaQuery = window.matchMedia("(min-width: 960px)");
     const handleChange = (event: MediaQueryListEvent) => {
       if (event.matches) {
         onCloseRef.current();
@@ -264,7 +234,7 @@ export function ProjectSwitcherSheet({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end md:hidden">
+    <div className="fixed inset-0 z-50 flex items-end min-[960px]:hidden">
       <button
         type="button"
         tabIndex={-1}

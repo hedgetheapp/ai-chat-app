@@ -1,3 +1,4 @@
+import { localDiscardAction, outboxHeading, outboxStateChip } from "./g8-presentation";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProjectSummary } from "../frame";
 import {
@@ -1240,5 +1241,28 @@ describe("outbox/model pure functions", () => {
         formatAttemptCountText(makeEntry({ attempt_count: 3, acceptance_unknown: true })),
       ).toBe("試行 3回");
     });
+  });
+});
+
+describe("G8 S21 presentation preserves existing operation gates", () => {
+  it("keeps unknown count distinct from confirmed zero", () => {
+    expect(outboxHeading(true, 0)).toBe("送信箱（未達 0件）");
+    expect(outboxHeading(true, 2)).toBe("送信箱（未達 2件）");
+    expect(outboxHeading(false, 0)).toBe("送信箱（未達件数：取得不可）");
+  });
+  it("names authentication stop and permanent failure without granting retry or cancel rights", () => {
+    const paused = makeEntry({ state: "paused_auth", attempt_count: 1 });
+    expect(outboxStateChip(paused.state, "未確認・再ログインが必要")).toBe("認証停止");
+    expect(isEntryCancelable(paused)).toBe(false);
+    expect(isEntryReplaceable(paused)).toBe(false);
+    expect(canCancelOutboxEntry(paused, true)).toBe(false);
+    expect(canReplaceOutboxEntry(paused, true)).toBe(false);
+    const failed = makeEntry({ state: "failed_permanent", last_error_class: "http_403" });
+    expect(outboxStateChip(failed.state, "未確認・要対応")).toBe("恒久失敗");
+    expect(canReplaceOutboxEntry(failed, true)).toBe(false);
+    expect(canCancelOutboxEntry(failed, false)).toBe(false);
+    expect(localDiscardAction(false)).toBe("破棄する");
+    expect(localDiscardAction(true)).toBe("取り消す");
+    expect(outboxStateChip("sending", "送信中／未確認")).toBe("送信中／未確認");
   });
 });

@@ -128,10 +128,67 @@ function renderLogin(initialEntry = "/login") {
   return { router, outboxDouble };
 }
 
+const ownerOnlyNotice = "許可された本人アカウントのみログイン可能（新規登録は無効）";
+const signupResetCopy = /新規登録|サインアップ|アカウント作成|パスワード.*忘れ|再設定/;
+const signupResetRoles = [
+  "link",
+  "button",
+  "menuitem",
+  "tab",
+  "checkbox",
+  "radio",
+  "switch",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "option",
+] as const;
+const interactiveElement = [
+  "a",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "summary",
+  '[contenteditable]:not([contenteditable="false"])',
+  ...signupResetRoles.map((role) => `[role="${role}"]`),
+].join(", ");
+
+function signupResetViolations() {
+  // The one exact, passive paragraph is the only allowed occurrence.
+  // No blanket removal of the word 新規登録, and no exception for interactive text.
+  const notices = screen.queryAllByText(ownerOnlyNotice, { exact: true });
+  const notice = notices.length === 1 ? notices[0] : undefined;
+  const allowedNotice =
+    notice?.matches("p:not([tabindex])") &&
+    !notice.closest(interactiveElement) &&
+    !notice.querySelector(interactiveElement)
+      ? notice
+      : undefined;
+  const textViolations = screen
+    .queryAllByText(signupResetCopy)
+    .filter((element) => element !== allowedNotice);
+  const actionViolations = signupResetRoles.flatMap((role) =>
+    screen.queryAllByRole(role, { name: signupResetCopy }),
+  );
+  return [...new Set([...textViolations, ...actionViolations])];
+}
+
 describe("S1 LoginScreen", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("shows the public app name, subtitle and permanent owner-only notice with chrome card", async () => {
+    mockLoginApis();
+    renderLogin();
+    const heading = await screen.findByRole("heading", { name: "AIチャット" });
+    expect(heading.closest("section")).toHaveClass("rounded-[12px]");
+    expect(screen.getByTestId("screen-s1")).toHaveClass("bg-chrome");
+    expect(screen.getByText("個人用AIワークスペースへログインします。")).toBeInTheDocument();
+    expect(
+      screen.getByText("許可された本人アカウントのみログイン可能（新規登録は無効）"),
+    ).toBeInTheDocument();
   });
 
   it("validates empty fields, focuses the first missing input, and clears errors on change", async () => {
@@ -520,8 +577,65 @@ describe("S1 LoginScreen", () => {
     expect(passwordInput).toHaveAttribute("type", "password");
 
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/新規登録|サインアップ|アカウント作成|パスワード.*忘れ|再設定/),
-    ).not.toBeInTheDocument();
+    expect(signupResetViolations()).toEqual([]);
+  });
+
+  it("rejects an injected 新規登録 button via the shared negative check", async () => {
+    mockLoginApis();
+    renderLogin();
+    await screen.findByText(ownerOnlyNotice);
+    expect(signupResetViolations()).toEqual([]);
+
+    const mutation = render(<button type="button">新規登録</button>);
+    const button = within(mutation.container).getByRole("button", { name: "新規登録" });
+    expect(signupResetViolations()).toContain(button);
+  });
+
+  it("rejects an injected 新規登録 link via the shared negative check", async () => {
+    mockLoginApis();
+    renderLogin();
+    await screen.findByText(ownerOnlyNotice);
+    expect(signupResetViolations()).toEqual([]);
+
+    const mutation = render(<a href="#test-only-signup">新規登録</a>);
+    const link = within(mutation.container).getByRole("link", { name: "新規登録" });
+    expect(signupResetViolations()).toContain(link);
+  });
+
+  it("rejects a separate signup notice instead of allowing all matching text", async () => {
+    mockLoginApis();
+    renderLogin();
+    await screen.findByText(ownerOnlyNotice);
+    expect(signupResetViolations()).toEqual([]);
+
+    const mutation = render(<p>新規登録はこちら</p>);
+    const text = within(mutation.container).getByText("新規登録はこちら");
+    expect(signupResetViolations()).toContain(text);
+  });
+
+  it("does not exempt a second copy of the owner-only notice", async () => {
+    mockLoginApis();
+    renderLogin();
+    await screen.findByText(ownerOnlyNotice);
+    expect(signupResetViolations()).toEqual([]);
+
+    const mutation = render(<p>{ownerOnlyNotice}</p>);
+    const duplicate = within(mutation.container).getByText(ownerOnlyNotice);
+    expect(signupResetViolations()).toContain(duplicate);
+  });
+
+  it("rejects signup accessible names even without matching visible text", async () => {
+    mockLoginApis();
+    renderLogin();
+    await screen.findByText(ownerOnlyNotice);
+    expect(signupResetViolations()).toEqual([]);
+
+    const mutation = render(
+      <button type="button" aria-label="新規登録">
+        ＋
+      </button>,
+    );
+    const button = within(mutation.container).getByRole("button", { name: "新規登録" });
+    expect(signupResetViolations()).toContain(button);
   });
 });

@@ -29,19 +29,29 @@ export function getAuthPausedBannerMessage(
     if (pendingCount.state.count > 0) {
       return {
         text: `認証が期限切れのため送信を停止しています（未達 ${pendingCount.state.count}件）`,
+<<<<<<< HEAD
         detail: "送信箱の未達は保持されています。再ログインすると投入順で自動再開します。",
+=======
+>>>>>>> task/gemini-align-g8-settings-outbox
         showOutboxLink: true,
       };
     }
     return {
       text: "認証が期限切れのため送信を停止しています（未達 0件）",
+<<<<<<< HEAD
       detail: "再ログインすると最新の状態へ復帰します。",
+=======
+>>>>>>> task/gemini-align-g8-settings-outbox
       showOutboxLink: false,
     };
   }
 
   return {
+<<<<<<< HEAD
     text: `認証が期限切れのため送信を停止しています（未達 ${pendingCount.status === "loading" ? "確認中" : "取得不可"}）`,
+=======
+    text: "認証が期限切れのため送信を停止しています（未達件数：取得不可）",
+>>>>>>> task/gemini-align-g8-settings-outbox
     showOutboxLink: false,
   };
 }
@@ -109,7 +119,7 @@ export function AuthPausedBanner() {
       <StatusBanner
         role="alert"
         data-testid="auth-paused-banner"
-        className="border-x-0 border-t-0"
+        className="border-x-0 border-t-0 bg-[var(--color-member-amber-soft)]"
         actions={
           <>
             <Button variant="default" size="sm" onClick={handleReloginClick}>
