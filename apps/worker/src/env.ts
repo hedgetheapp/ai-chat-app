@@ -1,4 +1,6 @@
 export type WorkerEnv = {
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
   AUTH_DB: D1Database;
   APP_DB: D1Database;
   PUBLIC_ORIGIN: string;

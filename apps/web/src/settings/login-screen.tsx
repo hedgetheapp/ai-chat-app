@@ -7,11 +7,14 @@ import { parseEnabledProvidersCount } from "../frame/providers-status";
 import { sanitizeRelativeRedirect } from "../lib/redirect";
 import { APP_NAME } from "./app-name";
 import {
+  GOOGLE_MESSAGES,
+  googleCapability,
   isValidMeResponse,
   type LoginErrorPresentation,
   mapMeHttpStatusToError,
   mapSignInHttpStatusToError,
   NETWORK_ERROR_PRESENTATION,
+  startGoogle,
 } from "./login-api";
 
 type PostAuthDestination = "home" | "setup";
@@ -34,6 +37,10 @@ export function LoginScreen() {
   const navigate = useNavigate();
   const outboxEngine = useOutboxEngine();
 
+  const [googleReady, setGoogleReady] = useState(false);
+  const lock = useRef(false),
+    generation = useRef(0);
+  const [initialGoogle] = useState(() => new URLSearchParams(window.location.search).get("g"));
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -59,8 +66,22 @@ export function LoginScreen() {
 
   useEffect(() => {
     mountedRef.current = true;
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        window.location.reload();
+      }
+    };
+    window.addEventListener("pageshow", onPageShow);
+    const capability = new AbortController();
+    void googleCapability(capability.signal).then((v) => {
+      if (!capability.signal.aborted) setGoogleReady(v);
+    });
     return () => {
       mountedRef.current = false;
+      window.removeEventListener("pageshow", onPageShow);
+      capability.abort();
+      generation.current++;
+      lock.current = false;
       abortRef.current?.abort();
       resolveAbortRef.current?.abort();
     };
@@ -149,10 +170,140 @@ export function LoginScreen() {
     }
   };
 
+  const finishAuthorization = async (controller: AbortController, google: boolean) => {
+    // 2. 本人認可確認（GET /api/v1/me、成功条件は 200 のみ。I-6）
+    const meResponse = await fetch("/api/v1/me", {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+
+    if (controller.signal.aborted) return;
+
+    if (meResponse.status !== 200) {
+      if (google)
+        setFormError(meResponse.status === 403 ? GOOGLE_MESSAGES.denied : GOOGLE_MESSAGES.invalid);
+      else applyErrorPresentation(mapMeHttpStatusToError(meResponse.status));
+      setSubmitting(false);
+      return;
+    }
+
+    let meJson: unknown;
+    try {
+      meJson = await meResponse.json();
+    } catch {
+      meJson = null;
+    }
+    if (controller.signal.aborted) return;
+
+    if (!isValidMeResponse(meJson)) {
+      applyErrorPresentation(mapMeHttpStatusToError(500));
+      setSubmitting(false);
+      return;
+    }
+
+    // 3. 認可成功後の遷移。ここから先は認証フォームと別の段階（I-4）
+    authenticatedRef.current = true;
+
+    // 認可成功後、遷移先にかかわらず送信箱へ1回だけ通知する。
+    // 通知の false・例外は、成立済みの認証や遷移とは分ける（C-1）。
+    try {
+      await outboxEngine.notifyReloginSuccess();
+    } catch {
+      // 通知失敗は認証結果に影響しない
+    }
+    if (controller.signal.aborted) return;
+
+    if (redirect) {
+      void navigate({ href: redirect });
+      return;
+    }
+
+    const resolved = await resolveDestination();
+    if (!mountedRef.current || controller.signal.aborted) return;
+    if (!resolved) {
+      setProvidersCheckFailed(true);
+      setSubmitting(false);
+    }
+  };
+
+  // Only an inert, server-classified return marker is read. It is not evidence of identity.
+  // A successful marker must still pass /me and the existing post-authorization checks.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the initial callback marker is processed exactly once per mount; finishAuthorization is intentionally not a dependency because re-running this effect would restart the one-shot authorization flow.
+  useEffect(() => {
+    if (!initialGoogle) return;
+    const clean = new URL(window.location.href);
+    clean.searchParams.delete("g");
+    window.history.replaceState(
+      window.history.state,
+      "",
+      clean.pathname + clean.search + clean.hash,
+    );
+    if (initialGoogle !== "ok") {
+      setFormError(
+        initialGoogle === "cancel"
+          ? GOOGLE_MESSAGES.cancel
+          : initialGoogle === "denied"
+            ? GOOGLE_MESSAGES.denied
+            : initialGoogle === "unavailable"
+              ? GOOGLE_MESSAGES.unavailable
+              : GOOGLE_MESSAGES.invalid,
+      );
+      return;
+    }
+    const c = new AbortController(),
+      gen = ++generation.current;
+    abortRef.current = c;
+    lock.current = true;
+    setSubmitting(true);
+    void finishAuthorization(c, true)
+      .catch(() => {
+        if (!c.signal.aborted) setFormError(NETWORK_ERROR_PRESENTATION.message);
+      })
+      .finally(() => {
+        if (!c.signal.aborted && generation.current === gen) {
+          lock.current = false;
+          setSubmitting(false);
+        }
+      });
+    return () => c.abort();
+    // Only this document's initial callback, not rerender or provider lookup retry.
+  }, [initialGoogle]);
+
+  const handleGoogle = async () => {
+    if (!googleReady || lock.current || authenticatedRef.current) return;
+    lock.current = true;
+    const gen = ++generation.current;
+    abortRef.current?.abort();
+    const c = new AbortController();
+    abortRef.current = c;
+    setFormError(null);
+    setSubmitting(true);
+    let leaving = false;
+    try {
+      const result = await startGoogle(c.signal);
+      if (!mountedRef.current || c.signal.aborted || generation.current !== gen) return;
+      if ("error" in result) {
+        setFormError(result.error);
+        return;
+      }
+      window.location.assign(result.url);
+      leaving = true;
+    } catch {
+      if (!c.signal.aborted) setFormError(GOOGLE_MESSAGES.temporary);
+    } finally {
+      if (!leaving && !c.signal.aborted && generation.current === gen) {
+        lock.current = false;
+        setSubmitting(false);
+      }
+    }
+  };
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     // 認証成立後は別の段階（行き先照会）に入っているため、フォーム送信は受け付けない（I-4）
-    if (submitting || authenticatedRef.current) return;
+    if (lock.current || submitting || authenticatedRef.current) return;
 
     const trimmedEmail = email.trim();
     const nextEmailError = trimmedEmail.length === 0 ? "メールアドレスを入力してください" : null;
@@ -171,6 +322,8 @@ export function LoginScreen() {
       return;
     }
 
+    lock.current = true;
+    const gen = ++generation.current;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -200,63 +353,13 @@ export function LoginScreen() {
         return;
       }
 
-      // 2. 本人認可確認（GET /api/v1/me、成功条件は 200 のみ。I-6）
-      const meResponse = await fetch("/api/v1/me", {
-        method: "GET",
-        credentials: "same-origin",
-        headers: { Accept: "application/json" },
-        signal: controller.signal,
-      });
-
-      if (controller.signal.aborted) return;
-
-      if (meResponse.status !== 200) {
-        applyErrorPresentation(mapMeHttpStatusToError(meResponse.status));
-        setSubmitting(false);
-        return;
-      }
-
-      let meJson: unknown;
-      try {
-        meJson = await meResponse.json();
-      } catch {
-        meJson = null;
-      }
-      if (controller.signal.aborted) return;
-
-      if (!isValidMeResponse(meJson)) {
-        applyErrorPresentation(mapMeHttpStatusToError(500));
-        setSubmitting(false);
-        return;
-      }
-
-      // 3. 認可成功後の遷移。ここから先は認証フォームと別の段階（I-4）
-      authenticatedRef.current = true;
-
-      // 認可成功後、遷移先にかかわらず送信箱へ1回だけ通知する。
-      // 通知の false・例外は、成立済みの認証や遷移とは分ける（C-1）。
-      try {
-        await outboxEngine.notifyReloginSuccess();
-      } catch {
-        // 通知失敗は認証結果に影響しない
-      }
-      if (controller.signal.aborted) return;
-
-      if (redirect) {
-        void navigate({ href: redirect });
-        return;
-      }
-
-      const resolved = await resolveDestination();
-      if (!mountedRef.current || controller.signal.aborted) return;
-      if (!resolved) {
-        setProvidersCheckFailed(true);
-        setSubmitting(false);
-      }
+      await finishAuthorization(controller, false);
     } catch {
       if (controller.signal.aborted) return;
       applyErrorPresentation(NETWORK_ERROR_PRESENTATION);
       setSubmitting(false);
+    } finally {
+      if (generation.current === gen) lock.current = false;
     }
   };
 
@@ -330,6 +433,16 @@ export function LoginScreen() {
           </div>
         ) : null}
 
+        <Button
+          type="button"
+          disabled={formLocked || !googleReady}
+          onClick={() => void handleGoogle()}
+          className="mt-4 w-full"
+        >
+          Google でログイン
+        </Button>
+        {!googleReady && <p role="status">{GOOGLE_MESSAGES.unavailable}</p>}
+        <p className="mt-3 text-center text-sm">または</p>
         <form onSubmit={(event) => void handleSubmit(event)} noValidate className="mt-5 space-y-4">
           <div>
             <label htmlFor="login-email" className="block text-sm font-medium text-foreground">

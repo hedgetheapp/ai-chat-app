@@ -80,3 +80,72 @@ export function isValidMeResponse(raw: unknown): raw is { readonly appUserId: st
   const appUserId = (raw as Record<string, unknown>).appUserId;
   return typeof appUserId === "string" && appUserId.length > 0;
 }
+
+export const GOOGLE_MESSAGES = {
+  unavailable: "Google ログインは現在利用できません",
+  cancel: "Google ログインをキャンセルしました",
+  denied: "このアカウントでは利用できません",
+  invalid: "Google ログインを確認できませんでした。もう一度お試しください",
+  temporary: "一時的なエラーが発生しました。時間をおいて再度お試しください",
+} as const;
+export async function googleCapability(signal: AbortSignal): Promise<boolean> {
+  try {
+    const r = await fetch("/api/auth/google-capability", {
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      signal,
+    });
+    return r.status === 200 && (await r.json())?.enabled === true;
+  } catch {
+    return false;
+  }
+}
+export async function startGoogle(
+  signal: AbortSignal,
+): Promise<{ url: string } | { error: string }> {
+  try {
+    const r = await fetch("/api/auth/sign-in/social", {
+      method: "POST",
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ provider: "google" }),
+      signal,
+    });
+    if (r.status !== 200)
+      return {
+        error:
+          r.status === 429
+            ? mapSignInHttpStatusToError(429).message
+            : r.status === 503
+              ? GOOGLE_MESSAGES.unavailable
+              : r.status === 403
+                ? GOOGLE_MESSAGES.denied
+                : r.status === 401
+                  ? GOOGLE_MESSAGES.invalid
+                  : GOOGLE_MESSAGES.temporary,
+      };
+    const body: unknown = await r.json();
+    if (!body || typeof body !== "object" || !("url" in body) || typeof body.url !== "string")
+      return { error: GOOGLE_MESSAGES.invalid };
+    let u: URL;
+    try {
+      u = new URL(body.url);
+    } catch {
+      return { error: GOOGLE_MESSAGES.invalid };
+    }
+    if (
+      u.origin !== "https://accounts.google.com" ||
+      u.pathname !== "/o/oauth2/v2/auth" ||
+      u.username ||
+      u.password ||
+      u.hash
+    )
+      return { error: GOOGLE_MESSAGES.invalid };
+    return { url: u.href };
+  } catch {
+    return { error: NETWORK_ERROR_PRESENTATION.message };
+  }
+}

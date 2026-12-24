@@ -19,6 +19,7 @@ import type { UnauthFailureCounter } from "./observability/unauth-failures";
 import { createUnauthFailureCounter } from "./observability/unauth-failures";
 import { registerRunnerHubRoutes } from "./runner-hub";
 import { registerRunnerStatusRoutes } from "./runner-status";
+import { googleConfig, googlePublicationReady } from "./security/google-binding";
 import { requirePublicHost } from "./security/host";
 import { requireOrigin } from "./security/origin";
 import type { FixedWindowCounter } from "./security/rate-limit";
@@ -145,6 +146,85 @@ export function createApp({
     limitSignIn(failures, signInCounter, now),
     handleAuth,
   );
+  // Public capability is deliberately one boolean, no binding/credential diagnostics.
+  const googleEnabled = (env: WorkerEnv) => !!googleConfig(env) && googlePublicationReady(env);
+  worker.get("/api/auth/google-capability", verifyOrigin, (c) => {
+    if (c.req.method !== "GET") return c.notFound();
+    c.header("Cache-Control", "no-store");
+    return c.json({ enabled: googleEnabled(c.env) });
+  });
+  worker.post("/api/auth/sign-in/social", verifyOrigin, async (c) => {
+    c.header("Cache-Control", "no-store");
+    if (!googleEnabled(c.env)) return c.json({ error: "unavailable" }, 503);
+    let b: unknown;
+    try {
+      b = await c.req.raw.json();
+    } catch {
+      return c.json({ error: "invalid" }, 400);
+    }
+    if (
+      !b ||
+      typeof b !== "object" ||
+      Array.isArray(b) ||
+      Object.keys(b).length !== 1 ||
+      !("provider" in b) ||
+      b.provider !== "google"
+    )
+      return c.json({ error: "invalid" }, 400);
+    const origin = c.get("publicOrigin").origin;
+    const headers = new Headers();
+    for (const key of ["origin", "cookie", "referer"]) {
+      const v = c.req.header(key);
+      if (v) headers.set(key, v);
+    }
+    headers.set("Content-Type", "application/json");
+    // The caller cannot request an id-token path, sign-up, linking, or choose a callback.
+    const r = await authFor(c.env).handler(
+      new Request(origin + "/api/auth/sign-in/social", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          provider: "google",
+          callbackURL: origin + "/login?g=ok",
+          errorCallbackURL: origin + "/login?g=failed",
+          disableRedirect: true,
+        }),
+      }),
+    );
+    return r;
+  });
+  worker.get("/api/auth/callback/google", verifyOrigin, async (c) => {
+    if (c.req.method !== "GET") return c.notFound();
+    if (!googleEnabled(c.env)) return c.redirect("/login?g=unavailable", 303);
+    // Only acceptance after the normal Better Auth handler; never process Google tokens ourselves.
+    const r = await createAuth(c.env, { googleCallback: true }).handler(c.req.raw);
+    const location = r.headers.get("Location");
+    if (!location) return c.redirect("/login?g=invalid", 303);
+    let to: URL;
+    try {
+      to = new URL(location, c.get("publicOrigin").origin);
+    } catch {
+      return c.redirect("/login?g=invalid", 303);
+    }
+    if (to.origin !== c.get("publicOrigin").origin || to.pathname !== "/login")
+      return c.redirect("/login?g=invalid", 303);
+    const result =
+      to.searchParams.get("g") === "ok" && !to.searchParams.has("error")
+        ? "ok"
+        : to.searchParams.get("error") === "access_denied"
+          ? "cancel"
+          : to.searchParams.get("error") === "google_denied"
+            ? "denied"
+            : "invalid";
+    // Do not forward upstream error_description, state, code, or arbitrary Location.
+    const clean = new Headers({
+      Location: "/login?g=" + result,
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    });
+    for (const cookie of r.headers.getSetCookie()) clean.append("Set-Cookie", cookie);
+    return new Response(null, { status: 303, headers: clean });
+  });
   worker.post("/api/auth/sign-out", verifyOrigin, handleAuth);
   worker.get("/api/auth/get-session", verifyOrigin, (c, next) => {
     // Hono は HEAD を GET のルートにディスパッチするため、実際のメソッドを確認する。
