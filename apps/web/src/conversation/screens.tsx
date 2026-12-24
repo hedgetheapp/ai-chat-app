@@ -140,7 +140,7 @@ export function MainConversationScreen() {
     <div
       ref={boardRoute.pane}
       data-testid="screen-s8-main-conversation"
-      className="mx-auto flex h-[calc(100dvh-var(--size-header)-var(--density-frame-padding)*2-1rem)] min-h-[420px] max-w-[var(--container-conversation)] flex-col"
+      className="mx-auto flex h-full min-h-[420px] max-w-[var(--container-conversation)] flex-col"
     >
       {boardRoute.feedback}
       <ConversationView
@@ -486,7 +486,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   return (
     <div
       data-testid="screen-s9-project-workspace"
-      className="flex h-[calc(100dvh-var(--size-header)-var(--density-frame-padding)*2-1rem)] min-h-[420px] flex-col gap-3"
+      className="flex h-full min-h-[420px] flex-col gap-3"
     >
       {/* 上部ビュー切替＋A1 レイアウト切替バー */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--radius-lg)] border border-border bg-surface px-3 py-2">
