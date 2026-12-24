@@ -134,6 +134,16 @@ describe("S1 LoginScreen", () => {
     vi.restoreAllMocks();
   });
 
+  it("shows the public app name, subtitle and permanent owner-only notice with chrome card", async () => {
+    mockLoginApis();
+    renderLogin();
+    const heading = await screen.findByRole("heading", { name: "AIチャット" });
+    expect(heading.closest("section")).toHaveClass("rounded-[12px]");
+    expect(screen.getByTestId("screen-s1")).toHaveClass("bg-chrome");
+    expect(screen.getByText("個人用AIワークスペースへログインします。")).toBeInTheDocument();
+    expect(screen.getByText("許可された本人アカウントのみログイン可能（新規登録は無効）")).toBeInTheDocument();
+  });
+
   it("validates empty fields, focuses the first missing input, and clears errors on change", async () => {
     const signInSpy = vi.fn(async () => jsonResponse({ user: { id: "u-1" } }));
     mockLoginApis({ signIn: signInSpy });
@@ -521,7 +531,7 @@ describe("S1 LoginScreen", () => {
 
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expect(
-      screen.queryByText(/新規登録|サインアップ|アカウント作成|パスワード.*忘れ|再設定/),
+      screen.queryByText(/サインアップ|アカウント作成|パスワード.*忘れ|再設定/),
     ).not.toBeInTheDocument();
   });
 });

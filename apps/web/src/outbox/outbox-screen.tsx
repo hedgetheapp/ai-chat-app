@@ -1,5 +1,6 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SettingsTabs } from "../settings/settings-shell";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
 import type {
@@ -10,6 +11,7 @@ import type {
   OutboxStorageStatus,
   ReplaceResult,
 } from "../lib/outbox";
+import { outboxHeading } from "./g8-presentation";
 import type { OutboxConversationSummary } from "./api";
 import {
   canMutateOutbox,
@@ -620,7 +622,16 @@ export function OutboxScreen() {
         </div>
 
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h1 className="text-lg font-semibold text-foreground">送信箱</h1>
+          <h1 className="text-lg font-semibold text-foreground">
+            {outboxHeading(pendingCountAvailable, pendingSummary.total)}
+          </h1>
+        </div>
+        <SettingsTabs beforeNavigate={() => {
+          if (entryOperationsRef.current.size > 0 || isRetryingStorage || isRetryingAckCommit || isResumingProlonged) return false;
+          return Object.keys(editDraftsById).length === 0 ||
+            window.confirm("未保存の修正入力は失われます。送信箱の保存済みデータは保持されます。画面を移動しますか？");
+        }} />
+        <div>
           <p
             data-testid="outbox-summary"
             className="text-sm font-medium text-foreground tabular-nums"
@@ -718,12 +729,9 @@ export function OutboxScreen() {
       {isEmpty ? (
         <section
           data-testid="outbox-empty-state"
-          className="flex flex-col gap-1.5 rounded-[var(--radius-md)] border border-border bg-surface p-6 text-center"
+          className="py-8 text-center"
         >
-          <p className="text-base font-medium text-foreground">未達のメッセージはありません</p>
-          <p className="text-sm text-muted-foreground">
-            通信断やエラーで送信が完了していないメッセージがここに表示されます
-          </p>
+          <p className="text-base text-foreground">未達の投稿はありません。</p>
         </section>
       ) : null}
 
@@ -747,7 +755,7 @@ export function OutboxScreen() {
                 key={group.conversationId}
                 aria-label={convInfo.label}
                 data-testid={`outbox-group-${group.conversationId}`}
-                className="overflow-hidden rounded-[var(--radius-md)] border border-border bg-surface"
+                className="space-y-2"
               >
                 {/* グループヘッダ */}
                 <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-border bg-background/60 px-[var(--outbox-row-padding-inline)] py-2.5">
@@ -806,7 +814,7 @@ export function OutboxScreen() {
                 ) : null}
 
                 {/* 同一会話内エントリ（enqueue_seq 昇順） */}
-                <ul className="divide-y divide-border">
+                <ul className="space-y-3">
                   {group.entries.map((entry, index) => {
                     const memberInfo = resolveMember(entry.request.recipients[0]?.member_id ?? "");
                     let precedingHint: string | null = null;

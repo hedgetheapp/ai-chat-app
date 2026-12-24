@@ -27,18 +27,18 @@ export function getAuthPausedBannerMessage(
   if (pendingCount.status === "ready" && pendingCount.state.available) {
     if (pendingCount.state.count > 0) {
       return {
-        text: `セッションの有効期限が切れました。送信箱の未達（${pendingCount.state.count}件）は保持されています。再ログインすると投入順で自動再開します`,
+        text: `認証が期限切れのため送信を停止しています（未達 ${pendingCount.state.count}件）`,
         showOutboxLink: true,
       };
     }
     return {
-      text: "セッションの有効期限が切れました。再ログインすると最新の状態へ復帰します",
+      text: "認証が期限切れのため送信を停止しています（未達 0件）",
       showOutboxLink: false,
     };
   }
 
   return {
-    text: "セッションの有効期限が切れました。再ログインしてください",
+    text: "認証が期限切れのため送信を停止しています（未達件数：取得不可）",
     showOutboxLink: false,
   };
 }
@@ -106,7 +106,7 @@ export function AuthPausedBanner() {
       <StatusBanner
         role="alert"
         data-testid="auth-paused-banner"
-        className="border-x-0 border-t-0"
+        className="border-x-0 border-t-0 bg-[var(--color-member-amber-soft)]"
         actions={
           <>
             <Button variant="default" size="sm" onClick={handleReloginClick}>

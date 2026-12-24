@@ -169,7 +169,6 @@ const PROJECT_TABS: readonly { readonly id: ProjectViewTab; readonly label: stri
   { id: "board", label: "ボード" },
   { id: "replies", label: "スレッド返信" },
   { id: "documents", label: "ドキュメント" },
-  { id: "members", label: "メンバー編成" },
 ];
 
 const LAYOUT_MODES: readonly { readonly id: ProjectLayoutMode; readonly label: string }[] = [
@@ -527,6 +526,22 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
             );
           })}
         </div>
+
+        {/* S6: プロジェクトのメンバー編成は既存の遷移契約を ⋯ から呼ぶ。 */}
+        <details className="relative">
+          <summary className="flex min-h-11 cursor-pointer items-center px-3" aria-label="プロジェクトメニュー">
+            ⋯
+          </summary>
+          <div className="absolute right-0 z-20 min-w-max rounded-[12px] border border-border bg-surface p-1 shadow-md">
+            <button type="button" className="min-h-11 px-3 text-sm" aria-current={workspace.activeTab === "members" ? "page" : undefined}
+              onClick={(event) => {
+                event.currentTarget.closest("details")?.removeAttribute("open");
+                selectTab("members");
+              }} data-testid="project-members-menu-entry">
+              メンバー編成
+            </button>
+          </div>
+        </details>
 
         {/* A1 表示方法切替（自動／左右ペイン／ビュー切替） */}
         <fieldset

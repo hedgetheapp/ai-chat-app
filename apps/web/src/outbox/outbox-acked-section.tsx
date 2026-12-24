@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { StatusBanner } from "../components/anomaly";
+import { isValidSaveAck } from "../lib/outbox/types";
 import { FullDateTime, OngoingElapsed } from "../components/time";
 import { Button } from "../components/ui/button";
 import type { OutboxEntry } from "../lib/outbox";
@@ -82,7 +83,7 @@ export function OutboxAckedSection({
     >
       <div className="flex items-baseline justify-between gap-2">
         <h2 id="outbox-acked-heading" className="text-base font-semibold text-foreground">
-          受付済み・同期確認中
+          最近受付済み（{ackedEntries.length}）
         </h2>
         <span className="text-xs text-muted-foreground">未達件数には含まれません</span>
       </div>
@@ -122,7 +123,7 @@ export function OutboxAckedSection({
       ) : null}
 
       {ackedEntries.length > 0 ? (
-        <ul className="divide-y divide-border rounded-[var(--radius-md)] border border-border bg-surface">
+        <ul className="space-y-2">
           {ackedEntries.map((entry) => {
             const convInfo = resolveConversation(entry.conversation_id);
             const memberInfo = resolveMember(entry.request.recipients[0]?.member_id ?? "");
@@ -132,29 +133,23 @@ export function OutboxAckedSection({
               <li
                 key={entry.message_id}
                 data-testid={`outbox-acked-row-${entry.message_id}`}
-                className="flex flex-col gap-[var(--outbox-row-gap)] px-[var(--outbox-row-padding-inline)] py-[var(--outbox-row-padding-block)]"
+                className="flex flex-col gap-[var(--outbox-row-gap)] rounded-[12px] border border-border bg-surface px-[var(--outbox-row-padding-inline)] py-[var(--outbox-row-padding-block)]"
               >
                 <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                  <span
-                    className={
-                      entry.reconcile_failed
-                        ? "text-sm font-semibold text-state-failed-foreground"
-                        : "text-sm font-semibold text-foreground"
-                    }
-                  >
-                    {entry.reconcile_failed
-                      ? "サーバーで受付済みですが、確定一覧との照合が完了していません"
-                      : "サーバー受付済み（同期中）"}
-                  </span>
+                  <strong className="text-sm text-foreground">{convInfo.label}</strong>
+                  <span className="rounded-full bg-[var(--color-member-green-soft)] px-2 py-1 text-xs font-semibold text-[var(--color-member-green)]">受付済み</span>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-                    <span>
-                      会話：<span className="text-foreground">{convInfo.label}</span>
-                    </span>
                     <span>
                       宛先：<span className="text-foreground">{memberInfo.label}</span>
                     </span>
                   </div>
                 </div>
+
+                <p className="text-xs text-muted-foreground">
+                  {entry.last_attempt_at !== null && <>最終試行 <FullDateTime value={entry.last_attempt_at} />・</>}
+                  {isValidSaveAck(entry.save_ack, entry.message_id) ? "サーバー永続化完了" : "サーバー受付済み（応答記録を確認できません）"}
+                  {entry.reconcile_failed ? "・確定一覧との照合未完了" : "・同期中"}
+                </p>
 
                 <p className="line-clamp-3 whitespace-pre-wrap break-words text-sm leading-[var(--density-message-leading)] text-foreground">
                   {entry.request.content_md}
