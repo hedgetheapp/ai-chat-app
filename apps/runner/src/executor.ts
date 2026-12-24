@@ -208,7 +208,14 @@ function completeBody(
             output_tokens: usage.output_tokens,
             thinking_tokens: usage.thinking_tokens,
             total_tokens: usage.total_tokens,
+            ...(usage.cached_tokens === undefined ? {} : { cached_tokens: usage.cached_tokens }),
           },
+    ...(session.adapter_start_form === undefined
+      ? {}
+      : { adapter_start_form: session.adapter_start_form }),
+    ...(session.adapter_start_reason === undefined
+      ? {}
+      : { adapter_start_reason: session.adapter_start_reason }),
   };
   const content = outcome.contentMd;
   const payloadHash = createHash("sha256")

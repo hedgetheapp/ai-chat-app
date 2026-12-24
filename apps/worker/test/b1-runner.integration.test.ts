@@ -243,6 +243,90 @@ describe("T-09 B1 Runner API", () => {
     };
   }
 
+  async function withObservation(
+    running: Claim,
+    fields: Record<string, unknown>,
+    usageFields: Record<string, unknown>,
+  ) {
+    const body = await completion(running);
+    const session_outcome = {
+      ...body.session_outcome,
+      usage: { ...body.session_outcome.usage, ...usageFields },
+      ...fields,
+    };
+    const payload_hash = await defaultWebCryptoSha256Hex(
+      JSON.stringify({
+        content_md: body.payload.content_md,
+        runtime_env_id: body.runtime_env_id,
+        session_outcome,
+      }),
+    );
+    return { ...body, session_outcome, payload_hash };
+  }
+
+  test.each([
+    {
+      fields: { adapter_start_form: "fresh", adapter_start_reason: "no_record" },
+      counts: { cached_tokens: 2 },
+      expected: ["fresh", "no_record", 2],
+    },
+    {
+      fields: { adapter_start_form: "continued" },
+      counts: { cached_tokens: 0 },
+      expected: ["continued", null, 0],
+    },
+    { fields: { adapter_start_form: "resumed" }, counts: {}, expected: ["resumed", null, null] },
+    { fields: {}, counts: {}, expected: [null, null, null] },
+  ])(
+    "only persists supplied job observations: $expected",
+    async ({ fields, counts, expected }) => {
+      const fixture = await seed();
+      const running = await take(fixture, (await accept(fixture)).jobId);
+      const wire = await withObservation(running, fields, counts);
+      expect((await report(running, "complete", wire)).status).toBe(200);
+      expect((await report(running, "complete", wire)).status).toBe(200);
+      expect(
+        await harness.appDb
+          .prepare(`
+      SELECT adapter_start_form AS form, adapter_start_reason AS reason, usage_cached_tokens AS cached,
+             usage_input_tokens AS input FROM ai_jobs WHERE id = ?`)
+          .bind(running.job.id)
+          .first(),
+      ).toEqual({ form: expected[0], reason: expected[1], cached: expected[2], input: 3 });
+    },
+    testTimeout,
+  );
+
+  test.each([
+    { fields: { typo_form: "fresh" }, counts: {} },
+    { fields: {}, counts: { cache_typo: 1 } },
+    { fields: { adapter_start_form: "warm" }, counts: {} },
+    { fields: { adapter_start_reason: "other" }, counts: {} },
+    {
+      fields: { adapter_start_form: "resumed", adapter_start_reason: "resume_failed" },
+      counts: {},
+    },
+    { fields: {}, counts: { cached_tokens: -1 } },
+    { fields: {}, counts: { cached_tokens: 0.5 } },
+    { fields: {}, counts: { cached_tokens: "1" } },
+  ])(
+    "rejects invalid observation before persisting: $fields $counts",
+    async ({ fields, counts }) => {
+      const fixture = await seed();
+      const running = await take(fixture, (await accept(fixture)).jobId);
+      const before = await state(fixture);
+      const response = await report(
+        running,
+        "complete",
+        await withObservation(running, fields, counts),
+      );
+      // Schema rejection, not a hash/generation conflict (409).
+      expect([400, 422]).toContain(response.status);
+      expect(await state(fixture)).toEqual(before);
+    },
+    testTimeout,
+  );
+
   function cancel(jobId: string) {
     return post(`/api/v1/jobs/${jobId}/cancel`, {}, false);
   }

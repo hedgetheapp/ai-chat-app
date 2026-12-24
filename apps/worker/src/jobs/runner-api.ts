@@ -126,15 +126,41 @@ function tokenCount(input: Input, field: string): number | null | undefined {
   return value;
 }
 
+function observationField(input: Input, key: string, allowed: readonly string[]) {
+  const value = input[key];
+  if (value === undefined) return undefined;
+  if (typeof value === "string" && allowed.includes(value)) return value;
+  return invalid(`session_outcome.${key}`, "invalid_value");
+}
+
 function readSessionOutcome(raw: unknown) {
   const input = asInput(raw, "session_outcome");
   const usage = input.usage == null ? input.usage : asInput(input.usage, "session_outcome.usage");
   if (usage) {
     for (const key of Object.keys(usage)) {
-      if (!["input_tokens", "output_tokens", "thinking_tokens", "total_tokens"].includes(key)) {
+      if (
+        ![
+          "input_tokens",
+          "output_tokens",
+          "thinking_tokens",
+          "total_tokens",
+          "cached_tokens",
+        ].includes(key)
+      ) {
         return invalid(`session_outcome.usage.${key}`, "unknown_field");
       }
     }
+  }
+
+  const form = observationField(input, "adapter_start_form", ["continued", "resumed", "fresh"]);
+  const reason = observationField(input, "adapter_start_reason", [
+    "no_record",
+    "not_reusable",
+    "history_mismatch",
+    "resume_failed",
+  ]);
+  if (form !== undefined && form !== "fresh" && reason !== undefined) {
+    return invalid("session_outcome.adapter_start_reason", "unexpected_for_start_form");
   }
 
   // JSON.stringify は undefined を省略し、明示された null を保持する。
@@ -153,7 +179,13 @@ function readSessionOutcome(raw: unknown) {
             output_tokens: tokenCount(usage, "output_tokens"),
             thinking_tokens: tokenCount(usage, "thinking_tokens"),
             total_tokens: tokenCount(usage, "total_tokens"),
+            ...(usage.cached_tokens === undefined
+              ? {}
+              : { cached_tokens: tokenCount(usage, "cached_tokens") }),
           },
+    // 旧形式では省略する。追加キーの順序も Runner の完了ハッシュ入力と合わせる。
+    ...(form === undefined ? {} : { adapter_start_form: form }),
+    ...(reason === undefined ? {} : { adapter_start_reason: reason }),
   };
   for (const key of Object.keys(input)) {
     if (!Object.hasOwn(outcome, key)) {
@@ -1020,7 +1052,8 @@ export function buildCompleteBatch(
            result_payload_hash = ?, result_message_id = ?, ended_at = ?,
            actual_sec = ${actualSecExprSql},
            usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
-           usage_total_tokens = ?, error_code = NULL, error_message = NULL,
+           usage_total_tokens = ?, usage_cached_tokens = ?,
+           adapter_start_form = ?, adapter_start_reason = ?, error_code = NULL, error_message = NULL,
            updated_at = ${nextUpdatedAtSql}
        WHERE ${ownedRunning} AND cancel_requested = 0${baseGuard ? ` AND (${baseGuard.sql})` : ""}`,
       )
@@ -1032,6 +1065,9 @@ export function buildCompleteBatch(
         nowIso,
         nowIso,
         ...Object.values(usageValues(outcome)),
+        outcome.usage?.cached_tokens ?? null,
+        outcome.adapter_start_form ?? null,
+        outcome.adapter_start_reason ?? null,
         nowIso,
         ...guard.binds,
         ...(baseGuard?.binds ?? []),

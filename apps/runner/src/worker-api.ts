@@ -91,11 +91,14 @@ export type SessionOutcome = {
   mode: string;
   provider_session_id: string | null;
   actual_model: string | null;
+  adapter_start_form?: "continued" | "resumed" | "fresh";
+  adapter_start_reason?: "no_record" | "not_reusable" | "history_mismatch" | "resume_failed";
   usage: {
     input_tokens?: number;
     output_tokens?: number;
     thinking_tokens?: number;
     total_tokens?: number;
+    cached_tokens?: number;
   } | null;
 };
 
