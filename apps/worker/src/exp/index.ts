@@ -88,6 +88,8 @@ export async function hasExistingTaskCompletedExp(
  *      ※新規発行した行 ID・target_type・target_id・event_type を照合
  * - 対象ごとに1回だけ Lv（および ai_members は rpg_frame_tier）を再計算する。
  *   今回の行 ID 群に対象種別・対象 ID が一致する実挿入行が1件以上ある場合のみ発火する。
+ * - 呼び出し元ガード（guard）が渡された時は、INSERT だけでなく残高更新・Lv 再計算の
+ *   UPDATE にも同じガードを AND で重ねる（認可の境界をすべての文に置く）。
  */
 export function buildExpCreditStatements(
   db: D1Database,
@@ -125,6 +127,9 @@ export function buildExpCreditStatements(
     string,
     { targetType: ExpTargetType; targetId: string; rowIds: string[] }
   >();
+  // 呼び出し元ガードは INSERT・残高更新・Lv 再計算のすべてに重ねる。
+  const callerGuardSql = guard ? ` AND (${guard.sql})` : "";
+  const callerGuardBinds = guard?.binds ?? [];
 
   for (const item of deduped) {
     const taskFirstGuardSql =
@@ -135,8 +140,6 @@ export function buildExpCreditStatements(
           )`
         : "";
     const taskFirstGuardBinds = item.event_type === "task_completed" ? [item.source_ref_id] : [];
-    const callerGuardSql = guard ? ` AND (${guard.sql})` : "";
-    const callerGuardBinds = guard?.binds ?? [];
 
     // 1. 条件付き INSERT（行 ID は今回の試行専用）
     statements.push(
@@ -189,7 +192,7 @@ export function buildExpCreditStatements(
                  SELECT 1 FROM exp_events
                  WHERE id = ? AND target_type = 'ai_member'
                    AND target_id = ? AND event_type = ?
-               )`,
+               )${callerGuardSql}`,
           )
           .bind(
             item.exp_delta,
@@ -198,6 +201,7 @@ export function buildExpCreditStatements(
             item.rowId,
             item.target_id,
             item.event_type,
+            ...callerGuardBinds,
           ),
       );
     } else {
@@ -212,7 +216,7 @@ export function buildExpCreditStatements(
                  SELECT 1 FROM exp_events
                  WHERE id = ? AND target_type = 'user'
                    AND target_id = ? AND event_type = ?
-               )`,
+               )${callerGuardSql}`,
           )
           .bind(
             item.exp_delta,
@@ -221,6 +225,7 @@ export function buildExpCreditStatements(
             item.rowId,
             item.target_id,
             item.event_type,
+            ...callerGuardBinds,
           ),
       );
     }
@@ -254,9 +259,9 @@ export function buildExpCreditStatements(
                  SELECT 1 FROM exp_events
                  WHERE target_type = 'ai_member' AND target_id = ai_members.id
                    AND id IN (SELECT value FROM json_each(?))
-               )`,
+               )${callerGuardSql}`,
           )
-          .bind(nowIso, targetId, rowIdsJson),
+          .bind(nowIso, targetId, rowIdsJson, ...callerGuardBinds),
       );
     } else {
       statements.push(
@@ -270,9 +275,9 @@ export function buildExpCreditStatements(
                  SELECT 1 FROM exp_events
                  WHERE target_type = 'user' AND target_id = app_users.id
                    AND id IN (SELECT value FROM json_each(?))
-               )`,
+               )${callerGuardSql}`,
           )
-          .bind(nowIso, targetId, rowIdsJson),
+          .bind(nowIso, targetId, rowIdsJson, ...callerGuardBinds),
       );
     }
   }
@@ -284,6 +289,7 @@ export function buildExpCreditStatements(
  * complete バッチ内でリンクタスク更新より後ろに置き、タスク行の確定後状態から
  * task_completed の付与先（t.owner_member_id）と挿入条件（linked_job_id・done・未計上）を
  * 直接導出して EXP 計上・戦歴カウンタ・Lv／帯再計算を行う SQL 群を構築する。
+ * 呼び出し元ガード（guard）が渡された時は、INSERT と2本の UPDATE のすべてに重ねる。
  */
 export function buildLinkedTaskCompletedExpStatements(
   db: D1Database,
@@ -348,9 +354,18 @@ export function buildLinkedTaskCompletedExpStatements(
              AND e.target_id = ai_members.id
              AND e.event_type = 'task_completed'
              AND e.id >= ? AND e.id < ?
-         )`,
+         )${callerGuardSql}`,
       )
-      .bind(rangeStart, rangeEnd, rangeStart, rangeEnd, nowIso, rangeStart, rangeEnd),
+      .bind(
+        rangeStart,
+        rangeEnd,
+        rangeStart,
+        rangeEnd,
+        nowIso,
+        rangeStart,
+        rangeEnd,
+        ...callerGuardBinds,
+      ),
     db
       .prepare(
         `UPDATE ai_members
@@ -363,8 +378,8 @@ export function buildLinkedTaskCompletedExpStatements(
              AND e.target_id = ai_members.id
              AND e.event_type = 'task_completed'
              AND e.id >= ? AND e.id < ?
-         )`,
+         )${callerGuardSql}`,
       )
-      .bind(nowIso, rangeStart, rangeEnd),
+      .bind(nowIso, rangeStart, rangeEnd, ...callerGuardBinds),
   ];
 }

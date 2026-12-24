@@ -1,6 +1,12 @@
 import { toolError } from "./errors";
 import { isToolResultWithinLimit, toolReply } from "./tool-wire";
-import { callTool, MCP_TOOL_DEFINITIONS, type McpToolCallContext } from "./tools";
+import {
+  auditDispatchRefusal,
+  callTool,
+  MCP_WRITE_TOOL_NAMES,
+  type McpToolCallContext,
+  toolDefinitionsFor,
+} from "./tools";
 
 /**
  * MCP Streamable HTTP のうち、第1段で扱う操作だけを JSON 応答で完結させる（設計案 §4.1）。
@@ -102,7 +108,12 @@ export async function handleMcpMessage(
     case "ping":
       return { status: 200, body: jsonRpcResult(id, {}) };
     case "tools/list":
-      return { status: 200, body: jsonRpcResult(id, { tools: MCP_TOOL_DEFINITIONS }) };
+      return {
+        status: 200,
+        body: jsonRpcResult(id, {
+          tools: toolDefinitionsFor(context.principal.qualification),
+        }),
+      };
     case "tools/call": {
       // Reject an unreturnable correlation ID before tool execution, without echoing it.
       if (!isToolResultWithinLimit(id, { ok: false, error: toolError("response_too_large") })) {
@@ -130,6 +141,10 @@ export async function handleMcpMessage(
         args !== undefined &&
         (typeof args !== "object" || args === null || Array.isArray(args))
       ) {
+        // 引数の形が壊れていても、書き込み道具の呼び出しなら振り分け段の拒否として1行残す。
+        if (MCP_WRITE_TOOL_NAMES.has(call.name)) {
+          await auditDispatchRefusal(context, call.name, "validation_error");
+        }
         return {
           status: 200,
           body: toolReply(id, { ok: false, error: toolError("validation_error") }),

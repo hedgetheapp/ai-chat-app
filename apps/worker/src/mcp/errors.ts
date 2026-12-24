@@ -19,6 +19,12 @@ const ERROR_MESSAGES: Record<McpErrorCode, string> = {
   rate_limited: "connection usage limit reached",
   // 第1段の実装途中の仮置き。list_candidates / read_context を差し替えたら消す。
   not_implemented: "tool is not implemented yet",
+  // 書き込み道具（actor 資格）の業務上の失敗。対象の有無や内部の当たり判定は一切含めない。
+  already_claimed: "job is already claimed by another execution",
+  stale_generation: "ownership does not match the current generation",
+  cancel_requested: "cancellation has been requested for this job",
+  result_mismatch: "result does not match the recorded result",
+  already_finalized: "job is already finalized",
 };
 
 export function toolError(code: McpErrorCode): McpToolError {

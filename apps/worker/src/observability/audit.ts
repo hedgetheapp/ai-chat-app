@@ -17,6 +17,7 @@ export const AUDIT_EVENT_TYPES = {
   taskOrganizationApplied: "task.organization_applied",
   approvalGranted: "job.approval_granted",
   handoffConfirmDeferred: "job.handoff_confirm_deferred",
+  mcpWriteTool: "mcp.write_tool",
 } as const;
 
 export type AuditActorType = "user" | "runner" | "worker" | "watchdog";
@@ -136,19 +137,43 @@ export function auditWriteFailureCount(): number {
   return auditWriteFailures;
 }
 
-export async function recordAuditCounted(
-  db: D1Database,
-  entry: AuditEntry,
-  nowIso: string,
+/**
+ * 監査文を組み立てて実行することを、recordAuditCounted とまったく同じ意味論で行う（N6）。
+ *
+ * recordAuditCounted は AuditEntry の形から文を組み立てるが、対象の可視性判定を
+ * CASE WHEN として文の中に埋め込んだ専用の INSERT ... SELECT（write-tools の書き込み道具の監査）は
+ * その形に落ちない。落とせない文でも、失敗の計数と予算の記録を同じ場所で行えるようにする。
+ * 文の組み立て（prepare / bind）も実行も同じ try の中で行う。組み立てだけが try の外に
+ * あると、そこで落ちた例外が計数の外へ抜けて呼び出し側の結果を変えてしまう（N6）。
+ * 例外は投げず、失敗は件数だけを観測可能にして false を返す。
+ *
+ * db は recordAuditCounted と呼び出し形を揃えるために受け取る（文は呼び出し側が
+ * その db から組み立てる）。
+ */
+export async function recordAuditStatementCounted(
+  _db: D1Database,
+  build: () => D1PreparedStatement,
   budget?: BudgetTracker,
 ): Promise<boolean> {
   try {
+    // 文の組み立て（prepare / bind）もここから外へ出さない。
+    const statement = build();
     // 帰属は固定値ではなく監査文自身の meta（インデックス更新を含む実績）を使う。
-    const result = await auditInsertStatement(db, entry, nowIso).run();
+    const result = await statement.run();
     budget?.recordD1("audit", result.meta.rows_read ?? 0, result.meta.rows_written ?? 0);
     return true;
   } catch {
     auditWriteFailures += 1;
     return false;
   }
+}
+
+export async function recordAuditCounted(
+  db: D1Database,
+  entry: AuditEntry,
+  nowIso: string,
+  budget?: BudgetTracker,
+): Promise<boolean> {
+  // 組み立て（auditInsertStatement）も recordAuditStatementCounted の try の中で走る（N6）。
+  return recordAuditStatementCounted(db, () => auditInsertStatement(db, entry, nowIso), budget);
 }

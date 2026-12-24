@@ -1254,6 +1254,7 @@ export function registerRunnerJobRoutes(
         `SELECT j.* FROM ai_jobs j
        ${eligibleProviderJoin}
        WHERE ${claimable}
+       AND NOT EXISTS (SELECT 1 FROM ai_providers p WHERE p.id = j.provider_id AND p.provider_key = 'muse_gadget')
        ${eligibleProviderFilter}
        ORDER BY j.turn_seq, j.created_at, j.id LIMIT 20`,
       )

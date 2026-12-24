@@ -3,8 +3,12 @@
  * 設計案 `target-architecture-phase1-readmouth-design-2026-12-22.md` §3.1・§4.2・§4.3 に対応する。
  */
 
-/** 第1段で与える資格は閲覧参加（viewer）だけ。 */
-export type McpQualification = "viewer";
+/**
+ * 接続に与える資格。
+ * viewer は読み取り道具だけ、actor は書き込み道具だけを使える。
+ * 書き込み資格は失効期限（expires_at）が必須で、無期限の actor 接続は使えない。
+ */
+export type McpQualification = "viewer" | "actor";
 
 /**
  * 認証方式。道具の意味論には影響させない（§3.1）。
@@ -53,7 +57,12 @@ export type McpErrorCode =
   | "candidate_no_longer_available"
   | "response_too_large"
   | "rate_limited"
-  | "not_implemented";
+  | "not_implemented"
+  | "already_claimed"
+  | "stale_generation"
+  | "cancel_requested"
+  | "result_mismatch"
+  | "already_finalized";
 
 /** スナップショットの対象1件。DB に行を作らず、対象 ID と版と内容指紋から決める（§4.2）。 */
 export type McpSnapshotObject = {
