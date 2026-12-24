@@ -843,3 +843,14 @@ export async function confirmHandoffJobApi(
     fetchFn,
   );
 }
+
+/** S11: get one public origin already linked to the selected thread. */
+export async function fetchThreadOrigin(parent: string, id: string, project: string | null, signal: AbortSignal) {
+  const raw = await fetchJson('/api/v1/conversations/'+encodeURIComponent(parent)+'/messages/'+encodeURIComponent(id),{method:'GET',signal});
+  const m = parseConfirmedMessage(raw);
+  if (!m || m.id !== id || m.conversation_id !== parent || m.project_id !== project ||
+      !((m.sender_type === 'user' && m.delivery_status === 'accepted') ||
+        (m.sender_type === 'ai_member' && m.delivery_status === 'completed')))
+    throw new Error('分岐元を確認できません');
+  return m;
+}

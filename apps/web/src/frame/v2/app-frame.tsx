@@ -1,5 +1,8 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {ThreadPanels} from "../../conversation/thread-panels";
+import {useThreadWorkspace} from "../../conversation/thread-workspace";
+import {groupCards} from "../../conversation/thread-index-model";
 import { useModalDialog } from "../../components/ui/use-modal-dialog";
 import { WindowHost } from "../../windows";
 import {
@@ -95,7 +98,7 @@ function usePanes() {
     "minmax(0,1fr)",
     ...(view.right ? ["10px", `${view.right}px`] : []),
   ].join(" ");
-  return { outer, view, columns, toggle, seam };
+  return { outer, view, columns, toggle, seam, openRight: () => update("right", {open:true}) };
 }
 
 export function AppFrame() {
@@ -106,7 +109,7 @@ export function AppFrame() {
 }
 
 function Workspace({ pathname }: { pathname: string }) {
-  const { outer, view, columns, toggle, seam } = usePanes();
+  const { outer, view, columns, toggle, seam, openRight } = usePanes();
   const navigate = useNavigate();
   const { projectId } = useParams({ strict: false });
   const { currentProject, currentProjectId, setCurrentProjectId } = useProjects();
@@ -117,6 +120,19 @@ function Workspace({ pathname }: { pathname: string }) {
   const status = useFrameStatus(pathname, close);
   const mobile = !view.desktop;
   const inProject = !!projectId;
+  const c=useThreadWorkspace();
+  const chat=inProject||pathname==="/";
+  const [sheet,setSheet]=useState(false);
+  const currentProjectKey=projectId??null;
+  const groups=groupCards(c?.rows??[], "chat", currentProjectKey);
+  const attention=c?.rows?.filter(item=>item.state==='approval'||item.state==='attention').length;
+  const rightAction=useRef(openRight);rightAction.current=openRight;
+  const focusTarget=c?.target;
+  useLayoutEffect(()=>{if(focusTarget&&!mobile)rightAction.current()},[focusTarget,mobile]);
+  const priorPath=useRef(pathname);
+  const reset=c?.close,resetTab=c?.setTab;
+  useLayoutEffect(()=>{if(priorPath.current!==pathname){priorPath.current=pathname;setSheet(false);reset?.();resetTab?.("list")}},[pathname,reset,resetTab]);
+  const panelActive=chat||pathname==="/threads"||!!focusTarget;
   const top = inProject || pathname === "/" || pathname === "/tasks";
   const title = inProject
     ? (currentProject?.name ?? "プロジェクト")
@@ -183,6 +199,9 @@ function Workspace({ pathname }: { pathname: string }) {
           />
         )}
       </div>
+      {!bottom&&<Link className="v2-item" to="/threads" search={currentProjectKey?{chat:currentProjectKey}:{}} onClick={()=>{close();c?.close()}}>
+        全スレッド <span aria-label="要対応件数">{attention??'—'}</span>
+      </Link>}
       <Link className="v2-item" to="/tasks" onClick={close}>
         <span>
           <ChecklistIcon className="size-5" />
@@ -257,6 +276,7 @@ function Workspace({ pathname }: { pathname: string }) {
           {inProject && currentProject?.status === "archived" && (
             <span className="text-xs">アーカイブ済み</span>
           )}
+          {mobile&&chat&&<button type="button" aria-label={'スレッド一覧 進行中 '+(c?.rows?groups.active.length:'未確認')} onClick={()=>{c?.setTab('list');setSheet(true)}}>💬 {c?.rows?groups.active.length:'—'}</button>}
           {!view.right && status.presence}
           {status.badge}
           {view.desktop && !view.right && toggle("right")}
@@ -271,16 +291,17 @@ function Workspace({ pathname }: { pathname: string }) {
       {view.right > 0 && (
         <>
           {seam("right")}
-          <aside id="c1-right" aria-label="稼働状態" className="v2-side">
+          <aside id="c1-right" aria-label={panelActive?"会話コンパニオン":"稼働状態"} className="v2-side">
             <header className="v2-bar">
-              <strong className="flex-1">稼働状態</strong>
-              {status.presence}
+              <strong className="flex-1">{panelActive?"会話コンパニオン":"稼働状態"}</strong>
+              {!panelActive&&status.presence}
               {toggle("right")}
             </header>
-            {status.details}
+            {panelActive?<ThreadPanels project={currentProjectKey}/>:status.details}
           </aside>
         </>
       )}
+      {((mobile&&(sheet||!!focusTarget))||(!mobile&&!view.right&&!!focusTarget))&&<ThreadPanels mobile project={currentProjectKey} onExit={()=>setSheet(false)}/>}
       {mobile && overlay === "menu" && (
         <div className="fixed inset-0 z-50 bg-foreground/40">
           <div

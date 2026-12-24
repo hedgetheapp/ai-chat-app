@@ -15,6 +15,9 @@ import {
 import { DetailRoute } from "./documents/document-detail-screen";
 import { RevisionReviewRoute } from "./documents/revision-review-screen";
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
+import { ThreadIndexRoute } from "./conversation/thread-index";
+import { ThreadWorkspace, useThreadWorkspace } from "./conversation/thread-workspace";
+import { ThreadPanels } from "./conversation/thread-panels";
 import { AppFrame } from "./frame/v2/app-frame";
 import type { PreviewHost } from "./frame/v2/preview-boundary";
 import type { OutboxEngine } from "./lib/outbox";
@@ -67,14 +70,23 @@ function PreviewOrNormalRoot({ normal: Normal }: { normal: () => ReactNode }): R
   return isPreview ? <Outlet /> : <Normal />;
 }
 
+function CommonThreadFallback() {
+  const c=useThreadWorkspace();
+  return c?.target ? <ThreadPanels mobile project={c.target.ref.project_id} onExit={c.close}/> : null;
+}
 function buildRouteTree(options?: AppRouterOptions) {
   const Frame = import.meta.env.VITE_APP_FRAME === "common" ? CommonFrame : AppFrame;
+  function AppWithThreads() {
+    const path = useRouterState({ select:s=>s.location.pathname });
+    if (path === "/login") return <Frame/>;
+    return <ThreadWorkspace><Frame/>{Frame===CommonFrame && <CommonThreadFallback/>}</ThreadWorkspace>;
+  }
   const normalFrame = () => (
     <OutboxProvider engine={options?.outboxEngine}>
       <UnsavedChangesProvider>
         <WindowsProvider>
           <ProjectsProvider>
-            <Frame />
+            <AppWithThreads />
           </ProjectsProvider>
         </WindowsProvider>
       </UnsavedChangesProvider>
@@ -109,6 +121,12 @@ function buildRouteTree(options?: AppRouterOptions) {
     path: "/",
     validateSearch: validateMessageSearch,
     component: MainConversationScreen,
+  });
+
+  const threadIndexRoute = createRoute({
+    getParentRoute:()=>rootRoute,path:"/threads",
+    validateSearch:(s:Record<string,unknown>):{chat?:string}=>typeof s.chat==="string"&&s.chat?{chat:s.chat}:{},
+    component:ThreadIndexRoute,
   });
 
   const projectRoute = createRoute({
@@ -211,6 +229,7 @@ function buildRouteTree(options?: AppRouterOptions) {
 
   return rootRoute.addChildren([
     indexRoute,
+    threadIndexRoute,
     projectRoute,
     unaffiliatedNotesRoute,
     documentRoute,

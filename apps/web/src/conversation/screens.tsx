@@ -20,20 +20,17 @@ import { cn } from "../lib/utils";
 import { ProjectMembersScreen } from "../settings/project-members-screen";
 import {
   ConversationApiError,
-  fetchConversationDetail,
   fetchConversations,
   fetchMainConversation,
 } from "./api";
 import { ConversationView } from "./conversation-view";
 import { conversationSessionStore } from "./store";
-import { ThreadRepliesView } from "./thread-replies-view";
+import { ThreadIndex } from "./thread-index";
 import type {
   ConversationDetail,
   LandingRequest,
   ProjectLayoutMode,
   ProjectViewTab,
-  SyncJobSnapshot,
-  ThreadReplyListItem,
 } from "./types";
 
 // message は既存のルート検索仕様のまま。追加の宛先と目的は hash に閉じ込める。
@@ -167,7 +164,7 @@ export function MainConversationScreen() {
 const PROJECT_TABS: readonly { readonly id: ProjectViewTab; readonly label: string }[] = [
   { id: "conversation", label: "会話" },
   { id: "board", label: "ボード" },
-  { id: "replies", label: "スレッド返信" },
+  { id: "replies", label: "スレッド一覧" },
   { id: "documents", label: "ドキュメント" },
   { id: "members", label: "メンバー編成" },
 ];
@@ -242,26 +239,10 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     return () => observer.disconnect();
   }, []);
 
-  const [openGeneration, setOpenGeneration] = useState(0);
-  const opening = useRef<{
-    controller: AbortController;
-    request?: LandingRequest;
-    resolve?: (value: boolean | null) => void;
-  } | null>(null);
-  const cancelOpen = useCallback(() => {
-    const op = opening.current;
-    opening.current = null;
-    op?.controller.abort();
-    op?.resolve?.(null);
-  }, []);
-
   useLayoutEffect(() => {
-    cancelOpen();
-    setOpenGeneration((n) => n + 1);
     setLandingRequest(route);
     if (route) conversationSessionStore.setActiveTab(projectId, "conversation");
-    return cancelOpen;
-  }, [route, projectId, cancelOpen]);
+  }, [route, projectId]);
 
   const engine = useOutboxEngine();
   const board = useMemo(
@@ -270,7 +251,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   );
   const total = useSyncExternalStore(board.subscribe, () => badge(board.snapshot()));
   useEffect(() => board.start(), [board]);
-  const boardRoute = useBoardLanding(projectId, detail, route, setLandingRequest, cancelOpen);
+  const boardRoute = useBoardLanding(projectId, detail, route, setLandingRequest);
 
   const loadOwner = useRef<AbortController | null>(null);
   const loadProjectConversation = useCallback(async () => {
@@ -369,21 +350,6 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 
   // S11「スレッドを開く」遷移（判断9・仕上げ §4）
   const [visited, setVisited] = useState(workspace.activeTab === "replies");
-  const [knownJobsByThread, setKnownJobsByThread] = useState<
-    ReadonlyMap<string, ReadonlyMap<string, SyncJobSnapshot>>
-  >(() => new Map());
-  const recordThreadJobs = useCallback(
-    (threadId: string, jobs: readonly SyncJobSnapshot[] | null) => {
-      setKnownJobsByThread((previous) => {
-        if (!jobs?.length && !previous.has(threadId)) return previous;
-        const next = new Map(previous);
-        if (jobs?.length) next.set(threadId, new Map(jobs.map((job) => [job.job_id, job])));
-        else next.delete(threadId);
-        return next;
-      });
-    },
-    [],
-  );
   const replyPane = useRef<HTMLDivElement | null>(null);
   const savedTop = useRef(0);
   const showingReplies = workspace.activeTab === "replies";
@@ -398,72 +364,12 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     if (tab === workspace.activeTab) return;
     boardRoute.cancel();
     if (showingReplies) savedTop.current = replyPane.current?.scrollTop ?? 0;
-    cancelOpen();
-    setOpenGeneration((n) => n + 1);
     setLandingRequest(null);
     conversationSessionStore.setActiveTab(projectId, tab);
   };
 
-  const handleOpenThreadReply = useCallback(
-    async (item: ThreadReplyListItem, signal: AbortSignal): Promise<boolean | null> => {
-      if (!detail || detail.project_id !== projectId || item.project_id !== projectId) return false;
-      cancelOpen();
-      const controller = new AbortController();
-      const op: NonNullable<typeof opening.current> = { controller };
-      opening.current = op;
-      const owns = () => opening.current === op && !signal.aborted && !controller.signal.aborted;
-      const active = () => conversationSessionStore.getWorkspaceState(projectId).activeTab;
-      const cancel = () => {
-        if (opening.current === op) cancelOpen();
-      };
-      signal.addEventListener("abort", cancel, { once: true });
-      try {
-        const thread = await fetchConversationDetail(item.conversation_id, controller.signal);
-        if (!owns() || active() !== "replies") return null;
-        if (
-          thread.id !== item.conversation_id ||
-          thread.parent_conversation_id !== detail.id ||
-          thread.scope_type !== "thread" ||
-          thread.project_id !== projectId ||
-          !thread.root_message_id ||
-          (item.root_message_id && item.root_message_id !== thread.root_message_id)
-        ) {
-          return false;
-        }
-        const request: LandingRequest = {
-          messageId: item.id,
-          threadConversationId: thread.id,
-          rootMessageId: thread.root_message_id,
-          threadDetail: thread,
-          archivedHint: item.thread_is_archived === 1,
-          titleHint: item.thread_title,
-        };
-        op.request = request;
-        savedTop.current = replyPane.current?.scrollTop ?? 0;
-        const settled = new Promise<boolean | null>((resolve) => {
-          op.resolve = resolve;
-        });
-        setLandingRequest(request);
-        conversationSessionStore.setActiveTab(projectId, "conversation");
-        // 詳細取得だけでは成功しない。該当行の DOM 到達まで一覧も操作所有権も保持。
-        return await settled;
-      } catch {
-        return owns() && active() === "replies" ? false : null;
-      } finally {
-        signal.removeEventListener("abort", cancel);
-        if (opening.current === op) opening.current = null;
-      }
-    },
-    [projectId, detail, cancelOpen],
-  );
-
   function finishLanding(request: LandingRequest, ok: boolean) {
     boardRoute.finish(request, ok);
-    const op = opening.current;
-    if (op && op.request === request && !op.controller.signal.aborted) {
-      if (!ok) conversationSessionStore.setActiveTab(projectId, "replies");
-      op.resolve?.(ok);
-    }
     setLandingRequest((prev) => (prev === request ? null : prev));
   }
 
@@ -615,7 +521,6 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
                 isArchived={isArchived}
                 landingRequest={landingRequest}
                 visible={showConversation}
-                onKnownThreadJobs={recordThreadJobs}
                 onLandingHandled={(request) => finishLanding(request, true)}
                 onLandingFailed={(request) => finishLanding(request, false)}
                 className="flex-1"
@@ -662,13 +567,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
             hidden={!showingReplies}
             className="min-h-0 w-full flex-1 overflow-y-auto"
           >
-            <ThreadRepliesView
-              projectId={projectId}
-              projectName={projectName}
-              openGeneration={openGeneration}
-              knownJobSnapshotsByThread={knownJobsByThread}
-              onOpenThreadReply={handleOpenThreadReply}
-            />
+            <ThreadIndex key={projectId} origin="chat" project={projectId} />
           </div>
         ) : null}
 

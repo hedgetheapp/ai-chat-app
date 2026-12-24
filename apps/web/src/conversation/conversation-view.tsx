@@ -26,6 +26,7 @@ import { ConversationComposer } from "./composer";
 import { ConversationStopBar } from "./conversation-stop";
 import { holdNew, LiveMembers, previousOrigin, shortTime } from "./stage-one";
 import "./stage-one.css";
+import { ThreadHandoff } from "./thread-workspace";
 import { InlineThread } from "./inline-thread";
 import { originalRecipient } from "./job-status-bar";
 import { locate, matchesThread, reach } from "./landing";
@@ -47,6 +48,17 @@ import type {
 } from "./types";
 
 // 小窓は開いた時点の詳細を引き継ぐ。一覧と詳細が矛盾した場合だけ、同じ会話を再照合する。
+/** Do not use document-wide row selectors: same message can also be visible in a mini window. */
+async function dedicatedLandingViewport(parent:string,thread:string,signal:AbortSignal):Promise<HTMLDivElement|null> {
+  const end=Date.now()+5000;
+  while(!signal.aborted&&Date.now()<end){
+    for(const e of document.querySelectorAll<HTMLDivElement>('div[data-g3-parent][data-g3-thread]')){
+      if(e.dataset.g3Parent===parent&&e.dataset.g3Thread===thread&&e.isConnected&&e.closest('[hidden]')===null)return e;
+    }
+    await new Promise(resolve=>setTimeout(resolve,32));
+  }
+  return null;
+}
 function MiniConversation({
   initial,
   title,
@@ -343,7 +355,7 @@ export function ConversationView({
         if (signal.aborted) return;
         if (
           target &&
-          (await reach(scrollContainerRef.current, target, signal, () => {
+          (await reach(landingChild.current && landingChild.current !== conversationId ? await dedicatedLandingViewport(conversationId,landingChild.current,signal) : scrollContainerRef.current, target, signal, () => {
             if ("fromBoard" in landingRequest && landingRequest.fromBoard === true)
               reportApprovalLanding(landingRequest, "proposal");
           })) &&
@@ -1100,6 +1112,7 @@ export function ConversationView({
                     onOpenThreadForOrigin={handleContinueThread}
                     threadSlot={
                       row.kind === "confirmed" && expandedThread ? (
+                        <ThreadHandoff thread={{id:expandedThread.threadConversationId,parent_id:conversationId,root_id:row.message_id,project_id:projectId}} visible={visible} dismiss={()=>conversationSessionStore.collapseThread(conversationId,row.message_id)}>
                         <InlineThread
                           key={expandedThread.threadConversationId}
                           stageOne={!isInWindow}
@@ -1136,6 +1149,7 @@ export function ConversationView({
                             )
                           }
                         />
+                        </ThreadHandoff>
                       ) : null
                     }
                   />
