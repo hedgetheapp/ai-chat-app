@@ -1,4 +1,4 @@
-/** T-29 APP_DB only. Columns, constraints and insertion order from bundled app 0001–0008 and 0011–0014. */
+/** T-29 APP_DB only. Columns, constraints and insertion order from bundled app 0001–0008 and 0011–0015. */
 function freeze(value) {
   if (value && typeof value === "object") {
     for (const child of Object.values(value)) freeze(child);
@@ -7,7 +7,7 @@ function freeze(value) {
   return value;
 }
 
-export const ALLOWLIST_VERSION = "app-0001-0014.t29.v4";
+export const ALLOWLIST_VERSION = "app-0001-0015.t29.v5";
 export const APP_DATABASES = freeze({
   staging: "ai-chat-app-app-staging",
   prod: "ai-chat-app-app-prod",
@@ -26,6 +26,7 @@ export const MIGRATIONS = freeze([
   "0012_lesson_approval_receipts.sql",
   "0013_lesson_revision_receipts.sql",
   "0014_job_adapter_observability.sql",
+  "0015_thinking_display.sql",
 ]);
 
 export const TABLES = freeze({
@@ -1356,10 +1357,50 @@ export const TABLES = freeze({
     orderedSelfRefs: [],
     auditExclude: [],
   },
+  message_public_steps: {
+    columns: ["message_id", "steps_json", "created_at"],
+    types: { message_id: "TEXT", steps_json: "TEXT", created_at: "TEXT" },
+    notNull: ["steps_json", "created_at"],
+    pk: ["message_id"],
+    unique: [],
+    partialUnique: [],
+    foreign: [["message_id", "messages", "id", "CASCADE"]],
+    redact: [],
+    orderedSelfRefs: [],
+    auditExclude: [],
+  },
+  job_live_progress: {
+    columns: [
+      "job_id",
+      "attempt_generation",
+      "accepted_seq",
+      "kind",
+      "phase",
+      "live_text",
+      "updated_at",
+    ],
+    types: {
+      job_id: "TEXT",
+      attempt_generation: "INTEGER",
+      accepted_seq: "INTEGER",
+      kind: "TEXT",
+      phase: "TEXT",
+      live_text: "TEXT",
+      updated_at: "TEXT",
+    },
+    notNull: ["attempt_generation", "accepted_seq", "kind", "updated_at"],
+    pk: ["job_id"],
+    unique: [],
+    partialUnique: [],
+    foreign: [],
+    redact: [],
+    orderedSelfRefs: [],
+    auditExclude: [],
+  },
 });
 export const TABLE_NAMES = freeze(Object.keys(TABLES));
 
-// Fixed APP 0001–0008 and 0011–0014 text, independently read and hashed from the migration files.
+// Fixed APP 0001–0008 and 0011–0015 text, independently read and hashed from the migration files.
 // This is the schema authority for SQLite rehearsal and sqlite_schema comparison;
 // it is not reconstructed from the table/column allowlist.
 export const APP_MIGRATION_SQL = freeze([
@@ -1375,4 +1416,5 @@ export const APP_MIGRATION_SQL = freeze([
   "-- 0009 / APP_DB. Per-lesson receipt proving the lesson-approval EXP credit was\n-- committed. The receipt used to live in `operations` under\n-- operation_id = 'lesson_approved:<lesson_id>', but `operations` is user-writable\n-- (task-creation routes accept any client-supplied operation_id), so a foreign row\n-- with the same id blocked the receipt insert and made approval follow-up retries\n-- fail forever. This table is not reachable from any user-facing route.\n--\n-- Rollback (no impact on other tables or data):\n--   DROP TABLE lesson_approval_receipts;\nCREATE TABLE lesson_approval_receipts (\n  lesson_id TEXT PRIMARY KEY REFERENCES memories_and_rules(id),\n  app_user_id TEXT NOT NULL REFERENCES app_users(id),\n  member_id TEXT NOT NULL,\n  created_at TEXT NOT NULL\n);\n",
   "-- 0010 / APP_DB. No user-facing operations table or general mutation API writes these receipts.\n-- Rollback: DROP TABLE lesson_revision_receipts;\nCREATE TABLE lesson_revision_receipts (\n  original_id TEXT NOT NULL REFERENCES memories_and_rules(id),\n  input_fingerprint TEXT NOT NULL,\n  successor_id TEXT NOT NULL UNIQUE REFERENCES memories_and_rules(id),\n  PRIMARY KEY (original_id, input_fingerprint)\n);\n",
   "-- APP_DB: optional job-level observations; existing jobs stay NULL.\nALTER TABLE ai_jobs ADD COLUMN adapter_start_form TEXT;\nALTER TABLE ai_jobs ADD COLUMN adapter_start_reason TEXT;\nALTER TABLE ai_jobs ADD COLUMN usage_cached_tokens INTEGER;\n",
+  "-- 0015 / APP_DB. Thinking display: saved public steps per message and the\n-- latest live progress per job (one row each, no history).\n-- Rollback: DROP TABLE job_live_progress; DROP TABLE message_public_steps;\nCREATE TABLE message_public_steps (\n  message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,\n  steps_json TEXT NOT NULL,\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE job_live_progress (\n  job_id TEXT PRIMARY KEY,\n  attempt_generation INTEGER NOT NULL,\n  accepted_seq INTEGER NOT NULL,\n  kind TEXT NOT NULL,\n  phase TEXT,\n  live_text TEXT,\n  updated_at TEXT NOT NULL\n);\n",
 ]);
