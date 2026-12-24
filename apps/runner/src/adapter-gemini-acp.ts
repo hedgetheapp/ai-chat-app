@@ -44,8 +44,12 @@ const EMPTY_AUXILIARY_HASH = hash("");
 /**
  * 思考表示のために送信ペイロードへだけ付ける日本語思考の指示。
  * 履歴リソース・保存済み会話・補助コンテキストには入れない（preparePrompt 参照）。
+ * 文面は言語ラウンド条件 B の全文。効いている本体は否定文「英語で考えないでください」で、
+ * 短文（「思考過程も必ず日本語で考えて」）だけでは日本語比 0.0〜0.228 に留まることを
+ * 2026-12-24 の対照実験で確認済み（u7-japanese-cause-20261224）。
  */
-const GEMINI_THOUGHT_JAPANESE_INSTRUCTION = "思考過程も必ず日本語で考えて";
+const GEMINI_THOUGHT_JAPANESE_INSTRUCTION =
+  "思考過程（考えている内容）も、必ず日本語で考えて、日本語で出力してください。英語で考えないでください。";
 
 /** ライブ表示用に思考チャンクの改行を空白へ畳む。 */
 function collapseThoughtText(text: string): string {

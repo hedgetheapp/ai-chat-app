@@ -355,10 +355,14 @@ describe("GeminiAcpAdapter", () => {
     expect(prompts).toHaveLength(1);
     const parts = (prompts[0]?.params?.prompt ?? []) as { type: string; text?: string }[];
     const lastText = parts.at(-1)?.text ?? "";
-    expect(lastText.startsWith("思考過程も必ず日本語で考えて\n\n")).toBe(true);
+    expect(
+      lastText.startsWith(
+        "思考過程（考えている内容）も、必ず日本語で考えて、日本語で出力してください。英語で考えないでください。\n\n",
+      ),
+    ).toBe(true);
     // 指示は履歴リソースには入らない。
     for (const part of parts.slice(0, -1)) {
-      expect(JSON.stringify(part)).not.toContain("思考過程も必ず日本語で考えて");
+      expect(JSON.stringify(part)).not.toContain("英語で考えないでください");
     }
   });
 
@@ -367,7 +371,7 @@ describe("GeminiAcpAdapter", () => {
     await expect(a.start(input()).completion).resolves.toMatchObject({ kind: "completed" });
     const prompts = calls("session/prompt");
     const parts = (prompts[0]?.params?.prompt ?? []) as { type: string; text?: string }[];
-    expect(parts.at(-1)?.text ?? "").not.toContain("思考過程も必ず日本語で考えて");
+    expect(parts.at(-1)?.text ?? "").not.toContain("英語で考えないでください");
   });
 
   it.each(["external", "sender", "text", "prior", "prompt"])(
