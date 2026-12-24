@@ -391,36 +391,51 @@ it("holds arrivals while reading history, drafting, focused, or offline", () => 
 });
 
 it("matches asynchronous results to origin job, conversation and intervening request", () => {
-  // Build only the fields previousOrigin reads; this test is about identity, not decoding.
   const row = (id: string, seq: number, member: boolean, conv = "T") =>
-    ({
-      kind: "confirmed",
-      message_id: id,
-      message: {
+    confirmedRow(
+      makeMessage({
         id,
         conversation_id: conv,
         server_seq: seq,
         sender_type: member ? "ai_member" : "user",
         job_id: member ? "J" : null,
-        content_md: id,
-        created_at: "2026-12-20T00:00:00Z",
-      },
-    }) as unknown as ConversationDisplayRow;
-  const job = {
+      }),
+    );
+  const job = makeJob({
     job_id: "J",
     message_id: "r1",
     result_message_id: "a1",
     status: "completed",
-  } as SyncJobSnapshot;
-  const origin = row("r1", 1, false),
-    later = row("r2", 2, false),
-    reply = row("a1", 3, true);
+  });
+  const origin = row("r1", 1, false);
+  const later = row("r2", 2, false);
+  const reply = row("a1", 3, true);
+
+  expect(previousOrigin(reply, [origin, reply], [job], "T")).toBeNull();
   expect(previousOrigin(reply, [origin, later, reply], [job], "T")?.message.id).toBe("r1");
+  expect(previousOrigin(reply, [origin, row("ai-2", 2, true), reply], [job], "T")).toBeNull();
   expect(previousOrigin(reply, [origin, later, reply], [job], "B")).toBeNull();
-  expect(previousOrigin(reply, [origin, reply], [job], "T")?.message.id).toBe("r1");
   expect(
     previousOrigin(reply, [origin, later, reply], [{ ...job, job_id: "other" }], "T"),
   ).toBeNull();
+
+  // 同じ会話の新しい確定本人発言だけが対象。別会話・未確定・元依頼自身は数えない。
+  const local = localRow(makeEntry({ conversation_id: "T" }));
+  expect(
+    previousOrigin(reply, [origin, row("r2", 2, false, "B"), local, origin, reply], [job], "T"),
+  ).toBeNull();
+  // 区間の外にある本人発言は対象外。結果行が表示行になければ区間を確定できない。
+  expect(
+    previousOrigin(
+      reply,
+      [row("before", 0, false), origin, reply, row("after", 4, false)],
+      [job],
+      "T",
+    ),
+  ).toBeNull();
+  expect(previousOrigin(reply, [origin, later], [job], "T")).toBeNull();
+  // 結果が元依頼より先に現れる逆順でも、区間は成立しない（レビュー任意指摘）。
+  expect(previousOrigin(reply, [reply, origin, later], [job], "T")).toBeNull();
 });
 
 it("完了カードの先頭行に元依頼と278秒の実績を並べ、末尾のボタンで全文を開閉する", () => {
