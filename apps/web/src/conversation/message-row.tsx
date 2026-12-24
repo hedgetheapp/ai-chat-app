@@ -546,7 +546,7 @@ export function MessageRow({
               {isAi ? (
                 <MemberIcon
                   memberId={row.message.sender_member_id}
-                  themeColor={senderTheme}
+                  themeColor={senderMember?.theme_color}
                   iconPresetId={senderMember?.icon_preset_id ?? null}
                   name={senderName}
                   size={isThread ? "sm" : "md"}
@@ -591,7 +591,7 @@ export function MessageRow({
                 {isAi ? (
                   <MemberIcon
                     memberId={row.message.sender_member_id}
-                    themeColor={senderTheme}
+                    themeColor={senderMember?.theme_color}
                     iconPresetId={senderMember?.icon_preset_id ?? null}
                     name={senderName}
                     size={isThread ? "sm" : "md"}

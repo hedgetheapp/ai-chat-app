@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { nextIcon } from "./member-icon-picker";
 import {
   efforts,
+  emptyProfile,
   type Impact,
   members,
   parseMember,
@@ -189,7 +190,7 @@ it("差し替えのプレビューは confirm を送らず、一括確定のみ 
   expect(calls).toEqual([payload, { ...payload, confirm: true }]);
 });
 it("old/missing public colors stay automatic; only actual preference changes are sent", () => {
-  expect(toProfile(m).theme_color).toBeNull();
+  expect(toProfile(m).theme_color).toBeUndefined();
   expect(profilePatch(v, provider, m)).not.toHaveProperty("theme_color");
   expect(profilePatch({ ...v, theme_color: "rose" }, provider, m)).toEqual({ theme_color: "rose" });
   const saved = parseMember({ ...m, theme_color: "rose" });
@@ -197,7 +198,8 @@ it("old/missing public colors stay automatic; only actual preference changes are
   expect(profilePatch({ ...toProfile(saved), theme_color: null }, provider, saved)).toEqual({
     theme_color: null,
   });
-  expect(toProfile(parseMember({ ...m, theme_color: "invalid" })).theme_color).toBeNull();
+  expect(toProfile(parseMember({ ...m, theme_color: "invalid" })).theme_color).toBeUndefined();
+  expect(toProfile(parseMember({ ...m, theme_color: null })).theme_color).toBeNull();
 });
 it("treats ignored theme edits and unconfirmed resets as uncertain, not success", async () => {
   const signal = new AbortController().signal;
@@ -208,4 +210,18 @@ it("treats ignored theme edits and unconfirmed resets as uncertain, not success"
   await expect(saveMember({ theme_color: "purple" }, signal, m)).resolves.toMatchObject({
     theme_color: "purple",
   });
+});
+
+it("R3: missing is not confirmed null, and old/name-only/new forms never invent a reset", () => {
+  const old = toProfile(m);
+  expect(old.theme_color).toBeUndefined();
+  expect(profilePatch({ ...old, name: "変更" }, provider, m)).toEqual({ name: "変更" });
+  expect(profilePatch({ ...old, theme_color: null }, provider, m)).not.toHaveProperty(
+    "theme_color",
+  );
+  expect(
+    profilePatch({ ...emptyProfile, name: "新", provider_id: provider.id }, provider),
+  ).not.toHaveProperty("theme_color");
+  const auto = parseMember({ ...m, theme_color: null });
+  expect(profilePatch(toProfile(auto), provider, auto)).not.toHaveProperty("theme_color");
 });

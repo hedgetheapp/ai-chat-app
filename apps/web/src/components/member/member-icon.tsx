@@ -5,7 +5,12 @@ import {
   MEMBER_ICON_PRESETS,
   type MemberIconPreset,
 } from "./member-icon-presets";
-import { type MemberThemeColor, memberThemeColor, memberThemePaint } from "./member-theme-color";
+import {
+  isMemberThemeColor,
+  type MemberThemeColor,
+  memberThemeColor,
+  memberThemePaint,
+} from "./member-theme-color";
 
 export type MemberIconSize = "sm" | "md";
 
@@ -74,6 +79,9 @@ export function MemberIcon({
   const preset = findMemberIconPreset(iconPresetId, presets);
   const initial = preset ? null : getFirstCharacter(name);
 
+  // Keep the legacy paint for ID-less callers (including the existing
+  // package/pickers), but do not mislabel the empty-ID fallback as a known seat.
+  const hasColorSource = Boolean(memberId) || isMemberThemeColor(themeColor);
   const color = memberThemeColor(memberId ?? "", themeColor);
   const kind = preset ? "preset" : initial ? "initial" : "generic";
 
@@ -81,7 +89,7 @@ export function MemberIcon({
     <span
       aria-hidden="true"
       data-icon-kind={kind}
-      data-member-theme={color}
+      data-member-theme={hasColorSource ? color : "unknown"}
       data-icon-preset={preset?.id}
       data-size={size}
       className={cn(

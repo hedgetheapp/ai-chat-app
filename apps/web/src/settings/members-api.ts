@@ -295,7 +295,8 @@ export function toProfile(m: Member): Profile {
     name: m.name,
     role_title: m.role_title,
     provider_id: m.provider_id,
-    theme_color: m.theme_color ?? null,
+    // Preserve unknown separately from explicitly confirmed automatic mode.
+    theme_color: m.theme_color,
     icon_preset_id: findMemberIconPreset(m.icon_preset_id)?.id ?? null,
     default_model: m.default_model,
     default_effort: m.default_effort,
@@ -342,7 +343,13 @@ export function profilePatch(v: Profile, p: ProviderItem, saved?: Member) {
   const theme = v.theme_color;
   if (theme !== undefined && theme !== null && !isMemberThemeColor(theme))
     throw new Problem("rejected", "有効なテーマカラーを選択してください");
-  if (theme !== undefined && theme !== (saved?.theme_color ?? null)) patch.theme_color = theme;
+  // Null is sent only for an intentional reset of a confirmed saved key.
+  // Unknown/automatic legacy rows and new forms do not write an artificial null.
+  if (theme === null) {
+    if (isMemberThemeColor(saved?.theme_color)) patch.theme_color = null;
+  } else if (theme !== undefined && theme !== saved?.theme_color) {
+    patch.theme_color = theme;
+  }
   for (const k of ["default_model", "default_effort", "default_custom_prompt"] as const)
     if (v[k] !== saved?.[k]) patch[k] = v[k];
   verifyValues(

@@ -437,7 +437,17 @@ export function MemberForm({
       <MemberThemePicker
         memberId={member?.id}
         value={value.theme_color ?? null}
-        onChange={(theme_color) => set({ ...value, theme_color })}
+        onChange={(theme_color) =>
+          set({
+            ...value,
+            // Returning to the displayed automatic mode on a legacy row
+            // restores the unknown value instead of inventing a saved null.
+            theme_color:
+              theme_color === null && member && member.theme_color === undefined
+                ? undefined
+                : theme_color,
+          })
+        }
       />
       <MemberIconPicker
         memberId={member?.id}

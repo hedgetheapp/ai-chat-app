@@ -225,6 +225,8 @@ export function InlineThread({
           <span>分岐元：</span>
           {rootIsAi ? (
             <MemberIcon
+              memberId={rootMessage.sender_member_id}
+              themeColor={rootMember?.theme_color}
               iconPresetId={rootMember?.icon_preset_id ?? null}
               name={rootSenderName}
               size="sm"
