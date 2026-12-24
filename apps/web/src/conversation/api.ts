@@ -4,6 +4,7 @@ import type {
   MessageDeliveryStatus,
   MessageSenderType,
 } from "@ai-chat-app/shared";
+import { isMemberThemeColor } from "../components/member/member-theme-color";
 import type { ConfirmedMessage } from "../lib/outbox";
 import type {
   BatonSourceType,
@@ -470,6 +471,11 @@ function parseMember(raw: unknown): ConversationMember | null {
     name,
     role_title: roleTitle,
     icon_preset_id: iconPresetId,
+    // Old Worker omissions and invalid keys stay unknown; an explicit null is
+    // the confirmed automatic preference. Never pass arbitrary strings to CSS.
+    ...(isMemberThemeColor(raw.theme_color) || raw.theme_color === null
+      ? { theme_color: raw.theme_color }
+      : {}),
     is_archived: isArchived,
   };
 }
@@ -741,6 +747,7 @@ export async function fetchProjectMembers(
       name: rawMember.name,
       role_title: rawMember.role_title,
       icon_preset_id: rawMember.icon_preset_id,
+      theme_color: rawMember.theme_color,
       is_archived: rawMember.is_archived ?? 0,
     });
     if (!member) continue;

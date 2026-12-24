@@ -1,5 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isMemberThemeColor } from "../components/member/member-theme-color";
 import { conversationSessionStore } from "../conversation/store";
 import { useOutboxEngine } from "../frame";
 import {
@@ -53,6 +54,7 @@ const labels: Record<keyof Profile, string> = {
   name: "名前",
   role_title: "役職",
   icon_preset_id: "アイコン",
+  theme_color: "テーマカラー",
   provider_id: "接続先",
   default_model: "既定モデル",
   default_effort: "既定推論レベル",
@@ -66,6 +68,24 @@ function reached(check: KnownCheck, row: Member) {
     (row.provider_id === check.before.provider_id &&
       keys(check.patch).every((k) => row[k] === check.patch[k]))
   );
+}
+function unconfirmedThemeReset(check: KnownCheck, row: Member): boolean {
+  return (
+    check.operation === "edit" &&
+    check.patch.theme_color === null &&
+    isMemberThemeColor(check.before.theme_color) &&
+    row.id === check.before.id &&
+    row.is_archived === 0 &&
+    row.provider_id === check.before.provider_id &&
+    row.theme_color === undefined
+  );
+}
+function displayPreference(value: Profile["theme_color"]) {
+  return value === undefined
+    ? "未確認（色の項目欠落または不正）"
+    : value === null
+      ? "自動（null）"
+      : value;
 }
 function Links({ items }: { items: Membership[] }) {
   return (
@@ -304,6 +324,15 @@ export function MembersScreen() {
             evidence.reset();
             return;
           }
+          // An absent/invalid color after an ambiguous explicit reset is not
+          // evidence of null. Hold the original confirmed key, pending patch,
+          // form and write lock until a further read establishes the value.
+          // This branch must not clear known or write.error, or send a PATCH.
+          if (unconfirmedThemeReset(known, row)) {
+            tell("自動へ戻す変更は未確認です。再送せず、最新状態を再確認してください。");
+            evidence.reset();
+            return;
+          }
           setObserved(row);
           if (known.operation === "restore") {
             setRestore((old) => (old?.id === row.id && row.is_archived ? row : null));
@@ -337,12 +366,20 @@ export function MembersScreen() {
                 <>
                   <p>
                     {m.is_archived ? "アーカイブ済み" : "未アーカイブ"} ・{" "}
-                    {reached(known, m) ? "希望した状態を確認" : "希望した状態とは異なります"}
+                    {unconfirmedThemeReset(known, m)
+                      ? "テーマカラーは未確認"
+                      : reached(known, m)
+                        ? "希望した状態を確認"
+                        : "希望した状態とは異なります"}
                   </p>
                   {keys(known.patch).map((k) => (
                     <p key={k}>
-                      {labels[k]}：現在 {m[k] ?? "未指定"}／送信時の希望{" "}
-                      {known.patch[k] ?? "未指定"}
+                      {labels[k]}：現在{" "}
+                      {k === "theme_color" ? displayPreference(m.theme_color) : (m[k] ?? "未指定")}
+                      ／送信時の希望{" "}
+                      {k === "theme_color"
+                        ? displayPreference(known.patch.theme_color)
+                        : (known.patch[k] ?? "未指定")}
                     </p>
                   ))}
                 </>

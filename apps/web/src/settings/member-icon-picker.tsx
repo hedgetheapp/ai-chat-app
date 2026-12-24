@@ -3,6 +3,7 @@ import {
   DEFAULT_MEMBER_ICON_ARIA_LABEL,
   MEMBER_ICON_PRESETS,
 } from "../components/member/member-icon-presets";
+import type { MemberThemeColor } from "../components/member/member-theme-color";
 
 const choices = [{ id: null, ariaLabel: DEFAULT_MEMBER_ICON_ARIA_LABEL }, ...MEMBER_ICON_PRESETS];
 export function nextIcon(index: number, key: string) {
@@ -16,14 +17,26 @@ export function nextIcon(index: number, key: string) {
 }
 export function MemberIconPicker({
   name,
+  memberId,
+  themeColor,
   value,
   onChange,
 }: {
   name: string;
+  memberId?: string;
+  themeColor?: MemberThemeColor | null;
   value: string | null;
   onChange: (v: string | null) => void;
 }) {
-  const icon = <MemberIcon iconPresetId={name.trim() ? value : null} name={name} size="sm" />;
+  const icon = (
+    <MemberIcon
+      memberId={memberId}
+      themeColor={themeColor}
+      iconPresetId={name.trim() ? value : null}
+      name={name}
+      size="sm"
+    />
+  );
   return (
     <fieldset className="space-y-3">
       <legend>アイコン</legend>
@@ -56,7 +69,13 @@ export function MemberIconPicker({
                 [next]?.focus();
             }}
           >
-            <MemberIcon iconPresetId={p.id} name={name} size="md" />
+            <MemberIcon
+              memberId={memberId}
+              themeColor={themeColor}
+              iconPresetId={p.id}
+              name={name}
+              size="md"
+            />
           </button>
         ))}
       </div>

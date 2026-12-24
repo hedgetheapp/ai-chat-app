@@ -231,7 +231,7 @@
   --settings-row-padding-inline: 16px;
   --settings-dialog-max-width: 560px;
   --member-icon-size-sm: 24px;
-  --member-icon-size-md: 32px;
+  --member-icon-size-md: 28px;
   --member-icon-gap: 8px;
 
   /* ==========================================================================
@@ -294,6 +294,13 @@
   input[type="tel"]:focus-visible,
   input[type="number"]:focus-visible {
     outline: none;
+  }
+}
+
+@media (min-width: 960px) {
+  :root,
+  :host {
+    --member-icon-size-md: 30px;
   }
 }
 

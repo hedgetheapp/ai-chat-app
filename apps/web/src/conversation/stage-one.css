@@ -194,7 +194,7 @@
 }
 [data-cv-row="ai"],
 [data-cv-row="ai"]:hover {
-  --cv-ink: var(--color-member-blue);
+  --cv-ink: var(--cv-member-ink, var(--color-member-blue));
   padding: 0 11px;
 }
 [data-cv-row="self"] {
@@ -234,6 +234,9 @@
   font-weight: 600;
   color: #1f1f1f;
 }
+.cv-speaker > strong.cv-name {
+  color: var(--cv-ink, #1f1f1f);
+}
 .cv-speaker > small,
 .cv-time,
 .cv-preview-row time {
@@ -243,12 +246,12 @@
 .cv-avatar {
   display: inline-grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: var(--member-icon-size-md);
+  height: var(--member-icon-size-md);
   margin-top: 2px;
   flex-shrink: 0;
   border-radius: 9999px;
-  background: #fff;
+  background: transparent;
   overflow: hidden;
 }
 [data-cv-row="self"] > .cv-msg > .cv-avatar,
@@ -588,10 +591,6 @@
   [data-cv-row="self"] {
     padding: 9px 12px;
   }
-  .cv-avatar {
-    width: 30px;
-    height: 30px;
-  }
   .cv-msg {
     gap: 12px;
   }
@@ -634,7 +633,7 @@
 
 /* インラインスレッドの確定行・送信箱行にだけスレッド寸法を適用する。 */
 [data-cv-pane] {
-  --cv-thread-avatar: 24px;
+  --cv-thread-avatar: var(--member-icon-size-sm);
   --cv-thread-line: 2.5px;
   --cv-thread-radius: 4px 10px 10px 4px;
   --cv-thread-padding: 5px 8px;
@@ -643,6 +642,10 @@
   padding: var(--cv-thread-padding);
   border-radius: var(--cv-thread-radius);
   --cv-bar-width: var(--cv-thread-line);
+}
+[data-cv-row][data-cv-icon-thread] > [data-scroll-content] > .cv-msg > .cv-avatar {
+  width: var(--member-icon-size-sm);
+  height: var(--member-icon-size-sm);
 }
 [data-cv-pane] [data-cv-thread] .cv-avatar {
   width: var(--cv-thread-avatar);

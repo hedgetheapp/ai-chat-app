@@ -452,11 +452,11 @@ describe("Conversation screen & component tests (T-23)", () => {
         engine,
       );
 
-      // AI 行：24px アイコン（size="sm" / --member-icon-size-sm）・現在名はプレーンテキスト（**強調なし** が <strong> にならない）
+      // AI 行：md アイコン（F-21：通常行は --member-icon-size-md、スレッド内は sm）・現在名はプレーンテキスト（**強調なし** が <strong> にならない）
       const aiEl = screen.getByTestId("message-row-msg-ai-1");
-      const memberIconEl = aiEl.querySelector<HTMLElement>("[data-icon-kind][data-size='sm']");
+      const memberIconEl = aiEl.querySelector<HTMLElement>("[data-icon-kind][data-size='md']");
       expect(memberIconEl).not.toBeNull();
-      expect(memberIconEl?.style.width).toBe("var(--member-icon-size-sm)");
+      expect(memberIconEl?.style.width).toBe("var(--member-icon-size-md)");
       expect(within(aiEl).getByText("アリス **強調なし**")).toBeInTheDocument();
       expect(within(aiEl).getByText("中断済み（途中まで）")).toBeInTheDocument();
       // 本文のみ Markdown（<strong> あり・<script> サニタイズ済み）

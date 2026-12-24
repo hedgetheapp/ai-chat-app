@@ -5,6 +5,7 @@ import { MemberIcon } from "../components/member/member-icon";
 import { MemberStatusSummary } from "../components/member/member-status-summary";
 import { Button } from "../components/ui/button";
 import { MemberIconPicker } from "./member-icon-picker";
+import { MemberThemePicker } from "./member-theme-picker";
 import {
   type Defaults,
   type Effective,
@@ -186,7 +187,13 @@ export function Identity({
   return (
     <>
       <div className={rowClass}>
-        <MemberIcon name={m.name} iconPresetId={m.icon_preset_id} size="md" />
+        <MemberIcon
+          memberId={m.id}
+          themeColor={m.theme_color}
+          name={m.name}
+          iconPresetId={m.icon_preset_id}
+          size="md"
+        />
         <strong className="text-base font-medium">{m.name}</strong>
         {m.role_title && <span className="text-muted-foreground">{m.role_title}</span>}
       </div>
@@ -427,7 +434,24 @@ export function MemberForm({
           onChange={(e) => set({ ...value, role_title: e.target.value })}
         />
       </label>
+      <MemberThemePicker
+        memberId={member?.id}
+        value={value.theme_color ?? null}
+        onChange={(theme_color) =>
+          set({
+            ...value,
+            // Returning to the displayed automatic mode on a legacy row
+            // restores the unknown value instead of inventing a saved null.
+            theme_color:
+              theme_color === null && member && member.theme_color === undefined
+                ? undefined
+                : theme_color,
+          })
+        }
+      />
       <MemberIconPicker
+        memberId={member?.id}
+        themeColor={value.theme_color}
         name={value.name}
         value={value.icon_preset_id}
         onChange={(v) => set({ ...value, icon_preset_id: v })}
