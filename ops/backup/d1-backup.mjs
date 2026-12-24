@@ -633,7 +633,7 @@ function checkedMigrations(rows) {
   const names = rows.map((r) => r.name);
   requireThat(
     same(sorted(names), sorted(MIGRATIONS)),
-    "マイグレーションは固定 app 0001〜0008＋0011〜0014 と一致しません",
+    "マイグレーションは固定 app 0001〜0008＋0011〜0015 と一致しません",
   );
   // Publish the pinned order, not the database's migration application order.
   return [...MIGRATIONS];

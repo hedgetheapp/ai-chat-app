@@ -42,6 +42,7 @@ const expectedMigrationShas = Object.freeze([
   "0bcdbbfddfffaa9cbbba4dc64fc60e8ce07999158308508e4d0fcfa47d9325b0",
   "719b3f26d2a80c6d995f8eab54971d5fb2c1916fb6de14a6bf00713ec03ba532",
   "0d4b727c95af034236e05ac2dd2d613e0f82d58a3f8a09904ecc6efca9648643",
+  "554fa2c706c20dcb8b9d0c1527f3059d828ddfe31a21bd3b751024514ed2af5c",
 ]);
 function database() {
   assert.deepEqual(APP_MIGRATION_SQL.map(checksum), expectedMigrationShas);
@@ -300,7 +301,7 @@ test("database enum rejects AUTH / arbitrary names / prototype names", () => {
     "prod;DELETE",
   ])
     assert.throws(() => resolveDatabase(s));
-  assert.equal(TABLE_NAMES.length, 29);
+  assert.equal(TABLE_NAMES.length, 31);
 });
 test("SQL: explicit columns and NULL projection; no extra columns, no arbitrary table or offsets", () => {
   const sql = selectPage("ai_jobs", 500);
@@ -320,7 +321,7 @@ test("extract and verify: bona fide round trip, private files, two nullification
   const x = await extract(r);
   const v = await verifyBackup(x.backup);
   assert.equal(v.manifest.env, "staging");
-  assert.equal(v.manifest.tables.length, 29);
+  assert.equal(v.manifest.tables.length, 31);
   assert.equal(v.rows.ai_jobs[0][TABLES.ai_jobs.columns.indexOf("lease_token")], null);
   assert.equal(
     v.rows.ai_execution_sessions[0][
@@ -817,7 +818,7 @@ test("remote audited but local terminal directory sync fails: guard kept, no bli
   assert.equal(pending.must_keep_stopped, true);
   assert.match(r.err.at(-1), /ローカル終端保存未確認/);
   assert.doesNotMatch(r.err.at(-1), /反映範囲不明/);
-  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 29);
+  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 31);
   const hold = JSON.parse(await readFile(holdPath(r), "utf8"));
   const visible = path.join(r.dir, r.env, ".restore-terminal-" + hold.attempt + ".json");
   assert.ok(await lstat(visible));
@@ -1009,7 +1010,7 @@ test("durable in-window restore uses the signed account and real-ID binding for 
   assert.equal(result.local_terminal_saved, true);
   assert.equal(result.resume_authorized, false);
   const writes = mutations(r);
-  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 29);
+  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 31);
   assert.ok(writes.some(({ sql }) => sql.startsWith("INSERT")));
   assert.ok(writes.some(({ sql }) => sql.startsWith("UPDATE")));
   assert.equal(result.submitted, writes.length);
@@ -1280,8 +1281,8 @@ test("upload: modified incomplete generation fails local verification before any
   assert.ok((await lstat(path.join(gen, ".incomplete"))).isFile());
 });
 
-test("scope: canon is app 0001–0008 plus 0011–0014 with ten appended tables", () => {
-  assert.equal(ALLOWLIST_VERSION, "app-0001-0014.t29.v4");
+test("scope: canon is app 0001–0008 plus 0011–0015 with twelve appended tables", () => {
+  assert.equal(ALLOWLIST_VERSION, "app-0001-0015.t29.v5");
   assert.deepEqual(MIGRATIONS, [
     "0001_phase1_initial.sql",
     "0002_task_organization.sql",
@@ -1295,6 +1296,7 @@ test("scope: canon is app 0001–0008 plus 0011–0014 with ten appended tables"
     "0012_lesson_approval_receipts.sql",
     "0013_lesson_revision_receipts.sql",
     "0014_job_adapter_observability.sql",
+    "0015_thinking_display.sql",
   ]);
   assert.deepEqual(TABLE_NAMES.slice(19), [
     "memories_and_rules",
@@ -1307,6 +1309,8 @@ test("scope: canon is app 0001–0008 plus 0011–0014 with ten appended tables"
     "mcp_connection_project_grants",
     "lesson_approval_receipts",
     "lesson_revision_receipts",
+    "message_public_steps",
+    "job_live_progress",
   ]);
   // All tables appended since 0007 carry no nullified identifier columns.
   for (const t of TABLE_NAMES.slice(19)) assert.deepEqual(TABLES[t].redact, []);
@@ -1324,6 +1328,42 @@ test("scope: canon is app 0001–0008 plus 0011–0014 with ten appended tables"
   ]);
   assert.deepEqual(TABLES.lesson_approval_receipts.partialUnique, []);
   assert.deepEqual(TABLES.lesson_revision_receipts.partialUnique, []);
+  assert.deepEqual(TABLES.message_public_steps.columns, ["message_id", "steps_json", "created_at"]);
+  assert.deepEqual(TABLES.message_public_steps.notNull, ["steps_json", "created_at"]);
+  assert.deepEqual(TABLES.message_public_steps.pk, ["message_id"]);
+  assert.deepEqual(TABLES.message_public_steps.unique, []);
+  assert.deepEqual(TABLES.message_public_steps.partialUnique, []);
+  assert.deepEqual(TABLES.message_public_steps.foreign, [
+    ["message_id", "messages", "id", "CASCADE"],
+  ]);
+  assert.deepEqual(TABLES.job_live_progress.columns, [
+    "job_id",
+    "attempt_generation",
+    "accepted_seq",
+    "kind",
+    "phase",
+    "live_text",
+    "updated_at",
+  ]);
+  assert.deepEqual(TABLES.job_live_progress.types, {
+    job_id: "TEXT",
+    attempt_generation: "INTEGER",
+    accepted_seq: "INTEGER",
+    kind: "TEXT",
+    phase: "TEXT",
+    live_text: "TEXT",
+    updated_at: "TEXT",
+  });
+  assert.deepEqual(TABLES.job_live_progress.notNull, [
+    "attempt_generation",
+    "accepted_seq",
+    "kind",
+    "updated_at",
+  ]);
+  assert.deepEqual(TABLES.job_live_progress.pk, ["job_id"]);
+  assert.deepEqual(TABLES.job_live_progress.unique, []);
+  assert.deepEqual(TABLES.job_live_progress.partialUnique, []);
+  assert.deepEqual(TABLES.job_live_progress.foreign, []);
   assert.deepEqual(TABLES.mcp_connections.redact, []);
   assert.deepEqual(TABLES.mcp_connections.partialUnique, []);
   assert.deepEqual(TABLES.mcp_connection_project_grants.partialUnique, []);
@@ -1469,6 +1509,39 @@ test("extract and verify: 0011–0014 preserve authorship, both receipts, and jo
   const obs = ["adapter_start_form", "adapter_start_reason", "usage_cached_tokens"];
   assert.deepEqual(values("ai_jobs", "job", ...obs), ["fixture-form", "fixture-reason", 37]);
   assert.deepEqual(values("ai_jobs", "job2", ...obs), [null, null, null]);
+});
+
+test("extract and verify: 0015 thinking display rows round trip intact", async (t) => {
+  const r = await rig(t);
+  const at = "2026-12-24T00:00:00.000Z";
+  const steps = JSON.stringify([{ text: "fixture-step" }, { text: "fixture-step-2" }]);
+  put(r.db, "message_public_steps", { message_id: "msg", steps_json: steps, created_at: at });
+  put(r.db, "job_live_progress", {
+    job_id: "job",
+    attempt_generation: 2,
+    accepted_seq: 7,
+    kind: "fixture-kind",
+    phase: "fixture-phase",
+    live_text: "fixture-live",
+    updated_at: at,
+  });
+  put(r.db, "job_live_progress", {
+    job_id: "job2",
+    attempt_generation: 0,
+    accepted_seq: 1,
+    kind: "fixture-kind",
+  });
+  const v = await verifyBackup((await extract(r)).backup);
+  const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
+  assert.equal(counts.message_public_steps, 1);
+  assert.equal(counts.job_live_progress, 2);
+  // No nullification applies to the 0015 tables: values round trip as stored,
+  // including the nullable phase / live_text staying NULL.
+  assert.deepEqual(v.rows.message_public_steps, [["msg", steps, at]]);
+  assert.deepEqual(v.rows.job_live_progress, [
+    ["job", 2, 7, "fixture-kind", "fixture-phase", "fixture-live", at],
+    ["job2", 0, 1, "fixture-kind", null, null, "fixture"],
+  ]);
 });
 
 test("extract and verify: 0008 mcp rows round trip with secret hashes intact", async (t) => {
@@ -1687,7 +1760,8 @@ test("schema: only pinned read shapes precede the first table scan", async (t) =
   }
 });
 
-// Same names as the v4 canon; 0008 was applied after 0014 in the observed DB.
+// Same names as the v5 canon; the fixture moves 0008 to the end (in the
+// observed DB it was applied after 0014, and 0015 was applied last).
 const reorderedHistory = [...MIGRATIONS.slice(0, 7), ...MIGRATIONS.slice(8), MIGRATIONS[7]];
 function setFixtureHistory(db, names) {
   // Only the in-memory fixture ledger changes; keep its final application DDL intact.
@@ -1696,7 +1770,7 @@ function setFixtureHistory(db, names) {
   for (const name of names) insert.run(name);
 }
 
-test("schema: reordered v4 ledger extracts a canonical manifest and verifies", async (t) => {
+test("schema: reordered v5 ledger extracts a canonical manifest and verifies", async (t) => {
   const r = await rig(t, false);
   setFixtureHistory(r.db, reorderedHistory);
   assert.notDeepEqual(reorderedHistory, MIGRATIONS);
@@ -1713,7 +1787,7 @@ for (const [label, names] of [
   ["reordered-extra", [...reorderedHistory, "9999_fixture_unknown.sql"]],
   ["reordered-duplicate", [reorderedHistory[1], ...reorderedHistory.slice(1)]],
 ]) {
-  test("schema: reject invalid v4 ledger: " + label, async (t) => {
+  test("schema: reject invalid v5 ledger: " + label, async (t) => {
     const r = await rig(t, false);
     setFixtureHistory(r.db, names);
     await r.cli(["extract", "--env", r.env, "--label", label], 1);
@@ -1721,7 +1795,7 @@ for (const [label, names] of [
     const prefix =
       "extract schema 失敗・未完了／完了未確認（新規世代 " + path.basename(gen) + "）: ";
     assert.deepEqual(r.err, [
-      prefix + "マイグレーションは固定 app 0001〜0008＋0011〜0014 と一致しません",
+      prefix + "マイグレーションは固定 app 0001〜0008＋0011〜0015 と一致しません",
     ]);
     assert.deepEqual(await readdir(gen), [".incomplete"]);
     assert.deepEqual(mutations(r), []);
@@ -1732,7 +1806,7 @@ for (const [label, names] of [
 // Contract (ii) at queryReadBatch: issue the entire first group, but never
 // interpret a partial group or allow a subsequent command/publication.
 for (const [label, missingDdl, reason] of [
-  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008＋0011〜0014 と一致しません"],
+  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008＋0011〜0015 と一致しません"],
   ["history-mismatch-no-ddl", true, "D1 束ねの正常応答を確認できません"],
 ]) {
   test("schema: first batch contract (ii): " + label, async (t) => {
