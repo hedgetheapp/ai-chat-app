@@ -21,6 +21,31 @@ import {
 } from "./store";
 import type { Detail, Job } from "./types";
 
+/** Display only the approved public labels. Never interpolate an unknown reason. */
+function publicSessionReason(value: string | null | undefined): string | null {
+  switch (value) {
+    case null:
+    case undefined:
+      return null;
+    case "client_history_replay":
+      return "クライアント側で履歴を再生する方式のため、継続セッションはありません";
+    case "continuity_undetermined":
+      return "継続できるかどうかを判定できませんでした";
+    case "lease_expired":
+      return "実行の貸出期限が切れました";
+    case "cancelled":
+      return "取り消されました";
+    case "expired":
+      return "セッションの有効期限が切れました";
+    case "unresumable":
+      return "継続できない状態になりました";
+    case "closed":
+      return "セッションは閉じられました";
+    default:
+      return "理由未確認";
+  }
+}
+
 type Route = { id: string; title: string };
 export function JobDetail({ content, title }: { content: WindowContentProps; title: string }) {
   const manager = useWindows();
@@ -199,6 +224,7 @@ function JobBody({
     );
   }
   const { job, conversation, execution_session: session } = detail;
+  const sessionReason = publicSessionReason(session?.session_state_reason);
   const conv = job.conversation_id;
   const open = (messageId: string | null, origin = false, serverSeq?: number) => {
     if (conv)
@@ -257,6 +283,7 @@ function JobBody({
           <p>実使用モデル：{session?.actual_model || "未確認"}</p>
           <p>推論レベル：{session?.actual_effort || "未確認"}</p>
           {session?.session_state_label && <p>セッション状態：{session.session_state_label}</p>}
+          {sessionReason !== null && <p>セッション状態の理由：{sessionReason}</p>}
           {(job.accepted_settings?.effective_model || job.accepted_settings?.effective_effort) && (
             <p>
               受付時設定：

@@ -233,6 +233,11 @@ function BoardCard({
   );
 }
 
+/** The server's omission/count/cursor is group-wide; it does not identify the missing statuses. */
+function hasUnseen(bucket: Column["groups"][Group]) {
+  return bucket.omitted_count > 0 || bucket.has_more || bucket.total_count > bucket.cards.length;
+}
+
 function MemberChips({
   columns,
   selected,
@@ -251,7 +256,7 @@ function MemberChips({
       {columns.map((col, index) => {
         const approvals = col.groups.awaiting_action;
         const count = approvals.cards.filter((row) => row.status === "waiting_approval").length;
-        const incomplete = approvals.has_more || approvals.total_count > approvals.cards.length;
+        const incomplete = hasUnseen(approvals);
         const running = col.groups.working.cards.find(
           (row) => row.status === "running" || row.status === "handoff",
         );
@@ -351,20 +356,60 @@ function MemberColumn({
     const phase = store.pageState(id, key);
     if (!rows.length && !phase && !remaining && (key === "failed" || key === "waiting"))
       return null;
+    const renderRows = (items: readonly (Card | OutboxEntry)[]) => (
+      <div className="space-y-[var(--board-card-gap)]">
+        {items.map((item) =>
+          "card_key" in item ? (
+            render(item)
+          ) : (
+            <LocalCard key={`local:${item.message_id}`} entry={item} />
+          ),
+        )}
+      </div>
+    );
+    // Both directions are projections of the same group snapshot. Do not allocate
+    // omitted cards by status or split its fetch cursor and failure state.
+    const approvalRows =
+      key === "awaiting_action"
+        ? group.cards.filter((card) => card.status === "waiting_approval")
+        : [];
+    const otherActionRows =
+      key === "awaiting_action"
+        ? group.cards.filter((card) => card.status !== "waiting_approval")
+        : [];
+    const countNote = (n: number) =>
+      `表示 ${n} 件${remaining > 0 || hasUnseen(group) ? "（省略分は状態未確認）" : ""}`;
     return (
       <section key={key} data-group={key} className="space-y-[var(--board-group-heading-gap)]">
-        <h4 className="text-xs font-semibold">
-          {titles[key]}　表示 {group.cards.length} 件・省略 {remaining} 件
-        </h4>
-        <div className="space-y-[var(--board-card-gap)]">
-          {rows.map((item) =>
-            "card_key" in item ? (
-              render(item)
-            ) : (
-              <LocalCard key={`local:${item.message_id}`} entry={item} />
-            ),
-          )}
-        </div>
+        {key === "awaiting_action" ? (
+          <>
+            <section
+              aria-label="あなたの承認待ち"
+              className="space-y-[var(--board-group-heading-gap)]"
+            >
+              <h4 className="text-xs font-semibold">
+                {titles[key]}　{countNote(approvalRows.length)}
+              </h4>
+              {renderRows(approvalRows)}
+            </section>
+            <section
+              aria-label="その他の要対応（承認以外）"
+              className="space-y-[var(--board-group-heading-gap)]"
+            >
+              <h4 className="text-xs font-semibold">
+                その他の要対応（承認以外）　{countNote(otherActionRows.length)}
+              </h4>
+              {renderRows(otherActionRows)}
+            </section>
+          </>
+        ) : (
+          <>
+            <h4 className="text-xs font-semibold">
+              {titles[key]}　表示 {group.cards.length} 件・省略 {remaining} 件
+            </h4>
+            {renderRows(rows)}
+          </>
+        )}
         {(phase === "failed" || phase === "retry") && (
           <p role="alert">続きを取得できませんでした。前回の表示を保持しています。</p>
         )}
