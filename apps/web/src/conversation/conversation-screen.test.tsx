@@ -2664,9 +2664,12 @@ describe("Conversation screen & component tests (T-23)", () => {
       },
     );
     renderWithRouter("/", engine);
-    const buttonId = `job-${action}-job-1`;
+    // 会話の返信待ち行では、cancel は考え中表示の共通停止ボタンが担う。
+    const buttonId = action === "cancel" ? "thinking-stop-msg-1" : `job-${action}-job-1`;
     const button = await screen.findByTestId(buttonId);
-    const item = screen.getByTestId("job-status-item-job-1");
+    const item = screen.getByTestId(
+      action === "cancel" ? "thinking-item-job-1" : "job-status-item-job-1",
+    );
     if (action === "reject") {
       expect(screen.getByTestId("message-row-proposal")).toBeInTheDocument();
       const approve = screen.getByTestId("job-approve-job-1");
@@ -2705,6 +2708,11 @@ describe("Conversation screen & component tests (T-23)", () => {
       await waitFor(() => expect(reads).toBe(4));
       await waitFor(() => expect(screen.queryByTestId(buttonId)).toBeNull());
       expect(item).toHaveTextContent("操作結果を再照会");
+    } else if (action === "cancel" && end === "cancelled") {
+      // 終端到着で考え中表示の行自体が外れるため、画面全体で再照会が消えたことを見る。
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "操作結果を再照会" })).toBeNull(),
+      );
     } else await waitFor(() => expect(item).not.toHaveTextContent("操作結果を再照会"));
     expect(item).not.toHaveTextContent("却下が反映");
     expect(screen.queryByTestId(buttonId)).toBeNull();
@@ -3013,21 +3021,22 @@ describe("Conversation screen & component tests (T-23)", () => {
       );
     });
     renderWithRouter("/", engine);
-    const item = await screen.findByTestId("job-status-item-job-1");
+    const item = await screen.findByTestId("thinking-item-job-1");
     vi.useFakeTimers();
     await act(async () => {
       window.dispatchEvent(new Event("online"));
       await vi.advanceTimersByTimeAsync(60000);
     });
     expect(reads).toBe(8);
-    expect(item).toHaveTextContent("本文未取得");
-    expect(screen.getAllByText("本文未取得")).toHaveLength(2);
+    // 考え中表示では「回答の反映待ち」として出し、本文未取得の表示は同期ツール側だけに残る。
+    expect(item).toHaveTextContent("回答の反映待ち");
+    expect(screen.getAllByText("本文未取得")).toHaveLength(1);
     expect(screen.queryByText(/本文を同期中/)).toBeNull();
     const retry = screen.getByRole("button", { name: "最新の状態を再取得" });
     expect(retry).toBeEnabled();
     fireEvent.click(retry);
     expect(retry).toBeDisabled();
-    expect(screen.getAllByText(/本文を同期中/)).toHaveLength(2);
+    expect(screen.getAllByText(/本文を同期中/)).toHaveLength(1);
     await act(async () => {
       release();
     });
@@ -3186,7 +3195,7 @@ describe("Conversation screen & component tests (T-23)", () => {
           );
         });
         renderWithRouter("/", engine);
-        await screen.findByTestId("job-status-item-job-1");
+        await screen.findByTestId("thinking-item-job-1");
         vi.useFakeTimers();
         await act(async () => {
           window.dispatchEvent(new Event("online"));
@@ -3212,7 +3221,7 @@ describe("Conversation screen & component tests (T-23)", () => {
           await vi.advanceTimersByTimeAsync(100);
         });
         const target = document.activeElement?.getAttribute("data-testid");
-        expect(target).toBe(available ? "message-row-answer" : "job-status-bar-msg-1");
+        expect(target).toBe(available ? "message-row-answer" : "thinking-bar-msg-1");
         const result = [
           confirmed.display_category,
           confirmed.has_body,

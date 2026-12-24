@@ -159,7 +159,9 @@ export async function reach(
   const row = current();
   if (!row?.isConnected) return false;
   const status = Array.from(
-    row.querySelectorAll<HTMLElement>('[data-testid^="job-status-bar-"]'),
+    row.querySelectorAll<HTMLElement>(
+      '[data-testid^="job-status-bar-"], [data-testid^="thinking-bar-"]',
+    ),
   ).find((node) => node.closest("[data-row-kind]") === row);
   // Never cross into an expanded child or a different proposal.
   const proposal = Array.from(row.querySelectorAll<HTMLElement>("[data-proposal-heading]")).find(

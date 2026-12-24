@@ -193,6 +193,18 @@ export interface OutboxTransport {
 export type ConfirmedSenderType = "user" | "ai_member" | "system";
 export type ConfirmedDeliveryStatus = "accepted" | "completed" | "cancelled" | "failed";
 
+/** 完了後に保存される公開ステップ（思考表示）。Worker の保存形と一致させる。 */
+export interface PublicStepItem {
+  readonly kind: "thought" | "summary";
+  readonly text: string;
+}
+
+export interface PublicStepsForm {
+  readonly v: 1;
+  readonly items: readonly PublicStepItem[];
+  readonly truncated: boolean;
+}
+
 export interface ConfirmedMessage {
   readonly id: string;
   readonly conversation_id: string;
@@ -205,6 +217,8 @@ export interface ConfirmedMessage {
   readonly delivery_status: ConfirmedDeliveryStatus;
   readonly job_id: string | null;
   readonly structured_actions_json?: string | null;
+  /** 保存済みステップがある発言だけに付く（無い場合は欠落または null）。 */
+  readonly public_steps?: PublicStepsForm | null;
   readonly created_at: string;
   readonly updated_at: string;
 }

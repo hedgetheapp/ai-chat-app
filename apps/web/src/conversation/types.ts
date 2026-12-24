@@ -41,6 +41,9 @@ export interface SyncJobSnapshot {
   readonly started_at: string | null;
   readonly ended_at: string | null;
   readonly updated_at: string;
+  /** ライブ進捗（job_live_progress の最新行）。旧 Worker では欠落しうるため任意。 */
+  readonly live_phase?: string | null;
+  readonly live_summary?: string | null;
 }
 
 export interface SyncSummary {
