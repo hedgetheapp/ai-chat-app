@@ -233,12 +233,17 @@ function mockOutboxApis(options: MockLookupOptions = {}) {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 
-    if (url.includes("/api/v1/conversations")) {
+    const endpoint = new URL(url, "https://fixture.invalid");
+    if (endpoint.pathname === "/api/v1/conversations" && endpoint.searchParams.get("view") === "thread-index-v1") {
+      // A distinct GET cannot consume a screen-owned lookup response. On /outbox it must never occur.
+      return jsonResponse({error:"unexpected_index_consumer"},500);
+    }
+    if (endpoint.pathname === "/api/v1/conversations") {
       return options.conversationsHandler
         ? await options.conversationsHandler()
         : jsonResponse({ conversations });
     }
-    if (url.includes("/api/v1/members")) {
+    if (endpoint.pathname === "/api/v1/members") {
       return options.membersHandler ? await options.membersHandler() : jsonResponse({ members });
     }
     if (url.includes("/api/v1/projects")) {
@@ -1702,7 +1707,7 @@ describe("S21 OutboxScreen", () => {
 
     it("I-2b: blocks replaceFailed when late-arriving members mark original recipient archived (even via confirm), then succeeds once after selecting another active member", async () => {
       let resolveMembers: ((res: Response) => void) | null = null;
-      mockOutboxApis({
+      const fetchSpy=mockOutboxApis({
         membersHandler: () =>
           new Promise<Response>((resolve) => {
             resolveMembers = resolve;
@@ -1735,6 +1740,8 @@ describe("S21 OutboxScreen", () => {
       // Attempt submit before members arrive (on pre-fix code this opens confirm dialog with fallback recipient)
       fireEvent.submit(form);
 
+      expect(fetchSpy.mock.calls.filter(([url])=>String(url).includes("/api/v1/members"))).toHaveLength(1);
+      expect(fetchSpy.mock.calls.some(([url])=>String(url).includes("view=thread-index-v1"))).toBe(false);
       // Members arrive late revealing mem-1 is archived
       await act(async () => {
         resolveMembers?.(
@@ -2537,7 +2544,7 @@ describe("S21 OutboxScreen", () => {
       let conversationsCallCount = 0;
       let resolveStaleListFetch: ((res: Response) => void) | null = null;
 
-      mockOutboxApis({
+      const fetchSpy=mockOutboxApis({
         conversationsHandler: () => {
           conversationsCallCount += 1;
           if (conversationsCallCount === 1) {
@@ -2648,6 +2655,7 @@ describe("S21 OutboxScreen", () => {
         );
       });
 
+      expect(fetchSpy.mock.calls.some(([url])=>String(url).includes("view=thread-index-v1"))).toBe(false);
       // syncConversation の対象は採用済みの新しい一覧の会話だけで、古い一覧にだけある会話へは呼ばれない
       expect(stub.syncConversation).toHaveBeenCalledWith("conv-adopted-new");
       expect(stub.syncConversation).not.toHaveBeenCalledWith("conv-stale-only");

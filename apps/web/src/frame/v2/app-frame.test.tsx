@@ -105,10 +105,13 @@ describe("通常ルートのフレーム", () => {
     expect(within(frame).queryByTestId("window-host")).toBeNull();
     const right = within(frame).getByRole("complementary", { name: "コンパニオン" });
     const sidebar = screen.getByTestId("c1-sidebar");
+    // A-13: the operating-status exit is the left-nav fold, not the right pane.
     expect(await within(sidebar).findByText("オンライン")).toBeVisible();
     expect(within(sidebar).getByText("指揮官 Lv. 未取得")).toBeVisible();
-    expect(right.querySelector("[data-frame-companion-slot]")).not.toBeNull();
     expect(within(right).queryByText("オンライン")).toBeNull();
+    // G3 companion content occupies the companion slot on conversation routes.
+    expect(right.querySelector("[data-frame-companion-slot]")).toBeNull();
+    expect(within(right).getByLabelText("スレッドパネル")).toBeInTheDocument();
     expect(screen.queryByTestId("outbox-status-link")).toBeNull();
     expect(screen.queryByText("表示確認用の合成状態")).toBeNull();
     const nav = within(screen.getByTestId("c1-sidebar"));

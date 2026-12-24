@@ -1,5 +1,5 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
@@ -29,29 +29,19 @@ export function getAuthPausedBannerMessage(
     if (pendingCount.state.count > 0) {
       return {
         text: `認証が期限切れのため送信を停止しています（未達 ${pendingCount.state.count}件）`,
-<<<<<<< HEAD
         detail: "送信箱の未達は保持されています。再ログインすると投入順で自動再開します。",
-=======
->>>>>>> task/gemini-align-g8-settings-outbox
         showOutboxLink: true,
       };
     }
     return {
       text: "認証が期限切れのため送信を停止しています（未達 0件）",
-<<<<<<< HEAD
       detail: "再ログインすると最新の状態へ復帰します。",
-=======
->>>>>>> task/gemini-align-g8-settings-outbox
       showOutboxLink: false,
     };
   }
 
   return {
-<<<<<<< HEAD
     text: `認証が期限切れのため送信を停止しています（未達 ${pendingCount.status === "loading" ? "確認中" : "取得不可"}）`,
-=======
-    text: "認証が期限切れのため送信を停止しています（未達件数：取得不可）",
->>>>>>> task/gemini-align-g8-settings-outbox
     showOutboxLink: false,
   };
 }
@@ -70,7 +60,7 @@ function sanitizeRelativeRedirect(path: string): string {
 export function AuthPausedBanner() {
   const snapshot = useOutboxSnapshot();
   const pendingCount = useOutboxPendingCount();
-  const { hasUnsavedChanges } = useUnsavedChanges();
+  const { hasUnsavedChangesNow } = useUnsavedChanges();
   const navigate = useNavigate();
   const currentHref = useRouterState({
     select: (s) => `${s.location.pathname}${s.location.searchStr}`,
@@ -80,7 +70,7 @@ export function AuthPausedBanner() {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const isAuthPaused = snapshot.meta?.auth_paused === true;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isAuthPaused) {
       setConfirmOpen(false);
     }
@@ -107,7 +97,9 @@ export function AuthPausedBanner() {
   };
 
   const handleReloginClick = () => {
-    if (hasUnsavedChanges) {
+    // Read the registered state at the action boundary, including a registration
+    // completed in the current commit but not yet reflected in a rendered snapshot.
+    if (hasUnsavedChangesNow()) {
       setConfirmOpen(true);
       return;
     }

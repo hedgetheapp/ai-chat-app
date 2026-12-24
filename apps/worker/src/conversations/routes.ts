@@ -1,4 +1,5 @@
 import { isTerminalJobStatus } from "@ai-chat-app/shared";
+import { readThreadIndex } from "./thread-index";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { parseStoredPublicSteps } from "../jobs/public-steps";
@@ -385,6 +386,11 @@ export function registerConversationRoutes(
 
   // GET /api/v1/conversations — 一覧（parent_conversation_id / project_id で絞込可能）
   app.get("/api/v1/conversations", async (c) => {
+    if (c.req.query("view") === "thread-index-v1") {
+      if (c.req.query("project_id") !== undefined || c.req.query("parent_conversation_id") !== undefined)
+        return invalid("view", "thread_index_has_fixed_scope");
+      return readThreadIndex(c.env.APP_DB, now);
+    }
     const parentId = c.req.query("parent_conversation_id");
     const projectId = c.req.query("project_id");
     const conditions: string[] = [];

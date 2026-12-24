@@ -1,6 +1,9 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useModalDialog } from "../../components/ui/use-modal-dialog";
+import { groupCards } from "../../conversation/thread-index-model";
+import { ThreadPanels } from "../../conversation/thread-panels";
+import { useThreadWorkspace } from "../../conversation/thread-workspace";
 import { useWindows, WindowHost } from "../../windows";
 import { APP_DISPLAY_NAME } from "../display-name";
 import {
@@ -97,7 +100,7 @@ function usePanes() {
     "minmax(0,1fr)",
     ...(view.right ? ["10px", `${view.right}px`] : []),
   ].join(" ");
-  return { outer, view, columns, toggle, seam };
+  return { outer, view, columns, toggle, seam, openRight: () => update("right", { open: true }) };
 }
 
 export function AppFrame() {
@@ -108,7 +111,7 @@ export function AppFrame() {
 }
 
 function Workspace({ pathname }: { pathname: string }) {
-  const { outer, view, columns, toggle, seam } = usePanes();
+  const { outer, view, columns, toggle, seam, openRight } = usePanes();
   const navigate = useNavigate();
   const { projectId } = useParams({ strict: false });
   const { currentProject, currentProjectId, setCurrentProjectId } = useProjects();
@@ -137,6 +140,29 @@ function Workspace({ pathname }: { pathname: string }) {
   const status = useFrameStatus(pathname);
   const mobile = !view.desktop;
   const inProject = !!projectId;
+  const c = useThreadWorkspace();
+  const chat = inProject || pathname === "/";
+  const [sheet, setSheet] = useState(false);
+  const currentProjectKey = projectId ?? null;
+  const groups = groupCards(c?.snapshot?.items ?? [], "chat", currentProjectKey);
+  const attention = c?.snapshot?.items?.filter(
+    (item) => item.state === "approval" || item.state === "attention",
+  ).length;
+  const rightAction = useRef(openRight);
+  rightAction.current = openRight;
+  const focusTarget = c?.target;
+  useLayoutEffect(() => {
+    if (focusTarget && !mobile) rightAction.current();
+  }, [focusTarget, mobile]);
+  const priorPath = useRef(pathname);
+  // Target release is pathname-bound in ThreadWorkspace (also for CommonFrame).
+  useLayoutEffect(() => {
+    if (priorPath.current !== pathname) {
+      priorPath.current = pathname;
+      setSheet(false);
+    }
+  }, [pathname]);
+  const panelActive = chat || pathname === "/threads" || !!focusTarget;
   const searchTab = useRouterState({ select: (s) => (s.location.search as { tab?: unknown }).tab });
   const topTab = topTabFor(pathname, searchTab);
   const bottomVisible = showBottomNav(topTab, mobile, overlay !== null, hasWindow);
@@ -199,8 +225,8 @@ function Workspace({ pathname }: { pathname: string }) {
       </details>
     </div>
   );
-  // A-12/A-16: these entry positions are reserved. The creation/S11 route was not
-  // supplied at b9b5cf0; don't navigate to a fabricated route or invent badge counts.
+  // A-12: the project-creation entry position is reserved (route not supplied).
+  // The S11 entry navigates to the /threads route supplied by G3.
   const navigation = (drawer: boolean) => (
     <nav className="v2-list" aria-label={drawer ? "ドロワーメニュー" : "主ナビゲーション"}>
       <Link className="v2-item" to="/" activeOptions={{ exact: true }} onClick={close}>
@@ -209,9 +235,25 @@ function Workspace({ pathname }: { pathname: string }) {
         </span>
         メイン会話
       </Link>
-      <button type="button" className="v2-item" disabled data-testid="frame-s11-entry">
-        全スレッド <small>要対応 —・接続待ち</small>
-      </button>
+      <Link
+        className="v2-item"
+        to="/threads"
+        search={currentProjectKey ? { chat: currentProjectKey } : {}}
+        data-testid="frame-s11-entry"
+        onClick={(e) => {
+          if (c?.close() === false) e.preventDefault();
+          else close();
+        }}
+      >
+        全スレッド{" "}
+        <span aria-label="要対応件数" title={c?.snapshot?.as_of}>
+          {attention === undefined
+            ? "—"
+            : c?.indexState === "ready"
+              ? attention
+              : "—（前回 " + attention + "）"}
+        </span>
+      </Link>
       <section aria-label="プロジェクト一覧">
         <h2 className="px-3 py-1 text-meta">プロジェクト一覧</h2>
         <ProjectListContent
@@ -361,6 +403,27 @@ function Workspace({ pathname }: { pathname: string }) {
           {inProject && currentProject?.status === "archived" && (
             <span className="text-xs">アーカイブ済み</span>
           )}
+          {mobile && chat && (
+            <button
+              type="button"
+              aria-label={
+                "スレッド一覧 進行中 " +
+                (c?.indexState === "ready" ? groups.active.length : "未確認")
+              }
+              title={c?.snapshot?.as_of}
+              onClick={() => {
+                c?.setTab("list");
+                setSheet(true);
+              }}
+            >
+              💬{" "}
+              {c?.indexState === "ready"
+                ? groups.active.length
+                : c?.snapshot
+                  ? "—（前回 " + groups.active.length + "）"
+                  : "—"}
+            </button>
+          )}
           {!view.left && status.presence}
           {status.badge}
           {view.desktop && !view.right && toggle("right")}
@@ -380,10 +443,18 @@ function Workspace({ pathname }: { pathname: string }) {
               <strong className="flex-1">コンパニオン</strong>
               {toggle("right")}
             </header>
-            {/* G3 owns the companion tabs/content. This slot is intentionally empty at this baseline. */}
-            <div data-frame-companion-slot="" />
+            {/* G3 companion content. The operating-status exit lives in the left-nav
+                A-13 fold (statusFold), so the G3 provisional details copy is not kept. */}
+            {panelActive ? (
+              <ThreadPanels project={currentProjectKey} />
+            ) : (
+              <div data-frame-companion-slot="" />
+            )}
           </aside>
         </>
+      )}
+      {((mobile && (sheet || !!focusTarget)) || (!mobile && !view.right && !!focusTarget)) && (
+        <ThreadPanels mobile project={currentProjectKey} onExit={() => setSheet(false)} />
       )}
       {mobile && overlay === "menu" && (
         <div className="fixed inset-0 z-50 bg-foreground/40">
