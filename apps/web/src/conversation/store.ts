@@ -11,6 +11,44 @@ import type {
 const STORAGE_KEY_EXPANDED_THREADS = "ai_chat_app:v1:expanded_threads";
 const STORAGE_KEY_LAST_CONVERSATION = "ai_chat_app:v1:last_conversation";
 
+export function selectedRecipientIds(draft: ComposerDraftState): readonly string[] {
+  if (draft.recipientMemberIds === undefined) {
+    return draft.recipientMemberId ? [draft.recipientMemberId] : [];
+  }
+  const expected = draft.recipientMemberIds.length === 1 ? draft.recipientMemberIds[0] : "";
+  return draft.recipientMemberId === expected ? draft.recipientMemberIds : [];
+}
+
+/** Merge both legacy single writers and the display-only multi selection without ever adopting a stale ID. */
+function normalizeRecipients(
+  prev: ComposerDraftState,
+  next: ComposerDraftState,
+): ComposerDraftState {
+  const scalarChanged = next.recipientMemberId !== prev.recipientMemberId;
+  const listChanged = next.recipientMemberIds !== prev.recipientMemberIds;
+  let ids: readonly string[];
+  if (!listChanged || next.recipientMemberIds === undefined) {
+    ids =
+      scalarChanged || next.recipientMemberIds === undefined
+        ? next.recipientMemberId
+          ? [next.recipientMemberId]
+          : []
+        : selectedRecipientIds(next);
+  } else {
+    const expected = next.recipientMemberIds.length === 1 ? next.recipientMemberIds[0] : "";
+    // A changed list must agree with its scalar projection. In particular,
+    // an unchanged legacy scalar is not permission to adopt a conflicting list.
+    ids = next.recipientMemberId === expected ? next.recipientMemberIds : [];
+  }
+  return {
+    ...next,
+    recipientMemberIds: [...ids],
+    recipientMemberId: ids.length === 1 ? (ids[0] ?? "") : "",
+    // An uncertain write is not cleared just by changing the text/recipient.
+    saveOutcomeUnknown: prev.saveOutcomeUnknown === true || next.saveOutcomeUnknown === true,
+  };
+}
+
 const DEFAULT_COMPOSER_DRAFT: ComposerDraftState = {
   content: "",
   recipientMemberId: "",
@@ -145,7 +183,14 @@ class ConversationSessionStore {
     const prev = this.getViewState(conversationId);
     const next = updater(prev);
     if (next === prev) return;
-    this.views.set(conversationId, next);
+    const normalized =
+      next.composerDraft === prev.composerDraft
+        ? next
+        : {
+            ...next,
+            composerDraft: normalizeRecipients(prev.composerDraft, next.composerDraft),
+          };
+    this.views.set(conversationId, normalized);
     if (next.expandedThreads !== prev.expandedThreads) {
       this.persistExpandedThreads();
     }
@@ -157,10 +202,25 @@ class ConversationSessionStore {
     patch: Partial<ComposerDraftState> | ((prev: ComposerDraftState) => ComposerDraftState),
   ): void {
     this.updateViewState(conversationId, (prev) => {
+      const oldDraft = prev.composerDraft;
       const nextDraft =
         typeof patch === "function"
-          ? patch(prev.composerDraft)
-          : { ...prev.composerDraft, ...patch };
+          ? patch(oldDraft)
+          : {
+              ...oldDraft,
+              ...patch,
+              ...("recipientMemberId" in patch && !("recipientMemberIds" in patch)
+                ? { recipientMemberIds: patch.recipientMemberId ? [patch.recipientMemberId] : [] }
+                : {}),
+              ...("recipientMemberIds" in patch && !("recipientMemberId" in patch)
+                ? {
+                    recipientMemberId:
+                      patch.recipientMemberIds?.length === 1
+                        ? (patch.recipientMemberIds[0] ?? "")
+                        : "",
+                  }
+                : {}),
+            };
       return { ...prev, composerDraft: nextDraft };
     });
   }

@@ -6,7 +6,14 @@ import type {
 } from "@ai-chat-app/shared";
 import type { ConfirmedMessage } from "../lib/outbox";
 
-export interface ConversationDetail {
+/** Only finite public facts. No freely supplied summary or identifier is a proof of publication. */
+export interface PublicThreadFields {
+  readonly thread_kind?: "orchestration" | "discussion";
+  readonly public_status?: "running" | "waiting_approval" | "completed";
+  readonly baton_limit_state?: "near" | "reached";
+  readonly public_stages?: readonly PublicStage[];
+}
+export interface ConversationDetail extends PublicThreadFields {
   readonly id: string;
   readonly scope_type: ConversationScopeType;
   readonly project_id: string | null;
@@ -44,6 +51,10 @@ export interface SyncJobSnapshot {
   /** ライブ進捗（job_live_progress の最新行）。旧 Worker では欠落しうるため任意。 */
   readonly live_phase?: string | null;
   readonly live_summary?: string | null;
+  /** Optional audience-safe, upstream-published facts, never inferred from private data. */
+  readonly public_work_steps?: readonly PublicMilestone[];
+  readonly public_phase?: PublicMilestone;
+  readonly public_step_number?: number;
   /** 実行席（そのジョブを担当するメンバー）。旧 Worker では欠落しうるため任意。 */
   readonly target_member_id?: string | null;
 }
@@ -53,10 +64,26 @@ export interface SyncSummary {
   readonly auto_progressing: boolean;
 }
 
-export interface ThreadReplyCountEntry {
+export interface ThreadReplyCountEntry extends PublicThreadFields {
   readonly conversation_id: string;
   readonly root_message_id: string | null;
   readonly reply_count: number;
+}
+
+export type PublicMilestone =
+  | "received"
+  | "assigned"
+  | "work_started"
+  | "candidate_saved"
+  | "checks_started"
+  | "checks_finished"
+  | "result_published";
+
+export interface PublicStage {
+  readonly member_id: string;
+  readonly fact?: PublicMilestone;
+  readonly state: "running" | "waiting_approval" | "completed";
+  readonly duration_sec: number | null;
 }
 
 export interface ConversationSyncResponse {
@@ -132,7 +159,9 @@ export interface ExpandedThreadEntry {
 export interface ComposerDraftState {
   readonly content: string;
   readonly recipientMemberId: string;
+  readonly recipientMemberIds?: readonly string[]; // explicit snapshot; never dynamic fan-out
   readonly saveError: string | null;
+  readonly saveOutcomeUnknown?: boolean;
 }
 
 export interface ConversationViewState {

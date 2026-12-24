@@ -175,27 +175,18 @@
 /* Tailwind の bg-surface（@layer utilities）を打ち消す。自発言は後方の self 規則が上書きする。 */
 [data-cv-row] {
   --cv-bar-width: 3px;
-  --cv-bar-gap: 4px;
   position: relative;
   min-width: 0;
-  margin-inline-start: calc(var(--cv-bar-width) + var(--cv-bar-gap));
+  margin-inline-start: 0;
   border: 0;
-  border-radius: 12px;
+  border-left: var(--cv-bar-width) solid var(--cv-ink);
+  border-radius: 4px 12px 12px 4px;
   background: transparent;
-}
-[data-cv-row]::before {
-  content: "";
-  position: absolute;
-  inset-block: 0;
-  inset-inline-end: calc(100% + var(--cv-bar-gap));
-  width: var(--cv-bar-width);
-  border-radius: 9999px;
-  background: var(--cv-ink);
 }
 [data-cv-row="ai"],
 [data-cv-row="ai"]:hover {
   --cv-ink: var(--color-member-blue);
-  padding: 0 11px;
+  padding: 7px 11px;
 }
 [data-cv-row="self"] {
   --cv-ink: #1f1f1f;
@@ -262,7 +253,7 @@
 }
 .cv-time,
 .cv-preview-row time {
-  font-family: monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 .cv-body {
@@ -583,7 +574,7 @@
     max-width: var(--container-chat-max);
   }
   [data-cv-row="ai"] {
-    padding: 0 12px;
+    padding: 7px 12px;
   }
   [data-cv-row="self"] {
     padding: 9px 12px;
@@ -612,7 +603,7 @@
 }
 @media (min-width: 960px) {
   [data-cv-row="ai"]:hover {
-    padding: 0 12px;
+    padding: 7px 12px;
   }
 }
 @media (max-width: 959px) {
@@ -892,4 +883,136 @@
   border-radius: 9999px;
   font-size: 12px;
   cursor: pointer;
+}
+
+/* G4: vertical padding belongs to each message. Scope the gap to the main list. */
+[data-cv-column].cv-message-list {
+  gap: 6px;
+}
+.cv-picker {
+  color: #1f1f1f;
+}
+.cv-picker summary,
+.cv-picker fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.cv-picker summary {
+  cursor: pointer;
+  list-style: none;
+  min-height: 32px;
+}
+.cv-picker summary::-webkit-details-marker {
+  display: none;
+}
+.cv-picker .cv-recipient {
+  padding: 0 9px;
+}
+.cv-picker fieldset {
+  background: white;
+  padding: 6px;
+}
+.cv-picker fieldset button,
+.cv-picker fieldset label {
+  padding: 4px 6px;
+}
+.cv-members li[data-color],
+.cv-baton-chip,
+.cv-small-avatar[data-color] {
+  background: var(--agent-bg, #eef1f5);
+  color: var(--agent-text, #444746);
+}
+.cv-members li[data-awaiting] {
+  border: 1px solid #b06000;
+  background: #fef7e0;
+}
+.cv-members li button,
+.cv-stage-row,
+[data-cv-running] .cv-run-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.cv-stage-row {
+  display: flex;
+}
+.cv-stage-row > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cv-state,
+.cv-baton-chip {
+  padding: 1px 7px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.cv-state[data-state="waiting_approval"] {
+  background: #fef7e0;
+  color: #754200;
+}
+.cv-state[data-state="running"] {
+  background: #e6f4ea;
+  color: #137333;
+}
+.cv-state[data-state="completed"] {
+  background: #f1f3f4;
+  color: #444746;
+}
+.cv-small-avatar {
+  overflow: hidden;
+}
+.cv-small-avatar > * {
+  width: 18px;
+  height: 18px;
+}
+.cv-completed-footer > span {
+  margin-right: auto;
+}
+.cv-notice-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  margin-bottom: 8px;
+  max-height: min(6rem, 24dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.cv-notice-pills > div {
+  border-radius: 9999px;
+  color: white;
+  background: #1f1f1f;
+}
+.cv-notice-pills button {
+  padding: 6px 10px;
+}
+.cv-note-pill {
+  display: inline-block;
+  margin-inline: 6px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: #e8f0fe;
+  color: #174ea6;
+  font-size: 12px;
+}
+
+.cv-origin-fact,
+.cv-body-wait {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.cv-body-wait {
+  background: #f6f8fc;
+  color: #444746;
+  padding: 7px 10px;
+  border-radius: 8px;
 }

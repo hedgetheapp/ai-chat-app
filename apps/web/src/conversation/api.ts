@@ -11,6 +11,9 @@ import type {
   ConversationMember,
   ConversationSyncResponse,
   ProjectMemberAssignment,
+  PublicMilestone,
+  PublicStage,
+  PublicThreadFields,
   SyncJobSnapshot,
   SyncSummary,
   ThreadRepliesPageResponse,
@@ -133,6 +136,10 @@ function parseConversationDetail(raw: unknown): ConversationDetail | null {
     root_message_id: rootMsgId,
     title,
     reply_count: replyCount,
+    ...parsePublicThreadFields(
+      raw,
+      scopeType === "thread" && !!parentId && !!rootMsgId && parentId !== id,
+    ),
     last_server_seq: lastServerSeq,
     last_turn_seq: lastTurnSeq,
     last_message_at: lastMessageAt,
@@ -278,7 +285,114 @@ function parseSyncJobSnapshot(raw: unknown): SyncJobSnapshot | null {
     // 旧 Worker は送らないため、欠落・不正は null として寛容に扱う。
     live_phase: asNullableString(raw.live_phase) ?? null,
     live_summary: asNullableString(raw.live_summary) ?? null,
+    ...parsePublicJobFields(raw),
     target_member_id: asNullableString(raw.target_member_id) ?? null,
+  };
+}
+
+/** Fixed public work vocabulary; no path from unrestricted text to a UI label. */
+export function publicMilestoneLabel(code: unknown): string | undefined {
+  switch (code) {
+    case "received":
+      return "依頼を受領";
+    case "assigned":
+      return "担当を割り当て";
+    case "work_started":
+      return "作業を開始";
+    case "candidate_saved":
+      return "候補を保存";
+    case "checks_started":
+      return "試験を開始";
+    case "checks_finished":
+      return "チェック完了";
+    case "result_published":
+      return "結果を公開";
+    default:
+      return undefined;
+  }
+}
+
+function isPublicMilestone(value: unknown): value is PublicMilestone {
+  return publicMilestoneLabel(value) !== undefined;
+}
+const MAX_PUBLIC_STAGES = 64;
+function decodePublicWorkSteps(raw: unknown): readonly PublicMilestone[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_PUBLIC_STAGES) return undefined;
+  if (!raw.every(isPublicMilestone)) return undefined;
+  return raw.slice();
+}
+function parsePublicJobFields(
+  raw: Record<string, unknown>,
+): Pick<SyncJobSnapshot, "public_work_steps" | "public_phase" | "public_step_number"> {
+  const steps = decodePublicWorkSteps(raw.public_milestone_codes);
+  const index = raw.public_step_number;
+  // Keep legacy live_* parser for the existing thinking package. The new strip
+  // consumes only whitelisted work codes. Free text and new "public" strings are not evidence.
+  return {
+    public_work_steps: steps,
+    public_phase: isPublicMilestone(raw.live_phase) ? raw.live_phase : undefined,
+    public_step_number:
+      steps &&
+      typeof index === "number" &&
+      Number.isSafeInteger(index) &&
+      index >= 1 &&
+      index <= steps.length
+        ? index
+        : undefined,
+  };
+}
+
+function parsePublicStages(raw: unknown): readonly PublicStage[] | undefined {
+  if (!Array.isArray(raw) || raw.length > MAX_PUBLIC_STAGES) return undefined;
+  const stages: PublicStage[] = [];
+  const keys = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item)) return undefined;
+    const member = asNonEmptyString(item.member_id);
+    const state = item.state;
+    const duration = item.duration_sec == null ? null : asSafeNonNegativeInt(item.duration_sec);
+    if (
+      !member ||
+      member.length > 128 ||
+      (state !== "running" && state !== "waiting_approval" && state !== "completed") ||
+      (item.duration_sec != null && duration === null)
+    )
+      return undefined;
+    const fact = item.milestone_code;
+    if (fact != null && !isPublicMilestone(fact)) return undefined;
+    const stage: PublicStage = {
+      member_id: member,
+      state,
+      duration_sec: duration,
+      ...(isPublicMilestone(fact) ? { fact } : {}),
+    };
+    const key = JSON.stringify(stage);
+    if (keys.has(key)) return undefined;
+    keys.add(key);
+    stages.push(stage);
+  }
+  // No partial list or public_* free text accepted; absence is "未取得".
+  return stages;
+}
+
+function parsePublicThreadFields(
+  raw: Record<string, unknown>,
+  validIdentity: boolean,
+): PublicThreadFields {
+  const kind = raw.thread_kind;
+  const status = raw.public_status;
+  const limit = raw.baton_limit_state;
+  return {
+    thread_kind:
+      validIdentity && (kind === "orchestration" || kind === "discussion") ? kind : undefined,
+    public_status:
+      validIdentity &&
+      (status === "running" || status === "waiting_approval" || status === "completed")
+        ? status
+        : undefined,
+    baton_limit_state:
+      validIdentity && (limit === "near" || limit === "reached") ? limit : undefined,
+    public_stages: validIdentity ? parsePublicStages(raw.public_stages) : undefined,
   };
 }
 
@@ -294,6 +408,7 @@ function parseThreadReplyCount(raw: unknown): ThreadReplyCountEntry | null {
     conversation_id: conversationId,
     root_message_id: rootMessageId,
     reply_count: replyCount,
+    ...parsePublicThreadFields(raw, !!rootMessageId),
   };
 }
 
@@ -357,7 +472,20 @@ export function parseConversationSyncResponse(raw: unknown): ConversationSyncRes
     messages,
     job_snapshot: jobSnapshot,
     summary,
-    thread_reply_counts: threadReplyCounts,
+    thread_reply_counts: threadReplyCounts.map((entry) => {
+      const ambiguous =
+        entry.conversation_id === conversationId ||
+        entry.root_message_id === null ||
+        threadReplyCounts.some(
+          (other) =>
+            other !== entry &&
+            (other.conversation_id === entry.conversation_id ||
+              other.root_message_id === entry.root_message_id),
+        );
+      return resetRequired || hasMore || ambiguous
+        ? { ...entry, ...parsePublicThreadFields({}, false) }
+        : entry;
+    }),
   };
 }
 

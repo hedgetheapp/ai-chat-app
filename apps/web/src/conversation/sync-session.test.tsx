@@ -10,7 +10,7 @@
  */
 
 import "fake-indexeddb/auto";
-import { act, cleanup, renderHook } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboxProvider } from "../frame";
@@ -20,6 +20,7 @@ import {
   InMemoryLockManager,
   OutboxEngine,
 } from "../lib/outbox";
+import { LimitNotice, scopedThreadInfo, ThreadEntrance } from "./stage-one";
 import { conversationSessionStore } from "./store";
 import {
   ACTIVE_SYNC_POLL_FAST_MS,
@@ -1436,5 +1437,202 @@ describe("useConversationSyncSession (判断2・4)", () => {
       await result.current.syncNow();
     });
     expect(result.current.pendingBodies).toBe(false);
+  });
+
+  // G4 R2 の閉鎖証跡（再レビュー 08f1 の残存必須1件）：新規 wire の公開4項目
+  // （thread_kind／public_status／baton_limit_state／public_stages）が、実物の
+  // 同期セッション経路（fetch → parse → session の threadReplyCounts）を通って
+  // 保持・更新され、既存 UI の消費口（conversation-view と同じ scopedThreadInfo
+  // の引数形）→ ThreadEntrance／LimitNotice まで届くことを通しで確認する。
+  // あわせて、続く欠落（欄なしの再送）・一部更新・has_more ページング・
+  // reset_required で古い上限／状態が残らないこと、古い親・子 ID では
+  // 新メタが画面へ届かないことを同じ試験で比較する。
+  it("R2 closure: public thread metadata flows from sync wire through the real session to the existing UI", async () => {
+    const PARENT = "conv-1";
+    const ROOT = "msg-root-1";
+    const THREAD = "thread-1";
+    const syncBody = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      conversation_id: PARENT,
+      boundary_seq: 1,
+      applied_last_seq: 1,
+      has_more: false,
+      reset_required: false,
+      messages: [],
+      job_snapshot: [],
+      summary: { needs_attention: false, auto_progressing: false },
+      thread_reply_counts: [],
+      ...overrides,
+    });
+    const fullWire = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      conversation_id: THREAD,
+      root_message_id: ROOT,
+      reply_count: 3,
+      thread_kind: "orchestration",
+      public_status: "running",
+      baton_limit_state: "near",
+      public_stages: [
+        {
+          member_id: "mem-ai-1",
+          state: "running",
+          duration_sec: 5,
+          milestone_code: "checks_started",
+        },
+      ],
+      ...overrides,
+    });
+    const bareWire = (replyCount: number): Record<string, unknown> => ({
+      conversation_id: THREAD,
+      root_message_id: ROOT,
+      reply_count: replyCount,
+    });
+
+    let currentBody: Record<string, unknown> = syncBody({ thread_reply_counts: [fullWire()] });
+    let queuedBodies: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes(`/api/v1/conversations/${PARENT}/sync`)) {
+        return jsonResponse({}, 404);
+      }
+      const next = queuedBodies.shift();
+      return jsonResponse(next ?? currentBody);
+    });
+
+    const { result } = renderSyncHook(createTestEngine("r2-closure"), PARENT);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 初回：4項目が実セッションの正本 threadReplyCounts に保持される。
+    const stored1 = result.current.threadReplyCounts[ROOT];
+    expect(stored1).toMatchObject({
+      conversation_id: THREAD,
+      root_message_id: ROOT,
+      reply_count: 3,
+      thread_kind: "orchestration",
+      public_status: "running",
+      baton_limit_state: "near",
+    });
+    expect(stored1?.public_stages).toEqual([
+      { member_id: "mem-ai-1", state: "running", duration_sec: 5, fact: "checks_started" },
+    ]);
+
+    // 既存 UI の消費口（conversation-view と同じ引数形）を通して画面部品まで届く。
+    const fresh = result.current.hasCaughtUpToBoundary && result.current.syncError === null;
+    const scoped1 = scopedThreadInfo(stored1, PARENT, ROOT, THREAD, fresh);
+    if (!scoped1) throw Error("scoped1");
+    const entrance = render(
+      <>
+        <ThreadEntrance
+          info={scoped1}
+          selected={false}
+          title="設計"
+          previews={{ items: [], status: "pending" }}
+          toggle={() => {}}
+        />
+        <LimitNotice state={scoped1.baton_limit_state} />
+      </>,
+    );
+    expect(entrance.container.querySelector(".cv-autonomous")).not.toBeNull();
+    expect(screen.getByText("試験を開始")).toBeVisible();
+    expect(screen.getByText(/バトン上限に近づいています/)).toBeVisible();
+    // 古い親・子 ID では新メタは画面へ届かない（null）。
+    expect(scopedThreadInfo(stored1, PARENT, "another-root", THREAD, fresh)).toBeNull();
+    expect(scopedThreadInfo(stored1, PARENT, ROOT, "another-child", fresh)).toBeNull();
+
+    // 一部更新：上限 near→reached、状態 running→waiting_approval へ置き換わる。
+    currentBody = syncBody({
+      boundary_seq: 2,
+      applied_last_seq: 2,
+      thread_reply_counts: [
+        fullWire({
+          reply_count: 4,
+          public_status: "waiting_approval",
+          baton_limit_state: "reached",
+          public_stages: [
+            {
+              member_id: "mem-ai-1",
+              state: "waiting_approval",
+              duration_sec: 9,
+              milestone_code: "checks_started",
+            },
+          ],
+        }),
+      ],
+    });
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    const stored2 = result.current.threadReplyCounts[ROOT];
+    expect(stored2).toMatchObject({
+      reply_count: 4,
+      thread_kind: "orchestration",
+      public_status: "waiting_approval",
+      baton_limit_state: "reached",
+    });
+    const scoped2 = scopedThreadInfo(stored2, PARENT, ROOT, THREAD, true);
+    entrance.rerender(<LimitNotice state={scoped2?.baton_limit_state} />);
+    expect(screen.getByText(/バトン上限に達しました/)).toBeVisible();
+    entrance.unmount();
+
+    // 欠落：欄なしのエントリが届くと、古い上限／状態は残らない（件数だけ残る）。
+    currentBody = syncBody({
+      boundary_seq: 3,
+      applied_last_seq: 3,
+      thread_reply_counts: [bareWire(5)],
+    });
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    const stored3 = result.current.threadReplyCounts[ROOT];
+    expect(stored3).toMatchObject({
+      conversation_id: THREAD,
+      root_message_id: ROOT,
+      reply_count: 5,
+    });
+    expect(stored3?.thread_kind).toBeUndefined();
+    expect(stored3?.public_status).toBeUndefined();
+    expect(stored3?.baton_limit_state).toBeUndefined();
+    expect(stored3?.public_stages).toBeUndefined();
+    const cleared = render(<LimitNotice state={stored3?.baton_limit_state} />);
+    expect(screen.queryByText(/バトン上限/)).toBeNull();
+    cleared.unmount();
+
+    // has_more ページング：中間ページの値は確定せず、最終ページの値だけが残る。
+    queuedBodies = [
+      syncBody({
+        boundary_seq: 5,
+        applied_last_seq: 4,
+        has_more: true,
+        thread_reply_counts: [fullWire({ reply_count: 99 })],
+      }),
+      syncBody({
+        boundary_seq: 5,
+        applied_last_seq: 5,
+        thread_reply_counts: [
+          fullWire({ reply_count: 6, public_status: "completed", baton_limit_state: "reached" }),
+        ],
+      }),
+    ];
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(queuedBodies).toHaveLength(0);
+    expect(result.current.threadReplyCounts[ROOT]).toMatchObject({
+      reply_count: 6,
+      public_status: "completed",
+      baton_limit_state: "reached",
+    });
+
+    // reset_required：再構成後の応答に無い root は、正本から消える。
+    queuedBodies = [
+      syncBody({ boundary_seq: 6, applied_last_seq: null, reset_required: true }),
+      syncBody({ boundary_seq: 6, applied_last_seq: 6, thread_reply_counts: [] }),
+    ];
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(queuedBodies).toHaveLength(0);
+    expect(result.current.threadReplyCounts[ROOT]).toBeUndefined();
+    expect(result.current.threadReplyCounts).toEqual({});
   });
 });

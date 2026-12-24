@@ -22,9 +22,11 @@ import {
 import { proposalFromResponse } from "./proposal";
 import { ProposalCard } from "./proposal-card";
 import {
+  BatonTargets,
   CompletedCard,
   type previousOrigin,
   StageTime,
+  scopedThreadInfo,
   ThreadEntrance,
   usePreview,
 } from "./stage-one";
@@ -113,7 +115,7 @@ export function MessageRow({
   frozenNowMs,
   highlighted = false,
   focusStatusBar = false,
-  threadInfo = null,
+  threadInfo: rawThreadInfo = null,
   isThreadExpanded = false,
   onToggleThread,
   onSyncNow,
@@ -124,6 +126,22 @@ export function MessageRow({
   const openJob = useOpenJobDetail();
   const [menu, setMenu] = useState(false);
   const readParent = stageOne && row.kind === "confirmed" ? row.message.conversation_id : null;
+  const staleThread = hasSyncError || !hasCaughtUpToBoundary;
+  const threadInfo =
+    row.kind === "confirmed"
+      ? scopedThreadInfo(
+          rawThreadInfo,
+          row.message.conversation_id,
+          row.message_id,
+          undefined,
+          !staleThread,
+        )
+      : null;
+  const originJobs = threadInfo
+    ? jobsForOrigin.filter(
+        (job) => job.message_id === row.message_id && job.baton_source_type === "ai_handoff",
+      )
+    : [];
   const previews = usePreview(
     readParent,
     row.message_id,
@@ -142,7 +160,12 @@ export function MessageRow({
     branchable &&
     Boolean(onToggleThread) &&
     (hasExistingThread || !isArchived) &&
-    !(threadInfo && threadInfo.reply_count > 0);
+    !(
+      threadInfo &&
+      (threadInfo.reply_count > 0 ||
+        threadInfo.thread_kind === "orchestration" ||
+        originJobs.length > 0)
+    );
   const rowRef = useRef<HTMLElement | null>(null);
 
   // メニューを開いている間だけ、Escape と行外のポインタ押下で閉じる。
@@ -404,6 +427,7 @@ export function MessageRow({
       {legacyJobs.length > 0 ? (
         <JobStatusBar
           stageOne={stageOne && !isThread}
+          stageThread={stageOne && isThread}
           sharedStop={stageOne && !isThread}
           originMessage={row.message}
           jobs={legacyJobs}
@@ -425,12 +449,18 @@ export function MessageRow({
 
       {/* 分岐フッタ（親会話の分岐可能な確定発言のみ） */}
       {stageOne && branchable && onToggleThread && (hasExistingThread || !isArchived) ? (
-        threadInfo && threadInfo.reply_count > 0 ? (
+        threadInfo &&
+        (threadInfo.reply_count > 0 ||
+          threadInfo.thread_kind === "orchestration" ||
+          originJobs.length > 0) ? (
           <ThreadEntrance
             info={threadInfo}
             selected={isThreadExpanded}
             previews={previews}
-            stepsJob={jobsForOrigin.find((j) => j.baton_source_type === "ai_handoff")}
+            members={membersById}
+            originJobs={originJobs}
+            stale={staleThread}
+            frozenNowMs={frozenNowMs}
             title={row.message.content_md.split(/\r?\n/, 1)[0] || "スレッド"}
             testId={`thread-toggle-${row.message_id}`}
             toggle={() => onToggleThread(row.message_id)}
@@ -547,6 +577,15 @@ export function MessageRow({
                 <StageTime value={row.message.created_at} testId={`stage-time-${row.message_id}`} />
                 <strong className="cv-name">{senderName}</strong>
                 {senderMember?.role_title && <small>{senderMember.role_title}</small>}
+                {isThread && isAi && senderMember && (
+                  <BatonTargets
+                    origin={row.message.id}
+                    sender={senderMember.id}
+                    jobs={jobsForOrigin}
+                    members={membersById}
+                  />
+                )}
+
                 {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
                 {row.message.project_id !== viewProjectId && (
                   <small className="cv-destination">{destination(row.message.project_id)}</small>

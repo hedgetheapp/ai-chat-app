@@ -2,7 +2,6 @@ import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { FetchErrorView } from "../components/anomaly";
 import { Markdown } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
-import { ContextualDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import type { ProjectSummary } from "../frame";
 import type { ConfirmedMessage } from "../lib/outbox";
@@ -11,6 +10,7 @@ import { ConversationComposer } from "./composer";
 import { matchesThread } from "./landing";
 import { MessageRow } from "./message-row";
 import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
+import { CompletionPills, LimitNotice, StageTime } from "./stage-one";
 import { conversationSessionStore } from "./store";
 import { useConversationSyncSession } from "./sync-session";
 import { SyncTools, useNoticeJump } from "./sync-tools";
@@ -27,9 +27,12 @@ export interface InlineThreadProps {
   readonly rootMessage: ConfirmedMessage;
   readonly membersById: ReadonlyMap<string, ConversationMember>;
   readonly candidateMembers: readonly ConversationMember[];
+  readonly membersLoading?: boolean;
+  readonly membersError?: string | null;
   readonly projects: readonly ProjectSummary[];
   readonly hasZeroEnabledProviders: boolean;
   readonly stageOne?: boolean;
+  readonly limitState?: "near" | "reached";
   readonly visible?: boolean;
   readonly verifiedParent?: boolean;
   readonly landingChild?: RefObject<string | null>;
@@ -55,9 +58,12 @@ export function InlineThread({
   rootMessage,
   membersById,
   candidateMembers,
+  membersLoading,
+  membersError,
   projects,
   hasZeroEnabledProviders,
   stageOne = false,
+  limitState,
   visible = true,
   verifiedParent = false,
   landingChild,
@@ -222,6 +228,7 @@ export function InlineThread({
         className="border-b border-border bg-surface px-3 py-2.5 text-xs"
       >
         <div className="flex flex-wrap items-center gap-[var(--member-icon-gap)] text-muted-foreground">
+          <StageTime value={rootMessage.created_at} />
           <span>分岐元：</span>
           {rootIsAi ? (
             <MemberIcon
@@ -231,40 +238,18 @@ export function InlineThread({
             />
           ) : null}
           <span className="font-medium text-foreground">{rootSenderName}</span>
-          <ContextualDateTime value={rootMessage.created_at} />
+          {rootMember?.role_title && <small>{rootMember.role_title}</small>}
         </div>
         <div className="mt-1.5">
           <Markdown content={rootMessage.content_md} />
         </div>
       </div>
 
-      {/* 完了通知領域（判断4） */}
-      <div
-        aria-live="polite"
-        className="max-h-24 overflow-y-auto overscroll-contain px-3 pt-2 empty:hidden"
-      >
-        {session.completedNotices.map((notice) => (
-          <div
-            key={notice.jobId}
-            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-border-strong bg-surface px-3 py-1.5 text-xs"
-          >
-            <span>スレッド内の返答が完了しました</span>
-            <div className="flex items-center gap-1.5">
-              <Button variant="outline" size="sm" onClick={() => void jump(notice)}>
-                対象行へ移動
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => session.dismissCompletedNotice(notice.jobId)}
-              >
-                閉じる
-              </Button>
-            </div>
-          </div>
-        ))}
-      </div>
-
+      <LimitNotice
+        state={
+          detail && !session.syncError && session.hasCaughtUpToBoundary ? limitState : undefined
+        }
+      />
       <SyncTools session={session} />
       <div
         ref={listRef}
@@ -321,14 +306,25 @@ export function InlineThread({
         </div>
       </div>
 
+      <CompletionPills
+        notices={session.completedNotices}
+        ownerConversationId={threadConversationId}
+        jobs={session.jobSnapshots}
+        members={membersById}
+        jump={(notice) => void jump(notice)}
+        dismiss={(id) => session.dismissCompletedNotice(id)}
+      />
       {/* スレッド用コンポーザ */}
       <ConversationComposer
         stageOne={stageOne}
         conversationId={threadConversationId}
         targetLabel={title.trim() || "スレッド"}
         candidateMembers={candidateMembers}
+        membersLoading={membersLoading}
+        membersError={membersError}
         isArchived={isArchived}
         hasZeroEnabledProviders={hasZeroEnabledProviders}
+        thread
         compact={true}
       />
     </section>

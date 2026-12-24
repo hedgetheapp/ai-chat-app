@@ -337,6 +337,8 @@ export function ProposalCard({
                 {name}
               </label>
               {details(item)}
+              {stageOne && doc && <RelatedNotePill title={doc.title} href={noteHref(doc)} />}
+
               <div className="text-sm">現在：{status}</div>
               {attempted && (
                 <p className="text-sm">今回：{attempted.has(k) ? attemptLabel : "未選択"}</p>
@@ -421,7 +423,7 @@ export function ProposalCard({
                           ジョブ詳細
                         </button>
                       )}
-                      {doc && (
+                      {!stageOne && doc && (
                         <a className="underline" href={noteHref(doc)}>
                           関連ノート：{doc.title}
                         </a>
@@ -511,5 +513,13 @@ export function ProposalCard({
         </>
       )}
     </section>
+  );
+}
+
+export function RelatedNotePill({ title, href }: { title: string; href: string }) {
+  return (
+    <a className="cv-note-pill" href={href} aria-label={`関連ノート：${title}`}>
+      {title}
+    </a>
   );
 }
