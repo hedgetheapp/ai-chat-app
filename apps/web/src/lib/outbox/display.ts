@@ -1,3 +1,4 @@
+import { isFingerprintConflict } from "./fingerprint-conflict";
 import {
   type ConfirmedMessage,
   type ConversationDisplayRow,
@@ -48,14 +49,10 @@ export function classifyConfirmedRow(message: ConfirmedMessage): {
   return { display_category: "normal", has_body: true };
 }
 
-function isConflict409LocalEntry(entry: OutboxEntry): boolean {
-  return entry.state === "failed_permanent" && entry.last_error_class === "http_409";
-}
-
 /**
  * 確定行とローカル行の統合規則（B3 §9）。
  * - 確定行を server_seq ASC で先に並べる
- * - 同じ message_id を持つローカル行は確定行に統合する（ただし 409 の failed_permanent は統合対象外）
+ * - 同じ message_id を持つローカル行は確定行に統合する（ただし fingerprint_mismatch の重複競合は統合対象外）
  * - 対応する確定行がまだないローカル行および他タブ削除後の同期中行を末尾に enqueue_seq ASC で並べる
  */
 export function buildConversationDisplayRows(
@@ -73,7 +70,7 @@ export function buildConversationDisplayRows(
   const separateLocal: Array<{ entry: OutboxEntry; syncing: boolean }> = [];
 
   for (const entry of localEntries) {
-    if (confirmedIds.has(entry.message_id) && !isConflict409LocalEntry(entry)) {
+    if (confirmedIds.has(entry.message_id) && !isFingerprintConflict(entry)) {
       mergeableLocalById.set(entry.message_id, entry);
     } else {
       separateLocal.push({ entry, syncing: false });
@@ -111,7 +108,7 @@ export function buildConversationDisplayRows(
       message_id: item.entry.message_id,
       enqueue_seq: item.entry.enqueue_seq,
       entry: item.entry,
-      is_conflict_separate: isConflict409LocalEntry(item.entry),
+      is_conflict_separate: isFingerprintConflict(item.entry),
       syncing_after_remote_delete: item.syncing,
     });
   }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProjectSummary } from "../frame";
 import {
+  buildConversationDisplayRows,
   createInitialMetaRecord,
   type OutboxEntry,
   type OutboxMetaRecord,
@@ -545,6 +546,30 @@ describe("outbox/model pure functions", () => {
       });
     });
 
+    it("shows only a fingerprint mismatch as a separate duplicate-conflict row", () => {
+      const cases = [
+        ["fingerprint_mismatch", "同じメッセージ ID で別の内容がすでにサーバーで受付済みです", true],
+        ["member_not_nominatable", "宛先のメンバーは現在利用できないため、送信できません", false],
+        ["conversation_archived", "この会話はアーカイブ済みのため、送信できません", false],
+        ["project_archived", "このプロジェクトはアーカイブ済みのため、送信できません", false],
+        ["settings_require_adjustment", "送信するには宛先の設定を調整する必要があります", false],
+        ["acceptance_conditions_changed", "受付条件が変わったため、送信を受け付けられませんでした", false],
+        ["future_code", "送信を受け付けられませんでした", false],
+        [null, "送信を受け付けられませんでした", false],
+      ] as const;
+      for (const [code, reason, separate] of cases) {
+        const entry = makeEntry({
+          state: "failed_permanent",
+          last_error_class: "http_409",
+          last_error_code: code,
+        });
+        expect(formatErrorReason(entry)).toBe(reason);
+        expect(buildConversationDisplayRows([], [entry], [])).toMatchObject([
+          { kind: "local", is_conflict_separate: separate },
+        ]);
+      }
+    });
+
     it("formats failed_permanent reasons for 400/422, 403, 409, and unclassified 4xx", () => {
       expect(
         getEntryStatusDisplay(
@@ -604,7 +629,7 @@ describe("outbox/model pure functions", () => {
           }),
           NO_PAUSE,
         ).reason,
-      ).toBe("同じメッセージ ID で別の内容がすでにサーバーで受付済みです");
+      ).toBe("送信を受け付けられませんでした（conflict）");
 
       expect(
         getEntryStatusDisplay(
