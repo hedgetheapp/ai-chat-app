@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -92,6 +93,8 @@ export async function createHarness(options?: {
 
   const maxConnectionMs = options?.runnerHub?.maxConnectionMs;
   const bindings = {
+    // Isolated fixture only: one independent random key per harness, shared across its requests.
+    MCP_READ_CURSOR_KEY_HEX: randomBytes(32).toString("hex"),
     PUBLIC_ORIGIN,
     BETTER_AUTH_SECRET,
     RUNNER_AUTH_TOKEN,

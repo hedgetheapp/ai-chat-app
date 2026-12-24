@@ -11,6 +11,7 @@ import type { AppEnv, WorkerEnv } from "./env";
 import { registerJobRoutes } from "./jobs/routes";
 import { runLeaseSweep } from "./jobs/sweep";
 import { registerLessonRoutes } from "./lessons/routes";
+import { registerMcpRoutes } from "./mcp/routes";
 import { AUDIT_EVENT_TYPES, recordAuditCounted } from "./observability/audit";
 import { type BudgetTracker, createBudgetTracker } from "./observability/budget";
 import { createDenialAggregator, type DenialAggregator } from "./observability/denial-aggregation";
@@ -196,6 +197,10 @@ export function createApp({
   registerTaskOrganizeRoutes(worker, { now });
   registerDocumentRoutes(worker, { now });
   registerConversationRoutes(worker, { now });
+
+  // 読み口（MCP）は /api/v1/* の外に置き、人間用セッションゲートとも Runner Bearer とも
+  // 別の主体解決（接続レコード＋Bearer）を通す。
+  registerMcpRoutes(worker, { now });
 
   return Object.assign(worker, { scheduled: createScheduledHandler({ budget, denials }) });
 }
