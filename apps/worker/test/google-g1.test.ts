@@ -72,6 +72,8 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
       expect(googleConfig({ ...h.env, GOOGLE_CLIENT_ID: "dummy" })).toBeUndefined();
       expect(googleConfig({ ...h.env, GOOGLE_CLIENT_SECRET: "dummy" })).toBeUndefined();
       expect(googleConfig(deps.env)?.disableSignUp).toBe(true);
+      expect(typeof googleConfig(deps.env)?.getUserInfo).toBe("function");
+      // Candidate hold only: replace this expectation in the separately admitted release.
       expect(googlePublicationReady(deps.env)).toBe(false);
       const g = await h.dispatchFetch(PUBLIC_ORIGIN + "/api/auth/sign-in/social", {
         method: "POST",
@@ -94,7 +96,7 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
       const before = await snapshot();
       expect(await firstAllowedBinding(deps.env, input)).toBeNull();
       await expect(manageGoogle(deps, "google-register", "unverified")).rejects.toThrow();
-      expect(await snapshot()).toEqual(before);
+      expect(JSON.stringify(await snapshot()) === JSON.stringify(before)).toBe(true);
       await h.authDb
         .prepare(
           "INSERT INTO account(id,providerId,accountId,userId,createdAt,updatedAt) VALUES('fixture-partial','google',?,?,0,0)",
@@ -104,7 +106,7 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
       const partial = await snapshot();
       await expect(manageGoogle(deps, "google-register", grant)).rejects.toThrow();
       expect(await firstAllowedBinding(deps.env, input)).toBeNull();
-      expect(await snapshot()).toEqual(partial);
+      expect(JSON.stringify(await snapshot()) === JSON.stringify(partial)).toBe(true);
       await h.authDb.prepare("DELETE FROM account WHERE id='fixture-partial'").run();
       // A test-only failure at the last statement must roll back account and grant.
       await h.authDb
@@ -113,12 +115,12 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
         )
         .run();
       await expect(manageGoogle(deps, "google-register", grant)).rejects.toThrow();
-      expect(await snapshot()).toEqual(before);
+      expect(JSON.stringify(await snapshot()) === JSON.stringify(before)).toBe(true);
       await h.authDb.prepare("DROP TRIGGER fixture_fail").run();
       expect(await manageGoogle(deps, "google-register", grant)).toBe("registered");
       const registered = await snapshot();
       expect(await manageGoogle(deps, "google-register", grant)).toBe("already-registered");
-      expect(await snapshot()).toEqual(registered);
+      expect(JSON.stringify(await snapshot()) === JSON.stringify(registered)).toBe(true);
       await expect(
         h.authDb
           .prepare(
@@ -130,7 +132,7 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
       await expect(
         h.authDb.prepare("UPDATE google_prebinding SET sub='wrong'").run(),
       ).rejects.toThrow();
-      expect(await snapshot()).toEqual(registered);
+      expect(JSON.stringify(await snapshot()) === JSON.stringify(registered)).toBe(true);
       const v = await firstAllowedBinding(deps.env, input);
       expect(v).toEqual({ grantId: grant, version: 1, authUserId: uid });
       for (const action of ["create-user", "link-account"]) {
@@ -158,7 +160,7 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
       expect(
         await firstAllowedBinding({ ...deps.env, APP_DB: {} as D1Database }, input),
       ).toBeNull();
-      expect(await snapshot()).toEqual(registered);
+      expect(JSON.stringify(await snapshot()) === JSON.stringify(registered)).toBe(true);
       const putSession = (id: string, ver: number) =>
         h.authDb
           .prepare(
@@ -167,7 +169,7 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
           .bind(id, id, uid, 9999, 1000, 1000, grant, ver)
           .run();
       await expect(putSession("wrong", 2)).rejects.toThrow();
-      expect(await snapshot()).toEqual(registered);
+      expect(JSON.stringify(await snapshot()) === JSON.stringify(registered)).toBe(true);
       await putSession("before-revocation", 1); // direct DB proof only, not an OAuth/cookie proof
       expect(await manageGoogle(deps, "google-revoke", grant)).toBe("revoked");
       const revoked = await snapshot();
@@ -175,7 +177,7 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
       expect(await firstAllowedBinding(deps.env, input)).toBeNull();
       await expect(manageGoogle(deps, "google-register", grant)).rejects.toThrow();
       await expect(putSession("late", 1)).rejects.toThrow();
-      expect(await snapshot()).toEqual(revoked);
+      expect(JSON.stringify(await snapshot()) === JSON.stringify(revoked)).toBe(true);
     },
     testTimeout,
   );
@@ -189,7 +191,7 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
       );
       expect(r.status).not.toBe(200);
       expect(r.headers.get("Set-Cookie") ?? "").not.toContain("session_token=");
-      expect(await snapshot()).toEqual(before);
+      expect(JSON.stringify(await snapshot()) === JSON.stringify(before)).toBe(true);
     },
     testTimeout,
   );

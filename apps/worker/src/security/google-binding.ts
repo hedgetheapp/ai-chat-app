@@ -1,14 +1,68 @@
+import type { GoogleProfile } from "@better-auth/core/social-providers";
+import { verifyGoogleIdToken } from "@better-auth/core/social-providers";
 import type { WorkerEnv } from "../env";
+
+// The provider callback accepts optional fields. Only the library authenticates the ID token;
+// no fallback to a decoded token, userinfo HTTP endpoint or caller-supplied profile.
+type CodeTokens = {
+  idToken?: string | null | undefined;
+  expectedIdTokenNonce?: string | undefined;
+};
 
 export function googleConfig(env: WorkerEnv) {
   const id = env.GOOGLE_CLIENT_ID,
     secret = env.GOOGLE_CLIENT_SECRET;
   if (!id || !secret || /\s/.test(id) || /\s/.test(secret)) return undefined;
-  return { clientId: id, clientSecret: secret, disableSignUp: true as const };
+  return {
+    clientId: id,
+    clientSecret: secret,
+    disableSignUp: true as const,
+    async getUserInfo(tokens: CodeTokens) {
+      const token = tokens.idToken;
+      const expected = tokens.expectedIdTokenNonce;
+      if (!token || (expected !== undefined && (typeof expected !== "string" || !expected)))
+        return null;
+      try {
+        const data = await verifyGoogleIdToken({
+          token,
+          audience: id,
+          ...(expected === undefined ? {} : { nonce: expected }),
+        });
+        if (!data) return null;
+        // Pin application policy: absence at initiation and presence in this verified profile
+        // is a mismatch too. This is a post-verification claim check, not another verifier.
+        if (Object.hasOwn(data, "nonce") !== (expected !== undefined)) return null;
+        if (
+          typeof data.sub !== "string" ||
+          !data.sub.trim() ||
+          typeof data.email !== "string" ||
+          !data.email ||
+          typeof data.name !== "string" ||
+          typeof data.email_verified !== "boolean" ||
+          (data.picture !== undefined && typeof data.picture !== "string")
+        )
+          return null;
+        return {
+          user: {
+            name: data.name,
+            email: data.email,
+            emailVerified: data.email_verified,
+            ...(data.picture === undefined ? {} : { image: data.picture }),
+          },
+          // Type-level bridge only (receiving-side fix, 2026-12-24): the library
+          // declares the profile as GoogleProfile while verifyGoogleIdToken returns
+          // JWTPayload. The runtime value is returned unmodified, as delivered.
+          data: data as unknown as GoogleProfile,
+        };
+      } catch {
+        return null;
+      }
+    },
+  };
 }
 
-// NOT an environment toggle. Until the G2 identity and atomic session proofs both exist,
-// neither supplying two secrets nor planting a matching row can turn on Google.
+// Acceptance interlock (not an environment toggle). No real identity or staging tests here.
+// Keep closed pending isolated admission of initiation -> callback binding and F -> issuance.
 export function googlePublicationReady(_env: WorkerEnv): boolean {
   return false;
 }

@@ -1,5 +1,6 @@
 {
   "dependencies": {
+    "@better-auth/core": "1.7.30",
     "@ai-chat-app/shared": "workspace:*",
     "better-auth": "1.7.30",
     "hono": "5.0.0"
