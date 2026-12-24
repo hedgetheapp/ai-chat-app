@@ -2,6 +2,7 @@ import { getJobStatusMeta, type JobStatus, type TaskStatus } from "@ai-chat-app/
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import type { JobRow } from "../jobs/shared";
+import { displayError } from "../observability/diagnostics";
 import { type AssignmentRow, invalid, type MemberRow } from "../settings/members";
 import { getProject } from "../settings/projects";
 import {
@@ -495,7 +496,7 @@ async function buildProjectCards(
           }
         : null,
       related_notes: [...noteMap.values()],
-      error: showError ? { code: job.error_code, message: job.error_message } : null,
+      error: showError ? displayError(job.error_code, job.error_message) : null,
       created_at: job.created_at,
       updated_at: job.updated_at,
       _sort_key: computeSortKey(group, job.started_at, job.created_at, job.updated_at),

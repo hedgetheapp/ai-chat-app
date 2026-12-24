@@ -8,6 +8,7 @@ import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { buildExpCreditStatements } from "../exp";
 import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
+import { acceptanceDetail, explanation } from "../observability/diagnostics";
 import { notifyJobQueued } from "../runner-hub";
 import { newId as generateId, invalid, readInput, requiredString } from "../settings/members";
 import { acceptanceGuard, checkMemberAcceptance, type RouteOptions } from "./acceptance";
@@ -306,19 +307,15 @@ type HandoffDeferReasonCode =
   | "HANDOFF_ACCEPTANCE_CHANGED"
   | "HANDOFF_CONFIRM_ERROR";
 
+// 受理失敗の詳細は発行元（acceptance.ts）の有限なコード集合で検証できた場合だけ保持する。
+// 検証できない応答は定型説明に落とし、応答本文の自由文は保存しない。
 async function readAcceptanceFailureDetail(response: Response): Promise<string> {
   try {
-    const body = (await response.json()) as Record<string, unknown>;
-    if (typeof body.error === "string" && body.error.length > 0) {
-      if (typeof body.reason === "string" && body.reason.length > 0) {
-        return `${body.error} (${body.reason})`;
-      }
-      return body.error;
-    }
+    const body = (await response.clone().json()) as { error?: unknown; reason?: unknown };
+    return acceptanceDetail(body?.error, body?.reason) ?? explanation("HANDOFF_ACCEPTANCE_FAILED");
   } catch {
-    // ignore parse failure
+    return explanation("HANDOFF_ACCEPTANCE_FAILED");
   }
-  return "acceptance_failed";
 }
 
 async function recordHandoffConfirmDeferred(
@@ -326,7 +323,7 @@ async function recordHandoffConfirmDeferred(
   job: JobRow,
   timestampMs: number,
   reasonCode: HandoffDeferReasonCode,
-  reasonDetail: string,
+  reasonDetail: string = explanation(reasonCode),
 ): Promise<void> {
   try {
     const nowIso = new Date(timestampMs).toISOString();
@@ -399,10 +396,8 @@ export async function processPendingHandoffs(
     let outcome: ConfirmHandoffResult;
     try {
       outcome = await confirmHandoffJob(db, job, timestampMs, newId);
-    } catch (error) {
-      const raw = error instanceof Error ? error.message : String(error);
-      const detail = (raw.trim() || "handoff_confirm_error").slice(0, 200);
-      await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_CONFIRM_ERROR", detail);
+    } catch {
+      await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_CONFIRM_ERROR");
       continue;
     }
 
@@ -419,33 +414,20 @@ export async function processPendingHandoffs(
         }
         break;
       case "payload_missing":
-        await recordHandoffConfirmDeferred(
-          db,
-          job,
-          timestampMs,
-          "HANDOFF_PAYLOAD_MISSING",
-          "引き継ぎペイロードが結果メッセージにありません",
-        );
+        await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_PAYLOAD_MISSING");
         break;
       case "acceptance_failed": {
-        const detail = await readAcceptanceFailureDetail(outcome.response);
         await recordHandoffConfirmDeferred(
           db,
           job,
           timestampMs,
           "HANDOFF_ACCEPTANCE_FAILED",
-          detail,
+          await readAcceptanceFailureDetail(outcome.response),
         );
         break;
       }
       case "acceptance_changed":
-        await recordHandoffConfirmDeferred(
-          db,
-          job,
-          timestampMs,
-          "HANDOFF_ACCEPTANCE_CHANGED",
-          "受付条件が確定処理中に変わりました",
-        );
+        await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_ACCEPTANCE_CHANGED");
         break;
       case "hop_limit_exceeded":
       case "invalid_state":
