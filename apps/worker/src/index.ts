@@ -179,7 +179,7 @@ export function createApp({
     }
     // 手動で連鎖させる場合、内側ハンドラが返す Response はディスパッチャに届かないため、
     // 捕捉してこのミドルウェアの戻り値として返す（401 等の応答と Cookie を落とさない）。
-    let downstream: Response | void;
+    let downstream: Response | void = undefined;
     const originResult = await verifyOrigin(c, async () => {
       downstream = await verifySingleUser(c, next);
     });
