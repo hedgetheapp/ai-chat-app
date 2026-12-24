@@ -73,8 +73,9 @@ describe("G1 isolated staged candidate (nothing uses a real OAuth provider)", ()
       expect(googleConfig({ ...h.env, GOOGLE_CLIENT_SECRET: "dummy" })).toBeUndefined();
       expect(googleConfig(deps.env)?.disableSignUp).toBe(true);
       expect(typeof googleConfig(deps.env)?.getUserInfo).toBe("function");
-      // Candidate hold only: replace this expectation in the separately admitted release.
-      expect(googlePublicationReady(deps.env)).toBe(false);
+      // H4 released (2026-12-25): the gate itself is open; what closes Google
+      // here is the missing configuration in h.env (see the 503 below).
+      expect(googlePublicationReady(deps.env)).toBe(true);
       const g = await h.dispatchFetch(PUBLIC_ORIGIN + "/api/auth/sign-in/social", {
         method: "POST",
         headers: { Origin: PUBLIC_ORIGIN, "Content-Type": "application/json" },

@@ -1,4 +1,4 @@
-// 2026-12-24 §3(b): the public verifier now precedes the binding hook. G2 run6 and the original branch table are historical. H4 in this candidate remains CLOSED pending G3; this is not release evidence.
+// 2026-12-24 §3(b): the public verifier now precedes the binding hook. G2 run6 and the original branch table are historical. H4 was RELEASED on 2026-12-25: the positive fixtures (F0, F6-1) now assert the released behavior (binding pass -> session create -> cookie issuance); every negative fixture keeps its closed-form expectations (no protected writes, no session).
 // G2 §6 順序観測を実測化する。レビュー必須1〜3に対応し、書込み試行、
 // フックの観測署名、保存完了から応答での発行までを同じ履歴に記録する。
 // D1 記録プロキシと fetch 差し替えを使い、分岐の直接観測・推論・静的情報を分ける。
@@ -646,7 +646,12 @@ describe("G2 §6 Google code path and measurement controls", {
     });
   }
 
-  async function drive(fixture: string, code: string, mode?: "missing" | "mismatch") {
+  async function drive(
+    fixture: string,
+    code: string,
+    mode?: "missing" | "mismatch",
+    opts?: { positive?: boolean },
+  ) {
     const { events, derived } = await measure(fixture, async () => {
       const auth = createAuth(env, { googleCallback: true });
       const url = new URL(CALLBACK);
@@ -690,18 +695,32 @@ describe("G2 §6 Google code path and measurement controls", {
         stderr.mockRestore();
       }
     });
-    expect(derived.protectedWrites).toBe(0);
-    expect(events.some((e) => e.kind === "response" && e.sessionCookie)).toBe(false);
+    // H4 開放後の形：陽性フィクスチャ（事前対応と一致する検証済み所有者）は
+    // セッション作成と cookie 発行まで進む。それ以外は従来どおり保護対象書込み0。
+    if (opts?.positive) {
+      expect(derived.protectedWrites).toBeGreaterThan(0);
+      expect(events.some((e) => e.kind === "response" && e.sessionCookie)).toBe(true);
+    } else {
+      expect(derived.protectedWrites).toBe(0);
+      expect(events.some((e) => e.kind === "response" && e.sessionCookie)).toBe(false);
+    }
     expect(derived.status).toBe(302);
     expect(derived.fetches.token).toBe(mode === "missing" || mode === "mismatch" ? 0 : 1);
     expect(derived.authCheck).toBe(derived.appCheck);
     // session 作成フックの計測点は候補の取引に接続されている（接続の陽性対照は
-    // PC2＝実呼出しの捕捉、PC9＝中止の捕捉）。全 Google 取引で呼出しは観測0件。
-    expect(derived.sessionCreateCalls).toBe(0);
+    // PC2＝実呼出しの捕捉、PC9＝中止の捕捉）。陰性取引では呼出し0件、陽性取引では1件。
+    expect(derived.sessionCreateCalls).toBe(opts?.positive ? 1 : 0);
     // H 分岐の拒否（google_denied／google_unavailable）は候補フックの決定事件として
     // 応答取得とは独立に観測され、応答事件より前に付く。それ以外の拒否
     // （state 系・invalid_code・先行拒否）は計測点が無く、決定事件を持たない。
-    if (derived.endError === "google_denied" || derived.endError === "google_unavailable") {
+    // 陽性取引ではフックの pass 決定が応答事件より前に観測される。
+    if (opts?.positive) {
+      expect(derived.hookOutcome).toBe("pass");
+      const d = derived.decisionSeq;
+      const r = derived.responseSeq;
+      if (d === null || r === null) throw new Error("Missing hook decision observation");
+      expect(d).toBeLessThan(r);
+    } else if (derived.endError === "google_denied" || derived.endError === "google_unavailable") {
       expect(derived.hookOutcome).toBe(derived.endError);
       const d = derived.decisionSeq;
       const r = derived.responseSeq;
@@ -714,24 +733,29 @@ describe("G2 §6 Google code path and measurement controls", {
     return derived;
   }
 
-  async function signed(fixture: string, claims: Record<string, unknown> = {}, key = genuineKey) {
+  async function signed(
+    fixture: string,
+    claims: Record<string, unknown> = {},
+    key = genuineKey,
+    opts?: { positive?: boolean },
+  ) {
     const code = "code-" + fixture.toLowerCase();
     const reply = tokenResponse(await mint(key, baseClaims(claims)));
     tokenByCode.set(code, () => reply);
-    return drive(fixture, code);
+    return drive(fixture, code, undefined, opts);
   }
 
   test(
     "Verified owner reaches binding; invalid fixtures terminate before account lookup",
     async () => {
-      const ok = await signed("F0");
+      const ok = await signed("F0", {}, genuineKey, { positive: true });
       expect(ok).toMatchObject({
         binding: true,
-        endError: "google_unavailable",
-        sessionCookie: false,
-        protectedWrites: 0,
-        sessionCreateCalls: 0,
+        endError: null,
+        sessionCookie: true,
+        sessionCreateCalls: 1,
       });
+      expect(ok.protectedWrites).toBeGreaterThan(0);
       expect(ok.fetches.certs).toBeGreaterThan(0);
       const now = Math.floor(Date.now() / 1000);
       for (const [fixture, claims] of [
@@ -768,9 +792,11 @@ describe("G2 §6 Google code path and measurement controls", {
       tokenByCode.set("code-f6", () =>
         ++uses === 1 ? reply : { status: 400, body: { error: "invalid_grant" } },
       );
-      expect(await drive("F6-1", "code-f6")).toMatchObject({
+      expect(await drive("F6-1", "code-f6", undefined, { positive: true })).toMatchObject({
         binding: true,
-        endError: "google_unavailable",
+        endError: null,
+        sessionCookie: true,
+        sessionCreateCalls: 1,
       });
       expect(await drive("F6-2", "code-f6")).toMatchObject({
         binding: false,

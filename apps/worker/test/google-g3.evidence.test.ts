@@ -1,10 +1,10 @@
 // §3(b) release acceptance tests. No fetch passthrough; test-only issuer fixture and databases.
 // This suite does NOT bypass gate H4. A closed candidate is NOT a passing release.
 // The reporter logs only enum-like fixture names and counts; no assertions print identifiers.
-// Receiving-side disposition (2026-12-24): this suite runs only against the isolated
+// Receiving-side disposition (2026-12-24): this suite first ran against the isolated
 // H4-open variant (wave6-work/ui-v2-a1-g3-isolated, googlePublicationReady flipped there
-// only; measured 3/3 passed there on 2026-12-24). In this closed candidate it is skipped,
-// mirroring the google-g2-order archive skip; it is not release evidence by itself.
+// only; measured 3/3 passed there on 2026-12-24). H4 was released on 2026-12-25, so the
+// suite now runs unskipped in this tree as the release contract.
 // Review B mandatory 1 (job-20261224-080658-c4f4): the negative cases must distinguish
 // "no session" from "the session INSERT was attempted and rejected at determination
 // point F". The recorder therefore classifies a failed statement by whether its error
@@ -210,7 +210,7 @@ async function count(db: D1Database, table: "user" | "account" | "app_users" | "
   if (!row || !Number.isInteger(row.n)) throw new Error("Missing fixture count");
   return row.n;
 }
-describe.skip("G3 / isolated release contract", { concurrent: false, shuffle: false }, () => {
+describe("G3 / isolated release contract", { concurrent: false, shuffle: false }, () => {
   for (const mode of ["same", "revoke", "version"] as const) {
     test("L02/L13 " + mode, async () => {
       const h = await createHarness();

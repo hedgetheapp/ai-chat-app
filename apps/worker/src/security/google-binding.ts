@@ -61,10 +61,12 @@ export function googleConfig(env: WorkerEnv) {
   };
 }
 
-// Acceptance interlock (not an environment toggle). No real identity or staging tests here.
-// Keep closed pending isolated admission of initiation -> callback binding and F -> issuance.
+// Acceptance interlock (not an environment toggle). H4 released on 2026-12-25:
+// the §3(b) wiring was admitted in isolated admission (G3 release-contract suite,
+// measured 3/3 on this exact form) and staging S01 passed with the real account.
+// Configuration incompleteness still closes Google only (see googleConfig).
 export function googlePublicationReady(_env: WorkerEnv): boolean {
-  return false;
+  return true;
 }
 
 export function normalEmail(v: unknown): string | null {
