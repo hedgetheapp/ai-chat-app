@@ -201,7 +201,6 @@ export function ProjectSwitcherSheet({
       }
     };
 
-    if (mediaQuery.matches) onCloseRef.current();
     mediaQuery.addEventListener("change", handleChange);
     return () => {
       mediaQuery.removeEventListener("change", handleChange);
