@@ -169,6 +169,110 @@ describe("T-31: bound storage, captured logs and outgoing HTTP bodies; no live s
     assertNoRaw(f.writes[0]?.args);
   });
 
+  it("legitimate runner failure codes keep their identity and fixed explanation", async () => {
+    const app = new Hono<AppEnv>(); registerRunnerJobRoutes(app);
+    const timeout = fake((sql) => /FROM ai_jobs/i.test(sql) ? [{ ...base, status: "running" }] : []);
+    const res = await app.request("/api/v1/runner/jobs/" + id + "/fail", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ lease_token: base.lease_token, attempt_generation: 1,
+        error_code: "CLI_TIMEOUT", error_message: raw }),
+    }, envFor(timeout.db));
+    expect(res.status).toBe(200);
+    const update = timeout.writes.find((st) => /UPDATE ai_jobs\s+SET status/.test(st.sql));
+    expect(update?.args).toContain("CLI_TIMEOUT");
+    expect(update?.args).toContain("実行がタイムアウトしました。");
+    assertNoRaw(timeout.writes.map((st) => st.args));
+
+    const unavailable = fake((sql) => /FROM ai_jobs/i.test(sql)
+      ? [{ ...base, status: "running", retry_policy: "manual_review_on_unknown" }] : []);
+    const res2 = await app.request("/api/v1/runner/jobs/" + id + "/fail", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ lease_token: base.lease_token, attempt_generation: 1,
+        error_code: "PROVIDER_TEMPORARILY_UNAVAILABLE", error_message: raw,
+        limit_breakdown: { history: 20000, auxiliary: 0, limit: 50000, unit: "utf8_bytes" } }),
+    }, envFor(unavailable.db));
+    expect(res2.status).toBe(200);
+    const update2 = unavailable.writes.find((st) => /UPDATE ai_jobs\s+SET status/.test(st.sql));
+    expect(update2?.args).toContain("manual_review");
+    expect(update2?.args).toContain("EXECUTION_OUTCOME_UNKNOWN");
+    expect(update2?.args.some((a) => typeof a === "string" && a.includes("PROVIDER_TEMPORARILY_UNAVAILABLE"))).toBe(true);
+    // The measured input breakdown survives in the arrival record with its real unit.
+    expect(JSON.stringify(unavailable.writes.map((st) => st.args))).toContain("utf8_bytes");
+    expect(JSON.stringify(unavailable.writes.map((st) => st.args))).toContain("20000");
+    assertNoRaw(unavailable.writes.map((st) => st.args));
+  });
+
+  it("legitimate audit actors, operations and summaries survive the projection", async () => {
+    const betterAuthId = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    const f = fake();
+    await auditInsertStatement(f.db, { actorType: "user", actorId: betterAuthId, targetType: "ai_member", targetId: id,
+      traceId: id, eventType: AUDIT_EVENT_TYPES.adminOperation,
+      summary: { operation: "member.create", result: "ok", changed_fields: ["name", "default_model"] } }, iso).run();
+    expect(f.writes[0]?.args.slice(1, 7)).toEqual(["user", betterAuthId, "admin.operation", "ai_member", id, id]);
+    expect(JSON.parse(String(f.writes[0]?.args[7]))).toEqual({
+      operation: "member.create", result: "ok", changed_fields: ["name", "default_model"],
+    });
+
+    const g = fake();
+    await auditInsertStatement(g.db, { actorType: "user", actorId: id, targetType: "lesson", targetId: id,
+      traceId: id, eventType: AUDIT_EVENT_TYPES.lessonApproved,
+      summary: { revision: 3, status: "approved" } }, iso).run();
+    expect(JSON.parse(String(g.writes[0]?.args[7]))).toEqual({ revision: 3, status: "approved" });
+
+    const h = fake();
+    await auditInsertStatement(h.db, { actorType: "user", actorId: betterAuthId, targetType: "app_user", targetId: betterAuthId,
+      traceId: id, eventType: AUDIT_EVENT_TYPES.deniedAggregated,
+      summary: { operation: "require_single_user", reason: "single_user_mismatch", count: 2, window_start: iso, window_end: iso } }, iso).run();
+    expect(h.writes[0]?.args.slice(1, 7)).toEqual(["user", betterAuthId, "authz.denied_aggregated", "app_user", betterAuthId, id]);
+    expect(JSON.parse(String(h.writes[0]?.args[7]))).toEqual({
+      operation: "require_single_user", reason: "single_user_mismatch", count: 2, window_start: iso, window_end: iso,
+    });
+  });
+
+  it("validated handoff acceptance detail is stored; a forged detail is replaced", async () => {
+    const f = fake();
+    await auditInsertStatement(f.db, { actorType: "worker", actorId: "worker", targetType: "ai_job", targetId: id,
+      traceId: id, eventType: AUDIT_EVENT_TYPES.handoffConfirmDeferred,
+      summary: { reason_code: "HANDOFF_ACCEPTANCE_FAILED", reason_detail: "member_not_nominatable (member_archived)",
+        deferred_at: iso, next_retry_at: iso } }, iso).run();
+    expect(JSON.parse(String(f.writes[0]?.args[7]))).toEqual({
+      reason_code: "HANDOFF_ACCEPTANCE_FAILED", reason_detail: "member_not_nominatable (member_archived)",
+      deferred_at: iso, next_retry_at: iso,
+    });
+    const g = fake();
+    await auditInsertStatement(g.db, { actorType: "worker", actorId: "worker", targetType: "ai_job", targetId: id,
+      traceId: id, eventType: AUDIT_EVENT_TYPES.handoffConfirmDeferred,
+      summary: { reason_code: "HANDOFF_ACCEPTANCE_FAILED", reason_detail: raw,
+        deferred_at: iso, next_retry_at: iso } }, iso).run();
+    expect(JSON.parse(String(g.writes[0]?.args[7]))).toEqual({
+      reason_code: "HANDOFF_ACCEPTANCE_FAILED", reason_detail: "引き継ぎを受理できませんでした。",
+      deferred_at: iso, next_retry_at: iso,
+    });
+    assertNoRaw(g.writes[0]?.args);
+  });
+
+  it("arrival records keep their non-secret generated fields while diagnostics are projected", async () => {
+    const f = fake((sql) => /FROM messages/.test(sql) ? [{
+      id: "message-1", sender_type: "system", content_md: "",
+      structured_actions_json: JSON.stringify({
+        type: "job_state", job_id: id, status: "manual_review", target_member_id: "member-1",
+        approval_payload: { decision: "approved" },
+        error_code: "EXECUTION_OUTCOME_UNKNOWN", error_message: raw,
+        limit_breakdown: { history: 20000, auxiliary: 0, limit: 50000, unit: "utf8_bytes" },
+      }),
+    }] : []);
+    const app = new Hono<AppEnv>(); registerConversationRoutes(app);
+    const res = await app.request("/api/v1/conversations/conv-1/messages/message-1", {}, envFor(f.db));
+    const body = await res.text();
+    expect(res.status).toBe(200);
+    expect(body).toContain("job_state");
+    expect(body).toContain("member-1");
+    expect(body).toContain("approved");
+    expect(body).toContain("utf8_bytes");
+    expect(body).toContain("実行結果を確認できません。");
+    assertNoRaw(body);
+  });
+
   it("opaque runner code is not persisted; replay distinguishes different unknown reports", async () => {
     let state: Record<string, unknown> = { ...base, status:"running", max_attempts:1 };
     const f = fake((sql) => /FROM ai_jobs/.test(sql) ? [state] : []);

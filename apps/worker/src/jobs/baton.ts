@@ -1,4 +1,4 @@
-import { explanation } from "../observability/diagnostics";
+import { acceptanceDetail, explanation } from "../observability/diagnostics";
 import {
   calculateJobCompletedExp,
   defaultWebCryptoSha256Hex,
@@ -307,13 +307,24 @@ type HandoffDeferReasonCode =
   | "HANDOFF_ACCEPTANCE_CHANGED"
   | "HANDOFF_CONFIRM_ERROR";
 
+// 受理失敗の詳細は発行元（acceptance.ts）の有限なコード集合で検証できた場合だけ保持する。
+// 検証できない応答は定型説明に落とし、応答本文の自由文は保存しない。
+async function readAcceptanceFailureDetail(response: Response): Promise<string> {
+  try {
+    const body = (await response.clone().json()) as { error?: unknown; reason?: unknown };
+    return acceptanceDetail(body?.error, body?.reason) ?? explanation("HANDOFF_ACCEPTANCE_FAILED");
+  } catch {
+    return explanation("HANDOFF_ACCEPTANCE_FAILED");
+  }
+}
+
 async function recordHandoffConfirmDeferred(
   db: D1Database,
   job: JobRow,
   timestampMs: number,
   reasonCode: HandoffDeferReasonCode,
+  reasonDetail: string = explanation(reasonCode),
 ): Promise<void> {
-  const reasonDetail = explanation(reasonCode);
   try {
     const nowIso = new Date(timestampMs).toISOString();
     const prevMs = Date.parse(job.updated_at);
@@ -416,6 +427,7 @@ export async function processPendingHandoffs(
           job,
           timestampMs,
           "HANDOFF_ACCEPTANCE_FAILED",
+          await readAcceptanceFailureDetail(outcome.response),
         );
         break;
       }

@@ -1,4 +1,4 @@
-import { auditActor, auditTarget, projectSqlSummary, projectSummary } from "./audit-projection";
+import { auditActor, auditTarget, auditTargetId, projectSqlSummary, projectSummary } from "./audit-projection";
 import { publicId } from "./diagnostics";
 import { generateUuidV7 } from "@ai-chat-app/shared";
 import type { BudgetTracker } from "./budget";
@@ -63,7 +63,7 @@ function buildAuditInsert(
       auditActor(entry.actorId),
       entry.eventType,
       auditTarget(entry.targetType),
-      publicId(entry.targetId),
+      auditTargetId(entry.targetId),
       publicId(entry.traceId),
       JSON.stringify(projectSummary(entry.eventType, entry.summary)),
       nowIso,
@@ -115,7 +115,7 @@ export function auditInsertStatementSqlSummary(
       auditActor(entry.actorId),
       entry.eventType,
       auditTarget(entry.targetType),
-      publicId(entry.targetId),
+      auditTargetId(entry.targetId),
       publicId(entry.traceId),
       ...summarySql.binds,
       nowIso,

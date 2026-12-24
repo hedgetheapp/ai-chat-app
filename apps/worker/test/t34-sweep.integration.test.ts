@@ -255,7 +255,8 @@ describe("T-34 lease sweep", () => {
       expect(await getJob(harness.appDb, fixture.id)).toMatchObject({
         status: "failed",
         error_code: "ATTEMPTS_EXHAUSTED",
-        error_message: '["CLI_TIMEOUT"] 直前の試行がタイムアウト',
+        // 項目8の契約変更：引き継ぐのは原因コードとその定型説明で、前試行の自由文ではない。
+        error_message: '["CLI_TIMEOUT"] 実行がタイムアウトしました。',
         ended_at: iso,
       });
       await expectArrival(fixture, "failed", "ATTEMPTS_EXHAUSTED");
