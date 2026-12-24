@@ -40,10 +40,9 @@ export function ThoughtSteps({
         </span>
       </button>
       {open ? (
-        <div
+        <section
           className="cv-thought-panel"
           id={panelId}
-          role="region"
           aria-label={`${memberName}の公開された作業要約`}
         >
           <ol>
@@ -54,7 +53,7 @@ export function ThoughtSteps({
           </ol>
           {interrupted ? <p className="cv-thought-note">中断まで</p> : null}
           {steps.truncated ? <p className="cv-thought-note">一部省略されています</p> : null}
-        </div>
+        </section>
       ) : null}
     </div>
   );

@@ -19,8 +19,6 @@ import {
   parseSystemStatusNotice,
   publicJobReason,
 } from "./labels";
-import { ThoughtSteps } from "./thought-steps";
-import { ThinkingBar } from "./thinking-bar";
 import { proposalFromResponse } from "./proposal";
 import { ProposalCard } from "./proposal-card";
 import {
@@ -30,6 +28,8 @@ import {
   ThreadEntrance,
   usePreview,
 } from "./stage-one";
+import { ThinkingBar } from "./thinking-bar";
+import { ThoughtSteps } from "./thought-steps";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
 
 /** 行タップでのメニュー開閉から除外する操作要素（クリックは各要素自身が扱う）。 */
