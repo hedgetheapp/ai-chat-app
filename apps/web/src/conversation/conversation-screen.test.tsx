@@ -499,7 +499,7 @@ describe("Conversation screen & component tests (T-23)", () => {
           if (req.content_md === "競合ローカル本文") {
             return {
               status: 409,
-              body: { error: "idempotency_conflict", message: "別の内容で受付済み" },
+              body: { error: "fingerprint_mismatch", message: "別の内容で受付済み" },
             };
           }
           return { status: 503, body: { error: "temp" } };

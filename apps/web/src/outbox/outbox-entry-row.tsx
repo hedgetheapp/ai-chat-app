@@ -9,6 +9,7 @@ import type {
   OutboxSnapshot,
   ReplaceResult,
 } from "../lib/outbox";
+import { isFingerprintConflict } from "../lib/outbox/fingerprint-conflict";
 import { cn } from "../lib/utils";
 import type { OutboxMemberSummary } from "./api";
 import {
@@ -254,7 +255,7 @@ export function OutboxEntryRow({
 }: OutboxEntryRowProps) {
   const statusDisplay = getEntryStatusDisplay(entry, globalPause);
   const originalMemberId = entry.request.recipients[0]?.member_id ?? "";
-  const isConflict409 = entry.state === "failed_permanent" && entry.last_error_class === "http_409";
+  const isConflict409 = isFingerprintConflict(entry);
   const isForbidden403 =
     entry.state === "failed_permanent" && entry.last_error_class === "http_403";
   const isEditableFailed = entry.state === "failed_permanent" && !isForbidden403 && !isConflict409;
@@ -665,7 +666,7 @@ export function OutboxEntryRow({
         </p>
       ) : null}
 
-      {/* 409 既存受付確認の結果表示（判断5・判断変更2・I-3） */}
+      {/* 指紋競合の既存受付確認の結果表示（判断5・判断変更2・I-3） */}
       {isConflict409 && conflictCheckState !== "idle" ? (
         <div
           role="status"
@@ -730,7 +731,7 @@ export function OutboxEntryRow({
         </div>
       ) : null}
 
-      {/* 409 後続停止の補足（仕上げ §1） */}
+      {/* 指紋競合の後続停止の補足（仕上げ §1） */}
       {isConflict409 ? (
         <p className="text-xs text-muted-foreground">
           このローカル行の取り消しまたは別送信を選ばない場合、ローカル行は残り同一会話の後続メッセージは停止したままになります。
@@ -793,7 +794,7 @@ export function OutboxEntryRow({
           </>
         ) : null}
 
-        {/* failed_permanent (400/422・未分類 4xx)：修正して再送・取り消し */}
+        {/* failed_permanent (403・指紋競合以外)：修正して再送・取り消し */}
         {isEditableFailed ? (
           <>
             <Button
@@ -856,7 +857,7 @@ export function OutboxEntryRow({
           </>
         ) : null}
 
-        {/* failed_permanent (409)：仕様順の 3 操作 */}
+        {/* failed_permanent (指紋競合)：仕様順の 3 操作 */}
         {isConflict409 ? (
           <>
             <Button

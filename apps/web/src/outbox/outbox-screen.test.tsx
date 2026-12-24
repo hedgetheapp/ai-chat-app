@@ -857,6 +857,7 @@ describe("S21 OutboxScreen", () => {
       conversation_id: "conv-main",
       state: "failed_permanent",
       last_error_class: "http_409",
+      last_error_code: "fingerprint_mismatch",
       acceptance_unknown: true,
       attempt_count: 2,
     });
@@ -1990,6 +1991,7 @@ describe("S21 OutboxScreen", () => {
         conversation_id: "conv-main",
         state: "failed_permanent",
         last_error_class: "http_409",
+        last_error_code: "fingerprint_mismatch",
         attempt_count: 1,
         request: {
           message_id: "m-i3-409",
@@ -2151,6 +2153,7 @@ describe("S21 OutboxScreen", () => {
         conversation_id: "conv-proj-1",
         state: "failed_permanent",
         last_error_class: "http_409",
+        last_error_code: "fingerprint_mismatch",
         attempt_count: 1,
       });
       const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
@@ -2577,6 +2580,7 @@ describe("S21 OutboxScreen", () => {
         conversation_id: "conv-conflict",
         state: "failed_permanent",
         last_error_class: "http_409",
+        last_error_code: "fingerprint_mismatch",
         attempt_count: 1,
         acceptance_unknown: true,
       });
