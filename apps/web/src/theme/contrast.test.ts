@@ -15,6 +15,7 @@ const DESIGN_COLORS = {
   "--color-subtle-foreground": "#5f6368",
   "--color-accent": "#0b57d0",
   "--color-accent-hover": "#0842a0",
+  "--color-accent-active": "#062e6f",
   "--color-accent-foreground": "#ffffff",
   "--color-accent-soft": "#d3e3fd",
   "--color-accent-soft-fg": "#041e49",
@@ -25,7 +26,7 @@ const DESIGN_COLORS = {
   "--color-state-idle-background": "#f0f4f9",
   "--color-state-working-foreground": "#137333",
   "--color-state-working-background": "#e6f4ea",
-  "--color-state-awaiting-foreground": "#a45800",
+  "--color-state-awaiting-foreground": "#b06000",
   "--color-state-awaiting-background": "#fef7e0",
   "--color-state-awaiting-border": "#fcd34d",
   "--color-state-failed-foreground": "#c5221f",
@@ -35,6 +36,8 @@ const DESIGN_COLORS = {
   "--color-destructive-foreground": "#c5221f",
   "--color-destructive-background": "#ffffff",
   "--color-destructive-border": "#f28b82",
+  "--color-destructive-hover": "#fce8e6",
+  "--color-destructive-active": "#fad2cf",
   "--color-presence-connected": "#1e8e3e",
   "--color-presence-stale": "#b06000",
   "--color-presence-unavailable": "#5f6368",
@@ -160,13 +163,13 @@ describe("DESIGN-v2: canonical colors, semantic roles and contrast", () => {
     ["--color-subtle-foreground", "--color-self-message-bg"],
     ["--color-accent-foreground", "--color-accent"],
     ["--color-accent-foreground", "--color-accent-hover"],
+    ["--color-accent-foreground", "--color-accent-active"],
     ["--color-accent-soft-fg", "--color-accent-soft"],
     ["--color-state-idle-foreground", "--color-state-idle-background"],
     ["--color-state-working-foreground", "--color-state-working-background"],
     ["--color-state-failed-foreground", "--color-state-failed-background"],
     ["--color-state-complete-foreground", "--color-state-complete-background"],
     ["--color-foreground", "--color-state-awaiting-background"],
-    ["--color-state-awaiting-foreground", "--color-state-awaiting-background"],
     ["--color-state-failed-foreground", "--color-background"],
     ["--color-state-failed-foreground", "--color-surface"],
     ["--color-member-blue", "--color-member-blue-soft"],
@@ -180,6 +183,8 @@ describe("DESIGN-v2: canonical colors, semantic roles and contrast", () => {
     ["--color-foreground", "--color-member-amber-soft"],
     ["--color-member-amber", "--color-surface"],
     ["--color-destructive-foreground", "--color-destructive-background"],
+    ["--color-destructive-foreground", "--color-destructive-hover"],
+    ["--color-foreground", "--color-destructive-active"],
     ["--color-presence-stale", "--color-surface"],
     ["--color-presence-unavailable", "--color-surface"],
   ];
@@ -187,16 +192,57 @@ describe("DESIGN-v2: canonical colors, semantic roles and contrast", () => {
     expect(ratio(fg, bg)).toBeGreaterThanOrEqual(4.5);
   });
 
-  it.each([["--color-member-amber", "--color-member-amber-soft"]] as const)(
-    "keeps %s on %s measured, not approved as text",
-    (fg, bg) => {
-      // §2.1 fixes the amber hex but forbids it as small text on this tint.
-      // Use the explicit *-label alias (foreground) as verified above; amber is for marks.
-      expect(ratio(fg, bg)).toBeCloseTo(4.33594, 4);
-      expect(ratio(fg, bg)).toBeLessThan(4.5);
-      expect(ratio("--color-foreground", bg)).toBeGreaterThanOrEqual(4.5);
-    },
-  );
+  it("keeps awaiting label AA on its tint and canonical amber AA on white", () => {
+    // Verify the actual alias target and color literals from CSS, not an excluded text pair.
+    const labelAlias = cssTokens.get("--color-state-awaiting-label");
+    const label = cssTokens.get("--color-foreground");
+    const awaitingBackground = cssTokens.get("--color-state-awaiting-background");
+    const amber = cssTokens.get("--color-state-awaiting-foreground");
+    const white = cssTokens.get("--color-background");
+    const surface = cssTokens.get("--color-surface");
+    expect(labelAlias).toBe("var(--color-foreground)");
+    expect(amber).toBe("#b06000");
+    expect(white).toBe("#ffffff");
+    expect(surface).toBe("#ffffff");
+    if (!label || !awaitingBackground || !amber || !white || !surface) {
+      throw new Error("Missing awaiting contrast tokens");
+    }
+    expect(contrastRatio(label, awaitingBackground)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(label, surface)).toBeGreaterThanOrEqual(4.5);
+    // Amber is for marks, lines, decorative uses and text on white, not text on its tint.
+    expect(contrastRatio(amber, white)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(amber, surface)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("uses the awaiting label for actual text references in both common components", () => {
+    const banner = readFileSync(
+      resolve(import.meta.dirname, "../components/anomaly/status-banner.tsx"),
+      "utf-8",
+    );
+    const badge = readFileSync(
+      resolve(import.meta.dirname, "../components/ui/state-badge.tsx"),
+      "utf-8",
+    );
+    // Inspect the awaiting branch and its actual consumer, not a comment or token's presence.
+    expect(banner).toMatch(/awaiting:\s*"text-state-awaiting-label"/);
+    expect(banner).not.toMatch(/awaiting:\s*"text-state-awaiting-foreground"/);
+    expect(banner).toMatch(/TITLE_TONE_CLASSES\[titleTone\]/);
+    const awaitingStyle = badge.match(/awaiting:\s*\{([^}]*)\}/)?.[1];
+    expect(awaitingStyle).toMatch(/\bcolor:\s*"var\(--color-state-awaiting-label\)"/);
+    expect(awaitingStyle).toMatch(
+      /\bbackgroundColor:\s*"var\(--color-state-awaiting-background\)"/,
+    );
+    expect(badge).toContain("const tokenStyle = STATE_STYLES[state]");
+    expect(badge).toContain("color: tokenStyle.color");
+  });
+
+  it("keeps member amber on its tint measured, not approved as text", () => {
+    // The independent member-color contract is unchanged by the awaiting-status repair.
+    const bg = "--color-member-amber-soft";
+    expect(ratio("--color-member-amber", bg)).toBeCloseTo(4.33594, 4);
+    expect(ratio("--color-member-amber", bg)).toBeLessThan(4.5);
+    expect(ratio("--color-foreground", bg)).toBeGreaterThanOrEqual(4.5);
+  });
 
   it("measures decorative borders without calling them 3:1 component boundaries", () => {
     const strong = ratio("--color-border-strong", "--color-surface");

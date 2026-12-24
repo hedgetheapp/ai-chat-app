@@ -16,6 +16,7 @@ export const UNSAVED_RELOGIN_CONFIRM_MESSAGE =
 export interface AuthPausedBannerMessage {
   readonly text: string;
   readonly showOutboxLink: boolean;
+  readonly detail?: string;
 }
 
 /**
@@ -27,18 +28,20 @@ export function getAuthPausedBannerMessage(
   if (pendingCount.status === "ready" && pendingCount.state.available) {
     if (pendingCount.state.count > 0) {
       return {
-        text: `セッションの有効期限が切れました。送信箱の未達（${pendingCount.state.count}件）は保持されています。再ログインすると投入順で自動再開します`,
+        text: `認証が期限切れのため送信を停止しています（未達 ${pendingCount.state.count}件）`,
+        detail: "送信箱の未達は保持されています。再ログインすると投入順で自動再開します。",
         showOutboxLink: true,
       };
     }
     return {
-      text: "セッションの有効期限が切れました。再ログインすると最新の状態へ復帰します",
+      text: "認証が期限切れのため送信を停止しています（未達 0件）",
+      detail: "再ログインすると最新の状態へ復帰します。",
       showOutboxLink: false,
     };
   }
 
   return {
-    text: "セッションの有効期限が切れました。再ログインしてください",
+    text: `認証が期限切れのため送信を停止しています（未達 ${pendingCount.status === "loading" ? "確認中" : "取得不可"}）`,
     showOutboxLink: false,
   };
 }
@@ -121,6 +124,7 @@ export function AuthPausedBanner() {
         }
       >
         <p className="text-foreground">{message.text}</p>
+        {message.detail && <p className="text-muted-foreground text-xs">{message.detail}</p>}
       </StatusBanner>
 
       {confirmOpen ? (

@@ -1,7 +1,8 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useModalDialog } from "../../components/ui/use-modal-dialog";
-import { WindowHost } from "../../windows";
+import { useWindows, WindowHost } from "../../windows";
+import { APP_DISPLAY_NAME } from "../display-name";
 import {
   ChatBubbleIcon,
   ChecklistIcon,
@@ -9,9 +10,10 @@ import {
   FolderIcon,
   SettingsIcon,
 } from "../nav-icons";
-import { ProjectSwitcherSheet, SidebarProjectSwitcher } from "../project-switcher";
+import { ProjectListContent, ProjectSwitcherSheet } from "../project-switcher";
 import { useProjects } from "../projects-context";
 import { useFrameStatus } from "./app-status";
+import { showBottomNav, topTabFor } from "./frame-screen";
 import { clamp, layout, loadPanes, type Side, savePanes } from "./panes";
 import { Splitter } from "./splitter";
 import "./app-frame.css";
@@ -110,25 +112,47 @@ function Workspace({ pathname }: { pathname: string }) {
   const navigate = useNavigate();
   const { projectId } = useParams({ strict: false });
   const { currentProject, currentProjectId, setCurrentProjectId } = useProjects();
-  const [expanded, setExpanded] = useState(true);
+  const [mode, setMode] = useState<"自宅" | "会社" | null>(null);
+  const [projectTab, setProjectTab] = useState<"board" | "documents" | undefined>();
+  const center = useRef<HTMLDivElement>(null);
+  const { windows, pendingClose, setHostSize } = useWindows();
+  const hasWindow = windows.length > 0 || pendingClose !== null;
+  // Legacy windows may still be opened until G3/G5 finish migration. Keep the geometry
+  // budget even with no mounted WindowHost, and do not drop a pending-close dialog.
+  useLayoutEffect(() => {
+    const node = center.current;
+    if (!node || hasWindow) return;
+    const read = () => {
+      const rect = node.getBoundingClientRect();
+      setHostSize({ width: rect.width, height: rect.height });
+    };
+    read();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(read) : null;
+    observer?.observe(node);
+    return () => observer?.disconnect();
+  }, [hasWindow, setHostSize]);
   const [overlay, setOverlay] = useState<"menu" | "projects" | null>(null);
   const menu = useRef<HTMLDivElement>(null);
   const close = () => setOverlay(null);
-  const status = useFrameStatus(pathname, close);
+  const status = useFrameStatus(pathname);
   const mobile = !view.desktop;
   const inProject = !!projectId;
-  const top = inProject || pathname === "/" || pathname === "/tasks";
+  const searchTab = useRouterState({ select: (s) => (s.location.search as { tab?: unknown }).tab });
+  const topTab = topTabFor(pathname, searchTab);
+  const bottomVisible = showBottomNav(topTab, mobile, overlay !== null, hasWindow);
   const title = inProject
     ? (currentProject?.name ?? "プロジェクト")
     : pathname === "/"
       ? "メイン会話"
       : pathname === "/tasks"
-        ? "タスク"
+        ? "今日のタスク"
         : pathname.startsWith("/settings")
           ? "設定"
           : pathname === "/outbox"
             ? "送信箱"
-            : "議場";
+            : topTab === "notes"
+              ? "ノート"
+              : APP_DISPLAY_NAME;
 
   useEffect(() => {
     if (projectId) setCurrentProjectId(projectId);
@@ -140,68 +164,147 @@ function Workspace({ pathname }: { pathname: string }) {
 
   useModalDialog({ open: mobile && overlay === "menu", containerRef: menu, onClose: close });
 
-  const projects = () => {
-    if (currentProjectId && (!mobile || !inProject)) {
+  function projectPicker(tab?: "board" | "documents") {
+    setProjectTab(tab);
+    setOverlay("projects");
+  }
+  function selectProject(project: { id: string }, tab?: "board" | "documents") {
+    setCurrentProjectId(project.id);
+    close();
+    void navigate({
+      to: "/projects/$projectId",
+      params: { projectId: project.id },
+      search: tab ? { tab } : {},
+    });
+  }
+  function goBoard() {
+    if (currentProjectId && currentProject?.id === currentProjectId)
+      selectProject(currentProject, "board");
+    else projectPicker("board");
+  }
+  function goNotes() {
+    if (currentProjectId && currentProject?.id === currentProjectId)
+      selectProject(currentProject, "documents");
+    else {
       close();
-      void navigate({ to: "/projects/$projectId", params: { projectId: currentProjectId } });
-    } else if (mobile) {
-      setOverlay("projects");
-    } else {
-      setExpanded(true);
+      void navigate({ to: "/documents/unaffiliated" });
     }
-  };
-
-  const navigation = (bottom: boolean) => (
-    <nav
-      aria-label={bottom ? "下部ナビ" : "主ナビゲーション"}
-      data-testid={bottom ? "c1-bottomnav" : undefined}
-      className={bottom ? "v2-bottom" : "v2-list"}
-    >
+  }
+  const statusFold = (
+    <div className="v2-nav-status">
+      <p className="text-xs">指揮官 Lv. 未取得</p>
+      <details>
+        <summary>VM {status.presence}</summary>
+        {status.details}
+      </details>
+    </div>
+  );
+  // A-12/A-16: these entry positions are reserved. The creation/S11 route was not
+  // supplied at b9b5cf0; don't navigate to a fabricated route or invent badge counts.
+  const navigation = (drawer: boolean) => (
+    <nav className="v2-list" aria-label={drawer ? "ドロワーメニュー" : "主ナビゲーション"}>
       <Link className="v2-item" to="/" activeOptions={{ exact: true }} onClick={close}>
         <span>
           <ChatBubbleIcon className="size-5" />
         </span>
         メイン会話
       </Link>
-      <div>
-        <button
-          type="button"
-          className="v2-item"
-          aria-current={inProject ? "page" : undefined}
-          onClick={projects}
-        >
-          <span>
-            <FolderIcon className="size-5" />
-          </span>
-          プロジェクト
+      <button type="button" className="v2-item" disabled data-testid="frame-s11-entry">
+        全スレッド <small>要対応 —・接続待ち</small>
+      </button>
+      <section aria-label="プロジェクト一覧">
+        <h2 className="px-3 py-1 text-meta">プロジェクト一覧</h2>
+        <ProjectListContent
+          showAttention
+          isProjectRouteActive={inProject}
+          onSelectProject={(p) => selectProject(p)}
+        />
+        <button className="v2-item" type="button" disabled data-testid="frame-s12-create">
+          ＋ プロジェクトを作成（接続待ち）
         </button>
-        {!mobile && (
-          <SidebarProjectSwitcher
-            isProjectRouteActive={inProject}
-            expanded={expanded}
-            onExpandedChange={setExpanded}
-          />
-        )}
-      </div>
-      <Link className="v2-item" to="/tasks" onClick={close}>
-        <span>
-          <ChecklistIcon className="size-5" />
-        </span>
-        タスク
-      </Link>
+      </section>
+      {!drawer && (
+        <Link className="v2-item" to="/tasks" onClick={close}>
+          <span>
+            <ChecklistIcon className="size-5" />
+          </span>
+          今日のタスク
+        </Link>
+      )}
       <Link className="v2-item" to="/settings" onClick={close}>
         <span>
           <SettingsIcon className="size-5" />
         </span>
         設定
       </Link>
-      {!bottom && !mobile && (
-        <div>
+      {drawer && (
+        <>
           <Link className="v2-item" to="/outbox" onClick={close}>
             送信箱
           </Link>
-        </div>
+          <fieldset className="v2-mode">
+            <legend>利用モード（表示選択のみ）</legend>
+            {(["自宅", "会社"] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                className="v2-item"
+                aria-pressed={mode === m}
+                onClick={() => setMode(m)}
+              >
+                {m}
+              </button>
+            ))}
+          </fieldset>
+        </>
       )}
+    </nav>
+  );
+
+  const bottomNav = (
+    <nav className="v2-bottom" aria-label="下部ナビ" data-testid="c1-bottomnav">
+      <button
+        type="button"
+        className="v2-item"
+        aria-current={topTab === "chat" ? "page" : undefined}
+        onClick={() => {
+          if (inProject && currentProject?.id === projectId) selectProject(currentProject);
+          else {
+            close();
+            void navigate({ to: "/" });
+          }
+        }}
+      >
+        <span>
+          <ChatBubbleIcon className="size-5" />
+        </span>
+        チャット
+      </button>
+      <Link to="/tasks" className="v2-item" aria-current={topTab === "tasks" ? "page" : undefined}>
+        <span>
+          <ChecklistIcon className="size-5" />
+        </span>
+        タスク
+      </Link>
+      <button
+        type="button"
+        className="v2-item"
+        aria-current={topTab === "board" ? "page" : undefined}
+        onClick={goBoard}
+      >
+        <span aria-hidden="true">▤</span>ボード
+      </button>
+      <button
+        type="button"
+        className="v2-item"
+        aria-current={topTab === "notes" ? "page" : undefined}
+        onClick={goNotes}
+      >
+        <span>
+          <FolderIcon className="size-5" />
+        </span>
+        ノート
+      </button>
     </nav>
   );
 
@@ -217,15 +320,16 @@ function Workspace({ pathname }: { pathname: string }) {
         <>
           <aside id="c1-left" aria-label="サイドバー" data-testid="c1-sidebar" className="v2-side">
             <header className="v2-bar">
-              <strong className="flex-1">議場</strong>
+              <strong className="flex-1">{APP_DISPLAY_NAME}</strong>
               {toggle("left")}
             </header>
             {navigation(false)}
+            {statusFold}
           </aside>
           {seam("left")}
         </>
       )}
-      <div className="v2-center" data-testid="c1-work-area">
+      <div ref={center} className="v2-center" data-testid="c1-work-area">
         <header className="v2-bar" data-testid="c1-topbar">
           {mobile ? (
             <button
@@ -245,7 +349,7 @@ function Workspace({ pathname }: { pathname: string }) {
                 type="button"
                 data-testid="android-project-title-button"
                 className="flex min-h-11 max-w-full items-center gap-1"
-                onClick={() => setOverlay("projects")}
+                onClick={() => projectPicker()}
               >
                 <span className="truncate">{title}</span>
                 <ChevronDownIcon className="size-4 shrink-0" />
@@ -257,7 +361,7 @@ function Workspace({ pathname }: { pathname: string }) {
           {inProject && currentProject?.status === "archived" && (
             <span className="text-xs">アーカイブ済み</span>
           )}
-          {!view.right && status.presence}
+          {!view.left && status.presence}
           {status.badge}
           {view.desktop && !view.right && toggle("right")}
         </header>
@@ -265,19 +369,19 @@ function Workspace({ pathname }: { pathname: string }) {
         <main className="min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)]">
           <Outlet />
         </main>
-        <WindowHost />
-        {mobile && top && navigation(true)}
+        {hasWindow && <WindowHost canonicalDrawer />}
+        {bottomVisible && bottomNav}
       </div>
       {view.right > 0 && (
         <>
           {seam("right")}
-          <aside id="c1-right" aria-label="稼働状態" className="v2-side">
+          <aside id="c1-right" aria-label="コンパニオン" className="v2-side">
             <header className="v2-bar">
-              <strong className="flex-1">稼働状態</strong>
-              {status.presence}
+              <strong className="flex-1">コンパニオン</strong>
               {toggle("right")}
             </header>
-            {status.details}
+            {/* G3 owns the companion tabs/content. This slot is intentionally empty at this baseline. */}
+            <div data-frame-companion-slot="" />
           </aside>
         </>
       )}
@@ -291,8 +395,7 @@ function Workspace({ pathname }: { pathname: string }) {
             className="h-full w-full max-w-[440px] overflow-auto bg-chrome"
           >
             <header className="v2-bar">
-              <strong className="flex-1">議場</strong>
-              {status.presence}
+              <strong className="flex-1">{APP_DISPLAY_NAME}</strong>
               <button
                 type="button"
                 className="v2-icon"
@@ -302,14 +405,19 @@ function Workspace({ pathname }: { pathname: string }) {
                 ×
               </button>
             </header>
-            {navigation(false)}
-            {status.details}
+            {navigation(true)}
+            {statusFold}
           </div>
         </div>
       )}
       {mobile && overlay === "projects" && (
         <div className="v2-sheet">
-          <ProjectSwitcherSheet open onClose={close} isProjectRouteActive={inProject} />
+          <ProjectSwitcherSheet
+            open
+            targetTab={projectTab}
+            onClose={close}
+            isProjectRouteActive={inProject}
+          />
         </div>
       )}
     </div>

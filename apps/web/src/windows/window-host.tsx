@@ -38,6 +38,7 @@ type ShellForm = EffectiveWindowForm | "hidden";
 
 interface WindowShellProps {
   readonly win: WindowInstance;
+  readonly canonicalDrawer?: boolean;
   readonly shellForm: ShellForm;
   readonly hostSize: HostSize;
   readonly isConfirmOpen: boolean;
@@ -63,6 +64,7 @@ interface WindowShellProps {
  */
 function WindowShell({
   win,
+  canonicalDrawer = false,
   shellForm,
   hostSize,
   isConfirmOpen,
@@ -156,7 +158,13 @@ function WindowShell({
     panelStyle = undefined;
   } else if (shellForm === "drawer") {
     panelClassName = DRAWER_PANEL_CLASS;
-    panelStyle = { zIndex: DRAWER_PANEL_Z_INDEX };
+    panelStyle = canonicalDrawer
+      ? {
+          zIndex: DRAWER_PANEL_Z_INDEX,
+          width: "min(100%, var(--job-detail-width))",
+          maxWidth: "var(--job-detail-width)",
+        }
+      : { zIndex: DRAWER_PANEL_Z_INDEX };
   } else if (shellForm === "sheet") {
     panelClassName = SHEET_PANEL_CLASS;
     panelStyle = { zIndex: SHEET_PANEL_Z_INDEX };
@@ -182,6 +190,7 @@ function WindowShell({
         aria-modal={isModal ? "true" : "false"}
         aria-label={win.title}
         data-testid={`window-panel-${win.key}`}
+        data-frame-detail={canonicalDrawer && shellForm === "drawer" ? "" : undefined}
         style={panelStyle}
         onPointerDown={() => {
           if (isFloating) {
@@ -245,7 +254,11 @@ function WindowShell({
  * CommonFrame 右カラム（操作領域）内に絶対配置するウィンドウ層。
  * ホストのリサイズ監視、IME/フォーカス連動 Esc、未保存閉鎖確認ダイアログを束ねる。
  */
-export function WindowHost() {
+export function WindowHost({
+  canonicalDrawer = false,
+}: {
+  readonly canonicalDrawer?: boolean;
+} = {}) {
   const {
     windows,
     isNarrow,
@@ -377,6 +390,9 @@ export function WindowHost() {
   }, [windows, isNarrow, pendingClose, requestClose]);
 
   const topWindowKey = findFrontmostWindow(windows)?.key ?? null;
+  const topDrawerKey = canonicalDrawer
+    ? (findFrontmostWindow(windows.filter((w) => w.form === "drawer"))?.key ?? null)
+    : null;
 
   return (
     <>
@@ -390,12 +406,15 @@ export function WindowHost() {
             ? win.key === topWindowKey
               ? "sheet"
               : "hidden"
-            : win.form;
+            : canonicalDrawer && win.form === "drawer" && win.key !== topDrawerKey
+              ? "hidden"
+              : win.form;
 
           return (
             <WindowShell
               key={win.key}
               win={win}
+              canonicalDrawer={canonicalDrawer}
               shellForm={shellForm}
               hostSize={hostSize}
               isConfirmOpen={pendingClose !== null}

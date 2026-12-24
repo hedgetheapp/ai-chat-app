@@ -9,16 +9,18 @@ import {
 } from "react";
 import { cn } from "../../lib/utils";
 
-export type ButtonVariant = "default" | "outline" | "ghost";
+export type ButtonVariant = "default" | "outline" | "ghost" | "destructive";
 export type ButtonSize = "default" | "sm";
 
 const VARIANT_CLASSES: Readonly<Record<ButtonVariant, string>> = {
   default:
-    "bg-accent text-accent-foreground hover:bg-accent-hover active:bg-accent border border-transparent",
+    "bg-accent text-accent-foreground hover:bg-accent-hover active:bg-accent-active border border-transparent",
   outline:
-    "border border-border-strong bg-surface text-foreground hover:bg-background active:bg-border",
+    "border border-border-strong bg-surface text-foreground hover:bg-surface-subtle active:bg-border",
   ghost:
-    "border border-transparent bg-transparent text-foreground hover:bg-background active:bg-border",
+    "border border-transparent bg-transparent text-muted-foreground hover:bg-surface-subtle active:bg-accent-soft",
+  destructive:
+    "border border-destructive-border bg-destructive-background text-destructive-foreground hover:bg-destructive-hover active:bg-destructive-active active:text-foreground",
 };
 
 const SIZE_CLASSES: Readonly<Record<ButtonSize, string>> = {
@@ -57,14 +59,14 @@ export function Button({
   ...props
 }: ButtonProps) {
   const baseClassName = cn(
-    "inline-flex items-center justify-center gap-2 rounded-[var(--radius-md)] font-medium whitespace-nowrap transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)] disabled:pointer-events-none disabled:opacity-50",
+    "inline-flex items-center justify-center gap-2 rounded-[var(--radius-pill)] font-medium whitespace-nowrap transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)] disabled:pointer-events-none ",
     VARIANT_CLASSES[variant],
     SIZE_CLASSES[size],
     className,
   );
 
   if (asChild && disabled) {
-    const disabledClassName = cn(baseClassName, "pointer-events-none opacity-50");
+    const disabledClassName = cn(baseClassName, "pointer-events-none");
     const handleDisabledClick = (event: MouseEvent<HTMLElement>) => {
       event.preventDefault();
     };
@@ -77,6 +79,7 @@ export function Button({
         onClick?: (event: MouseEvent<HTMLElement>) => void;
         tabIndex?: number;
         "aria-disabled"?: boolean | "true" | "false";
+        "data-ui-button-variant"?: ButtonVariant;
       }>(children)
     ) {
       if (typeof children.type !== "string") {
@@ -88,6 +91,7 @@ export function Button({
         ...(children.type === "button" ? { disabled: true } : {}),
         href: undefined,
         "aria-disabled": "true",
+        "data-ui-button-variant": variant,
         tabIndex: -1,
         onClick: handleDisabledClick,
         className: cn(disabledClassName, children.props.className),
@@ -104,6 +108,7 @@ export function Button({
       <span
         {...(props as HTMLAttributes<HTMLSpanElement>)}
         aria-disabled="true"
+        data-ui-button-variant={variant}
         tabIndex={-1}
         onClick={handleDisabledClick}
         className={disabledClassName}
@@ -122,6 +127,7 @@ export function Button({
       onClick={onClick}
       className={baseClassName}
       {...props}
+      data-ui-button-variant={variant}
     >
       {children}
     </Comp>
