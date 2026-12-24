@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExecutionHandle, ExecutionInput } from "./adapter";
+import type { ExecutionHandle, ExecutionInput, ProgressEvent } from "./adapter";
 import { GeminiAgyAdapter, type GeminiAgyAdapterOptions } from "./adapter-gemini";
 import { AcpHost, GeminiAcpAdapter, reapAcpHost } from "./adapter-gemini-acp";
 import {
@@ -49,6 +49,11 @@ const finish = (stopReason = "end_turn") => send({ id: pending, result: {
 function chunk(text) {
   send({ method: "session/update", params: { sessionId, update: {
     sessionUpdate: "agent_message_chunk", content: { type: "text", text }
+  } } });
+}
+function thought(text) {
+  send({ method: "session/update", params: { sessionId, update: {
+    sessionUpdate: "agent_thought_chunk", content: { type: "text", text }
   } } });
 }
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
@@ -126,6 +131,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   if (scenario === "missing_method") return send({ id, error: { code: -32601, message: "missing" } });
   if (scenario === "malformed") return send({ id, result: null });
   if (scenario === "empty") return finish();
+  if (scenario === "thoughts") {
+    thought("まず前提を\n確認する");
+    thought("次に手順を考える");
+  }
   chunk("答え");
   if (["hold", "lost_on_cancel", "exit_without_terminal"].includes(scenario)) return;
   if (scenario === "partial") return fail();
@@ -328,6 +337,37 @@ describe("GeminiAcpAdapter", () => {
     for (const file of ["acp-host.json", "acp-sessions.json"]) {
       expect(statSync(join(home, file)).mode & 0o777).toBe(0o600);
     }
+  });
+
+  it("forwards thought chunks to onProgress with newlines collapsed, and prepends the Japanese-thinking instruction to the sent turn text only", async () => {
+    const a = adapter("thoughts");
+    const events: ProgressEvent[] = [];
+    const withProgress: ExecutionInput = {
+      ...input(),
+      onProgress: (event) => events.push(event),
+    };
+    await expect(a.start(withProgress).completion).resolves.toMatchObject({ kind: "completed" });
+    expect(events).toEqual([
+      { kind: "public_summary", text: "まず前提を 確認する", stepKind: "thought" },
+      { kind: "public_summary", text: "次に手順を考える", stepKind: "thought" },
+    ]);
+    const prompts = calls("session/prompt");
+    expect(prompts).toHaveLength(1);
+    const parts = (prompts[0]?.params?.prompt ?? []) as { type: string; text?: string }[];
+    const lastText = parts.at(-1)?.text ?? "";
+    expect(lastText.startsWith("思考過程も必ず日本語で考えて\n\n")).toBe(true);
+    // 指示は履歴リソースには入らない。
+    for (const part of parts.slice(0, -1)) {
+      expect(JSON.stringify(part)).not.toContain("思考過程も必ず日本語で考えて");
+    }
+  });
+
+  it("does not prepend the Japanese-thinking instruction when onProgress is absent", async () => {
+    const a = adapter("thoughts");
+    await expect(a.start(input()).completion).resolves.toMatchObject({ kind: "completed" });
+    const prompts = calls("session/prompt");
+    const parts = (prompts[0]?.params?.prompt ?? []) as { type: string; text?: string }[];
+    expect(parts.at(-1)?.text ?? "").not.toContain("思考過程も必ず日本語で考えて");
   });
 
   it.each(["external", "sender", "text", "prior", "prompt"])(

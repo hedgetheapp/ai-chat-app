@@ -21,7 +21,7 @@ import {
   WorkerApiNetworkError,
 } from "./worker-api";
 
-type Action = "claim" | "started" | "heartbeat" | "complete" | "fail" | "cancelled";
+type Action = "claim" | "started" | "heartbeat" | "complete" | "fail" | "cancelled" | "progress";
 type RequestBody = Record<string, unknown>;
 type Script = (body: RequestBody) => Response | Promise<Response>;
 type Call = { action: Action; jobId: string | null; body: RequestBody };
@@ -66,6 +66,8 @@ class FakeWorkerApi extends WorkerApi {
             return Response.json({ status: "failed", retry_pending: false });
           case "cancelled":
             return Response.json({ status: "cancelled" });
+          case "progress":
+            return Response.json({ accepted: true });
         }
       },
     });
@@ -260,6 +262,111 @@ describe("JobExecutor", () => {
       runtime_env_id: "runtime",
     });
     expect(children.list()).toEqual([]);
+  });
+
+  it("進捗を専用口へ送り、蓄積ステップを complete の payload とハッシュに含める", async () => {
+    const { api, adapter, executor, enqueue } = await setup();
+    const start = adapter.start.bind(adapter);
+    vi.spyOn(adapter, "start").mockImplementation((input) => {
+      input.onProgress?.({ kind: "phase", phase: "考え中" });
+      input.onProgress?.({ kind: "public_summary", text: "思考1", stepKind: "thought" });
+      input.onProgress?.({ kind: "public_summary", text: "要約2", stepKind: "summary" });
+      return start(input);
+    });
+
+    enqueue();
+    executor.requestClaim();
+
+    await vi.waitFor(() => {
+      expect(api.callsFor("complete")).toHaveLength(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+
+    // ライブ送信は最初の変化が即時、残りは完了直前の flush で最新1件だけ。
+    const progressCalls = api.callsFor("progress");
+    expect(progressCalls.map((call) => call.body)).toEqual([
+      {
+        lease_token: "lease-job",
+        attempt_generation: 2,
+        seq: 1,
+        kind: "phase",
+        phase: "考え中",
+      },
+      {
+        lease_token: "lease-job",
+        attempt_generation: 2,
+        seq: 2,
+        kind: "public_summary",
+        text: "要約2",
+      },
+    ]);
+    expect(api.calls.map(({ action }) => action)).toEqual([
+      "claim",
+      "started",
+      "progress",
+      "progress",
+      "complete",
+    ]);
+
+    // 蓄積ステップはライブ送信で落ちた分も含め全件が保存対象になる。
+    const publicSteps = {
+      v: 1,
+      items: [
+        { kind: "thought", text: "思考1" },
+        { kind: "summary", text: "要約2" },
+      ],
+    };
+    const normalized = {
+      mode: "fresh",
+      provider_session_id: null,
+      actual_model: "model",
+      usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+    };
+    const expectedHash = createHash("sha256")
+      .update(
+        JSON.stringify({
+          content_md: "回答",
+          runtime_env_id: "runtime",
+          session_outcome: normalized,
+          public_steps: publicSteps,
+        }),
+      )
+      .digest("hex");
+    expect(api.callsFor("complete")[0]?.body).toEqual({
+      lease_token: "lease-job",
+      attempt_generation: 2,
+      result_id: "job:2",
+      payload_hash: expectedHash,
+      payload: { content_md: "回答", public_steps: publicSteps },
+      session_outcome: normalized,
+      runtime_env_id: "runtime",
+    });
+  });
+
+  it("失敗時はステップを保存せず complete を送らない", async () => {
+    const failed: ExecutionOutcome = {
+      kind: "failed",
+      errorCode: "CLI_ERROR",
+      errorMessage: "boom",
+      sessionDirty: true,
+      outcomeUnknown: false,
+      partialContentMd: null,
+    };
+    const { api, adapter, executor, enqueue } = await setup({ outcome: failed });
+    const start = adapter.start.bind(adapter);
+    vi.spyOn(adapter, "start").mockImplementation((input) => {
+      input.onProgress?.({ kind: "public_summary", text: "思考", stepKind: "thought" });
+      return start(input);
+    });
+
+    enqueue();
+    executor.requestClaim();
+
+    await vi.waitFor(() => {
+      expect(api.callsFor("fail")).toHaveLength(1);
+      expect(executor.activeCount()).toBe(0);
+    });
+    expect(api.callsFor("complete")).toHaveLength(0);
   });
 
   it("行 ID が UUIDv7 でもキーでアダプタを選び、完了後に同じキーの枠を返す", async () => {
