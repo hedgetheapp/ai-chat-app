@@ -10,24 +10,15 @@ import {
 } from "react";
 import { MemberIcon } from "../components/member/member-icon";
 import { MemberStatusSummary } from "../components/member/member-status-summary";
+import { ActualDuration, StandardDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { useOutboxSnapshot } from "../frame/outbox-context";
 import type { OutboxEntry } from "../lib/outbox/types";
-import { fetchJobDetail } from "./api";
 import { BoardHistory } from "./board-history";
 import { useGoToConversation } from "./landing";
 import { useOpenJobDetail } from "./open-job-detail";
-import {
-  actionLabel,
-  BatonView,
-  CancelControl,
-  FetchFailure,
-  Records,
-  Settings,
-  Status,
-  Times,
-} from "./parts";
+import { CompactClock, FetchFailure, Records, Status } from "./parts";
 import {
   type BoardState,
   type BoardStore,
@@ -39,12 +30,12 @@ import {
   pending,
   selectedIndex,
 } from "./store";
-import { type Board, type Card, type Column, type Detail, type Group, groups } from "./types";
+import { type Board, type Card, type Column, type Group, groups } from "./types";
 
 const titles: Record<Group, string> = {
-  awaiting_action: "要対応（入力・承認待ち）",
+  awaiting_action: "あなたの承認待ち",
   failed: "失敗",
-  working: "作業中",
+  working: "実行中 / バトン引き継ぎ",
   waiting: "待機中",
   completed: "完了（直近7日）",
 };
@@ -68,9 +59,31 @@ export function Commander({ value }: { value: Board["commander"] }) {
   );
 }
 
+export function levelProgress(level: number | null, exp: number | null) {
+  if (
+    level === null ||
+    exp === null ||
+    level < 1 ||
+    !Number.isSafeInteger(level) ||
+    !Number.isSafeInteger(exp)
+  )
+    return null;
+  const floor = expRequiredForLevel(level),
+    next = expRequiredForLevel(level + 1);
+  if (
+    !Number.isSafeInteger(floor) ||
+    !Number.isSafeInteger(next) ||
+    next <= floor ||
+    exp < floor ||
+    exp >= next
+  )
+    return null;
+  return { value: exp - floor, max: next - floor };
+}
 export function ColumnHead({ col, icon }: { col: Column; icon: string | null }) {
   const settings = col.effective_settings;
   const stats = col.growth;
+  const bar = levelProgress(stats.rpg_level, stats.rpg_exp);
   return (
     <header className="space-y-2 border-b border-border pb-3 text-xs">
       <div className="flex items-center gap-[var(--member-icon-gap)]">
@@ -80,17 +93,35 @@ export function ColumnHead({ col, icon }: { col: Column; icon: string | null }) 
           {col.is_history_column && "（履歴）"}
         </h3>
       </div>
+      {col.role_title && <p>役割：{col.role_title}</p>}
       {settings.model && <p>モデル：{settings.model}</p>}
-      {settings.effort && <p>推論レベル：{settings.effort}</p>}
-      <MemberStatusSummary
-        textSize="xs"
-        level={stats.rpg_level}
-        totalExp={stats.rpg_exp}
-        frameTier={stats.rpg_frame_tier}
-        totalActiveSec={stats.total_active_sec}
-        completedTaskCount={stats.completed_tasks_count}
-        createdDocumentCount={stats.created_docs_count}
-      />
+      <p>
+        Lv {stats.rpg_level ?? "未確認"} ・ 累計 {stats.rpg_exp ?? "未確認"} EXP
+      </p>
+      {bar ? (
+        <progress
+          aria-label="次のレベルまでのEXP進捗"
+          className="block w-full accent-primary"
+          style={{ height: "var(--board-exp-gauge-height)" }}
+          value={bar.value}
+          max={bar.max}
+        />
+      ) : (
+        <p>EXP進捗：未確認</p>
+      )}
+      <details>
+        <summary className="cursor-pointer">詳細 ▾</summary>
+        {settings.effort && <p>推論レベル：{settings.effort}</p>}
+        <MemberStatusSummary
+          textSize="xs"
+          level={stats.rpg_level}
+          totalExp={stats.rpg_exp}
+          frameTier={stats.rpg_frame_tier}
+          totalActiveSec={stats.total_active_sec}
+          completedTaskCount={stats.completed_tasks_count}
+          createdDocumentCount={stats.created_docs_count}
+        />
+      </details>
     </header>
   );
 }
@@ -114,274 +145,166 @@ function LocalCard({ entry }: { entry: OutboxEntry }) {
   );
 }
 
-// Share work by semantic identity, not the object returned by each poll.
-type Summary = { key: string; detail: Detail | null; at: number; refreshing: boolean };
-type SummarySink = (result: Summary) => void;
-type SummaryEntry = {
-  read: (signal: AbortSignal) => Promise<Detail | null>;
-  sinks: Set<SummarySink>;
-  controller?: AbortController;
-  result?: Summary;
-  timer?: ReturnType<typeof setTimeout>;
-};
-const summaries = new Map<string, SummaryEntry>();
-const waiting = new Set<string>();
-let reading = 0;
-
-function pump() {
-  while (reading < 3 && waiting.size && !document.hidden) {
-    const key = waiting.values().next().value;
-    if (!key) break;
-    waiting.delete(key);
-    const entry = summaries.get(key);
-    if (!entry || entry.controller || !entry.sinks.size) continue;
-    const owner = new AbortController();
-    entry.controller = owner;
-    reading++;
-    if (entry.result) {
-      entry.result = { ...entry.result, refreshing: true };
-      for (const sink of entry.sinks) sink(entry.result);
-    }
-    const expired = new Promise<null>((resolve) =>
-      owner.signal.addEventListener("abort", () => resolve(null), { once: true }),
-    );
-    const limit = setTimeout(() => owner.abort(), 20_000);
-    void Promise.race([entry.read(owner.signal).catch(() => null), expired])
-      .then((detail) => {
-        if (summaries.get(key) !== entry) return;
-        const result = { key, detail, at: Date.now(), refreshing: false };
-        entry.result = result;
-        for (const sink of entry.sinks) sink(result);
-        entry.timer = setTimeout(
-          () => {
-            if (summaries.get(key) !== entry) return;
-            waiting.add(key);
-            pump();
-          },
-          detail ? 30_000 : 5_000,
-        );
-      })
-      .finally(() => {
-        clearTimeout(limit);
-        reading--;
-        delete entry.controller;
-        pump();
-      });
-  }
-}
-
-function observeSummary(key: string, read: SummaryEntry["read"], sink: SummarySink) {
-  let entry = summaries.get(key);
-  if (!entry) {
-    entry = { read, sinks: new Set() };
-    summaries.set(key, entry);
-    waiting.add(key);
-  }
-  entry.sinks.add(sink);
-  if (entry.result) sink(entry.result);
-  pump();
-  const subscription = entry;
-  return () => {
-    subscription.sinks.delete(sink);
-    if (subscription.sinks.size) return;
-    summaries.delete(key);
-    waiting.delete(key);
-    clearTimeout(subscription.timer);
-    subscription.controller?.abort();
-  };
-}
-
-function SessionSummary({
-  card,
-  project,
-  active,
-}: {
-  card: Card;
-  project: string;
-  active: boolean;
-}) {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [shown, setShown] = useState(false);
-  const [loaded, setLoaded] = useState<Summary>();
-  const job = card.card_key;
-  const internal = card.execution_session?.id;
-  const provider = card.execution_session?.provider_session_id;
-  const continuity = card.execution_session?.continuity_state;
-  const key = JSON.stringify([project, job, internal, provider, continuity, card.status]);
-  useEffect(() => {
-    const node = ref.current;
-    if (!node || !active) {
-      setShown(false);
-      return;
-    }
-    let intersects = typeof IntersectionObserver === "undefined";
-    const update = () => setShown(!document.hidden && intersects);
-    const observer =
-      typeof IntersectionObserver === "undefined"
-        ? null
-        : new IntersectionObserver(([entry]) => {
-            intersects = !!entry?.isIntersecting;
-            update();
-          });
-    document.addEventListener("visibilitychange", update);
-    observer?.observe(node);
-    update();
-    return () => {
-      observer?.disconnect();
-      document.removeEventListener("visibilitychange", update);
-    };
-  }, [active]);
-  useEffect(() => {
-    setLoaded(undefined);
-    if (!shown || !active || !internal || document.hidden) return;
-    return observeSummary(
-      key,
-      async (signal) => {
-        const detail = await fetchJobDetail(job, signal);
-        const match =
-          detail.job.id === job &&
-          detail.job.project_id === project &&
-          detail.execution_session?.id === internal &&
-          detail.execution_session?.provider_session_id === provider;
-        return match ? detail : null;
-      },
-      setLoaded,
-    );
-  }, [active, key, project, job, internal, provider, shown]);
-  const value = loaded?.key === key ? loaded : undefined;
-  const detail = value?.detail;
-  const session = detail?.execution_session;
-  return (
-    <div ref={ref}>
-      {session?.session_state_label ? (
-        <p>セッション状態：{session.session_state_label}</p>
-      ) : detail === undefined ? (
-        <p>セッション状態を取得中</p>
-      ) : (
-        <p>セッション状態を取得できませんでした</p>
-      )}
-      {value && detail && (
-        <p>
-          詳細取得：{new Date(value.at).toLocaleTimeString()}
-          {value.refreshing && "（再確認中）"}
-        </p>
-      )}
-      {session?.session_state_reason && <p>{session.session_state_reason}</p>}
-      {detail && (
-        <Settings
-          item={{
-            accepted_settings: detail.job.accepted_settings,
-            execution_session: detail.execution_session,
-          }}
-        />
-      )}
-    </div>
-  );
-}
-
+// Only publicly visible board data. The raw provider session id is never rendered,
+// shortened, copied or fetched merely for a board tile.
 function BoardCard({
   card,
   state,
-  project,
-  active,
   operations,
+  project,
 }: {
   card: Card;
   state: BoardState;
-  project: string;
-  active: boolean;
   operations: Operations;
+  project: string;
 }) {
   const open = useOpenJobDetail();
   const go = useGoToConversation();
   const job = card.card_type === "job";
-  const conv = job ? card.conversation_id : (card.linked_conversation_id ?? card.conversation_id);
-  const label = conv ? state.conversations.get(conv)?.title : null;
-  const origin = job ? card.message_id : null;
-  const visit = () => {
-    if (!conv) return;
-    go({
-      projectId: project,
-      conversationId: conv,
-      messageId: origin,
-      ...(job ? { jobId: card.card_key, statusLabel: card.status_label } : {}),
-    });
-  };
-  const show = (el: HTMLElement) => open(card.card_key, card.title, el);
-  const session = card.execution_session;
-  const source = card.baton?.source_member_id;
-  const predecessor =
-    state.data?.columns.find((col) => col.member_id === source)?.name ??
-    (source ? state.members.get(source)?.name : undefined);
+  const taskConv = card.linked_conversation_id ?? card.conversation_id;
+  const working =
+    card.status === "running" || card.status === "handoff" || card.status === "in_progress";
+  const held = state.error || state.pages.has(JSON.stringify([card.member_id, card.group]));
+  const tone =
+    card.status === "waiting_approval"
+      ? "var(--color-state-awaiting-background)"
+      : working
+        ? "var(--color-state-working-background)"
+        : undefined;
   return (
     <article
       data-card={card.card_key}
+      data-tone={card.status === "waiting_approval" ? "awaiting" : working ? "working" : "other"}
       data-testid={`board-card-${card.card_key}`}
-      className={cardClass}
+      className={`${cardClass} relative`}
+      style={{ backgroundColor: tone }}
     >
-      <h5 className="text-sm font-semibold">{card.title}</h5>
-      <Status item={card} operations={operations} />
-      {job && conv && (
-        <Button
-          variant={origin && card.status === "waiting_approval" ? "default" : "outline"}
-          size="sm"
-          onClick={visit}
-        >
-          {actionLabel(card.status, origin)}
-        </Button>
-      )}
-      <Times
-        timing={card}
-        running={job && (card.status === "running" || card.status === "handoff")}
-        received={cardTime(card, state.received)}
-        held={state.error || state.pages.has(JSON.stringify([card.member_id, card.group]))}
-      />
-      {job && (
-        <BatonView baton={card.baton} name={predecessor} onOpen={(id, el) => open(id, "", el)} />
-      )}
-      {conv && (
-        <div>
-          会話セッション：
-          {label && origin ? (
-            <button type="button" onClick={visit} className="text-left underline">
-              {label}
-            </button>
-          ) : (
-            label || (!job ? null : "会話")
-          )}
-          {!job && (
-            <button type="button" onClick={visit} className="underline">
+      <h5 className="text-sm font-semibold">
+        {job ? (
+          <button
+            type="button"
+            className="text-left after:absolute after:inset-0 focus-visible:outline"
+            aria-label={`ジョブ詳細：${card.title}`}
+            onClick={(event) => open(card.card_key, card.title, event.currentTarget)}
+          >
+            {card.title}
+          </button>
+        ) : (
+          <Link to="/tasks" className="underline">
+            {card.title}
+          </Link>
+        )}
+      </h5>
+      <Status item={card} operations={operations} compact />
+      <div className="flex flex-wrap gap-2">
+        <span>
+          更新 <StandardDateTime value={card.updated_at} />
+        </span>
+        {working && card.elapsed_sec !== null ? (
+          <span>
+            経過{" "}
+            <CompactClock
+              base={card.elapsed_sec}
+              received={cardTime(card, state.received)}
+              ticking={!held && !!card.started_at && !card.ended_at}
+            />
+          </span>
+        ) : card.actual_sec !== null ? (
+          <span>
+            実績 <ActualDuration seconds={card.actual_sec} />
+          </span>
+        ) : null}
+      </div>
+      {!job && (
+        <>
+          {taskConv && (
+            <button
+              type="button"
+              className="underline"
+              onClick={() => go({ projectId: project, conversationId: taskConv, messageId: null })}
+            >
               会話を開く
             </button>
           )}
-        </div>
-      )}
-      {job && session?.has_session && (
-        <div className="space-y-1">
-          <h6 className="font-medium">AI 実行セッション</h6>
-          {session?.provider_session_id && (
-            <p className="truncate font-mono">{session.provider_session_id}</p>
-          )}
-          <SessionSummary card={card} project={project} active={active} />
-          <Button size="sm" variant="ghost" onClick={(e) => show(e.currentTarget)}>
-            詳細
-          </Button>
-        </div>
-      )}
-      <Records tasks={card.linked_tasks} notes={card.related_notes} />
-      {job ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <CancelControl operations={operations} project={project} item={card} />
-          <Button size="sm" variant="outline" onClick={(e) => show(e.currentTarget)}>
-            {card.status === "unresumable" ? "ジョブ詳細で続け方を確認" : "ジョブ詳細"}
-          </Button>
-        </div>
-      ) : (
-        <Link to="/tasks" className="block underline">
-          タスクを開く
-        </Link>
+          <Records tasks={card.linked_tasks} notes={card.related_notes} />
+        </>
       )}
     </article>
+  );
+}
+
+/** The server's omission/count/cursor is group-wide; it does not identify the missing statuses. */
+function hasUnseen(bucket: Column["groups"][Group]) {
+  return bucket.omitted_count > 0 || bucket.has_more || bucket.total_count > bucket.cards.length;
+}
+
+function MemberChips({
+  columns,
+  selected,
+  choose,
+  fresh,
+  state,
+}: {
+  columns: Column[];
+  selected: string;
+  choose: (index: number) => void;
+  fresh: boolean;
+  state: BoardState;
+}) {
+  return (
+    <nav aria-label="表示するメンバー" className="flex shrink-0 gap-2 overflow-x-auto px-2">
+      {columns.map((col, index) => {
+        const approvals = col.groups.awaiting_action;
+        const count = approvals.cards.filter((row) => row.status === "waiting_approval").length;
+        const incomplete = hasUnseen(approvals);
+        const running = col.groups.working.cards.find(
+          (row) => row.status === "running" || row.status === "handoff",
+        );
+        return (
+          <button
+            type="button"
+            key={col.member_id}
+            aria-pressed={selected === col.member_id}
+            className="min-h-[44px] shrink-0 rounded-full border px-3 text-xs aria-pressed:border-primary"
+            onClick={() => choose(index)}
+          >
+            {col.name}
+            {col.is_history_column && "（履歴）"}
+            {fresh && count > 0 && (
+              <span>
+                {" "}
+                承認{count}
+                {incomplete ? "件以上" : "件"}
+              </span>
+            )}
+            {fresh && col.action_required_count > 0 && count === 0 && (
+              <span> 要対応{col.action_required_count}件</span>
+            )}
+            {running && (
+              <span>
+                {" "}
+                実行中{" "}
+                {running.elapsed_sec !== null ? (
+                  <CompactClock
+                    base={running.elapsed_sec}
+                    received={cardTime(running, state.received)}
+                    ticking={
+                      !state.error &&
+                      !!running.started_at &&
+                      !running.ended_at &&
+                      !state.pages.has(JSON.stringify([col.member_id, "working"]))
+                    }
+                  />
+                ) : (
+                  "経過未確認"
+                )}
+              </span>
+            )}
+            {!fresh && <span> 状態未確認</span>}
+          </button>
+        );
+      })}
+    </nav>
   );
 }
 
@@ -431,21 +354,62 @@ function MemberColumn({
     const rows = key === "waiting" ? mergeWaiting(group.cards, local) : group.cards;
     const remaining = omitted(col, key);
     const phase = store.pageState(id, key);
-    if (!rows.length && !phase) return null;
+    if (!rows.length && !phase && !remaining && (key === "failed" || key === "waiting"))
+      return null;
+    const renderRows = (items: readonly (Card | OutboxEntry)[]) => (
+      <div className="space-y-[var(--board-card-gap)]">
+        {items.map((item) =>
+          "card_key" in item ? (
+            render(item)
+          ) : (
+            <LocalCard key={`local:${item.message_id}`} entry={item} />
+          ),
+        )}
+      </div>
+    );
+    // Both directions are projections of the same group snapshot. Do not allocate
+    // omitted cards by status or split its fetch cursor and failure state.
+    const approvalRows =
+      key === "awaiting_action"
+        ? group.cards.filter((card) => card.status === "waiting_approval")
+        : [];
+    const otherActionRows =
+      key === "awaiting_action"
+        ? group.cards.filter((card) => card.status !== "waiting_approval")
+        : [];
+    const countNote = (n: number) =>
+      `表示 ${n} 件${remaining > 0 || hasUnseen(group) ? "（省略分は状態未確認）" : ""}`;
     return (
       <section key={key} data-group={key} className="space-y-[var(--board-group-heading-gap)]">
-        <h4 className="text-xs font-semibold">
-          {titles[key]}　表示 {group.cards.length} 件・省略 {remaining} 件
-        </h4>
-        <div className="space-y-[var(--board-card-gap)]">
-          {rows.map((item) =>
-            "card_key" in item ? (
-              render(item)
-            ) : (
-              <LocalCard key={`local:${item.message_id}`} entry={item} />
-            ),
-          )}
-        </div>
+        {key === "awaiting_action" ? (
+          <>
+            <section
+              aria-label="あなたの承認待ち"
+              className="space-y-[var(--board-group-heading-gap)]"
+            >
+              <h4 className="text-xs font-semibold">
+                {titles[key]}　{countNote(approvalRows.length)}
+              </h4>
+              {renderRows(approvalRows)}
+            </section>
+            <section
+              aria-label="その他の要対応（承認以外）"
+              className="space-y-[var(--board-group-heading-gap)]"
+            >
+              <h4 className="text-xs font-semibold">
+                その他の要対応（承認以外）　{countNote(otherActionRows.length)}
+              </h4>
+              {renderRows(otherActionRows)}
+            </section>
+          </>
+        ) : (
+          <>
+            <h4 className="text-xs font-semibold">
+              {titles[key]}　表示 {group.cards.length} 件・省略 {remaining} 件
+            </h4>
+            {renderRows(rows)}
+          </>
+        )}
         {(phase === "failed" || phase === "retry") && (
           <p role="alert">続きを取得できませんでした。前回の表示を保持しています。</p>
         )}
@@ -480,14 +444,26 @@ function MemberColumn({
             ? { key: row.dataset.card, offset: row.getBoundingClientRect().top - y }
             : null;
       }}
-      style={{ width: narrow ? "100%" : "var(--board-column-width)" }}
+      style={narrow ? { width: "100%" } : { flex: "1 0 var(--board-column-width)" }}
       className="h-full min-w-0 shrink-0 space-y-[var(--board-group-gap)] overflow-y-auto overscroll-contain p-1 [overflow-wrap:anywhere]"
     >
       <ColumnHead col={col} icon={state.members.get(id)?.icon_preset_id ?? null} />
       {!hasCards && !state.missingDirectory && (
         <p className="text-sm">表示できるカードはありません</p>
       )}
-      {groups.map(groupRows)}
+      {(["awaiting_action", "working", "completed"] as const).map(groupRows)}
+      {(col.groups.failed.cards.length > 0 ||
+        col.groups.waiting.cards.length > 0 ||
+        local.length > 0 ||
+        store.pageState(id, "failed") ||
+        store.pageState(id, "waiting") ||
+        omitted(col, "failed") > 0 ||
+        omitted(col, "waiting") > 0) && (
+        <section aria-label="その他の状態（既存の分類）" className="space-y-2">
+          {groupRows("failed")}
+          {groupRows("waiting")}
+        </section>
+      )}
       {col.groups.completed.older_count > 0 && (
         <Button variant="outline" size="sm" onClick={history}>
           完了履歴を開く
@@ -498,7 +474,7 @@ function MemberColumn({
 }
 
 function widthQuery() {
-  return window.matchMedia?.("(min-width: 768px)");
+  return window.matchMedia?.("(min-width: 960px)");
 }
 
 function watchWidth(listener: () => void) {
@@ -655,14 +631,13 @@ export function BoardView({
       (col) =>
         locals.get(col.member_id)?.length || groups.some((key) => col.groups[key].cards.length),
     );
-  const render = (card: Card, active = shown) => (
+  const render = (card: Card) => (
     <BoardCard
       key={card.card_key}
       operations={store.operations}
+      project={store.project}
       card={card}
       state={state}
-      project={store.project}
-      active={active}
     />
   );
   const topHistory = (
@@ -718,15 +693,12 @@ export function BoardView({
           state={state}
           initial={history}
           back={() => setHistory(null)}
-          render={(card) => render(card, visible)}
+          render={render}
           remember={pos.seen}
         />
       )}
       <div className={history === null ? "flex min-h-0 flex-1 flex-col gap-2" : "hidden"}>
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4">
-          <Commander value={data.commander} />
-          {topHistory}
-        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4">{topHistory}</div>
         {!columns.length && <p className="px-4">表示できるメンバー列はありません</p>}
         {empty && (
           <div data-testid="board-empty" className="space-y-2 px-4">
@@ -741,40 +713,13 @@ export function BoardView({
           </div>
         )}
         {narrow && selected && (
-          <div className="flex flex-wrap items-center justify-between gap-1 px-2 text-xs">
-            <Button size="sm" variant="outline" disabled={index === 0} onClick={() => move(-1)}>
-              前のメンバー
-            </Button>
-            <span aria-live="polite">
-              {selected.name}
-              {selected.is_history_column && "（履歴）"}　{index + 1} / {columns.length}
-            </span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={index === columns.length - 1}
-              onClick={() => move(1)}
-            >
-              次のメンバー
-            </Button>
-            {badge(state) !== undefined && (
-              <>
-                <span>要対応 {selected.action_required_count} 件</span>
-                {selected.action_required_count > 0 && (
-                  <Button
-                    size="sm"
-                    onClick={() =>
-                      rail.current
-                        ?.querySelector("[data-group]")
-                        ?.scrollIntoView({ block: "start" })
-                    }
-                  >
-                    要対応を表示
-                  </Button>
-                )}
-              </>
-            )}
-          </div>
+          <MemberChips
+            columns={columns}
+            selected={selected.member_id}
+            fresh={!state.error && badge(state) !== undefined}
+            state={state}
+            choose={(target) => move(target - index)}
+          />
         )}
         <div
           ref={rail}

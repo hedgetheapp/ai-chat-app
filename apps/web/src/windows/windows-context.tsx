@@ -225,7 +225,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
   );
 
   const open = useCallback(
-    (options: OpenWindowOptions): WindowKey => {
+    function openWindow(options: OpenWindowOptions): WindowKey {
       const key = toWindowKey(options.target);
       const openerElement =
         options.triggerElement !== undefined
@@ -234,7 +234,13 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
             ? document.activeElement
             : null;
 
+      const fixedJob =
+        options.target.kind === "job" && options.presentation === "single-job-detail";
       const existing = windowsRef.current.find((w) => w.key === key);
+      if (existing && fixedJob && existing.presentation !== "single-job-detail") {
+        requestClose(key, () => openWindow(options));
+        return key;
+      }
       if (existing) {
         const focusAndRestoreExisting = () => {
           const nextZ = allocateZIndex();
@@ -270,9 +276,11 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         return key;
       }
 
-      const persisted = loadPersistedWindow(key);
+      const persisted = fixedJob ? null : loadPersistedWindow(key);
       const effectiveHost = getEffectiveHostSize();
-      const form: WindowForm = persisted?.form ?? options.initialForm ?? "drawer";
+      const form: WindowForm = fixedJob
+        ? "drawer"
+        : (persisted?.form ?? options.initialForm ?? "drawer");
       const displayState = persisted?.displayState ?? "normal";
       const restoreDisplayState =
         persisted?.restoreDisplayState ?? (displayState === "maximized" ? "maximized" : "normal");
@@ -285,6 +293,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
         const instance: WindowInstance = {
           key,
           target: options.target,
+          ...(fixedJob ? { presentation: "single-job-detail" as const } : {}),
           title: options.title,
           form,
           geometry: baseGeometry,
@@ -301,7 +310,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
           }
           return [...prev, instance];
         });
-        savePersistedWindow(key, toPersistedState(instance));
+        if (!fixedJob) savePersistedWindow(key, toPersistedState(instance));
       };
 
       const tryInsertWindow = (backgroundKeys: ReadonlySet<WindowKey>) => {
@@ -370,7 +379,8 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
   const switchForm = useCallback(
     (key: WindowKey, nextForm: WindowForm) => {
       const target = windowsRef.current.find((w) => w.key === key);
-      if (!target || target.form === nextForm) return;
+      if (!target || target.presentation === "single-job-detail" || target.form === nextForm)
+        return;
 
       const applySwitch = () => {
         const nextZ = allocateZIndex();
@@ -439,7 +449,12 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       const effectiveHost = getEffectiveHostSize();
       applyWindows((prev) =>
         prev.map((w) => {
-          if (w.key !== key || w.displayState === "minimized") return w;
+          if (
+            w.presentation === "single-job-detail" ||
+            w.key !== key ||
+            w.displayState === "minimized"
+          )
+            return w;
           const restoreDisplayState = w.displayState === "maximized" ? "maximized" : "normal";
           const minimizedPosition =
             w.minimizedPosition ?? getInitialMinimizedPosition(w.geometry, effectiveHost);
@@ -463,7 +478,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       const nextZ = allocateZIndex();
       applyWindows((prev) =>
         prev.map((w) => {
-          if (w.key !== key) return w;
+          if (w.presentation === "single-job-detail" || w.key !== key) return w;
           const nextDisplayState =
             w.displayState === "minimized" ? w.restoreDisplayState : "normal";
           const updated: WindowInstance = {
@@ -484,7 +499,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
       const nextZ = allocateZIndex();
       applyWindows((prev) =>
         prev.map((w) => {
-          if (w.key !== key) return w;
+          if (w.presentation === "single-job-detail" || w.key !== key) return w;
           const nextDisplayState = w.displayState === "maximized" ? "normal" : "maximized";
           const updated: WindowInstance = {
             ...w,
@@ -510,7 +525,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
 
       applyWindows((prev) =>
         prev.map((w) => {
-          if (w.key !== key) return w;
+          if (w.presentation === "single-job-detail" || w.key !== key) return w;
           const updated: WindowInstance = {
             ...w,
             geometry: clamped,
@@ -531,7 +546,7 @@ export function WindowsProvider({ children }: WindowsProviderProps) {
 
       applyWindows((prev) =>
         prev.map((w) => {
-          if (w.key !== key) return w;
+          if (w.presentation === "single-job-detail" || w.key !== key) return w;
           const updated: WindowInstance = {
             ...w,
             minimizedPosition: nextPos,
