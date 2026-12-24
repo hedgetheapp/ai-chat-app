@@ -434,6 +434,8 @@ it("matches asynchronous results to origin job, conversation and intervening req
     ),
   ).toBeNull();
   expect(previousOrigin(reply, [origin, later], [job], "T")).toBeNull();
+  // 結果が元依頼より先に現れる逆順でも、区間は成立しない（レビュー任意指摘）。
+  expect(previousOrigin(reply, [reply, origin, later], [job], "T")).toBeNull();
 });
 
 it("完了カードの先頭行に元依頼と278秒の実績を並べ、末尾のボタンで全文を開閉する", () => {
