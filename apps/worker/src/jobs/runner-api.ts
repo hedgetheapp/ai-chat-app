@@ -43,6 +43,7 @@ import {
 } from "../tasks/organize-proposal";
 import type { RouteOptions } from "./acceptance";
 import { processPendingHandoffs } from "./baton";
+import { normalizePublicSteps, readPublicSteps, serializePublicSteps } from "./public-steps";
 import { getJobCommitHandler, type JobCommitHandler } from "./registry";
 import {
   actualSecExprSql,
@@ -902,6 +903,7 @@ type CompleteInput = {
   runtimeEnvId: string | null;
   artifact?: CompleteArtifact | null;
   structuredActionsJson?: string | null;
+  publicStepsJson?: string | null;
 };
 
 type PreparedCompletion = {
@@ -926,6 +928,7 @@ export function buildCompleteBatch(
     runtimeEnvId,
     artifact = null,
     structuredActionsJson = null,
+    publicStepsJson = null,
   }: CompleteInput,
   {
     provider,
@@ -993,6 +996,16 @@ export function buildCompleteBatch(
       effectiveGuard,
       replyActionsJson,
     ),
+    ...(publicStepsJson !== null
+      ? [
+          db
+            .prepare(
+              `INSERT INTO message_public_steps (message_id, steps_json, created_at)
+               SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?)`,
+            )
+            .bind(messageId, publicStepsJson, nowIso, messageId),
+        ]
+      : []),
     ...commitSession(
       db,
       job,
@@ -1327,6 +1340,8 @@ export function registerRunnerJobRoutes(
     if (typeof content !== "string") return invalid("payload.content_md", "expected_string");
     const artifact = readCompleteArtifact(payloadObj.artifact);
     const rawStructuredActions = payloadObj.structured_actions;
+    const rawPublicSteps = payloadObj.public_steps;
+    const publicStepItems = readPublicSteps(rawPublicSteps);
     const outcome = readSessionOutcome(input.session_outcome);
     const runtimeEnvId = nullableString(input, "runtime_env_id") ?? null;
     const hashInput: Record<string, unknown> = {
@@ -1339,6 +1354,10 @@ export function registerRunnerJobRoutes(
     }
     if (rawStructuredActions !== undefined && rawStructuredActions !== null) {
       hashInput.structured_actions = rawStructuredActions;
+    }
+    // ステップありの場合だけ、受信したオブジェクトそのままを末尾に含める（契約 §3）。
+    if (publicStepItems !== null && publicStepItems.length > 0) {
+      hashInput.public_steps = rawPublicSteps;
     }
     const payloadHash = await defaultWebCryptoSha256Hex(JSON.stringify(hashInput));
     if (input.result_id !== resultId || input.payload_hash !== payloadHash) {
@@ -1457,6 +1476,11 @@ export function registerRunnerJobRoutes(
         content_md: content,
       },
     ]);
+    const publicStepsForm =
+      publicStepItems !== null && publicStepItems.length > 0
+        ? normalizePublicSteps(publicStepItems)
+        : null;
+    const publicStepsJson = publicStepsForm ? serializePublicSteps(publicStepsForm) : null;
     const statements = buildCompleteBatch(
       db,
       job,
@@ -1469,6 +1493,7 @@ export function registerRunnerJobRoutes(
         runtimeEnvId,
         artifact,
         structuredActionsJson,
+        publicStepsJson,
       },
       {
         provider,
