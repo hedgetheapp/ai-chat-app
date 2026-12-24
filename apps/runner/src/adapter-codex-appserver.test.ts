@@ -59,10 +59,37 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
  const base={threadId:thread,turnId:turn};
  const delta=(b,txt)=>notif("item/agentMessage/delta",{...b,itemId:"answer",delta:txt});
  if(mode==="early")delta(base,"答え");
+ if(mode==="public-summary"){
+   const notice=(m,v)=>notif(m,{...base,...v});
+   notice("item/started",{item:{type:"reasoning",id:"r1",summary:[]}});
+   notice("item/reasoning/summaryTextDelta",{itemId:"r1",summaryIndex:0,delta:"**Check"});
+ }
  ok({turn:{id:turn}});
  notif("turn/started",{threadId:thread,turn:{id:turn,status:"inProgress"}});
  delta({...base,turnId:"old"},"wrong turn");delta({...base,threadId:"elsewhere"},"wrong thread");
  if(mode!=="early")delta(base,"答え");
+ if(mode==="public-summary"||mode==="unpublished"){
+   const notice=(m,v)=>notif(m,{...base,...v});
+   const item=(m,id,summary,more={})=>notice(m,{item:{type:"reasoning",id,summary,...more}});
+   const part=(itemId,summaryIndex,txt,over={})=>notice("item/reasoning/summaryTextDelta",{itemId,summaryIndex,delta:txt,...over});
+   // Synthetic exclusion sentinels, never real model data.
+   notice("item/reasoning/textDelta",{itemId:"x",delta:"NOT_PUBLIC"});
+   item("item/completed","x",[],{content:["NOT_PUBLIC"],encrypted_content:"NOT_PUBLIC"});
+   part("other",0,"NOT_THIS_TURN",{turnId:"previous"});
+   part("other",0,"NOT_THIS_THREAD",{threadId:"other"});
+   part("bad",-1,"INVALID");
+   item("item/completed","bad",[{unexpected:"INVALID"}]);
+   if(mode==="public-summary"){
+     part("r1",0,"**\n日本語");
+     notice("item/reasoning/summaryPartAdded",{itemId:"r1",summaryIndex:1});
+     part("r1",1,"__Next__");
+     item("item/completed","r1",["**Check**\n日本語","__Final__"],{content:["NOT_PUBLIC"]});
+     item("item/completed","r1",["DUPLICATE"]);
+     part("r1",1,"LATE");
+     item("item/started","r2",[]);
+     item("item/completed","r2",["*別項目*"]);
+   }
+ }
  if(mode==="die")return process.exit(2);
  if(mode==="failed")return end("failed");
  if(mode==="failed_unauthorized")return end("failed",{message:"Unauthorized",codexErrorInfo:"unauthorized"});
@@ -182,6 +209,60 @@ async function until(fn: () => boolean) {
   expect(fn()).toBe(true);
 }
 describe("CodexAppServerAdapter", () => {
+  it("sends only scoped cumulative public summaries; final steps use authoritative item snapshots", async () => {
+    const a = adapter("public-summary");
+    const onProgress = vi.fn();
+    const out = await a.start({ ...input(), onProgress }).completion;
+    expect(out).toMatchObject({ kind: "completed", contentMd: "答え\n" });
+    expect(onProgress.mock.calls).toEqual([
+      [{ kind: "public_summary", text: "Check" }],
+      [{ kind: "public_summary", text: "Check 日本語" }],
+      [{ kind: "public_summary", text: "Check 日本語 Next" }],
+      [{ kind: "public_summary", text: "Check 日本語 Final", stepKind: "summary" }],
+      [{ kind: "public_summary", text: "別項目", stepKind: "summary" }],
+    ]);
+    expect(calls("thread/start")).toMatchObject([
+      { params: { config: { model_reasoning_summary: "detailed" } } },
+    ]);
+    expect(await a.start(input(true)).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { mode: "reuse_provider_session" },
+    });
+    expect(calls("thread/start")).toHaveLength(1);
+    expect(calls("turn/start")).toMatchObject([
+      { params: { summary: "detailed", effort: "high" } },
+      { params: { summary: "detailed", effort: "high" } },
+    ]);
+  });
+
+  it.each(["normal", "unpublished"])(
+    "keeps body and emits nothing without a public summary (%s)",
+    async (mode) => {
+      const onProgress = vi.fn();
+      const out = await adapter(mode).start({ ...input(), onProgress }).completion;
+      expect(out).toMatchObject({ kind: "completed", contentMd: "答え\n" });
+      expect(onProgress).not.toHaveBeenCalled();
+    },
+  );
+
+  it("finishes with no observer and isolates sync throws and async rejections", async () => {
+    const a = adapter("public-summary");
+    expect(await a.start(input()).completion).toMatchObject({
+      kind: "completed",
+      contentMd: "答え\n",
+    });
+    const onProgress = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        throw new Error("observer");
+      })
+      .mockRejectedValue(new Error("async observer"));
+    expect(await a.start({ ...input(true), onProgress }).completion).toMatchObject({
+      kind: "completed",
+      contentMd: "答え\n",
+    });
+    expect(onProgress).toHaveBeenCalledTimes(5);
+  });
   it("initializes once; correlates early deltas and terminal; measures last usage and reuses exact history", async () => {
     const a = adapter("early", {
       documents: [{ id: "doc", displayName: "d", contentMd: "fixture-doc" }],
