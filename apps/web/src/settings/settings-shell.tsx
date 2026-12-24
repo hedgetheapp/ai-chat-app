@@ -6,62 +6,68 @@ import { LogoutSection } from "./logout-dialog";
 export interface SettingsShellProps {
   readonly children: ReactNode;
   readonly testId?: string;
+  readonly standalone?: boolean;
+  readonly headerAction?: ReactNode;
 }
 
-/**
- * 設定系共通シェル（T-21 設計判断 1・8）。
- * - `/settings`（接続設定）・`/settings/setup`（初回セットアップ）・`/settings/members`（メンバー名鑑）で共用
- * - タブはルート連動。S2（`/settings/setup`）ではどちらのタブも選択状態にしない
- * - 末尾に控えめな副操作としてログアウトを配置
- */
-export function SettingsShell({ children, testId }: SettingsShellProps) {
+export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () => boolean } = {}) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const tabs = [
+    { to: "/settings/members", label: "メンバー名鑑" },
+    { to: "/settings", label: "AI接続先" },
+    { to: "/outbox", label: "送信箱" },
+  ] as const;
 
-  const isProvidersTab = pathname === "/settings";
-  const isMembersTab = pathname === "/settings/members";
+  return (
+    <nav
+      aria-label="設定ナビゲーション"
+      data-testid="settings-tabs"
+      className="mt-3 flex flex-wrap gap-2"
+    >
+      {tabs.map(({ to, label }) => (
+        <Link
+          key={to}
+          to={to}
+          onClick={(event) => {
+            if (to !== pathname && beforeNavigate && !beforeNavigate()) event.preventDefault();
+          }}
+          aria-current={pathname === to ? "page" : undefined}
+          className={cn(
+            "inline-flex min-h-[var(--size-touch-target-min)] items-center rounded-full border px-3 py-2 text-sm transition-colors",
+            pathname === to
+              ? "border-accent bg-surface font-semibold text-accent"
+              : "border-transparent font-medium text-muted-foreground hover:bg-surface hover:text-foreground",
+          )}
+        >
+          {label}
+        </Link>
+      ))}
+    </nav>
+  );
+}
 
+export function SettingsShell({
+  children,
+  testId,
+  standalone = false,
+  headerAction,
+}: SettingsShellProps) {
   return (
     <div
       data-testid={testId ?? "settings-shell"}
       className="mx-auto w-full max-w-[var(--settings-content-max-width)]"
     >
-      <header className="mb-6 border-b border-border pb-3">
-        <h2 className="text-lg font-semibold text-foreground">設定</h2>
-        <nav
-          aria-label="設定ナビゲーション"
-          data-testid="settings-tabs"
-          className="mt-3 flex flex-wrap gap-2"
-        >
-          <Link
-            to="/settings"
-            aria-current={isProvidersTab ? "page" : undefined}
-            className={cn(
-              "inline-flex min-h-[var(--size-touch-target-min)] items-center rounded-[var(--radius-md)] border px-3 py-2 text-sm transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
-              isProvidersTab
-                ? "border-accent bg-surface font-semibold text-accent"
-                : "border-transparent font-medium text-muted-foreground hover:bg-surface hover:text-foreground",
-            )}
-          >
-            接続設定
-          </Link>
-          <Link
-            to="/settings/members"
-            aria-current={isMembersTab ? "page" : undefined}
-            className={cn(
-              "inline-flex min-h-[var(--size-touch-target-min)] items-center rounded-[var(--radius-md)] border px-3 py-2 text-sm transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
-              isMembersTab
-                ? "border-accent bg-surface font-semibold text-accent"
-                : "border-transparent font-medium text-muted-foreground hover:bg-surface hover:text-foreground",
-            )}
-          >
-            メンバー名鑑
-          </Link>
-        </nav>
-      </header>
-
+      {!standalone && (
+        <header className="mb-6 border-b border-border pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-semibold text-foreground">設定</h2>
+            {headerAction}
+          </div>
+          <SettingsTabs />
+        </header>
+      )}
       <div>{children}</div>
-
-      <LogoutSection />
+      {!standalone && <LogoutSection />}
     </div>
   );
 }

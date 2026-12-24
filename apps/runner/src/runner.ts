@@ -3,8 +3,10 @@ import { join } from "node:path";
 import { APP_NAME } from "@ai-chat-app/shared";
 import type { ProviderAdapter } from "./adapter";
 import { ChatGptPlanAdapter } from "./adapter-chatgpt";
-import { CodexExecAdapter } from "./adapter-codex";
-import { GeminiAgyAdapter } from "./adapter-gemini";
+import { CodexExecAdapter, type CodexExecAdapterOptions } from "./adapter-codex";
+import { CodexAppServerAdapter } from "./adapter-codex-appserver";
+import { GeminiAgyAdapter, type GeminiAgyAdapterOptions } from "./adapter-gemini";
+import { GeminiAcpAdapter } from "./adapter-gemini-acp";
 import { MuseGadgetAdapter } from "./adapter-muse";
 import type { EnvExtraSpec } from "./adapter-runtime";
 import { type ChildRecord, ChildrenRegistry, isRecordGone, reapOrphans } from "./children";
@@ -37,24 +39,50 @@ function buildProxyEnvExtras(proxyEnv: ProxyEnvConfig): EnvExtraSpec[] {
   return extras;
 }
 
-export function createDefaultAdapters(config: RunnerConfig): Map<string, ProviderAdapter> {
+type GeminiDocuments = GeminiAgyAdapterOptions["documents"];
+function codexOptions(
+  resolved: ReturnType<typeof resolveAdapterConfig>,
+  envExtras: EnvExtraSpec[],
+  codexDocuments?: CodexExecAdapterOptions["documents"],
+): CodexExecAdapterOptions {
+  return {
+    binaryPath: resolved.codexBin,
+    providerHome: join(resolved.providerHomesRoot, "codex_exec"),
+    ...(codexDocuments !== undefined ? { documents: codexDocuments } : {}),
+    trialRootDir: resolved.trialRootDir,
+    timeoutMs: resolved.adapterTimeoutMs,
+    envExtras,
+  };
+}
+
+export function createDefaultAdapters(
+  config: RunnerConfig,
+  documents?: GeminiDocuments,
+  codexDocuments?: CodexExecAdapterOptions["documents"],
+): Map<string, ProviderAdapter> {
+  return buildAdapters(config, documents, codexDocuments);
+}
+
+function buildAdapters(
+  config: RunnerConfig,
+  documents?: GeminiDocuments,
+  codexDocuments?: CodexExecAdapterOptions["documents"],
+  preparedHost?: CodexAppServerAdapter,
+): Map<string, ProviderAdapter> {
   const resolved = resolveAdapterConfig(config);
   const envExtras = buildProxyEnvExtras(resolved.proxyEnv);
   const adapters = new Map<string, ProviderAdapter>();
-  const gemini = new GeminiAgyAdapter({
+  const GeminiAdapter = config.geminiAcpEnabled ? GeminiAcpAdapter : GeminiAgyAdapter;
+  const gemini = new GeminiAdapter({
     binaryPath: resolved.agyBin,
     providerHome: join(resolved.providerHomesRoot, "gemini_agy"),
     trialRootDir: resolved.trialRootDir,
     timeoutMs: resolved.adapterTimeoutMs,
     envExtras,
+    ...(documents !== undefined ? { documents } : {}),
   });
-  const codex = new CodexExecAdapter({
-    binaryPath: resolved.codexBin,
-    providerHome: join(resolved.providerHomesRoot, "codex_exec"),
-    trialRootDir: resolved.trialRootDir,
-    timeoutMs: resolved.adapterTimeoutMs,
-    envExtras,
-  });
+  const CodexAdapter = config.codexAppServerEnabled ? CodexAppServerAdapter : CodexExecAdapter;
+  const codex = preparedHost ?? new CodexAdapter(codexOptions(resolved, envExtras, codexDocuments));
   const chatgpt = new ChatGptPlanAdapter({
     binaryPath: resolved.chatgptPlanBin,
     providerHome: join(resolved.providerHomesRoot, "chatgpt_plan"),
@@ -87,6 +115,8 @@ export interface RunnerHandle {
 }
 
 type RunnerDeps = {
+  geminiDocuments?: GeminiDocuments;
+  codexDocuments?: CodexExecAdapterOptions["documents"];
   adapters?: Map<string, ProviderAdapter>;
   fetchFn?: typeof fetch;
   webSocketFactory?: WebSocketFactory;
@@ -105,6 +135,8 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
 
   let stopping = false;
   let executor: JobExecutor | undefined;
+  let acp: GeminiAcpAdapter | undefined;
+  let codexHost: CodexAppServerAdapter | undefined;
   let ws: RunnerWsClient | undefined;
   let pollTimer: NodeJS.Timeout | undefined;
   let heartbeatTimer: NodeJS.Timeout | undefined;
@@ -126,6 +158,19 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
 
   async function initialize(): Promise<void> {
     const notify = deps.notify ?? ((event: OpsEvent) => console.warn(JSON.stringify(event)));
+    // Register the Codex owner before the first await, but within initialize so
+    // construction failures still reject initialized and reach initialized.catch(stop).
+    if (config.codexAppServerEnabled) {
+      const supplied = deps.adapters?.get("codex_exec");
+      if (supplied instanceof CodexAppServerAdapter) {
+        codexHost = supplied;
+      } else {
+        const resolved = resolveAdapterConfig(config);
+        codexHost = new CodexAppServerAdapter(
+          codexOptions(resolved, buildProxyEnvExtras(resolved.proxyEnv), deps.codexDocuments),
+        );
+      }
+    }
     const children = await ChildrenRegistry.load(config);
     if (stopping) return;
 
@@ -161,9 +206,15 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
       authToken: config.authToken,
       fetchFn: deps.fetchFn,
     });
+    const adapters =
+      deps.adapters ?? buildAdapters(config, deps.geminiDocuments, deps.codexDocuments, codexHost);
+    const gemini = adapters.get("gemini_agy");
+    if (gemini instanceof GeminiAcpAdapter) acp = gemini;
+    const codex = adapters.get("codex_exec");
+    if (codex instanceof CodexAppServerAdapter) codexHost = codex;
     executor = new JobExecutor({
       api,
-      adapters: deps.adapters ?? createDefaultAdapters(config),
+      adapters,
       slots: new RunnerSlots({
         maxTotal: config.maxSlotsTotal,
         maxPerProvider: config.maxSlotsPerProvider,
@@ -268,7 +319,17 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
 
     void initialized
       .finally(async () => {
-        await Promise.all([executor?.stopAll(), heartbeatWrite]);
+        let bodyFailure: { reason: unknown } | undefined;
+        try {
+          await Promise.all([executor?.stopAll(), heartbeatWrite]);
+        } catch (reason) {
+          bodyFailure = { reason };
+        }
+        const ended = await Promise.allSettled([acp?.shutdown(), codexHost?.shutdown()]);
+        for (const entry of ended) {
+          if (entry.status === "rejected") throw entry.reason;
+        }
+        if (bodyFailure) throw bodyFailure.reason;
       })
       .then(stopped.resolve, stopped.reject);
   }

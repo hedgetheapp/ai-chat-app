@@ -66,6 +66,7 @@ export interface WindowContentProps {
 }
 
 export interface OpenWindowOptions {
+  readonly presentation?: "single-job-detail";
   readonly target: WindowTarget;
   readonly title: string;
   readonly renderContent: (props: WindowContentProps) => ReactNode;
@@ -74,6 +75,7 @@ export interface OpenWindowOptions {
 }
 
 export interface WindowInstance {
+  readonly presentation?: "single-job-detail";
   readonly key: WindowKey;
   readonly target: WindowTarget;
   readonly title: string;

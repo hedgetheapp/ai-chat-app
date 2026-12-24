@@ -1,3 +1,10 @@
+import type { MemberThemeColor } from "../components/member/member-theme-color";
+
+// Legacy readers may omit this field. null explicitly selects automatic color.
+export interface MemberThemePreference {
+  theme_color?: MemberThemeColor | null;
+}
+
 export type BinaryFlag = 0 | 1;
 
 export type CapabilityFlagKey =

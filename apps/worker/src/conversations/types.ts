@@ -46,9 +46,15 @@ export type MessageRow = {
   updated_at: string;
 };
 
+// 同期・履歴の応答で、保存済みステップがある発言にだけ付ける形。
+export type MessageWithPublicSteps = MessageRow & {
+  public_steps?: import("../jobs/public-steps").PublicStepsForm;
+};
+
 export type SyncJobSnapshotRow = {
   id: string;
   message_id: string;
+  target_member_id: string;
   turn_seq: number;
   status: JobStatus;
   cancel_requested: 0 | 1;
@@ -66,6 +72,7 @@ export type SyncJobSnapshotRow = {
 export type SyncJobSnapshot = {
   job_id: string;
   message_id: string;
+  target_member_id: string;
   turn_seq: number;
   status: JobStatus;
   cancel_requested: boolean;
@@ -78,6 +85,15 @@ export type SyncJobSnapshot = {
   started_at: string | null;
   ended_at: string | null;
   updated_at: string;
+  live_phase: string | null;
+  live_summary: string | null;
+};
+
+export type JobLiveProgressRow = {
+  job_id: string;
+  kind: "phase" | "public_summary";
+  phase: string | null;
+  live_text: string | null;
 };
 
 export type ThreadReplyCountEntry = {

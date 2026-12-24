@@ -2,14 +2,15 @@
  * T-23 会話同期セッション（`useConversationSyncSession`）の単体・結合テスト（Vitest）。
  *
  * 分担：
- * - 会話単位の直列化、適応型ポーリング（自動進行中のみ 5 秒間隔・判断待ち停止・非表示停止＋復帰即時同期）、
+ * - 会話単位の直列化、適応型ポーリング（活動直後は速い相・経過後は遅い相・未完ジョブ／自分の投稿直後の
+ *   安全弁でも継続・判断待ち停止・非表示停止＋復帰即時同期）、
  *   `reset_required` 全件再取得とスナップショット置換、通信失敗時のカーソル保持、完了遷移の 1 回だけ通知
  *   （初回復元での非通知・スナップショット更新と本文到着の非二重通知）を fake timers とモック fetch で決定的に担保する。
  * - 実ブラウザ上のリロード復元・ページ境界・画面復帰（F-02 / O-06 / J-06）は `apps/web/e2e/conversation.spec.ts` で担保する。
  */
 
 import "fake-indexeddb/auto";
-import { act, cleanup, renderHook } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboxProvider } from "../frame";
@@ -19,10 +20,14 @@ import {
   InMemoryLockManager,
   OutboxEngine,
 } from "../lib/outbox";
+import { LimitNotice, scopedThreadInfo, ThreadEntrance } from "./stage-one";
 import { conversationSessionStore } from "./store";
 import {
-  ACTIVE_SYNC_POLL_INTERVAL_MS,
+  ACTIVE_SYNC_POLL_FAST_MS,
+  ACTIVE_SYNC_POLL_FAST_WINDOW_MS,
+  ACTIVE_SYNC_POLL_SLOW_MS,
   conversationSession,
+  OWN_POST_POLL_GUARD_MS,
   useConversationSyncSession,
 } from "./sync-session";
 import type { ConversationSyncResponse, SyncJobSnapshot } from "./types";
@@ -284,7 +289,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
     expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["msg-1", "msg-2"]);
   });
 
-  it("polls at 5s only while auto_progressing & visible, stops when blocked/hidden, and syncs immediately on visibility/online return", async () => {
+  it("polls at the fast interval only while auto_progressing & visible, stops when blocked/hidden, and syncs immediately on visibility/online return", async () => {
     vi.useFakeTimers();
     const engine = createTestEngine("adaptive-poll");
     let syncCalls = 0;
@@ -310,44 +315,455 @@ describe("useConversationSyncSession (判断2・4)", () => {
     });
     expect(syncCalls).toBe(1);
 
-    // 自動進行中かつ可視中 → 5 秒ごとにポール
+    // 自動進行中かつ可視中（活動直後の速い相）→ 速い間隔ごとにポール
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_INTERVAL_MS);
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
     });
     expect(syncCalls).toBe(2);
 
-    // タブ非表示中はポール停止
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+    });
+    expect(syncCalls).toBe(3);
+
+    // タブ非表示中はポール停止（タイマーは進むが同期は増えない）
     await act(async () => {
       setDocumentVisibility("hidden");
-      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_INTERVAL_MS * 3);
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS * 3);
     });
-    expect(syncCalls).toBe(2);
+    expect(syncCalls).toBe(3);
 
     // 可視復帰で即時同期
     await act(async () => {
       setDocumentVisibility("visible");
       await flushMicrotasks();
     });
-    expect(syncCalls).toBe(3);
+    expect(syncCalls).toBe(4);
 
     // オンライン復帰で即時同期
     await act(async () => {
       window.dispatchEvent(new Event("online"));
       await flushMicrotasks();
     });
-    expect(syncCalls).toBe(4);
+    expect(syncCalls).toBe(5);
 
-    // 判断待ちで全て塞がれた（auto_progressing: false）状態に遷移 → ポール停止
+    // 判断待ちで全て塞がれた（auto_progressing: false）状態に遷移
+    // → 最後の 1 回が false を観測し、以降はポール停止
     autoProgressing = false;
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_INTERVAL_MS);
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+    });
+    expect(syncCalls).toBe(6);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS * 4);
+    });
+    expect(syncCalls).toBe(6);
+
+    // 遅い相の間隔まで進めても再開しない
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_SLOW_MS * 4);
+    });
+    expect(syncCalls).toBe(6);
+  });
+
+  it("drops the poll cadence to the slow interval once the fast window elapses without new activity", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("slow-poll");
+    let syncCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      syncCalls += 1;
+      // 進行中フラグは立てたまま、内容もジョブも一切変わらない（活動が無い状態）
+      return jsonResponse(
+        makeSyncResponse({ summary: { needs_attention: false, auto_progressing: true } }),
+      );
+    });
+
+    renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(1);
+
+    // 速い相（活動から 20 秒以内）は速い間隔ごとに 1 回
+    const fastSteps = ACTIVE_SYNC_POLL_FAST_WINDOW_MS / ACTIVE_SYNC_POLL_FAST_MS;
+    for (let step = 0; step < fastSteps; step += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+      });
+      expect(syncCalls).toBe(2 + step);
+    }
+
+    // 窓を越えたので次の予約は遅い相。速い間隔ぶんだけでは同期は増えない
+    const atSlowPhase = syncCalls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+    });
+    expect(syncCalls).toBe(atSlowPhase);
+
+    // 遅い間隔 1 回ぶんが経過して、ちょうど 1 回だけ増える
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_SLOW_MS - ACTIVE_SYNC_POLL_FAST_MS);
+    });
+    expect(syncCalls).toBe(atSlowPhase + 1);
+
+    // 以降も遅い間隔ごとに 1 回のまま
+    for (let step = 0; step < 3; step += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_SLOW_MS);
+      });
+      expect(syncCalls).toBe(atSlowPhase + 2 + step);
+    }
+  });
+
+  it("keeps polling while a working job remains in the snapshot even when auto_progressing is false", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("poll-job");
+    let syncCalls = 0;
+    let jobStatus: SyncJobSnapshot["status"] = "running";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      syncCalls += 1;
+      return jsonResponse(
+        makeSyncResponse({
+          summary: { needs_attention: false, auto_progressing: false },
+          job_snapshot: [makeJob({ job_id: "job-live", message_id: "msg-1", status: jobStatus })],
+        }),
+      );
+    });
+
+    renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(1);
+
+    // summary は false だが未完ジョブが手元にある → ポーリングは止まらない
+    for (let step = 0; step < 3; step += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+      });
+      expect(syncCalls).toBe(2 + step);
+    }
+
+    // 終端（completed）を観測した時点で、summary false のままなのでポーリング停止
+    jobStatus = "completed";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
     });
     expect(syncCalls).toBe(5);
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_INTERVAL_MS * 4);
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS * 5);
     });
     expect(syncCalls).toBe(5);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_SLOW_MS * 5);
+    });
+    expect(syncCalls).toBe(5);
+  });
+
+  it("polls for a while after an own-post receipt even though auto_progressing is false, then stops", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("own-post-guard");
+    const id = "conv-1";
+    const local = localFixture("own", false, 1);
+    // 自分の投稿の ack 受領を模す（entry.state ではなく save_ack で合図する形）
+    const ownPost = {
+      ...local,
+      entry: {
+        ...local.entry,
+        save_ack: {
+          ack: true as const,
+          message_id: "own",
+          job_ids: ["job-own"],
+          server_seq: 1,
+          turn_seq: 1,
+        },
+      },
+    };
+    let injected = false;
+    const read = engine.getConversationDisplay.bind(engine);
+    vi.spyOn(engine, "getConversationDisplay").mockImplementation((key) => {
+      const display = read(key);
+      return injected ? { ...display, rows: [...display.rows, ownPost] } : display;
+    });
+    let emit!: () => void;
+    vi.spyOn(engine, "subscribeConversation").mockImplementation((conversationId, listener) => {
+      emit = () => listener(engine.getConversationDisplay(conversationId));
+      return () => {};
+    });
+    let syncCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      syncCalls += 1;
+      // summary は false、ジョブも無し。ポーリングの理由になるものが何も無い状態
+      return jsonResponse(
+        makeSyncResponse({ summary: { needs_attention: false, auto_progressing: false } }),
+      );
+    });
+
+    renderSyncHook(engine, id);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(1);
+
+    // 進行中フラグも未完ジョブも無いので、時間が経ってもポーリングは起きない
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS * 5);
+    });
+    expect(syncCalls).toBe(1);
+
+    // 自分の投稿の ack を表示が観測した瞬間に即時同期し、以降もポーリングが続く
+    injected = true;
+    await act(async () => {
+      emit();
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(2);
+
+    for (let step = 0; step < 3; step += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+      });
+      expect(syncCalls).toBe(3 + step);
+    }
+
+    // 安全弁の 30 秒の間は summary が false のままでもポーリングが続く
+    // （速い相 1 秒ごと→遅い相 2 秒ごとで、期限の 30 秒に達するまで観測し続ける）
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(OWN_POST_POLL_GUARD_MS);
+    });
+    expect(syncCalls).toBe(26);
+
+    // 期限を越え、追加の活動も無いのでポーリングは止まる
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_SLOW_MS * 5);
+    });
+    expect(syncCalls).toBe(26);
+  });
+
+  it("keeps the fast poll cadence when sync responses are slow", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("slow-response-cadence");
+    let syncCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      syncCalls += 1;
+      // サーバ処理が遅く、応答が 400ms 後に返る状況を模す
+      await new Promise<void>((resolve) => setTimeout(resolve, 400));
+      return jsonResponse(
+        makeSyncResponse({ summary: { needs_attention: false, auto_progressing: true } }),
+      );
+    });
+
+    renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(400);
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(1);
+
+    // 応答が 400ms 遅れても 1 秒周期のまま（応答時間ぶん間隔が伸びない）
+    for (let step = 0; step < 4; step += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+      });
+      expect(syncCalls).toBe(2 + step);
+    }
+  });
+
+  it("keeps polling inside the own-post guard even when display updates keep arriving", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("own-post-guard-updates");
+    const id = "conv-1";
+    const local = localFixture("own", false, 1);
+    const ownPost = {
+      ...local,
+      entry: {
+        ...local.entry,
+        save_ack: {
+          ack: true as const,
+          message_id: "own",
+          job_ids: ["job-own"],
+          server_seq: 1,
+          turn_seq: 1,
+        },
+      },
+    };
+    let injected = false;
+    const read = engine.getConversationDisplay.bind(engine);
+    vi.spyOn(engine, "getConversationDisplay").mockImplementation((key) => {
+      const display = read(key);
+      return injected ? { ...display, rows: [...display.rows, ownPost] } : display;
+    });
+    let emit!: () => void;
+    vi.spyOn(engine, "subscribeConversation").mockImplementation((conversationId, listener) => {
+      emit = () => listener(engine.getConversationDisplay(conversationId));
+      return () => {};
+    });
+    let syncCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      syncCalls += 1;
+      return jsonResponse(
+        makeSyncResponse({ summary: { needs_attention: false, auto_progressing: false } }),
+      );
+    });
+
+    renderSyncHook(engine, id);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(1);
+
+    // 自分の投稿の ack を表示が観測した瞬間に即時同期し、以降もポーリングが続く
+    injected = true;
+    await act(async () => {
+      emit();
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(2);
+    const afterWake = syncCalls;
+
+    // 1000ms 周期より短い間隔（500ms ごと）で表示更新が届き続けても、
+    // ポーリングの発火予定は張り替えで後ろへずれない
+    for (let step = 0; step < 10; step += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      await act(async () => {
+        emit();
+        await flushMicrotasks();
+      });
+    }
+
+    // 安全弁の内側 5 秒間で、wake 同期とは別に 1 秒周期のポーリングが 3 回以上発火している
+    expect(syncCalls - afterWake).toBeGreaterThanOrEqual(3);
+  });
+
+  it("pulls the next poll in immediately when activity arrives during the slow phase", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("slow-phase-activity");
+    const id = "conv-1";
+    const local = localFixture("own", false, 1);
+    // 自分の投稿の ack 受領を模す（entry.state ではなく save_ack で合図する形）
+    const ownPost = {
+      ...local,
+      entry: {
+        ...local.entry,
+        save_ack: {
+          ack: true as const,
+          message_id: "own",
+          job_ids: ["job-own"],
+          server_seq: 1,
+          turn_seq: 1,
+        },
+      },
+    };
+    let injected = false;
+    const read = engine.getConversationDisplay.bind(engine);
+    vi.spyOn(engine, "getConversationDisplay").mockImplementation((key) => {
+      const display = read(key);
+      return injected ? { ...display, rows: [...display.rows, ownPost] } : display;
+    });
+    let emit!: () => void;
+    vi.spyOn(engine, "subscribeConversation").mockImplementation((conversationId, listener) => {
+      emit = () => listener(engine.getConversationDisplay(conversationId));
+      return () => {};
+    });
+    let syncCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes("/api/v1/conversations/conv-1/sync")) {
+        return jsonResponse({}, 404);
+      }
+      syncCalls += 1;
+      // 進行中フラグは立てたまま、内容もジョブも一切変わらない（活動が無い状態）
+      return jsonResponse(
+        makeSyncResponse({ summary: { needs_attention: false, auto_progressing: true } }),
+      );
+    });
+
+    renderSyncHook(engine, id);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(syncCalls).toBe(1);
+
+    // 速い相（活動から 20 秒以内）を抜けるまで速い間隔ごとに 1 回
+    let elapsed = 0;
+    const fastSteps = ACTIVE_SYNC_POLL_FAST_WINDOW_MS / ACTIVE_SYNC_POLL_FAST_MS;
+    for (let step = 0; step < fastSteps; step += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+      });
+      elapsed += ACTIVE_SYNC_POLL_FAST_MS;
+      expect(syncCalls).toBe(2 + step);
+    }
+
+    // 窓を越えたので次の予約は遅い相。遅い間隔 1 回ぶんでちょうど 1 回発火する
+    const atSlowPhase = syncCalls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+    });
+    elapsed += ACTIVE_SYNC_POLL_FAST_MS;
+    expect(syncCalls).toBe(atSlowPhase);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_SLOW_MS - ACTIVE_SYNC_POLL_FAST_MS);
+    });
+    elapsed += ACTIVE_SYNC_POLL_SLOW_MS - ACTIVE_SYNC_POLL_FAST_MS;
+    expect(syncCalls).toBe(atSlowPhase + 1);
+
+    // 遅い相の最後の発火から 1.5 秒（次の予定は 2 秒後）まで進める。まだ発火しない
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    elapsed += 1500;
+    expect(syncCalls).toBe(atSlowPhase + 1);
+    expect(elapsed).toBe(ACTIVE_SYNC_POLL_FAST_WINDOW_MS + ACTIVE_SYNC_POLL_SLOW_MS + 1500);
+    const beforeActivity = syncCalls;
+
+    // 活動が届くと速い相へ戻る。最後の発火 + 1 秒は既に過去なので次の発火は即時
+    injected = true;
+    await act(async () => {
+      emit();
+      await flushMicrotasks();
+    });
+    // 追加の update() が連続で届いても即時の発火予定は張り替えで失われない
+    for (let step = 0; step < 3; step += 1) {
+      await act(async () => {
+        emit();
+        await flushMicrotasks();
+      });
+    }
+
+    // わずかな時間で新しい同期が走る（遅い相の 2 秒周期を待たない）
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(syncCalls).toBeGreaterThanOrEqual(beforeActivity + 1);
   });
 
   it("re-fetches from after_seq=0 and replaces job_snapshot on reset_required", async () => {
@@ -1021,5 +1437,202 @@ describe("useConversationSyncSession (判断2・4)", () => {
       await result.current.syncNow();
     });
     expect(result.current.pendingBodies).toBe(false);
+  });
+
+  // G4 R2 の閉鎖証跡（再レビュー 08f1 の残存必須1件）：新規 wire の公開4項目
+  // （thread_kind／public_status／baton_limit_state／public_stages）が、実物の
+  // 同期セッション経路（fetch → parse → session の threadReplyCounts）を通って
+  // 保持・更新され、既存 UI の消費口（conversation-view と同じ scopedThreadInfo
+  // の引数形）→ ThreadEntrance／LimitNotice まで届くことを通しで確認する。
+  // あわせて、続く欠落（欄なしの再送）・一部更新・has_more ページング・
+  // reset_required で古い上限／状態が残らないこと、古い親・子 ID では
+  // 新メタが画面へ届かないことを同じ試験で比較する。
+  it("R2 closure: public thread metadata flows from sync wire through the real session to the existing UI", async () => {
+    const PARENT = "conv-1";
+    const ROOT = "msg-root-1";
+    const THREAD = "thread-1";
+    const syncBody = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      conversation_id: PARENT,
+      boundary_seq: 1,
+      applied_last_seq: 1,
+      has_more: false,
+      reset_required: false,
+      messages: [],
+      job_snapshot: [],
+      summary: { needs_attention: false, auto_progressing: false },
+      thread_reply_counts: [],
+      ...overrides,
+    });
+    const fullWire = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      conversation_id: THREAD,
+      root_message_id: ROOT,
+      reply_count: 3,
+      thread_kind: "orchestration",
+      public_status: "running",
+      baton_limit_state: "near",
+      public_stages: [
+        {
+          member_id: "mem-ai-1",
+          state: "running",
+          duration_sec: 5,
+          milestone_code: "checks_started",
+        },
+      ],
+      ...overrides,
+    });
+    const bareWire = (replyCount: number): Record<string, unknown> => ({
+      conversation_id: THREAD,
+      root_message_id: ROOT,
+      reply_count: replyCount,
+    });
+
+    let currentBody: Record<string, unknown> = syncBody({ thread_reply_counts: [fullWire()] });
+    let queuedBodies: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (!url.includes(`/api/v1/conversations/${PARENT}/sync`)) {
+        return jsonResponse({}, 404);
+      }
+      const next = queuedBodies.shift();
+      return jsonResponse(next ?? currentBody);
+    });
+
+    const { result } = renderSyncHook(createTestEngine("r2-closure"), PARENT);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 初回：4項目が実セッションの正本 threadReplyCounts に保持される。
+    const stored1 = result.current.threadReplyCounts[ROOT];
+    expect(stored1).toMatchObject({
+      conversation_id: THREAD,
+      root_message_id: ROOT,
+      reply_count: 3,
+      thread_kind: "orchestration",
+      public_status: "running",
+      baton_limit_state: "near",
+    });
+    expect(stored1?.public_stages).toEqual([
+      { member_id: "mem-ai-1", state: "running", duration_sec: 5, fact: "checks_started" },
+    ]);
+
+    // 既存 UI の消費口（conversation-view と同じ引数形）を通して画面部品まで届く。
+    const fresh = result.current.hasCaughtUpToBoundary && result.current.syncError === null;
+    const scoped1 = scopedThreadInfo(stored1, PARENT, ROOT, THREAD, fresh);
+    if (!scoped1) throw Error("scoped1");
+    const entrance = render(
+      <>
+        <ThreadEntrance
+          info={scoped1}
+          selected={false}
+          title="設計"
+          previews={{ items: [], status: "pending" }}
+          toggle={() => {}}
+        />
+        <LimitNotice state={scoped1.baton_limit_state} />
+      </>,
+    );
+    expect(entrance.container.querySelector(".cv-autonomous")).not.toBeNull();
+    expect(screen.getByText("試験を開始")).toBeVisible();
+    expect(screen.getByText(/バトン上限に近づいています/)).toBeVisible();
+    // 古い親・子 ID では新メタは画面へ届かない（null）。
+    expect(scopedThreadInfo(stored1, PARENT, "another-root", THREAD, fresh)).toBeNull();
+    expect(scopedThreadInfo(stored1, PARENT, ROOT, "another-child", fresh)).toBeNull();
+
+    // 一部更新：上限 near→reached、状態 running→waiting_approval へ置き換わる。
+    currentBody = syncBody({
+      boundary_seq: 2,
+      applied_last_seq: 2,
+      thread_reply_counts: [
+        fullWire({
+          reply_count: 4,
+          public_status: "waiting_approval",
+          baton_limit_state: "reached",
+          public_stages: [
+            {
+              member_id: "mem-ai-1",
+              state: "waiting_approval",
+              duration_sec: 9,
+              milestone_code: "checks_started",
+            },
+          ],
+        }),
+      ],
+    });
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    const stored2 = result.current.threadReplyCounts[ROOT];
+    expect(stored2).toMatchObject({
+      reply_count: 4,
+      thread_kind: "orchestration",
+      public_status: "waiting_approval",
+      baton_limit_state: "reached",
+    });
+    const scoped2 = scopedThreadInfo(stored2, PARENT, ROOT, THREAD, true);
+    entrance.rerender(<LimitNotice state={scoped2?.baton_limit_state} />);
+    expect(screen.getByText(/バトン上限に達しました/)).toBeVisible();
+    entrance.unmount();
+
+    // 欠落：欄なしのエントリが届くと、古い上限／状態は残らない（件数だけ残る）。
+    currentBody = syncBody({
+      boundary_seq: 3,
+      applied_last_seq: 3,
+      thread_reply_counts: [bareWire(5)],
+    });
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    const stored3 = result.current.threadReplyCounts[ROOT];
+    expect(stored3).toMatchObject({
+      conversation_id: THREAD,
+      root_message_id: ROOT,
+      reply_count: 5,
+    });
+    expect(stored3?.thread_kind).toBeUndefined();
+    expect(stored3?.public_status).toBeUndefined();
+    expect(stored3?.baton_limit_state).toBeUndefined();
+    expect(stored3?.public_stages).toBeUndefined();
+    const cleared = render(<LimitNotice state={stored3?.baton_limit_state} />);
+    expect(screen.queryByText(/バトン上限/)).toBeNull();
+    cleared.unmount();
+
+    // has_more ページング：中間ページの値は確定せず、最終ページの値だけが残る。
+    queuedBodies = [
+      syncBody({
+        boundary_seq: 5,
+        applied_last_seq: 4,
+        has_more: true,
+        thread_reply_counts: [fullWire({ reply_count: 99 })],
+      }),
+      syncBody({
+        boundary_seq: 5,
+        applied_last_seq: 5,
+        thread_reply_counts: [
+          fullWire({ reply_count: 6, public_status: "completed", baton_limit_state: "reached" }),
+        ],
+      }),
+    ];
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(queuedBodies).toHaveLength(0);
+    expect(result.current.threadReplyCounts[ROOT]).toMatchObject({
+      reply_count: 6,
+      public_status: "completed",
+      baton_limit_state: "reached",
+    });
+
+    // reset_required：再構成後の応答に無い root は、正本から消える。
+    queuedBodies = [
+      syncBody({ boundary_seq: 6, applied_last_seq: null, reset_required: true }),
+      syncBody({ boundary_seq: 6, applied_last_seq: 6, thread_reply_counts: [] }),
+    ];
+    await act(async () => {
+      await result.current.syncNow();
+    });
+    expect(queuedBodies).toHaveLength(0);
+    expect(result.current.threadReplyCounts[ROOT]).toBeUndefined();
+    expect(result.current.threadReplyCounts).toEqual({});
   });
 });

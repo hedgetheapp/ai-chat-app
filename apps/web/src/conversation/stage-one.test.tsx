@@ -1,0 +1,1772 @@
+// @vitest-environment jsdom
+import "fake-indexeddb/auto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { afterEach, expect, it, vi } from "vitest";
+import { OutboxProvider, type ProjectSummary, UnsavedChangesProvider } from "../frame";
+import {
+  type ConfirmedMessage,
+  type ConversationDisplayRow,
+  InMemoryBroadcastBus,
+  InMemoryLockManager,
+  OutboxEngine,
+  type OutboxEntry,
+} from "../lib/outbox";
+import { WindowsProvider } from "../windows";
+import { parseConversationSyncResponse } from "./api";
+import { ConversationComposer, explicitRecipients } from "./composer";
+import { landingIdentity } from "./conversation-view";
+import { JobStatusBar } from "./job-status-bar";
+import { MessageRow } from "./message-row";
+import { RelatedNotePill } from "./proposal-card";
+import {
+  BatonTargets,
+  CompletedCard,
+  CompletionPills,
+  holdNew,
+  LimitNotice,
+  LiveMembers,
+  previousOrigin,
+  StageFields,
+  scopedThreadInfo,
+  stageFieldsOf,
+  ThreadEntrance,
+} from "./stage-one";
+import { conversationSessionStore, selectedRecipientIds } from "./store";
+import type {
+  ConversationDetail,
+  ConversationMember,
+  ConversationSyncResponse,
+  SyncJobSnapshot,
+  ThreadReplyCountEntry,
+} from "./types";
+
+const engines: OutboxEngine[] = [];
+afterEach(() => {
+  cleanup();
+  conversationSessionStore.resetForTest();
+  for (const engine of engines.splice(0)) engine.stop();
+  vi.restoreAllMocks();
+});
+
+const MEMBERS: readonly ConversationMember[] = [
+  {
+    id: "mem-ai-1",
+    name: "アリス",
+    role_title: "設計担当",
+    icon_preset_id: "preset-01",
+    is_archived: false,
+  },
+];
+const MEMBERS_BY_ID = new Map(MEMBERS.map((m) => [m.id, m]));
+const PROJECTS = [
+  { id: "proj-alpha", name: "Alpha プロジェクト", status: "active" as const, sort_order: 1 },
+];
+const PROJECTS_WITH_BETA: readonly ProjectSummary[] = [
+  ...PROJECTS,
+  { id: "proj-beta", name: "Beta プロジェクト", status: "active", sort_order: 2 },
+];
+
+const THREAD_ID = "thread-1";
+const ROOT_ID = "msg-root-1";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function createTestEngine(suffix: string): OutboxEngine {
+  const bus = new InMemoryBroadcastBus();
+  const engine = new OutboxEngine({
+    dbName: `t_stage_one_${suffix}_${Math.random().toString(36).slice(2)}`,
+    lockManager: new InMemoryLockManager(),
+    broadcastChannel: bus.createChannel(),
+    transport: { sendMessage: async () => ({ status: 503, body: { error: "unavailable" } }) },
+    pollIntervalMs: 600_000,
+  });
+  engines.push(engine);
+  return engine;
+}
+
+function makeMessage(overrides: Partial<ConfirmedMessage> = {}): ConfirmedMessage {
+  return {
+    id: "msg-1",
+    conversation_id: "conv-main",
+    project_id: null,
+    server_seq: 1,
+    turn_seq: 1,
+    sender_type: "user",
+    sender_member_id: null,
+    content_md: "ユーザー発言",
+    delivery_status: "accepted",
+    job_id: null,
+    structured_actions_json: null,
+    created_at: "2026-12-15T01:02:03.000Z",
+    updated_at: "2026-12-15T01:02:03.000Z",
+    ...overrides,
+  };
+}
+
+function makeJob(overrides: Partial<SyncJobSnapshot> = {}): SyncJobSnapshot {
+  return {
+    job_id: "job-1",
+    message_id: "msg-1",
+    turn_seq: 1,
+    status: "running",
+    cancel_requested: false,
+    baton_source_type: "user_instruction",
+    baton_source_member_id: null,
+    baton_source_job_id: null,
+    result_message_id: null,
+    error_code: null,
+    error_message: null,
+    started_at: "2026-12-15T01:02:00.000Z",
+    ended_at: null,
+    updated_at: "2026-12-15T01:02:10.000Z",
+    ...overrides,
+  };
+}
+
+function makeEntry(overrides: Partial<OutboxEntry> = {}): OutboxEntry {
+  const messageId = overrides.message_id ?? "local-1";
+  return {
+    message_id: messageId,
+    conversation_id: "conv-main",
+    request: {
+      message_id: messageId,
+      content_md: "ローカル送信本文",
+      recipients: [{ member_id: "mem-ai-1" }],
+    },
+    enqueue_seq: 1,
+    enqueued_at: Date.parse("2026-12-15T01:00:00.000Z"),
+    state: "queued",
+    attempt_count: 0,
+    last_attempt_at: null,
+    last_error_class: null,
+    last_error_code: null,
+    last_error_message: null,
+    acceptance_unknown: false,
+    consecutive_temp_failures: 0,
+    temp_failure_started_at: null,
+    next_attempt_at: null,
+    save_ack: null,
+    replaces_message_id: null,
+    attempt_auth_generation: null,
+    reconcile_failed: false,
+    ...overrides,
+  };
+}
+
+function confirmedRow(message: ConfirmedMessage): ConversationDisplayRow {
+  return {
+    kind: "confirmed",
+    message_id: message.id,
+    server_seq: message.server_seq,
+    message,
+    display_category: "normal",
+    has_body: true,
+    local_outbox: null,
+  };
+}
+
+function localRow(entry: OutboxEntry): ConversationDisplayRow {
+  return {
+    kind: "local",
+    message_id: entry.message_id,
+    enqueue_seq: entry.enqueue_seq,
+    entry,
+    is_conflict_separate: false,
+    syncing_after_remote_delete: false,
+  };
+}
+
+interface RowExtra {
+  readonly threadInfo?: ThreadReplyCountEntry;
+  readonly onToggleThread?: (rootMessageId: string) => void;
+  readonly viewProjectId?: string | null;
+  readonly projects?: readonly ProjectSummary[];
+  readonly threadSlot?: ReactNode;
+}
+
+function rowElement(row: ConversationDisplayRow, extra: RowExtra = {}) {
+  return (
+    <UnsavedChangesProvider>
+      <WindowsProvider>
+        <MessageRow
+          stageOne
+          row={row}
+          allRows={[row]}
+          jobsForOrigin={[]}
+          membersById={MEMBERS_BY_ID}
+          projects={extra.projects ?? PROJECTS}
+          isMainConversation={false}
+          viewProjectId={extra.viewProjectId ?? null}
+          isThread={false}
+          isArchived={false}
+          hasZeroEnabledProviders={false}
+          hasCaughtUpToBoundary
+          hasSyncError={false}
+          frozenNowMs={null}
+          threadInfo={extra.threadInfo ?? null}
+          onToggleThread={extra.onToggleThread}
+          threadSlot={extra.threadSlot}
+          onSyncNow={async () => true}
+        />
+      </WindowsProvider>
+    </UnsavedChangesProvider>
+  );
+}
+
+function renderRow(row: ConversationDisplayRow, extra: RowExtra = {}) {
+  return render(rowElement(row, extra));
+}
+
+/** REF-02 の通常表示（HH:MM）。 */
+function hourMinute(value: string | number): string {
+  return new Intl.DateTimeFormat("ja-JP", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(new Date(value));
+}
+
+function makeDetail(lastServerSeq: number): ConversationDetail {
+  return {
+    id: THREAD_ID,
+    scope_type: "thread",
+    project_id: "proj-alpha",
+    parent_conversation_id: "conv-main",
+    root_message_id: ROOT_ID,
+    title: "設計検討スレッド",
+    reply_count: 3,
+    last_server_seq: lastServerSeq,
+    last_turn_seq: lastServerSeq,
+    last_message_at: "2026-12-15T02:20:00.000Z",
+    is_archived: 0,
+    created_at: "2026-12-15T02:00:00.000Z",
+    updated_at: "2026-12-15T02:20:00.000Z",
+    project_status: null,
+    project_is_archived: false,
+  };
+}
+
+function makeSync(messages: readonly ConfirmedMessage[]): ConversationSyncResponse {
+  return {
+    conversation_id: THREAD_ID,
+    boundary_seq: 20,
+    applied_last_seq: null,
+    has_more: false,
+    reset_required: false,
+    messages: [...messages],
+    job_snapshot: [],
+    summary: { needs_attention: false, auto_progressing: false },
+    thread_reply_counts: [],
+  };
+}
+
+/** 状態通知だけの 12 件（seq 9..20）。実発言は 1 件も含まない。 */
+const NOTICES: readonly ConfirmedMessage[] = Array.from({ length: 12 }, (_, i) => {
+  const seq = 9 + i;
+  return makeMessage({
+    id: `notice-${seq}`,
+    conversation_id: THREAD_ID,
+    server_seq: seq,
+    turn_seq: seq,
+    sender_type: "system",
+    sender_member_id: null,
+    content_md: `状態通知 ${seq}`,
+    delivery_status: "completed",
+    created_at: `2026-12-15T02:${String(seq).padStart(2, "0")}:00.000Z`,
+  });
+});
+
+/** 状態通知の直前にある実返信（seq 5）。 */
+const REAL_REPLY = makeMessage({
+  id: "reply-real",
+  conversation_id: THREAD_ID,
+  server_seq: 5,
+  turn_seq: 5,
+  sender_type: "ai_member",
+  sender_member_id: "mem-ai-1",
+  content_md: "直近の実返信の本文",
+  delivery_status: "completed",
+  created_at: "2026-12-15T02:05:00.000Z",
+});
+
+function mockThreadFetch(includeRealReply: boolean) {
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes(`/api/v1/conversations/${THREAD_ID}/sync`)) {
+      const afterSeq = Number(new URL(url, "http://localhost").searchParams.get("after_seq"));
+      return jsonResponse(
+        makeSync(includeRealReply && afterSeq === 0 ? [REAL_REPLY, ...NOTICES] : NOTICES),
+      );
+    }
+    if (url.includes(`/api/v1/conversations/${THREAD_ID}`)) return jsonResponse(makeDetail(20));
+    return jsonResponse({}, 404);
+  });
+}
+
+for (const label of [false, true]) {
+  for (const steps of [false, true]) {
+    for (const indexed of [false, true]) {
+      it(`independent public fields L=${label} S=${steps} indexed=${indexed}`, () => {
+        const { container } = render(
+          <StageFields
+            label={label ? "work_started" : undefined}
+            steps={steps ? ["checks_finished"] : []}
+            index={indexed ? 1 : undefined}
+          />,
+        );
+        expect(!!screen.queryByText("作業を開始")).toBe(label);
+        // No public session identifier has been defined; a history exists independently.
+        expect(container.textContent).not.toContain("#");
+        const button = screen.queryByRole("button", { name: "工程履歴" });
+        expect(!!button).toBe(steps);
+        if (button) {
+          expect(button.textContent).toContain(indexed ? "1/1" : "1");
+          expect(button.getAttribute("aria-expanded")).toBe("false");
+          fireEvent.click(button);
+          expect(button.getAttribute("aria-expanded")).toBe("true");
+          expect(screen.getByText("チェック完了")).toBeTruthy();
+        }
+      });
+    }
+  }
+}
+
+it("never manufactures an approval count or an empty member row", () => {
+  const { rerender } = render(<LiveMembers members={[]} working={new Set()} stale={false} />);
+  expect(screen.queryByRole("list")).toBeNull();
+  rerender(
+    <LiveMembers
+      members={[
+        { id: "m", name: "Astra", role_title: "", icon_preset_id: null, is_archived: false },
+      ]}
+      working={new Set(["m"])}
+      stale
+    />,
+  );
+  expect(screen.getByText(/Astra・稼働中/)).toBeTruthy();
+  expect(screen.queryByText(/承認待ち/)).toBeNull();
+});
+it("shows no reply chip for zero replies", () => {
+  render(
+    <ThreadEntrance
+      info={{ conversation_id: "T", root_message_id: "r", reply_count: 0 }}
+      selected={false}
+      title="root"
+      previews={{ items: [], status: "pending" }}
+      toggle={() => {}}
+    />,
+  );
+  expect(screen.queryByRole("button")).toBeNull();
+});
+it.each([false, true])("reply preview: one header toggle when selected=%s", (selected) => {
+  const toggle = vi.fn();
+  const testId = `thread-toggle-${ROOT_ID}`;
+  const { container } = render(
+    <ThreadEntrance
+      info={{ conversation_id: THREAD_ID, root_message_id: ROOT_ID, reply_count: 3 }}
+      selected={selected}
+      title="起点の依頼"
+      previews={{ items: [], status: "pending" }}
+      testId={testId}
+      toggle={toggle}
+    />,
+  );
+  const header = container.querySelector(".cv-preview > header:first-child");
+  expect(header?.firstElementChild).toBe(screen.getByText("↩ 3件の返信"));
+  const button = screen.getByTestId(testId);
+  expect(header?.lastElementChild).toBe(button);
+  expect(screen.getByRole("button")).toBe(button);
+  const label = selected ? "返信 3件（閉じる）" : "スレッドで返信（返信 3件）";
+  expect(button.textContent).toContain(label);
+  expect(button).toHaveAccessibleName(label);
+  expect(button).toHaveAttribute("aria-expanded", String(selected));
+  expect(screen.getByText(selected ? "閉じる" : "スレッドで返信 ›")).toBeVisible();
+  expect(button).toHaveAccessibleName(label);
+  fireEvent.click(button);
+  expect(toggle).toHaveBeenCalledTimes(1);
+});
+
+it("holds arrivals while reading history, drafting, focused, or offline", () => {
+  expect(holdNew(true, false, false, false)).toBe(false);
+  expect(holdNew(false, false, false, false)).toBe(true);
+  expect(holdNew(true, true, false, false)).toBe(true);
+  expect(holdNew(true, false, true, false)).toBe(true);
+  expect(holdNew(true, false, false, true)).toBe(true);
+});
+
+it("matches asynchronous results to origin job, conversation and intervening request", () => {
+  const row = (id: string, seq: number, member: boolean, conv = "T") =>
+    confirmedRow(
+      makeMessage({
+        id,
+        conversation_id: conv,
+        server_seq: seq,
+        sender_type: member ? "ai_member" : "user",
+        job_id: member ? "J" : null,
+      }),
+    );
+  const job = makeJob({
+    job_id: "J",
+    message_id: "r1",
+    result_message_id: "a1",
+    status: "completed",
+  });
+  const origin = row("r1", 1, false);
+  const later = row("r2", 2, false);
+  const reply = row("a1", 3, true);
+
+  expect(previousOrigin(reply, [origin, reply], [job], "T")).toBeNull();
+  expect(previousOrigin(reply, [origin, later, reply], [job], "T")?.message.id).toBe("r1");
+  expect(previousOrigin(reply, [origin, row("ai-2", 2, true), reply], [job], "T")).toBeNull();
+  expect(previousOrigin(reply, [origin, later, reply], [job], "B")).toBeNull();
+  expect(
+    previousOrigin(reply, [origin, later, reply], [{ ...job, job_id: "other" }], "T"),
+  ).toBeNull();
+
+  // 同じ会話の新しい確定本人発言だけが対象。別会話・未確定・元依頼自身は数えない。
+  const local = localRow(makeEntry({ conversation_id: "T" }));
+  expect(
+    previousOrigin(reply, [origin, row("r2", 2, false, "B"), local, origin, reply], [job], "T"),
+  ).toBeNull();
+  // 区間の外にある本人発言は対象外。結果行が表示行になければ区間を確定できない。
+  expect(
+    previousOrigin(
+      reply,
+      [row("before", 0, false), origin, reply, row("after", 4, false)],
+      [job],
+      "T",
+    ),
+  ).toBeNull();
+  expect(previousOrigin(reply, [origin, later], [job], "T")).toBeNull();
+  // 結果が元依頼より先に現れる逆順でも、区間は成立しない（レビュー任意指摘）。
+  expect(previousOrigin(reply, [reply, origin, later], [job], "T")).toBeNull();
+});
+
+it("完了カードの先頭行に元依頼と278秒の実績を並べ、末尾のボタンで全文を開閉する", () => {
+  const message = makeMessage({ content_md: "設計の確認\r\n依頼の補足" });
+  const job = makeJob({
+    status: "completed",
+    started_at: "2026-12-15T01:03:00.000Z",
+    ended_at: "2026-12-15T01:07:38.000Z",
+  });
+  const text = "結果1\n結果2\n結果3";
+  const { container } = render(
+    <CompletedCard origin={{ message, job }} text={text} full={<div>{text}</div>} />,
+  );
+  const header = container.querySelector(".cv-completed > .cv-completed-header:first-child");
+  expect(header?.querySelector(":scope > .cv-completed-ref")?.textContent).toBe(
+    `↪ ${hourMinute(message.created_at)} の依頼（設計の確認）`,
+  );
+  expect(screen.getByText("保存先情報未取得")).toBeTruthy();
+  expect(header?.querySelector(":scope > .cv-completed-pill")?.textContent).toBe("完了・4分38秒");
+
+  const button = screen.getByRole("button", { name: "差分・全文を開く ›", expanded: false });
+  expect(container.querySelector(".cv-completed > .cv-completed-footer:last-child > button")).toBe(
+    button,
+  );
+  expect(container.querySelector(".cv-excerpt")?.textContent).toBe(
+    "公開要約未取得（全文を開けます）",
+  );
+  expect(container.textContent).not.toContain("結果3");
+  fireEvent.click(button);
+  expect(button.getAttribute("aria-expanded")).toBe("true");
+  expect(button.textContent).toBe("全文を閉じる");
+  expect(container.querySelector(".cv-excerpt")).toBeNull();
+  expect(container.textContent).toContain(text);
+  fireEvent.click(button);
+  expect(button.getAttribute("aria-expanded")).toBe("false");
+  expect(button.textContent).toBe("差分・全文を開く ›");
+  expect(container.querySelector(".cv-excerpt")?.textContent).toBe(
+    "公開要約未取得（全文を開けます）",
+  );
+  expect(container.textContent).not.toContain("結果3");
+});
+
+it("完了カードは空の依頼先頭行を補わず、終了時刻がなければ完了のみを表示する", () => {
+  const message = makeMessage({ content_md: "\n依頼の補足" });
+  const job = makeJob({ status: "completed", ended_at: null });
+  const { container } = render(
+    <CompletedCard origin={{ message, job }} text="結果" full={<div>結果</div>} />,
+  );
+  expect(container.querySelector(".cv-completed-ref")?.textContent).toBe(
+    `↪ ${hourMinute(message.created_at)} の依頼（）`,
+  );
+  expect(container.querySelector(".cv-completed-pill")?.textContent).toBe("完了");
+});
+
+// 項目1：現行契約で取得できるのは「L / S / I がすべて不在」の組み合わせだけ。
+// 画面経路（JobStatusBar）でその組み合わせを確認する。8 通りの直接入力は上で網羅している。
+it("screen path: a running job shows no stage label, no history toggle and no session under the current contract", () => {
+  const engine = createTestEngine("job-status-bar");
+  const origin = makeMessage({ id: "msg-origin", job_id: "job-run" });
+  render(
+    <OutboxProvider engine={engine}>
+      <UnsavedChangesProvider>
+        <WindowsProvider>
+          <JobStatusBar
+            stageOne
+            originMessage={origin}
+            jobs={[
+              makeJob({
+                job_id: "job-run",
+                message_id: "msg-origin",
+                status: "running",
+                started_at: "2026-12-15T01:02:00.000Z",
+              }),
+            ]}
+            confirmedRows={[]}
+            membersById={MEMBERS_BY_ID}
+            projects={PROJECTS}
+            isMainConversation
+            isArchived={false}
+            hasZeroEnabledProviders={false}
+            hasCaughtUpToBoundary
+            hasSyncError={false}
+            frozenNowMs={null}
+            onSyncNow={async () => true}
+          />
+        </WindowsProvider>
+      </UnsavedChangesProvider>
+    </OutboxProvider>,
+  );
+  const item = screen.getByTestId("job-status-item-job-run");
+  const strip = screen.getByTestId("public-run-job-run");
+  expect(item.contains(strip)).toBe(false);
+  expect(strip.getAttribute("data-cv-running")).toBe("true");
+  // 常時表示の 1 行目（状態タイトル）と経過表示は維持される。
+  expect(strip.querySelector(".cv-run-title")?.textContent).toContain("作業中");
+  expect(screen.getByTestId("job-elapsed-job-run")).toBeTruthy();
+  // 段階ラベル（L）・工程履歴（S）・セッションID（I）は現行契約から取得できないため出さない。
+  expect(item.querySelector(".cv-step-label")).toBeNull();
+  expect(strip.querySelector(".cv-step-label")).toBeNull();
+  expect(strip.querySelector(".cv-step-list")).toBeNull();
+  expect(screen.queryByRole("button", { name: "工程履歴" })).toBeNull();
+  expect(item.querySelector(".cv-step-list")).toBeNull();
+  expect(item.textContent ?? "").not.toContain("#");
+});
+
+// 項目3：状態通知だけで埋まった直近 12 件でも、契約の範囲で最後の実発言まで遡る。
+it("reply preview: displays the latest real reply even when the last 12 entries are all status notices", async () => {
+  mockThreadFetch(true);
+  renderRow(confirmedRow(makeMessage({ id: ROOT_ID, content_md: "起点の依頼" })), {
+    threadInfo: { conversation_id: THREAD_ID, root_message_id: ROOT_ID, reply_count: 3 },
+    onToggleThread: () => {},
+  });
+  await waitFor(() => expect(screen.getByText("直近の実返信の本文")).toBeTruthy());
+  expect(screen.queryByText("返信の内容を取得できませんでした")).toBeNull();
+  // 状態通知は実発言のプレビューに混ざらない。
+  expect(screen.queryByText(/状態通知/)).toBeNull();
+});
+
+// 項目3：取得できないときは空の「取得完了」にせず、未取得であることを明示する。
+it("reply preview: shows the not-obtained state instead of an empty ready preview", async () => {
+  mockThreadFetch(false);
+  renderRow(confirmedRow(makeMessage({ id: ROOT_ID, content_md: "起点の依頼" })), {
+    threadInfo: { conversation_id: THREAD_ID, root_message_id: ROOT_ID, reply_count: 3 },
+    onToggleThread: () => {},
+  });
+  await waitFor(() => expect(document.querySelector("[data-preview-unavailable]")).toBeTruthy());
+  expect(screen.getByText("返信の内容を取得できませんでした")).toBeTruthy();
+  expect(document.querySelectorAll(".cv-preview-row")).toHaveLength(0);
+});
+
+// 項目3：返信件数が増えたらプレビューを再取得し、新しく確定した実返信を出す。
+it("reply preview: refetches and shows the newer real reply when the reply count grows", async () => {
+  let latest = REAL_REPLY;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes(`/api/v1/conversations/${THREAD_ID}/sync`)) {
+      const afterSeq = Number(new URL(url, "http://localhost").searchParams.get("after_seq"));
+      return jsonResponse(makeSync(afterSeq === 0 ? [latest, ...NOTICES] : NOTICES));
+    }
+    if (url.includes(`/api/v1/conversations/${THREAD_ID}`)) return jsonResponse(makeDetail(20));
+    return jsonResponse({}, 404);
+  });
+  const row = confirmedRow(makeMessage({ id: ROOT_ID, content_md: "起点の依頼" }));
+  const { rerender } = render(
+    rowElement(row, {
+      threadInfo: { conversation_id: THREAD_ID, root_message_id: ROOT_ID, reply_count: 3 },
+      onToggleThread: () => {},
+    }),
+  );
+  await waitFor(() => expect(screen.getByText("直近の実返信の本文")).toBeTruthy());
+  latest = makeMessage({
+    id: "reply-real-2",
+    conversation_id: THREAD_ID,
+    server_seq: 21,
+    turn_seq: 21,
+    sender_type: "ai_member",
+    sender_member_id: "mem-ai-1",
+    content_md: "増えた返信の本文",
+    delivery_status: "completed",
+    created_at: "2026-12-15T02:21:00.000Z",
+  });
+  rerender(
+    rowElement(row, {
+      threadInfo: { conversation_id: THREAD_ID, root_message_id: ROOT_ID, reply_count: 4 },
+      onToggleThread: () => {},
+    }),
+  );
+  await waitFor(() => expect(screen.getByText("増えた返信の本文")).toBeTruthy());
+  expect(screen.queryByText("直近の実返信の本文")).toBeNull();
+});
+
+it("B21–23: zero-reply orchestration renders explicit thread and published work, not an inferred handoff", () => {
+  const info: ThreadReplyCountEntry = {
+    conversation_id: THREAD_ID,
+    root_message_id: ROOT_ID,
+    reply_count: 0,
+    thread_kind: "orchestration",
+    public_status: "waiting_approval",
+    public_stages: [
+      { member_id: "mem-ai-1", fact: "candidate_saved", state: "completed", duration_sec: 65 },
+    ],
+  };
+  const view = render(
+    <ThreadEntrance
+      info={info}
+      members={MEMBERS_BY_ID}
+      selected={false}
+      title="設計"
+      previews={{ items: [], status: "pending" }}
+      toggle={() => {}}
+    />,
+  );
+  expect(screen.getByText("候補を保存")).toBeVisible();
+  expect(view.container.querySelector('[data-state="waiting_approval"]')).not.toBeNull();
+  expect(view.container.textContent).toContain("1分5秒");
+  view.rerender(
+    <ThreadEntrance
+      info={{ ...info, thread_kind: "discussion" }}
+      selected={false}
+      title="設計"
+      previews={{ items: [], status: "pending" }}
+      toggle={() => {}}
+    />,
+  );
+  expect(view.container.querySelector(".cv-autonomous")).toBeNull();
+});
+
+it("B24–25: only public work facts are projected; no execution/session identifier fallback", () => {
+  const job = makeJob({
+    public_phase: "checks_started",
+    public_work_steps: ["checks_finished"],
+    public_step_number: 1,
+  });
+  expect(stageFieldsOf(job)).toEqual({
+    label: "checks_started",
+    steps: ["checks_finished"],
+    index: 1,
+  });
+  const legacy = makeJob({ live_summary: "未承認の合成要約", live_phase: "未定義の合成工程" });
+  expect(stageFieldsOf(legacy).label).toBeUndefined();
+});
+
+it("B30–31: notice jumps to its own result and dismissal is independent", () => {
+  const jump = vi.fn(),
+    dismiss = vi.fn();
+  const notice = {
+    jobId: "result-job",
+    messageId: "root",
+    resultMessageId: "done",
+    conversationId: "conv",
+    detectedAt: 1,
+  };
+  const job = makeJob({
+    job_id: "result-job",
+    message_id: "root",
+    result_message_id: "done",
+    target_member_id: "mem-ai-1",
+  });
+  render(
+    <CompletionPills
+      ownerConversationId="conv"
+      notices={[notice]}
+      jobs={[job]}
+      members={MEMBERS_BY_ID}
+      jump={jump}
+      dismiss={dismiss}
+    />,
+  );
+  expect(screen.getByTestId("completed-notices-conv")).toBeInTheDocument();
+  const ownJump = screen.getByRole("button", { name: "対象行へ移動" });
+  expect(ownJump).toHaveTextContent("↓ アリスの完了報告を見る");
+  expect(ownJump).toHaveAccessibleDescription("↓ アリスの完了報告を見る");
+  fireEvent.click(ownJump);
+  expect(jump).toHaveBeenCalledWith(notice);
+  expect(dismiss).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "アリスの完了通知を閉じる" }));
+  expect(dismiss).toHaveBeenCalledWith("result-job");
+});
+
+// 項目5：通常表示は HH:MM、トグルで created_at の完全日時（年月日＋時分秒）を開く。
+it("stage-1 normal message row: HH:MM normally and the full created_at datetime on toggle", () => {
+  const createdAt = "2026-12-15T01:02:03.000Z";
+  renderRow(confirmedRow(makeMessage({ id: "msg-time", created_at: createdAt })));
+  const toggle = screen.getByTestId("stage-time-msg-time");
+  expect(toggle.textContent).toBe(hourMinute(createdAt));
+  expect(toggle.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(toggle.textContent).toMatch(/^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}:\d{2}$/);
+  expect(toggle.querySelector("time")?.getAttribute("dateTime")).toBe(createdAt);
+  fireEvent.click(toggle);
+  expect(toggle.textContent).toBe(hourMinute(createdAt));
+});
+
+// 項目5：送信箱行も同じ操作で enqueued_at の完全日時を開く。
+it("stage-1 outbox row: HH:MM normally and the full enqueued_at datetime on toggle", () => {
+  const enqueuedAt = Date.parse("2026-12-15T01:00:00.000Z");
+  renderRow(localRow(makeEntry({ message_id: "local-1", enqueued_at: enqueuedAt })));
+  const toggle = screen.getByTestId("stage-time-local-1");
+  expect(toggle.textContent).toBe(hourMinute(enqueuedAt));
+  expect(toggle.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(toggle.textContent).toMatch(/^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}:\d{2}$/);
+  expect(toggle.querySelector("time")?.getAttribute("dateTime")).toBe(
+    new Date(enqueuedAt).toISOString(),
+  );
+  fireEvent.click(toggle);
+  expect(toggle.textContent).toBe(hourMinute(enqueuedAt));
+});
+
+/** 確定行・送信箱行で共通のメッセージブロック構造。 */
+function expectCommonMessageBlock(article: Element) {
+  const block = article.querySelector(".cv-msg");
+  expect(block).toBeTruthy();
+  expect(Array.from(block?.children ?? []).map((child) => child.className)).toEqual([
+    "cv-avatar",
+    "cv-msg-main",
+  ]);
+  expect(block?.querySelector(".cv-msg-main > .cv-speaker > .cv-name")).toBeTruthy();
+  expect(block?.querySelector(".cv-msg-main > .cv-body")).toBeTruthy();
+  expect(block?.querySelector(".cv-speaker > [data-stage-time]")).toBeTruthy();
+}
+
+// 項目6：送信箱行と確定行が同じ構造（共通クラス）で組まれていることを描画で確認する。
+it("stage-1 outbox row and confirmed row share the common message-block structure", () => {
+  const { container: localContainer } = renderRow(localRow(makeEntry({ message_id: "local-1" })));
+  const localArticle = localContainer.querySelector('[data-testid="message-row-local-local-1"]');
+  expect(localArticle?.getAttribute("data-cv-row")).toBe("self");
+  expectCommonMessageBlock(localArticle as Element);
+  cleanup();
+  const { container: confirmedContainer } = renderRow(
+    confirmedRow(makeMessage({ id: "msg-struct" })),
+  );
+  const confirmedArticle = confirmedContainer.querySelector(
+    '[data-testid="message-row-msg-struct"]',
+  );
+  expect(confirmedArticle?.getAttribute("data-cv-row")).toBe("self");
+  expectCommonMessageBlock(confirmedArticle as Element);
+});
+
+// 行先バッジ：表示中の会話と同じ宛先なら出さず、異なる宛先のときだけ出す（本人発言の行で確認）。
+it.each([
+  { view: null, destination: null, expected: null },
+  { view: null, destination: "proj-alpha", expected: "Alpha プロジェクト" },
+  { view: "proj-alpha", destination: "proj-alpha", expected: null },
+  { view: "proj-alpha", destination: null, expected: "メイン会話" },
+  { view: "proj-alpha", destination: "proj-beta", expected: "Beta プロジェクト" },
+])(
+  "stage-1 destination badge: view=$view message=$destination shows $expected",
+  ({ view, destination, expected }) => {
+    const { container } = renderRow(
+      confirmedRow(makeMessage({ id: "msg-destination", project_id: destination })),
+      { viewProjectId: view, projects: PROJECTS_WITH_BETA },
+    );
+    const badge = container.querySelector(".cv-destination");
+    if (expected === null) {
+      expect(badge).toBeNull();
+    } else {
+      expect(badge).not.toBeNull();
+      expect(badge?.textContent).toBe(expected);
+    }
+  },
+);
+
+// §1.2：スレッド作成の常設行を置かない。返信の無い分岐可能行は ⋯ トリガを出さず、
+// スレッド操作ボタンだけを DOM に残す（開閉は行タップ／長押しが担う）。
+it("stage-1 branchable row without replies renders no permanent trigger, only the thread action", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-actions" })), { onToggleThread: () => {} });
+  expect(screen.queryByRole("button", { name: "発言の操作" })).toBeNull();
+  expect(document.querySelector(".cv-trigger")).toBeNull();
+  const action = screen.getByTestId("thread-toggle-msg-actions");
+  expect(action.getAttribute("aria-label")).toBe("スレッドを作成");
+  expect(action.textContent).toBe("スレッドを作成");
+});
+
+// §1.2：既存スレッドがある行は、返信が 0 件でも従来どおり「スレッドを開く」を出す。
+it("stage-1 row with an existing empty thread keeps the open-thread label and no trigger", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-open" })), {
+    threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-open", reply_count: 0 },
+    onToggleThread: () => {},
+  });
+  expect(screen.queryByRole("button", { name: "発言の操作" })).toBeNull();
+  const action = screen.getByTestId("thread-toggle-msg-open");
+  expect(action.getAttribute("aria-label")).toBe("スレッドを開く");
+  expect(action.textContent).toBe("スレッドを開く");
+});
+
+// §1.2：長押し（contextmenu）で行の操作メニューを開く。既定動作（ネイティブの
+// コンテキストメニュー）は抑止する（fireEvent は preventDefault されると false を返す）。
+it("stage-1 row context menu opens the thread action menu", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-ctx" })), { onToggleThread: () => {} });
+  const article = screen.getByTestId("message-row-msg-ctx");
+  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(fireEvent.contextMenu(article)).toBe(false);
+  expect(article.getAttribute("data-menu")).toBe("true");
+});
+
+// §1.2：行タップで開閉するが、操作要素のクリックでは開閉しない。
+it("stage-1 row tap toggles the thread action menu except on interactive children", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-tap" })), { onToggleThread: () => {} });
+  const article = screen.getByTestId("message-row-msg-tap");
+  const body = article.querySelector(".cv-body");
+  expect(body).toBeTruthy();
+  fireEvent.click(body as Element);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  fireEvent.click(body as Element);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  // 時刻トグル（button）は自身の操作だけを行い、メニューは開閉しない。
+  fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
+  expect(article.getAttribute("data-menu")).toBeNull();
+});
+
+// §1.2：スレッド操作ボタンは従来どおりハンドラを呼び、メニューを閉じる。
+it("stage-1 thread action button calls the toggle handler and closes the menu", () => {
+  const toggle = vi.fn();
+  renderRow(confirmedRow(makeMessage({ id: "msg-act" })), { onToggleThread: toggle });
+  const article = screen.getByTestId("message-row-msg-act");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  fireEvent.click(screen.getByTestId("thread-toggle-msg-act"));
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledWith("msg-act");
+  expect(article.getAttribute("data-menu")).toBeNull();
+});
+
+// §1.2／C2・C3：ポインタ起点のクリック（detail >= 1）では、メニューを閉じた後に
+// ボタンへ残る DOM フォーカスを解放する。残ったままだと :focus-within の開示ルールが
+// 効き続け、メニューが閉じても操作ボタンが見えたままになる。
+it("stage-1 thread action button releases focus after a pointer click", () => {
+  const toggle = vi.fn();
+  renderRow(confirmedRow(makeMessage({ id: "msg-pointer" })), { onToggleThread: toggle });
+  const article = screen.getByTestId("message-row-msg-pointer");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  const action = screen.getByTestId("thread-toggle-msg-pointer");
+  action.focus();
+  expect(document.activeElement).toBe(action);
+  fireEvent.click(action, { detail: 1 });
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledWith("msg-pointer");
+  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(document.activeElement).not.toBe(action);
+});
+
+// §1.2／C6：キーボード起動（Enter／Space は detail === 0 の click になる）では
+// フォーカスを保持し、focus-within による可視化＝到達性を損なわない。
+it("stage-1 thread action button keeps focus on keyboard activation", () => {
+  const toggle = vi.fn();
+  renderRow(confirmedRow(makeMessage({ id: "msg-key" })), { onToggleThread: toggle });
+  const article = screen.getByTestId("message-row-msg-key");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  const action = screen.getByTestId("thread-toggle-msg-key");
+  action.focus();
+  expect(document.activeElement).toBe(action);
+  fireEvent.click(action, { detail: 0 });
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledWith("msg-key");
+  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(document.activeElement).toBe(action);
+});
+
+// §1.2：開いたメニューは Escape と行外のポインタ押下でも閉じる。
+it("stage-1 row menu closes on Escape and on pointer-down outside the row", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-close" })), { onToggleThread: () => {} });
+  const article = screen.getByTestId("message-row-msg-close");
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(article.getAttribute("data-menu")).toBeNull();
+
+  fireEvent.contextMenu(article);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  fireEvent.pointerDown(document.body);
+  expect(article.getAttribute("data-menu")).toBeNull();
+});
+
+// §1.2：返信がある行（ThreadEntrance）と、ゲート外の行には行タップの開閉を付けない。
+it("stage-1 rows without the thread action gate get no row tap menu", () => {
+  mockThreadFetch(false);
+  renderRow(confirmedRow(makeMessage({ id: "msg-replies" })), {
+    threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-replies", reply_count: 3 },
+    onToggleThread: () => {},
+  });
+  const withReplies = screen.getByTestId("message-row-msg-replies");
+  fireEvent.click(withReplies.querySelector(".cv-body") as Element);
+  expect(withReplies.getAttribute("data-menu")).toBeNull();
+  cleanup();
+
+  // onToggleThread が無い行（ゲート外）は操作もタップ開閉も持たない。
+  renderRow(confirmedRow(makeMessage({ id: "msg-gated" })));
+  const gated = screen.getByTestId("message-row-msg-gated");
+  expect(screen.queryByTestId("thread-toggle-msg-gated")).toBeNull();
+  fireEvent.click(gated.querySelector(".cv-body") as Element);
+  expect(gated.getAttribute("data-menu")).toBeNull();
+});
+
+// §1.2：ProposalCard の <label> と <details><summary> は操作要素なので、そのクリックで
+// 行のメニューを開閉しない（label の文字を押すと target は label、開閉は summary が受ける）。
+it("stage-1 row tap ignores label and summary inside a proposal card", () => {
+  const proposal = JSON.stringify({
+    target_date: "2026-12-16",
+    base_list_version: 1,
+    add_user_tasks: [{ item_key: "item-1", title: "原稿の推敲" }],
+    reorder_user_tasks: [{ item_key: "order-1", ordered_tasks: [{ item_key: "item-1" }] }],
+    delegate_ai_tasks: [],
+    link_documents: [],
+  });
+  renderRow(
+    confirmedRow(
+      makeMessage({
+        id: "msg-proposal",
+        sender_type: "ai_member",
+        sender_member_id: "mem-ai-1",
+        delivery_status: "completed",
+        content_md: "整理案を提案します",
+        structured_actions_json: proposal,
+      }),
+    ),
+    { onToggleThread: () => {} },
+  );
+  const article = screen.getByTestId("message-row-msg-proposal");
+  const label = article.querySelector("label");
+  expect(label).toBeTruthy();
+  fireEvent.click(label as Element);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  const summary = article.querySelector("summary");
+  expect(summary).toBeTruthy();
+  fireEvent.click(summary as Element);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  // 非インタラクティブ領域（本文）のタップでは従来どおり開閉する。
+  fireEvent.click(article.querySelector(".cv-body") as Element);
+  expect(article.getAttribute("data-menu")).toBe("true");
+});
+
+// §1.2：インライン展開スレッドは親と同じ <article> の中に描画されるため、スレッド内の
+// タップ・右クリックを親行のメニュー開閉へ継承させない（スレッド自身の行が扱う）。
+it("stage-1 row tap and context menu ignore the inside of an inline thread", () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-inline" })), {
+    onToggleThread: () => {},
+    threadSlot: (
+      <div data-cv-thread="">
+        <p data-testid="inline-thread-body">スレッドの返信</p>
+      </div>
+    ),
+  });
+  const article = screen.getByTestId("message-row-msg-inline");
+  const inside = screen.getByTestId("inline-thread-body");
+  fireEvent.click(inside);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  // スレッド内ではネイティブのコンテキストメニューを抑止しない。
+  expect(fireEvent.contextMenu(inside)).toBe(true);
+  expect(article.getAttribute("data-menu")).toBeNull();
+  // 親行の本文タップは従来どおり開閉する。
+  fireEvent.click(article.querySelector(".cv-body") as Element);
+  expect(article.getAttribute("data-menu")).toBe("true");
+});
+
+/** 指定セレクタの最初の宣言ブロックを取り出す（整形の改行・字下げに依存しない）。 */
+function ruleBody(css: string, selector: string): string {
+  const start = css.indexOf(`${selector} {`);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const open = css.indexOf("{", start);
+  const close = css.indexOf("}", open);
+  return css.slice(open + 1, close);
+}
+
+it("stage-one stylesheet keeps the composer tools right-aligned when they wrap", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  expect(ruleBody(css, ".cv-tools")).toMatch(/margin-left:\s*auto;/);
+});
+
+// 項目6：共通ブロックに適用される値をスタイルシート側で静的に照合する。
+it("stage-one stylesheet collates the shared message-block, name and body values", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const block = ruleBody(css, ".cv-msg");
+  expect(block).toMatch(/display:\s*flex;/);
+  expect(block).toMatch(/align-items:\s*flex-start;/);
+  expect(block).toMatch(/gap:\s*10px;/);
+  // 幅区分（960px 以上）では 12px。
+  const desktop = css.slice(css.indexOf("@media (min-width: 960px)"));
+  expect(ruleBody(desktop, ".cv-msg")).toMatch(/gap:\s*12px;/);
+  for (const selector of [".cv-name", ".cv-speaker > strong"]) {
+    const name = ruleBody(css, selector);
+    expect(name).toMatch(/font-size:\s*13\.5px;/);
+    expect(name).toMatch(/font-weight:\s*600;/);
+  }
+  const body = ruleBody(css, ".cv-body");
+  expect(body).toMatch(/font-size:\s*14px;/);
+  expect(body).toMatch(/line-height:\s*20px;/);
+});
+
+// 件6：.cv-body 直下の Markdown ルート要素は leading-[var(--density-message-leading)]（1.625）を
+// 持つため、本文行高 20px を .cv-body と一致させる上書き規則が存在することを照合する。
+// 完了カード（CompletedCard）で確定発言を表示する経路は .cv-body > .cv-completed > div が
+// Markdown ルートになるため、両経路に line-height: 20px が宣言されていることを照合する。
+it("stage-one stylesheet overrides the markdown root line-height inside .cv-body to 20px", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const body = flatRuleBody(css, ".cv-body");
+  expect(body).toMatch(/line-height:\s*20px;/);
+  for (const selector of [".cv-body > div", ".cv-body .cv-completed > div"]) {
+    expect(selectorListRuleBody(css, selector)).toMatch(/line-height:\s*20px;/);
+  }
+});
+
+/** セレクタリストを分解し、指定セレクタを単独で含む宣言ブロックを取り出す（カンマ併記に追従）。 */
+function selectorListRuleBody(css: string, selector: string): string {
+  const flat = css.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\s+/g, " ");
+  let found: string | undefined;
+  for (const match of flat.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = (match[1] ?? "").split(",").map((part) => part.trim());
+    if (selectors.includes(selector)) {
+      found = match[2] ?? "";
+      break;
+    }
+  }
+  expect(found).toBeDefined();
+  return found ?? "";
+}
+
+/** 空白・改行の整形に依存せず、指定セレクタ文字列を含む宣言ブロックを取り出す。 */
+function flatRuleBody(css: string, selectorFragment: string): string {
+  const flat = css.replace(/\s+/g, " ");
+  const start = flat.indexOf(`${selectorFragment} {`);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const open = flat.indexOf("{", start);
+  const close = flat.indexOf("}", open);
+  return flat.slice(open + 1, close);
+}
+
+it("完了カードは依頼だけを1行省略し、完了ピルとフッター操作を右端に置く", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const header = flatRuleBody(css, ".cv-completed-header");
+  expect(header).toMatch(/display:\s*flex;/);
+  expect(header).toMatch(/flex-wrap:\s*nowrap;/);
+  expect(header).toMatch(/justify-content:\s*space-between;/);
+  const ref = flatRuleBody(css, ".cv-completed-ref");
+  expect(ref).toMatch(/min-width:\s*0;/);
+  expect(ref).toMatch(/overflow:\s*hidden;/);
+  expect(ref).toMatch(/text-overflow:\s*ellipsis;/);
+  expect(ref).toMatch(/white-space:\s*nowrap;/);
+  const pill = flatRuleBody(css, ".cv-completed-pill");
+  expect(pill).toMatch(/flex:\s*none;/);
+  expect(pill).toMatch(/white-space:\s*nowrap;/);
+  const footer = flatRuleBody(css, ".cv-completed-footer");
+  expect(footer).toMatch(/border-top:\s*1px solid #a8dab5;/);
+  expect(footer).toMatch(/display:\s*flex;/);
+  expect(footer).toMatch(/justify-content:\s*flex-end;/);
+});
+
+// 修正1・2：共通メッセージブロック化で .cv-actions / .cv-replies は [data-scroll-content] の
+// 直下子ではなくなったため、行ホバーでの分岐ボタン表示と開いているプレビューの強調は
+// 直下子結合子ではなく子孫として照合する（旧アンカーは一致しないので残さない）。
+it("stage-one stylesheet reveals the branch button on row hover without a direct-child anchor", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const flat = css.replace(/\s+/g, " ");
+  expect(flat).not.toContain("> [data-scroll-content] > .cv-actions");
+
+  const reveal = flatRuleBody(
+    css,
+    "[data-cv-row]:hover [data-scroll-content] .cv-actions .cv-branch",
+  );
+  expect(reveal).toMatch(/opacity:\s*1;/);
+  expect(reveal).toMatch(/pointer-events:\s*auto;/);
+});
+
+it("stage-one stylesheet highlights the open thread preview without a direct-child anchor", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const flat = css.replace(/\s+/g, " ");
+  expect(flat).not.toContain("> [data-scroll-content] > .cv-replies");
+
+  const highlight = flatRuleBody(
+    css,
+    '[data-cv-row]:has(> section[data-thread-ready="true"]) [data-scroll-content] .cv-replies .cv-preview[data-open]',
+  );
+  expect(highlight).toMatch(/border-color:\s*#c2d7fa;/);
+  expect(highlight).toMatch(/background:\s*#f4f8ff;/);
+});
+
+it("stage-one inline thread rows use the thread dimensions", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const row = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] [data-cv-row]");
+  expect(row).toContain("padding: var(--cv-thread-padding);");
+  expect(row).toContain("border-radius: var(--cv-thread-radius);");
+  expect(row).toContain("--cv-bar-width: var(--cv-thread-line);");
+  const avatar = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] .cv-avatar");
+  expect(avatar).toContain("width: var(--cv-thread-avatar);");
+  expect(avatar).toContain("height: var(--cv-thread-avatar);");
+});
+
+/** 指定セレクタを単独で含む宣言ブロックを、@media 内の規則も含めてすべて列挙する。 */
+function selectorListRuleBodies(css: string, selector: string): string[] {
+  const flat = css.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\s+/g, " ");
+  const bodies: string[] = [];
+  for (const match of flat.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = (match[1] ?? "").split(",").map((part) => part.trim());
+    if (selectors.includes(selector)) bodies.push(match[2] ?? "");
+  }
+  return bodies;
+}
+
+// AI（メンバー）発言は背景ボックスを持たない。アバター・話者名・本文はキャンバス上に直接置き、
+// 左バー（--cv-ink）だけを残す。自発言の塗りバブル（#f1f3f4）だけが背景を持つ。
+it("stage-one stylesheet gives AI rows no background box, only the member-colored left bar", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const ai = selectorListRuleBody(css, '[data-cv-row="ai"]');
+  expect(ai).not.toMatch(/background/);
+  // B-02（G1）でメンバー別色 var(--cv-member-ink) を優先し、未設定時は blue へ落とす形へ変更（調整役是正）。
+  expect(ai).toMatch(/--cv-ink:\s*var\(--cv-member-ink, var\(--color-member-blue\)\);/);
+  // どの @media 内を含め、AI 行に背景を与える規則は存在しない。
+  for (const selector of ['[data-cv-row="ai"]', '[data-cv-row="ai"]:hover']) {
+    const bodies = selectorListRuleBodies(css, selector);
+    expect(bodies.length).toBeGreaterThan(0);
+    for (const body of bodies) expect(body).not.toMatch(/background/);
+  }
+});
+
+// 共有の [data-cv-row] 規則が background: transparent を宣言するため、Tailwind の
+// bg-surface（@layer utilities）は打ち消され、AI 行は基本幅・hover・960px 以上・
+// スレッド内のいずれでも背景を持たない。自発言は後方の [data-cv-row="self"] が
+// 同特異性で上書きし、塗りバブル（#f1f3f4）を保つ。
+it("stage-one stylesheet cancels the row utility background on the shared row rule", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  expect(selectorListRuleBody(css, "[data-cv-row]")).toMatch(/background:\s*transparent;/);
+  // 自発言の塗りを上書きする self 規則が、共有規則より後方にあることも固定する。
+  const flat = css.replace(/\/\*[\s\S]*?\*\//g, " ");
+  const shared = flat.indexOf("[data-cv-row] {");
+  const self = flat.indexOf('[data-cv-row="self"] {');
+  expect(shared).toBeGreaterThanOrEqual(0);
+  expect(self).toBeGreaterThan(shared);
+});
+
+// B05: AI上下7px。列gapを6pxにして連続AI行の14px＋6pxで間隔を維持。
+it("B01 B05 B06: attached border, compensated gap, AI vertical padding and mono times", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const ai = selectorListRuleBody(css, '[data-cv-row="ai"]');
+  expect(ai).toMatch(/padding:\s*7px 11px;/);
+  expect(css).toContain("border-left: var(--cv-bar-width) solid var(--cv-ink)");
+  expect(css).toContain("border-radius: 4px 12px 12px 4px");
+  expect(css).toContain("font-family: var(--font-mono)");
+  expect(selectorListRuleBody(css, "[data-cv-column].cv-message-list")).toMatch(/gap:\s*6px;/);
+  const desktop = css.slice(css.indexOf("@media (min-width: 960px)"));
+  expect(ruleBody(desktop, '[data-cv-row="ai"]')).toMatch(/padding:\s*7px 12px;/);
+  expect(ruleBody(desktop, '[data-cv-row="ai"]:hover')).toMatch(/padding:\s*7px 12px;/);
+  // 上の 2 つの ruleBody は desktop 幅区分（960px 以上）の 7px 12px を固定する。
+  // こちらの selectorListRuleBody が返すのは最初に一致する宣言ブロック、すなわち
+  // 基本幅の併記規則 [data-cv-row="ai"], [data-cv-row="ai"]:hover の 7px 11px だけを固定する
+  // （幅区分を問わない、という意味ではない）。
+  expect(selectorListRuleBody(css, '[data-cv-row="ai"]:hover')).toMatch(/padding:\s*7px 11px;/);
+});
+
+// 自発言の塗りバブルは変更しない。
+it("stage-one stylesheet keeps the self row filled bubble unchanged", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const self = selectorListRuleBody(css, '[data-cv-row="self"]');
+  expect(self).toMatch(/background:\s*#f1f3f4;/);
+  expect(self).toMatch(/padding:\s*8px 11px;/);
+});
+
+it("B07–08: explicitly selected set only, no implicit all or partial fan-out if a recipient disappears", () => {
+  const a = MEMBERS.find((m) => m.id === "mem-ai-1");
+  if (!a) throw Error("member fixture");
+  const b = { ...a, id: "member-b" },
+    c = { ...a, id: "new-seat" };
+  expect(explicitRecipients([], [a, b])).toBeNull();
+  expect(explicitRecipients([a.id, b.id, a.id], [a, b, c])).toBeNull();
+  expect(explicitRecipients([a.id], [a, b, c])).toEqual([a.id]);
+  expect(explicitRecipients([a.id, b.id], [a])).toBeNull();
+  expect(explicitRecipients([a.id, b.id], [a, { ...b, is_archived: true }])).toBeNull();
+});
+it("B10–13: approval precedes running, only matching member jobs are counted", () => {
+  const nav = vi.fn(),
+    a = MEMBERS.find((m) => m.id === "mem-ai-1");
+  if (!a) throw Error("member fixture");
+  const job = makeJob({ job_id: "one", status: "waiting_approval", target_member_id: a.id });
+  render(
+    <LiveMembers
+      members={[a]}
+      working={new Set()}
+      stale={false}
+      jobs={[
+        job,
+        makeJob({ job_id: "two", status: "waiting_approval", target_member_id: "elsewhere" }),
+      ]}
+      navigateTo={nav}
+    />,
+  );
+  const button = screen.getByRole("button");
+  expect(button).toHaveTextContent("承認1");
+  expect(button.closest("li")).toHaveAttribute("data-awaiting", "true");
+  fireEvent.click(button);
+  expect(nav).toHaveBeenCalledWith(a.id, job, button);
+});
+it("B28–29: lack of an approved summary is not replaced with two lines of the original", () => {
+  const body = "本文を要約として流用しない";
+  render(
+    <CompletedCard
+      origin={{
+        message: makeMessage({ content_md: "別の依頼" }),
+        job: makeJob({ status: "completed" }),
+      }}
+      text={body}
+      full={<span>{body}</span>}
+    />,
+  );
+  expect(screen.queryByText(body)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "差分・全文を開く ›" }));
+  expect(screen.getByText(body)).toBeVisible();
+});
+
+it("B18–19: baton chip only for the known handoff from the exact origin; absence is not a limit warning", () => {
+  const j = makeJob({
+    message_id: "r",
+    baton_source_type: "ai_handoff",
+    baton_source_member_id: "src",
+    target_member_id: "mem-ai-1",
+  });
+  const view = render(
+    <>
+      <BatonTargets origin="other" sender="src" jobs={[j]} members={MEMBERS_BY_ID} />
+      <LimitNotice />
+    </>,
+  );
+  expect(view.container.textContent).toBe("");
+  view.rerender(
+    <>
+      <BatonTargets origin="r" sender="src" jobs={[j, j]} members={MEMBERS_BY_ID} />
+      <LimitNotice state="reached" />
+    </>,
+  );
+  expect(screen.getAllByText("→ アリスへ指示")).toHaveLength(1);
+  expect(screen.getByRole("status")).toHaveTextContent("バトン上限に達しました");
+});
+
+it("B07–09: main and thread placeholders, unconfirmed all never enables send without selection", () => {
+  const engine = createTestEngine("g4-composer");
+  const renderComposer = (thread: boolean) => (
+    <OutboxProvider engine={engine}>
+      <ConversationComposer
+        stageOne
+        thread={thread}
+        conversationId="g4-draft-test"
+        targetLabel="テスト"
+        candidateMembers={MEMBERS}
+        isArchived={false}
+        hasZeroEnabledProviders={false}
+      />
+    </OutboxProvider>
+  );
+  const view = render(renderComposer(false));
+  const input = screen.getByPlaceholderText("メッセージを入力（1名を指名）");
+  fireEvent.change(input, { target: { value: "テスト" } });
+  expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
+  view.rerender(renderComposer(true));
+  expect(screen.getByPlaceholderText("スレッドに返信…")).toBeVisible();
+});
+it("B34: a resolved related note is a named pill link with its original destination", () => {
+  render(<RelatedNotePill title="設計v2" href="/documents/test-note" />);
+  expect(screen.getByRole("link", { name: "関連ノート：設計v2" })).toHaveAttribute(
+    "href",
+    "/documents/test-note",
+  );
+  expect(screen.getByRole("link")).toHaveClass("cv-note-pill");
+});
+
+function wireFor(
+  entry: Record<string, unknown>,
+  jobs: Record<string, unknown>[] = [],
+  reset = false,
+) {
+  const parsed = parseConversationSyncResponse({
+    ...makeSync([]),
+    conversation_id: "conv-main",
+    thread_reply_counts: [entry],
+    job_snapshot: jobs,
+    reset_required: reset,
+  });
+  if (!parsed) throw Error("invalid synthetic sync");
+  return parsed;
+}
+const rootEntry = {
+  conversation_id: THREAD_ID,
+  root_message_id: ROOT_ID,
+  reply_count: 0,
+};
+const emptyPreview = { items: [], status: "pending" as const };
+
+it("R2: wire metadata is shared with count entries, replaced on missing/reset and scoped by identity", () => {
+  const received = wireFor({
+    ...rootEntry,
+    thread_kind: "orchestration",
+    public_status: "running",
+    baton_limit_state: "reached",
+    public_stages: [
+      {
+        member_id: "mem-ai-1",
+        state: "running",
+        duration_sec: 5,
+        milestone_code: "checks_started",
+      },
+    ],
+  }).thread_reply_counts[0];
+  if (!received) throw Error("entry");
+  conversationSessionStore.expandThread("conv-main", {
+    threadConversationId: received.conversation_id,
+    rootMessageId: ROOT_ID,
+    title: "設計",
+    isArchived: false,
+  });
+  const expanded = conversationSessionStore.getViewState("conv-main").expandedThreads[ROOT_ID];
+  if (!expanded) throw Error("expanded");
+  const scoped = scopedThreadInfo(received, "conv-main", ROOT_ID, expanded.threadConversationId);
+  if (!scoped) throw Error("scope");
+  const view = render(
+    <>
+      <ThreadEntrance
+        info={scoped}
+        selected={false}
+        title="設計"
+        previews={emptyPreview}
+        toggle={() => {}}
+      />
+      <LimitNotice state={scoped.baton_limit_state} />
+    </>,
+  );
+  expect(view.container.querySelector(".cv-autonomous")).not.toBeNull();
+  expect(screen.getByText("試験を開始")).toBeVisible();
+  expect(screen.getByText(/バトン上限に達しました/)).toBeVisible();
+  const near = wireFor({ ...rootEntry, baton_limit_state: "near", thread_kind: "discussion" })
+    .thread_reply_counts[0];
+  if (!near) throw Error("near");
+  view.rerender(<LimitNotice state={near.baton_limit_state} />);
+  expect(screen.getByText(/バトン上限に近づいています/)).toBeVisible();
+  const oldWorker = wireFor(rootEntry).thread_reply_counts[0];
+  if (!oldWorker) throw Error("old worker");
+  // Explicit undefined values clear a prior object-spread merge.
+  expect({ ...received, ...oldWorker }.baton_limit_state).toBeUndefined();
+  expect({ ...received, ...oldWorker }.thread_kind).toBeUndefined();
+  const reset = wireFor({ ...rootEntry, baton_limit_state: "reached" }, [], true)
+    .thread_reply_counts[0];
+  expect(reset?.baton_limit_state).toBeUndefined();
+  expect(scopedThreadInfo(received, "conv-main", "another-root")).toBeNull();
+  expect(scopedThreadInfo(received, "conv-main", ROOT_ID, "another-child")).toBeNull();
+  expect(
+    scopedThreadInfo(received, "conv-main", ROOT_ID, THREAD_ID, false)?.baton_limit_state,
+  ).toBeUndefined();
+});
+
+it("R3: wire free text, out-of-range indexes, oversized and partially invalid lists never become public output", () => {
+  const parsed = wireFor(
+    {
+      ...rootEntry,
+      thread_kind: "orchestration",
+      baton_limit_state: "not-a-limit",
+      public_stages: [
+        { member_id: "mem-ai-1", state: "running", duration_sec: 1, summary: "合成の未承認要約" },
+        { member_id: "mem-ai-1", state: "not-a-state", duration_sec: 2 },
+      ],
+    },
+    [
+      {
+        ...makeJob(),
+        live_summary: "合成の未承認文",
+        live_phase: "not-a-phase",
+        public_milestone_codes: ["received", "not-a-code"],
+        public_step_number: 99,
+        public_result_summary: "未承認の保存結果",
+        public_saved_note: "未承認の保存メモ",
+      },
+    ],
+  );
+  const entry = parsed.thread_reply_counts[0],
+    job = parsed.job_snapshot[0];
+  if (!entry || !job) throw Error("fixture");
+  expect(entry.public_stages).toBeUndefined();
+  expect(entry.baton_limit_state).toBeUndefined();
+  expect(job.public_work_steps).toBeUndefined();
+  expect(job.public_step_number).toBeUndefined();
+  expect(stageFieldsOf(job).label).toBeUndefined();
+  expect(job).not.toHaveProperty("public_result_summary");
+  expect(job).not.toHaveProperty("public_saved_note");
+  expect(
+    wireFor({ ...rootEntry, public_stages: Array.from({ length: 65 }, () => ({})) })
+      .thread_reply_counts[0]?.public_stages,
+  ).toBeUndefined();
+  const valid = wireFor(rootEntry, [
+    {
+      ...makeJob(),
+      live_phase: "checks_started",
+      public_milestone_codes: ["received"],
+      public_step_number: 2,
+    },
+  ]).job_snapshot[0];
+  expect(valid?.public_phase).toBe("checks_started");
+  expect(valid?.public_step_number).toBeUndefined();
+});
+
+it("R5: old worker, discussion and explicit orchestration keep verified origin facts without inferring kind", () => {
+  const job = makeJob({
+    job_id: "old-fact",
+    message_id: ROOT_ID,
+    status: "completed",
+    started_at: "2026-12-15T01:00:00Z",
+    ended_at: "2026-12-15T01:01:05Z",
+  });
+  const makeEntrance = (info: ThreadReplyCountEntry, stale = false) => (
+    <ThreadEntrance
+      info={info}
+      selected={false}
+      title="設計"
+      previews={emptyPreview}
+      toggle={() => {}}
+      originJobs={[job]}
+      stale={stale}
+    />
+  );
+  const view = render(makeEntrance(rootEntry));
+  expect(view.container.querySelector(".cv-autonomous")).toBeNull();
+  expect(screen.getByTestId("origin-job-fact-old-fact")).toHaveTextContent("1分5秒");
+  view.rerender(makeEntrance({ ...rootEntry, thread_kind: "discussion" }));
+  expect(view.container.querySelector(".cv-autonomous")).toBeNull();
+  expect(screen.getByTestId("origin-job-fact-old-fact")).toHaveTextContent("完了");
+  view.rerender(makeEntrance({ ...rootEntry, thread_kind: "orchestration" }));
+  expect(view.container.querySelector(".cv-autonomous")).not.toBeNull();
+  expect(screen.getByTestId("origin-job-fact-old-fact")).toHaveTextContent("1分5秒");
+  view.rerender(makeEntrance({ ...rootEntry, thread_kind: "orchestration" }, true));
+  expect(view.container.querySelector(".cv-autonomous")).toBeNull();
+  expect(screen.getByTestId("origin-job-fact-old-fact")).toHaveTextContent("最終取得時");
+});
+
+it("R5: no invented time, multiple exact origin jobs and no cross-origin facts", () => {
+  render(
+    <ThreadEntrance
+      info={rootEntry}
+      selected={false}
+      title="設計"
+      previews={emptyPreview}
+      toggle={() => {}}
+      originJobs={[
+        makeJob({
+          job_id: "no-time",
+          message_id: ROOT_ID,
+          status: "completed",
+          started_at: null,
+          ended_at: null,
+        }),
+        makeJob({ job_id: "second", message_id: ROOT_ID, status: "waiting_approval" }),
+        makeJob({ job_id: "wrong", message_id: "other-root", status: "completed" }),
+      ]}
+    />,
+  );
+  expect(screen.getByTestId("origin-job-fact-no-time")).not.toHaveTextContent(/経過|実績/);
+  expect(screen.getByTestId("origin-job-fact-second")).toBeVisible();
+  expect(screen.queryByTestId("origin-job-fact-wrong")).toBeNull();
+});
+
+it("R4: current-owner notices and the old authorized window notices have distinct destinations", () => {
+  const first = {
+    jobId: "j-one",
+    messageId: "r-one",
+    resultMessageId: "a-one",
+    conversationId: "conv",
+    detectedAt: 1,
+  };
+  const second = {
+    jobId: "j-two",
+    messageId: "r-two",
+    resultMessageId: "a-two",
+    conversationId: "conv",
+    detectedAt: 2,
+  };
+  const cross = {
+    jobId: "j-cross",
+    messageId: "r-cross",
+    resultMessageId: "a-cross",
+    conversationId: "other",
+    detectedAt: 3,
+  };
+  const jump = vi.fn(),
+    dismiss = vi.fn();
+  const makePills = (isWindow: boolean) => (
+    <CompletionPills
+      ownerConversationId="conv"
+      isWindow={isWindow}
+      notices={[first, second, cross]}
+      jobs={[]}
+      members={MEMBERS_BY_ID}
+      jump={jump}
+      dismiss={dismiss}
+    />
+  );
+  const view = render(makePills(false));
+  const ownedJumps = screen.getAllByRole("button", { name: "対象行へ移動" });
+  expect(ownedJumps).toHaveLength(2);
+  for (const button of ownedJumps) {
+    expect(button).toHaveTextContent("↓ 完了報告を見る");
+    expect(button).toHaveAccessibleDescription("↓ 完了報告を見る");
+  }
+  expect(screen.queryByText("↓ 別会話の完了報告を見る")).toBeNull();
+  view.rerender(makePills(true));
+  const windowJumps = screen.getAllByRole("button", { name: "対象行へ移動" });
+  expect(windowJumps).toHaveLength(3);
+  const crossJump = windowJumps.find((button) =>
+    button.textContent?.includes("別会話の完了報告を見る"),
+  );
+  if (!crossJump) throw Error("cross");
+  expect(crossJump).toHaveAccessibleDescription("↓ 別会話の完了報告を見る");
+  fireEvent.click(crossJump);
+  expect(jump).toHaveBeenCalledWith(cross);
+  expect(dismiss).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "別会話の完了通知を閉じる" }));
+  expect(dismiss).toHaveBeenCalledWith("j-cross");
+  const buttons = screen
+    .getAllByRole("button", { name: "対象行へ移動" })
+    .filter((button) => button.textContent?.trim() === "↓ 完了報告を見る");
+  expect(buttons).toHaveLength(2);
+  const secondButton = buttons[1];
+  if (!secondButton) throw Error("second");
+  fireEvent.click(secondButton);
+  expect(jump).toHaveBeenLastCalledWith(second);
+});
+
+it("R4: the independent unread jump is not suppressed by a completion notice", () => {
+  const source = readFileSync(resolve(import.meta.dirname, "conversation-view.tsx"), "utf-8");
+  expect(source).toMatch(/\{hasUnreadNew\s*\?\s*\(/);
+  expect(source).not.toMatch(/hasUnreadNew\s*&&\s*!session\.completedNotices/);
+  expect(source).toMatch(/if \(currentCount > before\.count\)/);
+  expect(source).not.toContain("currentCount > before.count || newNotice");
+  // The same landing target survives an equivalent recreated route object.
+  // A different kind, owner or target never inherits the prior failure.
+  const request = { messageId: "same", purpose: "409" as const };
+  const key = landingIdentity("conv-main", null, request);
+  expect(landingIdentity("conv-main", null, { ...request })).toBe(key);
+  expect(landingIdentity("conv-main", null, { ...request, purpose: "403" })).not.toBe(key);
+  expect(landingIdentity("conv-main", null, { ...request, messageId: "other" })).not.toBe(key);
+  expect(
+    landingIdentity("conv-main", null, { ...request, targetConversationId: "other" }),
+  ).not.toBe(key);
+  expect(landingIdentity("other", null, request)).not.toBe(key);
+  expect(landingIdentity("conv-main", "p", request)).not.toBe(key);
+  expect(landingIdentity("conv-main", null, null)).toBeNull();
+});
+
+it("R1: all select, conflicting legacy writes, one-element enqueue and live gates", async () => {
+  const engine = createTestEngine("single-contract");
+  await engine.start();
+  const spy = vi.spyOn(engine, "enqueue");
+  const second = {
+    id: "mem-ai-2",
+    name: "ボブ",
+    role_title: "",
+    icon_preset_id: null,
+    is_archived: false,
+  };
+  const allowed = [...MEMBERS, second];
+  const id = "r1-conv";
+  const draft = () => conversationSessionStore.getViewState(id).composerDraft;
+  conversationSessionStore.setComposerDraft(id, { content: "依頼" });
+  const ui = (members: readonly ConversationMember[], disabled = false, conversationId = id) => (
+    <OutboxProvider engine={engine}>
+      <ConversationComposer
+        stageOne
+        conversationId={conversationId}
+        targetLabel="テスト"
+        candidateMembers={members}
+        isArchived={false}
+        hasZeroEnabledProviders={disabled}
+      />
+    </OutboxProvider>
+  );
+  const view = render(ui(allowed));
+  const submit = () => fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
+  submit();
+  expect(spy).not.toHaveBeenCalled();
+  const summary = screen.getByLabelText("宛先の選択（未確定）");
+  fireEvent.click(summary);
+  const details = summary.closest("details");
+  if (details) details.open = true;
+  fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
+  expect(selectedRecipientIds(draft())).toHaveLength(2);
+  submit();
+  expect(spy).not.toHaveBeenCalled();
+  expect(screen.getByText(/複数宛先への送信は未対応/)).toBeVisible();
+  const single = screen.getByLabelText("指名先メンバー");
+  expect(single).toHaveValue("");
+  expect(screen.getByRole("option", { name: "ボブ" })).toBeInTheDocument();
+  fireEvent.change(single, { target: { value: "mem-ai-1" } });
+  expect(selectedRecipientIds(draft())).toEqual(["mem-ai-1"]);
+  expect(spy).not.toHaveBeenCalled();
+  act(() =>
+    conversationSessionStore.setComposerDraft(id, {
+      recipientMemberId: "mem-ai-1",
+      recipientMemberIds: ["mem-ai-2"],
+    }),
+  );
+  expect(selectedRecipientIds(draft())).toEqual([]);
+  submit();
+  expect(spy).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
+  expect(selectedRecipientIds(draft())).toHaveLength(2);
+  act(() =>
+    conversationSessionStore.setComposerDraft(id, (prev) => ({
+      ...prev,
+      recipientMemberId: "mem-ai-2",
+    })),
+  );
+  expect(selectedRecipientIds(draft())).toEqual(["mem-ai-2"]);
+  view.rerender(ui(MEMBERS)); // departed/archived roster must not route to the other seat.
+  submit();
+  expect(spy).not.toHaveBeenCalled();
+  view.rerender(ui(allowed, true));
+  submit();
+  expect(spy).not.toHaveBeenCalled();
+  view.rerender(ui(allowed, false, "elsewhere"));
+  expect(
+    selectedRecipientIds(conversationSessionStore.getViewState("elsewhere").composerDraft),
+  ).toEqual([]);
+  view.rerender(ui(allowed));
+  expect(selectedRecipientIds(draft())).toEqual(["mem-ai-2"]);
+  submit();
+  submit();
+  await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+  expect(spy).toHaveBeenLastCalledWith({
+    conversation_id: id,
+    content_md: "依頼",
+    recipients: [{ member_id: "mem-ai-2" }],
+  });
+});
+
+it("R1: stopped auth and an uncertain enqueue never permit a second enqueue", async () => {
+  const engine = createTestEngine("blocked-contract");
+  await engine.start();
+  const snapshot = engine.getSnapshot();
+  if (!snapshot.meta) throw Error("outbox meta");
+  const auth = vi
+    .spyOn(engine, "getSnapshot")
+    .mockReturnValue({ ...snapshot, meta: { ...snapshot.meta, auth_paused: true } });
+  const spy = vi
+    .spyOn(engine, "enqueue")
+    .mockRejectedValueOnce(new Error("synthetic unknown save"));
+  const id = "r1-auth";
+  conversationSessionStore.setComposerDraft(id, {
+    content: "保持する内容",
+    recipientMemberId: "mem-ai-1",
+  });
+  const ui = (
+    <OutboxProvider engine={engine}>
+      <ConversationComposer
+        stageOne
+        conversationId={id}
+        targetLabel="テスト"
+        candidateMembers={MEMBERS}
+        isArchived={false}
+        hasZeroEnabledProviders={false}
+      />
+    </OutboxProvider>
+  );
+  const stopped = render(ui);
+  fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
+  expect(spy).not.toHaveBeenCalled();
+  // meta: null はローカルの表示未反映。停止中とは異なり、送信箱への保存入口だけは利用できる。
+  stopped.unmount();
+  auth.mockReturnValue({ ...snapshot, meta: null });
+  const pending = render(ui);
+  expect(screen.getByTestId(`composer-submit-${id}`)).toBeEnabled();
+  expect(screen.queryByText("認証が停止中のため送信できません。")).toBeNull();
+  fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
+  expect(spy).toHaveBeenCalledTimes(1);
+  expect(spy).toHaveBeenCalledWith({
+    conversation_id: id,
+    content_md: "保持する内容",
+    recipients: [{ member_id: "mem-ai-1" }],
+  });
+  await waitFor(() =>
+    expect(conversationSessionStore.getViewState(id).composerDraft.saveOutcomeUnknown).toBe(true),
+  );
+  expect(screen.getByTestId(`composer-submit-${id}`)).toBeDisabled();
+  expect(screen.getByRole("button", { name: "再試行" })).toBeDisabled();
+  fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
+  expect(spy).toHaveBeenCalledTimes(1);
+
+  // 表示に meta が反映されても保存結果不明は解消されない。入力・宛先を保持し、重複保存しない。
+  pending.unmount();
+  auth.mockRestore();
+  render(ui);
+  fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
+  expect(spy).toHaveBeenCalledTimes(1);
+  const draft = conversationSessionStore.getViewState(id).composerDraft;
+  expect(draft.saveOutcomeUnknown).toBe(true);
+  expect(draft.content).toBe("保持する内容");
+  expect(selectedRecipientIds(draft)).toEqual(["mem-ai-1"]);
+});
+
+it.each(["queued", "running", "completed"] as const)(
+  "R6: thread status %s stays separate from missing reply body",
+  (status) => {
+    const engine = createTestEngine("reply-state");
+    const origin = makeMessage({ id: "origin-body", job_id: "body-job" });
+    const job = makeJob({
+      job_id: "body-job",
+      message_id: origin.id,
+      status,
+      result_message_id: status === "completed" ? "not-yet-synced" : null,
+      public_phase: "checks_started",
+    });
+    render(
+      <OutboxProvider engine={engine}>
+        <UnsavedChangesProvider>
+          <WindowsProvider>
+            <JobStatusBar
+              stageThread
+              originMessage={origin}
+              jobs={[job]}
+              confirmedRows={[]}
+              membersById={MEMBERS_BY_ID}
+              projects={PROJECTS}
+              isMainConversation={false}
+              isArchived={false}
+              hasZeroEnabledProviders={false}
+              hasCaughtUpToBoundary={status === "running"}
+              hasSyncError={false}
+              frozenNowMs={null}
+              onSyncNow={async () => true}
+            />
+          </WindowsProvider>
+        </UnsavedChangesProvider>
+      </OutboxProvider>,
+    );
+    if (status === "running") {
+      const strip = screen.getByTestId("public-run-body-job");
+      expect(strip.querySelector(".cv-step-label")).toHaveTextContent("試験を開始");
+    } else {
+      expect(screen.queryByTestId("public-run-body-job")).toBeNull();
+      expect(screen.getByTestId("public-body-wait-body-job")).toHaveTextContent(
+        /返答待ち|本文未取得/,
+      );
+    }
+  },
+);

@@ -272,17 +272,12 @@ export function CreateForm({
           作成済みの文書を開く
         </Link>
       )}
-      <button
-        type="button"
-        disabled={busy || locked || !!match || !title.trim()}
-        onClick={() => void save()}
-      >
-        保存
-      </button>
       <button type="button" disabled={busy} onClick={() => leave.ask(cancel)}>
         キャンセル
       </button>
       <Editor
+        save={() => void save()}
+        saveDisabled={busy || locked || !!match || !title.trim()}
         title={title}
         body={body}
         disabled={busy}

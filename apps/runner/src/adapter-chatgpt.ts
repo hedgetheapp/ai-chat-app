@@ -89,6 +89,57 @@ export function estimateChatGptTokens(text: string): number {
   return utf8ByteLength(text);
 }
 
+export type CappedChatGptHistory = {
+  messages: readonly ChatGptMessage[];
+  droppedCount: number;
+};
+
+/**
+ * 省略マーカー（他アダプタの構造化履歴の省略表示と同一文言）。
+ */
+function chatGptHistoryMarker(droppedCount: number): string {
+  return `[older history omitted: ${droppedCount} entries]`;
+}
+
+/**
+ * 履歴メッセージ列を上限（推定トークン数 = 本文の UTF-8 バイト長）に収まるよう
+ * 古い側からメッセージ単位で丸ごと落とす（メッセージの途中では切らない）。
+ * 落とした場合は先頭に省略マーカーを 1 件の system メッセージとして付与し、
+ * 省略が送信内容から見えるようにする（無言で落とさない）。
+ * 最新メッセージは必ず残すため、それ単体で上限を超える場合はそのまま返す
+ * （下流の送信前計測が従来どおり失敗させる）。
+ */
+export function capChatGptHistoryMessages(
+  messages: readonly ChatGptMessage[],
+  maxTokens: number,
+): CappedChatGptHistory {
+  if (messages.length === 0) return { messages: [], droppedCount: 0 };
+  const costs = messages.map((message) => estimateChatGptTokens(message.content));
+  const total = costs.reduce((sum, cost) => sum + cost, 0);
+  if (total <= maxTokens) return { messages, droppedCount: 0 };
+  // メッセージが 1 件しかない場合、落とせるメッセージが無いので上限を超えていてもそのまま返す。
+  if (messages.length === 1) return { messages, droppedCount: 0 };
+
+  // 落とす件数ごとに判定する。省略マーカー自身の長さも送信内容に含まれるため、
+  // 桁上がり（9 -> 10）で増える分も含めて候補ごとに見積る。
+  let remaining = total - (costs[0] ?? 0);
+  const fits = (droppedCount: number): boolean =>
+    estimateChatGptTokens(chatGptHistoryMarker(droppedCount)) + remaining <= maxTokens;
+  let dropped = 1;
+  while (dropped < messages.length - 1 && !fits(dropped)) {
+    remaining -= costs[dropped] ?? 0;
+    dropped += 1;
+  }
+  // どの件数でも収まらない場合も最新メッセージは落とさず、この件数で打ち切る。
+  return {
+    messages: [
+      { role: "system", content: chatGptHistoryMarker(dropped) },
+      ...messages.slice(dropped),
+    ],
+    droppedCount: dropped,
+  };
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -356,11 +407,19 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
         job.effective_custom_prompt && job.effective_custom_prompt.trim().length > 0
           ? job.effective_custom_prompt
           : "";
-      const priorMessages = extracted.priorHistory.map(toChatGptMessage);
+      // 補助コンテキストは履歴と同じ上限に合算で計測される。再送する履歴の上限は
+      // 補助コンテキストの推定トークン数を差し引いた残りにする（0 未満にはしない）。
       const auxiliaryText = serializeAuxiliaryContext(claim.auxiliary_context);
+      const auxiliaryTokens = auxiliaryText ? estimateChatGptTokens(auxiliaryText) : 0;
       const auxiliaryMessages: ChatGptMessage[] = auxiliaryText
         ? [{ role: "user", content: auxiliaryText }]
         : [];
+      const historyLimitTokens = this.options.limits?.historyTokens ?? CHATGPT_HISTORY_LIMIT_TOKENS;
+      const historyCapTokens = Math.max(0, historyLimitTokens - auxiliaryTokens);
+      const priorMessages = capChatGptHistoryMessages(
+        extracted.priorHistory.map(toChatGptMessage),
+        historyCapTokens,
+      ).messages;
       const currentTurnContent = buildCurrentTurnContent(
         extracted.currentTurn,
         this.options.documents ?? [],
@@ -380,7 +439,6 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
         (sum, message) => sum + estimateChatGptTokens(message.content),
         0,
       );
-      const auxiliaryTokens = auxiliaryText ? estimateChatGptTokens(auxiliaryText) : 0;
       const currentTurnTokens = estimateChatGptTokens(currentTurnContent);
       const totalBudgetTokens =
         instructionsTokens + historyTokens + auxiliaryTokens + currentTurnTokens;
@@ -389,7 +447,7 @@ export class ChatGptPlanAdapter implements ProviderAdapter {
       const measurement = evaluatePreSendMeasurements({
         historyBytes: historyTokens,
         auxiliaryBytes: auxiliaryTokens,
-        historyLimitBytes: this.options.limits?.historyTokens ?? CHATGPT_HISTORY_LIMIT_TOKENS,
+        historyLimitBytes: historyLimitTokens,
         checkHistory: priorMessages.length > 0,
         currentTurnBytes: currentTurnTokens,
         currentTurnLimitBytes:

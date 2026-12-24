@@ -1,8 +1,29 @@
 import { type FormEvent, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
-import { conversationSessionStore } from "./store";
+import { conversationSessionStore, selectedRecipientIds } from "./store";
 import type { ConversationMember } from "./types";
+
+/** The existing outbox supports exactly one explicit recipient, not a fan-out. */
+export function explicitRecipients(
+  ids: readonly string[],
+  members: readonly ConversationMember[],
+): readonly [string] | null {
+  const memberId = ids.length === 1 ? ids[0] : undefined;
+  if (!memberId || members.filter((m) => m.id === memberId && !m.is_archived).length !== 1) {
+    return null;
+  }
+  return [memberId];
+}
+
+export function storageBlocked(snapshot: ReturnType<typeof useOutboxSnapshot>) {
+  return (
+    snapshot.readOnly ||
+    snapshot.lockStatus === "unavailable" ||
+    snapshot.storageStatus !== "ready" ||
+    snapshot.meta?.auth_paused === true
+  );
+}
 
 export interface ConversationComposerProps {
   readonly conversationId: string;
@@ -14,6 +35,8 @@ export interface ConversationComposerProps {
   readonly isArchived: boolean;
   readonly hasZeroEnabledProviders: boolean;
   readonly compact?: boolean;
+  readonly stageOne?: boolean;
+  readonly thread?: boolean;
   readonly onEnqueued?: () => void;
 }
 
@@ -34,6 +57,8 @@ export function ConversationComposer({
   isArchived,
   hasZeroEnabledProviders,
   compact = false,
+  stageOne = false,
+  thread = false,
   onEnqueued,
 }: ConversationComposerProps) {
   const engine = useOutboxEngine();
@@ -56,10 +81,63 @@ export function ConversationComposer({
     () => conversationSessionStore.getViewState(conversationId),
   );
   const draft = viewState.composerDraft;
+  const gate = useRef<{
+    conversationId: string;
+    candidateMembers: readonly ConversationMember[];
+    blocked: boolean;
+  } | null>(null);
+  useLayoutEffect(() => {
+    gate.current = {
+      conversationId,
+      candidateMembers,
+      blocked: isArchived || membersLoading || !!membersError || hasZeroEnabledProviders,
+    };
+    return () => {
+      gate.current = null;
+    };
+  }, [
+    conversationId,
+    candidateMembers,
+    isArchived,
+    membersLoading,
+    membersError,
+    hasZeroEnabledProviders,
+  ]);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  useLayoutEffect(() => {
+    const node = editor.current;
+    if (!node || !stageOne || isArchived) return;
+    const content = draft.content;
+    const resize = () => {
+      if (node.value !== content) return;
+      node.style.height = "auto";
+      node.style.height = `${Math.max(30, Math.min(node.scrollHeight, 120))}px`;
+    };
+    resize();
+    let previousWidth = node.clientWidth;
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (node.clientWidth === previousWidth) return;
+      previousWidth = node.clientWidth;
+      resize();
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [stageOne, isArchived, draft.content]);
 
   // 保存失敗後の再試行用に直近の失敗ペイロードを会話単位で保持しないよう、draft を直接使う
   const activeCandidates = candidateMembers.filter((m) => !m.is_archived);
   const selectedMember = activeCandidates.find((m) => m.id === draft.recipientMemberId) ?? null;
+
+  const ids = selectedRecipientIds(draft);
+  const multiPicker = stageOne || ids.length > 1;
+  const validIds = explicitRecipients(ids, activeCandidates);
+  const changeIds = (next: readonly string[]) =>
+    conversationSessionStore.setComposerDraft(conversationId, {
+      recipientMemberId: next.length === 1 ? (next[0] ?? "") : "",
+      recipientMemberIds: next,
+    });
 
   if (isArchived) {
     return (
@@ -72,10 +150,8 @@ export function ConversationComposer({
     );
   }
 
-  const isStorageBlocked =
-    outboxSnapshot.readOnly ||
-    outboxSnapshot.lockStatus === "unavailable" ||
-    outboxSnapshot.storageStatus !== "ready";
+  const isStorageBlocked = storageBlocked(outboxSnapshot);
+  const authBlocked = outboxSnapshot.meta?.auth_paused === true;
 
   const canSubmit =
     !submitting &&
@@ -83,40 +159,62 @@ export function ConversationComposer({
     !membersError &&
     !hasZeroEnabledProviders &&
     !isStorageBlocked &&
+    !draft.saveOutcomeUnknown &&
     draft.content.trim().length > 0 &&
-    selectedMember !== null;
+    validIds !== null;
 
   const submitDraft = async () => {
-    if (!canSubmit || conversationSessionStore.getViewState(conversationId).composerDraft !== draft)
+    // Re-check the committed current view and latest engine state, not a cached button.
+    const current = gate.current;
+    const latest = conversationSessionStore.getViewState(conversationId).composerDraft;
+    if (
+      !canSubmit ||
+      latest !== draft ||
+      !current ||
+      current.conversationId !== conversationId ||
+      current.blocked ||
+      latest.saveOutcomeUnknown ||
+      storageBlocked(engine.getSnapshot()) ||
+      composing.current ||
+      !latest.content.trim()
+    )
       return;
+    const selection = explicitRecipients(selectedRecipientIds(latest), current.candidateMembers);
+    if (selection === null) return;
+    const [memberId] = selection;
+    const capturedRecipients: readonly [{ readonly member_id: string }] = [{ member_id: memberId }];
     const submittingGeneration = generation.current;
     const capturedConversationId = conversationId;
-    const capturedContent = draft.content;
-    const capturedRecipientId = selectedMember?.id ?? "";
-
-    if (
-      !capturedContent.trim() ||
-      !capturedRecipientId ||
-      hasZeroEnabledProviders ||
-      isStorageBlocked
-    ) {
-      return;
-    }
+    const capturedContent = latest.content;
 
     const release = conversationSessionStore.beginSend(capturedConversationId);
     if (!release) return;
-    conversationSessionStore.setComposerDraft(capturedConversationId, { saveError: null });
-
     try {
+      // beginSend can synchronously notify a writer. Check the current gate again.
+      const acquired = gate.current;
+      if (
+        generation.current !== submittingGeneration ||
+        !acquired ||
+        acquired.blocked ||
+        acquired.conversationId !== capturedConversationId ||
+        composing.current ||
+        conversationSessionStore.getViewState(capturedConversationId).composerDraft !== latest ||
+        storageBlocked(engine.getSnapshot()) ||
+        explicitRecipients(selectedRecipientIds(latest), acquired.candidateMembers)?.[0] !==
+          memberId
+      )
+        return;
       const result = await engine.enqueue({
         conversation_id: capturedConversationId,
         content_md: capturedContent,
-        recipients: [{ member_id: capturedRecipientId }],
+        recipients: capturedRecipients,
       });
 
       if (result.ok) {
         // 保存した入力だけをクリアし、保存後に書き足された入力は消さない（判断5）
         conversationSessionStore.setComposerDraft(capturedConversationId, (prev) => {
+          const previousIds = selectedRecipientIds(prev);
+          if (previousIds.length !== 1 || previousIds[0] !== memberId) return prev;
           let remaining = "";
           if (prev.content === capturedContent) {
             remaining = "";
@@ -140,7 +238,8 @@ export function ConversationComposer({
       }
     } catch {
       conversationSessionStore.setComposerDraft(capturedConversationId, {
-        saveError: "送信箱への保存に失敗しました",
+        saveError: "送信箱への保存結果が未確認です。既存の送信箱記録を確認するまで再送しません。",
+        saveOutcomeUnknown: true,
       });
     } finally {
       release();
@@ -149,11 +248,12 @@ export function ConversationComposer({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    void submitDraft();
+    if (!composing.current) void submitDraft();
   };
 
   return (
     <form
+      data-cv-composer={stageOne || undefined}
       onSubmit={handleSubmit}
       data-testid={`conversation-composer-${conversationId}`}
       className={
@@ -163,22 +263,68 @@ export function ConversationComposer({
       }
     >
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <div className="flex flex-wrap items-center gap-2">
-          <span>
-            投稿先：<strong className="font-medium text-foreground">{targetLabel}</strong>
-          </span>
+        <div
+          className={
+            stageOne
+              ? "flex min-w-0 flex-1 flex-wrap items-center gap-2"
+              : "flex flex-wrap items-center gap-2"
+          }
+        >
+          {!stageOne && (
+            <span>
+              投稿先：<strong className="font-medium text-foreground">{targetLabel}</strong>
+            </span>
+          )}
+          {multiPicker && (
+            <details className="cv-picker">
+              <summary aria-label={ids.length ? "宛先の選択" : "宛先の選択（未確定）"}>
+                {ids.length === 0 ? (
+                  <>
+                    <span className="cv-recipient">宛先：全員 ▾</span>
+                    <small>未確定</small>
+                  </>
+                ) : (
+                  ids.map((id) => (
+                    <span key={id} className="cv-recipient">
+                      宛先：{activeCandidates.find((m) => m.id === id)?.name ?? "選択不可"} ▾
+                    </span>
+                  ))
+                )}
+              </summary>
+              <fieldset disabled={membersLoading || submitting || !!membersError}>
+                <legend>送信する相手を選択</legend>
+                <button type="button" onClick={() => changeIds(activeCandidates.map((m) => m.id))}>
+                  宛先：全員 ▾
+                </button>
+                <button type="button" onClick={() => changeIds([])}>
+                  選択解除
+                </button>
+                {activeCandidates.map((m) => (
+                  <label key={m.id}>
+                    <input
+                      type="checkbox"
+                      checked={ids.includes(m.id)}
+                      onChange={(event) =>
+                        changeIds(
+                          event.target.checked ? [...ids, m.id] : ids.filter((id) => id !== m.id),
+                        )
+                      }
+                    />
+                    {m.name}
+                  </label>
+                ))}
+              </fieldset>
+            </details>
+          )}
+          {/* 単一指名が現行の送信契約。新旧の表示面で同じ明示選択を編集する。 */}
           <label className="inline-flex items-center gap-1.5">
-            <span>指名先：</span>
+            <span>{stageOne ? "1名を指名：" : "指名先："}</span>
             <select
               aria-label="指名先メンバー"
               data-testid={`composer-recipient-${conversationId}`}
               value={selectedMember ? selectedMember.id : ""}
-              disabled={membersLoading || submitting}
-              onChange={(event) =>
-                conversationSessionStore.setComposerDraft(conversationId, {
-                  recipientMemberId: event.target.value,
-                })
-              }
+              disabled={membersLoading || submitting || !!membersError}
+              onChange={(event) => changeIds(event.target.value ? [event.target.value] : [])}
               className="min-h-8 rounded-[var(--radius-md)] border border-input bg-surface px-2 py-1 text-xs text-foreground"
             >
               <option value="">{membersLoading ? "読み込み中…" : "指名先を選択"}</option>
@@ -191,10 +337,42 @@ export function ConversationComposer({
           </label>
         </div>
 
+        {validIds === null && (
+          <p className="text-xs text-muted-foreground">
+            {ids.length > 1
+              ? "複数宛先への送信は未対応です。送信する1名を選択してください。"
+              : ids.length === 0
+                ? "宛先が未確定です。送信する1名を選択してください。"
+                : "宛先が現在の許可された一覧にありません。選択し直してください。"}
+          </p>
+        )}
         {membersError && onRetryMembers ? (
           <Button variant="ghost" type="button" size="sm" onClick={onRetryMembers}>
             メンバーを再取得
           </Button>
+        ) : null}
+        {stageOne ? (
+          <div className="cv-tools">
+            {(["添付", "音声入力"] as const).map((label) => (
+              <button key={label} type="button" disabled aria-label={label}>
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                >
+                  <path
+                    d={
+                      label === "添付"
+                        ? "M8 13l7-7a3 3 0 014 4l-9 9a5 5 0 01-7-7l10-10"
+                        : "M9 6a3 3 0 016 0v5a3 3 0 01-6 0z M5 11a7 7 0 0014 0 M12 18v4"
+                    }
+                  />
+                </svg>
+              </button>
+            ))}
+          </div>
         ) : null}
       </div>
 
@@ -202,7 +380,12 @@ export function ConversationComposer({
         <p className="text-xs text-muted-foreground">有効な AI 接続先がないため送信できません。</p>
       ) : null}
 
-      {isStorageBlocked ? (
+      {authBlocked && (
+        <p role="alert" className="text-xs">
+          認証が停止中のため送信できません。
+        </p>
+      )}
+      {isStorageBlocked && !authBlocked ? (
         <p role="alert" className="text-xs font-medium text-state-failed-foreground">
           端末の送信箱が利用できないため送信を停止しています（入力内容は保持されます）。
         </p>
@@ -212,17 +395,31 @@ export function ConversationComposer({
         <textarea
           aria-label={`${targetLabel}へのメッセージ`}
           data-testid={`composer-input-${conversationId}`}
-          rows={compact ? 2 : 3}
+          ref={editor}
+          rows={stageOne ? 1 : compact ? 2 : 3}
+          onCompositionStart={() => {
+            composing.current = true;
+          }}
+          onCompositionEnd={() => {
+            composing.current = false;
+          }}
           value={draft.content}
           onChange={(event) =>
             conversationSessionStore.setComposerDraft(conversationId, {
               content: event.target.value,
             })
           }
-          placeholder="メッセージを入力"
+          placeholder={
+            thread
+              ? "スレッドに返信…"
+              : stageOne
+                ? "メッセージを入力（1名を指名）"
+                : "メッセージを入力"
+          }
           className="min-h-[44px] w-full flex-1 resize-y rounded-[var(--radius-md)] border border-input bg-surface px-3 py-2 text-sm leading-[var(--density-message-leading)] text-foreground placeholder:text-muted-foreground"
         />
         <Button
+          aria-label={stageOne ? "送信" : undefined}
           type="submit"
           variant="default"
           size="default"
@@ -230,7 +427,15 @@ export function ConversationComposer({
           disabled={!canSubmit}
           className="min-h-[var(--size-touch-target-min)] shrink-0"
         >
-          {submitting ? "保存中…" : "送信"}
+          {stageOne ? (
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M2 3l20 9-20 9 3-8 10-1-10-1z" />
+            </svg>
+          ) : submitting ? (
+            "保存中…"
+          ) : (
+            "送信"
+          )}
         </Button>
       </div>
 

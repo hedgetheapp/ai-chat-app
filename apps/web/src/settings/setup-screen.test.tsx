@@ -129,6 +129,19 @@ describe("S2 SetupScreen review fixes (round 2)", () => {
     vi.restoreAllMocks();
   });
 
+  it("renders setup standalone and names unsupported capabilities plainly", async () => {
+    mockSetupApis({
+      getProviders: async () =>
+        jsonResponse({ providers: [makeProvider({ id: "prov-a", supports_model_selection: 0 })] }),
+    });
+    renderSetup();
+    const row = await screen.findByTestId("setup-provider-row-prov-a");
+    expect(row).toHaveClass("rounded-[12px]", "border");
+    expect(row).toHaveTextContent("モデル選択：この接続は非対応");
+    expect(screen.queryByTestId("settings-tabs")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "ログアウト" })).not.toBeInTheDocument();
+  });
+
   // レビュアー指定の追加テスト①-A：有効 0 件からの結果不明では完了にせず、
   // 再取得で有効を確認した時のみ完了とする。POST は 1 回だけ
   it("does not complete on an unknown enable outcome from zero enabled, and completes only after a refetch confirms enabled (required test 1-A)", async () => {

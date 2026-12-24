@@ -26,10 +26,13 @@ describe("Base UI components", () => {
     const outlineBtn = screen.getByRole("button", { name: "キャンセル" });
     expect(defaultBtn).toHaveAttribute("type", "button");
     const defaultBtnClasses = defaultBtn.className.split(/\s+/);
-    expect(defaultBtnClasses).toContain("active:bg-accent");
+    expect(defaultBtnClasses).toContain("active:bg-accent-active");
+    expect(defaultBtnClasses).toContain("rounded-[var(--radius-pill)]");
+    expect(defaultBtnClasses).not.toContain("disabled:opacity-50");
     expect(defaultBtnClasses).not.toContain("active:bg-accent-hover");
     expect(outlineBtn).toBeInTheDocument();
     expect(outlineBtn.className).toContain("active:bg-border");
+    expect(outlineBtn.className).toContain("hover:bg-surface-subtle");
     expect(screen.getByRole("link", { name: "設定へ" })).toHaveAttribute("href", "/settings");
   });
 
@@ -45,6 +48,8 @@ describe("Base UI components", () => {
     expect(el).toHaveTextContent("設定へ");
     expect(el).not.toHaveAttribute("href");
     expect(el).toHaveAttribute("aria-disabled", "true");
+    expect(el).toHaveAttribute("data-ui-button-variant", "default");
+    expect(el?.className).not.toContain("opacity-50");
     expect(el).toHaveAttribute("tabindex", "-1");
     expect(el ? fireEvent.click(el) : true).toBe(false);
   });
@@ -101,6 +106,8 @@ describe("Base UI components", () => {
     const badge = container.firstElementChild;
     expect(badge).toHaveAttribute("data-state", "awaiting");
     expect(badge).toHaveTextContent("入力・承認待ち");
+    expect((badge as HTMLElement).style.color).toBe("var(--color-state-awaiting-label)");
+    expect((badge as HTMLElement).style.borderColor).toBe("var(--color-state-awaiting-border)");
   });
 
   it("renders a decorative icon inside StateBadge when state is failed", () => {
@@ -120,4 +127,20 @@ describe("Base UI components", () => {
     expect(root?.querySelector('[aria-hidden="true"]')).not.toBeNull();
     expect(root).toHaveTextContent("状態を取得できません");
   });
+});
+
+it("A06: destructive variant uses the separate tokens without changing native disabled semantics", () => {
+  const view = render(<Button variant="destructive">停止</Button>);
+  const b = screen.getByRole("button", { name: "停止" });
+  expect(b).toHaveAttribute("data-ui-button-variant", "destructive");
+  expect(b.className).toContain("hover:bg-destructive-hover");
+  expect(b.className).toContain("active:bg-destructive-active");
+  expect(b.className).toContain("active:text-foreground");
+  view.rerender(
+    <Button variant="destructive" disabled>
+      停止
+    </Button>,
+  );
+  expect(b).toBeDisabled();
+  expect(b.className).not.toContain("opacity-50");
 });

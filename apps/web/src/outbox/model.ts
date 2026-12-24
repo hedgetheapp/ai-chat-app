@@ -5,6 +5,7 @@ import {
   type OutboxSnapshot,
   type OutboxStorageStatus,
 } from "../lib/outbox";
+import { isFingerprintConflict } from "../lib/outbox/fingerprint-conflict";
 import type { OutboxConversationSummary, OutboxMemberSummary } from "./api";
 
 export type ConversationRouteTarget =
@@ -633,7 +634,7 @@ function computeEffectiveNextAttemptAt(
 }
 
 /**
- * `last_error_class` と `last_error_message` を日本語の理由文言へ変換する。
+ * エラー分類・理由コード・公開メッセージ を日本語の理由文言へ変換する。
  */
 export function formatErrorReason(entry: OutboxEntry): string | null {
   const errorClass = entry.last_error_class;
@@ -655,8 +656,27 @@ export function formatErrorReason(entry: OutboxEntry): string | null {
       return "セッションの有効期限が切れました";
     case "http_403":
       return `送信が拒否されました（${publicMessage ?? "認可または検証エラー"}）`;
-    case "http_409":
-      return "同じメッセージ ID で別の内容がすでにサーバーで受付済みです";
+    case "http_409": {
+      if (isFingerprintConflict(entry)) {
+        return "同じメッセージ ID で別の内容がすでにサーバーで受付済みです";
+      }
+      switch (entry.last_error_code) {
+        case "member_not_nominatable":
+          return "宛先のメンバーは現在利用できないため、送信できません";
+        case "conversation_archived":
+          return "この会話はアーカイブ済みのため、送信できません";
+        case "project_archived":
+          return "このプロジェクトはアーカイブ済みのため、送信できません";
+        case "settings_require_adjustment":
+          return "送信するには宛先の設定を調整する必要があります";
+        case "acceptance_conditions_changed":
+          return "受付条件が変わったため、送信を受け付けられませんでした";
+        default:
+          return publicMessage
+            ? `送信を受け付けられませんでした（${publicMessage}）`
+            : "送信を受け付けられませんでした";
+      }
+    }
     case "http_400":
     case "http_422":
       return publicMessage ?? "送信内容に問題があるため受け付けられませんでした";

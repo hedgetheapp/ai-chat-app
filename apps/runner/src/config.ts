@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -31,6 +32,8 @@ export type RunnerConfig = {
   providerCooldownMs: number;
   reportRetryBaseMs: number;
   reportRetryMaxMs: number;
+  geminiAcpEnabled?: boolean;
+  codexAppServerEnabled?: boolean;
   providerHomesRoot?: string;
   agyBin?: string;
   codexBin?: string;
@@ -123,7 +126,27 @@ function positiveInteger(raw: string | undefined, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
+function isGeminiAcpEnabled(env: NodeJS.ProcessEnv, root: string): boolean {
+  if (env.RUNNER_GEMINI_ACP === "1" || env.RUNNER_GEMINI_ACP === "true") return true;
+  try {
+    return existsSync(join(resolve(root), "gemini_agy", "acp-enabled.flag"));
+  } catch {
+    return false;
+  }
+}
+
+function isCodexAppServerEnabled(env: NodeJS.ProcessEnv, root: string): boolean {
+  if (env.RUNNER_CODEX_APPSERVER === "1" || env.RUNNER_CODEX_APPSERVER === "true") return true;
+  try {
+    return existsSync(join(resolve(root), "codex_exec", "appserver-enabled.flag"));
+  } catch {
+    return false;
+  }
+}
+
+export function loadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): RunnerConfig & { geminiAcpEnabled: boolean; codexAppServerEnabled: boolean } {
   const missing = requiredKeys.filter((key) => !env[key]?.trim());
   if (missing.length > 0) {
     throw new Error(`Missing required environment variables: ${missing.join(", ")}`);
@@ -143,6 +166,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     adapterTimeoutMs = parsed;
   }
 
+  const providerHomesRoot =
+    env.RUNNER_PROVIDER_HOMES_ROOT?.trim() || join(required.RUNNER_STATE_DIR, "provider-homes");
   return {
     workerUrl: required.WORKER_URL.trim().replace(/\/+$/, ""),
     authToken: required.RUNNER_AUTH_TOKEN,
@@ -161,8 +186,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RunnerConfig {
     providerCooldownMs: positiveInteger(env.RUNNER_PROVIDER_COOLDOWN_MS, 30_000),
     reportRetryBaseMs: positiveInteger(env.RUNNER_REPORT_RETRY_BASE_MS, 1_000),
     reportRetryMaxMs: positiveInteger(env.RUNNER_REPORT_RETRY_MAX_MS, 60_000),
-    providerHomesRoot:
-      env.RUNNER_PROVIDER_HOMES_ROOT?.trim() || join(required.RUNNER_STATE_DIR, "provider-homes"),
+    providerHomesRoot,
+    geminiAcpEnabled: isGeminiAcpEnabled(env, providerHomesRoot),
+    codexAppServerEnabled: isCodexAppServerEnabled(env, providerHomesRoot),
     agyBin: env.AGY_BIN?.trim() || defaultAgyBin(),
     codexBin: env.CODEX_BIN?.trim() || defaultCodexBin(),
     chatgptPlanBin: env.CHATGPT_PLAN_BIN?.trim() || defaultChatgptPlanBin(),

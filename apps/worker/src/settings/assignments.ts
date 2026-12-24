@@ -9,7 +9,6 @@ import {
   isFlag,
   mergeOverrides,
   newId,
-  nextTimestamp,
   optionalString,
   prepareMember,
   readConnection,
@@ -25,6 +24,7 @@ import type { ProjectRow } from "./projects";
 import { getProject } from "./projects";
 import type { EffectiveSettings, MemberDefaults, ProjectOverrides } from "./resolve";
 import { resolveEffectiveSettings } from "./resolve";
+import { nextTimestamp } from "./timestamps";
 
 const path = "/api/v1/projects/:projectId/members";
 
@@ -107,6 +107,7 @@ async function assignmentView(
       name: member.name,
       role_title: member.role_title,
       icon_preset_id: member.icon_preset_id,
+      theme_color: member.theme_color,
       provider_id: member.provider_id,
       provider_display_name: provider.display_name,
       is_archived: member.is_archived,

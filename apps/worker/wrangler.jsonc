@@ -7,12 +7,13 @@
   "workers_dev": true,
   "preview_urls": false,
   // Web 画面（SPA）の配信：apps/web のビルド成果物（../web/dist）を Static Assets で配信する。
-  // API 経路（/api/*）と /health は Worker を先に処理し、画面配信へ吸わせない。
+  // API 経路（/api/*）と /health、および MCP 読み口（/mcp）は Worker を先に処理し、
+  // 画面配信へ吸わせない（/mcp を入れないと実配備で SPA フォールバックに吸われる）。
   // それ以外の経路で実ファイルが無い場合は SPA フォールバック（index.html）で返す。
   "assets": {
     "directory": "../web/dist",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/health"]
+    "run_worker_first": ["/api/*", "/health", "/mcp"]
   },
   "triggers": { "crons": ["* * * * *"] },
   // 10 回 / 60 秒は判断3 で確定（2026-12-19）。
@@ -80,7 +81,10 @@
       "preview_urls": false,
       "triggers": { "crons": ["* * * * *"] },
       "vars": {
-        "PUBLIC_ORIGIN": "https://ai-chat-app-worker-prod.taskfulness-sync.workers.dev"
+        "PUBLIC_ORIGIN": "https://ai-chat-app-worker-prod.taskfulness-sync.workers.dev",
+        // T-31 項目4(c)（2026-12-24 本人決定）：Runner WS の最大接続時間を1か月（30日）にする。
+        // 未設定時はコード既定の24時間（runner-hub.ts の DEFAULT_MAX_CONNECTION_MS）。
+        "RUNNER_WS_MAX_CONNECTION_MS": "2592000000"
       },
       // 10 回 / 60 秒は判断3 で確定（2026-12-19）。
       "ratelimits": [

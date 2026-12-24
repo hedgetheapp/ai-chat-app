@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ExecutionHandle, ExecutionOutcome, ProviderAdapter } from "./adapter";
 import type { ChildrenRegistry } from "./children";
 import type { RunnerConfig } from "./config";
+import { ProgressPipeline, type PublicStep } from "./progress";
 import type { SlotManager } from "./slots";
 import { readProcStartTicks, writeJsonAtomic } from "./state-files";
 import {
@@ -14,6 +15,7 @@ import {
   type FailBody,
   type LimitBreakdown,
   type Ownership,
+  type PublicStepsPayload,
   type WorkerApi,
   WorkerApiError,
   WorkerApiNetworkError,
@@ -60,8 +62,7 @@ type ActiveJob = {
   revoked: AbortController;
   reason?: StopReason;
   handle?: ExecutionHandle;
-  registeredPid?: number;
-  registration?: Promise<void>;
+  childTracking?: () => Promise<void>;
   exited: boolean;
   outcome?: ExecutionOutcome;
   leaseTimer?: NodeJS.Timeout;
@@ -69,6 +70,41 @@ type ActiveJob = {
   heartbeatInFlight: boolean;
   done?: Promise<void>;
 };
+
+/** One job owns at most one --print process; the ACP host belongs to the adapter. */
+export function trackExecutionChild(
+  handle: ExecutionHandle,
+  children: ChildrenRegistry,
+  id: string,
+  startedAt: string,
+): () => Promise<void> {
+  let registeredPid: number | undefined;
+  let registration: Promise<void> | undefined;
+  let released = false;
+  const record = (pid: number, pgid?: number) => {
+    if (released || registeredPid !== undefined) return;
+    registeredPid = pid;
+    // Capture ticks synchronously at notification, not after the registry I/O.
+    registration = children
+      .register({
+        pid,
+        pgid: pgid ?? 0,
+        proc_start_ticks: readProcStartTicks(pid),
+        job_id: id,
+        started_at: startedAt,
+      })
+      .catch((error: unknown) => {
+        console.error("Runner child registration failed", id, error);
+      });
+  };
+  if (handle.pid !== undefined) record(handle.pid, handle.pgid);
+  else handle.onChildStarted?.(record);
+  return async () => {
+    released = true;
+    await registration;
+    if (registeredPid !== undefined) await children.unregister(registeredPid);
+  };
+}
 
 const pendingFilename = "runner.pending-reports.json";
 const pendingIntervalMs = 5_000;
@@ -156,6 +192,7 @@ function completeBody(
   job: ActiveJob,
   outcome: Extract<ExecutionOutcome, { kind: "completed" }>,
   runtimeEnvId: string,
+  publicSteps?: readonly PublicStep[],
 ): CompleteBody {
   const session = outcome.sessionOutcome;
   const usage = session.usage;
@@ -174,15 +211,29 @@ function completeBody(
             output_tokens: usage.output_tokens,
             thinking_tokens: usage.thinking_tokens,
             total_tokens: usage.total_tokens,
+            ...(usage.cached_tokens === undefined ? {} : { cached_tokens: usage.cached_tokens }),
           },
+    ...(session.adapter_start_form === undefined
+      ? {}
+      : { adapter_start_form: session.adapter_start_form }),
+    ...(session.adapter_start_reason === undefined
+      ? {}
+      : { adapter_start_reason: session.adapter_start_reason }),
   };
   const content = outcome.contentMd;
+  // Worker の complete ハンドラと同じく、public_steps はハッシュ入力の末尾に
+  // 受け取った形（v → items、items は kind → text のキー順）で含める。
+  const publicStepsPayload: PublicStepsPayload | undefined =
+    publicSteps && publicSteps.length > 0
+      ? { v: 1, items: publicSteps.map((step) => ({ kind: step.kind, text: step.text })) }
+      : undefined;
   const payloadHash = createHash("sha256")
     .update(
       JSON.stringify({
         content_md: content,
         runtime_env_id: runtimeEnvId,
         session_outcome: sessionOutcome,
+        ...(publicStepsPayload ? { public_steps: publicStepsPayload } : {}),
       }),
     )
     .digest("hex");
@@ -191,7 +242,10 @@ function completeBody(
     ...job.ownership,
     result_id: `${job.claim.job.id}:${job.ownership.generation}`,
     payload_hash: payloadHash,
-    payload: { content_md: content },
+    payload: {
+      content_md: content,
+      ...(publicStepsPayload ? { public_steps: publicStepsPayload } : {}),
+    },
     session_outcome: sessionOutcome,
     runtime_env_id: runtimeEnvId,
   };
@@ -552,10 +606,17 @@ export class JobExecutor {
     if (job.leaseUntil - this.now() < minimumStartBudgetMs && !(await this.heartbeat(job))) return;
     if (job.reason || job.leaseUntil - this.now() < minimumStartBudgetMs) return;
 
+    const progress = new ProgressPipeline(api, id, job.ownership);
     let handle: ExecutionHandle;
     try {
-      handle = adapter.start({ jobId: id, providerId: providerKey, claim: job.claim });
+      handle = adapter.start({
+        jobId: id,
+        providerId: providerKey,
+        claim: job.claim,
+        onProgress: (event) => progress.push(event),
+      });
     } catch (error) {
+      progress.discard();
       slots.setCooldown(providerKey, config.providerCooldownMs);
       this.notify({ type: "provider_cooldown", providerId: providerKey });
       this.clearExecutionTimers(job);
@@ -573,35 +634,39 @@ export class JobExecutor {
     job.heartbeatTimer = setInterval(() => void this.heartbeat(job), config.jobHeartbeatIntervalMs);
     job.heartbeatTimer.unref();
 
-    if (handle.pid !== undefined) {
-      job.registeredPid = handle.pid;
-      // 登録の完了を待たずに実行経路を進める。登録が遅延しても heartbeat の 409 や
-      // lease 失効への停止が遅れないようにし、消し込み側（release）で直列化する。
-      job.registration = children
-        .register({
-          pid: handle.pid,
-          pgid: handle.pgid ?? 0,
-          proc_start_ticks: readProcStartTicks(handle.pid),
-          job_id: id,
-          started_at: started.startedAt,
-        })
-        .catch((error: unknown) => {
-          console.error("Runner child registration failed", id, error);
-        });
-    }
+    job.childTracking = trackExecutionChild(handle, children, id, started.startedAt);
 
-    const outcome = await abortable(handle.completion, job.interrupted.signal);
-    job.exited = true;
+    let outcome: ExecutionOutcome;
+    try {
+      outcome = await abortable(handle.completion, job.interrupted.signal);
+    } catch (error) {
+      progress.discard();
+      throw error;
+    }
+    job.exited = handle.isStopConfirmed?.() ?? true;
     job.outcome = outcome;
     this.clearExecutionTimers(job);
-    if (job.reason) return;
+    if (job.reason) {
+      progress.discard();
+      return;
+    }
 
     if (outcome.kind === "failed") {
+      // 失敗時は蓄積したステップを破棄する（保存しない）。
+      progress.discard();
       await this.reportFailure(job, outcome);
       return;
     }
 
-    const body = completeBody(job, outcome, config.runtimeEnvId);
+    // 完了直前に保持中の最新進捗を送り切り、蓄積ステップを complete に同梱する。
+    await progress.flush();
+    const steps = progress.accumulatedSteps();
+    const body = completeBody(
+      job,
+      outcome,
+      config.runtimeEnvId,
+      steps.length > 0 ? steps : undefined,
+    );
     const reply = await this.retryReport(() => api.complete(id, body), job.interrupted.signal);
     if (reply?.kind === "conflict" && reply.reason === "cancel_requested") {
       this.interrupt(job, "cancel");
@@ -663,7 +728,8 @@ export class JobExecutor {
           job.handle?.partialContent() ??
           (job.outcome?.kind === "completed" ? job.outcome.contentMd : null),
         outcome_unknown:
-          !confirmed || (job.outcome?.kind === "failed" && job.outcome.outcomeUnknown === true),
+          job.handle?.cancellationOutcomeUnknown?.() ??
+          (!confirmed || (job.outcome?.kind === "failed" && job.outcome.outcomeUnknown === true)),
       };
       await this.retryReport(
         () => this.deps.api.cancelled(job.claim.job.id, body),
@@ -758,10 +824,7 @@ export class JobExecutor {
     const { id, provider_key: providerKey } = job.claim.job;
     try {
       // 登録が未完了なら完了を待ってから消す（登録と消し込みの直列化）。
-      await job.registration?.catch(() => undefined);
-      if (job.registeredPid !== undefined) {
-        await this.deps.children.unregister(job.registeredPid);
-      }
+      await job.childTracking?.();
     } catch (error) {
       console.error("Runner child registry cleanup failed", id, error);
     } finally {

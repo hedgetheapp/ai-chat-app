@@ -41,8 +41,10 @@ export function Section({ title, children }: { title: string; children: ReactNod
 export function Status({
   item,
   operations = standalone,
+  compact = false,
 }: {
   item: Card | Job;
+  compact?: boolean;
   operations?: Operations;
 }) {
   const { operationFor, subscribeOperation } = operations;
@@ -108,10 +110,10 @@ export function Status({
         <StateBadge state={pres.badgeState} label={item.status_label} />
         {internal && !item.status_label.includes(internal) && <span>{internal}</span>}
       </div>
-      {item.error && (item.error.code || item.error.message) && (
+      {!compact && item.error && (item.error.code || item.error.message) && (
         <p>理由：{[item.error.code, item.error.message].filter(Boolean).join(" / ")}</p>
       )}
-      {help && <p>{help}</p>}
+      {!compact && help && <p>{help}</p>}
     </>
   );
 }
@@ -126,7 +128,11 @@ export function CancelControl({
   project,
   item,
   operations = standalone,
+  label,
+  confirmStop = false,
 }: {
+  label?: string;
+  confirmStop?: boolean;
   project: string | null;
   item: Job | Card;
   operations?: Operations;
@@ -163,13 +169,28 @@ export function CancelControl({
     return <p role="status">停止を要求しました</p>;
   }
   return (
-    <Button variant="outline" size="sm" onClick={() => void cancel(project, id, item.status, item)}>
-      {item.status === "queued" ? "取消" : "停止"}
+    <Button
+      variant="outline"
+      size="sm"
+      onClick={() => {
+        if (confirmStop && !window.confirm("このジョブの手動停止を要求しますか？")) return;
+        void cancel(project, id, item.status, item);
+      }}
+    >
+      {label ?? (item.status === "queued" ? "取消" : "停止")}
     </Button>
   );
 }
 
-function Clock({ base, received, ticking }: { base: number; received: number; ticking: boolean }) {
+export function CompactClock({
+  base,
+  received,
+  ticking,
+}: {
+  base: number;
+  received: number;
+  ticking: boolean;
+}) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!ticking) return;
@@ -224,7 +245,7 @@ export function Times({
       {running && elapsed_sec !== null && (
         <p>
           経過{" "}
-          <Clock
+          <CompactClock
             base={elapsed_sec}
             received={received}
             ticking={!held && !!started_at && !ended_at}
@@ -253,7 +274,7 @@ export function BatonView({
 }: {
   baton: Baton;
   name: string | undefined;
-  onOpen: (id: string, el: HTMLElement) => void;
+  onOpen?: (id: string, el: HTMLElement) => void;
 }) {
   if (!baton) return null;
   const source =
@@ -273,7 +294,7 @@ export function BatonView({
           ホップ {baton.hop_count} / {baton.max_hops}
         </span>
       )}
-      {previous && (
+      {previous && onOpen && (
         <Button variant="ghost" size="sm" onClick={(e) => onOpen(previous, e.currentTarget)}>
           前任ジョブを開く
         </Button>

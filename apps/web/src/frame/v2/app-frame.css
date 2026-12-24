@@ -1,0 +1,227 @@
+.v2-app {
+  isolation: isolate;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--color-chrome);
+  color: var(--color-foreground);
+}
+.v2-side,
+.v2-center {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+.v2-center,
+.v2-app #c1-right {
+  background: var(--color-surface);
+  border-radius: var(--radius-pc-pane);
+}
+.v2-center {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  --size-header: var(--size-header-pc);
+}
+.v2-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: var(--size-header-pc);
+  padding-inline: 12px;
+  border-bottom: 1px solid var(--color-border);
+}
+.v2-app[data-desktop="false"] .v2-center {
+  border-radius: 0;
+  --size-header: var(--size-header-mobile);
+}
+.v2-app[data-desktop="false"] .v2-bar {
+  height: var(--size-header-mobile);
+  padding-inline: 6px;
+  gap: 2px;
+}
+.v2-icon,
+.v2-item,
+.v2-badge {
+  display: flex;
+  align-items: center;
+  min-height: var(--size-touch-target-min);
+  cursor: pointer;
+  border-radius: var(--radius-pill);
+}
+.v2-icon {
+  justify-content: center;
+  flex: none;
+  width: var(--size-touch-target-min);
+}
+.v2-icon span {
+  width: 28px;
+  line-height: 28px;
+  border-radius: 8px;
+  background: #e8f0fe;
+  border: 1px solid #b6cef8;
+  color: #0b57d0;
+}
+.v2-badge {
+  gap: 4px;
+  font-size: var(--text-badge);
+  padding-inline: 6px;
+  color: var(--color-accent);
+}
+.v2-badge span {
+  border-radius: var(--radius-pill);
+  padding: 3px 8px;
+  white-space: nowrap;
+}
+.v2-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 8px;
+}
+.v2-item {
+  width: 100%;
+  gap: 10px;
+  padding-inline: 12px;
+  font-size: var(--text-body);
+}
+.v2-icon:hover,
+.v2-badge:hover {
+  background: var(--color-surface-subtle);
+}
+.v2-icon:active {
+  background: #d3e3fd;
+}
+.v2-item:hover {
+  background: #f6f8fc;
+}
+.v2-item:active {
+  background: #eef3fc;
+}
+.v2-item:focus-visible {
+  outline-offset: -2px;
+}
+.v2-item:disabled {
+  cursor: default;
+  color: var(--color-subtle-foreground);
+}
+.v2-bottom {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  flex: none;
+  height: calc(var(--size-bottomnav) + env(safe-area-inset-bottom, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  background: var(--color-chrome);
+  border-top: 1px solid var(--color-border);
+}
+@media (max-width: 959px) {
+  .v2-center:has([data-cv-pane] [data-testid^="composer-input-"]:focus) .v2-bottom {
+    display: none;
+  }
+}
+.v2-bottom .v2-item {
+  flex-direction: column;
+  justify-content: center;
+  height: 100%;
+  gap: 1px;
+  padding: 0;
+  font-size: 11px;
+}
+.v2-bottom span {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+}
+.v2-badge span,
+.v2-list .v2-item[aria-current="page"],
+.v2-bottom [aria-current="page"] span {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-soft-fg);
+}
+.v2-notices {
+  flex: none;
+  max-height: 40%;
+  overflow: auto;
+}
+.v2-notices > [role="alert"] {
+  background: var(--color-state-awaiting-background);
+}
+/* S12 の md:hidden を、左右ペインがない区間だけ補う。 */
+.v2-sheet {
+  display: contents;
+}
+.v2-sheet > div {
+  display: flex;
+}
+.v2-app .c1-splitter {
+  display: grid;
+  place-items: center;
+  width: var(--size-pane-resize-handle);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  transition: none;
+  outline-offset: -2px;
+}
+.v2-app .c1-splitter span {
+  pointer-events: none;
+  width: 3px;
+  height: 32px;
+  border-radius: 4px;
+  background: #cfd7e3;
+}
+.v2-app .c1-splitter:is(:focus-visible, :hover, :active) span {
+  background: var(--color-accent);
+}
+
+#c1-left {
+  display: flex;
+  flex-direction: column;
+}
+.v2-nav-status {
+  margin-top: auto;
+  padding: 8px 12px;
+}
+.v2-nav-status summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  cursor: pointer;
+}
+.v2-nav-status details > div {
+  margin: 0;
+}
+.v2-status-retry {
+  color: var(--color-accent);
+  text-decoration: underline;
+}
+.v2-status-retry:disabled {
+  color: var(--color-subtle-foreground);
+}
+.v2-mode {
+  display: flex;
+  gap: 4px;
+}
+.v2-mode legend {
+  font-size: var(--text-meta);
+}
+.v2-mode [aria-pressed="true"] {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-soft-fg);
+}
+.v2-app .v2-bottom [aria-current="page"] span {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-soft-fg);
+}
+/* Current modal/sheet boundaries and G3/G5 dedicated child-screen marker.
+   S18's normal document route has no child marker; it retains bottom navigation. */
+.v2-app:has([data-frame-child], [role="dialog"][aria-modal="true"]) .v2-bottom {
+  display: none;
+}

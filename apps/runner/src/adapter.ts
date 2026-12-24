@@ -3,10 +3,24 @@ import { setTimeout as delay } from "node:timers/promises";
 import { processGroupHasLiveMembers } from "./state-files";
 import type { ClaimResponse, LimitBreakdown, SessionOutcome } from "./worker-api";
 
+/**
+ * 実行中イベントの公開用進捗。phase はプロバイダーが公開する作業段階、
+ * public_summary はプロバイダーが公開する要約・思考テキストの断片。
+ * stepKind が付いた public_summary は完了時の public_steps として蓄積される。
+ * 非公開の生思考・内部識別子・秘密はここに載せない。
+ */
+export type ProgressEvent = {
+  kind: "phase" | "public_summary";
+  phase?: string;
+  text?: string;
+  stepKind?: "thought" | "summary";
+};
+
 export type ExecutionInput = {
   jobId: string;
   providerId: string;
   claim: ClaimResponse;
+  onProgress?: (event: ProgressEvent) => void;
 };
 
 export type ExecutionOutcome =
@@ -29,6 +43,13 @@ export type ExecutionOutcome =
 export interface ExecutionHandle {
   readonly pid?: number;
   readonly pgid?: number;
+  /** At most one delegated job child. A late subscriber receives its identity immediately. */
+  onChildStarted?(listener: (pid: number, pgid?: number) => void): void;
+  /** Called only after completion: e.g. a locally rejected RPC is not a terminal provider reply. */
+  isStopConfirmed?(): boolean;
+  /** Snapshot for an accepted cancellation, not a process-liveness observation.
+   * Undefined means use the pre-existing completion/stop contract (including --print). */
+  cancellationOutcomeUnknown?(): boolean | undefined;
   readonly completion: Promise<ExecutionOutcome>;
   partialContent(): string | null;
   stop(graceMs: number, confirmMs: number): Promise<"exited" | "unconfirmed">;

@@ -327,8 +327,11 @@ export function watchDestination(
           el.dataset.boardOrigin === target.messageId &&
           el.dataset.boardConversation === target.conversationId,
       );
-      if (origin?.dataset.synced !== "true" || origin.dataset.stale !== "false") return;
-      item = origin;
+      // 段1で完了済みの状態欄が省かれた場合は、同期済みの起点行をそのまま使う。
+      if (origin) {
+        if (origin.dataset.synced !== "true" || origin.dataset.stale !== "false") return;
+        item = origin;
+      }
     }
     if (!item.getClientRects().length) return;
     const view = item.closest<HTMLElement>("[data-sync-viewport]");
@@ -393,7 +396,7 @@ export function watchDestination(
     settled = true;
     trace("settled");
     window.clearTimeout(deadline);
-    if (tail || target.row) cleanup();
+    if (item === row) cleanup();
     else updateNotice();
   };
   const updateNotice = () => {

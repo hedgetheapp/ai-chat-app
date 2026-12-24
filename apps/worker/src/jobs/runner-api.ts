@@ -43,6 +43,7 @@ import {
 } from "../tasks/organize-proposal";
 import type { RouteOptions } from "./acceptance";
 import { processPendingHandoffs } from "./baton";
+import { normalizePublicSteps, readPublicSteps, serializePublicSteps } from "./public-steps";
 import { getJobCommitHandler, type JobCommitHandler } from "./registry";
 import {
   actualSecExprSql,
@@ -126,15 +127,41 @@ function tokenCount(input: Input, field: string): number | null | undefined {
   return value;
 }
 
+function observationField(input: Input, key: string, allowed: readonly string[]) {
+  const value = input[key];
+  if (value === undefined) return undefined;
+  if (typeof value === "string" && allowed.includes(value)) return value;
+  return invalid(`session_outcome.${key}`, "invalid_value");
+}
+
 function readSessionOutcome(raw: unknown) {
   const input = asInput(raw, "session_outcome");
   const usage = input.usage == null ? input.usage : asInput(input.usage, "session_outcome.usage");
   if (usage) {
     for (const key of Object.keys(usage)) {
-      if (!["input_tokens", "output_tokens", "thinking_tokens", "total_tokens"].includes(key)) {
+      if (
+        ![
+          "input_tokens",
+          "output_tokens",
+          "thinking_tokens",
+          "total_tokens",
+          "cached_tokens",
+        ].includes(key)
+      ) {
         return invalid(`session_outcome.usage.${key}`, "unknown_field");
       }
     }
+  }
+
+  const form = observationField(input, "adapter_start_form", ["continued", "resumed", "fresh"]);
+  const reason = observationField(input, "adapter_start_reason", [
+    "no_record",
+    "not_reusable",
+    "history_mismatch",
+    "resume_failed",
+  ]);
+  if (form !== undefined && form !== "fresh" && reason !== undefined) {
+    return invalid("session_outcome.adapter_start_reason", "unexpected_for_start_form");
   }
 
   // JSON.stringify は undefined を省略し、明示された null を保持する。
@@ -153,7 +180,13 @@ function readSessionOutcome(raw: unknown) {
             output_tokens: tokenCount(usage, "output_tokens"),
             thinking_tokens: tokenCount(usage, "thinking_tokens"),
             total_tokens: tokenCount(usage, "total_tokens"),
+            ...(usage.cached_tokens === undefined
+              ? {}
+              : { cached_tokens: tokenCount(usage, "cached_tokens") }),
           },
+    // 旧形式では省略する。追加キーの順序も Runner の完了ハッシュ入力と合わせる。
+    ...(form === undefined ? {} : { adapter_start_form: form }),
+    ...(reason === undefined ? {} : { adapter_start_reason: reason }),
   };
   for (const key of Object.keys(input)) {
     if (!Object.hasOwn(outcome, key)) {
@@ -870,6 +903,7 @@ type CompleteInput = {
   runtimeEnvId: string | null;
   artifact?: CompleteArtifact | null;
   structuredActionsJson?: string | null;
+  publicStepsJson?: string | null;
 };
 
 type PreparedCompletion = {
@@ -894,6 +928,7 @@ export function buildCompleteBatch(
     runtimeEnvId,
     artifact = null,
     structuredActionsJson = null,
+    publicStepsJson = null,
   }: CompleteInput,
   {
     provider,
@@ -961,6 +996,16 @@ export function buildCompleteBatch(
       effectiveGuard,
       replyActionsJson,
     ),
+    ...(publicStepsJson !== null
+      ? [
+          db
+            .prepare(
+              `INSERT INTO message_public_steps (message_id, steps_json, created_at)
+               SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?)`,
+            )
+            .bind(messageId, publicStepsJson, nowIso, messageId),
+        ]
+      : []),
     ...commitSession(
       db,
       job,
@@ -1020,7 +1065,8 @@ export function buildCompleteBatch(
            result_payload_hash = ?, result_message_id = ?, ended_at = ?,
            actual_sec = ${actualSecExprSql},
            usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
-           usage_total_tokens = ?, error_code = NULL, error_message = NULL,
+           usage_total_tokens = ?, usage_cached_tokens = ?,
+           adapter_start_form = ?, adapter_start_reason = ?, error_code = NULL, error_message = NULL,
            updated_at = ${nextUpdatedAtSql}
        WHERE ${ownedRunning} AND cancel_requested = 0${baseGuard ? ` AND (${baseGuard.sql})` : ""}`,
       )
@@ -1032,6 +1078,9 @@ export function buildCompleteBatch(
         nowIso,
         nowIso,
         ...Object.values(usageValues(outcome)),
+        outcome.usage?.cached_tokens ?? null,
+        outcome.adapter_start_form ?? null,
+        outcome.adapter_start_reason ?? null,
         nowIso,
         ...guard.binds,
         ...(baseGuard?.binds ?? []),
@@ -1291,6 +1340,8 @@ export function registerRunnerJobRoutes(
     if (typeof content !== "string") return invalid("payload.content_md", "expected_string");
     const artifact = readCompleteArtifact(payloadObj.artifact);
     const rawStructuredActions = payloadObj.structured_actions;
+    const rawPublicSteps = payloadObj.public_steps;
+    const publicStepItems = readPublicSteps(rawPublicSteps);
     const outcome = readSessionOutcome(input.session_outcome);
     const runtimeEnvId = nullableString(input, "runtime_env_id") ?? null;
     const hashInput: Record<string, unknown> = {
@@ -1303,6 +1354,10 @@ export function registerRunnerJobRoutes(
     }
     if (rawStructuredActions !== undefined && rawStructuredActions !== null) {
       hashInput.structured_actions = rawStructuredActions;
+    }
+    // ステップありの場合だけ、受信したオブジェクトそのままを末尾に含める（契約 §3）。
+    if (publicStepItems !== null && publicStepItems.length > 0) {
+      hashInput.public_steps = rawPublicSteps;
     }
     const payloadHash = await defaultWebCryptoSha256Hex(JSON.stringify(hashInput));
     if (input.result_id !== resultId || input.payload_hash !== payloadHash) {
@@ -1421,6 +1476,11 @@ export function registerRunnerJobRoutes(
         content_md: content,
       },
     ]);
+    const publicStepsForm =
+      publicStepItems !== null && publicStepItems.length > 0
+        ? normalizePublicSteps(publicStepItems)
+        : null;
+    const publicStepsJson = publicStepsForm ? serializePublicSteps(publicStepsForm) : null;
     const statements = buildCompleteBatch(
       db,
       job,
@@ -1433,6 +1493,7 @@ export function registerRunnerJobRoutes(
         runtimeEnvId,
         artifact,
         structuredActionsJson,
+        publicStepsJson,
       },
       {
         provider,
