@@ -7,7 +7,9 @@ import { describe, expect, it } from "vitest";
 import {
   CHATGPT_HISTORY_LIMIT_TOKENS,
   CHATGPT_TOTAL_BUDGET_TOKENS,
+  type ChatGptMessage,
   ChatGptPlanAdapter,
+  capChatGptHistoryMessages,
   estimateChatGptTokens,
 } from "./adapter-chatgpt";
 import { type ChatGptErrorAtoms, formatFailureDiagnostic } from "./adapter-runtime";
@@ -75,8 +77,12 @@ function makeClaim(overrides?: {
   effectiveModel?: string | null;
   effectiveEffort?: string | null;
   messageId?: string;
+  auxiliaryContext?: ClaimResponse["auxiliary_context"];
 }): ClaimResponse {
   return {
+    ...(overrides?.auxiliaryContext !== undefined
+      ? { auxiliary_context: overrides.auxiliaryContext }
+      : {}),
     job: {
       id: "job-cg1",
       conversation_id: "conv-cg1",
@@ -488,6 +494,303 @@ describe("ChatGptPlanAdapter", () => {
           },
         });
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("caps oversized prior history by dropping the oldest entries whole and launching with a visible omission marker", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-cap-one-drop-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubChatGpt(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ text: "ok", response_model: "gpt-6.1-sol", usage: null }));`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 10_000,
+      });
+
+      // 先行履歴 3 件 × 8,000 = 24,000（上限 16,384 超）。
+      // 1 件落とすと 16,000 + マーカー 34 = 16,034 で収まる。
+      const handle = adapter.start({
+        jobId: "job-cg-cap-1",
+        providerId: "chatgpt_plan",
+        claim: makeClaim({
+          customPrompt: null,
+          messageId: "msg-4",
+          history: [
+            {
+              id: "msg-1",
+              turn_seq: 1,
+              server_seq: 1,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "a".repeat(8_000),
+            },
+            {
+              id: "msg-2",
+              turn_seq: 2,
+              server_seq: 2,
+              sender_type: "ai_member",
+              sender_member_id: "member-cg1",
+              content_md: "b".repeat(8_000),
+            },
+            {
+              id: "msg-3",
+              turn_seq: 3,
+              server_seq: 3,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "c".repeat(8_000),
+            },
+            {
+              id: "msg-4",
+              turn_seq: 4,
+              server_seq: 4,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "now",
+            },
+          ],
+        }),
+      });
+      const outcome = await handle.completion;
+      expect(outcome.kind).toBe("completed");
+
+      const captured = JSON.parse(await readFile(capturePath, "utf8")) as CapturedChatGptInvocation;
+      expect(captured.messages).toHaveLength(4);
+      expect(captured.messages?.[0]).toEqual({
+        role: "system",
+        content: "[older history omitted: 1 entries]",
+      });
+      expect(captured.messages?.[1]?.content).toBe("b".repeat(8_000));
+      expect(captured.messages?.[2]?.content).toBe("c".repeat(8_000));
+      expect(captured.messages?.[3]?.content).toBe("now");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("drops as many oldest entries as needed when one drop is still too large", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-cap-two-drops-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubChatGpt(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ text: "ok", response_model: "gpt-6.1-sol", usage: null }));`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 10_000,
+      });
+
+      // 先行履歴 4 件 × 6,000 = 24,000。1 件落としでは 18,000 + マーカー > 上限、
+      // 2 件落としで 12,000 + マーカー ≤ 上限。
+      const handle = adapter.start({
+        jobId: "job-cg-cap-2",
+        providerId: "chatgpt_plan",
+        claim: makeClaim({
+          customPrompt: null,
+          messageId: "msg-5",
+          history: [
+            {
+              id: "msg-1",
+              turn_seq: 1,
+              server_seq: 1,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "a".repeat(6_000),
+            },
+            {
+              id: "msg-2",
+              turn_seq: 2,
+              server_seq: 2,
+              sender_type: "ai_member",
+              sender_member_id: "member-cg1",
+              content_md: "b".repeat(6_000),
+            },
+            {
+              id: "msg-3",
+              turn_seq: 3,
+              server_seq: 3,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "c".repeat(6_000),
+            },
+            {
+              id: "msg-4",
+              turn_seq: 4,
+              server_seq: 4,
+              sender_type: "ai_member",
+              sender_member_id: "member-cg1",
+              content_md: "d".repeat(6_000),
+            },
+            {
+              id: "msg-5",
+              turn_seq: 5,
+              server_seq: 5,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "now",
+            },
+          ],
+        }),
+      });
+      const outcome = await handle.completion;
+      expect(outcome.kind).toBe("completed");
+
+      const captured = JSON.parse(await readFile(capturePath, "utf8")) as CapturedChatGptInvocation;
+      expect(captured.messages).toHaveLength(4);
+      expect(captured.messages?.[0]).toEqual({
+        role: "system",
+        content: "[older history omitted: 2 entries]",
+      });
+      expect(captured.messages?.[1]?.content).toBe("c".repeat(6_000));
+      expect(captured.messages?.[2]?.content).toBe("d".repeat(6_000));
+      expect(captured.messages?.[3]?.content).toBe("now");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("counts the auxiliary context against the same history limit when capping the replayed history", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-cap-aux-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubChatGpt(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ text: "ok", response_model: "gpt-6.1-sol", usage: null }));`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 10_000,
+      });
+
+      // 履歴単体（7,000 × 2 = 14,000）は上限内だが、補助コンテキストを合算すると超えるため
+      // 1 件だけ落とされる。
+      const handle = adapter.start({
+        jobId: "job-cg-cap-aux",
+        providerId: "chatgpt_plan",
+        claim: makeClaim({
+          customPrompt: null,
+          messageId: "msg-3",
+          auxiliaryContext: {
+            root_message: {
+              id: "root-1",
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "x".repeat(4_000),
+            },
+          },
+          history: [
+            {
+              id: "msg-1",
+              turn_seq: 1,
+              server_seq: 1,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "a".repeat(7_000),
+            },
+            {
+              id: "msg-2",
+              turn_seq: 2,
+              server_seq: 2,
+              sender_type: "ai_member",
+              sender_member_id: "member-cg1",
+              content_md: "b".repeat(7_000),
+            },
+            {
+              id: "msg-3",
+              turn_seq: 3,
+              server_seq: 3,
+              sender_type: "user",
+              sender_member_id: null,
+              content_md: "now",
+            },
+          ],
+        }),
+      });
+      const outcome = await handle.completion;
+      expect(outcome.kind).toBe("completed");
+
+      const captured = JSON.parse(await readFile(capturePath, "utf8")) as CapturedChatGptInvocation;
+      expect(captured.messages).toHaveLength(4);
+      expect(captured.messages?.[0]).toEqual({
+        role: "system",
+        content: "[older history omitted: 1 entries]",
+      });
+      expect(captured.messages?.[1]?.content).toBe("b".repeat(7_000));
+      expect(captured.messages?.[2]?.role).toBe("user");
+      expect(captured.messages?.[2]?.content).toContain("x".repeat(4_000));
+      expect(captured.messages?.[2]?.content).toContain("Auxiliary Context");
+      expect(captured.messages?.[3]?.content).toBe("now");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves under-limit history byte-identical and adds no omission marker", async () => {
+    const root = await mkdtemp(join(tmpdir(), "chatgpt-cap-under-"));
+    const capturePath = join(root, "capture.json");
+    const providerHome = join(root, "provider-home");
+    const trialRootDir = join(root, "trials");
+    await mkdir(providerHome, { recursive: true });
+
+    try {
+      const binPath = await createStubChatGpt(
+        root,
+        capturePath,
+        `console.log(JSON.stringify({ text: "ok", response_model: "gpt-6.1-sol", usage: null }));`,
+      );
+      const adapter = new ChatGptPlanAdapter({
+        binaryPath: binPath,
+        providerHome,
+        trialRootDir,
+        timeoutMs: 10_000,
+      });
+
+      const handle = adapter.start({
+        jobId: "job-cg-cap-under",
+        providerId: "chatgpt_plan",
+        claim: makeClaim(),
+      });
+      const outcome = await handle.completion;
+      expect(outcome.kind).toBe("completed");
+
+      const captured = JSON.parse(await readFile(capturePath, "utf8")) as CapturedChatGptInvocation;
+      expect(captured.messages).toHaveLength(3);
+      expect(
+        captured.messages?.some((message) => message.content.startsWith("[older history omitted:")),
+      ).toBe(false);
+      expect(captured.messages?.[0]).toEqual({ role: "user", content: "First user turn" });
+      expect(captured.messages?.[1]).toEqual({
+        role: "assistant",
+        content: "First assistant reply",
+      });
+      expect(captured.messages?.[2]?.content).toBe("Current user question");
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1081,4 +1384,120 @@ print(json.dumps({"ok": True, "http_calls": len(http_calls)}))
       }
     },
   );
+});
+
+describe("capChatGptHistoryMessages", () => {
+  const entry = (content: string, role: ChatGptMessage["role"] = "user"): ChatGptMessage => ({
+    role,
+    content,
+  });
+
+  it("returns empty and under-limit histories unchanged with no omission marker", () => {
+    expect(capChatGptHistoryMessages([], CHATGPT_HISTORY_LIMIT_TOKENS)).toEqual({
+      messages: [],
+      droppedCount: 0,
+    });
+
+    const underLimit = [entry("a".repeat(100)), entry("b".repeat(100), "assistant")];
+    const underResult = capChatGptHistoryMessages(underLimit, CHATGPT_HISTORY_LIMIT_TOKENS);
+    expect(underResult.droppedCount).toBe(0);
+    expect(underResult.messages.map((message) => message.content)).toEqual(
+      underLimit.map((message) => message.content),
+    );
+    expect(
+      underResult.messages.some((message) => message.content.startsWith("[older history omitted:")),
+    ).toBe(false);
+
+    // 上限ちょうどはそのまま通す（マーカーを付けない）。
+    const exactLimit = [
+      entry("a".repeat(1_000)),
+      entry("b".repeat(CHATGPT_HISTORY_LIMIT_TOKENS - 1_000)),
+    ];
+    const exactResult = capChatGptHistoryMessages(exactLimit, CHATGPT_HISTORY_LIMIT_TOKENS);
+    expect(exactResult.droppedCount).toBe(0);
+    expect(exactResult.messages.map((message) => message.content)).toEqual(
+      exactLimit.map((message) => message.content),
+    );
+  });
+
+  it("never drops or cuts a single message that alone exceeds the limit", () => {
+    const single = [entry("a".repeat(CHATGPT_HISTORY_LIMIT_TOKENS + 1))];
+    const result = capChatGptHistoryMessages(single, CHATGPT_HISTORY_LIMIT_TOKENS);
+    expect(result.droppedCount).toBe(0);
+    expect(result.messages).toHaveLength(1);
+    expect(result.messages[0]?.content).toBe("a".repeat(CHATGPT_HISTORY_LIMIT_TOKENS + 1));
+  });
+
+  it("drops only the oldest entry when the newest message alone still exceeds the limit", () => {
+    const messages = [entry("a".repeat(100)), entry("b".repeat(20_000), "assistant")];
+    const result = capChatGptHistoryMessages(messages, CHATGPT_HISTORY_LIMIT_TOKENS);
+    expect(result.droppedCount).toBe(1);
+    expect(result.messages).toHaveLength(2);
+    expect(result.messages[0]).toEqual({
+      role: "system",
+      content: "[older history omitted: 1 entries]",
+    });
+    expect(result.messages[1]?.content).toBe("b".repeat(20_000));
+    // 入力配列は変更しない。
+    expect(messages.map((message) => message.content)).toEqual([
+      "a".repeat(100),
+      "b".repeat(20_000),
+    ]);
+  });
+
+  it("accounts for the marker's own length when the dropped count crosses a digit boundary", () => {
+    const messages = Array.from({ length: 20 }, () => entry("a".repeat(1_700)));
+    const result = capChatGptHistoryMessages(messages, CHATGPT_HISTORY_LIMIT_TOKENS);
+    expect(result.droppedCount).toBe(11);
+    expect(result.messages).toHaveLength(10);
+    expect(result.messages[0]).toEqual({
+      role: "system",
+      content: "[older history omitted: 11 entries]",
+    });
+    expect(result.messages.slice(1).map((message) => message.content)).toEqual(
+      messages.slice(11).map((message) => message.content),
+    );
+    const total = result.messages.reduce(
+      (sum, message) => sum + estimateChatGptTokens(message.content),
+      0,
+    );
+    expect(total).toBeLessThanOrEqual(CHATGPT_HISTORY_LIMIT_TOKENS);
+  });
+
+  // 同じ入力（1,700 バイト × 20 件）で桁上がりの境界を両側から固定する。
+  // 10 件落としは 17,000 + マーカー 35 バイト = 17,035、11 件落としは 15,300 + 35 = 15,335。
+  // マーカーのコストを無視する実装や常に 34 バイトと見積る実装は 17,034 のケースで
+  // 10 件落としと誤判定するため、この 2 ケースが判別力を持つ。
+  it("pins the digit-boundary marker cost from both sides at 17,034 and 17,035 tokens", () => {
+    const messages = Array.from({ length: 20 }, () => entry("a".repeat(1_700)));
+    const totalOf = (capped: readonly ChatGptMessage[]): number =>
+      capped.reduce((sum, message) => sum + estimateChatGptTokens(message.content), 0);
+
+    // 10 件落としは 17,035 で上限 17,034 を 1 バイト超えるため、11 件落とす。
+    const justOver = capChatGptHistoryMessages(messages, 17_034);
+    expect(justOver.droppedCount).toBe(11);
+    expect(justOver.messages[0]).toEqual({
+      role: "system",
+      content: "[older history omitted: 11 entries]",
+    });
+    expect(justOver.messages.slice(1).map((message) => message.content)).toEqual(
+      messages.slice(11).map((message) => message.content),
+    );
+    expect(justOver.messages).toHaveLength(10);
+    expect(totalOf(justOver.messages)).toBeLessThanOrEqual(17_034);
+
+    // 10 件落としは 17,035 ちょうどで収まるため、10 件で止める。
+    const exact = capChatGptHistoryMessages(messages, 17_035);
+    expect(exact.droppedCount).toBe(10);
+    expect(exact.messages[0]).toEqual({
+      role: "system",
+      content: "[older history omitted: 10 entries]",
+    });
+    expect(exact.messages.slice(1).map((message) => message.content)).toEqual(
+      messages.slice(10).map((message) => message.content),
+    );
+    expect(exact.messages).toHaveLength(11);
+    expect(totalOf(exact.messages)).toBe(17_035);
+    expect(totalOf(exact.messages)).toBeLessThanOrEqual(17_035);
+  });
 });
