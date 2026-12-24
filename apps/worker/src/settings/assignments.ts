@@ -107,6 +107,7 @@ async function assignmentView(
       name: member.name,
       role_title: member.role_title,
       icon_preset_id: member.icon_preset_id,
+      theme_color: member.theme_color,
       provider_id: member.provider_id,
       provider_display_name: provider.display_name,
       is_archived: member.is_archived,
