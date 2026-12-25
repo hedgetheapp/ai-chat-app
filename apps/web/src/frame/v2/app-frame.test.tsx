@@ -39,7 +39,6 @@ describe("通常ルートのフレーム", () => {
   let runnerRequestCount: number;
 
   beforeEach(async () => {
-    vi.stubEnv("VITE_APP_FRAME", undefined);
     vi.stubGlobal("innerWidth", 1440);
     localStorage.removeItem(PANE_KEY);
     age = 1;
@@ -183,18 +182,9 @@ describe("通常ルートのフレーム", () => {
     expect(top.queryByRole("button", { name: "検索" })).toBeNull();
   });
 
-  it("common 指定で旧フレームに戻る", async () => {
-    vi.stubEnv("VITE_APP_FRAME", "common");
-    mount();
-    expect(await screen.findByTestId("c1-common-frame")).toBeInTheDocument();
-    expect(within(screen.getByTestId("c1-sidebar")).getByText("AIチャット")).toBeVisible();
-    expect(screen.queryByTestId("ui-v2-app-frame")).toBeNull();
-  });
-
-  it.each(["v2", "common"])("%s からログインに移ると外枠を外す", async (mode) => {
-    vi.stubEnv("VITE_APP_FRAME", mode);
+  it("v2 からログインに移ると外枠を外す", async () => {
     const router = mount();
-    await screen.findByTestId(mode === "common" ? "c1-common-frame" : "ui-v2-app-frame");
+    await screen.findByTestId("ui-v2-app-frame");
     await act(async () => {
       await router.navigate({ to: "/login", search: { redirect: "/tasks" } });
     });
@@ -345,16 +335,12 @@ it("A19: zero, positive, unknown counts stay distinct", () => {
   expect(pending.showOutboxLink).toBe(true);
   expect(getAuthPausedBannerMessage({ status: "loading" }).text).toContain("（未達 確認中）");
 });
-it("A17: both frames use the same display-only brand in the fallback", () => {
+it("A17: the v2 frame uses the display-only brand in the fallback", () => {
   const frame = readFileSync(resolve(import.meta.dirname, "app-frame.tsx"), "utf-8");
-  const legacy = readFileSync(resolve(import.meta.dirname, "../common-frame.tsx"), "utf-8");
   const displayName = readFileSync(resolve(import.meta.dirname, "../display-name.ts"), "utf-8");
   expect(displayName).toContain('export const APP_DISPLAY_NAME = "AIチャット"');
   expect(frame).toContain(": APP_DISPLAY_NAME;");
-  expect(legacy).toContain("const APP_DISPLAY_TITLE = APP_DISPLAY_NAME;");
-  expect(legacy).toContain("return { title: APP_DISPLAY_TITLE };");
   expect(frame).not.toContain("APP_NAME");
-  expect(legacy).not.toContain("APP_NAME");
 });
 
 it("HTML title and PWA names match the shared display name", () => {

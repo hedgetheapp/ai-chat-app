@@ -4,7 +4,6 @@ export {
   getAuthPausedBannerMessage,
   UNSAVED_RELOGIN_CONFIRM_MESSAGE,
 } from "./auth-paused-banner";
-export { CommonFrame } from "./common-frame";
 export { useOnlineStatus } from "./online-status";
 export {
   type OutboxPendingViewState,
