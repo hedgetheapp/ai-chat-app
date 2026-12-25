@@ -128,14 +128,13 @@ export function ConversationComposer({
 
   // 保存失敗後の再試行用に直近の失敗ペイロードを会話単位で保持しないよう、draft を直接使う
   const activeCandidates = candidateMembers.filter((m) => !m.is_archived);
-  const selectedMember = activeCandidates.find((m) => m.id === draft.recipientMemberId) ?? null;
-
   const ids = selectedRecipientIds(draft);
+  const selectedMember =
+    ids.length === 1 ? (activeCandidates.find((m) => m.id === ids[0]) ?? null) : null;
   const multiPicker = stageOne || ids.length > 1;
   const validIds = explicitRecipients(ids, activeCandidates);
   const changeIds = (next: readonly string[]) =>
     conversationSessionStore.setComposerDraft(conversationId, {
-      recipientMemberId: next.length === 1 ? (next[0] ?? "") : "",
       recipientMemberIds: next,
     });
 

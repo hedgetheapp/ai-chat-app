@@ -160,8 +160,7 @@ export interface ExpandedThreadEntry {
 
 export interface ComposerDraftState {
   readonly content: string;
-  readonly recipientMemberId: string;
-  readonly recipientMemberIds?: readonly string[]; // explicit snapshot; never dynamic fan-out
+  readonly recipientMemberIds: readonly string[]; // explicit snapshot; never dynamic fan-out
   readonly saveError: string | null;
   readonly saveOutcomeUnknown?: boolean;
 }
