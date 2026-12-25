@@ -417,13 +417,35 @@ class Session {
         has_body: message.sender_type !== "system" && message.content_md.length > 0,
       };
     });
-    for (const row of raw.rows) {
-      if (row.kind === "provisional" && !this.rebuilt.has(row.message_id)) placed.push(row);
+    // 前回この会話で表示した仮行だけを引き継ぐ。raw は存在の確認にだけ使う。
+    const rawIds = new Set(raw.rows.map((row) => row.message_id));
+    const provisional = new Map<
+      string,
+      Extract<ConversationDisplayState["rows"][number], { kind: "provisional" }>
+    >();
+    for (const row of this.state.displayState.rows) {
+      if (
+        row.kind === "provisional" &&
+        rawIds.has(row.message_id) &&
+        !this.rebuilt.has(row.message_id)
+      ) {
+        provisional.set(row.message_id, row);
+      }
     }
+    for (const row of raw.rows) {
+      if (row.kind === "provisional" && !this.rebuilt.has(row.message_id)) {
+        provisional.set(row.message_id, row);
+      }
+    }
+    for (const row of provisional.values()) placed.push(row);
     placed.sort((a, b) => a.server_seq - b.server_seq || a.message_id.localeCompare(b.message_id));
     const rows: ConversationDisplayState["rows"][number][] = placed;
     for (const row of raw.rows) {
-      if (row.kind === "local" && (row.is_conflict_separate || !this.rebuilt.has(row.message_id))) {
+      if (
+        row.kind === "local" &&
+        (row.is_conflict_separate ||
+          (!this.rebuilt.has(row.message_id) && !provisional.has(row.message_id)))
+      ) {
         rows.push(row);
       }
     }
