@@ -791,7 +791,7 @@ describe("G3 Worker claim lesson integration (local fixture only)", () => {
       // The marker is only a test observation boundary, never a job write.
       const isJobWriteBoundary = (sqls: readonly string[]) =>
         sqls.some(sql => {
-          const setClause = /^\s*UPDATE\s+ai_jobs\s+SET\s+([\s\S]*?)\bWHERE\b/i.exec(sql)?.[1];
+          const setClause = /^\s*UPDATE\s+ai_jobs\s+(?:AS\s+[A-Za-z_][A-Za-z0-9_]*\s+)?SET\s+([\s\S]*?)\bWHERE\b/i.exec(sql)?.[1];
           return setClause !== undefined &&
             /\bstatus\s*=/i.test(setClause) &&
             /\battempt_generation\s*=/i.test(setClause);
