@@ -57,8 +57,11 @@ export class RunnerHub extends DurableObject<WorkerEnv> {
 
   override async fetch(request: Request): Promise<Response> {
     const pathname = new URL(request.url).pathname;
-    if (pathname === "/seat-connect" && request.method === "GET" && this.isSeatInstance()) {
-      return this.seat.connect(request);
+    if (this.isSeatInstance()) {
+      if (pathname === "/seat-connect" && request.method === "GET") {
+        return this.seat.connect(request);
+      }
+      return new Response(null, { status: 404 });
     }
     // /connect は WebSocket Upgrade（GET）で届く。それ以外は POST の内部操作のみ。
     if (pathname === "/connect" && request.method === "GET") {
