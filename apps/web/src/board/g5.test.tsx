@@ -18,7 +18,7 @@ vi.mock("../frame", () => ({ useOutboxEngine: () => stubs.engine }));
 vi.mock("../frame/outbox-context", () => ({
   useOutboxSnapshot: () => ({ entries: stubs.entries }),
 }));
-vi.mock("../documents/document-detail-screen", () => ({ useOpenNote: () => vi.fn() }));
+vi.mock("../documents/use-open-note", () => ({ useOpenNote: () => vi.fn() }));
 
 const at = "2026-12-24T12:00:00.000Z";
 const bucket = {

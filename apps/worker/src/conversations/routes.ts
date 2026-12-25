@@ -23,7 +23,7 @@ export type ConversationRouteOptions = {
   newId?: (timestampMs: number) => string;
 };
 
-const SYNC_PAGE_LIMIT = 200;
+const SYNC_PAGE_LIMIT = 1000;
 const SYNC_VISIBLE_TURNS_MAX = 200;
 const MESSAGES_DEFAULT_LIMIT = 50;
 const MESSAGES_MAX_LIMIT = 200;

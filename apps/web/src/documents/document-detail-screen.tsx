@@ -24,6 +24,7 @@ import { RelatedTasks } from "./related-tasks";
 import { Feedback, useResource } from "./resource";
 import { RevisionPeek } from "./revision-review-screen";
 import { approvalNotices } from "./revision-state";
+import { useOpenNote } from "./use-open-note";
 import "./style.css";
 
 type Draft = {
@@ -34,16 +35,6 @@ type Draft = {
 };
 type Session = { draft: Draft | null; pos: Position; scroll: number };
 const handoffs = new Map<string, Session>();
-export function useOpenNote() {
-  const wm = useWindows();
-  return (id: string, trigger: HTMLElement) =>
-    wm.open({
-      target: { kind: "note", id },
-      title: "ノート詳細",
-      triggerElement: trigger,
-      renderContent: (c) => <DocumentDetail key={id} id={id} content={c} />,
-    });
-}
 export function DetailRoute() {
   const { documentId } = useParams({ from: "/documents/$documentId" });
   return <DocumentDetail key={documentId} id={documentId} />;
