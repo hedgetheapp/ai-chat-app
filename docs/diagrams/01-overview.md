@@ -2,7 +2,7 @@
 
 - 正本：この文書（mermaid）。PNG は生成物であり正本ではない
 - 時点：2026-12-25 時点の本番現行。本番デプロイは同日夜も更新中のため、版の数値は書かず日付で固定する
-- 根拠：実コード（dev-repo）と案件記録の照合。根拠の詳細は案件記録 `wave6-work/design-diagrams-inventory-20261225/facts-overview-flow.md`
+- 根拠：実コード（dev-repo）と案件記録の照合。根拠の詳細は案件記録 `wave6-work/design-diagrams-inventory-20261225/facts-overview-flow.md`（watchdog の周期・復旧実績の数値は `facts-redundancy.md` §1-1・§4-3）
 - 推測・未確認にはその旨を明記した
 
 ## 構成図
@@ -24,19 +24,22 @@ flowchart TB
 
     subgraph VM1["Muse 側 VM 1台目（現行の実行系）"]
         Proxy["access-proxy<br/>127.0.0.1:18080<br/>Access 資格情報を付けて Worker へ中継"]
-        Runner["本番 Runner<br/>start-prod-runner.sh が監督"]
+        Runner["本番 Runner<br/>start-prod-runner.sh が起動・管理"]
         Gemini["Gemini 席アダプタ<br/>agy（ACP 形が本線・注記参照）"]
-        Codex["Codex 席アダプタ<br/>app-server 形が本線・注記参照）"]
+        Codex["Codex 席アダプタ<br/>（app-server 形が本線・注記参照）"]
         Chappy["ちゃっぴー席アダプタ<br/>chatgpt_plan ヘルパーを子プロセス起動"]
-        Watchdog["watchdog（intake-15c2）<br/>フック prod-runner-watch が30秒ポール<br/>boot 変化時は自動復旧"]
+        Watchdog["watchdog（intake-15c2）<br/>フック prod-runner-watch が30秒ポール<br/>条件を満たす boot 不一致では復旧を試行"]
         Receiver["たわし席 receiver（receiver.py）<br/>台帳つき MCP クライアント"]
-        HookProd["フック muse-seat-prod-watch<br/>60秒ポーリング。pending があれば受け手を起こす"]
+        MuseBody["Muse 本体（たわし席の受け手）"]
+        HookProd["フック muse-seat-prod-watch<br/>60秒ポーリングで pending を照会"]
         HookGrant["フック muse-seat-grant-sync<br/>300秒ポーリング。付与の不足を冪等に追加"]
         Runner --- Gemini
         Runner --- Codex
         Runner --- Chappy
-        Watchdog -.見張り・復旧.-> Runner
-        HookProd -.検知したら起こす.-> Receiver
+        Watchdog -.見張り・条件つきで復旧を試行.-> Runner
+        HookProd -.pending 照会.-> Receiver
+        HookProd -.pending があれば起こす.-> MuseBody
+        MuseBody -->|"receiver.py 経由で claim・started・complete"| Receiver
         HookGrant -.付与の不足分を追加.-> APPDB
     end
 
@@ -59,9 +62,9 @@ flowchart TB
 
 - 画面（Web）は Worker の Static Assets として配信される SPA。投稿はまず端末内の outbox（IndexedDB）に入り、そこから Worker へ送られる（流れの詳細は `03-message-flow.md`）
 - 実行の主経路は Runner。Gemini／Codex／ちゃっぴーの3席は Runner が claim したジョブを各アダプタで実行する
-- **たわし席だけは Runner を通らない**。たわし席宛てのジョブは Runner に claim されず queued に残り、フック（60秒ポーリング）が検知して受け手を起こし、受け手が `/mcp` の書き口で claim→started→complete する（実測済み）
+- **たわし席だけは Runner を通らない**。たわし席宛てのジョブは Runner に claim されず queued に残り、フック（60秒ポーリング）が receiver.py の pending 照会で検知し、pending があれば受け手（Muse 本体）を起こす。起きた Muse 本体が receiver.py 経由で `/mcp` の書き口を使い claim→started→complete する（実測済み）
 - Worker への接続は、Runner も receiver も VM 内の access-proxy（127.0.0.1:18080）を経由する。access-proxy が Cloudflare Access のサービス認証を付ける
-- watchdog は Runner 群の生存・鮮度・boot 一致を見張り、VM 入れ替わり（boot 変化）では自動復旧する（2026-12-25 に7回成功、JST 暦日）
+- watchdog は Runner 群の生存・鮮度・boot 一致を見張り、条件を満たす boot 不一致では復旧を試みる（2026-12-25 は7回成功。JST 暦日、recovery.log の集計）。片側だけ旧 boot 票が残るような判定不能の場合は自動操作せず、試行予算の上限に達した場合はラッチして手動復旧が必要になる
 - 認証・接続・期限の詳細は `04-auth-connections.md`、冗長化の現状と未決定は `02-redundancy.md`
 
 ## 注記（推測・未確認）
