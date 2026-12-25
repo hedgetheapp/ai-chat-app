@@ -16,31 +16,42 @@ flowchart TB
     Class{"分類（7種）"}
     Debounce{"デバウンス<br/>down系：連続3ポール＋90秒<br/>stale：4ポール＋180秒"}
     Budget{"関門：試行予算と抑止条件<br/>30分窓で最大3回・間隔180秒以上<br/>ラッチ／hold／maintenance.flag／未決着取引があれば進まない"}
-    ProcA["§5-A boot_mismatch<br/>旧票2件を *.legacy-watchdog-＜時刻＞ へ退避<br/>→ 不在を積極確認 → start"]
+    Recheck["操作直前の再観測<br/>分類を確定し、該当する1手順だけを選ぶ"]
+    ProcA["§5-A boot_mismatch<br/>旧票2件を *.legacy-watchdog-＜時刻＞ へ退避<br/>→ 同じ boot・停止記録不変・不在を確認できた時だけ start"]
     ProcB["§5-B absent<br/>不在と停止証拠を再照合 → start"]
-    ProcCD["§5-C／D orphan／stale<br/>取引を記録して stop → 自分の停止と結び付いた時だけ start"]
+    ProcCD["§5-C／D orphan／stale<br/>取引を記録して stop → 停止を当該取引に帰属できた時だけ start"]
     Start["start-prod-runner.sh（上限150秒）<br/>起動順：access-proxy-prod → runner-prod"]
     Health{"健康確認（最大90秒・5秒間隔）<br/>再観測で healthy か"}
     OK["成功確定<br/>recovery.log に recovery-result success start-confirmed<br/>＋ notice restored を記録"]
-    Manual["手動へ（自動では触らない）<br/>ラッチ／hold／indeterminate／intentional_stop<br/>解除・処分は本人が maintenance のもとで実施"]
-    Maint["maintenance.flag あり<br/>復旧も通知もしない"]
+    Latch["ラッチ（試行予算の枯渇）<br/>操作なし・通知1回<br/>解除は healthy の観測のときだけ"]
+    Hold["保留（hold）<br/>操作なし。本人が maintenance のもとで証拠を突き合わせるまで保持<br/>healthy を見ても解除されない"]
+    IndNote["indeterminate<br/>通知のみ。自動操作なし・解除の対象ではない"]
+    Intentional["intentional_stop<br/>操作なし・失敗に数えず、本人の停止を尊重する<br/>解除の対象ではない"]
+    Maint["maintenance.flag あり<br/>復旧も（未委譲の）通知もしない"]
 
     VM --> Poll
     VM -.並走する別系統（駆動の辺ではない）.-> BootRec
     Poll --> Judge --> Class
     Class -->|healthy| Poll
-    Class -->|intentional_stop| Manual
-    Class -->|indeterminate| Debounce2["デバウンス後に通知だけ"]
-    Debounce2 --> Manual
+    Class -->|intentional_stop| Intentional
+    Class -->|indeterminate| Debounce2["デバウンス（連続3ポール＋90秒）後に通知だけ"]
+    Debounce2 --> IndNote
     Class -->|boot_mismatch／absent／orphan／stale| Debounce --> Budget
-    Budget -->|通過| ProcA & ProcB & ProcCD
-    ProcA --> Start
+    Budget -->|通過| Recheck
+    Recheck -->|boot_mismatch| ProcA
+    Recheck -->|absent| ProcB
+    Recheck -->|orphan／stale| ProcCD
+    ProcA -->|条件成立| Start
+    ProcA -->|不成立・途中で停止証拠が変化| Hold
     ProcB --> Start
-    ProcCD --> Start
+    ProcCD -->|停止の帰属を証明できた| Start
+    ProcCD -->|帰属を証明できない・終結不明| Hold
     Start --> Health
+    Start -->|終了が未決着（タイムアウト等）| Hold
     Health -->|healthy| OK
-    Health -->|不明・失敗| Manual
-    Budget -->|予算枯渇・保留条件| Manual
+    Health -->|不明・失敗| Hold
+    Budget -->|予算枯渇| Latch
+    Budget -->|hold・未決着取引あり| Hold
     Maint -.全体に効く抑止.-> Poll
 ```
 
@@ -50,6 +61,8 @@ flowchart TB
 - 復旧対象は prod Runner 一式のみ（役割 `runner-prod` と `access-proxy-prod` の2役割）。staging Runner、prod Worker・D1（Cloudflare 側）、たわし席 receiver は対象外
 - 状態・証拠（管理票・state・recovery.log）はすべてホーム側にあり、VM 入れ替わりで消えない
 - 自動復旧の成功条件は watchdog の健康確認（3層の再観測で healthy）まで。**3席の往復確認は自動経路に入っていない**（手動手順の最終段にだけある）
+- 主経路に共通する前提：操作は排他取得のもとで行い、操作の直前に証拠を再照合し、操作の前に取引を永続化する
+- start の失敗時の扱い：終了が未決着なら健康確認だけで成功にせず hold へ倒す。例外は §5-B で、厳格な起動前終了条件を満たした場合だけ、次ポールで予算内の再試行を検討できる（一般の非0終了には広げない）
 
 ## 分類と扱い（現行 watchdog の設計が正本）
 
@@ -82,7 +95,7 @@ flowchart TB
 
 ## 手動復旧の定型手順（フォールバックとして現存）
 
-前提照合（読み取り）→ maintenance.flag を立てる → 旧票2件を退避 → stop → 必要なら dev-repo を main へ揃える → start → 新票の照合（boot／identity／待受／heartbeat／ws_connected）→ 旗を外し見張りが healthy へ戻ることを確認 → 3席の往復確認（席側の失敗は復旧失敗と分けて分類）。通算回数は復旧自動化の scope 作成時点で52回目が実施中だった［それ以降の通算は未確認］
+前提照合（読み取り）→ maintenance.flag を立てる → 旧票2件を退避（元票を外す前に退避先とのハッシュ一致を確認）→ stop → 必要なら dev-repo を main へ揃える → start → 新票の照合（boot／identity／待受／heartbeat／ws_connected）→ 旗を外し見張りが healthy へ戻ることを確認 → 3席の往復確認（席側の失敗は復旧失敗と分けて分類）。通算回数は復旧自動化の scope 作成時点で52回目が実施中だった［それ以降の通算は未確認］
 
 ## 注記（推測・未確認）
 

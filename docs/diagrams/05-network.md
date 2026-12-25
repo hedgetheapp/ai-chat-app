@@ -12,8 +12,8 @@ flowchart TB
     User["利用者ブラウザ（Web SPA）"]
 
     subgraph CF["Cloudflare"]
-        Access["Cloudflare Access（prod のみ）<br/>ブラウザ向けセッション 720時間<br/>/mcp 専用アプリは別にあり 24時間"]
-        Worker["Worker: ai-chat-app-worker-prod／-staging"]
+        Access["Cloudflare Access（prod のみ）<br/>全体用アプリ：ブラウザ＋VM からの経路、セッション 720時間<br/>/mcp 専用アプリ：receiver 用、24時間"]
+        Worker["Worker: ai-chat-app-worker-prod／-staging<br/>（この図で描く辺は prod のもの）"]
         Hub["Durable Object: RunnerHub（単一）<br/>WS 通知は job_wakeup／job_cancel の2種のみ<br/>全接続へ broadcast・永続化なし・再送なし"]
         APPDB[("D1: APP_DB／AUTH_DB<br/>ジョブ・会話の正本は D1（通知は正本ではない）")]
         Cron["Worker Cron（毎分）<br/>lease sweep"]
@@ -32,7 +32,7 @@ flowchart TB
         Egress["VM の外向きプロキシ<br/>VM の直接の外向き接続はこれ経由のみ"]
         Runner --- Adapters
         HookProd -.pending 照会.-> Receiver
-        HookGrant -.付与の不足分を冪等に追加.-> APPDB
+        HookGrant -.付与の不足分を本番 APP_DB のみに冪等に追加（D1 query API）.-> APPDB
     end
 
     VM2["2台目 VM（ほうじちゃ）<br/>本番 Runner としては未稼働・実験のみ"]
@@ -40,17 +40,21 @@ flowchart TB
     Ext["外部 AI サービス<br/>ChatGPT／Gemini／Codex の各接続先"]
 
     User -->|"HTTPS のみ（WS は無い）<br/>会話 sync 1秒→2秒／board 5秒／Runner 状態 30秒"| Access --> Worker
-    Runner <-->|"WS 常時接続（E6／E7）<br/>＋ claim・報告は HTTP"| Proxy
+    Runner <-->|"WS 常時接続（E6／E7）<br/>proxy が RunnerHub まで中継する論理接続<br/>＋ claim・報告は HTTP"| Proxy
     Receiver -->|"MCP over HTTP（/mcp）<br/>呼び出しは起こされた時のみ"| Proxy
-    Proxy --> Egress --> Worker
+    Proxy --> Egress
+    Egress -->|"Runner 等の prod 経路：Access 全体用アプリ経由"| Access
+    Egress -->|"receiver の /mcp：Access 専用アプリ経由"| Access
+    Access --> Worker
     Adapters -->|"各 CLI 自身の HTTPS（Worker 経由ではない）"| Egress --> Ext
-    VM2 -.本番接続なし.-> Egress
 ```
+
+- 2台目 VM は本番未接続で、1台目の出口への経路も確定していないため、図では辺を持たない独立ノードとして置く（実験のみ）
 
 ## 読み方・要点
 
 - **WebSocket が実在するのは1か所だけ**：Runner⇔Worker（RunnerHub）。目的はジョブ着信の即時 wakeup と取消の即時通知で、本文・結果は WS では運ばない（claim 以降はすべて HTTP＋D1 が正本）。ブラウザ⇔Worker 間に WebSocket は無い
-- Runner の prod 実経路は自 VM の access-proxy 経由（`WORKER_URL=http://127.0.0.1:18080`）。proxy が Access ヘッダを付与して固定先の prod Worker へ中継する。WS 最大接続時間は prod env で1か月（コード既定は24時間）
+- Runner の prod 実経路は自 VM の access-proxy 経由（`WORKER_URL=http://127.0.0.1:18080`）。proxy が Access 資格情報を付与し、Access の全体用アプリを通って固定先の prod Worker へ中継する。receiver の `/mcp` は全体用とは別の専用 Access アプリを通る。prod Worker 宛ての VM 経路は Access を迂回しない。WS 最大接続時間は prod env で1か月（コード既定は24時間）
 - WS が落ちても claim ポーリング（本番10秒、コード既定60秒）が保険として残り、切断時は指数バックオフ（1秒→2倍→上限60秒）で再接続し、開通時に即時 claim する
 - たわし席は Runner を通らない。検知はフックの60秒ポーリング、実行は起こされた受け手が receiver 経由で `/mcp` を呼ぶ形（詳細は `01-overview.md`／`04-auth-connections.md`）
 - staging は Access の外にあり、receiver の staging 設定は直接接続（transport=direct）
