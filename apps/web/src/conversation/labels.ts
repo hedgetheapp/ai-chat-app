@@ -17,10 +17,32 @@ const PUBLIC_REASONS = new Map<string, string>([
   ["BATON_HOP_LIMIT", "連携回数が上限に達しました。"],
 ]);
 
+const WORKER_REASONS = new Map<string, string>([
+  ["PROVIDER_TEMPORARILY_UNAVAILABLE", "プロバイダーが一時的に利用できません。"],
+  ["CLI_TIMEOUT", "実行がタイムアウトしました。"],
+  ["CLI_RESPONSE_INVALID", "実行結果の形式が不正でした。"],
+  ["CLI_INCOMPATIBLE", "実行環境の互換性を確認してください。"],
+  ["PROVIDER_CONFIG_INVALID", "プロバイダー設定を確認してください。"],
+  ["PROVIDER_AUTH_REQUIRED", "プロバイダーの認証が必要です。"],
+  ["INPUT_LIMIT_EXCEEDED", "入力が上限を超えました。"],
+  ["ATTEMPTS_EXHAUSTED", "再試行の上限に達しました。"],
+  ["EXECUTION_OUTCOME_UNKNOWN", "実行結果を確認できません。"],
+  ["SESSION_UNRESUMABLE", "セッションを再開できません。"],
+  ["BATON_HOP_LIMIT", "引き継ぎ回数が上限に達しました。"],
+]);
+
 export function publicJobReason(
   source: Pick<SyncJobSnapshot, "error_message" | "error_code"> | null,
 ) {
-  if (source?.error_message?.trim()) return source.error_message;
+  const message = source?.error_message;
+  if (message?.trim()) {
+    const code = /^\["([A-Z_]{1,48})"\](?: |$)/.exec(message)?.[1];
+    const named = code && PUBLIC_REASONS.get(code);
+    if (named) return named;
+    const own = source?.error_code;
+    if (own && WORKER_REASONS.get(own) === message) return PUBLIC_REASONS.get(own) ?? message;
+    return message;
+  }
   if (!source?.error_code) return null;
   return PUBLIC_REASONS.get(source.error_code) ?? "詳しい理由を取得できませんでした。";
 }

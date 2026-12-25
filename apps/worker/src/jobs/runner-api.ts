@@ -26,7 +26,13 @@ import {
   type ExpCredit,
 } from "../exp";
 import type { BudgetTracker } from "../observability/budget";
-import { explanation, knownCode, publicCode, safeBreakdown } from "../observability/diagnostics";
+import {
+  explanation,
+  knownCode,
+  publicCode,
+  safeBreakdown,
+  safeFailureDiagnostic,
+} from "../observability/diagnostics";
 import {
   asInput,
   invalid,
@@ -79,6 +85,8 @@ type ReusableSession = {
 
 const path = "/api/v1/runner/jobs";
 const leaseMs = 60_000;
+const firstFailureDelayMs = 60_000;
+const laterFailureDelayMs = 300_000;
 const ownedRunning = "id = ? AND status = 'running' AND lease_token = ? AND attempt_generation = ?";
 
 function readOwnership(input: Input): Ownership {
@@ -631,6 +639,7 @@ async function claimCandidate(
       .prepare(
         `UPDATE ai_jobs AS j
      SET status = 'running', lease_token = ?, attempt_generation = ?, lease_expires_at = ?,
+         failure_diagnostic = NULL,
          claimed_by_runner_id = ?, session_recovery_mode = ?, execution_session_id = ?,
          history_cutoff_turn_seq = CASE WHEN history_cutoff_turn_seq IS NULL
            THEN ? ELSE history_cutoff_turn_seq END,
@@ -703,8 +712,9 @@ async function claimCandidate(
     }
   }
 
+  const { failure_diagnostic: _privateDiagnostic, ...claimPayload } = claimedJob;
   return Response.json({
-    job: { ...claimedJob, provider_key: provider.provider_key },
+    job: { ...claimPayload, provider_key: provider.provider_key },
     lease_token: leaseToken,
     attempt_generation: generation,
     lease_expires_at: expiresAt,
@@ -1546,7 +1556,8 @@ export function registerRunnerJobRoutes(
     const outcomeUnknown = optionalBoolean(input, "outcome_unknown") ?? false;
     const db = c.env.APP_DB;
     const id = c.req.param("id");
-    const nowIso = new Date(now()).toISOString();
+    const timestamp = now();
+    const nowIso = new Date(timestamp).toISOString();
     let job = await getJob(db, id);
     if (ownsRunning(job, ownership) && job.cancel_requested === 0) {
       const disposition = classifyFailure(job, code, outcomeUnknown);
@@ -1555,6 +1566,12 @@ export function registerRunnerJobRoutes(
       const prefix =
         !knownCode(code) || disposition.prefix !== null ? failurePrefix(tag) + " " : "";
       const diagnostic = prefix + explanation(code);
+      const projected = safeFailureDiagnostic(message);
+      const nextLease = retry
+        ? new Date(
+            timestamp + (job.attempt_generation === 1 ? firstFailureDelayMs : laterFailureDelayMs),
+          ).toISOString()
+        : null;
       const limitBreakdown = extractLimitBreakdown(input, message);
       const guard = generationGuardNoCancel(id, ownership.leaseToken, ownership.generation);
       const results = await db.batch([
@@ -1584,7 +1601,7 @@ export function registerRunnerJobRoutes(
         db
           .prepare(
             `UPDATE ai_jobs
-           SET status = ?, error_code = ?, error_message = ?, ended_at = ?,
+           SET status = ?, error_code = ?, error_message = ?, failure_diagnostic = ?, ended_at = ?,
                actual_sec = CASE WHEN ? = 1 THEN actual_sec ELSE ${actualSecExprSql} END,
                session_recovery_mode = CASE WHEN ? = 1 THEN 'unresumable' ELSE session_recovery_mode END,
                lease_token = CASE WHEN ? = 1 THEN NULL ELSE lease_token END,
@@ -1598,13 +1615,14 @@ export function registerRunnerJobRoutes(
             disposition.status,
             publicCode(disposition.code),
             diagnostic,
+            projected ? JSON.stringify(projected) : null,
             retry ? null : nowIso,
             Number(retry),
             nowIso,
             Number(unresumable),
             Number(retry),
             Number(retry),
-            nowIso,
+            nextLease,
             Number(retry),
             Number(retry),
             nowIso,
