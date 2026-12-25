@@ -53,7 +53,8 @@ export function classifyConfirmedRow(message: ConfirmedMessage): {
  * 確定行とローカル行の統合規則（B3 §9）。
  * - 確定行を server_seq ASC で先に並べる
  * - 同じ message_id を持つローカル行は確定行に統合する（ただし fingerprint_mismatch の重複競合は統合対象外）
- * - 対応する確定行がまだないローカル行および他タブ削除後の同期中行を末尾に enqueue_seq ASC で並べる
+ * - ack 済みで未確定のローカル行は表示専用行として server_seq の位置へ差し込む
+ * - その他の未統合ローカル行および他タブ削除後の同期中行を末尾に enqueue_seq ASC で並べる
  */
 export function buildConversationDisplayRows(
   confirmedMessages: readonly ConfirmedMessage[],
@@ -86,7 +87,7 @@ export function buildConversationDisplayRows(
     }
   }
 
-  const rows: ConversationDisplayRow[] = [];
+  const rows: Extract<ConversationDisplayRow, { kind: "confirmed" | "provisional" }>[] = [];
 
   for (const msg of sortedConfirmed) {
     const { display_category, has_body } = classifyConfirmedRow(msg);
@@ -101,9 +102,33 @@ export function buildConversationDisplayRows(
     });
   }
 
-  separateLocal.sort((a, b) => a.entry.enqueue_seq - b.entry.enqueue_seq);
-  for (const item of separateLocal) {
-    rows.push({
+  const provisionalIds = new Set<string>();
+  const remaining = separateLocal.filter(({ entry, syncing }) => {
+    if (
+      entry.state !== "acked" ||
+      entry.save_ack === null ||
+      confirmedIds.has(entry.message_id) ||
+      isFingerprintConflict(entry)
+    )
+      return true;
+    if (!provisionalIds.has(entry.message_id)) {
+      provisionalIds.add(entry.message_id);
+      rows.push({
+        kind: "provisional",
+        message_id: entry.message_id,
+        server_seq: entry.save_ack.server_seq,
+        entry,
+        syncing_after_remote_delete: syncing,
+      });
+    }
+    return false;
+  });
+  rows.sort((a, b) => a.server_seq - b.server_seq || a.message_id.localeCompare(b.message_id));
+
+  const displayRows: ConversationDisplayRow[] = rows;
+  remaining.sort((a, b) => a.entry.enqueue_seq - b.entry.enqueue_seq);
+  for (const item of remaining) {
+    displayRows.push({
       kind: "local",
       message_id: item.entry.message_id,
       enqueue_seq: item.entry.enqueue_seq,
@@ -113,7 +138,7 @@ export function buildConversationDisplayRows(
     });
   }
 
-  return rows;
+  return displayRows;
 }
 
 interface SyncingDeletedRecord {

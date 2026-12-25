@@ -20,6 +20,7 @@ import {
   InMemoryLockManager,
   OutboxEngine,
 } from "../lib/outbox";
+import { buildConversationDisplayRows } from "../lib/outbox/display";
 import { LimitNotice, scopedThreadInfo, ThreadEntrance } from "./stage-one";
 import { conversationSessionStore } from "./store";
 import {
@@ -1124,6 +1125,267 @@ describe("useConversationSyncSession (判断2・4)", () => {
     }
     expect(after).toEqual([0, 99, size]);
   });
+
+  it("keeps a provisional own post inside the rebuilt sequence, without confirming it", async () => {
+    vi.useFakeTimers();
+    const engine = createTestEngine("provisional");
+    const id = "conv-1";
+    const own = {
+      ...localFixture("own", false, 1).entry,
+      state: "acked" as const,
+      save_ack: { ack: true as const, message_id: "own", job_ids: [], server_seq: 2, turn_seq: 27 },
+    };
+    const first = makeMessage({ id: "first", server_seq: 1, turn_seq: 1 });
+    const last = makeMessage({ id: "last", server_seq: 3, turn_seq: 3 });
+    const actual = makeMessage({ id: "own", server_seq: 2, turn_seq: 27 });
+    let injected = false;
+    let confirm = false;
+    const read = engine.getConversationDisplay.bind(engine);
+    vi.spyOn(engine, "getConversationDisplay").mockImplementation((key) => {
+      const raw = read(key);
+      const messages = raw.rows.flatMap((row) => (row.kind === "confirmed" ? [row.message] : []));
+      return injected ? { ...raw, rows: buildConversationDisplayRows(messages, [own], []) } : raw;
+    });
+    let emit!: () => void;
+    vi.spyOn(engine, "subscribeConversation").mockImplementation((conversationId, listener) => {
+      emit = () => listener(engine.getConversationDisplay(conversationId));
+      return () => {};
+    });
+    const urls: URL[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      urls.push(url);
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: 3,
+          applied_last_seq: 3,
+          reset_required: urls.length === 1 || confirm,
+          messages: confirm ? [first, actual, last] : [first, last],
+        }),
+      );
+    });
+
+    const { result } = renderSyncHook(engine, id);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.displayState.rows.map((row) => row.message_id)).toEqual([
+      "first",
+      "last",
+    ]);
+    const before = urls.length;
+
+    // 再構成後の raw にだけ ack が届く。即時 wake と本文待ちを維持する。
+    injected = true;
+    await act(async () => {
+      emit();
+      await flushMicrotasks();
+    });
+    expect(result.current.displayState.rows.map((row) => [row.kind, row.message_id])).toEqual([
+      ["confirmed", "first"],
+      ["provisional", "own"],
+      ["confirmed", "last"],
+    ]);
+    expect(result.current.pendingBodies).toBe(true);
+    expect(result.current.displayState.cursor_seq).toBe(3);
+    expect(urls.length).toBe(before + 1);
+    expect(urls.at(-1)?.searchParams.get("visible_turn_seqs")?.split(",")).not.toContain("27");
+
+    // 同一表示の再通知は受領記録を更新せず、local 探索だけ成功する。
+    const session = conversationSession(engine, id);
+    const signal = new AbortController().signal;
+    const beforeProbe = urls.length;
+    await act(async () => {
+      emit();
+      expect(await session.probe("own", "local", signal)).toBe(true);
+      await flushMicrotasks();
+    });
+    expect(urls.length).toBe(beforeProbe);
+    await act(async () => {
+      expect(await session.probe("own", "confirmed", signal)).toBe(false);
+      await flushMicrotasks();
+    });
+    expect(urls.at(-1)?.searchParams.get("visible_turn_seqs")?.split(",")).not.toContain("27");
+
+    // summary が false のままでも、従来の own-post ガードの速い相でポーリング。
+    const beforePoll = urls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_SYNC_POLL_FAST_MS);
+    });
+    expect(urls.length).toBeGreaterThan(beforePoll);
+
+    confirm = true;
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+      await flushMicrotasks();
+    });
+    expect(result.current.displayState.rows.map((row) => [row.kind, row.message_id])).toEqual([
+      ["confirmed", "first"],
+      ["confirmed", "own"],
+      ["confirmed", "last"],
+    ]);
+    expect(result.current.displayState.rows[1]).toMatchObject({
+      kind: "confirmed",
+      message: actual,
+      local_outbox: own,
+    });
+    expect(result.current.pendingBodies).toBe(false);
+  });
+
+  it.each(["adopt", "remove"] as const)(
+    "keeps only the displayed provisional until rebuilt adoption or raw removal (%s)",
+    async (finish) => {
+      vi.useFakeTimers();
+      const engine = createTestEngine(`continuity-${finish}`);
+      const id = "conv-1";
+      const left = makeMessage({ id: "left", server_seq: 1, turn_seq: 1 });
+      const right = makeMessage({ id: "right", server_seq: 5, turn_seq: 2 });
+      const own = {
+        ...localFixture("own", false, 1).entry,
+        state: "acked" as const,
+        save_ack: {
+          ack: true as const,
+          message_id: "own",
+          job_ids: [],
+          server_seq: 3,
+          turn_seq: 27,
+        },
+      };
+      // 実確定由来の turn と、仮行にしかない turn を区別する。
+      const actual = makeMessage({ id: "own", server_seq: 3, turn_seq: 71 });
+      const unrelated = makeMessage({ id: "other", server_seq: 4, turn_seq: 72 });
+      let phase: "empty" | "ack" | "external" | "local" = "empty";
+      const original = engine.getConversationDisplay.bind(engine);
+      vi.spyOn(engine, "getConversationDisplay").mockImplementation((key) => {
+        const raw = original(key);
+        const messages = phase === "external" ? [left, actual, unrelated, right] : [left, right];
+        const rows = buildConversationDisplayRows(messages, phase === "ack" ? [own] : [], []);
+        return {
+          ...raw,
+          rows: phase === "local" ? [...rows, localFixture("own", false, 1)] : rows,
+        };
+      });
+      let emit!: () => void;
+      vi.spyOn(engine, "subscribeConversation").mockImplementation((key, listener) => {
+        emit = () => listener(engine.getConversationDisplay(key));
+        return () => {};
+      });
+      const urls: URL[] = [];
+      let hold = false;
+      let adopt = false;
+      let release!: (response: Response) => void;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        urls.push(new URL(String(input), "http://localhost"));
+        if (hold) {
+          hold = false;
+          return new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+        }
+        return jsonResponse(
+          makeSyncResponse({
+            reset_required: urls.length === 1 || adopt,
+            boundary_seq: 5,
+            applied_last_seq: 5,
+            messages: adopt ? [left, actual, right] : urls.length === 1 ? [left, right] : [],
+          }),
+        );
+      });
+      const { result } = renderSyncHook(engine, id);
+      await act(async () => {
+        await flushMicrotasks();
+      });
+      const session = conversationSession(engine, id);
+      const shape = () => session.snapshot().displayState.rows.map((r) => [r.kind, r.message_id]);
+      const retained = [
+        ["confirmed", "left"],
+        ["provisional", "own"],
+        ["confirmed", "right"],
+      ];
+      phase = "ack";
+      await act(async () => {
+        emit();
+        await flushMicrotasks();
+      });
+      expect(shape()).toEqual(retained);
+
+      phase = "external";
+      hold = true;
+      await act(async () => {
+        emit();
+        await flushMicrotasks();
+      });
+      // この瞬間は raw に X の実確定があるが、再読は未完了。旧候補では X が消える。
+      expect(result.current.isSyncing).toBe(true);
+      expect(shape()).toEqual(retained);
+      expect(result.current.pendingBodies).toBe(true);
+      const signal = new AbortController().signal;
+      expect(await session.probe("own", "local", signal)).toBe(true);
+      await act(async () => {
+        release(jsonResponse({ error: "unavailable" }, 503));
+        await flushMicrotasks();
+      });
+      expect(result.current.syncError).not.toBeNull();
+      expect(shape()).toEqual(retained);
+      await act(async () => {
+        // 次の再読は成功するが X はまだ来ない。失敗のため false になったわけではない。
+        expect(await session.probe("own", "confirmed", signal)).toBe(false);
+      });
+      expect(result.current.syncError).toBeNull();
+      expect(result.current.pendingBodies).toBe(true);
+      expect(shape()).toEqual(retained);
+      expect(
+        urls.some((u) => u.searchParams.get("visible_turn_seqs")?.split(",").includes("27")),
+      ).toBe(false);
+      const calls = urls.length;
+      await act(async () => {
+        emit();
+        await flushMicrotasks();
+      });
+      expect(urls).toHaveLength(calls);
+
+      if (finish === "adopt") {
+        adopt = true;
+        await act(async () => {
+          expect(await result.current.syncNow()).toBe(true);
+        });
+        expect(shape()).toEqual([
+          ["confirmed", "left"],
+          ["confirmed", "own"],
+          ["confirmed", "right"],
+        ]);
+        expect(result.current.displayState.rows[1]).toMatchObject({ message: actual });
+        expect(result.current.pendingBodies).toBe(false);
+      } else {
+        phase = "local";
+        await act(async () => {
+          emit();
+          await flushMicrotasks();
+        });
+        expect(shape()).toEqual(retained);
+        phase = "empty";
+        await act(async () => {
+          emit();
+          await flushMicrotasks();
+        });
+        expect(shape()).toEqual([
+          ["confirmed", "left"],
+          ["confirmed", "right"],
+        ]);
+        expect(result.current.pendingBodies).toBe(false);
+        // 取消後に古い実確定だけ再通知されても、一度落とした表示を作り直さない。
+        phase = "external";
+        await act(async () => {
+          emit();
+          await flushMicrotasks();
+        });
+        expect(shape()).toEqual([
+          ["confirmed", "left"],
+          ["confirmed", "right"],
+        ]);
+      }
+    },
+  );
 
   it.each([null, 0, 1])("rechecks external confirmations once; reset size %s", async (size) => {
     vi.useFakeTimers();
