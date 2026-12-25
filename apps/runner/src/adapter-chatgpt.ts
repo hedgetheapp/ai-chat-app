@@ -239,13 +239,27 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
   if (!trimmed) return null;
 
   let errorText = "";
+  let structuredHelperError = false;
+  let tokenServiceFault = false;
   let helperTokenEndpointInvalidGrant = false;
   try {
     const parsed = JSON.parse(trimmed) as unknown;
     const rec = asRecord(parsed);
     if (typeof rec?.error === "string") {
+      structuredHelperError = true;
       errorText = rec.error.trim();
       helperTokenEndpointInvalidGrant = isHelperTokenEndpointInvalidGrant(errorText);
+      if (errorText.startsWith(HELPER_TOKEN_ENDPOINT_HTTP_400_PREFIX)) {
+        try {
+          const body = asRecord(
+            JSON.parse(errorText.slice(HELPER_TOKEN_ENDPOINT_HTTP_400_PREFIX.length)),
+          );
+          tokenServiceFault =
+            body?.error === "server_error" || body?.error === "temporarily_unavailable";
+        } catch {
+          // Unparseable token-endpoint errors do not establish a transient condition.
+        }
+      }
     }
   } catch {
     errorText = trimmed.split("\n", 1)[0]?.trim() ?? "";
@@ -254,6 +268,10 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
 
   if (
     helperTokenEndpointInvalidGrant ||
+    (structuredHelperError &&
+      ((!tokenServiceFault && /^HTTP 4(?!29)\d\d from token endpoint:(?: |$)/.test(errorText)) ||
+        errorText.startsWith("refresh response missing access_token") ||
+        errorText.startsWith("token response missing access_token"))) ||
     isOAuthTokenHttpError(errorText) ||
     errorText.startsWith("HTTP 401") ||
     errorText.includes("no refresh token stored") ||
@@ -281,6 +299,20 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
       errorCode: "PROVIDER_RATE_LIMITED",
       reason: "usage_limit_reached",
       providerStatus: "RATE_LIMITED",
+    };
+  }
+  // A positively identified response route only; do not reinterpret token,
+  // permission, rate-limit or ambiguous transport errors as a recoverable outage.
+  if (
+    structuredHelperError &&
+    /^HTTP 5\d\d from (?:\/responses|\/v1\/responses|https:\/\/api\.openai\.com\/v1\/responses):(?: |$)/.test(
+      errorText,
+    )
+  ) {
+    return {
+      errorCode: "PROVIDER_TEMPORARILY_UNAVAILABLE",
+      reason: "provider_unavailable",
+      providerStatus: "TEMPORARILY_UNAVAILABLE",
     };
   }
   return null;

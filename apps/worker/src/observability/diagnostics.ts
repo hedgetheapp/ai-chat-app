@@ -126,6 +126,144 @@ export function safeBreakdown(value: unknown): Record<string, unknown> | undefin
   return { history, auxiliary, limit, unit: redactCredentials(unit) };
 }
 
+// Accept issuer-defined constants, not merely token-shaped strings supplied by a caller.
+const failureReasons = new Set([
+  "auth_required",
+  "provider_bad_request",
+  "usage_limit_reached",
+  "provider_unavailable",
+  "effective_model_missing",
+  "binary_not_found",
+  "spawn_error",
+  "execution_timeout",
+  "invalid_json",
+  "empty_response",
+  "non_zero_exit",
+  "isolation_prepare_failed",
+  "diagnostic_oversize",
+  "current_turn_missing",
+  "history_limit_exceeded",
+  "current_turn_limit_exceeded",
+  "total_budget_exceeded",
+  "transport_limit_exceeded",
+]);
+const failureStatuses = new Set([
+  "AUTH_REQUIRED",
+  "HTTP_400",
+  "RATE_LIMITED",
+  "TEMPORARILY_UNAVAILABLE",
+]);
+const failureSignals = new Set([
+  "SIGHUP",
+  "SIGINT",
+  "SIGQUIT",
+  "SIGILL",
+  "SIGTRAP",
+  "SIGABRT",
+  "SIGBUS",
+  "SIGFPE",
+  "SIGKILL",
+  "SIGUSR1",
+  "SIGSEGV",
+  "SIGUSR2",
+  "SIGPIPE",
+  "SIGALRM",
+  "SIGTERM",
+  "SIGCHLD",
+  "SIGCONT",
+  "SIGSTOP",
+  "SIGTSTP",
+  "SIGTTIN",
+  "SIGTTOU",
+  "SIGXCPU",
+  "SIGXFSZ",
+  "SIGSYS",
+]);
+
+function diagObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function choice(value: unknown, values: readonly string[]): value is string {
+  return typeof value === "string" && values.includes(value);
+}
+
+function count(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function safeSummary(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 120 || /[^\x20-\x7e]/.test(value)) return false;
+  return (
+    /^type=http_error http_status=[1-5][0-9]{2}(?: host=(?:api|auth)\.openai\.com)?$/.test(value) ||
+    /^type=(?:urlopen_error|os_error)(?: errno=(?:-3 category=dns_temporary|-2 category=dns_not_found|32 category=broken_pipe|101 category=network_unreachable|104 category=connection_reset|110 category=timed_out|111 category=connection_refused|113 category=host_unreachable))?$/.test(
+      value,
+    ) ||
+    /^type=(?:tls_error|timeout_error|auth_error|usage_limit|usage_unavailable)$/.test(value)
+  );
+}
+
+function safeMeasurement(value: unknown) {
+  if (!diagObject(value)) return undefined;
+  const { category, measured, limit, unit } = value;
+  if (
+    !choice(category, [
+      "history_reconstruction",
+      "current_turn",
+      "total_budget",
+      "transport_limit",
+    ]) ||
+    !count(measured) ||
+    !count(limit) ||
+    !choice(unit, breakdownUnits)
+  )
+    return undefined;
+  const breakdown = safeBreakdown(value.breakdown);
+  if ("breakdown" in value && !breakdown) return undefined;
+  return { category, measured, limit, unit, ...(breakdown ? { breakdown } : {}) };
+}
+
+export function safeFailureDiagnostic(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== "string" || raw.length > 500) return undefined;
+  let obj: unknown;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!diagObject(obj)) return undefined;
+  const { stage, reason, side_effect, child, exit_code, signal, provider_status, error_summary } =
+    obj;
+  if (
+    !choice(stage, ["prepare", "launch", "send", "collect", "unknown"]) ||
+    typeof reason !== "string" ||
+    !failureReasons.has(reason) ||
+    !choice(side_effect, ["confirmed_not_started", "confirmed_occurred", "unknown"]) ||
+    !choice(child, ["not_started", "exited", "unconfirmed"]) ||
+    ("exit_code" in obj && exit_code !== null && !Number.isSafeInteger(exit_code)) ||
+    ("signal" in obj &&
+      signal !== null &&
+      (typeof signal !== "string" || !failureSignals.has(signal))) ||
+    ("provider_status" in obj &&
+      provider_status !== null &&
+      (typeof provider_status !== "string" || !failureStatuses.has(provider_status))) ||
+    ("error_summary" in obj && !safeSummary(error_summary))
+  )
+    return undefined;
+  const measurement = safeMeasurement(obj.measurement);
+  return {
+    stage,
+    reason,
+    side_effect,
+    child,
+    ...("exit_code" in obj ? { exit_code } : {}),
+    ...("signal" in obj ? { signal } : {}),
+    ...("provider_status" in obj ? { provider_status } : {}),
+    ...("error_summary" in obj ? { error_summary } : {}),
+    ...(measurement ? { measurement } : {}),
+  };
+}
+
 // Handoff acceptance is an internal endpoint whose error / reason values are a
 // finite set defined by the issuer (jobs/acceptance.ts). A detail is storable only
 // when it is exactly one of those codes, optionally with one of those reasons.
@@ -170,11 +308,20 @@ export function safeArrival(
 ): Record<string, unknown> | null {
   if (
     !actions ||
-    !("error_code" in actions || "error_message" in actions || "limit_breakdown" in actions)
+    !(
+      "error_code" in actions ||
+      "error_message" in actions ||
+      "limit_breakdown" in actions ||
+      "failure_diagnostic" in actions
+    )
   )
     return actions;
   const copy: Record<string, unknown> = { ...actions };
   let changed = false;
+  if ("failure_diagnostic" in copy) {
+    delete copy.failure_diagnostic;
+    changed = true;
+  }
   if ("error_code" in actions) {
     const code = publicCode(actions.error_code);
     if (code !== actions.error_code) changed = true;

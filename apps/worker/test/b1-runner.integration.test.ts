@@ -821,7 +821,8 @@ describe("T-09 B1 Runner API", () => {
       });
       expect(await getJob(harness.appDb, jobId)).toMatchObject({
         lease_token: null,
-        lease_expires_at: iso(),
+        lease_expires_at: new Date(clock + 60_000).toISOString(),
+        failure_diagnostic: null,
         execution_session_id: null,
         error_code: "CLI_TIMEOUT",
         // 項目8の契約変更：診断の自由文は保存せず、コードの定型説明だけを保存する。
@@ -831,7 +832,18 @@ describe("T-09 B1 Runner API", () => {
         status: "running",
         retry_pending: true,
       });
+      const deadline = (await getJob(harness.appDb, jobId))?.lease_expires_at;
+      clock += 59_999;
+      expect((await claim(fixture)).status).toBe(204);
+      await expectJson(await report(first, "fail", failure), 200, {
+        status: "running",
+        retry_pending: true,
+      });
+      expect((await getJob(harness.appDb, jobId))?.lease_expires_at).toBe(deadline);
+      clock += 1;
       const second = await take(fixture, jobId);
+      expect(second.job).not.toHaveProperty("failure_diagnostic");
+      expect((await getJob(harness.appDb, jobId))?.failure_diagnostic).toBeNull();
       expect(second.attempt_generation).toBe(2);
       await expectJson(await report(second, "fail", failure), 200, {
         status: "failed",
@@ -851,6 +863,60 @@ describe("T-09 B1 Runner API", () => {
   );
 
   test(
+    "generation 2 waits five minutes; invalid diagnostic is NULL and terminal does not requeue",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const good = {
+        stage: "collect",
+        reason: "execution_timeout",
+        side_effect: "unknown",
+        child: "exited",
+      };
+      const transient = { error_code: "CLI_TIMEOUT", error_message: JSON.stringify(good) };
+      const first = await take(fixture, jobId);
+      await expectJson(await report(first, "fail", transient), 200, {
+        status: "running",
+        retry_pending: true,
+      });
+      expect((await getJob(harness.appDb, jobId))?.failure_diagnostic).toBe(JSON.stringify(good));
+      clock += 60_000;
+      const second = await take(fixture, jobId);
+      expect((await getJob(harness.appDb, jobId))?.failure_diagnostic).toBeNull();
+      await expectJson(
+        await report(second, "fail", { ...transient, error_message: "unsafe free text" }),
+        200,
+        {
+          status: "running",
+          retry_pending: true,
+        },
+      );
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({
+        failure_diagnostic: null,
+        lease_expires_at: new Date(clock + 300_000).toISOString(),
+      });
+      clock += 299_999;
+      expect((await claim(fixture)).status).toBe(204);
+      clock += 1;
+      const third = await take(fixture, jobId);
+      await expectJson(await report(third, "fail", transient), 200, {
+        status: "failed",
+        retry_pending: false,
+      });
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({
+        status: "failed",
+        ended_at: iso(),
+        failure_diagnostic: JSON.stringify(good),
+      });
+      expect((await claim(fixture)).status).toBe(204);
+      const last = (await history(fixture)).at(-1);
+      expect(JSON.stringify(last)).not.toContain("failure_diagnostic");
+      expect(JSON.stringify(last)).not.toContain("execution_timeout");
+    },
+    testTimeout,
+  );
+
+  test(
     "再試行可能な fail の後に complete すると前世代のエラーを消す",
     async () => {
       const fixture = await seed();
@@ -861,6 +927,7 @@ describe("T-09 B1 Runner API", () => {
         status: "running",
         retry_pending: true,
       });
+      clock += 60_000;
       const second = await take(fixture, jobId);
       expect(second.attempt_generation).toBe(first.attempt_generation + 1);
       // 項目8の契約変更：保存されるのはコードとその定型説明で、報告された自由文ではない。

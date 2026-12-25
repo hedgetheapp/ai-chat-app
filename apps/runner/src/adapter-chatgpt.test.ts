@@ -818,7 +818,9 @@ describe("ChatGptPlanAdapter", () => {
       {
         name: "http-500-body-mentions-oauth-token",
         script: `console.error(JSON.stringify({ error: "HTTP 500 from /responses: upstream saw https://auth.openai.com/oauth/token SECRET_BODY_OAUTH_500" })); process.exit(1);`,
-        expectedCode: "CLI_RESPONSE_INVALID",
+        expectedCode: "PROVIDER_TEMPORARILY_UNAVAILABLE",
+        expectedReason: "provider_unavailable",
+        expectedProviderStatus: "TEMPORARILY_UNAVAILABLE",
         forbiddenText: "SECRET_BODY_OAUTH_500",
       },
       {
@@ -860,25 +862,25 @@ describe("ChatGptPlanAdapter", () => {
       {
         name: "helper-token-endpoint-400-other-code",
         script: `console.error(JSON.stringify({ error: "HTTP 400 from token endpoint: {\\"error\\":\\"invalid_request\\",\\"error_description\\":\\"invalid_grant is not the cause SYNTHETIC_OTHER_CODE\\"}" })); process.exit(1);`,
-        expectedCode: "PROVIDER_CONFIG_INVALID",
-        expectedReason: "provider_bad_request",
-        expectedProviderStatus: "HTTP_400",
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        expectedReason: "auth_required",
+        expectedProviderStatus: "AUTH_REQUIRED",
         forbiddenText: "SYNTHETIC_OTHER_CODE",
       },
       {
         name: "helper-token-endpoint-400-nested-code",
         script: `console.error(JSON.stringify({ error: "HTTP 400 from token endpoint: {\\"detail\\":{\\"error\\":\\"invalid_grant\\",\\"text\\":\\"SYNTHETIC_NESTED_DETAIL\\"}}" })); process.exit(1);`,
-        expectedCode: "PROVIDER_CONFIG_INVALID",
-        expectedReason: "provider_bad_request",
-        expectedProviderStatus: "HTTP_400",
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        expectedReason: "auth_required",
+        expectedProviderStatus: "AUTH_REQUIRED",
         forbiddenText: "SYNTHETIC_NESTED_DETAIL",
       },
       {
         name: "helper-token-endpoint-400-incomplete-json",
         script: `console.error(JSON.stringify({ error: "HTTP 400 from token endpoint: {\\"error\\":\\"invalid_grant\\",\\"error_description\\":\\"SYNTHETIC_INCOMPLETE_BODY" })); process.exit(1);`,
-        expectedCode: "PROVIDER_CONFIG_INVALID",
-        expectedReason: "provider_bad_request",
-        expectedProviderStatus: "HTTP_400",
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        expectedReason: "auth_required",
+        expectedProviderStatus: "AUTH_REQUIRED",
         forbiddenText: "SYNTHETIC_INCOMPLETE_BODY",
       },
       {
@@ -889,6 +891,41 @@ describe("ChatGptPlanAdapter", () => {
         expectedProviderStatus: "HTTP_400",
         forbiddenText: "SYNTHETIC_RAW_STDERR",
       },
+      ...[
+        ["token-denied", "HTTP 403 from token endpoint: example"],
+        ["refresh-missing", "refresh response missing access_token: example"],
+        ["response-missing", "token response missing access_token: example"],
+      ].map(([name, message]) => ({
+        name: String(name),
+        script: `console.error(${JSON.stringify(JSON.stringify({ error: message }))}); process.exit(1);`,
+        expectedCode: "PROVIDER_AUTH_REQUIRED",
+        expectedReason: "auth_required",
+        expectedProviderStatus: "AUTH_REQUIRED",
+        forbiddenText: "example",
+      })),
+      ...[
+        [
+          "token-rate-limit-not-reclassified",
+          "HTTP 429 from token endpoint: synthetic",
+          "CLI_RESPONSE_INVALID",
+        ],
+        [
+          "token-outage-not-reclassified",
+          "HTTP 503 from token endpoint: synthetic",
+          "CLI_RESPONSE_INVALID",
+        ],
+        [
+          "token-service-not-retried",
+          'HTTP 400 from token endpoint: {"error":"server_error"}',
+          "PROVIDER_CONFIG_INVALID",
+        ],
+        ["opaque-network-origin", "request failed: synthetic", "CLI_RESPONSE_INVALID"],
+      ].map(([name, message, expectedCode]) => ({
+        name: String(name),
+        script: `console.error(${JSON.stringify(JSON.stringify({ error: message }))}); process.exit(1);`,
+        expectedCode: String(expectedCode),
+        forbiddenText: "synthetic",
+      })),
       {
         name: "http-401",
         script: `console.error(JSON.stringify({ error: "HTTP 401 from /responses: SECRET_TOKEN_401" })); process.exit(1);`,
