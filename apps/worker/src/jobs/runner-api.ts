@@ -26,6 +26,7 @@ import {
   type ExpCredit,
 } from "../exp";
 import type { BudgetTracker } from "../observability/budget";
+import { explanation, knownCode, publicCode, safeBreakdown } from "../observability/diagnostics";
 import {
   asInput,
   invalid,
@@ -446,7 +447,7 @@ async function claimCandidate(
                updated_at = ${nextUpdatedAtSql}
            WHERE ${predicate}`,
         )
-        .bind(auxResult.reason, nowIso, nowIso, nowIso, ...binds),
+        .bind(explanation("SESSION_UNRESUMABLE"), nowIso, nowIso, nowIso, ...binds),
     ];
     await db.batch(unresumableStmts);
     return "unresumable";
@@ -1148,42 +1149,35 @@ function extractLimitBreakdown(
   input: Input,
   message: string | null | undefined,
 ): Record<string, unknown> | undefined {
-  const isBreakdown = (val: unknown): val is Record<string, unknown> => {
-    if (typeof val !== "object" || val === null || Array.isArray(val)) return false;
-    const obj = val as Record<string, unknown>;
-    return (
-      typeof obj.history === "number" &&
-      typeof obj.auxiliary === "number" &&
-      typeof obj.limit === "number" &&
-      typeof obj.unit === "string"
-    );
-  };
-
-  if (isBreakdown(input.limit_breakdown)) {
-    return {
-      history: input.limit_breakdown.history,
-      auxiliary: input.limit_breakdown.auxiliary,
-      limit: input.limit_breakdown.limit,
-      unit: input.limit_breakdown.unit,
-    };
-  }
+  const direct = safeBreakdown(input.limit_breakdown);
+  if (direct) return direct;
   if (typeof message === "string" && message.startsWith("{")) {
     try {
-      const parsed = JSON.parse(message) as Record<string, unknown>;
-      const measurement = parsed.measurement as Record<string, unknown> | undefined;
-      if (measurement && isBreakdown(measurement.breakdown)) {
-        return {
-          history: measurement.breakdown.history,
-          auxiliary: measurement.breakdown.auxiliary,
-          limit: measurement.breakdown.limit,
-          unit: measurement.breakdown.unit,
-        };
-      }
+      return safeBreakdown(JSON.parse(message)?.measurement?.breakdown);
     } catch {
-      // ignore non-JSON diagnostic strings
+      /* A diagnostic is not required to be JSON. */
     }
   }
   return undefined;
+}
+
+// An unknown caller code is never persisted or logged, even when it looks like an ID.
+// A non-exportable key imported from the current lease differentiates retry payloads without
+// exposing their contents. It is per lease, not a new authentication credential or DB column.
+async function retryTag(raw: string, lease: string): Promise<string> {
+  if (knownCode(raw)) return raw;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(lease),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode("runner-fail-code-v1:" + raw));
+  return (
+    "opaque:" + Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("")
+  );
 }
 
 function failReplay(
@@ -1191,12 +1185,19 @@ function failReplay(
   generation: number,
   code: string,
   outcomeUnknown: boolean,
+  tag: string,
 ): Response | null {
   if (!job || job.attempt_generation !== generation) return null;
   const expected = classifyFailure(job, code, outcomeUnknown);
-  if (job.status !== expected.status || job.error_code !== expected.code) return null;
+  if (job.status !== expected.status) return null;
+  const oldCode = job.error_code === expected.code;
+  if (!oldCode && job.error_code !== publicCode(expected.code)) return null;
 
   if (job.status === "running") {
+    const marker = failurePrefix(tag);
+    if (!knownCode(code) && !oldCode && !job.error_message?.startsWith(marker + " ")) return null;
+    if (job.error_message?.startsWith('["opaque:') && !job.error_message.startsWith(marker + " "))
+      return null;
     return job.lease_token === null
       ? Response.json({ status: job.status, retry_pending: true })
       : null;
@@ -1204,6 +1205,7 @@ function failReplay(
   if (job.ended_at === null) return null;
   if (
     expected.prefix !== null &&
+    !job.error_message?.startsWith(failurePrefix(tag) + " ") &&
     job.error_message !== failurePrefix(expected.prefix).slice(0, 500) &&
     !job.error_message?.startsWith(`${failurePrefix(expected.prefix)} `)
   ) {
@@ -1538,6 +1540,7 @@ export function registerRunnerJobRoutes(
     const ownership = readOwnership(input);
     const code = requiredString(input, "error_code");
     const message = nullableString(input, "error_message");
+    const tag = await retryTag(code, ownership.leaseToken);
     optionalBoolean(input, "session_dirty");
     const outcomeUnknown = optionalBoolean(input, "outcome_unknown") ?? false;
     const db = c.env.APP_DB;
@@ -1548,11 +1551,9 @@ export function registerRunnerJobRoutes(
       const disposition = classifyFailure(job, code, outcomeUnknown);
       const retry = disposition.status === "running";
       const unresumable = disposition.status === "unresumable";
-      const prefix = disposition.prefix === null ? null : failurePrefix(disposition.prefix);
-      const diagnostic = [prefix, message]
-        .filter((part) => part != null)
-        .join(" ")
-        .slice(0, 500);
+      const prefix =
+        !knownCode(code) || disposition.prefix !== null ? failurePrefix(tag) + " " : "";
+      const diagnostic = prefix + explanation(code);
       const limitBreakdown = extractLimitBreakdown(input, message);
       const guard = generationGuardNoCancel(id, ownership.leaseToken, ownership.generation);
       const results = await db.batch([
@@ -1571,7 +1572,7 @@ export function registerRunnerJobRoutes(
                 conversationId: job.conversation_id,
                 job,
                 status: disposition.status,
-                errorCode: disposition.code,
+                errorCode: publicCode(disposition.code),
                 nowIso,
                 newMessageId: newId(Date.parse(nowIso)),
                 guard,
@@ -1594,8 +1595,8 @@ export function registerRunnerJobRoutes(
           )
           .bind(
             disposition.status,
-            disposition.code,
-            diagnostic || null,
+            publicCode(disposition.code),
+            diagnostic,
             retry ? null : nowIso,
             Number(retry),
             nowIso,
@@ -1615,7 +1616,8 @@ export function registerRunnerJobRoutes(
       job = await getJob(db, id);
     }
     return (
-      failReplay(job, ownership.generation, code, outcomeUnknown) ?? reportConflict(job, ownership)
+      failReplay(job, ownership.generation, code, outcomeUnknown, tag) ??
+      reportConflict(job, ownership)
     );
   });
 
