@@ -818,7 +818,14 @@ describe("adapter-runtime", () => {
     const lessons = {
       index: [
         { id: "L2", revision: 1, title: "公開", category: "手順", topic: "release", summary: null },
-        { id: "L1", revision: 2, title: "照合", category: "確認", topic: "checks", summary: "件数を見る" },
+        {
+          id: "L1",
+          revision: 2,
+          title: "照合",
+          category: "確認",
+          topic: "checks",
+          summary: "件数を見る",
+        },
       ],
       auto: [{ id: "L1", revision: 2, title: "照合", content_md: "記録の件数を比較する。" }],
     };
@@ -862,7 +869,9 @@ describe("adapter-runtime", () => {
     const auto = ["B", "A"].map((id) => ({ id, revision: 1, title: "t", content_md: id }));
     const bodies = serializeAuxiliaryContext({ lessons: { index: [], auto } });
     expect(bodies).not.toContain("### Lesson Index");
-    expect(bodies).toContain('#### Lesson id=B revision=1 title="t"\nB\n\n#### Lesson id=A revision=1 title="t"\nA');
+    expect(bodies).toContain(
+      '#### Lesson id=B revision=1 title="t"\nB\n\n#### Lesson id=A revision=1 title="t"\nA',
+    );
   });
 
   it("escapes both auxiliary delimiters, quotes and newlines in lesson fields", () => {
@@ -871,37 +880,62 @@ describe("adapter-runtime", () => {
     const text = 'quote"\n' + begin + end;
     const escaped = 'quote"\n[escaped-boundary-token][escaped-boundary-token]';
     const lessons = {
-      index: [{ id: begin, revision: 3, title: text, category: end, topic: "two\nlines", summary: text }],
+      index: [
+        { id: begin, revision: 3, title: text, category: end, topic: "two\nlines", summary: text },
+      ],
       auto: [{ id: end, revision: 3, title: text, content_md: text }],
     };
     const output = serializeAuxiliaryContext({ lessons });
     expect(output.split(begin)).toHaveLength(2);
     expect(output.split(end)).toHaveLength(2);
     expect(output).toContain(
-      '- id=[escaped-boundary-token] revision=3 category=[escaped-boundary-token] topic=two\\nlines title=' +
-        JSON.stringify(escaped) + " summary=" + JSON.stringify(escaped),
+      "- id=[escaped-boundary-token] revision=3 category=[escaped-boundary-token] topic=two\\nlines title=" +
+        JSON.stringify(escaped) +
+        " summary=" +
+        JSON.stringify(escaped),
     );
     expect(output).toContain(
-      "#### Lesson id=[escaped-boundary-token] revision=3 title=" + JSON.stringify(escaped) + "\n" + escaped,
+      "#### Lesson id=[escaped-boundary-token] revision=3 title=" +
+        JSON.stringify(escaped) +
+        "\n" +
+        escaped,
     );
   });
 
   it("returns the identical legacy text for absent or empty lessons and appends populated lessons last", () => {
     const base = {
-      root_message: { id: "r", sender_type: "user" as const, sender_member_id: null, content_md: "root" },
+      root_message: {
+        id: "r",
+        sender_type: "user" as const,
+        sender_member_id: null,
+        content_md: "root",
+      },
       project_documents: [{ id: "d", title: "doc", updated_at: "now", content_md: "body" }],
-      cross_reference_pack: [{
-        project: { id: "p", name: "ref", description: "" },
-        tasks: { counts_by_status: {}, items: [] },
-        documents: [],
-      }],
+      cross_reference_pack: [
+        {
+          project: { id: "p", name: "ref", description: "" },
+          tasks: { counts_by_status: {}, items: [] },
+          documents: [],
+        },
+      ],
     };
     const end = "<<<END_AI_CHAT_AUXILIARY_CONTEXT>>>";
     const prefix = [
-      "<<<AI_CHAT_AUXILIARY_CONTEXT>>>", "# Auxiliary Context", "",
-      "## Thread Root Message (id=r speaker=user)", "root", "",
-      "## Project Reference Documents", "", '### Document id=d title="doc" updated_at=now', "body", "",
-      "## Cross-Project Reference Pack", "", '### Project id=p name="ref"', "Tasks counts: {}",
+      "<<<AI_CHAT_AUXILIARY_CONTEXT>>>",
+      "# Auxiliary Context",
+      "",
+      "## Thread Root Message (id=r speaker=user)",
+      "root",
+      "",
+      "## Project Reference Documents",
+      "",
+      '### Document id=d title="doc" updated_at=now',
+      "body",
+      "",
+      "## Cross-Project Reference Pack",
+      "",
+      '### Project id=p name="ref"',
+      "Tasks counts: {}",
     ].join("\n");
     const empty = { index: [], auto: [] };
     expect(serializeAuxiliaryContext({ lessons: empty })).toBe("");
@@ -909,7 +943,9 @@ describe("adapter-runtime", () => {
     expect(serializeAuxiliaryContext({ ...base, lessons: empty })).toBe(prefix + "\n" + end);
     const auto = [{ id: "L", revision: 1, title: "t", content_md: "b" }];
     expect(serializeAuxiliaryContext({ ...base, lessons: { index: [], auto } })).toBe(
-      prefix + '\n\n## Project Lessons\n\n### Auto-Included Lessons\n\n#### Lesson id=L revision=1 title="t"\nb\n' + end,
+      prefix +
+        '\n\n## Project Lessons\n\n### Auto-Included Lessons\n\n#### Lesson id=L revision=1 title="t"\nb\n' +
+        end,
     );
   });
 

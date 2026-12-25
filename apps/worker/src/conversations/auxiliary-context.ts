@@ -268,11 +268,21 @@ async function withProjectLessons(
   }
 
   const lessons: NonNullable<AuxiliaryContext["lessons"]> = {
-    index: candidates.index.map(({ id, revision, title, category, index_topic, index_summary }) => ({
-      id, revision, title, category, topic: index_topic, summary: index_summary,
-    })),
+    index: candidates.index.map(
+      ({ id, revision, title, category, index_topic, index_summary }) => ({
+        id,
+        revision,
+        title,
+        category,
+        topic: index_topic,
+        summary: index_summary,
+      }),
+    ),
     auto: candidates.auto.map(({ id, revision, title, content_md }) => ({
-      id, revision, title, content_md,
+      id,
+      revision,
+      title,
+      content_md,
     })),
   };
   if (new TextEncoder().encode(JSON.stringify(lessons)).byteLength > LESSONS_CONTEXT_MAX_BYTES) {
@@ -328,7 +338,9 @@ export async function assembleAuxiliaryContext(
       )
       .bind(job.conversation_id),
     db
-      .prepare("SELECT structured_actions_json, conversation_id, project_id FROM messages WHERE id = ?")
+      .prepare(
+        "SELECT structured_actions_json, conversation_id, project_id FROM messages WHERE id = ?",
+      )
       .bind(job.message_id),
   ]);
 
@@ -417,11 +429,18 @@ export async function assembleAuxiliaryContext(
       root_message: rootMsg,
       ...(docs.length > 0 ? { project_documents: docs } : {}),
     };
-    if (!isAssigned || !lessonProjectMatches(job, conversation, originRow, conversation.project_id)) {
+    if (
+      !isAssigned ||
+      !lessonProjectMatches(job, conversation, originRow, conversation.project_id)
+    ) {
       return { kind: "ok", context };
     }
     return withProjectLessons(
-      db, job, conversation.project_id, originRow.structured_actions_json, context,
+      db,
+      job,
+      conversation.project_id,
+      originRow.structured_actions_json,
+      context,
     );
   }
 

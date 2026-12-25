@@ -13,11 +13,6 @@ import type { Hono } from "hono";
 import { assembleAuxiliaryContext } from "../conversations/auxiliary-context";
 import { incrementThreadReplyCountStatement } from "../conversations/reply-count";
 import {
-  buildClaimLessonSelectionStatement,
-  buildClaimLessonPresentationStatement,
-  buildClaimLessonRecheckStatement,
-} from "../lessons/usage";
-import {
   buildAiArtifactInsertStatements,
   buildArtifactBaseGuard,
   COMPLETE_ARTIFACT_DOC_STATUSES,
@@ -30,6 +25,11 @@ import {
   buildLinkedTaskCompletedExpStatements,
   type ExpCredit,
 } from "../exp";
+import {
+  buildClaimLessonPresentationStatement,
+  buildClaimLessonRecheckStatement,
+  buildClaimLessonSelectionStatement,
+} from "../lessons/usage";
 import type { BudgetTracker } from "../observability/budget";
 import {
   explanation,
@@ -581,13 +581,11 @@ async function claimCandidate(
     // The existing task-organize first-claim statement may save the snapshot
     // of actions in this same batch. On a successful claim, the old
     // post-batch read would have seen that exact value.
-    const originActionsJson = organizeSnapshotActionsJson ?? originActionsRow?.structured_actions_json;
+    const originActionsJson =
+      organizeSnapshotActionsJson ?? originActionsRow?.structured_actions_json;
     if (originActionsJson && originHistoryMsg) {
       try {
-        const parsed = JSON.parse(originActionsJson) as Record<
-          string,
-          unknown
-        >;
+        const parsed = JSON.parse(originActionsJson) as Record<string, unknown>;
         if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
           let displayContent = originHistoryMsg.content_md;
           let changed = false;
@@ -612,7 +610,6 @@ async function claimCandidate(
       }
     }
   }
-
 
   const leaseToken = crypto.randomUUID();
   const generation = job.attempt_generation + 1;

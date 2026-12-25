@@ -182,8 +182,14 @@ function claimAuditGuard(input: ClaimAuditStatementInput): {
   // the approved, currently eligible project and the exact existing claim.
   // Never normalize, persist, or log the opaque ownership value.
   const fields = [
-    input.id, input.lesson_id, input.job_id, input.lease_token, input.project_id,
-    input.conversation_id, input.member_id, input.now_iso,
+    input.id,
+    input.lesson_id,
+    input.job_id,
+    input.lease_token,
+    input.project_id,
+    input.conversation_id,
+    input.member_id,
+    input.now_iso,
   ];
   if (fields.some((value) => typeof value !== "string" || value.trim().length === 0)) {
     throw new Error("invalid_claim_lesson_audit_input");
@@ -213,9 +219,15 @@ function claimAuditGuard(input: ClaimAuditStatementInput): {
         AND (j.project_id IS NULL OR j.project_id = c.project_id)
     )`,
     binds: [
-      input.lesson_id, input.lesson_revision, input.project_id,
-      input.job_id, input.attempt_generation, input.lease_token,
-      input.conversation_id, input.member_id, input.project_id,
+      input.lesson_id,
+      input.lesson_revision,
+      input.project_id,
+      input.job_id,
+      input.attempt_generation,
+      input.lease_token,
+      input.conversation_id,
+      input.member_id,
+      input.project_id,
     ],
   };
 }
@@ -238,8 +250,9 @@ export function buildClaimLessonSelectionStatement(
     throw new Error("invalid_claim_lesson_selection");
   }
   const reason = input.decision === "selected" ? "auto_selected" : "over_auto_cap";
-  return db.prepare(
-    `INSERT OR ABORT INTO lesson_claim_selections (
+  return db
+    .prepare(
+      `INSERT OR ABORT INTO lesson_claim_selections (
        id, lesson_id, lesson_revision, job_id, attempt_generation,
        decision, selection_reason, is_relevant, created_at
      ) VALUES (?, ?, ?, ?, ?, ?,
@@ -250,13 +263,21 @@ export function buildClaimLessonSelectionStatement(
          )
        THEN ? ELSE NULL END, NULL, ?)
      RETURNING *`,
-  ).bind(
-    input.id, input.lesson_id, input.lesson_revision, input.job_id,
-    input.attempt_generation, input.decision,
-    ...guard.binds,
-    input.lesson_id, input.job_id, input.attempt_generation,
-    reason, input.now_iso,
-  );
+    )
+    .bind(
+      input.id,
+      input.lesson_id,
+      input.lesson_revision,
+      input.job_id,
+      input.attempt_generation,
+      input.decision,
+      ...guard.binds,
+      input.lesson_id,
+      input.job_id,
+      input.attempt_generation,
+      reason,
+      input.now_iso,
+    );
 }
 
 /**
@@ -271,8 +292,9 @@ export function buildClaimLessonPresentationStatement(
   input: ClaimAuditStatementInput,
 ): D1PreparedStatement {
   const guard = claimAuditGuard(input);
-  return db.prepare(
-    `INSERT OR ABORT INTO lesson_references (
+  return db
+    .prepare(
+      `INSERT OR ABORT INTO lesson_references (
        id, lesson_id, lesson_revision, lesson_project_id, reference_kind,
        job_id, attempt_generation, conversation_id, read_event_id, reader_type,
        reader_id, referenced_at, created_at
@@ -285,13 +307,23 @@ export function buildClaimLessonPresentationStatement(
          )
        THEN 'ai_member' ELSE NULL END, ?, ?, ?)
      RETURNING *`,
-  ).bind(
-    input.id, input.lesson_id, input.lesson_revision, input.project_id,
-    input.job_id, input.attempt_generation, input.conversation_id,
-    ...guard.binds,
-    input.lesson_id, input.job_id, input.attempt_generation,
-    input.member_id, input.now_iso, input.now_iso,
-  );
+    )
+    .bind(
+      input.id,
+      input.lesson_id,
+      input.lesson_revision,
+      input.project_id,
+      input.job_id,
+      input.attempt_generation,
+      input.conversation_id,
+      ...guard.binds,
+      input.lesson_id,
+      input.job_id,
+      input.attempt_generation,
+      input.member_id,
+      input.now_iso,
+      input.now_iso,
+    );
 }
 
 /**
@@ -313,7 +345,11 @@ export function buildClaimLessonRecheckStatement(
   },
 ): D1PreparedStatement {
   const fields = [
-    input.job_id, input.lease_token, input.project_id, input.conversation_id, input.member_id,
+    input.job_id,
+    input.lease_token,
+    input.project_id,
+    input.conversation_id,
+    input.member_id,
   ];
   if (
     fields.some((value) => typeof value !== "string" || value.trim().length === 0) ||
@@ -322,8 +358,9 @@ export function buildClaimLessonRecheckStatement(
   ) {
     throw new Error("invalid_claim_lesson_recheck_input");
   }
-  return db.prepare(
-    `UPDATE ai_jobs
+  return db
+    .prepare(
+      `UPDATE ai_jobs
      SET status = CASE WHEN EXISTS (
        SELECT 1 FROM ai_jobs j
        JOIN conversations c ON c.id = j.conversation_id
@@ -340,11 +377,18 @@ export function buildClaimLessonRecheckStatement(
          AND (j.project_id IS NULL OR j.project_id = c.project_id)
      ) THEN status ELSE NULL END
      WHERE id = ? AND attempt_generation = ? AND lease_token = ?`,
-  ).bind(
-    input.job_id, input.attempt_generation, input.lease_token,
-    input.conversation_id, input.member_id, input.project_id,
-    input.job_id, input.attempt_generation, input.lease_token,
-  );
+    )
+    .bind(
+      input.job_id,
+      input.attempt_generation,
+      input.lease_token,
+      input.conversation_id,
+      input.member_id,
+      input.project_id,
+      input.job_id,
+      input.attempt_generation,
+      input.lease_token,
+    );
 }
 
 /**
