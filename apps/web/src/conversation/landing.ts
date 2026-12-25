@@ -117,7 +117,10 @@ export async function locate(
       root &&
       conversationSession(engine, target)
         .snapshot()
-        .displayState.rows.some((row) => row.kind === "local" && row.message_id === messageId)
+        .displayState.rows.some(
+          (row) =>
+            (row.kind === "local" || row.kind === "provisional") && row.message_id === messageId,
+        )
     ) {
       beforeExpand?.(target);
       return { id: target, kind, messageId };

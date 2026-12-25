@@ -271,6 +271,7 @@ export function ConversationView({
       if (row.entry.conversation_id === conversationId && row.entry.state === "paused_auth")
         paused++;
     } else if (
+      row.kind === "confirmed" &&
       row.message.conversation_id === conversationId &&
       activeOrigins.has(row.message_id)
     ) {

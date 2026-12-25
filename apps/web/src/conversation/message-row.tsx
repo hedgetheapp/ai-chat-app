@@ -291,6 +291,60 @@ export function MessageRow({
     );
   }
 
+  if (row.kind === "provisional") {
+    // 見た目だけ確定発言に揃える。到達先種別は local とし、実確定の proof は付けない。
+    return (
+      <article
+        data-cv-icon-thread={(stageOne && isThread) || undefined}
+        data-cv-row={stageOne ? "self" : undefined}
+        data-conversation={row.entry.conversation_id}
+        data-row-kind="local"
+        data-display-kind={row.kind}
+        data-message-id={row.message_id}
+        data-testid={`message-row-provisional-${row.message_id}`}
+        tabIndex={highlighted ? -1 : undefined}
+        className={cn(
+          "rounded-[var(--radius-md)] border border-border bg-surface px-4 py-3",
+          highlighted && "ring-2 ring-accent",
+        )}
+      >
+        <div data-scroll-content="">
+          {stageOne ? (
+            <div className="cv-msg">
+              <span className="cv-avatar" aria-hidden="true">
+                清
+              </span>
+              <div className="cv-msg-main">
+                <header className="cv-speaker">
+                  <StageTime
+                    value={row.entry.enqueued_at}
+                    testId={`stage-time-${row.message_id}`}
+                  />
+                  <strong className="cv-name">清志</strong>
+                </header>
+                <div className="cv-body">
+                  <Markdown content={row.entry.request.content_md} />
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              <header className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-[var(--member-icon-gap)]">
+                  <span className="text-sm font-semibold text-foreground">清志</span>
+                </div>
+                <MessageTimestamp value={row.entry.enqueued_at} />
+              </header>
+              <div className="mt-2">
+                <Markdown content={row.entry.request.content_md} />
+              </div>
+            </>
+          )}
+        </div>
+      </article>
+    );
+  }
+
   const proof = {
     ref: (node: HTMLElement | null) =>
       bindRow(node, () => onSyncNow({ targetTurn: row.message.turn_seq })),

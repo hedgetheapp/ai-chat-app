@@ -171,7 +171,11 @@ function unresolved(state: Snapshot) {
     if (row.kind === "confirmed") {
       if (row.has_body && row.display_category !== "system_status_notice")
         found.add(row.message_id);
-    } else if (row.entry.state === "acked" || row.syncing_after_remote_delete) {
+    } else if (
+      row.kind === "provisional" ||
+      row.entry.state === "acked" ||
+      row.syncing_after_remote_delete
+    ) {
       waiting.push(row.message_id);
     }
   }
@@ -388,7 +392,10 @@ class Session {
     const canonical = new Map(
       raw.rows.flatMap((row) => (row.kind === "confirmed" ? [[row.message_id, row] as const] : [])),
     );
-    const rows: ConversationDisplayState["rows"][number][] = confirmed.map((message) => {
+    const placed: Extract<
+      ConversationDisplayState["rows"][number],
+      { kind: "confirmed" | "provisional" }
+    >[] = confirmed.map((message) => {
       const row = canonical.get(message.id);
       // 同じIDでも旧世代の本文は採用しない。内容が一致すれば表示分類もエンジンのまま。
       if (row && (row.message === message || messageStamp(row.message) === messageStamp(message)))
@@ -411,6 +418,11 @@ class Session {
       };
     });
     for (const row of raw.rows) {
+      if (row.kind === "provisional" && !this.rebuilt.has(row.message_id)) placed.push(row);
+    }
+    placed.sort((a, b) => a.server_seq - b.server_seq || a.message_id.localeCompare(b.message_id));
+    const rows: ConversationDisplayState["rows"][number][] = placed;
+    for (const row of raw.rows) {
       if (row.kind === "local" && (row.is_conflict_separate || !this.rebuilt.has(row.message_id))) {
         rows.push(row);
       }
@@ -423,7 +435,7 @@ class Session {
     const displayState = this.project(raw);
     let wake = this.trackConfirmed(raw, true);
     for (const row of raw.rows) {
-      if (row.kind !== "local") continue;
+      if (row.kind === "confirmed") continue;
       const entry = row.entry;
       if (entry.state !== "acked" && !row.syncing_after_remote_delete && !entry.save_ack) continue;
       const key = JSON.stringify([
@@ -544,7 +556,11 @@ class Session {
     signal.addEventListener("abort", release, { once: true });
     try {
       const findRow = () =>
-        this.state.displayState.rows.find((r) => r.kind === kind && r.message_id === messageId);
+        this.state.displayState.rows.find(
+          (r) =>
+            (r.kind === kind || (kind === "local" && r.kind === "provisional")) &&
+            r.message_id === messageId,
+        );
       // 表示許可を確認した会話内の403はローカルだけでも到達できる。
       if (kind === "local" && findRow()) return true;
       const ok = await this.request();

@@ -268,6 +268,14 @@ export type ConversationDisplayRow =
       readonly entry: OutboxEntry;
       readonly is_conflict_separate: boolean;
       readonly syncing_after_remote_delete: boolean;
+    }
+  | {
+      // ack 済みの本人発言の表示専用。実確定の証拠（ConfirmedMessage）は持たない。
+      readonly kind: "provisional";
+      readonly message_id: string;
+      readonly server_seq: number;
+      readonly entry: OutboxEntry;
+      readonly syncing_after_remote_delete: boolean;
     };
 
 export interface ConversationDisplayState {
