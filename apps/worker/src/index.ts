@@ -21,6 +21,7 @@ import type { UnauthFailureCounter } from "./observability/unauth-failures";
 import { createUnauthFailureCounter } from "./observability/unauth-failures";
 import { registerRunnerHubRoutes } from "./runner-hub";
 import { registerRunnerStatusRoutes } from "./runner-status";
+import { registerSeatWsRoutes } from "./seat-ws";
 import { googleConfig, googlePublicationReady } from "./security/google-binding";
 import { requirePublicHost } from "./security/host";
 import { requireOrigin } from "./security/origin";
@@ -244,6 +245,8 @@ export function createApp({
   // （単一利用者セッション＋Origin 検査）を通す。それ以外の Runner 経路は Bearer 認証。
   const disconnectAllPath = "/api/v1/runner/ws/disconnect-all";
   const runnerStatusPath = "/api/v1/runner/status";
+  const seatWsPath = "/api/v1/seat/ws";
+  const isSeatWsPath = (method: string, path: string) => method === "GET" && path === seatWsPath;
   const isRunnerBearerPath = (method: string, path: string) =>
     (path === "/api/v1/runner" || path.startsWith("/api/v1/runner/")) &&
     path !== disconnectAllPath &&
@@ -255,7 +258,7 @@ export function createApp({
   });
 
   worker.use("/api/v1/*", async (c, next) => {
-    if (isRunnerBearerPath(c.req.method, c.req.path)) {
+    if (isRunnerBearerPath(c.req.method, c.req.path) || isSeatWsPath(c.req.method, c.req.path)) {
       return next();
     }
     await next();
@@ -263,7 +266,7 @@ export function createApp({
   });
   const verifySingleUser = requireSingleUser(failures, authFor, denials);
   worker.use("/api/v1/*", async (c, next) => {
-    if (isRunnerBearerPath(c.req.method, c.req.path)) {
+    if (isRunnerBearerPath(c.req.method, c.req.path) || isSeatWsPath(c.req.method, c.req.path)) {
       return next();
     }
     // 手動で連鎖させる場合、内側ハンドラが返す Response はディスパッチャに届かないため、
@@ -277,6 +280,7 @@ export function createApp({
   worker.get("/api/v1/me", (c) => c.json({ appUserId: c.get("appUserId") }));
   registerSettingsRoutes(worker, { now, connectionCheckPort, budget });
   registerRunnerHubRoutes(worker);
+  registerSeatWsRoutes(worker);
   registerRunnerStatusRoutes(worker, { now: () => new Date(now()) });
   registerJobRoutes(worker, { now, budget });
   registerBoardRoutes(worker, { now });
