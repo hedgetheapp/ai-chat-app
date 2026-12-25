@@ -1,50 +1,27 @@
-import type { JobStatus } from "@ai-chat-app/shared";
+import { failureReason, type JobStatus, PRE_W2_WORKER_REASONS } from "@ai-chat-app/shared";
 import type { BadgeState } from "../components/ui/state-badge";
 import type { ConversationDisplayRow, OutboxEntry } from "../lib/outbox";
 import type { SyncJobSnapshot, SystemStatusNoticePayload } from "./types";
 
-const PUBLIC_REASONS = new Map<string, string>([
-  ["PROVIDER_TEMPORARILY_UNAVAILABLE", "接続先のサービスが一時的に利用できません。"],
-  ["CLI_TIMEOUT", "処理が制限時間内に完了しませんでした。"],
-  ["CLI_RESPONSE_INVALID", "実行ツールの応答を読み取れませんでした。"],
-  ["CLI_INCOMPATIBLE", "実行ツールのバージョンが対応していません。"],
-  ["PROVIDER_CONFIG_INVALID", "接続先の設定を確認してください。"],
-  ["PROVIDER_AUTH_REQUIRED", "接続先の認証が必要です。"],
-  ["INPUT_LIMIT_EXCEEDED", "入力が上限を超えています。"],
-  ["ATTEMPTS_EXHAUSTED", "再試行回数が上限に達しました。"],
-  ["EXECUTION_OUTCOME_UNKNOWN", "処理の成否を確認できませんでした。"],
-  ["SESSION_UNRESUMABLE", "前回のセッションを再開できません。"],
-  ["BATON_HOP_LIMIT", "連携回数が上限に達しました。"],
-]);
-
-const WORKER_REASONS = new Map<string, string>([
-  ["PROVIDER_TEMPORARILY_UNAVAILABLE", "プロバイダーが一時的に利用できません。"],
-  ["CLI_TIMEOUT", "実行がタイムアウトしました。"],
-  ["CLI_RESPONSE_INVALID", "実行結果の形式が不正でした。"],
-  ["CLI_INCOMPATIBLE", "実行環境の互換性を確認してください。"],
-  ["PROVIDER_CONFIG_INVALID", "プロバイダー設定を確認してください。"],
-  ["PROVIDER_AUTH_REQUIRED", "プロバイダーの認証が必要です。"],
-  ["INPUT_LIMIT_EXCEEDED", "入力が上限を超えました。"],
-  ["ATTEMPTS_EXHAUSTED", "再試行の上限に達しました。"],
-  ["EXECUTION_OUTCOME_UNKNOWN", "実行結果を確認できません。"],
-  ["SESSION_UNRESUMABLE", "セッションを再開できません。"],
-  ["BATON_HOP_LIMIT", "引き継ぎ回数が上限に達しました。"],
-]);
-
+// 失敗文言の正本は @ai-chat-app/shared の単一表（W-2 で一元化）。
+// Worker が保存する error_message と同じ表を引くため、表示経路で文言が変わらない。
+// 統一前に保存された旧 Worker 文言の読み替えだけ、shared の凍結写し
+// （PRE_W2_WORKER_REASONS）を使う。
 export function publicJobReason(
   source: Pick<SyncJobSnapshot, "error_message" | "error_code"> | null,
 ) {
   const message = source?.error_message;
   if (message?.trim()) {
     const code = /^\["([A-Z_]{1,48})"\](?: |$)/.exec(message)?.[1];
-    const named = code && PUBLIC_REASONS.get(code);
+    const named = code ? failureReason(code) : null;
     if (named) return named;
     const own = source?.error_code;
-    if (own && WORKER_REASONS.get(own) === message) return PUBLIC_REASONS.get(own) ?? message;
+    if (own && (PRE_W2_WORKER_REASONS as Readonly<Record<string, string>>)[own] === message)
+      return failureReason(own) ?? message;
     return message;
   }
   if (!source?.error_code) return null;
-  return PUBLIC_REASONS.get(source.error_code) ?? "詳しい理由を取得できませんでした。";
+  return failureReason(source.error_code) ?? "詳しい理由を取得できませんでした。";
 }
 
 export interface JobStatusPresentation {

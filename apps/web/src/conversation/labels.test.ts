@@ -8,6 +8,7 @@
  * - 実ブラウザ上の画面復帰・リロード・ページ境界・スクロール・小窓操作は `apps/web/e2e/conversation.spec.ts` で担保する。
  */
 
+import { FAILURE_REASON_CODES, FAILURE_REASONS, PRE_W2_WORKER_REASONS } from "@ai-chat-app/shared";
 import { describe, expect, it } from "vitest";
 import type { ConfirmedMessage, ConversationDisplayRow, OutboxEntry } from "../lib/outbox";
 import {
@@ -471,6 +472,19 @@ describe("publicJobReason", () => {
     ["CLI_TIMEOUT", '["UNKNOWN"] 任意文', '["UNKNOWN"] 任意文'],
   ])("projects exact known labels only", (error_code, error_message, expected) => {
     expect(publicJobReason({ error_code, error_message })).toBe(expected);
+  });
+  it("draws every code from the shared table (W-2)", () => {
+    for (const code of FAILURE_REASON_CODES) {
+      expect(publicJobReason({ error_code: code, error_message: null })).toBe(
+        FAILURE_REASONS[code],
+      );
+    }
+    // 統一前に保存された旧 Worker 文言は、現行の shared 文言へ読み替える
+    for (const [code, legacy] of Object.entries(PRE_W2_WORKER_REASONS)) {
+      expect(publicJobReason({ error_code: code, error_message: legacy })).toBe(
+        FAILURE_REASONS[code as keyof typeof FAILURE_REASONS],
+      );
+    }
   });
   it("names all eleven shared codes without displaying raw values", () => {
     const codes = [

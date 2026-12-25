@@ -256,7 +256,7 @@ describe("T-34 lease sweep", () => {
         status: "failed",
         error_code: "ATTEMPTS_EXHAUSTED",
         // 項目8の契約変更：引き継ぐのは原因コードとその定型説明で、前試行の自由文ではない。
-        error_message: '["CLI_TIMEOUT"] 実行がタイムアウトしました。',
+        error_message: '["CLI_TIMEOUT"] 処理が制限時間内に完了しませんでした。',
         ended_at: iso,
       });
       await expectArrival(fixture, "failed", "ATTEMPTS_EXHAUSTED");

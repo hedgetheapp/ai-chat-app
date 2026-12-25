@@ -6,6 +6,7 @@ export const APP_NAME = "ai-chat-app" as const;
 
 export * from "./enums.js";
 export * from "./exp.js";
+export * from "./failure-reasons.js";
 export * from "./history.js";
 export * from "./summary.js";
 export * from "./time.js";

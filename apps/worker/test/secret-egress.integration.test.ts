@@ -254,7 +254,7 @@ describe("T-31: bound storage, captured logs and outgoing HTTP bodies; no live s
     );
     const body = await res.text();
     expect(res.status).toBe(200);
-    expect(body).toContain("プロバイダー設定を確認してください。");
+    expect(body).toContain("接続先の設定を確認してください。");
     expect(body).toContain("PROVIDER_CONFIG_INVALID");
     assertNoRaw(body);
     const normal = {
@@ -330,7 +330,7 @@ describe("T-31: bound storage, captured logs and outgoing HTTP bodies; no live s
     expect(res.status).toBe(200);
     const update = timeout.writes.find((st) => /UPDATE ai_jobs\s+SET status/.test(st.sql));
     expect(update?.args).toContain("CLI_TIMEOUT");
-    expect(update?.args).toContain("実行がタイムアウトしました。");
+    expect(update?.args).toContain("処理が制限時間内に完了しませんでした。");
     assertNoRaw(timeout.writes.map((st) => st.args));
 
     const unavailable = fake((sql) =>
@@ -544,7 +544,7 @@ describe("T-31: bound storage, captured logs and outgoing HTTP bodies; no live s
     expect(body).toContain("member-1");
     expect(body).toContain("approved");
     expect(body).toContain("utf8_bytes");
-    expect(body).toContain("実行結果を確認できません。");
+    expect(body).toContain("処理の成否を確認できませんでした。");
     assertNoRaw(body);
   });
 
