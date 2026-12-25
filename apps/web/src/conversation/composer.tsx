@@ -266,7 +266,7 @@ export function ConversationComposer({
         <div
           className={
             stageOne
-              ? "flex min-w-0 flex-1 flex-wrap items-center gap-2"
+              ? "flex min-w-40 flex-1 flex-wrap items-center gap-2"
               : "flex flex-wrap items-center gap-2"
           }
         >
@@ -317,15 +317,17 @@ export function ConversationComposer({
             </details>
           )}
           {/* 単一指名が現行の送信契約。新旧の表示面で同じ明示選択を編集する。 */}
-          <label className="inline-flex items-center gap-1.5">
-            <span>{stageOne ? "1名を指名：" : "指名先："}</span>
+          <label className="inline-flex min-w-40 max-w-full items-center gap-1.5">
+            <span className="shrink-0 whitespace-nowrap">
+              {stageOne ? "1名を指名：" : "指名先："}
+            </span>
             <select
               aria-label="指名先メンバー"
               data-testid={`composer-recipient-${conversationId}`}
               value={selectedMember ? selectedMember.id : ""}
               disabled={membersLoading || submitting || !!membersError}
               onChange={(event) => changeIds(event.target.value ? [event.target.value] : [])}
-              className="min-h-8 rounded-[var(--radius-md)] border border-input bg-surface px-2 py-1 text-xs text-foreground"
+              className="min-h-8 min-w-0 rounded-[var(--radius-md)] border border-input bg-surface px-2 py-1 text-xs text-foreground"
             >
               <option value="">{membersLoading ? "読み込み中…" : "指名先を選択"}</option>
               {activeCandidates.map((member) => (

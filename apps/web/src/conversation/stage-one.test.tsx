@@ -998,6 +998,35 @@ function ruleBody(css: string, selector: string): string {
   return css.slice(open + 1, close);
 }
 
+it("指名ラベルは見出しを1行に保ち、ラベル側は縮んでグループ内に収まる", async () => {
+  const engine = createTestEngine("recipient-label-nowrap");
+  await engine.start();
+  render(
+    <OutboxProvider engine={engine}>
+      <ConversationComposer
+        stageOne
+        conversationId="recipient-label-conv"
+        targetLabel="テスト"
+        candidateMembers={MEMBERS}
+        isArchived={false}
+        hasZeroEnabledProviders={false}
+      />
+    </OutboxProvider>,
+  );
+  const select = screen.getByLabelText("指名先メンバー");
+  const label = select.closest("label");
+  expect(label).not.toBeNull();
+  expect(label?.className).not.toContain("shrink-0");
+  expect(label?.className).toContain("min-w-40");
+  expect(label?.className).toContain("max-w-full");
+  expect(label?.parentElement?.className).toContain("min-w-40");
+  const caption = label?.querySelector("span");
+  expect(caption?.textContent).toBe("1名を指名：");
+  expect(caption?.className).toContain("shrink-0");
+  expect(caption?.className).toContain("whitespace-nowrap");
+  expect(select.className).toContain("min-w-0");
+});
+
 it("stage-one stylesheet keeps the composer tools right-aligned when they wrap", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
   expect(ruleBody(css, ".cv-tools")).toMatch(/margin-left:\s*auto;/);

@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   createMemoryHistory,
   createRootRoute,
@@ -15,6 +17,16 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   tasks.select(today());
+});
+it("keeps the AI reorder action on a single line in the group header", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "style.css"), "utf-8");
+  const start = css.indexOf(".t25-text-action");
+  expect(start).toBeGreaterThanOrEqual(0);
+  const open = css.indexOf("{", start);
+  const close = css.indexOf("}", open);
+  const body = css.slice(open + 1, close);
+  expect(body).toMatch(/white-space:\s*nowrap/);
+  expect(body).toMatch(/flex-shrink:\s*0/);
 });
 it("keeps input and never infers an interrupted add from an empty list", async () => {
   const operations: string[] = [];
