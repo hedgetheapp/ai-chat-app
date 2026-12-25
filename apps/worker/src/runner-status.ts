@@ -1,7 +1,9 @@
+import { ONLINE_WINDOW_SEC } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "./env";
 
-export const ONLINE_WINDOW_SEC = 150;
+export { ONLINE_WINDOW_SEC };
+
 const MAX_LABEL_LENGTH = 200;
 const MAX_PROVIDER_HEALTH_BYTES = 4096;
 
