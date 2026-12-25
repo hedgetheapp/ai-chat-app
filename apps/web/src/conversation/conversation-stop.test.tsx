@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "fake-indexeddb/auto";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboxProvider, UnsavedChangesProvider } from "../frame";
 import {
@@ -347,6 +347,63 @@ describe("ConversationStopBar", () => {
     expect(screen.queryByRole("button", { name: /停止（対象/ })).toBeNull();
   });
 
+  it.each([false, true])("exit is visual only (reduced=%s)", (reduced) => {
+    const engine = createTestEngine("exit-" + String(reduced));
+    const active = makeJob({ job_id: "job-d7", status: "running" });
+    const pane = (jobs: (typeof active)[]) => wrap(engine, stopBar(engine, jobs));
+    const original = Object.getOwnPropertyDescriptor(window, "matchMedia");
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (query: string) => ({
+        matches: query === "(prefers-reduced-motion: reduce)" && reduced,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    });
+    vi.useFakeTimers();
+    let dispose: (() => void) | undefined;
+    try {
+      const view = render(pane([active]));
+      dispose = view.unmount;
+      const exitButton = () =>
+        view.container.querySelector<HTMLButtonElement>(
+          '.cv-conversation-stop > button[data-exiting="true"]',
+        );
+      expect(screen.getByRole("button", { name: /停止（対象1件）/ })).toBeTruthy();
+      view.rerender(pane([]));
+      expect(screen.queryByRole("button", { name: /停止（対象/ })).toBeNull();
+      if (reduced) {
+        expect(view.container.querySelector(".cv-conversation-stop")).toBeNull();
+        return;
+      }
+      expect(exitButton()?.disabled).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(90);
+      });
+      view.rerender(pane([active]));
+      expect(exitButton()).toBeNull();
+      const live = screen.getByRole("button", { name: /停止（対象1件）/ });
+      expect((live as HTMLButtonElement).disabled).toBe(false);
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(screen.getByRole("button", { name: /停止（対象1件）/ })).toBe(live);
+      view.rerender(pane([]));
+      act(() => {
+        vi.advanceTimersByTime(179);
+      });
+      expect(exitButton()?.disabled).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(view.container.querySelector(".cv-conversation-stop")).toBeNull();
+    } finally {
+      dispose?.();
+      vi.useRealTimers();
+      if (original) Object.defineProperty(window, "matchMedia", original);
+      else Reflect.deleteProperty(window, "matchMedia");
+    }
+  });
   it("after the first stop, a sync that replaces snapshots still lets the second target be requested", async () => {
     const engine = createTestEngine("replace");
     const cancelled = new Set<string>();
