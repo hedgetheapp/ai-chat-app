@@ -1,4 +1,4 @@
-/** T-29 APP_DB only. Columns, constraints and insertion order from bundled app 0001–0008 and 0011–0015. */
+/** T-29 APP_DB only. Columns, constraints and insertion order from bundled app 0001–0008 and 0011–0016. */
 function freeze(value) {
   if (value && typeof value === "object") {
     for (const child of Object.values(value)) freeze(child);
@@ -7,7 +7,7 @@ function freeze(value) {
   return value;
 }
 
-export const ALLOWLIST_VERSION = "app-0001-0015.t29.v5";
+export const ALLOWLIST_VERSION = "app-0001-0016.t29.v6";
 export const APP_DATABASES = freeze({
   staging: "ai-chat-app-app-staging",
   prod: "ai-chat-app-app-prod",
@@ -27,6 +27,7 @@ export const MIGRATIONS = freeze([
   "0013_lesson_revision_receipts.sql",
   "0014_job_adapter_observability.sql",
   "0015_thinking_display.sql",
+  "0016_member_theme_color.sql",
 ]);
 
 export const TABLES = freeze({
@@ -186,6 +187,7 @@ export const TABLES = freeze({
       "created_at",
       "updated_at",
       "icon_preset_id",
+      "theme_color",
     ],
     types: {
       id: "TEXT",
@@ -206,6 +208,7 @@ export const TABLES = freeze({
       created_at: "TEXT",
       updated_at: "TEXT",
       icon_preset_id: "TEXT",
+      theme_color: "TEXT",
     },
     notNull: [
       "name",
@@ -1400,7 +1403,7 @@ export const TABLES = freeze({
 });
 export const TABLE_NAMES = freeze(Object.keys(TABLES));
 
-// Fixed APP 0001–0008 and 0011–0015 text, independently read and hashed from the migration files.
+// Fixed APP 0001–0008 and 0011–0016 text, independently read and hashed from the migration files.
 // This is the schema authority for SQLite rehearsal and sqlite_schema comparison;
 // it is not reconstructed from the table/column allowlist.
 export const APP_MIGRATION_SQL = freeze([
@@ -1417,4 +1420,5 @@ export const APP_MIGRATION_SQL = freeze([
   "-- 0010 / APP_DB. No user-facing operations table or general mutation API writes these receipts.\n-- Rollback: DROP TABLE lesson_revision_receipts;\nCREATE TABLE lesson_revision_receipts (\n  original_id TEXT NOT NULL REFERENCES memories_and_rules(id),\n  input_fingerprint TEXT NOT NULL,\n  successor_id TEXT NOT NULL UNIQUE REFERENCES memories_and_rules(id),\n  PRIMARY KEY (original_id, input_fingerprint)\n);\n",
   "-- APP_DB: optional job-level observations; existing jobs stay NULL.\nALTER TABLE ai_jobs ADD COLUMN adapter_start_form TEXT;\nALTER TABLE ai_jobs ADD COLUMN adapter_start_reason TEXT;\nALTER TABLE ai_jobs ADD COLUMN usage_cached_tokens INTEGER;\n",
   "-- 0015 / APP_DB. Thinking display: saved public steps per message and the\n-- latest live progress per job (one row each, no history).\n-- Rollback: DROP TABLE job_live_progress; DROP TABLE message_public_steps;\nCREATE TABLE message_public_steps (\n  message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,\n  steps_json TEXT NOT NULL,\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE job_live_progress (\n  job_id TEXT PRIMARY KEY,\n  attempt_generation INTEGER NOT NULL,\n  accepted_seq INTEGER NOT NULL,\n  kind TEXT NOT NULL,\n  phase TEXT,\n  live_text TEXT,\n  updated_at TEXT NOT NULL\n);\n",
+  "-- APP_DB 専用の F-14 後続マイグレーション。\n-- AI メンバーの表示用テーマカラーキーを保持する NULL 許容列を追加する。\n-- NULL は未設定を表し、UI ではメンバー ID からテーマカラーを自動割当する。\n-- キーの許容値は Worker のメンバー作成・編集で検証する。\n\nALTER TABLE ai_members ADD COLUMN theme_color TEXT;\n",
 ]);
