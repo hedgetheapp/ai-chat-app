@@ -47,6 +47,70 @@ export function getProject(db: D1Database, id: string): Promise<ProjectRow | nul
   return db.prepare("SELECT * FROM projects WHERE id = ?").bind(id).first<ProjectRow>();
 }
 
+// プロジェクト作成と同時に、たわし席（provider_key='muse_gadget' のメンバー）の所属行と、
+// そのメンバーの全 MCP 接続への付与行を冪等に用意する（従来の grant_sync.py と等価な行）。
+// 既存行の更新・再活性化はしない（NOT EXISTS のみ）。メンバーが0件なら空配列を返す。
+export async function buildMuseSeatGrantStatements(
+  db: D1Database,
+  projectId: string,
+  timestampMs: number,
+): Promise<D1PreparedStatement[]> {
+  const timestamp = new Date(timestampMs).toISOString();
+  const { results: members } = await db
+    .prepare(
+      `SELECT m.id AS id FROM ai_members m
+       JOIN ai_providers p ON p.id = m.provider_id
+       WHERE p.provider_key = 'muse_gadget' AND m.is_archived = 0
+       ORDER BY m.id`,
+    )
+    .all<{ id: string }>();
+  const statements: D1PreparedStatement[] = [];
+  for (const member of members) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO project_members (id, project_id, member_id, is_active, is_chair, sort_order, created_at, updated_at)
+           SELECT ?, ?, ?, 1, 0, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM project_members WHERE project_id = ?), ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM project_members WHERE project_id = ? AND member_id = ?)`,
+        )
+        .bind(
+          newId(timestampMs),
+          projectId,
+          member.id,
+          projectId,
+          timestamp,
+          timestamp,
+          projectId,
+          member.id,
+        ),
+    );
+    const { results: connections } = await db
+      .prepare("SELECT id FROM mcp_connections WHERE member_id = ? ORDER BY id")
+      .bind(member.id)
+      .all<{ id: string }>();
+    for (const connection of connections) {
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO mcp_connection_project_grants (id, connection_id, project_id, is_active, revoked_at, created_at, updated_at)
+             SELECT ?, ?, ?, 1, NULL, ?, ?
+             WHERE NOT EXISTS (SELECT 1 FROM mcp_connection_project_grants WHERE connection_id = ? AND project_id = ?)`,
+          )
+          .bind(
+            newId(timestampMs),
+            connection.id,
+            projectId,
+            timestamp,
+            timestamp,
+            connection.id,
+            projectId,
+          ),
+      );
+    }
+  }
+  return statements;
+}
+
 export function registerProjectRoutes(
   app: Hono<AppEnv>,
   { now = Date.now, budget }: RouteOptions = {},
@@ -69,6 +133,7 @@ export function registerProjectRoutes(
     const id = newId(timestampMs);
     const conversationId = newId(timestampMs);
     const db = c.env.APP_DB;
+    const grantStatements = await buildMuseSeatGrantStatements(db, id, timestampMs);
     const [projects] = await db.batch<ProjectRow>([
       db
         .prepare(
@@ -82,6 +147,7 @@ export function registerProjectRoutes(
            VALUES (?, 'project_stream', ?, '', ?, ?)`,
         )
         .bind(conversationId, id, timestamp, timestamp),
+      ...grantStatements,
     ]);
     const project = projects?.results[0];
     if (!project) {
