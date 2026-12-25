@@ -1,0 +1,276 @@
+/* ==========================================================================
+   AIチャット（仮称）v2.1 トークン＆途中思考UI CSSリファレンス
+   適用先: apps/web/src/index.css（Tailwind CSS 4 @theme static）
+   正本: v2-spec/DESIGN-v2.md + 途中思考・思考ログ開閉UI仕様
+   ========================================================================== */
+
+@theme static {
+  /* ベース面 */
+  --color-background: #ffffff;
+  --color-chrome: #f6f8fc;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #f0f4f9;
+
+  /* 境界線 */
+  --color-border: #e3e7ed;
+  --color-border-strong: #dadce0;
+
+  /* テキスト（WCAG 2.2 AA 4.5:1 以上） */
+  --color-foreground: #1f1f1f;
+  --color-muted-foreground: #444746;
+  --color-subtle-foreground: #5f6368;
+
+  /* アクセント（Google Blue） */
+  --color-accent: #0b57d0;
+  --color-accent-hover: #0842a0;
+  --color-accent-foreground: #ffffff;
+  --color-accent-soft: #d3e3fd;
+  --color-accent-soft-fg: #041e49;
+  --color-self-message-bg: #f1f3f4;
+  --color-self-message-border: #1f1f1f;
+  --color-ring: #0b57d0;
+
+  /* 状態バッジ */
+  --color-state-idle-foreground: #444746;
+  --color-state-idle-background: #f0f4f9;
+  --color-state-working-foreground: #137333;
+  --color-state-working-background: #e6f4ea;
+  --color-state-awaiting-foreground: #b06000;
+  --color-state-awaiting-background: #fef7e0;
+  --color-state-awaiting-border: #fcd34d;
+  --color-state-failed-foreground: #c5221f;
+  --color-state-failed-background: #fce8e6;
+  --color-state-complete-foreground: #137333;
+  --color-state-complete-background: #e6f4ea;
+
+  /* 破壊的操作 */
+  --color-destructive-foreground: #c5221f;
+  --color-destructive-background: #ffffff;
+  --color-destructive-border: #f28b82;
+
+  /* 稼働インジケータ */
+  --color-presence-connected: #1e8e3e;
+  --color-presence-stale: #b06000;
+  --color-presence-unavailable: #5f6368;
+
+  /* AIメンバー固有テーマカラー */
+  --color-member-blue: #1967d2;
+  --color-member-blue-soft: #e8f0fe;
+  --color-member-green: #137333;
+  --color-member-green-soft: #e6f4ea;
+  --color-member-purple: #7627bb;
+  --color-member-purple-soft: #f3e8fd;
+  --color-member-amber: #b06000;
+  --color-member-amber-soft: #fef7e0;
+  --color-member-rose: #c5221f;
+  --color-member-rose-soft: #fce8e6;
+
+  /* タイポグラフィ */
+  --font-sans: "Inter", "Yu Gothic UI", "Noto Sans JP", -apple-system, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* レイアウト寸法 */
+  --size-header-mobile: 52px;
+  --size-header-pc: 56px;
+  --size-bottomnav: 60px;
+  --size-pc-sidebar: 232px;
+  --size-pc-companion: 392px;
+  --size-pane-resize-handle: 10px;
+  --container-chat-max: 780px;
+  --container-doc-max: 720px;
+  --size-touch-target-min: 44px;
+
+  /* モーション（v2.1 準拠: 140ms〜200ms） */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --duration-fast: 140ms;
+  --duration-standard: 180ms;
+}
+
+/* --------------------------------------------------------------------------
+   発言ブロック（v2.1 §1.1 準拠・横区切り線なし）
+   -------------------------------------------------------------------------- */
+.chat-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 11px;
+  border-radius: 4px 12px 12px 4px;
+  border-left: 3px solid var(--member-color, var(--color-self-message-border));
+  background: var(--color-background);
+}
+
+.chat-message--self {
+  padding: 8px 11px;
+  background: var(--color-self-message-bg);
+  border-left-color: var(--color-self-message-border);
+}
+
+.chat-message__header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-message__time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-subtle-foreground);
+}
+
+.chat-message__name {
+  font-size: 13.5px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--member-color, var(--color-foreground));
+}
+
+.chat-message__role {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--color-subtle-foreground);
+}
+
+.chat-message__body {
+  margin-top: 3px;
+  font-size: 14px;
+  line-height: 20px; /* 1.43 - ユーザー・AI完全統一 */
+  font-weight: 400;
+  color: var(--color-foreground);
+  word-break: break-word;
+}
+
+/* --------------------------------------------------------------------------
+   待機中インジケータ（v2.1 モーション規則準拠：バウンス禁止・濃淡＋微細呼吸）
+   -------------------------------------------------------------------------- */
+@keyframes thinkingBreath {
+  0%, 60%, 100% {
+    opacity: 0.24;
+    transform: scale(0.84);
+  }
+  30% {
+    opacity: 0.96;
+    transform: scale(1.08);
+  }
+}
+
+.thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.thinking-dots span {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 9999px;
+  background: var(--member-color, var(--color-accent));
+  animation: thinkingBreath 1.45s ease-in-out infinite;
+}
+
+.thinking-dots span:nth-child(2) { animation-delay: 0.22s; }
+.thinking-dots span:nth-child(3) { animation-delay: 0.44s; }
+
+.thinking-status-label {
+  font-size: 11.5px;
+  line-height: 15px;
+  color: var(--color-subtle-foreground);
+}
+
+/* 途中思考（1行ライブ要約：名前の左端揃え・左二重縦線なし） */
+.thinking-live-summary {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--color-subtle-foreground);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  transition: opacity var(--duration-standard) var(--ease-standard);
+}
+
+/* --------------------------------------------------------------------------
+   完了後「思考 ›」バッジ＆思考展開パネル
+   -------------------------------------------------------------------------- */
+.thought-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background: var(--color-surface-subtle);
+  color: var(--color-subtle-foreground);
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.thought-badge .chevron {
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+.thought-badge[aria-expanded="true"] {
+  background: var(--member-color-soft, var(--color-accent-soft));
+  color: var(--member-color, var(--color-accent));
+  border-color: color-mix(in srgb, var(--member-color, var(--color-accent)) 28%, transparent);
+}
+
+.thought-badge[aria-expanded="true"] .chevron {
+  transform: rotate(90deg);
+}
+
+.thought-drawer {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--duration-standard) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard),
+    margin var(--duration-standard) var(--ease-standard);
+}
+
+.thought-drawer[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+
+.thought-drawer__inner {
+  overflow: hidden;
+}
+
+.thought-drawer__panel {
+  background: var(--color-chrome);
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--color-muted-foreground);
+}
+
+/* アクセシビリティ：視差・動き削減設定 */
+@media (prefers-reduced-motion: reduce) {
+  .thinking-dots span {
+    animation: none;
+    opacity: 0.7;
+  }
+  .thought-badge,
+  .thought-badge .chevron,
+  .thought-drawer,
+  .thinking-live-summary {
+    transition: none;
+  }
+}
