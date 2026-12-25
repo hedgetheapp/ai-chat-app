@@ -1,28 +1,11 @@
+import { FAILURE_REASONS } from "@ai-chat-app/shared";
+
 // No exception, stack, runner prose or provider body is part of the output schema.
-// The code dictionary is aligned with the common enumeration source: the codes the
+// The code dictionary is the single shared table in @ai-chat-app/shared
+// (packages/shared/src/failure-reasons.ts, unified in W-2): the codes the
 // Runner adapters actually emit, the Worker classifier's own disposition codes and
 // the handoff deferral codes. Codes that no producer emits are not listed.
-const explanations = {
-  INPUT_LIMIT_EXCEEDED: "入力が上限を超えました。",
-  PROVIDER_CONFIG_INVALID: "プロバイダー設定を確認してください。",
-  CLI_INCOMPATIBLE: "実行環境の互換性を確認してください。",
-  PROVIDER_AUTH_REQUIRED: "プロバイダーの認証が必要です。",
-  PROVIDER_RATE_LIMITED: "プロバイダーのレート制限に達しました。",
-  PROVIDER_TEMPORARILY_UNAVAILABLE: "プロバイダーが一時的に利用できません。",
-  CLI_TIMEOUT: "実行がタイムアウトしました。",
-  CLI_RESPONSE_INVALID: "実行結果の形式が不正でした。",
-  EXECUTION_STOPPED: "実行が停止されました。",
-  ADAPTER_START_FAILED: "実行を開始できませんでした。",
-  SESSION_UNRESUMABLE: "セッションを再開できません。",
-  EXECUTION_OUTCOME_UNKNOWN: "実行結果を確認できません。",
-  ATTEMPTS_EXHAUSTED: "再試行の上限に達しました。",
-  BATON_HOP_LIMIT: "引き継ぎ回数が上限に達しました。",
-  HANDOFF_PAYLOAD_MISSING: "引き継ぎペイロードが結果メッセージにありません",
-  HANDOFF_ACCEPTANCE_CHANGED: "受付条件が確定処理中に変わりました",
-  HANDOFF_ACCEPTANCE_FAILED: "引き継ぎを受理できませんでした。",
-  HANDOFF_CONFIRM_ERROR: "引き継ぎの確定に失敗しました。",
-  RUNNER_ERROR: "実行に失敗しました。",
-} as const;
+const explanations = FAILURE_REASONS;
 
 export type DiagnosticCode = keyof typeof explanations;
 export function knownCode(value: unknown): value is DiagnosticCode {

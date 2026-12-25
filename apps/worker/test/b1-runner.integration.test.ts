@@ -826,7 +826,7 @@ describe("T-09 B1 Runner API", () => {
         execution_session_id: null,
         error_code: "CLI_TIMEOUT",
         // 項目8の契約変更：診断の自由文は保存せず、コードの定型説明だけを保存する。
-        error_message: "実行がタイムアウトしました。",
+        error_message: "処理が制限時間内に完了しませんでした。",
       });
       await expectJson(await report(first, "fail", failure), 200, {
         status: "running",
@@ -933,7 +933,7 @@ describe("T-09 B1 Runner API", () => {
       // 項目8の契約変更：保存されるのはコードとその定型説明で、報告された自由文ではない。
       expect(await getJob(harness.appDb, jobId)).toMatchObject({
         error_code: "CLI_TIMEOUT",
-        error_message: "実行がタイムアウトしました。",
+        error_message: "処理が制限時間内に完了しませんでした。",
       });
       expect((await report(second, "complete", await completion(second))).status).toBe(200);
       expect(await getJob(harness.appDb, jobId)).toMatchObject({
