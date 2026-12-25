@@ -279,6 +279,8 @@ function failingDb(db: D1Database, target: RegExp) {
 function invalidateBeforeRecordingBatch(
   db: D1Database,
   mutateLocalFixture: () => Promise<{ meta: { changes?: number } }>,
+  matchesTargetBatch: (sqls: readonly string[]) => boolean = sqls =>
+    sqls.some(sql => SELECTION_INSERT.test(sql) || PRESENTATION_INSERT.test(sql)),
 ) {
   const prepared = new WeakMap<D1PreparedStatement, { raw: D1PreparedStatement; sql: string }>();
   let mutations = 0;
@@ -302,7 +304,7 @@ function invalidateBeforeRecordingBatch(
       if (key === "batch") return async (statements: D1PreparedStatement[]) => {
         const raw = statements.map(stmt => prepared.get(stmt)?.raw ?? stmt);
         const writes = statements.map(stmt => prepared.get(stmt)?.sql ?? "");
-        const relevant = writes.some(sql => SELECTION_INSERT.test(sql) || PRESENTATION_INSERT.test(sql));
+        const relevant = matchesTargetBatch(writes);
         if (relevant) {
           recordingBatches += 1;
           if (mutations === 0) {
@@ -744,6 +746,93 @@ describe("G3 Worker claim lesson integration (local fixture only)", () => {
       });
       // Independent pre-batch revocation must remain; the lesson revision
       // was not changed, so a version guard alone cannot explain refusal.
+      expect(await db.prepare("SELECT revision FROM memories_and_rules WHERE id = ?")
+        .bind(lesson.id).first<{ revision: number }>()).toEqual({ revision: lesson.revision });
+      if (which === "assignment") {
+        expect(await db.prepare("SELECT is_active FROM project_members WHERE project_id = ? AND member_id = ?")
+          .bind("p-a", "m-a").first()).toEqual({ is_active: 0 });
+      } else {
+        expect(await db.prepare("SELECT status FROM projects WHERE id = ?")
+          .bind("p-a").first()).toEqual({ status: "archived" });
+      }
+    }, 30_000,
+  );
+
+  it.each(["assignment", "project"] as const)(
+    "refuses even an index-only response after synthetic %s authorization is withdrawn before the batch",
+    async (which) => {
+      const label = "index-only-withdrawn-" + which;
+      const lesson = await seedLesson(db, { label, content: "Fixture private body " + label });
+      // Explicitly omit all automatic selection conditions. This is not an
+      // empty-lesson fixture: the index has a visible approved lesson.
+      const j = await seedJob(db, label, { conditions: null });
+      const before = await readJob(db, j.id);
+      expect(before.status).toBe("queued");
+      expect(before.attempt_generation).toBe(0);
+      expect(before.lease_token).toBeNull();
+      await noLessonRecords(db, j.id);
+
+      // Read-only precondition; does not issue a successful claim. Verify
+      // that the authorized synthetic input actually assembles an index
+      // without the automatic full body before the fault is introduced.
+      const assembled = await assembleAuxiliaryContext(db, before);
+      expect(assembled.kind).toBe("ok");
+      const snapshot = JSON.stringify(assembled);
+      expect(snapshot).toContain(lesson.id);
+      expect(snapshot).toContain(lesson.title);
+      expect(snapshot).toContain("Summary " + label);
+      expect(snapshot).toContain('"auto":[]');
+      expect(snapshot).not.toContain(lesson.content_md);
+      await noLessonRecords(db, j.id);
+      expect(await readJob(db, j.id)).toEqual(before);
+
+      // Observe the existing job-write batch rather than guessing which
+      // table or SQL syntax a future authorization check may use.
+      // The marker is only a test observation boundary, never a job write.
+      const isJobWriteBoundary = (sqls: readonly string[]) =>
+        sqls.some(sql => {
+          const setClause = /^\s*UPDATE\s+ai_jobs\s+SET\s+([\s\S]*?)\bWHERE\b/i.exec(sql)?.[1];
+          return setClause !== undefined &&
+            /\bstatus\s*=/i.test(setClause) &&
+            /\battempt_generation\s*=/i.test(setClause);
+        });
+      const fault = invalidateBeforeRecordingBatch(
+        db,
+        () => which === "assignment"
+          ? db.prepare("UPDATE project_members SET is_active = 0 WHERE project_id = ? AND member_id = ? AND is_active = 1")
+              .bind("p-a", "m-a").run()
+          : db.prepare("UPDATE projects SET status = 'archived' WHERE id = ? AND status = 'active'")
+              .bind("p-a").run(),
+        isJobWriteBoundary,
+      );
+
+      const local = route(fault.db);
+      const response = await local.request();
+      expect(fault.mutations()).toBe(1);
+      expect(fault.recordingBatches()).toBe(1);
+      expect(fault.recordingBatchFailed()).toBe(true);
+      expect(response.status).toBeGreaterThanOrEqual(500);
+      expect(local.errors).toHaveLength(1);
+      const after = await readJob(db, j.id);
+      expect(after.status).toBe(before.status);
+      expect(after.attempt_generation).toBe(before.attempt_generation);
+      expect(after.lease_token).toBeNull();
+      await noLessonRecords(db, j.id);
+
+      // Non-disclosure includes identifying metadata, not just full text.
+      const body = await response.text();
+      for (const privateField of [
+        lesson.id, lesson.title, "Summary " + label, "fixture-topic", lesson.content_md,
+      ]) {
+        expect(body).not.toContain(privateField);
+      }
+      expect(JSON.parse(body)).not.toHaveProperty("auxiliary_context.lessons");
+      expect(await getLessonUsageSummary(db, lesson.id)).toMatchObject({
+        raw_auto_presented_count: 0, adopted_auto_presented_count: 0,
+        raw_index_opened_count: 0, adopted_index_opened_count: 0,
+        raw_consultation_read_count: 0, adopted_consultation_read_count: 0,
+        used_count: 0,
+      });
       expect(await db.prepare("SELECT revision FROM memories_and_rules WHERE id = ?")
         .bind(lesson.id).first<{ revision: number }>()).toEqual({ revision: lesson.revision });
       if (which === "assignment") {
