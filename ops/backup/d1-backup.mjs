@@ -128,17 +128,80 @@ function matchDatabaseList(list, db, target) {
   );
 }
 
-async function runWrangler(args, options) {
-  try {
-    const { stdout } = await promisify(execFile)("npx", args, options);
-    return JSON.parse(stdout);
-  } catch {
-    // execFile errors can contain the entire SQL argument and child stderr.
-    throw new BackupError("D1 実行結果を取得できません（子プロセス詳細は非表示）");
+function wranglerFailureMessage(err) {
+  const code = err?.code;
+  const signal = err?.signal;
+  const safeCode =
+    Number.isFinite(code) ||
+    (typeof code === "string" && /^[A-Za-z0-9_.-]{1,32}$/u.exec(code)?.[0] === code);
+  const safeSignal =
+    typeof signal === "string" && /^[A-Z][A-Z0-9]{0,15}$/u.exec(signal)?.[0] === signal;
+  return (
+    "D1 実行結果を取得できません（子プロセス詳細は非表示）" +
+    "：終了コード=" +
+    (safeCode ? code : "不明") +
+    "／シグナル=" +
+    (safeSignal ? signal : "なし") +
+    "／タイムアウト=" +
+    (err?.killed === true ? "あり" : "なし")
+  );
+}
+
+// Only child invocation failure is retryable. Never retain the error, stdout, or command.
+export class WranglerInvokeError extends BackupError {
+  constructor(err) {
+    super(wranglerFailureMessage(err));
   }
 }
 
-async function executeWrangler(db, sql, target, beforeIssue, invoke) {
+// Inject only the child boundary: tests cover the same decode and error paths as production.
+export function makeWranglerInvoker(runChild) {
+  return async (args, options) => {
+    let output;
+    try {
+      output = await runChild("npx", args, options);
+    } catch (err) {
+      throw new WranglerInvokeError(err);
+    }
+    try {
+      return JSON.parse(output.stdout);
+    } catch {
+      // The child already succeeded. Discard the decoder diagnostic and never retry this failure.
+      throw new BackupError(wranglerFailureMessage());
+    }
+  };
+}
+const runWrangler = makeWranglerInvoker(promisify(execFile));
+
+const readRetryDelays = Object.freeze([1000, 3000]);
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Single-query retry is not a SQL authorization check. Only internal reads are sent here.
+// PRAGMA has write forms: a prefix is not sufficient. Never repeat a second statement.
+function repeatableSingleRead(sql) {
+  const s = sql.trim();
+  if (/^SELECT\b/i.test(s)) return !s.replace(/;$/, "").includes(";");
+  if (!/^PRAGMA\b/i.test(s)) return false;
+  return allowedBatchRead(s) || s === "PRAGMA foreign_key_check;";
+}
+
+async function executeWrangler(db, sql, target, beforeIssue, invoke, retryRead, sleep = sleepMs) {
+  const call = async (args, options) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await invoke(args, options);
+      } catch (err) {
+        if (
+          !retryRead ||
+          beforeIssue ||
+          !(err instanceof WranglerInvokeError) ||
+          attempt >= readRetryDelays.length
+        )
+          throw err;
+        await sleep(readRetryDelays[attempt]);
+      }
+    }
+  };
   // Independent of user checkout files, binding aliases or the local working directory.
   // For a bound call Wrangler only sees the fixed Account and this exact database_id.
   const env = { WRANGLER_LOG: "log", WRANGLER_SEND_METRICS: "false" };
@@ -165,7 +228,7 @@ async function executeWrangler(db, sql, target, beforeIssue, invoke) {
   if (!target) {
     const args = [...WRANGLER, "d1", "execute", db, "--remote", "--json", "--command", sql];
     beforeIssue?.();
-    return invoke(args, options);
+    return call(args, options);
   }
   const cwd = await fs.mkdtemp(path.join(path.resolve(tmpdir()), "t29-bound-app-"));
   const config = path.join(cwd, "wrangler.t29.json");
@@ -200,11 +263,11 @@ async function executeWrangler(db, sql, target, beforeIssue, invoke) {
       sql,
       ...withConfig,
     ];
-    const list = await invoke([...WRANGLER, "d1", "list", "--json", ...withConfig], scoped);
+    const list = await call([...WRANGLER, "d1", "list", "--json", ...withConfig], scoped);
     matchDatabaseList(list, db, target);
     // No await, filesystem operation or provider lookup after the start check.
     beforeIssue?.();
-    return await invoke(args, scoped);
+    return await call(args, scoped);
   } finally {
     // Only dispose of this invocation's generated, credential-free descriptor.
     await fs.unlink(config).catch(() => {});
@@ -309,6 +372,8 @@ function makeContext(deps) {
             target,
             beforeIssue,
             deps.invokeWrangler ?? runWrangler,
+            !beforeIssue && repeatableSingleRead(sql),
+            deps.sleep,
           );
         }
       } catch (e) {
@@ -704,6 +769,8 @@ export async function queryReadBatch(env, sqls, deps = {}, target = null, before
       target,
       beforeIssue,
       deps.invokeWrangler ?? runWrangler,
+      !beforeIssue,
+      deps.sleep,
     );
     return batchRows(response, statements.length);
   } catch (e) {

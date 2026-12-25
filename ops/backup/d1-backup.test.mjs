@@ -16,6 +16,7 @@ import {
   TABLES,
 } from "./backup-allowlist.mjs";
 import {
+  makeWranglerInvoker,
   olderThan,
   planRestore,
   queryReadBatch,
@@ -24,6 +25,7 @@ import {
   runCli,
   selectPage,
   verifyBackup,
+  WranglerInvokeError,
 } from "./d1-backup.mjs";
 
 const q = (x) => '"' + x + '"';
@@ -2128,4 +2130,212 @@ test("plan: a self-reference cycle in a dependency-ordered table is refused", ()
   };
   rows.memories_and_rules = [lesson("cycA", "cycB"), lesson("cycB", "cycA")];
   assert.throws(() => planRestore(rows), /循環/);
+});
+
+test("read retry: batch retries only the child failure and preserves its result", async () => {
+  const delays = [];
+  let calls = 0;
+  const rows = await queryReadBatch("staging", [historyRead], {
+    sleep: (ms) => delays.push(ms),
+    invokeWrangler: async () => {
+      if (++calls === 1) throw new WranglerInvokeError({ code: 1 });
+      return [{ success: true, results: [{ n: 7 }] }];
+    },
+  });
+  assert.deepEqual(rows, [[{ n: 7 }]]);
+  assert.equal(calls, 2);
+  assert.deepEqual(delays, [1000]);
+});
+
+// A synthetic child boundary for the real CLI path. All responses are local fixture data.
+function injectLocalWrangler(r, intercept) {
+  const execute = r.deps.execute;
+  delete r.deps.execute;
+  delete r.deps.resolveIdentity;
+  const delays = [];
+  r.deps.sleep = (ms) => delays.push(ms);
+  r.deps.invokeWrangler = async (args) => {
+    assert.equal(args.at(-2), "--command");
+    const command = args.at(-1);
+    intercept(command);
+    const responses = [];
+    for (const sql of splitFixtureCommand(command)) {
+      responses.push(...(await execute(APP_DATABASES.staging, sql)));
+    }
+    return responses;
+  };
+  return delays;
+}
+
+test("read retry: standalone count in extract recovers on third attempt", async (t) => {
+  const r = await rig(t, false);
+  const expected = 'SELECT COUNT(*) AS n FROM "app_users";';
+  let calls = 0;
+  const delays = injectLocalWrangler(r, (command) => {
+    if (command === expected && ++calls < 3) throw new WranglerInvokeError({ code: 1 });
+  });
+  assert.equal((await extract(r)).storage_status, "保存完了");
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [1000, 3000]);
+});
+
+test("read retry: exhaustion exposes only the three permitted fields of the last failure", async () => {
+  let calls = 0;
+  const delays = [];
+  let last;
+  await assert.rejects(
+    queryReadBatch("staging", [historyRead], {
+      sleep: (ms) => delays.push(ms),
+      invokeWrangler: async () => {
+        calls++;
+        last = new WranglerInvokeError({
+          code: calls < 3 ? 7 : "ETIMEDOUT",
+          signal: "SIGTERM",
+          killed: true,
+          message: historyRead,
+          stdout: historyRead,
+          stderr: historyRead,
+        });
+        throw last;
+      },
+    }),
+    (err) => {
+      assert.equal(err, last);
+      assert.equal(
+        err.message,
+        "D1 実行結果を取得できません（子プロセス詳細は非表示）：終了コード=ETIMEDOUT／シグナル=SIGTERM／タイムアウト=あり",
+      );
+      assert.ok(!err.message.includes(historyRead));
+      return true;
+    },
+  );
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [1000, 3000]);
+  for (const info of [null, new SyntaxError("fixture body"), { code: "bad value", signal: "!?" }]) {
+    assert.match(
+      new WranglerInvokeError(info).message,
+      /終了コード=不明／シグナル=なし／タイムアウト=なし$/,
+    );
+  }
+});
+
+test("read retry: restoration stops at first failed DELETE with no delay or second issue", async (t) => {
+  const r = await rig(t, false);
+  const source = await extract(r);
+  let deletes = 0;
+  const delays = injectLocalWrangler(r, (command) => {
+    if (/^DELETE\b/i.test(command)) {
+      deletes++;
+      throw new WranglerInvokeError({ code: 7 });
+    }
+  });
+  await r.cli(stagingRestore(source), 1);
+  assert.equal(deletes, 1);
+  assert.deepEqual(delays, []);
+  assert.deepEqual(mutations(r), []);
+  assert.ok((await lstat(holdPath(r))).isFile());
+});
+
+test("read retry: invalid resolved response, pre-issue callback and mock are never retried", async () => {
+  for (const mode of ["response", "beforeIssue", "mock"]) {
+    let calls = 0;
+    let issued = 0;
+    const delays = [];
+    const invoke = async () => {
+      calls++;
+      if (mode === "response") return [{ success: false, results: [] }];
+      throw new WranglerInvokeError({ code: 8 });
+    };
+    const deps = {
+      sleep: (ms) => delays.push(ms),
+      [mode === "mock" ? "execute" : "invokeWrangler"]: invoke,
+    };
+    await assert.rejects(
+      queryReadBatch(
+        "staging",
+        [historyRead],
+        deps,
+        null,
+        mode === "beforeIssue"
+          ? () => {
+              issued++;
+            }
+          : undefined,
+      ),
+    );
+    assert.equal(calls, 1);
+    assert.equal(issued, mode === "beforeIssue" ? 1 : 0);
+    assert.deepEqual(delays, []);
+  }
+});
+
+test("read retry: bound list and execute each recover without repeating a successful list", async () => {
+  const target = {
+    databaseName: APP_DATABASES.prod,
+    accountId: "a".repeat(32),
+    databaseId: "aaaaaaaa-1111-2222-3333-444444444444",
+  };
+  const calls = [];
+  const delays = [];
+  const rows = await queryReadBatch(
+    "prod",
+    [historyRead],
+    {
+      sleep: (ms) => delays.push(ms),
+      invokeWrangler: async (args) => {
+        const op = args[3];
+        calls.push(op);
+        if (calls.filter((kind) => kind === op).length === 1)
+          throw new WranglerInvokeError({ code: 1 });
+        if (op === "list") return [{ name: target.databaseName, uuid: target.databaseId }];
+        assert.equal(op, "execute");
+        return [{ success: true, results: [{ n: 5 }] }];
+      },
+    },
+    target,
+  );
+  assert.deepEqual(calls, ["list", "list", "execute", "execute"]);
+  assert.deepEqual(delays, [1000, 1000]);
+  assert.deepEqual(rows, [[{ n: 5 }]]);
+});
+
+test("read retry: successful child with malformed JSON stops once without disclosing its output", async () => {
+  for (const stdout of ["", '{"private_fixture":']) {
+    let calls = 0;
+    const delays = [];
+    const invokeWrangler = makeWranglerInvoker(async () => {
+      calls++;
+      return { stdout };
+    });
+    await assert.rejects(
+      queryReadBatch("staging", [historyRead], { invokeWrangler, sleep: (ms) => delays.push(ms) }),
+      (err) => {
+        assert.ok(!(err instanceof WranglerInvokeError));
+        assert.equal(
+          err.message,
+          "D1 実行結果を取得できません（子プロセス詳細は非表示）：終了コード=不明／シグナル=なし／タイムアウト=なし",
+        );
+        assert.equal(err.cause, undefined);
+        return true;
+      },
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(delays, []);
+  }
+});
+
+test("read retry: child rejection followed by valid JSON recovers after one delay", async () => {
+  let calls = 0;
+  const delays = [];
+  const invokeWrangler = makeWranglerInvoker(async () => {
+    if (++calls === 1) throw Object.assign(new Error("private_fixture"), { code: 7 });
+    return { stdout: JSON.stringify([{ success: true, results: [{ n: 1 }] }]) };
+  });
+  const rows = await queryReadBatch("staging", [historyRead], {
+    invokeWrangler,
+    sleep: (ms) => delays.push(ms),
+  });
+  assert.deepEqual(rows, [[{ n: 1 }]]);
+  assert.equal(calls, 2);
+  assert.deepEqual(delays, [1000]);
 });
