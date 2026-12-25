@@ -481,6 +481,7 @@ export class OutboxSender {
   private reconcileRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly reconcileTrackedAckIds = new Set<string>();
   private wakeResolvers: Array<() => void> = [];
+  private wakePending = false;
   private pendingCommit: PendingPostSendCommit | null = null;
   private unsubVisibility: (() => void) | null = null;
   private unsubOnline: (() => void) | null = null;
@@ -557,6 +558,11 @@ export class OutboxSender {
 
   wake(): void {
     const resolvers = this.wakeResolvers;
+    if (resolvers.length === 0) {
+      // A wake during snapshot/transaction work buys one fresh pass before sleeping.
+      this.wakePending = true;
+      return;
+    }
     this.wakeResolvers = [];
     for (const r of resolvers) {
       r();
@@ -1371,6 +1377,10 @@ export class OutboxSender {
 
   private waitUntilWakeOrTimeout(ms: number, releaseSignal: AbortSignal): Promise<void> {
     if (this.stopped || releaseSignal.aborted) {
+      return Promise.resolve();
+    }
+    if (this.wakePending) {
+      this.wakePending = false;
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
