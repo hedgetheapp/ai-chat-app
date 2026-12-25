@@ -129,6 +129,8 @@ export function safeBreakdown(value: unknown): Record<string, unknown> | undefin
 // Accept issuer-defined constants, not merely token-shaped strings supplied by a caller.
 const failureReasons = new Set([
   "auth_required",
+  "auth_refresh_failed",
+  "network_error",
   "provider_bad_request",
   "usage_limit_reached",
   "provider_unavailable",

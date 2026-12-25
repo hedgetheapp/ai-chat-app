@@ -19,6 +19,20 @@ describe("private failure diagnostic", () => {
     expect(safeFailureDiagnostic(null)).toBeUndefined();
   });
 
+  test.each(["auth_refresh_failed", "network_error"])(
+    "retains the exact diagnostic reason %s without exposing it in the arrival",
+    (reason) => {
+      const diagnostic = { ...sample, reason, provider_status: "TEMPORARILY_UNAVAILABLE" };
+      expect(safeFailureDiagnostic(JSON.stringify(diagnostic))).toEqual(diagnostic);
+      expect(safeArrival({ type: "job_state", failure_diagnostic: diagnostic })).toEqual({
+        type: "job_state",
+      });
+      expect(
+        safeFailureDiagnostic(JSON.stringify({ ...diagnostic, reason: reason + "_other" })),
+      ).toBeUndefined();
+    },
+  );
+
   test.each([
     { error_summary: "type=benign secret=opaque" },
     { error_summary: "type=http_error http_status=503 host=other.invalid" },
