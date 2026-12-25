@@ -587,34 +587,34 @@ export function MessageRow({
               )}
             </span>
             <div className="cv-msg-main">
-              <header className="cv-speaker">
-                <StageTime value={row.message.created_at} testId={`stage-time-${row.message_id}`} />
-                <strong className="cv-name">{senderName}</strong>
-                {senderMember?.role_title && <small>{senderMember.role_title}</small>}
-                {isThread && isAi && senderMember && (
-                  <BatonTargets
-                    origin={row.message.id}
-                    sender={senderMember.id}
-                    jobs={jobsForOrigin}
-                    members={membersById}
-                  />
-                )}
+              <ThoughtSteps
+                key={row.message.id}
+                steps={isAi ? (row.message.public_steps ?? null) : null}
+                memberId={row.message.sender_member_id}
+                memberName={senderName}
+                interrupted={row.message.delivery_status === "cancelled"}
+                renderHeader={(badge) => (
+                  <header className="cv-speaker">
+                    <StageTime value={row.message.created_at} testId={`stage-time-${row.message_id}`} />
+                    <strong className="cv-name">{senderName}</strong>
+                    {senderMember?.role_title && <small>{senderMember.role_title}</small>}
+                    {badge}
+                    {isThread && isAi && senderMember && (
+                      <BatonTargets
+                        origin={row.message.id}
+                        sender={senderMember.id}
+                        jobs={jobsForOrigin}
+                        members={membersById}
+                      />
+                    )}
 
-                {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
-                {row.message.project_id !== viewProjectId && (
-                  <small className="cv-destination">{destination(row.message.project_id)}</small>
+                    {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
+                    {row.message.project_id !== viewProjectId && (
+                      <small className="cv-destination">{destination(row.message.project_id)}</small>
+                    )}
+                  </header>
                 )}
-              </header>
-
-              {/* 保存済み思考ステップのバッジとパネル（ヘッダーと本文の間） */}
-              {isAi && row.message.public_steps ? (
-                <ThoughtSteps
-                  steps={row.message.public_steps}
-                  memberId={row.message.sender_member_id}
-                  memberName={senderName}
-                  interrupted={row.message.delivery_status === "cancelled"}
-                />
-              ) : null}
+              />
 
               {/* 本文（content_md のみサニタイズ済み Markdown で描画） */}
               <div className="cv-body">{body}</div>

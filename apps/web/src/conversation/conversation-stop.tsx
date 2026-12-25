@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { BoardProject } from "../board/pane";
 import { beginRead, operationsFor } from "../board/store";
 import { useOutboxEngine } from "../frame";
@@ -21,6 +21,26 @@ function isCancellable(job: SyncJobSnapshot): boolean {
     (job.status === "queued" || job.status === "running" || job.status === "handoff") &&
     !job.cancel_requested
   );
+}
+
+// 表示用の状態のみ。取消要求や受理状態は保持しない。
+const STOP_EXIT_MS = 180;
+const reducedMotionQuery = "(prefers-reduced-motion: reduce)";
+const noReducedMotion = () => false;
+
+function readReducedMotion(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia(reducedMotionQuery).matches
+    : false;
+}
+
+function subscribeReducedMotion(notify: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const query = window.matchMedia(reducedMotionQuery);
+  query.addEventListener("change", notify);
+  return () => query.removeEventListener("change", notify);
 }
 
 /**
@@ -191,19 +211,44 @@ export function ConversationStopBar({
     setStopBusy(false);
   };
 
-  // 対象が尽きたらボタンは消えるが、押下結果の注記は読み終わるまで残す。
-  if (cancellableJobs.length === 0 && !stopNote) return null;
+  const hasTargets = cancellableJobs.length > 0;
+  const reducedMotion = useSyncExternalStore(
+    subscribeReducedMotion,
+    readReducedMotion,
+    noReducedMotion,
+  );
+  // Keep only a display marker for the last committed, visible conversation.
+  // Never retain jobs, callbacks, or a past click target.
+  const [visibleIn, setVisibleIn] = useState<string | null>(null);
+  const exiting = !hasTargets && visibleIn === conversationId && !reducedMotion;
+  useLayoutEffect(() => {
+    if (hasTargets) {
+      if (visibleIn !== conversationId) setVisibleIn(conversationId);
+      return;
+    }
+    if (visibleIn === null) return;
+    if (visibleIn !== conversationId || reducedMotion) {
+      setVisibleIn(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setVisibleIn(null), STOP_EXIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [conversationId, hasTargets, reducedMotion, visibleIn]);
+
+  if (!hasTargets && !exiting && !stopNote) return null;
 
   return (
     <div className="cv-conversation-stop">
-      {cancellableJobs.length > 0 ? (
+      {hasTargets || exiting ? (
         <button
           type="button"
           className="cv-thinking-stop"
-          data-testid={`conversation-stop-${conversationId}`}
-          aria-label={`停止（対象${pressTargets.length}件）`}
-          disabled={stopBusy || pressTargets.length === 0}
-          onClick={() => void handleSharedStop()}
+          data-exiting={exiting || undefined}
+          data-testid={exiting ? undefined : `conversation-stop-${conversationId}`}
+          aria-label={exiting ? undefined : `停止（対象${pressTargets.length}件）`}
+          aria-hidden={exiting || undefined}
+          disabled={exiting || stopBusy || pressTargets.length === 0}
+          onClick={exiting ? undefined : () => void handleSharedStop()}
         >
           停止
         </button>
