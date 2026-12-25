@@ -32,7 +32,7 @@ erDiagram
     ai_jobs ||--o{ mcp_claim_requests : "claim 指紋履歴"
     mcp_claim_requests }o..o| mcp_connections : "connection_id（FK なし・値対応）"
     messages }o..o| ai_jobs : "job_id（FK なし・値対応）"
-    ai_execution_sessions }o..o| ai_jobs : "in_flight／last_committed（FK なし）"
+    ai_execution_sessions }o..o| ai_jobs : "in_flight／last_committed（FK なし・各列ごと）"
     conversations }o..o| messages : "root_message_id（FK なし）"
 ```
 
@@ -51,7 +51,7 @@ erDiagram
     user ||--o{ google_verified_grant : "authUserId"
     user ||--o{ google_prebinding : "authUserId（直接 FK）"
     google_verified_grant ||--o| google_prebinding : "grantId（UNIQUE＝重複不可。全 grant に prebinding があるとは限らない）"
-    google_prebinding }o--|| account : "複合 FK"
+    google_prebinding |o--|| account : "複合 FK（account ごとに最大1件）"
 ```
 
 - `verification` は Better Auth 標準表で他と辺を持たない。`session` には Google 連携の列（googleGrantId／googleVersion、migration 0003）とトリガ3件がある

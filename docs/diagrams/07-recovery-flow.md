@@ -19,13 +19,14 @@ flowchart TB
     Recheck["操作直前の再観測<br/>分類を確定し、該当する1手順だけを選ぶ"]
     ProcA["§5-A boot_mismatch<br/>旧票2件を *.legacy-watchdog-＜時刻＞ へ退避<br/>→ 同じ boot・停止記録不変・不在を確認できた時だけ start"]
     ProcB["§5-B absent<br/>不在と停止証拠を再照合 → start"]
-    ProcCD["§5-C／D orphan／stale<br/>取引を記録して stop → 停止を当該取引に帰属できた時だけ start"]
+    ProcCD["§5-C／D orphan／stale<br/>取引を記録して stop（上限150秒）→ 停止を当該取引に帰属できた時だけ start"]
     Start["start-prod-runner.sh（上限150秒）<br/>起動順：access-proxy-prod → runner-prod"]
     Health{"健康確認（最大90秒・5秒間隔）<br/>再観測で healthy か"}
     OK["成功確定<br/>recovery.log に recovery-result success start-confirmed<br/>＋ notice restored を記録"]
     Latch["ラッチ（試行予算の枯渇）<br/>操作なし・通知1回<br/>解除は healthy の観測のときだけ"]
-    Hold["保留（hold）<br/>操作なし。本人が maintenance のもとで証拠を突き合わせるまで保持<br/>healthy を見ても解除されない"]
+    Hold["保留（hold）<br/>操作なし・異常を通知する。本人が maintenance のもとで証拠を突き合わせるまで保持<br/>healthy を見ても解除されない"]
     IndNote["indeterminate<br/>通知のみ。自動操作なし・解除の対象ではない"]
+    Uns{"未決着取引があるか"}
     Intentional["intentional_stop<br/>操作なし・失敗に数えず、本人の停止を尊重する<br/>解除の対象ではない"]
     Maint["maintenance.flag あり<br/>復旧も（未委譲の）通知もしない"]
 
@@ -33,7 +34,9 @@ flowchart TB
     VM -.並走する別系統（駆動の辺ではない）.-> BootRec
     Poll --> Judge --> Class
     Class -->|healthy| Poll
-    Class -->|intentional_stop| Intentional
+    Class -->|intentional_stop| Uns
+    Uns -->|未決着あり| Hold
+    Uns -->|なし| Intentional
     Class -->|indeterminate| Debounce2["デバウンス（連続3ポール＋90秒）後に通知だけ"]
     Debounce2 --> IndNote
     Class -->|boot_mismatch／absent／orphan／stale| Debounce --> Budget
@@ -46,8 +49,9 @@ flowchart TB
     ProcB --> Start
     ProcCD -->|停止の帰属を証明できた| Start
     ProcCD -->|帰属を証明できない・終結不明| Hold
-    Start --> Health
-    Start -->|終了が未決着（タイムアウト等）| Hold
+    Start -->|正常に起動を終えた| Health
+    Start -->|失敗（非0終了。C／D の stop 後の失敗を含む）・未決着（タイムアウト等）| Hold
+    Start -->|§5-B の立証済み起動前終了のみ| Retry["次ポールで予算内の再試行を検討<br/>即再試行・成功扱いはしない"]
     Health -->|healthy| OK
     Health -->|不明・失敗| Hold
     Budget -->|予算枯渇| Latch
@@ -62,14 +66,15 @@ flowchart TB
 - 状態・証拠（管理票・state・recovery.log）はすべてホーム側にあり、VM 入れ替わりで消えない
 - 自動復旧の成功条件は watchdog の健康確認（3層の再観測で healthy）まで。**3席の往復確認は自動経路に入っていない**（手動手順の最終段にだけある）
 - 主経路に共通する前提：操作は排他取得のもとで行い、操作の直前に証拠を再照合し、操作の前に取引を永続化する
-- start の失敗時の扱い：終了が未決着なら健康確認だけで成功にせず hold へ倒す。例外は §5-B で、厳格な起動前終了条件を満たした場合だけ、次ポールで予算内の再試行を検討できる（一般の非0終了には広げない）
+- start の出口は3つに分かれる：正常に起動を終えた場合だけ健康確認へ進む。失敗（非0終了。§5-C／D の stop 後の start 失敗を含む）と終了が未決着（タイムアウト等）の場合は健康確認へ進めず hold に入り、異常を通知する。例外は §5-B の立証済み起動前終了だけで、その場合のみ次ポールで予算内の再試行を検討できる（即再試行や成功扱いにはしない。一般の非0終了には広げない）
+- 未決着取引の優先：次ポールで「管理票なし・現行 boot の停止記録あり」と意図した停止に見える観測でも、未決着取引があれば intentional_stop ではなく hold を優先する。本人の照合を経ずに、未決着を正常な停止として終えない（未決着取引のない通常の intentional_stop は hold にはしない）
 
 ## 分類と扱い（現行 watchdog の設計が正本）
 
 | 分類 | 条件 | 自動復旧 |
 |---|---|---|
 | healthy | 3層すべて合格 | しない |
-| intentional_stop | 管理票が両役割とも無く、現行 boot の停止記録が両役割にある（本人の停止に見える観測） | しない（自動で覆さない） |
+| intentional_stop | 管理票が両役割とも無く、現行 boot の停止記録が両役割にある（本人の停止に見える観測）。ただし未決着取引がある場合は hold を優先する | しない（自動で覆さない） |
 | boot_mismatch | 管理票の boot が現行 boot と違う（VM 入れ替わり） | する（§5-A） |
 | absent | 管理票が両役割とも無く、intentional_stop でもない | する（§5-B） |
 | orphan | 現行 boot の管理票はあるが監督役または構成員が実在しない | する（§5-C、stop→start） |

@@ -35,7 +35,7 @@ flowchart TB
     ProdPre -->|想定外あり| Dev
     ProdPre -->|想定どおり| Backup --> ProdMig --> ProdDeploy --> VerRec --> ProdCheck
     ProdCheck -->|合格| Done
-    ProdCheck -->|問題あり| Rollback["戻し：前 Version への切り戻しが前提<br/>ただし実行手順の正本は未確認（注記参照）"]
+    ProdCheck -->|問題あり| Rollback["戻し：コード側は前 Version への切り戻しが前提（実行手順の正本は未確認）<br/>データはこれだけでは戻らない<br/>データ復元は T-29 の対象範囲のみ。対象外・未確認の扱いは『ロールバックの形』参照"]
 ```
 
 ## 読み方・要点
