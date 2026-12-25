@@ -140,9 +140,12 @@ export class WranglerInvokeError extends BackupError {
       typeof signal === "string" && /^[A-Z][A-Z0-9]{0,15}$/u.exec(signal)?.[0] === signal;
     super(
       "D1 実行結果を取得できません（子プロセス詳細は非表示）" +
-        "：終了コード=" + (safeCode ? code : "不明") +
-        "／シグナル=" + (safeSignal ? signal : "なし") +
-        "／タイムアウト=" + (err?.killed === true ? "あり" : "なし"),
+        "：終了コード=" +
+        (safeCode ? code : "不明") +
+        "／シグナル=" +
+        (safeSignal ? signal : "なし") +
+        "／タイムアウト=" +
+        (err?.killed === true ? "あり" : "なし"),
     );
   }
 }
@@ -174,8 +177,13 @@ async function executeWrangler(db, sql, target, beforeIssue, invoke, retryRead, 
       try {
         return await invoke(args, options);
       } catch (err) {
-        if (!retryRead || beforeIssue || !(err instanceof WranglerInvokeError) ||
-            attempt >= readRetryDelays.length) throw err;
+        if (
+          !retryRead ||
+          beforeIssue ||
+          !(err instanceof WranglerInvokeError) ||
+          attempt >= readRetryDelays.length
+        )
+          throw err;
         await sleep(readRetryDelays[attempt]);
       }
     }

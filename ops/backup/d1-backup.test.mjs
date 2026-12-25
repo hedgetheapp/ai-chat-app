@@ -16,7 +16,6 @@ import {
   TABLES,
 } from "./backup-allowlist.mjs";
 import {
-  WranglerInvokeError,
   olderThan,
   planRestore,
   queryReadBatch,
@@ -25,6 +24,7 @@ import {
   runCli,
   selectPage,
   verifyBackup,
+  WranglerInvokeError,
 } from "./d1-backup.mjs";
 
 const q = (x) => '"' + x + '"';
@@ -2182,31 +2182,39 @@ test("read retry: exhaustion exposes only the three permitted fields of the last
   let calls = 0;
   const delays = [];
   let last;
-  await assert.rejects(queryReadBatch("staging", [historyRead], {
-    sleep: (ms) => delays.push(ms),
-    invokeWrangler: async () => {
-      calls++;
-      last = new WranglerInvokeError({
-        code: calls < 3 ? 7 : "ETIMEDOUT",
-        signal: "SIGTERM",
-        killed: true,
-        message: historyRead,
-        stdout: historyRead,
-        stderr: historyRead,
-      });
-      throw last;
+  await assert.rejects(
+    queryReadBatch("staging", [historyRead], {
+      sleep: (ms) => delays.push(ms),
+      invokeWrangler: async () => {
+        calls++;
+        last = new WranglerInvokeError({
+          code: calls < 3 ? 7 : "ETIMEDOUT",
+          signal: "SIGTERM",
+          killed: true,
+          message: historyRead,
+          stdout: historyRead,
+          stderr: historyRead,
+        });
+        throw last;
+      },
+    }),
+    (err) => {
+      assert.equal(err, last);
+      assert.equal(
+        err.message,
+        "D1 実行結果を取得できません（子プロセス詳細は非表示）：終了コード=ETIMEDOUT／シグナル=SIGTERM／タイムアウト=あり",
+      );
+      assert.ok(!err.message.includes(historyRead));
+      return true;
     },
-  }), (err) => {
-    assert.equal(err, last);
-    assert.equal(err.message,
-      "D1 実行結果を取得できません（子プロセス詳細は非表示）：終了コード=ETIMEDOUT／シグナル=SIGTERM／タイムアウト=あり");
-    assert.ok(!err.message.includes(historyRead));
-    return true;
-  });
+  );
   assert.equal(calls, 3);
   assert.deepEqual(delays, [1000, 3000]);
   for (const info of [null, new SyntaxError("fixture body"), { code: "bad value", signal: "!?" }]) {
-    assert.match(new WranglerInvokeError(info).message, /終了コード=不明／シグナル=なし／タイムアウト=なし$/);
+    assert.match(
+      new WranglerInvokeError(info).message,
+      /終了コード=不明／シグナル=なし／タイムアウト=なし$/,
+    );
   }
 });
 
@@ -2237,9 +2245,23 @@ test("read retry: invalid resolved response, pre-issue callback and mock are nev
       if (mode === "response") return [{ success: false, results: [] }];
       throw new WranglerInvokeError({ code: 8 });
     };
-    const deps = { sleep: (ms) => delays.push(ms), [mode === "mock" ? "execute" : "invokeWrangler"]: invoke };
-    await assert.rejects(queryReadBatch("staging", [historyRead], deps, null,
-      mode === "beforeIssue" ? () => { issued++; } : undefined));
+    const deps = {
+      sleep: (ms) => delays.push(ms),
+      [mode === "mock" ? "execute" : "invokeWrangler"]: invoke,
+    };
+    await assert.rejects(
+      queryReadBatch(
+        "staging",
+        [historyRead],
+        deps,
+        null,
+        mode === "beforeIssue"
+          ? () => {
+              issued++;
+            }
+          : undefined,
+      ),
+    );
     assert.equal(calls, 1);
     assert.equal(issued, mode === "beforeIssue" ? 1 : 0);
     assert.deepEqual(delays, []);
@@ -2248,22 +2270,29 @@ test("read retry: invalid resolved response, pre-issue callback and mock are nev
 
 test("read retry: bound list and execute each recover without repeating a successful list", async () => {
   const target = {
-    databaseName: APP_DATABASES.prod, accountId: "a".repeat(32),
+    databaseName: APP_DATABASES.prod,
+    accountId: "a".repeat(32),
     databaseId: "aaaaaaaa-1111-2222-3333-444444444444",
   };
   const calls = [];
   const delays = [];
-  const rows = await queryReadBatch("prod", [historyRead], {
-    sleep: (ms) => delays.push(ms),
-    invokeWrangler: async (args) => {
-      const op = args[3];
-      calls.push(op);
-      if (calls.filter((kind) => kind === op).length === 1) throw new WranglerInvokeError({ code: 1 });
-      if (op === "list") return [{ name: target.databaseName, uuid: target.databaseId }];
-      assert.equal(op, "execute");
-      return [{ success: true, results: [{ n: 5 }] }];
+  const rows = await queryReadBatch(
+    "prod",
+    [historyRead],
+    {
+      sleep: (ms) => delays.push(ms),
+      invokeWrangler: async (args) => {
+        const op = args[3];
+        calls.push(op);
+        if (calls.filter((kind) => kind === op).length === 1)
+          throw new WranglerInvokeError({ code: 1 });
+        if (op === "list") return [{ name: target.databaseName, uuid: target.databaseId }];
+        assert.equal(op, "execute");
+        return [{ success: true, results: [{ n: 5 }] }];
+      },
     },
-  }, target);
+    target,
+  );
   assert.deepEqual(calls, ["list", "list", "execute", "execute"]);
   assert.deepEqual(delays, [1000, 1000]);
   assert.deepEqual(rows, [[{ n: 5 }]]);
