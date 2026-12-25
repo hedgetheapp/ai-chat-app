@@ -14,7 +14,9 @@
       "!**/coverage",
       "!**/node_modules",
       "!pnpm-lock.yaml",
-      "!**/*.md"
+      "!**/*.md",
+      "!docs/ui/thinking-types-and-state.ts",
+      "!docs/ui/tokens-v2-snippet.css"
     ]
   },
   "formatter": {
