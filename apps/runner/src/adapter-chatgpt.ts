@@ -284,6 +284,16 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
       providerStatus: "AUTH_REQUIRED",
     };
   }
+  // トークンエンドポイントの一時的失敗（429 / 5xx）は再認証ではなく再試行対象。
+  // 400 + server_error / temporarily_unavailable は上記 auth 分岐を通過して
+  // 直後の HTTP 400 分岐（PROVIDER_CONFIG_INVALID）へ落ちる（この規則に含めない）。
+  if (structuredHelperError && /^HTTP (?:429|5\d\d) from token endpoint:(?: |$)/.test(errorText)) {
+    return {
+      errorCode: "PROVIDER_TEMPORARILY_UNAVAILABLE",
+      reason: "auth_refresh_failed",
+      providerStatus: "TEMPORARILY_UNAVAILABLE",
+    };
+  }
   if (errorText.startsWith("HTTP 400")) {
     return {
       errorCode: "PROVIDER_CONFIG_INVALID",
@@ -301,19 +311,31 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
       providerStatus: "RATE_LIMITED",
     };
   }
-  // A positively identified response route only; do not reinterpret token,
-  // permission, rate-limit or ambiguous transport errors as a recoverable outage.
-  if (
-    structuredHelperError &&
-    /^HTTP 5\d\d from (?:\/responses|\/v1\/responses|https:\/\/api\.openai\.com\/v1\/responses):(?: |$)/.test(
-      errorText,
-    )
-  ) {
+  // ネットワーク例外（接続拒否・TLS・DNS・タイムアウト等）は送信前の一時障害。
+  if (structuredHelperError && errorText.startsWith("request failed: ")) {
     return {
       errorCode: "PROVIDER_TEMPORARILY_UNAVAILABLE",
-      reason: "provider_unavailable",
+      reason: "network_error",
       providerStatus: "TEMPORARILY_UNAVAILABLE",
     };
+  }
+  // Negative rule: any API 5xx target counts as a recoverable outage, except the
+  // token-endpoint form (handled by the dedicated branches above) and oauth/token
+  // targets (which stay auth-required via the earlier branch). Permission,
+  // rate-limit and ambiguous transport errors are not reinterpreted here.
+  if (structuredHelperError) {
+    const target = /^HTTP 5\d\d from (.+?):(?: |$)/.exec(errorText)?.[1];
+    if (
+      target !== undefined &&
+      target !== "token endpoint" &&
+      !OAUTH_TOKEN_TARGET_RE.test(target)
+    ) {
+      return {
+        errorCode: "PROVIDER_TEMPORARILY_UNAVAILABLE",
+        reason: "provider_unavailable",
+        providerStatus: "TEMPORARILY_UNAVAILABLE",
+      };
+    }
   }
   return null;
 }
