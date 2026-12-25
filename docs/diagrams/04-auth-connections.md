@@ -10,7 +10,7 @@
 ```mermaid
 flowchart TB
     subgraph Seats["席の認証（実行役 VM のローカルにだけ置く）"]
-        G["Gemini 席：agy の OAuth ログイン<br/>実ホーム ~/.gemini → provider home への種まきは条件付き（symlink または不存在の時だけ）<br/>起動ごとの実施はファイル検証。検証不合格なら起動停止（fail-closed）"]
+        G["Gemini 席：agy の OAuth ログイン<br/>実ホーム ~/.gemini → provider home への種まきは条件付き（provider home が実ホームへの symlink または不存在の時だけ）<br/>起動ごとの実施はファイル検証。検証不合格なら起動停止（fail-closed）"]
         C["Codex 席：ChatGPT ログイン（auth.json）<br/>本番専用 home は本番投入準備時に作った対話側のコピー（0600）<br/>staging 席は失効中・本人の再ログイン待ち"]
         P["ちゃっぴー席：OAuth grant（Sign in with ChatGPT）<br/>tokens.json（0600）。access 約1時間／refresh 30日・回転<br/>2026-12-25 時点：利用上限（App limits）到達で使用不可"]
     end
@@ -18,10 +18,12 @@ flowchart TB
     subgraph MCP["たわし席の MCP 接続（Worker /mcp、DB にはハッシュのみ保持）"]
         V["読み口 viewer：無期限（expires_at=NULL）<br/>読み取り専用3道具のみ<br/>Bearer は 1Password『Muse』保管庫の項目に保管"]
         A["書き口 actor：期限 2027-03-25T08:01:53Z（90日）<br/>書き込み5道具＋list_events のみ<br/>原値は受け手の write-secret.txt（0600）のみ"]
-        GRP["付与（プロジェクト書込）：接続×プロジェクトの付与行<br/>認可は毎回『付与 is_active ∩ 所属 is_active ∩ プロジェクト有効』で引き直す"]
+        GRC["付与の土台（両接続に共通の構造）：接続×プロジェクトの付与行で範囲が決まる"]
+        GRP["プロジェクト書込の認可（書き口のみ）：毎回『付与 is_active ∩ 所属 is_active ∩ プロジェクト有効』で引き直す"]
         GRM["main の扱い：接続の include_main で決まる（両接続とも現在 1）<br/>読み取り側は接続と principal の両方の include_main が必要"]
         GRS["不足行の追加：grant-sync フック（300秒）が不足行だけを冪等に追加<br/>無効化・取消済みの既存行は自動復活させない"]
-        V --- GRP
+        V --- GRC
+        A --- GRC
         A --- GRP
         V --- GRM
         A --- GRM
@@ -75,7 +77,7 @@ flowchart TB
 | 2層目 RUNNER_AUTH_TOKEN（共通 Bearer） | VM 側は提示側ファイル（同 env ファイル等）、Worker 側は検証側（Workers Secrets）。次期値 NEXT あり | 片側だけの差し替えではローテーション完了にならない |
 
 ### Access アプリの期限の違い（混同しやすい所）
-| アプリ | session_duration |
+| アプリ | 有効期間・最大接続時間 |
 |---|---|
 | 本番アプリ全体（ブラウザ向け＋Runner ポリシーを含む） | 720時間（1か月）。2026-12-24 に 24h→720h へ変更済み |
 | ／mcp 専用アプリ（読み口用に別途作成） | 24時間のまま（上記変更の対象外） |
