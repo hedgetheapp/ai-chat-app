@@ -10,8 +10,8 @@ import {
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { getJobStatusPresentation } from "../conversation/labels";
-import { useOpenNote } from "../documents/document-detail-screen";
 import { LinkDialog } from "../documents/link-dialog";
+import { useOpenNote } from "../documents/use-open-note";
 import { elapsed, isMoving, type Operations, standalone } from "./store";
 import type { Baton, Card, Detail, Job, Timing } from "./types";
 

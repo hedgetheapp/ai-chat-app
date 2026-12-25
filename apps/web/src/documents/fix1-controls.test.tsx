@@ -45,7 +45,7 @@ vi.mock("@tanstack/react-router", () => ({
   ),
 }));
 vi.mock("./document-create-form", () => ({ CreateForm: () => null }));
-vi.mock("./document-detail-screen", () => ({ useOpenNote: () => vi.fn() }));
+vi.mock("./use-open-note", () => ({ useOpenNote: () => vi.fn() }));
 vi.mock("../frame/projects-context", () => ({
   useProjects: () => ({ projects: [], isLoading: false, error: false }),
 }));

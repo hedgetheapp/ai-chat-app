@@ -881,9 +881,9 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
       ).json()) as typeof sync1;
       expect(syncBlocked.summary).toEqual({ needs_attention: true, auto_progressing: false });
 
-      // J-06: 205件のダミー確定行を挿入してページ境界（200件）を作り、ページ取得の間に状態到達記録を確定させる
+      // J-06: 1005件のダミー確定行を挿入してページ境界（1000件）を作り、ページ取得の間に状態到達記録を確定させる
       const extraStmts: D1PreparedStatement[] = [];
-      for (let seq = 3; seq <= 207; seq += 1) {
+      for (let seq = 3; seq <= 1007; seq += 1) {
         extraStmts.push(
           harness.appDb
             .prepare(
@@ -905,23 +905,25 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
       extraStmts.push(
         harness.appDb
           .prepare(
-            "UPDATE conversations SET last_server_seq = 207, last_turn_seq = 207 WHERE id = ?",
+            "UPDATE conversations SET last_server_seq = 1007, last_turn_seq = 1007 WHERE id = ?",
           )
           .bind(proj.conversation_id),
       );
-      await harness.appDb.batch(extraStmts);
+      for (let start = 0; start < extraStmts.length; start += 100) {
+        await harness.appDb.batch(extraStmts.slice(start, start + 100));
+      }
 
-      // ページ1 (after_seq=0) -> 200件、has_more=true、applied_last_seq=200（boundary_seq=207 へ飛ばない）
+      // ページ1 (after_seq=0) -> 1000件、has_more=true、applied_last_seq=1000（boundary_seq=1007 へ飛ばない）
       const page1 = (await (
         await harness.dispatchFetch(
           `${PUBLIC_ORIGIN}/api/v1/conversations/${proj.conversation_id}/sync?after_seq=0`,
           { headers: uiHeaders(cookie, false) },
         )
       ).json()) as typeof sync1;
-      expect(page1.boundary_seq).toBe(207);
+      expect(page1.boundary_seq).toBe(1007);
       expect(page1.has_more).toBe(true);
-      expect(page1.messages).toHaveLength(200);
-      expect(page1.applied_last_seq).toBe(200);
+      expect(page1.messages).toHaveLength(1000);
+      expect(page1.applied_last_seq).toBe(1000);
 
       // ページ1とページ2の間に、ジョブを claim -> fail(limit_breakdown 付き) して到達記録を確定させる
       await harness.appDb
@@ -968,7 +970,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
       );
       expect(failRes.status).toBe(200);
 
-      // ページ2 (after_seq=200) -> 201..208 を取得し、到達記録（208）が欠落せず limit_breakdown も保持されている
+      // ページ2 (after_seq=1000) -> 1001..1008 を取得し、到達記録（1008）が欠落せず limit_breakdown も保持されている
       const page2 = (await (
         await harness.dispatchFetch(
           `${PUBLIC_ORIGIN}/api/v1/conversations/${proj.conversation_id}/sync?after_seq=${page1.applied_last_seq}`,
@@ -976,11 +978,14 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
         )
       ).json()) as typeof sync1;
       expect(page2.has_more).toBe(false);
-      expect(page2.boundary_seq).toBe(208);
-      expect(page2.applied_last_seq).toBe(208);
+      expect(page2.boundary_seq).toBe(1008);
+      expect(page2.applied_last_seq).toBe(1008);
       expect(page2.messages).toHaveLength(8);
       const arrival = page2.messages.find((m) => m.sender_type === "system");
-      expect(arrival).toBeTruthy();
+      expect(page2.messages.map((row) => row.server_seq)).toEqual(
+        Array.from({ length: 8 }, (_, i) => 1001 + i),
+      );
+      expect(arrival?.server_seq).toBe(1008);
       const arrivalActions = JSON.parse(arrival!.structured_actions_json ?? "{}") as {
         status?: string;
         limit_breakdown?: { history: number; auxiliary: number; limit: number; unit: string };
@@ -996,7 +1001,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
       // カーソル再構築：after_seq > boundary_seq -> reset_required: true
       const resetRes = (await (
         await harness.dispatchFetch(
-          `${PUBLIC_ORIGIN}/api/v1/conversations/${proj.conversation_id}/sync?after_seq=999`,
+          `${PUBLIC_ORIGIN}/api/v1/conversations/${proj.conversation_id}/sync?after_seq=1009`,
           { headers: uiHeaders(cookie, false) },
         )
       ).json()) as typeof sync1;
@@ -2464,7 +2469,7 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
   );
 
   test(
-    "T09: sync paginates 201 and 450 message diffs without skipping seqs",
+    "T09: sync paginates 1001 and 2050 message diffs without skipping seqs",
     async () => {
       const projRes = await harness.dispatchFetch(`${PUBLIC_ORIGIN}/api/v1/projects`, {
         method: "POST",
@@ -2494,11 +2499,13 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
             .prepare("UPDATE conversations SET last_server_seq = ?, last_turn_seq = ? WHERE id = ?")
             .bind(toSeq, toSeq, convId),
         );
-        await harness.appDb.batch(stmts);
+        for (let start = 0; start < stmts.length; start += 100) {
+          await harness.appDb.batch(stmts.slice(start, start + 100));
+        }
       };
 
-      // 201 件の差分をページ取得
-      await insertRange(1, 201);
+      // 1001 件の差分をページ取得
+      await insertRange(1, 1001);
       const p1 = (await (
         await harness.dispatchFetch(
           `${PUBLIC_ORIGIN}/api/v1/conversations/${convId}/sync?after_seq=0`,
@@ -2510,10 +2517,10 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
         has_more: boolean;
         messages: Array<{ server_seq: number }>;
       };
-      expect(p1.boundary_seq).toBe(201);
+      expect(p1.boundary_seq).toBe(1001);
       expect(p1.has_more).toBe(true);
-      expect(p1.messages).toHaveLength(200);
-      expect(p1.applied_last_seq).toBe(200);
+      expect(p1.messages).toHaveLength(1000);
+      expect(p1.applied_last_seq).toBe(1000);
 
       const p2 = (await (
         await harness.dispatchFetch(
@@ -2526,14 +2533,18 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
         has_more: boolean;
         messages: Array<{ server_seq: number }>;
       };
-      expect(p2.boundary_seq).toBe(201);
+      expect(p2.boundary_seq).toBe(1001);
       expect(p2.has_more).toBe(false);
       expect(p2.messages).toHaveLength(1);
-      expect(p2.messages[0]?.server_seq).toBe(201);
-      expect(p2.applied_last_seq).toBe(201);
+      expect(p2.messages[0]?.server_seq).toBe(1001);
+      expect(p2.applied_last_seq).toBe(1001);
 
-      // 450 件の差分をページ取得
-      await insertRange(202, 450);
+      expect([...p1.messages, ...p2.messages].map((row) => row.server_seq)).toEqual(
+        Array.from({ length: 1001 }, (_, i) => i + 1),
+      );
+
+      // 2050 件の差分をページ取得
+      await insertRange(1002, 2050);
       const seenSeqs: number[] = [];
       let afterSeq = 0;
       const appliedHistory: number[] = [];
@@ -2549,16 +2560,20 @@ describe("B5 conversations, threads, sync, thread-replies, and auxiliary context
           has_more: boolean;
           messages: Array<{ server_seq: number }>;
         };
+        expect(page.boundary_seq).toBe(2050);
+        expect(page.applied_last_seq).toBe(Math.min(afterSeq + 1000, 2050));
+        expect(page.has_more).toBe(page.applied_last_seq < 2050);
         seenSeqs.push(...page.messages.map((m) => m.server_seq));
         appliedHistory.push(page.applied_last_seq);
         afterSeq = page.applied_last_seq;
         if (!page.has_more) break;
       }
-      expect(appliedHistory).toEqual([200, 400, 450]);
-      expect(seenSeqs).toHaveLength(450);
+      expect(appliedHistory).toEqual([1000, 2000, 2050]);
+      expect(seenSeqs).toHaveLength(2050);
       expect(seenSeqs[0]).toBe(1);
-      expect(seenSeqs[449]).toBe(450);
-      expect(new Set(seenSeqs).size).toBe(450);
+      expect(seenSeqs[2049]).toBe(2050);
+      expect(new Set(seenSeqs).size).toBe(2050);
+      expect(seenSeqs).toEqual(Array.from({ length: 2050 }, (_, i) => i + 1));
     },
     testTimeout,
   );
