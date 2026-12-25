@@ -33,7 +33,7 @@ type Fixture = {
   members: [string, string];
 };
 
-describe("T-36 B8 EXP・バトン・議場ボード・ジョブ詳細", () => {
+describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
   let harness: Harness;
   let app: ReturnType<typeof createApp>;
   let cookie: string;
