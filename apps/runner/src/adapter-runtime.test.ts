@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -150,6 +150,31 @@ describe("session state records", () => {
       writeJsonRecordSync(file, legacy);
       expect(readJsonRecordSync(file)).toEqual(legacy);
       expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dir)).toEqual(["record.json"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves an existing non-empty directory when JSON replacement is rejected", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runner-session-record-"));
+    try {
+      const dir = ensurePrivateDirectory(join(root, "sessions"));
+      const target = ensurePrivateDirectory(join(dir, "record.json"));
+      const keep = join(target, "keep.txt");
+      const content = "keep this content\n";
+      await writeFile(keep, content);
+      let failure: unknown;
+      try {
+        writeJsonRecordSync(target, { value: "replacement" });
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toMatchObject({ syscall: "rename" });
+      expect(statSync(target).isDirectory()).toBe(true);
+      expect(readdirSync(target)).toEqual(["keep.txt"]);
+      expect(statSync(keep).isFile()).toBe(true);
+      expect(await readFile(keep, "utf8")).toBe(content);
       expect(readdirSync(dir)).toEqual(["record.json"]);
     } finally {
       await rm(root, { recursive: true, force: true });
