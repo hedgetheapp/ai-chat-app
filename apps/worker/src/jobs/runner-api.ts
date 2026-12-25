@@ -13,6 +13,10 @@ import type { Hono } from "hono";
 import { assembleAuxiliaryContext } from "../conversations/auxiliary-context";
 import { incrementThreadReplyCountStatement } from "../conversations/reply-count";
 import {
+  buildClaimLessonSelectionStatement,
+  buildClaimLessonPresentationStatement,
+} from "../lessons/usage";
+import {
   buildAiArtifactInsertStatements,
   buildArtifactBaseGuard,
   COMPLETE_ARTIFACT_DOC_STATUSES,
@@ -564,6 +568,51 @@ async function claimCandidate(
         : base.length > 0
           ? "fresh_with_history"
           : "fresh_initial";
+  // C-04: バトン後継ジョブ（ai_handoff / user_approval）では、応答上の現在ターン（起点メッセージ）
+  // について successor_prompt 置換・approval_payload 付記を行う（DB 上の保存済みメッセージは変更しない）。
+  let originDisplayContentOverride: string | null = null;
+  if (job.baton_source_type === "ai_handoff" || job.baton_source_type === "user_approval") {
+    const originActionsRow = await db
+      .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+      .bind(job.message_id)
+      .first<{ structured_actions_json: string | null }>();
+    const originHistoryMsg = history.find((m) => m.id === job.message_id);
+    // The existing task-organize first-claim statement may save the snapshot
+    // of actions in this same batch. On a successful claim, the old
+    // post-batch read would have seen that exact value.
+    const originActionsJson = organizeSnapshotActionsJson ?? originActionsRow?.structured_actions_json;
+    if (originActionsJson && originHistoryMsg) {
+      try {
+        const parsed = JSON.parse(originActionsJson) as Record<
+          string,
+          unknown
+        >;
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          let displayContent = originHistoryMsg.content_md;
+          let changed = false;
+          if (typeof parsed.successor_prompt === "string" && parsed.successor_prompt.length > 0) {
+            displayContent = parsed.successor_prompt;
+            changed = true;
+          }
+          if (parsed.approval_payload !== undefined) {
+            const payloadJson = JSON.stringify(parsed.approval_payload);
+            displayContent =
+              displayContent.length > 0
+                ? `${displayContent}\n\n[approval_payload]\n${payloadJson}`
+                : `[approval_payload]\n${payloadJson}`;
+            changed = true;
+          }
+          if (changed) {
+            originDisplayContentOverride = displayContent;
+          }
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    }
+  }
+
+
   const leaseToken = crypto.randomUUID();
   const generation = job.attempt_generation + 1;
   const statements: D1PreparedStatement[] = [];
@@ -634,6 +683,7 @@ async function claimCandidate(
       .bind(nowIso, job.id, ...guard.binds, ...reserved.binds),
   );
 
+  const jobUpdateIndex = statements.length;
   statements.push(
     db
       .prepare(
@@ -667,50 +717,57 @@ async function claimCandidate(
       ),
   );
 
-  const results = await db.batch<JobRow>(statements);
-  const last = results.at(-1);
-  const claimedJob = last?.results[0];
-  if (last?.meta.changes !== 1 || !claimedJob) return null;
-
-  // C-04: バトン後継ジョブ（ai_handoff / user_approval）では、応答上の現在ターン（起点メッセージ）
-  // について successor_prompt 置換・approval_payload 付記を行う（DB 上の保存済みメッセージは変更しない）。
-  let originDisplayContentOverride: string | null = null;
-  if (job.baton_source_type === "ai_handoff" || job.baton_source_type === "user_approval") {
-    const originActionsRow = await db
-      .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
-      .bind(job.message_id)
-      .first<{ structured_actions_json: string | null }>();
-    const originHistoryMsg = history.find((m) => m.id === job.message_id);
-    if (originActionsRow?.structured_actions_json && originHistoryMsg) {
-      try {
-        const parsed = JSON.parse(originActionsRow.structured_actions_json) as Record<
-          string,
-          unknown
-        >;
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          let displayContent = originHistoryMsg.content_md;
-          let changed = false;
-          if (typeof parsed.successor_prompt === "string" && parsed.successor_prompt.length > 0) {
-            displayContent = parsed.successor_prompt;
-            changed = true;
-          }
-          if (parsed.approval_payload !== undefined) {
-            const payloadJson = JSON.stringify(parsed.approval_payload);
-            displayContent =
-              displayContent.length > 0
-                ? `${displayContent}\n\n[approval_payload]\n${payloadJson}`
-                : `[approval_payload]\n${payloadJson}`;
-            changed = true;
-          }
-          if (changed) {
-            originDisplayContentOverride = displayContent;
-          }
-        }
-      } catch {
-        // ignore invalid JSON
-      }
+  // Claim-specific records only, after the existing job UPDATE. The builder
+  // uses the identity already minted by that claim, never a second one.
+  // Its strict INSERTs abort the same D1 batch when their guards fail.
+  const auditStartIndex = statements.length;
+  const lessonAudit = auxResult.lessonClaimAudit;
+  if (lessonAudit) {
+    const inputFor = (entry: { id: string; revision: number }) => ({
+      id: newId(Date.parse(nowIso)),
+      lesson_id: entry.id,
+      lesson_revision: entry.revision,
+      job_id: job.id,
+      attempt_generation: generation,
+      lease_token: leaseToken,
+      project_id: lessonAudit.project_id,
+      conversation_id: job.conversation_id,
+      member_id: job.target_member_id,
+      now_iso: nowIso,
+    });
+    for (const entry of lessonAudit.auto) {
+      statements.push(
+        buildClaimLessonSelectionStatement(db, { ...inputFor(entry), decision: "selected" }),
+        buildClaimLessonPresentationStatement(db, inputFor(entry)),
+      );
+    }
+    for (const entry of lessonAudit.auto_overflow) {
+      statements.push(
+        buildClaimLessonSelectionStatement(db, { ...inputFor(entry), decision: "excluded" }),
+      );
     }
   }
+
+  const results = await db.batch<JobRow>(statements);
+  const updated = results[jobUpdateIndex];
+  const claimedJob = updated?.results[0];
+  if (auditStartIndex < statements.length) {
+    // This is an invariant check, not the mechanism that gives the batch
+    // atomicity. Never interpret incomplete result metadata as success.
+    const written = results.slice(auditStartIndex);
+    if (
+      updated?.meta.changes !== 1 ||
+      !claimedJob ||
+      claimedJob.status !== "running" ||
+      claimedJob.attempt_generation !== generation ||
+      claimedJob.lease_token !== leaseToken ||
+      written.length !== statements.length - auditStartIndex ||
+      written.some((result) => result.meta.changes !== 1)
+    ) {
+      throw new Error("lesson_claim_batch_inconsistent");
+    }
+  }
+  if (updated?.meta.changes !== 1 || !claimedJob) return null;
 
   const { failure_diagnostic: _privateDiagnostic, ...claimPayload } = claimedJob;
   return Response.json({

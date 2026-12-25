@@ -1,5 +1,6 @@
 import { extractDocumentSummary, TASK_STATUSES } from "@ai-chat-app/shared";
 import type { JobRow } from "../jobs/shared";
+import { listRecallCandidates } from "../lessons/recall";
 import type {
   AuxiliaryContext,
   AuxiliaryCrossReferenceProject,
@@ -8,8 +9,14 @@ import type {
   ConversationRow,
 } from "./types";
 
+export type LessonClaimAudit = {
+  project_id: string;
+  auto: Array<{ id: string; revision: number }>;
+  auto_overflow: Array<{ id: string; revision: number }>;
+};
+
 export type AuxiliaryContextResult =
-  | { kind: "ok"; context: AuxiliaryContext | null }
+  | { kind: "ok"; context: AuxiliaryContext | null; lessonClaimAudit?: LessonClaimAudit }
   | { kind: "missing_required"; reason: string };
 
 type ActiveProjectRow = {
@@ -183,6 +190,127 @@ function buildProjectAutoRefStatements(
   ];
 }
 
+const LESSONS_CONTEXT_MAX_BYTES = 32768;
+
+function recallConditions(raw: string | null): {
+  apply_target: string | null;
+  apply_stage: string | null;
+  operation_kind: string | null;
+} {
+  let fields: Record<string, unknown> = {};
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        fields = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Invalid origin actions can never supply auto-selection conditions.
+    }
+  }
+  const read = (key: string): string | null => {
+    const value = fields[key];
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 && trimmed.toLowerCase() !== "unknown" ? trimmed : null;
+  };
+  return {
+    apply_target: read("recall_apply_target"),
+    apply_stage: read("recall_apply_stage"),
+    operation_kind: read("recall_operation_kind"),
+  };
+}
+
+/**
+ * Add only the authorized project lesson block. The audit metadata is not
+ * part of AuxiliaryContext (the wire response); it carries only IDs/versions.
+ */
+async function withProjectLessons(
+  db: D1Database,
+  job: JobRow,
+  projectId: string,
+  rawOriginActions: string | null,
+  context: AuxiliaryContext | null,
+): Promise<AuxiliaryContextResult> {
+  const candidates = await listRecallCandidates(db, {
+    project_id: projectId,
+    member_id: job.target_member_id,
+    ...recallConditions(rawOriginActions),
+  });
+  if (!candidates.eligible) return { kind: "ok", context };
+
+  if (
+    candidates.index.length === 0 &&
+    candidates.auto.length === 0 &&
+    candidates.auto_overflow.length === 0
+  ) {
+    return { kind: "ok", context };
+  }
+
+  // Do not serve a body/record a selection against a different index revision.
+  // These are integrity failures, not successful empty reads.
+  const indexed = new Map(candidates.index.map((entry) => [entry.id, entry.revision]));
+  const tracked = [...candidates.auto, ...candidates.auto_overflow];
+  if (
+    indexed.size !== candidates.index.length ||
+    candidates.auto.length > 3 ||
+    new Set(tracked.map((entry) => entry.id)).size !== tracked.length ||
+    tracked.some((entry) => indexed.get(entry.id) !== entry.revision) ||
+    candidates.auto.some(
+      (entry) =>
+        entry.scope_type !== "project" ||
+        entry.scope_id !== projectId ||
+        entry.status !== "approved" ||
+        entry.is_active !== 1,
+    )
+  ) {
+    throw new Error("lesson_recall_inconsistent");
+  }
+
+  const lessons: NonNullable<AuxiliaryContext["lessons"]> = {
+    index: candidates.index.map(({ id, revision, title, category, index_topic, index_summary }) => ({
+      id, revision, title, category, topic: index_topic, summary: index_summary,
+    })),
+    auto: candidates.auto.map(({ id, revision, title, content_md }) => ({
+      id, revision, title, content_md,
+    })),
+  };
+  if (new TextEncoder().encode(JSON.stringify(lessons)).byteLength > LESSONS_CONTEXT_MAX_BYTES) {
+    return { kind: "missing_required", reason: "lessons_context_too_large" };
+  }
+  return {
+    kind: "ok",
+    context: { ...(context ?? {}), lessons },
+    ...(tracked.length > 0
+      ? {
+          lessonClaimAudit: {
+            project_id: projectId,
+            auto: candidates.auto.map(({ id, revision }) => ({ id, revision })),
+            auto_overflow: candidates.auto_overflow.map(({ id, revision }) => ({ id, revision })),
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * New lesson reads require unambiguous project membership of both the
+ * conversation and its originating message; legacy auxiliary fields are unchanged.
+ */
+function lessonProjectMatches(
+  job: JobRow,
+  conversation: Pick<ConversationRow, "id" | "project_id">,
+  origin: { conversation_id: string; project_id: string | null },
+  projectId: string,
+): boolean {
+  return (
+    projectId === conversation.project_id &&
+    (job.project_id === null || job.project_id === projectId) &&
+    origin.conversation_id === conversation.id &&
+    origin.project_id === projectId
+  );
+}
+
 /**
  * claim 時点で会話の scope_type に応じた補助コンテキストを二段階の読み取りバッチ
  * （1段目: 会話・起源メッセージ、2段目: スコープ別の補助データ）で組み立てる。
@@ -203,7 +331,9 @@ export async function assembleAuxiliaryContext(
          FROM conversations WHERE id = ?`,
       )
       .bind(job.conversation_id),
-    db.prepare("SELECT structured_actions_json FROM messages WHERE id = ?").bind(job.message_id),
+    db
+      .prepare("SELECT structured_actions_json, conversation_id, project_id FROM messages WHERE id = ?")
+      .bind(job.message_id),
   ]);
 
   const conversation = (convRes?.results[0] ?? null) as Pick<
@@ -216,6 +346,8 @@ export async function assembleAuxiliaryContext(
 
   const originRow = (originRes?.results[0] ?? null) as {
     structured_actions_json: string | null;
+    conversation_id: string;
+    project_id: string | null;
   } | null;
   if (!originRow) {
     return { kind: "missing_required", reason: "origin_message_not_found" };
@@ -232,10 +364,11 @@ export async function assembleAuxiliaryContext(
     );
     const isAssigned = (assignRes?.results.length ?? 0) > 0;
     const docs = isAssigned ? ((docsRes?.results ?? []) as AuxiliaryPinnedDocument[]) : [];
-    if (docs.length === 0) {
-      return { kind: "ok", context: null };
+    const context: AuxiliaryContext | null = docs.length === 0 ? null : { project_documents: docs };
+    if (!isAssigned || !lessonProjectMatches(job, conversation, originRow, projectId)) {
+      return { kind: "ok", context };
     }
-    return { kind: "ok", context: { project_documents: docs } };
+    return withProjectLessons(db, job, projectId, originRow.structured_actions_json, context);
   }
 
   if (conversation.scope_type === "main") {
@@ -288,7 +421,12 @@ export async function assembleAuxiliaryContext(
       root_message: rootMsg,
       ...(docs.length > 0 ? { project_documents: docs } : {}),
     };
-    return { kind: "ok", context };
+    if (!isAssigned || !lessonProjectMatches(job, conversation, originRow, conversation.project_id)) {
+      return { kind: "ok", context };
+    }
+    return withProjectLessons(
+      db, job, conversation.project_id, originRow.structured_actions_json, context,
+    );
   }
 
   // thread under main

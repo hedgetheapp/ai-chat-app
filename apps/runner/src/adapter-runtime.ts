@@ -724,6 +724,37 @@ export function serializeAuxiliaryContext(aux: AuxiliaryContext | undefined): st
     blocks.push(`## Cross-Project Reference Pack\n\n${projBlocks.join("\n\n")}`);
   }
 
+  const lessons = aux.lessons;
+  if (lessons && (lessons.index.length > 0 || lessons.auto.length > 0)) {
+    const sections = ["## Project Lessons"];
+    // Opaque inline fields stay unquoted, but cannot introduce another physical index line.
+    const inline = (value: string) => JSON.stringify(escapeAux(value)).slice(1, -1);
+    if (lessons.index.length > 0) {
+      // Stable sort a copy: null first, then topic ascending; retain Worker order within a topic.
+      const index = [...lessons.index].sort((a, b) => {
+        if (a.topic === b.topic) return 0;
+        if (a.topic === null) return -1;
+        if (b.topic === null) return 1;
+        return a.topic < b.topic ? -1 : 1;
+      });
+      const rows = index.map((item) => {
+        const topic = item.topic === null ? "" : ` topic=${inline(item.topic)}`;
+        const summary =
+          item.summary === null ? "" : ` summary=${JSON.stringify(escapeAux(item.summary))}`;
+        return `- id=${inline(item.id)} revision=${item.revision} category=${inline(item.category)}${topic} title=${JSON.stringify(escapeAux(item.title))}${summary}`;
+      });
+      sections.push(`### Lesson Index\n${rows.join("\n")}`);
+    }
+    if (lessons.auto.length > 0) {
+      const bodies = lessons.auto.map(
+        (item) =>
+          `#### Lesson id=${inline(item.id)} revision=${item.revision} title=${JSON.stringify(escapeAux(item.title))}\n${escapeAux(item.content_md)}`,
+      );
+      sections.push(`### Auto-Included Lessons\n\n${bodies.join("\n\n")}`);
+    }
+    blocks.push(sections.join("\n\n"));
+  }
+
   if (blocks.length === 0) return "";
   return `${boundary}\n# Auxiliary Context\n\n${blocks.join("\n\n")}\n${endBoundary}`;
 }
