@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -10,17 +10,21 @@ import {
   buildPreparationFailure,
   createTrialWorkspace,
   DEFAULT_CHILD_PATH,
+  ensurePrivateDirectory,
   escapeSectionContent,
   evaluatePreSendMeasurements,
   extractTurnInput,
   formatFailureDiagnostic,
   isExecutableFile,
   isSafeInternalIdentifier,
+  isValidSessionRecord,
   managedProcessHandle,
   mergeAppendedIds,
+  readJsonRecordSync,
   serializeAuxiliaryContext,
   serializeStructuredHistory,
   utf8ByteLength,
+  writeJsonRecordSync,
 } from "./adapter-runtime";
 import { loadConfig, resolveAdapterConfig } from "./config";
 import { createDefaultAdapters } from "./runner";
@@ -89,6 +93,94 @@ function historyEntry(
     content_md: contentMd,
   };
 }
+
+describe("session state records", () => {
+  const codex = { idField: "threadId", levelField: "effort" } as const;
+  const gemini = { idField: "sessionId", levelField: "thoughtLevel" } as const;
+  const legacy = {
+    conversationId: "conversation",
+    memberId: "member",
+    model: "model",
+    customPromptHash: "hash",
+    creationPriorIds: ["first"],
+    absorbed: [{ messageId: "second", responseMd: "reply" }],
+    turnCount: 1,
+    createdAtMs: 0,
+    lastUsedAtMs: 1,
+    hostGeneration: 0,
+  };
+
+  it("selects the matching provider fields without requiring newer optional fields", () => {
+    for (const [fields, other] of [
+      [codex, gemini],
+      [gemini, codex],
+    ] as const) {
+      const withId = { ...legacy, [fields.idField]: "id" };
+      const record = { ...withId, [fields.levelField]: null };
+      expect(isValidSessionRecord(record, fields)).toBe(true);
+      expect(isValidSessionRecord({ ...record, [fields.levelField]: "high" }, fields)).toBe(true);
+      const current = { ...record, appendedIds: ["third"], auxiliaryHash: "aux" };
+      expect(isValidSessionRecord(current, fields)).toBe(true);
+      expect(isValidSessionRecord(record, other)).toBe(false);
+      expect(isValidSessionRecord(withId, fields)).toBe(false);
+      expect(isValidSessionRecord({ ...withId, [other.levelField]: "high" }, fields)).toBe(false);
+      const wrongId = { ...legacy, [other.idField]: "id", [fields.levelField]: null };
+      expect(isValidSessionRecord(wrongId, fields)).toBe(false);
+      expect(isValidSessionRecord({ ...record, [fields.idField]: "  " }, fields)).toBe(false);
+      expect(isValidSessionRecord({ ...record, appendedIds: [1] }, fields)).toBe(false);
+      expect(isValidSessionRecord({ ...record, auxiliaryHash: 1 }, fields)).toBe(false);
+      for (const value of [null, undefined, [], "text", 1]) {
+        expect(isValidSessionRecord(value, fields)).toBe(false);
+      }
+    }
+  });
+
+  it("preserves JSON read errors and private file modes", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runner-session-record-"));
+    try {
+      const dir = ensurePrivateDirectory(join(root, "sessions"));
+      const file = join(dir, "record.json");
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      expect(readJsonRecordSync(file)).toBeUndefined();
+      await writeFile(file, "{");
+      expect(readJsonRecordSync(file)).toBeUndefined();
+      await writeFile(file, "[]");
+      expect(readJsonRecordSync(file)).toBeUndefined();
+      expect(() => readJsonRecordSync(join(file, "child"))).toThrow();
+      writeJsonRecordSync(file, legacy);
+      expect(readJsonRecordSync(file)).toEqual(legacy);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dir)).toEqual(["record.json"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves an existing non-empty directory when JSON replacement is rejected", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runner-session-record-"));
+    try {
+      const dir = ensurePrivateDirectory(join(root, "sessions"));
+      const target = ensurePrivateDirectory(join(dir, "record.json"));
+      const keep = join(target, "keep.txt");
+      const content = "keep this content\n";
+      await writeFile(keep, content);
+      let failure: unknown;
+      try {
+        writeJsonRecordSync(target, { value: "replacement" });
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toMatchObject({ syscall: "rename" });
+      expect(statSync(target).isDirectory()).toBe(true);
+      expect(readdirSync(target)).toEqual(["keep.txt"]);
+      expect(statSync(keep).isFile()).toBe(true);
+      expect(await readFile(keep, "utf8")).toBe(content);
+      expect(readdirSync(dir)).toEqual(["record.json"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("adapter-runtime", () => {
   it("keeps diagnostics parseable when the signal alone fills the executor budget", () => {
