@@ -1,6 +1,5 @@
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -19,11 +18,17 @@ import {
   DEFAULT_HISTORY_LIMIT_BYTES,
   DEFAULT_STDIN_TRANSPORT_LIMIT_BYTES,
   DEFAULT_TOTAL_BUDGET_BYTES,
+  ensurePrivateDirectory as directory,
   evaluatePreSendMeasurements,
   extractTurnInput,
+  sha256Hex as hash,
   immediateFailureHandle,
   isExecutableFile,
+  isValidSessionRecord,
   mergeAppendedIds,
+  asRecord as object,
+  readJsonRecordSync as readJson,
+  writeJsonRecordSync as saveJson,
   serializeAuxiliaryContext,
   serializeCurrentTurn,
   serializeSelectedDocuments,
@@ -55,71 +60,10 @@ type Session = {
   hostGeneration: number;
 };
 
-function object(value: unknown): Obj | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Obj)
-    : undefined;
-}
-
-function hash(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
-
 const EMPTY_AUXILIARY_HASH = hash("");
 
-function directory(path: string): string {
-  mkdirSync(path, { recursive: true, mode: 0o700 });
-  chmodSync(path, 0o700);
-  return path;
-}
-
-function readJson(path: string): Obj | undefined {
-  try {
-    return object(JSON.parse(readFileSync(path, "utf8")));
-  } catch (error) {
-    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-}
-
-// 本文を含むため、一時ファイルも作成時点から 0600 にする。
-function saveJson(path: string, value: unknown): void {
-  const tmp = `${path}.tmp-${randomUUID()}`;
-  try {
-    writeFileSync(tmp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
-    renameSync(tmp, path);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
-
 function isSession(value: unknown): value is Session {
-  const s = object(value);
-  return (
-    !!s &&
-    typeof s.threadId === "string" &&
-    !!s.threadId.trim() &&
-    typeof s.conversationId === "string" &&
-    typeof s.memberId === "string" &&
-    typeof s.model === "string" &&
-    (s.effort === null || typeof s.effort === "string") &&
-    typeof s.customPromptHash === "string" &&
-    (s.auxiliaryHash === undefined || typeof s.auxiliaryHash === "string") &&
-    Array.isArray(s.creationPriorIds) &&
-    s.creationPriorIds.every((id) => typeof id === "string") &&
-    Array.isArray(s.absorbed) &&
-    s.absorbed.every(
-      (pair: unknown) =>
-        typeof object(pair)?.messageId === "string" && typeof object(pair)?.responseMd === "string",
-    ) &&
-    // 旧形式のセッションファイルには appendedIds が無い。欠落は [] として扱う。
-    (s.appendedIds === undefined ||
-      (Array.isArray(s.appendedIds) && s.appendedIds.every((id) => typeof id === "string"))) &&
-    toNonNegativeInt(s.turnCount) !== undefined &&
-    toNonNegativeInt(s.createdAtMs) !== undefined &&
-    toNonNegativeInt(s.lastUsedAtMs) !== undefined &&
-    toNonNegativeInt(s.hostGeneration) !== undefined
-  );
+  return isValidSessionRecord(value, { idField: "threadId", levelField: "effort" });
 }
 
 function reusable(s: Session, promptHash: string): boolean {
