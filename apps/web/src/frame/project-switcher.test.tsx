@@ -102,7 +102,7 @@ describe("ProjectSwitcherSheet modal focus management (L-2)", () => {
       new Response(
         JSON.stringify({
           projects: [
-            { id: "proj-1", name: "議場コア", status: "active", sort_order: 1 },
+            { id: "proj-1", name: "コアプロジェクト", status: "active", sort_order: 1 },
             { id: "proj-2", name: "旧案件", status: "archived", sort_order: 2 },
           ],
         }),

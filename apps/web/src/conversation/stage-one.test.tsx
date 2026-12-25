@@ -1598,33 +1598,98 @@ it("R4: the independent unread jump is not suppressed by a completion notice", (
   expect(landingIdentity("conv-main", null, null)).toBeNull();
 });
 
-it("R1: all select, conflicting legacy writes, one-element enqueue and live gates", async () => {
-  const engine = createTestEngine("single-contract");
-  await engine.start();
-  const spy = vi.spyOn(engine, "enqueue");
-  const second = {
-    id: "mem-ai-2",
-    name: "ボブ",
-    role_title: "",
-    icon_preset_id: null,
-    is_archived: false,
-  };
-  const allowed = [...MEMBERS, second];
-  const id = "r1-conv";
-  const draft = () => conversationSessionStore.getViewState(id).composerDraft;
-  conversationSessionStore.setComposerDraft(id, { content: "依頼" });
-  const ui = (members: readonly ConversationMember[], disabled = false, conversationId = id) => (
+const R1_CANDIDATES: readonly ConversationMember[] = [
+  ...MEMBERS,
+  { id: "mem-ai-2", name: "ボブ", role_title: "", icon_preset_id: null, is_archived: false },
+];
+
+function r1Composer(
+  engine: OutboxEngine,
+  conversationId: string,
+  candidateMembers: readonly ConversationMember[],
+  hasZeroEnabledProviders = false,
+) {
+  return (
     <OutboxProvider engine={engine}>
       <ConversationComposer
         stageOne
         conversationId={conversationId}
         targetLabel="テスト"
-        candidateMembers={members}
+        candidateMembers={candidateMembers}
         isArchived={false}
-        hasZeroEnabledProviders={disabled}
+        hasZeroEnabledProviders={hasZeroEnabledProviders}
       />
     </OutboxProvider>
   );
+}
+
+it("R1: mutating the caller's ID array cannot change the stored or enqueued recipient", async () => {
+  const engine = createTestEngine("owned-recipients");
+  await engine.start();
+  const spy = vi.spyOn(engine, "enqueue");
+  const id = "r1-owned";
+  const ids = ["mem-ai-1"];
+  conversationSessionStore.setComposerDraft(id, {
+    content: "配列の所有権",
+    recipientMemberIds: ids,
+  });
+  ids[0] = "mem-ai-2";
+  expect(selectedRecipientIds(conversationSessionStore.getViewState(id).composerDraft)).toEqual([
+    "mem-ai-1",
+  ]);
+  render(r1Composer(engine, id, R1_CANDIDATES));
+  await act(async () => {
+    fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
+    await spy.mock.results[0]?.value;
+  });
+  expect(spy).toHaveBeenCalledTimes(1);
+  expect(spy).toHaveBeenCalledWith({
+    conversation_id: id,
+    content_md: "配列の所有権",
+    recipients: [{ member_id: "mem-ai-1" }],
+  });
+});
+
+it("R1: selecting all with one candidate does not include a later arrival in the send", async () => {
+  const engine = createTestEngine("all-snapshot");
+  await engine.start();
+  const spy = vi.spyOn(engine, "enqueue");
+  const id = "r1-all-snapshot";
+  const selected = () =>
+    selectedRecipientIds(conversationSessionStore.getViewState(id).composerDraft);
+  conversationSessionStore.setComposerDraft(id, { content: "選択時の全員" });
+  const view = render(r1Composer(engine, id, MEMBERS));
+  const summary = screen.getByLabelText("宛先の選択");
+  fireEvent.click(summary);
+  const details = summary.closest("details");
+  if (details) details.open = true;
+  fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
+  expect(selected()).toEqual(["mem-ai-1"]);
+  view.rerender(r1Composer(engine, id, R1_CANDIDATES));
+  expect(selected()).toEqual(["mem-ai-1"]);
+  expect(screen.getByRole("checkbox", { name: "ボブ" })).not.toBeChecked();
+  await act(async () => {
+    fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
+    await spy.mock.results[0]?.value;
+  });
+  expect(spy).toHaveBeenCalledTimes(1);
+  expect(spy).toHaveBeenCalledWith({
+    conversation_id: id,
+    content_md: "選択時の全員",
+    recipients: [{ member_id: "mem-ai-1" }],
+  });
+});
+
+it("R1: all select, explicit ID updates, one-element enqueue and live gates", async () => {
+  const engine = createTestEngine("single-contract");
+  await engine.start();
+  const spy = vi.spyOn(engine, "enqueue");
+  const allowed = R1_CANDIDATES;
+  const id = "r1-conv";
+  const draft = () => conversationSessionStore.getViewState(id).composerDraft;
+  conversationSessionStore.setComposerDraft(id, { content: "依頼" });
+  const ui = (members: readonly ConversationMember[], disabled = false, conversationId = id) =>
+    r1Composer(engine, conversationId, members, disabled);
   const view = render(ui(allowed));
   const submit = () => fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
   submit();
@@ -1651,21 +1716,12 @@ it("R1: all select, conflicting legacy writes, one-element enqueue and live gate
   fireEvent.click(bob);
   expect(selectedRecipientIds(draft())).toEqual(["mem-ai-1"]);
   expect(spy).not.toHaveBeenCalled();
-  act(() =>
-    conversationSessionStore.setComposerDraft(id, {
-      recipientMemberId: "mem-ai-1",
-      recipientMemberIds: ["mem-ai-2"],
-    }),
-  );
-  expect(selectedRecipientIds(draft())).toEqual([]);
-  submit();
-  expect(spy).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
   expect(selectedRecipientIds(draft())).toHaveLength(2);
   act(() =>
     conversationSessionStore.setComposerDraft(id, (prev) => ({
       ...prev,
-      recipientMemberId: "mem-ai-2",
+      recipientMemberIds: ["mem-ai-2"],
     })),
   );
   expect(selectedRecipientIds(draft())).toEqual(["mem-ai-2"]);
@@ -1705,20 +1761,9 @@ it("R1: stopped auth and an uncertain enqueue never permit a second enqueue", as
   const id = "r1-auth";
   conversationSessionStore.setComposerDraft(id, {
     content: "保持する内容",
-    recipientMemberId: "mem-ai-1",
+    recipientMemberIds: ["mem-ai-1"],
   });
-  const ui = (
-    <OutboxProvider engine={engine}>
-      <ConversationComposer
-        stageOne
-        conversationId={id}
-        targetLabel="テスト"
-        candidateMembers={MEMBERS}
-        isArchived={false}
-        hasZeroEnabledProviders={false}
-      />
-    </OutboxProvider>
-  );
+  const ui = r1Composer(engine, id, R1_CANDIDATES);
   const stopped = render(ui);
   fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
   expect(spy).not.toHaveBeenCalled();
@@ -1753,6 +1798,26 @@ it("R1: stopped auth and an uncertain enqueue never permit a second enqueue", as
   expect(draft.saveOutcomeUnknown).toBe(true);
   expect(draft.content).toBe("保持する内容");
   expect(selectedRecipientIds(draft)).toEqual(["mem-ai-1"]);
+
+  // Leave a non-empty message and exactly one different, eligible recipient.
+  fireEvent.change(screen.getByTestId(`composer-input-${id}`), { target: { value: "編集後" } });
+  const summary = screen.getByLabelText("宛先の選択");
+  fireEvent.click(summary);
+  const details = summary.closest("details");
+  if (details) details.open = true;
+  fireEvent.click(screen.getByRole("checkbox", { name: "アリス" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "ボブ" }));
+  const edited = conversationSessionStore.getViewState(id).composerDraft;
+  expect(edited.content).toBe("編集後");
+  expect(selectedRecipientIds(edited)).toEqual(["mem-ai-2"]);
+  expect(edited.saveOutcomeUnknown).toBe(true);
+  // Even a new draft explicitly setting false cannot clear the uncertain outcome.
+  act(() => conversationSessionStore.setComposerDraft(id, { saveOutcomeUnknown: false }));
+  expect(conversationSessionStore.getViewState(id).composerDraft.saveOutcomeUnknown).toBe(true);
+  expect(screen.getByTestId(`composer-submit-${id}`)).toBeDisabled();
+  expect(screen.getByRole("button", { name: "再試行" })).toBeDisabled();
+  fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
+  expect(spy).toHaveBeenCalledTimes(1);
 });
 
 it.each(["queued", "running", "completed"] as const)(

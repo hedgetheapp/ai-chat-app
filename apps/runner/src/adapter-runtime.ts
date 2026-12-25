@@ -1,5 +1,5 @@
 import type { ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   accessSync,
   chmodSync,
@@ -7,6 +7,8 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -15,6 +17,79 @@ import { chmod, readdir, rm } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { type ExecutionHandle, type ExecutionOutcome, processExecutionHandle } from "./adapter";
 import type { AuxiliaryContext, ClaimResponse, HistoryEntry } from "./worker-api";
+
+export function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+export function sha256Hex(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+export function ensurePrivateDirectory(path: string): string {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+  chmodSync(path, 0o700);
+  return path;
+}
+
+export function readJsonRecordSync(path: string): Record<string, unknown> | undefined {
+  try {
+    return asRecord(JSON.parse(readFileSync(path, "utf8")));
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+}
+
+// 本文を含むため、一時ファイルも作成時点から 0600 にする。
+export function writeJsonRecordSync(path: string, value: unknown): void {
+  const tmp = `${path}.tmp-${randomUUID()}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+type SessionRecordFields =
+  | { idField: "threadId"; levelField: "effort" }
+  | { idField: "sessionId"; levelField: "thoughtLevel" };
+
+export function isValidSessionRecord(value: unknown, fields: SessionRecordFields): boolean {
+  const s = asRecord(value);
+  if (!s) return false;
+  const id = s[fields.idField];
+  const level = s[fields.levelField];
+  return (
+    typeof id === "string" &&
+    !!id.trim() &&
+    typeof s.conversationId === "string" &&
+    typeof s.memberId === "string" &&
+    typeof s.model === "string" &&
+    (level === null || typeof level === "string") &&
+    typeof s.customPromptHash === "string" &&
+    // 旧形式では auxiliaryHash が無い場合もある。
+    (s.auxiliaryHash === undefined || typeof s.auxiliaryHash === "string") &&
+    Array.isArray(s.creationPriorIds) &&
+    s.creationPriorIds.every((id) => typeof id === "string") &&
+    Array.isArray(s.absorbed) &&
+    s.absorbed.every(
+      (pair: unknown) =>
+        typeof asRecord(pair)?.messageId === "string" &&
+        typeof asRecord(pair)?.responseMd === "string",
+    ) &&
+    // 旧形式のセッションファイルには appendedIds が無い。欠落は [] として扱う。
+    (s.appendedIds === undefined ||
+      (Array.isArray(s.appendedIds) && s.appendedIds.every((id) => typeof id === "string"))) &&
+    toNonNegativeInt(s.turnCount) !== undefined &&
+    toNonNegativeInt(s.createdAtMs) !== undefined &&
+    toNonNegativeInt(s.lastUsedAtMs) !== undefined &&
+    toNonNegativeInt(s.hostGeneration) !== undefined
+  );
+}
 
 /**
  * B4s2 §2.4 で定められた履歴再構成の既定上限（gemini_agy / codex_exec 共通）。

@@ -1,3 +1,4 @@
+import { bumpDedupGeneration, fetchJson, isRecord, PROVIDERS_LIST_SCOPE } from "../lib/api-client";
 import type {
   BinaryFlag,
   ConnectionCheckFailureReason,
@@ -14,10 +15,6 @@ const CONNECTION_FAILURE_REASONS: ReadonlySet<string> = new Set<ConnectionCheckF
   "timeout",
   "internal_error",
 ]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isBinaryFlag(value: unknown): value is BinaryFlag {
   return value === 0 || value === 1;
@@ -269,11 +266,13 @@ export async function fetchProvidersList(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<FetchProvidersListResult> {
   try {
-    const response = await fetchFn("/api/v1/providers", {
+    // Provider updates/connection checks keep their original functions.
+    // Until their generation wiring is established, don't share this read.
+    const response = await fetchJson("/api/v1/providers", {
       method: "GET",
-      credentials: "same-origin",
-      headers: { Accept: "application/json" },
+      fetchFn,
       signal,
+      readBody: (info) => info.status === 200 && !signal.aborted,
     });
     if (signal.aborted) {
       return { ok: false, providers: [] };
@@ -282,11 +281,11 @@ export async function fetchProvidersList(
     if (response.status !== 200) {
       return { ok: false, providers: [], status: response.status };
     }
-    const json: unknown = await response.json();
-    if (signal.aborted) {
+    // Native JSON syntax failures previously reached the catch without status.
+    if (response.parseFailed) {
       return { ok: false, providers: [] };
     }
-    const parsed = parseProvidersListResponse(json);
+    const parsed = parseProvidersListResponse(response.raw);
     if (!parsed) {
       return { ok: false, providers: [], status: response.status };
     }
@@ -309,20 +308,20 @@ export async function postEnableProvider(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<EnableProviderApiResult> {
   try {
-    const response = await fetchFn(`/api/v1/providers/${encodeURIComponent(provider.id)}/enabled`, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
+    const response = await fetchJson(
+      `/api/v1/providers/${encodeURIComponent(provider.id)}/enabled`,
+      {
+        method: "POST",
+        fetchFn,
+        signal,
+        body: {
+          is_enabled: 1,
+          expected_is_enabled: 0,
+          expected_updated_at: provider.updated_at,
+        },
+        readBody: (info) => info.status === 200,
       },
-      body: JSON.stringify({
-        is_enabled: 1,
-        expected_is_enabled: 0,
-        expected_updated_at: provider.updated_at,
-      }),
-      signal,
-    });
+    );
 
     // worker の本エンドポイントで 409 は stale_state のみ（実物確認済み）。
     if (response.status === 409) {
@@ -344,8 +343,10 @@ export async function postEnableProvider(
       return { kind: "unknown" };
     }
 
-    const json: unknown = await response.json();
-    const parsed = parseEnableProviderResponse(json);
+    if (response.parseFailed) {
+      return { kind: "unknown" };
+    }
+    const parsed = parseEnableProviderResponse(response.raw);
     if (!parsed) {
       return { kind: "unknown" };
     }
@@ -357,6 +358,8 @@ export async function postEnableProvider(
     return { kind: "ok", data: parsed };
   } catch {
     return { kind: "unknown" };
+  } finally {
+    bumpDedupGeneration(PROVIDERS_LIST_SCOPE);
   }
 }
 
@@ -366,24 +369,23 @@ export async function postConnectionCheck(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<ConnectionCheckResponse | null> {
   try {
-    const response = await fetchFn(
+    const response = await fetchJson(
       `/api/v1/providers/${encodeURIComponent(providerId)}/connection-check`,
       {
         method: "POST",
-        credentials: "same-origin",
-        headers: {
-          Accept: "application/json",
-        },
+        fetchFn,
         signal,
+        readBody: (info) => info.status === 200,
       },
     );
     // 成功条件は 200 のみ（I-6）。それ以外は「結果を取得できなかった」として null
-    if (response.status !== 200) {
+    if (response.status !== 200 || response.parseFailed) {
       return null;
     }
-    const json: unknown = await response.json();
-    return parseConnectionCheckResponse(json);
+    return parseConnectionCheckResponse(response.raw);
   } catch {
     return null;
+  } finally {
+    bumpDedupGeneration(PROVIDERS_LIST_SCOPE);
   }
 }

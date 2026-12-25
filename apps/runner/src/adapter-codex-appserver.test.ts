@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -99,7 +100,8 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
  if(mode==="failed_nocode")return end("failed",{message:"something broke"});
  if(mode==="failed_unicode_separators")return end("failed",{message:"first\u0085second\u2028third\u2029fourth\u009b fifth"});
  if(["hold","silent","lost","timeout","natural-completed","natural-failed"].includes(mode))return;
- notif("thread/tokenUsage/updated",{...base,tokenUsage:{last:{inputTokens:7,outputTokens:2,reasoningOutputTokens:1,totalTokens:9}}});
+ const cached=mode==="cached"?{cachedInputTokens:4}:mode==="cached-zero"?{cachedInputTokens:0}:{};
+ notif("thread/tokenUsage/updated",{...base,tokenUsage:{last:{inputTokens:7,outputTokens:2,reasoningOutputTokens:1,totalTokens:9,...cached}}});
  notif("item/completed",{...base,item:{type:"agentMessage",id:"answer",text:"答え\n"}});
  end("completed");
 });
@@ -203,6 +205,16 @@ function calls(method: string): Call[] {
     .map((l: string): Call => JSON.parse(l))
     .filter((x) => x.method === method);
 }
+function auxFixture(content: string) {
+  return { root_message: entry("root", 0, content) };
+}
+function auxHash(aux: ExecutionInput["claim"]["auxiliary_context"]) {
+  return createHash("sha256").update(serializeAuxiliaryContext(aux)).digest("hex");
+}
+function savedSession() {
+  const table = JSON.parse(readFileSync(join(home, "appserver-sessions.json"), "utf8"));
+  return table.sessions[JSON.stringify(["c", "member"])];
+}
 async function until(fn: () => boolean) {
   const end = Date.now() + 3000;
   while (!fn() && Date.now() < end) await delay(10);
@@ -277,6 +289,8 @@ describe("CodexAppServerAdapter", () => {
       contentMd: "答え\n",
       sessionOutcome: {
         mode: "fresh_with_history",
+        adapter_start_form: "fresh",
+        adapter_start_reason: "no_record",
         actual_model: "gpt-6.3-astra",
         usage: { input_tokens: 7, output_tokens: 2, thinking_tokens: 1, total_tokens: 9 },
       },
@@ -294,7 +308,7 @@ describe("CodexAppServerAdapter", () => {
     const next = input(true);
     next.claim.job.effective_effort = "low";
     expect(await a.start(next).completion).toMatchObject({
-      sessionOutcome: { mode: "reuse_provider_session" },
+      sessionOutcome: { mode: "reuse_provider_session", adapter_start_form: "continued" },
     });
     const turns = calls("turn/start");
     expect(turns).toHaveLength(2);
@@ -310,6 +324,238 @@ describe("CodexAppServerAdapter", () => {
     for (const f of ["appserver-host.json", "appserver-sessions.json"])
       expect(statSync(join(home, f)).mode & 0o777).toBe(0o600);
   });
+  it.each([
+    { mode: "cached", cached: 4 },
+    { mode: "cached-zero", cached: 0 },
+    { mode: "normal", cached: undefined },
+  ])("preserves the presence of last.cachedInputTokens: $mode", async ({ mode, cached }) => {
+    const out = await adapter(mode).start(input()).completion;
+    expect(out).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { usage: { input_tokens: 7 } },
+    });
+    if (cached === undefined) expect(out).not.toHaveProperty("sessionOutcome.usage.cached_tokens");
+    else expect(out).toHaveProperty("sessionOutcome.usage.cached_tokens", cached);
+  });
+
+  it.each([false, true])(
+    "bundles a changed snapshot once on reuse (restart=%s)",
+    async (restart) => {
+      let a = adapter();
+      const first = input(),
+        old = auxFixture("old-aux"),
+        latest = auxFixture("新しい補助");
+      first.claim.auxiliary_context = old;
+      expect((await a.start(first).completion).kind).toBe("completed");
+      expect(savedSession().auxiliaryHash).toBe(auxHash(old));
+      const originalId = savedSession().threadId;
+      if (restart) {
+        await a.shutdown();
+        a = adapter();
+      }
+      const next = input(true);
+      next.claim.auxiliary_context = latest;
+      const extra = entry("other", 5, "interleaved");
+      next.claim.confirmed_history.splice(3, 0, extra);
+      const out = await a.start(next).completion;
+      expect(out).toMatchObject({
+        kind: "completed",
+        sessionOutcome: { adapter_start_form: restart ? "resumed" : "continued" },
+      });
+      expect(out).not.toHaveProperty("sessionOutcome.adapter_start_reason");
+      expect(calls("turn/start")[1]?.params).toMatchObject({
+        threadId: originalId,
+        input: [
+          {
+            type: "text",
+            text: [
+              serializeStructuredHistory([extra]),
+              serializeAuxiliaryContext(latest),
+              serializeCurrentTurn(entry("m2", 4)),
+            ].join("\n\n"),
+          },
+        ],
+      });
+      expect(savedSession().auxiliaryHash).toBe(auxHash(latest));
+      // A successful bundle becomes the baseline even without a host restart.
+      const third = input(true);
+      third.claim.job.message_id = "m3";
+      third.claim.job.turn_seq = 8;
+      third.claim.confirmed_history = [
+        ...next.claim.confirmed_history,
+        entry("a2", 7, "答え\n", "member"),
+        entry("m3", 8),
+      ];
+      third.claim.auxiliary_context = auxFixture("新しい補助");
+      expect((await a.start(third).completion).kind).toBe("completed");
+      expect(calls("turn/start")[2]?.params?.input?.[0]?.text).toBe(
+        serializeCurrentTurn(entry("m3", 8)),
+      );
+      expect(calls("thread/start")).toHaveLength(1);
+    },
+  );
+
+  it.each(["same", "omitted", "deleted"])(
+    "distinguishes an unchanged, omitted or empty aux: %s",
+    async (kind) => {
+      const a = adapter(),
+        first = input(),
+        old = auxFixture("old-aux");
+      first.claim.auxiliary_context = old;
+      expect((await a.start(first).completion).kind).toBe("completed");
+      const oldId = savedSession().threadId;
+      const next = input(true);
+      if (kind === "same") next.claim.auxiliary_context = auxFixture("old-aux");
+      if (kind === "deleted") next.claim.auxiliary_context = {};
+      const out = await a.start(next).completion;
+      const wire = calls("turn/start")[1]?.params?.input?.[0]?.text;
+      if (kind === "deleted") {
+        expect(out).toMatchObject({
+          kind: "completed",
+          sessionOutcome: {
+            adapter_start_form: "fresh",
+            adapter_start_reason: "not_reusable",
+          },
+        });
+        expect(savedSession().threadId).not.toBe(oldId);
+        expect(wire).toContain(
+          serializeStructuredHistory(next.claim.confirmed_history.slice(0, -1)),
+        );
+        expect(wire).not.toContain("old-aux");
+        expect(savedSession().auxiliaryHash).toBe(auxHash({}));
+      } else {
+        expect(out).toMatchObject({
+          kind: "completed",
+          sessionOutcome: { adapter_start_form: "continued" },
+        });
+        expect(savedSession().threadId).toBe(oldId);
+        expect(wire).toBe(serializeCurrentTurn(entry("m2", 4)));
+        expect(savedSession().auxiliaryHash).toBe(auxHash(old));
+      }
+    },
+  );
+
+  it.each(["nonempty", "empty", "omitted"])(
+    "loads a record without auxiliaryHash: %s",
+    async (kind) => {
+      const a = adapter();
+      expect((await a.start(input()).completion).kind).toBe("completed");
+      // Omission writes the exact relevant legacy shape (no key, not null).
+      expect(savedSession()).not.toHaveProperty("auxiliaryHash");
+      await a.shutdown();
+      const next = input(true);
+      if (kind === "nonempty") next.claim.auxiliary_context = auxFixture("初回補助");
+      if (kind === "empty") next.claim.auxiliary_context = {};
+      expect(await adapter().start(next).completion).toMatchObject({
+        kind: "completed",
+        sessionOutcome: { adapter_start_form: "resumed" },
+      });
+      const aux = next.claim.auxiliary_context;
+      expect(calls("turn/start")[1]?.params?.input?.[0]?.text).toBe(
+        [serializeAuxiliaryContext(aux), serializeCurrentTurn(entry("m2", 4))]
+          .filter(Boolean)
+          .join("\n\n"),
+      );
+      if (aux === undefined) expect(savedSession()).not.toHaveProperty("auxiliaryHash");
+      else expect(savedSession().auxiliaryHash).toBe(auxHash(aux));
+      expect(calls("thread/start")).toHaveLength(1);
+    },
+  );
+
+  it("reserves actual UTF-8 aux bytes from the delta cap and records only included history", async () => {
+    const delta = [entry("ext1", 5, "x".repeat(600)), entry("ext2", 6, "y".repeat(600))];
+    const latest = auxFixture("補".repeat(60));
+    const auxText = serializeAuxiliaryContext(latest);
+    const limit = utf8ByteLength(serializeStructuredHistory(delta));
+    const a = adapter("normal", { limits: { historyBytes: limit } });
+    expect((await a.start(input()).completion).kind).toBe("completed");
+    const next = input(true);
+    next.claim.confirmed_history.splice(3, 0, ...delta);
+    next.claim.auxiliary_context = latest;
+    expect(await a.start(next).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { adapter_start_form: "continued" },
+    });
+    expect(calls("turn/start")[1]?.params?.input?.[0]?.text).toBe(
+      [
+        serializeStructuredHistory(delta, limit - utf8ByteLength(auxText)),
+        auxText,
+        serializeCurrentTurn(entry("m2", 4)),
+      ].join("\n\n"),
+    );
+    expect(savedSession().appendedIds).toEqual(["ext2"]);
+  });
+
+  it("does not charge unchanged aux against the reused history cap", async () => {
+    const delta = [entry("ext1", 5, "x".repeat(600)), entry("ext2", 6, "y".repeat(600))];
+    const history = serializeStructuredHistory(delta);
+    const limit = utf8ByteLength(history);
+    const a = adapter("normal", { limits: { historyBytes: limit } });
+    const first = input();
+    first.claim.auxiliary_context = auxFixture("補".repeat(60));
+    expect((await a.start(first).completion).kind).toBe("completed");
+    const next = input(true);
+    next.claim.auxiliary_context = auxFixture("補".repeat(60));
+    next.claim.confirmed_history.splice(3, 0, ...delta);
+    expect(await a.start(next).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { adapter_start_form: "continued" },
+    });
+    expect(calls("turn/start")[1]?.params?.input?.[0]?.text).toBe(
+      [history, serializeCurrentTurn(entry("m2", 4))].join("\n\n"),
+    );
+    expect(savedSession().appendedIds).toEqual(["ext1", "ext2"]);
+  });
+
+  it("preserves the previous hash on preflight rejection, then re-bundles on retry", async () => {
+    const limit = 1100,
+      a = adapter("normal", { limits: { historyBytes: limit } });
+    const first = input(),
+      old = auxFixture("old-aux");
+    first.claim.auxiliary_context = old;
+    expect((await a.start(first).completion).kind).toBe("completed");
+    const next = input(true),
+      huge = auxFixture("日".repeat(700));
+    next.claim.auxiliary_context = huge;
+    expect(await a.start(next).completion).toMatchObject({
+      kind: "failed",
+      errorCode: "SESSION_UNRESUMABLE",
+      limitBreakdown: {
+        history: 0,
+        auxiliary: utf8ByteLength(serializeAuxiliaryContext(huge)),
+        limit,
+      },
+    });
+    expect(calls("turn/start")).toHaveLength(1);
+    expect(savedSession().auxiliaryHash).toBe(auxHash(old));
+    const smaller = auxFixture("fits");
+    next.claim.auxiliary_context = smaller;
+    expect(await a.start(next).completion).toMatchObject({
+      kind: "completed",
+      sessionOutcome: { adapter_start_form: "continued" },
+    });
+    expect(calls("turn/start")[1]?.params?.input?.[0]?.text).toContain(
+      serializeAuxiliaryContext(smaller),
+    );
+    expect(savedSession().auxiliaryHash).toBe(auxHash(smaller));
+  });
+
+  it("does not publish a new hash for a dispatched turn that later fails", async () => {
+    const a = adapter(),
+      first = input();
+    first.claim.auxiliary_context = auxFixture("before");
+    expect((await a.start(first).completion).kind).toBe("completed");
+    await a.shutdown();
+    const next = input(true),
+      latest = auxFixture("after");
+    next.claim.auxiliary_context = latest;
+    expect((await adapter("failed").start(next).completion).kind).toBe("failed");
+    expect(calls("turn/start")[1]?.params?.input?.[0]?.text).toContain(
+      serializeAuxiliaryContext(latest),
+    );
+    expect(savedSession()).toBeUndefined(); // existing dirty-thread invalidation contract
+  });
+
   it("replaces isolated high and low units in current text before the fake receives a fresh turn", async () => {
     const a = adapter(),
       q = input();
@@ -352,7 +598,13 @@ describe("CodexAppServerAdapter", () => {
       if (k === "reply") q.claim.confirmed_history[2] = entry("a1", 3, "changed", "member");
       if (k === "prompt") q.claim.job.effective_custom_prompt = null;
       expect(await a.start(q).completion).toMatchObject({
-        sessionOutcome: { mode: "fresh_with_history", actual_model: q.claim.job.effective_model },
+        sessionOutcome: {
+          mode: "fresh_with_history",
+          actual_model: q.claim.job.effective_model,
+          adapter_start_form: "fresh",
+          adapter_start_reason:
+            k === "prior" || k === "reply" ? "history_mismatch" : "not_reusable",
+        },
       });
       expect(calls("thread/start")).toHaveLength(2);
       if (k === "prompt")
@@ -371,8 +623,13 @@ describe("CodexAppServerAdapter", () => {
       const out = await b.start(input(true)).completion;
       expect(out).toMatchObject({
         kind: "completed",
-        sessionOutcome: { mode: k === "normal" ? "reuse_provider_session" : "fresh_with_history" },
+        sessionOutcome: {
+          mode: k === "normal" ? "reuse_provider_session" : "fresh_with_history",
+          adapter_start_form: k === "normal" ? "resumed" : "fresh",
+          ...(k === "normal" ? {} : { adapter_start_reason: "resume_failed" }),
+        },
       });
+      if (k === "normal") expect(out).not.toHaveProperty("sessionOutcome.adapter_start_reason");
       expect(calls("thread/resume")).toHaveLength(1);
       expect(calls("turn/start")).toHaveLength(2);
       expect(calls("thread/start")).toHaveLength(k === "normal" ? 1 : 2);

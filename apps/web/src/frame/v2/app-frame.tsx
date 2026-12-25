@@ -189,7 +189,7 @@ function Workspace({ pathname }: { pathname: string }) {
     if (focusTarget && !mobile) rightAction.current();
   }, [focusTarget, mobile]);
   const priorPath = useRef(pathname);
-  // Target release is pathname-bound in ThreadWorkspace (also for CommonFrame).
+  // Target release is pathname-bound in ThreadWorkspace.
   useLayoutEffect(() => {
     if (priorPath.current !== pathname) {
       priorPath.current = pathname;
