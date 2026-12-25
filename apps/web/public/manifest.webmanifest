@@ -1,6 +1,6 @@
 {
-  "name": "議場 - AI チャットアプリ",
-  "short_name": "議場",
+  "name": "AIチャット",
+  "short_name": "AIチャット",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f1f5f9",

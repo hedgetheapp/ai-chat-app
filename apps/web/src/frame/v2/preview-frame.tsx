@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { memberThemeColor } from "../../components/member/member-theme-color";
+import { APP_DISPLAY_NAME } from "../display-name";
 import { clamp, layout, loadPanes, type Side, savePanes } from "./panes";
 import { Splitter } from "./splitter";
 import {
@@ -323,7 +324,7 @@ export function PreviewFrame({
         <>
           <aside id="c1-left" className="c1-panel c1-side">
             <header>
-              <strong>議場</strong>
+              <strong>{APP_DISPLAY_NAME}</strong>
               {paneButton("left", false)}
             </header>
             {nav(false)}
