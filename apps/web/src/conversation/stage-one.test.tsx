@@ -998,7 +998,7 @@ function ruleBody(css: string, selector: string): string {
   return css.slice(open + 1, close);
 }
 
-it("指名ラベルは狭幅でも折り返さず、セレクトと1行に保たれる", async () => {
+it("指名ラベルは見出しを1行に保ち、ラベル側は縮んでグループ内に収まる", async () => {
   const engine = createTestEngine("recipient-label-nowrap");
   await engine.start();
   render(
@@ -1016,9 +1016,13 @@ it("指名ラベルは狭幅でも折り返さず、セレクトと1行に保た
   const select = screen.getByLabelText("指名先メンバー");
   const label = select.closest("label");
   expect(label).not.toBeNull();
-  expect(label?.className).toContain("shrink-0");
+  expect(label?.className).not.toContain("shrink-0");
+  expect(label?.className).toContain("min-w-40");
+  expect(label?.className).toContain("max-w-full");
+  expect(label?.parentElement?.className).toContain("min-w-40");
   const caption = label?.querySelector("span");
   expect(caption?.textContent).toBe("1名を指名：");
+  expect(caption?.className).toContain("shrink-0");
   expect(caption?.className).toContain("whitespace-nowrap");
   expect(select.className).toContain("min-w-0");
 });

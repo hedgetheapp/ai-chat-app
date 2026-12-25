@@ -266,7 +266,7 @@ export function ConversationComposer({
         <div
           className={
             stageOne
-              ? "flex min-w-0 flex-1 flex-wrap items-center gap-2"
+              ? "flex min-w-40 flex-1 flex-wrap items-center gap-2"
               : "flex flex-wrap items-center gap-2"
           }
         >
@@ -317,8 +317,8 @@ export function ConversationComposer({
             </details>
           )}
           {/* 単一指名が現行の送信契約。新旧の表示面で同じ明示選択を編集する。 */}
-          <label className="inline-flex shrink-0 items-center gap-1.5">
-            <span className="whitespace-nowrap">{stageOne ? "1名を指名：" : "指名先："}</span>
+          <label className="inline-flex min-w-40 max-w-full items-center gap-1.5">
+            <span className="shrink-0 whitespace-nowrap">{stageOne ? "1名を指名：" : "指名先："}</span>
             <select
               aria-label="指名先メンバー"
               data-testid={`composer-recipient-${conversationId}`}
