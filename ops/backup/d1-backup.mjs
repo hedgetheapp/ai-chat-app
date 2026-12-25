@@ -128,36 +128,50 @@ function matchDatabaseList(list, db, target) {
   );
 }
 
-// Only this transport error is retryable; never retain the child error, output, or command.
+function wranglerFailureMessage(err) {
+  const code = err?.code;
+  const signal = err?.signal;
+  const safeCode =
+    Number.isFinite(code) ||
+    (typeof code === "string" && /^[A-Za-z0-9_.-]{1,32}$/u.exec(code)?.[0] === code);
+  const safeSignal =
+    typeof signal === "string" && /^[A-Z][A-Z0-9]{0,15}$/u.exec(signal)?.[0] === signal;
+  return (
+    "D1 実行結果を取得できません（子プロセス詳細は非表示）" +
+    "：終了コード=" +
+    (safeCode ? code : "不明") +
+    "／シグナル=" +
+    (safeSignal ? signal : "なし") +
+    "／タイムアウト=" +
+    (err?.killed === true ? "あり" : "なし")
+  );
+}
+
+// Only child invocation failure is retryable. Never retain the error, stdout, or command.
 export class WranglerInvokeError extends BackupError {
   constructor(err) {
-    const code = err?.code;
-    const signal = err?.signal;
-    const safeCode =
-      Number.isFinite(code) ||
-      (typeof code === "string" && /^[A-Za-z0-9_.-]{1,32}$/u.exec(code)?.[0] === code);
-    const safeSignal =
-      typeof signal === "string" && /^[A-Z][A-Z0-9]{0,15}$/u.exec(signal)?.[0] === signal;
-    super(
-      "D1 実行結果を取得できません（子プロセス詳細は非表示）" +
-        "：終了コード=" +
-        (safeCode ? code : "不明") +
-        "／シグナル=" +
-        (safeSignal ? signal : "なし") +
-        "／タイムアウト=" +
-        (err?.killed === true ? "あり" : "なし"),
-    );
+    super(wranglerFailureMessage(err));
   }
 }
 
-async function runWrangler(args, options) {
-  try {
-    const { stdout } = await promisify(execFile)("npx", args, options);
-    return JSON.parse(stdout);
-  } catch (err) {
-    throw new WranglerInvokeError(err);
-  }
+// Inject only the child boundary: tests cover the same decode and error paths as production.
+export function makeWranglerInvoker(runChild) {
+  return async (args, options) => {
+    let output;
+    try {
+      output = await runChild("npx", args, options);
+    } catch (err) {
+      throw new WranglerInvokeError(err);
+    }
+    try {
+      return JSON.parse(output.stdout);
+    } catch {
+      // The child already succeeded. Discard the decoder diagnostic and never retry this failure.
+      throw new BackupError(wranglerFailureMessage());
+    }
+  };
 }
+const runWrangler = makeWranglerInvoker(promisify(execFile));
 
 const readRetryDelays = Object.freeze([1000, 3000]);
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

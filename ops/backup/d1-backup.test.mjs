@@ -16,6 +16,7 @@ import {
   TABLES,
 } from "./backup-allowlist.mjs";
 import {
+  makeWranglerInvoker,
   olderThan,
   planRestore,
   queryReadBatch,
@@ -2296,4 +2297,45 @@ test("read retry: bound list and execute each recover without repeating a succes
   assert.deepEqual(calls, ["list", "list", "execute", "execute"]);
   assert.deepEqual(delays, [1000, 1000]);
   assert.deepEqual(rows, [[{ n: 5 }]]);
+});
+
+test("read retry: successful child with malformed JSON stops once without disclosing its output", async () => {
+  for (const stdout of ["", '{"private_fixture":']) {
+    let calls = 0;
+    const delays = [];
+    const invokeWrangler = makeWranglerInvoker(async () => {
+      calls++;
+      return { stdout };
+    });
+    await assert.rejects(
+      queryReadBatch("staging", [historyRead], { invokeWrangler, sleep: (ms) => delays.push(ms) }),
+      (err) => {
+        assert.ok(!(err instanceof WranglerInvokeError));
+        assert.equal(
+          err.message,
+          "D1 実行結果を取得できません（子プロセス詳細は非表示）：終了コード=不明／シグナル=なし／タイムアウト=なし",
+        );
+        assert.equal(err.cause, undefined);
+        return true;
+      },
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(delays, []);
+  }
+});
+
+test("read retry: child rejection followed by valid JSON recovers after one delay", async () => {
+  let calls = 0;
+  const delays = [];
+  const invokeWrangler = makeWranglerInvoker(async () => {
+    if (++calls === 1) throw Object.assign(new Error("private_fixture"), { code: 7 });
+    return { stdout: JSON.stringify([{ success: true, results: [{ n: 1 }] }]) };
+  });
+  const rows = await queryReadBatch("staging", [historyRead], {
+    invokeWrangler,
+    sleep: (ms) => delays.push(ms),
+  });
+  assert.deepEqual(rows, [[{ n: 1 }]]);
+  assert.equal(calls, 2);
+  assert.deepEqual(delays, [1000]);
 });
