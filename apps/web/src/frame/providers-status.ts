@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { fetchJson } from "../lib/api-client";
 
 export function parseEnabledProvidersCount(raw: unknown): number | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
@@ -52,11 +53,13 @@ export function useProvidersStatus(
     inFlightRef.current = controller;
 
     try {
-      const response = await fetchFn("/api/v1/providers", {
+      // Keep this request independent: its previous request is explicitly
+      // cancelled on refetch, and provider write generation wiring is untouched.
+      const response = await fetchJson("/api/v1/providers", {
         method: "GET",
-        credentials: "same-origin",
-        headers: { Accept: "application/json" },
+        fetchFn,
         signal: controller.signal,
+        readBody: (info) => info.ok && !controller.signal.aborted,
       });
 
       if (controller.signal.aborted) return;
@@ -67,10 +70,7 @@ export function useProvidersStatus(
         return;
       }
 
-      const rawJson: unknown = await response.json();
-      if (controller.signal.aborted) return;
-
-      const enabledCount = parseEnabledProvidersCount(rawJson);
+      const enabledCount = parseEnabledProvidersCount(response.raw);
       setHasZeroEnabledProviders(enabledCount === 0);
     } catch {
       if (controller.signal.aborted) return;

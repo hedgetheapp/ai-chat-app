@@ -5,6 +5,7 @@ import type {
   MessageSenderType,
 } from "@ai-chat-app/shared";
 import { isMemberThemeColor } from "../components/member/member-theme-color";
+import { ApiBodyReadError, fetchJson as fetchTransportJson, isRecord } from "../lib/api-client";
 import type { ConfirmedMessage } from "../lib/outbox";
 import type {
   BatonSourceType,
@@ -32,10 +33,6 @@ export class ConversationApiError extends Error {
     this.status = status;
     this.code = code;
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function asNonEmptyString(value: unknown): string | null {
@@ -608,75 +605,87 @@ function parseMember(raw: unknown): ConversationMember | null {
   };
 }
 
-async function extractError(response: Response): Promise<ConversationApiError> {
+function readResponseError(status: number, body: unknown): ConversationApiError {
   let code: string | null = null;
-  let message = `HTTP ${response.status}`;
-  try {
-    const body: unknown = await response.json();
-    if (isRecord(body)) {
-      if (typeof body.error === "string") {
-        code = body.error;
-        message = body.error;
-      }
-      if (typeof body.message === "string" && body.message.trim().length > 0) {
-        message = body.message;
-      }
+  let message = `HTTP ${status}`;
+  if (isRecord(body)) {
+    if (typeof body.error === "string") {
+      code = body.error;
+      message = body.error;
     }
-  } catch {
-    // ignore non-json error bodies
+    if (typeof body.message === "string" && body.message.trim().length > 0) {
+      message = body.message;
+    }
   }
-  return new ConversationApiError(message, response.status, code);
+  return new ConversationApiError(message, status, code);
 }
 
-async function fetchJson(
+async function fetchReadJson(
   url: string,
-  init: RequestInit,
-  fetchFn: typeof fetch = globalThis.fetch,
+  signal: AbortSignal | undefined,
+  fetchFn: typeof fetch,
 ): Promise<unknown> {
-  const response = await fetchFn(url, {
-    ...init,
-    credentials: "same-origin",
-    headers: {
-      Accept: "application/json",
-      ...(init.body ? { "Content-Type": "application/json" } : {}),
-      ...init.headers,
-    },
-  });
-  if (!response.ok) {
-    throw await extractError(response);
+  let response: Awaited<ReturnType<typeof fetchTransportJson>>;
+  try {
+    // W-5 retreat (design v3 retreat clause): the members group does not use
+    // the in-flight dedup. Sharing it changed the startup sync call count, so
+    // members reads use the plain shared transport only (reduction not met).
+    response = await fetchTransportJson(url, {
+      method: "GET",
+      signal,
+      fetchFn,
+      captureBodyFailure: true,
+    });
+  } catch (error) {
+    if (error instanceof ApiBodyReadError) {
+      // The legacy extractError keeps the HTTP status on unreadable error bodies.
+      if (!error.response.ok) throw readResponseError(error.response.status, null);
+      throw error.original;
+    }
+    throw error;
   }
-  return response.json();
+  if (!response.ok) throw readResponseError(response.status, response.raw);
+  if (response.parseFailed) throw response.parseError;
+  return response.raw;
+}
+
+// Keep HTTP failures, JSON syntax failures and body stream failures distinct.
+async function fetchConversationJson(
+  url: string,
+  options: { method: "GET" | "POST"; signal?: AbortSignal; body?: unknown },
+  fetchFn: typeof fetch = globalThis.fetch,
+  onNotFound?: () => Promise<unknown>,
+): Promise<unknown> {
+  let response: Awaited<ReturnType<typeof fetchTransportJson>>;
+  try {
+    response = await fetchTransportJson(url, {
+      ...options,
+      fetchFn,
+      captureBodyFailure: true,
+      // Main decides by status alone: never wait for or parse its 404 body.
+      readBody: ({ status }) => !onNotFound || status !== 404,
+    });
+  } catch (error) {
+    if (error instanceof ApiBodyReadError) {
+      if (!error.response.ok) throw readResponseError(error.response.status, null);
+      throw error.original;
+    }
+    throw error;
+  }
+  if (onNotFound && response.status === 404) return onNotFound();
+  if (!response.ok) throw readResponseError(response.status, response.raw);
+  if (response.parseFailed) throw response.parseError;
+  return response.raw;
 }
 
 export async function fetchMainConversation(
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<ConversationDetail> {
-  const getRes = await fetchFn("/api/v1/conversations/main", {
-    method: "GET",
-    credentials: "same-origin",
-    headers: { Accept: "application/json" },
-    signal,
-  });
-
-  if (getRes.status === 404) {
-    const postRaw = await fetchJson(
-      "/api/v1/conversations/main",
-      { method: "POST", signal },
-      fetchFn,
-    );
-    const parsed = parseConversationDetail(postRaw);
-    if (!parsed) {
-      throw new ConversationApiError("Invalid main conversation response", 500, "invalid_response");
-    }
-    return parsed;
-  }
-
-  if (!getRes.ok) {
-    throw await extractError(getRes);
-  }
-
-  const raw: unknown = await getRes.json();
+  const url = "/api/v1/conversations/main";
+  const raw = await fetchConversationJson(url, { method: "GET", signal }, fetchFn, () =>
+    fetchConversationJson(url, { method: "POST", signal }, fetchFn),
+  );
   const parsed = parseConversationDetail(raw);
   if (!parsed) {
     throw new ConversationApiError("Invalid main conversation response", 500, "invalid_response");
@@ -699,7 +708,7 @@ export async function fetchConversations(
   const qs = query.toString();
   const url = qs ? `/api/v1/conversations?${qs}` : "/api/v1/conversations";
 
-  const raw = await fetchJson(url, { method: "GET", signal }, fetchFn);
+  const raw = await fetchReadJson(url, signal, fetchFn);
   if (!isRecord(raw) || !Array.isArray(raw.conversations)) {
     throw new ConversationApiError("Invalid conversations response", 500, "invalid_response");
   }
@@ -719,9 +728,9 @@ export async function fetchConversationDetail(
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<ConversationDetail> {
-  const raw = await fetchJson(
+  const raw = await fetchReadJson(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
-    { method: "GET", signal },
+    signal,
     fetchFn,
   );
   const parsed = parseConversationDetail(raw);
@@ -746,7 +755,7 @@ export async function syncConversationApi(
     query.set("visible_turn_seqs", options.visibleTurnSeqs.join(","));
   }
   const url = `/api/v1/conversations/${encodeURIComponent(conversationId)}/sync?${query.toString()}`;
-  const raw = await fetchJson(url, { method: "GET", signal }, fetchFn);
+  const raw = await fetchConversationJson(url, { method: "GET", signal }, fetchFn);
   const parsed = parseConversationSyncResponse(raw);
   if (!parsed) {
     throw new ConversationApiError("Invalid sync response", 500, "invalid_response");
@@ -760,11 +769,11 @@ export async function createOrOpenThread(
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<ConversationDetail> {
-  const raw = await fetchJson(
+  const raw = await fetchConversationJson(
     `/api/v1/conversations/${encodeURIComponent(parentConversationId)}/threads`,
     {
       method: "POST",
-      body: JSON.stringify({ root_message_id: rootMessageId }),
+      body: { root_message_id: rootMessageId },
       signal,
     },
     fetchFn,
@@ -783,9 +792,9 @@ export async function fetchThreadRepliesInitial(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<ThreadRepliesPageResponse> {
   const query = new URLSearchParams({ limit: String(limit) });
-  const raw = await fetchJson(
+  const raw = await fetchReadJson(
     `/api/v1/projects/${encodeURIComponent(projectId)}/thread-replies?${query.toString()}`,
-    { method: "GET", signal },
+    signal,
     fetchFn,
   );
   const parsed = parseThreadRepliesPageResponse(raw);
@@ -805,20 +814,34 @@ export async function fetchThreadRepliesNextPage(
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<ThreadRepliesPageResponse> {
-  const raw = await fetchJson(
-    `/api/v1/projects/${encodeURIComponent(projectId)}/thread-replies/query`,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        boundary_token: params.boundaryToken,
-        cursor: params.cursor,
-        ...(params.limit !== undefined ? { limit: params.limit } : {}),
-      }),
-      signal,
-    },
-    fetchFn,
-  );
-  const parsed = parseThreadRepliesPageResponse(raw);
+  // This POST is a page query, not a job or execution operation. Keep it
+  // independent (no dedup) and preserve the existing request/response contract.
+  let response: Awaited<ReturnType<typeof fetchTransportJson>>;
+  try {
+    response = await fetchTransportJson(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/thread-replies/query`,
+      {
+        method: "POST",
+        body: {
+          boundary_token: params.boundaryToken,
+          cursor: params.cursor,
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        },
+        signal,
+        fetchFn,
+        captureBodyFailure: true,
+      },
+    );
+  } catch (error) {
+    if (error instanceof ApiBodyReadError) {
+      if (!error.response.ok) throw readResponseError(error.response.status, null);
+      throw error.original;
+    }
+    throw error;
+  }
+  if (!response.ok) throw readResponseError(response.status, response.raw);
+  if (response.parseFailed) throw response.parseError;
+  const parsed = parseThreadRepliesPageResponse(response.raw);
   if (!parsed) {
     throw new ConversationApiError("Invalid thread replies page response", 500, "invalid_response");
   }
@@ -831,7 +854,7 @@ export async function fetchMembers(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<readonly ConversationMember[]> {
   const url = includeArchived ? "/api/v1/members?include_archived=1" : "/api/v1/members";
-  const raw = await fetchJson(url, { method: "GET", signal }, fetchFn);
+  const raw = await fetchReadJson(url, signal, fetchFn);
   if (!isRecord(raw) || !Array.isArray(raw.members)) {
     throw new ConversationApiError("Invalid members response", 500, "invalid_response");
   }
@@ -851,9 +874,9 @@ export async function fetchProjectMembers(
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<readonly ProjectMemberAssignment[]> {
-  const raw = await fetchJson(
+  const raw = await fetchReadJson(
     `/api/v1/projects/${encodeURIComponent(projectId)}/members`,
-    { method: "GET", signal },
+    signal,
     fetchFn,
   );
   if (!isRecord(raw) || !Array.isArray(raw.assignments)) {
@@ -911,7 +934,7 @@ export async function cancelJobApi(
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<CancelJobReceipt> {
-  const raw = await fetchJson(
+  const raw = await fetchConversationJson(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
     { method: "POST", signal },
     fetchFn,
@@ -934,14 +957,14 @@ export async function approveJobApi(
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<unknown> {
-  return fetchJson(
+  return fetchConversationJson(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/approve`,
     {
       method: "POST",
-      body: JSON.stringify({
+      body: {
         operation_id: params.operationId,
         approval_message_id: params.approvalMessageId,
-      }),
+      },
       signal,
     },
     fetchFn,
@@ -954,13 +977,13 @@ export async function rejectJobApi(
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<unknown> {
-  return fetchJson(
+  return fetchConversationJson(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/reject`,
     {
       method: "POST",
-      body: JSON.stringify({
+      body: {
         operation_id: params.operationId,
-      }),
+      },
       signal,
     },
     fetchFn,
@@ -972,7 +995,7 @@ export async function confirmHandoffJobApi(
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<unknown> {
-  return fetchJson(
+  return fetchConversationJson(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/confirm-handoff`,
     { method: "POST", signal },
     fetchFn,
@@ -986,7 +1009,7 @@ export async function fetchThreadOrigin(
   project: string | null,
   signal: AbortSignal,
 ) {
-  const raw = await fetchJson(
+  const raw = await fetchConversationJson(
     "/api/v1/conversations/" + encodeURIComponent(parent) + "/messages/" + encodeURIComponent(id),
     { method: "GET", signal },
   );

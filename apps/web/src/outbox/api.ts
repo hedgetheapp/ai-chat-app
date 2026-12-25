@@ -1,3 +1,5 @@
+import { fetchJson, isRecord } from "../lib/api-client";
+
 export type ConversationScopeType = "main" | "project_stream" | "thread";
 
 export interface OutboxConversationSummary {
@@ -12,10 +14,6 @@ export interface OutboxMemberSummary {
   readonly id: string;
   readonly name: string;
   readonly is_archived: boolean;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -114,20 +112,16 @@ export async function fetchConversationsList(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<FetchConversationsResult> {
   try {
-    const response = await fetchFn("/api/v1/conversations", {
+    const response = await fetchJson("/api/v1/conversations", {
       method: "GET",
-      credentials: "same-origin",
-      headers: { Accept: "application/json" },
       signal,
+      fetchFn,
+      readBody: (info) => info.status === 200 && !signal.aborted,
     });
-    if (signal.aborted || response.status !== 200) {
+    if (signal.aborted || response.status !== 200 || response.parseFailed) {
       return { ok: false, conversations: [] };
     }
-    const json: unknown = await response.json();
-    if (signal.aborted) {
-      return { ok: false, conversations: [] };
-    }
-    const parsed = parseConversationsListResponse(json);
+    const parsed = parseConversationsListResponse(response.raw);
     if (!parsed) {
       return { ok: false, conversations: [] };
     }
@@ -147,20 +141,18 @@ export async function fetchMembersList(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<FetchMembersResult> {
   try {
-    const response = await fetchFn("/api/v1/members?include_archived=1", {
+    // W-5 retreat (design v3 retreat clause): members reads do not use the
+    // in-flight dedup; plain shared transport only (reduction not met).
+    const response = await fetchJson("/api/v1/members?include_archived=1", {
       method: "GET",
-      credentials: "same-origin",
-      headers: { Accept: "application/json" },
       signal,
+      fetchFn,
+      readBody: (info) => info.status === 200,
     });
-    if (signal.aborted || response.status !== 200) {
+    if (signal.aborted || response.status !== 200 || response.parseFailed) {
       return { ok: false, members: [] };
     }
-    const json: unknown = await response.json();
-    if (signal.aborted) {
-      return { ok: false, members: [] };
-    }
-    const parsed = parseMembersListResponse(json);
+    const parsed = parseMembersListResponse(response.raw);
     if (!parsed) {
       return { ok: false, members: [] };
     }

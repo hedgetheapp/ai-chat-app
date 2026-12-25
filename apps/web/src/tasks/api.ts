@@ -1,3 +1,4 @@
+import { fetchJson } from "../lib/api-client";
 import {
   count,
   type Day,
@@ -40,18 +41,16 @@ export async function request(path: string, signal?: AbortSignal, method = "GET"
   // A client timeout never proves that a write was rejected.
   const timer = setTimeout(cancel, 30000);
   try {
-    const r = await fetch("/api/v1/" + path, {
-      credentials: "same-origin",
+    const r = await fetchJson("/api/v1/" + path, {
       cache: "no-store",
-      headers: {
-        Accept: "application/json",
-        ...(body ? { "Content-Type": "application/json" } : {}),
-      },
       method,
       signal: ctl.signal,
-      body: body ? JSON.stringify(body) : null,
+      body: body ? body : undefined,
+      emptyBody: null,
     });
-    const x: unknown = await r.json();
+    // The original request() propagated the native JSON syntax exception.
+    if (r.parseFailed) throw r.parseError;
+    const x = r.raw;
     if (!record(x) || r.redirected) return invalid();
     if (!r.ok) {
       if ([400, 401, 403, 404, 405, 409, 422].includes(r.status) && id(x.error))
