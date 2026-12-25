@@ -1,5 +1,6 @@
 import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
 import type { BudgetTracker } from "../observability/budget";
+import { displayError, logFailure } from "../observability/diagnostics";
 import { newId } from "../settings/members";
 import {
   actualSecExprSql,
@@ -39,12 +40,10 @@ function buildSweepBatch(
       ? "ATTEMPTS_EXHAUSTED"
       : null;
 
-  // fail と同じ形式で直前の障害コードと要約を残す。
-  const prefix = job.error_code === null ? null : `[${JSON.stringify(job.error_code)}]`;
-  const diagnostic = [prefix, job.error_message]
-    .filter((part) => part !== null)
-    .join(" ")
-    .slice(0, 500);
+  const previous = displayError(job.error_code, job.error_message);
+  const diagnostic = previous.code
+    ? `[${JSON.stringify(previous.code)}] ${previous.message ?? ""}`.trimEnd()
+    : previous.message;
 
   const guard: GenerationGuard = {
     sql: `EXISTS (
@@ -170,8 +169,8 @@ export async function runLeaseSweep(
     let results: D1Result[];
     try {
       results = await db.batch(buildSweepBatch(db, job, timestamp, nowIso));
-    } catch (error) {
-      console.error("Lease sweep disposition failed", job.id, error);
+    } catch {
+      logFailure("disposition", job.id);
       continue;
     }
 

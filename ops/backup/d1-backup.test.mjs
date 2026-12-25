@@ -43,6 +43,7 @@ const expectedMigrationShas = Object.freeze([
   "719b3f26d2a80c6d995f8eab54971d5fb2c1916fb6de14a6bf00713ec03ba532",
   "0d4b727c95af034236e05ac2dd2d613e0f82d58a3f8a09904ecc6efca9648643",
   "554fa2c706c20dcb8b9d0c1527f3059d828ddfe31a21bd3b751024514ed2af5c",
+  "6ff9718375d7b530cc8f5d515187a9df49f3b01caff5579f69fa294ffdd8fd2f",
 ]);
 function database() {
   assert.deepEqual(APP_MIGRATION_SQL.map(checksum), expectedMigrationShas);
@@ -73,7 +74,7 @@ const sample = "本文。\nO'Reilly; -- 単なるテキスト\u0000残り🙂";
 function seed(db) {
   put(db, "app_users", { id: "u", auth_subject_id: "fixture-subject-id" });
   put(db, "ai_providers", { id: "p", provider_key: "fixture-p" });
-  put(db, "ai_members", { id: "m", provider_id: "p" });
+  put(db, "ai_members", { id: "m", provider_id: "p", theme_color: null });
   put(db, "projects", { id: "proj", name: "fixture-project" });
   put(db, "conversations", { id: "c1", project_id: "proj", scope_type: "main" });
   put(db, "conversations", {
@@ -1281,8 +1282,8 @@ test("upload: modified incomplete generation fails local verification before any
   assert.ok((await lstat(path.join(gen, ".incomplete"))).isFile());
 });
 
-test("scope: canon is app 0001–0008 plus 0011–0015 with twelve appended tables", () => {
-  assert.equal(ALLOWLIST_VERSION, "app-0001-0015.t29.v5");
+test("scope: canon is app 0001–0008 plus 0011–0016 with twelve appended tables", () => {
+  assert.equal(ALLOWLIST_VERSION, "app-0001-0016.t29.v6");
   assert.deepEqual(MIGRATIONS, [
     "0001_phase1_initial.sql",
     "0002_task_organization.sql",
@@ -1297,6 +1298,7 @@ test("scope: canon is app 0001–0008 plus 0011–0015 with twelve appended tabl
     "0013_lesson_revision_receipts.sql",
     "0014_job_adapter_observability.sql",
     "0015_thinking_display.sql",
+    "0016_member_theme_color.sql",
   ]);
   assert.deepEqual(TABLE_NAMES.slice(19), [
     "memories_and_rules",
@@ -1312,6 +1314,10 @@ test("scope: canon is app 0001–0008 plus 0011–0015 with twelve appended tabl
     "message_public_steps",
     "job_live_progress",
   ]);
+  assert.equal(TABLES.ai_members.columns.at(-1), "theme_color");
+  assert.equal(TABLES.ai_members.types.theme_color, "TEXT");
+  assert.ok(!TABLES.ai_members.notNull.includes("theme_color"));
+  assert.deepEqual(TABLES.ai_members.redact, []);
   // All tables appended since 0007 carry no nullified identifier columns.
   for (const t of TABLE_NAMES.slice(19)) assert.deepEqual(TABLES[t].redact, []);
   assert.deepEqual(TABLES.lesson_approval_receipts.pk, ["lesson_id"]);
@@ -1544,6 +1550,21 @@ test("extract and verify: 0015 thinking display rows round trip intact", async (
   ]);
 });
 
+test("extract and verify: 0016 member theme color (TEXT and NULL) round trip intact", async (t) => {
+  const r = await rig(t);
+  const color = "blue";
+  put(r.db, "ai_members", { id: "m-theme", provider_id: "p", theme_color: color });
+  const v = await verifyBackup((await extract(r)).backup);
+  const counts = Object.fromEntries(v.manifest.tables.map((e) => [e.name, e.rows]));
+  assert.equal(counts.ai_members, 2);
+  const idColumn = TABLES.ai_members.columns.indexOf("id");
+  const colorColumn = TABLES.ai_members.columns.indexOf("theme_color");
+  const byId = Object.fromEntries(
+    v.rows.ai_members.map((row) => [row[idColumn], row[colorColumn]]),
+  );
+  assert.deepEqual(byId, { m: null, "m-theme": color });
+});
+
 test("extract and verify: 0008 mcp rows round trip with secret hashes intact", async (t) => {
   const r = await rig(t);
   const current = "a".repeat(64);
@@ -1760,8 +1781,8 @@ test("schema: only pinned read shapes precede the first table scan", async (t) =
   }
 });
 
-// Same names as the v5 canon; the fixture moves 0008 to the end (in the
-// observed DB it was applied after 0014, and 0015 was applied last).
+// Same names as the v6 canon; the fixture moves 0008 to the end.
+// MIGRATIONS includes 0016, so the reordered ledger has all v6 names exactly once.
 const reorderedHistory = [...MIGRATIONS.slice(0, 7), ...MIGRATIONS.slice(8), MIGRATIONS[7]];
 function setFixtureHistory(db, names) {
   // Only the in-memory fixture ledger changes; keep its final application DDL intact.
@@ -1770,7 +1791,7 @@ function setFixtureHistory(db, names) {
   for (const name of names) insert.run(name);
 }
 
-test("schema: reordered v5 ledger extracts a canonical manifest and verifies", async (t) => {
+test("schema: reordered v6 ledger extracts a canonical manifest and verifies", async (t) => {
   const r = await rig(t, false);
   setFixtureHistory(r.db, reorderedHistory);
   assert.notDeepEqual(reorderedHistory, MIGRATIONS);
@@ -1787,7 +1808,7 @@ for (const [label, names] of [
   ["reordered-extra", [...reorderedHistory, "9999_fixture_unknown.sql"]],
   ["reordered-duplicate", [reorderedHistory[1], ...reorderedHistory.slice(1)]],
 ]) {
-  test("schema: reject invalid v5 ledger: " + label, async (t) => {
+  test("schema: reject invalid v6 ledger: " + label, async (t) => {
     const r = await rig(t, false);
     setFixtureHistory(r.db, names);
     await r.cli(["extract", "--env", r.env, "--label", label], 1);
@@ -1795,7 +1816,7 @@ for (const [label, names] of [
     const prefix =
       "extract schema 失敗・未完了／完了未確認（新規世代 " + path.basename(gen) + "）: ";
     assert.deepEqual(r.err, [
-      prefix + "マイグレーションは固定 app 0001〜0008＋0011〜0015 と一致しません",
+      prefix + "マイグレーションは固定 app 0001〜0008＋0011〜0016 と一致しません",
     ]);
     assert.deepEqual(await readdir(gen), [".incomplete"]);
     assert.deepEqual(mutations(r), []);
@@ -1806,7 +1827,7 @@ for (const [label, names] of [
 // Contract (ii) at queryReadBatch: issue the entire first group, but never
 // interpret a partial group or allow a subsequent command/publication.
 for (const [label, missingDdl, reason] of [
-  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008＋0011〜0015 と一致しません"],
+  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008＋0011〜0016 と一致しません"],
   ["history-mismatch-no-ddl", true, "D1 束ねの正常応答を確認できません"],
 ]) {
   test("schema: first batch contract (ii): " + label, async (t) => {

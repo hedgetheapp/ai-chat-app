@@ -1,5 +1,13 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
+import {
+  auditActor,
+  auditTarget,
+  auditTargetId,
+  projectSqlSummary,
+  projectSummary,
+} from "./audit-projection";
 import type { BudgetTracker } from "./budget";
+import { publicId } from "./diagnostics";
 
 export const AUDIT_EVENT_TYPES = {
   lessonApproved: "lesson.approved",
@@ -30,7 +38,7 @@ export type AuditEntry = {
   targetType?: string;
   targetId?: string;
   traceId?: string;
-  // 呼び出し側はマスク済みメタデータだけを渡し、秘密情報を含めない。
+  // イベント別の投影を監査境界でも実施する。
   summary: Record<string, unknown>;
 };
 
@@ -59,12 +67,12 @@ function buildAuditInsert(
     .bind(
       id,
       entry.actorType,
-      entry.actorId,
+      auditActor(entry.actorId),
       entry.eventType,
-      entry.targetType ?? null,
-      entry.targetId ?? null,
-      entry.traceId ?? null,
-      JSON.stringify(entry.summary),
+      auditTarget(entry.targetType),
+      auditTargetId(entry.targetId),
+      publicId(entry.traceId),
+      JSON.stringify(projectSummary(entry.eventType, entry.summary)),
       nowIso,
       ...(guard?.binds ?? []),
     );
@@ -106,16 +114,16 @@ export function auditInsertStatementSqlSummary(
       `INSERT INTO audit_logs (
         id, actor_type, actor_id, event_type, target_type, target_id,
         trace_id, summary_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ${summarySql.sql}, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ${projectSqlSummary(entry.eventType, summarySql.sql)}, ?)`,
     )
     .bind(
       id,
       entry.actorType,
-      entry.actorId,
+      auditActor(entry.actorId),
       entry.eventType,
-      entry.targetType ?? null,
-      entry.targetId ?? null,
-      entry.traceId ?? null,
+      auditTarget(entry.targetType),
+      auditTargetId(entry.targetId),
+      publicId(entry.traceId),
       ...summarySql.binds,
       nowIso,
     );

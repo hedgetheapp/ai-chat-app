@@ -3,6 +3,7 @@ import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { getJob, type JobRow } from "../jobs/shared";
 import { AUDIT_EVENT_TYPES } from "../observability/audit";
+import { displayError, publicId, publicTime, safeArrival } from "../observability/diagnostics";
 
 type JobDetailRouteOptions = {
   now?: () => number;
@@ -473,7 +474,7 @@ export function registerJobDetailRoutes(
           elapsed_sec: elapsedSec,
         },
         cancel_requested: job.cancel_requested === 1,
-        error: showError ? { code: job.error_code, message: job.error_message } : null,
+        error: showError ? displayError(job.error_code, job.error_message) : null,
         ...(jobUsage !== undefined ? { usage: jobUsage } : {}),
         result_message_id: job.result_message_id,
         approval_payload:
@@ -493,7 +494,7 @@ export function registerJobDetailRoutes(
       related_tasks: relatedTasksRes.results,
       related_notes: [...noteMap.values()],
       arrival_history: arrivalRes.results.map((row) => {
-        const actions = parseJsonObject(row.structured_actions_json);
+        const actions = safeArrival(parseJsonObject(row.structured_actions_json));
         return {
           id: row.id,
           server_seq: row.server_seq,
@@ -509,20 +510,15 @@ export function registerJobDetailRoutes(
       approval_record: approvalAuditRow
         ? {
             audit_id: approvalAuditRow.id,
-            actor_id: approvalAuditRow.actor_id,
-            trace_id: approvalAuditRow.trace_id,
+            actor_id: publicId(approvalAuditRow.actor_id) ?? "redacted",
+            trace_id: publicId(approvalAuditRow.trace_id),
             approval_message_id:
-              typeof approvalAuditSummary?.approval_message_id === "string"
-                ? approvalAuditSummary.approval_message_id
-                : approvalAuditRow.trace_id,
+              publicId(approvalAuditSummary?.approval_message_id) ??
+              publicId(approvalAuditRow.trace_id),
             approved_at:
-              typeof approvalAuditSummary?.approved_at === "string"
-                ? approvalAuditSummary.approved_at
-                : approvalAuditRow.created_at,
-            successor_job_id:
-              typeof approvalAuditSummary?.successor_job_id === "string"
-                ? approvalAuditSummary.successor_job_id
-                : null,
+              publicTime(approvalAuditSummary?.approved_at) ??
+              publicTime(approvalAuditRow.created_at),
+            successor_job_id: publicId(approvalAuditSummary?.successor_job_id),
             created_at: approvalAuditRow.created_at,
           }
         : null,
