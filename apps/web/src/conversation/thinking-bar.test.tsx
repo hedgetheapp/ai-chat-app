@@ -341,8 +341,9 @@ describe("ThoughtSteps", () => {
     expect(panel).toHaveAttribute("data-open", "true");
     expect(panel).not.toHaveAttribute("inert");
     expect(panel).not.toHaveAttribute("aria-hidden", "true");
-    expect(Array.from(panel.querySelectorAll("li"), (li) => li.textContent))
-      .toEqual(steps.items.map((item) => item.text));
+    expect(Array.from(panel.querySelectorAll("li"), (li) => li.textContent)).toEqual(
+      steps.items.map((item) => item.text),
+    );
 
     fireEvent.click(button);
     expect(target(button)).toBe(panel);
@@ -357,10 +358,14 @@ describe("ThoughtSteps", () => {
     function rows(refresh: boolean) {
       return (
         <>
-          <ThoughtSteps key="a" steps={{ ...steps, truncated: refresh }}
-            memberId="mem-ai-1" memberName="アリス" interrupted={refresh} />
-          <ThoughtSteps key="b" steps={{ ...steps }}
-            memberId="mem-ai-2" memberName="ボブ" />
+          <ThoughtSteps
+            key="a"
+            steps={{ ...steps, truncated: refresh }}
+            memberId="mem-ai-1"
+            memberName="アリス"
+            interrupted={refresh}
+          />
+          <ThoughtSteps key="b" steps={{ ...steps }} memberId="mem-ai-2" memberName="ボブ" />
         </>
       );
     }
@@ -375,8 +380,10 @@ describe("ThoughtSteps", () => {
     expect(screen.getByRole("region", { name: /アリスの公開された作業要約/ })).toBe(panel);
     expect(panel).toHaveTextContent("一部省略されています");
     expect(panel).toHaveTextContent("中断まで");
-    expect(screen.getByRole("button", { name: /ボブの思考ステップ/ }))
-      .toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: /ボブの思考ステップ/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
     expect(target(b)).toHaveAttribute("inert");
   });
 
@@ -385,9 +392,16 @@ describe("ThoughtSteps", () => {
       return (
         <>
           <ThoughtSteps
-            steps={value} memberId="mem-ai-1" memberName="アリス"
+            steps={value}
+            memberId="mem-ai-1"
+            memberName="アリス"
             renderHeader={(badge) => (
-              <header><strong>アリス</strong><small>実装</small>{badge}<small>宛先</small></header>
+              <header>
+                <strong>アリス</strong>
+                <small>実装</small>
+                {badge}
+                <small>宛先</small>
+              </header>
             )}
           />
           <div>本文</div>

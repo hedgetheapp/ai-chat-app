@@ -350,7 +350,7 @@ describe("ConversationStopBar", () => {
   it.each([false, true])("exit is visual only (reduced=%s)", (reduced) => {
     const engine = createTestEngine("exit-" + String(reduced));
     const active = makeJob({ job_id: "job-d7", status: "running" });
-    const pane = (jobs: typeof active[]) => wrap(engine, stopBar(engine, jobs));
+    const pane = (jobs: (typeof active)[]) => wrap(engine, stopBar(engine, jobs));
     const original = Object.getOwnPropertyDescriptor(window, "matchMedia");
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
@@ -377,17 +377,25 @@ describe("ConversationStopBar", () => {
         return;
       }
       expect(exitButton()?.disabled).toBe(true);
-      act(() => { vi.advanceTimersByTime(90); });
+      act(() => {
+        vi.advanceTimersByTime(90);
+      });
       view.rerender(pane([active]));
       expect(exitButton()).toBeNull();
       const live = screen.getByRole("button", { name: /停止（対象1件）/ });
       expect((live as HTMLButtonElement).disabled).toBe(false);
-      act(() => { vi.advanceTimersByTime(200); });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
       expect(screen.getByRole("button", { name: /停止（対象1件）/ })).toBe(live);
       view.rerender(pane([]));
-      act(() => { vi.advanceTimersByTime(179); });
+      act(() => {
+        vi.advanceTimersByTime(179);
+      });
       expect(exitButton()?.disabled).toBe(true);
-      act(() => { vi.advanceTimersByTime(1); });
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
       expect(view.container.querySelector(".cv-conversation-stop")).toBeNull();
     } finally {
       dispose?.();

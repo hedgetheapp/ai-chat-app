@@ -21,9 +21,12 @@ export function ThoughtSteps({
   const [open, setOpen] = useState(false);
   const panelId = useId();
   // React のバージョンによる inert の JSX 表現差を避け、DOM コミット時に反映する。
-  const setPanelRef = useCallback((panel: HTMLElement | null): void => {
-    if (panel) panel.toggleAttribute("inert", !open);
-  }, [open]);
+  const setPanelRef = useCallback(
+    (panel: HTMLElement | null): void => {
+      if (panel) panel.toggleAttribute("inert", !open);
+    },
+    [open],
+  );
 
   if (!steps || steps.items.length === 0) {
     return renderHeader ? <>{renderHeader(null)}</> : null;
@@ -41,7 +44,9 @@ export function ThoughtSteps({
       onClick={() => setOpen((value) => !value)}
     >
       思考
-      <span className="cv-thought-chevron" aria-hidden="true">›</span>
+      <span className="cv-thought-chevron" aria-hidden="true">
+        ›
+      </span>
     </button>
   );
 

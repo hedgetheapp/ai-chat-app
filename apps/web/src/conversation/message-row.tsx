@@ -595,7 +595,10 @@ export function MessageRow({
                 interrupted={row.message.delivery_status === "cancelled"}
                 renderHeader={(badge) => (
                   <header className="cv-speaker">
-                    <StageTime value={row.message.created_at} testId={`stage-time-${row.message_id}`} />
+                    <StageTime
+                      value={row.message.created_at}
+                      testId={`stage-time-${row.message_id}`}
+                    />
                     <strong className="cv-name">{senderName}</strong>
                     {senderMember?.role_title && <small>{senderMember.role_title}</small>}
                     {badge}
@@ -610,7 +613,9 @@ export function MessageRow({
 
                     {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
                     {row.message.project_id !== viewProjectId && (
-                      <small className="cv-destination">{destination(row.message.project_id)}</small>
+                      <small className="cv-destination">
+                        {destination(row.message.project_id)}
+                      </small>
                     )}
                   </header>
                 )}

@@ -750,8 +750,12 @@
   padding: 6px 16px 0;
 }
 @keyframes cv-conversation-stop-exit {
-  from { opacity: 1; }
-  to { opacity: 0; }
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
 }
 
 .cv-conversation-stop > .cv-thinking-stop[data-exiting="true"] {
@@ -866,7 +870,10 @@
   inset: -10px -6px;
 }
 .cv-thought-badge[aria-expanded="true"] {
-  background-color: var(--agent-soft, var(--agent-bg, color-mix(in srgb, var(--agent-color, #1c62d2) 12%, white)));
+  background-color: var(
+    --agent-soft,
+    var(--agent-bg, color-mix(in srgb, var(--agent-color, #1c62d2) 12%, white))
+  );
   color: var(--agent-text, var(--agent-color, #1c62d2));
   border-color: color-mix(in srgb, var(--agent-color, #1c62d2) 28%, transparent);
 }
