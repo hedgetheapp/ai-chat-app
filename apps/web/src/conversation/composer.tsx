@@ -318,7 +318,9 @@ export function ConversationComposer({
           )}
           {/* 単一指名が現行の送信契約。新旧の表示面で同じ明示選択を編集する。 */}
           <label className="inline-flex min-w-40 max-w-full items-center gap-1.5">
-            <span className="shrink-0 whitespace-nowrap">{stageOne ? "1名を指名：" : "指名先："}</span>
+            <span className="shrink-0 whitespace-nowrap">
+              {stageOne ? "1名を指名：" : "指名先："}
+            </span>
             <select
               aria-label="指名先メンバー"
               data-testid={`composer-recipient-${conversationId}`}
