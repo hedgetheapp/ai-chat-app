@@ -959,10 +959,11 @@ describe("T-19 Review Round 1 Regressions", () => {
       await waitFor(() => tabB.getSnapshot().entries.length === 0);
 
       // tabB は取り消し失敗した行を取り消し済みと誤認せず「同期中」として保持すること
+      // （ack 済み行は専用表示行 provisional として保持され、syncing_after_remote_delete が引き継がれる）
       const dispB = tabB.getConversationDisplay("conv-i03-2");
       expect(dispB.rows).toHaveLength(1);
-      expect(dispB.rows[0]?.kind).toBe("local");
-      if (dispB.rows[0]?.kind === "local") {
+      expect(dispB.rows[0]?.kind).toBe("provisional");
+      if (dispB.rows[0]?.kind === "provisional") {
         expect(dispB.rows[0].syncing_after_remote_delete).toBe(true);
       }
 
@@ -1116,7 +1117,7 @@ describe("T-19 Review Round 1 Regressions", () => {
       await tabA.notifyReloginSuccess();
       await waitFor(() => {
         const row = tabB.getConversationDisplay("conv-i04-2").rows[0];
-        return row?.kind === "local" && row.syncing_after_remote_delete === true;
+        return row?.kind === "provisional" && row.syncing_after_remote_delete === true;
       });
 
       // 通信復旧後、追加 enqueue なしで定期読み直しにより確定表示へ収束すること
