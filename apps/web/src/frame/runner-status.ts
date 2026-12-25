@@ -1,8 +1,9 @@
+import { ONLINE_WINDOW_SEC } from "@ai-chat-app/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PresenceStatus } from "../components/ui/presence-dot";
 
 export const RUNNER_STATUS_POLL_INTERVAL_MS = 30_000;
-export const RUNNER_DEFAULT_ONLINE_WINDOW_SEC = 150;
+export const RUNNER_DEFAULT_ONLINE_WINDOW_SEC = ONLINE_WINDOW_SEC;
 const RELATIVE_TICK_INTERVAL_MS = 15_000;
 
 export interface RunnerRecord {

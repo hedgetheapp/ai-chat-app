@@ -1,4 +1,9 @@
-import { getJobStatusMeta, type JobStatus, type TaskStatus } from "@ai-chat-app/shared";
+import {
+  getJobStatusMeta,
+  type JobStatus,
+  ONLINE_WINDOW_SEC,
+  type TaskStatus,
+} from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import type { JobRow } from "../jobs/shared";
@@ -23,7 +28,6 @@ const BOARD_GROUPS: readonly BoardGroupKey[] = [
 
 const INITIAL_GROUP_LIMIT = 20;
 const COMPLETED_WINDOW_DAYS = 7;
-const ONLINE_WINDOW_SEC = 150;
 const MAX_CARDS_LIMIT = 100;
 
 type BoardRouteOptions = {

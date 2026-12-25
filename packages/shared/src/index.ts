@@ -8,6 +8,7 @@ export * from "./enums.js";
 export * from "./exp.js";
 export * from "./failure-reasons.js";
 export * from "./history.js";
+export * from "./runner.js";
 export * from "./summary.js";
 export * from "./time.js";
 export * from "./uuidv7.js";
