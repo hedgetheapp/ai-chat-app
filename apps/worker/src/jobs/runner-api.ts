@@ -15,6 +15,7 @@ import { incrementThreadReplyCountStatement } from "../conversations/reply-count
 import {
   buildClaimLessonSelectionStatement,
   buildClaimLessonPresentationStatement,
+  buildClaimLessonRecheckStatement,
 } from "../lessons/usage";
 import {
   buildAiArtifactInsertStatements,
@@ -744,6 +745,18 @@ async function claimCandidate(
     for (const entry of lessonAudit.auto_overflow) {
       statements.push(
         buildClaimLessonSelectionStatement(db, { ...inputFor(entry), decision: "excluded" }),
+      );
+    }
+    if (lessonAudit.auto.length === 0 && lessonAudit.auto_overflow.length === 0) {
+      statements.push(
+        buildClaimLessonRecheckStatement(db, {
+          job_id: job.id,
+          attempt_generation: generation,
+          lease_token: leaseToken,
+          project_id: lessonAudit.project_id,
+          conversation_id: job.conversation_id,
+          member_id: job.target_member_id,
+        }),
       );
     }
   }

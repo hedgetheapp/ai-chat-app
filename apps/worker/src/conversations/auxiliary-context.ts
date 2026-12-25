@@ -281,15 +281,11 @@ async function withProjectLessons(
   return {
     kind: "ok",
     context: { ...(context ?? {}), lessons },
-    ...(tracked.length > 0
-      ? {
-          lessonClaimAudit: {
-            project_id: projectId,
-            auto: candidates.auto.map(({ id, revision }) => ({ id, revision })),
-            auto_overflow: candidates.auto_overflow.map(({ id, revision }) => ({ id, revision })),
-          },
-        }
-      : {}),
+    lessonClaimAudit: {
+      project_id: projectId,
+      auto: candidates.auto.map(({ id, revision }) => ({ id, revision })),
+      auto_overflow: candidates.auto_overflow.map(({ id, revision }) => ({ id, revision })),
+    },
   };
 }
 

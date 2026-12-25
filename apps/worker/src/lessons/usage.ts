@@ -295,6 +295,59 @@ export function buildClaimLessonPresentationStatement(
 }
 
 /**
+ * 改訂9 (§30): index-only claims write no audit rows, so re-confirm the
+ * recipient's authorization inside the same batch instead. Writing the
+ * current status back only when the guard holds; otherwise NULL violates
+ * the NOT NULL status column and the whole batch (claim included) rolls
+ * back. No rows are written to any audit table.
+ */
+export function buildClaimLessonRecheckStatement(
+  db: D1Database,
+  input: {
+    job_id: string;
+    attempt_generation: number;
+    lease_token: string;
+    project_id: string;
+    conversation_id: string;
+    member_id: string;
+  },
+): D1PreparedStatement {
+  const fields = [
+    input.job_id, input.lease_token, input.project_id, input.conversation_id, input.member_id,
+  ];
+  if (
+    fields.some((value) => typeof value !== "string" || value.trim().length === 0) ||
+    !Number.isSafeInteger(input.attempt_generation) ||
+    input.attempt_generation < 1
+  ) {
+    throw new Error("invalid_claim_lesson_recheck_input");
+  }
+  return db.prepare(
+    `UPDATE ai_jobs
+     SET status = CASE WHEN EXISTS (
+       SELECT 1 FROM ai_jobs j
+       JOIN conversations c ON c.id = j.conversation_id
+       JOIN messages origin ON origin.id = j.message_id
+         AND origin.conversation_id = c.id AND origin.project_id = c.project_id
+       JOIN projects p ON p.id = c.project_id AND p.status = 'active'
+       JOIN project_members pm
+         ON pm.project_id = p.id AND pm.member_id = j.target_member_id AND pm.is_active = 1
+       JOIN ai_members mem ON mem.id = j.target_member_id AND mem.is_archived = 0
+       WHERE j.id = ? AND j.attempt_generation = ?
+         AND j.status = 'running' AND j.lease_token = ?
+         AND j.conversation_id = ? AND j.target_member_id = ?
+         AND c.scope_type IN ('project_stream', 'thread') AND c.project_id = ?
+         AND (j.project_id IS NULL OR j.project_id = c.project_id)
+     ) THEN status ELSE NULL END
+     WHERE id = ? AND attempt_generation = ? AND lease_token = ?`,
+  ).bind(
+    input.job_id, input.attempt_generation, input.lease_token,
+    input.conversation_id, input.member_id, input.project_id,
+    input.job_id, input.attempt_generation, input.lease_token,
+  );
+}
+
+/**
  * 利用記録①（claim 時）：ジョブID・試行世代・教訓IDと版・選定／選外とその理由を記録する（v0.9 §6①・④）。
  * - 義務6: lesson_revision が教訓行の実在 revision と一致しなければ拒否する。
  * - 同一 (lesson_id, job_id, attempt_generation) の再送は duplicate として無視する。
