@@ -998,7 +998,7 @@ function ruleBody(css: string, selector: string): string {
   return css.slice(open + 1, close);
 }
 
-it("指名ラベルは見出しを1行に保ち、ラベル側は縮んでグループ内に収まる", async () => {
+it("stageOne は宛先ピッカーだけを表示し、未選択時に補助行を追加しない", async () => {
   const engine = createTestEngine("recipient-label-nowrap");
   await engine.start();
   render(
@@ -1013,18 +1013,13 @@ it("指名ラベルは見出しを1行に保ち、ラベル側は縮んでグル
       />
     </OutboxProvider>,
   );
-  const select = screen.getByLabelText("指名先メンバー");
-  const label = select.closest("label");
-  expect(label).not.toBeNull();
-  expect(label?.className).not.toContain("shrink-0");
-  expect(label?.className).toContain("min-w-40");
-  expect(label?.className).toContain("max-w-full");
-  expect(label?.parentElement?.className).toContain("min-w-40");
-  const caption = label?.querySelector("span");
-  expect(caption?.textContent).toBe("1名を指名：");
-  expect(caption?.className).toContain("shrink-0");
-  expect(caption?.className).toContain("whitespace-nowrap");
-  expect(select.className).toContain("min-w-0");
+  const summary = screen.getByLabelText("宛先の選択");
+  expect(summary.tagName).toBe("SUMMARY");
+  expect(summary).toHaveTextContent("宛先：全員 ▾");
+  expect(screen.queryByLabelText("指名先メンバー")).toBeNull();
+  expect(screen.queryByText("1名を指名：")).toBeNull();
+  expect(screen.queryByText("未確定")).toBeNull();
+  expect(screen.queryByText(/送信する1名を選択/)).toBeNull();
 });
 
 it("stage-one stylesheet keeps the composer tools right-aligned when they wrap", () => {
@@ -1310,7 +1305,7 @@ it("B07–09: main and thread placeholders, unconfirmed all never enables send w
     </OutboxProvider>
   );
   const view = render(renderComposer(false));
-  const input = screen.getByPlaceholderText("メッセージを入力（1名を指名）");
+  const input = screen.getByPlaceholderText("何でも相談・タスクを投げ込む…");
   fireEvent.change(input, { target: { value: "テスト" } });
   expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
   view.rerender(renderComposer(true));
@@ -1634,19 +1629,26 @@ it("R1: all select, conflicting legacy writes, one-element enqueue and live gate
   const submit = () => fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
   submit();
   expect(spy).not.toHaveBeenCalled();
-  const summary = screen.getByLabelText("宛先の選択（未確定）");
+  const summary = screen.getByLabelText("宛先の選択");
   fireEvent.click(summary);
   const details = summary.closest("details");
   if (details) details.open = true;
   fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
   expect(selectedRecipientIds(draft())).toHaveLength(2);
+  expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "選択解除" }));
+  expect(selectedRecipientIds(draft())).toEqual([]);
+  expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
   submit();
   expect(spy).not.toHaveBeenCalled();
-  expect(screen.getByText(/複数宛先への送信は未対応/)).toBeVisible();
-  const single = screen.getByLabelText("指名先メンバー");
-  expect(single).toHaveValue("");
-  expect(screen.getByRole("option", { name: "ボブ" })).toBeInTheDocument();
-  fireEvent.change(single, { target: { value: "mem-ai-1" } });
+  fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
+  expect(selectedRecipientIds(draft())).toHaveLength(2);
+  submit();
+  expect(spy).not.toHaveBeenCalled();
+  expect(screen.queryByText(/複数宛先への送信は未対応/)).toBeNull();
+  const bob = screen.getByRole("checkbox", { name: "ボブ" });
+  expect(bob).toBeChecked();
+  fireEvent.click(bob);
   expect(selectedRecipientIds(draft())).toEqual(["mem-ai-1"]);
   expect(spy).not.toHaveBeenCalled();
   act(() =>

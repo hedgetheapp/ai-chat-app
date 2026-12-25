@@ -103,6 +103,40 @@ function usePanes() {
   return { outer, view, columns, toggle, seam, openRight: () => update("right", { open: true }) };
 }
 
+/** Mobile-only S11 shortcut. Unknown data must never appear as a current count. */
+export function MobileThreadShortcut({
+  ready,
+  activeCount,
+  asOf,
+  onOpen,
+}: {
+  readonly ready: boolean;
+  readonly activeCount: number;
+  readonly asOf: string | undefined;
+  readonly onOpen: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="v2-mobile-header-action"
+      aria-label={"スレッド一覧 進行中 " + (ready ? activeCount : "未確認")}
+      title={asOf}
+      onClick={onOpen}
+    >
+      <span aria-hidden="true">💬</span>
+      {ready && activeCount > 0 && (
+        <span
+          aria-hidden="true"
+          className="v2-mobile-thread-badge"
+          data-testid="frame-thread-count-badge"
+        >
+          {activeCount}
+        </span>
+      )}
+    </button>
+  );
+}
+
 export function AppFrame() {
   const pathname = useRouterState({
     select: (s) => s.location.pathname.replace(/\/+$/, "") || "/",
@@ -396,22 +430,32 @@ function Workspace({ pathname }: { pathname: string }) {
           ) : (
             !view.left && toggle("left")
           )}
-          <h1 className="min-w-0 flex-1 truncate text-screen-title">
-            {mobile && inProject ? (
-              <button
-                type="button"
-                data-testid="android-project-title-button"
-                className="flex min-h-11 max-w-full items-center gap-1"
-                onClick={() => projectPicker()}
-              >
-                <span className="truncate">{title}</span>
-                <ChevronDownIcon className="size-4 shrink-0" />
-              </button>
-            ) : (
-              title
-            )}
-          </h1>
-          {pathname === "/" && (
+          {mobile && pathname === "/" ? (
+            <div className="v2-mobile-main-title">
+              <h1 className="truncate text-screen-title">{title}</h1>
+              <div className="v2-mobile-main-subtitle" data-testid="frame-main-cross-ref-pill">
+                <span aria-hidden="true" className="v2-mobile-main-subtitle-dot" />
+                <span className="truncate">全プロジェクト横断参照</span>
+              </div>
+            </div>
+          ) : (
+            <h1 className="min-w-0 flex-1 truncate text-screen-title">
+              {mobile && inProject ? (
+                <button
+                  type="button"
+                  data-testid="android-project-title-button"
+                  className="flex min-h-11 max-w-full items-center gap-1"
+                  onClick={() => projectPicker()}
+                >
+                  <span className="truncate">{title}</span>
+                  <ChevronDownIcon className="size-4 shrink-0" />
+                </button>
+              ) : (
+                title
+              )}
+            </h1>
+          )}
+          {!mobile && pathname === "/" && (
             <span className="v2-topbar-pill" data-testid="frame-main-cross-ref-pill">
               全プロジェクト横断参照
             </span>
@@ -419,29 +463,36 @@ function Workspace({ pathname }: { pathname: string }) {
           {inProject && currentProject?.status === "archived" && (
             <span className="text-xs">アーカイブ済み</span>
           )}
-          {mobile && chat && (
-            <button
-              type="button"
-              aria-label={
-                "スレッド一覧 進行中 " +
-                (c?.indexState === "ready" ? groups.active.length : "未確認")
-              }
-              title={c?.snapshot?.as_of}
-              onClick={() => {
-                c?.setTab("list");
-                setSheet(true);
-              }}
-            >
-              💬{" "}
-              {c?.indexState === "ready"
-                ? groups.active.length
-                : c?.snapshot
-                  ? "—（前回 " + groups.active.length + "）"
-                  : "—"}
-            </button>
-          )}
           {!view.left && status.presence}
           {status.badge}
+          {mobile && chat && (
+            <>
+              <MobileThreadShortcut
+                ready={c?.indexState === "ready"}
+                activeCount={groups.active.length}
+                asOf={c?.snapshot?.as_of}
+                onOpen={() => {
+                  c?.setTab("list");
+                  setSheet(true);
+                }}
+              />
+              <button type="button" className="v2-mobile-header-action" aria-label="検索" disabled>
+                <svg
+                  aria-hidden="true"
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                >
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m16 16 4 4" />
+                </svg>
+              </button>
+            </>
+          )}
           {view.desktop && !view.right && toggle("right")}
         </header>
         {status.notices}

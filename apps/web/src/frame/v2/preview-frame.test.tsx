@@ -41,6 +41,7 @@ describe("C1 only, synthetic sources / semantic structure", () => {
     width(1440);
     render(<PreviewFrame />);
     expect(screen.getByTestId("ui-v2-frame")).toBeTruthy();
+    expect(screen.getByText("AIチャット", { selector: "strong" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "左ペインを再表示" })).toBeNull();
     expect(screen.queryByRole("button", { name: "右ペインを再表示" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "左ペインを閉じる" }));
