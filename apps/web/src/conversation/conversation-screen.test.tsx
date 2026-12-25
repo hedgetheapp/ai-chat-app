@@ -2897,6 +2897,60 @@ describe("Conversation screen & component tests (T-23)", () => {
     expect(screen.queryByRole("button", { name: "最新の状態を再取得" })).toBeNull();
   });
 
+  it("R3 J: header never shows a syncing indicator while polling, and sync still applies updates", async () => {
+    const engine = createTestEngine("no-header-syncing");
+    enginesToStop.push(engine);
+    let reads = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    installMainRead(async () => {
+      const n = ++reads;
+      // 初回以降の読み取りを保留し、応答待ちポーリング中の「同期中」状態を保持する。
+      if (n >= 2) await gate;
+      return jsonResponse(
+        makeSyncResponse({
+          boundary_seq: n === 1 ? 1 : 2,
+          applied_last_seq: n === 1 ? 1 : 2,
+          job_snapshot: [
+            makeJob(n === 1 ? {} : { status: "completed", result_message_id: "answer" }),
+          ],
+          messages:
+            n === 1
+              ? [makeMessage()]
+              : [
+                  makeMessage({
+                    id: "answer",
+                    server_seq: 2,
+                    sender_type: "ai_member",
+                    delivery_status: "completed",
+                  }),
+                ],
+        }),
+      );
+    });
+    renderWithRouter("/", engine);
+    await screen.findByTestId("thinking-item-job-1");
+    vi.useFakeTimers();
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(1700);
+    });
+    // ポーリング読み取りが保留中＝同期中の状態であることを先に固定する。
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(conversationSession(engine, "conv-main").snapshot().isSyncing).toBe(true);
+    // 同期中でも会話ヘッダーに「同期中…」を出さない（出入りでレイアウトがずれるため）。
+    expect(screen.queryByText("同期中…")).toBeNull();
+    // 同期自体は止めない：保留を解放すると回答が反映される。
+    await act(async () => {
+      release();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByTestId("message-row-answer")).toBeVisible();
+    expect(screen.queryByText("同期中…")).toBeNull();
+  });
+
   it("R3 E: parent and child coalesce scroll and remember empty visible turns", async () => {
     const engine = createTestEngine("scroll");
     enginesToStop.push(engine);

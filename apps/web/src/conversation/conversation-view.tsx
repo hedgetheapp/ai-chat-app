@@ -1069,9 +1069,9 @@ export function ConversationView({
           {isArchived ? (
             <span className="text-xs font-medium text-muted-foreground">アーカイブ済み</span>
           ) : null}
-          {session.isSyncing && session.hasLoadedOnce ? (
-            <span className="text-xs text-muted-foreground">同期中…</span>
-          ) : null}
+          {/* 同期中表示は出さない（2026-12-25 本人指示）：応答待ちポーリングのたびに
+              出入りしてヘッダー高さが変わり、ページ全体がカクつくため。
+              同期処理（session.isSyncing・ポーリング）自体は従来どおり動かす。 */}
         </div>
 
         <div className="relative flex flex-wrap items-center gap-2">
