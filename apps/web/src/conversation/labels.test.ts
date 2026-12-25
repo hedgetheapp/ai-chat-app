@@ -459,6 +459,19 @@ describe("evaluateReplyBodySyncState (返答待ち／本文を同期中の 3 区
 });
 
 describe("publicJobReason", () => {
+  it.each([
+    [
+      "ATTEMPTS_EXHAUSTED",
+      '["CLI_RESPONSE_INVALID"] 実行結果の形式が不正でした。',
+      "実行ツールの応答を読み取れませんでした。",
+    ],
+    ["PROVIDER_AUTH_REQUIRED", "プロバイダーの認証が必要です。", "接続先の認証が必要です。"],
+    ["CLI_TIMEOUT", "プロバイダーの認証が必要です。", "プロバイダーの認証が必要です。"],
+    ["CLI_TIMEOUT", "実行がタイムアウトしました。 詳細", "実行がタイムアウトしました。 詳細"],
+    ["CLI_TIMEOUT", '["UNKNOWN"] 任意文', '["UNKNOWN"] 任意文'],
+  ])("projects exact known labels only", (error_code, error_message, expected) => {
+    expect(publicJobReason({ error_code, error_message })).toBe(expected);
+  });
   it("names all eleven shared codes without displaying raw values", () => {
     const codes = [
       "PROVIDER_TEMPORARILY_UNAVAILABLE",

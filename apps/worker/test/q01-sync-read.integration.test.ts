@@ -362,33 +362,44 @@ function expectPlanSearch(plan: string, search: RegExp, index: RegExp, constrain
 
 describe("Q-01 sync read indexes and split snapshot", () => {
   let h: Harness | undefined;
-  let cookie: string;
+  let wideHarness: Harness | undefined;
+  type SyncFixture = {
+    h: Harness;
+    cookie: string;
+    project: Project;
+    seededJobs: Job[];
+    activeJobs: Job[];
+    expectedThreads: ThreadCount[];
+    tiedJob: Job;
+  };
+  let baseline: SyncFixture;
+  let wide: SyncFixture;
   let project: Project;
-  const seededJobs: Job[] = [];
-  const activeJobs: Job[] = [];
-  const expectedThreads: ThreadCount[] = [];
+  let activeJobs: Job[];
 
   function harness(): Harness {
     if (!h) throw new Error("Test harness not ready");
     return h;
   }
 
-  async function sync(after: number, visible?: string): Promise<SyncResult> {
+  async function sync(after: number, visible?: string, fixture = baseline): Promise<SyncResult> {
     const params = new URLSearchParams({ after_seq: String(after) });
     if (visible !== undefined) params.set("visible_turn_seqs", visible);
-    const response = await harness().dispatchFetch(
-      `${PUBLIC_ORIGIN}/api/v1/conversations/${project.conversation_id}/sync?${params}`,
-      { headers: uiHeaders(cookie, false) },
+    const response = await fixture.h.dispatchFetch(
+      `${PUBLIC_ORIGIN}/api/v1/conversations/${fixture.project.conversation_id}/sync?${params}`,
+      { headers: uiHeaders(fixture.cookie, false) },
     );
     expect(response.status).toBe(200);
     return (await response.json()) as SyncResult;
   }
 
   function history(...turns: number[]): Job[] {
-    return seededJobs.filter((job) => job.status === "completed" && turns.includes(job.turn));
+    return baseline.seededJobs.filter(
+      (job) => job.status === "completed" && turns.includes(job.turn),
+    );
   }
 
-  function expectJobs(result: SyncResult, jobs: Job[], summary: Summary): void {
+  function expectJobs(result: SyncResult, jobs: Job[], summary: Summary, fixture = baseline): void {
     const expected = [...jobs].sort(expectedJobOrder);
     expect(new Set(result.job_snapshot.map((row) => row.job_id)).size).toBe(expected.length);
     expect(
@@ -398,18 +409,20 @@ describe("Q-01 sync read indexes and split snapshot", () => {
         status,
       })),
     ).toEqual(expected.map(({ id, turn, status }) => ({ id, turn, status })));
-    expect(result.conversation_id).toBe(project.conversation_id);
+    expect(result.conversation_id).toBe(fixture.project.conversation_id);
     expect(result.summary).toEqual(summary);
-    expect(result.thread_reply_counts).toEqual(expectedThreads);
+    expect(result.thread_reply_counts).toEqual(fixture.expectedThreads);
   }
 
-  let tiedJob: Job | undefined;
   const normalSummary = { needs_attention: true, auto_progressing: true };
 
-  beforeAll(async () => {
-    h = await createHarness();
-    cookie = await signInOwner(h);
-    project = await createProject(h, cookie, "Q01 main fixture");
+  async function seedFixture(h: Harness, edge: number): Promise<SyncFixture> {
+    const cookie = await signInOwner(h);
+    const project = await createProject(h, cookie, `Q01 main fixture ${edge}`);
+    const seededJobs: Job[] = [];
+    const activeJobs: Job[] = [];
+    const expectedThreads: ThreadCount[] = [];
+    let tiedJob: Job | undefined;
     const other = await createProject(h, cookie, "Q01 unrelated fixture");
     const db = h.appDb;
     const members = await seedMembers(db, project, other);
@@ -431,18 +444,20 @@ describe("Q-01 sync read indexes and split snapshot", () => {
     }
 
     const padding: D1PreparedStatement[] = [];
-    for (let seq = 121; seq <= 199; seq += 1) {
-      // A repeated turn before row 200 catches DISTINCT applied before LIMIT.
-      padding.push(messageFixture(h.appDb, project, seq, seq === 199 ? 198 : seq));
+    for (let seq = 121; seq < edge; seq += 1) {
+      // Duplicate the penultimate turn before the cutoff to catch DISTINCT before LIMIT.
+      padding.push(messageFixture(h.appDb, project, seq, seq === edge - 1 ? edge - 2 : seq));
     }
     padding.push(
       h.appDb
-        .prepare("UPDATE conversations SET last_server_seq = 199, last_turn_seq = 199 WHERE id = ?")
-        .bind(project.conversation_id),
+        .prepare("UPDATE conversations SET last_server_seq = ?, last_turn_seq = ? WHERE id = ?")
+        .bind(edge - 1, edge - 1, project.conversation_id),
     );
-    await h.appDb.batch(padding);
+    for (let start = 0; start < padding.length; start += 100) {
+      await h.appDb.batch(padding.slice(start, start + 100));
+    }
 
-    for (let turn = 200; turn <= 202; turn += 1) {
+    for (let turn = edge; turn <= edge + 2; turn += 1) {
       const post = await postTurn(h, cookie, project, first, `Q01 page edge ${turn}`);
       const job = { id: post.jobId, turn, status: "completed", at: firstTime };
       await setJob(h.appDb, job).run();
@@ -457,7 +472,7 @@ describe("Q-01 sync read indexes and split snapshot", () => {
       [65, "unresumable"],
       [116, "handoff"],
       [117, "running"],
-      [202, "running"],
+      [edge + 2, "running"],
     ]);
     for (const [turn, status] of changed) {
       const job = seededJobs.find((candidate) => candidate.turn === turn);
@@ -500,10 +515,26 @@ describe("Q-01 sync read indexes and split snapshot", () => {
       rows.push(threadFixture(h.appDb, other, thread, firstTime));
     }
     await h.appDb.batch(rows);
-  }, hookTimeout);
+    return { h, cookie, project, seededJobs, activeJobs, expectedThreads, tiedJob };
+  }
+
+  beforeAll(async () => {
+    h = await createHarness();
+    baseline = await seedFixture(h, 200);
+    project = baseline.project;
+    activeJobs = baseline.activeJobs;
+
+    // Keep the 202-row scenario for unrelated reads; only these boundary tests use 1002 rows.
+    wideHarness = await createHarness();
+    wide = await seedFixture(wideHarness, 1000);
+  }, hookTimeout * 2);
 
   afterAll(async () => {
-    await h?.dispose();
+    try {
+      await wideHarness?.dispose();
+    } finally {
+      await h?.dispose();
+    }
   }, hookTimeout);
 
   test(
@@ -540,21 +571,26 @@ describe("Q-01 sync read indexes and split snapshot", () => {
   );
 
   test(
-    "01-M: 201st message is lookahead only; cutoff before grouping turns",
+    "01-M: 1001st message is lookahead only; cutoff before grouping turns",
     async () => {
-      const result = await sync(0);
+      const result = await sync(0, undefined, wide);
       expect(result).toMatchObject({
-        boundary_seq: 202,
-        applied_last_seq: 200,
+        boundary_seq: 1002,
+        applied_last_seq: 1000,
         has_more: true,
         reset_required: false,
       });
       expect(result.messages.map((row) => row.server_seq)).toEqual(
-        Array.from({ length: 200 }, (_, i) => i + 1),
+        Array.from({ length: 1000 }, (_, i) => i + 1),
       );
-      expect(result.messages[198]?.turn_seq).toBe(198);
-      const onPage = seededJobs.filter((job) => job.status === "completed" && job.turn <= 200);
-      expectJobs(result, [...activeJobs, ...onPage], normalSummary);
+      expect(result.messages[998]?.turn_seq).toBe(998);
+      const onPage = wide.seededJobs.filter(
+        (job) => job.status === "completed" && job.turn <= 1000,
+      );
+      const lookahead = wide.seededJobs.find((job) => job.turn === 1001);
+      if (!lookahead) throw new Error("Missing lookahead-only job");
+      expect(result.job_snapshot.some((row) => row.job_id === lookahead.id)).toBe(false);
+      expectJobs(result, [...wide.activeJobs, ...onPage], normalSummary, wide);
     },
     testTimeout,
   );
@@ -562,31 +598,35 @@ describe("Q-01 sync read indexes and split snapshot", () => {
   test(
     "visible turns: past, page and active overlap, with exact final order",
     async () => {
-      const result = await sync(199, "2,2,4,200,201,bad,-1");
+      const result = await sync(999, "2,2,4,1000,1001,bad,-1", wide);
       expect(result).toMatchObject({
-        boundary_seq: 202,
-        applied_last_seq: 202,
+        boundary_seq: 1002,
+        applied_last_seq: 1002,
         has_more: false,
         reset_required: false,
       });
-      expect(result.messages.map((row) => row.server_seq)).toEqual([200, 201, 202]);
-      expectJobs(result, [...activeJobs, ...history(2, 4, 200, 201)], normalSummary);
-      const overlap = tiedJob;
-      if (!overlap) throw new Error("Missing overlapping job");
+      expect(result.messages.map((row) => row.server_seq)).toEqual([1000, 1001, 1002]);
+      const visibleHistory = wide.seededJobs.filter(
+        (job) => job.status === "completed" && [2, 4, 1000, 1001].includes(job.turn),
+      );
+      expectJobs(result, [...wide.activeJobs, ...visibleHistory], normalSummary, wide);
+      const overlap = wide.tiedJob;
       const visibleJob = result.job_snapshot.find((row) => row.job_id === overlap.id);
       expect(visibleJob?.cancel_requested).toBe(true);
 
       // Here turn four is in the page as well as visible, and its failed job is active.
-      const triple = await sync(0, "4");
+      const triple = await sync(0, "4", wide);
       expect(triple).toMatchObject({
-        boundary_seq: 202,
-        applied_last_seq: 200,
+        boundary_seq: 1002,
+        applied_last_seq: 1000,
         has_more: true,
         reset_required: false,
       });
       expect(triple.messages.some((row) => row.server_seq === 4 && row.turn_seq === 4)).toBe(true);
-      const onPage = seededJobs.filter((job) => job.status === "completed" && job.turn <= 200);
-      expectJobs(triple, [...activeJobs, ...onPage], normalSummary);
+      const onPage = wide.seededJobs.filter(
+        (job) => job.status === "completed" && job.turn <= 1000,
+      );
+      expectJobs(triple, [...wide.activeJobs, ...onPage], normalSummary, wide);
       const sameJob = triple.job_snapshot.filter((row) => row.job_id === overlap.id);
       expect(sameJob).toEqual([
         expect.objectContaining({ turn_seq: 4, status: "failed", cancel_requested: true }),

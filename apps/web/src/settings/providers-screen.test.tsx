@@ -1,6 +1,6 @@
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { OutboxEngine, OutboxSnapshot, PendingCountState } from "../lib/outbox";
 import { createAppRouter } from "../router";
 import type { ProviderItem } from "./types";
@@ -150,6 +150,10 @@ function renderSettings(pendingState?: PendingCountState) {
 }
 
 describe("S3 ProvidersScreen key branches", () => {
+  beforeAll(async () => {
+    await import("./providers-screen");
+  });
+
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();

@@ -239,13 +239,27 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
   if (!trimmed) return null;
 
   let errorText = "";
+  let structuredHelperError = false;
+  let tokenServiceFault = false;
   let helperTokenEndpointInvalidGrant = false;
   try {
     const parsed = JSON.parse(trimmed) as unknown;
     const rec = asRecord(parsed);
     if (typeof rec?.error === "string") {
+      structuredHelperError = true;
       errorText = rec.error.trim();
       helperTokenEndpointInvalidGrant = isHelperTokenEndpointInvalidGrant(errorText);
+      if (errorText.startsWith(HELPER_TOKEN_ENDPOINT_HTTP_400_PREFIX)) {
+        try {
+          const body = asRecord(
+            JSON.parse(errorText.slice(HELPER_TOKEN_ENDPOINT_HTTP_400_PREFIX.length)),
+          );
+          tokenServiceFault =
+            body?.error === "server_error" || body?.error === "temporarily_unavailable";
+        } catch {
+          // Unparseable token-endpoint errors do not establish a transient condition.
+        }
+      }
     }
   } catch {
     errorText = trimmed.split("\n", 1)[0]?.trim() ?? "";
@@ -254,6 +268,10 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
 
   if (
     helperTokenEndpointInvalidGrant ||
+    (structuredHelperError &&
+      ((!tokenServiceFault && /^HTTP 4(?!29)\d\d from token endpoint:(?: |$)/.test(errorText)) ||
+        errorText.startsWith("refresh response missing access_token") ||
+        errorText.startsWith("token response missing access_token"))) ||
     isOAuthTokenHttpError(errorText) ||
     errorText.startsWith("HTTP 401") ||
     errorText.includes("no refresh token stored") ||
@@ -264,6 +282,16 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
       errorCode: "PROVIDER_AUTH_REQUIRED",
       reason: "auth_required",
       providerStatus: "AUTH_REQUIRED",
+    };
+  }
+  // トークンエンドポイントの一時的失敗（429 / 5xx）は再認証ではなく再試行対象。
+  // 400 + server_error / temporarily_unavailable は上記 auth 分岐を通過して
+  // 直後の HTTP 400 分岐（PROVIDER_CONFIG_INVALID）へ落ちる（この規則に含めない）。
+  if (structuredHelperError && /^HTTP (?:429|5\d\d) from token endpoint:(?: |$)/.test(errorText)) {
+    return {
+      errorCode: "PROVIDER_TEMPORARILY_UNAVAILABLE",
+      reason: "auth_refresh_failed",
+      providerStatus: "TEMPORARILY_UNAVAILABLE",
     };
   }
   if (errorText.startsWith("HTTP 400")) {
@@ -282,6 +310,32 @@ function classifyChatGptStderr(stderrSample: string): StderrClassification | nul
       reason: "usage_limit_reached",
       providerStatus: "RATE_LIMITED",
     };
+  }
+  // ネットワーク例外（接続拒否・TLS・DNS・タイムアウト等）は送信前の一時障害。
+  if (structuredHelperError && errorText.startsWith("request failed: ")) {
+    return {
+      errorCode: "PROVIDER_TEMPORARILY_UNAVAILABLE",
+      reason: "network_error",
+      providerStatus: "TEMPORARILY_UNAVAILABLE",
+    };
+  }
+  // Negative rule: any API 5xx target counts as a recoverable outage, except the
+  // token-endpoint form (handled by the dedicated branches above) and oauth/token
+  // targets (which stay auth-required via the earlier branch). Permission,
+  // rate-limit and ambiguous transport errors are not reinterpreted here.
+  if (structuredHelperError) {
+    const target = /^HTTP 5\d\d from (.+?):(?: |$)/.exec(errorText)?.[1];
+    if (
+      target !== undefined &&
+      target !== "token endpoint" &&
+      !OAUTH_TOKEN_TARGET_RE.test(target)
+    ) {
+      return {
+        errorCode: "PROVIDER_TEMPORARILY_UNAVAILABLE",
+        reason: "provider_unavailable",
+        providerStatus: "TEMPORARILY_UNAVAILABLE",
+      };
+    }
   }
   return null;
 }

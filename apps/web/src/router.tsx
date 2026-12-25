@@ -12,11 +12,8 @@ import {
   ProjectWorkspaceScreen,
   UnaffiliatedNotesPlaceholderScreen,
 } from "./conversation";
-import { ThreadIndexRoute } from "./conversation/thread-index";
 import { ThreadPanels } from "./conversation/thread-panels";
 import { ThreadWorkspace, useThreadWorkspace } from "./conversation/thread-workspace";
-import { DetailRoute } from "./documents/document-detail-screen";
-import { RevisionReviewRoute } from "./documents/revision-review-screen";
 import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
 import { useOutboxSnapshot } from "./frame/outbox-context";
 import { useUnsavedChanges } from "./frame/unsaved-changes-context";
@@ -24,17 +21,41 @@ import { AppFrame } from "./frame/v2/app-frame";
 import type { PreviewHost } from "./frame/v2/preview-boundary";
 import type { OutboxEngine } from "./lib/outbox";
 import { sanitizeRelativeRedirect } from "./lib/redirect";
-import { OutboxScreen } from "./outbox";
-import {
-  DisableScreen,
-  LoginScreen,
-  MembersScreen,
-  ProvidersScreen,
-  SetupScreen,
-} from "./settings";
-import { TaskListScreen } from "./tasks";
+import { LoginScreen } from "./settings/login-screen";
 import { isDay } from "./tasks/types";
 import { WindowsProvider } from "./windows";
+
+const LazyThreadIndexRoute = lazy(async () => ({
+  default: (await import("./conversation/thread-index")).ThreadIndexRoute,
+}));
+const LazyDetailRoute = lazy(async () => ({
+  default: (await import("./documents/document-detail-screen")).DetailRoute,
+}));
+const LazyRevisionReviewRoute = lazy(async () => ({
+  default: (await import("./documents/revision-review-screen")).RevisionReviewRoute,
+}));
+const LazyOutboxScreen = lazy(async () => ({
+  default: (await import("./outbox/outbox-screen")).OutboxScreen,
+}));
+const LazyDisableScreen = lazy(async () => ({
+  default: (await import("./settings/disable-screen")).DisableScreen,
+}));
+const LazyMembersScreen = lazy(async () => ({
+  default: (await import("./settings/members-screen")).MembersScreen,
+}));
+const LazyProvidersScreen = lazy(async () => ({
+  default: (await import("./settings/providers-screen")).ProvidersScreen,
+}));
+const LazySetupScreen = lazy(async () => ({
+  default: (await import("./settings/setup-screen")).SetupScreen,
+}));
+const LazyTaskListScreen = lazy(async () => ({
+  default: (await import("./tasks/task-list-screen")).TaskListScreen,
+}));
+
+function RouteContent({ children }: { children: ReactNode }) {
+  return <Suspense fallback={<p>読み込み中…</p>}>{children}</Suspense>;
+}
 
 export interface AppRouterOptions {
   readonly history?: RouterHistory;
@@ -146,7 +167,11 @@ function buildRouteTree(options?: AppRouterOptions) {
     path: "/threads",
     validateSearch: (s: Record<string, unknown>): { chat?: string } =>
       typeof s.chat === "string" && s.chat ? { chat: s.chat } : {},
-    component: ThreadIndexRoute,
+    component: () => (
+      <RouteContent>
+        <LazyThreadIndexRoute />
+      </RouteContent>
+    ),
   });
 
   const projectRoute = createRoute({
@@ -174,12 +199,20 @@ function buildRouteTree(options?: AppRouterOptions) {
     getParentRoute: () => rootRoute,
     path: "/documents/$documentId",
     validateSearch: validateNotesOrigin,
-    component: DetailRoute,
+    component: () => (
+      <RouteContent>
+        <LazyDetailRoute />
+      </RouteContent>
+    ),
   });
   const revisionRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/documents/$documentId/revision-review",
-    component: RevisionReviewRoute,
+    component: () => (
+      <RouteContent>
+        <LazyRevisionReviewRoute />
+      </RouteContent>
+    ),
   });
   const tasksRoute = createRoute({
     getParentRoute: () => rootRoute,
@@ -190,25 +223,41 @@ function buildRouteTree(options?: AppRouterOptions) {
       (s.taskDay === "undated" || isDay(s.taskDay))
         ? { focusTask: s.focusTask, taskDay: s.taskDay }
         : {},
-    component: TaskListScreen,
+    component: () => (
+      <RouteContent>
+        <LazyTaskListScreen />
+      </RouteContent>
+    ),
   });
 
   const settingsRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/settings",
-    component: ProvidersScreen,
+    component: () => (
+      <RouteContent>
+        <LazyProvidersScreen />
+      </RouteContent>
+    ),
   });
 
   const settingsSetupRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/settings/setup",
-    component: SetupScreen,
+    component: () => (
+      <RouteContent>
+        <LazySetupScreen />
+      </RouteContent>
+    ),
   });
 
   const settingsMembersRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/settings/members",
-    component: MembersScreen,
+    component: () => (
+      <RouteContent>
+        <LazyMembersScreen />
+      </RouteContent>
+    ),
   });
 
   const settingsMemberArchiveRoute = createRoute({
@@ -218,7 +267,11 @@ function buildRouteTree(options?: AppRouterOptions) {
       const returnTo = sanitizeRelativeRedirect(search.returnTo);
       return returnTo ? { returnTo } : {};
     },
-    component: DisableScreen,
+    component: () => (
+      <RouteContent>
+        <LazyDisableScreen />
+      </RouteContent>
+    ),
   });
 
   const settingsProviderDisableRoute = createRoute({
@@ -228,13 +281,21 @@ function buildRouteTree(options?: AppRouterOptions) {
       const returnTo = sanitizeRelativeRedirect(search.returnTo);
       return returnTo ? { returnTo } : {};
     },
-    component: DisableScreen,
+    component: () => (
+      <RouteContent>
+        <LazyDisableScreen />
+      </RouteContent>
+    ),
   });
 
   const outboxRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/outbox",
-    component: OutboxScreen,
+    component: () => (
+      <RouteContent>
+        <LazyOutboxScreen />
+      </RouteContent>
+    ),
   });
 
   const loginRoute = createRoute({

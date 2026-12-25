@@ -1,7 +1,7 @@
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   type CancelResult,
   type ConversationDisplayState,
@@ -509,6 +509,10 @@ function GenerationGuardHarness({
 }
 
 describe("S21 OutboxScreen", () => {
+  beforeAll(async () => {
+    await import("./outbox-screen");
+  });
+
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();

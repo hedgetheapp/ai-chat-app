@@ -51,6 +51,7 @@ export type JobRow = {
   usage_total_tokens: number | null;
   error_code: string | null;
   error_message: string | null;
+  failure_diagnostic: string | null;
   created_at: string;
   updated_at: string;
 };
