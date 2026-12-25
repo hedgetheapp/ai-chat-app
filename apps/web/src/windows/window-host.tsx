@@ -279,7 +279,7 @@ function WindowShell({
 }
 
 /**
- * CommonFrame 右カラム（操作領域）内に絶対配置するウィンドウ層。
+ * v2 フレームの右カラム（操作領域）内に絶対配置するウィンドウ層。
  * ホストのリサイズ監視、IME/フォーカス連動 Esc、未保存閉鎖確認ダイアログを束ねる。
  */
 export function WindowHost({

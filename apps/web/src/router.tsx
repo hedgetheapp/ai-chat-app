@@ -12,9 +12,8 @@ import {
   ProjectWorkspaceScreen,
   UnaffiliatedNotesPlaceholderScreen,
 } from "./conversation";
-import { ThreadPanels } from "./conversation/thread-panels";
-import { ThreadWorkspace, useThreadWorkspace } from "./conversation/thread-workspace";
-import { CommonFrame, OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
+import { ThreadWorkspace } from "./conversation/thread-workspace";
+import { OutboxProvider, ProjectsProvider, UnsavedChangesProvider } from "./frame";
 import { useOutboxSnapshot } from "./frame/outbox-context";
 import { useUnsavedChanges } from "./frame/unsaved-changes-context";
 import { AppFrame } from "./frame/v2/app-frame";
@@ -93,21 +92,13 @@ function PreviewOrNormalRoot({ normal: Normal }: { normal: () => ReactNode }): R
   return isPreview ? <Outlet /> : <Normal />;
 }
 
-function CommonThreadFallback() {
-  const c = useThreadWorkspace();
-  return c?.target ? (
-    <ThreadPanels mobile project={c.target.ref.project_id} onExit={c.close} />
-  ) : null;
-}
 function buildRouteTree(options?: AppRouterOptions) {
-  // CommonFrame is retained as legacy fallback; it is not the canonical DESIGN-v2 frame.
-  const Frame = import.meta.env.VITE_APP_FRAME === "common" ? CommonFrame : AppFrame;
-  // biome-ignore lint/correctness/noComponentHookFactories: Frame はルートツリー構築時に VITE_APP_FRAME で選ぶ必要があるため、構築関数の中で定義する
+  // biome-ignore lint/correctness/noComponentHookFactories: AppWithThreads is defined once per route tree, outside React's render cycle.
   function AppWithThreads() {
     const path = useRouterState({ select: (s) => s.location.pathname });
     const { hasUnsavedChanges, hasUnsavedChangesNow } = useUnsavedChanges();
     const authPaused = useOutboxSnapshot().meta?.auth_paused === true;
-    if (path === "/login") return <Frame />;
+    if (path === "/login") return <AppFrame />;
     return (
       <ThreadWorkspace
         path={path.replace(/\/+$/, "") || "/"}
@@ -115,8 +106,7 @@ function buildRouteTree(options?: AppRouterOptions) {
         isDirtyNow={hasUnsavedChangesNow}
         authPaused={authPaused}
       >
-        <Frame />
-        {Frame === CommonFrame && <CommonThreadFallback />}
+        <AppFrame />
       </ThreadWorkspace>
     );
   }
