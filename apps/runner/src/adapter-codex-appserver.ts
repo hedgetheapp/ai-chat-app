@@ -45,6 +45,7 @@ type Session = {
   model: string;
   effort: string | null;
   customPromptHash: string;
+  auxiliaryHash?: string;
   creationPriorIds: string[];
   absorbed: { messageId: string; responseMd: string }[];
   appendedIds: string[];
@@ -63,6 +64,8 @@ function object(value: unknown): Obj | undefined {
 function hash(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
+
+const EMPTY_AUXILIARY_HASH = hash("");
 
 function directory(path: string): string {
   mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -101,6 +104,7 @@ function isSession(value: unknown): value is Session {
     typeof s.model === "string" &&
     (s.effort === null || typeof s.effort === "string") &&
     typeof s.customPromptHash === "string" &&
+    (s.auxiliaryHash === undefined || typeof s.auxiliaryHash === "string") &&
     Array.isArray(s.creationPriorIds) &&
     s.creationPriorIds.every((id) => typeof id === "string") &&
     Array.isArray(s.absorbed) &&
@@ -426,6 +430,7 @@ function readUsage(last: unknown): SessionOutcome["usage"] {
   const out: NonNullable<SessionOutcome["usage"]> = {};
   for (const [k, p] of [
     ["input_tokens", "inputTokens"],
+    ["cached_tokens", "cachedInputTokens"],
     ["output_tokens", "outputTokens"],
     ["thinking_tokens", "reasoningOutputTokens"],
     ["total_tokens", "totalTokens"],
@@ -911,7 +916,13 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       throw e;
     }
   }
-  private async prepare(input: ExecutionInput, t: Turn, model: string, r: Run) {
+  private async prepare(
+    input: ExecutionInput,
+    t: Turn,
+    model: string,
+    r: Run,
+    auxiliaryHash: string | undefined,
+  ) {
     let h = await this.ensure(r);
     this.check(r);
     const j = input.claim.job,
@@ -923,6 +934,8 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     const cwd = this.workPath(cid, mid);
     const params = { cwd, model, sandbox: CODEX_SANDBOX_MODE, approvalPolicy: "never" };
     let s = this.sessions.get(k);
+    let freshReason: NonNullable<SessionOutcome["adapter_start_reason"]> = "no_record";
+    let reuseForm: "continued" | "resumed" = "continued";
     const analysis =
       s && s.model === model && reusable(s, ph)
         ? analyzeSessionHistory(
@@ -936,6 +949,19 @@ export class CodexAppServerAdapter implements ProviderAdapter {
           )
         : undefined;
     if (s && !analysis?.ok) {
+      freshReason = analysis === undefined ? "not_reusable" : "history_mismatch";
+      this.forget(k, s);
+      s = undefined;
+    }
+    // An explicitly empty snapshot cannot erase context already present in a thread.
+    // Omission (undefined) and legacy records with no known snapshot are not deletions.
+    if (
+      s &&
+      auxiliaryHash === EMPTY_AUXILIARY_HASH &&
+      s.auxiliaryHash !== undefined &&
+      s.auxiliaryHash !== EMPTY_AUXILIARY_HASH
+    ) {
+      freshReason = "not_reusable";
       this.forget(k, s);
       s = undefined;
     }
@@ -950,6 +976,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
           resumeDeadline,
         );
       } catch {
+        freshReason = "resume_failed";
         this.forget(k, s);
         s = undefined;
         // A resume contains no user turn. A dead host can be replaced before
@@ -963,10 +990,11 @@ export class CodexAppServerAdapter implements ProviderAdapter {
           throw new Error("resume_identity_mismatch");
         }
         s.hostGeneration = h.generation;
+        reuseForm = "resumed";
       }
     }
     this.check(r);
-    if (s) return { s, k, h, fresh: false, delta };
+    if (s) return { s, k, h, delta, start: { adapter_start_form: reuseForm } };
     // No surviving table entry grants reuse. Clean only this key's private cwd.
     rmSync(cwd, { recursive: true, force: true });
     directory(cwd);
@@ -996,7 +1024,13 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         turnCount: 0,
         hostGeneration: h.generation,
       };
-      return { s: session, k, h, fresh: true, delta: [] };
+      return {
+        s: session,
+        k,
+        h,
+        delta: [],
+        start: { adapter_start_form: "fresh" as const, adapter_start_reason: freshReason },
+      };
     } catch (e) {
       rmSync(cwd, { recursive: true, force: true });
       throw e;
@@ -1011,8 +1045,12 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     let prep: Awaited<ReturnType<CodexAppServerAdapter["prepare"]>> | undefined,
       keep = false;
     try {
-      prep = await this.prepare(input, t, model, r);
-      const { s, h, k, fresh, delta } = prep;
+      const auxField = input.claim.auxiliary_context;
+      const serializedAux = serializeAuxiliaryContext(auxField);
+      const auxiliaryHash = auxField === undefined ? undefined : hash(serializedAux);
+      prep = await this.prepare(input, t, model, r, auxiliaryHash);
+      const { s, h, k, delta, start } = prep;
+      const fresh = start.adapter_start_form === "fresh";
       this.check(r);
       const l = this.options.limits;
       const historyLimitBytes = l?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES;
@@ -1021,9 +1059,10 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       const normalize = (text: string) => text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
       // 補助コンテキストは履歴と同じ上限に合算で計測される。履歴の直列化上限は
       // 補助コンテキストの実バイト数を差し引いた残りにする（0 未満にはしない）。
-      // 差分パスでは補助コンテキストが空なので上限は変わらない。
-      const aux = fresh ? normalize(serializeAuxiliaryContext(input.claim.auxiliary_context)) : "";
-      const historyCapBytes = Math.max(0, historyLimitBytes - utf8ByteLength(aux));
+      const sendAux = fresh || (auxiliaryHash !== undefined && auxiliaryHash !== s.auxiliaryHash);
+      const aux = sendAux ? normalize(serializedAux) : "";
+      const auxiliaryBytes = utf8ByteLength(aux);
+      const historyCapBytes = Math.max(0, historyLimitBytes - auxiliaryBytes);
       // 新規セッションでは作成時履歴、再利用では差分を直列化する。どちらも上限で
       // 古い側から落ちるため、実際に出力へ含まれた entry を併せて受け取る。
       const historySerialization = serializeStructuredHistoryWithInclusion(
@@ -1043,7 +1082,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       });
       const measured = evaluatePreSendMeasurements({
         historyBytes: utf8ByteLength(history),
-        auxiliaryBytes: utf8ByteLength(aux),
+        auxiliaryBytes,
         checkHistory: (fresh && t.priorHistory.length > 0) || (!fresh && delta.length > 0),
         historyLimitBytes,
         currentTurnBytes: utf8ByteLength(current),
@@ -1110,6 +1149,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
           t.priorHistory,
         );
       }
+      if (auxiliaryHash !== undefined) s.auxiliaryHash = auxiliaryHash;
       s.turnCount++;
       s.lastUsedAtMs = Date.now();
       this.sessions.set(k, s);
@@ -1131,6 +1171,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
             : t.priorHistory.length
               ? "fresh_with_history"
               : "fresh_initial",
+          ...start,
           usage: active.usage,
         },
       };
