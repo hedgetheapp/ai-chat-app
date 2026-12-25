@@ -127,6 +127,42 @@ const schemas: Record<AuditEventType, Schema> = {
     deferred_at: "time",
     next_retry_at: "time",
   },
+  // Producer: apps/worker/src/mcp/write-tools.ts (auditWriteTool /
+  // writeToolAuditStatement). generation is null for calls that present no
+  // generation (claim_job, list_events, dispatch refusals); result_code is
+  // "ok", "internal_error", or an McpErrorCode; side_effects is set only by
+  // complete_job.
+  "mcp.write_tool": {
+    connection_id: "id",
+    tool: [
+      "claim_job",
+      "report_started",
+      "get_job_status",
+      "report_progress",
+      "complete_job",
+      "list_events",
+    ],
+    generation: "nat",
+    result_code: [
+      "ok",
+      "internal_error",
+      "unauthorized",
+      "connection_inactive",
+      "not_found",
+      "validation_error",
+      "snapshot_changed",
+      "candidate_no_longer_available",
+      "response_too_large",
+      "rate_limited",
+      "not_implemented",
+      "already_claimed",
+      "stale_generation",
+      "cancel_requested",
+      "result_mismatch",
+      "already_finalized",
+    ],
+    side_effects: ["applied", "unconfirmed", "none"],
+  },
 };
 
 const reservedActors = ["worker", "lease-sweep", "watchdog", "system", "__overflow__"];
