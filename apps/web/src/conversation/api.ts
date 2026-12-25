@@ -5,13 +5,7 @@ import type {
   MessageSenderType,
 } from "@ai-chat-app/shared";
 import { isMemberThemeColor } from "../components/member/member-theme-color";
-import {
-  ApiBodyReadError,
-  fetchJsonDedupedGET,
-  fetchJson as fetchTransportJson,
-  isRecord,
-  MEMBERS_ARCHIVED_LIST_SCOPE,
-} from "../lib/api-client";
+import { ApiBodyReadError, fetchJson as fetchTransportJson, isRecord } from "../lib/api-client";
 import type { ConfirmedMessage } from "../lib/outbox";
 import type {
   BatonSourceType,
@@ -630,23 +624,18 @@ async function fetchReadJson(
   url: string,
   signal: AbortSignal | undefined,
   fetchFn: typeof fetch,
-  shareArchivedMembers = false,
 ): Promise<unknown> {
   let response: Awaited<ReturnType<typeof fetchTransportJson>>;
   try {
-    response = shareArchivedMembers
-      ? await fetchJsonDedupedGET(url, {
-          signal,
-          fetchFn,
-          dedupScope: MEMBERS_ARCHIVED_LIST_SCOPE,
-          readBody: () => true,
-        })
-      : await fetchTransportJson(url, {
-          method: "GET",
-          signal,
-          fetchFn,
-          captureBodyFailure: true,
-        });
+    // W-5 retreat (design v3 retreat clause): the members group does not use
+    // the in-flight dedup. Sharing it changed the startup sync call count, so
+    // members reads use the plain shared transport only (reduction not met).
+    response = await fetchTransportJson(url, {
+      method: "GET",
+      signal,
+      fetchFn,
+      captureBodyFailure: true,
+    });
   } catch (error) {
     if (error instanceof ApiBodyReadError) {
       // The legacy extractError keeps the HTTP status on unreadable error bodies.
@@ -865,7 +854,7 @@ export async function fetchMembers(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<readonly ConversationMember[]> {
   const url = includeArchived ? "/api/v1/members?include_archived=1" : "/api/v1/members";
-  const raw = await fetchReadJson(url, signal, fetchFn, includeArchived);
+  const raw = await fetchReadJson(url, signal, fetchFn);
   if (!isRecord(raw) || !Array.isArray(raw.members)) {
     throw new ConversationApiError("Invalid members response", 500, "invalid_response");
   }

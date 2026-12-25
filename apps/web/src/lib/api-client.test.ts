@@ -339,15 +339,15 @@ describe("in-flight GET (synthetic fetch, no real requests)", () => {
 });
 
 describe("ordinary UI adapter boundaries, injected fetch only", () => {
-  it("members: conversation and outbox with archived query share one fetch", async () => {
-    const pending = deferred<Response>();
-    const fetchFn = vi.fn<typeof fetch>().mockReturnValue(pending.promise);
+  it("members: conversation and outbox with archived query fetch independently (dedup retreated)", async () => {
+    const row = { id: "fixture", name: "Fixture", is_archived: 0, role_title: "" };
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(async () => json({ members: [row] }));
     const a = fetchMembers(true, undefined, fetchFn);
     const b = fetchMembersList(new AbortController().signal, fetchFn);
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+    // W-5 retreat: the members group no longer shares an in-flight fetch.
+    expect(fetchFn).toHaveBeenCalledTimes(2);
     expect(fetchFn.mock.calls[0]?.[0]).toBe("/api/v1/members?include_archived=1");
-    const row = { id: "fixture", name: "Fixture", is_archived: 0, role_title: "" };
-    pending.resolve(json({ members: [row] }));
+    expect(fetchFn.mock.calls[1]?.[0]).toBe("/api/v1/members?include_archived=1");
     expect(await a).toEqual([expect.objectContaining({ id: row.id, is_archived: false })]);
     expect(await b).toEqual({
       ok: true,
@@ -412,8 +412,8 @@ describe("ordinary UI adapter boundaries, injected fetch only", () => {
   });
 });
 
-describe("members GET: participant-specific body decisions, injected fetch only", () => {
-  it("non-200 ends outbox before the shared conversation error body is complete", async () => {
+describe("members GET: independent body decisions after dedup retreat, injected fetch only", () => {
+  it("non-200 ends outbox before the conversation error body is complete", async () => {
     const body = deferred<unknown>();
     const response = new Response(null, { status: 503 });
     const read = vi.spyOn(response, "json").mockReturnValue(body.promise);
@@ -431,15 +431,15 @@ describe("members GET: participant-specific body decisions, injected fetch only"
         return { value: undefined, error };
       },
     );
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+    // W-5 retreat: each module issues its own fetch (no sharing).
+    expect(fetchFn).toHaveBeenCalledTimes(2);
 
     // The body promise remains unresolved until after this public result.
     await expect(outbox).resolves.toEqual({ ok: false, members: [] });
     expect(conversationSettled).toBe(false);
     expect(read).toHaveBeenCalledTimes(1);
-    // A completed header-only reader has no remaining cancellation ownership.
-    outboxCtl.abort();
-    expect(fetchFn.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    // The outbox fetch carries the caller's own signal directly.
+    expect(fetchFn.mock.calls[0]?.[1]?.signal).toBe(outboxCtl.signal);
 
     body.resolve({ error: "fixture_unavailable", message: "Fixture message" });
     const result = await conversation;
@@ -449,7 +449,7 @@ describe("members GET: participant-specific body decisions, injected fetch only"
       code: "fixture_unavailable",
       message: "Fixture message",
     });
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
     expect(read).toHaveBeenCalledTimes(1);
   });
 
@@ -483,7 +483,8 @@ describe("members GET: participant-specific body decisions, injected fetch only"
     const outbox = fetchMembersList(new AbortController().signal, fetchFn);
 
     await expect(outbox).resolves.toEqual({ ok: false, members: [] });
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+    // W-5 retreat: the outbox issues its own fetch instead of joining.
+    expect(fetchFn).toHaveBeenCalledTimes(2);
     expect(read).toHaveBeenCalledTimes(1);
 
     body.resolve({ error: "fixture_unavailable", message: "Late fixture message" });

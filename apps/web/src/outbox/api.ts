@@ -1,9 +1,4 @@
-import {
-  fetchJson,
-  fetchJsonDedupedGET,
-  isRecord,
-  MEMBERS_ARCHIVED_LIST_SCOPE,
-} from "../lib/api-client";
+import { fetchJson, isRecord } from "../lib/api-client";
 
 export type ConversationScopeType = "main" | "project_stream" | "thread";
 
@@ -146,10 +141,12 @@ export async function fetchMembersList(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<FetchMembersResult> {
   try {
-    const response = await fetchJsonDedupedGET("/api/v1/members?include_archived=1", {
+    // W-5 retreat (design v3 retreat clause): members reads do not use the
+    // in-flight dedup; plain shared transport only (reduction not met).
+    const response = await fetchJson("/api/v1/members?include_archived=1", {
+      method: "GET",
       signal,
       fetchFn,
-      dedupScope: MEMBERS_ARCHIVED_LIST_SCOPE,
       readBody: (info) => info.status === 200,
     });
     if (signal.aborted || response.status !== 200 || response.parseFailed) {
