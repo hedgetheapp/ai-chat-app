@@ -134,6 +134,19 @@ describe("通常ルートのフレーム", () => {
     expect(screen.getAllByRole("separator")).toHaveLength(2);
   });
 
+  it("メイン会話では上部バーに全プロジェクト横断参照ピルを表示する", async () => {
+    mount();
+    await screen.findByTestId("ui-v2-app-frame");
+    const pill = await screen.findByTestId("frame-main-cross-ref-pill");
+    expect(pill).toHaveTextContent("全プロジェクト横断参照");
+  });
+
+  it("メイン会話以外では横断参照ピルを表示しない", async () => {
+    mount("/tasks");
+    await screen.findByTestId("ui-v2-app-frame");
+    expect(screen.queryByTestId("frame-main-cross-ref-pill")).toBeNull();
+  });
+
   it("common 指定で旧フレームに戻る", async () => {
     vi.stubEnv("VITE_APP_FRAME", "common");
     mount();

@@ -232,6 +232,8 @@
 }
 .t25-text-action {
   text-decoration: underline;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .t25-sheet-backdrop {
   justify-items: end;

@@ -411,6 +411,11 @@ function Workspace({ pathname }: { pathname: string }) {
               title
             )}
           </h1>
+          {pathname === "/" && (
+            <span className="v2-topbar-pill" data-testid="frame-main-cross-ref-pill">
+              全プロジェクト横断参照
+            </span>
+          )}
           {inProject && currentProject?.status === "archived" && (
             <span className="text-xs">アーカイブ済み</span>
           )}

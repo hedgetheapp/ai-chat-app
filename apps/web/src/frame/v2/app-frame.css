@@ -72,6 +72,16 @@
   padding-inline: 6px;
   color: var(--color-accent);
 }
+.v2-topbar-pill {
+  flex: none;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-chrome, #f6f8fc);
+  color: var(--color-muted-foreground, #5f6368);
+  font-size: var(--text-badge);
+  padding: 2px 8px;
+  white-space: nowrap;
+}
 .v2-badge span {
   border-radius: var(--radius-pill);
   padding: 3px 8px;
