@@ -277,12 +277,9 @@ export function ConversationComposer({
           )}
           {multiPicker && (
             <details className="cv-picker">
-              <summary aria-label={ids.length ? "宛先の選択" : "宛先の選択（未確定）"}>
+              <summary aria-label="宛先の選択">
                 {ids.length === 0 ? (
-                  <>
-                    <span className="cv-recipient">宛先：全員 ▾</span>
-                    <small>未確定</small>
-                  </>
+                  <span className="cv-recipient">宛先：全員 ▾</span>
                 ) : (
                   ids.map((id) => (
                     <span key={id} className="cv-recipient">
@@ -316,30 +313,30 @@ export function ConversationComposer({
               </fieldset>
             </details>
           )}
-          {/* 単一指名が現行の送信契約。新旧の表示面で同じ明示選択を編集する。 */}
-          <label className="inline-flex min-w-40 max-w-full items-center gap-1.5">
-            <span className="shrink-0 whitespace-nowrap">
-              {stageOne ? "1名を指名：" : "指名先："}
-            </span>
-            <select
-              aria-label="指名先メンバー"
-              data-testid={`composer-recipient-${conversationId}`}
-              value={selectedMember ? selectedMember.id : ""}
-              disabled={membersLoading || submitting || !!membersError}
-              onChange={(event) => changeIds(event.target.value ? [event.target.value] : [])}
-              className="min-h-8 min-w-0 rounded-[var(--radius-md)] border border-input bg-surface px-2 py-1 text-xs text-foreground"
-            >
-              <option value="">{membersLoading ? "読み込み中…" : "指名先を選択"}</option>
-              {activeCandidates.map((member) => (
-                <option key={member.id} value={member.id}>
-                  {member.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          {/* 通常面は上のピッカーだけで選択する。旧形の指名先セレクトは維持する。 */}
+          {!stageOne && (
+            <label className="inline-flex min-w-40 max-w-full items-center gap-1.5">
+              <span className="shrink-0 whitespace-nowrap">指名先：</span>
+              <select
+                aria-label="指名先メンバー"
+                data-testid={`composer-recipient-${conversationId}`}
+                value={selectedMember ? selectedMember.id : ""}
+                disabled={membersLoading || submitting || !!membersError}
+                onChange={(event) => changeIds(event.target.value ? [event.target.value] : [])}
+                className="min-h-8 min-w-0 rounded-[var(--radius-md)] border border-input bg-surface px-2 py-1 text-xs text-foreground"
+              >
+                <option value="">{membersLoading ? "読み込み中…" : "指名先を選択"}</option>
+                {activeCandidates.map((member) => (
+                  <option key={member.id} value={member.id}>
+                    {member.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
 
-        {validIds === null && (
+        {!stageOne && validIds === null && (
           <p className="text-xs text-muted-foreground">
             {ids.length > 1
               ? "複数宛先への送信は未対応です。送信する1名を選択してください。"
@@ -415,7 +412,7 @@ export function ConversationComposer({
             thread
               ? "スレッドに返信…"
               : stageOne
-                ? "メッセージを入力（1名を指名）"
+                ? "何でも相談・タスクを投げ込む…"
                 : "メッセージを入力"
           }
           className="min-h-[44px] w-full flex-1 resize-y rounded-[var(--radius-md)] border border-input bg-surface px-3 py-2 text-sm leading-[var(--density-message-leading)] text-foreground placeholder:text-muted-foreground"

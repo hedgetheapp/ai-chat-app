@@ -19,7 +19,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { navigationTo } from "../board/landing";
 import { beginRead, operationsFor } from "../board/store";
@@ -271,6 +271,34 @@ class MockResizeObserver {
       this.callback(entries, this as unknown as ResizeObserver);
     }
   }
+}
+
+// Phase 1 no longer opens a conversation via the header. The R3 C cases
+// supply the same embedded view directly, with its read-only state
+// controlled by its owner.
+function WindowFixture({
+  conversationId,
+  archived,
+}: {
+  conversationId: string;
+  archived: boolean;
+}) {
+  const [readOnly, setReadOnly] = useState(true);
+  return (
+    <>
+      <button type="button" onClick={() => setReadOnly(archived)}>
+        試験用状態を確定
+      </button>
+      <ConversationView
+        conversationId={conversationId}
+        displayTitle="Alpha プロジェクト"
+        isMainConversation={false}
+        projectId="proj-alpha"
+        isArchived={readOnly}
+        isInWindow
+      />
+    </>
+  );
 }
 
 describe("Conversation screen & component tests (T-23)", () => {
@@ -1248,7 +1276,7 @@ describe("Conversation screen & component tests (T-23)", () => {
   });
 
   describe("ConversationView integration (末尾追従／新着・スレッド展開・着地・小窓・未所属ノート)", () => {
-    it("supports tail follow / past scroll + jump-to-latest, inline thread expansion, reply_count sync, mini-window deduplication, and unaffiliated notes link", async () => {
+    it("supports tail follow, inline threads and reply counts without the removed Phase 1 shortcuts", async () => {
       const engine = createTestEngine("conv-view-full");
       enginesToStop.push(engine);
 
@@ -1360,7 +1388,7 @@ describe("Conversation screen & component tests (T-23)", () => {
         return jsonResponse({}, 404);
       });
 
-      const { router } = renderWithRouter("/", engine);
+      renderWithRouter("/", engine);
       await waitFor(() => {
         expect(screen.getByTestId("message-row-msg-2")).toBeInTheDocument();
       });
@@ -1418,33 +1446,11 @@ describe("Conversation screen & component tests (T-23)", () => {
         expect(screen.getByTestId("thread-toggle-msg-2")).toHaveTextContent("返信 2件（閉じる）");
       });
 
-      // 小窓：自会話（メイン会話）は候補に出ず、他プロジェクトを開くと同一対象 1 ウィンドウ
-      fireEvent.click(screen.getByTestId("open-mini-window-menu-conv-main"));
-      const menu = screen.getByTestId("mini-window-menu");
-      expect(within(menu).queryByRole("menuitem", { name: "メイン会話" })).not.toBeInTheDocument();
-      fireEvent.click(within(menu).getByRole("menuitem", { name: "Alpha プロジェクト" }));
-
-      await waitFor(() => {
-        expect(screen.getByTestId("window-panel-conversation:conv-proj-alpha")).toBeInTheDocument();
-      });
-
-      // 同じ対象をもう一度開いても複製されない（1 ウィンドウのみ）
-      fireEvent.click(screen.getByTestId("open-mini-window-menu-conv-main"));
-      fireEvent.click(
-        within(screen.getByTestId("mini-window-menu")).getByRole("menuitem", {
-          name: "Alpha プロジェクト",
-        }),
-      );
-      await waitFor(() => {
-        expect(screen.getAllByTestId("window-panel-conversation:conv-proj-alpha")).toHaveLength(1);
-      });
-
-      // 常設の未所属ノート一覧へ遷移
-      fireEvent.click(screen.getByTestId("s8-unaffiliated-notes-link"));
-      await waitFor(() => {
-        expect(router.state.location.pathname).toBe("/documents/unaffiliated");
-        expect(screen.getByRole("heading", { name: "未所属ノート" })).toBeInTheDocument();
-      });
+      const main = within(screen.getByTestId("conversation-view-conv-main"));
+      expect(main.queryByRole("button", { name: "別の会話を小窓で開く" })).toBeNull();
+      expect(main.queryByTestId("mini-window-menu")).toBeNull();
+      expect(main.queryByTestId("s8-unaffiliated-notes-link")).toBeNull();
+      expect(main.queryByRole("link", { name: "未所属ノート" })).toBeNull();
     });
 
     it("ボードから本文取得済みの完了ジョブに移動すると、状態欄のない起点行に着地する", async () => {
@@ -2417,10 +2423,8 @@ describe("Conversation screen & component tests (T-23)", () => {
       await act(async () => release());
       expect(within(view).getByLabelText("Beta プロジェクトへのメッセージ")).toBeInTheDocument();
       expect(screen.queryByTestId("conversation-view-stream-proj-alpha")).toBeNull();
-      const member = await within(view).findByRole("option", { name: "ボブ" });
-      fireEvent.change(within(view).getByLabelText("指名先メンバー"), {
-        target: { value: member.getAttribute("value") },
-      });
+      fireEvent.click(within(view).getByLabelText("宛先の選択"));
+      fireEvent.click(await within(view).findByRole("checkbox", { name: "ボブ" }));
       fireEvent.change(within(view).getByTestId("composer-input-stream-proj-beta"), {
         target: { value: "B宛" },
       });
@@ -2609,29 +2613,12 @@ describe("Conversation screen & component tests (T-23)", () => {
     }
   });
 
-  it.each([
-    [true, "forward"],
-    [false, "forward"],
-    [false, "reverse"],
-    [true, "reverse"],
-    [true, "repeat"],
-    [false, "repeat"],
-  ] as const)(
-    "R3 C: mini window keeps archive evidence until rechecked (archived=%s, %s)",
-    async (archived, _run) => {
+  it.each([true, false])(
+    "R3 C: an embedded conversation respects its owner's confirmed archive state (%s)",
+    async (archived) => {
       const engine = createTestEngine("mini-conflict");
-      enginesToStop.push(engine);
       const enqueue = vi.spyOn(engine, "enqueue");
       const id = "conv-proj-alpha";
-      const detail = makeConversationDetail({
-        id,
-        scope_type: "project_stream",
-        project_id: "proj-alpha",
-        project_is_archived: true,
-        project_status: "archived",
-      });
-      let release!: () => void;
-      let rechecks = 0;
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
         const url = String(input);
         if (url.includes("/projects/proj-alpha/members"))
@@ -2650,21 +2637,6 @@ describe("Conversation screen & component tests (T-23)", () => {
           return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
         if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
         if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
-        if (url.endsWith("/conversations/main")) return jsonResponse(makeConversationDetail());
-        if (url.includes("/conversations?project_id="))
-          return jsonResponse({ conversations: [detail] });
-        if (url.endsWith(`/conversations/${id}`)) {
-          rechecks++;
-          await new Promise<void>((resolve) => {
-            release = resolve;
-          });
-          return jsonResponse({
-            ...detail,
-            project_is_archived: archived,
-            project_status: archived ? "archived" : "active",
-          });
-        }
-        if (url.includes("/conv-main/sync")) return jsonResponse(makeSyncResponse());
         if (url.includes(`/${id}/sync`))
           return jsonResponse(
             makeSyncResponse({
@@ -2678,9 +2650,7 @@ describe("Conversation screen & component tests (T-23)", () => {
         if (url.endsWith("/jobs/job-1/cancel")) throw new TypeError("lost");
         return jsonResponse({ providers: [] });
       });
-      renderWithRouter("/", engine);
-      fireEvent.click(await screen.findByTestId("open-mini-window-menu-conv-main"));
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Alpha プロジェクト" }));
+      renderInProviders(<WindowFixture conversationId={id} archived={archived} />, engine);
       const windowView = within(await screen.findByTestId(`conversation-view-${id}`));
       expect(await windowView.findByTestId(`conversation-readonly-${id}`)).toBeVisible();
       expect(windowView.queryByTestId(`composer-submit-${id}`)).toBeNull();
@@ -2689,10 +2659,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(cancel).toBeEnabled();
       fireEvent.click(cancel);
       expect(await windowView.findByRole("button", { name: "操作結果を再照会" })).toBeEnabled();
-      await act(async () => {
-        release();
-      });
-      expect(rechecks).toBe(1);
+      fireEvent.click(screen.getByRole("button", { name: "試験用状態を確定" }));
       if (archived) {
         expect(windowView.getByTestId(`conversation-readonly-${id}`)).toBeVisible();
         expect(windowView.queryByTestId(`composer-input-${id}`)).toBeNull();

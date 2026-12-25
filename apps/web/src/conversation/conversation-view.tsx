@@ -13,13 +13,10 @@ import { FetchErrorView, StatusBanner } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useProjects, useProvidersStatus } from "../frame";
 import { cn } from "../lib/utils";
-import { useWindows } from "../windows";
 import {
   ConversationApiError,
   createOrOpenThread,
-  fetchConversationDetail,
   fetchConversations,
-  fetchMainConversation,
   fetchMembers,
   fetchProjectMembers,
 } from "./api";
@@ -48,12 +45,7 @@ import { conversationSessionStore } from "./store";
 import { conversationSession, useConversationSyncSession } from "./sync-session";
 import { SyncTools, useNoticeJump } from "./sync-tools";
 import { ThreadHandoff, useThreadMemberSource, useThreadWorkspace } from "./thread-workspace";
-import type {
-  ConversationDetail,
-  ConversationMember,
-  LandingRequest,
-  SyncJobSnapshot,
-} from "./types";
+import type { ConversationMember, LandingRequest, SyncJobSnapshot } from "./types";
 
 /**
  * S8/S9 の着地対象。ルート側が同じ依頼を新しいオブジェクトで描画し直しても、
@@ -88,7 +80,6 @@ export function landingIdentity(
   ]);
 }
 
-// 小窓は開いた時点の詳細を引き継ぐ。一覧と詳細が矛盾した場合だけ、同じ会話を再照合する。
 /** Do not use document-wide row selectors: same message can also be visible in a mini window. */
 async function dedicatedLandingViewport(
   get: () => HTMLDivElement | null,
@@ -102,62 +93,13 @@ async function dedicatedLandingViewport(
   }
   return null;
 }
-function MiniConversation({
-  initial,
-  title,
-}: {
-  readonly initial: ConversationDetail;
-  readonly title: string;
-}) {
-  const { projects } = useProjects();
-  const status = projects.find((p) => p.id === initial.project_id)?.status;
-  const [checked, setChecked] = useState<{
-    source: ConversationDetail;
-    detail: ConversationDetail;
-  } | null>(null);
-  const detail = checked?.source === initial ? checked.detail : initial;
-  const archivedProject = detail.project_is_archived || detail.project_status === "archived";
-  useEffect(() => {
-    if (!initial.project_id || !status || (status === "archived") === archivedProject) return;
-    const owner = new AbortController();
-    void fetchConversationDetail(initial.id, owner.signal).then(
-      (next) => {
-        if (
-          owner.signal.aborted ||
-          next.id !== initial.id ||
-          next.scope_type !== "project_stream" ||
-          next.project_id !== initial.project_id
-        )
-          return;
-        setChecked({ source: initial, detail: next });
-      },
-      () => {
-        /* 不明なら肯定情報を捨てず、読み取りのまま。 */
-      },
-    );
-    return () => owner.abort();
-  }, [initial, status, archivedProject]);
-
-  return (
-    <ConversationView
-      conversationId={detail.id}
-      displayTitle={title}
-      isMainConversation={detail.scope_type === "main"}
-      projectId={detail.project_id}
-      isArchived={detail.is_archived === 1 || archivedProject}
-      isInWindow={true}
-      className="h-full border-0 rounded-none"
-    />
-  );
-}
-
 export interface ConversationViewProps {
   readonly conversationId: string;
   readonly displayTitle: string;
   readonly isMainConversation: boolean;
   readonly projectId: string | null;
   readonly isArchived: boolean;
-  /** 小窓内で描画されている場合は true（ヘッダの未所属ノート導線等を調整） */
+  /** 小窓内の既存表示契約を使用する場合は true。 */
   readonly isInWindow?: boolean;
   readonly landingRequest?: LandingRequest | null;
   readonly visible?: boolean;
@@ -195,7 +137,6 @@ export function ConversationView({
   activeWorkspace.current = workspace;
   const { projects } = useProjects();
   const { hasZeroEnabledProviders } = useProvidersStatus(conversationId);
-  const { open: openWindow } = useWindows();
 
   const currentProject = projects.find((p) => p.id === projectId);
   const isArchived = archived || (!!projectId && currentProject?.status !== "active");
@@ -599,11 +540,6 @@ export function ConversationView({
     [conversationId, visible],
   );
 
-  // 「別の会話を小窓で開く」メニュー（判断12）
-  const [miniWindowMenuOpen, setMiniWindowMenuOpen] = useState(false);
-  const [miniWindowBusy, setMiniWindowBusy] = useState(false);
-  const [miniWindowError, setMiniWindowError] = useState<string | null>(null);
-
   const scrollToBottom = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -972,80 +908,6 @@ export function ConversationView({
     ],
   );
 
-  // 別の会話を小窓で開く（判断12）
-  const openConversationInMiniWindow = async (
-    target:
-      | { readonly kind: "main" }
-      | {
-          readonly kind: "project";
-          readonly projectId: string;
-          readonly name: string;
-        },
-    triggerElement: HTMLElement | null,
-  ) => {
-    if (miniWindowBusy) return;
-    setMiniWindowBusy(true);
-    setMiniWindowError(null);
-    try {
-      let targetDetail: ConversationDetail | null = null;
-      let title = "メイン会話";
-      if (target.kind === "main") {
-        const main = await fetchMainConversation();
-        if (main.scope_type === "main" && main.project_id === null) targetDetail = main;
-        title = "メイン会話";
-      } else {
-        const list = await fetchConversations({ projectId: target.projectId });
-        targetDetail =
-          list.find(
-            (c) => c.scope_type === "project_stream" && c.project_id === target.projectId,
-          ) ?? null;
-        title = target.name;
-      }
-      if (!targetDetail) {
-        setMiniWindowError("対象の会話が見つかりませんでした");
-        return;
-      }
-      const resolvedDetail = targetDetail;
-      const resolvedTitle = title;
-      setMiniWindowMenuOpen(false);
-      openWindow({
-        target: { kind: "conversation", id: resolvedDetail.id },
-        title: resolvedTitle,
-        triggerElement,
-        renderContent: () => <MiniConversation initial={resolvedDetail} title={resolvedTitle} />,
-      });
-    } catch {
-      setMiniWindowError("会話を開けませんでした");
-    } finally {
-      setMiniWindowBusy(false);
-    }
-  };
-
-  const miniWindowTargets = useMemo(() => {
-    const items: Array<
-      | { readonly key: string; readonly kind: "main"; readonly label: string }
-      | {
-          readonly key: string;
-          readonly kind: "project";
-          readonly projectId: string;
-          readonly label: string;
-        }
-    > = [];
-    if (!isMainConversation) {
-      items.push({ key: "main", kind: "main", label: "メイン会話" });
-    }
-    for (const p of projects) {
-      if (p.id === projectId) continue;
-      items.push({
-        key: `project:${p.id}`,
-        kind: "project",
-        projectId: p.id,
-        label: p.status === "archived" ? `${p.name}（アーカイブ済み）` : p.name,
-      });
-    }
-    return items;
-  }, [isMainConversation, projects, projectId]);
-
   return (
     <section
       ref={sectionRef}
@@ -1073,73 +935,7 @@ export function ConversationView({
               出入りしてヘッダー高さが変わり、ページ全体がカクつくため。
               同期処理（session.isSyncing・ポーリング）自体は従来どおり動かす。 */}
         </div>
-
-        <div className="relative flex flex-wrap items-center gap-2">
-          {isMainConversation && !isInWindow ? (
-            <Button variant="ghost" size="sm" asChild>
-              <Link to="/documents/unaffiliated" data-testid="s8-unaffiliated-notes-link">
-                未所属ノート
-              </Link>
-            </Button>
-          ) : null}
-
-          {miniWindowTargets.length > 0 ? (
-            <div className="relative">
-              <Button
-                variant="outline"
-                size="sm"
-                aria-expanded={miniWindowMenuOpen}
-                data-testid={`open-mini-window-menu-${conversationId}`}
-                onClick={() => {
-                  setMiniWindowMenuOpen((prev) => !prev);
-                  setMiniWindowError(null);
-                }}
-              >
-                別の会話を小窓で開く
-              </Button>
-            </div>
-          ) : null}
-        </div>
       </header>
-
-      {miniWindowMenuOpen ? (
-        <div
-          role="menu"
-          data-testid="mini-window-menu"
-          aria-label="小窓で開く会話"
-          className="mx-3 mt-1 max-h-[min(7rem,30dvh)] shrink-0 overflow-y-auto overscroll-contain rounded-[var(--radius-md)] border border-border-strong bg-surface p-1 shadow-sm"
-        >
-          {miniWindowTargets.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              role="menuitem"
-              disabled={miniWindowBusy}
-              onClick={(event) =>
-                void openConversationInMiniWindow(
-                  item.kind === "main"
-                    ? { kind: "main" }
-                    : {
-                        kind: "project",
-                        projectId: item.projectId,
-                        name: item.label,
-                      },
-                  event.currentTarget,
-                )
-              }
-              className="flex min-h-9 w-full items-center rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-background disabled:opacity-50"
-            >
-              <span className="truncate">{item.label}</span>
-            </button>
-          ))}
-          {miniWindowError ? (
-            <p role="alert" className="px-2.5 py-1 text-xs text-state-failed-foreground">
-              {miniWindowError}
-            </p>
-          ) : null}
-        </div>
-      ) : null}
-
       <SyncTools session={session} />
 
       {/* 着地失敗・スレッド操作エラー */}

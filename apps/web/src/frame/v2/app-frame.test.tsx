@@ -12,6 +12,7 @@ import {
 } from "../../lib/outbox";
 import { createAppRouter } from "../../router";
 import { getAuthPausedBannerMessage } from "../auth-paused-banner";
+import { MobileThreadShortcut } from "./app-frame";
 import { shortLocalTime } from "./app-status";
 import { showBottomNav, topTabFor } from "./frame-screen";
 import { loadPanes, PANE_KEY } from "./panes";
@@ -139,12 +140,47 @@ describe("通常ルートのフレーム", () => {
     await screen.findByTestId("ui-v2-app-frame");
     const pill = await screen.findByTestId("frame-main-cross-ref-pill");
     expect(pill).toHaveTextContent("全プロジェクト横断参照");
+    expect(pill).toHaveClass("v2-topbar-pill");
+    const top = within(screen.getByTestId("c1-topbar"));
+    expect(top.queryByRole("button", { name: /^スレッド一覧 進行中/ })).toBeNull();
+    expect(top.queryByRole("button", { name: "検索" })).toBeNull();
   });
 
-  it("メイン会話以外では横断参照ピルを表示しない", async () => {
+  it.each([390, 959])("モバイルのメイン会話ではタイトルと副題を上下に置く (%spx)", async (px) => {
+    vi.stubGlobal("innerWidth", px);
+    const router = mount();
+    const top = within(await screen.findByTestId("c1-topbar"));
+    const title = top.getByRole("heading", { name: "メイン会話", level: 1 });
+    const subtitle = top.getByTestId("frame-main-cross-ref-pill");
+    expect(title.nextElementSibling).toBe(subtitle);
+    expect(title.parentElement).toHaveClass("v2-mobile-main-title");
+    expect(subtitle).toHaveClass("v2-mobile-main-subtitle");
+    expect(subtitle).not.toHaveClass("v2-topbar-pill");
+    expect(subtitle).toHaveTextContent("全プロジェクト横断参照");
+    expect(subtitle.querySelector(".v2-mobile-main-subtitle-dot")).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
+
+    const thread = top.getByRole("button", { name: "スレッド一覧 進行中 未確認" });
+    expect(within(thread).queryByTestId("frame-thread-count-badge")).toBeNull();
+    const search = top.getByRole("button", { name: "検索" });
+    expect(search).toBeDisabled();
+    fireEvent.click(search);
+    expect(router.state.location.pathname).toBe("/");
+    expect(thread.nextElementSibling).toBe(search);
+    fireEvent.click(thread);
+    expect(await screen.findByLabelText("スレッドパネル")).toBeInTheDocument();
+  });
+
+  it.each([390, 1440])("メイン会話以外では横断参照を表示しない (%spx)", async (px) => {
+    vi.stubGlobal("innerWidth", px);
     mount("/tasks");
     await screen.findByTestId("ui-v2-app-frame");
-    expect(screen.queryByTestId("frame-main-cross-ref-pill")).toBeNull();
+    const top = within(screen.getByTestId("c1-topbar"));
+    expect(top.queryByTestId("frame-main-cross-ref-pill")).toBeNull();
+    expect(top.queryByRole("button", { name: /^スレッド一覧 進行中/ })).toBeNull();
+    expect(top.queryByRole("button", { name: "検索" })).toBeNull();
   });
 
   it("common 指定で旧フレームに戻る", async () => {
@@ -190,9 +226,15 @@ describe("通常ルートのフレーム", () => {
     expect(project).toHaveAccessibleName("案件A 要対応 未取得");
     fireEvent.click(project);
     expect(await screen.findByTestId("android-project-title-button")).toHaveTextContent("案件A");
+    const top = within(screen.getByTestId("c1-topbar"));
+    expect(top.queryByTestId("frame-main-cross-ref-pill")).toBeNull();
+    expect(top.getByRole("button", { name: /^スレッド一覧 進行中/ })).toBeEnabled();
+    expect(top.getByRole("button", { name: "検索" })).toBeDisabled();
     vi.stubGlobal("innerWidth", 960);
     fireEvent(window, new Event("resize"));
     expect(screen.getByTestId("c1-sidebar")).toBeInTheDocument();
+    expect(top.queryByRole("button", { name: /^スレッド一覧 進行中/ })).toBeNull();
+    expect(top.queryByRole("button", { name: "検索" })).toBeNull();
     expect(screen.getByRole("button", { name: "右ペインを再表示" })).toBeInTheDocument();
     expect(localStorage.getItem(PANE_KEY)).toBeNull();
   });
@@ -313,6 +355,68 @@ it("A17: both frames use the same display-only brand in the fallback", () => {
   expect(legacy).toContain("return { title: APP_DISPLAY_TITLE };");
   expect(frame).not.toContain("APP_NAME");
   expect(legacy).not.toContain("APP_NAME");
+});
+
+it("HTML title and PWA names match the shared display name", () => {
+  const html = readFileSync(resolve(import.meta.dirname, "../../../index.html"), "utf-8");
+  const manifest = JSON.parse(
+    readFileSync(resolve(import.meta.dirname, "../../../public/manifest.webmanifest"), "utf-8"),
+  );
+  expect(new DOMParser().parseFromString(html, "text/html").title).toBe("AIチャット");
+  expect(manifest.name).toBe("AIチャット");
+  expect(manifest.short_name).toBe("AIチャット");
+});
+
+describe("mobile-only thread shortcut", () => {
+  afterEach(cleanup);
+  it.each([
+    [true, 0, "0", false],
+    [true, 1, "1", true],
+    [true, 12, "12", true],
+    [false, 0, "未確認", false],
+    [false, 12, "未確認", false],
+  ] as const)("S11 shortcut: ready=%s active=%s", (ready, count, expectedLabel, badge) => {
+    const onOpen = vi.fn();
+    render(
+      <MobileThreadShortcut
+        ready={ready}
+        activeCount={count}
+        asOf="2026-12-25T00:00:00Z"
+        onOpen={onOpen}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "スレッド一覧 進行中 " + expectedLabel });
+    const actual = within(button).queryByTestId("frame-thread-count-badge");
+    if (badge) {
+      expect(actual).toHaveTextContent(String(count));
+      expect(actual).toHaveAttribute("aria-hidden", "true");
+      expect(actual).toHaveClass("v2-mobile-thread-badge");
+    } else {
+      expect(actual).toBeNull();
+      expect(button).toHaveTextContent(/^💬$/);
+    }
+    expect(button).toHaveAttribute("title", "2026-12-25T00:00:00Z");
+    fireEvent.click(button);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("mobile subtitle reserves a separate row and the thread badge consumes no column", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "app-frame.css"), "utf-8");
+  const rule = (selector: string) => css.slice(css.indexOf(selector + " {")).split("}")[0];
+  expect(rule(".v2-mobile-main-title")).toContain("flex-direction: column");
+  expect(rule(".v2-mobile-main-title")).toContain("min-width: 0");
+  expect(rule(".v2-mobile-main-title")).toContain("flex: 1 1 0%");
+  expect(rule(".v2-mobile-main-subtitle")).toContain("font-size: 11.5px");
+  expect(rule(".v2-mobile-main-subtitle-dot")).toContain("#1e8e3e");
+  expect(rule(".v2-mobile-header-action")).toContain("position: relative");
+  const badge = rule(".v2-mobile-thread-badge");
+  expect(badge).toContain("position: absolute");
+  expect(badge).toContain("right: 0");
+  expect(badge).toContain("top: 0");
+  expect(badge).toContain("min-width: 16px");
+  expect(badge).toContain("#0b57d0");
+  expect(badge).toContain("color: #fff");
 });
 
 it("A20: short valid time or explicitly unknown", () => {
