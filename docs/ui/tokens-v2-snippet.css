@@ -79,18 +79,29 @@
   --size-header-pc: 56px;
   --size-bottomnav: 60px;
   --size-pc-sidebar: 232px;
+  --size-pc-sidebar-rail: 56px;     /* U-15: PC 左ミニレール幅 */
+  --size-mobile-drawer: 260px;      /* U-15: Android 左ドロワー幅（max 74vw） */
+  --size-nav-row-pc: 32px;          /* U-15: PC 左ナビ項目行高 */
+  --size-nav-row-mobile: 38px;      /* U-15: Android 左ドロワー項目行高 */
   --size-pc-companion: 392px;
   --size-pane-resize-handle: 10px;
   --container-chat-max: 780px;
   --container-doc-max: 720px;
   --size-touch-target-min: 44px;
 
-  /* モーション（v2.1 + 2026-12-26 決定 M-01〜M-03 準拠） */
+  /* フォーム余白（U-18：近接の原則・左揃え錯視補正） */
+  --space-field-label-gap: 6px;
+  --space-field-group-gap: 16px;
+  --space-field-label-inset: 2px;
+  --size-input-pc: 38px;
+  --size-input-mobile: 42px;
+
+  /* モーション（v2.1 + 2026-12-26 決定 M-01〜M-03 / U-15〜U-16 準拠） */
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
   --duration-micro: 100ms;        /* トップタブ切替の超短フェード */
-  --duration-fast: 140ms;         /* 閉じる・退場・幅リセット・再表示ボタン出現 */
-  --duration-toast: 160ms;        /* 未読ピル・トースト・異常帯の登場 */
-  --duration-standard: 180ms;     /* 開く・シート・PC右ドロワー・昇格・ペイン開閉 */
+  --duration-fast: 140ms;         /* 閉じる・退場・幅リセット・持ち上げ・定着 */
+  --duration-toast: 160ms;        /* 未読ピル・トースト・異常帯・並び替え他行退避 */
+  --duration-standard: 180ms;     /* 開く・シート・PC右ドロワー・昇格・ペイン開閉・アコーディオン展開 */
   --duration-drawer-open: 200ms;  /* Android 左スライドドロワー開 */
   --duration-highlight: 600ms;    /* 待機→確定 昇格直後の薄色ハイライト減衰 */
   --scrim-modal: rgba(31, 31, 31, 0.32);   /* Android 左ドロワー・中央モーダル */
