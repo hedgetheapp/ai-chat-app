@@ -242,7 +242,7 @@ describe("読み口 /mcp: RM-01・03・04", () => {
   }, 120_000);
 
   it(
-    "RM-01: 読み取り3道具だけを列挙する",
+    "RM-01: 読み取り4道具だけを列挙する",
     async () => {
       const r = await resultOf<{ tools: Array<{ name: string }> }>(
         await rpc(harness, 1, "tools/list", {}, A1),
@@ -252,6 +252,7 @@ describe("読み口 /mcp: RM-01・03・04", () => {
         "get_index",
         "list_candidates",
         "read_context",
+        "read_job_context",
       ]);
     },
     timeout,

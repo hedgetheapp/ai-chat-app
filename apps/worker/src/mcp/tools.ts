@@ -1,5 +1,6 @@
 import { toolError } from "./errors";
 import { runGetIndex } from "./index-tool";
+import { runReadJobContext } from "./job-context-tool";
 import { runListCandidates, runReadContext } from "./read-tools";
 import type { ReadableProject } from "./scope";
 import type { McpPrincipal, McpQualification, McpToolResult } from "./types";
@@ -19,7 +20,7 @@ export { auditDispatchRefusal } from "./write-tools";
 
 /**
  * 公開する道具の定義と振り分け（設計案 §0・§5〜§7・RM-01）。
- * 読み取り道具3点は viewer 接続、書き込み道具6点は actor 接続にだけ公開する。
+ * 読み取り道具4点は viewer 接続、書き込み道具6点は actor 接続にだけ公開する。
  */
 
 export type McpToolDefinition = {
@@ -92,6 +93,24 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         limit: { type: "integer", minimum: 1, maximum: 100, default: 50 },
         cursor: { type: "string", description: "任意。前ページの続き" },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "read_job_context",
+    title: "Read job context",
+    description:
+      "claim 済みの1ジョブについて、生成に必要な文脈（宛先メンバーの現行設定・起点発言・確定履歴・参照文書・記憶とルール）をアプリ DB の正本から1回で返す。読み取りだけを行う。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "対象ジョブの ID" },
+        fingerprint_only: {
+          type: "boolean",
+          description: "任意。真なら確定履歴の指紋と末尾の確定 ID だけを返す",
+        },
+      },
+      required: ["job_id"],
       additionalProperties: false,
     },
   },
@@ -236,7 +255,7 @@ export const MCP_WRITE_TOOL_NAMES = new Set(
   MCP_WRITE_TOOL_DEFINITIONS.map((definition) => definition.name),
 );
 
-/** 資格ごとに公開する道具の定義。viewer は読み取り3点、actor は書き込み6点。 */
+/** 資格ごとに公開する道具の定義。viewer は読み取り4点、actor は書き込み6点。 */
 export function toolDefinitionsFor(qualification: McpQualification): McpToolDefinition[] {
   return qualification === "actor" ? MCP_WRITE_TOOL_DEFINITIONS : MCP_TOOL_DEFINITIONS;
 }
@@ -285,6 +304,8 @@ export async function callTool(
       return runListCandidates(context, rawArgs);
     case "read_context":
       return runReadContext(context, rawArgs);
+    case "read_job_context":
+      return runReadJobContext(context, rawArgs);
     case "claim_job":
       return runClaimJob(context, rawArgs);
     case "report_started":
