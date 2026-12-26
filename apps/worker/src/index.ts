@@ -34,8 +34,11 @@ import type { ConnectionCheckPort } from "./settings/providers";
 import { registerSettingsRoutes } from "./settings/routes";
 import { registerTaskOrganizeRoutes } from "./tasks/organize";
 import { registerTaskRoutes } from "./tasks/routes";
+import { notifyConversationChanged } from "./web-sync-notify";
+import { registerWebSyncRoutes } from "./web-sync-ws";
 
 export { RunnerHub } from "./runner-hub";
+export { WebSyncHub } from "./web-sync-hub";
 
 type AppOptions = {
   now?: () => number;
@@ -57,10 +60,20 @@ export function createScheduledHandler({
   return async (_event, env, _ctx) => {
     // Cron の起動自体を sweep 主体のリクエストとして計上する（空振りでも1回）。
     budget.recordRequest("sweep");
+    const disposedConversationIds: string[] = [];
     try {
-      await runLeaseSweep(env.APP_DB, { budget });
+      await runLeaseSweep(env.APP_DB, {
+        budget,
+        onDisposed: (conversationId) => disposedConversationIds.push(conversationId),
+      });
     } catch {
       logFailure("sweep");
+    }
+    // 処分が確定した会話だけを1回で通知する（処分が無ければ空配列で何もしない）。
+    try {
+      await notifyConversationChanged(env, disposedConversationIds);
+    } catch {
+      // 通知経路の失敗は確定済みの処分や後続処理へ波及させない。
     }
 
     try {
@@ -296,6 +309,7 @@ export function createApp({
   registerSettingsRoutes(worker, { now, connectionCheckPort, budget });
   registerRunnerHubRoutes(worker);
   registerSeatWsRoutes(worker);
+  registerWebSyncRoutes(worker);
   // EV-1b 配線時判断（2026-12-26）：計数ミドルウェアの分類（GET=polling／POST=admin）は
   //   観測専用で挙動に影響しないため、中継の反復取得もそのまま数える。
   registerSeatEventRoutes(worker, { now });

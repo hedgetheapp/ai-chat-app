@@ -107,6 +107,7 @@ export type ApplyOrganizationWriteBatchParams = {
 export type DelegatedJobNotification = {
   jobId: string;
   providerId: string;
+  conversationId: string;
   appliedItemStatementIndex: number;
 };
 
@@ -438,6 +439,7 @@ export function buildApplyOrganizationWriteBatch(
     delegatedNotifications.push({
       jobId: del.jobId,
       providerId: del.acceptance.member.provider_id,
+      conversationId: del.conversationId,
       appliedItemStatementIndex,
     });
   }

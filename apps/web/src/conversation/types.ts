@@ -93,6 +93,7 @@ export interface ConversationSyncResponse {
   readonly applied_last_seq: number | null;
   readonly has_more: boolean;
   readonly reset_required: boolean;
+  readonly b9_revision?: number;
   readonly messages: readonly ConfirmedMessage[];
   readonly job_snapshot: readonly SyncJobSnapshot[];
   readonly summary: SyncSummary;

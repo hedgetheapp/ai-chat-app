@@ -135,6 +135,28 @@ export function generationGuardNoCancel(
   };
 }
 
+/**
+ * web-sync 通知の対象会話 ID を解決する。
+ * 対象がスレッド子会話なら、子の行の parent_conversation_id から親会話も含める
+ * （親のスレッド一覧・返信数に影響するため）。
+ * 解決に失敗しても通知経路の失敗で業務操作を止めない（子会話だけを対象にする）。
+ */
+export async function resolveNotifyConversationIds(
+  db: D1Database,
+  conversationId: string,
+): Promise<string[]> {
+  try {
+    const row = await db
+      .prepare("SELECT scope_type, parent_conversation_id FROM conversations WHERE id = ?")
+      .bind(conversationId)
+      .first<{ scope_type: string; parent_conversation_id: string | null }>();
+    const parentId = row?.scope_type === "thread" ? (row.parent_conversation_id ?? null) : null;
+    return parentId === null ? [conversationId] : [conversationId, parentId];
+  } catch {
+    return [conversationId];
+  }
+}
+
 type ArrivalRecord = {
   conversationId: string;
   job: JobRow;

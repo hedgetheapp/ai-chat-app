@@ -33,9 +33,16 @@
   // AUTH_DB の migrations_dir は ../../migrations/auth。
   // 実在しないプレースホルダ ID や秘密値はここに記載しない。
   "durable_objects": {
-    "bindings": [{ "name": "RUNNER_HUB", "class_name": "RunnerHub" }]
+    "bindings": [
+      { "name": "RUNNER_HUB", "class_name": "RunnerHub" },
+      { "name": "WEB_SYNC_HUB", "class_name": "WebSyncHub" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RunnerHub"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RunnerHub"] },
+    { "tag": "v2", "new_sqlite_classes": ["WebSyncHub"] }
+  ],
+
   "env": {
     "staging": {
       "name": "ai-chat-app-worker-staging",
@@ -69,7 +76,10 @@
         }
       ],
       "durable_objects": {
-        "bindings": [{ "name": "RUNNER_HUB", "class_name": "RunnerHub" }]
+        "bindings": [
+          { "name": "RUNNER_HUB", "class_name": "RunnerHub" },
+          { "name": "WEB_SYNC_HUB", "class_name": "WebSyncHub" }
+        ]
       }
     },
     "prod": {
@@ -110,7 +120,10 @@
         }
       ],
       "durable_objects": {
-        "bindings": [{ "name": "RUNNER_HUB", "class_name": "RunnerHub" }]
+        "bindings": [
+          { "name": "RUNNER_HUB", "class_name": "RunnerHub" },
+          { "name": "WEB_SYNC_HUB", "class_name": "WebSyncHub" }
+        ]
       }
     }
   }

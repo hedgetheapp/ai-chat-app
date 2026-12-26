@@ -17,6 +17,7 @@ export type Harness = {
   appDb: D1Database;
   env: WorkerEnv;
   runnerHub?: DurableObjectNamespace;
+  webSyncHub?: DurableObjectNamespace;
   dispose: () => Promise<void>;
 };
 
@@ -56,6 +57,7 @@ async function applyMigrations(db: D1Database, directory: URL): Promise<void> {
 export async function createHarness(options?: {
   signInLimit?: number;
   runnerHub?: { maxConnectionMs?: number };
+  webSyncHub?: { mode?: string };
 }): Promise<Harness> {
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL("./worker-entry.ts", import.meta.url))],
@@ -100,6 +102,7 @@ export async function createHarness(options?: {
     RUNNER_AUTH_TOKEN,
     RUNNER_AUTH_TOKEN_NEXT,
     ...(maxConnectionMs === undefined ? {} : { RUNNER_WS_MAX_CONNECTION_MS: maxConnectionMs }),
+    ...(options?.webSyncHub?.mode === undefined ? {} : { WEB_SYNC_MODE: options.webSyncHub.mode }),
   };
   const mf = new Miniflare({
     modules: true,
@@ -109,8 +112,17 @@ export async function createHarness(options?: {
     compatibilityFlags: ["nodejs_compat"],
     d1Databases: { AUTH_DB: "auth-test", APP_DB: "app-test" },
     bindings,
-    ...(options?.runnerHub
-      ? { durableObjects: { RUNNER_HUB: { className: "RunnerHub", useSQLite: true } } }
+    ...(options?.runnerHub || options?.webSyncHub
+      ? {
+          durableObjects: {
+            ...(options?.runnerHub
+              ? { RUNNER_HUB: { className: "RunnerHub", useSQLite: true } }
+              : {}),
+            ...(options?.webSyncHub
+              ? { WEB_SYNC_HUB: { className: "WebSyncHub", useSQLite: true } }
+              : {}),
+          },
+        }
       : {}),
     ratelimits: {
       SIGNIN_RATE_LIMITER: {
@@ -121,14 +133,16 @@ export async function createHarness(options?: {
   });
 
   try {
-    const [authBinding, appBinding, hubBinding] = await Promise.all([
+    const [authBinding, appBinding, hubBinding, webSyncBinding] = await Promise.all([
       mf.getD1Database("AUTH_DB"),
       mf.getD1Database("APP_DB"),
       options?.runnerHub ? mf.getDurableObjectNamespace("RUNNER_HUB") : undefined,
+      options?.webSyncHub ? mf.getDurableObjectNamespace("WEB_SYNC_HUB") : undefined,
     ]);
     const authDb = authBinding as D1Database;
     const appDb = appBinding as D1Database;
     const runnerHub = hubBinding as unknown as DurableObjectNamespace | undefined;
+    const webSyncHub = webSyncBinding as unknown as DurableObjectNamespace | undefined;
 
     await applyMigrations(authDb, new URL("../../../migrations/auth/", import.meta.url));
     await applyMigrations(appDb, new URL("../../../migrations/app/", import.meta.url));
@@ -144,6 +158,7 @@ export async function createHarness(options?: {
         ...(runnerHub ? { RUNNER_HUB: runnerHub } : {}),
       },
       ...(runnerHub ? { runnerHub } : {}),
+      ...(webSyncHub ? { webSyncHub } : {}),
       dispose: () => mf.dispose(),
     };
   } catch (error) {

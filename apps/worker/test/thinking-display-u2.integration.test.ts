@@ -443,4 +443,394 @@ describe("考え中表示 U2 進捗の専用口と同期露出", () => {
     },
     testTimeout,
   );
+
+  function createFakeWebSyncHub() {
+    const notified: string[] = [];
+    const hub = {
+      idFromName(name: string) {
+        return { toString: () => name } as DurableObjectId;
+      },
+      get() {
+        return {
+          async fetch(_input: RequestInfo | URL, init?: RequestInit) {
+            const body = JSON.parse(String(init?.body ?? "{}")) as {
+              conversation_id?: string;
+            };
+            if (body.conversation_id) {
+              notified.push(body.conversation_id);
+            }
+            return new Response(null, { status: 204 });
+          },
+        };
+      },
+    } as unknown as DurableObjectNamespace;
+    return { hub, notified };
+  }
+
+  function progressWithEnv(claim: Claim, body: object, env: typeof harness.env) {
+    return app.request(
+      `${PUBLIC_ORIGIN}/api/v1/runner/jobs/${claim.job.id}/progress`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${RUNNER_AUTH_TOKEN}`,
+        },
+        body: JSON.stringify({ ...ownership(claim), ...body }),
+      },
+      env,
+    );
+  }
+
+  test(
+    "通知は初回と表示内容の変化時だけ発火し、同一内容の大きい seq 再記録では増えない",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const claim = await take(fixture, jobId);
+      const fake = createFakeWebSyncHub();
+      const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
+
+      // (a) 初回記録で1回発火する
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toEqual([fixture.conversation]);
+
+      // (b) 同一内容をより大きい seq で再記録しても通知は増えない
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 2, kind: "phase", phase: "確認中" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(1);
+
+      // (c) phase / kind / live_text が変われば発火する
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 3, kind: "phase", phase: "整理中" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(2);
+
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 4, kind: "public_summary", text: "途中経過" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(3);
+
+      // 同一 public_summary の再記録でも増えない
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 5, kind: "public_summary", text: "途中経過" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(3);
+
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 6, kind: "public_summary", text: "更新後" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(4);
+    },
+    testTimeout,
+  );
+
+  test(
+    "世代が変われば同一表示内容でも通知され、前行 SELECT 失敗時は受理しても通知しない",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const claim = await take(fixture, jobId);
+      const fake = createFakeWebSyncHub();
+      const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
+
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 5, kind: "phase", phase: "確認中" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(1);
+
+      // 世代が変われば同一内容でも通知する
+      const nextGeneration = claim.attempt_generation + 1;
+      await harness.appDb
+        .prepare("UPDATE ai_jobs SET attempt_generation = ?, lease_token = ? WHERE id = ?")
+        .bind(nextGeneration, "next-lease-notify", jobId)
+        .run();
+      const nextClaim: Claim = {
+        ...claim,
+        lease_token: "next-lease-notify",
+        attempt_generation: nextGeneration,
+      };
+      expect(
+        await (
+          await progressWithEnv(nextClaim, { seq: 1, kind: "phase", phase: "確認中" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(2);
+
+      // 前行 SELECT が例外で失敗した（未確認）ときは受理しても通知しない
+      const failingDb = {
+        prepare(sql: string) {
+          const stmt = harness.appDb.prepare(sql);
+          if (sql.includes("FROM job_live_progress")) {
+            return {
+              bind(...values: unknown[]) {
+                stmt.bind(...values);
+                return {
+                  first: async () => {
+                    throw new Error("simulated select failure");
+                  },
+                };
+              },
+            };
+          }
+          return stmt;
+        },
+      } as unknown as D1Database;
+      const failingEnv = { ...env, APP_DB: failingDb };
+      const response = await progressWithEnv(
+        nextClaim,
+        { seq: 2, kind: "phase", phase: "変化後" },
+        failingEnv,
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(2);
+    },
+    testTimeout,
+  );
+
+  function createInterleavingDb(onAfterSelect: (attempt: number) => Promise<void>) {
+    let selectCount = 0;
+    const db = {
+      prepare(sql: string) {
+        const stmt = harness.appDb.prepare(sql);
+        if (sql.includes("FROM job_live_progress")) {
+          return {
+            bind(...values: unknown[]) {
+              const bound = stmt.bind(...values);
+              return {
+                async first<T>() {
+                  const row = await bound.first<T>();
+                  selectCount += 1;
+                  await onAfterSelect(selectCount);
+                  return row;
+                },
+              };
+            },
+          };
+        }
+        return stmt;
+      },
+    } as unknown as D1Database;
+    return { db, getSelectCount: () => selectCount };
+  }
+
+  test(
+    "競合時に別内容が割り込み、直前値と異なるなら再試行して通知する",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const claim = await take(fixture, jobId);
+      const fake = createFakeWebSyncHub();
+      const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
+
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(1);
+
+      const race = createInterleavingDb(async (attempt) => {
+        if (attempt === 1) {
+          const res = await progressWithEnv(claim, { seq: 2, kind: "phase", phase: "整理中" }, env);
+          expect(await res.json()).toEqual({ accepted: true });
+        }
+      });
+      const response = await progressWithEnv(
+        claim,
+        { seq: 3, kind: "phase", phase: "確認中" },
+        { ...env, APP_DB: race.db },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ accepted: true });
+      expect(race.getSelectCount()).toBe(2);
+      expect(fake.notified).toHaveLength(3);
+
+      const row = await harness.appDb
+        .prepare("SELECT accepted_seq, phase FROM job_live_progress WHERE job_id = ?")
+        .bind(jobId)
+        .first<{ accepted_seq: number; phase: string }>();
+      expect(row).toEqual({ accepted_seq: 3, phase: "確認中" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "競合時に同一内容が割り込んだら再試行して重複通知しない",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const claim = await take(fixture, jobId);
+      const fake = createFakeWebSyncHub();
+      const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
+
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(1);
+
+      const race = createInterleavingDb(async (attempt) => {
+        if (attempt === 1) {
+          const res = await progressWithEnv(claim, { seq: 2, kind: "phase", phase: "整理中" }, env);
+          expect(await res.json()).toEqual({ accepted: true });
+        }
+      });
+      const response = await progressWithEnv(
+        claim,
+        { seq: 3, kind: "phase", phase: "整理中" },
+        { ...env, APP_DB: race.db },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ accepted: true });
+      expect(race.getSelectCount()).toBe(2);
+      expect(fake.notified).toHaveLength(2);
+
+      const row = await harness.appDb
+        .prepare("SELECT accepted_seq, phase FROM job_live_progress WHERE job_id = ?")
+        .bind(jobId)
+        .first<{ accepted_seq: number; phase: string }>();
+      expect(row).toEqual({ accepted_seq: 3, phase: "整理中" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "競合時に前行なしと観測した直後に行が出現しても再試行して直前値と比較する",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const claim = await take(fixture, jobId);
+      const fake = createFakeWebSyncHub();
+      const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
+
+      const race = createInterleavingDb(async (attempt) => {
+        if (attempt === 1) {
+          const res = await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env);
+          expect(await res.json()).toEqual({ accepted: true });
+        }
+      });
+      const response = await progressWithEnv(
+        claim,
+        { seq: 2, kind: "phase", phase: "確認中" },
+        { ...env, APP_DB: race.db },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ accepted: true });
+      expect(race.getSelectCount()).toBe(2);
+      expect(fake.notified).toHaveLength(1);
+
+      const row = await harness.appDb
+        .prepare("SELECT accepted_seq, phase FROM job_live_progress WHERE job_id = ?")
+        .bind(jobId)
+        .first<{ accepted_seq: number; phase: string }>();
+      expect(row).toEqual({ accepted_seq: 2, phase: "確認中" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "null 列を含む競合でも IS で一致判定し、別内容の割り込み後に再試行して通知する",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const claim = await take(fixture, jobId);
+      const fake = createFakeWebSyncHub();
+      const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
+
+      expect(
+        await (
+          await progressWithEnv(claim, { seq: 1, kind: "public_summary", text: "途中経過" }, env)
+        ).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(1);
+
+      const race = createInterleavingDb(async (attempt) => {
+        if (attempt === 1) {
+          const res = await progressWithEnv(
+            claim,
+            { seq: 2, kind: "public_summary", text: "更新中" },
+            env,
+          );
+          expect(await res.json()).toEqual({ accepted: true });
+        }
+      });
+      const response = await progressWithEnv(
+        claim,
+        { seq: 3, kind: "public_summary", text: "途中経過" },
+        { ...env, APP_DB: race.db },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ accepted: true });
+      expect(race.getSelectCount()).toBe(2);
+      expect(fake.notified).toHaveLength(3);
+
+      const row = await harness.appDb
+        .prepare("SELECT accepted_seq, phase, live_text FROM job_live_progress WHERE job_id = ?")
+        .bind(jobId)
+        .first<{ accepted_seq: number; phase: string | null; live_text: string | null }>();
+      expect(row).toEqual({ accepted_seq: 3, phase: null, live_text: "途中経過" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "3回連続で競合した場合は accepted が false で通知しない",
+    async () => {
+      const fixture = await seed();
+      const { jobId } = await accept(fixture);
+      const claim = await take(fixture, jobId);
+      const fake = createFakeWebSyncHub();
+      const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
+
+      expect(
+        await (await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "初期" }, env)).json(),
+      ).toEqual({ accepted: true });
+      expect(fake.notified).toHaveLength(1);
+
+      const race = createInterleavingDb(async (attempt) => {
+        const res = await progressWithEnv(
+          claim,
+          { seq: 1 + attempt, kind: "phase", phase: `競合${attempt}` },
+          env,
+        );
+        expect(await res.json()).toEqual({ accepted: true });
+      });
+      const response = await progressWithEnv(
+        claim,
+        { seq: 10, kind: "phase", phase: "最終" },
+        { ...env, APP_DB: race.db },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ accepted: false });
+      expect(race.getSelectCount()).toBe(3);
+      expect(fake.notified).toHaveLength(4);
+
+      const row = await harness.appDb
+        .prepare("SELECT accepted_seq, phase FROM job_live_progress WHERE job_id = ?")
+        .bind(jobId)
+        .first<{ accepted_seq: number; phase: string }>();
+      expect(row).toEqual({ accepted_seq: 4, phase: "競合3" });
+    },
+    testTimeout,
+  );
 });

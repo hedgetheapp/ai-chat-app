@@ -8,6 +8,7 @@ import {
 import type { BudgetTracker } from "../observability/budget";
 import { notifyJobCancel } from "../runner-hub";
 import { newId, type RouteOptions } from "../settings/members";
+import { notifyConversationChanged } from "../web-sync-notify";
 import {
   actualSecExprSql,
   addTotalActiveSecStatement,
@@ -82,6 +83,11 @@ export function registerCancelRoutes(
         }
         if (results.at(-1)?.meta.changes === 1) {
           await notifyJobCancel(c.env, { job_id: id });
+          try {
+            await notifyConversationChanged(c.env, [job.conversation_id]);
+          } catch {
+            // 通知経路の失敗は確定済みの業務応答へ波及させない。
+          }
           return c.json({ status, cancel_requested: true });
         }
         continue;
@@ -130,6 +136,12 @@ export function registerCancelRoutes(
         budget.recordD1("audit", auditMeta?.rows_read ?? 0, auditMeta?.rows_written ?? 0);
       }
       if (results.at(-1)?.meta.changes === 1) {
+        // 到達記録（system 発言）の確定後に、その会話の変更を通知する（親へは通知しない）。
+        try {
+          await notifyConversationChanged(c.env, [job.conversation_id]);
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
         return c.json({ status: "cancelled" });
       }
     }

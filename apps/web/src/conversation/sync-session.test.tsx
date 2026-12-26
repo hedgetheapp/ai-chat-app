@@ -12,8 +12,8 @@
 import "fake-indexeddb/auto";
 import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { OutboxProvider } from "../frame";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OutboxProvider, useWebSyncClient } from "../frame";
 import {
   type ConfirmedMessage,
   InMemoryBroadcastBus,
@@ -21,6 +21,7 @@ import {
   OutboxEngine,
 } from "../lib/outbox";
 import { buildConversationDisplayRows } from "../lib/outbox/display";
+import { parseConversationSyncResponse } from "./api";
 import { LimitNotice, scopedThreadInfo, ThreadEntrance } from "./stage-one";
 import { conversationSessionStore } from "./store";
 import {
@@ -32,6 +33,7 @@ import {
   useConversationSyncSession,
 } from "./sync-session";
 import type { ConversationSyncResponse, SyncJobSnapshot } from "./types";
+import { getSharedWebSyncClient, type WebSyncClient } from "./web-sync-client";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -88,6 +90,7 @@ function makeSyncResponse(
     applied_last_seq: null,
     has_more: false,
     reset_required: false,
+    b9_revision: 0,
     messages: [],
     job_snapshot: [],
     summary: { needs_attention: false, auto_progressing: false },
@@ -121,6 +124,18 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {
     await Promise.resolve();
   }
+}
+
+function R1SessionProbe({
+  sink,
+  conversationId,
+}: {
+  sink: { current: WebSyncClient | null };
+  conversationId: string;
+}) {
+  sink.current = useWebSyncClient();
+  useConversationSyncSession(conversationId);
+  return null;
 }
 
 function OutboxTestWrapper({
@@ -769,12 +784,6 @@ describe("useConversationSyncSession (判断2・4)", () => {
 
   it("re-fetches from after_seq=0 and replaces job_snapshot on reset_required", async () => {
     const engine = createTestEngine("reset-required");
-    // 事前にカーソルと古い確定行・ジョブ状態を積んでおく
-    engine.applyConfirmedMessages(
-      "conv-1",
-      [makeMessage({ id: "msg-1", server_seq: 10, turn_seq: 1 })],
-      10,
-    );
 
     const requestedAfterSeqs: number[] = [];
     let callIndex = 0;
@@ -789,11 +798,12 @@ describe("useConversationSyncSession (判断2・4)", () => {
       callIndex += 1;
 
       if (callIndex === 1) {
-        // 初回正常同期：古いジョブスナップショットを保持
+        // 初回全件同期：カーソル 10 と古いジョブスナップショット・基準 revision を確立
         return jsonResponse(
           makeSyncResponse({
             boundary_seq: 10,
             applied_last_seq: 10,
+            messages: [makeMessage({ id: "msg-1", server_seq: 10, turn_seq: 1 })],
             job_snapshot: [makeJob({ job_id: "job-old", status: "running" })],
           }),
         );
@@ -849,7 +859,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
       await result.current.syncNow();
     });
 
-    expect(requestedAfterSeqs).toEqual([10, 10, 0]);
+    expect(requestedAfterSeqs).toEqual([0, 10, 0]);
     expect(result.current.jobSnapshots.map((j) => j.job_id)).toEqual(["job-new"]);
     expect(result.current.displayState.cursor_seq).toBe(12);
     expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["msg-1", "msg-2"]);
@@ -1102,8 +1112,8 @@ describe("useConversationSyncSession (判断2・4)", () => {
       return jsonResponse(
         makeSyncResponse({
           reset_required: after.length === 2,
-          messages: size && after.length === 2 ? [makeMessage({ id: "new" })] : [],
-          applied_last_seq: size || null,
+          messages: size && after.length === 3 ? [makeMessage({ id: "new" })] : [],
+          applied_last_seq: after.length === 2 ? null : size || null,
           boundary_seq: size,
         }),
       );
@@ -1123,7 +1133,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
       expect(result.current.jobSnapshots).toEqual([]);
       expect(result.current.threadReplyCounts).toEqual({});
     }
-    expect(after).toEqual([0, 99, size]);
+    expect(after).toEqual([0, 99, 0, size]);
   });
 
   it("keeps a provisional own post inside the rebuilt sequence, without confirming it", async () => {
@@ -1152,14 +1162,38 @@ describe("useConversationSyncSession (判断2・4)", () => {
       return () => {};
     });
     const urls: URL[] = [];
+    let initialResetSent = false;
+    let confirmResetSent = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       urls.push(url);
+      if (!initialResetSent) {
+        initialResetSent = true;
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 3,
+            applied_last_seq: null,
+            reset_required: true,
+            messages: [],
+          }),
+        );
+      }
+      if (confirm && !confirmResetSent) {
+        confirmResetSent = true;
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 3,
+            applied_last_seq: null,
+            reset_required: true,
+            messages: [],
+          }),
+        );
+      }
       return jsonResponse(
         makeSyncResponse({
           boundary_seq: 3,
           applied_last_seq: 3,
-          reset_required: urls.length === 1 || confirm,
+          reset_required: false,
           messages: confirm ? [first, actual, last] : [first, last],
         }),
       );
@@ -1273,6 +1307,9 @@ describe("useConversationSyncSession (判断2・4)", () => {
       const urls: URL[] = [];
       let hold = false;
       let adopt = false;
+      let initialResetSent = false;
+      let initialBodySent = false;
+      let adoptResetSent = false;
       let release!: (response: Response) => void;
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
         urls.push(new URL(String(input), "http://localhost"));
@@ -1282,12 +1319,45 @@ describe("useConversationSyncSession (判断2・4)", () => {
             release = resolve;
           });
         }
+        if (!initialResetSent) {
+          initialResetSent = true;
+          return jsonResponse(
+            makeSyncResponse({
+              reset_required: true,
+              boundary_seq: 5,
+              applied_last_seq: null,
+              messages: [],
+            }),
+          );
+        }
+        if (!initialBodySent) {
+          initialBodySent = true;
+          return jsonResponse(
+            makeSyncResponse({
+              reset_required: false,
+              boundary_seq: 5,
+              applied_last_seq: 5,
+              messages: [left, right],
+            }),
+          );
+        }
+        if (adopt && !adoptResetSent) {
+          adoptResetSent = true;
+          return jsonResponse(
+            makeSyncResponse({
+              reset_required: true,
+              boundary_seq: 5,
+              applied_last_seq: null,
+              messages: [],
+            }),
+          );
+        }
         return jsonResponse(
           makeSyncResponse({
-            reset_required: urls.length === 1 || adopt,
+            reset_required: false,
             boundary_seq: 5,
             applied_last_seq: 5,
-            messages: adopt ? [left, actual, right] : urls.length === 1 ? [left, right] : [],
+            messages: adopt ? [left, actual, right] : [],
           }),
         );
       });
@@ -1719,6 +1789,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
       applied_last_seq: 1,
       has_more: false,
       reset_required: false,
+      b9_revision: 0,
       messages: [],
       job_snapshot: [],
       summary: { needs_attention: false, auto_progressing: false },
@@ -1896,5 +1967,829 @@ describe("useConversationSyncSession (判断2・4)", () => {
     expect(queuedBodies).toHaveLength(0);
     expect(result.current.threadReplyCounts[ROOT]).toBeUndefined();
     expect(result.current.threadReplyCounts).toEqual({});
+  });
+
+  // --- B9 表示リビジョン採否規則 ---
+  const rawSyncBody = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    conversation_id: "conv-1",
+    boundary_seq: 0,
+    applied_last_seq: null,
+    has_more: false,
+    reset_required: false,
+    messages: [],
+    job_snapshot: [],
+    summary: { needs_attention: false, auto_progressing: false },
+    thread_reply_counts: [],
+    ...overrides,
+  });
+
+  it("B9 (a): uses the minimum b9_revision across all pages of a full read (including lower minimum on rebuild)", async () => {
+    const engine = createTestEngine("b9-min");
+    const requestedAfterSeqs: number[] = [];
+    const queue: Record<string, unknown>[] = [
+      // 初回全件読み: [9, 5, 8] -> 最小値 5 を保持（最終ページ 8 ではない）
+      rawSyncBody({
+        boundary_seq: 3,
+        applied_last_seq: 1,
+        has_more: true,
+        b9_revision: 9,
+        messages: [makeMessage({ id: "m1", server_seq: 1, turn_seq: 1 })],
+      }),
+      rawSyncBody({
+        boundary_seq: 3,
+        applied_last_seq: 2,
+        has_more: true,
+        b9_revision: 5,
+        messages: [makeMessage({ id: "m2", server_seq: 2, turn_seq: 2 })],
+      }),
+      rawSyncBody({
+        boundary_seq: 3,
+        applied_last_seq: 3,
+        has_more: false,
+        b9_revision: 8,
+        messages: [makeMessage({ id: "m3", server_seq: 3, turn_seq: 3 })],
+      }),
+      // 増分: 最小値 5 と一致 -> 通常採用（再構成なし）
+      rawSyncBody({
+        boundary_seq: 4,
+        applied_last_seq: 4,
+        has_more: false,
+        b9_revision: 5,
+        messages: [makeMessage({ id: "m4", server_seq: 4, turn_seq: 4 })],
+      }),
+      // 増分: 最終ページ値 8 (> 保持値 5) -> 増分は採用せず再構成を挟む
+      rawSyncBody({
+        boundary_seq: 5,
+        applied_last_seq: 5,
+        has_more: false,
+        b9_revision: 8,
+        messages: [makeMessage({ id: "m5-stale", server_seq: 5, turn_seq: 5 })],
+      }),
+      // 再構成: [7, 4] -> より小さい完全な最小値 4 で保持値を更新
+      rawSyncBody({
+        boundary_seq: 4,
+        applied_last_seq: 2,
+        has_more: true,
+        b9_revision: 7,
+        messages: [
+          makeMessage({ id: "m1", server_seq: 1, turn_seq: 1 }),
+          makeMessage({ id: "m2", server_seq: 2, turn_seq: 2 }),
+        ],
+      }),
+      rawSyncBody({
+        boundary_seq: 4,
+        applied_last_seq: 4,
+        has_more: false,
+        b9_revision: 4,
+        messages: [
+          makeMessage({ id: "m3", server_seq: 3, turn_seq: 3 }),
+          makeMessage({ id: "m4", server_seq: 4, turn_seq: 4 }),
+        ],
+      }),
+      // 増分: 4 と一致 -> 再構成なし・通常採用
+      rawSyncBody({
+        boundary_seq: 5,
+        applied_last_seq: 5,
+        has_more: false,
+        b9_revision: 4,
+        messages: [makeMessage({ id: "m5-ok", server_seq: 5, turn_seq: 5 })],
+      }),
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1");
+      requestedAfterSeqs.push(Number(url.searchParams.get("after_seq")));
+      const next = queue.shift();
+      if (!next) throw new Error("unexpected fetch");
+      return jsonResponse(next);
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(requestedAfterSeqs).toEqual([0, 1, 2]);
+    expect(result.current.displayState.cursor_seq).toBe(3);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m1", "m2", "m3"]);
+
+    // 5 との増分はそのまま採用
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(requestedAfterSeqs).toEqual([0, 1, 2, 3]);
+    expect(result.current.displayState.cursor_seq).toBe(4);
+
+    // 8 (> 5) は再構成を 1 回挟み、m5-stale は採用されず、新しい保持値は 4 になる
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(requestedAfterSeqs).toEqual([0, 1, 2, 3, 4, 0, 2]);
+    expect(result.current.displayState.cursor_seq).toBe(4);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+      "m1",
+      "m2",
+      "m3",
+      "m4",
+    ]);
+
+    // 4 との増分はそのまま採用（保持値が 4 に更新されていることの確認）
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(requestedAfterSeqs).toEqual([0, 1, 2, 3, 4, 0, 2, 4]);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+      "m1",
+      "m2",
+      "m3",
+      "m4",
+      "m5-ok",
+    ]);
+  });
+
+  it("B9 (b): treats invalid b9_revision as missing in parser and rejects full/incremental reads with missing or invalid page revision", async () => {
+    const badValues: unknown[] = [
+      undefined,
+      null,
+      "",
+      "7",
+      -1,
+      0.1,
+      NaN,
+      Infinity,
+      Number.MAX_SAFE_INTEGER + 1,
+      false,
+      {},
+      [],
+    ];
+    for (const bad of badValues) {
+      const body = rawSyncBody();
+      if (bad !== undefined) body.b9_revision = bad;
+      const parsed = parseConversationSyncResponse(body);
+      expect(parsed).not.toBeNull();
+      expect(parsed?.b9_revision).toBeUndefined();
+      expect(Object.prototype.hasOwnProperty.call(parsed, "b9_revision")).toBe(false);
+    }
+    expect(parseConversationSyncResponse(rawSyncBody({ b9_revision: 0 }))?.b9_revision).toBe(0);
+    expect(
+      parseConversationSyncResponse(rawSyncBody({ b9_revision: Number.MAX_SAFE_INTEGER }))
+        ?.b9_revision,
+    ).toBe(Number.MAX_SAFE_INTEGER);
+
+    // 複数ページのうち 1 ページでも欠落・不正なら候補全体を採用しない
+    const engine = createTestEngine("b9-invalid");
+    let queue: Record<string, unknown>[] = [
+      // 初回全件読み: 2 ページ目が欠落
+      rawSyncBody({
+        boundary_seq: 2,
+        applied_last_seq: 1,
+        has_more: true,
+        b9_revision: 7,
+        messages: [makeMessage({ id: "m1", server_seq: 1, turn_seq: 1 })],
+      }),
+      rawSyncBody({
+        boundary_seq: 2,
+        applied_last_seq: 2,
+        has_more: false,
+        messages: [makeMessage({ id: "m2", server_seq: 2, turn_seq: 2 })],
+      }),
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const next = queue.shift();
+      if (!next) throw new Error("unexpected fetch");
+      return jsonResponse(next);
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.hasLoadedOnce).toBe(false);
+    expect(result.current.displayState.cursor_seq).toBe(0);
+    expect(result.current.displayState.rows).toEqual([]);
+    expect(result.current.hasCaughtUpToBoundary).toBe(false);
+
+    // 正常な初回読み（b9_revision: 7）で確定
+    queue = [
+      rawSyncBody({
+        boundary_seq: 1,
+        applied_last_seq: 1,
+        has_more: false,
+        b9_revision: 7,
+        messages: [makeMessage({ id: "m1", server_seq: 1, turn_seq: 1 })],
+      }),
+    ];
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(result.current.displayState.cursor_seq).toBe(1);
+
+    // 増分読み: 2 ページ目が不正値（-1 / "7"）でも候補を採用せず、保持値 7 を維持
+    for (const bad of [-1, "7", 0.5, null]) {
+      queue = [
+        rawSyncBody({
+          boundary_seq: 3,
+          applied_last_seq: 2,
+          has_more: true,
+          b9_revision: 7,
+          messages: [makeMessage({ id: "m2-bad", server_seq: 2, turn_seq: 2 })],
+        }),
+        rawSyncBody({
+          boundary_seq: 3,
+          applied_last_seq: 3,
+          has_more: false,
+          b9_revision: bad,
+          messages: [makeMessage({ id: "m3-bad", server_seq: 3, turn_seq: 3 })],
+        }),
+      ];
+      await act(async () => {
+        expect(await result.current.syncNow()).toBe(false);
+      });
+      expect(result.current.displayState.cursor_seq).toBe(1);
+      expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m1"]);
+      expect(result.current.hasCaughtUpToBoundary).toBe(false);
+    }
+
+    // 保持値 7 が壊れていないので、同じ 7 の増分は引き続き採用される
+    queue = [
+      rawSyncBody({
+        boundary_seq: 2,
+        applied_last_seq: 2,
+        has_more: false,
+        b9_revision: 7,
+        messages: [makeMessage({ id: "m2-ok", server_seq: 2, turn_seq: 2 })],
+      }),
+    ];
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(result.current.displayState.cursor_seq).toBe(2);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m1", "m2-ok"]);
+  });
+
+  it("B9 (c): triggers exactly one full rebuild when any incremental page revision exceeds held revision", async () => {
+    for (const [label, incPages] of [
+      ["single higher", [8]],
+      ["mixed [7, 8]", [7, 8]],
+      ["mixed [8, 7]", [8, 7]],
+    ] as const) {
+      const engine = createTestEngine(`b9-higher-${label}`);
+      const requestedAfterSeqs: number[] = [];
+      const queue: Record<string, unknown>[] = [
+        rawSyncBody({
+          boundary_seq: 1,
+          applied_last_seq: 1,
+          has_more: false,
+          b9_revision: 7,
+          messages: [makeMessage({ id: "m1", server_seq: 1, turn_seq: 1 })],
+        }),
+        ...incPages.map((rev, idx) =>
+          rawSyncBody({
+            boundary_seq: 1 + incPages.length,
+            applied_last_seq: 2 + idx,
+            has_more: idx < incPages.length - 1,
+            b9_revision: rev,
+            messages: [
+              makeMessage({
+                id: `inc-${idx}`,
+                server_seq: 2 + idx,
+                turn_seq: 2 + idx,
+              }),
+            ],
+          }),
+        ),
+        // 再構成応答
+        rawSyncBody({
+          boundary_seq: 2,
+          applied_last_seq: 2,
+          has_more: false,
+          b9_revision: 8,
+          messages: [
+            makeMessage({ id: "m1-rebuilt", server_seq: 1, turn_seq: 1 }),
+            makeMessage({ id: "m2-rebuilt", server_seq: 2, turn_seq: 2 }),
+          ],
+        }),
+      ];
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = new URL(String(input), "http://127.0.0.1");
+        requestedAfterSeqs.push(Number(url.searchParams.get("after_seq")));
+        const next = queue.shift();
+        if (!next) throw new Error(`unexpected fetch (${label})`);
+        return jsonResponse(next);
+      });
+
+      const { result } = renderSyncHook(engine, "conv-1");
+      await act(async () => {
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        expect(await result.current.syncNow()).toBe(true);
+      });
+      // 初回 0 -> 増分 1.. -> 再構成 0（1 回だけ）
+      expect(requestedAfterSeqs.filter((seq) => seq === 0)).toHaveLength(2);
+      expect(requestedAfterSeqs[requestedAfterSeqs.length - 1]).toBe(0);
+      expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+        "m1-rebuilt",
+        "m2-rebuilt",
+      ]);
+      cleanup();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("B9 (d): rejects incremental reads when any page revision is lower than held revision and defers next sync to rebuild", async () => {
+    for (const [label, incPages] of [
+      ["single lower", [6]],
+      ["mixed [7, 6]", [7, 6]],
+      ["mixed [6, 7]", [6, 7]],
+    ] as const) {
+      const engine = createTestEngine(`b9-lower-${label}`);
+      const requestedAfterSeqs: number[] = [];
+      const queue: Record<string, unknown>[] = [
+        rawSyncBody({
+          boundary_seq: 1,
+          applied_last_seq: 1,
+          has_more: false,
+          b9_revision: 7,
+          messages: [makeMessage({ id: "m1", server_seq: 1, turn_seq: 1 })],
+        }),
+        ...incPages.map((rev, idx) =>
+          rawSyncBody({
+            boundary_seq: 1 + incPages.length,
+            applied_last_seq: 2 + idx,
+            has_more: idx < incPages.length - 1,
+            b9_revision: rev,
+            messages: [
+              makeMessage({
+                id: `low-${idx}`,
+                server_seq: 2 + idx,
+                turn_seq: 2 + idx,
+              }),
+            ],
+          }),
+        ),
+        // 次の同期は再構成（after_seq=0）へ寄る
+        rawSyncBody({
+          boundary_seq: 1,
+          applied_last_seq: 1,
+          has_more: false,
+          b9_revision: 6,
+          messages: [makeMessage({ id: "m1-after-rebuild", server_seq: 1, turn_seq: 1 })],
+        }),
+      ];
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = new URL(String(input), "http://127.0.0.1");
+        requestedAfterSeqs.push(Number(url.searchParams.get("after_seq")));
+        const next = queue.shift();
+        if (!next) throw new Error(`unexpected fetch (${label})`);
+        return jsonResponse(next);
+      });
+
+      const { result } = renderSyncHook(engine, "conv-1");
+      await act(async () => {
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        expect(await result.current.syncNow()).toBe(false);
+      });
+      expect(result.current.hasCaughtUpToBoundary).toBe(false);
+      expect(result.current.displayState.cursor_seq).toBe(1);
+      expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m1"]);
+
+      await act(async () => {
+        expect(await result.current.syncNow()).toBe(true);
+      });
+      expect(requestedAfterSeqs[requestedAfterSeqs.length - 1]).toBe(0);
+      expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+        "m1-after-rebuild",
+      ]);
+      cleanup();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("B9 (e): does not advance display or held revision while a rebuild fails or is incomplete", async () => {
+    const engine = createTestEngine("b9-rebuild-fail");
+    const requestedAfterSeqs: number[] = [];
+    const queue: Array<Response> = [
+      // 初回全件読み: b9_revision = 7
+      jsonResponse(
+        rawSyncBody({
+          boundary_seq: 1,
+          applied_last_seq: 1,
+          has_more: false,
+          b9_revision: 7,
+          messages: [makeMessage({ id: "m1", server_seq: 1, turn_seq: 1 })],
+        }),
+      ),
+      // 増分: 8 (> 7) -> 再構成へ
+      jsonResponse(
+        rawSyncBody({
+          boundary_seq: 2,
+          applied_last_seq: 2,
+          has_more: false,
+          b9_revision: 8,
+          messages: [makeMessage({ id: "m2-unadopted", server_seq: 2, turn_seq: 2 })],
+        }),
+      ),
+      // 再構成失敗 (503)
+      jsonResponse({ error: "upstream_error", message: "再構成失敗" }, 503),
+      // 次回の再構成も不正 revision で未採用
+      jsonResponse(
+        rawSyncBody({
+          boundary_seq: 2,
+          applied_last_seq: 2,
+          has_more: false,
+          b9_revision: -1,
+          messages: [makeMessage({ id: "m2-invalid", server_seq: 2, turn_seq: 2 })],
+        }),
+      ),
+      // ようやく有効な再構成が成功（b9_revision: 8）
+      jsonResponse(
+        rawSyncBody({
+          boundary_seq: 2,
+          applied_last_seq: 2,
+          has_more: false,
+          b9_revision: 8,
+          messages: [
+            makeMessage({ id: "m1", server_seq: 1, turn_seq: 1 }),
+            makeMessage({ id: "m2-ok", server_seq: 2, turn_seq: 2 }),
+          ],
+        }),
+      ),
+      // 増分: 7（もし保持値が 7 のままなら採用されてしまうが、成功後は 8 に進んでいる）
+      jsonResponse(
+        rawSyncBody({
+          boundary_seq: 3,
+          applied_last_seq: 3,
+          has_more: false,
+          b9_revision: 7,
+          messages: [makeMessage({ id: "m3-stale", server_seq: 3, turn_seq: 3 })],
+        }),
+      ),
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1");
+      requestedAfterSeqs.push(Number(url.searchParams.get("after_seq")));
+      const next = queue.shift();
+      if (!next) throw new Error("unexpected fetch");
+      return next;
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.displayState.cursor_seq).toBe(1);
+
+    // 503 で再構成失敗: 表示・カーソル・保持値は進まず、m2-unadopted も採用されない
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(false);
+    });
+    expect(requestedAfterSeqs).toEqual([0, 1, 0]);
+    expect(result.current.displayState.cursor_seq).toBe(1);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m1"]);
+    expect(result.current.hasCaughtUpToBoundary).toBe(false);
+
+    // 不正 revision での再構成も不採用、引き続き after_seq=0 から再構成待ち
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(false);
+    });
+    expect(requestedAfterSeqs).toEqual([0, 1, 0, 0]);
+    expect(result.current.displayState.cursor_seq).toBe(1);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m1"]);
+
+    // 正常な再構成が成功して初めて表示・保持値が 8 に進む
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(requestedAfterSeqs).toEqual([0, 1, 0, 0, 0]);
+    expect(result.current.displayState.cursor_seq).toBe(2);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m1", "m2-ok"]);
+
+    // 保持値が 8 へ進んだため、7 の増分は小さい不一致で不採用
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(false);
+    });
+    expect(result.current.displayState.cursor_seq).toBe(2);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m1", "m2-ok"]);
+  });
+
+  it("B9 (f): does not adopt a non-zero delta as full when a new Session has unknown displayRevision, preserves existing display until reset full read completes", async () => {
+    const engine = createTestEngine("b9-non-zero-initial");
+    engine.applyConfirmedMessages(
+      "conv-1",
+      [makeMessage({ id: "m-existing", server_seq: 10, turn_seq: 1 })],
+      10,
+    );
+
+    const requestedAfterSeqs: number[] = [];
+    const queue: Record<string, unknown>[] = [
+      // 新しい Session（displayRevision = null）でカーソル 10 からの差分応答だけを受信
+      rawSyncBody({
+        boundary_seq: 11,
+        applied_last_seq: 11,
+        has_more: false,
+        b9_revision: 5,
+        messages: [makeMessage({ id: "m-delta", server_seq: 11, turn_seq: 2 })],
+      }),
+      // 次の同期は reset により after_seq=0 から全件再読み取り（b9_revision = 5）
+      rawSyncBody({
+        boundary_seq: 11,
+        applied_last_seq: 11,
+        has_more: false,
+        b9_revision: 5,
+        messages: [
+          makeMessage({ id: "m-existing", server_seq: 10, turn_seq: 1 }),
+          makeMessage({ id: "m-delta", server_seq: 11, turn_seq: 2 }),
+        ],
+      }),
+      // 基準確立後: 保持値 5 と一致する増分は採用
+      rawSyncBody({
+        boundary_seq: 12,
+        applied_last_seq: 12,
+        has_more: false,
+        b9_revision: 5,
+        messages: [makeMessage({ id: "m-inc-ok", server_seq: 12, turn_seq: 3 })],
+      }),
+      // 基準確立後: 保持値 5 より小さい増分は不採用
+      rawSyncBody({
+        boundary_seq: 13,
+        applied_last_seq: 13,
+        has_more: false,
+        b9_revision: 4,
+        messages: [makeMessage({ id: "m-inc-stale", server_seq: 13, turn_seq: 4 })],
+      }),
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1");
+      requestedAfterSeqs.push(Number(url.searchParams.get("after_seq")));
+      const next = queue.shift();
+      if (!next) throw new Error("unexpected fetch");
+      return jsonResponse(next);
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 差分だけの観測は full 候補として採用されず、既存表示と未確認状態を保全する
+    expect(requestedAfterSeqs).toEqual([10]);
+    expect(result.current.hasLoadedOnce).toBe(false);
+    expect(result.current.hasCaughtUpToBoundary).toBe(false);
+    expect(result.current.lastFetchedAt).toBeNull();
+    expect(result.current.lastFetchedAtMs).toBeNull();
+    expect(result.current.syncError).not.toBeNull();
+    expect(result.current.displayState.cursor_seq).toBe(10);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m-existing"]);
+
+    // 次の同期は reset 経路で after_seq=0 から全件取得し、完了して初めて基準が確立する
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(requestedAfterSeqs).toEqual([10, 0]);
+    expect(result.current.hasLoadedOnce).toBe(true);
+    expect(result.current.hasCaughtUpToBoundary).toBe(true);
+    expect(result.current.lastFetchedAt).not.toBeNull();
+    expect(result.current.lastFetchedAtMs).not.toBeNull();
+    expect(result.current.syncError).toBeNull();
+    expect(result.current.displayState.cursor_seq).toBe(11);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+      "m-existing",
+      "m-delta",
+    ]);
+
+    // 基準確立後の増分採否（5 一致は採用、4 不一致は不採用）
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(result.current.displayState.cursor_seq).toBe(12);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+      "m-existing",
+      "m-delta",
+      "m-inc-ok",
+    ]);
+
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(false);
+    });
+    expect(result.current.displayState.cursor_seq).toBe(12);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+      "m-existing",
+      "m-delta",
+      "m-inc-ok",
+    ]);
+  });
+
+  it("B9 (g): re-fetches from after_seq=0 on reset_required with boundary_seq=0 and adopts the empty full candidate", async () => {
+    const engine = createTestEngine("b9-reset-empty-boundary");
+    const requestedAfterSeqs: number[] = [];
+    const queue: Record<string, unknown>[] = [
+      // 初回読み取りで確定行とカーソル 99、基準 b9_revision=5 を確立
+      rawSyncBody({
+        boundary_seq: 99,
+        applied_last_seq: 99,
+        has_more: false,
+        reset_required: false,
+        b9_revision: 5,
+        messages: [makeMessage({ id: "old", server_seq: 99, turn_seq: 1 })],
+        job_snapshot: [makeJob({ job_id: "old-job", status: "completed" })],
+        thread_reply_counts: [{ conversation_id: "child", root_message_id: "old", reply_count: 1 }],
+      }),
+      // カーソル 99 からの読み取りが会話切り詰め（boundary_seq=0）の reset_required を返す
+      rawSyncBody({
+        boundary_seq: 0,
+        applied_last_seq: null,
+        has_more: false,
+        reset_required: true,
+        b9_revision: 5,
+        messages: [],
+      }),
+      // 同じ syncNow 内の after_seq=0 取り直し応答（空の完全候補）
+      rawSyncBody({
+        boundary_seq: 0,
+        applied_last_seq: null,
+        has_more: false,
+        reset_required: false,
+        b9_revision: 5,
+        messages: [],
+      }),
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1");
+      requestedAfterSeqs.push(Number(url.searchParams.get("after_seq")));
+      const next = queue.shift();
+      if (!next) throw new Error("unexpected fetch");
+      return jsonResponse(next);
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(requestedAfterSeqs).toEqual([0]);
+    expect(result.current.displayState.cursor_seq).toBe(99);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["old"]);
+
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(requestedAfterSeqs).toEqual([0, 99, 0]);
+    expect(result.current.displayState.rows).toEqual([]);
+    expect(result.current.displayState.cursor_seq).toBe(0);
+    expect(result.current.jobSnapshots).toEqual([]);
+    expect(result.current.threadReplyCounts).toEqual({});
+    expect(result.current.syncError).toBeNull();
+  });
+});
+
+describe("WebSyncClient single instance between OutboxProvider and Session (R1)", () => {
+  beforeEach(() => {
+    getSharedWebSyncClient().disconnect();
+  });
+
+  afterEach(() => {
+    cleanup();
+    getSharedWebSyncClient().disconnect();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("disconnecting the OutboxProvider client closes the WebSocket owned by Session", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("VITE_WEB_SYNC_MODE", "shadow");
+
+    const sockets: Array<{ closeCalls: number; readyState: number }> = [];
+    class FakeWebSocket {
+      readyState = 1;
+      closeCalls = 0;
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      send(): void {}
+      close(): void {
+        this.closeCalls += 1;
+        this.readyState = 3;
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse(makeSyncResponse()));
+
+    const engine = createTestEngine("r1-single-instance");
+    const providerClientRef: { current: WebSyncClient | null } = { current: null };
+
+    const { unmount } = render(
+      <OutboxProvider engine={engine}>
+        <R1SessionProbe sink={providerClientRef} conversationId="conv-r1" />
+      </OutboxProvider>,
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    expect(providerClientRef.current).not.toBeNull();
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]?.closeCalls).toBe(0);
+
+    providerClientRef.current!.disconnect();
+    expect(sockets[0]?.closeCalls).toBe(1);
+    expect(sockets[0]?.readyState).toBe(3);
+
+    unmount();
+    await act(async () => {
+      vi.runAllTimers();
+    });
+    engine.stop();
+  });
+
+  it("tracks shared client generation turnover and shares the new generation with a subsequent Session", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("VITE_WEB_SYNC_MODE", "shadow");
+
+    const sockets: Array<{ closeCalls: number; readyState: number }> = [];
+    class FakeWebSocket {
+      readyState = 1;
+      closeCalls = 0;
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      send(): void {}
+      close(): void {
+        this.closeCalls += 1;
+        this.readyState = 3;
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse(makeSyncResponse()));
+
+    const engine = createTestEngine("r1b-generation-turnover");
+    const latestProviderClient: { current: WebSyncClient | null } = { current: null };
+
+    const { rerender, unmount } = render(
+      <OutboxProvider engine={engine}>
+        <R1SessionProbe sink={latestProviderClient} conversationId="conv-r1b-1" />
+      </OutboxProvider>,
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const firstClient = latestProviderClient.current;
+    expect(firstClient).not.toBeNull();
+    expect(firstClient).toBe(getSharedWebSyncClient());
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]?.closeCalls).toBe(0);
+
+    // マウントしたまま disconnect() で世代を交代させる。
+    await act(async () => {
+      firstClient!.disconnect();
+      await flushMicrotasks();
+    });
+
+    expect(sockets[0]?.closeCalls).toBe(1);
+    expect(sockets[0]?.readyState).toBe(3);
+
+    const secondClient = latestProviderClient.current;
+    expect(secondClient).not.toBeNull();
+    expect(secondClient).not.toBe(firstClient);
+    expect(secondClient).toBe(getSharedWebSyncClient());
+
+    // 交代後の状態で新しく作られた Session の push 実体が context 値と同一であること。
+    rerender(
+      <OutboxProvider engine={engine}>
+        <R1SessionProbe sink={latestProviderClient} conversationId="conv-r1b-2" />
+      </OutboxProvider>,
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    expect(latestProviderClient.current).toBe(secondClient);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]?.closeCalls).toBe(0);
+
+    secondClient!.disconnect();
+    expect(sockets[1]?.closeCalls).toBe(1);
+    expect(sockets[1]?.readyState).toBe(3);
+
+    unmount();
+    await act(async () => {
+      vi.runAllTimers();
+    });
+    engine.stop();
   });
 });

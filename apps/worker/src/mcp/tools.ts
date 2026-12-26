@@ -1,3 +1,4 @@
+import type { WorkerEnv } from "../env";
 import { toolError } from "./errors";
 import { runGetIndex } from "./index-tool";
 import { runReadJobContext } from "./job-context-tool";
@@ -263,6 +264,8 @@ export function toolDefinitionsFor(qualification: McpQualification): McpToolDefi
 export type McpToolCallContext = {
   db: D1Database;
   rpcId?: string | number | null;
+  /** web-sync 通知に使う Worker 環境。通知できなくても道具の結果は変えない。 */
+  env?: WorkerEnv;
   /** Server-only key capability; never part of principal, tool output or D1. */
   readPageKey?: () => Promise<CryptoKey>;
   principal: McpPrincipal;

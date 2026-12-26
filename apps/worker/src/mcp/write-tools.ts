@@ -19,6 +19,7 @@ import {
   recordAuditStatementCounted,
 } from "../observability/audit";
 import { newId } from "../settings/members";
+import { notifyConversationChanged } from "../web-sync-notify";
 import { guarded, int, obj, Refusal, reject, result, snap, str } from "./read-common";
 import type { McpToolCallContext } from "./tools";
 import type { McpErrorCode, McpToolResult } from "./types";
@@ -313,6 +314,23 @@ export async function auditDispatchRefusal(
     },
     context.observedAt,
   );
+}
+
+/**
+ * 変更が確定した会話だけを web-sync 通知へ回す（呼び出し側の判別子で確定を確かめた後に呼ぶ）。
+ * 通知経路の失敗は道具の結果へ波及させない。
+ */
+async function notifyJobConversation(
+  context: McpToolCallContext,
+  job: Pick<JobRow, "conversation_id">,
+): Promise<void> {
+  const env = context.env;
+  if (!env) return;
+  try {
+    await notifyConversationChanged(env, [job.conversation_id]);
+  } catch {
+    // 通知できなくても道具の結果は変えない。
+  }
 }
 
 /** 書き込み道具の成功形。対象ジョブ1件を版つきで載せる。 */
@@ -733,6 +751,8 @@ export function runClaimJob(
         current.claim_request_hash === requestHash &&
         current.lease_token === leaseToken;
       if (!claimedHere) reject("already_claimed");
+      // 確保（queued→running）が確定した時だけ、その会話の変更を通知する。
+      await notifyJobConversation(context, current);
       return writeResult(context, current, claimPayload(current, false));
     }),
   );
@@ -1020,6 +1040,8 @@ export function runReportProgress(
       if (current === null) reject("stale_generation");
 
       if (leaseChanges === 1 && progressChanges === 1) {
+        // 進捗の反映が確定した時だけ、その会話の変更を通知する。
+        await notifyJobConversation(context, current);
         return writeResult(context, current, {
           accepted: true,
           lease_expires_at: current.lease_expires_at,

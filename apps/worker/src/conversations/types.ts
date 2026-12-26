@@ -17,6 +17,7 @@ export type ConversationRow = {
   last_turn_seq: number;
   last_message_at: string | null;
   is_archived: 0 | 1;
+  b9_revision: number;
   created_at: string;
   updated_at: string;
 };

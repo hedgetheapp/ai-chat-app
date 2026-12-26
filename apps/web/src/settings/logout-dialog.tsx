@@ -2,33 +2,38 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
-import { useOutboxEngine, useOutboxPendingCount } from "../frame";
+import { useOutboxEngine, useOutboxPendingCount, useWebSyncClient } from "../frame";
 
 /**
  * 設定シェル末尾のログアウトボタン＋確認ダイアログ（T-21 設計判断 8・設定 §1）。
  * - 未達件数が ready かつ 1 件以上のときのみ件数＋警告文を併記
- * - 確定で POST /api/auth/sign-out → 成功後 notifyLogout() → /login
+ * - 確定で POST /api/auth/sign-out → 成功後 disconnect()・ダイアログ閉鎖・/login 遷移（notifyLogout() は待機しない）
  * - 失敗時はダイアログ内にエラーを表示して留まる
  */
 export function LogoutSection() {
   const navigate = useNavigate();
   const outboxEngine = useOutboxEngine();
   const pendingCount = useOutboxPendingCount();
+  const webSyncClient = useWebSyncClient();
 
   const [open, setOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const signedOutRef = useRef(false);
+
+  const effectiveOpen = open && !signedOut;
 
   useEffect(() => {
-    if (!open) {
+    if (!effectiveOpen) {
       setSubmitting(false);
       setErrorMessage(null);
     }
-  }, [open]);
+  }, [effectiveOpen]);
 
   useModalDialog({
-    open,
+    open: effectiveOpen,
     containerRef: dialogRef,
     onClose: () => {
       if (!submitting) {
@@ -38,12 +43,15 @@ export function LogoutSection() {
   });
 
   const pendingWarningCount =
-    pendingCount.status === "ready" && pendingCount.state.available && pendingCount.state.count > 0
+    !signedOut &&
+    pendingCount.status === "ready" &&
+    pendingCount.state.available &&
+    pendingCount.state.count > 0
       ? pendingCount.state.count
       : null;
 
   const handleConfirmLogout = async () => {
-    if (submitting) return;
+    if (submitting || signedOutRef.current || signedOut) return;
     setSubmitting(true);
     setErrorMessage(null);
 
@@ -73,17 +81,24 @@ export function LogoutSection() {
     }
 
     if (signOutSucceeded) {
+      // サインアウト確定後はこのマウント中ずっと旧データを再表示しない。
+      signedOutRef.current = true;
+      setSignedOut(true);
+      // ログアウト後はリアルタイム購読の接続を残さない（通知の完了を待たず即座に切る）。
+      webSyncClient.disconnect();
+      setOpen(false);
+      void navigate({ to: "/login" });
       // 送信箱への通知の失敗と認証（サインアウト）の失敗は分ける（C-1）。
-      // サインアウトは確定済みなので、通知が失敗しても保護画面に残さず遷移する
+      // サインアウトは確定済みなので、通知の完了を待たず・失敗しても保護画面に残さず遷移する
       // （通知自体はエンジン側の契約でも例外を投げず boolean を返すが、
       // 画面側でも分離しておく）
       try {
-        await outboxEngine.notifyLogout();
+        void Promise.resolve(outboxEngine.notifyLogout()).catch(() => {
+          // 通知失敗はログアウト結果に影響しない
+        });
       } catch {
         // 通知失敗はログアウト結果に影響しない
       }
-      setOpen(false);
-      void navigate({ to: "/login" });
     }
   };
 
@@ -96,13 +111,17 @@ export function LogoutSection() {
           size="sm"
           data-testid="logout-trigger-button"
           className="min-h-[var(--size-touch-target-min)]"
-          onClick={() => setOpen(true)}
+          disabled={signedOut}
+          onClick={() => {
+            if (signedOutRef.current || signedOut) return;
+            setOpen(true);
+          }}
         >
           ログアウト
         </Button>
       </div>
 
-      {open ? (
+      {effectiveOpen ? (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/40 p-4"
           role="presentation"

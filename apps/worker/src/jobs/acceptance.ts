@@ -23,8 +23,9 @@ import {
 import { getProject } from "../settings/projects";
 import { resolveEffectiveSettings } from "../settings/resolve";
 import { parseTaskOrganizeRequest } from "../tasks/organize-proposal";
+import { notifyConversationChanged } from "../web-sync-notify";
 import { getJobCommitHandler } from "./registry";
-import { nextUpdatedAtSql } from "./shared";
+import { nextUpdatedAtSql, resolveNotifyConversationIds } from "./shared";
 
 export type RouteOptions = SettingsRouteOptions & {
   newId?: (timestampMs: number) => string;
@@ -550,6 +551,15 @@ export function registerAcceptanceRoutes(
           provider_id: member.provider_id,
           queued_at: nowIso,
         });
+        // 発言＋ジョブの確定を証拠（operations 行の新規挿入）で確かめてから通知する。
+        try {
+          await notifyConversationChanged(
+            c.env,
+            await resolveNotifyConversationIds(db, conversationId),
+          );
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
       }
       return replayOperation(saved, fingerprint);
     }
