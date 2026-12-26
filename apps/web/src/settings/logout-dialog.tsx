@@ -18,18 +18,22 @@ export function LogoutSection() {
 
   const [open, setOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const signedOutRef = useRef(false);
+
+  const effectiveOpen = open && !signedOut;
 
   useEffect(() => {
-    if (!open) {
+    if (!effectiveOpen) {
       setSubmitting(false);
       setErrorMessage(null);
     }
-  }, [open]);
+  }, [effectiveOpen]);
 
   useModalDialog({
-    open,
+    open: effectiveOpen,
     containerRef: dialogRef,
     onClose: () => {
       if (!submitting) {
@@ -39,12 +43,15 @@ export function LogoutSection() {
   });
 
   const pendingWarningCount =
-    pendingCount.status === "ready" && pendingCount.state.available && pendingCount.state.count > 0
+    !signedOut &&
+    pendingCount.status === "ready" &&
+    pendingCount.state.available &&
+    pendingCount.state.count > 0
       ? pendingCount.state.count
       : null;
 
   const handleConfirmLogout = async () => {
-    if (submitting) return;
+    if (submitting || signedOutRef.current || signedOut) return;
     setSubmitting(true);
     setErrorMessage(null);
 
@@ -74,6 +81,9 @@ export function LogoutSection() {
     }
 
     if (signOutSucceeded) {
+      // サインアウト確定後はこのマウント中ずっと旧データを再表示しない。
+      signedOutRef.current = true;
+      setSignedOut(true);
       // ログアウト後はリアルタイム購読の接続を残さない（通知の完了を待たず即座に切る）。
       webSyncClient.disconnect();
       setOpen(false);
@@ -101,13 +111,17 @@ export function LogoutSection() {
           size="sm"
           data-testid="logout-trigger-button"
           className="min-h-[var(--size-touch-target-min)]"
-          onClick={() => setOpen(true)}
+          disabled={signedOut}
+          onClick={() => {
+            if (signedOutRef.current || signedOut) return;
+            setOpen(true);
+          }}
         >
           ログアウト
         </Button>
       </div>
 
-      {open ? (
+      {effectiveOpen ? (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/40 p-4"
           role="presentation"

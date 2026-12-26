@@ -100,6 +100,45 @@ describe("LogoutSection web sync disconnect", () => {
     expect(screen.queryByTestId("logout-pending-warning")).not.toBeInTheDocument();
   });
 
+  it("never shows stale pending count again when trigger is pressed after sign-out while mounted", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    // 遷移が完了せずコンポーネントが残存し、供給側も旧未達件数を保持し続ける条件。
+    const notifyLogout = vi.fn(() => new Promise<boolean>(() => {}));
+    const { client, disconnect } = createFakeClient();
+
+    render(
+      <OutboxProvider engine={createFakeEngine(notifyLogout, 2)} webSyncClient={client}>
+        <LogoutSection />
+      </OutboxProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("logout-trigger-button"));
+    expect(screen.getByTestId("logout-pending-warning")).toHaveTextContent(
+      "未達のメッセージが 2 件あります",
+    );
+
+    fireEvent.click(screen.getByTestId("logout-confirm-button"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("logout-pending-warning")).not.toBeInTheDocument();
+
+    // サインアウト確定後にトリガーを再押下しても、旧件数も確認ダイアログも再表示されないこと。
+    fireEvent.click(screen.getByTestId("logout-trigger-button"));
+    expect(screen.queryByTestId("logout-pending-warning")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("logout-confirm-dialog")).not.toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("does not disconnect when sign-out fails", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ error: "boom" }), {
