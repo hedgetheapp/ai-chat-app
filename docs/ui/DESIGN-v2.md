@@ -173,8 +173,11 @@
 | **未読ピル・トースト・異常帯** | `translateY(8px → 0)`＋`opacity` / `160ms` | `opacity` / `140ms` | なし |
 | **アーカイブ済み／接続詳細アコーディオン** | `›` 90°回転＋高さ展開 / `180ms` | 折りたたみ / `140ms` | なし |
 | **プロジェクト並び替え（U-16）／ノート双方向 D&D（U-21）** | 持ち上げ・ドロップゾーン出現 `140ms` / 他行退避 `160ms` | 定着・切替 `140〜180ms` | なし |
+| **コンポーザ ポップオーバー（宛先・`@`・`/` ノート参照：U-23〜U-24）** | `translateY(6px → 0)`＋`opacity` / `140ms`（`▾` 180°回転） | `translateY(0 → 4px)`＋`opacity` / `100ms` | なし |
+| **引用プレビューバー展開（U-25）** | `grid-template-rows: 0fr → 1fr`＋`opacity` / `140ms` | `1fr → 0fr`＋`opacity` / `100ms` | なし |
+| **PC 右クリックメニュー / Android 長押しメニュー・選択専用シート（U-26）** | PC `120ms`（`translateY(-4px → 0)`＋`opacity`）/ Android `160ms` | `100ms`（シート `140ms`） | PC なし / Android 軽暗幕 |
 
-- **待機 → 確定 昇格（`pendingAgents` → `messages`）**：待機行はバブルなしで表示し、確定時は待機行を `grid-template-rows: 1fr → 0fr`＋`opacity: 1 → 0`（`140ms`）で畳み、確定行の極薄メンバー色バブルを `opacity: 0 → 1`＋`translateY(4px → 0)`（`180ms`）で登場。着地直後に該当メンバーのハイライト色（`--member-color-soft`）を `600ms` で通常の極薄バブル色（`--member-color-bubble`）へフェードアウトさせる。なお待機3点ドットのみ例外的に控えめバウンス（上下 `3px`・`1.4s ease-in-out infinite`）を許可する（画面遷移・モーダル等のバウンス禁止は維持。U-09）。
+- **待機 → 確定 昇格（`pendingAgents` → `messages`）**：待機行はバブルなしで表示し、確定時は待機行を `grid-template-rows: 1fr → 0fr`＋`opacity: 1 → 0`（`140ms`）で畳み、確定行の極薄メンバー色バブルを `opacity: 0 → 1`＋`translateY(4px → 0)`（`180ms`）で登場。着地直後に該当メンバーのハイライト色（`--member-color-soft`）を `600ms` で通常の極薄バブル色（`--member-color-bubble`）へフェードアウトさせる（引用ブロックタップ時の元発言ジャンプ強調も同じく `600ms` ハイライト減衰・U-25）。なお待機3点ドットのみ例外的に控えめバウンス（上下 `3px`・`1.4s ease-in-out infinite`）を許可する（画面遷移・モーダル等のバウンス禁止は維持。U-09）。
 - **PC サイドペイン開閉・リセット**：左ペイン `◧` は幅 `232px` ⇄ **アイコンのみミニレール（`56px`）** へ `180ms` で伸縮（U-15）。右ペイン `◨` は `180ms` で開閉し、閉じた瞬間に中央ヘッダー右端へ `◨` が `140ms` フェード出現（開く時は即時非表示）。ドラッグ中のみ `transition: none`、ダブルクリック既定幅リセットは `140ms`。
 - **`prefers-reduced-motion: reduce` 対応**：`translate` / `scale` / ハイライト減衰 / 3点ドットバウンスを無効化し、`0ms` 即時切替または静止表示のみとする。
 
