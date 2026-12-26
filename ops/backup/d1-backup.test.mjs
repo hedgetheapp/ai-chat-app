@@ -16,6 +16,8 @@ import {
   TABLES,
 } from "./backup-allowlist.mjs";
 import {
+  CONTENT_TABLE_NAMES,
+  frontStageRejection,
   makeWranglerInvoker,
   olderThan,
   planRestore,
@@ -46,6 +48,12 @@ const expectedMigrationShas = Object.freeze([
   "0d4b727c95af034236e05ac2dd2d613e0f82d58a3f8a09904ecc6efca9648643",
   "554fa2c706c20dcb8b9d0c1527f3059d828ddfe31a21bd3b751024514ed2af5c",
   "6ff9718375d7b530cc8f5d515187a9df49f3b01caff5579f69fa294ffdd8fd2f",
+  "5bf6f5a6c86738eab6f925801a016c6df71a7f2211a91dea6c3ecafd862f6590",
+  "b818610cd4a9463d2df49506b67bd40c2b6d99f431441e84b5d054ca5714325c",
+  "36eff28463f5a7042d57c71c0bd32e5d0d768e6392f9546bf6abb62da002f179",
+  "dd6c65a4c4be93971c0a6217d2516633f7047bec99a08b6812e007884b9fd870",
+  "d941724058b80d625946295f57d0b204fd1ad7e4ed3fc4afcaa7589823bda353",
+  "f1d0ccd2fda0dfd7ea30040faf73ea49cbc2af774692e1c01df899373a5de107",
 ]);
 function database() {
   assert.deepEqual(APP_MIGRATION_SQL.map(checksum), expectedMigrationShas);
@@ -304,7 +312,7 @@ test("database enum rejects AUTH / arbitrary names / prototype names", () => {
     "prod;DELETE",
   ])
     assert.throws(() => resolveDatabase(s));
-  assert.equal(TABLE_NAMES.length, 31);
+  assert.equal(TABLE_NAMES.length, 33);
 });
 test("SQL: explicit columns and NULL projection; no extra columns, no arbitrary table or offsets", () => {
   const sql = selectPage("ai_jobs", 500);
@@ -324,7 +332,7 @@ test("extract and verify: bona fide round trip, private files, two nullification
   const x = await extract(r);
   const v = await verifyBackup(x.backup);
   assert.equal(v.manifest.env, "staging");
-  assert.equal(v.manifest.tables.length, 31);
+  assert.equal(v.manifest.tables.length, 33);
   assert.equal(v.rows.ai_jobs[0][TABLES.ai_jobs.columns.indexOf("lease_token")], null);
   assert.equal(
     v.rows.ai_execution_sessions[0][
@@ -821,7 +829,7 @@ test("remote audited but local terminal directory sync fails: guard kept, no bli
   assert.equal(pending.must_keep_stopped, true);
   assert.match(r.err.at(-1), /ローカル終端保存未確認/);
   assert.doesNotMatch(r.err.at(-1), /反映範囲不明/);
-  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 31);
+  assert.equal(mutations(r).filter(({ sql }) => sql.startsWith("DELETE")).length, 33);
   const hold = JSON.parse(await readFile(holdPath(r), "utf8"));
   const visible = path.join(r.dir, r.env, ".restore-terminal-" + hold.attempt + ".json");
   assert.ok(await lstat(visible));
@@ -1013,7 +1021,7 @@ test("durable in-window restore uses the signed account and real-ID binding for 
   assert.equal(result.local_terminal_saved, true);
   assert.equal(result.resume_authorized, false);
   const writes = mutations(r);
-  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 31);
+  assert.equal(writes.filter(({ sql }) => sql.startsWith("DELETE")).length, 33);
   assert.ok(writes.some(({ sql }) => sql.startsWith("INSERT")));
   assert.ok(writes.some(({ sql }) => sql.startsWith("UPDATE")));
   assert.equal(result.submitted, writes.length);
@@ -1284,8 +1292,8 @@ test("upload: modified incomplete generation fails local verification before any
   assert.ok((await lstat(path.join(gen, ".incomplete"))).isFile());
 });
 
-test("scope: canon is app 0001–0008 plus 0011–0016 with twelve appended tables", () => {
-  assert.equal(ALLOWLIST_VERSION, "app-0001-0016.t29.v6");
+test("scope: canon is app 0001–0008 plus 0011–0022 with fourteen appended tables", () => {
+  assert.equal(ALLOWLIST_VERSION, "app-0001-0022.t29.v7");
   assert.deepEqual(MIGRATIONS, [
     "0001_phase1_initial.sql",
     "0002_task_organization.sql",
@@ -1301,6 +1309,12 @@ test("scope: canon is app 0001–0008 plus 0011–0016 with twelve appended tabl
     "0014_job_adapter_observability.sql",
     "0015_thinking_display.sql",
     "0016_member_theme_color.sql",
+    "0017_mcp_actor_qualification.sql",
+    "0018_ai_jobs_claim_request_hash.sql",
+    "0019_ai_jobs_started_attempt_generation.sql",
+    "0020_mcp_result_assertions.sql",
+    "0021_mcp_claim_requests.sql",
+    "0022_job_failure_diagnostic.sql",
   ]);
   assert.deepEqual(TABLE_NAMES.slice(19), [
     "memories_and_rules",
@@ -1315,6 +1329,8 @@ test("scope: canon is app 0001–0008 plus 0011–0016 with twelve appended tabl
     "lesson_revision_receipts",
     "message_public_steps",
     "job_live_progress",
+    "mcp_result_assertions",
+    "mcp_claim_requests",
   ]);
   assert.equal(TABLES.ai_members.columns.at(-1), "theme_color");
   assert.equal(TABLES.ai_members.types.theme_color, "TEXT");
@@ -1745,7 +1761,7 @@ test("schema: joined commands match the legacy probe order and data scan boundar
   assert.deepEqual(groups.slice(0, schemaCalls).flat(), expected);
   assert.ok(expected.every((sql) => inspectKind(sql) !== null));
   const scan = [];
-  for (const t of TABLE_NAMES) {
+  for (const t of CONTENT_TABLE_NAMES) {
     const count = "SELECT COUNT(*) AS n FROM " + q(t) + ";";
     scan.push([count, selectPage(t, 0)], [count]);
   }
@@ -1783,8 +1799,8 @@ test("schema: only pinned read shapes precede the first table scan", async (t) =
   }
 });
 
-// Same names as the v6 canon; the fixture moves 0008 to the end.
-// MIGRATIONS includes 0016, so the reordered ledger has all v6 names exactly once.
+// Same names as the v7 canon; the fixture moves 0008 to the end.
+// MIGRATIONS includes 0022, so the reordered ledger has all v7 names exactly once.
 const reorderedHistory = [...MIGRATIONS.slice(0, 7), ...MIGRATIONS.slice(8), MIGRATIONS[7]];
 function setFixtureHistory(db, names) {
   // Only the in-memory fixture ledger changes; keep its final application DDL intact.
@@ -1793,7 +1809,7 @@ function setFixtureHistory(db, names) {
   for (const name of names) insert.run(name);
 }
 
-test("schema: reordered v6 ledger extracts a canonical manifest and verifies", async (t) => {
+test("schema: reordered v7 ledger extracts a canonical manifest and verifies", async (t) => {
   const r = await rig(t, false);
   setFixtureHistory(r.db, reorderedHistory);
   assert.notDeepEqual(reorderedHistory, MIGRATIONS);
@@ -1810,7 +1826,7 @@ for (const [label, names] of [
   ["reordered-extra", [...reorderedHistory, "9999_fixture_unknown.sql"]],
   ["reordered-duplicate", [reorderedHistory[1], ...reorderedHistory.slice(1)]],
 ]) {
-  test("schema: reject invalid v6 ledger: " + label, async (t) => {
+  test("schema: reject invalid v7 ledger: " + label, async (t) => {
     const r = await rig(t, false);
     setFixtureHistory(r.db, names);
     await r.cli(["extract", "--env", r.env, "--label", label], 1);
@@ -1818,7 +1834,7 @@ for (const [label, names] of [
     const prefix =
       "extract schema 失敗・未完了／完了未確認（新規世代 " + path.basename(gen) + "）: ";
     assert.deepEqual(r.err, [
-      prefix + "マイグレーションは固定 app 0001〜0008＋0011〜0016 と一致しません",
+      prefix + "マイグレーションは固定 app 0001〜0008＋0011〜0022 と一致しません",
     ]);
     assert.deepEqual(await readdir(gen), [".incomplete"]);
     assert.deepEqual(mutations(r), []);
@@ -1829,7 +1845,7 @@ for (const [label, names] of [
 // Contract (ii) at queryReadBatch: issue the entire first group, but never
 // interpret a partial group or allow a subsequent command/publication.
 for (const [label, missingDdl, reason] of [
-  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008＋0011〜0016 と一致しません"],
+  ["history-mismatch", false, "マイグレーションは固定 app 0001〜0008＋0011〜0022 と一致しません"],
   ["history-mismatch-no-ddl", true, "D1 束ねの正常応答を確認できません"],
 ]) {
   test("schema: first batch contract (ii): " + label, async (t) => {
@@ -2338,4 +2354,175 @@ test("read retry: child rejection followed by valid JSON recovers after one dela
   assert.deepEqual(rows, [[{ n: 1 }]]);
   assert.equal(calls, 2);
   assert.deepEqual(delays, [1000]);
+});
+
+// ---- v7 (design.md sections 4.2 / 4.3): content exclusion of mcp_claim_requests ----
+
+const CANARY = "canary-claim-hash-0001";
+function seedCanary(r) {
+  put(r.db, "mcp_claim_requests", {
+    job_id: "job",
+    connection_id: "conn-x",
+    executor_instance_id: "exec-x",
+    claim_request_hash: CANARY,
+    attempt_generation: 1,
+    created_at: "2026-12-20T00:00:00.000Z",
+  });
+  r.db.exec(
+    "UPDATE ai_jobs SET claim_request_hash='canary-job-hash-0002', failure_diagnostic='canary-diagnostic-0003', started_attempt_generation=2 WHERE id='job'",
+  );
+}
+
+test("v7 E1: excluded table is never content-read; canaries never reach artifacts", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const x = await extract(r, "e1");
+  assert.equal(x.storage_status, "保存完了");
+  const contentReads = r.log
+    .map((e) => e.sql)
+    .filter((sql) => sql.includes('FROM "mcp_claim_requests"'));
+  assert.deepEqual(contentReads, []);
+  const sql = await readFile(sqlPath(x.backup), "utf8");
+  for (const c of [CANARY, "canary-job-hash-0002", "canary-diagnostic-0003"])
+    assert.ok(!sql.includes(c), c);
+  assert.ok(!sql.includes('INSERT INTO "mcp_claim_requests"'));
+  const m = JSON.parse(await readFile(manifestPath(x.backup), "utf8"));
+  const entry = m.tables.find((e) => e.name === "mcp_claim_requests");
+  assert.equal(entry.rows, 0);
+  assert.equal(entry.content_excluded, true);
+  const v = await verifyBackup(x.backup);
+  assert.deepEqual(v.rows.mcp_claim_requests, []);
+});
+
+test("v7 E2: self-consistent forged artifact with excluded-table rows is rejected", async (t) => {
+  const r = await rig(t);
+  const x = await extract(r, "e2");
+  const row = ["job", "conn-x", "exec-x", "a".repeat(64), 1, "2026-12-20T00:00:00.000Z"];
+  const lit = (v) =>
+    v === null
+      ? "NULL"
+      : typeof v === "number"
+        ? JSON.stringify(v)
+        : "CAST(X'" + Buffer.from(v, "utf8").toString("hex") + "' AS TEXT)";
+  const line =
+    'INSERT INTO "mcp_claim_requests" ("job_id", "connection_id", "executor_instance_id", "claim_request_hash", "attempt_generation", "created_at") VALUES (' +
+    row.map(lit).join(", ") +
+    ");\n";
+  const m = JSON.parse(await readFile(manifestPath(x.backup), "utf8"));
+  const entry = m.tables.find((e) => e.name === "mcp_claim_requests");
+  const h = checksum("[" + JSON.stringify(row) + "]");
+  entry.rows = 1;
+  entry.sha256 = h;
+  entry.audit_sha256 = h;
+  const sql = (await readFile(sqlPath(x.backup), "utf8")) + line;
+  m.data_bytes = Buffer.byteLength(sql);
+  m.data_sha256 = checksum(sql);
+  await writeFile(sqlPath(x.backup), sql);
+  await writeFile(manifestPath(x.backup), JSON.stringify(m, null, 2) + "\n");
+  await assert.rejects(verifyBackup(x.backup), /内容除外テーブルの行が含まれています/);
+});
+
+test("v7 section 4.2-5: dropping the content_excluded marker breaks verification", async (t) => {
+  const r = await rig(t);
+  const x = await extract(r, "marker");
+  const m = JSON.parse(await readFile(manifestPath(x.backup), "utf8"));
+  delete m.tables.find((e) => e.name === "mcp_claim_requests").content_excluded;
+  await writeFile(manifestPath(x.backup), JSON.stringify(m, null, 2) + "\n");
+  await assert.rejects(verifyBackup(x.backup), /manifest/);
+});
+
+test("v7 E5a-d: front-stage gate attributes each rejection condition", async (t) => {
+  const r = await rig(t);
+  const x = await extract(r, "e5");
+  const m = JSON.parse(await readFile(manifestPath(x.backup), "utf8"));
+  const tables = m.tables;
+  const empty = { mcp_claim_requests: [] };
+  assert.equal(frontStageRejection(empty, "", tables), null);
+  // E5a: rows present in the fetch result
+  assert.equal(
+    frontStageRejection({ mcp_claim_requests: [["job", "c", "e", "h", 1, "t"]] }, "", tables),
+    "front-rows",
+  );
+  // E5b: INSERT for the excluded table present in the assembled SQL
+  const sqlLine =
+    'INSERT INTO "mcp_claim_requests" ("job_id", "connection_id", "executor_instance_id", "claim_request_hash", "attempt_generation", "created_at") VALUES (CAST(X\'6a6f62\' AS TEXT), CAST(X\'63\' AS TEXT), CAST(X\'65\' AS TEXT), CAST(X\'68\' AS TEXT), 1, CAST(X\'74\' AS TEXT));\n';
+  assert.equal(frontStageRejection(empty, sqlLine, tables), "front-sql");
+  // E5c: manifest entry keeps the fixed shape but carries forged values
+  const forged = tables.map((e) =>
+    e.name === "mcp_claim_requests"
+      ? { ...e, rows: 3, sha256: "0".repeat(64), audit_sha256: "0".repeat(64) }
+      : e,
+  );
+  assert.equal(frontStageRejection(empty, "", forged), "front-manifest");
+  // E5d: entry missing, key set broken, or rows not an array -> undecidable
+  assert.equal(
+    frontStageRejection(
+      empty,
+      "",
+      tables.filter((e) => e.name !== "mcp_claim_requests"),
+    ),
+    "front-undecidable",
+  );
+  const broken = tables.map((e) => {
+    if (e.name !== "mcp_claim_requests") return e;
+    const { content_excluded, ...rest } = e;
+    return rest;
+  });
+  assert.equal(frontStageRejection(empty, "", broken), "front-undecidable");
+  assert.equal(
+    frontStageRejection({ mcp_claim_requests: "bogus" }, "", tables),
+    "front-undecidable",
+  );
+});
+
+test("v7 E6: mid-publish write failure removes artifacts and leaves a content-free record", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const calls = [];
+  r.deps.publishFile = async (target, data) => {
+    calls.push(path.basename(target));
+    if (calls.length === 2) throw new Error("fixture publish failure");
+    await writeFile(target, data);
+  };
+  const gen = incompleteGen(r, "e6");
+  await r.cli(["extract", "--env", "staging", "--label", "e6"], 1);
+  assert.deepEqual(calls, ["data.sql", "manifest.json"]);
+  assert.deepEqual((await readdir(gen)).sort(), [".failure.json", ".incomplete"]);
+  const raw = await readFile(path.join(gen, ".failure.json"), "utf8");
+  assert.ok(!raw.includes(CANARY));
+  const rec = JSON.parse(raw);
+  assert.deepEqual(Object.keys(rec).sort(), ["marker", "reason", "stage"]);
+  assert.equal(rec.stage, "publish");
+  assert.equal(rec.marker, "present");
+  assert.deepEqual(r.drive.log, []);
+});
+
+test("v7 E7: Drive-stage failure keeps resumable artifacts and leaves a content-free record", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  // "lost-data": data.sql reaches Drive but its response is lost, so the
+  // failure surfaces at the Drive stage after local verification passed.
+  // ("partial" is the fail-closed/manual-collation case covered elsewhere.)
+  r.drive.scenario = "lost-data";
+  const gen = incompleteGen(r, "e7");
+  await r.cli(["extract", "--env", "staging", "--label", "e7"], 1);
+  for (const n of ["manifest.json", "data.sql", ".incomplete", ".failure.json"])
+    assert.ok((await lstat(path.join(gen, n))).isFile(), n);
+  const raw = await readFile(path.join(gen, ".failure.json"), "utf8");
+  assert.ok(!raw.includes(CANARY));
+  const rec = JSON.parse(raw);
+  assert.deepEqual(Object.keys(rec).sort(), ["marker", "reason", "stage"]);
+  assert.equal(rec.stage, "verify/upload");
+  assert.equal(rec.marker, "present");
+  const folder = [...r.drive.folders.values()].find(
+    (f) => f.name === "staging--" + path.basename(gen),
+  );
+  assert.ok(folder);
+  assert.deepEqual(
+    folder.files.map((f) => f.name),
+    ["data.sql"],
+  );
+  r.drive.scenario = null;
+  const x = await r.cli(["upload", "--backup", gen]);
+  assert.equal(x.storage_status, "保存完了");
 });
