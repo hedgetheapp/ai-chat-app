@@ -220,4 +220,35 @@ describe("role master ordinary editable data (isolated fixture)", () => {
     expect(results[2]?.updated_at).toBe(ts);
     expect(results[3]?.updated_at).toBe(ts);
   });
+
+  test("creating a role when sort_order is at MAX_SAFE_INTEGER renumbers densely and preserves order", async () => {
+    const first = await create("Upper bound");
+    const patchedResponse = await request(`/api/v1/roles/${first.id}`, "PATCH", {
+      sort_order: Number.MAX_SAFE_INTEGER,
+    });
+    expect(patchedResponse.status).toBe(200);
+    const patched = ((await patchedResponse.json()) as { role: RoleRow }).role;
+    expect(patched.sort_order).toBe(Number.MAX_SAFE_INTEGER);
+
+    const secondResponse = await request("/api/v1/roles", "POST", { name: "After upper bound" });
+    expect(secondResponse.status).toBe(201);
+    const second = ((await secondResponse.json()) as { role: RoleRow }).role;
+    expect(Number.isSafeInteger(second.sort_order)).toBe(true);
+
+    const listed = (await (await request("/api/v1/roles")).json()) as { roles: RoleRow[] };
+    expect(listed.roles.map((r) => r.id)).toEqual([first.id, second.id]);
+    expect(listed.roles.every((r) => Number.isSafeInteger(r.sort_order))).toBe(true);
+    expect(listed.roles.map((r) => r.sort_order)).toEqual([0, 1]);
+    expect(listed.roles[0]?.updated_at).toBe(patched.updated_at);
+
+    const thirdResponse = await request("/api/v1/roles", "POST", { name: "Third" });
+    expect(thirdResponse.status).toBe(201);
+    const third = ((await thirdResponse.json()) as { role: RoleRow }).role;
+    expect(Number.isSafeInteger(third.sort_order)).toBe(true);
+    const listedAfterThird = (await (await request("/api/v1/roles")).json()) as {
+      roles: RoleRow[];
+    };
+    expect(listedAfterThird.roles.map((r) => r.id)).toEqual([first.id, second.id, third.id]);
+    expect(listedAfterThird.roles.map((r) => r.sort_order)).toEqual([0, 1, 2]);
+  });
 });

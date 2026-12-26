@@ -91,16 +91,58 @@ export function registerRoleRoutes(
     const timestamp = new Date(timestampMs).toISOString();
     const id = newId(timestampMs);
     const db = c.env.APP_DB;
+    const description = fields.description ?? "";
+    const prompt = fields.prompt ?? "";
     // 採番と挿入の間に別の最大値読取りを設けない。空の一覧の先頭を 0 とする。
-    const role = await db
+    // 最大値 + 1 が安全整数にならない場合は挿入せず、直後の batch で振り直す。
+    let role = await db
       .prepare(
         `INSERT INTO roles
            (id, name, description, prompt, sort_order, created_at, updated_at)
-         VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM roles), ?, ?)
+         SELECT ?, ?, ?, ?, COALESCE(MAX(sort_order), -1) + 1, ?, ?
+         FROM roles
+         HAVING COALESCE(MAX(sort_order), -1) >= ?
+            AND COALESCE(MAX(sort_order), -1) < ?
+            AND COALESCE(MAX(sort_order), -1) = CAST(COALESCE(MAX(sort_order), -1) AS INTEGER)
          RETURNING *`,
       )
-      .bind(id, name, fields.description ?? "", fields.prompt ?? "", timestamp, timestamp)
+      .bind(
+        id,
+        name,
+        description,
+        prompt,
+        timestamp,
+        timestamp,
+        Number.MIN_SAFE_INTEGER,
+        Number.MAX_SAFE_INTEGER,
+      )
       .first<RoleRow>();
+    if (!role) {
+      // 既存の最大値 + 1 が安全整数でない場合のみ、表示順を保って 0 からの密な連番へ振り直す。
+      // updated_at は変更せず、改名同期の楽観ロックに干渉させない。
+      const [, inserted] = await db.batch<RoleRow>([
+        db.prepare(
+          `WITH ranked AS (
+             SELECT id, ROW_NUMBER() OVER (ORDER BY sort_order ASC, id ASC) - 1 AS new_sort_order
+             FROM roles
+           )
+           UPDATE roles
+           SET sort_order = ranked.new_sort_order
+           FROM ranked
+           WHERE roles.id = ranked.id
+             AND roles.sort_order != ranked.new_sort_order`,
+        ),
+        db
+          .prepare(
+            `INSERT INTO roles
+               (id, name, description, prompt, sort_order, created_at, updated_at)
+             VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM roles), ?, ?)
+             RETURNING *`,
+          )
+          .bind(id, name, description, prompt, timestamp, timestamp),
+      ]);
+      role = inserted?.results[0] ?? null;
+    }
     if (!role) throw new Error("Role insert returned no row");
     await auditRole(db, c.get("appUserId"), role.id, "role.create", timestamp, budget);
     return c.json({ role }, 201);

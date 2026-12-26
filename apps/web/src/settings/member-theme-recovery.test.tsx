@@ -318,3 +318,71 @@ it("ignores an in-flight avatar conversion after the current image is deleted", 
     decoder.restore();
   }
 }, 15000);
+
+it("blocks saving while async avatar conversion is pending and saves both name and avatar after resolve", async () => {
+  const service = stubService(undefined, null);
+  const decoder = stubDeferredAvatarDecode();
+  try {
+    const save = await openEditor();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "名前" }), {
+      target: { value: "Renamed B" },
+    });
+    await waitFor(() => expect(save).toBeEnabled());
+
+    const next = decoder.selectFile(new File(["img"], "next.png", { type: "image/png" }));
+    expect(save).toBeDisabled();
+
+    fireEvent.click(save);
+    const form = save.closest("form");
+    if (form) fireEvent.submit(form);
+    expect(service.writes).toEqual([]);
+
+    await next.resolve();
+    await waitFor(() => expect(avatarImage()).toHaveAttribute("src", next.dataUrl));
+    expect(save).toBeEnabled();
+
+    fireEvent.click(save);
+    await screen.findByText("メンバーを保存しました");
+    expect(service.writes).toEqual([{ name: "Renamed B", avatar_image_data: next.dataUrl }]);
+  } finally {
+    decoder.restore();
+  }
+}, 15000);
+
+it("clears pending state when deleting an existing avatar during conversion and ignores the late result", async () => {
+  const initialAvatar = `data:image/png;base64,${btoa("init")}`;
+  const service = stubService(undefined, initialAvatar);
+  const decoder = stubDeferredAvatarDecode();
+  try {
+    const save = await openEditor();
+    expect(avatarImage()).toHaveAttribute("src", initialAvatar);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "名前" }), {
+      target: { value: "Renamed B" },
+    });
+    await waitFor(() => expect(save).toBeEnabled());
+
+    const next = decoder.selectFile(new File(["img"], "next.png", { type: "image/png" }));
+    expect(save).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "削除" }));
+    expect(avatarImage()).toBeNull();
+    expect(save).toBeEnabled();
+
+    fireEvent.click(save);
+    await screen.findByText("メンバーを保存しました");
+    expect(service.writes).toEqual([{ name: "Renamed B", avatar_image_data: null }]);
+
+    await next.resolve();
+    expect(avatarImage()).toBeNull();
+
+    const reopen = await screen.findByRole("button", { name: "編集 ›" });
+    await waitFor(() => expect(reopen).toBeEnabled());
+    fireEvent.click(reopen);
+    expect(avatarImage()).toBeNull();
+    expect(screen.getByRole("textbox", { name: "名前" })).toHaveValue("Renamed B");
+  } finally {
+    decoder.restore();
+  }
+}, 15000);

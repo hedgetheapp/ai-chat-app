@@ -439,13 +439,23 @@ function AvatarField({
   value,
   name,
   onChange,
+  onPendingChange,
 }: {
   value: string | null;
   name: string;
   onChange: (v: string | null) => void;
+  onPendingChange?: (pending: boolean) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const turn = useRef(0);
+  const pending = useRef(false);
+  const pendingChange = useRef(onPendingChange);
+  pendingChange.current = onPendingChange;
+  const setPending = (next: boolean) => {
+    if (pending.current === next) return;
+    pending.current = next;
+    pendingChange.current?.(next);
+  };
   const [error, setError] = useState("");
   useEffect(
     () => () => {
@@ -458,16 +468,22 @@ function AvatarField({
   const select = async (file: File) => {
     const mine = ++turn.current;
     setError("");
+    setPending(true);
     try {
       const next = await avatarDataUrl(file);
       if (turn.current !== mine) return;
       if (next.length > avatarLimit) {
         setError("画像が大きすぎて保存できません。別の画像を選んでください");
+        setPending(false);
         return;
       }
       onChange(next);
+      setPending(false);
     } catch (e) {
-      if (turn.current === mine) setError(e instanceof Error ? e.message : "画像を開けません");
+      if (turn.current === mine) {
+        setError(e instanceof Error ? e.message : "画像を開けません");
+        setPending(false);
+      }
     }
   };
   return (
@@ -501,6 +517,7 @@ function AvatarField({
           onClick={() => {
             turn.current += 1;
             setError("");
+            setPending(false);
             onChange(null);
           }}
         >
@@ -561,12 +578,14 @@ export function MemberForm({
   set,
   member,
   onSwitch,
+  onAvatarPendingChange,
 }: {
   list: ProviderItem[];
   value: Profile;
   set: (v: Profile | ((prev: Profile) => Profile)) => void;
   member?: Member;
   onSwitch?: () => void;
+  onAvatarPendingChange?: (pending: boolean) => void;
 }) {
   const p = list.find((x) => x.id === value.provider_id);
   const navigate = useNavigate();
@@ -589,6 +608,7 @@ export function MemberForm({
           value={value.avatar_image_data ?? null}
           name={value.name}
           onChange={(avatar_image_data) => set((prev) => ({ ...prev, avatar_image_data }))}
+          onPendingChange={onAvatarPendingChange}
         />
         <label className="s5-field">
           <span>名前</span>

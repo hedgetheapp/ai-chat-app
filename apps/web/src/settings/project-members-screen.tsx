@@ -210,6 +210,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
   );
   const { data, at, error, loading, refresh } = useSnapshot(load);
   const [view, viewAs] = useState<Editor | null>(null),
+    [avatarPending, setAvatarPending] = useState(false),
     [draft, setDraft] = useState<Profile>(emptyProfile),
     [settings, setSettings] = useState<Overrides>(emptyOverrides);
   const [query, search] = useState(""),
@@ -271,6 +272,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     }
     search("");
     tell("");
+    setAvatarPending(false);
     viewAs(next);
     setDraft(emptyProfile);
     setSettings(next?.row ? overrides(next.row) : emptyOverrides);
@@ -292,7 +294,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     await refresh();
   };
   const submit = () => {
-    if (!view || !p || lock) return;
+    if (!view || !p || lock || avatarPending) return;
     void write.run(async (s) => {
       switch (view.mode) {
         case "assign":
@@ -721,7 +723,12 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
                   <fieldset className="space-y-4" disabled={lock}>
                     {view.mode === "create" ? (
                       <>
-                        <MemberForm list={data.connections} value={draft} set={setDraft} />
+                        <MemberForm
+                          list={data.connections}
+                          value={draft}
+                          set={setDraft}
+                          onAvatarPendingChange={setAvatarPending}
+                        />
                         {p && (
                           <details>
                             <summary className="min-h-11">
@@ -774,6 +781,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
                       disabled={
                         !p ||
                         lock ||
+                        avatarPending ||
                         (view.mode === "reactivate" &&
                           !changed &&
                           !!saved?.effective_settings.adjustments.length)

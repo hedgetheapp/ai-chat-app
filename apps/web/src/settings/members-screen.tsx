@@ -121,6 +121,7 @@ export function MembersScreen() {
     root = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState(() => positions.get(engine)?.filter ?? blank);
   const [editor, edit] = useState<Editor | null>(null),
+    [avatarPending, setAvatarPending] = useState(false),
     [switching, setSwitching] = useState<Member | null>(null),
     [restore, setRestore] = useState<Member | null>(null);
   const [message, tell] = useState(""),
@@ -207,9 +208,11 @@ export function MembersScreen() {
   };
   const begin = (m?: Member) => {
     reset();
+    setAvatarPending(false);
     edit({ saved: m, value: m ? toProfile(m) : emptyProfile });
   };
   const finish = async (note: string) => {
+    setAvatarPending(false);
     edit(null);
     setSwitching(null);
     setRestore(null);
@@ -217,12 +220,13 @@ export function MembersScreen() {
     await refresh();
   };
   const stale = () => {
+    setAvatarPending(false);
     edit(null);
     setRestore(null);
     void refresh(true);
   };
   const save = () => {
-    if (!editor || readonly || !editProvider || blocked) return;
+    if (!editor || readonly || !editProvider || blocked || avatarPending) return;
     let submitted: KnownCheck | undefined;
     void write.run(
       async (s) => {
@@ -464,6 +468,7 @@ export function MembersScreen() {
                     list={data.connections}
                     value={editor.value}
                     member={selected}
+                    onAvatarPendingChange={setAvatarPending}
                     set={(next) =>
                       edit((prev) =>
                         prev
@@ -498,6 +503,7 @@ export function MembersScreen() {
                       className={primary}
                       disabled={
                         blocked ||
+                        avatarPending ||
                         !editProvider ||
                         !editor.value.name.trim() ||
                         (!!selected && !dirty)
