@@ -208,8 +208,8 @@ describe("T-31: bound storage, captured logs and outgoing HTTP bodies; no live s
     const f = fake((sql) => {
       if (/FROM ai_jobs/.test(sql) && !/WHERE baton_source_job_id/.test(sql)) return [legacy];
       if (/FROM projects/.test(sql)) return [{ id: "project-1", status: "active" }];
-      if (/last_server_seq FROM conversations WHERE id/.test(sql) && !/FROM messages/.test(sql))
-        return [{ id: "conv-1", last_server_seq: 0 }];
+      if (/last_server_seq.*FROM conversations WHERE id/.test(sql) && !/FROM messages/.test(sql))
+        return [{ id: "conv-1", last_server_seq: 0, b9_revision: 0 }];
       return [];
     });
     const app = new Hono<AppEnv>();
