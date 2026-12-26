@@ -221,7 +221,6 @@ function Workspace({ pathname }: { pathname: string }) {
   const navigate = useNavigate();
   const { projectId } = useParams({ strict: false });
   const { currentProject, currentProjectId, setCurrentProjectId } = useProjects();
-  const [mode, setMode] = useState<"自宅" | "会社" | null>(null);
   const [projectTab, setProjectTab] = useState<"board" | "documents" | undefined>();
   const center = useRef<HTMLDivElement>(null);
   const { windows, pendingClose, setHostSize } = useWindows();
@@ -441,27 +440,6 @@ function Workspace({ pathname }: { pathname: string }) {
         </span>
         設定
       </Link>
-      {drawer && (
-        <>
-          <Link className="v2-item" to="/outbox" onClick={close}>
-            送信箱
-          </Link>
-          <fieldset className="v2-mode">
-            <legend>利用モード（表示選択のみ）</legend>
-            {(["自宅", "会社"] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                className="v2-item"
-                aria-pressed={mode === m}
-                onClick={() => setMode(m)}
-              >
-                {m}
-              </button>
-            ))}
-          </fieldset>
-        </>
-      )}
     </nav>
   );
 
@@ -750,7 +728,7 @@ function Workspace({ pathname }: { pathname: string }) {
             role="dialog"
             aria-modal="true"
             aria-label="メニュー"
-            className="h-full w-full max-w-[440px] overflow-auto bg-chrome"
+            className="h-full w-[260px] max-w-[74vw] overflow-auto bg-chrome"
           >
             <header className="v2-bar">
               <strong className="flex-1">{APP_DISPLAY_NAME}</strong>
