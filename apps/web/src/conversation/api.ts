@@ -456,6 +456,8 @@ export function parseConversationSyncResponse(raw: unknown): ConversationSyncRes
     threadReplyCounts.push(parsed);
   }
 
+  const b9Revision = asSafeNonNegativeInt(raw.b9_revision);
+
   const summary: SyncSummary = {
     needs_attention: raw.summary.needs_attention,
     auto_progressing: raw.summary.auto_progressing,
@@ -467,7 +469,7 @@ export function parseConversationSyncResponse(raw: unknown): ConversationSyncRes
     applied_last_seq: appliedLastSeq,
     has_more: hasMore,
     reset_required: resetRequired,
-    b9_revision: raw.b9_revision as number,
+    ...(b9Revision !== null ? { b9_revision: b9Revision } : {}),
     messages,
     job_snapshot: jobSnapshot,
     summary,

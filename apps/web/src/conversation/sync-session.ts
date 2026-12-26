@@ -62,6 +62,82 @@ function isDisplayRevision(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+function minimumDisplayRevision(values: readonly unknown[]): number | null {
+  if (!Array.isArray(values) || values.length === 0) return null;
+  let smallest = Number.MAX_SAFE_INTEGER;
+  for (let i = 0; i < values.length; i += 1) {
+    const value = values[i];
+    // 欠落・暗黙変換可能な値・小数・安全範囲外は観測値として扱わない。
+    if (!Object.prototype.hasOwnProperty.call(values, i) || !isDisplayRevision(value)) {
+      return null;
+    }
+    smallest = Math.min(smallest, value);
+  }
+  return smallest;
+}
+
+interface DisplayPair<T> {
+  readonly display: T;
+  readonly revision: number;
+}
+
+type DisplayAdoptionResult<T> =
+  | { readonly adopted: true; readonly pair: DisplayPair<T>; readonly reason: "adopted" }
+  | {
+      readonly adopted: false;
+      readonly pair: DisplayPair<T> | null;
+      readonly reason:
+        | "incomplete"
+        | "invalid_revision"
+        | "no_base"
+        | "revision_mismatch"
+        | "invalid_kind"
+        | "missing_display";
+    };
+
+function adoptDisplayCandidate<T>(
+  previous: DisplayPair<T> | null,
+  candidate: {
+    readonly complete: boolean;
+    readonly kind: "full" | "incremental";
+    readonly pageRevisions: readonly unknown[];
+    readonly display: T;
+  } | null,
+): DisplayAdoptionResult<T> {
+  const reject = (
+    reason: Extract<DisplayAdoptionResult<T>, { readonly adopted: false }>["reason"],
+  ): DisplayAdoptionResult<T> => ({ adopted: false, pair: previous, reason });
+  if (!candidate || candidate.complete !== true) return reject("incomplete");
+  if (candidate.kind !== "full" && candidate.kind !== "incremental") {
+    return reject("invalid_kind");
+  }
+  if (!Object.prototype.hasOwnProperty.call(candidate, "display") || candidate.display === undefined) {
+    return reject("missing_display");
+  }
+  const least = minimumDisplayRevision(candidate.pageRevisions);
+  if (least === null) return reject("invalid_revision");
+  if (candidate.kind === "incremental") {
+    if (previous === null || !isDisplayRevision(previous.revision)) {
+      return reject("no_base");
+    }
+    // 増分では最終ページや最小値だけでなく、全ページが保持値と一致する必要がある。
+    if (!candidate.pageRevisions.every((r) => r === previous.revision)) {
+      return reject("revision_mismatch");
+    }
+    return {
+      adopted: true,
+      pair: Object.freeze({ display: candidate.display, revision: previous.revision }),
+      reason: "adopted",
+    };
+  }
+  // 保持値を変更できるのは全件読み（full）の採用経路だけ。
+  return {
+    adopted: true,
+    pair: Object.freeze({ display: candidate.display, revision: least }),
+    reason: "adopted",
+  };
+}
+
 export interface ConversationSyncSessionState {
   readonly displayState: ConversationDisplayState;
   readonly jobSnapshots: readonly SyncJobSnapshot[];
@@ -959,6 +1035,7 @@ class Session {
     for (const turn of collectTurnSeqsFromDisplay(display)) requested.add(turn);
     const turns = [...requested].filter((turn) => turn > 0).slice(0, 50);
     const staged: ConfirmedMessage[] = [];
+    const pageRevisions: unknown[] = [];
     let reset = batch.reset || this.resetNeeded;
     let afterSeq = reset ? 0 : display.cursor_seq;
     let pages = 0;
@@ -984,6 +1061,7 @@ class Session {
         reset = this.resetNeeded = restarted = true;
         afterSeq = 0;
         staged.length = 0;
+        pageRevisions.length = 0;
         if (!res.messages.length && res.boundary_seq > 0) continue;
       }
       const next = res.applied_last_seq ?? afterSeq;
@@ -994,8 +1072,35 @@ class Session {
       )
         throw new Error("同期が未完了です");
       for (const message of res.messages) staged.push(message);
+      pageRevisions.push(res.b9_revision);
       if (!res.has_more) {
-        this.commit(res, staged, next, reset, readNumber);
+        const previous: DisplayPair<unknown> | null =
+          this.displayRevision === null
+            ? null
+            : { display: this.state.displayState, revision: this.displayRevision };
+        const kind = reset || previous === null ? "full" : "incremental";
+        const decision = adoptDisplayCandidate(previous, {
+          complete: true,
+          kind,
+          pageRevisions,
+          display: staged,
+        });
+        if (!decision.adopted) {
+          if (decision.reason === "revision_mismatch" && previous !== null) {
+            if (pageRevisions.some((r) => isDisplayRevision(r) && r < previous.revision)) {
+              this.resetNeeded = true;
+              throw new Error("同期リビジョンが一致しません");
+            }
+            if (restarted) throw new Error("再構成不能");
+            reset = this.resetNeeded = restarted = true;
+            afterSeq = 0;
+            staged.length = 0;
+            pageRevisions.length = 0;
+            continue;
+          }
+          throw new Error("同期リビジョンが不正です");
+        }
+        this.commit(res, staged, next, reset, readNumber, decision.pair.revision);
         if (reset) this.queriedTurns.clear();
         // 空結果も照会済み。未完・中断・失敗・50件超の切捨て分は含めない。
         for (const turn of turns) this.queriedTurns.add(turn);
@@ -1016,6 +1121,7 @@ class Session {
     next: number,
     reset: boolean,
     readNumber: number,
+    displayRevision: number,
   ) {
     this.committing = true;
     try {
@@ -1072,10 +1178,7 @@ class Session {
     if (reset) this.rebuilt = new Map();
     for (const message of messages) this.rebuilt?.set(message.id, message);
     this.resetNeeded = false;
-    const revision = res.b9_revision;
-    if (isDisplayRevision(revision) && revision !== this.displayRevision) {
-      this.displayRevision = revision;
-    }
+    this.displayRevision = displayRevision;
     const raw = this.engine.getConversationDisplay(this.id);
     this.trackConfirmed(raw, false);
     const displayState = this.project(raw, next);
