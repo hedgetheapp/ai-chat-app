@@ -4,6 +4,9 @@
 @import "@fontsource/noto-sans-jp/400.css";
 @import "@fontsource/noto-sans-jp/500.css";
 @import "@fontsource/noto-sans-jp/600.css";
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "@fontsource/jetbrains-mono/latin-500.css";
+@import "@fontsource/jetbrains-mono/latin-600.css";
 @import "tailwindcss";
 
 @theme static {
@@ -89,8 +92,8 @@
   /* ==========================================================================
    * DESIGN-v2 §2 タイポグラフィ
    * ========================================================================== */
-  --font-sans: "Inter", "Yu Gothic UI", "Noto Sans JP", -apple-system, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --font-sans: "Inter", "Noto Sans JP", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
 
   /* Tailwind v4 text utilities with role-specific leading and weight. */
   --text-body: 14px;
@@ -166,9 +169,17 @@
   /* ==========================================================================
    * DESIGN-v2 §3 モーション
    * ========================================================================== */
-  --duration-standard: 200ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --duration-fast: 140ms;
+  --duration-standard: 180ms;
   --duration-short: 140ms;
   --ease-ui: cubic-bezier(0.2, 0, 0, 1);
+  --duration-micro: 100ms; /* トップタブ切替の超短フェード */
+  --duration-toast: 160ms; /* 未読ピル・トースト・異常帯の登場 */
+  --duration-drawer-open: 200ms; /* Android 左スライドドロワー開 */
+  --duration-highlight: 600ms; /* 待機→確定 昇格直後の薄色ハイライト減衰 */
+  --scrim-modal: rgba(31, 31, 31, 0.32); /* Android 左ドロワー・中央モーダル */
+  --scrim-drawer: rgba(31, 31, 31, 0.2); /* PC 右詳細ドロワー（440px） */
 
   /* ==========================================================================
    * 旧 density 暫定互換（新UIは上の役割値を使う）
@@ -338,4 +349,40 @@
 [data-ui-button-variant="destructive"]:focus-visible {
   outline: 2px solid var(--color-destructive-foreground);
   outline-offset: 2px;
+}
+
+/* --------------------------------------------------------------------------
+   待機→確定 昇格アニメーション（2026-12-26 決定 M-02）
+   -------------------------------------------------------------------------- */
+@keyframes messagePromoteIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes messagePromoteHighlight {
+  from {
+    background-color: var(--member-color-soft, var(--color-accent-soft));
+  }
+  to {
+    background-color: var(--color-background);
+  }
+}
+
+.chat-message--promoted {
+  animation:
+    messagePromoteIn var(--duration-standard) var(--ease-standard) both,
+    messagePromoteHighlight var(--duration-highlight) var(--ease-standard) both;
+}
+
+/* 昇格アニメーションの動き削減（既存の全体規則は維持） */
+@media (prefers-reduced-motion: reduce) {
+  .chat-message--promoted {
+    animation: none;
+  }
 }

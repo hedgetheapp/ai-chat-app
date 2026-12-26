@@ -1579,7 +1579,9 @@ it("R4: current-owner notices and the old authorized window notices have distinc
 
 it("R4: the independent unread jump is not suppressed by a completion notice", () => {
   const source = readFileSync(resolve(import.meta.dirname, "conversation-view.tsx"), "utf-8");
-  expect(source).toMatch(/\{hasUnreadNew\s*\?\s*\(/);
+  // U3b: 未読ジャンプは完了通知と1枠に統合し、hasUnreadNew をそのまま渡す。
+  // 未読の立つ条件は完了通知の有無に依存しない（従来の不変条件）。
+  expect(source).toMatch(/floatingUnread=\{\{ hasUnreadNew, jumpLatest: scrollToBottom \}\}/);
   expect(source).not.toMatch(/hasUnreadNew\s*&&\s*!session\.completedNotices/);
   expect(source).toMatch(/if \(currentCount > before\.count\)/);
   expect(source).not.toContain("currentCount > before.count || newNotice");
@@ -1710,7 +1712,8 @@ it("R1: all select, explicit ID updates, one-element enqueue and live gates", as
   expect(selectedRecipientIds(draft())).toHaveLength(2);
   submit();
   expect(spy).not.toHaveBeenCalled();
-  expect(screen.queryByText(/複数宛先への送信は未対応/)).toBeNull();
+  // U2-5(a): stageOne でも複数宛先時は理由文言を表示する（送信自体は従来どおり不可）。
+  expect(screen.queryByText(/複数宛先への送信は未対応/)).not.toBeNull();
   const bob = screen.getByRole("checkbox", { name: "ボブ" });
   expect(bob).toBeChecked();
   fireEvent.click(bob);
@@ -1866,3 +1869,101 @@ it.each(["queued", "running", "completed"] as const)(
     }
   },
 );
+
+// R1（レビュー f36d）：未読ジャンプピルは正本 §1.5 の寸法・影・入退場に従う。
+function floatingPills(hasUnreadNew: boolean) {
+  return (
+    <CompletionPills
+      ownerConversationId="conv"
+      notices={[]}
+      jobs={[]}
+      members={MEMBERS_BY_ID}
+      jump={vi.fn()}
+      dismiss={vi.fn()}
+      floatingUnread={{ hasUnreadNew, jumpLatest: vi.fn() }}
+    />
+  );
+}
+
+function mockReducedMotion(reduced: boolean) {
+  const original = Object.getOwnPropertyDescriptor(window, "matchMedia");
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    value: (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)" && reduced,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
+  });
+  return () => {
+    if (original) Object.defineProperty(window, "matchMedia", original);
+    else Reflect.deleteProperty(window, "matchMedia");
+  };
+}
+
+it("R1: floating unread pill matches the canon §1.5 padding and shadow", () => {
+  render(floatingPills(true));
+  const button = screen.getByTestId("jump-to-latest-conv");
+  expect(button.style.paddingBlock).toBe("6px");
+  expect(button.style.paddingInline).toBe("14px");
+  const surface = button.parentElement;
+  expect(surface?.style.boxShadow).toContain("0px 4px 12px");
+  expect(surface?.style.boxShadow).toContain("rgba(0, 0, 0, 0.18)");
+  expect(surface?.classList.contains("cv-floating-pill")).toBe(true);
+});
+
+it("R1: floating pill enter/exit motion is defined in stage-one.css with reduced-motion cover", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  expect(css).toMatch(/@keyframes cv-floating-pill-enter\s*\{[^}]*translateY\(8px\)/s);
+  expect(css).toMatch(/\.cv-floating-pill\s*\{[^}]*animation:\s*cv-floating-pill-enter 160ms/s);
+  expect(css).toMatch(
+    /@keyframes cv-floating-pill-exit\s*\{\s*from\s*\{[^}]*\}\s*to\s*\{[^}]*translateY\(8px\)/s,
+  );
+  expect(css).toMatch(
+    /\.cv-floating-pill\[data-exiting="true"\]\s*\{[^}]*animation:\s*cv-floating-pill-exit 140ms/s,
+  );
+  expect(css).toMatch(
+    /@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.cv-floating-pill[^}]*animation:\s*none/s,
+  );
+});
+
+it("R1: the pill stays for the 140ms exit after the unread condition clears, then unmounts", () => {
+  const restore = mockReducedMotion(false);
+  vi.useFakeTimers();
+  try {
+    const view = render(floatingPills(true));
+    expect(screen.getByTestId("jump-to-latest-conv")).toBeInTheDocument();
+    view.rerender(floatingPills(false));
+    const exiting = view.container.querySelector('[data-exiting="true"]');
+    expect(exiting).not.toBeNull();
+    expect(screen.getByTestId("jump-to-latest-conv")).toBeInTheDocument();
+    // 退場中は操作を受け付けない。
+    expect((screen.getByTestId("jump-to-latest-conv") as HTMLButtonElement).disabled).toBe(true);
+    act(() => {
+      vi.advanceTimersByTime(139);
+    });
+    expect(screen.getByTestId("jump-to-latest-conv")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.queryByTestId("jump-to-latest-conv")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+    restore();
+  }
+});
+
+it("R1: with reduced motion the pill unmounts immediately without an exit phase", () => {
+  const restore = mockReducedMotion(true);
+  vi.useFakeTimers();
+  try {
+    const view = render(floatingPills(true));
+    expect(screen.getByTestId("jump-to-latest-conv")).toBeInTheDocument();
+    view.rerender(floatingPills(false));
+    expect(screen.queryByTestId("jump-to-latest-conv")).toBeNull();
+    expect(view.container.querySelector('[data-exiting="true"]')).toBeNull();
+  } finally {
+    vi.useRealTimers();
+    restore();
+  }
+});

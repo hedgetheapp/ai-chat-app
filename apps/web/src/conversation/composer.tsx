@@ -374,6 +374,12 @@ export function ConversationComposer({
         ) : null}
       </div>
 
+      {stageOne && ids.length > 1 && (
+        <p className="text-xs text-muted-foreground">
+          複数宛先への送信は未対応です。送信する1名を選択してください。
+        </p>
+      )}
+
       {hasZeroEnabledProviders ? (
         <p className="text-xs text-muted-foreground">有効な AI 接続先がないため送信できません。</p>
       ) : null}

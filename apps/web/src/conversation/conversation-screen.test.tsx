@@ -1419,7 +1419,10 @@ describe("Conversation screen & component tests (T-23)", () => {
       const jumpBtn = await screen.findByTestId("jump-to-latest-conv-main");
       expect(jumpBtn).toHaveTextContent("新着へ移動");
       fireEvent.click(jumpBtn);
-      expect(screen.queryByTestId("jump-to-latest-conv-main")).not.toBeInTheDocument();
+      // 正本 §1.5 の退場 140ms を経てから消える（条件の消滅と要素の消去は分ける）。
+      await waitFor(() => {
+        expect(screen.queryByTestId("jump-to-latest-conv-main")).not.toBeInTheDocument();
+      });
       expect(conversationSessionStore.getViewState("conv-main").followTail).toBe(true);
 
       // スレッド展開：reply_count 表示 → クリックで分岐元出典＋独立コンポーザ＋返信を表示、小窓導線なし

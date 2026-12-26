@@ -438,6 +438,26 @@ function Workspace({ pathname }: { pathname: string }) {
                 <span className="truncate">全プロジェクト横断参照</span>
               </div>
             </div>
+          ) : mobile && inProject && topTab === "chat" ? (
+            <div className="v2-mobile-main-title min-w-0">
+              <h1 className="min-w-0 truncate text-screen-title">
+                <button
+                  type="button"
+                  data-testid="android-project-title-button"
+                  className="flex min-h-11 w-full min-w-0 max-w-full items-center gap-1 text-left"
+                  onClick={() => projectPicker()}
+                >
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate">{title}</span>
+                    <span className="v2-mobile-main-subtitle min-w-0">
+                      <span aria-hidden="true" className="v2-mobile-main-subtitle-dot shrink-0" />
+                      <span className="truncate">プロジェクト会話</span>
+                    </span>
+                  </span>
+                  <ChevronDownIcon className="size-4 shrink-0" />
+                </button>
+              </h1>
+            </div>
           ) : (
             <h1 className="min-w-0 flex-1 truncate text-screen-title">
               {mobile && inProject ? (
