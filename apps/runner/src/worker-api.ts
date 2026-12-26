@@ -62,6 +62,22 @@ export type AuxiliaryContext = {
   root_message?: AuxiliaryRootMessage;
   project_documents?: AuxiliaryPinnedDocument[];
   cross_reference_pack?: AuxiliaryCrossReferenceProject[];
+  lessons?: {
+    index: Array<{
+      id: string;
+      revision: number;
+      title: string;
+      category: string;
+      topic: string | null;
+      summary: string | null;
+    }>;
+    auto: Array<{
+      id: string;
+      revision: number;
+      title: string;
+      content_md: string;
+    }>;
+  };
 };
 
 export type ClaimResponse = {

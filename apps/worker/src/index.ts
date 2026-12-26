@@ -112,7 +112,7 @@ export function createApp({
     // Typed HTTP validation responses remain unchanged; do not hand unexpected exceptions to Hono’s console logger.
     if (error instanceof HTTPException) return error.getResponse();
     const id = crypto.randomUUID();
-    logFailure("request", id);
+    logFailure("request", id, error);
     return c.json({ error: "internal_error", trace_id: id }, 500);
   });
   const verifyOrigin = requireOrigin(failures);
