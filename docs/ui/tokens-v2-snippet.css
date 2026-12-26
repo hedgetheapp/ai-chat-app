@@ -96,6 +96,21 @@
   --size-input-pc: 38px;
   --size-input-mobile: 42px;
 
+  /* ノート画面（U-20〜U-21：狭ヘッダー・詰めた行間・控えめハイライト・補助バー） */
+  --size-note-header-mobile: 40px;
+  --size-note-bar-pc: 36px;
+  --size-note-footer: 28px;
+  --size-note-kb-bar: 34px;
+  --note-font-pc: 14px;
+  --note-lh-pc: 19px;
+  --note-font-mobile: 13px;
+  --note-lh-mobile: 18px;
+  --note-gutter-color: #c5cbd4;
+  --note-gutter-active: #80868b;
+  --note-active-bg: #f5f8fc;
+  --note-active-accent: #a8c7fa;
+  --scrim-inner-drawer: rgba(31, 31, 31, 0.16); /* PC 右パネル内 ≡ ノート一覧ドロワー */
+
   /* モーション（v2.1 + 2026-12-26 決定 M-01〜M-03 / U-15〜U-16 準拠） */
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
   --duration-micro: 100ms;        /* トップタブ切替の超短フェード */
