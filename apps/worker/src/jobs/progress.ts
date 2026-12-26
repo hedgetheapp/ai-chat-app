@@ -74,6 +74,29 @@ export function registerProgressRoutes(
     const db = c.env.APP_DB;
     const id = c.req.param("id");
     const nowIso = new Date(now()).toISOString();
+    type LiveProgressRow = {
+      attempt_generation: number;
+      kind: string;
+      phase: string | null;
+      live_text: string | null;
+    };
+    // 通知の要否を「公開表示内容の変化」に限定するため、upsert 前の行を読む。
+    // 読めない（例外）場合は未確認として通知しない。
+    let previousKnown = false;
+    let previous: LiveProgressRow | null = null;
+    try {
+      previous = await db
+        .prepare(
+          `SELECT attempt_generation, kind, phase, live_text
+           FROM job_live_progress
+           WHERE job_id = ?`,
+        )
+        .bind(id)
+        .first<LiveProgressRow>();
+      previousKnown = true;
+    } catch {
+      // 前行の取得失敗は進捗の受理応答へ波及させず、未確認扱いで通知だけ抑止する。
+    }
     // ジョブが running で所有権が一致する場合だけ行を作る／置き換える。
     // 世代が変わっていたら accepted_seq はリセットしてよい（新規として扱う）。
     const result = await db
@@ -99,8 +122,16 @@ export function registerProgressRoutes(
       .bind(id, generation, seq, kind, phase, text, nowIso, id, leaseToken, generation)
       .run();
     const accepted = result.meta.changes === 1;
-    // 進捗の反映が確定した時だけ、そのジョブの会話を通知する（現在値の上書きで中間値は送らない）。
-    if (accepted) {
+    // 進捗の反映が確定し、かつ公開表示内容（または世代）が実際に変わった時だけ通知する。
+    const shouldNotify =
+      accepted &&
+      previousKnown &&
+      (previous === null ||
+        previous.attempt_generation !== generation ||
+        previous.kind !== kind ||
+        previous.phase !== phase ||
+        previous.live_text !== text);
+    if (shouldNotify) {
       try {
         const job = await db
           .prepare("SELECT conversation_id FROM ai_jobs WHERE id = ?")
