@@ -65,9 +65,9 @@
   --color-member-rose: #c5221f;
   --color-member-rose-soft: #fce8e6;
 
-  /* タイポグラフィ */
-  --font-sans: "Inter", "Yu Gothic UI", "Noto Sans JP", -apple-system, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  /* タイポグラフィ（2026-12-26 決定 U-06：PC / Android 全端末統一） */
+  --font-sans: "Inter", "Noto Sans JP", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
 
   /* レイアウト寸法 */
   --size-header-mobile: 52px;
@@ -80,10 +80,16 @@
   --container-doc-max: 720px;
   --size-touch-target-min: 44px;
 
-  /* モーション（v2.1 準拠: 140ms〜200ms） */
+  /* モーション（v2.1 + 2026-12-26 決定 M-01〜M-03 準拠） */
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
-  --duration-fast: 140ms;
-  --duration-standard: 180ms;
+  --duration-micro: 100ms;        /* トップタブ切替の超短フェード */
+  --duration-fast: 140ms;         /* 閉じる・退場・幅リセット・再表示ボタン出現 */
+  --duration-toast: 160ms;        /* 未読ピル・トースト・異常帯の登場 */
+  --duration-standard: 180ms;     /* 開く・シート・PC右ドロワー・昇格・ペイン開閉 */
+  --duration-drawer-open: 200ms;  /* Android 左スライドドロワー開 */
+  --duration-highlight: 600ms;    /* 待機→確定 昇格直後の薄色ハイライト減衰 */
+  --scrim-modal: rgba(31, 31, 31, 0.32);   /* Android 左ドロワー・中央モーダル */
+  --scrim-drawer: rgba(31, 31, 31, 0.20);  /* PC 右詳細ドロワー（440px） */
 }
 
 /* --------------------------------------------------------------------------
@@ -261,11 +267,43 @@
   color: var(--color-muted-foreground);
 }
 
+/* --------------------------------------------------------------------------
+   待機→確定 昇格アニメーション（2026-12-26 決定 M-02）
+   -------------------------------------------------------------------------- */
+@keyframes messagePromoteIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes messagePromoteHighlight {
+  from {
+    background-color: var(--member-color-soft, var(--color-accent-soft));
+  }
+  to {
+    background-color: var(--color-background);
+  }
+}
+
+.chat-message--promoted {
+  animation:
+    messagePromoteIn var(--duration-standard) var(--ease-standard) both,
+    messagePromoteHighlight var(--duration-highlight) var(--ease-standard) both;
+}
+
 /* アクセシビリティ：視差・動き削減設定 */
 @media (prefers-reduced-motion: reduce) {
   .thinking-dots span {
     animation: none;
     opacity: 0.7;
+  }
+  .chat-message--promoted {
+    animation: none;
   }
   .thought-badge,
   .thought-badge .chevron,
