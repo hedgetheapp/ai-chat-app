@@ -182,7 +182,11 @@ export async function confirmHandoffJob(
     ]);
     if (results.at(-1)?.meta.changes === 1) {
       // 到達記録（system 発言）の確定後に、その会話の変更を通知する（親へは通知しない）。
-      await notifyConversationChanged(env, [job.conversation_id]);
+      try {
+        await notifyConversationChanged(env, [job.conversation_id]);
+      } catch {
+        // 通知経路の失敗は確定済みの状態遷移へ波及させない。
+      }
       return { kind: "hop_limit_exceeded" };
     }
     const latest = await getJob(db, id);
@@ -422,7 +426,11 @@ export async function processPendingHandoffs(
         } catch {
           // 通知失敗はジョブ単位で隔離する（後継は確定済み、Runner はポーリング回復で拾う）。
         }
-        await notifyConversationChanged(env, [job.conversation_id]);
+        try {
+          await notifyConversationChanged(env, [job.conversation_id]);
+        } catch {
+          // 通知経路の失敗は確定済みの引き継ぎ処理へ波及させない。
+        }
         break;
       case "payload_missing":
         await recordHandoffConfirmDeferred(env, job, timestampMs, "HANDOFF_PAYLOAD_MISSING");
@@ -531,7 +539,11 @@ export function registerBatonRoutes(
     if (updated) {
       // A2: 返信文の確定が結果メタで確かめられた時だけ、その会話を通知する。
       if (replyMessageCommitted(results)) {
-        await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        try {
+          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
       }
       return c.json({
         status: "handoff",
@@ -625,7 +637,11 @@ export function registerBatonRoutes(
     if (updated) {
       // A2: 返信文の確定が結果メタで確かめられた時だけ、その会話を通知する。
       if (replyMessageCommitted(results)) {
-        await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        try {
+          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
       }
       return c.json({
         status: "waiting_approval",
@@ -655,7 +671,11 @@ export function registerBatonRoutes(
           provider_id: outcome.providerId,
           queued_at: outcome.nowIso,
         });
-        await notifyConversationChanged(c.env, [job.conversation_id]);
+        try {
+          await notifyConversationChanged(c.env, [job.conversation_id]);
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
         return c.json({
           status: "completed",
           job_id: outcome.jobId,
@@ -865,7 +885,11 @@ export function registerBatonRoutes(
         provider_id: checked.member.provider_id,
         queued_at: nowIso,
       });
-      await notifyConversationChanged(c.env, [job.conversation_id]);
+      try {
+        await notifyConversationChanged(c.env, [job.conversation_id]);
+      } catch {
+        // 通知経路の失敗は確定済みの業務応答へ波及させない。
+      }
       return c.json(responseBody);
     }
 
@@ -953,7 +977,11 @@ export function registerBatonRoutes(
 
     if (committed) {
       // 到達記録（system 発言）の確定後に、その会話の変更を通知する（親へは通知しない）。
-      await notifyConversationChanged(c.env, [job.conversation_id]);
+      try {
+        await notifyConversationChanged(c.env, [job.conversation_id]);
+      } catch {
+        // 通知経路の失敗は確定済みの業務応答へ波及させない。
+      }
       return c.json(responseBody);
     }
 

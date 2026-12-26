@@ -71,7 +71,11 @@ export function createScheduledHandler({
       logFailure("sweep");
     }
     // 処分が確定した会話だけを1回で通知する（処分が無ければ空配列で何もしない）。
-    await notifyConversationChanged(env, disposedConversationIds);
+    try {
+      await notifyConversationChanged(env, disposedConversationIds);
+    } catch {
+      // 通知経路の失敗は確定済みの処分や後続処理へ波及させない。
+    }
 
     try {
       const nowIso = new Date().toISOString();

@@ -469,7 +469,11 @@ async function claimCandidate(
     const unresumableResults = await db.batch(unresumableStmts);
     // 到達記録（system 発言）の確定後に、その会話の変更を通知する（親へは通知しない）。
     if (unresumableResults.at(-1)?.meta.changes === 1) {
-      await notifyConversationChanged(env, [job.conversation_id]);
+      try {
+        await notifyConversationChanged(env, [job.conversation_id]);
+      } catch {
+        // 通知経路の失敗は確定済みの状態遷移へ波及させない。
+      }
     }
     return "unresumable";
   }
@@ -797,7 +801,11 @@ async function claimCandidate(
   if (updated?.meta.changes !== 1 || !claimedJob) return null;
 
   // 確保（queued→running）が確定した時だけ、その会話の変更を通知する。
-  await notifyConversationChanged(env, [job.conversation_id]);
+  try {
+    await notifyConversationChanged(env, [job.conversation_id]);
+  } catch {
+    // 通知経路の失敗は確定済みの業務応答へ波及させない。
+  }
 
   const { failure_diagnostic: _privateDiagnostic, ...claimPayload } = claimedJob;
   return Response.json({
@@ -1405,7 +1413,11 @@ export function registerRunnerJobRoutes(
       if (job.started_at !== null) {
         // B2: 開始の記録が実際に適用された（1件を変更した）時だけ、その会話を通知する。
         if (startedRecord?.meta.changes === 1) {
-          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+          try {
+            await notifyConversationTargets(c.env, db, [job.conversation_id]);
+          } catch {
+            // 通知経路の失敗は確定済みの業務応答へ波及させない。
+          }
         }
         return c.json({ started_at: job.started_at });
       }
@@ -1645,7 +1657,11 @@ export function registerRunnerJobRoutes(
     if (results.at(-1)?.meta.changes === 1) {
       // A2: 返信文の確定が結果メタで確かめられた時だけ、その会話を通知する（再生では通知しない）。
       if (replyMessageCommitted(results)) {
-        await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        try {
+          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
       }
       return completeAck(db, resultId, messageId, budget);
     }
@@ -1747,11 +1763,19 @@ export function registerRunnerJobRoutes(
       if (results.at(-1)?.meta.changes === 1) {
         // 非リトライ処分では到達記録（system 発言）も確定しているので、その会話を通知する。
         if (!retry) {
-          await notifyConversationChanged(c.env, [job.conversation_id]);
+          try {
+            await notifyConversationChanged(c.env, [job.conversation_id]);
+          } catch {
+            // 通知経路の失敗は確定済みの業務応答へ波及させない。
+          }
         }
         // B6: 再試行を続ける時（状態は running のまま）のエラー表示の変化を通知する。
         if (retry) {
-          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+          try {
+            await notifyConversationTargets(c.env, db, [job.conversation_id]);
+          } catch {
+            // 通知経路の失敗は確定済みの業務応答へ波及させない。
+          }
         }
         return c.json({ status: disposition.status, retry_pending: retry });
       }
@@ -1835,11 +1859,19 @@ export function registerRunnerJobRoutes(
       if (results.at(-1)?.meta.changes === 1) {
         // 到達記録（system 発言）が確定した経路だけ、その会話の変更を通知する。
         if (arrivalRecordWritten) {
-          await notifyConversationChanged(c.env, [job.conversation_id]);
+          try {
+            await notifyConversationChanged(c.env, [job.conversation_id]);
+          } catch {
+            // 通知経路の失敗は確定済みの業務応答へ波及させない。
+          }
         }
         // A2: 部分本文つきの cancelled は返信文が確定した時だけ、その会話を通知する。
         if (messageId !== null && replyMessageCommitted(results)) {
-          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+          try {
+            await notifyConversationTargets(c.env, db, [job.conversation_id]);
+          } catch {
+            // 通知経路の失敗は確定済みの業務応答へ波及させない。
+          }
         }
         return c.json({ status });
       }
