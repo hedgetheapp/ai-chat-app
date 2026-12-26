@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { appendFileSync } from "node:fs";
 import fs, { lstat, mkdir, mkdtemp, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1109,6 +1110,29 @@ test("Wrangler child preserves JSON stdout and does not expose stderr", async (t
 });
 
 const incompleteGen = (r, label) => path.join(r.dir, r.env, "backup-20261220T000000000Z-" + label);
+// Settlement after a failed extract (design.md section 4.3.4-2, broad
+// scope) removes the generation's artifacts. Tests of the upload command's
+// own state machine need a generation in the state a process stopped
+// before settlement would leave behind: capture the exact published bytes
+// during the failing extract and write them back afterwards.
+function capturePublished(r) {
+  const copies = new Map();
+  const orig = r.deps.publishFile;
+  r.deps.publishFile = async (target, data) => {
+    copies.set(path.basename(target), Buffer.from(data));
+    if (orig) return orig(target, data);
+    await writeFile(target, data, { mode: 0o600 });
+    await fs.chmod(target, 0o600);
+  };
+  return copies;
+}
+async function restorePublished(gen, copies) {
+  for (const [name, data] of copies) {
+    const target = path.join(gen, name);
+    await writeFile(target, data, { mode: 0o600 });
+    await fs.chmod(target, 0o600);
+  }
+}
 test("Drive: marker lives through final remote list; only then is the generation saved", async (t) => {
   const r = await rig(t);
   const gen = incompleteGen(r, "ok"),
@@ -1151,7 +1175,11 @@ for (const scenario of ["missing", "trashed", "size", "partial"])
     await r.cli(["extract", "--env", "staging", "--label", scenario], 1);
     assert.match(r.err.at(-1), /未完了/);
     assert.doesNotMatch(r.err.at(-1), /PRIVATE_CHILD_STDERR/);
-    for (const n of ["manifest.json", "data.sql", ".incomplete"])
+    // Section 4.3.4-2 (broad scope): a failure at the Drive stage removes
+    // the generation's artifacts; marker and failure record remain.
+    for (const n of ["manifest.json", "data.sql"])
+      await assert.rejects(lstat(path.join(gen, n)), { code: "ENOENT" });
+    for (const n of [".incomplete", ".failure.json"])
       assert.ok((await lstat(path.join(gen, n))).isFile());
     if (["missing", "trashed"].includes(scenario)) assert.deepEqual(r.drive.log, ["get"]);
     await r.cli(["verify", "--backup", gen], 1);
@@ -1162,9 +1190,11 @@ for (const scenario of ["missing", "trashed", "size", "partial"])
 test("upload: resume partial generation, verify both, refuse second upload without remote calls", async (t) => {
   // Only data.sql reached Drive. The manifest was never submitted.
   const r = await rig(t);
+  const copies = capturePublished(r);
   r.drive.scenario = "lost-data";
   const gen = incompleteGen(r, "retry");
   await r.cli(["extract", "--env", "staging", "--label", "retry"], 1);
+  await restorePublished(gen, copies);
   r.drive.log.length = 0;
   r.drive.scenario = null;
   const x = await r.cli(["upload", "--backup", gen]);
@@ -1180,12 +1210,14 @@ for (const scenario of ["lost-create", "bad-create", "lost-data"]) {
   test("upload: delayed visibility after " + scenario + " never repeats a write", async (t) => {
     const r = await rig(t),
       gen = incompleteGen(r, scenario);
+    const copies = capturePublished(r);
     const mark = path.join(gen, ".incomplete"),
       resume = ["upload", "--backup", gen];
     const data = scenario === "lost-data";
     const sent = data ? ["create", "data.sql"] : ["create"];
     r.drive.scenario = scenario;
     await r.cli(["extract", "--env", r.env, "--label", scenario], 1);
+    await restorePublished(gen, copies);
     const before = await readFile(mark, "utf8"),
       state = JSON.parse(before);
     const folder = r.drive.folders.get("fold_1");
@@ -1218,8 +1250,10 @@ for (const scenario of ["lost-create", "bad-create", "lost-data"]) {
 test("upload: a submitted but absent manifest stays pending on repeated resumes", async (t) => {
   const r = await rig(t),
     gen = incompleteGen(r, "pending");
+  const copies = capturePublished(r);
   r.drive.scenario = "partial";
   await r.cli(["extract", "--env", r.env, "--label", "pending"], 1);
+  await restorePublished(gen, copies);
   r.drive.scenario = null;
   for (let i = 0; i < 2; i++) {
     await r.cli(["upload", "--backup", gen], 1);
@@ -1241,8 +1275,10 @@ for (const problem of ["absent", "different", "parent", "duplicate", "unreadable
     async (t) => {
       const r = await rig(t),
         gen = incompleteGen(r, problem);
+      const copies = capturePublished(r);
       r.drive.scenario = "lost-create";
       await r.cli(["extract", "--env", r.env, "--label", problem], 1);
+      await restorePublished(gen, copies);
       const mark = path.join(gen, ".incomplete"),
         before = await readFile(mark, "utf8");
       const folder = r.drive.folders.get("fold_1");
@@ -1263,8 +1299,10 @@ for (const problem of ["absent", "different", "parent", "duplicate", "unreadable
 test("upload: a v1 marker cannot establish ownership or prior submissions", async (t) => {
   const r = await rig(t),
     gen = incompleteGen(r, "legacy");
+  const copies = capturePublished(r);
   r.drive.scenario = "missing";
   await r.cli(["extract", "--env", r.env, "--label", "legacy"], 1);
+  await restorePublished(gen, copies);
   const mark = path.join(gen, ".incomplete");
   const legacy = canonical({
     v: 1,
@@ -1282,9 +1320,11 @@ test("upload: a v1 marker cannot establish ownership or prior submissions", asyn
 
 test("upload: modified incomplete generation fails local verification before any Drive command", async (t) => {
   const r = await rig(t);
+  const copies = capturePublished(r);
   r.drive.scenario = "missing";
   const gen = incompleteGen(r, "bad");
   await r.cli(["extract", "--env", "staging", "--label", "bad"], 1);
+  await restorePublished(gen, copies);
   await fs.appendFile(path.join(gen, "data.sql"), "x");
   r.drive.log.length = 0;
   await r.cli(["upload", "--backup", gen], 1);
@@ -2359,6 +2399,35 @@ test("read retry: child rejection followed by valid JSON recovers after one dela
 // ---- v7 (design.md sections 4.2 / 4.3): content exclusion of mcp_claim_requests ----
 
 const CANARY = "canary-claim-hash-0001";
+// Byte-identity snapshot of a generation folder's files (existing
+// preservation objects must not change across a later failure).
+async function snapshotDir(dir) {
+  const out = new Map();
+  for (const n of (await readdir(dir)).sort()) {
+    const p = path.join(dir, n);
+    if ((await lstat(p)).isFile()) out.set(n, checksum(await readFile(p, "utf8")));
+  }
+  return out;
+}
+// A pre-existing failed generation (artifacts settled away, marker and
+// content-free failure record left) used as preserved material whose
+// byte-identity E6/E7 must confirm alongside completed generations.
+async function makeFailedGeneration(r, label) {
+  const saved = r.deps.publishFile;
+  let calls = 0;
+  r.deps.publishFile = async (target, data) => {
+    calls++;
+    if (calls === 2) throw new Error("fixture publish failure");
+    await writeFile(target, data);
+  };
+  try {
+    await r.cli(["extract", "--env", r.env, "--label", label], 1);
+  } finally {
+    if (saved === undefined) delete r.deps.publishFile;
+    else r.deps.publishFile = saved;
+  }
+  return incompleteGen(r, label);
+}
 function seedCanary(r) {
   put(r.db, "mcp_claim_requests", {
     job_id: "job",
@@ -2434,43 +2503,129 @@ test("v7 section 4.2-5: dropping the content_excluded marker breaks verification
 test("v7 E5a-d: front-stage gate attributes each rejection condition", async (t) => {
   const r = await rig(t);
   const x = await extract(r, "e5");
-  const m = JSON.parse(await readFile(manifestPath(x.backup), "utf8"));
-  const tables = m.tables;
-  const empty = { mcp_claim_requests: [] };
-  assert.equal(frontStageRejection(empty, "", tables), null);
+  // The gate is the total pre-persistence decision over the whole
+  // artifact (design.md section 4.3.4-1), so the pure fixtures form one
+  // complete conforming artifact: every table present with no rows,
+  // the SQL exactly the deterministic assembly of those rows (the
+  // header alone, anchored to a real extract's first line), and every
+  // manifest entry exactly the entry derived from the rows.
+  const realSql = await readFile(sqlPath(x.backup), "utf8");
+  const emptySql = realSql.slice(0, realSql.indexOf("\n") + 1);
+  const emptyRows = Object.fromEntries(TABLE_NAMES.map((t) => [t, []]));
+  const emptyEntry = (t) => {
+    const d = TABLES[t];
+    const base = {
+      name: t,
+      columns: d.columns,
+      nullified: d.redact,
+      audit_excluded_columns: d.auditExclude,
+      rows: 0,
+      sha256: checksum("[]"),
+      audit_sha256: checksum("[]"),
+    };
+    return d.contentExcluded ? { ...base, content_excluded: true } : base;
+  };
+  const emptyTables = TABLE_NAMES.map(emptyEntry);
+  assert.equal(frontStageRejection(emptyRows, emptySql, emptyTables), null);
   // E5a: rows present in the fetch result
   assert.equal(
-    frontStageRejection({ mcp_claim_requests: [["job", "c", "e", "h", 1, "t"]] }, "", tables),
+    frontStageRejection(
+      { ...emptyRows, mcp_claim_requests: [["job", "c", "e", "h", 1, "t"]] },
+      emptySql,
+      emptyTables,
+    ),
+    "front-rows",
+  );
+  // E5a': a redacted cell carrying a value is fetched content too
+  const hashIdx = TABLES.ai_jobs.columns.indexOf("claim_request_hash");
+  const leakedRow = Array(TABLES.ai_jobs.columns.length).fill(null);
+  leakedRow[hashIdx] = "x";
+  assert.equal(
+    frontStageRejection({ ...emptyRows, ai_jobs: [leakedRow] }, emptySql, emptyTables),
     "front-rows",
   );
   // E5b: INSERT for the excluded table present in the assembled SQL
   const sqlLine =
     'INSERT INTO "mcp_claim_requests" ("job_id", "connection_id", "executor_instance_id", "claim_request_hash", "attempt_generation", "created_at") VALUES (CAST(X\'6a6f62\' AS TEXT), CAST(X\'63\' AS TEXT), CAST(X\'65\' AS TEXT), CAST(X\'68\' AS TEXT), 1, CAST(X\'74\' AS TEXT));\n';
-  assert.equal(frontStageRejection(empty, sqlLine, tables), "front-sql");
+  assert.equal(frontStageRejection(emptyRows, emptySql + sqlLine, emptyTables), "front-sql");
+  // E5b': SQL content the fetch result does not contain -- an INSERT
+  // for an ordinary table, or any extra text -- is not the assembly of
+  // the rows and is refused on the SQL side as well
+  assert.equal(
+    frontStageRejection(
+      emptyRows,
+      emptySql + 'INSERT INTO "ai_jobs" ("id") VALUES (CAST(X\'31\' AS TEXT));\n',
+      emptyTables,
+    ),
+    "front-sql",
+  );
+  assert.equal(frontStageRejection(emptyRows, emptySql + "-- extra\n", emptyTables), "front-sql");
   // E5c: manifest entry keeps the fixed shape but carries forged values
-  const forged = tables.map((e) =>
+  const forged = emptyTables.map((e) =>
     e.name === "mcp_claim_requests"
       ? { ...e, rows: 3, sha256: "0".repeat(64), audit_sha256: "0".repeat(64) }
       : e,
   );
-  assert.equal(frontStageRejection(empty, "", forged), "front-manifest");
+  assert.equal(frontStageRejection(emptyRows, emptySql, forged), "front-manifest");
+  // E5c': the same for an ordinary table's entry
+  const forgedNormal = emptyTables.map((e) => (e.name === "ai_jobs" ? { ...e, rows: 5 } : e));
+  assert.equal(frontStageRejection(emptyRows, emptySql, forgedNormal), "front-manifest");
   // E5d: entry missing, key set broken, or rows not an array -> undecidable
   assert.equal(
     frontStageRejection(
-      empty,
-      "",
-      tables.filter((e) => e.name !== "mcp_claim_requests"),
+      emptyRows,
+      emptySql,
+      emptyTables.filter((e) => e.name !== "mcp_claim_requests"),
     ),
     "front-undecidable",
   );
-  const broken = tables.map((e) => {
+  const broken = emptyTables.map((e) => {
     if (e.name !== "mcp_claim_requests") return e;
     const { content_excluded, ...rest } = e;
     return rest;
   });
-  assert.equal(frontStageRejection(empty, "", broken), "front-undecidable");
+  assert.equal(frontStageRejection(emptyRows, emptySql, broken), "front-undecidable");
   assert.equal(
-    frontStageRejection({ mcp_claim_requests: "bogus" }, "", tables),
+    frontStageRejection({ mcp_claim_requests: "bogus" }, emptySql, emptyTables),
+    "front-undecidable",
+  );
+  // Whole-artifact regularity: a fetch result taken out of its regular
+  // form -- extra or missing table, wrong cell count, non-scalar cell
+  // -- cannot be judged conforming either.
+  assert.equal(
+    frontStageRejection({ ...emptyRows, bogus_table: [] }, emptySql, emptyTables),
+    "front-undecidable",
+  );
+  const missingTable = { ...emptyRows };
+  delete missingTable.ai_jobs;
+  assert.equal(frontStageRejection(missingTable, emptySql, emptyTables), "front-undecidable");
+  assert.equal(
+    frontStageRejection({ ...emptyRows, ai_jobs: [[null]] }, emptySql, emptyTables),
+    "front-undecidable",
+  );
+  const objectCell = Array(TABLES.ai_jobs.columns.length).fill(null);
+  objectCell[0] = {};
+  assert.equal(
+    frontStageRejection({ ...emptyRows, ai_jobs: [objectCell] }, emptySql, emptyTables),
+    "front-undecidable",
+  );
+  // Fail-closed shapes: an input that cannot be judged is never conforming.
+  assert.equal(frontStageRejection(undefined, emptySql, emptyTables), "front-undecidable");
+  assert.equal(frontStageRejection(null, emptySql, emptyTables), "front-undecidable");
+  assert.equal(frontStageRejection({}, emptySql, emptyTables), "front-undecidable");
+  assert.equal(frontStageRejection(emptyRows, undefined, emptyTables), "front-undecidable");
+  assert.equal(frontStageRejection(emptyRows, 42, emptyTables), "front-undecidable");
+  assert.equal(frontStageRejection(emptyRows, "", emptyTables), "front-undecidable");
+  assert.equal(frontStageRejection(emptyRows, emptySql, undefined), "front-undecidable");
+  assert.equal(
+    frontStageRejection(emptyRows, emptySql, [
+      ...emptyTables,
+      emptyTables.find((e) => e.name === "mcp_claim_requests"),
+    ]),
+    "front-undecidable",
+  );
+  assert.equal(
+    frontStageRejection(emptyRows, emptySql, [...emptyTables, { name: "bogus_table" }]),
     "front-undecidable",
   );
 });
@@ -2478,6 +2633,11 @@ test("v7 E5a-d: front-stage gate attributes each rejection condition", async (t)
 test("v7 E6: mid-publish write failure removes artifacts and leaves a content-free record", async (t) => {
   const r = await rig(t);
   seedCanary(r);
+  const prior = await extract(r, "e6-prior");
+  const priorSnap = await snapshotDir(prior.backup);
+  const failedPrior = await makeFailedGeneration(r, "e6-failedprior");
+  const failedSnap = await snapshotDir(failedPrior);
+  r.drive.log.length = 0;
   const calls = [];
   r.deps.publishFile = async (target, data) => {
     calls.push(path.basename(target));
@@ -2491,29 +2651,68 @@ test("v7 E6: mid-publish write failure removes artifacts and leaves a content-fr
   const raw = await readFile(path.join(gen, ".failure.json"), "utf8");
   assert.ok(!raw.includes(CANARY));
   const rec = JSON.parse(raw);
-  assert.deepEqual(Object.keys(rec).sort(), ["marker", "reason", "stage"]);
+  assert.deepEqual(Object.keys(rec).sort(), ["marker", "reason", "settlement", "stage"]);
   assert.equal(rec.stage, "publish");
   assert.equal(rec.marker, "present");
+  assert.equal(rec.settlement, "removed");
   assert.deepEqual(r.drive.log, []);
+  assert.deepEqual(await snapshotDir(prior.backup), priorSnap);
+  assert.deepEqual(await snapshotDir(failedPrior), failedSnap);
 });
 
-test("v7 E7: Drive-stage failure keeps resumable artifacts and leaves a content-free record", async (t) => {
+test("v7 E7(i): failure at the pre-upload verification removes artifacts (stage verify)", async (t) => {
   const r = await rig(t);
   seedCanary(r);
-  // "lost-data": data.sql reaches Drive but its response is lost, so the
-  // failure surfaces at the Drive stage after local verification passed.
-  // ("partial" is the fail-closed/manual-collation case covered elsewhere.)
-  r.drive.scenario = "lost-data";
-  const gen = incompleteGen(r, "e7");
-  await r.cli(["extract", "--env", "staging", "--label", "e7"], 1);
-  for (const n of ["manifest.json", "data.sql", ".incomplete", ".failure.json"])
-    assert.ok((await lstat(path.join(gen, n))).isFile(), n);
+  const prior = await extract(r, "e7i-prior");
+  const priorSnap = await snapshotDir(prior.backup);
+  const failedPrior = await makeFailedGeneration(r, "e7i-failedprior");
+  const failedSnap = await snapshotDir(failedPrior);
+  r.drive.log.length = 0;
+  // Tamper data.sql as it is published so the extract's own verifyBackup
+  // rejects the generation before uploadVerified is entered.
+  r.deps.publishFile = async (target, data) => {
+    if (path.basename(target) === "data.sql")
+      data = Buffer.concat([Buffer.from(data), Buffer.from("x")]);
+    await writeFile(target, data, { mode: 0o600 });
+    await fs.chmod(target, 0o600);
+  };
+  const gen = incompleteGen(r, "e7i");
+  await r.cli(["extract", "--env", "staging", "--label", "e7i"], 1);
+  assert.match(r.err.at(-1), /extract verify 失敗/);
+  assert.deepEqual((await readdir(gen)).sort(), [".failure.json", ".incomplete"]);
   const raw = await readFile(path.join(gen, ".failure.json"), "utf8");
   assert.ok(!raw.includes(CANARY));
   const rec = JSON.parse(raw);
-  assert.deepEqual(Object.keys(rec).sort(), ["marker", "reason", "stage"]);
-  assert.equal(rec.stage, "verify/upload");
+  assert.equal(rec.stage, "verify");
+  assert.equal(rec.settlement, "removed");
+  assert.deepEqual(r.drive.log, []);
+  assert.deepEqual(await snapshotDir(prior.backup), priorSnap);
+  assert.deepEqual(await snapshotDir(failedPrior), failedSnap);
+});
+
+test("v7 E7(iii): Drive-stage failure removes artifacts and the generation is not adopted", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const prior = await extract(r, "e7-prior");
+  const priorSnap = await snapshotDir(prior.backup);
+  const failedPrior = await makeFailedGeneration(r, "e7-failedprior");
+  const failedSnap = await snapshotDir(failedPrior);
+  // "lost-data": data.sql reaches Drive but its response is lost, so the
+  // failure surfaces at the Drive stage after both verifications passed.
+  r.drive.scenario = "lost-data";
+  const gen = incompleteGen(r, "e7");
+  await r.cli(["extract", "--env", "staging", "--label", "e7"], 1);
+  assert.match(r.err.at(-1), /extract upload 失敗/);
+  assert.deepEqual((await readdir(gen)).sort(), [".failure.json", ".incomplete"]);
+  const raw = await readFile(path.join(gen, ".failure.json"), "utf8");
+  assert.ok(!raw.includes(CANARY));
+  const rec = JSON.parse(raw);
+  assert.deepEqual(Object.keys(rec).sort(), ["marker", "reason", "settlement", "stage"]);
+  assert.equal(rec.stage, "upload");
   assert.equal(rec.marker, "present");
+  assert.equal(rec.settlement, "removed");
+  // (f') The generation was not adopted on the Drive side: only the lost
+  // data.sql upload was attempted; no complete file set exists there.
   const folder = [...r.drive.folders.values()].find(
     (f) => f.name === "staging--" + path.basename(gen),
   );
@@ -2522,7 +2721,334 @@ test("v7 E7: Drive-stage failure keeps resumable artifacts and leaves a content-
     folder.files.map((f) => f.name),
     ["data.sql"],
   );
+  // With the artifacts removed, the generation cannot be resumed.
   r.drive.scenario = null;
-  const x = await r.cli(["upload", "--backup", gen]);
-  assert.equal(x.storage_status, "保存完了");
+  await r.cli(["upload", "--backup", gen], 1);
+  assert.deepEqual(await snapshotDir(prior.backup), priorSnap);
+  assert.deepEqual(await snapshotDir(failedPrior), failedSnap);
+});
+
+test("v7 E7(ii): failure at re-verification inside extract removes artifacts (stage reverify)", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const prior = await extract(r, "e7ii-prior");
+  const priorSnap = await snapshotDir(prior.backup);
+  const failedPrior = await makeFailedGeneration(r, "e7ii-failedprior");
+  const failedSnap = await snapshotDir(failedPrior);
+  r.drive.log.length = 0;
+  const gen = incompleteGen(r, "e7ii");
+  // Tamper data.sql at the moment uploadVerified reaches its
+  // re-verification, after the extract's own verification has passed on
+  // the same bytes: the failure is observed at the reverify boundary of
+  // the real extract path, and its settlement is measured here (not
+  // inferred from another operation's rejection).
+  r.deps.onStage = (s) => {
+    if (s === "reverify") appendFileSync(path.join(gen, "data.sql"), "x");
+  };
+  await r.cli(["extract", "--env", "staging", "--label", "e7ii"], 1);
+  assert.match(r.err.at(-1), /extract reverify 失敗/);
+  assert.deepEqual((await readdir(gen)).sort(), [".failure.json", ".incomplete"]);
+  const raw = await readFile(path.join(gen, ".failure.json"), "utf8");
+  assert.ok(!raw.includes(CANARY));
+  const rec = JSON.parse(raw);
+  assert.deepEqual(Object.keys(rec).sort(), ["marker", "reason", "settlement", "stage"]);
+  assert.equal(rec.stage, "reverify");
+  assert.equal(rec.settlement, "removed");
+  // (f') The re-verification failed before any Drive call: nothing was
+  // sent and no Drive generation was created for this label.
+  assert.deepEqual(r.drive.log, []);
+  assert.deepEqual(await snapshotDir(prior.backup), priorSnap);
+  assert.deepEqual(await snapshotDir(failedPrior), failedSnap);
+});
+
+test("v7 upload command: re-verification rejects a tampered generation before any Drive call", async (t) => {
+  // Scope: this measures the upload command's own re-verification
+  // rejection only. It is not evidence for the extract-path reverify
+  // boundary (E7(ii) above): a different operation, separately measured.
+  const r = await rig(t);
+  const copies = capturePublished(r);
+  r.drive.scenario = "missing";
+  const gen = incompleteGen(r, "e7ii");
+  await r.cli(["extract", "--env", "staging", "--label", "e7ii"], 1);
+  await restorePublished(gen, copies);
+  await fs.appendFile(path.join(gen, "data.sql"), "x");
+  r.drive.log.length = 0;
+  r.drive.scenario = null;
+  await r.cli(["upload", "--backup", gen], 1);
+  assert.deepEqual(r.drive.log, []);
+});
+
+// E5 joined evidence (design.md section 4.3.3 E5): each rejection
+// condition is injected at the layer the design names for it (fetch
+// result / assembled SQL / manifest object) and is judged by the real
+// frontStageRejection inside the real extract -- the gate is never
+// replaced. One run per condition shows, as a single body of evidence:
+// the extract aborts, the failure record attributes the injected
+// condition's fixed identifier, the publish layer observed zero write
+// calls for the artifacts, no Drive call happened, and no canary
+// remains anywhere in the generation folder.
+async function assertFrontRejection(r, label, id) {
+  const gen = incompleteGen(r, label);
+  await r.cli(["extract", "--env", "staging", "--label", label], 1);
+  assert.match(r.err.at(-1), new RegExp("前段拒否: " + id));
+  assert.deepEqual(r.drive.log, []);
+  assert.deepEqual((await readdir(gen)).sort(), [".failure.json", ".incomplete"]);
+  const raw = await readFile(path.join(gen, ".failure.json"), "utf8");
+  assert.ok(!raw.includes(CANARY));
+  const rec = JSON.parse(raw);
+  assert.deepEqual(Object.keys(rec).sort(), ["marker", "reason", "stage"]);
+  assert.equal(rec.stage, "front-check");
+  assert.equal(rec.reason, id);
+  for (const n of await readdir(gen))
+    assert.ok(!(await readFile(path.join(gen, n), "utf8")).includes(CANARY), n);
+}
+
+test("v7 E5a integration: contaminated fetch result is refused by the real gate (front-rows)", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const copies = capturePublished(r);
+  // Fetch-layer injection (design E5a): the fetch result carries a row
+  // of the content-excluded table holding the canary.
+  r.deps.transformRows = (rows) => ({
+    ...rows,
+    mcp_claim_requests: [["job", "conn-x", "exec-x", CANARY, 1, "2026-12-20T00:00:00.000Z"]],
+  });
+  await assertFrontRejection(r, "e5a", "front-rows");
+  assert.equal(copies.size, 0);
+});
+
+test("v7 E5b integration: contaminated assembled SQL is refused by the real gate (front-sql)", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const copies = capturePublished(r);
+  // Assembly-layer injection (design E5b): the fetch result stays
+  // conforming; the assembled SQL gains an INSERT for the excluded
+  // table (values hex-encoded exactly as the real assembler emits).
+  const hex = (s) => Buffer.from(s, "utf8").toString("hex");
+  const lit = (v) => (typeof v === "number" ? String(v) : "CAST(X'" + hex(v) + "' AS TEXT)");
+  const line =
+    'INSERT INTO "mcp_claim_requests" ("job_id", "connection_id", "executor_instance_id", "claim_request_hash", "attempt_generation", "created_at") VALUES (' +
+    ["job", "conn-x", "exec-x", CANARY, 1, "2026-12-20T00:00:00.000Z"].map(lit).join(", ") +
+    ");\n";
+  r.deps.transformSql = (sql) => sql + line;
+  await assertFrontRejection(r, "e5b", "front-sql");
+  assert.equal(copies.size, 0);
+});
+
+test("v7 E5c integration: forged manifest entry is refused by the real gate (front-manifest)", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const copies = capturePublished(r);
+  // Manifest injection (design E5c): rows and SQL stay conforming; the
+  // excluded table's manifest entry keeps the fixed key set but carries
+  // values of the original content (the seeded row count and forged
+  // digests) instead of the fixed empty shape.
+  r.deps.transformManifestTables = (tables) =>
+    tables.map((e) =>
+      e.name === "mcp_claim_requests"
+        ? { ...e, rows: 1, sha256: "0".repeat(64), audit_sha256: "0".repeat(64) }
+        : e,
+    );
+  await assertFrontRejection(r, "e5c", "front-manifest");
+  assert.equal(copies.size, 0);
+});
+
+test("v7 E5d integration: manifest entry with a broken key set is undecidable for the real gate", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const copies = capturePublished(r);
+  // Design E5d's example: the manifest entry's key set no longer
+  // matches the fixed shape, so conformance cannot be judged.
+  r.deps.transformManifestTables = (tables) =>
+    tables.map((e) => {
+      if (e.name !== "mcp_claim_requests") return e;
+      const { content_excluded, ...rest } = e;
+      return rest;
+    });
+  await assertFrontRejection(r, "e5d-keys", "front-undecidable");
+  assert.equal(copies.size, 0);
+});
+
+test("v7 E5d integration: manifest entry missing is undecidable for the real gate", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const copies = capturePublished(r);
+  r.deps.transformManifestTables = (tables) =>
+    tables.filter((e) => e.name !== "mcp_claim_requests");
+  await assertFrontRejection(r, "e5d-missing", "front-undecidable");
+  assert.equal(copies.size, 0);
+});
+
+test("v7 E5 integration: a redacted cell carrying a value is refused by the real gate (front-rows)", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const copies = capturePublished(r);
+  // Fetch-layer injection: an ordinary table's row carries a value in
+  // a redacted column (claim_request_hash), which the fetch contract
+  // nulls out; the gate decides it on the fetch-result side.
+  const idx = TABLES.ai_jobs.columns.indexOf("claim_request_hash");
+  r.deps.transformRows = (rows) => ({
+    ...rows,
+    ai_jobs: rows.ai_jobs.map((row, i) =>
+      i === 0 ? row.map((v, j) => (j === idx ? CANARY : v)) : row,
+    ),
+  });
+  await assertFrontRejection(r, "e5-redact", "front-rows");
+  assert.equal(copies.size, 0);
+});
+
+test("v7 E5 integration: SQL content beyond the fetch result is refused by the real gate (front-sql)", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const copies = capturePublished(r);
+  // Assembly-layer injection: the SQL gains an INSERT for an ordinary
+  // table whose content is not in the fetch result. No excluded-table
+  // marker is present; the gate refuses because the text is not the
+  // deterministic assembly of the rows.
+  const hex = (s) => Buffer.from(s, "utf8").toString("hex");
+  const line = 'INSERT INTO "ai_jobs" ("id") VALUES (CAST(X\'' + hex(CANARY) + "' AS TEXT));\n";
+  r.deps.transformSql = (sql) => sql + line;
+  await assertFrontRejection(r, "e5-sql-extra", "front-sql");
+  assert.equal(copies.size, 0);
+});
+
+test("v7 E5 integration: a row out of regular form is undecidable for the real gate", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const copies = capturePublished(r);
+  // Fetch-layer injection: one row loses a cell, so its width no
+  // longer matches the table's fixed columns; conformance of the
+  // artifact can no longer be decided and the gate fails closed.
+  r.deps.transformRows = (rows) => ({
+    ...rows,
+    ai_jobs: rows.ai_jobs.map((row, i) => (i === 0 ? row.slice(0, -1) : row)),
+  });
+  await assertFrontRejection(r, "e5-width", "front-undecidable");
+  assert.equal(copies.size, 0);
+});
+
+test("v7 E5 integration: a forged entry for an ordinary table is refused by the real gate (front-manifest)", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const copies = capturePublished(r);
+  // Manifest injection: an ordinary table's entry keeps the fixed key
+  // set but reports a row count the fetch result does not have.
+  r.deps.transformManifestTables = (tables) =>
+    tables.map((e) => (e.name === "ai_jobs" ? { ...e, rows: e.rows + 1 } : e));
+  await assertFrontRejection(r, "e5-manifest-normal", "front-manifest");
+  assert.equal(copies.size, 0);
+});
+// Scope note: the gate's non-scalar-cell and SQL-type undecidable
+// branches cannot be produced through the real extract (the assembler
+// dereferences the fetch result first and always builds a string, so
+// such inputs already fail before persistence at the assembly step),
+// so those branches are covered by the pure-function tests above; the
+// manifest and row-shape branches are covered by the integration
+// tests here.
+
+test("v7 settlement: an artifact that cannot be removed surfaces as settlement-unconfirmed", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  r.deps.publishFile = async (target, _data) => {
+    if (path.basename(target) === "data.sql") {
+      // A non-empty directory at the artifact path cannot be unlinked.
+      await fs.mkdir(target);
+      await writeFile(path.join(target, "held"), "x");
+      return;
+    }
+    throw new Error("fixture publish failure");
+  };
+  const gen = incompleteGen(r, "settle-stuck");
+  await r.cli(["extract", "--env", "staging", "--label", "settle-stuck"], 1);
+  assert.match(r.err.at(-1), /extract publish 失敗・未完了／完了未確認・後始末確認不能/);
+  const rec = JSON.parse(await readFile(path.join(gen, ".failure.json"), "utf8"));
+  assert.equal(rec.stage, "publish");
+  assert.equal(rec.settlement, "unconfirmed");
+  assert.ok((await lstat(path.join(gen, "data.sql"))).isDirectory());
+  await assert.rejects(lstat(path.join(gen, "manifest.json")), { code: "ENOENT" });
+});
+
+test("v7 settlement: one artifact's failed observation stops neither the other artifact nor the record", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  let calls = 0;
+  r.deps.publishFile = async (target, data) => {
+    calls++;
+    if (calls === 2) throw new Error("fixture publish failure");
+    await writeFile(target, data);
+  };
+  // Observation of the first artifact throws a non-ENOENT error: that
+  // item alone is unconfirmed; settlement must still dispose and
+  // observe the second artifact and write the failure record.
+  r.deps.observeFile = async (p) => {
+    if (p.endsWith("data.sql"))
+      throw Object.assign(new Error("fixture observation failure"), { code: "EIO" });
+    try {
+      return await lstat(p);
+    } catch (e) {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    }
+  };
+  const gen = incompleteGen(r, "settle-observe");
+  await r.cli(["extract", "--env", "staging", "--label", "settle-observe"], 1);
+  assert.match(r.err.at(-1), /後始末確認不能/);
+  const rec = JSON.parse(await readFile(path.join(gen, ".failure.json"), "utf8"));
+  assert.equal(rec.stage, "publish");
+  assert.equal(rec.settlement, "unconfirmed");
+  // The second artifact was disposed and its absence observed despite
+  // the first artifact's failed observation. The first artifact was in
+  // fact unlinked, but it is not claimed as confirmed-removed.
+  await assert.rejects(lstat(path.join(gen, "manifest.json")), { code: "ENOENT" });
+  await assert.rejects(lstat(path.join(gen, "data.sql")), { code: "ENOENT" });
+});
+
+test("v7 settlement: an unobservable marker is recorded as unconfirmed, never as absent", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  let calls = 0;
+  r.deps.publishFile = async (target, data) => {
+    calls++;
+    if (calls === 2) throw new Error("fixture publish failure");
+    await writeFile(target, data);
+  };
+  r.deps.observeFile = async (p) => {
+    if (p.endsWith(".incomplete"))
+      throw Object.assign(new Error("fixture observation failure"), { code: "EIO" });
+    try {
+      return await lstat(p);
+    } catch (e) {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    }
+  };
+  const gen = incompleteGen(r, "settle-marker");
+  await r.cli(["extract", "--env", "staging", "--label", "settle-marker"], 1);
+  assert.ok(!r.err.at(-1).includes("後始末確認不能"));
+  const rec = JSON.parse(await readFile(path.join(gen, ".failure.json"), "utf8"));
+  assert.equal(rec.stage, "publish");
+  assert.equal(rec.marker, "unconfirmed");
+  assert.equal(rec.settlement, "removed");
+});
+
+test("v7 settlement: a failure record that cannot be written is reported as unconfirmed settlement", async (t) => {
+  const r = await rig(t);
+  seedCanary(r);
+  const gen = incompleteGen(r, "settle-record");
+  let calls = 0;
+  r.deps.publishFile = async (target, data) => {
+    calls++;
+    if (calls === 2) {
+      // Block the failure record's own path with a directory, so the
+      // settlement's record write fails after both artifacts are gone.
+      await mkdir(path.join(gen, ".failure.json"));
+      throw new Error("fixture publish failure");
+    }
+    await writeFile(target, data);
+  };
+  await r.cli(["extract", "--env", "staging", "--label", "settle-record"], 1);
+  assert.match(r.err.at(-1), /後始末確認不能/);
+  await assert.rejects(lstat(path.join(gen, "data.sql")), { code: "ENOENT" });
+  await assert.rejects(lstat(path.join(gen, "manifest.json")), { code: "ENOENT" });
+  assert.ok((await lstat(path.join(gen, ".failure.json"))).isDirectory());
 });

@@ -351,6 +351,11 @@ function makeContext(deps) {
     mocked,
     testTrust: deps.trust ?? null,
     publish: deps.publishFile ?? publishFile,
+    observeFile: deps.observeFile ?? lstatIf,
+    transformRows: deps.transformRows ?? null,
+    transformSql: deps.transformSql ?? null,
+    transformManifestTables: deps.transformManifestTables ?? null,
+    onStage: deps.onStage ?? null,
     syncStart: deps.syncStart ?? directorySync,
     syncTerminal: deps.syncTerminal ?? directorySync,
     queryBatch(env, sqls, beforeIssue) {
@@ -1076,26 +1081,125 @@ async function fetchRows(ctx, env) {
   return out;
 }
 
-// design.md section 4.3.3 E5: pre-persistence rejection gate. Returns a
-// fixed per-condition identifier, or null when the generation may be
-// published. Pure: no I/O, no writes; the caller records the identifier.
+// design.md section 4.3.4-1: pre-persistence rejection gate. The gate is
+// the total pre-persistence decision for the artifact's non-disclosure
+// conformance over the whole in-memory artifact (fetch result, assembled
+// SQL, manifest entries): it validates the fetch result's regular form
+// (fixed table set, one array per table, exact cell counts, scalar
+// cells, redacted cells null, content-excluded tables empty), re-derives
+// the assembled SQL and every manifest entry from the fetch result and
+// requires exact equality, and returns a fixed per-condition
+// identifier, or null when the artifact conforms. Anything whose
+// conformance cannot be decided from these inputs yields
+// "front-undecidable" and is rejected before persistence as well
+// (fail-closed); no part of the decision is delegated to the
+// post-persistence verifyBackup, which remains the separate section
+// 4.3.2 condition over the published bytes. Pure: no I/O, no writes;
+// the caller records the identifier. An observed contamination is
+// reported with its own identifier even when another input's shape is
+// undecidable.
+function scalarCell(v) {
+  if (v === null) return true;
+  if (typeof v === "string") return Buffer.from(v, "utf8").toString("utf8") === v;
+  return (
+    typeof v === "number" && Number.isFinite(v) && (!Number.isInteger(v) || Number.isSafeInteger(v))
+  );
+}
+
 export function frontStageRejection(rows, sql, manifestTables) {
-  for (const t of CONTENT_EXCLUDED_TABLES) {
-    const rr = rows?.[t];
-    if (rr !== undefined && !Array.isArray(rr)) return "front-undecidable";
-    if (Array.isArray(rr) && rr.length > 0) return "front-rows";
-    if (typeof sql === "string" && sql.includes(insertPrefix(t))) return "front-sql";
-    const entry = Array.isArray(manifestTables)
-      ? manifestTables.find((e) => e && e.name === t)
-      : undefined;
-    if (!entry || typeof entry !== "object") return "front-undecidable";
-    const want = stats(t, []);
-    if (same(entry, want)) continue;
-    const keys = Object.keys(want);
-    const shapeOk = keys.every((k) => own(entry, k)) && Object.keys(entry).length === keys.length;
-    return shapeOk ? "front-manifest" : "front-undecidable";
+  let undecidable = false;
+  const rowsOk = rows !== null && typeof rows === "object" && !Array.isArray(rows);
+  if (!rowsOk || typeof sql !== "string" || sql.length === 0 || !Array.isArray(manifestTables))
+    undecidable = true;
+
+  // Fetch result: fixed table set and regular rows. A redacted cell
+  // carrying a value, or any row of a content-excluded table, is fetched
+  // content that must not reach the artifact (front-rows).
+  let rowsRegular = rowsOk;
+  if (rowsOk) {
+    if (Object.keys(rows).length !== TABLE_NAMES.length || !TABLE_NAMES.every((t) => own(rows, t)))
+      rowsRegular = false;
+    for (const t of TABLE_NAMES) {
+      const rr = rows[t];
+      if (!Array.isArray(rr)) {
+        rowsRegular = false;
+        continue;
+      }
+      if (CONTENT_EXCLUDED_TABLES.includes(t) && rr.length > 0) return "front-rows";
+      const width = TABLES[t].columns.length;
+      const redactIdx = TABLES[t].redact.map((c) => TABLES[t].columns.indexOf(c));
+      for (const row of rr) {
+        if (!Array.isArray(row) || row.length !== width) {
+          rowsRegular = false;
+          continue;
+        }
+        for (const v of row) if (!scalarCell(v)) rowsRegular = false;
+        for (const i of redactIdx) if (row[i] !== null) return "front-rows";
+      }
+    }
   }
-  return null;
+  if (!rowsRegular) undecidable = true;
+
+  // Assembled SQL: no INSERT for a content-excluded table, and the text
+  // is exactly the deterministic assembly of the fetch result; any
+  // other content is SQL-side non-conformance (front-sql).
+  if (typeof sql === "string" && sql.length > 0) {
+    for (const t of CONTENT_EXCLUDED_TABLES) if (sql.includes(insertPrefix(t))) return "front-sql";
+    if (rowsRegular) {
+      let expected = null;
+      try {
+        expected =
+          HEADER +
+          TABLE_NAMES.flatMap((t) =>
+            rows[t].map((row) => insertPrefix(t) + valueTuple(row) + ";\n"),
+          ).join("");
+      } catch {
+        expected = null;
+      }
+      if (expected === null) undecidable = true;
+      else if (sql !== expected) return "front-sql";
+    }
+  }
+
+  // Manifest entries: exactly one per table, each exactly the entry
+  // derived from the fetch result. A value mismatch with the fixed key
+  // set intact is manifest-side non-conformance (front-manifest); a
+  // broken key set, a missing or duplicate entry, or an unknown entry
+  // makes conformance undecidable.
+  if (Array.isArray(manifestTables)) {
+    const seen = new Set();
+    for (const e of manifestTables) {
+      if (
+        e === null ||
+        typeof e !== "object" ||
+        typeof e.name !== "string" ||
+        seen.has(e.name) ||
+        !TABLE_NAMES.includes(e.name)
+      )
+        undecidable = true;
+      else seen.add(e.name);
+    }
+    if (seen.size !== TABLE_NAMES.length) undecidable = true;
+    if (rowsRegular) {
+      for (const t of TABLE_NAMES) {
+        const entry = manifestTables.find(
+          (e) => e !== null && typeof e === "object" && e.name === t,
+        );
+        if (!entry) {
+          undecidable = true;
+          continue;
+        }
+        const want = stats(t, rows[t]);
+        if (same(entry, want)) continue;
+        const keys = Object.keys(want);
+        const shapeOk =
+          keys.every((k) => own(entry, k)) && Object.keys(entry).length === keys.length;
+        if (shapeOk) return "front-manifest";
+        undecidable = true;
+      }
+    }
+  }
+  return undecidable ? "front-undecidable" : null;
 }
 
 async function validateLocal(rows, plan = null, applied = null) {
@@ -1330,12 +1434,13 @@ async function findDriveGeneration(ctx, title) {
   return folders[0]?.id;
 }
 
-async function uploadVerified(ctx, input) {
+async function uploadVerified(ctx, input, stageHook = null) {
   const root = await privateDir(input),
     parent = path.dirname(root),
     mark = path.join(root, MARKER);
   requireThat(await lstatIf(mark), "完了済み世代は再アップロードしません");
   const marker = (await privateFile(mark, 4096)).toString("utf8");
+  if (stageHook) stageHook("reverify");
   const v = await verifyBackup(root, true),
     m = v.manifest;
   const gen = "backup-" + stamp(m.extracted_at) + "-" + m.label;
@@ -1343,6 +1448,7 @@ async function uploadVerified(ctx, input) {
     path.basename(root) === gen && path.basename(parent) === m.env,
     "世代名・環境ディレクトリ・manifest が不一致",
   );
+  if (stageHook) stageHook("upload");
   const title = m.env + "--" + gen,
     fingerprint = sha(json(m));
   const sizes = new Map([
@@ -1471,25 +1577,64 @@ async function uploadVerified(ctx, input) {
   return { backup: root, manifest: m, drive_folder_id: state.folder, storage_status: "保存完了" };
 }
 
-// design.md section 4.3.4-2: when extraction fails during artifact
-// publication or at the pre-upload verification stage, the generation's
-// artifact files are removed; failures later than that (Drive stage, after
-// verification passed) keep the resumable marker state. For failures from
-// the front-stage check onward, a content-free failure record (stage,
-// reason, marker state only) is left; earlier stages keep the v6 form
-// (marker plus the thrown error only).
-async function settleExtractFailure(dest, stage, frontRejection, e) {
-  if (stage === "publish" || stage === "verify") {
-    await fs.unlink(path.join(dest, "data.sql")).catch(() => {});
-    await fs.unlink(path.join(dest, "manifest.json")).catch(() => {});
+// design.md section 4.3.4-2 (reading confirmed 2026-12-26, broad scope):
+// when extraction fails during artifact publication or at any later stage
+// (pre-upload verification, re-verification inside uploadVerified, or the
+// Drive stage), the generation's artifact files are removed; the
+// non-retention obligation is not limited by stage. For failures from the
+// front-stage check onward, a content-free failure record (stage, reason,
+// marker state, and the settlement outcome) is left; earlier stages keep
+// the v6 form (marker plus the thrown error only). Settlement is never
+// swallowed: each artifact's removal is confirmed by observation, and an
+// unconfirmed removal or an unwritable failure record is reported back to
+// the caller so the thrown error can distinguish it from a plain failure.
+// Settlement isolates each artifact: an unlink or observation failure for
+// one file marks only that file unconfirmed and never stops the remaining
+// file's disposal or the failure record. "removed" is claimed only when
+// every artifact's absence was actually observed; an item whose state
+// could not be observed is never treated as absent.
+const SETTLE_DELETE_STAGES = new Set(["publish", "verify", "reverify", "upload"]);
+async function settleExtractFailure(dest, stage, frontRejection, e, observe = lstatIf) {
+  let settlement = null;
+  if (SETTLE_DELETE_STAGES.has(stage)) {
+    settlement = "removed";
+    for (const name of ["data.sql", "manifest.json"]) {
+      const target = path.join(dest, name);
+      let confirmed = false;
+      try {
+        try {
+          await fs.unlink(target);
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+        }
+        confirmed = !(await observe(target));
+      } catch {
+        confirmed = false;
+      }
+      if (!confirmed) settlement = "unconfirmed";
+    }
   }
-  if (stage === "discovery" || stage === "schema" || stage === "scan") return;
+  if (stage === "discovery" || stage === "schema" || stage === "scan")
+    return { settlement, recordWritten: false };
+  let markerState = "unconfirmed";
+  try {
+    markerState = (await observe(path.join(dest, MARKER))) ? "present" : "absent";
+  } catch {
+    markerState = "unconfirmed";
+  }
   const record = {
     stage,
     reason: frontRejection ?? publicError(e),
-    marker: (await lstatIf(path.join(dest, MARKER))) ? "present" : "absent",
+    marker: markerState,
   };
-  await publishFile(path.join(dest, FAILURE_RECORD), json(record));
+  if (settlement !== null) record.settlement = settlement;
+  let recordWritten = true;
+  try {
+    await publishFile(path.join(dest, FAILURE_RECORD), json(record));
+  } catch {
+    recordWritten = false;
+  }
+  return { settlement, recordWritten };
 }
 
 async function extract(ctx, env, dir, label) {
@@ -1511,14 +1656,17 @@ async function extract(ctx, env, dir, label) {
     stage = "schema";
     const mig = await inspectSchema(ctx, env);
     stage = "scan";
-    const r = await fetchRows(ctx, env);
+    const fetched = await fetchRows(ctx, env);
+    const r = ctx.transformRows ? ctx.transformRows(fetched) : fetched;
     requireThat(same(await migrations(ctx, env), mig), "取得中のスキーマ変更を検知");
-    const sql =
+    const assembled =
       HEADER +
       TABLE_NAMES.flatMap((t) => r[t].map((row) => insertPrefix(t) + valueTuple(row) + ";\n")).join(
         "",
       );
+    const sql = ctx.transformSql ? ctx.transformSql(assembled) : assembled;
     const b = Buffer.from(sql, "ascii");
+    const statsTables = TABLE_NAMES.map((t) => stats(t, r[t]));
     const manifest = {
       format: 1,
       env,
@@ -1529,7 +1677,7 @@ async function extract(ctx, env, dir, label) {
       allowlist_version: ALLOWLIST_VERSION,
       data_bytes: b.length,
       data_sha256: sha(b),
-      tables: TABLE_NAMES.map((t) => stats(t, r[t])),
+      tables: ctx.transformManifestTables ? ctx.transformManifestTables(statsTables) : statsTables,
     };
     stage = "front-check";
     frontRejection = frontStageRejection(r, sql, manifest.tables);
@@ -1539,14 +1687,28 @@ async function extract(ctx, env, dir, label) {
     await ctx.publish(path.join(dest, "manifest.json"), json(manifest));
     stage = "verify";
     await verifyBackup(dest, true);
-    stage = "verify/upload";
-    return await uploadVerified(ctx, dest);
+    stage = "reverify";
+    return await uploadVerified(ctx, dest, (s) => {
+      stage = s;
+      if (ctx.onStage) ctx.onStage(s);
+    });
   } catch (e) {
-    if (made) await settleExtractFailure(dest, stage, frontRejection, e).catch(() => {});
+    let settleUnconfirmed = false;
+    if (made) {
+      try {
+        const s = await settleExtractFailure(dest, stage, frontRejection, e, ctx.observeFile);
+        settleUnconfirmed =
+          s.settlement === "unconfirmed" ||
+          (!s.recordWritten && stage !== "discovery" && stage !== "schema" && stage !== "scan");
+      } catch {
+        settleUnconfirmed = true;
+      }
+    }
     throw new BackupError(
       "extract " +
         stage +
         " 失敗・未完了／完了未確認" +
+        (settleUnconfirmed ? "・後始末確認不能" : "") +
         (made ? "（新規世代 " + name + "）" : "（既存への上書きなし）") +
         ": " +
         publicError(e),
