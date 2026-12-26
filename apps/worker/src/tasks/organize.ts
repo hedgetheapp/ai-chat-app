@@ -991,9 +991,13 @@ export function registerTaskOrganizeRoutes(
         });
         // 指示メッセージ＋ジョブの確定を証拠（反映済み記録の新規挿入）で確かめた会話を集める。
         // 委任の対象会話はスレッド子会話にもなり得るため、親会話も含めて解決する。
-        notifyConversationIds.push(
-          ...(await resolveNotifyConversationIds(db, notif.conversationId)),
-        );
+        try {
+          notifyConversationIds.push(
+            ...(await resolveNotifyConversationIds(db, notif.conversationId)),
+          );
+        } catch {
+          // 通知対象の解決失敗は確定済みの業務応答へ波及させない。
+        }
       }
     }
     // 1 バッチの確定後にまとめて 1 回だけ通知する。

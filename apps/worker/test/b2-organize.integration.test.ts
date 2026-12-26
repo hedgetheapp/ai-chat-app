@@ -1,12 +1,14 @@
 import { defaultWebCryptoSha256Hex } from "@ai-chat-app/shared";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { createAuth } from "../src/auth";
 import { createApp } from "../src/index";
 import { checkMemberAcceptance } from "../src/jobs/acceptance";
+import * as jobsShared from "../src/jobs/shared";
 import { AUDIT_EVENT_TYPES } from "../src/observability/audit";
 import * as members from "../src/settings/members";
 import { SERVER_GENERATED_MESSAGE_KINDS } from "../src/tasks/organize-proposal";
 import { buildApplyOrganizationWriteBatch } from "../src/tasks/organize-write-batch";
+import * as webSyncNotify from "../src/web-sync-notify";
 import type { Harness } from "./harness";
 import { createHarness, PUBLIC_ORIGIN, RUNNER_AUTH_TOKEN } from "./harness";
 
@@ -3383,6 +3385,73 @@ describe("B2 task organization & conditional approval apply integration", () => 
           { item_key: "link-d", status: "applied", task_id: t1, document_id: docD },
         ],
       });
+    },
+    testTimeout,
+  );
+
+  test(
+    "委任通知の会話ID解決（resolveNotifyConversationIds）が例外を投げても確定済みの業務応答は200で返り、その会話は通知されない",
+    async () => {
+      currentNowMs = Date.parse("2026-06-22T03:00:00.000Z");
+      const fixtures = await seedFixtures(harness.appDb, { withProject: true });
+      const targetDate = "2026-06-22";
+
+      const { proposalMessageId } = await runOrganizeRoundTrip(fixtures, {
+        targetDate,
+        structuredActions: {
+          add_user_tasks: [],
+          reorder_user_tasks: [],
+          delegate_ai_tasks: [
+            {
+              item_key: "del-notify-fail",
+              title: "通知解決が失敗する委任タスク",
+              owner_member_id: fixtures.delegateMemberId,
+            },
+          ],
+          link_documents: [],
+        },
+      });
+
+      const opId = fixtureId(currentNowMs);
+      const resolveSpy = vi
+        .spyOn(jobsShared, "resolveNotifyConversationIds")
+        .mockRejectedValueOnce(new Error("notify_resolve_boom"));
+      const notifySpy = vi.spyOn(webSyncNotify, "notifyConversationChanged");
+
+      try {
+        const applyRes = await userRequest("/api/v1/tasks/apply-organization", {
+          proposal_id: proposalMessageId,
+          expected_list_version: 0,
+          operation_id: opId,
+          selection: { mode: "all" },
+          approval_basis: { kind: "card" },
+        });
+        expect(resolveSpy).toHaveBeenCalledTimes(1);
+        expect(applyRes.status).toBe(200);
+        const body = (await applyRes.json()) as {
+          proposal_id: string;
+          operation_id: string;
+          results: Array<{
+            item_key: string;
+            status: string;
+            task_id?: string;
+            job_id?: string;
+          }>;
+        };
+        expect(body.proposal_id).toBe(proposalMessageId);
+        expect(body.operation_id).toBe(opId);
+        expect(body.results).toHaveLength(1);
+        expect(body.results[0]).toMatchObject({
+          item_key: "del-notify-fail",
+          status: "applied",
+        });
+        expect(body.results[0]?.task_id).toBeTruthy();
+        expect(body.results[0]?.job_id).toBeTruthy();
+        expect(notifySpy.mock.calls.every(([, ids]) => ids.length === 0)).toBe(true);
+      } finally {
+        resolveSpy.mockRestore();
+        notifySpy.mockRestore();
+      }
     },
     testTimeout,
   );
