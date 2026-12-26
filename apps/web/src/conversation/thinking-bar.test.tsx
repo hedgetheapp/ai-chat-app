@@ -13,7 +13,6 @@ import {
 import { WindowsProvider } from "../windows";
 import { MessageRow } from "./message-row";
 import { ThinkingBar } from "./thinking-bar";
-import { ThoughtSteps } from "./thought-steps";
 import type { ConversationMember, SyncJobSnapshot } from "./types";
 
 vi.mock("./api", async (importActual) => {
@@ -307,122 +306,6 @@ describe("ThinkingBar member identity (per job)", () => {
   });
 });
 
-describe("ThoughtSteps", () => {
-  const steps = {
-    v: 1 as const,
-    items: [
-      { kind: "thought" as const, text: "対象ファイルを確認しました" },
-      { kind: "summary" as const, text: "検査結果を集計しました" },
-    ],
-    truncated: false,
-  };
-
-  function target(button: HTMLElement): HTMLElement {
-    const id = button.getAttribute("aria-controls");
-    const node = id ? button.ownerDocument.getElementById(id) : null;
-    if (!node) throw new Error("aria-controls の参照先がありません");
-    return node;
-  }
-
-  it("keeps the controlled panel mounted but inaccessible when collapsed", () => {
-    render(<ThoughtSteps steps={steps} memberId="mem-ai-1" memberName="アリス" />);
-    const button = screen.getByRole("button", { name: /アリスの思考ステップ/ });
-    const panel = target(button);
-    expect(button).toHaveAttribute("aria-expanded", "false");
-    expect(panel).toHaveAttribute("data-open", "false");
-    expect(panel).toHaveAttribute("aria-hidden", "true");
-    expect(panel).toHaveAttribute("inert");
-    expect(panel.querySelectorAll("li")).toHaveLength(2);
-    expect(screen.queryByRole("region", { name: /公開された作業要約/ })).toBeNull();
-
-    fireEvent.click(button);
-    expect(button).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByRole("region", { name: /アリスの公開された作業要約/ })).toBe(panel);
-    expect(panel).toHaveAttribute("data-open", "true");
-    expect(panel).not.toHaveAttribute("inert");
-    expect(panel).not.toHaveAttribute("aria-hidden", "true");
-    expect(Array.from(panel.querySelectorAll("li"), (li) => li.textContent)).toEqual(
-      steps.items.map((item) => item.text),
-    );
-
-    fireEvent.click(button);
-    expect(target(button)).toBe(panel);
-    expect(button).toHaveAttribute("aria-expanded", "false");
-    expect(panel).toHaveAttribute("aria-hidden", "true");
-    expect(panel).toHaveAttribute("inert");
-    expect(panel).toHaveAttribute("data-open", "false");
-    expect(screen.queryByRole("region", { name: /公開された作業要約/ })).toBeNull();
-  });
-
-  it("preserves row-local state, ID and notes across a snapshot refresh", () => {
-    function rows(refresh: boolean) {
-      return (
-        <>
-          <ThoughtSteps
-            key="a"
-            steps={{ ...steps, truncated: refresh }}
-            memberId="mem-ai-1"
-            memberName="アリス"
-            interrupted={refresh}
-          />
-          <ThoughtSteps key="b" steps={{ ...steps }} memberId="mem-ai-2" memberName="ボブ" />
-        </>
-      );
-    }
-    const { rerender } = render(rows(false));
-    const a = screen.getByRole("button", { name: /アリスの思考ステップ/ });
-    const b = screen.getByRole("button", { name: /ボブの思考ステップ/ });
-    const panel = target(a);
-    expect(target(b).id).not.toBe(panel.id);
-    fireEvent.click(a);
-    rerender(rows(true));
-    expect(target(screen.getByRole("button", { name: /アリスの思考ステップ/ }))).toBe(panel);
-    expect(screen.getByRole("region", { name: /アリスの公開された作業要約/ })).toBe(panel);
-    expect(panel).toHaveTextContent("一部省略されています");
-    expect(panel).toHaveTextContent("中断まで");
-    expect(screen.getByRole("button", { name: /ボブの思考ステップ/ })).toHaveAttribute(
-      "aria-expanded",
-      "false",
-    );
-    expect(target(b)).toHaveAttribute("inert");
-  });
-
-  it("places only the badge inside the header; empty or absent steps keep the header", () => {
-    function row(value: typeof steps | null) {
-      return (
-        <>
-          <ThoughtSteps
-            steps={value}
-            memberId="mem-ai-1"
-            memberName="アリス"
-            renderHeader={(badge) => (
-              <header>
-                <strong>アリス</strong>
-                <small>実装</small>
-                {badge}
-                <small>宛先</small>
-              </header>
-            )}
-          />
-          <div>本文</div>
-        </>
-      );
-    }
-    const { container, rerender } = render(row(steps));
-    const badge = screen.getByRole("button", { name: /アリスの思考ステップ/ });
-    expect(badge.parentElement?.tagName).toBe("HEADER");
-    expect(badge.previousElementSibling).toHaveTextContent("実装");
-    expect(badge.nextElementSibling).toHaveTextContent("宛先");
-    expect(badge.parentElement?.nextElementSibling).toBe(target(badge));
-    expect(target(badge).nextElementSibling).toHaveTextContent("本文");
-    for (const value of [{ ...steps, items: [] }, null]) {
-      rerender(row(value));
-      expect(screen.queryByRole("button", { name: /思考ステップ/ })).toBeNull();
-      expect(container.querySelector(".cv-thought")).toBeNull();
-      expect(container.querySelector("header")?.nextElementSibling).toHaveTextContent("本文");
-    }
-  });
-});
 describe("MessageRow integration", () => {
   it("stageOne conversation: waiting jobs use the thinking display, not the legacy bar", () => {
     const engine = createTestEngine("row-running");
@@ -451,7 +334,7 @@ describe("MessageRow integration", () => {
     expect(screen.getByTestId("job-status-bar-msg-1")).toBeInTheDocument();
   });
 
-  it("AI message with saved steps shows the badge; without steps it does not", () => {
+  it("AI message never shows the thought badge (§1.8.4 abolished), with or without saved steps", () => {
     const engine = createTestEngine("row-steps");
     const withSteps = makeMessage({
       id: "msg-ai-1",
@@ -467,7 +350,7 @@ describe("MessageRow integration", () => {
       },
     });
     renderRow(engine, confirmedRow(withSteps), []);
-    expect(screen.getByRole("button", { name: /思考ステップ/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /思考ステップ/ })).toBeNull();
 
     cleanup();
     const engine2 = createTestEngine("row-no-steps");

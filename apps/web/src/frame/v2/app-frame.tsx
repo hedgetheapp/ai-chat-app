@@ -137,6 +137,59 @@ export function MobileThreadShortcut({
   );
 }
 
+function VmStatusDot({ presence }: { presence: unknown }) {
+  // 既存の公開表示が直接3状態を示す場合のみ対応付ける。
+  const state =
+    presence === "オンライン" || presence === "オフライン" || presence === "エラー"
+      ? presence
+      : null;
+  const color =
+    state === "オンライン"
+      ? "#1E8E3E"
+      : state === "オフライン"
+        ? "#5F6368"
+        : state === "エラー"
+          ? "#C5221F"
+          : undefined;
+  // 未確認はオフライン（灰の塗りつぶし）とも区別する。
+  const label = state ? "VM " + state : "VM状態 未確認";
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      data-testid="frame-vm-status-dot"
+      style={{
+        display: "inline-block",
+        width: 8,
+        height: 8,
+        flexShrink: 0,
+        boxSizing: "border-box",
+        borderRadius: "50%",
+        backgroundColor: color ?? "transparent",
+        border: state ? 0 : "1px solid #5F6368",
+      }}
+    />
+  );
+}
+
+function FrameChatTitle({
+  title,
+  presence,
+  showVm,
+}: {
+  title: string;
+  presence: unknown;
+  showVm: boolean;
+}) {
+  return (
+    <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+      <span className="min-w-0 truncate">{title}</span>
+      {showVm && <VmStatusDot presence={presence} />}
+    </span>
+  );
+}
+
 export function AppFrame() {
   const pathname = useRouterState({
     select: (s) => s.location.pathname.replace(/\/+$/, "") || "/",
@@ -197,6 +250,22 @@ function Workspace({ pathname }: { pathname: string }) {
     }
   }, [pathname]);
   const panelActive = chat || pathname === "/threads" || !!focusTarget;
+  // 確認バー（U-13）の表示条件は「右パネルが閉じていること」。実状態を会話画面へ公開する。
+  const companionOpen = view.right > 0 && panelActive;
+  const publishCompanionOpen = c?.publishCompanionOpen;
+  useEffect(() => {
+    publishCompanionOpen?.(companionOpen);
+    return () => publishCompanionOpen?.(false);
+  }, [publishCompanionOpen, companionOpen]);
+  // 確認バーの押下で来る「ボードを開く」要求を受ける（PC は右パネル、モバイルはシート）。
+  const boardOpenSeq = c?.boardOpenSeq ?? 0;
+  const handledBoardOpenSeq = useRef(boardOpenSeq);
+  useEffect(() => {
+    if (boardOpenSeq === handledBoardOpenSeq.current) return;
+    handledBoardOpenSeq.current = boardOpenSeq;
+    if (mobile) setSheet(true);
+    else rightAction.current();
+  }, [boardOpenSeq, mobile]);
   const searchTab = useRouterState({ select: (s) => (s.location.search as { tab?: unknown }).tab });
   const topTab = topTabFor(pathname, searchTab);
   const bottomVisible = showBottomNav(topTab, mobile, overlay !== null, hasWindow);
@@ -365,7 +434,7 @@ function Workspace({ pathname }: { pathname: string }) {
         <span>
           <ChatBubbleIcon className="size-5" />
         </span>
-        チャット
+        会話
       </button>
       <Link to="/tasks" className="v2-item" aria-current={topTab === "tasks" ? "page" : undefined}>
         <span>
@@ -432,7 +501,10 @@ function Workspace({ pathname }: { pathname: string }) {
           )}
           {mobile && pathname === "/" ? (
             <div className="v2-mobile-main-title">
-              <h1 className="truncate text-screen-title">{title}</h1>
+              {/* VMドット（role=img）のラベルが見出し名に混ざらないよう、名前はタイトルだけに固定する */}
+              <h1 className="min-w-0 text-screen-title" aria-label={title}>
+                <FrameChatTitle title={title} presence={status.vmState} showVm />
+              </h1>
               <div className="v2-mobile-main-subtitle" data-testid="frame-main-cross-ref-pill">
                 <span aria-hidden="true" className="v2-mobile-main-subtitle-dot" />
                 <span className="truncate">全プロジェクト横断参照</span>
@@ -440,15 +512,16 @@ function Workspace({ pathname }: { pathname: string }) {
             </div>
           ) : mobile && inProject && topTab === "chat" ? (
             <div className="v2-mobile-main-title min-w-0">
-              <h1 className="min-w-0 truncate text-screen-title">
+              <h1 className="min-w-0 truncate text-screen-title" aria-label={title}>
                 <button
                   type="button"
                   data-testid="android-project-title-button"
+                  aria-label={title}
                   className="flex min-h-11 w-full min-w-0 max-w-full items-center gap-1 text-left"
                   onClick={() => projectPicker()}
                 >
                   <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate">{title}</span>
+                    <FrameChatTitle title={title} presence={status.vmState} showVm />
                     <span className="v2-mobile-main-subtitle min-w-0">
                       <span aria-hidden="true" className="v2-mobile-main-subtitle-dot shrink-0" />
                       <span className="truncate">プロジェクト会話</span>
@@ -459,19 +532,20 @@ function Workspace({ pathname }: { pathname: string }) {
               </h1>
             </div>
           ) : (
-            <h1 className="min-w-0 flex-1 truncate text-screen-title">
+            <h1 className="min-w-0 flex-1 truncate text-screen-title" aria-label={title}>
               {mobile && inProject ? (
                 <button
                   type="button"
                   data-testid="android-project-title-button"
+                  aria-label={title}
                   className="flex min-h-11 max-w-full items-center gap-1"
                   onClick={() => projectPicker()}
                 >
-                  <span className="truncate">{title}</span>
+                  <FrameChatTitle title={title} presence={status.vmState} showVm={chat} />
                   <ChevronDownIcon className="size-4 shrink-0" />
                 </button>
               ) : (
-                title
+                <FrameChatTitle title={title} presence={status.vmState} showVm={chat} />
               )}
             </h1>
           )}

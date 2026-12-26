@@ -741,17 +741,19 @@ it("stage-1 outbox row: HH:MM normally and the full enqueued_at datetime on togg
   expect(toggle.textContent).toBe(hourMinute(enqueuedAt));
 });
 
-/** 確定行・送信箱行で共通のメッセージブロック構造。 */
+/** 確定行・送信箱行で共通のメッセージブロック構造（U-07 B2：自発言はアバターなし）。 */
 function expectCommonMessageBlock(article: Element) {
   const block = article.querySelector(".cv-msg");
   expect(block).toBeTruthy();
-  expect(Array.from(block?.children ?? []).map((child) => child.className)).toEqual([
-    "cv-avatar",
-    "cv-msg-main",
-  ]);
-  expect(block?.querySelector(".cv-msg-main > .cv-speaker > .cv-name")).toBeTruthy();
-  expect(block?.querySelector(".cv-msg-main > .cv-body")).toBeTruthy();
-  expect(block?.querySelector(".cv-speaker > [data-stage-time]")).toBeTruthy();
+  // 自発言はアバターなしが正本（U-07）。送信箱行は非表示のアバター要素を残す場合があるため、
+  // 共通構造としては cv-msg-main を末尾の主ブロックとして持つことだけを固定する。
+  const children = Array.from(block?.children ?? []).map((child) => child.className);
+  expect(children[children.length - 1]).toBe("cv-msg-main");
+  expect(children.filter((name) => name !== "cv-avatar")).toEqual(["cv-msg-main"]);
+  expect(block?.querySelector(".cv-msg-main")).toBeTruthy();
+  // 本文はバブル内（.cv-bubble > .cv-body）または main 直下のどちらでも、main 配下にあること。
+  expect(block?.querySelector(".cv-msg-main .cv-body")).toBeTruthy();
+  expect(block?.querySelector("[data-stage-time]")).toBeTruthy();
 }
 
 // 項目6：送信箱行と確定行が同じ構造（共通クラス）で組まれていることを描画で確認する。
@@ -1136,10 +1138,15 @@ it("stage-one stylesheet highlights the open thread preview without a direct-chi
 
 it("stage-one inline thread rows use the thread dimensions", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  // U-07 B2：スレッド行はバブル寸法変数で表す（最大幅82%／padding 7px 11px／アバター24px）。
   const row = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] [data-cv-row]");
-  expect(row).toContain("padding: var(--cv-thread-padding);");
-  expect(row).toContain("border-radius: var(--cv-thread-radius);");
-  expect(row).toContain("--cv-bar-width: var(--cv-thread-line);");
+  expect(row).toContain("--cv-bubble-max-width: 82%;");
+  expect(row).toContain("--cv-bubble-padding: 7px 11px;");
+  expect(row).toContain("--cv-bubble-avatar-size: 24px;");
+  const aiRow = flatRuleBody(css, '[data-cv-pane] [data-cv-thread] [data-cv-row="ai"]');
+  expect(aiRow).toContain("--cv-bubble-radius: 4px 14px 14px 14px;");
+  const selfRow = flatRuleBody(css, '[data-cv-pane] [data-cv-thread] [data-cv-row="self"]');
+  expect(selfRow).toContain("--cv-bubble-radius: 14px 14px 4px 14px;");
   const avatar = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] .cv-avatar");
   expect(avatar).toContain("width: var(--cv-thread-avatar);");
   expect(avatar).toContain("height: var(--cv-thread-avatar);");
@@ -1156,20 +1163,19 @@ function selectorListRuleBodies(css: string, selector: string): string[] {
   return bodies;
 }
 
-// AI（メンバー）発言は背景ボックスを持たない。アバター・話者名・本文はキャンバス上に直接置き、
-// 左バー（--cv-ink）だけを残す。自発言の塗りバブル（#f1f3f4）だけが背景を持つ。
-it("stage-one stylesheet gives AI rows no background box, only the member-colored left bar", () => {
+// U-07 B2：AI（メンバー）発言の行自体は背景を持たず、本文バブルだけが極薄メンバー色を持つ。
+// 左バーは廃止し、バブル角丸は 4px 16px 16px 16px。
+it("stage-one stylesheet gives AI rows no background; the bubble carries the pale member color", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
   const ai = selectorListRuleBody(css, '[data-cv-row="ai"]');
   expect(ai).not.toMatch(/background/);
-  // B-02（G1）でメンバー別色 var(--cv-member-ink) を優先し、未設定時は blue へ落とす形へ変更（調整役是正）。
-  expect(ai).toMatch(/--cv-ink:\s*var\(--cv-member-ink, var\(--color-member-blue\)\);/);
-  // どの @media 内を含め、AI 行に背景を与える規則は存在しない。
-  for (const selector of ['[data-cv-row="ai"]', '[data-cv-row="ai"]:hover']) {
-    const bodies = selectorListRuleBodies(css, selector);
-    expect(bodies.length).toBeGreaterThan(0);
-    for (const body of bodies) expect(body).not.toMatch(/background/);
+  expect(ai).toMatch(/--cv-ink:\s*var\(--agent-color, var\(--cv-member-ink, #5f6368\)\);/);
+  expect(ai).toMatch(/--cv-bubble-radius:\s*4px 16px 16px 16px;/);
+  // 行規則（@media 内を含む）に背景を与える規則は存在しない。背景はバブル側だけ。
+  for (const body of selectorListRuleBodies(css, '[data-cv-row="ai"]')) {
+    expect(body).not.toMatch(/background/);
   }
+  expect(css).toContain("background: var(--member-color-bubble, #f0f4f9);");
 });
 
 // 共有の [data-cv-row] 規則が background: transparent を宣言するため、Tailwind の
@@ -1187,31 +1193,32 @@ it("stage-one stylesheet cancels the row utility background on the shared row ru
   expect(self).toBeGreaterThan(shared);
 });
 
-// B05: AI上下7px。列gapを6pxにして連続AI行の14px＋6pxで間隔を維持。
-it("B01 B05 B06: attached border, compensated gap, AI vertical padding and mono times", () => {
+// U-07 B2：行は透明・左バーなし。寸法はバブル変数（基本 82%／9px 13px／28px、
+// PC 72%／9px 14px／30px）で表し、列 gap は 6px、時刻は mono のまま。
+it("B01 B05 B06 (U-07): bubble dimensions, compensated gap and mono times", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
-  const ai = selectorListRuleBody(css, '[data-cv-row="ai"]');
-  expect(ai).toMatch(/padding:\s*7px 11px;/);
-  expect(css).toContain("border-left: var(--cv-bar-width) solid var(--cv-ink)");
-  expect(css).toContain("border-radius: 4px 12px 12px 4px");
+  const row = selectorListRuleBody(css, "[data-cv-row]");
+  expect(row).toMatch(/--cv-bubble-max-width:\s*82%;/);
+  expect(row).toMatch(/--cv-bubble-padding:\s*9px 13px;/);
+  expect(row).toMatch(/--cv-bubble-avatar-size:\s*28px;/);
+  expect(row).toMatch(/padding:\s*6px 0 0;/);
+  expect(row).not.toMatch(/border-left/);
   expect(css).toContain("font-family: var(--font-mono)");
   expect(selectorListRuleBody(css, "[data-cv-column].cv-message-list")).toMatch(/gap:\s*6px;/);
   const desktop = css.slice(css.indexOf("@media (min-width: 960px)"));
-  expect(ruleBody(desktop, '[data-cv-row="ai"]')).toMatch(/padding:\s*7px 12px;/);
-  expect(ruleBody(desktop, '[data-cv-row="ai"]:hover')).toMatch(/padding:\s*7px 12px;/);
-  // 上の 2 つの ruleBody は desktop 幅区分（960px 以上）の 7px 12px を固定する。
-  // こちらの selectorListRuleBody が返すのは最初に一致する宣言ブロック、すなわち
-  // 基本幅の併記規則 [data-cv-row="ai"], [data-cv-row="ai"]:hover の 7px 11px だけを固定する
-  // （幅区分を問わない、という意味ではない）。
-  expect(selectorListRuleBody(css, '[data-cv-row="ai"]:hover')).toMatch(/padding:\s*7px 11px;/);
+  const desktopRow = ruleBody(desktop, "[data-cv-row]");
+  expect(desktopRow).toMatch(/--cv-bubble-max-width:\s*72%;/);
+  expect(desktopRow).toMatch(/--cv-bubble-padding:\s*9px 14px;/);
+  expect(desktopRow).toMatch(/--cv-bubble-avatar-size:\s*30px;/);
 });
 
-// 自発言の塗りバブルは変更しない。
-it("stage-one stylesheet keeps the self row filled bubble unchanged", () => {
+// U-07 B2：自発言の塗り（#f1f3f4）は行ではなく本文バブル側が持ち、角丸は 16px 16px 4px 16px。
+it("stage-one stylesheet keeps the self filled bubble on the bubble, not the row", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
   const self = selectorListRuleBody(css, '[data-cv-row="self"]');
-  expect(self).toMatch(/background:\s*#f1f3f4;/);
-  expect(self).toMatch(/padding:\s*8px 11px;/);
+  expect(self).not.toMatch(/background/);
+  expect(self).toMatch(/--cv-bubble-radius:\s*16px 16px 4px 16px;/);
+  expect(css).toContain("background: #f1f3f4;");
 });
 
 it("B07–08: explicitly selected set only, no implicit all or partial fan-out if a recipient disappears", () => {

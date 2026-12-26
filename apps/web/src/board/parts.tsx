@@ -38,6 +38,11 @@ export function Section({ title, children }: { title: string; children: ReactNod
   );
 }
 
+/** 状態の判定・比較には使わず、利用者に見える文言だけを統一する。 */
+function confirmationDisplayLabel(value: string): string {
+  return value.replace(/承認待ち/g, "確認");
+}
+
 export function Status({
   item,
   operations = standalone,
@@ -57,7 +62,7 @@ export function Status({
   if ("card_type" in item && item.card_type === "task") {
     return (
       <StateBadge
-        label={item.status === "deferred" ? "延期" : item.status_label}
+        label={item.status === "deferred" ? "延期" : confirmationDisplayLabel(item.status_label)}
         state={
           item.status === "in_progress"
             ? "working"
@@ -107,8 +112,10 @@ export function Status({
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
-        <StateBadge state={pres.badgeState} label={item.status_label} />
-        {internal && !item.status_label.includes(internal) && <span>{internal}</span>}
+        <StateBadge state={pres.badgeState} label={confirmationDisplayLabel(item.status_label)} />
+        {internal && !item.status_label.includes(internal) && (
+          <span>{confirmationDisplayLabel(internal)}</span>
+        )}
       </div>
       {!compact && item.error && (item.error.code || item.error.message) && (
         <p>理由：{[item.error.code, item.error.message].filter(Boolean).join(" / ")}</p>

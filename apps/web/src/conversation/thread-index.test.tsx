@@ -123,7 +123,7 @@ describe.each([false, true])("dedicated host mobile=%s", (mobile) => {
     expect(screen.getAllByRole("textbox")).toHaveLength(1);
     expect(Boolean(ed.closest('[role="dialog"]'))).toBe(mobile);
     fireEvent.change(ed, { target: { value: "保持" } });
-    fireEvent.click(screen.getByRole("button", { name: /^スレッド一覧$/ }));
+    fireEvent.click(screen.getByRole("button", { name: "← 一覧へ" })); // U-12: スレッド一覧タブ廃止、一覧へはこのボタンで遷移
     expect(ed).not.toBeVisible();
     expect(ed).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /^ボード$/ }));
@@ -347,7 +347,7 @@ it("landing witness belongs to the matching surface, project, generation and vis
   expect(screen.queryByRole("textbox", { name: "mini editor" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "照合" }));
   expect(screen.getByText("[true,false,false]")).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: /^スレッド一覧$/ }));
+  fireEvent.click(screen.getByRole("button", { name: "← 一覧へ" })); // U-12: スレッド一覧タブ廃止、一覧へはこのボタンで遷移
   fireEvent.click(screen.getByRole("button", { name: "照合" }));
   expect(screen.getByText("[false,false,false]")).toBeVisible();
 });
@@ -437,7 +437,7 @@ it("R3: a matching landing wake reactivates exactly the visible owner; wrong sur
     </ThreadWorkspace>,
   );
   const editor = await screen.findByRole("textbox", { name: "landing editor" });
-  fireEvent.click(screen.getByRole("button", { name: /^スレッド一覧$/ }));
+  fireEvent.click(screen.getByRole("button", { name: "← 一覧へ" })); // U-12: スレッド一覧タブ廃止、一覧へはこのボタンで遷移
   expect(editor).not.toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "別surface" }));
   expect(editor).not.toBeVisible();

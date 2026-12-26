@@ -149,7 +149,7 @@ describe("getJobStatusPresentation (B5 §7 状態ラベル対応)", () => {
 
     expect(getJobStatusPresentation("waiting_approval")).toEqual({
       badgeState: "awaiting",
-      label: "承認待ち",
+      label: "確認",
       priority: 0,
       isAttention: true,
       isWorking: false,
@@ -246,7 +246,7 @@ describe("summarizeJobsForOrigin (代表状態の優先順と内訳保持)", () 
       ],
       new Set(),
     );
-    expect(attentionOverAll?.representative.label).toBe("承認待ち");
+    expect(attentionOverAll?.representative.label).toBe("確認");
     expect(attentionOverAll?.attentionJobs.map((j) => j.job_id)).toEqual(["j4"]);
     expect(attentionOverAll?.allTerminal).toBe(false);
 

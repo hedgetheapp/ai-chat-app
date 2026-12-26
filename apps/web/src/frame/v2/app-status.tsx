@@ -39,6 +39,14 @@ export function useFrameStatus(pathname: string) {
   }, [status]);
   const failed = status.kind === "fetch_failed";
   const vm = failed && last ? last : status;
+  // ヘッダーの VM 3色ドット（U-11）への実供給。判定は上の presence と同じ評価を使う。
+  const vmState: "オンライン" | "オフライン" | "エラー" | null = vm.isError
+    ? "エラー"
+    : vm.presenceStatus === "connected"
+      ? "オンライン"
+      : vm.presenceStatus === "stale"
+        ? "オフライン"
+        : null;
   const retry = (
     <button
       type="button"
@@ -51,6 +59,7 @@ export function useFrameStatus(pathname: string) {
   );
 
   return {
+    vmState,
     presence: (
       <PresenceDot
         status={failed ? "unavailable" : vm.presenceStatus}

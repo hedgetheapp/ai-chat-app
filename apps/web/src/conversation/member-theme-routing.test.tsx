@@ -13,7 +13,6 @@ vi.mock("../board", () => ({ useOpenJobDetail: () => vi.fn() }));
 vi.mock("../board/pane", () => ({ bindRow: vi.fn() }));
 vi.mock("./job-status-bar", () => ({ JobStatusBar: () => null }));
 vi.mock("./thinking-bar", () => ({ ThinkingBar: () => null }));
-vi.mock("./thought-steps", () => ({ ThoughtSteps: () => null }));
 vi.mock("./proposal-card", () => ({ ProposalCard: () => null }));
 vi.mock("./composer", () => ({ ConversationComposer: () => null }));
 vi.mock("./store", () => ({
@@ -218,7 +217,7 @@ it("R2: both a saved-color seat and an automatic seat keep the same color at thr
   }
 });
 
-it("R2: an AI without identity is marked unknown; the self avatar is unchanged", () => {
+it("R2: an AI without identity is marked unknown; the self row has no avatar (U-07)", () => {
   const mine = confirmed(message("mine", null, "main", "user"));
   const unknown = confirmed(message("unknown", null));
   const rows = [mine, unknown];
@@ -251,5 +250,6 @@ it("R2: an AI without identity is marked unknown; the self avatar is unchanged",
   ).toHaveAttribute("data-member-theme", "unknown");
   const self = screen.getByTestId("message-row-mine");
   expect(self.style.getPropertyValue("--cv-member-ink")).toBe("");
-  expect(self.querySelector(".cv-avatar")?.textContent).toBe("清");
+  // U-07 B2：自分の発言はアバターなし（右寄せバブルのみ）。
+  expect(self.querySelector(".cv-avatar")).toBeNull();
 });

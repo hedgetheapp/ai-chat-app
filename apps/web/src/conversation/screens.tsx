@@ -16,12 +16,15 @@ import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { DocumentList } from "../documents/document-list-screen";
 import { useOutboxEngine, useProjects } from "../frame";
+import { ChatBubbleIcon, FolderIcon } from "../frame/nav-icons";
 import { cn } from "../lib/utils";
 import { ProjectMembersScreen } from "../settings/project-members-screen";
 import { ConversationApiError, fetchConversations, fetchMainConversation } from "./api";
 import { ConversationView } from "./conversation-view";
+import { MemberStack } from "./member-stack";
 import { conversationSessionStore } from "./store";
 import { ThreadIndex } from "./thread-index";
+import { useThreadWorkspace } from "./thread-workspace";
 import type {
   ConversationDetail,
   LandingRequest,
@@ -159,9 +162,7 @@ export function MainConversationScreen() {
 
 const PROJECT_TABS: readonly { readonly id: ProjectViewTab; readonly label: string }[] = [
   { id: "conversation", label: "会話" },
-  { id: "board", label: "ボード" },
-  { id: "replies", label: "スレッド一覧" },
-  { id: "documents", label: "ドキュメント" },
+  { id: "documents", label: "ノート" },
 ];
 
 const LAYOUT_MODES: readonly { readonly id: ProjectLayoutMode; readonly label: string }[] = [
@@ -181,6 +182,10 @@ export function ProjectWorkspaceScreen() {
 function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   const route = useRouteLanding();
   const { projects, error: projectLookupError } = useProjects();
+  const threadWorkspace = useThreadWorkspace();
+  // 同じプロジェクトの既存公開一覧がある場合だけ使う。
+  const stackMembers =
+    threadWorkspace?.path === `/projects/${projectId}` ? (threadWorkspace.members ?? []) : [];
   const search = useSearch({ strict: false }) as { tab?: string; pinned?: number };
   const taskLandingHash = useLocation({ select: (loc) => loc.hash });
   useEffect(() => {
@@ -244,9 +249,24 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     () => new BoardStore(projectId, operationsFor(engine)),
     [projectId, engine],
   );
-  const total = useSyncExternalStore(board.subscribe, () => badge(board.snapshot()));
   useEffect(() => board.start(), [board]);
   const boardRoute = useBoardLanding(projectId, detail, route, setLandingRequest);
+
+  // コンパニオン（右パネル／シート）のボードタブと確認バーへ、実ボード表示と
+  // 要対応件数を供給する。件数はボードのバッジと同じ badge() を源にする。
+  const boardState = useSyncExternalStore(board.subscribe, board.snapshot, board.snapshot);
+  const boardConfirmationCount = badge(boardState);
+  const companionBoardView = useMemo(() => <BoardView store={board} visible />, [board]);
+  const publishBoardPresentation = threadWorkspace?.publishBoardPresentation;
+  useEffect(() => {
+    if (!publishBoardPresentation) return;
+    publishBoardPresentation({
+      projectId,
+      view: companionBoardView,
+      confirmationCount: boardConfirmationCount,
+    });
+    return () => publishBoardPresentation(null);
+  }, [publishBoardPresentation, projectId, companionBoardView, boardConfirmationCount]);
 
   const loadOwner = useRef<AbortController | null>(null);
   const loadProjectConversation = useCallback(async () => {
@@ -413,45 +433,45 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
                     : "text-foreground hover:bg-background",
                 )}
               >
-                {tab.label}
-                {tab.id === "board" && total !== undefined && (
-                  <span
-                    data-testid="board-total"
-                    role="status"
-                    aria-label={`要対応 ${total} 件`}
-                    className="ml-2 rounded-full border px-2 text-xs tabular-nums"
-                  >
-                    {total}
-                  </span>
+                {tab.id === "conversation" ? (
+                  <ChatBubbleIcon className="mr-1 size-4 shrink-0" />
+                ) : (
+                  <FolderIcon className="mr-1 size-4 shrink-0" />
                 )}
+                {tab.label}
               </button>
             );
           })}
         </div>
 
-        {/* S6: プロジェクトのメンバー編成は既存の遷移契約を ⋯ から呼ぶ。 */}
-        <details className="relative">
-          <summary
-            className="flex min-h-11 cursor-pointer items-center px-3"
-            aria-label="プロジェクトメニュー"
-          >
-            ⋯
-          </summary>
-          <div className="absolute right-0 z-20 min-w-max rounded-[12px] border border-border bg-surface p-1 shadow-md">
-            <button
-              type="button"
-              className="min-h-11 px-3 text-sm"
-              aria-current={workspace.activeTab === "members" ? "page" : undefined}
-              onClick={(event) => {
-                event.currentTarget.closest("details")?.removeAttribute("open");
-                selectTab("members");
-              }}
-              data-testid="project-members-menu-entry"
+        {/* メンバー表示と既存のS6導線を同じ作業領域バーに置く。 */}
+        <div className="flex min-w-0 items-center gap-2">
+          {stackMembers.length > 0 && (
+            <MemberStack members={stackMembers} onCompose={() => selectTab("members")} />
+          )}
+          <details className="relative">
+            <summary
+              className="flex min-h-11 cursor-pointer items-center px-3"
+              aria-label="プロジェクトメニュー"
             >
-              メンバー編成
-            </button>
-          </div>
-        </details>
+              ⋯
+            </summary>
+            <div className="absolute right-0 z-20 min-w-max rounded-[12px] border border-border bg-surface p-1 shadow-md">
+              <button
+                type="button"
+                className="min-h-11 px-3 text-sm"
+                aria-current={workspace.activeTab === "members" ? "page" : undefined}
+                onClick={(event) => {
+                  event.currentTarget.closest("details")?.removeAttribute("open");
+                  selectTab("members");
+                }}
+                data-testid="project-members-menu-entry"
+              >
+                メンバー編成
+              </button>
+            </div>
+          </details>
+        </div>
 
         {/* A1 表示方法切替（自動／左右ペイン／ビュー切替） */}
         <fieldset

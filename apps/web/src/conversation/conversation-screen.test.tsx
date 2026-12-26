@@ -1744,7 +1744,11 @@ describe("Conversation screen & component tests (T-23)", () => {
       ) as HTMLTextAreaElement;
       fireEvent.change(composerInput, { target: { value: "タブ切替で消えない下書き" } });
 
-      fireEvent.click(screen.getByTestId("project-tab-board"));
+      // U-12 追随：ボードは右パネル側へ移り中央タブ（会話／ノート）に無いため、
+      // 中央ペインのボード表示はタブ状態（store）で切り替える。
+      act(() => {
+        conversationSessionStore.setActiveTab("proj-alpha", "board");
+      });
       expect(screen.getByTestId("s14-board")).toBeInTheDocument();
       // 会話ペインは hidden だがアンマウントされない
       expect(screen.getByTestId("s9-conversation-pane").className).toContain("hidden");
@@ -1834,7 +1838,8 @@ describe("Conversation screen & component tests (T-23)", () => {
       if (!old) throw Error("card missing");
       await waitFor(() => expect(old).toHaveTextContent("ボブ"));
       expect(old).toHaveTextContent("アーカイブ済み");
-      expect(old).toHaveTextContent("承認待ち");
+      // U-07〜U-13 追随：状態チップの文言は approval="確認"（thread-index.tsx の labels）
+      expect(old).toHaveTextContent("確認");
       expect(old).toHaveTextContent("# Markdown見出し **太字** テキスト");
       expect(old.querySelector("strong")).toBeNull();
       expect(old.querySelector("h1")).toBeNull();
@@ -2278,7 +2283,10 @@ describe("Conversation screen & component tests (T-23)", () => {
     });
     renderWithRouter("/projects/proj-alpha", engine);
     await screen.findByTestId("message-row-msg-root-1");
-    fireEvent.click(screen.getByTestId("project-tab-replies"));
+    // U-12 追随：返信一覧は右パネル側へ移り中央タブに無いため、中央ペインの一覧表示はタブ状態（store）で切り替える。
+    act(() => {
+      conversationSessionStore.setActiveTab("proj-alpha", "replies");
+    });
     const list = await screen.findAllByRole("region", { name: "全スレッド一覧" });
     const center = screen.getByRole("main");
     const mainList = list.find((e) => center.contains(e));
@@ -2300,7 +2308,9 @@ describe("Conversation screen & component tests (T-23)", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "一覧に戻る" }));
     fireEvent.click(screen.getByTestId("project-tab-documents"));
     expect(screen.getByTestId("project-tab-documents")).toHaveAttribute("aria-selected", "true");
-    fireEvent.click(screen.getByTestId("project-tab-replies"));
+    act(() => {
+      conversationSessionStore.setActiveTab("proj-alpha", "replies");
+    });
     mode = "found";
     fireEvent.click(await within(mainList).findByRole("button", { name: /正しい題名/ }));
     expect(await screen.findByTestId("inline-thread-thread-1")).toHaveTextContent("正しい題名");

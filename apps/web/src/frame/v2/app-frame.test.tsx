@@ -150,6 +150,10 @@ describe("通常ルートのフレーム", () => {
     const router = mount();
     const top = within(await screen.findByTestId("c1-topbar"));
     const title = top.getByRole("heading", { name: "メイン会話", level: 1 });
+    // U-11: VMドットは見出し名に混ざらず、独立した img としてラベルを持つ
+    const vmDot = top.getByTestId("frame-vm-status-dot");
+    expect(vmDot).toHaveAttribute("role", "img");
+    expect(vmDot.getAttribute("aria-label")).toMatch(/^VM/);
     const subtitle = top.getByTestId("frame-main-cross-ref-pill");
     expect(title.nextElementSibling).toBe(subtitle);
     expect(title.parentElement).toHaveClass("v2-mobile-main-title");
@@ -199,7 +203,7 @@ describe("通常ルートのフレーム", () => {
     mount();
     const bottom = await screen.findByTestId("c1-bottomnav");
     expect(screen.queryAllByRole("separator")).toHaveLength(0);
-    expect(within(bottom).getByRole("button", { name: "チャット" })).toBeVisible();
+    expect(within(bottom).getByRole("button", { name: "会話" })).toBeVisible();
     expect(within(bottom).getByRole("link", { name: "タスク" })).toBeVisible();
     expect(within(bottom).getByRole("button", { name: "ボード" })).toBeVisible();
     expect(within(bottom).getByRole("button", { name: "ノート" })).toBeVisible();
