@@ -426,6 +426,30 @@ describe("T-09 B1 Runner API", () => {
   );
 
   test(
+    "claim 後に起点の user メッセージが履歴不適格になった場合は確定しない",
+    async () => {
+      const fixture = await seed();
+      const { jobId, messageId } = await accept(fixture);
+      const running = await take(fixture, jobId);
+      await harness.appDb
+        .prepare(
+          "UPDATE messages SET delivery_status = 'completed' WHERE id = ? AND sender_type = 'user'",
+        )
+        .bind(messageId)
+        .run();
+
+      const response = await report(running, "complete", await completion(running));
+      await expectJson(response, 409, { error: "origin_message_ineligible" });
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({
+        status: "running",
+        result_id: null,
+        result_message_id: null,
+      });
+    },
+    testTimeout,
+  );
+
+  test(
     "受付から確定まで進み、先行ターンの確定後に履歴を固定して継続を再利用する",
     async () => {
       const fixture = await seed();
