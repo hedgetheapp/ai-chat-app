@@ -8,6 +8,12 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  orderActiveProjects,
+  type ProjectIconSettings,
+  planProjectOrder,
+  readProjectIconSettings,
+} from "./project-list-metadata";
 
 export type ProjectStatus = "active" | "archived";
 
@@ -16,6 +22,8 @@ export interface ProjectSummary {
   readonly name: string;
   readonly status: ProjectStatus;
   readonly sort_order: number;
+  readonly icon_preset_id: string | null;
+  readonly icon_image_data: string | null;
 }
 
 export function parseProjectsResponse(raw: unknown): readonly ProjectSummary[] | null {
@@ -41,7 +49,13 @@ export function parseProjectsResponse(raw: unknown): readonly ProjectSummary[] |
     const status: ProjectStatus = r.status;
     const sortOrder =
       typeof r.sort_order === "number" && Number.isFinite(r.sort_order) ? r.sort_order : 0;
+    // 識別情報（id・name・status・sort_order）が正しければ、不正な画像値だけを「画像なし」へ落とす。
+    const icon =
+      readProjectIconSettings(r) ??
+      readProjectIconSettings({ icon_preset_id: r.icon_preset_id, icon_image_data: null });
+    if (!icon) return null;
     items.push({
+      ...icon,
       id: r.id,
       name: r.name,
       status,
@@ -65,6 +79,10 @@ export interface ProjectsContextValue {
   readonly isLoading: boolean;
   readonly currentProjectId: string | null;
   readonly currentProject: ProjectSummary | null;
+  readonly settingsSaving: boolean;
+  readonly settingsError: boolean;
+  moveProject(projectId: string, targetIndex: number): Promise<boolean>;
+  saveProjectIcon(projectId: string, settings: ProjectIconSettings): Promise<boolean>;
   setCurrentProjectId(projectId: string | null): void;
   refetch(): Promise<void>;
 }
@@ -93,8 +111,12 @@ export function ProjectsProvider({
   const [isLoading, setIsLoading] = useState(true);
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
   const inFlightRef = useRef<AbortController | null>(null);
+  const settingsWriteRef = useRef(false);
+  const settingsErrorRef = useRef(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState(false);
 
-  const refetch = useCallback(async () => {
+  const refreshProjects = useCallback(async (): Promise<readonly ProjectSummary[] | null> => {
     inFlightRef.current?.abort();
     const controller = new AbortController();
     inFlightRef.current = controller;
@@ -108,29 +130,33 @@ export function ProjectsProvider({
         signal: controller.signal,
       });
 
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return null;
 
       if (!response.ok) {
         setError(true);
-        return;
+        return null;
       }
 
       const rawJson: unknown = await response.json();
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return null;
 
       const parsed = parseProjectsResponse(rawJson);
       if (!parsed) {
         setError(true);
-        return;
+        return null;
       }
 
       setProjects(parsed);
       setHasLoadedOnce(true);
       setLastFetchedAt(new Date(now()).toISOString());
       setError(false);
+      settingsErrorRef.current = false;
+      setSettingsError(false);
+      return parsed;
     } catch {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return null;
       setError(true);
+      return null;
     } finally {
       if (inFlightRef.current === controller) {
         inFlightRef.current = null;
@@ -138,6 +164,92 @@ export function ProjectsProvider({
       }
     }
   }, [fetchFn, now]);
+  const refetch = useCallback(async () => {
+    await refreshProjects();
+  }, [refreshProjects]);
+
+  // ユーザー操作の表示用設定だけを保存する。複数の並替書込みは一括契約がない。
+  // 途中の失敗・応答不明で追加書込みを止め、勝手に成功扱いしない。
+  const writeProjectMetadata = useCallback(
+    async (
+      changes: readonly {
+        id: string;
+        patch: Partial<ProjectIconSettings & { sort_order: number }>;
+      }[],
+      verify: (items: readonly ProjectSummary[]) => boolean,
+    ) => {
+      if (settingsWriteRef.current || settingsErrorRef.current) return false;
+      settingsWriteRef.current = true;
+      setSettingsSaving(true);
+      settingsErrorRef.current = false;
+      setSettingsError(false);
+      let wroteAll = true;
+      let confirmed = false;
+      try {
+        for (const change of changes) {
+          const response = await fetchFn(`/api/v1/projects/${encodeURIComponent(change.id)}`, {
+            method: "PATCH",
+            headers: { Accept: "application/json", "Content-Type": "application/json" },
+            body: JSON.stringify(change.patch),
+          });
+          if (!response.ok) {
+            wroteAll = false;
+            break;
+          }
+        }
+      } catch {
+        wroteAll = false;
+      }
+      try {
+        const latest = await refreshProjects();
+        confirmed = wroteAll && latest !== null && verify(latest);
+        return confirmed;
+      } finally {
+        settingsWriteRef.current = false;
+        setSettingsSaving(false);
+        settingsErrorRef.current = !confirmed;
+        setSettingsError(!confirmed);
+      }
+    },
+    [fetchFn, refreshProjects],
+  );
+
+  const moveProject = useCallback(
+    async (id: string, targetIndex: number) => {
+      if (settingsErrorRef.current) return false;
+      const plan = planProjectOrder(projects, id, targetIndex);
+      if (!plan) return false;
+      if (plan.updates.length === 0) return true;
+      return writeProjectMetadata(
+        plan.updates.map((row) => ({ id: row.id, patch: { sort_order: row.sort_order } })),
+        (items) => {
+          const ids = orderActiveProjects(items).map((p) => p.id);
+          return (
+            ids.length === plan.expectedIds.length &&
+            ids.every((value, index) => value === plan.expectedIds[index])
+          );
+        },
+      );
+    },
+    [projects, writeProjectMetadata],
+  );
+  const saveProjectIcon = useCallback(
+    async (id: string, settings: ProjectIconSettings) => {
+      if (settingsErrorRef.current) return false;
+      if (!projects.some((p) => p.id === id && p.status === "active")) return false;
+      const patch = readProjectIconSettings({ ...settings });
+      if (!patch) return false;
+      return writeProjectMetadata([{ id, patch }], (items) => {
+        const row = items.find((p) => p.id === id);
+        return (
+          row?.status === "active" &&
+          row.icon_preset_id === patch.icon_preset_id &&
+          row.icon_image_data === patch.icon_image_data
+        );
+      });
+    },
+    [projects, writeProjectMetadata],
+  );
 
   useEffect(() => {
     void refetch();
@@ -193,6 +305,10 @@ export function ProjectsProvider({
       isLoading,
       currentProjectId,
       currentProject,
+      settingsSaving,
+      settingsError,
+      moveProject,
+      saveProjectIcon,
       setCurrentProjectId,
       refetch,
     }),
@@ -206,6 +322,10 @@ export function ProjectsProvider({
       isLoading,
       currentProjectId,
       currentProject,
+      settingsSaving,
+      settingsError,
+      moveProject,
+      saveProjectIcon,
       refetch,
     ],
   );

@@ -170,3 +170,44 @@ it("uses the same public palette for presets and initials; wraps stage-one icons
   expect(container.firstElementChild).toHaveTextContent("名");
   expect(container.firstElementChild).toHaveStyle({ width: "100%", height: "100%" });
 });
+
+it("applies validated HEX theme color and color-mix background while keeping palette/auto fallback", () => {
+  const { container, rerender } = render(
+    <MemberIcon memberId="B" themeColor="#1a73e8" iconPresetId="prism" name="名" size="md" />,
+  );
+  let root = container.firstElementChild as HTMLElement;
+  expect(root).toHaveAttribute("data-member-theme", "#1a73e8");
+  // jsdom normalizes #1a73e8 -> rgb(26, 115, 232) and color-mix white -> white 93%.
+  expect(root.style.color).toBe("rgb(26, 115, 232)");
+  expect(root.style.backgroundColor).toBe("color-mix(in srgb, rgb(26, 115, 232) 7%, white 93%)");
+
+  rerender(
+    <MemberIcon memberId={null} themeColor="#1a73e8" iconPresetId={null} name="名" size="sm" />,
+  );
+  root = container.firstElementChild as HTMLElement;
+  expect(root).toHaveAttribute("data-member-theme", "#1a73e8");
+  expect(root.style.color).toBe("rgb(26, 115, 232)");
+  expect(root.style.backgroundColor).toBe("color-mix(in srgb, rgb(26, 115, 232) 7%, white 93%)");
+
+  for (const invalid of ["#fff", "red", "#123456; background: red"]) {
+    rerender(
+      <MemberIcon memberId="B" themeColor={invalid} iconPresetId={null} name="名" size="sm" />,
+    );
+    root = container.firstElementChild as HTMLElement;
+    expect(root).toHaveAttribute("data-member-theme", "green");
+    expect(root.style.color).toBe("var(--color-member-green)");
+    expect(root.style.backgroundColor).toBe("var(--color-member-green-soft)");
+  }
+
+  rerender(<MemberIcon memberId="B" themeColor="rose" iconPresetId={null} name="名" size="sm" />);
+  root = container.firstElementChild as HTMLElement;
+  expect(root).toHaveAttribute("data-member-theme", "rose");
+  expect(root.style.color).toBe("var(--color-member-rose)");
+  expect(root.style.backgroundColor).toBe("var(--color-member-rose-soft)");
+
+  rerender(<MemberIcon memberId="B" themeColor={null} iconPresetId={null} name="名" size="sm" />);
+  root = container.firstElementChild as HTMLElement;
+  expect(root).toHaveAttribute("data-member-theme", "green");
+  expect(root.style.color).toBe("var(--color-member-green)");
+  expect(root.style.backgroundColor).toBe("var(--color-member-green-soft)");
+});

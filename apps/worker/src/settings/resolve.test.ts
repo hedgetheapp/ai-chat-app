@@ -181,6 +181,45 @@ describe("resolveEffectiveSettings", () => {
     ).toMatchObject({ model: "automatic", effort: null, adjustments: [] });
   });
 
+  test("役割プロンプトは先頭に合成され、ハッシュにも効く", async () => {
+    const withRole = await resolveEffectiveSettings(
+      provider,
+      models,
+      { ...defaults, role_prompt: "Role instructions" },
+      assignment,
+    );
+    expect(withRole.custom_prompt).toBe(
+      "Role instructions\n\nMember instructions\n\nProject instructions",
+    );
+    const withoutRole = await resolveEffectiveSettings(provider, models, defaults, assignment);
+    expect(withRole.config_hash).not.toBe(withoutRole.config_hash);
+
+    const roleOnly = await resolveEffectiveSettings(provider, models, {
+      default_model: "base",
+      default_effort: "low",
+      default_custom_prompt: null,
+      role_prompt: "Role instructions",
+    });
+    expect(roleOnly.custom_prompt).toBe("Role instructions");
+
+    const emptyRole = await resolveEffectiveSettings(
+      provider,
+      models,
+      { ...defaults, role_prompt: "" },
+      assignment,
+    );
+    expect(emptyRole.custom_prompt).toBe(withoutRole.custom_prompt);
+    expect(emptyRole.config_hash).toBe(withoutRole.config_hash);
+
+    const unsupportedResult = await resolveEffectiveSettings(
+      unsupported,
+      models,
+      { ...defaults, role_prompt: "Role instructions" },
+      assignment,
+    );
+    expect(unsupportedResult.custom_prompt).toBeNull();
+  });
+
   test("固定キー順で実効プロンプトまでハッシュに含める", async () => {
     const first = await resolveEffectiveSettings(provider, models, defaults, assignment);
     const same = await resolveEffectiveSettings(provider, models, defaults, assignment);

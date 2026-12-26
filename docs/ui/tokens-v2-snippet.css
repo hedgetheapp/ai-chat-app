@@ -79,18 +79,44 @@
   --size-header-pc: 56px;
   --size-bottomnav: 60px;
   --size-pc-sidebar: 232px;
+  --size-pc-sidebar-rail: 56px;     /* U-15: PC 左ミニレール幅 */
+  --size-mobile-drawer: 260px;      /* U-15: Android 左ドロワー幅（max 74vw） */
+  --size-nav-row-pc: 32px;          /* U-15: PC 左ナビ項目行高 */
+  --size-nav-row-mobile: 38px;      /* U-15: Android 左ドロワー項目行高 */
   --size-pc-companion: 392px;
   --size-pane-resize-handle: 10px;
   --container-chat-max: 780px;
   --container-doc-max: 720px;
   --size-touch-target-min: 44px;
 
-  /* モーション（v2.1 + 2026-12-26 決定 M-01〜M-03 準拠） */
+  /* フォーム余白（U-18：近接の原則・左揃え錯視補正） */
+  --space-field-label-gap: 6px;
+  --space-field-group-gap: 16px;
+  --space-field-label-inset: 2px;
+  --size-input-pc: 38px;
+  --size-input-mobile: 42px;
+
+  /* ノート画面（U-20〜U-21：狭ヘッダー・詰めた行間・控えめハイライト・補助バー） */
+  --size-note-header-mobile: 40px;
+  --size-note-bar-pc: 36px;
+  --size-note-footer: 28px;
+  --size-note-kb-bar: 34px;
+  --note-font-pc: 14px;
+  --note-lh-pc: 19px;
+  --note-font-mobile: 13px;
+  --note-lh-mobile: 18px;
+  --note-gutter-color: #c5cbd4;
+  --note-gutter-active: #80868b;
+  --note-active-bg: #f5f8fc;
+  --note-active-accent: #a8c7fa;
+  --scrim-inner-drawer: rgba(31, 31, 31, 0.16); /* PC 右パネル内 ≡ ノート一覧ドロワー */
+
+  /* モーション（v2.1 + 2026-12-26 決定 M-01〜M-03 / U-15〜U-16 準拠） */
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
   --duration-micro: 100ms;        /* トップタブ切替の超短フェード */
-  --duration-fast: 140ms;         /* 閉じる・退場・幅リセット・再表示ボタン出現 */
-  --duration-toast: 160ms;        /* 未読ピル・トースト・異常帯の登場 */
-  --duration-standard: 180ms;     /* 開く・シート・PC右ドロワー・昇格・ペイン開閉 */
+  --duration-fast: 140ms;         /* 閉じる・退場・幅リセット・持ち上げ・定着 */
+  --duration-toast: 160ms;        /* 未読ピル・トースト・異常帯・並び替え他行退避 */
+  --duration-standard: 180ms;     /* 開く・シート・PC右ドロワー・昇格・ペイン開閉・アコーディオン展開 */
   --duration-drawer-open: 200ms;  /* Android 左スライドドロワー開 */
   --duration-highlight: 600ms;    /* 待機→確定 昇格直後の薄色ハイライト減衰 */
   --scrim-modal: rgba(31, 31, 31, 0.32);   /* Android 左ドロワー・中央モーダル */
@@ -302,17 +328,119 @@
     messagePromoteHighlight var(--duration-highlight) var(--ease-standard) both;
 }
 
+/* --------------------------------------------------------------------------
+   コンポーザ・フラット白ピル・/ノートチップ・引用バー・操作メニュー（2026-12-26 決定 U-23〜U-26）
+   -------------------------------------------------------------------------- */
+.composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: #f1f3f6;
+  border: none;
+  border-radius: 18px;
+  padding: 8px 12px 10px;
+}
+
+.composer-recipients {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  min-height: 26px;
+  overflow: hidden;
+}
+
+/* 二重枠禁止：枠線なしフラット白ピル＋極薄拡散影のみ */
+.composer-recipient-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: none;
+  outline: none;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #202124;
+  white-space: nowrap;
+}
+
+.composer-note-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 7px;
+  background: #e8f0fe;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.composer-quote-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.85);
+  transition: opacity 140ms var(--ease-standard);
+}
+
+.composer-quote-bar__accent,
+.chat-quote-block__accent {
+  width: 2.5px;
+  align-self: stretch;
+  border-radius: 2px;
+  background: var(--member-color, var(--color-accent));
+  flex-shrink: 0;
+}
+
+.chat-quote-block {
+  display: flex;
+  align-items: stretch;
+  gap: 7px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.72);
+  cursor: pointer;
+}
+
+.chat-message--quote-jump .chat-bubble {
+  animation: messagePromoteHighlight var(--duration-highlight) var(--ease-standard) both;
+}
+
+/* モバイル長押し競合防止（選択専用シート内のみ user-select: text） */
+@media (max-width: 959px) {
+  .chat-bubble--longpress {
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
+
+.text-select-sheet__body {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 /* アクセシビリティ：視差・動き削減設定 */
 @media (prefers-reduced-motion: reduce) {
   .thinking-dots span {
     animation: none;
     opacity: 0.7;
   }
-  .chat-message--promoted .chat-bubble {
+  .chat-message--promoted .chat-bubble,
+  .chat-message--quote-jump .chat-bubble {
     animation: none;
   }
   .confirm-bar,
-  .thinking-live-summary {
+  .thinking-live-summary,
+  .composer-quote-bar {
     transition: none;
   }
 }

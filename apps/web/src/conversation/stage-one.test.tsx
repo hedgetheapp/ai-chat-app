@@ -69,11 +69,25 @@ const MEMBERS: readonly ConversationMember[] = [
 ];
 const MEMBERS_BY_ID = new Map(MEMBERS.map((m) => [m.id, m]));
 const PROJECTS = [
-  { id: "proj-alpha", name: "Alpha プロジェクト", status: "active" as const, sort_order: 1 },
+  {
+    id: "proj-alpha",
+    name: "Alpha プロジェクト",
+    status: "active" as const,
+    sort_order: 1,
+    icon_preset_id: null,
+    icon_image_data: null,
+  },
 ];
 const PROJECTS_WITH_BETA: readonly ProjectSummary[] = [
   ...PROJECTS,
-  { id: "proj-beta", name: "Beta プロジェクト", status: "active", sort_order: 2 },
+  {
+    id: "proj-beta",
+    name: "Beta プロジェクト",
+    status: "active",
+    sort_order: 2,
+    icon_preset_id: null,
+    icon_image_data: null,
+  },
 ];
 
 const THREAD_ID = "thread-1";
