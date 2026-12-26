@@ -52,12 +52,18 @@ function readConnection(socket: WebSocket): SeatConnection | undefined {
     const value = socket.deserializeAttachment() as Partial<SeatConnection> | null;
     if (
       value?.kind === "seat" &&
-      typeof value.connectionId === "string" && value.connectionId.length > 0 &&
-      typeof value.memberId === "string" && value.memberId.length > 0 &&
-      typeof value.secretHash === "string" && value.secretHash.length > 0 &&
-      typeof value.connectedAt === "number" && Number.isFinite(value.connectedAt) &&
-      typeof value.expiresAt === "number" && Number.isFinite(value.expiresAt)
-    ) return value as SeatConnection;
+      typeof value.connectionId === "string" &&
+      value.connectionId.length > 0 &&
+      typeof value.memberId === "string" &&
+      value.memberId.length > 0 &&
+      typeof value.secretHash === "string" &&
+      value.secretHash.length > 0 &&
+      typeof value.connectedAt === "number" &&
+      Number.isFinite(value.connectedAt) &&
+      typeof value.expiresAt === "number" &&
+      Number.isFinite(value.expiresAt)
+    )
+      return value as SeatConnection;
   } catch {
     // An unreadable attachment is not authority to send.
   }
@@ -65,25 +71,38 @@ function readConnection(socket: WebSocket): SeatConnection | undefined {
 }
 
 // Return the authorization cutoff, or undefined for an inactive connection.
-function authorizedUntil(row: SeatRow | null, seat: SeatConnection, now: number): number | undefined {
+function authorizedUntil(
+  row: SeatRow | null,
+  seat: SeatConnection,
+  now: number,
+): number | undefined {
   if (
-    !row || row.member_id !== seat.memberId || row.status !== "active" ||
+    !row ||
+    row.member_id !== seat.memberId ||
+    row.status !== "active" ||
     (row.qualification !== "viewer" && row.qualification !== "actor") ||
     (row.qualification === "actor" && row.expires_at === null) ||
-    row.member_is_archived !== 0 || row.provider_key !== "muse_gadget"
-  ) return undefined;
+    row.member_is_archived !== 0 ||
+    row.provider_key !== "muse_gadget"
+  )
+    return undefined;
 
   const limit = row.expires_at === null ? Infinity : parseExpiryMs(row.expires_at);
   if (limit === null || limit <= now) return undefined;
-  const current = typeof row.secret_hash_current === "string" &&
+  const current =
+    typeof row.secret_hash_current === "string" &&
     timingSafeEqual(seat.secretHash, row.secret_hash_current);
-  const next = typeof row.secret_hash_next === "string" &&
+  const next =
+    typeof row.secret_hash_next === "string" &&
     timingSafeEqual(seat.secretHash, row.secret_hash_next);
   return current || next ? limit : undefined;
 }
 
 export class SeatHub {
-  constructor(private readonly ctx: DurableObjectState, private readonly env: WorkerEnv) {}
+  constructor(
+    private readonly ctx: DurableObjectState,
+    private readonly env: WorkerEnv,
+  ) {}
 
   async connect(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
@@ -110,7 +129,12 @@ export class SeatHub {
       const { 0: client, 1: server } = new WebSocketPair();
       this.ctx.acceptWebSocket(server, [connectionId]);
       server.serializeAttachment({
-        kind: "seat", connectionId, memberId, secretHash, connectedAt, expiresAt,
+        kind: "seat",
+        connectionId,
+        memberId,
+        secretHash,
+        connectedAt,
+        expiresAt,
       } satisfies SeatConnection);
       await this.schedule(grid);
       return new Response(null, { status: 101, webSocket: client });
@@ -140,7 +164,9 @@ export class SeatHub {
             close(socket, "expired");
             continue;
           }
-          const row = await this.env.APP_DB.prepare(SELECT_SEAT).bind(seat.connectionId).first<SeatRow>();
+          const row = await this.env.APP_DB.prepare(SELECT_SEAT)
+            .bind(seat.connectionId)
+            .first<SeatRow>();
           const authUntil = authorizedUntil(row, seat, now);
           if (authUntil === undefined) close(socket, "revoked");
           else validated.push({ socket, expiresAt: seat.expiresAt, authUntil });

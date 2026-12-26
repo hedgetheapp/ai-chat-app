@@ -26,7 +26,11 @@ export function registerSeatWsRoutes(app: Hono<AppEnv>): void {
     }
 
     const authorization = c.req.header("Authorization");
-    const outcome = await resolveMcpPrincipal(c.env.APP_DB, authorization, new Date().toISOString());
+    const outcome = await resolveMcpPrincipal(
+      c.env.APP_DB,
+      authorization,
+      new Date().toISOString(),
+    );
     if (!outcome.ok) {
       return c.json({ error: outcome.failure.code }, outcome.failure.status);
     }
