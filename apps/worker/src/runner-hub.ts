@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Hono } from "hono";
 import type { AppEnv, WorkerEnv } from "./env";
+import { SeatHub } from "./seat-hub";
+import { SEAT_HUB_NAME } from "./seat-ws";
 
 const HUB_NAME = "primary-runner-hub";
 const HUB_ORIGIN = "https://runner-hub.internal";
@@ -45,13 +47,22 @@ function activeExpiry(socket: WebSocket): number | undefined {
 }
 
 export class RunnerHub extends DurableObject<WorkerEnv> {
+  private readonly seat: SeatHub;
+
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
+    this.seat = new SeatHub(ctx, env);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
   override async fetch(request: Request): Promise<Response> {
     const pathname = new URL(request.url).pathname;
+    if (this.isSeatInstance()) {
+      if (pathname === "/seat-connect" && request.method === "GET") {
+        return this.seat.connect(request);
+      }
+      return new Response(null, { status: 404 });
+    }
     // /connect は WebSocket Upgrade（GET）で届く。それ以外は POST の内部操作のみ。
     if (pathname === "/connect" && request.method === "GET") {
       return this.connectRunner(request);
@@ -138,7 +149,16 @@ export class RunnerHub extends DurableObject<WorkerEnv> {
 
   override webSocketError(): void {}
 
+  private isSeatInstance(): boolean {
+    return this.ctx.id.name === SEAT_HUB_NAME;
+  }
+
   override async alarm(): Promise<void> {
+    if (this.isSeatInstance()) {
+      await this.seat.alarm();
+      return;
+    }
+
     let nextExpiry = Infinity;
     for (const socket of this.ctx.getWebSockets()) {
       const expiresAt = activeExpiry(socket);
