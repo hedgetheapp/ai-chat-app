@@ -29,8 +29,10 @@ export type MemberRow = MemberDefaults & {
   id: string;
   name: string;
   role_title: string;
+  role_id: string | null;
   icon_preset_id: string | null;
   theme_color: string | null;
+  avatar_image_data: string | null;
   provider_id: string;
   rpg_level: number;
   rpg_exp: number;
@@ -160,6 +162,19 @@ export function updateColumns(
 
 export function getMember(db: D1Database, id: string): Promise<MemberRow | null> {
   return db.prepare("SELECT * FROM ai_members WHERE id = ?").bind(id).first<MemberRow>();
+}
+
+// 役割マスタの役割プロンプトを読む。役割が無い・削除済みの場合は null（役割なし扱い）。
+export async function getMemberRolePrompt(
+  db: D1Database,
+  roleId: string | null | undefined,
+): Promise<string | null> {
+  if (!roleId) return null;
+  const role = await db
+    .prepare("SELECT prompt FROM roles WHERE id = ?")
+    .bind(roleId)
+    .first<{ prompt: string }>();
+  return role?.prompt ?? null;
 }
 
 export async function readConnection(db: D1Database, id: string) {
@@ -304,10 +319,11 @@ function droppedSettings(
     .map((field) => ({ field, reason: droppedReason(field, after, provider) }));
 }
 
-// 表示設定のみ。Web の memberThemePalette と同じ5キーに限定し、CSS値や
-// 大文字小文字の変換・trimによる入力の補正は行わない。
+// 表示設定のみ。基本5色は Web の memberThemePalette と同じキーに限定する。
+// U-18 の自由色として #rrggbb 形式も受理する（Web 側の isHexThemeColor と同じ形。
+// 任意の CSS 文字列は受理しない）。大文字小文字の変換・trimによる入力の補正は行わない。
 // undefined = PATCH 欠落（保持）、null = 明示解除。
-function readThemeColor(input: Input): string | null | undefined {
+export function readThemeColor(input: Input): string | null | undefined {
   const value = input.theme_color;
   if (value === undefined || value === null) {
     return value;
@@ -321,20 +337,56 @@ function readThemeColor(input: Input): string | null | undefined {
   ) {
     return value;
   }
+  if (typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value)) {
+    return value;
+  }
   return invalid("theme_color", "invalid_theme_color");
 }
 
-function readProfile(input: Input) {
+// role_id はユーザー編集の表示ラベル割当。保存した prompt はここで読み込まない。
+export async function readMemberRoleLabel(db: D1Database, input: Input) {
+  const role_id = nullableIdentifier(input, "role_id");
+  let role_title = optionalString(input, "role_title")?.trim();
+  if (typeof role_id === "string") {
+    const role = await db
+      .prepare("SELECT name FROM roles WHERE id = ?")
+      .bind(role_id)
+      .first<{ name: string }>();
+    if (!role) return invalid("role_id", "not_found");
+    role_title = role.name;
+  }
+  return { role_id, role_title };
+}
+
+// アバターの表示用データのみ。値の補正や外部画像取得はしない。
+// undefined = PATCH 欠落（保持）、null = 明示解除。
+export function readAvatarImageData(input: Input): string | null | undefined {
+  const value = input.avatar_image_data;
+  if (value === undefined || value === null) {
+    return value;
+  }
+  if (
+    typeof value !== "string" ||
+    value.length > 262144 ||
+    !/^data:image\/(?:png|jpeg|webp);base64,/.test(value)
+  ) {
+    return invalid("avatar_image_data", "invalid_avatar_image_data");
+  }
+  return value;
+}
+
+async function readProfile(db: D1Database, input: Input) {
   return {
     name: input.name === undefined ? undefined : requiredString(input, "name"),
-    role_title: optionalString(input, "role_title")?.trim(),
+    ...(await readMemberRoleLabel(db, input)),
     icon_preset_id: nullableIdentifier(input, "icon_preset_id"),
     theme_color: readThemeColor(input),
+    avatar_image_data: readAvatarImageData(input),
   };
 }
 
 export async function prepareMember(db: D1Database, input: Input, timestampMs: number) {
-  const profile = readProfile(input);
+  const profile = await readProfile(db, input);
   const name = profile.name ?? requiredString(input, "name");
   const providerId = requiredString(input, "provider_id");
   const defaults = completeDefaults(readDefaults(input));
@@ -345,8 +397,10 @@ export async function prepareMember(db: D1Database, input: Input, timestampMs: n
     id: newId(timestampMs),
     name,
     role_title: profile.role_title ?? "",
+    role_id: profile.role_id ?? null,
     icon_preset_id: profile.icon_preset_id ?? null,
     theme_color: profile.theme_color ?? null,
+    avatar_image_data: profile.avatar_image_data ?? null,
     provider_id: providerId,
     ...defaults,
   };
@@ -361,18 +415,21 @@ export function insertMember(
   return db
     .prepare(
       `INSERT INTO ai_members
-         (id, name, role_title, icon_preset_id, theme_color, provider_id, default_model, default_effort,
+         (id, name, role_title, role_id, icon_preset_id, theme_color, avatar_image_data, provider_id, default_model, default_effort,
           default_custom_prompt, created_at, updated_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE ? IS NULL OR EXISTS (SELECT 1 FROM projects WHERE id = ? AND status = 'active')
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE (? IS NULL OR EXISTS (SELECT 1 FROM projects WHERE id = ? AND status = 'active'))
+         AND (? IS NULL OR EXISTS (SELECT 1 FROM roles WHERE id = ? AND name = ?))
        RETURNING *`,
     )
     .bind(
       member.id,
       member.name,
       member.role_title,
+      member.role_id,
       member.icon_preset_id,
       member.theme_color,
+      member.avatar_image_data,
       member.provider_id,
       member.default_model,
       member.default_effort,
@@ -381,10 +438,17 @@ export function insertMember(
       timestamp,
       activeProjectId,
       activeProjectId,
+      member.role_id,
+      member.role_id,
+      member.role_title,
     );
 }
 
-async function memberView(member: MemberRow, { provider, models }: Connection) {
+async function memberView(
+  member: MemberRow,
+  { provider, models }: Connection,
+  rolePrompt: string | null,
+) {
   return {
     ...member,
     provider_display_name: provider.display_name,
@@ -398,7 +462,10 @@ async function memberView(member: MemberRow, { provider, models }: Connection) {
       supports_streaming: provider.supports_streaming,
       observed_model_only: provider.observed_model_only,
     },
-    effective_settings: await resolveEffectiveSettings(provider, models, member),
+    effective_settings: await resolveEffectiveSettings(provider, models, {
+      ...member,
+      role_prompt: rolePrompt,
+    }),
   };
 }
 
@@ -437,7 +504,11 @@ export function registerMemberRoutes(
             throw new Error("Missing member provider");
           }
           return {
-            ...(await memberView(member, connection)),
+            ...(await memberView(
+              member,
+              connection,
+              await getMemberRolePrompt(db, member.role_id),
+            )),
             jobs: jobsByMember.get(member.id) ?? { queued: 0, running: 0 },
           };
         }),
@@ -450,6 +521,15 @@ export function registerMemberRoutes(
     const prepared = await prepareMember(db, await readInput(c.req.raw), now());
     const member = await insertMember(db, prepared).first<MemberRow>();
     if (!member) {
+      const roleId = prepared.member.role_id;
+      if (roleId !== null) {
+        const role = await db
+          .prepare("SELECT name FROM roles WHERE id = ?")
+          .bind(roleId)
+          .first<{ name: string }>();
+        if (!role) return invalid("role_id", "not_found");
+        return c.json({ error: "stale_state" }, 409);
+      }
       throw new Error("Member insert returned no row");
     }
     const actorId = c.get("appUserId");
@@ -472,7 +552,10 @@ export function registerMemberRoutes(
         // 監査記録の失敗で、確定済みの作成を失敗扱いにしない。
       }
     }
-    return c.json(await memberView(member, prepared.connection), 201);
+    return c.json(
+      await memberView(member, prepared.connection, await getMemberRolePrompt(db, member.role_id)),
+      201,
+    );
   });
 
   app.get(`${path}/:id`, async (c) => {
@@ -485,7 +568,10 @@ export function registerMemberRoutes(
       requireConnection(db, member.provider_id),
       countJobsForMember(db, member.id),
     ]);
-    return c.json({ ...(await memberView(member, connection)), jobs });
+    return c.json({
+      ...(await memberView(member, connection, await getMemberRolePrompt(db, member.role_id))),
+      jobs,
+    });
   });
 
   app.patch(`${path}/:id`, async (c) => {
@@ -498,20 +584,31 @@ export function registerMemberRoutes(
     if ("provider_id" in input) {
       return invalid("provider_id", "use_switch_provider");
     }
-    const profile = readProfile(input);
+    const profile = await readProfile(db, input);
     const defaults = readDefaults(input);
     const connection = await requireConnection(db, member.provider_id);
     validateDefaults(connection, defaults, member.default_model);
     const fields = { ...profile, ...defaults };
     if (Object.values(fields).every((value) => value === undefined)) {
-      return c.json(await memberView(member, connection));
+      return c.json(
+        await memberView(member, connection, await getMemberRolePrompt(db, member.role_id)),
+      );
     }
+    const roleId = typeof profile.role_id === "string" ? profile.role_id : null;
+    const roleWhere =
+      roleId === null
+        ? "id = ? AND updated_at = ?"
+        : "id = ? AND updated_at = ? AND EXISTS (SELECT 1 FROM roles WHERE id = ? AND name = ?)";
+    const roleArgs =
+      roleId === null
+        ? [member.id, member.updated_at]
+        : [member.id, member.updated_at, roleId, profile.role_title ?? ""];
     const updated = await updateColumns(
       db,
       "ai_members",
       { ...fields, updated_at: nextTimestamp(now, member.updated_at) },
-      "id = ? AND updated_at = ?",
-      [member.id, member.updated_at],
+      roleWhere,
+      roleArgs,
     )?.first<MemberRow>();
     if (updated) {
       const actorId = c.get("appUserId");
@@ -537,9 +634,18 @@ export function registerMemberRoutes(
           // 監査記録の失敗で、確定済みの更新を失敗扱いにしない。
         }
       }
-      return c.json(await memberView(updated, connection));
+      return c.json(
+        await memberView(updated, connection, await getMemberRolePrompt(db, updated.role_id)),
+      );
     }
     const latest = await getMember(db, member.id);
+    if (latest && roleId !== null) {
+      const role = await db
+        .prepare("SELECT name FROM roles WHERE id = ?")
+        .bind(roleId)
+        .first<{ name: string }>();
+      if (!role) return invalid("role_id", "not_found");
+    }
     return latest
       ? c.json({ error: "stale_state", current: latest }, 409)
       : c.json({ error: "not_found" }, 404);
@@ -655,15 +761,21 @@ export function registerMemberRoutes(
       member.provider_id === providerId
         ? connection
         : await requireConnection(db, member.provider_id);
+    const rolePrompt = await getMemberRolePrompt(db, member.role_id);
     const resolveBefore = (assignment?: ProjectOverrides) =>
       resolveEffectiveSettings(
         previousConnection.provider,
         previousConnection.models,
-        member,
+        { ...member, role_prompt: rolePrompt },
         assignment,
       );
     const resolveAfter = (assignment?: ProjectOverrides) =>
-      resolveEffectiveSettings(connection.provider, connection.models, defaults, assignment);
+      resolveEffectiveSettings(
+        connection.provider,
+        connection.models,
+        { ...defaults, role_prompt: rolePrompt },
+        assignment,
+      );
 
     const [memberBefore, memberAfter] = await Promise.all([resolveBefore(), resolveAfter()]);
     const memberDropped = droppedSettings(memberBefore, memberAfter, connection.provider);

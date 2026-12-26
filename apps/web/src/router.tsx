@@ -36,6 +36,9 @@ const LazyRevisionReviewRoute = lazy(async () => ({
 const LazyOutboxScreen = lazy(async () => ({
   default: (await import("./outbox/outbox-screen")).OutboxScreen,
 }));
+const LazyAccountScreen = lazy(async () => ({
+  default: (await import("./settings/account-screen")).AccountScreen,
+}));
 const LazyDisableScreen = lazy(async () => ({
   default: (await import("./settings/disable-screen")).DisableScreen,
 }));
@@ -44,6 +47,9 @@ const LazyMembersScreen = lazy(async () => ({
 }));
 const LazyProvidersScreen = lazy(async () => ({
   default: (await import("./settings/providers-screen")).ProvidersScreen,
+}));
+const LazyRolesScreen = lazy(async () => ({
+  default: (await import("./settings/roles-screen")).RolesScreen,
 }));
 const LazySetupScreen = lazy(async () => ({
   default: (await import("./settings/setup-screen")).SetupScreen,
@@ -250,6 +256,26 @@ function buildRouteTree(options?: AppRouterOptions) {
     ),
   });
 
+  const settingsRolesRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings/roles",
+    component: () => (
+      <RouteContent>
+        <LazyRolesScreen />
+      </RouteContent>
+    ),
+  });
+
+  const settingsAccountRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings/account",
+    component: () => (
+      <RouteContent>
+        <LazyAccountScreen />
+      </RouteContent>
+    ),
+  });
+
   const settingsMemberArchiveRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/settings/members/$memberId/archive",
@@ -309,6 +335,8 @@ function buildRouteTree(options?: AppRouterOptions) {
     settingsRoute,
     settingsSetupRoute,
     settingsMembersRoute,
+    settingsRolesRoute,
+    settingsAccountRoute,
     settingsProviderDisableRoute,
     settingsMemberArchiveRoute,
     outboxRoute,

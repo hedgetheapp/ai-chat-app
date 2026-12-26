@@ -101,9 +101,30 @@ const MEMBERS: readonly ConversationMember[] = [
 ];
 
 const PROJECTS = [
-  { id: "proj-alpha", name: "Alpha プロジェクト", status: "active" as const, sort_order: 1 },
-  { id: "proj-beta", name: "Beta プロジェクト", status: "active" as const, sort_order: 2 },
-  { id: "proj-old", name: "旧プロジェクト", status: "archived" as const, sort_order: 3 },
+  {
+    id: "proj-alpha",
+    name: "Alpha プロジェクト",
+    status: "active" as const,
+    sort_order: 1,
+    icon_preset_id: null,
+    icon_image_data: null,
+  },
+  {
+    id: "proj-beta",
+    name: "Beta プロジェクト",
+    status: "active" as const,
+    sort_order: 2,
+    icon_preset_id: null,
+    icon_image_data: null,
+  },
+  {
+    id: "proj-old",
+    name: "旧プロジェクト",
+    status: "archived" as const,
+    sort_order: 3,
+    icon_preset_id: null,
+    icon_image_data: null,
+  },
 ];
 
 function makeConversationDetail(overrides: Partial<ConversationDetail> = {}): ConversationDetail {

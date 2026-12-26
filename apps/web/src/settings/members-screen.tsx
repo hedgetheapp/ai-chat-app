@@ -53,6 +53,8 @@ type KnownCheck = { before: Member; patch: Partial<Profile>; operation: "edit" |
 const labels: Record<keyof Profile, string> = {
   name: "名前",
   role_title: "役割",
+  role_id: "役割マスタ",
+  avatar_image_data: "アバター画像",
   icon_preset_id: "アイコン",
   theme_color: "テーマカラー",
   provider_id: "接続先",

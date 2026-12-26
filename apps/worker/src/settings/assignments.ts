@@ -4,6 +4,7 @@ import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
 import type { AssignmentRow, Connection, Flag, MemberRow, RouteOptions } from "./members";
 import {
   getMember,
+  getMemberRolePrompt,
   insertMember,
   invalid,
   isFlag,
@@ -39,6 +40,7 @@ type AssignmentContext = {
   project: ProjectRow;
   member: MemberRow;
   connection: Connection;
+  rolePrompt: string | null;
 };
 
 type AssignmentState = Pick<AssignmentRow, "is_active" | "updated_at">;
@@ -80,10 +82,12 @@ function checkEligibility(project: ProjectRow, member?: Pick<MemberRow, "is_arch
 
 async function assignmentView(
   row: AssignmentRow,
-  { project, member, connection: { provider, models } }: AssignmentContext,
+  { project, member, connection: { provider, models }, rolePrompt }: AssignmentContext,
   effective?: EffectiveSettings,
 ) {
-  const settings = effective ?? (await resolveEffectiveSettings(provider, models, member, row));
+  const settings =
+    effective ??
+    (await resolveEffectiveSettings(provider, models, { ...member, role_prompt: rolePrompt }, row));
   const reasons: string[] = [];
   if (project.status !== "active") {
     reasons.push("project_archived");
@@ -199,7 +203,7 @@ async function changeActive(
     const effective = await resolveEffectiveSettings(
       connection.provider,
       connection.models,
-      member,
+      { ...member, role_prompt: context.rolePrompt },
       row,
     );
     if (effective.adjustments.length > 0) {
@@ -272,6 +276,10 @@ export function registerAssignmentRoutes(
     const memberById = new Map(
       ((members?.results ?? []) as MemberRow[]).map((member) => [member.id, member]),
     );
+    const { results: roleRows } = await db
+      .prepare("SELECT id, prompt FROM roles")
+      .all<{ id: string; prompt: string }>();
+    const rolePromptById = new Map(roleRows.map((role) => [role.id, role.prompt]));
     const connections = new Map<string, Connection>();
     for (const provider of (providers?.results ?? []) as Connection["provider"][]) {
       connections.set(provider.id, { provider, models: [] });
@@ -290,7 +298,12 @@ export function registerAssignmentRoutes(
           if (!member || !connection) {
             throw new Error("Missing assignment member or provider");
           }
-          return assignmentView(row, { project, member, connection });
+          return assignmentView(row, {
+            project,
+            member,
+            connection,
+            rolePrompt: member.role_id ? (rolePromptById.get(member.role_id) ?? null) : null,
+          });
         }),
       ),
     });
@@ -309,13 +322,18 @@ export function registerAssignmentRoutes(
     }
     checkEligibility(project, member);
     const connection = await getConnection(db, member.provider_id);
-    const context = { project, member, connection };
+    const context = {
+      project,
+      member,
+      connection,
+      rolePrompt: await getMemberRolePrompt(db, member.role_id),
+    };
     let row = await findAssignment(db, project.id, member.id);
 
     if (!row) {
       const overrides = await validateOverrides(
         connection,
-        member,
+        { ...member, role_prompt: await getMemberRolePrompt(db, member.role_id) },
         emptyOverrides,
         readOverrides(input),
         true,
@@ -422,7 +440,7 @@ export function registerAssignmentRoutes(
     const prepared = await prepareMember(db, input, timestampMs);
     const overrides = await validateOverrides(
       prepared.connection,
-      prepared.member,
+      { ...prepared.member, role_prompt: await getMemberRolePrompt(db, prepared.member.role_id) },
       emptyOverrides,
       readOverrides(input),
       true,
@@ -461,6 +479,7 @@ export function registerAssignmentRoutes(
         project,
         member,
         connection: prepared.connection,
+        rolePrompt: await getMemberRolePrompt(db, member.role_id),
       }),
       201,
     );
@@ -480,12 +499,23 @@ export function registerAssignmentRoutes(
       return c.json({ error: "not_found" }, 404);
     }
     const connection = await getConnection(db, member.provider_id);
-    const context = { project, member, connection };
+    const context = {
+      project,
+      member,
+      connection,
+      rolePrompt: await getMemberRolePrompt(db, member.role_id),
+    };
     const patch = readOverrides(await readInput(c.req.raw));
     if (Object.values(patch).every((value) => value === undefined)) {
       return c.json(await assignmentView(row, context));
     }
-    await validateOverrides(connection, member, row, patch, false);
+    await validateOverrides(
+      connection,
+      { ...member, role_prompt: await getMemberRolePrompt(db, member.role_id) },
+      row,
+      patch,
+      false,
+    );
 
     const updated = await updateColumns(
       db,
@@ -557,7 +587,12 @@ export function registerAssignmentRoutes(
       return c.json({ error: "not_found" }, 404);
     }
     const connection = await getConnection(db, member.provider_id);
-    const context = { project, member, connection };
+    const context = {
+      project,
+      member,
+      connection,
+      rolePrompt: await getMemberRolePrompt(db, member.role_id),
+    };
     const result = await changeActive(db, row, context, transition.target, now);
     switch (result.kind) {
       case "success": {

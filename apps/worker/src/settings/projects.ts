@@ -21,6 +21,8 @@ export type ProjectRow = {
   description: string;
   status: Status;
   sort_order: number;
+  icon_preset_id: string | null;
+  icon_image_data: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -29,6 +31,41 @@ const path = "/api/v1/projects";
 
 function isStatus(value: unknown): value is Status {
   return value === "active" || value === "archived";
+}
+
+export const PROJECT_ICON_IMAGE_MAX_LENGTH = 262_144;
+const PROJECT_ICON_IMAGE_PREFIX = /^data:image\/(?:png|jpeg|webp);base64,/;
+
+type ProjectIconFields = {
+  icon_preset_id?: string | null;
+  icon_image_data?: string | null;
+};
+
+/** Omission is not an explicit clear. Keep absent keys out of a PATCH. */
+export function readProjectIconFields(input: Record<string, unknown>): ProjectIconFields {
+  const preset = input.icon_preset_id;
+  const image = input.icon_image_data;
+
+  if (preset !== undefined && preset !== null && typeof preset !== "string") {
+    return invalid("icon_preset_id", "expected_string_or_null");
+  }
+
+  if (image !== undefined && image !== null) {
+    if (typeof image !== "string") {
+      return invalid("icon_image_data", "expected_string_or_null");
+    }
+    if (image.length > PROJECT_ICON_IMAGE_MAX_LENGTH) {
+      return invalid("icon_image_data", "image_data_too_long");
+    }
+    if (!PROJECT_ICON_IMAGE_PREFIX.test(image)) {
+      return invalid("icon_image_data", "invalid_image_data_url");
+    }
+  }
+
+  return {
+    ...(preset === undefined ? {} : { icon_preset_id: preset }),
+    ...(image === undefined ? {} : { icon_image_data: image }),
+  };
 }
 
 function readFields(input: Record<string, unknown>) {
@@ -40,6 +77,7 @@ function readFields(input: Record<string, unknown>) {
     name: input.name === undefined ? undefined : requiredString(input, "name"),
     description: optionalString(input, "description"),
     sort_order: sortOrder,
+    ...readProjectIconFields(input),
   };
 }
 
@@ -137,10 +175,19 @@ export function registerProjectRoutes(
     const [projects] = await db.batch<ProjectRow>([
       db
         .prepare(
-          `INSERT INTO projects (id, name, description, sort_order, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?) RETURNING *`,
+          `INSERT INTO projects (id, name, description, sort_order, icon_preset_id, icon_image_data, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
         )
-        .bind(id, name, fields.description ?? "", fields.sort_order ?? 0, timestamp, timestamp),
+        .bind(
+          id,
+          name,
+          fields.description ?? "",
+          fields.sort_order ?? 0,
+          fields.icon_preset_id ?? null,
+          fields.icon_image_data ?? null,
+          timestamp,
+          timestamp,
+        ),
       db
         .prepare(
           `INSERT INTO conversations (id, scope_type, project_id, title, created_at, updated_at)

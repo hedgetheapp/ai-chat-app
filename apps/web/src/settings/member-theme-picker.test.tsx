@@ -1,11 +1,10 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { expect, it } from "vitest";
-import type { MemberThemeColor } from "../components/member/member-theme-color";
 import { MemberThemePicker } from "./member-theme-picker";
 
 function Form() {
-  const [color, set] = useState<MemberThemeColor | null>(null);
+  const [color, set] = useState<string | null>(null);
   return <MemberThemePicker memberId="B" value={color} onChange={set} />;
 }
 

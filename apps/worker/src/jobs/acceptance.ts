@@ -13,6 +13,7 @@ import {
   asInput,
   newId as generateId,
   getMember,
+  getMemberRolePrompt,
   invalid,
   optionalString,
   readConnection,
@@ -128,7 +129,12 @@ export async function checkMemberAcceptance(
     );
   }
   const { provider, models } = connection;
-  const effective = await resolveEffectiveSettings(provider, models, member, assignment);
+  const effective = await resolveEffectiveSettings(
+    provider,
+    models,
+    { ...member, role_prompt: await getMemberRolePrompt(db, member.role_id) },
+    assignment,
+  );
   if (effective.adjustments.length > 0) {
     return Response.json(
       { error: "settings_require_adjustment", adjustments: effective.adjustments },

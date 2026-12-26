@@ -49,8 +49,22 @@ describe("parseProjectsResponse and ProjectsProvider (I-3b)", () => {
         ],
       }),
     ).toEqual([
-      { id: "p-1", name: "ActiveProj", status: "active", sort_order: 1 },
-      { id: "p-2", name: "ArchivedProj", status: "archived", sort_order: 2 },
+      {
+        id: "p-1",
+        name: "ActiveProj",
+        status: "active",
+        sort_order: 1,
+        icon_preset_id: null,
+        icon_image_data: null,
+      },
+      {
+        id: "p-2",
+        name: "ArchivedProj",
+        status: "archived",
+        sort_order: 2,
+        icon_preset_id: null,
+        icon_image_data: null,
+      },
     ]);
   });
 
