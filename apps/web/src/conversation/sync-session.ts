@@ -1038,13 +1038,15 @@ class Session {
     const pageRevisions: unknown[] = [];
     let reset = batch.reset || this.resetNeeded;
     let afterSeq = reset ? 0 : display.cursor_seq;
+    let candidateStartSeq = afterSeq;
     let pages = 0;
     let restarted = false;
     while (!signal.aborted) {
+      const requestAfterSeq = afterSeq;
       const res = await syncConversationApi(
         this.id,
         {
-          afterSeq,
+          afterSeq: requestAfterSeq,
           visibleTurnSeqs: turns.length ? turns : undefined,
         },
         signal,
@@ -1071,6 +1073,7 @@ class Session {
         (!res.has_more && next < res.boundary_seq)
       )
         throw new Error("同期が未完了です");
+      if (pageRevisions.length === 0) candidateStartSeq = requestAfterSeq;
       for (const message of res.messages) staged.push(message);
       pageRevisions.push(res.b9_revision);
       if (!res.has_more) {
@@ -1078,7 +1081,9 @@ class Session {
           this.displayRevision === null
             ? null
             : { display: this.state.displayState, revision: this.displayRevision };
-        const kind = reset || previous === null ? "full" : "incremental";
+        // 先頭（カーソル0）から全ページを観測した候補だけを full として扱う。
+        const startedFromZero = candidateStartSeq === 0;
+        const kind = startedFromZero && (reset || previous === null) ? "full" : "incremental";
         const decision = adoptDisplayCandidate(previous, {
           complete: true,
           kind,
@@ -1086,6 +1091,10 @@ class Session {
           display: staged,
         });
         if (!decision.adopted) {
+          if (decision.reason === "no_base" || (previous === null && !startedFromZero)) {
+            this.resetNeeded = true;
+            throw new Error("同期リビジョンが不明です");
+          }
           if (decision.reason === "revision_mismatch" && previous !== null) {
             if (pageRevisions.some((r) => isDisplayRevision(r) && r < previous.revision)) {
               this.resetNeeded = true;

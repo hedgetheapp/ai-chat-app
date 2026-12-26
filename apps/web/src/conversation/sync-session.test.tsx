@@ -771,12 +771,6 @@ describe("useConversationSyncSession (判断2・4)", () => {
 
   it("re-fetches from after_seq=0 and replaces job_snapshot on reset_required", async () => {
     const engine = createTestEngine("reset-required");
-    // 事前にカーソルと古い確定行・ジョブ状態を積んでおく
-    engine.applyConfirmedMessages(
-      "conv-1",
-      [makeMessage({ id: "msg-1", server_seq: 10, turn_seq: 1 })],
-      10,
-    );
 
     const requestedAfterSeqs: number[] = [];
     let callIndex = 0;
@@ -791,11 +785,12 @@ describe("useConversationSyncSession (判断2・4)", () => {
       callIndex += 1;
 
       if (callIndex === 1) {
-        // 初回正常同期：古いジョブスナップショットを保持
+        // 初回全件同期：カーソル 10 と古いジョブスナップショット・基準 revision を確立
         return jsonResponse(
           makeSyncResponse({
             boundary_seq: 10,
             applied_last_seq: 10,
+            messages: [makeMessage({ id: "msg-1", server_seq: 10, turn_seq: 1 })],
             job_snapshot: [makeJob({ job_id: "job-old", status: "running" })],
           }),
         );
@@ -851,7 +846,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
       await result.current.syncNow();
     });
 
-    expect(requestedAfterSeqs).toEqual([10, 10, 0]);
+    expect(requestedAfterSeqs).toEqual([0, 10, 0]);
     expect(result.current.jobSnapshots.map((j) => j.job_id)).toEqual(["job-new"]);
     expect(result.current.displayState.cursor_seq).toBe(12);
     expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["msg-1", "msg-2"]);
@@ -2407,5 +2402,113 @@ describe("useConversationSyncSession (判断2・4)", () => {
     });
     expect(result.current.displayState.cursor_seq).toBe(2);
     expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m1", "m2-ok"]);
+  });
+
+  it("B9 (f): does not adopt a non-zero delta as full when a new Session has unknown displayRevision, preserves existing display until reset full read completes", async () => {
+    const engine = createTestEngine("b9-non-zero-initial");
+    engine.applyConfirmedMessages(
+      "conv-1",
+      [makeMessage({ id: "m-existing", server_seq: 10, turn_seq: 1 })],
+      10,
+    );
+
+    const requestedAfterSeqs: number[] = [];
+    const queue: Record<string, unknown>[] = [
+      // 新しい Session（displayRevision = null）でカーソル 10 からの差分応答だけを受信
+      rawSyncBody({
+        boundary_seq: 11,
+        applied_last_seq: 11,
+        has_more: false,
+        b9_revision: 5,
+        messages: [makeMessage({ id: "m-delta", server_seq: 11, turn_seq: 2 })],
+      }),
+      // 次の同期は reset により after_seq=0 から全件再読み取り（b9_revision = 5）
+      rawSyncBody({
+        boundary_seq: 11,
+        applied_last_seq: 11,
+        has_more: false,
+        b9_revision: 5,
+        messages: [
+          makeMessage({ id: "m-existing", server_seq: 10, turn_seq: 1 }),
+          makeMessage({ id: "m-delta", server_seq: 11, turn_seq: 2 }),
+        ],
+      }),
+      // 基準確立後: 保持値 5 と一致する増分は採用
+      rawSyncBody({
+        boundary_seq: 12,
+        applied_last_seq: 12,
+        has_more: false,
+        b9_revision: 5,
+        messages: [makeMessage({ id: "m-inc-ok", server_seq: 12, turn_seq: 3 })],
+      }),
+      // 基準確立後: 保持値 5 より小さい増分は不採用
+      rawSyncBody({
+        boundary_seq: 13,
+        applied_last_seq: 13,
+        has_more: false,
+        b9_revision: 4,
+        messages: [makeMessage({ id: "m-inc-stale", server_seq: 13, turn_seq: 4 })],
+      }),
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1");
+      requestedAfterSeqs.push(Number(url.searchParams.get("after_seq")));
+      const next = queue.shift();
+      if (!next) throw new Error("unexpected fetch");
+      return jsonResponse(next);
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 差分だけの観測は full 候補として採用されず、既存表示と未確認状態を保全する
+    expect(requestedAfterSeqs).toEqual([10]);
+    expect(result.current.hasLoadedOnce).toBe(false);
+    expect(result.current.hasCaughtUpToBoundary).toBe(false);
+    expect(result.current.lastFetchedAt).toBeNull();
+    expect(result.current.lastFetchedAtMs).toBeNull();
+    expect(result.current.syncError).not.toBeNull();
+    expect(result.current.displayState.cursor_seq).toBe(10);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["m-existing"]);
+
+    // 次の同期は reset 経路で after_seq=0 から全件取得し、完了して初めて基準が確立する
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(requestedAfterSeqs).toEqual([10, 0]);
+    expect(result.current.hasLoadedOnce).toBe(true);
+    expect(result.current.hasCaughtUpToBoundary).toBe(true);
+    expect(result.current.lastFetchedAt).not.toBeNull();
+    expect(result.current.lastFetchedAtMs).not.toBeNull();
+    expect(result.current.syncError).toBeNull();
+    expect(result.current.displayState.cursor_seq).toBe(11);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+      "m-existing",
+      "m-delta",
+    ]);
+
+    // 基準確立後の増分採否（5 一致は採用、4 不一致は不採用）
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(result.current.displayState.cursor_seq).toBe(12);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+      "m-existing",
+      "m-delta",
+      "m-inc-ok",
+    ]);
+
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(false);
+    });
+    expect(result.current.displayState.cursor_seq).toBe(12);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual([
+      "m-existing",
+      "m-delta",
+      "m-inc-ok",
+    ]);
   });
 });
