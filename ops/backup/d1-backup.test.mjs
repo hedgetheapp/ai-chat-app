@@ -2456,7 +2456,11 @@ test("v7 E5a-d: front-stage gate attributes each rejection condition", async (t)
   assert.equal(frontStageRejection(empty, "", forged), "front-manifest");
   // E5d: entry missing, key set broken, or rows not an array -> undecidable
   assert.equal(
-    frontStageRejection(empty, "", tables.filter((e) => e.name !== "mcp_claim_requests")),
+    frontStageRejection(
+      empty,
+      "",
+      tables.filter((e) => e.name !== "mcp_claim_requests"),
+    ),
     "front-undecidable",
   );
   const broken = tables.map((e) => {
@@ -2465,7 +2469,10 @@ test("v7 E5a-d: front-stage gate attributes each rejection condition", async (t)
     return rest;
   });
   assert.equal(frontStageRejection(empty, "", broken), "front-undecidable");
-  assert.equal(frontStageRejection({ mcp_claim_requests: "bogus" }, "", tables), "front-undecidable");
+  assert.equal(
+    frontStageRejection({ mcp_claim_requests: "bogus" }, "", tables),
+    "front-undecidable",
+  );
 });
 
 test("v7 E6: mid-publish write failure removes artifacts and leaves a content-free record", async (t) => {

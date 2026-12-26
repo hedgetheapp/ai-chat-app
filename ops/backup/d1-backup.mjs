@@ -1092,8 +1092,7 @@ export function frontStageRejection(rows, sql, manifestTables) {
     const want = stats(t, []);
     if (same(entry, want)) continue;
     const keys = Object.keys(want);
-    const shapeOk =
-      keys.every((k) => own(entry, k)) && Object.keys(entry).length === keys.length;
+    const shapeOk = keys.every((k) => own(entry, k)) && Object.keys(entry).length === keys.length;
     return shapeOk ? "front-manifest" : "front-undecidable";
   }
   return null;
