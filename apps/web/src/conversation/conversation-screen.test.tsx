@@ -175,6 +175,7 @@ function makeSyncResponse(
     applied_last_seq: null,
     has_more: false,
     reset_required: false,
+    b9_revision: 0,
     messages: [],
     job_snapshot: [],
     summary: { needs_attention: false, auto_progressing: false },

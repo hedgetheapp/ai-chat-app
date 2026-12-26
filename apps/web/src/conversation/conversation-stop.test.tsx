@@ -420,6 +420,7 @@ describe("ConversationStopBar", () => {
         applied_last_seq: null,
         has_more: false,
         reset_required: false,
+        b9_revision: 0,
         messages: [],
         job_snapshot: [
           makeJob({
@@ -477,6 +478,7 @@ describe("ConversationStopBar", () => {
         applied_last_seq: null,
         has_more: false,
         reset_required: false,
+        b9_revision: 0,
         messages: [],
         job_snapshot: [
           makeJob({ job_id: "job-1", message_id: "msg-1" }),
