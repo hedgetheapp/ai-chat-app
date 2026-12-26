@@ -142,7 +142,12 @@ function AdjustmentForm({
   );
 }
 
-type Props = { projectId: string; projectName: string; isArchived: boolean };
+type Props = {
+  projectId: string;
+  projectName: string;
+  isArchived: boolean;
+  onClose?: () => void;
+};
 type Editor =
   | { mode: "create"; member?: undefined; row?: undefined }
   | { mode: "assign"; member: Member; row?: undefined }
@@ -161,7 +166,7 @@ const labels = {
   release: "配属を解除",
   reactivate: "再配属の確認",
 };
-export function ProjectMembersScreen({ projectId, projectName, isArchived }: Props) {
+export function ProjectMembersScreen({ projectId, projectName, isArchived, onClose }: Props) {
   const session = useOutboxEngine();
   const [inactive, toggle] = useState(() => switches.get(session)?.get(projectId) ?? false);
   const show = (value: boolean) => {
@@ -226,6 +231,21 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     observe(error);
     observe(write.error);
   }, [observe, error, write.error]);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const headingId = useId();
+  const forbidden = [authStop.error, error, write.error].some((e) => e?.kind === "forbidden");
+  useEffect(() => {
+    if (forbidden) return;
+    const node = dialogRef.current;
+    if (!node) return;
+    if (!node.open) node.showModal();
+    if (!node.contains(document.activeElement)) {
+      node.querySelector<HTMLElement>("h2")?.focus({ preventScroll: true });
+    }
+    return () => {
+      if (node.open) node.close();
+    };
+  }, [forbidden]);
   const [partial, setPartial] = useState<Assignment>();
   const [transitionMessage, setTransitionMessage] = useState("");
   const evidence = useVerification<Assignment[]>();
@@ -457,7 +477,6 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
             provider={provider}
             settings={a.effective_settings}
           />
-          <p className="text-xs">{a.member.role_title || "役割名は未設定です"}</p>
           <details className="text-xs">
             <summary className="min-h-11">配属の設定を表示</summary>
             {details(a, m, provider)}
@@ -513,8 +532,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
       </div>
     );
   };
-  if ([authStop.error, error, write.error].some((e) => e?.kind === "forbidden"))
-    return <p>このアカウントでは利用できません</p>;
+  if (forbidden) return <p>このアカウントでは利用できません</p>;
   const feedback = (
     <>
       <Offline at={at} />
@@ -584,20 +602,30 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
   const finish = () => {
     begin(null);
     show(false);
+    const node = dialogRef.current;
+    if (node?.isConnected && node.open) node.close();
+    onClose?.();
   };
   return (
-    <section
+    <dialog
+      ref={dialogRef}
       data-testid="screen-s6"
-      className="mx-auto flex h-full w-full max-w-none flex-col gap-3 break-words bg-surface p-3 text-sm text-foreground sm:max-w-[440px]"
+      aria-modal="true"
+      aria-labelledby={headingId}
+      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none flex-col gap-3 overscroll-contain break-words border-0 bg-surface p-3 text-sm text-foreground backdrop:bg-[var(--scrim-modal)] open:flex sm:m-auto sm:h-auto sm:max-h-[90dvh] sm:w-full sm:max-w-[440px] sm:rounded-[var(--radius-lg)] sm:border sm:border-border-strong sm:shadow-md"
+      onCancel={(e) => {
+        e.preventDefault();
+      }}
     >
       <header className="space-y-1">
-        <h2 className="text-lg font-semibold">メンバー編成</h2>
-        <p className="text-xs">{projectName}</p>
+        <h2 id={headingId} tabIndex={-1} className="text-lg font-semibold">
+          {projectName}のメンバー編成
+        </h2>
         <p className="text-xs">
           先頭3人：{data?.conflict ? "確認できません" : headerNames || "なし"}
         </p>
       </header>
-      <div className="flex-1 space-y-3 overflow-y-auto break-words">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto break-words">
         <p>ここでの並び順が、{APP_NAME}のボードのメンバー列の順になります</p>
         {isArchived && <p>アーカイブ済みプロジェクトのためメンバー編成は変更できません</p>}
         {!view && feedback}
@@ -642,7 +670,9 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
               </>
             ) : (
               <>
-                <h3 className="border-t border-border pt-3 font-medium">参加中</h3>
+                <h3 className="border-t border-border pt-3 font-medium">
+                  参加中（{active.length}人）
+                </h3>
                 {active.length ? (
                   <SortableList
                     rows={optimistic ?? active}
@@ -812,6 +842,6 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
           完了
         </button>
       </footer>
-    </section>
+    </dialog>
   );
 }
