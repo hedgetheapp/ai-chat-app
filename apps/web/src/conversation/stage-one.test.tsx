@@ -1579,7 +1579,9 @@ it("R4: current-owner notices and the old authorized window notices have distinc
 
 it("R4: the independent unread jump is not suppressed by a completion notice", () => {
   const source = readFileSync(resolve(import.meta.dirname, "conversation-view.tsx"), "utf-8");
-  expect(source).toMatch(/\{hasUnreadNew\s*\?\s*\(/);
+  // U3b: 未読ジャンプは完了通知と1枠に統合し、hasUnreadNew をそのまま渡す。
+  // 未読の立つ条件は完了通知の有無に依存しない（従来の不変条件）。
+  expect(source).toMatch(/floatingUnread=\{\{ hasUnreadNew, jumpLatest: scrollToBottom \}\}/);
   expect(source).not.toMatch(/hasUnreadNew\s*&&\s*!session\.completedNotices/);
   expect(source).toMatch(/if \(currentCount > before\.count\)/);
   expect(source).not.toContain("currentCount > before.count || newNotice");
@@ -1710,7 +1712,8 @@ it("R1: all select, explicit ID updates, one-element enqueue and live gates", as
   expect(selectedRecipientIds(draft())).toHaveLength(2);
   submit();
   expect(spy).not.toHaveBeenCalled();
-  expect(screen.queryByText(/複数宛先への送信は未対応/)).toBeNull();
+  // U2-5(a): stageOne でも複数宛先時は理由文言を表示する（送信自体は従来どおり不可）。
+  expect(screen.queryByText(/複数宛先への送信は未対応/)).not.toBeNull();
   const bob = screen.getByRole("checkbox", { name: "ボブ" });
   expect(bob).toBeChecked();
   fireEvent.click(bob);

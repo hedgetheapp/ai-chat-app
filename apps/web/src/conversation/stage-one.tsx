@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useId, useState } from "react";
 import { MemberIcon } from "../components/member/member-icon";
 import { ActualDuration, FullDateTime, OngoingElapsed } from "../components/time";
 import type { ConfirmedMessage, ConversationDisplayRow } from "../lib/outbox";
@@ -602,11 +602,87 @@ export function visibleCompletionNotices(
   return notices.filter((notice) => isWindow || notice.conversationId === ownerConversationId);
 }
 
+// Shared presentation for the floating unread slot (no change to notice ownership).
+const floatingUnreadPosition: CSSProperties = {
+  position: "absolute",
+  bottom: "calc(100% + 8px)",
+  left: 0,
+  right: 0,
+  display: "flex",
+  justifyContent: "center",
+  boxSizing: "border-box",
+  paddingInline: 8,
+  pointerEvents: "none",
+};
+
+const floatingUnreadSurface: CSSProperties = {
+  display: "flex",
+  alignItems: "stretch",
+  minWidth: 0,
+  maxWidth: "100%",
+  borderRadius: 9999,
+  backgroundColor: "#1f1f1f",
+  color: "#fff",
+  pointerEvents: "auto",
+};
+
+const floatingUnreadButton: CSSProperties = {
+  display: "block",
+  flex: "1 1 auto",
+  minWidth: 44,
+  minHeight: 44,
+  paddingInline: 12,
+  border: 0,
+  borderRadius: 9999,
+  background: "transparent",
+  color: "inherit",
+  whiteSpace: "normal",
+  overflowWrap: "anywhere",
+  cursor: "pointer",
+};
+
+const floatingUnreadDismiss: CSSProperties = {
+  ...floatingUnreadButton,
+  flex: "0 0 44px",
+  paddingInline: 0,
+};
+
+function completionNoticeLabel(
+  notice: CompletedJobNotice,
+  ownerConversationId: string,
+  jobs: readonly SyncJobSnapshot[],
+  members: ReadonlyMap<string, ConversationMember>,
+) {
+  if (notice.conversationId !== ownerConversationId) return "別会話の";
+  const id = jobs.find(
+    (job) =>
+      job.job_id === notice.jobId &&
+      job.message_id === notice.messageId &&
+      (notice.resultMessageId === null || notice.resultMessageId === job.result_message_id),
+  )?.target_member_id;
+  const who = id ? members.get(id)?.name : null;
+  return who ? `${who}の` : "";
+}
+
 /** Legacy action name; distinct visible destination remains an accessible description. */
-function NoticeJumpButton({ label, jump }: { label: string; jump: () => void }) {
+function NoticeJumpButton({
+  label,
+  jump,
+  floating = false,
+}: {
+  label: string;
+  jump: () => void;
+  floating?: boolean;
+}) {
   const descriptionId = useId();
   return (
-    <button type="button" aria-label="対象行へ移動" aria-describedby={descriptionId} onClick={jump}>
+    <button
+      type="button"
+      aria-label="対象行へ移動"
+      aria-describedby={descriptionId}
+      onClick={jump}
+      style={floating ? floatingUnreadButton : undefined}
+    >
       <span id={descriptionId}>↓ {label}完了報告を見る</span>
     </button>
   );
@@ -620,6 +696,7 @@ export function CompletionPills({
   isWindow = false,
   jump,
   dismiss,
+  floatingUnread,
 }: {
   notices: readonly CompletedJobNotice[];
   jobs: readonly SyncJobSnapshot[];
@@ -628,8 +705,50 @@ export function CompletionPills({
   isWindow?: boolean;
   jump: (notice: CompletedJobNotice) => void;
   dismiss: (jobId: string) => void;
+  floatingUnread?: { hasUnreadNew: boolean; jumpLatest: () => void };
 }) {
   const visible = visibleCompletionNotices(notices, ownerConversationId, isWindow);
+  if (floatingUnread) {
+    // Use the existing visible notice order; show at most one destination.
+    const notice = visible[0];
+    if (!notice && !floatingUnread.hasUnreadNew) return null;
+    const label = notice ? completionNoticeLabel(notice, ownerConversationId, jobs, members) : "";
+    return (
+      <section
+        style={floatingUnreadPosition}
+        aria-live="polite"
+        aria-label={notice ? "完了通知" : "新着案内"}
+        data-testid={notice ? `completed-notices-${ownerConversationId}` : undefined}
+      >
+        <div style={floatingUnreadSurface}>
+          {notice ? (
+            <>
+              <NoticeJumpButton label={label} jump={() => jump(notice)} floating />
+              <button
+                type="button"
+                aria-label={`${label || "対象の"}完了通知を閉じる`}
+                onClick={() => dismiss(notice.jobId)}
+                style={floatingUnreadDismiss}
+              >
+                ×
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              aria-label="新着へ移動"
+              data-testid={`jump-to-latest-${ownerConversationId}`}
+              onClick={floatingUnread.jumpLatest}
+              style={floatingUnreadButton}
+            >
+              <span aria-hidden="true">↓ </span>
+              <span>新着へ移動</span>
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  }
   if (!visible.length) return null;
   return (
     <section
@@ -639,18 +758,7 @@ export function CompletionPills({
       data-testid={`completed-notices-${ownerConversationId}`}
     >
       {visible.map((notice) => {
-        const own = notice.conversationId === ownerConversationId;
-        const id = own
-          ? jobs.find(
-              (job) =>
-                job.job_id === notice.jobId &&
-                job.message_id === notice.messageId &&
-                (notice.resultMessageId === null ||
-                  notice.resultMessageId === job.result_message_id),
-            )?.target_member_id
-          : null;
-        const who = id ? members.get(id)?.name : null;
-        const label = own ? (who ? `${who}の` : "") : "別会話の";
+        const label = completionNoticeLabel(notice, ownerConversationId, jobs, members);
         return (
           <div key={notice.jobId}>
             <NoticeJumpButton label={label} jump={() => jump(notice)} />

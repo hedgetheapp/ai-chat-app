@@ -2,8 +2,10 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { beginRead, operationsFor } from "../board/store";
 import { MemberIcon } from "../components/member/member-icon";
 import { memberThemeColor } from "../components/member/member-theme-color";
+import { OngoingElapsed } from "../components/time";
 import { useOutboxEngine } from "../frame";
 import type { ConfirmedMessage } from "../lib/outbox";
+import { publicMilestoneLabel } from "./api";
 import { getJobStatusPresentation } from "./labels";
 import { conversationSession } from "./sync-session";
 import type { ConversationMember, SyncJobSnapshot } from "./types";
@@ -66,6 +68,75 @@ function thinkingRowState(
         showDots: false,
       };
   }
+}
+
+type PublicLongProgress = {
+  readonly phase: string;
+  readonly step: number;
+  readonly total: number;
+  readonly startedAt: string;
+};
+
+/**
+ * 長時間の種別を時間だけから推測しない。既存の公開表示専用の値が揃う場合だけ
+ * 表示を切り替える。工程の総数は public_work_steps（工程コードの配列）の件数、
+ * 現在位置は public_step_number、工程名は publicMilestoneLabel で引く表示名を使う
+ * （stage-one の StageFields と同じ契約）。意味が確定できない形は normal のまま。
+ */
+function readPublicLongProgress(job: SyncJobSnapshot): PublicLongProgress | null {
+  if (job.status !== "running" || job.cancel_requested || job.ended_at != null) return null;
+  const phaseLabel = publicMilestoneLabel(job.public_phase);
+  const steps = job.public_work_steps;
+  const step = job.public_step_number;
+  const startedAt = job.started_at;
+  if (!phaseLabel) return null;
+  if (
+    !steps ||
+    steps.length < 1 ||
+    steps.length > 64 ||
+    !steps.every((code) => publicMilestoneLabel(code))
+  )
+    return null;
+  if (typeof step !== "number" || !Number.isSafeInteger(step) || step < 1 || step > steps.length)
+    return null;
+  if (typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt))) return null;
+  return { phase: phaseLabel, step, total: steps.length, startedAt };
+}
+
+/** 表示時計だけを持つ。操作や読取の正本にはならない。 */
+function PublicLongProgressStrip({
+  progress,
+  name,
+}: {
+  readonly progress: PublicLongProgress;
+  readonly name: string;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <section
+      data-cv-running="true"
+      data-testid="thinking-long-progress"
+      aria-label="公開作業進捗"
+      style={{ backgroundColor: "#e6f4ea", borderRadius: 8, color: "#1f2937" }}
+    >
+      <span className="cv-run-title">
+        <i aria-hidden="true" />
+        <strong className="cv-name">{name}</strong>
+        作業中
+      </span>
+      <span>
+        実行経過 <OngoingElapsed startedAt={progress.startedAt} now={nowMs} />
+      </span>
+      <span style={{ overflowWrap: "anywhere" }}>いま：{progress.phase}</span>
+      <span>
+        ステップ {progress.step}/{progress.total}
+      </span>
+    </section>
+  );
 }
 
 type JobMemberIdentity = {
@@ -168,6 +239,10 @@ export function ThinkingBar({
           );
           const refusal = jobRefusals.get(job.job_id);
           const identity = jobMemberIdentity(job, membersById);
+          const longProgress =
+            hasCaughtUpToBoundary && !hasSyncError && state.animated
+              ? readPublicLongProgress(job)
+              : null;
           return (
             <li
               key={job.job_id}
@@ -179,22 +254,28 @@ export function ThinkingBar({
                 <MemberIcon iconPresetId={identity.iconPresetId} name={identity.name} size="sm" />
               </span>
               <div className="cv-thinking-main">
-                <div className="cv-thinking-head">
-                  <strong className="cv-name">{identity.name}</strong>
-                  {state.showDots ? (
-                    <span
-                      className="cv-dots"
-                      data-animated={state.animated || undefined}
-                      aria-hidden="true"
-                    >
-                      <span />
-                      <span />
-                      <span />
-                    </span>
-                  ) : null}
-                  <span className="cv-thinking-status">{state.label}</span>
-                </div>
-                {state.liveText ? <p className="cv-thinking-live">{state.liveText}</p> : null}
+                {longProgress ? (
+                  <PublicLongProgressStrip progress={longProgress} name={identity.name} />
+                ) : (
+                  <>
+                    <div className="cv-thinking-head">
+                      <strong className="cv-name">{identity.name}</strong>
+                      {state.showDots ? (
+                        <span
+                          className="cv-dots"
+                          data-animated={state.animated || undefined}
+                          aria-hidden="true"
+                        >
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                      ) : null}
+                      <span className="cv-thinking-status">{state.label}</span>
+                    </div>
+                    {state.liveText ? <p className="cv-thinking-live">{state.liveText}</p> : null}
+                  </>
+                )}
                 {refusal ? (
                   <p className="cv-thinking-note" role="status">
                     操作は拒否されました：{refusal}

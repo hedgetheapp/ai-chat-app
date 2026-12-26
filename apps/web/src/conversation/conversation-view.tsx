@@ -1182,30 +1182,24 @@ export function ConversationView({
         )}
       </div>
 
-      {/* 新着案内（メッセージ列の下端、コンポーザの直上・骨格 §3） */}
+      {/* 未読ジャンプは1枠。入力操作領域を覆わないよう、その直上を基準に置く。
+          完了通知は末尾追従中でも出す（従来契約）。未読のみの表示は hasUnreadNew
+          （最下部では立たない）側で絞る。 */}
+      {visible ? (
+        <div style={{ position: "relative", height: 0, flexShrink: 0, minWidth: 0, zIndex: 1 }}>
+          <CompletionPills
+            notices={session.completedNotices}
+            ownerConversationId={conversationId}
+            isWindow={isInWindow}
+            jobs={session.jobSnapshots}
+            members={membersById}
+            jump={(notice) => void jump(notice)}
+            dismiss={(id) => session.dismissCompletedNotice(id)}
+            floatingUnread={{ hasUnreadNew, jumpLatest: scrollToBottom }}
+          />
+        </div>
+      ) : null}
       <div data-cv-bottom={!isInWindow || undefined}>
-        <CompletionPills
-          notices={session.completedNotices}
-          ownerConversationId={conversationId}
-          isWindow={isInWindow}
-          jobs={session.jobSnapshots}
-          members={membersById}
-          jump={(notice) => void jump(notice)}
-          dismiss={(id) => session.dismissCompletedNotice(id)}
-        />
-        {hasUnreadNew ? (
-          <div className="flex shrink-0 justify-center border-t border-border bg-background py-1.5">
-            <Button
-              variant="outline"
-              size="sm"
-              data-testid={`jump-to-latest-${conversationId}`}
-              onClick={scrollToBottom}
-            >
-              新着へ移動
-            </Button>
-          </div>
-        ) : null}
-
         {/* 会話全体で1個の共通停止（考え中表示の契約。待機中が無ければ出ない） */}
         {!isInWindow ? (
           <ConversationStopBar

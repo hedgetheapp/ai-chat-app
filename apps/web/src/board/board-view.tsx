@@ -40,7 +40,7 @@ const titles: Record<Group, string> = {
   completed: "完了（直近7日）",
 };
 const cardClass =
-  "space-y-2 rounded-[var(--radius-md)] border border-border bg-background p-[var(--board-card-padding)] text-xs [overflow-wrap:anywhere]";
+  "space-y-2 rounded-[var(--radius-card)] border border-border bg-background p-[var(--board-card-padding)] text-xs [overflow-wrap:anywhere]";
 
 export function Commander({ value }: { value: Board["commander"] }) {
   if (!value) return null;
