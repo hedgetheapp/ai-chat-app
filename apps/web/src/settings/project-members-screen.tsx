@@ -492,10 +492,10 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
           <div className="min-w-0 flex-1">
             <strong className="block min-w-0 truncate text-sm font-semibold">{display.name}</strong>
             {(sublineMain || sublineNotes) && (
-              <p className="flex min-w-0 items-baseline gap-1 text-xs text-muted-foreground">
-                {sublineMain && <span className="min-w-0 truncate">{sublineMain}</span>}
+              <p className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-xs text-muted-foreground">
+                {sublineMain && <span className="min-w-0 max-w-full truncate">{sublineMain}</span>}
                 {sublineNotes && (
-                  <span className="shrink-0">
+                  <span className="max-w-full shrink-0">
                     {sublineMain ? `・ ${sublineNotes}` : sublineNotes}
                   </span>
                 )}
@@ -779,12 +779,12 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
                             {m.name}
                           </strong>
                           {(sublineMain || sublineNotes) && (
-                            <p className="flex min-w-0 items-baseline gap-1 text-xs text-muted-foreground">
+                            <p className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-xs text-muted-foreground">
                               {sublineMain && (
-                                <span className="min-w-0 truncate">{sublineMain}</span>
+                                <span className="min-w-0 max-w-full truncate">{sublineMain}</span>
                               )}
                               {sublineNotes && (
-                                <span className="shrink-0">
+                                <span className="max-w-full shrink-0">
                                   {sublineMain ? `・ ${sublineNotes}` : sublineNotes}
                                 </span>
                               )}
