@@ -997,7 +997,11 @@ export function registerTaskOrganizeRoutes(
       }
     }
     // 1 バッチの確定後にまとめて 1 回だけ通知する。
-    await notifyConversationChanged(c.env, notifyConversationIds);
+    try {
+      await notifyConversationChanged(c.env, notifyConversationIds);
+    } catch {
+      // 通知経路の失敗は確定済みの業務応答へ波及させない。
+    }
 
     const saved = await getOperation(db, appUserId, operationId);
     if (!saved) {

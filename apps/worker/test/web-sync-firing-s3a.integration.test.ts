@@ -281,4 +281,71 @@ describe("web-sync firing points S3a (message acceptance family)", () => {
     },
     testTimeout,
   );
+
+  test(
+    "F5: WEB_SYNC_HUB の idFromName が同期的に例外を投げても、メッセージ投稿は通常成功し業務レコードが DB に存在する",
+    async () => {
+      const messageId = fixtureId();
+      let idFromNameCalls = 0;
+      const throwingHub = {
+        idFromName() {
+          idFromNameCalls += 1;
+          throw new Error("boom: idFromName failed");
+        },
+        get() {
+          throw new Error("should not be called");
+        },
+      } as unknown as DurableObjectNamespace;
+
+      const res = await app.request(
+        `${PUBLIC_ORIGIN}/api/v1/conversations/${conversationId}/messages`,
+        {
+          method: "POST",
+          headers: {
+            Cookie: cookie,
+            Origin: PUBLIC_ORIGIN,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            message_id: messageId,
+            content_md: "通知失敗時も確定する投稿",
+            recipients: [{ member_id: memberId }],
+          }),
+        },
+        { ...h.env, WEB_SYNC_HUB: throwingHub },
+      );
+
+      expect(res.status).toBe(200);
+      expect(idFromNameCalls).toBe(1);
+      const body = (await res.json()) as {
+        ack: boolean;
+        message_id: string;
+        job_ids: string[];
+      };
+      expect(body.ack).toBe(true);
+      expect(body.message_id).toBe(messageId);
+      expect(body.job_ids).toHaveLength(1);
+
+      const message = await h.appDb
+        .prepare("SELECT id, content_md, delivery_status FROM messages WHERE id = ?")
+        .bind(messageId)
+        .first<{ id: string; content_md: string; delivery_status: string }>();
+      expect(message).toEqual({
+        id: messageId,
+        content_md: "通知失敗時も確定する投稿",
+        delivery_status: "accepted",
+      });
+
+      const job = await h.appDb
+        .prepare("SELECT id, message_id, status FROM ai_jobs WHERE id = ?")
+        .bind(body.job_ids[0])
+        .first<{ id: string; message_id: string; status: string }>();
+      expect(job).toEqual({
+        id: body.job_ids[0],
+        message_id: messageId,
+        status: "queued",
+      });
+    },
+    testTimeout,
+  );
 });

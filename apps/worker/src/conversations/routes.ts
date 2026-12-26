@@ -531,7 +531,11 @@ export function registerConversationRoutes(
     const threadRow = (selectRes?.results[0] ?? null) as ConversationWithProjectRow | null;
     if (insertRes?.meta.changes === 1 && threadRow) {
       // 子会話の新規作成が確定したので、スレッド一覧にエントリが増える親会話を通知する。
-      await notifyConversationChanged(c.env, [parentId]);
+      try {
+        await notifyConversationChanged(c.env, [parentId]);
+      } catch {
+        // 通知経路の失敗は確定済みの業務応答へ波及させない。
+      }
       return c.json(toConversationDetail(threadRow), 201);
     }
     if (threadRow) {

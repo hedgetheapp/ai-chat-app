@@ -522,10 +522,14 @@ export function registerAcceptanceRoutes(
           queued_at: nowIso,
         });
         // 発言＋ジョブの確定を証拠（operations 行の新規挿入）で確かめてから通知する。
-        await notifyConversationChanged(
-          c.env,
-          await resolveNotifyConversationIds(db, conversationId),
-        );
+        try {
+          await notifyConversationChanged(
+            c.env,
+            await resolveNotifyConversationIds(db, conversationId),
+          );
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
       }
       return replayOperation(saved, fingerprint);
     }
