@@ -102,9 +102,7 @@ export async function createHarness(options?: {
     RUNNER_AUTH_TOKEN,
     RUNNER_AUTH_TOKEN_NEXT,
     ...(maxConnectionMs === undefined ? {} : { RUNNER_WS_MAX_CONNECTION_MS: maxConnectionMs }),
-    ...(options?.webSyncHub?.mode === undefined
-      ? {}
-      : { WEB_SYNC_MODE: options.webSyncHub.mode }),
+    ...(options?.webSyncHub?.mode === undefined ? {} : { WEB_SYNC_MODE: options.webSyncHub.mode }),
   };
   const mf = new Miniflare({
     modules: true,

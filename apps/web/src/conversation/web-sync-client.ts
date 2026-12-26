@@ -260,10 +260,7 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
     }
   }
 
-  function handleSubscribedFrame(
-    ws: WebSocket,
-    frame: Record<string, unknown>,
-  ): void {
+  function handleSubscribedFrame(ws: WebSocket, frame: Record<string, unknown>): void {
     if (typeof frame.request_id !== "string") return;
     if (typeof frame.conversation_id !== "string") return;
     if (typeof frame.subscription_epoch !== "number") return;
@@ -590,9 +587,7 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
     }
   }
 
-  function onHealth(
-    listener: (conversationId: string, health: WebSyncHealth) => void,
-  ): () => void {
+  function onHealth(listener: (conversationId: string, health: WebSyncHealth) => void): () => void {
     try {
       if (disconnected) return () => {};
       healthListeners.add(listener);

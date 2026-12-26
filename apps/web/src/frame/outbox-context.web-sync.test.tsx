@@ -101,6 +101,16 @@ vi.mock("../conversation/web-sync-client", () => {
 import * as webSyncClientModule from "../conversation/web-sync-client";
 import { OutboxProvider, useWebSyncClient } from "./outbox-context";
 
+function SeenSession({ id, seen }: { id: string; seen: WebSyncClient[] }) {
+  seen.push(useWebSyncClient());
+  return <div data-testid={`session-${id}`}>{id}</div>;
+}
+
+function ClientProbe({ tick, sink }: { tick: number; sink: { current: WebSyncClient | null } }) {
+  sink.current = useWebSyncClient();
+  return <div data-testid="tick">{tick}</div>;
+}
+
 function getClientRegistry(): { instances: FakeWebSyncClient[]; reset(): void } {
   return clientRegistry;
 }
@@ -155,17 +165,13 @@ describe("OutboxProvider WebSyncClient ownership", () => {
 
   it("creates exactly one client and shares the same instance with every Session", async () => {
     const seen: WebSyncClient[] = [];
-    function Session({ id }: { id: string }) {
-      seen.push(useWebSyncClient());
-      return <div data-testid={`session-${id}`}>{id}</div>;
-    }
 
     const engine = createFakeEngine();
     const { unmount } = render(
       <StrictMode>
         <OutboxProvider engine={engine}>
-          <Session id="a" />
-          <Session id="b" />
+          <SeenSession id="a" seen={seen} />
+          <SeenSession id="b" seen={seen} />
         </OutboxProvider>
       </StrictMode>,
     );
@@ -256,16 +262,12 @@ describe("OutboxProvider WebSyncClient ownership", () => {
   });
 
   it("follows shared client generation changes while mounted and closes the current generation on unmount", async () => {
-    let latestClient: WebSyncClient | null = null;
-    function Probe({ tick }: { tick: number }) {
-      latestClient = useWebSyncClient();
-      return <div data-testid="tick">{tick}</div>;
-    }
+    const latestClientRef: { current: WebSyncClient | null } = { current: null };
 
     const engine = createFakeEngine();
     const { rerender, unmount } = render(
       <OutboxProvider engine={engine}>
-        <Probe tick={1} />
+        <ClientProbe tick={1} sink={latestClientRef} />
       </OutboxProvider>,
     );
 
@@ -276,16 +278,16 @@ describe("OutboxProvider WebSyncClient ownership", () => {
 
     const first = getClientRegistry().instances[0] as FakeWebSyncClient;
     expect(first).toBeDefined();
-    expect(latestClient).toBe(first);
-    expect(latestClient).toBe(webSyncClientModule.getSharedWebSyncClient());
+    expect(latestClientRef.current).toBe(first);
+    expect(latestClientRef.current).toBe(webSyncClientModule.getSharedWebSyncClient());
 
     // 同一世代の再レンダリングでは同一実体が返る。
     rerender(
       <OutboxProvider engine={engine}>
-        <Probe tick={2} />
+        <ClientProbe tick={2} sink={latestClientRef} />
       </OutboxProvider>,
     );
-    expect(latestClient).toBe(first);
+    expect(latestClientRef.current).toBe(first);
     expect(getClientRegistry().instances).toHaveLength(1);
 
     // マウントしたまま disconnect() で世代を交代させる。
@@ -296,15 +298,15 @@ describe("OutboxProvider WebSyncClient ownership", () => {
     const second = getClientRegistry().instances[1] as FakeWebSyncClient;
     expect(second).toBeDefined();
     expect(second).not.toBe(first);
-    expect(latestClient).toBe(second);
-    expect(latestClient).toBe(webSyncClientModule.getSharedWebSyncClient());
+    expect(latestClientRef.current).toBe(second);
+    expect(latestClientRef.current).toBe(webSyncClientModule.getSharedWebSyncClient());
     expect(first.disconnectCalls()).toBe(1);
 
     // 旧実体への再 disconnect は現世代を交代させない。
     await act(async () => {
       first.disconnect();
     });
-    expect(latestClient).toBe(second);
+    expect(latestClientRef.current).toBe(second);
     expect(webSyncClientModule.getSharedWebSyncClient()).toBe(second);
     expect(getClientRegistry().instances).toHaveLength(2);
 

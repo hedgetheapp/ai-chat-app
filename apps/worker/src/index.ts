@@ -23,9 +23,7 @@ import { registerRunnerHubRoutes } from "./runner-hub";
 import { registerRunnerStatusRoutes } from "./runner-status";
 import { registerSeatEventRoutes } from "./seat-events/routes";
 import { registerSeatWsRoutes } from "./seat-ws";
-import { registerWebSyncRoutes } from "./web-sync-ws";
 import { googleConfig, googlePublicationReady } from "./security/google-binding";
-
 import { requirePublicHost } from "./security/host";
 import { requireOrigin } from "./security/origin";
 import type { FixedWindowCounter } from "./security/rate-limit";
@@ -37,10 +35,10 @@ import { registerSettingsRoutes } from "./settings/routes";
 import { registerTaskOrganizeRoutes } from "./tasks/organize";
 import { registerTaskRoutes } from "./tasks/routes";
 import { notifyConversationChanged } from "./web-sync-notify";
+import { registerWebSyncRoutes } from "./web-sync-ws";
 
 export { RunnerHub } from "./runner-hub";
 export { WebSyncHub } from "./web-sync-hub";
-
 
 type AppOptions = {
   now?: () => number;

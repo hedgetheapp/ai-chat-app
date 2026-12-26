@@ -49,13 +49,13 @@ import {
   requiredString,
 } from "../settings/members";
 import { selectTaskListVersionStatement } from "../tasks/list-versions";
-import { notifyConversationChanged } from "../web-sync-notify";
 import {
   type OrganizeContextTask,
   parseTaskOrganizeRequest,
   type TaskOrganizeContext,
   validateAndNormalizeProposal,
 } from "../tasks/organize-proposal";
+import { notifyConversationChanged } from "../web-sync-notify";
 import type { RouteOptions } from "./acceptance";
 import { processPendingHandoffs } from "./baton";
 import { normalizePublicSteps, readPublicSteps, serializePublicSteps } from "./public-steps";
@@ -895,7 +895,9 @@ const replyMessageIndex = 1;
  * 返信文の確定が実際に適用されたかを、確定発言の INSERT の結果メタで確かめる（S3b）。
  * 再試行で変更が無かった経路では false になり、通知しない。
  */
-export function replyMessageCommitted(results: readonly { meta?: { changes?: number } }[]): boolean {
+export function replyMessageCommitted(
+  results: readonly { meta?: { changes?: number } }[],
+): boolean {
   return (results[replyMessageIndex]?.meta?.changes ?? 0) === 1;
 }
 
@@ -1384,7 +1386,15 @@ export function registerRunnerJobRoutes(
 
     let hadConflict = false;
     for (const job of results) {
-      const response = await claimCandidate(c.env, db, job, runnerId, runtimeEnvId, nowIso, expiresAt);
+      const response = await claimCandidate(
+        c.env,
+        db,
+        job,
+        runnerId,
+        runtimeEnvId,
+        nowIso,
+        expiresAt,
+      );
       if (response instanceof Response) return response;
       if (response === null) hadConflict = true;
     }

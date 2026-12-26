@@ -126,6 +126,18 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
   }
 }
 
+function R1SessionProbe({
+  sink,
+  conversationId,
+}: {
+  sink: { current: WebSyncClient | null };
+  conversationId: string;
+}) {
+  sink.current = useWebSyncClient();
+  useConversationSyncSession(conversationId);
+  return null;
+}
+
 function OutboxTestWrapper({
   engine,
   children,
@@ -2586,9 +2598,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
         b9_revision: 5,
         messages: [makeMessage({ id: "old", server_seq: 99, turn_seq: 1 })],
         job_snapshot: [makeJob({ job_id: "old-job", status: "completed" })],
-        thread_reply_counts: [
-          { conversation_id: "child", root_message_id: "old", reply_count: 1 },
-        ],
+        thread_reply_counts: [{ conversation_id: "child", root_message_id: "old", reply_count: 1 }],
       }),
       // カーソル 99 からの読み取りが会話切り詰め（boundary_seq=0）の reset_required を返す
       rawSyncBody({
@@ -2675,16 +2685,11 @@ describe("WebSyncClient single instance between OutboxProvider and Session (R1)"
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse(makeSyncResponse()));
 
     const engine = createTestEngine("r1-single-instance");
-    let providerClient: WebSyncClient | null = null;
-    function Probe() {
-      providerClient = useWebSyncClient();
-      useConversationSyncSession("conv-r1");
-      return null;
-    }
+    const providerClientRef: { current: WebSyncClient | null } = { current: null };
 
     const { unmount } = render(
       <OutboxProvider engine={engine}>
-        <Probe />
+        <R1SessionProbe sink={providerClientRef} conversationId="conv-r1" />
       </OutboxProvider>,
     );
 
@@ -2692,11 +2697,11 @@ describe("WebSyncClient single instance between OutboxProvider and Session (R1)"
       await flushMicrotasks();
     });
 
-    expect(providerClient).not.toBeNull();
+    expect(providerClientRef.current).not.toBeNull();
     expect(sockets).toHaveLength(1);
     expect(sockets[0]?.closeCalls).toBe(0);
 
-    providerClient!.disconnect();
+    providerClientRef.current!.disconnect();
     expect(sockets[0]?.closeCalls).toBe(1);
     expect(sockets[0]?.readyState).toBe(3);
 
@@ -2731,15 +2736,10 @@ describe("WebSyncClient single instance between OutboxProvider and Session (R1)"
 
     const engine = createTestEngine("r1b-generation-turnover");
     const latestProviderClient: { current: WebSyncClient | null } = { current: null };
-    function Probe({ conversationId }: { conversationId: string }) {
-      latestProviderClient.current = useWebSyncClient();
-      useConversationSyncSession(conversationId);
-      return null;
-    }
 
     const { rerender, unmount } = render(
       <OutboxProvider engine={engine}>
-        <Probe conversationId="conv-r1b-1" />
+        <R1SessionProbe sink={latestProviderClient} conversationId="conv-r1b-1" />
       </OutboxProvider>,
     );
 
@@ -2770,7 +2770,7 @@ describe("WebSyncClient single instance between OutboxProvider and Session (R1)"
     // 交代後の状態で新しく作られた Session の push 実体が context 値と同一であること。
     rerender(
       <OutboxProvider engine={engine}>
-        <Probe conversationId="conv-r1b-2" />
+        <R1SessionProbe sink={latestProviderClient} conversationId="conv-r1b-2" />
       </OutboxProvider>,
     );
 

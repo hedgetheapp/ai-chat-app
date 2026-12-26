@@ -166,23 +166,45 @@ describe("web-sync hub (S1a)", () => {
       await isolated(async (h) => {
         const { ws, c } = await connect(h);
         ws.send(
-          JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: convA }),
+          JSON.stringify({
+            v: 1,
+            type: "subscribe",
+            request_id: randomUUID(),
+            conversation_id: convA,
+          }),
         );
-        const ackA = await c.waitFor((f) => f?.type === "subscribed" && f.conversation_id === convA, "ack A");
+        const ackA = await c.waitFor(
+          (f) => f?.type === "subscribed" && f.conversation_id === convA,
+          "ack A",
+        );
         expect(ackA.subscription_epoch).toBe(1);
         expect([...ackA.subscriptions].sort()).toEqual([convA]);
 
         ws.send(
-          JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: convB }),
+          JSON.stringify({
+            v: 1,
+            type: "subscribe",
+            request_id: randomUUID(),
+            conversation_id: convB,
+          }),
         );
-        const ackB = await c.waitFor((f) => f?.type === "subscribed" && f.conversation_id === convB, "ack B");
+        const ackB = await c.waitFor(
+          (f) => f?.type === "subscribed" && f.conversation_id === convB,
+          "ack B",
+        );
         expect([...ackB.subscriptions].sort()).toEqual([convA, convB].sort());
 
         ws.send(
-          JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: convA }),
+          JSON.stringify({
+            v: 1,
+            type: "subscribe",
+            request_id: randomUUID(),
+            conversation_id: convA,
+          }),
         );
         const ackA2 = await c.waitFor(
-          (f) => f?.type === "subscribed" && f.conversation_id === convA && f.subscription_epoch === 2,
+          (f) =>
+            f?.type === "subscribed" && f.conversation_id === convA && f.subscription_epoch === 2,
           "ack A2",
         );
         expect(ackA2.subscription_epoch).toBe(2);
@@ -235,7 +257,12 @@ describe("web-sync hub (S1a)", () => {
       await isolated(async (h) => {
         const { ws, c } = await connect(h);
         ws.send(
-          JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: convA }),
+          JSON.stringify({
+            v: 1,
+            type: "subscribe",
+            request_id: randomUUID(),
+            conversation_id: convA,
+          }),
         );
         await c.waitFor((f) => f?.type === "subscribed", "ack");
         await notify(h, convA);
@@ -254,7 +281,12 @@ describe("web-sync hub (S1a)", () => {
       await isolated(async (h) => {
         const { ws, c } = await connect(h);
         ws.send(
-          JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: convA }),
+          JSON.stringify({
+            v: 1,
+            type: "subscribe",
+            request_id: randomUUID(),
+            conversation_id: convA,
+          }),
         );
         await c.waitFor((f) => f?.type === "subscribed", "ack");
         await notify(h, convA);
@@ -276,15 +308,17 @@ describe("web-sync hub (S1a)", () => {
       await isolated(async (h) => {
         const { ws, c } = await connect(h);
         ws.send(
-          JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: convA }),
+          JSON.stringify({
+            v: 1,
+            type: "subscribe",
+            request_id: randomUUID(),
+            conversation_id: convA,
+          }),
         );
         await c.waitFor((f) => f?.type === "subscribed", "ack");
         await h.authDb.prepare('DELETE FROM "session" WHERE id = ?').bind(sessionId).run();
         await notify(h, convA);
-        const close = await Promise.race([
-          c.closed,
-          sleep(15_000).then(() => null),
-        ]);
+        const close = await Promise.race([c.closed, sleep(15_000).then(() => null)]);
         expect(close).not.toBeNull();
         expect(c.count(isChanged(convA))).toBe(0);
         ws.close();
@@ -314,7 +348,12 @@ describe("web-sync hub (S1a)", () => {
       await isolated(async (h) => {
         const { ws, c } = await connect(h);
         ws.send(
-          JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: convA }),
+          JSON.stringify({
+            v: 1,
+            type: "subscribe",
+            request_id: randomUUID(),
+            conversation_id: convA,
+          }),
         );
         await c.waitFor((f) => f?.type === "subscribed", "ack");
         await h.authDb.prepare('DELETE FROM "session" WHERE id = ?').bind(sessionId).run();
@@ -342,13 +381,23 @@ describe("web-sync hub (S1a)", () => {
       await isolated(async (h) => {
         const { ws, c } = await connect(h);
         ws.send(
-          JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: convA }),
+          JSON.stringify({
+            v: 1,
+            type: "subscribe",
+            request_id: randomUUID(),
+            conversation_id: convA,
+          }),
         );
         await c.waitFor((f) => f?.type === "subscribed", "ack");
         await h.authDb.prepare('DELETE FROM "session" WHERE id = ?').bind(sessionId).run();
         const framesBefore = c.frames.length;
         ws.send(
-          JSON.stringify({ v: 1, type: "unsubscribe", request_id: randomUUID(), conversation_id: convA }),
+          JSON.stringify({
+            v: 1,
+            type: "unsubscribe",
+            request_id: randomUUID(),
+            conversation_id: convA,
+          }),
         );
         const close = await Promise.race([c.closed, sleep(15_000).then(() => null)]);
         expect(close).not.toBeNull();
@@ -365,7 +414,12 @@ describe("web-sync hub (S1a)", () => {
       await isolated(async (h) => {
         const { ws, c } = await connect(h);
         ws.send(
-          JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: convA }),
+          JSON.stringify({
+            v: 1,
+            type: "subscribe",
+            request_id: randomUUID(),
+            conversation_id: convA,
+          }),
         );
         await c.waitFor((f) => f?.type === "subscribed", "ack");
         await notify(h, convA);
@@ -400,7 +454,12 @@ describe("web-sync hub (S1a)", () => {
         const { ws, c } = await connect(h);
         for (const id of ids) {
           ws.send(
-            JSON.stringify({ v: 1, type: "subscribe", request_id: randomUUID(), conversation_id: id }),
+            JSON.stringify({
+              v: 1,
+              type: "subscribe",
+              request_id: randomUUID(),
+              conversation_id: id,
+            }),
           );
         }
         const close = await Promise.race([c.closed, sleep(20_000).then(() => null)]);

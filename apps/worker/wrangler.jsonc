@@ -83,7 +83,6 @@
       }
     },
     "prod": {
-
       "name": "ai-chat-app-worker-prod",
       // 判断1 の見直し（2026-12-19）により prod も workers.dev で公開する。
       // 独自ドメインは使わないため routes（custom_domain）は設定しない。

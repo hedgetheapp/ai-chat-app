@@ -19,11 +19,7 @@ import type {
   SyncSummary,
   ThreadReplyCountEntry,
 } from "./types";
-import {
-  getSharedWebSyncClient,
-  type WebSyncClient,
-  type WebSyncHealth,
-} from "./web-sync-client";
+import { getSharedWebSyncClient, type WebSyncClient, type WebSyncHealth } from "./web-sync-client";
 
 /** 進行中ポーリングの速い相（活動直後）の間隔 */
 export const ACTIVE_SYNC_POLL_FAST_MS = 1_000;
@@ -104,7 +100,10 @@ function adoptDisplayCandidate<T>(
   if (candidate.kind !== "full" && candidate.kind !== "incremental") {
     return reject("invalid_kind");
   }
-  if (!Object.prototype.hasOwnProperty.call(candidate, "display") || candidate.display === undefined) {
+  if (
+    !Object.prototype.hasOwnProperty.call(candidate, "display") ||
+    candidate.display === undefined
+  ) {
     return reject("missing_display");
   }
   const least = minimumDisplayRevision(candidate.pageRevisions);
@@ -481,10 +480,7 @@ class Session {
       return;
     }
     const now = Date.now();
-    const dueAt = Math.max(
-      (this.lastReconcileFiredAt || now) + SYNC_RECONCILE_INTERVAL_MS,
-      now,
-    );
+    const dueAt = Math.max((this.lastReconcileFiredAt || now) + SYNC_RECONCILE_INTERVAL_MS, now);
     if (this.reconcileTimer !== undefined && this.reconcileDueAt <= dueAt) return;
     window.clearTimeout(this.reconcileTimer);
     this.reconcileDueAt = dueAt;

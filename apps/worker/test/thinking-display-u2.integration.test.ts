@@ -493,19 +493,25 @@ describe("考え中表示 U2 進捗の専用口と同期露出", () => {
 
       // (a) 初回記録で1回発火する
       expect(
-        await (await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env)).json(),
+        await (
+          await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env)
+        ).json(),
       ).toEqual({ accepted: true });
       expect(fake.notified).toEqual([fixture.conversation]);
 
       // (b) 同一内容をより大きい seq で再記録しても通知は増えない
       expect(
-        await (await progressWithEnv(claim, { seq: 2, kind: "phase", phase: "確認中" }, env)).json(),
+        await (
+          await progressWithEnv(claim, { seq: 2, kind: "phase", phase: "確認中" }, env)
+        ).json(),
       ).toEqual({ accepted: true });
       expect(fake.notified).toHaveLength(1);
 
       // (c) phase / kind / live_text が変われば発火する
       expect(
-        await (await progressWithEnv(claim, { seq: 3, kind: "phase", phase: "整理中" }, env)).json(),
+        await (
+          await progressWithEnv(claim, { seq: 3, kind: "phase", phase: "整理中" }, env)
+        ).json(),
       ).toEqual({ accepted: true });
       expect(fake.notified).toHaveLength(2);
 
@@ -544,7 +550,9 @@ describe("考え中表示 U2 進捗の専用口と同期露出", () => {
       const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
 
       expect(
-        await (await progressWithEnv(claim, { seq: 5, kind: "phase", phase: "確認中" }, env)).json(),
+        await (
+          await progressWithEnv(claim, { seq: 5, kind: "phase", phase: "確認中" }, env)
+        ).json(),
       ).toEqual({ accepted: true });
       expect(fake.notified).toHaveLength(1);
 
@@ -634,7 +642,9 @@ describe("考え中表示 U2 進捗の専用口と同期露出", () => {
       const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
 
       expect(
-        await (await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env)).json(),
+        await (
+          await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env)
+        ).json(),
       ).toEqual({ accepted: true });
       expect(fake.notified).toHaveLength(1);
 
@@ -673,7 +683,9 @@ describe("考え中表示 U2 進捗の専用口と同期露出", () => {
       const env = { ...harness.env, WEB_SYNC_MODE: "primary", WEB_SYNC_HUB: fake.hub };
 
       expect(
-        await (await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env)).json(),
+        await (
+          await progressWithEnv(claim, { seq: 1, kind: "phase", phase: "確認中" }, env)
+        ).json(),
       ).toEqual({ accepted: true });
       expect(fake.notified).toHaveLength(1);
 

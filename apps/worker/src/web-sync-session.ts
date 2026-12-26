@@ -16,9 +16,7 @@ export async function resolveWebSyncSession(
   sessionHash: string,
 ): Promise<{ expiresAtMs: number } | null> {
   try {
-    const appUser = await env.APP_DB.prepare(
-      "SELECT auth_subject_id FROM app_users WHERE id = ?1",
-    )
+    const appUser = await env.APP_DB.prepare("SELECT auth_subject_id FROM app_users WHERE id = ?1")
       .bind(appUserId)
       .first<AppUserRow>();
 
@@ -40,9 +38,7 @@ export async function resolveWebSyncSession(
       if (hash !== sessionHash) continue;
 
       const expiresAtMs =
-        typeof row.expiresAt === "number"
-          ? row.expiresAt
-          : Date.parse(String(row.expiresAt));
+        typeof row.expiresAt === "number" ? row.expiresAt : Date.parse(String(row.expiresAt));
       if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
         return null;
       }

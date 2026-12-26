@@ -38,10 +38,7 @@ async function readAppUserId(env: WorkerEnv): Promise<string | null> {
   return id;
 }
 
-async function resolveAppUserId(
-  env: WorkerEnv,
-  correlation: unknown,
-): Promise<string | null> {
+async function resolveAppUserId(env: WorkerEnv, correlation: unknown): Promise<string | null> {
   try {
     return await readAppUserId(env);
   } catch {

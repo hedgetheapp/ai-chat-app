@@ -93,11 +93,7 @@ function lastSubscribeRequestId(ws: FakeWebSocket, conversationId: string): stri
   return last.request_id;
 }
 
-function subscribedAck(
-  requestId: string,
-  conversationId: string,
-  subscriptions: string[],
-): string {
+function subscribedAck(requestId: string, conversationId: string, subscriptions: string[]): string {
   return JSON.stringify({
     v: 1,
     type: "subscribed",
@@ -205,9 +201,7 @@ describe("WebSyncClient (C1)", () => {
     expect(FakeWebSocket.instances.length).toBe(2);
     const ws2 = FakeWebSocket.instances[1]!;
     ws2.open();
-    const resub = ws2.frames().filter(
-      (f) => f.type === "subscribe" && f.conversation_id === convA,
-    );
+    const resub = ws2.frames().filter((f) => f.type === "subscribe" && f.conversation_id === convA);
     expect(resub.length).toBe(1);
     client.disconnect();
   });
@@ -245,9 +239,7 @@ describe("WebSyncClient (C1)", () => {
     const ws = FakeWebSocket.instances[0]!;
     ws.open();
     // 送信した覚えのない request_id の ack は、型が正しくても採用しない。
-    ws.serverMessage(
-      subscribedAck("11111111-1111-4111-8111-111111111111", convA, [convA]),
-    );
+    ws.serverMessage(subscribedAck("11111111-1111-4111-8111-111111111111", convA, [convA]));
     expect(health).not.toHaveBeenCalledWith(convA, "healthy");
     ws.serverMessage(changedFrame(convA));
     expect(changed).not.toHaveBeenCalled();

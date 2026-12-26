@@ -150,8 +150,7 @@ export async function resolveNotifyConversationIds(
       .prepare("SELECT scope_type, parent_conversation_id FROM conversations WHERE id = ?")
       .bind(conversationId)
       .first<{ scope_type: string; parent_conversation_id: string | null }>();
-    const parentId =
-      row?.scope_type === "thread" ? (row.parent_conversation_id ?? null) : null;
+    const parentId = row?.scope_type === "thread" ? (row.parent_conversation_id ?? null) : null;
     return parentId === null ? [conversationId] : [conversationId, parentId];
   } catch {
     return [conversationId];

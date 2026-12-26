@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createAuth } from "../src/auth";
 import { createApp } from "../src/index";
 import * as members from "../src/settings/members";
-import { createHarness, PUBLIC_ORIGIN, type Harness } from "./harness";
+import { createHarness, type Harness, PUBLIC_ORIGIN } from "./harness";
 
 // 束D P-1 実装 S3a（発火点：メッセージ確定系）の受け入れテスト。
 // DeepSeek 切替にあたり実装より先に固定した（fail-before / pass-after の対照を取る）。
@@ -126,9 +126,7 @@ class WsClient {
   }
 
   changedFor(conversation: string): Frame[] {
-    return this.frames.filter(
-      (f) => f.type === "changed" && f.conversation_id === conversation,
-    );
+    return this.frames.filter((f) => f.type === "changed" && f.conversation_id === conversation);
   }
 
   async waitFor(pred: (f: Frame) => boolean, timeoutMs: number): Promise<Frame> {

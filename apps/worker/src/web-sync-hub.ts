@@ -10,8 +10,7 @@ const RATE_WINDOW_MS = 60_000;
 const AGGREGATION_WINDOW_MS = 250;
 
 const UTF8_ENCODER = new TextEncoder();
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type PendingChanged = {
   windowEndMs: number;
@@ -55,10 +54,7 @@ function isUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_PATTERN.test(value);
 }
 
-function hasOnlyKeys(
-  value: Record<string, unknown>,
-  allowed: readonly string[],
-): boolean {
+function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
   const allowedSet = new Set(allowed);
   return Object.keys(value).every((key) => allowedSet.has(key));
 }
@@ -125,11 +121,7 @@ function readConnection(socket: WebSocket): WebSyncConnection | undefined {
   }
 }
 
-function consumeRate(
-  connection: WebSyncConnection,
-  now: number,
-  exempt: boolean,
-): RateResult {
+function consumeRate(connection: WebSyncConnection, now: number, exempt: boolean): RateResult {
   let rateWindowStartMs = connection.rateWindowStartMs;
   let rateCount = connection.rateCount;
 
@@ -201,10 +193,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
 
-    const expiresAtMs = Math.min(
-      connectedAt + MAX_CONNECTION_MS,
-      session.expiresAtMs,
-    );
+    const expiresAtMs = Math.min(connectedAt + MAX_CONNECTION_MS, session.expiresAtMs);
 
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, [connectionId]);
@@ -312,9 +301,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
 
     let exists = false;
     try {
-      const row = await this.env.APP_DB.prepare(
-        "SELECT id FROM conversations WHERE id = ?1",
-      )
+      const row = await this.env.APP_DB.prepare("SELECT id FROM conversations WHERE id = ?1")
         .bind(conversationId)
         .first<{ id: string }>();
       exists = row !== null;
@@ -332,12 +319,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
       if (!this.persist(socket, rateConnection)) return;
 
       if (!rate.allowed) {
-        await this.sendError(
-          socket,
-          rateConnection,
-          "rate_limited",
-          requestId,
-        );
+        await this.sendError(socket, rateConnection, "rate_limited", requestId);
         return;
       }
 
@@ -346,13 +328,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     }
 
     if (isNew && connection.subscriptions.length >= MAX_SUBSCRIPTIONS) {
-      await this.sendError(
-        socket,
-        connection,
-        "too_many_subscriptions",
-        requestId,
-        1008,
-      );
+      await this.sendError(socket, connection, "too_many_subscriptions", requestId, 1008);
       this.discardPending(socket);
       closeSocket(socket, 1008);
       return;
@@ -426,9 +402,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
       return;
     }
 
-    const subscriptions = rateConnection.subscriptions.filter(
-      (id) => id !== conversationId,
-    );
+    const subscriptions = rateConnection.subscriptions.filter((id) => id !== conversationId);
     const pending = { ...rateConnection.pending };
     delete pending[conversationId];
 
@@ -450,10 +424,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     await this.schedule();
   }
 
-  private async handleMessage(
-    socket: WebSocket,
-    message: string | ArrayBuffer,
-  ): Promise<void> {
+  private async handleMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (socket.readyState !== WebSocket.OPEN) return;
 
     if (typeof message === "string" && message === "ping") {
@@ -517,19 +488,9 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     }
 
     if (type === "subscribe") {
-      await this.handleSubscribe(
-        socket,
-        connection,
-        parsed.request_id,
-        parsed.conversation_id,
-      );
+      await this.handleSubscribe(socket, connection, parsed.request_id, parsed.conversation_id);
     } else {
-      await this.handleUnsubscribe(
-        socket,
-        connection,
-        parsed.request_id,
-        parsed.conversation_id,
-      );
+      await this.handleUnsubscribe(socket, connection, parsed.request_id, parsed.conversation_id);
     }
   }
 
@@ -548,11 +509,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     );
     const now = Date.now();
 
-    if (
-      !session ||
-      session.expiresAtMs <= now ||
-      now >= connection.expiresAtMs
-    ) {
+    if (!session || session.expiresAtMs <= now || now >= connection.expiresAtMs) {
       this.discardPending(socket);
       closeSocket(socket, invalidCloseCode);
       return false;
@@ -574,10 +531,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     }
   }
 
-  private persist(
-    socket: WebSocket,
-    connection: WebSyncConnection,
-  ): boolean {
+  private persist(socket: WebSocket, connection: WebSyncConnection): boolean {
     try {
       socket.serializeAttachment(connection);
       return true;
@@ -625,19 +579,10 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     return this.sendValidated(socket, connection, payload, invalidCloseCode);
   }
 
-  private async rejectFrame(
-    socket: WebSocket,
-    requestId?: string,
-  ): Promise<void> {
+  private async rejectFrame(socket: WebSocket, requestId?: string): Promise<void> {
     const connection = readConnection(socket);
     if (connection) {
-      await this.sendError(
-        socket,
-        connection,
-        "invalid_frame",
-        requestId,
-        1008,
-      );
+      await this.sendError(socket, connection, "invalid_frame", requestId, 1008);
     }
     this.discardPending(socket);
     closeSocket(socket, 1008);
@@ -695,9 +640,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
       const trailingConversations: string[] = [];
       let hasDue = false;
 
-      for (const [conversationId, entry] of Object.entries(
-        connection.pending,
-      )) {
+      for (const [conversationId, entry] of Object.entries(connection.pending)) {
         if (entry.windowEndMs > now) continue;
 
         hasDue = true;
@@ -727,15 +670,10 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     await this.schedule();
   }
 
-  override webSocketMessage(
-    socket: WebSocket,
-    message: string | ArrayBuffer,
-  ): Promise<void> {
-    return this.runExclusive(() => this.handleMessage(socket, message)).catch(
-      () => {
-        closeSocket(socket, 1000);
-      },
-    );
+  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    return this.runExclusive(() => this.handleMessage(socket, message)).catch(() => {
+      closeSocket(socket, 1000);
+    });
   }
 
   override webSocketClose(): void {}

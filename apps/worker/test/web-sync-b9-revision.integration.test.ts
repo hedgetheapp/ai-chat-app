@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createAuth } from "../src/auth";
 import { createApp } from "../src/index";
 import * as members from "../src/settings/members";
-import { createHarness, PUBLIC_ORIGIN, RUNNER_AUTH_TOKEN, type Harness } from "./harness";
+import { createHarness, type Harness, PUBLIC_ORIGIN, RUNNER_AUTH_TOKEN } from "./harness";
 
 // 束D P-1 実装 S3d（B9 サーバー側配線：b9_revision）の受け入れテスト。
 // 設計 design-p1.md §8.2／§14（S3d）に合わせ、b9_revision が +1 されるのは
