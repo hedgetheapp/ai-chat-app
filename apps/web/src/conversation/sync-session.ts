@@ -20,7 +20,7 @@ import type {
   ThreadReplyCountEntry,
 } from "./types";
 import {
-  createWebSyncClient,
+  getSharedWebSyncClient,
   type WebSyncClient,
   type WebSyncHealth,
 } from "./web-sync-client";
@@ -49,13 +49,6 @@ function resolveWebSyncMode(): WebSyncMode {
   };
   const value = meta.env?.VITE_WEB_SYNC_MODE;
   return value === "shadow" || value === "primary" ? value : "off";
-}
-
-let sharedWebSyncClient: WebSyncClient | null = null;
-
-function getSharedWebSyncClient(): WebSyncClient {
-  if (!sharedWebSyncClient) sharedWebSyncClient = createWebSyncClient();
-  return sharedWebSyncClient;
 }
 
 function isDisplayRevision(value: unknown): value is number {

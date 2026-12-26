@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import {
-  createWebSyncClient,
+  getSharedWebSyncClient,
   type WebSyncClient,
 } from "../conversation/web-sync-client";
 import {
@@ -65,7 +65,7 @@ export function OutboxProvider({
   // タブに 1 つだけ生成する WebSyncClient（配下の Session 群で共有する）。
   const ownedWebSyncClientRef = useRef<WebSyncClient | null>(null);
   if (!injectedWebSyncClient && !ownedWebSyncClientRef.current) {
-    ownedWebSyncClientRef.current = createWebSyncClient();
+    ownedWebSyncClientRef.current = getSharedWebSyncClient();
   }
   const ownedWebSyncClient = injectedWebSyncClient ? null : ownedWebSyncClientRef.current;
   const webSyncClient = injectedWebSyncClient ?? ownedWebSyncClient;

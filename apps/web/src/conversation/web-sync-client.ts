@@ -658,3 +658,24 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
     disconnect,
   };
 }
+
+let sharedWebSyncClient: WebSyncClient | null = null;
+
+/**
+ * タブ内で共有する単一の WebSyncClient を返す。
+ * disconnect が呼ばれたら保持を解除し、次回呼び出し時に新しい実体を生成する。
+ */
+export function getSharedWebSyncClient(): WebSyncClient {
+  if (sharedWebSyncClient !== null) return sharedWebSyncClient;
+
+  const client = createWebSyncClient();
+  const origDisconnect = client.disconnect;
+  client.disconnect = () => {
+    if (sharedWebSyncClient === client) {
+      sharedWebSyncClient = null;
+    }
+    origDisconnect.call(client);
+  };
+  sharedWebSyncClient = client;
+  return client;
+}

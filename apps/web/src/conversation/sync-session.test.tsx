@@ -13,7 +13,7 @@ import "fake-indexeddb/auto";
 import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { OutboxProvider } from "../frame";
+import { OutboxProvider, useWebSyncClient } from "../frame";
 import {
   type ConfirmedMessage,
   InMemoryBroadcastBus,
@@ -33,6 +33,7 @@ import {
   useConversationSyncSession,
 } from "./sync-session";
 import type { ConversationSyncResponse, SyncJobSnapshot } from "./types";
+import type { WebSyncClient } from "./web-sync-client";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -2634,5 +2635,70 @@ describe("useConversationSyncSession (判断2・4)", () => {
     expect(result.current.jobSnapshots).toEqual([]);
     expect(result.current.threadReplyCounts).toEqual({});
     expect(result.current.syncError).toBeNull();
+  });
+});
+
+describe("WebSyncClient single instance between OutboxProvider and Session (R1)", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("disconnecting the OutboxProvider client closes the WebSocket owned by Session", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("VITE_WEB_SYNC_MODE", "shadow");
+
+    const sockets: Array<{ closeCalls: number; readyState: number }> = [];
+    class FakeWebSocket {
+      readyState = 1;
+      closeCalls = 0;
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      send(): void {}
+      close(): void {
+        this.closeCalls += 1;
+        this.readyState = 3;
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse(makeSyncResponse()));
+
+    const engine = createTestEngine("r1-single-instance");
+    let providerClient: WebSyncClient | null = null;
+    function Probe() {
+      providerClient = useWebSyncClient();
+      useConversationSyncSession("conv-r1");
+      return null;
+    }
+
+    const { unmount } = render(
+      <OutboxProvider engine={engine}>
+        <Probe />
+      </OutboxProvider>,
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    expect(providerClient).not.toBeNull();
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]?.closeCalls).toBe(0);
+
+    providerClient!.disconnect();
+    expect(sockets[0]?.closeCalls).toBe(1);
+    expect(sockets[0]?.readyState).toBe(3);
+
+    unmount();
+    await act(async () => {
+      vi.runAllTimers();
+    });
+    engine.stop();
   });
 });

@@ -19,7 +19,11 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createWebSyncClient, type WebSyncHealth } from "./web-sync-client";
+import {
+  createWebSyncClient,
+  getSharedWebSyncClient,
+  type WebSyncHealth,
+} from "./web-sync-client";
 
 type Handler = (ev: { data?: string }) => void;
 
@@ -320,5 +324,28 @@ describe("WebSyncClient (C1)", () => {
     ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convB), convB, [convA, convB]));
     expect(health).toHaveBeenCalledWith(convB, "healthy");
     client.disconnect();
+  });
+});
+
+describe("getSharedWebSyncClient (R1)", () => {
+  afterEach(() => {
+    getSharedWebSyncClient().disconnect();
+  });
+
+  it("returns the same instance when called twice", () => {
+    const first = getSharedWebSyncClient();
+    const second = getSharedWebSyncClient();
+    expect(second).toBe(first);
+  });
+
+  it("returns a new instance after the current shared instance is disconnected", () => {
+    const first = getSharedWebSyncClient();
+    first.disconnect();
+    const second = getSharedWebSyncClient();
+    expect(second).not.toBe(first);
+
+    // 破棄済み旧実体の disconnect 再呼び出しは、新しい共有実体の保持を解除しない。
+    first.disconnect();
+    expect(getSharedWebSyncClient()).toBe(second);
   });
 });

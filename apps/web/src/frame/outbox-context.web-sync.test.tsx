@@ -11,10 +11,18 @@ interface FakeWebSyncClient extends WebSyncClient {
 
 const clientRegistry = vi.hoisted(() => {
   const instances: FakeWebSyncClient[] = [];
+  let shared: FakeWebSyncClient | null = null;
   return {
     instances,
+    getShared() {
+      return shared;
+    },
+    setShared(client: FakeWebSyncClient | null) {
+      shared = client;
+    },
     reset() {
       instances.length = 0;
+      shared = null;
     },
   };
 });
@@ -50,7 +58,23 @@ vi.mock("../conversation/web-sync-client", () => {
     }
   }
 
-  return { createWebSyncClient: vi.fn(() => new FakeWebSyncClientImpl()) };
+  const createWebSyncClient = vi.fn(() => new FakeWebSyncClientImpl());
+  const getSharedWebSyncClient = vi.fn(() => {
+    const existing = clientRegistry.getShared();
+    if (existing !== null) return existing;
+    const client = createWebSyncClient();
+    const origDisconnect = client.disconnect.bind(client);
+    client.disconnect = () => {
+      if (clientRegistry.getShared() === client) {
+        clientRegistry.setShared(null);
+      }
+      origDisconnect();
+    };
+    clientRegistry.setShared(client);
+    return client;
+  });
+
+  return { createWebSyncClient, getSharedWebSyncClient };
 });
 
 import * as webSyncClientModule from "../conversation/web-sync-client";
@@ -131,11 +155,14 @@ describe("OutboxProvider WebSyncClient ownership", () => {
     });
 
     const createClient = vi.mocked(webSyncClientModule.createWebSyncClient);
+    const getSharedClient = vi.mocked(webSyncClientModule.getSharedWebSyncClient);
+    expect(getSharedClient).toHaveBeenCalledTimes(1);
     expect(createClient).toHaveBeenCalledTimes(1);
     expect(getClientRegistry().instances).toHaveLength(1);
     expect(seen.length).toBeGreaterThanOrEqual(2);
     for (const client of seen) {
       expect(client).toBe(getClientRegistry().instances[0]);
+      expect(client).toBe(webSyncClientModule.getSharedWebSyncClient());
     }
 
     unmount();
@@ -169,6 +196,7 @@ describe("OutboxProvider WebSyncClient ownership", () => {
     });
 
     expect(client?.disconnectCalls()).toBe(1);
+    expect(webSyncClientModule.getSharedWebSyncClient()).not.toBe(client);
   });
 
   it("does not disconnect an injected client on unmount", async () => {
@@ -195,6 +223,7 @@ describe("OutboxProvider WebSyncClient ownership", () => {
     });
 
     expect(getClientRegistry().instances).toHaveLength(0);
+    expect(webSyncClientModule.getSharedWebSyncClient).not.toHaveBeenCalled();
 
     unmount();
 
