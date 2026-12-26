@@ -22,8 +22,10 @@ it("B-02/B-03 B2 bubbles: no left bar; bubble and name use the row's own member 
   expect(stage).toMatch(/\.cv-speaker > strong\.cv-name\s*\{\s*color: var\(--cv-ink, #1f1f1f\)/);
   // AI bubble background comes from the member's pale bubble color, assigned
   // per [data-color]; the self bubble is the fixed neutral gray.
-  expect(stage).toMatch(/> \.cv-body \{\s*background: var\(--member-color-bubble, #f0f4f9\);/);
-  expect(stage).toMatch(/> \.cv-body \{\s*background: #f1f3f4;/);
+  expect(stage).toMatch(
+    /> \.cv-bubble-line\s*> \.cv-bubble \{\s*background: var\(--member-color-bubble, #f0f4f9\);/,
+  );
+  expect(stage).toMatch(/> \.cv-bubble-line\s*> \.cv-bubble \{\s*background: #f1f3f4;/);
   expect(stage).toContain("--member-color-bubble: var(--color-member-blue-bubble, #f3f7fe);");
 });
 it("B-04/F-20/F-21 names palette pairs and distinguishes regular and thread sizes", () => {

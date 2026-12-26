@@ -732,7 +732,7 @@
   line-height: 18px;
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
   overflow: hidden;
   transition: opacity 180ms cubic-bezier(0.2, 0, 0, 1);
 }
@@ -872,7 +872,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .cv-dots > span {
+  .cv-dots[data-animated] > span {
     animation: none;
     opacity: 0.7;
     transform: none;
@@ -1074,7 +1074,33 @@
     [data-cv-row] > .cv-msg > .cv-msg-main,
     [data-cv-row] > [data-scroll-content] > .cv-msg > .cv-msg-main
   )
-  > .cv-body {
+  > .cv-bubble-line {
+  display: flex;
+  align-items: flex-end;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+}
+:is(
+    [data-cv-row="self"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line {
+  justify-content: flex-end;
+}
+:is(
+    [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line {
+  justify-content: flex-start;
+}
+:is(
+    [data-cv-row] > .cv-msg > .cv-msg-main,
+    [data-cv-row] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line
+  > .cv-bubble {
   box-sizing: border-box;
   min-width: 0;
   max-width: 100%;
@@ -1086,15 +1112,23 @@
     [data-cv-row="self"] > .cv-msg > .cv-msg-main,
     [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
   )
-  > .cv-body {
+  > .cv-bubble-line
+  > .cv-bubble {
   background: #f1f3f4;
 }
 :is(
     [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
     [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
   )
-  > .cv-body {
+  > .cv-bubble-line
+  > .cv-bubble {
   background: var(--member-color-bubble, #f0f4f9);
+}
+/* バブル内の本文は無塗装にし、塗り・枠・余白は .cv-bubble 側だけに置く。 */
+.cv-bubble > .cv-body {
+  background: transparent;
+  border: 0;
+  padding: 0;
 }
 :is(
     [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
@@ -1146,11 +1180,12 @@
   > small:not(.cv-time):not(.cv-destination):not(.cv-baton-chip) {
   display: none;
 }
-/* 時刻は本文スタックの外側下端。HH:MMの供給自体は行のDOM側で行う。 */
+/* 時刻はバブル行（.cv-bubble-line）の子として静的配置する。HH:MMの供給自体は行のDOM側で行う。 */
 :is(
     [data-cv-row] > .cv-msg > .cv-msg-main,
     [data-cv-row] > [data-scroll-content] > .cv-msg > .cv-msg-main
   )
+  > .cv-bubble-line
   > .cv-time,
 :is(
     [data-cv-row] > .cv-msg > .cv-msg-main,
@@ -1158,9 +1193,6 @@
   )
   > .cv-speaker
   .cv-time {
-  position: absolute;
-  inset-block-end: 0;
-  inset-inline-start: calc(100% + 7px);
   flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -1168,20 +1200,6 @@
   font-variant-numeric: tabular-nums;
   color: #5f6368;
   white-space: nowrap;
-}
-:is(
-    [data-cv-row="self"] > .cv-msg > .cv-msg-main,
-    [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
-  )
-  > .cv-time,
-:is(
-    [data-cv-row="self"] > .cv-msg > .cv-msg-main,
-    [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
-  )
-  > .cv-speaker
-  .cv-time {
-  inset-inline-start: auto;
-  inset-inline-end: calc(100% + 7px);
 }
 
 /* 連続投稿：リストの既存6px gapに加える通常行の余白をなくす。 */
@@ -1266,11 +1284,11 @@
   text-align: center;
 }
 
-/* バブル本文内のカードだけを白・中立枠にする。外側カードの独自状態色は残す。 */
-[data-cv-row] .cv-body :is(.cv-preview, .cv-autonomous, .cv-completed, [data-cv-proposal]),
+/* バブル内のカードだけを白・中立枠にする。外側カードの独自状態色は残す。 */
+[data-cv-row] .cv-bubble :is(.cv-preview, .cv-autonomous, .cv-completed, [data-cv-proposal]),
 [data-cv-row]:has(> section[data-thread-ready="true"])
   [data-scroll-content]
-  .cv-body
+  .cv-bubble
   .cv-preview[data-open] {
   background: #ffffff;
   border: 1px solid #e3e7ed;
@@ -1331,33 +1349,38 @@
 ).chat-message--promoted {
   animation: none;
 }
-[data-cv-row="ai"].chat-message--promoted > .cv-msg > .cv-msg-main > .cv-body,
+[data-cv-row="ai"].chat-message--promoted > .cv-msg > .cv-msg-main > .cv-bubble-line > .cv-bubble,
 [data-cv-row="ai"].chat-message--promoted
   > [data-scroll-content]
   > .cv-msg
   > .cv-msg-main
-  > .cv-body,
+  > .cv-bubble-line
+  > .cv-bubble,
 [data-cv-row="ai"]
   > [data-scroll-content].chat-message--promoted
   > .cv-msg
   > .cv-msg-main
-  > .cv-body,
+  > .cv-bubble-line
+  > .cv-bubble,
 :is(
     [data-cv-row="ai"] > .cv-msg,
     [data-cv-row="ai"] > [data-scroll-content] > .cv-msg
   ).chat-message--promoted
   > .cv-msg-main
-  > .cv-body,
+  > .cv-bubble-line
+  > .cv-bubble,
 :is(
     [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
     [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
   ).chat-message--promoted
-  > .cv-body,
+  > .cv-bubble-line
+  > .cv-bubble,
 :is(
     [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
     [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
   )
-  > .cv-body.chat-message--promoted {
+  > .cv-bubble-line
+  > .cv-bubble.chat-message--promoted {
   animation:
     cvMessagePromoteIn var(--duration-standard, 180ms)
     var(--ease-standard, cubic-bezier(0.2, 0, 0, 1)) both,
@@ -1368,33 +1391,38 @@
   .cv-confirm-bar {
     transition: none;
   }
-  [data-cv-row="ai"].chat-message--promoted > .cv-msg > .cv-msg-main > .cv-body,
+  [data-cv-row="ai"].chat-message--promoted > .cv-msg > .cv-msg-main > .cv-bubble-line > .cv-bubble,
   [data-cv-row="ai"].chat-message--promoted
     > [data-scroll-content]
     > .cv-msg
     > .cv-msg-main
-    > .cv-body,
+    > .cv-bubble-line
+    > .cv-bubble,
   [data-cv-row="ai"]
     > [data-scroll-content].chat-message--promoted
     > .cv-msg
     > .cv-msg-main
-    > .cv-body,
+    > .cv-bubble-line
+    > .cv-bubble,
   :is(
       [data-cv-row="ai"] > .cv-msg,
       [data-cv-row="ai"] > [data-scroll-content] > .cv-msg
     ).chat-message--promoted
     > .cv-msg-main
-    > .cv-body,
+    > .cv-bubble-line
+    > .cv-bubble,
   :is(
       [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
       [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
     ).chat-message--promoted
-    > .cv-body,
+    > .cv-bubble-line
+    > .cv-bubble,
   :is(
       [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
       [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
     )
-    > .cv-body.chat-message--promoted {
+    > .cv-bubble-line
+    > .cv-bubble.chat-message--promoted {
     animation: none;
   }
 }

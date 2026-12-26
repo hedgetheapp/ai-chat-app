@@ -16,12 +16,10 @@ import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
 import { DocumentList } from "../documents/document-list-screen";
 import { useOutboxEngine, useProjects } from "../frame";
-import { ChatBubbleIcon, FolderIcon } from "../frame/nav-icons";
 import { cn } from "../lib/utils";
 import { ProjectMembersScreen } from "../settings/project-members-screen";
 import { ConversationApiError, fetchConversations, fetchMainConversation } from "./api";
 import { ConversationView } from "./conversation-view";
-import { MemberStack } from "./member-stack";
 import { conversationSessionStore } from "./store";
 import { ThreadIndex } from "./thread-index";
 import { useThreadWorkspace } from "./thread-workspace";
@@ -58,6 +56,27 @@ const PANE_CONVERSATION_MIN_PX = 340;
 const PANE_BOARD_MIN_PX = 588;
 const PANE_DIVIDER_PX = 1;
 const LAYOUT_PANES_MIN_CONTENT_PX = PANE_CONVERSATION_MIN_PX + PANE_DIVIDER_PX + PANE_BOARD_MIN_PX;
+
+const MOBILE_QUERY = "(max-width: 959px)";
+
+function readMobile() {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia(MOBILE_QUERY).matches
+  );
+}
+
+function subscribeMobile(notify: () => void) {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const media = window.matchMedia(MOBILE_QUERY);
+  media.addEventListener("change", notify);
+  return () => media.removeEventListener("change", notify);
+}
+
+const desktopSnapshot = () => false;
 
 /**
  * S8 メイン会話画面（ルート `/`、判断1・9・13）。
@@ -160,7 +179,7 @@ export function MainConversationScreen() {
   );
 }
 
-const PROJECT_TABS: readonly { readonly id: ProjectViewTab; readonly label: string }[] = [
+export const PROJECT_TABS: readonly { readonly id: ProjectViewTab; readonly label: string }[] = [
   { id: "conversation", label: "会話" },
   { id: "documents", label: "ノート" },
 ];
@@ -183,9 +202,6 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   const route = useRouteLanding();
   const { projects, error: projectLookupError } = useProjects();
   const threadWorkspace = useThreadWorkspace();
-  // 同じプロジェクトの既存公開一覧がある場合だけ使う。
-  const stackMembers =
-    threadWorkspace?.path === `/projects/${projectId}` ? (threadWorkspace.members ?? []) : [];
   const search = useSearch({ strict: false }) as { tab?: string; pinned?: number };
   const taskLandingHash = useLocation({ select: (loc) => loc.hash });
   useEffect(() => {
@@ -313,6 +329,16 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     canUsePanes &&
     workspace.layoutMode !== "tabs" &&
     (workspace.activeTab === "conversation" || workspace.activeTab === "board");
+  const isMobile = useSyncExternalStore(subscribeMobile, readMobile, desktopSnapshot);
+
+  // タブ切替表示かつ PC 幅で activeTab が board になったら、右コンパニオンのボードを開いて会話タブへ戻す。
+  const requestBoardOpen = threadWorkspace?.requestBoardOpen;
+  useEffect(() => {
+    if (!isPanesLayout && workspace.activeTab === "board" && !isMobile) {
+      requestBoardOpen?.();
+      conversationSessionStore.setActiveTab(projectId, "conversation");
+    }
+  }, [isPanesLayout, workspace.activeTab, isMobile, requestBoardOpen, projectId]);
 
   // 左右ペイン → 単独表示へ退避するときは最後に操作した側（記録なければ会話）を開く（判断8）
   const prevPanesRef = useRef(isPanesLayout);
@@ -375,13 +401,24 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     }
   }, [showingReplies]);
 
-  const selectTab = (tab: ProjectViewTab) => {
-    if (tab === workspace.activeTab) return;
-    boardRoute.cancel();
-    if (showingReplies) savedTop.current = replyPane.current?.scrollTop ?? 0;
-    setLandingRequest(null);
-    conversationSessionStore.setActiveTab(projectId, tab);
-  };
+  const cancelBoardRoute = boardRoute.cancel;
+  const selectTab = useCallback(
+    (tab: ProjectViewTab) => {
+      if (tab === workspace.activeTab) return;
+      cancelBoardRoute();
+      if (showingReplies) savedTop.current = replyPane.current?.scrollTop ?? 0;
+      setLandingRequest(null);
+      conversationSessionStore.setActiveTab(projectId, tab);
+    },
+    [workspace.activeTab, cancelBoardRoute, showingReplies, projectId],
+  );
+
+  const publishTabSelect = threadWorkspace?.publishTabSelect;
+  useEffect(() => {
+    if (!publishTabSelect) return;
+    publishTabSelect(selectTab);
+    return () => publishTabSelect(null);
+  }, [publishTabSelect, selectTab]);
 
   function finishLanding(request: LandingRequest, ok: boolean) {
     boardRoute.finish(request, ok);
@@ -393,86 +430,19 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     detail?.is_archived === 1 ||
     detail?.project_is_archived === true;
 
-  const showConversation = isPanesLayout || workspace.activeTab === "conversation";
-  const showBoard = isPanesLayout || workspace.activeTab === "board";
-
-  const effectiveConversationPaneWidth =
-    workspace.conversationPaneWidthPx !== null
-      ? Math.min(
-          Math.max(PANE_CONVERSATION_MIN_PX, workspace.conversationPaneWidthPx),
-          Math.max(PANE_CONVERSATION_MIN_PX, containerWidth - PANE_BOARD_MIN_PX - PANE_DIVIDER_PX),
-        )
-      : null;
+  const showBoard = !isPanesLayout && workspace.activeTab === "board" && isMobile;
+  const showConversation =
+    isPanesLayout ||
+    workspace.activeTab === "conversation" ||
+    (workspace.activeTab === "board" && !isMobile);
 
   return (
     <div
       data-testid="screen-s9-project-workspace"
       className="flex h-full min-h-[420px] flex-col gap-3"
     >
-      {/* 上部ビュー切替＋A1 レイアウト切替バー */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--radius-lg)] border border-border bg-surface px-3 py-2">
-        <div
-          role="tablist"
-          aria-label="プロジェクトビュー切替"
-          className="flex flex-wrap items-center gap-1"
-        >
-          {PROJECT_TABS.map((tab) => {
-            const active = workspace.activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-testid={`project-tab-${tab.id}`}
-                onClick={() => selectTab(tab.id)}
-                className={cn(
-                  "inline-flex min-h-9 items-center rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
-                  active
-                    ? "bg-accent text-accent-foreground"
-                    : "text-foreground hover:bg-background",
-                )}
-              >
-                {tab.id === "conversation" ? (
-                  <ChatBubbleIcon className="mr-1 size-4 shrink-0" />
-                ) : (
-                  <FolderIcon className="mr-1 size-4 shrink-0" />
-                )}
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* メンバー表示と既存のS6導線を同じ作業領域バーに置く。 */}
-        <div className="flex min-w-0 items-center gap-2">
-          {stackMembers.length > 0 && (
-            <MemberStack members={stackMembers} onCompose={() => selectTab("members")} />
-          )}
-          <details className="relative">
-            <summary
-              className="flex min-h-11 cursor-pointer items-center px-3"
-              aria-label="プロジェクトメニュー"
-            >
-              ⋯
-            </summary>
-            <div className="absolute right-0 z-20 min-w-max rounded-[12px] border border-border bg-surface p-1 shadow-md">
-              <button
-                type="button"
-                className="min-h-11 px-3 text-sm"
-                aria-current={workspace.activeTab === "members" ? "page" : undefined}
-                onClick={(event) => {
-                  event.currentTarget.closest("details")?.removeAttribute("open");
-                  selectTab("members");
-                }}
-                data-testid="project-members-menu-entry"
-              >
-                メンバー編成
-              </button>
-            </div>
-          </details>
-        </div>
-
+      {/* A1 レイアウト切替バー */}
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 rounded-[var(--radius-lg)] border border-border bg-surface px-3 py-2">
         {/* A1 表示方法切替（自動／左右ペイン／ビュー切替） */}
         <fieldset
           aria-label="表示方法"
@@ -526,9 +496,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
           }
           style={
             isPanesLayout
-              ? effectiveConversationPaneWidth !== null
-                ? { width: `${effectiveConversationPaneWidth}px`, flexShrink: 0 }
-                : { flex: "1 1 0%", minWidth: `${PANE_CONVERSATION_MIN_PX}px` }
+              ? { flex: "1 1 0%", minWidth: `${PANE_CONVERSATION_MIN_PX}px` }
               : undefined
           }
           className={cn(
@@ -568,8 +536,8 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
           )}
         </div>
 
-        {/* A1 ペイン境界ドラッグハンドル（左右ペイン表示時のみ） */}
-        {isPanesLayout ? (
+        {/* A1 ペイン境界ドラッグハンドル（左右ペインかつ中央ボード表示時のみ） */}
+        {isPanesLayout && showBoard ? (
           // biome-ignore lint/a11y/noStaticElementInteractions: ペイン境界リサイズハンドル（ドラッグ＋ダブルクリック既定復帰）
           <div
             data-testid="a1-pane-divider"
@@ -581,7 +549,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
           />
         ) : null}
 
-        {/* ボードペイン（左右ペインまたはボードタブ時） */}
+        {/* ボードペイン（タブ切替表示かつモバイル幅時のみ表示。常時マウント＋hidden 切替） */}
         <div
           hidden={!showBoard}
           data-testid="s9-board-pane"
@@ -593,7 +561,11 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
             conversationSessionStore.recordPaneInteraction(projectId, "board")
           }
           onWheelCapture={() => conversationSessionStore.recordPaneInteraction(projectId, "board")}
-          style={isPanesLayout ? { flex: "1 1 0%", minWidth: `${PANE_BOARD_MIN_PX}px` } : undefined}
+          style={
+            isPanesLayout && showBoard
+              ? { flex: "1 1 0%", minWidth: `${PANE_BOARD_MIN_PX}px` }
+              : undefined
+          }
           className={cn("min-h-0 flex-1", !isPanesLayout && "w-full")}
         >
           <BoardView store={board} visible={showBoard} taskLandingHash={taskLandingHash} />

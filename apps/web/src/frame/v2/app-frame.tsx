@@ -1,9 +1,20 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useModalDialog } from "../../components/ui/use-modal-dialog";
+import { MemberStack } from "../../conversation/member-stack";
+import { PROJECT_TABS } from "../../conversation/screens";
+import { conversationSessionStore } from "../../conversation/store";
 import { groupCards } from "../../conversation/thread-index-model";
 import { ThreadPanels } from "../../conversation/thread-panels";
 import { useThreadWorkspace } from "../../conversation/thread-workspace";
+import { cn } from "../../lib/utils";
 import { useWindows, WindowHost } from "../../windows";
 import { APP_DISPLAY_NAME } from "../display-name";
 import {
@@ -137,7 +148,7 @@ export function MobileThreadShortcut({
   );
 }
 
-function VmStatusDot({ presence }: { presence: unknown }) {
+function VmStatusDot({ presence, stale }: { presence: unknown; stale?: boolean }) {
   // 既存の公開表示が直接3状態を示す場合のみ対応付ける。
   const state =
     presence === "オンライン" || presence === "オフライン" || presence === "エラー"
@@ -151,8 +162,13 @@ function VmStatusDot({ presence }: { presence: unknown }) {
         : state === "エラー"
           ? "#C5221F"
           : undefined;
+  const isStale = !!stale && state !== null;
   // 未確認はオフライン（灰の塗りつぶし）とも区別する。
-  const label = state ? "VM " + state : "VM状態 未確認";
+  const label = state
+    ? isStale
+      ? `前回確認：VM ${state}（最新状態は未取得）`
+      : "VM " + state
+    : "VM状態 未確認";
   return (
     <span
       role="img"
@@ -167,7 +183,8 @@ function VmStatusDot({ presence }: { presence: unknown }) {
         boxSizing: "border-box",
         borderRadius: "50%",
         backgroundColor: color ?? "transparent",
-        border: state ? 0 : "1px solid #5F6368",
+        border: state ? (isStale ? `1px dashed ${color}` : 0) : "1px solid #5F6368",
+        ...(isStale ? { opacity: 0.55 } : undefined),
       }}
     />
   );
@@ -176,16 +193,18 @@ function VmStatusDot({ presence }: { presence: unknown }) {
 function FrameChatTitle({
   title,
   presence,
+  stale,
   showVm,
 }: {
   title: string;
   presence: unknown;
+  stale?: boolean;
   showVm: boolean;
 }) {
   return (
     <span className="inline-flex min-w-0 max-w-full items-center gap-1">
       <span className="min-w-0 truncate">{title}</span>
-      {showVm && <VmStatusDot presence={presence} />}
+      {showVm && <VmStatusDot presence={presence} stale={stale} />}
     </span>
   );
 }
@@ -227,7 +246,27 @@ function Workspace({ pathname }: { pathname: string }) {
   const status = useFrameStatus(pathname);
   const mobile = !view.desktop;
   const inProject = !!projectId;
+  const isProjectStack = inProject && !!currentProjectId;
+  const isMainConversation = pathname === "/";
   const c = useThreadWorkspace();
+  const displayMembers = c?.displayMembers ?? null;
+  const stackMembers = isProjectStack
+    ? displayMembers?.projectId === currentProjectId
+      ? displayMembers.members
+      : []
+    : isMainConversation && displayMembers?.projectId === null
+      ? displayMembers.members
+      : [];
+  const subscribeProjectWorkspace = useCallback(
+    (onStoreChange: () => void) =>
+      currentProjectId
+        ? conversationSessionStore.subscribeWorkspace(currentProjectId, onStoreChange)
+        : () => {},
+    [currentProjectId],
+  );
+  const projectWorkspace = useSyncExternalStore(subscribeProjectWorkspace, () =>
+    currentProjectId ? conversationSessionStore.getWorkspaceState(currentProjectId) : null,
+  );
   const chat = inProject || pathname === "/";
   const [sheet, setSheet] = useState(false);
   const currentProjectKey = projectId ?? null;
@@ -257,15 +296,26 @@ function Workspace({ pathname }: { pathname: string }) {
     publishCompanionOpen?.(companionOpen);
     return () => publishCompanionOpen?.(false);
   }, [publishCompanionOpen, companionOpen]);
-  // 確認バーの押下で来る「ボードを開く」要求を受ける（PC は右パネル、モバイルはシート）。
+  // 確認バーの押下で来る「ボードを開く」要求を受ける（PC は右パネル、モバイルはボード画面／選択シート）。
   const boardOpenSeq = c?.boardOpenSeq ?? 0;
   const handledBoardOpenSeq = useRef(boardOpenSeq);
+  const goBoardAction = useRef(goBoard);
+  goBoardAction.current = goBoard;
   useEffect(() => {
     if (boardOpenSeq === handledBoardOpenSeq.current) return;
     handledBoardOpenSeq.current = boardOpenSeq;
-    if (mobile) setSheet(true);
+    if (mobile) goBoardAction.current();
     else rightAction.current();
   }, [boardOpenSeq, mobile]);
+  const boardPresentation = c?.boardPresentation;
+  const boardConfirmationCount =
+    currentProjectId && boardPresentation?.projectId === currentProjectId
+      ? boardPresentation.confirmationCount
+      : undefined;
+  const showBoardConfirmationCount =
+    typeof boardConfirmationCount === "number" &&
+    Number.isSafeInteger(boardConfirmationCount) &&
+    boardConfirmationCount > 0;
   const searchTab = useRouterState({ select: (s) => (s.location.search as { tab?: unknown }).tab });
   const topTab = topTabFor(pathname, searchTab);
   const bottomVisible = showBottomNav(topTab, mobile, overlay !== null, hasWindow);
@@ -449,6 +499,15 @@ function Workspace({ pathname }: { pathname: string }) {
         onClick={goBoard}
       >
         <span aria-hidden="true">▤</span>ボード
+        {showBoardConfirmationCount && (
+          <span
+            role="img"
+            aria-label={`確認 ${boardConfirmationCount} 件`}
+            className="ml-1 rounded-full bg-[#FEF7E0] px-2 text-xs text-[#B06000] tabular-nums"
+          >
+            {boardConfirmationCount}
+          </span>
+        )}
       </button>
       <button
         type="button"
@@ -503,7 +562,12 @@ function Workspace({ pathname }: { pathname: string }) {
             <div className="v2-mobile-main-title">
               {/* VMドット（role=img）のラベルが見出し名に混ざらないよう、名前はタイトルだけに固定する */}
               <h1 className="min-w-0 text-screen-title" aria-label={title}>
-                <FrameChatTitle title={title} presence={status.vmState} showVm />
+                <FrameChatTitle
+                  title={title}
+                  presence={status.vmState}
+                  stale={status.vmStale}
+                  showVm
+                />
               </h1>
               <div className="v2-mobile-main-subtitle" data-testid="frame-main-cross-ref-pill">
                 <span aria-hidden="true" className="v2-mobile-main-subtitle-dot" />
@@ -521,7 +585,12 @@ function Workspace({ pathname }: { pathname: string }) {
                   onClick={() => projectPicker()}
                 >
                   <span className="flex min-w-0 flex-1 flex-col">
-                    <FrameChatTitle title={title} presence={status.vmState} showVm />
+                    <FrameChatTitle
+                      title={title}
+                      presence={status.vmState}
+                      stale={status.vmStale}
+                      showVm
+                    />
                     <span className="v2-mobile-main-subtitle min-w-0">
                       <span aria-hidden="true" className="v2-mobile-main-subtitle-dot shrink-0" />
                       <span className="truncate">プロジェクト会話</span>
@@ -541,11 +610,21 @@ function Workspace({ pathname }: { pathname: string }) {
                   className="flex min-h-11 max-w-full items-center gap-1"
                   onClick={() => projectPicker()}
                 >
-                  <FrameChatTitle title={title} presence={status.vmState} showVm={chat} />
+                  <FrameChatTitle
+                    title={title}
+                    presence={status.vmState}
+                    stale={status.vmStale}
+                    showVm={chat}
+                  />
                   <ChevronDownIcon className="size-4 shrink-0" />
                 </button>
               ) : (
-                <FrameChatTitle title={title} presence={status.vmState} showVm={chat} />
+                <FrameChatTitle
+                  title={title}
+                  presence={status.vmState}
+                  stale={status.vmStale}
+                  showVm={chat}
+                />
               )}
             </h1>
           )}
@@ -556,6 +635,55 @@ function Workspace({ pathname }: { pathname: string }) {
           )}
           {inProject && currentProject?.status === "archived" && (
             <span className="text-xs">アーカイブ済み</span>
+          )}
+          {(isProjectStack || isMainConversation) && (
+            <MemberStack
+              members={stackMembers}
+              onCompose={() => {
+                if (isProjectStack) {
+                  conversationSessionStore.setActiveTab(currentProjectId, "members");
+                } else {
+                  void navigate({ to: "/settings/members" });
+                }
+              }}
+            />
+          )}
+          {!mobile && isProjectStack && (
+            <div
+              role="tablist"
+              aria-label="プロジェクトビュー切替"
+              className="flex shrink-0 items-center gap-1"
+            >
+              {PROJECT_TABS.map((tab) => {
+                const active = projectWorkspace?.activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-testid={`project-tab-${tab.id}`}
+                    onClick={() => {
+                      if (c?.tabSelect) c.tabSelect(tab.id);
+                      else conversationSessionStore.setActiveTab(currentProjectId, tab.id);
+                    }}
+                    className={cn(
+                      "inline-flex min-h-9 shrink-0 items-center whitespace-nowrap rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
+                      active
+                        ? "bg-accent text-accent-foreground"
+                        : "text-foreground hover:bg-background",
+                    )}
+                  >
+                    {tab.id === "conversation" ? (
+                      <ChatBubbleIcon className="mr-1 size-4 shrink-0" />
+                    ) : (
+                      <FolderIcon className="mr-1 size-4 shrink-0" />
+                    )}
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
           )}
           {!view.left && status.presence}
           {status.badge}

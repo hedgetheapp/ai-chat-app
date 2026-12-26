@@ -124,6 +124,7 @@ export function ConversationView({
   const engine = useOutboxEngine();
   const workspace = useThreadWorkspace();
   const publishMembers = useThreadMemberSource();
+  const publishDisplayMembers = workspace?.publishDisplayMembers;
   const surface = useRef(Symbol("conversation-surface"));
   const getLandingHost = workspace?.getLandingHost,
     showLanding = workspace?.showLanding;
@@ -187,30 +188,39 @@ export function ConversationView({
       if (projectId) {
         const assignments = await fetchProjectMembers(projectId, signal);
         if (signal?.aborted) return;
-        const roster = assignments
-          .filter(
-            (a) =>
-              a.project_id === projectId &&
-              a.is_active &&
-              a.member_id === a.member.id &&
-              !a.member.is_archived,
-          )
-          .map((a) => a.member);
+        const seen = new Set<string>();
+        const roster: ConversationMember[] = [];
+        for (const a of assignments) {
+          if (
+            a.project_id === projectId &&
+            a.is_active &&
+            a.member_id === a.member.id &&
+            !a.member.is_archived &&
+            !seen.has(a.member.id)
+          ) {
+            seen.add(a.member.id);
+            roster.push(a.member);
+          }
+        }
         setProjectCandidates(roster);
+        publishDisplayMembers?.({ projectId, members: roster });
       } else {
-        setProjectCandidates(members.filter((m) => !m.is_archived));
+        const activeMembers = members.filter((m) => !m.is_archived);
+        setProjectCandidates(activeMembers);
+        publishDisplayMembers?.({ projectId: null, members: activeMembers });
       }
     } catch (err) {
       if (signal?.aborted) return;
       setMembersError(
         err instanceof ConversationApiError ? err.message : "メンバー一覧を取得できませんでした",
       );
+      publishDisplayMembers?.({ projectId: projectId ?? null, members: [] });
     } finally {
       if (!signal?.aborted) {
         setMembersLoading(false);
       }
     }
-  }, [projectId, publishMembers]);
+  }, [projectId, publishMembers, publishDisplayMembers]);
 
   useLayoutEffect(() => {
     void loadMembers();

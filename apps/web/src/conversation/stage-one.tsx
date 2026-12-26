@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { MemberIcon } from "../components/member/member-icon";
-import { ActualDuration, FullDateTime, OngoingElapsed } from "../components/time";
+import { ActualDuration, OngoingElapsed } from "../components/time";
 import type { ConfirmedMessage, ConversationDisplayRow } from "../lib/outbox";
 import { fetchConversationDetail, publicMilestoneLabel, syncConversationApi } from "./api";
 import { getJobStatusPresentation } from "./labels";
@@ -31,7 +31,7 @@ export function shortTime(value: string | number) {
     : "時刻不明";
 }
 
-/** REF-02：通常表示は HH:MM。既存の時刻トグルと同じ操作で完全日時（年月日＋時分秒）を開く。 */
+/** 時刻は常に HH:MM の静的表示（トグルは廃止）。 */
 export function StageTime({
   value,
   testId,
@@ -39,18 +39,10 @@ export function StageTime({
   readonly value: string | number;
   readonly testId?: string;
 }) {
-  const [showFull, setShowFull] = useState(false);
   return (
-    <button
-      type="button"
-      data-stage-time=""
-      data-testid={testId}
-      aria-expanded={showFull}
-      className="cv-time"
-      onClick={() => setShowFull((prev) => !prev)}
-    >
-      {showFull ? <FullDateTime value={value} /> : shortTime(value)}
-    </button>
+    <span className="cv-time" data-stage-time="" data-testid={testId}>
+      {shortTime(value)}
+    </span>
   );
 }
 

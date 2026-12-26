@@ -707,38 +707,36 @@ it("B30–31: notice jumps to its own result and dismissal is independent", () =
   expect(dismiss).toHaveBeenCalledWith("result-job");
 });
 
-// 項目5：通常表示は HH:MM、トグルで created_at の完全日時（年月日＋時分秒）を開く。
-it("stage-1 normal message row: HH:MM normally and the full created_at datetime on toggle", () => {
+// 項目5：時刻は常時 HH:MM の静的 span。クリックしても完全日時（年月日＋時分秒）へ切り替わらない。
+it("stage-1 normal message row: static span showing HH:MM even after click", () => {
   const createdAt = "2026-12-15T01:02:03.000Z";
   renderRow(confirmedRow(makeMessage({ id: "msg-time", created_at: createdAt })));
-  const toggle = screen.getByTestId("stage-time-msg-time");
-  expect(toggle.textContent).toBe(hourMinute(createdAt));
-  expect(toggle.textContent).toMatch(/^\d{2}:\d{2}$/);
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.click(toggle);
-  expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  expect(toggle.textContent).toMatch(/^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}:\d{2}$/);
-  expect(toggle.querySelector("time")?.getAttribute("dateTime")).toBe(createdAt);
-  fireEvent.click(toggle);
-  expect(toggle.textContent).toBe(hourMinute(createdAt));
+  const time = screen.getByTestId("stage-time-msg-time");
+  expect(time.tagName).toBe("SPAN");
+  expect(time.textContent).toBe(hourMinute(createdAt));
+  expect(time.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(time.getAttribute("aria-expanded")).toBeNull();
+  fireEvent.click(time);
+  expect(time.textContent).toBe(hourMinute(createdAt));
+  expect(time.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(time.textContent).not.toMatch(/年|月|日|:\d{2}:\d{2}/);
+  expect(time.querySelector("time")).toBeNull();
 });
 
-// 項目5：送信箱行も同じ操作で enqueued_at の完全日時を開く。
-it("stage-1 outbox row: HH:MM normally and the full enqueued_at datetime on toggle", () => {
+// 項目5：送信箱行も同じく常時 HH:MM の静的 span。クリックしても完全日時へ切り替わらない。
+it("stage-1 outbox row: static span showing HH:MM even after click", () => {
   const enqueuedAt = Date.parse("2026-12-15T01:00:00.000Z");
   renderRow(localRow(makeEntry({ message_id: "local-1", enqueued_at: enqueuedAt })));
-  const toggle = screen.getByTestId("stage-time-local-1");
-  expect(toggle.textContent).toBe(hourMinute(enqueuedAt));
-  expect(toggle.textContent).toMatch(/^\d{2}:\d{2}$/);
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.click(toggle);
-  expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  expect(toggle.textContent).toMatch(/^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}:\d{2}$/);
-  expect(toggle.querySelector("time")?.getAttribute("dateTime")).toBe(
-    new Date(enqueuedAt).toISOString(),
-  );
-  fireEvent.click(toggle);
-  expect(toggle.textContent).toBe(hourMinute(enqueuedAt));
+  const time = screen.getByTestId("stage-time-local-1");
+  expect(time.tagName).toBe("SPAN");
+  expect(time.textContent).toBe(hourMinute(enqueuedAt));
+  expect(time.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(time.getAttribute("aria-expanded")).toBeNull();
+  fireEvent.click(time);
+  expect(time.textContent).toBe(hourMinute(enqueuedAt));
+  expect(time.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(time.textContent).not.toMatch(/年|月|日|:\d{2}:\d{2}/);
+  expect(time.querySelector("time")).toBeNull();
 });
 
 /** 確定行・送信箱行で共通のメッセージブロック構造（U-07 B2：自発言はアバターなし）。 */
@@ -840,7 +838,9 @@ it("stage-1 row tap toggles the thread action menu except on interactive childre
   expect(article.getAttribute("data-menu")).toBe("true");
   fireEvent.click(body as Element);
   expect(article.getAttribute("data-menu")).toBeNull();
-  // 時刻トグル（button）は自身の操作だけを行い、メニューは開閉しない。
+  // 時刻表示は静的 span になったため、タップは通常の行タップとしてメニューを開閉する。
+  fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
+  expect(article.getAttribute("data-menu")).toBe("true");
   fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
   expect(article.getAttribute("data-menu")).toBeNull();
 });
