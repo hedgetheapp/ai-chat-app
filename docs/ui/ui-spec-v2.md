@@ -79,6 +79,7 @@ flowchart LR
 
 ### 2.2 会話・プロジェクト（S8・S9・S10・S11・S12）
 参照：`mockups/gchat-web-main.png`, `mockups/gchat-android-main.png`, `mockups/gchat-web.png`, `mockups/gchat-android.png`, `mockups/gchat-web-orchestration.png`, `mockups/gchat-android-orchestration.png`, `mockups/gchat-web-thread.png`, `mockups/gchat-android-thread.png`, `mockups/gchat-web-threads-list.png`, `mockups/gchat-android-threads-list.png`, `mockups/gchat-android-async-done.png`, `mockups/gchat-web-pane-collapsed.png`
+- **メンバー例示の扱い（本書共通）**：役割・名前・テーマカラーはユーザーが自由に設定する（以下は表示例）。本書に登場するメンバー名・役割・モデル名・テーマカラーの対応（例：`ネオン`／`カーボン`／`たわし`、司令塔、レビュー担当 等）は表示例であり、席や役割を固定する仕様ではない。設定は S5（メンバー名鑑）／S6（プロジェクトのメンバー編成）で行う。
 - **上部ライブメンバーチップ（S9）**：プロジェクト参加メンバー（例：`ネオン 承認1` / `カーボン 04:12` / `たわし`）を1行で表示。承認待ちがあるメンバーはアンバー枠で強調し、タップでそのメンバーのボード／承認箇所へ移動。
 - **メッセージ列（左揃え統一・時刻先行）**：
   - **発言ヘッダー順**：**`HH:MM`（等幅 `--font-mono`・`tabular-nums`）→ 話者名 →（AIのみ）モデル／役割**（例：`19:48 清志`、`19:50 ネオン Mid`）。時刻を先頭に等幅固定することで、全行の話者名の開始位置が縦に綺麗に揃う。
