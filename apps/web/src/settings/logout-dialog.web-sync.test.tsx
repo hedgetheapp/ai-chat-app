@@ -12,7 +12,7 @@ vi.mock("@tanstack/react-router", () => ({
 
 import { LogoutSection } from "./logout-dialog";
 
-function createFakeEngine(notifyLogout: () => Promise<boolean>): OutboxEngine {
+function createFakeEngine(notifyLogout: () => Promise<boolean>, pendingCount = 0): OutboxEngine {
   const snapshot: OutboxSnapshot = {
     snapshotSeq: 1,
     updatedAt: 0,
@@ -36,7 +36,7 @@ function createFakeEngine(notifyLogout: () => Promise<boolean>): OutboxEngine {
     },
     entries: [],
   };
-  const pending: PendingCountState = { available: true, count: 0 };
+  const pending: PendingCountState = { available: true, count: pendingCount };
 
   return {
     getSnapshot: () => snapshot,
@@ -81,12 +81,13 @@ describe("LogoutSection web sync disconnect", () => {
     const { client, disconnect } = createFakeClient();
 
     render(
-      <OutboxProvider engine={createFakeEngine(notifyLogout)} webSyncClient={client}>
+      <OutboxProvider engine={createFakeEngine(notifyLogout, 2)} webSyncClient={client}>
         <LogoutSection />
       </OutboxProvider>,
     );
 
     fireEvent.click(screen.getByTestId("logout-trigger-button"));
+    expect(screen.getByTestId("logout-pending-warning")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("logout-confirm-button"));
 
     await act(async () => {
@@ -96,6 +97,7 @@ describe("LogoutSection web sync disconnect", () => {
 
     expect(notifyLogout).toHaveBeenCalled();
     expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("logout-pending-warning")).not.toBeInTheDocument();
   });
 
   it("does not disconnect when sign-out fails", async () => {

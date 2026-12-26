@@ -7,7 +7,7 @@ import { useOutboxEngine, useOutboxPendingCount, useWebSyncClient } from "../fra
 /**
  * 設定シェル末尾のログアウトボタン＋確認ダイアログ（T-21 設計判断 8・設定 §1）。
  * - 未達件数が ready かつ 1 件以上のときのみ件数＋警告文を併記
- * - 確定で POST /api/auth/sign-out → 成功後 disconnect() → notifyLogout() → /login
+ * - 確定で POST /api/auth/sign-out → 成功後 disconnect()・ダイアログ閉鎖・/login 遷移（notifyLogout() は待機しない）
  * - 失敗時はダイアログ内にエラーを表示して留まる
  */
 export function LogoutSection() {
@@ -76,17 +76,19 @@ export function LogoutSection() {
     if (signOutSucceeded) {
       // ログアウト後はリアルタイム購読の接続を残さない（通知の完了を待たず即座に切る）。
       webSyncClient.disconnect();
+      setOpen(false);
+      void navigate({ to: "/login" });
       // 送信箱への通知の失敗と認証（サインアウト）の失敗は分ける（C-1）。
-      // サインアウトは確定済みなので、通知が失敗しても保護画面に残さず遷移する
+      // サインアウトは確定済みなので、通知の完了を待たず・失敗しても保護画面に残さず遷移する
       // （通知自体はエンジン側の契約でも例外を投げず boolean を返すが、
       // 画面側でも分離しておく）
       try {
-        await outboxEngine.notifyLogout();
+        void Promise.resolve(outboxEngine.notifyLogout()).catch(() => {
+          // 通知失敗はログアウト結果に影響しない
+        });
       } catch {
         // 通知失敗はログアウト結果に影響しない
       }
-      setOpen(false);
-      void navigate({ to: "/login" });
     }
   };
 
