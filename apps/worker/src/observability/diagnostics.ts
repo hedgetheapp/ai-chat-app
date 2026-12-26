@@ -83,11 +83,18 @@ const operations = {
   request: "WORKER_REQUEST_FAILED",
 } as const;
 
-export function logFailure(operation: keyof typeof operations, correlation?: unknown): void {
+export function logFailure(
+  operation: keyof typeof operations,
+  correlation?: unknown,
+  error?: Error,
+): void {
   console.error({
     operation,
     code: redactCredentials(operations[operation]),
     correlation_id: publicId(correlation) ?? crypto.randomUUID(),
+    ...(operation === "request" && typeof error?.message === "string"
+      ? { error_message: redactCredentials(error.message).slice(0, 200) }
+      : {}),
   });
 }
 

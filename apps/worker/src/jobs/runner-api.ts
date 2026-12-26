@@ -5,6 +5,7 @@ import {
   defaultWebCryptoSha256Hex,
   EXP_REWARDS,
   type HistoryMessage,
+  isHistoryEligible,
   isTerminalJobStatus,
   type JobReportConflictReason,
   selectConfirmedHistoryMessages,
@@ -1544,6 +1545,10 @@ export function registerRunnerJobRoutes(
       job.history_cutoff_server_seq,
       job.message_id,
     );
+    const origin = history.find((message) => message.id === job.message_id);
+    if (origin && !isHistoryEligible(origin)) {
+      return c.json({ error: "origin_message_ineligible" }, 409);
+    }
     // 応答はこのターンの最後尾。バッチで採番する server_seq は指紋入力に含まれない。
     const fingerprint = await computeHistoryFingerprint([
       ...history,
