@@ -3080,14 +3080,28 @@ describe("Conversation screen & component tests (T-23)", () => {
         let reads = 0;
         installMainRead(() => {
           const n = ++reads;
+          // サーバー契約（conversations/routes.ts）：reset_required の応答は本文ページを
+          // 伴わず applied_last_seq は null。reset 時は先にその形を1回返し、以降は
+          // 通常 run の n-1 番目の応答を返す（余分な読み直し1回分だけずれる）。
+          if (reset && n === 1) {
+            return jsonResponse(
+              makeSyncResponse({
+                reset_required: true,
+                boundary_seq: 1,
+                applied_last_seq: null,
+                messages: [],
+                job_snapshot: [makeJob({})],
+              }),
+            );
+          }
+          const m = reset ? n - 1 : n;
           return jsonResponse(
             makeSyncResponse({
-              reset_required: reset && n === 1,
-              boundary_seq: n === 1 ? 1 : 2,
-              applied_last_seq: n === 1 ? 1 : 2,
-              messages: n === 1 ? [makeMessage()] : n === 2 ? [answer] : [],
+              boundary_seq: m === 1 ? 1 : 2,
+              applied_last_seq: m === 1 ? 1 : 2,
+              messages: m === 1 ? [makeMessage()] : m === 2 ? [answer] : [],
               job_snapshot: [
-                makeJob(n === 1 ? {} : { status: "completed", result_message_id: "answer" }),
+                makeJob(m === 1 ? {} : { status: "completed", result_message_id: "answer" }),
               ],
             }),
           );
@@ -3107,7 +3121,7 @@ describe("Conversation screen & component tests (T-23)", () => {
         const available =
           confirmed.has_body && confirmed.display_category !== "system_status_notice";
         expect(snapshot.pendingBodies).toBe(!available);
-        expect(reads).toBe(available ? 2 : 3);
+        expect(reads).toBe((available ? 2 : 3) + (reset ? 1 : 0));
         expect(screen.getByTestId("message-row-local-optimistic")).toBeVisible();
         if (kind === "conflict")
           expect(screen.getByTestId("message-row-local-answer")).toBeVisible();
@@ -3134,7 +3148,10 @@ describe("Conversation screen & component tests (T-23)", () => {
         return result;
       };
       const normal = await inspect(false);
-      expect(await inspect(true)).toEqual(normal);
+      const resetResult = await inspect(true);
+      // 最終状態は通常 run と同一。読み回数だけ reset の読み直し分（+1）が増える。
+      expect(resetResult.slice(0, 4)).toEqual(normal.slice(0, 4));
+      expect(resetResult[4]).toBe((normal[4] as number) + 1);
     },
   );
 
