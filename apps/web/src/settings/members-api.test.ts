@@ -225,3 +225,23 @@ it("R3: missing is not confirmed null, and old/name-only/new forms never invent 
   const auto = parseMember({ ...m, theme_color: null });
   expect(profilePatch(toProfile(auto), provider, auto)).not.toHaveProperty("theme_color");
 });
+
+it("drops invalid avatar_image_data to null using validProjectImage rules without failing member parsing", () => {
+  const validPng = "data:image/png;base64,AAAA";
+  const validWebp = "data:image/webp;base64,AAAA";
+  expect(parseMember({ ...m, avatar_image_data: validPng }).avatar_image_data).toBe(validPng);
+  expect(parseMember({ ...m, avatar_image_data: validWebp }).avatar_image_data).toBe(validWebp);
+  for (const invalid of [
+    "https://example.invalid/avatar.png",
+    "data:image/svg+xml;base64,AAAA",
+    "data:image/png;base64,AAA",
+    "data:image/webp;base64,AAAA\n",
+    "data:image/png;base64," + "A".repeat(262144),
+    123,
+  ]) {
+    const parsed = parseMember({ ...m, avatar_image_data: invalid });
+    expect(parsed.avatar_image_data).toBeNull();
+    expect(parsed.id).toBe(m.id);
+    expect(parsed.name).toBe(m.name);
+  }
+});

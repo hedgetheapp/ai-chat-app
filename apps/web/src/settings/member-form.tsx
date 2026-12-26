@@ -1,8 +1,10 @@
-import { useBlocker } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { useBlocker, useNavigate } from "@tanstack/react-router";
+import { Pencil } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { StatusBanner } from "../components/anomaly";
 import { MemberIcon } from "../components/member/member-icon";
 import { MemberStatusSummary } from "../components/member/member-status-summary";
+import { isMemberThemeColor } from "../components/member/member-theme-color";
 import { Button } from "../components/ui/button";
 import { MemberIconPicker } from "./member-icon-picker";
 import { MemberThemePicker } from "./member-theme-picker";
@@ -13,11 +15,13 @@ import {
   isUncertain,
   type Member,
   modelOptions,
-  type Problem,
+  Problem,
   type Profile,
   explainValidation as reason,
   type useVerification,
 } from "./members-api";
+import { fetchRoles, type Role } from "./roles-api";
+import "./settings.css";
 import type { ProviderItem } from "./types";
 
 export const action =
@@ -392,20 +396,205 @@ export function DefaultFields({
     </>
   );
 }
+
+// アバター画像は 262144 文字までの data URL だけを保存できる。
+const avatarLimit = 262144;
+
+function centerSquare(width: number, height: number) {
+  if (![width, height].every((n) => Number.isFinite(n) && Number.isInteger(n) && n > 0)) {
+    throw new RangeError("画像のサイズを確認できません");
+  }
+  const size = Math.min(width, height);
+  return { x: (width - size) / 2, y: (height - size) / 2, size };
+}
+
+// 選択した画像を中央で正方形に切り抜き、128×128 の PNG data URL にする。
+async function avatarDataUrl(file: File): Promise<string> {
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+    throw new Error("PNG・JPEG・WebP のいずれかを選んでください");
+  }
+  if (file.size <= 0 || file.size > 8 * 1024 * 1024) {
+    throw new Error("空でない8 MiB以下の画像を選んでください");
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const { x, y, size } = centerSquare(img.naturalWidth, img.naturalHeight);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 128;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("画像を変換できません");
+    ctx.drawImage(img, x, y, size, size, 0, 0, 128, 128);
+    const result = canvas.toDataURL("image/png");
+    if (!result.startsWith("data:image/png;base64,")) throw new Error("画像を変換できません");
+    return result;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function AvatarField({
+  value,
+  name,
+  onChange,
+  onPendingChange,
+}: {
+  value: string | null;
+  name: string;
+  onChange: (v: string | null) => void;
+  onPendingChange?: (pending: boolean) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const turn = useRef(0);
+  const pending = useRef(false);
+  const pendingChange = useRef(onPendingChange);
+  pendingChange.current = onPendingChange;
+  const setPending = (next: boolean) => {
+    if (pending.current === next) return;
+    pending.current = next;
+    pendingChange.current?.(next);
+  };
+  const [error, setError] = useState("");
+  useEffect(
+    () => () => {
+      turn.current += 1;
+    },
+    [],
+  );
+  // 名前の先頭のコードポイント 1 文字を表示する。
+  const initial = Array.from(name.trim())[0] ?? "？";
+  const select = async (file: File) => {
+    const mine = ++turn.current;
+    setError("");
+    setPending(true);
+    try {
+      const next = await avatarDataUrl(file);
+      if (turn.current !== mine) return;
+      if (next.length > avatarLimit) {
+        setError("画像が大きすぎて保存できません。別の画像を選んでください");
+        setPending(false);
+        return;
+      }
+      onChange(next);
+      setPending(false);
+    } catch (e) {
+      if (turn.current === mine) {
+        setError(e instanceof Error ? e.message : "画像を開けません");
+        setPending(false);
+      }
+    }
+  };
+  return (
+    <div className="s5-avatar-row">
+      <button
+        type="button"
+        className="s5-avatar"
+        aria-label="アバター画像を選択"
+        onClick={() => input.current?.click()}
+      >
+        {value ? <img alt="" src={value} /> : <span aria-hidden="true">{initial}</span>}
+        <span className="s5-pencil" aria-hidden="true">
+          <Pencil size={11} />
+        </span>
+      </button>
+      <input
+        hidden
+        ref={input}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        onChange={(e) => {
+          const file = e.currentTarget.files?.[0];
+          e.currentTarget.value = "";
+          if (file) void select(file);
+        }}
+      />
+      {value && (
+        <button
+          type="button"
+          className={action}
+          onClick={() => {
+            turn.current += 1;
+            setError("");
+            setPending(false);
+            onChange(null);
+          }}
+        >
+          削除
+        </button>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </div>
+  );
+}
+
+// 役割の一覧は取れなくても保存できるよう、失敗は保持して再取得だけを促す。
+function useRoles() {
+  const [roles, setRoles] = useState<Role[] | null>(null);
+  const [error, setError] = useState<Problem>();
+  const [at, setAt] = useState<number>();
+  const turn = useRef(0);
+  useEffect(
+    () => () => {
+      turn.current += 1;
+    },
+    [],
+  );
+  const load = useCallback(async () => {
+    const mine = ++turn.current;
+    setError(undefined);
+    try {
+      const next = await fetchRoles();
+      if (turn.current !== mine) return;
+      setRoles(next);
+      setAt(Date.now());
+    } catch (e) {
+      if (turn.current !== mine) return;
+      setRoles(null);
+      setError(e instanceof Problem ? e : new Problem("read", "役割の一覧を取得できません"));
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  return { roles, error, at, load };
+}
+
+const noneRole = "";
+const freeRole = "__role_title__";
+const addRole = "__add_role__";
+
+// パレット名・自由色（#rrggbb）・自動（null）だけを保存する。
+function themeColorOf(theme_color: string | null): Profile["theme_color"] {
+  if (theme_color === null) return null;
+  const valid = isMemberThemeColor(theme_color) || /^#[0-9a-f]{6}$/i.test(theme_color);
+  return (valid ? theme_color : null) as Profile["theme_color"];
+}
+
 export function MemberForm({
   list,
   value,
   set,
   member,
   onSwitch,
+  onAvatarPendingChange,
 }: {
   list: ProviderItem[];
   value: Profile;
-  set: (v: Profile) => void;
+  set: (v: Profile | ((prev: Profile) => Profile)) => void;
   member?: Member;
   onSwitch?: () => void;
+  onAvatarPendingChange?: (pending: boolean) => void;
 }) {
   const p = list.find((x) => x.id === value.provider_id);
+  const navigate = useNavigate();
+  const { roles, error: rolesError, at: rolesAt, load: reloadRoles } = useRoles();
+  const roleList = roles ?? [];
+  // 保存済みの自由入力の役割は、role_id が無いときだけ選択肢として残す。
+  const freeTitle = value.role_id === null ? value.role_title.trim() : "";
+  const roleSelect = value.role_id ?? (freeTitle ? freeRole : noneRole);
+  const knownRole = value.role_id !== null && roleList.some((r) => r.id === value.role_id);
   return (
     <>
       {member && p && (
@@ -414,48 +603,86 @@ export function MemberForm({
           <Growth member={member} />
         </>
       )}
-      <label className={field}>
-        名前
-        <input
-          className={control}
-          required
-          aria-label="名前"
-          value={value.name}
-          onChange={(e) => set({ ...value, name: e.target.value })}
+      <div className="s5-profile-fields">
+        <AvatarField
+          value={value.avatar_image_data ?? null}
+          name={value.name}
+          onChange={(avatar_image_data) => set((prev) => ({ ...prev, avatar_image_data }))}
+          onPendingChange={onAvatarPendingChange}
         />
-      </label>
-      {!value.name.trim() && <p>名前を入力してください</p>}
-      <label className={field}>
-        役割
-        <input
-          className={control}
-          aria-label="役割"
-          value={value.role_title}
-          onChange={(e) => set({ ...value, role_title: e.target.value })}
+        <label className="s5-field">
+          <span>名前</span>
+          <input
+            className="s5-input"
+            required
+            aria-label="名前"
+            value={value.name}
+            onChange={(e) => set({ ...value, name: e.target.value })}
+          />
+        </label>
+        {!value.name.trim() && <p>名前を入力してください</p>}
+        <label className="s5-field">
+          <span>役割</span>
+          <select
+            className="s5-input"
+            aria-label="役割"
+            value={roleSelect}
+            onChange={(e) => {
+              const next = e.currentTarget.value;
+              if (next === addRole) {
+                // 追加画面へ移動するだけで、このフォームの値は変えない。
+                e.currentTarget.value = roleSelect;
+                void navigate({ to: "/settings/roles" });
+                return;
+              }
+              if (next === noneRole) set({ ...value, role_id: null, role_title: "" });
+              else if (next === freeRole)
+                set({ ...value, role_id: null, role_title: value.role_title });
+              else set({ ...value, role_id: next });
+            }}
+          >
+            {roleList.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+              </option>
+            ))}
+            {value.role_id !== null && !knownRole && (
+              <option value={value.role_id}>{value.role_title || "現在の役割"}</option>
+            )}
+            {freeTitle && <option value={freeRole}>{freeTitle}</option>}
+            <option value={noneRole}>なし</option>
+            <option value={addRole}>+ 新しい役割を追加...</option>
+          </select>
+        </label>
+        <Notice
+          error={rolesError}
+          at={rolesAt}
+          initial="役割の一覧を取得できません"
+          retry={() => void reloadRoles()}
         />
-      </label>
-      <MemberThemePicker
-        memberId={member?.id}
-        value={value.theme_color ?? null}
-        onChange={(theme_color) =>
-          set({
-            ...value,
-            // Returning to the displayed automatic mode on a legacy row
-            // restores the unknown value instead of inventing a saved null.
-            theme_color:
-              theme_color === null && member && member.theme_color === undefined
-                ? undefined
-                : theme_color,
-          })
-        }
-      />
-      <MemberIconPicker
-        memberId={member?.id}
-        themeColor={value.theme_color}
-        name={value.name}
-        value={value.icon_preset_id}
-        onChange={(v) => set({ ...value, icon_preset_id: v })}
-      />
+        <MemberThemePicker
+          memberId={member?.id}
+          value={value.theme_color ?? null}
+          onChange={(theme_color) => {
+            const next = themeColorOf(theme_color);
+            set({
+              ...value,
+              // Returning to the displayed automatic mode on a legacy row
+              // restores the unknown value instead of inventing a saved null.
+              theme_color:
+                next === null && member && member.theme_color === undefined ? undefined : next,
+            });
+          }}
+        />
+        <MemberIconPicker
+          memberId={member?.id}
+          themeColor={value.theme_color}
+          name={value.name}
+          value={value.icon_preset_id}
+          onChange={(v) => set({ ...value, icon_preset_id: v })}
+        />
+        <hr className="s5-divider" />
+      </div>
       {member ? (
         <div className={rowClass}>
           接続先：{member.provider_display_name}

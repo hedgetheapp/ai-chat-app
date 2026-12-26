@@ -7,6 +7,7 @@ import { registerProjectRoutes } from "./projects";
 import { registerProtectionJobs } from "./protection-jobs";
 import type { ConnectionCheckPort } from "./providers";
 import { registerProviderRoutes } from "./providers";
+import { registerRoleRoutes } from "./roles";
 
 type SettingsRouteOptions = RouteOptions & {
   connectionCheckPort?: ConnectionCheckPort;
@@ -21,4 +22,5 @@ export function registerSettingsRoutes(
   registerMemberRoutes(app, { now, budget });
   registerProjectRoutes(app, { now, budget });
   registerAssignmentRoutes(app, { now, budget });
+  registerRoleRoutes(app, { now, budget });
 }

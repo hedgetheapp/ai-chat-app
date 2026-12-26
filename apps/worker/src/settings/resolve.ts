@@ -19,6 +19,8 @@ export type MemberDefaults = {
   default_model: string | null;
   default_effort: string | null;
   default_custom_prompt: string | null;
+  // 役割マスタの役割プロンプト。未指定・null・空文字は「役割なし」と同じ扱い。
+  role_prompt?: string | null;
 };
 
 export type ProjectOverrides = {
@@ -122,13 +124,20 @@ export async function resolveEffectiveSettings(
     }
   }
 
-  const customPrompt =
-    provider.supports_custom_prompt === 1
-      ? combinePrompts(
-          assignment?.override_custom_prompt ?? defaults.default_custom_prompt,
-          assignment?.project_prompt_append ?? null,
-        )
-      : null;
+  // 合成順は「役割プロンプト → メンバー側プロンプト → project_prompt_append」。
+  // 役割プロンプトが無い場合は従来と完全に同じ結果になる。
+  const rolePrompt = defaults.role_prompt ?? null;
+  const memberPrompt = combinePrompts(
+    assignment?.override_custom_prompt ?? defaults.default_custom_prompt,
+    assignment?.project_prompt_append ?? null,
+  );
+  const composedPrompt =
+    rolePrompt !== null && rolePrompt !== ""
+      ? memberPrompt
+        ? `${rolePrompt}\n\n${memberPrompt}`
+        : rolePrompt
+      : memberPrompt;
+  const customPrompt = provider.supports_custom_prompt === 1 ? composedPrompt : null;
 
   const configHash = await defaultWebCryptoSha256Hex(
     JSON.stringify({

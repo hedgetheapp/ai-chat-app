@@ -1,8 +1,7 @@
-import { useId } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   type MemberThemeColor,
   memberThemeColor,
-  memberThemePaint,
   memberThemePalette,
 } from "../components/member/member-theme-color";
 
@@ -13,20 +12,32 @@ const names: Record<MemberThemeColor, string> = {
   amber: "アンバー",
   rose: "ローズ",
 };
+
+// 自由色は #rrggbb のみを扱う。パレット名（blue など）は一致しない。
+const defaultCustom = "#1967d2";
+function freeColor(value: string | null): string | null {
+  return value !== null && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+}
+
 export function MemberThemePicker({
   memberId,
   value,
   onChange,
 }: {
   memberId?: string;
-  value: MemberThemeColor | null;
-  onChange: (value: MemberThemeColor | null) => void;
+  value: string | null;
+  onChange: (value: string | null) => void;
 }) {
   const group = useId();
+  const custom = freeColor(value);
+  const [draft, setDraft] = useState(custom ?? defaultCustom);
+  useEffect(() => {
+    if (custom !== null) setDraft(custom);
+  }, [custom]);
   return (
-    <fieldset className="space-y-2">
+    <fieldset className="s5-colors">
       <legend>テーマカラー</legend>
-      <div className="flex flex-wrap items-center gap-2">
+      <div>
         <label className="inline-flex min-h-11 cursor-pointer items-center gap-1">
           <input
             type="radio"
@@ -37,9 +48,8 @@ export function MemberThemePicker({
           自動{memberId ? `（${names[memberThemeColor(memberId)]}）` : "（作成後に決定）"}
         </label>
         {memberThemePalette.map((color) => (
-          <label key={color} className="relative cursor-pointer">
+          <label key={color} className="s5-pick">
             <input
-              className="peer sr-only"
               type="radio"
               name={group}
               aria-label={names[color]}
@@ -48,13 +58,33 @@ export function MemberThemePicker({
             />
             <span
               aria-hidden="true"
-              className="inline-flex h-[44px] w-[44px] items-center justify-center rounded-full border border-current peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-checked:border-2"
-              style={memberThemePaint(color)}
+              className="s5-chip"
+              style={{ backgroundColor: `var(--color-member-${color})` }}
             >
-              {value === color ? "✓" : "●"}
+              {value === color ? "✓" : ""}
             </span>
           </label>
         ))}
+        <label className="s5-custom">
+          <input
+            type="color"
+            aria-label="自由色を選ぶ"
+            value={draft}
+            onChange={(e) => {
+              const next = freeColor(e.currentTarget.value);
+              if (next === null) return;
+              setDraft(next);
+              onChange(next);
+            }}
+          />
+          <span
+            aria-hidden="true"
+            className={custom === null ? "s5-chip s5-rainbow" : "s5-chip"}
+            style={custom === null ? undefined : { backgroundColor: custom }}
+          >
+            {custom === null ? "" : "✓"}
+          </span>
+        </label>
       </div>
     </fieldset>
   );

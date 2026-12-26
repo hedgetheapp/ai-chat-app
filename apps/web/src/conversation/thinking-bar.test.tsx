@@ -53,7 +53,14 @@ const MEMBERS: readonly ConversationMember[] = [
 ];
 const MEMBERS_BY_ID = new Map(MEMBERS.map((m) => [m.id, m]));
 const PROJECTS = [
-  { id: "proj-alpha", name: "Alpha プロジェクト", status: "active" as const, sort_order: 1 },
+  {
+    id: "proj-alpha",
+    name: "Alpha プロジェクト",
+    status: "active" as const,
+    sort_order: 1,
+    icon_preset_id: null,
+    icon_image_data: null,
+  },
 ];
 
 function createTestEngine(suffix: string): OutboxEngine {

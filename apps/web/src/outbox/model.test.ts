@@ -801,6 +801,8 @@ describe("outbox/model pure functions", () => {
           name: "Alpha プロジェクト",
           status: "active",
           sort_order: 1,
+          icon_preset_id: null,
+          icon_image_data: null,
         },
       ],
     ]);

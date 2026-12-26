@@ -18,9 +18,11 @@ import { fingerprintOf } from "./snapshot";
 
 const core = `SELECT p.id,p.name,p.description,p.status,p.updated_at,m.id mid,m.name member_name,m.role_title,pm.is_chair,
  pr.id provider_id,pr.supports_model_selection sm,pr.supports_effort_selection se,pr.supports_custom_prompt sp,
- m.default_model,m.default_effort,m.default_custom_prompt,pm.override_model,pm.override_effort,pm.override_custom_prompt,pm.project_prompt_append
+ m.default_model,m.default_effort,m.default_custom_prompt,pm.override_model,pm.override_effort,pm.override_custom_prompt,pm.project_prompt_append,
+ r.prompt role_prompt
  FROM permitted g JOIN projects p ON p.id=g.id JOIN project_members pm ON pm.project_id=g.id AND pm.member_id=?2 AND pm.is_active=1
- JOIN ai_members m ON m.id=pm.member_id AND m.is_archived=0 JOIN ai_providers pr ON pr.id=m.provider_id WHERE p.id=?6`;
+ JOIN ai_members m ON m.id=pm.member_id AND m.is_archived=0 JOIN ai_providers pr ON pr.id=m.provider_id
+ LEFT JOIN roles r ON r.id=m.role_id WHERE p.id=?6`;
 function nullable(r: Row, k: string): string | null {
   const v = r[k];
   if (v === null || typeof v === "string") return v;
@@ -62,6 +64,7 @@ export async function bundle(c: C, s: R, page: R) {
     default_model: nullable(r, "default_model"),
     default_effort: nullable(r, "default_effort"),
     default_custom_prompt: nullable(r, "default_custom_prompt"),
+    role_prompt: nullable(r, "role_prompt"),
   };
   const assignment = {
     override_model: nullable(r, "override_model"),

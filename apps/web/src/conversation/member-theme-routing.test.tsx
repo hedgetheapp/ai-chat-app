@@ -253,3 +253,73 @@ it("R2: an AI without identity is marked unknown; the self avatar is unchanged",
   expect(self.style.getPropertyValue("--cv-member-ink")).toBe("");
   expect(self.querySelector(".cv-avatar")?.textContent).toBe("清");
 });
+
+it("applies validated HEX theme_color to message row ink and avatar in stageOne and legacy views", () => {
+  const hex = "#1a73e8";
+  const row = confirmed(message("hex-row", "B"));
+  const memberWithTheme = (theme_color: unknown): ConversationMember => ({
+    id: "B",
+    name: "Seat B",
+    role_title: "",
+    icon_preset_id: null,
+    is_archived: false,
+    theme_color: theme_color as ConversationMember["theme_color"],
+  });
+
+  const renderRow = (theme_color: unknown, stageOne: boolean) =>
+    render(
+      <MessageRow
+        stageOne={stageOne}
+        row={row}
+        allRows={[row]}
+        jobsForOrigin={[]}
+        membersById={new Map([["B", memberWithTheme(theme_color)]])}
+        projects={[]}
+        isMainConversation
+        viewProjectId={null}
+        isThread={false}
+        isArchived={false}
+        hasZeroEnabledProviders={false}
+        hasCaughtUpToBoundary
+        hasSyncError={false}
+        frozenNowMs={null}
+        onSyncNow={async () => true}
+      />,
+    );
+
+  // stageOne view: valid HEX
+  let view = renderRow(hex, true);
+  let el = screen.getByTestId("message-row-hex-row");
+  let icon = el.querySelector("[data-icon-kind]") as HTMLElement;
+  expect(el.style.getPropertyValue("--cv-member-ink")).toBe(hex);
+  expect(icon).toHaveAttribute("data-member-theme", hex);
+  expect(icon.style.color).toBe("rgb(26, 115, 232)");
+  expect(icon.style.backgroundColor).toBe("color-mix(in srgb, rgb(26, 115, 232) 7%, white 93%)");
+  view.unmount();
+
+  // legacy (non-stageOne) view: valid HEX
+  view = renderRow(hex, false);
+  el = screen.getByTestId("message-row-hex-row");
+  icon = el.querySelector("[data-icon-kind]") as HTMLElement;
+  expect(screen.getByText("Seat B").style.color).toBe("rgb(26, 115, 232)");
+  expect(icon).toHaveAttribute("data-member-theme", hex);
+  expect(icon.style.color).toBe("rgb(26, 115, 232)");
+  expect(icon.style.backgroundColor).toBe("color-mix(in srgb, rgb(26, 115, 232) 7%, white 93%)");
+  view.unmount();
+
+  // invalid string must never reach style and falls back to automatic palette for B (green)
+  for (const invalid of ["#fff", "red", "#123456; color: red"]) {
+    view = renderRow(invalid, true);
+    assertRowColor(screen.getByTestId("message-row-hex-row"), "green");
+    view.unmount();
+  }
+
+  // palette and auto remain unchanged
+  view = renderRow("rose", true);
+  assertRowColor(screen.getByTestId("message-row-hex-row"), "rose");
+  view.unmount();
+
+  view = renderRow(null, true);
+  assertRowColor(screen.getByTestId("message-row-hex-row"), "green");
+  view.unmount();
+});

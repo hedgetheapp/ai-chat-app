@@ -159,7 +159,7 @@ describe("S3 ProvidersScreen key branches", () => {
     vi.restoreAllMocks();
   });
 
-  it("defaults provider details to closed and offers three settings destinations", async () => {
+  it("defaults provider details to closed and offers five settings destinations", async () => {
     mockSettingsApis({
       getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
     });
@@ -177,11 +177,49 @@ describe("S3 ProvidersScreen key branches", () => {
     expect(screen.queryByTestId("provider-details-prov-1")).not.toBeInTheDocument();
     const nav = within(screen.getByTestId("settings-tabs"));
     expect(nav.getAllByRole("link").map((link) => link.textContent?.trim())).toEqual([
-      "メンバー名鑑",
-      "AI接続先",
-      "送信箱",
+      "メンバー›",
+      "役割›",
+      "AI接続›",
+      "送信箱›",
+      "アカウント›",
     ]);
     expect(nav.getByRole("link", { name: "送信箱" })).toHaveAttribute("href", "/outbox");
+  });
+
+  it("separates all five category routes from /settings so narrow view shows AI接続 detail", async () => {
+    mockSettingsApis({
+      getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
+    });
+    renderSettings();
+    await screen.findByTestId("provider-row-prov-1", undefined, { timeout: 5000 });
+
+    const nav = within(screen.getByTestId("settings-tabs"));
+    const links = nav.getAllByRole("link");
+    expect(links).toHaveLength(5);
+    for (const link of links) {
+      expect(link.getAttribute("href")).not.toBe("/settings");
+    }
+    const aiLink = nav.getByRole("link", { name: "AI接続" });
+    expect(aiLink).toHaveAttribute("href", "/settings/providers");
+    expect(aiLink).toHaveAttribute("aria-current", "page");
+    for (const link of links.filter((el) => el !== aiLink)) {
+      expect(link).not.toHaveAttribute("aria-current");
+    }
+    expect(screen.getByTestId("settings-detail")).toHaveClass("max-[959px]:hidden");
+    expect(screen.getByTestId("settings-category-list")).toHaveClass("block");
+
+    fireEvent.click(aiLink);
+    await screen.findByTestId("provider-row-prov-1", undefined, { timeout: 5000 });
+    await waitFor(() => {
+      expect(screen.getByTestId("settings-detail")).not.toHaveClass("max-[959px]:hidden");
+    });
+    expect(screen.getByTestId("settings-detail")).toHaveClass("block");
+    expect(screen.getByTestId("settings-category-list")).toHaveClass("hidden", "min-[960px]:block");
+    const updatedNav = within(screen.getByTestId("settings-tabs"));
+    expect(updatedNav.getByRole("link", { name: "AI接続" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
   });
 
   it("shows stale-state alert and refetches the latest providers list on 409 without retrying POST", async () => {
@@ -1088,6 +1126,7 @@ describe("Settings LogoutSection", () => {
     mockSettingsApis({ signOut: signOutSpy });
 
     const { router, outboxDouble } = renderSettings({ available: true, count: 2 });
+    await router.navigate({ to: "/settings/account" });
 
     fireEvent.click(await screen.findByTestId("logout-trigger-button"));
 
@@ -1108,7 +1147,8 @@ describe("Settings LogoutSection", () => {
 
   it("omits pending warning when pending count is 0 or unavailable and allows cancel/confirm", async () => {
     mockSettingsApis({});
-    renderSettings({ available: false, reason: "read_error" });
+    const { router } = renderSettings({ available: false, reason: "read_error" });
+    await router.navigate({ to: "/settings/account" });
 
     fireEvent.click(await screen.findByTestId("logout-trigger-button"));
     const dialog = screen.getByTestId("logout-confirm-dialog");
@@ -1123,6 +1163,7 @@ describe("Settings LogoutSection", () => {
       signOut: async () => jsonResponse({ success: true }),
     });
     const { router, outboxDouble } = renderSettings({ available: true, count: 0 });
+    await router.navigate({ to: "/settings/account" });
     outboxDouble.notifyLogout.mockRejectedValue(new Error("notify failed"));
 
     fireEvent.click(await screen.findByTestId("logout-trigger-button"));
@@ -1142,6 +1183,7 @@ describe("Settings LogoutSection", () => {
     });
 
     const { router, outboxDouble } = renderSettings({ available: true, count: 0 });
+    await router.navigate({ to: "/settings/account" });
 
     fireEvent.click(await screen.findByTestId("logout-trigger-button"));
     fireEvent.click(screen.getByTestId("logout-confirm-button"));
@@ -1151,7 +1193,7 @@ describe("Settings LogoutSection", () => {
         "ログアウトに失敗しました。時間をおいて再度お試しください",
       );
     });
-    expect(router.state.location.pathname).toBe("/settings");
+    expect(router.state.location.pathname).toBe("/settings/account");
     expect(outboxDouble.notifyLogout).not.toHaveBeenCalled();
   });
 });
