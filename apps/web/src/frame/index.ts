@@ -12,6 +12,7 @@ export {
   useOutboxEngine,
   useOutboxPendingCount,
   useOutboxSnapshot,
+  useWebSyncClient,
 } from "./outbox-context";
 export {
   formatOutboxPendingLabel,

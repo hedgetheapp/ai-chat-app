@@ -467,6 +467,7 @@ export function parseConversationSyncResponse(raw: unknown): ConversationSyncRes
     applied_last_seq: appliedLastSeq,
     has_more: hasMore,
     reset_required: resetRequired,
+    b9_revision: raw.b9_revision as number,
     messages,
     job_snapshot: jobSnapshot,
     summary,

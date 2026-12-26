@@ -6,6 +6,7 @@ import { nextUpdatedAtSql } from "../jobs/shared";
 import { displayError, safeSystemMessage } from "../observability/diagnostics";
 import { newId as generateId, invalid, readInput } from "../settings/members";
 import { readThreadIndex } from "./thread-index";
+import { notifyConversationChanged } from "../web-sync-notify";
 import type {
   ConversationDetail,
   ConversationWithProjectRow,
@@ -49,6 +50,7 @@ function toConversationDetail(row: ConversationWithProjectRow): ConversationDeta
     last_turn_seq: row.last_turn_seq,
     last_message_at: row.last_message_at,
     is_archived: row.is_archived,
+    b9_revision: row.b9_revision,
     created_at: row.created_at,
     updated_at: row.updated_at,
     project_status: row.project_status ?? null,
@@ -419,7 +421,8 @@ export function registerConversationRoutes(
       .bind(...binds)
       .all<ConversationWithProjectRow>();
 
-    return c.json({ conversations: results.map(toConversationDetail) });
+    const conversations = results.map(toConversationDetail);
+    return c.json({ conversations, items: conversations });
   });
 
   // GET /api/v1/conversations/:id — 会話詳細
@@ -527,6 +530,8 @@ export function registerConversationRoutes(
 
     const threadRow = (selectRes?.results[0] ?? null) as ConversationWithProjectRow | null;
     if (insertRes?.meta.changes === 1 && threadRow) {
+      // 子会話の新規作成が確定したので、スレッド一覧にエントリが増える親会話を通知する。
+      await notifyConversationChanged(c.env, [parentId]);
       return c.json(toConversationDetail(threadRow), 201);
     }
     if (threadRow) {
@@ -598,7 +603,9 @@ export function registerConversationRoutes(
 
     const [convRes, msgRes, activeJobsRes, pageJobsRes, threadCountsRes, progressRes] =
       await db.batch([
-        db.prepare("SELECT id, last_server_seq FROM conversations WHERE id = ?").bind(id),
+        db
+          .prepare("SELECT id, last_server_seq, b9_revision FROM conversations WHERE id = ?")
+          .bind(id),
         db
           .prepare(
             `SELECT ${SELECT_MESSAGE_COLUMNS_QUALIFIED}, message_public_steps.steps_json AS public_steps_json
@@ -642,7 +649,11 @@ export function registerConversationRoutes(
           .bind(id),
       ]);
 
-    const conv = (convRes?.results[0] ?? null) as { id: string; last_server_seq: number } | null;
+    const conv = (convRes?.results[0] ?? null) as {
+      id: string;
+      last_server_seq: number;
+      b9_revision: number;
+    } | null;
     if (!conv) {
       return c.json({ error: "not_found" }, 404);
     }
@@ -680,6 +691,7 @@ export function registerConversationRoutes(
         job_snapshot: jobSnapshot,
         summary,
         thread_reply_counts: threadReplyCounts,
+        b9_revision: conv.b9_revision,
       });
     }
 
@@ -702,6 +714,7 @@ export function registerConversationRoutes(
       job_snapshot: jobSnapshot,
       summary,
       thread_reply_counts: threadReplyCounts,
+      b9_revision: conv.b9_revision,
     });
   });
 

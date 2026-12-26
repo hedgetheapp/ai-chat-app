@@ -21,8 +21,9 @@ import {
 import { getProject } from "../settings/projects";
 import { resolveEffectiveSettings } from "../settings/resolve";
 import { parseTaskOrganizeRequest } from "../tasks/organize-proposal";
+import { notifyConversationChanged } from "../web-sync-notify";
 import { getJobCommitHandler } from "./registry";
-import { nextUpdatedAtSql } from "./shared";
+import { nextUpdatedAtSql, resolveNotifyConversationIds } from "./shared";
 
 export type RouteOptions = SettingsRouteOptions & {
   newId?: (timestampMs: number) => string;
@@ -422,6 +423,7 @@ export function registerAcceptanceRoutes(
             `UPDATE conversations
              SET last_server_seq = last_server_seq + 1,
                  last_turn_seq = last_turn_seq + 1,
+                 b9_revision = b9_revision + 1,
                  updated_at = ${nextUpdatedAtSql}
              WHERE id = ? AND ${guard.sql}`,
           )
@@ -519,6 +521,11 @@ export function registerAcceptanceRoutes(
           provider_id: member.provider_id,
           queued_at: nowIso,
         });
+        // 発言＋ジョブの確定を証拠（operations 行の新規挿入）で確かめてから通知する。
+        await notifyConversationChanged(
+          c.env,
+          await resolveNotifyConversationIds(db, conversationId),
+        );
       }
       return replayOperation(saved, fingerprint);
     }

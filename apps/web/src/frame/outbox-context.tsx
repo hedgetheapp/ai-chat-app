@@ -8,6 +8,10 @@ import {
   useState,
 } from "react";
 import {
+  createWebSyncClient,
+  type WebSyncClient,
+} from "../conversation/web-sync-client";
+import {
   createFetchOutboxSyncClient,
   createFetchOutboxTransport,
   OutboxEngine,
@@ -23,6 +27,7 @@ interface OutboxContextValue {
   readonly engine: OutboxEngine;
   readonly snapshot: OutboxSnapshot;
   readonly pendingCount: OutboxPendingViewState;
+  readonly webSyncClient: WebSyncClient;
 }
 
 const OutboxContext = createContext<OutboxContextValue | null>(null);
@@ -30,6 +35,8 @@ const OutboxContext = createContext<OutboxContextValue | null>(null);
 export interface OutboxProviderProps {
   /** テスト用のエンジン注入（省略時はアプリ全体で 1 つの OutboxEngine を生成） */
   readonly engine?: OutboxEngine;
+  /** テスト用の WebSyncClient 注入（省略時はタブ全体で 1 つの WebSyncClient を生成） */
+  readonly webSyncClient?: WebSyncClient;
   readonly children: ReactNode;
 }
 
@@ -40,7 +47,11 @@ function createDefaultOutboxEngine(): OutboxEngine {
   });
 }
 
-export function OutboxProvider({ engine: injectedEngine, children }: OutboxProviderProps) {
+export function OutboxProvider({
+  engine: injectedEngine,
+  webSyncClient: injectedWebSyncClient,
+  children,
+}: OutboxProviderProps) {
   const ownedEngineRef = useRef<OutboxEngine | null>(null);
   if (!injectedEngine && !ownedEngineRef.current) {
     ownedEngineRef.current = createDefaultOutboxEngine();
@@ -49,6 +60,17 @@ export function OutboxProvider({ engine: injectedEngine, children }: OutboxProvi
   const engine = injectedEngine ?? ownedEngine;
   if (!engine) {
     throw new Error("OutboxEngine initialization failed.");
+  }
+
+  // タブに 1 つだけ生成する WebSyncClient（配下の Session 群で共有する）。
+  const ownedWebSyncClientRef = useRef<WebSyncClient | null>(null);
+  if (!injectedWebSyncClient && !ownedWebSyncClientRef.current) {
+    ownedWebSyncClientRef.current = createWebSyncClient();
+  }
+  const ownedWebSyncClient = injectedWebSyncClient ? null : ownedWebSyncClientRef.current;
+  const webSyncClient = injectedWebSyncClient ?? ownedWebSyncClient;
+  if (!webSyncClient) {
+    throw new Error("WebSyncClient initialization failed.");
   }
 
   const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -99,13 +121,33 @@ export function OutboxProvider({ engine: injectedEngine, children }: OutboxProvi
     };
   }, [engine, ownedEngine]);
 
+  // 破棄（アンマウント）時にクライアントを閉じる。StrictMode の仮アンマウントで
+  // 閉じてしまわないよう、エンジンと同じく次のマクロタスクまで遅らせる。
+  const closeClientTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (closeClientTimerRef.current !== null) {
+      clearTimeout(closeClientTimerRef.current);
+      closeClientTimerRef.current = null;
+    }
+
+    return () => {
+      if (ownedWebSyncClient && webSyncClient === ownedWebSyncClient) {
+        closeClientTimerRef.current = setTimeout(() => {
+          closeClientTimerRef.current = null;
+          ownedWebSyncClient.disconnect();
+        }, 0);
+      }
+    };
+  }, [webSyncClient, ownedWebSyncClient]);
+
   const value = useMemo<OutboxContextValue>(
     () => ({
       engine,
       snapshot,
       pendingCount: isReady ? { status: "ready", state: pendingState } : { status: "loading" },
+      webSyncClient,
     }),
-    [engine, snapshot, isReady, pendingState],
+    [engine, snapshot, isReady, pendingState, webSyncClient],
   );
 
   return <OutboxContext.Provider value={value}>{children}</OutboxContext.Provider>;
@@ -129,4 +171,9 @@ export function useOutboxSnapshot(): OutboxSnapshot {
 
 export function useOutboxPendingCount(): OutboxPendingViewState {
   return useOutboxContext().pendingCount;
+}
+
+/** タブに 1 つだけ生成された WebSyncClient（購読側の Session 群で共有する）。 */
+export function useWebSyncClient(): WebSyncClient {
+  return useOutboxContext().webSyncClient;
 }

@@ -2,18 +2,19 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
-import { useOutboxEngine, useOutboxPendingCount } from "../frame";
+import { useOutboxEngine, useOutboxPendingCount, useWebSyncClient } from "../frame";
 
 /**
  * 設定シェル末尾のログアウトボタン＋確認ダイアログ（T-21 設計判断 8・設定 §1）。
  * - 未達件数が ready かつ 1 件以上のときのみ件数＋警告文を併記
- * - 確定で POST /api/auth/sign-out → 成功後 notifyLogout() → /login
+ * - 確定で POST /api/auth/sign-out → 成功後 disconnect() → notifyLogout() → /login
  * - 失敗時はダイアログ内にエラーを表示して留まる
  */
 export function LogoutSection() {
   const navigate = useNavigate();
   const outboxEngine = useOutboxEngine();
   const pendingCount = useOutboxPendingCount();
+  const webSyncClient = useWebSyncClient();
 
   const [open, setOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -73,6 +74,8 @@ export function LogoutSection() {
     }
 
     if (signOutSucceeded) {
+      // ログアウト後はリアルタイム購読の接続を残さない（通知の完了を待たず即座に切る）。
+      webSyncClient.disconnect();
       // 送信箱への通知の失敗と認証（サインアウト）の失敗は分ける（C-1）。
       // サインアウトは確定済みなので、通知が失敗しても保護画面に残さず遷移する
       // （通知自体はエンジン側の契約でも例外を投げず boolean を返すが、

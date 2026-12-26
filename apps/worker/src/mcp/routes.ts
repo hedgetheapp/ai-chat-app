@@ -63,6 +63,7 @@ export function registerMcpRoutes(
     const env: typeof c.env & { MCP_READ_CURSOR_KEY_HEX?: string } = c.env;
     const context = {
       db: c.env.APP_DB,
+      env: c.env,
       principal: outcome.principal,
       displayName: outcome.displayName,
       projects: outcome.projects,

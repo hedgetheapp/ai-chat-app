@@ -40,7 +40,7 @@ registerJobCommitHandler("chat_reply", {
 
 registerJobCommitHandler("task_organize", {
   defaults: { retry_policy: "at_least_once", max_attempts: 3 },
-  buildCompleteStatements: ({ db, resultMessageId, nowIso, guard, structuredActionsJson }) => {
+  buildCompleteStatements: ({ db, job, resultMessageId, nowIso, guard, structuredActionsJson }) => {
     if (!structuredActionsJson) return [];
     return [
       db
@@ -50,6 +50,15 @@ registerJobCommitHandler("task_organize", {
            WHERE id = ? AND ${guard.sql}`,
         )
         .bind(structuredActionsJson, nowIso, resultMessageId, ...guard.binds),
+      // 既配信メッセージ行の書き換えは server_seq を変えないため、
+      // 同じ確定バッチで会話の再配信リビジョンを +1 する。
+      db
+        .prepare(
+          `UPDATE conversations
+           SET b9_revision = b9_revision + 1
+           WHERE id = ? AND ${guard.sql}`,
+        )
+        .bind(job.conversation_id, ...guard.binds),
     ];
   },
 });

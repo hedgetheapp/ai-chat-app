@@ -1,6 +1,7 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
 import { asInput, invalid, requiredString } from "../settings/members";
+import { notifyConversationChanged } from "../web-sync-notify";
 import type { RouteOptions } from "./acceptance";
 
 // 考え中表示の進捗専用口（impl-contract-20261224 §4）。
@@ -97,6 +98,19 @@ export function registerProgressRoutes(
       )
       .bind(id, generation, seq, kind, phase, text, nowIso, id, leaseToken, generation)
       .run();
-    return c.json({ accepted: result.meta.changes === 1 });
+    const accepted = result.meta.changes === 1;
+    // 進捗の反映が確定した時だけ、そのジョブの会話を通知する（現在値の上書きで中間値は送らない）。
+    if (accepted) {
+      try {
+        const job = await db
+          .prepare("SELECT conversation_id FROM ai_jobs WHERE id = ?")
+          .bind(id)
+          .first<{ conversation_id: string }>();
+        if (job) await notifyConversationChanged(c.env, [job.conversation_id]);
+      } catch {
+        // 通知経路の失敗は進捗の受理応答へ波及させない。
+      }
+    }
+    return c.json({ accepted });
   });
 }

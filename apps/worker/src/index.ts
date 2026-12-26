@@ -22,7 +22,9 @@ import { createUnauthFailureCounter } from "./observability/unauth-failures";
 import { registerRunnerHubRoutes } from "./runner-hub";
 import { registerRunnerStatusRoutes } from "./runner-status";
 import { registerSeatWsRoutes } from "./seat-ws";
+import { registerWebSyncRoutes } from "./web-sync-ws";
 import { googleConfig, googlePublicationReady } from "./security/google-binding";
+
 import { requirePublicHost } from "./security/host";
 import { requireOrigin } from "./security/origin";
 import type { FixedWindowCounter } from "./security/rate-limit";
@@ -33,8 +35,11 @@ import type { ConnectionCheckPort } from "./settings/providers";
 import { registerSettingsRoutes } from "./settings/routes";
 import { registerTaskOrganizeRoutes } from "./tasks/organize";
 import { registerTaskRoutes } from "./tasks/routes";
+import { notifyConversationChanged } from "./web-sync-notify";
 
 export { RunnerHub } from "./runner-hub";
+export { WebSyncHub } from "./web-sync-hub";
+
 
 type AppOptions = {
   now?: () => number;
@@ -56,11 +61,17 @@ export function createScheduledHandler({
   return async (_event, env, _ctx) => {
     // Cron の起動自体を sweep 主体のリクエストとして計上する（空振りでも1回）。
     budget.recordRequest("sweep");
+    const disposedConversationIds: string[] = [];
     try {
-      await runLeaseSweep(env.APP_DB, { budget });
+      await runLeaseSweep(env.APP_DB, {
+        budget,
+        onDisposed: (conversationId) => disposedConversationIds.push(conversationId),
+      });
     } catch {
       logFailure("sweep");
     }
+    // 処分が確定した会話だけを1回で通知する（処分が無ければ空配列で何もしない）。
+    await notifyConversationChanged(env, disposedConversationIds);
 
     try {
       const nowIso = new Date().toISOString();
@@ -281,6 +292,7 @@ export function createApp({
   registerSettingsRoutes(worker, { now, connectionCheckPort, budget });
   registerRunnerHubRoutes(worker);
   registerSeatWsRoutes(worker);
+  registerWebSyncRoutes(worker);
   registerRunnerStatusRoutes(worker, { now: () => new Date(now()) });
   registerJobRoutes(worker, { now, budget });
   registerBoardRoutes(worker, { now });

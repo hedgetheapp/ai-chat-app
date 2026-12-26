@@ -19,6 +19,11 @@ import type {
   SyncSummary,
   ThreadReplyCountEntry,
 } from "./types";
+import {
+  createWebSyncClient,
+  type WebSyncClient,
+  type WebSyncHealth,
+} from "./web-sync-client";
 
 /** 進行中ポーリングの速い相（活動直後）の間隔 */
 export const ACTIVE_SYNC_POLL_FAST_MS = 1_000;
@@ -28,9 +33,34 @@ export const ACTIVE_SYNC_POLL_SLOW_MS = 2_000;
 export const ACTIVE_SYNC_POLL_FAST_WINDOW_MS = 20_000;
 /** 自分の投稿の ack 受領後、summary フラグに依らずポーリングを続ける安全弁の長さ */
 export const OWN_POST_POLL_GUARD_MS = 30_000;
+/** 健全・劣化の両状態で残す照合ポーリングの間隔 */
+export const SYNC_RECONCILE_INTERVAL_MS = 30_000;
+/** 購読 ack を待つ上限 */
+export const WEB_SYNC_ACK_TIMEOUT_MS = 5_000;
 const MAX_CATCHUP_PAGES = 50;
 
 const WORKING_STATUSES = new Set(["queued", "running", "handoff"]);
+
+type WebSyncMode = "off" | "shadow" | "primary";
+
+function resolveWebSyncMode(): WebSyncMode {
+  const meta = import.meta as ImportMeta & {
+    readonly env?: Record<string, string | undefined>;
+  };
+  const value = meta.env?.VITE_WEB_SYNC_MODE;
+  return value === "shadow" || value === "primary" ? value : "off";
+}
+
+let sharedWebSyncClient: WebSyncClient | null = null;
+
+function getSharedWebSyncClient(): WebSyncClient {
+  if (!sharedWebSyncClient) sharedWebSyncClient = createWebSyncClient();
+  return sharedWebSyncClient;
+}
+
+function isDisplayRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
 
 export interface ConversationSyncSessionState {
   readonly displayState: ConversationDisplayState;
@@ -196,6 +226,7 @@ function unresolved(state: Snapshot) {
 class Session {
   private readonly engine: OutboxEngine;
   private readonly id: string;
+  private readonly webSyncMode: WebSyncMode;
   private state: Snapshot;
   private readonly listeners = new Set<() => void>();
   private readonly observers = new Set<Observer>();
@@ -230,10 +261,25 @@ class Session {
   private scrollTimer: number | undefined;
   private scrollDue = false;
   private proposalCursor: number | null = null;
+  private displayRevision: number | null = null;
+  private pushClient: WebSyncClient | null = null;
+  private pushChangedOff: (() => void) | null = null;
+  private pushHealthOff: (() => void) | null = null;
+  private pushSubscribed = false;
+  private pushAwaitingAck = false;
+  private pushHealth: WebSyncHealth = "degraded";
+  private pushAckTimer: number | undefined;
+  private pushAckFallbackDone = false;
+  private pushPendingChange = false;
+  private reconcileTimer: number | undefined;
+  private reconcileDueAt = 0;
+  private lastReconcileFiredAt = 0;
+  private reconcileDue = false;
 
   constructor(engine: OutboxEngine, id: string) {
     this.engine = engine;
     this.id = id;
+    this.webSyncMode = resolveWebSyncMode();
     this.state = id ? { ...EMPTY, displayState: engine.getConversationDisplay(id) } : EMPTY;
     this.trackConfirmed(this.state.displayState, false);
   }
@@ -261,6 +307,7 @@ class Session {
     for (const notify of this.listeners) notify();
     this.schedule();
     this.schedulePoll();
+    if (this.pushEnabled()) this.scheduleReconcile();
   }
 
   private schedule() {
@@ -293,9 +340,24 @@ class Session {
     this.lastActivityAt = Date.now();
   }
 
+  private pushEnabled() {
+    return this.webSyncMode !== "off";
+  }
+
+  private reconciliationEnabled() {
+    return this.webSyncMode !== "off";
+  }
+
   // 自己再予約型の駆動。発火予定は前回の発火時刻に錨止めし、update() のたびの
   // 張り替えで後ろへずらさない（張り替えは前倒しと解除のときだけ）。
   private schedulePoll() {
+    if (this.webSyncMode === "primary" && this.pushHealth === "healthy") {
+      window.clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+      this.pollDueAt = 0;
+      this.lastPollFiredAt = 0;
+      return;
+    }
     if (!this.observers.size || !this.pollWanted()) {
       window.clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
@@ -323,6 +385,177 @@ class Session {
       if (this.visible() && this.pollWanted() && !this.running) void this.request();
       this.schedulePoll();
     }, dueAt - now);
+  }
+
+  // 健全・劣化の両状態で残す照合。プッシュ起因の取得では後ろへずらさない。
+  private scheduleReconcile() {
+    if (!this.reconciliationEnabled()) return;
+    if (!this.observers.size) {
+      window.clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = undefined;
+      this.reconcileDueAt = 0;
+      this.reconcileDue = false;
+      this.lastReconcileFiredAt = 0;
+      return;
+    }
+    if (!this.visible()) {
+      window.clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = undefined;
+      this.reconcileDueAt = 0;
+      this.reconcileDue = false;
+      return;
+    }
+    if (this.reconcileDue) {
+      window.clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = undefined;
+      this.reconcileDueAt = 0;
+      return;
+    }
+    const now = Date.now();
+    const dueAt = Math.max(
+      (this.lastReconcileFiredAt || now) + SYNC_RECONCILE_INTERVAL_MS,
+      now,
+    );
+    if (this.reconcileTimer !== undefined && this.reconcileDueAt <= dueAt) return;
+    window.clearTimeout(this.reconcileTimer);
+    this.reconcileDueAt = dueAt;
+    this.reconcileTimer = window.setTimeout(() => {
+      this.reconcileTimer = undefined;
+      this.reconcileDueAt = 0;
+      if (!this.visible() || !this.observers.size) return;
+      if (this.running) {
+        this.reconcileDue = true;
+        return;
+      }
+      this.fireReconcile();
+    }, dueAt - now);
+  }
+
+  private fireReconcile() {
+    if (!this.visible() || !this.observers.size || this.running) return;
+    this.reconcileDue = false;
+    this.lastReconcileFiredAt = Date.now();
+    void this.request();
+    this.scheduleReconcile();
+  }
+
+  private flushReconcileDue() {
+    if (!this.reconcileDue) return;
+    if (!this.visible() || !this.observers.size || this.running) return;
+    this.fireReconcile();
+  }
+
+  private ensurePushClient(): WebSyncClient {
+    if (this.pushClient) return this.pushClient;
+    const client = getSharedWebSyncClient();
+    this.pushClient = client;
+    this.pushChangedOff = client.onChanged((conversationId) => {
+      if (conversationId !== this.id || !this.pushSubscribed) return;
+      this.handlePushChanged();
+    });
+    this.pushHealthOff = client.onHealth((conversationId, health) => {
+      if (conversationId !== this.id || !this.pushSubscribed) return;
+      this.handlePushHealth(health);
+    });
+    return client;
+  }
+
+  private detachPushClient() {
+    this.pushChangedOff?.();
+    this.pushHealthOff?.();
+    this.pushChangedOff = null;
+    this.pushHealthOff = null;
+    this.pushClient = null;
+  }
+
+  private clearPushAckTimer() {
+    if (this.pushAckTimer !== undefined) {
+      window.clearTimeout(this.pushAckTimer);
+      this.pushAckTimer = undefined;
+    }
+  }
+
+  private startPushAckTimer() {
+    this.clearPushAckTimer();
+    this.pushAckTimer = window.setTimeout(() => {
+      this.pushAckTimer = undefined;
+      if (!this.pushSubscribed || !this.pushAwaitingAck) return;
+      this.pushAwaitingAck = false;
+      this.pushHealth = "degraded";
+      this.fallbackInitialFetch();
+      this.schedulePoll();
+      this.scheduleReconcile();
+    }, WEB_SYNC_ACK_TIMEOUT_MS);
+  }
+
+  private fallbackInitialFetch() {
+    if (this.pushAckFallbackDone) return;
+    this.pushAckFallbackDone = true;
+    this.pushPendingChange = false;
+    void this.request();
+  }
+
+  private handlePushChanged() {
+    if (!this.pushSubscribed) return;
+    if (this.pushAwaitingAck) {
+      this.pushPendingChange = true;
+      return;
+    }
+    void this.request();
+  }
+
+  private handlePushHealth(health: WebSyncHealth) {
+    if (!this.pushSubscribed) return;
+    if (health === "healthy") {
+      if (this.pushHealth === "healthy" && !this.pushAwaitingAck) return;
+      this.pushAwaitingAck = false;
+      this.clearPushAckTimer();
+      this.pushHealth = "healthy";
+      this.pushPendingChange = false;
+      void this.request();
+      this.schedulePoll();
+      this.scheduleReconcile();
+      return;
+    }
+    this.pushHealth = "degraded";
+    if (this.pushAwaitingAck) {
+      this.pushAwaitingAck = false;
+      this.clearPushAckTimer();
+      this.fallbackInitialFetch();
+    }
+    this.schedulePoll();
+    this.scheduleReconcile();
+  }
+
+  private syncPushSubscription() {
+    if (!this.pushEnabled() || !this.id) return;
+    if (this.visible()) {
+      if (this.pushSubscribed) return;
+      const client = this.ensurePushClient();
+      this.pushSubscribed = true;
+      this.pushAwaitingAck = true;
+      this.pushAckFallbackDone = false;
+      this.pushPendingChange = false;
+      this.pushHealth = "degraded";
+      this.startPushAckTimer();
+      client.subscribe(this.id);
+      this.schedulePoll();
+      this.scheduleReconcile();
+      return;
+    }
+    this.unsubscribePush();
+  }
+
+  private unsubscribePush() {
+    if (!this.pushSubscribed) return;
+    this.pushSubscribed = false;
+    this.pushAwaitingAck = false;
+    this.pushPendingChange = false;
+    this.pushHealth = "degraded";
+    this.clearPushAckTimer();
+    this.pushClient?.unsubscribe(this.id);
+    this.schedulePoll();
+    this.scheduleReconcile();
   }
 
   dismiss = (jobId: string) => {
@@ -490,6 +723,10 @@ class Session {
     if (--this.users !== 0) return;
     this.proposalCursor = null;
     this.generation++;
+    if (this.pushEnabled()) {
+      this.unsubscribePush();
+      this.detachPushClient();
+    }
     this.subscription?.();
     this.subscription = null;
     this.running?.abort();
@@ -502,10 +739,28 @@ class Session {
   }
 
   private resume = () => {
-    if (this.visible()) {
+    if (!this.pushEnabled()) {
+      if (this.visible()) {
+        this.deferredReceipt = false;
+        void this.request();
+      }
+      return;
+    }
+    if (!this.visible()) {
+      this.syncPushSubscription();
+      this.scheduleReconcile();
+      return;
+    }
+    const healthyBefore = this.pushSubscribed && this.pushHealth === "healthy";
+    this.syncPushSubscription();
+    if (this.deferredReceipt) {
       this.deferredReceipt = false;
       void this.request();
     }
+    if (healthyBefore && this.pushSubscribed) {
+      void this.request();
+    }
+    this.scheduleReconcile();
   };
 
   attach(observer: Observer) {
@@ -515,8 +770,20 @@ class Session {
       document.addEventListener("visibilitychange", this.resume);
       window.addEventListener("online", this.resume);
       this.schedulePoll();
-      this.deferredReceipt = false;
-      void this.request();
+      if (this.pushEnabled()) {
+        window.addEventListener("focus", this.resume);
+        this.scheduleReconcile();
+      } else {
+        this.deferredReceipt = false;
+        void this.request();
+      }
+    }
+    if (this.pushEnabled()) {
+      this.syncPushSubscription();
+      if (this.visible() && this.deferredReceipt) {
+        this.deferredReceipt = false;
+        void this.request();
+      }
     }
     this.update({});
     return () => {
@@ -524,18 +791,36 @@ class Session {
       if (!this.observers.size) {
         document.removeEventListener("visibilitychange", this.resume);
         window.removeEventListener("online", this.resume);
+        if (this.pushEnabled()) window.removeEventListener("focus", this.resume);
         window.clearTimeout(this.pollTimer);
         this.pollTimer = undefined;
         window.clearTimeout(this.scrollTimer);
         this.scrollDue = false;
         window.clearTimeout(this.timer);
+        if (this.pushEnabled()) {
+          window.clearTimeout(this.reconcileTimer);
+          this.reconcileTimer = undefined;
+          this.reconcileDueAt = 0;
+          this.reconcileDue = false;
+          this.lastReconcileFiredAt = 0;
+        }
       }
+      if (this.pushEnabled()) this.syncPushSubscription();
       this.release();
       this.update({});
     };
   }
 
   viewChanged() {
+    if (this.pushEnabled()) {
+      this.syncPushSubscription();
+      if (this.visible() && this.deferredReceipt) {
+        this.deferredReceipt = false;
+        void this.request();
+      }
+      this.update({});
+      return;
+    }
     if (this.visible() && this.deferredReceipt) {
       this.deferredReceipt = false;
       void this.request();
@@ -646,6 +931,7 @@ class Session {
         else {
           this.update({ isSyncing: false });
           if (this.scrollDue) this.readVisible();
+          if (this.pushEnabled()) this.flushReconcileDue();
         }
       });
   }
@@ -786,6 +1072,10 @@ class Session {
     if (reset) this.rebuilt = new Map();
     for (const message of messages) this.rebuilt?.set(message.id, message);
     this.resetNeeded = false;
+    const revision = res.b9_revision;
+    if (isDisplayRevision(revision) && revision !== this.displayRevision) {
+      this.displayRevision = revision;
+    }
     const raw = this.engine.getConversationDisplay(this.id);
     this.trackConfirmed(raw, false);
     const displayState = this.project(raw, next);

@@ -4,8 +4,10 @@ import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../env";
 import { checkMemberAcceptance } from "../jobs/acceptance";
 import { getJobCommitHandler } from "../jobs/registry";
+import { resolveNotifyConversationIds } from "../jobs/shared";
 import { notifyJobQueued } from "../runner-hub";
 import { newId } from "../settings/members";
+import { notifyConversationChanged } from "../web-sync-notify";
 import { selectTaskListVersionStatement, type TaskOwnerType } from "./list-versions";
 import {
   isExistingTaskRef,
@@ -979,6 +981,7 @@ export function registerTaskOrganizeRoutes(
     }
 
     // 委任ジョブの通知（このバッチで反映済み記録が作られたもののみ）
+    const notifyConversationIds: string[] = [];
     for (const notif of batch.delegatedNotifications) {
       if (batchResults[notif.appliedItemStatementIndex]?.meta.changes === 1) {
         await notifyJobQueued(c.env, {
@@ -986,8 +989,15 @@ export function registerTaskOrganizeRoutes(
           provider_id: notif.providerId,
           queued_at: nowIso,
         });
+        // 指示メッセージ＋ジョブの確定を証拠（反映済み記録の新規挿入）で確かめた会話を集める。
+        // 委任の対象会話はスレッド子会話にもなり得るため、親会話も含めて解決する。
+        notifyConversationIds.push(
+          ...(await resolveNotifyConversationIds(db, notif.conversationId)),
+        );
       }
     }
+    // 1 バッチの確定後にまとめて 1 回だけ通知する。
+    await notifyConversationChanged(c.env, notifyConversationIds);
 
     const saved = await getOperation(db, appUserId, operationId);
     if (!saved) {

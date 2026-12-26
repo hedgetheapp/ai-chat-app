@@ -8,7 +8,9 @@ export type WorkerEnv = {
   RUNNER_AUTH_TOKEN: string;
   RUNNER_AUTH_TOKEN_NEXT?: string;
   RUNNER_HUB?: DurableObjectNamespace;
+  WEB_SYNC_HUB?: DurableObjectNamespace;
   RUNNER_WS_MAX_CONNECTION_MS?: string | number;
+  WEB_SYNC_MODE?: string;
   SIGNIN_RATE_LIMITER?: {
     limit(input: { key: string }): Promise<{ success: boolean }>;
   };

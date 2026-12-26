@@ -12,6 +12,7 @@ import {
 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import { assembleAuxiliaryContext } from "../conversations/auxiliary-context";
+import { notifyConversationTargets } from "../conversations/notify-targets";
 import { incrementThreadReplyCountStatement } from "../conversations/reply-count";
 import {
   buildAiArtifactInsertStatements,
@@ -20,7 +21,7 @@ import {
   validateArtifactBase,
 } from "../documents/artifact";
 import type { CompleteArtifact, CompleteArtifactDocStatus } from "../documents/types";
-import type { AppEnv } from "../env";
+import type { AppEnv, WorkerEnv } from "../env";
 import {
   buildExpCreditStatements,
   buildLinkedTaskCompletedExpStatements,
@@ -48,6 +49,7 @@ import {
   requiredString,
 } from "../settings/members";
 import { selectTaskListVersionStatement } from "../tasks/list-versions";
+import { notifyConversationChanged } from "../web-sync-notify";
 import {
   type OrganizeContextTask,
   parseTaskOrganizeRequest,
@@ -404,6 +406,7 @@ function invalidateAttemptSessions(
 }
 
 async function claimCandidate(
+  env: WorkerEnv,
   db: D1Database,
   job: JobRow,
   runnerId: string,
@@ -463,7 +466,11 @@ async function claimCandidate(
         )
         .bind(explanation("SESSION_UNRESUMABLE"), nowIso, nowIso, nowIso, ...binds),
     ];
-    await db.batch(unresumableStmts);
+    const unresumableResults = await db.batch(unresumableStmts);
+    // 到達記録（system 発言）の確定後に、その会話の変更を通知する（親へは通知しない）。
+    if (unresumableResults.at(-1)?.meta.changes === 1) {
+      await notifyConversationChanged(env, [job.conversation_id]);
+    }
     return "unresumable";
   }
   const auxiliaryContext = auxResult.context;
@@ -668,6 +675,15 @@ async function claimCandidate(
           ...guard.binds,
           ...reserved.binds,
         ),
+      // 既配信メッセージ行の書き換えは server_seq を変えないため、
+      // 同じ claim バッチで会話の再配信リビジョンを +1 する。
+      db
+        .prepare(
+          `UPDATE conversations
+           SET b9_revision = b9_revision + 1
+           WHERE id = ? AND (${guard.sql}) AND (${reserved.sql})`,
+        )
+        .bind(job.conversation_id, ...guard.binds, ...reserved.binds),
     );
   }
 
@@ -780,6 +796,9 @@ async function claimCandidate(
   }
   if (updated?.meta.changes !== 1 || !claimedJob) return null;
 
+  // 確保（queued→running）が確定した時だけ、その会話の変更を通知する。
+  await notifyConversationChanged(env, [job.conversation_id]);
+
   const { failure_diagnostic: _privateDiagnostic, ...claimPayload } = claimedJob;
   return Response.json({
     job: { ...claimPayload, provider_key: provider.provider_key },
@@ -856,6 +875,20 @@ export function replyStatements(
       guard,
     }),
   ];
+}
+
+/**
+ * 返信文ビルダー（replyStatements）が返す文のうち、確定発言の INSERT の位置。
+ * replyStatements を先頭に置くバッチでは 0: 会話の採番更新、1: 確定発言の INSERT、2: 返信数加算。
+ */
+const replyMessageIndex = 1;
+
+/**
+ * 返信文の確定が実際に適用されたかを、確定発言の INSERT の結果メタで確かめる（S3b）。
+ * 再試行で変更が無かった経路では false になり、通知しない。
+ */
+export function replyMessageCommitted(results: readonly { meta?: { changes?: number } }[]): boolean {
+  return (results[replyMessageIndex]?.meta?.changes ?? 0) === 1;
 }
 
 function usageValues(outcome: SessionOutcome) {
@@ -1343,7 +1376,7 @@ export function registerRunnerJobRoutes(
 
     let hadConflict = false;
     for (const job of results) {
-      const response = await claimCandidate(db, job, runnerId, runtimeEnvId, nowIso, expiresAt);
+      const response = await claimCandidate(c.env, db, job, runnerId, runtimeEnvId, nowIso, expiresAt);
       if (response instanceof Response) return response;
       if (response === null) hadConflict = true;
     }
@@ -1355,7 +1388,7 @@ export function registerRunnerJobRoutes(
     const db = c.env.APP_DB;
     const id = c.req.param("id");
     const nowIso = new Date(now()).toISOString();
-    const [, snapshot] = await db.batch<JobRow>([
+    const [startedRecord, snapshot] = await db.batch<JobRow>([
       db
         .prepare(
           `UPDATE ai_jobs SET started_at = ?, updated_at = ${nextUpdatedAtSql}
@@ -1369,7 +1402,13 @@ export function registerRunnerJobRoutes(
     const job = snapshot?.results[0] ?? null;
     const status = job?.status;
     if (ownsRunning(job, ownership)) {
-      if (job.started_at !== null) return c.json({ started_at: job.started_at });
+      if (job.started_at !== null) {
+        // B2: 開始の記録が実際に適用された（1件を変更した）時だけ、その会話を通知する。
+        if (startedRecord?.meta.changes === 1) {
+          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        }
+        return c.json({ started_at: job.started_at });
+      }
       if (job.cancel_requested === 1) return conflict("cancel_requested");
       return conflict("generation_superseded");
     }
@@ -1604,6 +1643,10 @@ export function registerRunnerJobRoutes(
     }
 
     if (results.at(-1)?.meta.changes === 1) {
+      // A2: 返信文の確定が結果メタで確かめられた時だけ、その会話を通知する（再生では通知しない）。
+      if (replyMessageCommitted(results)) {
+        await notifyConversationTargets(c.env, db, [job.conversation_id]);
+      }
       return completeAck(db, resultId, messageId, budget);
     }
 
@@ -1702,6 +1745,14 @@ export function registerRunnerJobRoutes(
           ),
       ]);
       if (results.at(-1)?.meta.changes === 1) {
+        // 非リトライ処分では到達記録（system 発言）も確定しているので、その会話を通知する。
+        if (!retry) {
+          await notifyConversationChanged(c.env, [job.conversation_id]);
+        }
+        // B6: 再試行を続ける時（状態は running のまま）のエラー表示の変化を通知する。
+        if (retry) {
+          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        }
         return c.json({ status: disposition.status, retry_pending: retry });
       }
       job = await getJob(db, id);
@@ -1732,11 +1783,12 @@ export function registerRunnerJobRoutes(
       const errorCode = manual ? "EXECUTION_OUTCOME_UNKNOWN" : null;
       const guard = generationGuard(id, ownership.leaseToken, ownership.generation);
       const messageId = partial !== null && partial.length > 0 ? newId(Date.parse(nowIso)) : null;
+      const arrivalRecordWritten = manual || messageId === null;
       const results = await db.batch([
         ...(messageId !== null && partial !== null
           ? replyStatements(db, job, messageId, partial, "cancelled", nowIso, guard)
           : []),
-        ...(manual || messageId === null
+        ...(arrivalRecordWritten
           ? arrivalRecordStatement(db, {
               conversationId: job.conversation_id,
               job,
@@ -1780,7 +1832,17 @@ export function registerRunnerJobRoutes(
             ...guard.binds,
           ),
       ]);
-      if (results.at(-1)?.meta.changes === 1) return c.json({ status });
+      if (results.at(-1)?.meta.changes === 1) {
+        // 到達記録（system 発言）が確定した経路だけ、その会話の変更を通知する。
+        if (arrivalRecordWritten) {
+          await notifyConversationChanged(c.env, [job.conversation_id]);
+        }
+        // A2: 部分本文つきの cancelled は返信文が確定した時だけ、その会話を通知する。
+        if (messageId !== null && replyMessageCommitted(results)) {
+          await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        }
+        return c.json({ status });
+      }
       job = await getJob(db, id);
     }
 

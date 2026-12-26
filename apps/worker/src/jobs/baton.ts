@@ -5,14 +5,16 @@ import {
   type JobReportConflictReason,
 } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
-import type { AppEnv } from "../env";
+import { notifyConversationTargets } from "../conversations/notify-targets";
+import type { AppEnv, WorkerEnv } from "../env";
 import { buildExpCreditStatements } from "../exp";
 import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
 import { acceptanceDetail, explanation } from "../observability/diagnostics";
 import { notifyJobQueued } from "../runner-hub";
 import { newId as generateId, invalid, readInput, requiredString } from "../settings/members";
+import { notifyConversationChanged } from "../web-sync-notify";
 import { acceptanceGuard, checkMemberAcceptance, type RouteOptions } from "./acceptance";
-import { replyStatements } from "./runner-api";
+import { replyMessageCommitted, replyStatements } from "./runner-api";
 import {
   actualSecExprSql,
   addTotalActiveSecStatement,
@@ -138,6 +140,7 @@ type ConfirmHandoffResult =
   | { kind: "acceptance_changed" };
 
 export async function confirmHandoffJob(
+  env: WorkerEnv,
   db: D1Database,
   job: JobRow,
   timestampMs: number,
@@ -178,6 +181,8 @@ export async function confirmHandoffJob(
         .bind(nowIso, id),
     ]);
     if (results.at(-1)?.meta.changes === 1) {
+      // 到達記録（system 発言）の確定後に、その会話の変更を通知する（親へは通知しない）。
+      await notifyConversationChanged(env, [job.conversation_id]);
       return { kind: "hop_limit_exceeded" };
     }
     const latest = await getJob(db, id);
@@ -319,12 +324,13 @@ async function readAcceptanceFailureDetail(response: Response): Promise<string> 
 }
 
 async function recordHandoffConfirmDeferred(
-  db: D1Database,
+  env: AppEnv["Bindings"],
   job: JobRow,
   timestampMs: number,
   reasonCode: HandoffDeferReasonCode,
   reasonDetail: string = explanation(reasonCode),
 ): Promise<void> {
+  const db = env.APP_DB;
   try {
     const nowIso = new Date(timestampMs).toISOString();
     const prevMs = Date.parse(job.updated_at);
@@ -335,7 +341,7 @@ async function recordHandoffConfirmDeferred(
       sql: "EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'handoff')",
       binds: [job.id],
     };
-    await db.batch([
+    const results = await db.batch([
       auditInsertStatementGuarded(
         db,
         {
@@ -364,6 +370,10 @@ async function recordHandoffConfirmDeferred(
         )
         .bind(reasonCode, reasonDetail, nowIso, job.id),
     ]);
+    // B8: 保留の記録が実際に適用された（ジョブの更新が1件を変更した）時だけ、その会話を通知する。
+    if (results.at(-1)?.meta.changes === 1) {
+      await notifyConversationTargets(env, db, [job.conversation_id]);
+    }
   } catch {
     // 記録の書き込み自体が失敗しても claim 全体は失敗させない。
   }
@@ -395,9 +405,9 @@ export async function processPendingHandoffs(
   for (const job of handoffJobs) {
     let outcome: ConfirmHandoffResult;
     try {
-      outcome = await confirmHandoffJob(db, job, timestampMs, newId);
+      outcome = await confirmHandoffJob(env, db, job, timestampMs, newId);
     } catch {
-      await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_CONFIRM_ERROR");
+      await recordHandoffConfirmDeferred(env, job, timestampMs, "HANDOFF_CONFIRM_ERROR");
       continue;
     }
 
@@ -412,13 +422,14 @@ export async function processPendingHandoffs(
         } catch {
           // 通知失敗はジョブ単位で隔離する（後継は確定済み、Runner はポーリング回復で拾う）。
         }
+        await notifyConversationChanged(env, [job.conversation_id]);
         break;
       case "payload_missing":
-        await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_PAYLOAD_MISSING");
+        await recordHandoffConfirmDeferred(env, job, timestampMs, "HANDOFF_PAYLOAD_MISSING");
         break;
       case "acceptance_failed": {
         await recordHandoffConfirmDeferred(
-          db,
+          env,
           job,
           timestampMs,
           "HANDOFF_ACCEPTANCE_FAILED",
@@ -427,7 +438,7 @@ export async function processPendingHandoffs(
         break;
       }
       case "acceptance_changed":
-        await recordHandoffConfirmDeferred(db, job, timestampMs, "HANDOFF_ACCEPTANCE_CHANGED");
+        await recordHandoffConfirmDeferred(env, job, timestampMs, "HANDOFF_ACCEPTANCE_CHANGED");
         break;
       case "hop_limit_exceeded":
       case "invalid_state":
@@ -518,6 +529,10 @@ export function registerBatonRoutes(
 
     const updated = results.at(-1)?.results[0];
     if (updated) {
+      // A2: 返信文の確定が結果メタで確かめられた時だけ、その会話を通知する。
+      if (replyMessageCommitted(results)) {
+        await notifyConversationTargets(c.env, db, [job.conversation_id]);
+      }
       return c.json({
         status: "handoff",
         result_message_id: messageId,
@@ -608,6 +623,10 @@ export function registerBatonRoutes(
 
     const updated = results.at(-1)?.results[0];
     if (updated) {
+      // A2: 返信文の確定が結果メタで確かめられた時だけ、その会話を通知する。
+      if (replyMessageCommitted(results)) {
+        await notifyConversationTargets(c.env, db, [job.conversation_id]);
+      }
       return c.json({
         status: "waiting_approval",
         result_message_id: messageId,
@@ -628,7 +647,7 @@ export function registerBatonRoutes(
     const job = await getJob(db, id);
     if (!job) return c.json({ error: "not_found" }, 404);
 
-    const outcome = await confirmHandoffJob(db, job, timestampMs, newId);
+    const outcome = await confirmHandoffJob(c.env, db, job, timestampMs, newId);
     switch (outcome.kind) {
       case "completed":
         await notifyJobQueued(c.env, {
@@ -636,6 +655,7 @@ export function registerBatonRoutes(
           provider_id: outcome.providerId,
           queued_at: outcome.nowIso,
         });
+        await notifyConversationChanged(c.env, [job.conversation_id]);
         return c.json({
           status: "completed",
           job_id: outcome.jobId,
@@ -845,6 +865,7 @@ export function registerBatonRoutes(
         provider_id: checked.member.provider_id,
         queued_at: nowIso,
       });
+      await notifyConversationChanged(c.env, [job.conversation_id]);
       return c.json(responseBody);
     }
 
@@ -931,6 +952,8 @@ export function registerBatonRoutes(
     }
 
     if (committed) {
+      // 到達記録（system 発言）の確定後に、その会話の変更を通知する（親へは通知しない）。
+      await notifyConversationChanged(c.env, [job.conversation_id]);
       return c.json(responseBody);
     }
 

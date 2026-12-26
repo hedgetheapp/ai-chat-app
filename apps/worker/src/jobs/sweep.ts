@@ -18,6 +18,8 @@ export type SweepOptions = {
   now?: () => number;
   budget?: BudgetTracker;
   maxBatch?: number;
+  // 処分が確定したジョブの会話 ID を呼び元へ返す（通知は呼び元が行う）。
+  onDisposed?: (conversationId: string) => void;
 };
 
 type ExpiredJob = JobRow & { lease_expires_at: string };
@@ -126,7 +128,7 @@ function buildSweepBatch(
 
 export async function runLeaseSweep(
   db: D1Database,
-  { now = Date.now, budget, maxBatch = defaultMaxBatch }: SweepOptions = {},
+  { now = Date.now, budget, maxBatch = defaultMaxBatch, onDisposed }: SweepOptions = {},
 ): Promise<{ examined: number; processed: number }> {
   let limit = Math.min(defaultMaxBatch, Math.floor(maxBatch));
   if (budget) {
@@ -193,6 +195,7 @@ export async function runLeaseSweep(
     }
     if (disposed) {
       processed += 1;
+      onDisposed?.(job.conversation_id);
     }
   }
 
