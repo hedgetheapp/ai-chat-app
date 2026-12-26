@@ -1064,7 +1064,7 @@ class Session {
         afterSeq = 0;
         staged.length = 0;
         pageRevisions.length = 0;
-        if (!res.messages.length && res.boundary_seq > 0) continue;
+        continue;
       }
       const next = res.applied_last_seq ?? afterSeq;
       if (

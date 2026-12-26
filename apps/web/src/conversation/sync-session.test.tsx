@@ -1099,8 +1099,8 @@ describe("useConversationSyncSession (判断2・4)", () => {
       return jsonResponse(
         makeSyncResponse({
           reset_required: after.length === 2,
-          messages: size && after.length === 2 ? [makeMessage({ id: "new" })] : [],
-          applied_last_seq: size || null,
+          messages: size && after.length === 3 ? [makeMessage({ id: "new" })] : [],
+          applied_last_seq: after.length === 2 ? null : size || null,
           boundary_seq: size,
         }),
       );
@@ -1120,7 +1120,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
       expect(result.current.jobSnapshots).toEqual([]);
       expect(result.current.threadReplyCounts).toEqual({});
     }
-    expect(after).toEqual([0, 99, size]);
+    expect(after).toEqual([0, 99, 0, size]);
   });
 
   it("keeps a provisional own post inside the rebuilt sequence, without confirming it", async () => {
@@ -1149,14 +1149,38 @@ describe("useConversationSyncSession (判断2・4)", () => {
       return () => {};
     });
     const urls: URL[] = [];
+    let initialResetSent = false;
+    let confirmResetSent = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       urls.push(url);
+      if (!initialResetSent) {
+        initialResetSent = true;
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 3,
+            applied_last_seq: null,
+            reset_required: true,
+            messages: [],
+          }),
+        );
+      }
+      if (confirm && !confirmResetSent) {
+        confirmResetSent = true;
+        return jsonResponse(
+          makeSyncResponse({
+            boundary_seq: 3,
+            applied_last_seq: null,
+            reset_required: true,
+            messages: [],
+          }),
+        );
+      }
       return jsonResponse(
         makeSyncResponse({
           boundary_seq: 3,
           applied_last_seq: 3,
-          reset_required: urls.length === 1 || confirm,
+          reset_required: false,
           messages: confirm ? [first, actual, last] : [first, last],
         }),
       );
@@ -1270,6 +1294,9 @@ describe("useConversationSyncSession (判断2・4)", () => {
       const urls: URL[] = [];
       let hold = false;
       let adopt = false;
+      let initialResetSent = false;
+      let initialBodySent = false;
+      let adoptResetSent = false;
       let release!: (response: Response) => void;
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
         urls.push(new URL(String(input), "http://localhost"));
@@ -1279,12 +1306,45 @@ describe("useConversationSyncSession (判断2・4)", () => {
             release = resolve;
           });
         }
+        if (!initialResetSent) {
+          initialResetSent = true;
+          return jsonResponse(
+            makeSyncResponse({
+              reset_required: true,
+              boundary_seq: 5,
+              applied_last_seq: null,
+              messages: [],
+            }),
+          );
+        }
+        if (!initialBodySent) {
+          initialBodySent = true;
+          return jsonResponse(
+            makeSyncResponse({
+              reset_required: false,
+              boundary_seq: 5,
+              applied_last_seq: 5,
+              messages: [left, right],
+            }),
+          );
+        }
+        if (adopt && !adoptResetSent) {
+          adoptResetSent = true;
+          return jsonResponse(
+            makeSyncResponse({
+              reset_required: true,
+              boundary_seq: 5,
+              applied_last_seq: null,
+              messages: [],
+            }),
+          );
+        }
         return jsonResponse(
           makeSyncResponse({
-            reset_required: urls.length === 1 || adopt,
+            reset_required: false,
             boundary_seq: 5,
             applied_last_seq: 5,
-            messages: adopt ? [left, actual, right] : urls.length === 1 ? [left, right] : [],
+            messages: adopt ? [left, actual, right] : [],
           }),
         );
       });
@@ -2510,5 +2570,69 @@ describe("useConversationSyncSession (判断2・4)", () => {
       "m-delta",
       "m-inc-ok",
     ]);
+  });
+
+  it("B9 (g): re-fetches from after_seq=0 on reset_required with boundary_seq=0 and adopts the empty full candidate", async () => {
+    const engine = createTestEngine("b9-reset-empty-boundary");
+    const requestedAfterSeqs: number[] = [];
+    const queue: Record<string, unknown>[] = [
+      // 初回読み取りで確定行とカーソル 99、基準 b9_revision=5 を確立
+      rawSyncBody({
+        boundary_seq: 99,
+        applied_last_seq: 99,
+        has_more: false,
+        reset_required: false,
+        b9_revision: 5,
+        messages: [makeMessage({ id: "old", server_seq: 99, turn_seq: 1 })],
+        job_snapshot: [makeJob({ job_id: "old-job", status: "completed" })],
+        thread_reply_counts: [
+          { conversation_id: "child", root_message_id: "old", reply_count: 1 },
+        ],
+      }),
+      // カーソル 99 からの読み取りが会話切り詰め（boundary_seq=0）の reset_required を返す
+      rawSyncBody({
+        boundary_seq: 0,
+        applied_last_seq: null,
+        has_more: false,
+        reset_required: true,
+        b9_revision: 5,
+        messages: [],
+      }),
+      // 同じ syncNow 内の after_seq=0 取り直し応答（空の完全候補）
+      rawSyncBody({
+        boundary_seq: 0,
+        applied_last_seq: null,
+        has_more: false,
+        reset_required: false,
+        b9_revision: 5,
+        messages: [],
+      }),
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1");
+      requestedAfterSeqs.push(Number(url.searchParams.get("after_seq")));
+      const next = queue.shift();
+      if (!next) throw new Error("unexpected fetch");
+      return jsonResponse(next);
+    });
+
+    const { result } = renderSyncHook(engine, "conv-1");
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(requestedAfterSeqs).toEqual([0]);
+    expect(result.current.displayState.cursor_seq).toBe(99);
+    expect(result.current.displayState.rows.map((r) => r.message_id)).toEqual(["old"]);
+
+    await act(async () => {
+      expect(await result.current.syncNow()).toBe(true);
+    });
+    expect(requestedAfterSeqs).toEqual([0, 99, 0]);
+    expect(result.current.displayState.rows).toEqual([]);
+    expect(result.current.displayState.cursor_seq).toBe(0);
+    expect(result.current.jobSnapshots).toEqual([]);
+    expect(result.current.threadReplyCounts).toEqual({});
+    expect(result.current.syncError).toBeNull();
   });
 });
