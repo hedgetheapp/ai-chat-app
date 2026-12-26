@@ -128,7 +128,9 @@ export function MemberStack({
                 <MemberIcon iconPresetId={member.icon_preset_id} name={name} size="sm" />
                 <strong className="min-w-0 truncate text-sm font-semibold">{name}</strong>
                 {role && (
-                  <span className="ml-auto shrink-0 text-xs text-muted-foreground">{role}</span>
+                  <span className="ml-auto max-w-[55%] shrink-0 truncate text-xs text-muted-foreground">
+                    {role}
+                  </span>
                 )}
               </li>
             );

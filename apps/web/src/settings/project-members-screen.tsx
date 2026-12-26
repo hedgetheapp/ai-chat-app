@@ -470,9 +470,10 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
       return <p className="py-2">{a.member.name}：メンバーの最新情報を再取得してください</p>;
     const { m, provider } = found;
     const display = { ...m, ...a.member };
-    const subline = [
-      display.role_title,
-      display.provider_display_name,
+    const sublineMain = [display.role_title, display.provider_display_name]
+      .filter(Boolean)
+      .join(" ・ ");
+    const sublineNotes = [
       provider.is_enabled === 0 ? "接続無効（新規指名不可）" : null,
       display.is_archived === 1 ? "アーカイブ済み（新規指名不可）" : null,
     ]
@@ -490,7 +491,16 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
           />
           <div className="min-w-0 flex-1">
             <strong className="block min-w-0 truncate text-sm font-semibold">{display.name}</strong>
-            {subline && <p className="truncate text-xs text-muted-foreground">{subline}</p>}
+            {(sublineMain || sublineNotes) && (
+              <p className="flex min-w-0 items-baseline gap-1 text-xs text-muted-foreground">
+                {sublineMain && <span className="min-w-0 truncate">{sublineMain}</span>}
+                {sublineNotes && (
+                  <span className="shrink-0">
+                    {sublineMain ? `・ ${sublineNotes}` : sublineNotes}
+                  </span>
+                )}
+              </p>
+            )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <button
@@ -746,8 +756,8 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
                       </li>
                     );
                   }
-                  const subline = [
-                    m.provider_display_name,
+                  const sublineMain = m.provider_display_name;
+                  const sublineNotes = [
                     candidate.is_enabled === 0 ? "接続無効（新規指名不可）" : null,
                     m.is_archived === 1 ? "アーカイブ済み（新規指名不可）" : null,
                     stateFor(list, m.id),
@@ -768,7 +778,18 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
                           <strong className="block min-w-0 truncate text-sm font-semibold">
                             {m.name}
                           </strong>
-                          <p className="truncate text-xs text-muted-foreground">{subline}</p>
+                          {(sublineMain || sublineNotes) && (
+                            <p className="flex min-w-0 items-baseline gap-1 text-xs text-muted-foreground">
+                              {sublineMain && (
+                                <span className="min-w-0 truncate">{sublineMain}</span>
+                              )}
+                              {sublineNotes && (
+                                <span className="shrink-0">
+                                  {sublineMain ? `・ ${sublineNotes}` : sublineNotes}
+                                </span>
+                              )}
+                            </p>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -780,6 +801,11 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
                         </button>
                       </div>
                       <Adjustments value={m.effective_settings} />
+                      {candidate.observed_model_only === 1 && m.observed_model && (
+                        <p className="text-xs text-muted-foreground">
+                          観測モデル（参考）：{m.observed_model}
+                        </p>
+                      )}
                     </li>
                   );
                 })}
