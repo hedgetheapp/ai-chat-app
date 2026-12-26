@@ -8,7 +8,8 @@ const prefix = "data:image/png;base64,";
 const png = prefix + "AA==";
 const jpeg = "data:image/jpeg;base64,AA==";
 const webp = "data:image/webp;base64,AA==";
-const atLimit = prefix + "A".repeat(262144 - prefix.length);
+const atLimit = prefix + "A".repeat(262120);
+const nonMultipleAtMax = prefix + "A".repeat(262144 - prefix.length);
 
 // Deliberately isolated avatar-only persistence mock. This does not claim
 // to execute the member routes, D1, migrations or real storage.
@@ -49,9 +50,11 @@ describe("member avatar data only", () => {
   });
 
   test("inclusive total character limit", async () => {
-    expect(atLimit.length).toBe(262144);
+    expect(atLimit.length).toBe(262142);
     expect(readAvatarImageData({ avatar_image_data: atLimit })).toBe(atLimit);
-    await expectInvalid(atLimit + "A");
+    expect(nonMultipleAtMax.length).toBe(262144);
+    await expectInvalid(nonMultipleAtMax);
+    await expectInvalid(atLimit + "AAAA");
   });
 
   test("invalid types and data-URL prefixes produce existing 400 form", async () => {
@@ -65,6 +68,9 @@ describe("member avatar data only", () => {
       "data:image/gif;base64,AA==",
       "data:;base64,AA==",
       "data:image/png,AA==",
+      "data:image/png;base64,",
+      "data:image/png;base64,AAA",
+      "data:image/png;base64,!",
       " " + png,
       "DATA:image/png;base64,AA==",
       "",

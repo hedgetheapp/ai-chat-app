@@ -464,7 +464,16 @@ export function MembersScreen() {
                     list={data.connections}
                     value={editor.value}
                     member={selected}
-                    set={(value) => edit({ ...editor, value })}
+                    set={(next) =>
+                      edit((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              value: typeof next === "function" ? next(prev.value) : next,
+                            }
+                          : prev,
+                      )
+                    }
                     onSwitch={
                       selected && !readonly
                         ? () => {

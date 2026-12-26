@@ -172,4 +172,52 @@ describe("role master ordinary editable data (isolated fixture)", () => {
     expect(results[2]?.updated_at).toBe(ts);
     expect(results[3]?.updated_at).toBe(ts);
   });
+
+  test("sort_order accepts only safe integers", async () => {
+    const role = await create("Order");
+    for (const valid of [0, -1, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER]) {
+      const response = await request(`/api/v1/roles/${role.id}`, "PATCH", { sort_order: valid });
+      expect(response.status).toBe(200);
+      expect(((await response.json()) as { role: RoleRow }).role.sort_order).toBe(valid);
+    }
+    for (const bad of [1.5, Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1]) {
+      const response = await request(`/api/v1/roles/${role.id}`, "PATCH", { sort_order: bad });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: "validation_error",
+        details: [{ field: "sort_order", reason: "expected_safe_integer" }],
+      });
+    }
+  });
+
+  test("renaming one role syncs only linked members' role_title", async () => {
+    const a = await create("A");
+    const b = await create("B");
+    const add = (id: string, title: string, role: string | null) =>
+      db
+        .prepare("INSERT INTO ai_members(id, role_title, role_id, updated_at) VALUES (?, ?, ?, ?)")
+        .bind(id, title, role, ts)
+        .run();
+    await add("a1", a.name, a.id);
+    await add("a2", a.name, a.id);
+    await add("b1", b.name, b.id);
+    await add("legacy", "free text", null);
+    expect((await request(`/api/v1/roles/${b.id}`, "PATCH", { sort_order: 5 })).status).toBe(200);
+    expect((await request(`/api/v1/roles/${a.id}`, "PATCH", { name: "A renamed" })).status).toBe(
+      200,
+    );
+    const { results } = await db
+      .prepare("SELECT id, role_id, role_title, updated_at FROM ai_members ORDER BY id")
+      .all<{ id: string; role_id: string | null; role_title: string; updated_at: string }>();
+    expect(results.map(({ id, role_id, role_title }) => ({ id, role_id, role_title }))).toEqual([
+      { id: "a1", role_id: a.id, role_title: "A renamed" },
+      { id: "a2", role_id: a.id, role_title: "A renamed" },
+      { id: "b1", role_id: b.id, role_title: b.name },
+      { id: "legacy", role_id: null, role_title: "free text" },
+    ]);
+    expect((results[0]?.updated_at ?? "") > ts).toBe(true);
+    expect((results[1]?.updated_at ?? "") > ts).toBe(true);
+    expect(results[2]?.updated_at).toBe(ts);
+    expect(results[3]?.updated_at).toBe(ts);
+  });
 });

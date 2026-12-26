@@ -236,6 +236,16 @@ function buildRouteTree(options?: AppRouterOptions) {
     ),
   });
 
+  const settingsProvidersRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings/providers",
+    component: () => (
+      <RouteContent>
+        <LazyProvidersScreen />
+      </RouteContent>
+    ),
+  });
+
   const settingsSetupRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/settings/setup",
@@ -333,6 +343,7 @@ function buildRouteTree(options?: AppRouterOptions) {
     revisionRoute,
     tasksRoute,
     settingsRoute,
+    settingsProvidersRoute,
     settingsSetupRoute,
     settingsMembersRoute,
     settingsRolesRoute,

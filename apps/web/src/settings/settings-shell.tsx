@@ -17,7 +17,7 @@ export interface SettingsShellProps {
 const SETTINGS_CATEGORIES = [
   { to: "/settings/members", label: "メンバー", Icon: Users },
   { to: "/settings/roles", label: "役割", Icon: ContactRound },
-  { to: "/settings", label: "AI接続", Icon: PlugZap },
+  { to: "/settings/providers", label: "AI接続", Icon: PlugZap },
   { to: "/outbox", label: "送信箱", Icon: Send },
   { to: "/settings/account", label: "アカウント", Icon: CircleUserRound },
 ] as const;
@@ -38,7 +38,8 @@ export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () 
       className="grid overflow-hidden rounded-[12px] border border-border bg-background min-[960px]:mt-0"
     >
       {SETTINGS_CATEGORIES.map(({ to, label, Icon }) => {
-        const isCurrent = pathname === to;
+        const isCurrent =
+          pathname === to || (to === "/settings/providers" && pathname === SETTINGS_INDEX_PATH);
         return (
           <Link
             key={to}

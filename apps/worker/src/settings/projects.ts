@@ -3,7 +3,9 @@ import type { AppEnv } from "../env";
 import { AUDIT_EVENT_TYPES, recordAuditCounted } from "../observability/audit";
 import type { RouteOptions } from "./members";
 import {
+  IMAGE_DATA_URL_MAX_LENGTH,
   invalid,
+  isValidImageDataUrl,
   newId,
   optionalString,
   readInput,
@@ -33,8 +35,7 @@ function isStatus(value: unknown): value is Status {
   return value === "active" || value === "archived";
 }
 
-export const PROJECT_ICON_IMAGE_MAX_LENGTH = 262_144;
-const PROJECT_ICON_IMAGE_PREFIX = /^data:image\/(?:png|jpeg|webp);base64,/;
+export const PROJECT_ICON_IMAGE_MAX_LENGTH = IMAGE_DATA_URL_MAX_LENGTH;
 
 type ProjectIconFields = {
   icon_preset_id?: string | null;
@@ -57,7 +58,7 @@ export function readProjectIconFields(input: Record<string, unknown>): ProjectIc
     if (image.length > PROJECT_ICON_IMAGE_MAX_LENGTH) {
       return invalid("icon_image_data", "image_data_too_long");
     }
-    if (!PROJECT_ICON_IMAGE_PREFIX.test(image)) {
+    if (!isValidImageDataUrl(image)) {
       return invalid("icon_image_data", "invalid_image_data_url");
     }
   }

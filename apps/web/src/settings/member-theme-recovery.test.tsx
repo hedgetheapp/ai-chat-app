@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { MembersScreen } from "./members-screen";
@@ -40,8 +40,9 @@ const provider = {
   jobs: { queued: 0, running: 0 },
 };
 
-function stubService(initial: "rose" | undefined) {
+function stubService(initial: "rose" | undefined, initialAvatar?: string | null) {
   let color: "rose" | null | undefined = initial;
+  let avatar: string | null | undefined = initialAvatar;
   let name = "Seat B";
   let version = stamp;
   const writes: Record<string, unknown>[] = [];
@@ -59,6 +60,7 @@ function stubService(initial: "rose" | undefined) {
     updated_at: version,
     effective_settings: { model: null, effort: null, custom_prompt: null, adjustments: [] },
     ...(color === undefined ? {} : { theme_color: color }),
+    ...(avatar === undefined ? {} : { avatar_image_data: avatar }),
   });
 
   vi.stubGlobal(
@@ -77,6 +79,8 @@ function stubService(initial: "rose" | undefined) {
             color = undefined;
           } else {
             if (body.theme_color === null) color = null;
+            if ("avatar_image_data" in body)
+              avatar = typeof body.avatar_image_data === "string" ? body.avatar_image_data : null;
             if (typeof body.name === "string") name = body.name;
           }
           version = changedStamp;
@@ -166,3 +170,151 @@ it("R3: legacy color-omitting response plus name-only edit sends no invented col
   await screen.findByText("メンバーを保存しました");
   expect(service.writes).toEqual([{ name: "Renamed" }]);
 });
+
+function stubDeferredAvatarDecode() {
+  const pending = new Map<string, () => void>();
+  const urlByFile = new WeakMap<File, string>();
+  const dataUrlBySrc = new Map<string, string>();
+  let drawnSrc = "";
+  let nextId = 0;
+
+  const originalCreate = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+  const originalRevoke = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+  Object.defineProperty(URL, "createObjectURL", {
+    configurable: true,
+    writable: true,
+    value: vi.fn((file: Blob) => {
+      const url = `blob:avatar-${++nextId}`;
+      if (file instanceof File) {
+        urlByFile.set(file, url);
+        dataUrlBySrc.set(url, `data:image/png;base64,${btoa(file.name)}`);
+      }
+      return url;
+    }),
+  });
+  Object.defineProperty(URL, "revokeObjectURL", {
+    configurable: true,
+    writable: true,
+    value: vi.fn(),
+  });
+  const restoreUrl = () => {
+    if (originalCreate) Object.defineProperty(URL, "createObjectURL", originalCreate);
+    else Reflect.deleteProperty(URL, "createObjectURL");
+    if (originalRevoke) Object.defineProperty(URL, "revokeObjectURL", originalRevoke);
+    else Reflect.deleteProperty(URL, "revokeObjectURL");
+  };
+
+  vi.stubGlobal(
+    "Image",
+    class MockImage {
+      src = "";
+      naturalWidth = 256;
+      naturalHeight = 256;
+      decode() {
+        return new Promise<void>((resolve) => {
+          pending.set(this.src, resolve);
+        });
+      }
+    },
+  );
+
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+    () =>
+      ({
+        drawImage: (img: { src: string }) => {
+          drawnSrc = img.src;
+        },
+      }) as unknown as CanvasRenderingContext2D,
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockImplementation(
+    () => dataUrlBySrc.get(drawnSrc) ?? "data:image/png;base64,AAAA",
+  );
+
+  return {
+    restore: restoreUrl,
+    selectFile(file: File) {
+      const input = document.querySelector('input[type="file"]');
+      if (!(input instanceof HTMLInputElement)) throw new Error("Missing avatar file input");
+      fireEvent.change(input, { target: { files: [file] } });
+      const url = urlByFile.get(file);
+      if (!url) throw new Error("Missing object URL for selected file");
+      return {
+        dataUrl: dataUrlBySrc.get(url) ?? "",
+        resolve: async () => {
+          await waitFor(() => expect(pending.has(url)).toBe(true));
+          await act(async () => {
+            pending.get(url)?.();
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+        },
+      };
+    },
+  };
+}
+
+function avatarImage() {
+  return document.querySelector(".s5-avatar img") as HTMLImageElement | null;
+}
+
+it("keeps concurrent name edits when async avatar conversion completes", async () => {
+  const service = stubService(undefined, null);
+  const decoder = stubDeferredAvatarDecode();
+  try {
+    const save = await openEditor();
+
+    const first = decoder.selectFile(new File(["img"], "first.png", { type: "image/png" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "名前" }), {
+      target: { value: "Updated B" },
+    });
+    expect(screen.getByRole("textbox", { name: "名前" })).toHaveValue("Updated B");
+
+    await first.resolve();
+    await waitFor(() => expect(avatarImage()).toHaveAttribute("src", first.dataUrl));
+    expect(screen.getByRole("textbox", { name: "名前" })).toHaveValue("Updated B");
+
+    fireEvent.click(save);
+    await screen.findByText("メンバーを保存しました");
+    expect(service.writes).toEqual([{ name: "Updated B", avatar_image_data: first.dataUrl }]);
+  } finally {
+    decoder.restore();
+  }
+}, 15000);
+
+it("ignores an earlier slow avatar conversion when a newer image is selected", async () => {
+  stubService(undefined, null);
+  const decoder = stubDeferredAvatarDecode();
+  try {
+    await openEditor();
+
+    const first = decoder.selectFile(new File(["img1"], "first.png", { type: "image/png" }));
+    const second = decoder.selectFile(new File(["img2"], "second.png", { type: "image/png" }));
+
+    await second.resolve();
+    await waitFor(() => expect(avatarImage()).toHaveAttribute("src", second.dataUrl));
+
+    await first.resolve();
+    expect(avatarImage()).toHaveAttribute("src", second.dataUrl);
+  } finally {
+    decoder.restore();
+  }
+}, 15000);
+
+it("ignores an in-flight avatar conversion after the current image is deleted", async () => {
+  const initialAvatar = `data:image/png;base64,${btoa("init")}`;
+  stubService(undefined, initialAvatar);
+  const decoder = stubDeferredAvatarDecode();
+  try {
+    await openEditor();
+    expect(avatarImage()).toHaveAttribute("src", initialAvatar);
+
+    const next = decoder.selectFile(new File(["img"], "next.png", { type: "image/png" }));
+    fireEvent.click(screen.getByRole("button", { name: "削除" }));
+    expect(avatarImage()).toBeNull();
+
+    await next.resolve();
+    expect(avatarImage()).toBeNull();
+  } finally {
+    decoder.restore();
+  }
+}, 15000);

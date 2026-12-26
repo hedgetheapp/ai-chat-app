@@ -186,6 +186,42 @@ describe("S3 ProvidersScreen key branches", () => {
     expect(nav.getByRole("link", { name: "送信箱" })).toHaveAttribute("href", "/outbox");
   });
 
+  it("separates all five category routes from /settings so narrow view shows AI接続 detail", async () => {
+    mockSettingsApis({
+      getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
+    });
+    renderSettings();
+    await screen.findByTestId("provider-row-prov-1", undefined, { timeout: 5000 });
+
+    const nav = within(screen.getByTestId("settings-tabs"));
+    const links = nav.getAllByRole("link");
+    expect(links).toHaveLength(5);
+    for (const link of links) {
+      expect(link.getAttribute("href")).not.toBe("/settings");
+    }
+    const aiLink = nav.getByRole("link", { name: "AI接続" });
+    expect(aiLink).toHaveAttribute("href", "/settings/providers");
+    expect(aiLink).toHaveAttribute("aria-current", "page");
+    for (const link of links.filter((el) => el !== aiLink)) {
+      expect(link).not.toHaveAttribute("aria-current");
+    }
+    expect(screen.getByTestId("settings-detail")).toHaveClass("max-[959px]:hidden");
+    expect(screen.getByTestId("settings-category-list")).toHaveClass("block");
+
+    fireEvent.click(aiLink);
+    await screen.findByTestId("provider-row-prov-1", undefined, { timeout: 5000 });
+    await waitFor(() => {
+      expect(screen.getByTestId("settings-detail")).not.toHaveClass("max-[959px]:hidden");
+    });
+    expect(screen.getByTestId("settings-detail")).toHaveClass("block");
+    expect(screen.getByTestId("settings-category-list")).toHaveClass("hidden", "min-[960px]:block");
+    const updatedNav = within(screen.getByTestId("settings-tabs"));
+    expect(updatedNav.getByRole("link", { name: "AI接続" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
+
   it("shows stale-state alert and refetches the latest providers list on 409 without retrying POST", async () => {
     let providerState: ProviderItem = makeProvider({
       id: "prov-1",

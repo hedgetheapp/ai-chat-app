@@ -55,6 +55,9 @@ describe("project icon fields", () => {
       "data:image/svg+xml;base64,AA==",
       "data:image/gif;base64,AA==",
       "data:image/png,AA==",
+      "data:image/png;base64,",
+      "data:image/png;base64,AAA",
+      "data:image/png;base64,!",
       "https://example.invalid/icon.png",
       123,
     ]) {
@@ -63,11 +66,14 @@ describe("project icon fields", () => {
     expectInvalid({ icon_preset_id: 123 });
   });
 
-  it("上限そのものは受け付け、1文字超過は invalid とする", () => {
+  it("上限内の有効な長さは受け付け、4の倍数でない本文や超過は invalid とする", () => {
     const header = "data:image/webp;base64,";
-    const atLimit = header + "A".repeat(PROJECT_ICON_IMAGE_MAX_LENGTH - header.length);
-    expect(atLimit.length).toBe(262_144);
+    const atLimit = header + "A".repeat(262_120);
+    expect(atLimit.length).toBe(262_143);
     expect(readProjectIconFields({ icon_image_data: atLimit }).icon_image_data).toBe(atLimit);
-    expectInvalid({ icon_image_data: atLimit + "A" });
+    const nonMultipleAtMax = header + "A".repeat(PROJECT_ICON_IMAGE_MAX_LENGTH - header.length);
+    expect(nonMultipleAtMax.length).toBe(262_144);
+    expectInvalid({ icon_image_data: nonMultipleAtMax });
+    expectInvalid({ icon_image_data: atLimit + "AAAA" });
   });
 });

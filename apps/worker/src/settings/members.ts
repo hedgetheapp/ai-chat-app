@@ -358,6 +358,15 @@ export async function readMemberRoleLabel(db: D1Database, input: Input) {
   return { role_id, role_title };
 }
 
+export const IMAGE_DATA_URL_MAX_LENGTH = 262_144;
+const IMAGE_DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
+
+// Web 側の validProjectImage と同一規則で画像データ URL を検査する。
+export function isValidImageDataUrl(value: string): boolean {
+  const match = value.match(IMAGE_DATA_URL_PATTERN);
+  return Boolean(match && match[0] === value && match[1] && match[1].length % 4 === 0);
+}
+
 // アバターの表示用データのみ。値の補正や外部画像取得はしない。
 // undefined = PATCH 欠落（保持）、null = 明示解除。
 export function readAvatarImageData(input: Input): string | null | undefined {
@@ -367,8 +376,8 @@ export function readAvatarImageData(input: Input): string | null | undefined {
   }
   if (
     typeof value !== "string" ||
-    value.length > 262144 ||
-    !/^data:image\/(?:png|jpeg|webp);base64,/.test(value)
+    value.length > IMAGE_DATA_URL_MAX_LENGTH ||
+    !isValidImageDataUrl(value)
   ) {
     return invalid("avatar_image_data", "invalid_avatar_image_data");
   }

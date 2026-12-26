@@ -2,6 +2,7 @@ import type { RpgFrameTier } from "@ai-chat-app/shared";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { findMemberIconPreset } from "../components/member/member-icon-presets";
 import { isMemberThemeColor } from "../components/member/member-theme-color";
+import { validProjectImage } from "../frame/project-list-metadata";
 import { fetchProvidersList, parseIsoDateTimeMs } from "./providers-api";
 import type { BinaryFlag, MemberThemePreference, ProviderItem } from "./types";
 
@@ -253,7 +254,7 @@ export function parseMember(x: unknown): Member {
     role_title: str(o.role_title),
     // 旧応答では欠落しうるため、欠落・不正値は null として扱う。
     role_id: typeof o.role_id === "string" ? o.role_id : null,
-    avatar_image_data: typeof o.avatar_image_data === "string" ? o.avatar_image_data : null,
+    avatar_image_data: validProjectImage(o.avatar_image_data) ? o.avatar_image_data : null,
     icon_preset_id: nullable(o.icon_preset_id),
     // Preserve absence in legacy responses, never accept arbitrary CSS strings.
     theme_color: isMemberThemeColor(o.theme_color)

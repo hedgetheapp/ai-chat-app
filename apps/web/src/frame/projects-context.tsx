@@ -49,7 +49,10 @@ export function parseProjectsResponse(raw: unknown): readonly ProjectSummary[] |
     const status: ProjectStatus = r.status;
     const sortOrder =
       typeof r.sort_order === "number" && Number.isFinite(r.sort_order) ? r.sort_order : 0;
-    const icon = readProjectIconSettings(r);
+    // 識別情報（id・name・status・sort_order）が正しければ、不正な画像値だけを「画像なし」へ落とす。
+    const icon =
+      readProjectIconSettings(r) ??
+      readProjectIconSettings({ icon_preset_id: r.icon_preset_id, icon_image_data: null });
     if (!icon) return null;
     items.push({
       ...icon,
@@ -109,6 +112,7 @@ export function ProjectsProvider({
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
   const inFlightRef = useRef<AbortController | null>(null);
   const settingsWriteRef = useRef(false);
+  const settingsErrorRef = useRef(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsError, setSettingsError] = useState(false);
 
@@ -146,6 +150,8 @@ export function ProjectsProvider({
       setHasLoadedOnce(true);
       setLastFetchedAt(new Date(now()).toISOString());
       setError(false);
+      settingsErrorRef.current = false;
+      setSettingsError(false);
       return parsed;
     } catch {
       if (controller.signal.aborted) return null;
@@ -172,9 +178,10 @@ export function ProjectsProvider({
       }[],
       verify: (items: readonly ProjectSummary[]) => boolean,
     ) => {
-      if (settingsWriteRef.current) return false;
+      if (settingsWriteRef.current || settingsErrorRef.current) return false;
       settingsWriteRef.current = true;
       setSettingsSaving(true);
+      settingsErrorRef.current = false;
       setSettingsError(false);
       let wroteAll = true;
       let confirmed = false;
@@ -200,6 +207,7 @@ export function ProjectsProvider({
       } finally {
         settingsWriteRef.current = false;
         setSettingsSaving(false);
+        settingsErrorRef.current = !confirmed;
         setSettingsError(!confirmed);
       }
     },
@@ -208,6 +216,7 @@ export function ProjectsProvider({
 
   const moveProject = useCallback(
     async (id: string, targetIndex: number) => {
+      if (settingsErrorRef.current) return false;
       const plan = planProjectOrder(projects, id, targetIndex);
       if (!plan) return false;
       if (plan.updates.length === 0) return true;
@@ -226,6 +235,7 @@ export function ProjectsProvider({
   );
   const saveProjectIcon = useCallback(
     async (id: string, settings: ProjectIconSettings) => {
+      if (settingsErrorRef.current) return false;
       if (!projects.some((p) => p.id === id && p.status === "active")) return false;
       const patch = readProjectIconSettings({ ...settings });
       if (!patch) return false;

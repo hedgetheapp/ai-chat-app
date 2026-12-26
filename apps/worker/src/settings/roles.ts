@@ -22,9 +22,9 @@ function readFields(input: Record<string, unknown>, allowSortOrder: boolean) {
   const sortOrder = input.sort_order;
   if (
     sortOrder !== undefined &&
-    (!allowSortOrder || typeof sortOrder !== "number" || !Number.isFinite(sortOrder))
+    (!allowSortOrder || typeof sortOrder !== "number" || !Number.isSafeInteger(sortOrder))
   ) {
-    return invalid("sort_order", allowSortOrder ? "expected_finite_number" : "read_only_on_create");
+    return invalid("sort_order", allowSortOrder ? "expected_safe_integer" : "read_only_on_create");
   }
   return {
     name: input.name === undefined ? undefined : requiredString(input, "name"),
@@ -117,16 +117,46 @@ export function registerRoleRoutes(
       (key) => fields[key] !== undefined && fields[key] !== current[key],
     );
     if (changedFields.length === 0) return c.json({ role: current });
-    const timestamp = nextTimestamp(now, current.updated_at);
+    const nextName = changedFields.includes("name") ? fields.name : undefined;
+    let lastUpdatedAt = current.updated_at;
+    if (nextName !== undefined) {
+      const latestMember = await db
+        .prepare("SELECT MAX(updated_at) AS updated_at FROM ai_members WHERE role_id = ?")
+        .bind(id)
+        .first<{ updated_at: string | null }>();
+      if (latestMember?.updated_at && latestMember.updated_at > lastUpdatedAt) {
+        lastUpdatedAt = latestMember.updated_at;
+      }
+    }
+    const timestamp = nextTimestamp(now, lastUpdatedAt);
     // ここで用いる列名は readFields() の固定列のみに限る。
-    const updated = await db
+    const updateRole = db
       .prepare(
         `UPDATE roles SET ${changedFields.map((key) => `${key} = ?`).join(", ")}, updated_at = ?
          WHERE id = ? AND updated_at = ?
          RETURNING *`,
       )
-      .bind(...changedFields.map((key) => fields[key]!), timestamp, id, current.updated_at)
-      .first<RoleRow>();
+      .bind(...changedFields.map((key) => fields[key]!), timestamp, id, current.updated_at);
+    // 改名時は楽観ロックを通過した役割行と一致する場合に限り、紐付きメンバーの role_title を同期する。
+    // role_id が NULL の自由ラベルには触れず、読取り後に進んだ時刻も過去に戻さない。
+    const updated =
+      nextName === undefined
+        ? await updateRole.first<RoleRow>()
+        : (
+            await db.batch<RoleRow>([
+              updateRole,
+              db
+                .prepare(
+                  `UPDATE ai_members
+                   SET role_title = ?,
+                       updated_at = max(?, strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'))
+                   WHERE role_id = ?
+                     AND role_title != ?
+                     AND EXISTS (SELECT 1 FROM roles WHERE id = ? AND updated_at = ? AND name = ?)`,
+                )
+                .bind(nextName, timestamp, id, nextName, id, timestamp, nextName),
+            ])
+          )[0]?.results[0];
     if (!updated) {
       const latest = await getRole(db, id);
       return latest

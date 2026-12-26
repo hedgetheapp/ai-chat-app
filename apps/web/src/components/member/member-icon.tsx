@@ -6,10 +6,11 @@ import {
   type MemberIconPreset,
 } from "./member-icon-presets";
 import {
+  isHexThemeColor,
   isMemberThemeColor,
   type MemberThemeColor,
   memberThemeColor,
-  memberThemePaint,
+  memberThemePaintFor,
 } from "./member-theme-color";
 
 export type MemberIconSize = "sm" | "md";
@@ -41,7 +42,7 @@ export interface MemberIconProps {
   readonly name: string | null;
   readonly size: MemberIconSize;
   readonly memberId?: string | null;
-  readonly themeColor?: MemberThemeColor | null;
+  readonly themeColor?: MemberThemeColor | (string & {}) | null;
   /** Conversation row wrapper sets regular vs thread dimensions. */
   readonly fillContainer?: boolean;
   /** カタログ差し替え用（既定は MEMBER_ICON_PRESETS） */
@@ -81,7 +82,8 @@ export function MemberIcon({
 
   // Keep the legacy paint for ID-less callers (including the existing
   // package/pickers), but do not mislabel the empty-ID fallback as a known seat.
-  const hasColorSource = Boolean(memberId) || isMemberThemeColor(themeColor);
+  const isHex = isHexThemeColor(themeColor);
+  const hasColorSource = Boolean(memberId) || isMemberThemeColor(themeColor) || isHex;
   const color = memberThemeColor(memberId ?? "", themeColor);
   const kind = preset ? "preset" : initial ? "initial" : "generic";
 
@@ -89,7 +91,7 @@ export function MemberIcon({
     <span
       aria-hidden="true"
       data-icon-kind={kind}
-      data-member-theme={hasColorSource ? color : "unknown"}
+      data-member-theme={isHex ? themeColor : hasColorSource ? color : "unknown"}
       data-icon-preset={preset?.id}
       data-size={size}
       className={cn(
@@ -99,7 +101,7 @@ export function MemberIcon({
       style={{
         width: fillContainer ? "100%" : config.outerSizeVar,
         height: fillContainer ? "100%" : config.outerSizeVar,
-        ...memberThemePaint(color),
+        ...memberThemePaintFor(themeColor, memberId ?? ""),
       }}
     >
       {preset ? (

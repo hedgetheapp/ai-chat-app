@@ -28,6 +28,13 @@ describe("ordinary project icon settings", () => {
     expect(validProjectImage("data:image/svg+xml;base64,AAAA")).toBe(false);
     expect(validProjectImage("data:image/png;base64,AAA")).toBe(false);
     expect(validProjectImage("data:image/png;base64," + "A".repeat(262144))).toBe(false);
+    expect(validProjectImage("data:image/webp;base64,AAAA")).toBe(true);
+    expect(validProjectImage("javascript:alert(1)")).toBe(false);
+    expect(validProjectImage(123)).toBe(false);
+    expect(
+      readProjectIconSettings({ icon_preset_id: "folder", icon_image_data: "bad" }),
+    ).toBeNull();
+    expect(readProjectIconSettings({ icon_image_data: 123 })).toBeNull();
   });
   test("center crop geometry is independent of portrait/landscape", () => {
     expect(centerSquare(300, 100)).toEqual({ x: 100, y: 0, size: 100 });

@@ -564,7 +564,7 @@ export function MemberForm({
 }: {
   list: ProviderItem[];
   value: Profile;
-  set: (v: Profile) => void;
+  set: (v: Profile | ((prev: Profile) => Profile)) => void;
   member?: Member;
   onSwitch?: () => void;
 }) {
@@ -588,7 +588,7 @@ export function MemberForm({
         <AvatarField
           value={value.avatar_image_data ?? null}
           name={value.name}
-          onChange={(avatar_image_data) => set({ ...value, avatar_image_data })}
+          onChange={(avatar_image_data) => set((prev) => ({ ...prev, avatar_image_data }))}
         />
         <label className="s5-field">
           <span>名前</span>
