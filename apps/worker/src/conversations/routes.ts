@@ -582,7 +582,7 @@ export function registerConversationRoutes(
       db
         .prepare(
           `UPDATE conversations
-           SET is_archived = ?, b9_revision = b9_revision + 1, updated_at = ${nextUpdatedAtSql}
+           SET is_archived = ?, updated_at = ${nextUpdatedAtSql}
            WHERE id = ? AND scope_type = 'thread'`,
         )
         .bind(isArchived ? 1 : 0, nowIso, id),

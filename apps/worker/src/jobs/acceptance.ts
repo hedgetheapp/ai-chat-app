@@ -423,7 +423,6 @@ export function registerAcceptanceRoutes(
             `UPDATE conversations
              SET last_server_seq = last_server_seq + 1,
                  last_turn_seq = last_turn_seq + 1,
-                 b9_revision = b9_revision + 1,
                  updated_at = ${nextUpdatedAtSql}
              WHERE id = ? AND ${guard.sql}`,
           )
