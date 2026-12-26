@@ -19,7 +19,8 @@
 | `reference-gifs/` | **途中思考・モーションの参照 GIF**（思考の展開・要約フロー・単独エージェント全フロー） |
 
 ## 読み順の目安
-1. `ui-spec-v2.md` §0 の画面遷移図と `mockups/` で全体像を掴む
-2. `components-and-states-v2.md` §4 の「旧仕様からの機能差分」を確認する
-3. `DESIGN-v2.md` の `@theme static` を `apps/web/src/index.css` へ適用し、`components-and-states-v2.md` §1〜§3 に沿って部品を実装する
-4. 途中思考の状態設計は `thinking-types-and-state.ts`、動き（モーション）の確認は `reference-gifs/` と `DESIGN-v2.md` §3「モーション」を参照する。本文と本人の決定が食い違う箇所は `decisions.md` が優先する
+1. `decisions.md`（仕様本文より優先する本人の決定を最初に確認する）
+2. `ui-spec-v2.md` §0 の画面遷移図と `mockups/` で全体像を掴む
+3. `components-and-states-v2.md` §4 の「旧仕様からの機能差分」を確認する
+4. `DESIGN-v2.md` の `@theme static` を `apps/web/src/index.css` へ適用し、`components-and-states-v2.md` §1〜§3 に沿って部品を実装する
+5. 途中思考の状態設計は `thinking-types-and-state.ts`、動き（モーション）の確認は `reference-gifs/` と `DESIGN-v2.md` §3「モーション」を参照する
