@@ -1,4 +1,4 @@
-/** T-29 APP_DB only. Columns, constraints and insertion order from bundled app 0001–0008 and 0011–0016. */
+/** T-29 APP_DB only. Columns, constraints and insertion order from bundled app 0001–0008 and 0011–0022. */
 function freeze(value) {
   if (value && typeof value === "object") {
     for (const child of Object.values(value)) freeze(child);
@@ -7,7 +7,7 @@ function freeze(value) {
   return value;
 }
 
-export const ALLOWLIST_VERSION = "app-0001-0016.t29.v6";
+export const ALLOWLIST_VERSION = "app-0001-0022.t29.v7";
 export const APP_DATABASES = freeze({
   staging: "ai-chat-app-app-staging",
   prod: "ai-chat-app-app-prod",
@@ -28,6 +28,12 @@ export const MIGRATIONS = freeze([
   "0014_job_adapter_observability.sql",
   "0015_thinking_display.sql",
   "0016_member_theme_color.sql",
+  "0017_mcp_actor_qualification.sql",
+  "0018_ai_jobs_claim_request_hash.sql",
+  "0019_ai_jobs_started_attempt_generation.sql",
+  "0020_mcp_result_assertions.sql",
+  "0021_mcp_claim_requests.sql",
+  "0022_job_failure_diagnostic.sql",
 ]);
 
 export const TABLES = freeze({
@@ -587,6 +593,9 @@ export const TABLES = freeze({
       "adapter_start_form",
       "adapter_start_reason",
       "usage_cached_tokens",
+      "claim_request_hash",
+      "started_attempt_generation",
+      "failure_diagnostic",
     ],
     types: {
       id: "TEXT",
@@ -638,6 +647,9 @@ export const TABLES = freeze({
       adapter_start_form: "TEXT",
       adapter_start_reason: "TEXT",
       usage_cached_tokens: "INTEGER",
+      claim_request_hash: "TEXT",
+      started_attempt_generation: "INTEGER",
+      failure_diagnostic: "TEXT",
     },
     notNull: [
       "message_id",
@@ -674,7 +686,7 @@ export const TABLES = freeze({
       ["baton_source_job_id", "ai_jobs", "id", "NO ACTION"],
       ["result_message_id", "messages", "id", "NO ACTION"],
     ],
-    redact: ["lease_token"],
+    redact: ["lease_token", "claim_request_hash", "failure_diagnostic"],
     orderedSelfRefs: [],
     auditExclude: ["status"],
   },
@@ -1400,10 +1412,56 @@ export const TABLES = freeze({
     orderedSelfRefs: [],
     auditExclude: [],
   },
+  mcp_result_assertions: {
+    columns: ["id"],
+    types: { id: "TEXT" },
+    notNull: [],
+    pk: ["id"],
+    unique: [],
+    partialUnique: [],
+    foreign: [],
+    redact: [],
+    orderedSelfRefs: [],
+    auditExclude: [],
+  },
+  mcp_claim_requests: {
+    columns: [
+      "job_id",
+      "connection_id",
+      "executor_instance_id",
+      "claim_request_hash",
+      "attempt_generation",
+      "created_at",
+    ],
+    types: {
+      job_id: "TEXT",
+      connection_id: "TEXT",
+      executor_instance_id: "TEXT",
+      claim_request_hash: "TEXT",
+      attempt_generation: "INTEGER",
+      created_at: "TEXT",
+    },
+    notNull: [
+      "job_id",
+      "connection_id",
+      "executor_instance_id",
+      "claim_request_hash",
+      "attempt_generation",
+      "created_at",
+    ],
+    pk: ["job_id", "connection_id", "claim_request_hash"],
+    unique: [],
+    partialUnique: [],
+    foreign: [["job_id", "ai_jobs", "id", "NO ACTION"]],
+    redact: [],
+    orderedSelfRefs: [],
+    auditExclude: [],
+    contentExcluded: true,
+  },
 });
 export const TABLE_NAMES = freeze(Object.keys(TABLES));
 
-// Fixed APP 0001–0008 and 0011–0016 text, independently read and hashed from the migration files.
+// Fixed APP 0001–0008 and 0011–0022 text, independently read and hashed from the migration files.
 // This is the schema authority for SQLite rehearsal and sqlite_schema comparison;
 // it is not reconstructed from the table/column allowlist.
 export const APP_MIGRATION_SQL = freeze([
@@ -1421,4 +1479,10 @@ export const APP_MIGRATION_SQL = freeze([
   "-- APP_DB: optional job-level observations; existing jobs stay NULL.\nALTER TABLE ai_jobs ADD COLUMN adapter_start_form TEXT;\nALTER TABLE ai_jobs ADD COLUMN adapter_start_reason TEXT;\nALTER TABLE ai_jobs ADD COLUMN usage_cached_tokens INTEGER;\n",
   "-- 0015 / APP_DB. Thinking display: saved public steps per message and the\n-- latest live progress per job (one row each, no history).\n-- Rollback: DROP TABLE job_live_progress; DROP TABLE message_public_steps;\nCREATE TABLE message_public_steps (\n  message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,\n  steps_json TEXT NOT NULL,\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE job_live_progress (\n  job_id TEXT PRIMARY KEY,\n  attempt_generation INTEGER NOT NULL,\n  accepted_seq INTEGER NOT NULL,\n  kind TEXT NOT NULL,\n  phase TEXT,\n  live_text TEXT,\n  updated_at TEXT NOT NULL\n);\n",
   "-- APP_DB 専用の F-14 後続マイグレーション。\n-- AI メンバーの表示用テーマカラーキーを保持する NULL 許容列を追加する。\n-- NULL は未設定を表し、UI ではメンバー ID からテーマカラーを自動割当する。\n-- キーの許容値は Worker のメンバー作成・編集で検証する。\n\nALTER TABLE ai_members ADD COLUMN theme_color TEXT;\n",
+  "-- MCP 書き口（第1段）マイグレーション 1/4。\n-- 接続レコードの qualification に actor（書き込み資格）を足す。\n--\n-- SQLite は CHECK 制約を直接変更できないため、0008 と同じ列・制約・既定値を持つ新テーブルを\n-- 作り、既存行を全列そのまま移し、旧テーブルを捨てて改名し、0008 の索引3件を作り直す。\n--\n-- 付与表 mcp_connection_project_grants も同時に作り直す（列・制約・行は 0008 のまま）。\n-- これは、接続表の DROP が付与表からの生きた外部キー参照に触れないようにするため。\n-- この実行環境の D1（workerd）では PRAGMA defer_foreign_keys が効かず（読み戻すと 0、\n-- 各文が実質的に個別コミットされる）、付与行が1行でもあると旧接続表を捨てられない。\n-- 付与表を先に新しい接続表を指す形で作り直してから旧付与表・旧接続表を捨てるので、\n-- どの DROP も生きた外部キー参照に直面しない。両表の行は1列も1値も変えずに保存される。\n-- （SQLite 3.25 以降は改名時に他テーブルの外部キー参照も追随するため、接続表の改名後は\n-- 付与表の外部キーが mcp_connections を指す。）\n--\n-- 戻し手順（actor 接続が1行も無い場合に限る）：\n--   0008 と同じ形で mcp_connections と mcp_connection_project_grants の両方を作り直し、\n--   行を全列そのまま移し、索引（接続表3件・付与表2件）を作り直す。\n--   接続表だけを作り直すと、付与行が残っているとき DROP が外部キー参照で失敗する。\n\nCREATE TABLE mcp_connections_new (\n  id TEXT PRIMARY KEY,                      -- 公開 ID（UUIDv7）\n  display_name TEXT NOT NULL,               -- 管理表示名\n  member_id TEXT NOT NULL REFERENCES ai_members(id), -- 束縛する AI メンバー（1接続1メンバー）\n  qualification TEXT NOT NULL DEFAULT 'viewer'\n    CHECK (qualification IN ('viewer', 'actor')),   -- viewer=読み取り専用、actor=書き込み可\n  status TEXT NOT NULL DEFAULT 'active'\n    CHECK (status IN ('active', 'suspended', 'revoked')),\n  include_main INTEGER NOT NULL DEFAULT 0   -- main 会話の読み取り許可\n    CHECK (include_main IN (0, 1)),\n  secret_hash_current TEXT NOT NULL,        -- 現在用の検証ハッシュ（SHA-256 hex）\n  secret_hash_next TEXT,                    -- ローテーション用の次期ハッシュ（NULL 可）\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL,\n  expires_at TEXT,                          -- 任意の失効期限（NULL は無期限。actor は必須）\n  CHECK (length(trim(display_name)) > 0),\n  CHECK (secret_hash_next IS NULL OR secret_hash_next != secret_hash_current),\n  CHECK (expires_at IS NULL OR expires_at > created_at)\n);\n\nINSERT INTO mcp_connections_new (\n  id,\n  display_name,\n  member_id,\n  qualification,\n  status,\n  include_main,\n  secret_hash_current,\n  secret_hash_next,\n  created_at,\n  updated_at,\n  expires_at\n)\nSELECT\n  id,\n  display_name,\n  member_id,\n  qualification,\n  status,\n  include_main,\n  secret_hash_current,\n  secret_hash_next,\n  created_at,\n  updated_at,\n  expires_at\nFROM mcp_connections;\n\n-- 付与表も同時に作り直す。0008 と同じ列・制約・既定値だが、\n-- connection_id の外部キーだけは新しい接続表（改名後に mcp_connections を指す）に向ける。\nCREATE TABLE mcp_connection_project_grants_new (\n  id TEXT PRIMARY KEY,                      -- UUIDv7\n  connection_id TEXT NOT NULL REFERENCES mcp_connections_new(id),\n  project_id TEXT NOT NULL REFERENCES projects(id),\n  is_active INTEGER NOT NULL DEFAULT 1      -- 1=有効、0=取消済み\n    CHECK (is_active IN (0, 1)),\n  revoked_at TEXT,                          -- 取消時刻（is_active=0 のとき必須）\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL,\n  UNIQUE (connection_id, project_id),\n  CHECK (\n    (is_active = 1 AND revoked_at IS NULL)\n    OR (is_active = 0 AND revoked_at IS NOT NULL)\n  )\n);\n\nINSERT INTO mcp_connection_project_grants_new (\n  id,\n  connection_id,\n  project_id,\n  is_active,\n  revoked_at,\n  created_at,\n  updated_at\n)\nSELECT\n  id,\n  connection_id,\n  project_id,\n  is_active,\n  revoked_at,\n  created_at,\n  updated_at\nFROM mcp_connection_project_grants;\n\nDROP TABLE mcp_connection_project_grants;\n\nDROP TABLE mcp_connections;\n\nALTER TABLE mcp_connections_new RENAME TO mcp_connections;\n\nALTER TABLE mcp_connection_project_grants_new RENAME TO mcp_connection_project_grants;\n\nCREATE INDEX idx_mcp_connections_secret_current\n  ON mcp_connections(secret_hash_current);\n\nCREATE INDEX idx_mcp_connections_secret_next\n  ON mcp_connections(secret_hash_next)\n  WHERE secret_hash_next IS NOT NULL;\n\nCREATE INDEX idx_mcp_connections_member\n  ON mcp_connections(member_id);\n\nCREATE INDEX idx_mcp_connection_project_grants_connection\n  ON mcp_connection_project_grants(connection_id, is_active, project_id);\n\nCREATE INDEX idx_mcp_connection_project_grants_project\n  ON mcp_connection_project_grants(project_id, is_active);\n",
+  "-- MCP 書き口（第1段）マイグレーション 2/4。\n-- claim_job の再提示を判定するための鍵の指紋を置く列。\n-- 値そのもの（claim_request_id）は秘密なので保持しない。SHA-256 小文字64桁 hex だけを置く。\n-- ランナー経路では NULL のまま（ランナーの claim はこの列を使わない）。\n\nALTER TABLE ai_jobs ADD COLUMN claim_request_hash TEXT;\n",
+  "-- MCP 書き口（第1段）マイグレーション 3/4。\n-- started_at を記録した時の attempt_generation を残す列。\n-- 終了時に「開始を記録した世代」と「提示された世代」が一致する時だけ actual_sec を算出する。\n-- ランナー経路では NULL のまま（その場合の actual_sec は従来の算出のまま変えない）。\n\nALTER TABLE ai_jobs ADD COLUMN started_attempt_generation INTEGER;\n",
+  "-- MCP 書き口（第1段）マイグレーション 4/4。\n-- 結果採用の断言文（adoption batch の検証文）専用の表。\n-- CHECK (1 = 0) により、この表へ行を入れることは原理的にできない。\n-- 断言文は「条件が成り立たない時に1行を挿入しようとする」形で書くため、\n-- 採用が正しく成立した経路では常に行数0になる。行数0であること自体が検証条件になる。\n\nCREATE TABLE mcp_result_assertions (\n  id TEXT PRIMARY KEY,\n  CHECK (1 = 0)\n);\n",
+  "-- MCP 書き口（第1段）マイグレーション（0020 に続く追加分）。\n-- 失効した claim_request_id の再利用を防ぐための履歴表。\n--\n-- claim_job は、確保の CAS と同じバッチでこの表へ1行入れる。\n-- 鍵は (job_id, connection_id, claim_request_hash)＝接続ごとの claim 依頼の単位で、\n-- claim_request_id そのものは秘密なので置かず、指紋（SHA-256 小文字64桁 hex）だけを置く。\n-- claim_request_id の名前空間は接続に属するため、実行者（executor_instance_id）は鍵に含めない\n-- （再起動した受け手が同じ論理依頼に新しい executor_instance_id を付けても同じ鍵になる）。\n-- executor_instance_id は監査のために残す。\n-- 一度配った依頼の指紋が残ることで、lease が失効した後に同じ依頼で新しい世代を取り直せなくなる\n-- （生きている lease の再提示だけが、同じ token を返す再生として通る）。\n-- attempt_generation はその回に配った世代、created_at は記録時刻。\n--\n-- 戻し手順（既存テーブル・既存データへの影響なし）：\n--   DROP TABLE IF EXISTS mcp_claim_requests;\n\nCREATE TABLE mcp_claim_requests (\n  job_id TEXT NOT NULL REFERENCES ai_jobs(id),\n  connection_id TEXT NOT NULL,\n  executor_instance_id TEXT NOT NULL,\n  claim_request_hash TEXT NOT NULL,\n  attempt_generation INTEGER NOT NULL,\n  created_at TEXT NOT NULL,\n  PRIMARY KEY (job_id, connection_id, claim_request_hash)\n);\n",
+  "ALTER TABLE ai_jobs ADD COLUMN failure_diagnostic TEXT;\n",
 ]);

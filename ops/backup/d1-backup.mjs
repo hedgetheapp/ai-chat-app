@@ -51,10 +51,18 @@ export const RESTORE_SCOPE_SHA256 = sha(
       name,
       columns: TABLES[name].columns,
       nullified: TABLES[name].redact,
+      content_excluded: TABLES[name].contentExcluded === true,
     })),
     safety_sql: SAFETY_SQL,
   }),
 );
+export const CONTENT_EXCLUDED_TABLES = Object.freeze(
+  TABLE_NAMES.filter((t) => TABLES[t].contentExcluded),
+);
+export const CONTENT_TABLE_NAMES = Object.freeze(
+  TABLE_NAMES.filter((t) => !TABLES[t].contentExcluded),
+);
+const FAILURE_RECORD = ".failure.json";
 class BackupError extends Error {}
 function requireThat(ok, message) {
   if (!ok) throw new BackupError(message);
@@ -342,6 +350,7 @@ function makeContext(deps) {
     },
     mocked,
     testTrust: deps.trust ?? null,
+    publish: deps.publishFile ?? publishFile,
     syncStart: deps.syncStart ?? directorySync,
     syncTerminal: deps.syncTerminal ?? directorySync,
     queryBatch(env, sqls, beforeIssue) {
@@ -698,7 +707,7 @@ function checkedMigrations(rows) {
   const names = rows.map((r) => r.name);
   requireThat(
     same(sorted(names), sorted(MIGRATIONS)),
-    "マイグレーションは固定 app 0001〜0008＋0011〜0016 と一致しません",
+    "マイグレーションは固定 app 0001〜0008＋0011〜0022 と一致しません",
   );
   // Publish the pinned order, not the database's migration application order.
   return [...MIGRATIONS];
@@ -715,6 +724,8 @@ const fixedBatchReads = new Set([
     "PRAGMA table_xinfo(" + q(t) + ");",
     "PRAGMA index_list(" + q(t) + ");",
     "PRAGMA foreign_key_list(" + q(t) + ");",
+  ]),
+  ...CONTENT_TABLE_NAMES.flatMap((t) => [
     "SELECT COUNT(*) AS n FROM " + q(t) + ";",
     selectPage(t, 0),
   ]),
@@ -1023,7 +1034,7 @@ function hashRows(rows, indices) {
 function stats(t, rows) {
   const d = TABLES[t];
   const i = d.columns.map((_c, n) => n).filter((n) => !d.auditExclude.includes(d.columns[n]));
-  return {
+  const base = {
     name: t,
     columns: d.columns,
     nullified: d.redact,
@@ -1032,12 +1043,13 @@ function stats(t, rows) {
     sha256: hashRows(rows),
     audit_sha256: hashRows(rows, i),
   };
+  return d.contentExcluded ? { ...base, content_excluded: true } : base;
 }
 
 async function fetchRows(ctx, env) {
   const out = {};
   let budget = Buffer.byteLength(HEADER);
-  for (const t of TABLE_NAMES) {
+  for (const t of CONTENT_TABLE_NAMES) {
     const countSql = "SELECT COUNT(*) AS n FROM " + q(t) + ";";
     const [firstCount, firstPage] = await ctx.queryBatch(env, [countSql, selectPage(t, 0)]);
     const start = counter(firstCount);
@@ -1060,7 +1072,31 @@ async function fetchRows(ctx, env) {
     requireThat(start === after && after === rows.length, "取得中に件数が一致しません: " + t);
     out[t] = rows;
   }
+  for (const t of CONTENT_EXCLUDED_TABLES) out[t] = [];
   return out;
+}
+
+// design.md section 4.3.3 E5: pre-persistence rejection gate. Returns a
+// fixed per-condition identifier, or null when the generation may be
+// published. Pure: no I/O, no writes; the caller records the identifier.
+export function frontStageRejection(rows, sql, manifestTables) {
+  for (const t of CONTENT_EXCLUDED_TABLES) {
+    const rr = rows?.[t];
+    if (rr !== undefined && !Array.isArray(rr)) return "front-undecidable";
+    if (Array.isArray(rr) && rr.length > 0) return "front-rows";
+    if (typeof sql === "string" && sql.includes(insertPrefix(t))) return "front-sql";
+    const entry = Array.isArray(manifestTables)
+      ? manifestTables.find((e) => e && e.name === t)
+      : undefined;
+    if (!entry || typeof entry !== "object") return "front-undecidable";
+    const want = stats(t, []);
+    if (same(entry, want)) continue;
+    const keys = Object.keys(want);
+    const shapeOk =
+      keys.every((k) => own(entry, k)) && Object.keys(entry).length === keys.length;
+    return shapeOk ? "front-manifest" : "front-undecidable";
+  }
+  return null;
 }
 
 async function validateLocal(rows, plan = null, applied = null) {
@@ -1183,6 +1219,8 @@ export async function verifyBackup(dir, internallyIncomplete = false) {
   );
   for (let i = 0; i < TABLE_NAMES.length; i++) {
     const t = TABLE_NAMES[i];
+    if (TABLES[t].contentExcluded)
+      requireThat(rows[t].length === 0, "内容除外テーブルの行が含まれています: " + t);
     const want = stats(t, rows[t]);
     const have = m.tables[i];
     exactKeys(have, Object.keys(want), "manifest のテーブル項目不正");
@@ -1434,6 +1472,27 @@ async function uploadVerified(ctx, input) {
   return { backup: root, manifest: m, drive_folder_id: state.folder, storage_status: "保存完了" };
 }
 
+// design.md section 4.3.4-2: when extraction fails during artifact
+// publication or at the pre-upload verification stage, the generation's
+// artifact files are removed; failures later than that (Drive stage, after
+// verification passed) keep the resumable marker state. For failures from
+// the front-stage check onward, a content-free failure record (stage,
+// reason, marker state only) is left; earlier stages keep the v6 form
+// (marker plus the thrown error only).
+async function settleExtractFailure(dest, stage, frontRejection, e) {
+  if (stage === "publish" || stage === "verify") {
+    await fs.unlink(path.join(dest, "data.sql")).catch(() => {});
+    await fs.unlink(path.join(dest, "manifest.json")).catch(() => {});
+  }
+  if (stage === "discovery" || stage === "schema" || stage === "scan") return;
+  const record = {
+    stage,
+    reason: frontRejection ?? publicError(e),
+    marker: (await lstatIf(path.join(dest, MARKER))) ? "present" : "absent",
+  };
+  await publishFile(path.join(dest, FAILURE_RECORD), json(record));
+}
+
 async function extract(ctx, env, dir, label) {
   requireThat(LABEL.test(label), "label は英数字・_・- の1〜64文字");
   requireThat(
@@ -1445,6 +1504,7 @@ async function extract(ctx, env, dir, label) {
   const dest = path.join(dir, name);
   let stage = "discovery";
   let made = false;
+  let frontRejection = null;
   try {
     await fs.mkdir(dest, { mode: 0o700 });
     made = true;
@@ -1454,7 +1514,6 @@ async function extract(ctx, env, dir, label) {
     stage = "scan";
     const r = await fetchRows(ctx, env);
     requireThat(same(await migrations(ctx, env), mig), "取得中のスキーマ変更を検知");
-    stage = "publish";
     const sql =
       HEADER +
       TABLE_NAMES.flatMap((t) => r[t].map((row) => insertPrefix(t) + valueTuple(row) + ";\n")).join(
@@ -1473,11 +1532,18 @@ async function extract(ctx, env, dir, label) {
       data_sha256: sha(b),
       tables: TABLE_NAMES.map((t) => stats(t, r[t])),
     };
-    await publishFile(path.join(dest, "data.sql"), b);
-    await publishFile(path.join(dest, "manifest.json"), json(manifest));
+    stage = "front-check";
+    frontRejection = frontStageRejection(r, sql, manifest.tables);
+    requireThat(!frontRejection, "保存境界の前段拒否: " + frontRejection);
+    stage = "publish";
+    await ctx.publish(path.join(dest, "data.sql"), b);
+    await ctx.publish(path.join(dest, "manifest.json"), json(manifest));
+    stage = "verify";
+    await verifyBackup(dest, true);
     stage = "verify/upload";
     return await uploadVerified(ctx, dest);
   } catch (e) {
+    if (made) await settleExtractFailure(dest, stage, frontRejection, e).catch(() => {});
     throw new BackupError(
       "extract " +
         stage +
