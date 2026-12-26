@@ -19,7 +19,7 @@ import { parseConversationSyncResponse } from "./api";
 import { ConversationComposer, explicitRecipients } from "./composer";
 import { landingIdentity } from "./conversation-view";
 import { JobStatusBar } from "./job-status-bar";
-import { MessageRow } from "./message-row";
+import { type LocalDisplayRow, MessageRow } from "./message-row";
 import { RelatedNotePill } from "./proposal-card";
 import {
   BatonTargets,
@@ -42,6 +42,13 @@ import type {
   SyncJobSnapshot,
   ThreadReplyCountEntry,
 } from "./types";
+
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-router")>()),
+  Link: ({ to, children }: { to?: string; children?: ReactNode }) => (
+    <a href={typeof to === "string" ? to : undefined}>{children}</a>
+  ),
+}));
 
 const engines: OutboxEngine[] = [];
 afterEach(() => {
@@ -187,13 +194,16 @@ function confirmedRow(message: ConfirmedMessage): ConversationDisplayRow {
   };
 }
 
-function localRow(entry: OutboxEntry): ConversationDisplayRow {
+function localRow(
+  entry: OutboxEntry,
+  overrides: { readonly is_conflict_separate?: boolean } = {},
+): ConversationDisplayRow {
   return {
     kind: "local",
     message_id: entry.message_id,
     enqueue_seq: entry.enqueue_seq,
     entry,
-    is_conflict_separate: false,
+    is_conflict_separate: overrides.is_conflict_separate ?? false,
     syncing_after_remote_delete: false,
   };
 }
@@ -201,6 +211,7 @@ function localRow(entry: OutboxEntry): ConversationDisplayRow {
 interface RowExtra {
   readonly threadInfo?: ThreadReplyCountEntry;
   readonly onToggleThread?: (rootMessageId: string) => void;
+  readonly onResendLocal?: (row: LocalDisplayRow) => void;
   readonly viewProjectId?: string | null;
   readonly projects?: readonly ProjectSummary[];
   readonly threadSlot?: ReactNode;
@@ -227,6 +238,7 @@ function rowElement(row: ConversationDisplayRow, extra: RowExtra = {}) {
           frozenNowMs={null}
           threadInfo={extra.threadInfo ?? null}
           onToggleThread={extra.onToggleThread}
+          onResendLocal={extra.onResendLocal}
           threadSlot={extra.threadSlot}
           onSyncNow={async () => true}
         />
@@ -721,51 +733,51 @@ it("B30–31: notice jumps to its own result and dismissal is independent", () =
   expect(dismiss).toHaveBeenCalledWith("result-job");
 });
 
-// 項目5：通常表示は HH:MM、トグルで created_at の完全日時（年月日＋時分秒）を開く。
-it("stage-1 normal message row: HH:MM normally and the full created_at datetime on toggle", () => {
+// 項目5：時刻は常時 HH:MM の静的 span。クリックしても完全日時（年月日＋時分秒）へ切り替わらない。
+it("stage-1 normal message row: static span showing HH:MM even after click", () => {
   const createdAt = "2026-12-15T01:02:03.000Z";
   renderRow(confirmedRow(makeMessage({ id: "msg-time", created_at: createdAt })));
-  const toggle = screen.getByTestId("stage-time-msg-time");
-  expect(toggle.textContent).toBe(hourMinute(createdAt));
-  expect(toggle.textContent).toMatch(/^\d{2}:\d{2}$/);
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.click(toggle);
-  expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  expect(toggle.textContent).toMatch(/^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}:\d{2}$/);
-  expect(toggle.querySelector("time")?.getAttribute("dateTime")).toBe(createdAt);
-  fireEvent.click(toggle);
-  expect(toggle.textContent).toBe(hourMinute(createdAt));
+  const time = screen.getByTestId("stage-time-msg-time");
+  expect(time.tagName).toBe("SPAN");
+  expect(time.textContent).toBe(hourMinute(createdAt));
+  expect(time.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(time.getAttribute("aria-expanded")).toBeNull();
+  fireEvent.click(time);
+  expect(time.textContent).toBe(hourMinute(createdAt));
+  expect(time.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(time.textContent).not.toMatch(/年|月|日|:\d{2}:\d{2}/);
+  expect(time.querySelector("time")).toBeNull();
 });
 
-// 項目5：送信箱行も同じ操作で enqueued_at の完全日時を開く。
-it("stage-1 outbox row: HH:MM normally and the full enqueued_at datetime on toggle", () => {
+// 項目5：送信箱行も同じく常時 HH:MM の静的 span。クリックしても完全日時へ切り替わらない。
+it("stage-1 outbox row: static span showing HH:MM even after click", () => {
   const enqueuedAt = Date.parse("2026-12-15T01:00:00.000Z");
   renderRow(localRow(makeEntry({ message_id: "local-1", enqueued_at: enqueuedAt })));
-  const toggle = screen.getByTestId("stage-time-local-1");
-  expect(toggle.textContent).toBe(hourMinute(enqueuedAt));
-  expect(toggle.textContent).toMatch(/^\d{2}:\d{2}$/);
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.click(toggle);
-  expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  expect(toggle.textContent).toMatch(/^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}:\d{2}$/);
-  expect(toggle.querySelector("time")?.getAttribute("dateTime")).toBe(
-    new Date(enqueuedAt).toISOString(),
-  );
-  fireEvent.click(toggle);
-  expect(toggle.textContent).toBe(hourMinute(enqueuedAt));
+  const time = screen.getByTestId("stage-time-local-1");
+  expect(time.tagName).toBe("SPAN");
+  expect(time.textContent).toBe(hourMinute(enqueuedAt));
+  expect(time.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(time.getAttribute("aria-expanded")).toBeNull();
+  fireEvent.click(time);
+  expect(time.textContent).toBe(hourMinute(enqueuedAt));
+  expect(time.textContent).toMatch(/^\d{2}:\d{2}$/);
+  expect(time.textContent).not.toMatch(/年|月|日|:\d{2}:\d{2}/);
+  expect(time.querySelector("time")).toBeNull();
 });
 
-/** 確定行・送信箱行で共通のメッセージブロック構造。 */
+/** 確定行・送信箱行で共通のメッセージブロック構造（U-07 B2：自発言はアバターなし）。 */
 function expectCommonMessageBlock(article: Element) {
   const block = article.querySelector(".cv-msg");
   expect(block).toBeTruthy();
-  expect(Array.from(block?.children ?? []).map((child) => child.className)).toEqual([
-    "cv-avatar",
-    "cv-msg-main",
-  ]);
-  expect(block?.querySelector(".cv-msg-main > .cv-speaker > .cv-name")).toBeTruthy();
-  expect(block?.querySelector(".cv-msg-main > .cv-body")).toBeTruthy();
-  expect(block?.querySelector(".cv-speaker > [data-stage-time]")).toBeTruthy();
+  // 自発言はアバターなしが正本（U-07）。送信箱行は非表示のアバター要素を残す場合があるため、
+  // 共通構造としては cv-msg-main を末尾の主ブロックとして持つことだけを固定する。
+  const children = Array.from(block?.children ?? []).map((child) => child.className);
+  expect(children[children.length - 1]).toBe("cv-msg-main");
+  expect(children.filter((name) => name !== "cv-avatar")).toEqual(["cv-msg-main"]);
+  expect(block?.querySelector(".cv-msg-main")).toBeTruthy();
+  // 本文はバブル内（.cv-bubble > .cv-body）または main 直下のどちらでも、main 配下にあること。
+  expect(block?.querySelector(".cv-msg-main .cv-body")).toBeTruthy();
+  expect(block?.querySelector("[data-stage-time]")).toBeTruthy();
 }
 
 // 項目6：送信箱行と確定行が同じ構造（共通クラス）で組まれていることを描画で確認する。
@@ -852,7 +864,9 @@ it("stage-1 row tap toggles the thread action menu except on interactive childre
   expect(article.getAttribute("data-menu")).toBe("true");
   fireEvent.click(body as Element);
   expect(article.getAttribute("data-menu")).toBeNull();
-  // 時刻トグル（button）は自身の操作だけを行い、メニューは開閉しない。
+  // 時刻表示は静的 span になったため、タップは通常の行タップとしてメニューを開閉する。
+  fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
+  expect(article.getAttribute("data-menu")).toBe("true");
   fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
   expect(article.getAttribute("data-menu")).toBeNull();
 });
@@ -922,24 +936,27 @@ it("stage-1 row menu closes on Escape and on pointer-down outside the row", () =
   expect(article.getAttribute("data-menu")).toBeNull();
 });
 
-// §1.2：返信がある行（ThreadEntrance）と、ゲート外の行には行タップの開閉を付けない。
-it("stage-1 rows without the thread action gate get no row tap menu", () => {
+// R8：コピーの可否はスレッド分岐条件から分離され、親会話の stageOne 行は分岐条件によらずメニューへ到達できる。
+it("stage-1 rows get the row tap menu with copy even without the thread action gate", () => {
   mockThreadFetch(false);
   renderRow(confirmedRow(makeMessage({ id: "msg-replies" })), {
     threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-replies", reply_count: 3 },
     onToggleThread: () => {},
   });
+  expect(screen.getByTestId("thread-toggle-msg-replies")).toBeInTheDocument();
   const withReplies = screen.getByTestId("message-row-msg-replies");
   fireEvent.click(withReplies.querySelector(".cv-body") as Element);
-  expect(withReplies.getAttribute("data-menu")).toBeNull();
+  expect(withReplies.getAttribute("data-menu")).toBe("true");
+  expect(screen.getByTestId("message-copy-msg-replies")).toBeInTheDocument();
   cleanup();
 
-  // onToggleThread が無い行（ゲート外）は操作もタップ開閉も持たない。
+  // onToggleThread が無い行もスレッド項目は持たないが、行タップでメニュー（コピー）へ到達できる。
   renderRow(confirmedRow(makeMessage({ id: "msg-gated" })));
   const gated = screen.getByTestId("message-row-msg-gated");
   expect(screen.queryByTestId("thread-toggle-msg-gated")).toBeNull();
   fireEvent.click(gated.querySelector(".cv-body") as Element);
-  expect(gated.getAttribute("data-menu")).toBeNull();
+  expect(gated.getAttribute("data-menu")).toBe("true");
+  expect(screen.getByTestId("message-copy-msg-gated")).toBeInTheDocument();
 });
 
 // §1.2：ProposalCard の <label> と <details><summary> は操作要素なので、そのクリックで
@@ -1150,10 +1167,15 @@ it("stage-one stylesheet highlights the open thread preview without a direct-chi
 
 it("stage-one inline thread rows use the thread dimensions", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  // U-07 B2：スレッド行はバブル寸法変数で表す（最大幅82%／padding 7px 11px／アバター24px）。
   const row = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] [data-cv-row]");
-  expect(row).toContain("padding: var(--cv-thread-padding);");
-  expect(row).toContain("border-radius: var(--cv-thread-radius);");
-  expect(row).toContain("--cv-bar-width: var(--cv-thread-line);");
+  expect(row).toContain("--cv-bubble-max-width: 82%;");
+  expect(row).toContain("--cv-bubble-padding: 7px 11px;");
+  expect(row).toContain("--cv-bubble-avatar-size: 24px;");
+  const aiRow = flatRuleBody(css, '[data-cv-pane] [data-cv-thread] [data-cv-row="ai"]');
+  expect(aiRow).toContain("--cv-bubble-radius: 4px 14px 14px 14px;");
+  const selfRow = flatRuleBody(css, '[data-cv-pane] [data-cv-thread] [data-cv-row="self"]');
+  expect(selfRow).toContain("--cv-bubble-radius: 14px 14px 4px 14px;");
   const avatar = flatRuleBody(css, "[data-cv-pane] [data-cv-thread] .cv-avatar");
   expect(avatar).toContain("width: var(--cv-thread-avatar);");
   expect(avatar).toContain("height: var(--cv-thread-avatar);");
@@ -1170,20 +1192,19 @@ function selectorListRuleBodies(css: string, selector: string): string[] {
   return bodies;
 }
 
-// AI（メンバー）発言は背景ボックスを持たない。アバター・話者名・本文はキャンバス上に直接置き、
-// 左バー（--cv-ink）だけを残す。自発言の塗りバブル（#f1f3f4）だけが背景を持つ。
-it("stage-one stylesheet gives AI rows no background box, only the member-colored left bar", () => {
+// U-07 B2：AI（メンバー）発言の行自体は背景を持たず、本文バブルだけが極薄メンバー色を持つ。
+// 左バーは廃止し、バブル角丸は 4px 16px 16px 16px。
+it("stage-one stylesheet gives AI rows no background; the bubble carries the pale member color", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
   const ai = selectorListRuleBody(css, '[data-cv-row="ai"]');
   expect(ai).not.toMatch(/background/);
-  // B-02（G1）でメンバー別色 var(--cv-member-ink) を優先し、未設定時は blue へ落とす形へ変更（調整役是正）。
-  expect(ai).toMatch(/--cv-ink:\s*var\(--cv-member-ink, var\(--color-member-blue\)\);/);
-  // どの @media 内を含め、AI 行に背景を与える規則は存在しない。
-  for (const selector of ['[data-cv-row="ai"]', '[data-cv-row="ai"]:hover']) {
-    const bodies = selectorListRuleBodies(css, selector);
-    expect(bodies.length).toBeGreaterThan(0);
-    for (const body of bodies) expect(body).not.toMatch(/background/);
+  expect(ai).toMatch(/--cv-ink:\s*var\(--agent-color, var\(--cv-member-ink, #5f6368\)\);/);
+  expect(ai).toMatch(/--cv-bubble-radius:\s*4px 16px 16px 16px;/);
+  // 行規則（@media 内を含む）に背景を与える規則は存在しない。背景はバブル側だけ。
+  for (const body of selectorListRuleBodies(css, '[data-cv-row="ai"]')) {
+    expect(body).not.toMatch(/background/);
   }
+  expect(css).toContain("background: var(--member-color-bubble, #f0f4f9);");
 });
 
 // 共有の [data-cv-row] 規則が background: transparent を宣言するため、Tailwind の
@@ -1201,31 +1222,32 @@ it("stage-one stylesheet cancels the row utility background on the shared row ru
   expect(self).toBeGreaterThan(shared);
 });
 
-// B05: AI上下7px。列gapを6pxにして連続AI行の14px＋6pxで間隔を維持。
-it("B01 B05 B06: attached border, compensated gap, AI vertical padding and mono times", () => {
+// U-07 B2：行は透明・左バーなし。寸法はバブル変数（基本 82%／9px 13px／28px、
+// PC 72%／9px 14px／30px）で表し、列 gap は 6px、時刻は mono のまま。
+it("B01 B05 B06 (U-07): bubble dimensions, compensated gap and mono times", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
-  const ai = selectorListRuleBody(css, '[data-cv-row="ai"]');
-  expect(ai).toMatch(/padding:\s*7px 11px;/);
-  expect(css).toContain("border-left: var(--cv-bar-width) solid var(--cv-ink)");
-  expect(css).toContain("border-radius: 4px 12px 12px 4px");
+  const row = selectorListRuleBody(css, "[data-cv-row]");
+  expect(row).toMatch(/--cv-bubble-max-width:\s*82%;/);
+  expect(row).toMatch(/--cv-bubble-padding:\s*9px 13px;/);
+  expect(row).toMatch(/--cv-bubble-avatar-size:\s*28px;/);
+  expect(row).toMatch(/padding:\s*6px 0 0;/);
+  expect(row).not.toMatch(/border-left/);
   expect(css).toContain("font-family: var(--font-mono)");
   expect(selectorListRuleBody(css, "[data-cv-column].cv-message-list")).toMatch(/gap:\s*6px;/);
   const desktop = css.slice(css.indexOf("@media (min-width: 960px)"));
-  expect(ruleBody(desktop, '[data-cv-row="ai"]')).toMatch(/padding:\s*7px 12px;/);
-  expect(ruleBody(desktop, '[data-cv-row="ai"]:hover')).toMatch(/padding:\s*7px 12px;/);
-  // 上の 2 つの ruleBody は desktop 幅区分（960px 以上）の 7px 12px を固定する。
-  // こちらの selectorListRuleBody が返すのは最初に一致する宣言ブロック、すなわち
-  // 基本幅の併記規則 [data-cv-row="ai"], [data-cv-row="ai"]:hover の 7px 11px だけを固定する
-  // （幅区分を問わない、という意味ではない）。
-  expect(selectorListRuleBody(css, '[data-cv-row="ai"]:hover')).toMatch(/padding:\s*7px 11px;/);
+  const desktopRow = ruleBody(desktop, "[data-cv-row]");
+  expect(desktopRow).toMatch(/--cv-bubble-max-width:\s*72%;/);
+  expect(desktopRow).toMatch(/--cv-bubble-padding:\s*9px 14px;/);
+  expect(desktopRow).toMatch(/--cv-bubble-avatar-size:\s*30px;/);
 });
 
-// 自発言の塗りバブルは変更しない。
-it("stage-one stylesheet keeps the self row filled bubble unchanged", () => {
+// U-07 B2：自発言の塗り（#f1f3f4）は行ではなく本文バブル側が持ち、角丸は 16px 16px 4px 16px。
+it("stage-one stylesheet keeps the self filled bubble on the bubble, not the row", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
   const self = selectorListRuleBody(css, '[data-cv-row="self"]');
-  expect(self).toMatch(/background:\s*#f1f3f4;/);
-  expect(self).toMatch(/padding:\s*8px 11px;/);
+  expect(self).not.toMatch(/background/);
+  expect(self).toMatch(/--cv-bubble-radius:\s*16px 16px 4px 16px;/);
+  expect(css).toContain("background: #f1f3f4;");
 });
 
 it("B07–08: explicitly selected set only, no implicit all or partial fan-out if a recipient disappears", () => {
@@ -1980,4 +2002,111 @@ it("R1: with reduced motion the pill unmounts immediately without an exit phase"
     vi.useRealTimers();
     restore();
   }
+});
+
+// R8：操作メニューのコピー／再送（確定行の既存返信つき・ローカル行・失敗行・競合別枠）。
+function mockClipboard() {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  return {
+    writeText,
+    restore: () => {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    },
+  };
+}
+
+it("R8: stage-1 confirmed row with existing replies exposes copy and writes content to clipboard", () => {
+  mockThreadFetch(false);
+  const clipboard = mockClipboard();
+  try {
+    renderRow(confirmedRow(makeMessage({ id: "msg-r8-replies", content_md: "返信つきの本文" })), {
+      threadInfo: {
+        conversation_id: THREAD_ID,
+        root_message_id: "msg-r8-replies",
+        reply_count: 3,
+      },
+      onToggleThread: () => {},
+    });
+    expect(screen.getByTestId("thread-toggle-msg-r8-replies")).toBeInTheDocument();
+    const article = screen.getByTestId("message-row-msg-r8-replies");
+    expect(fireEvent.contextMenu(article)).toBe(false);
+    expect(article.getAttribute("data-menu")).toBe("true");
+    const copyButton = screen.getByTestId("message-copy-msg-r8-replies");
+    fireEvent.click(copyButton);
+    expect(clipboard.writeText).toHaveBeenCalledTimes(1);
+    expect(clipboard.writeText).toHaveBeenCalledWith("返信つきの本文");
+    expect(article.getAttribute("data-menu")).toBeNull();
+  } finally {
+    clipboard.restore();
+  }
+});
+
+it("R8: stage-1 local row exposes copy and writes content to clipboard", () => {
+  const clipboard = mockClipboard();
+  try {
+    renderRow(
+      localRow(
+        makeEntry({
+          message_id: "local-r8-copy",
+          request: {
+            message_id: "local-r8-copy",
+            content_md: "ローカル本文コピー",
+            recipients: [{ member_id: "mem-ai-1" }],
+          },
+        }),
+      ),
+    );
+    const article = screen.getByTestId("message-row-local-local-r8-copy");
+    expect(fireEvent.contextMenu(article)).toBe(false);
+    expect(article.getAttribute("data-menu")).toBe("true");
+    const copyButton = screen.getByTestId("message-copy-local-r8-copy");
+    fireEvent.click(copyButton);
+    expect(clipboard.writeText).toHaveBeenCalledTimes(1);
+    expect(clipboard.writeText).toHaveBeenCalledWith("ローカル本文コピー");
+    expect(article.getAttribute("data-menu")).toBeNull();
+  } finally {
+    clipboard.restore();
+  }
+});
+
+it("R8: stage-1 failed local row shows resend and calls onResendLocal, except for conflict-separate rows", () => {
+  const failedRow = localRow(
+    makeEntry({
+      message_id: "local-r8-fail",
+      state: "failed_permanent",
+      last_error_message: "失敗しました",
+    }),
+  );
+  const onResendLocal = vi.fn();
+  renderRow(failedRow, { onResendLocal });
+  const article = screen.getByTestId("message-row-local-local-r8-fail");
+  expect(fireEvent.contextMenu(article)).toBe(false);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  const resendButton = screen.getByTestId("message-resend-local-r8-fail");
+  expect(resendButton.textContent).toBe("再送");
+  fireEvent.click(resendButton);
+  expect(onResendLocal).toHaveBeenCalledTimes(1);
+  expect(onResendLocal).toHaveBeenCalledWith(failedRow);
+  expect(article.getAttribute("data-menu")).toBeNull();
+
+  cleanup();
+
+  const conflictRow = localRow(
+    makeEntry({
+      message_id: "local-r8-conflict",
+      state: "failed_permanent",
+    }),
+    { is_conflict_separate: true },
+  );
+  renderRow(conflictRow, { onResendLocal: vi.fn() });
+  const conflictArticle = screen.getByTestId("message-row-local-local-r8-conflict");
+  expect(fireEvent.contextMenu(conflictArticle)).toBe(false);
+  expect(screen.getByTestId("message-copy-local-r8-conflict")).toBeInTheDocument();
+  expect(screen.queryByTestId("message-resend-local-r8-conflict")).toBeNull();
 });

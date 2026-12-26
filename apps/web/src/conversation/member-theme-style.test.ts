@@ -9,15 +9,24 @@ const stage = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8
 const tokens = readFileSync(resolve(import.meta.dirname, "../index.css"), "utf-8");
 
 // Source contracts complement (not replace) computed-style tests in the browser.
-it("B-02/B-03 leaves line geometry alone and uses the row's own ink, including self", () => {
-  // Integration: G4 replaced the ::before bar with a border-left on the row;
-  // the contract (the bar uses the row's own ink) is unchanged.
+it("B-02/B-03 B2 bubbles: no left bar; bubble and name use the row's own member colors, self stays neutral", () => {
+  // U-07 (2026-12-26) replaced the left color line with B2 bubbles: the row
+  // itself is transparent and borderless; the member color now reaches the
+  // AI bubble background (--member-color-bubble) and the speaker name ink.
+  expect(stage).not.toMatch(/border-left: var\(--cv-bar-width\)/);
+  expect(stage).toMatch(/\[data-cv-row\]\s*\{[^}]*background: transparent;/);
   expect(stage).toMatch(
-    /\[data-cv-row\]\s*\{[^}]*border-left: var\(--cv-bar-width\) solid var\(--cv-ink\)/,
+    /\[data-cv-row="ai"\]\s*\{[^}]*--cv-ink: var\(--agent-color, var\(--cv-member-ink, #5f6368\)\);/,
   );
-  expect(stage).toContain("--cv-ink: var(--cv-member-ink, var(--color-member-blue));");
   expect(stage).toMatch(/\[data-cv-row="self"\]\s*\{[^}]*--cv-ink: #1f1f1f;/);
   expect(stage).toMatch(/\.cv-speaker > strong\.cv-name\s*\{\s*color: var\(--cv-ink, #1f1f1f\)/);
+  // AI bubble background comes from the member's pale bubble color, assigned
+  // per [data-color]; the self bubble is the fixed neutral gray.
+  expect(stage).toMatch(
+    /> \.cv-bubble-line\s*> \.cv-bubble \{\s*background: var\(--member-color-bubble, #f0f4f9\);/,
+  );
+  expect(stage).toMatch(/> \.cv-bubble-line\s*> \.cv-bubble \{\s*background: #f1f3f4;/);
+  expect(stage).toContain("--member-color-bubble: var(--color-member-blue-bubble, #f3f7fe);");
 });
 it("B-04/F-20/F-21 names palette pairs and distinguishes regular and thread sizes", () => {
   for (const [key, ink, soft] of [

@@ -65,14 +65,19 @@
   /* AIメンバー固有テーマカラー（アバター・左線・バトンチップ） */
   --color-member-blue: #1967d2;
   --color-member-blue-soft: #e8f0fe;
+  --color-member-blue-bubble: #f3f7fe;
   --color-member-green: #137333;
   --color-member-green-soft: #e6f4ea;
+  --color-member-green-bubble: #f3faf5;
   --color-member-purple: #7627bb;
   --color-member-purple-soft: #f3e8fd;
+  --color-member-purple-bubble: #faf5ff;
   --color-member-amber: #b06000;
   --color-member-amber-soft: #fef7e0;
+  --color-member-amber-bubble: #fefbf0;
   --color-member-rose: #c5221f;
   --color-member-rose-soft: #fce8e6;
+  --color-member-rose-bubble: #fef5f5;
 
   /* Semantic aliases. Existing border-input is a stroke, not the fill. */
   --color-primary: var(--color-accent);

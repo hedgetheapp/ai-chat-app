@@ -1649,7 +1649,7 @@ describe("Conversation screen & component tests (T-23)", () => {
   });
 
   describe("A1 ProjectWorkspaceScreen (929px 境界・手動切替・退避＆復帰・ペイン境界・状態保持)", () => {
-    it("switches layout at 929px boundary, evacuates/restores manual panes mode, clamps divider drag, resets on double-click, and preserves conversation state across tabs", async () => {
+    it("switches layout at 929px boundary, evacuates/restores manual panes mode, keeps board in the companion, and preserves conversation state across tabs", async () => {
       globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
       const engine = createTestEngine("a1-workspace");
       enginesToStop.push(engine);
@@ -1725,36 +1725,21 @@ describe("Conversation screen & component tests (T-23)", () => {
         toJSON: () => ({}),
       });
 
-      // 929px 以上 → 自動モードで左右ペイン表示
+      // 929px 以上 → 自動モードで左右ペイン表示（ただしボードは右コンパニオン専任のため区切りは無い）
       const observer = MockResizeObserver.instances[0];
       expect(observer).toBeDefined();
       act(() => {
         observer?.triggerWidth(1100);
       });
-      expect(screen.getByTestId("a1-pane-divider")).toBeInTheDocument();
+      expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
       expect(screen.getByTestId("s9-board-pane")).toBeInTheDocument();
+      expect(screen.getByTestId("s9-board-pane")).not.toBeVisible();
+      expect(screen.getByTestId("s9-conversation-pane")).not.toHaveClass("hidden");
+      expect(screen.getByTestId("s9-conversation-pane")).toBeVisible();
 
-      // 手動「左右ペイン」を選択し、ペイン境界ドラッグの下限・上限・ダブルクリック復帰を検証
+      // 手動「左右ペイン」を選んでも、中央にボードは無いためペイン区切りは表示されない
       fireEvent.click(screen.getByTestId("layout-mode-panes"));
-      const divider = screen.getByTestId("a1-pane-divider");
-      fireEvent.pointerDown(divider, { clientX: 500, button: 0 });
-      // 下限未満（200px）へドラッグ → 会話下限 340px でクランプ
-      fireEvent(window, new PointerEvent("pointermove", { clientX: 200 }));
-      expect(conversationSessionStore.getWorkspaceState("proj-alpha").conversationPaneWidthPx).toBe(
-        340,
-      );
-      // ボード下限 588px + 1px を圧迫する値（800px）→ 1100 - 588 - 1 = 511px でクランプ
-      fireEvent(window, new PointerEvent("pointermove", { clientX: 800 }));
-      expect(conversationSessionStore.getWorkspaceState("proj-alpha").conversationPaneWidthPx).toBe(
-        511,
-      );
-      fireEvent(window, new PointerEvent("pointerup"));
-
-      // ダブルクリックで既定配分（null）へ復帰
-      fireEvent.doubleClick(divider);
-      expect(
-        conversationSessionStore.getWorkspaceState("proj-alpha").conversationPaneWidthPx,
-      ).toBeNull();
+      expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
 
       // 手動「ビュー切替」で単独表示に切替、コンポーザに入力して別タブ移動→復帰で状態保持を確認
       fireEvent.click(screen.getByTestId("layout-mode-tabs"));
@@ -1765,19 +1750,27 @@ describe("Conversation screen & component tests (T-23)", () => {
       ) as HTMLTextAreaElement;
       fireEvent.change(composerInput, { target: { value: "タブ切替で消えない下書き" } });
 
-      fireEvent.click(screen.getByTestId("project-tab-board"));
-      expect(screen.getByTestId("s14-board")).toBeInTheDocument();
-      // 会話ペインは hidden だがアンマウントされない
-      expect(screen.getByTestId("s9-conversation-pane").className).toContain("hidden");
+      // U-12 追随：ボードは右コンパニオン専任のため、PC 幅で activeTab が board になると
+      // 右コンパニオンのボードが開き、中央は会話タブへ戻る。
+      act(() => {
+        conversationSessionStore.setActiveTab("proj-alpha", "board");
+      });
+      await waitFor(() => {
+        const companion = screen.getByRole("complementary", { name: "コンパニオン" });
+        expect(within(companion).getByTestId("s14-board")).toBeVisible();
+      });
+      expect(screen.getByTestId("s9-conversation-pane")).not.toHaveClass("hidden");
+      expect(screen.getByTestId("s9-conversation-pane")).toBeVisible();
+      expect(screen.getByTestId("s9-board-pane")).not.toBeVisible();
 
       fireEvent.click(screen.getByTestId("project-tab-conversation"));
       expect(
         (screen.getByTestId("composer-input-conv-proj-alpha") as HTMLTextAreaElement).value,
       ).toBe("タブ切替で消えない下書き");
 
-      // 手動「左右ペイン」にして、幅を 928px へ縮小 → ビュー切替へ退避（左右ペインボタン無効化）
+      // 手動「左右ペイン」に戻して幅を 928px へ縮小 → ビュー切替へ退避（左右ペインボタン無効化）
       fireEvent.click(screen.getByTestId("layout-mode-panes"));
-      expect(screen.getByTestId("a1-pane-divider")).toBeInTheDocument();
+      expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
 
       act(() => {
         observer?.triggerWidth(928);
@@ -1785,20 +1778,111 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
       expect(screen.getByTestId("layout-mode-panes")).toBeDisabled();
 
-      // タブ選択ではなく、その後のペイン操作が退避先を決める。
+      // 中央にボードペインは存在しないため、幅 1100 で会話タブを選んでから 928px へ縮小しても
+      // 中央の会話ペインが表示され、中央のボードペインは表示されない。
       act(() => observer?.triggerWidth(1100));
       fireEvent.click(screen.getByTestId("project-tab-conversation"));
-      fireEvent.pointerDown(screen.getByTestId("s9-board-pane"));
       act(() => observer?.triggerWidth(928));
-      expect(screen.getByTestId("s9-conversation-pane")).toHaveClass("hidden");
-      expect(screen.getByTestId("s9-board-pane")).toBeVisible();
+      expect(screen.getByTestId("s9-conversation-pane")).not.toHaveClass("hidden");
+      expect(screen.getByTestId("s9-conversation-pane")).toBeVisible();
+      expect(screen.getByTestId("s9-board-pane")).not.toBeVisible();
 
-      // 幅が 929px 以上に戻ると左右ペインへ自動復帰
+      // 幅が 929px 以上に戻ると左右ペインボタンは有効に戻るが、ペイン区切りは出ない
       act(() => {
         observer?.triggerWidth(929);
       });
       expect(screen.getByTestId("layout-mode-panes")).not.toBeDisabled();
-      expect(screen.getByTestId("a1-pane-divider")).toBeInTheDocument();
+      expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
+    });
+
+    it("opens the companion board and resets activeTab to conversation when board is selected in wide panes layout", async () => {
+      globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+      const engine = createTestEngine("a1-workspace-panes-board");
+      enginesToStop.push(engine);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/runner/status")) {
+          return jsonResponse({
+            judged_at: new Date().toISOString(),
+            online_window_sec: 150,
+            runners: [],
+          });
+        }
+        if (url.includes("/api/v1/providers")) {
+          return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+        }
+        if (url.includes("/api/v1/projects/proj-alpha/members")) {
+          return jsonResponse({
+            assignments: [
+              {
+                id: "a1",
+                project_id: "proj-alpha",
+                member_id: "mem-ai-2",
+                is_active: true,
+                member: MEMBERS[1],
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/v1/projects")) {
+          return jsonResponse({ projects: PROJECTS });
+        }
+        if (url.includes("/api/v1/members")) {
+          return jsonResponse({ members: MEMBERS });
+        }
+        if (url.includes("/api/v1/conversations?project_id=proj-alpha")) {
+          return jsonResponse({
+            conversations: [
+              makeConversationDetail({
+                id: "conv-proj-alpha",
+                scope_type: "project_stream",
+                project_id: "proj-alpha",
+                title: "Alpha プロジェクト",
+              }),
+            ],
+          });
+        }
+        if (url.includes("/api/v1/conversations/conv-proj-alpha/sync")) {
+          return jsonResponse(makeSyncResponse({ conversation_id: "conv-proj-alpha" }));
+        }
+        return jsonResponse({}, 404);
+      });
+
+      renderWithRouter("/projects/proj-alpha", engine);
+      await waitFor(() => {
+        expect(screen.getByTestId("conversation-view-conv-proj-alpha")).toBeInTheDocument();
+      });
+
+      // 929px 以上の広幅で左右ペイン表示にする
+      const observer = MockResizeObserver.instances[0];
+      expect(observer).toBeDefined();
+      act(() => {
+        observer?.triggerWidth(1100);
+      });
+      fireEvent.click(screen.getByTestId("layout-mode-panes"));
+
+      // U-12: 左右ペイン表示中に activeTab が board になっても中央ボードは表示せず、
+      // 右コンパニオンのボードを開いて会話タブへ戻す。
+      act(() => {
+        conversationSessionStore.setActiveTab("proj-alpha", "board");
+      });
+
+      await waitFor(() => {
+        const companion = screen.getByRole("complementary", { name: "コンパニオン" });
+        expect(within(companion).getByTestId("s14-board")).toBeVisible();
+      });
+      expect(screen.getByTestId("s9-board-pane")).not.toBeVisible();
+      expect(screen.getByTestId("s9-conversation-pane")).not.toHaveClass("hidden");
+      expect(screen.getByTestId("s9-conversation-pane")).toBeVisible();
+      expect(screen.getByTestId("project-tab-conversation")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(conversationSessionStore.getWorkspaceState("proj-alpha").activeTab).toBe(
+        "conversation",
+      );
     });
   });
 
@@ -1855,7 +1939,8 @@ describe("Conversation screen & component tests (T-23)", () => {
       if (!old) throw Error("card missing");
       await waitFor(() => expect(old).toHaveTextContent("ボブ"));
       expect(old).toHaveTextContent("アーカイブ済み");
-      expect(old).toHaveTextContent("承認待ち");
+      // U-07〜U-13 追随：状態チップの文言は approval="確認"（thread-index.tsx の labels）
+      expect(old).toHaveTextContent("確認");
       expect(old).toHaveTextContent("# Markdown見出し **太字** テキスト");
       expect(old.querySelector("strong")).toBeNull();
       expect(old.querySelector("h1")).toBeNull();
@@ -2299,7 +2384,10 @@ describe("Conversation screen & component tests (T-23)", () => {
     });
     renderWithRouter("/projects/proj-alpha", engine);
     await screen.findByTestId("message-row-msg-root-1");
-    fireEvent.click(screen.getByTestId("project-tab-replies"));
+    // U-12 追随：返信一覧は右パネル側へ移り中央タブに無いため、中央ペインの一覧表示はタブ状態（store）で切り替える。
+    act(() => {
+      conversationSessionStore.setActiveTab("proj-alpha", "replies");
+    });
     const list = await screen.findAllByRole("region", { name: "全スレッド一覧" });
     const center = screen.getByRole("main");
     const mainList = list.find((e) => center.contains(e));
@@ -2321,7 +2409,9 @@ describe("Conversation screen & component tests (T-23)", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "一覧に戻る" }));
     fireEvent.click(screen.getByTestId("project-tab-documents"));
     expect(screen.getByTestId("project-tab-documents")).toHaveAttribute("aria-selected", "true");
-    fireEvent.click(screen.getByTestId("project-tab-replies"));
+    act(() => {
+      conversationSessionStore.setActiveTab("proj-alpha", "replies");
+    });
     mode = "found";
     fireEvent.click(await within(mainList).findByRole("button", { name: /正しい題名/ }));
     expect(await screen.findByTestId("inline-thread-thread-1")).toHaveTextContent("正しい題名");

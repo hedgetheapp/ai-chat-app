@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import screen from "../conversation/screens.tsx?raw";
 import authBand from "../frame/auth-paused-banner.tsx?raw";
 import projects from "../frame/project-switcher.tsx?raw";
+import appFrame from "../frame/v2/app-frame.tsx?raw";
 import disable from "../settings/disable-screen.tsx?raw";
 import roleForm from "../settings/member-form.tsx?raw";
 import members from "../settings/members-screen.tsx?raw";
@@ -22,7 +23,13 @@ it("F-13 and F-15–18 show a standalone confirmation and one card per member", 
 });
 it("F-19 and F-23 retain the navigation contract while moving the entry and breakpoint", () => {
   expect(screen).not.toContain('{ id: "members", label: "メンバー編成" }');
-  expect(screen).toContain('selectTab("members")');
+  expect(screen).not.toContain('selectTab("members")');
+  // Integration: the members entry still lives in the header (MemberStack
+  // onCompose), but the tab switch is keyed by the route projectId instead of
+  // the selection-state currentProjectId — the U-11 R1 fix (review-approved
+  // in job-20261226-124735-d2d5) so a just-navigated screen never acts on the
+  // previous project. Same navigation contract, route-keyed target.
+  expect(appFrame).toContain('setActiveTab(projectId, "members")');
   expect(screen).toContain("<ProjectMembersScreen");
   expect(projects).toContain('matchMedia("(min-width: 960px)")');
   expect(projects).toContain("min-[960px]:hidden");

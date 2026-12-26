@@ -30,8 +30,6 @@ export interface ConfirmedMessage {
   /** 完了確定時に付与（待機中は表示しない） */
   timestamp: string; // "HH:MM"
   body: string;
-  /** 思考ログ（存在する場合のみヘッダーに「思考 ›」バッジを表示） */
-  thoughtSteps?: string[];
   /** 長時間ジョブの非同期完了報告カード用（v2.1 §1.5） */
   asyncReport?: {
     originTime: string;

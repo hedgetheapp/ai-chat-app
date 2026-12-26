@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { conversationSessionStore } from "../../conversation/store";
 import {
   InMemoryBroadcastBus,
   InMemoryLockManager,
@@ -150,6 +151,10 @@ describe("通常ルートのフレーム", () => {
     const router = mount();
     const top = within(await screen.findByTestId("c1-topbar"));
     const title = top.getByRole("heading", { name: "メイン会話", level: 1 });
+    // U-11: VMドットは見出し名に混ざらず、独立した img としてラベルを持つ
+    const vmDot = top.getByTestId("frame-vm-status-dot");
+    expect(vmDot).toHaveAttribute("role", "img");
+    expect(vmDot.getAttribute("aria-label")).toMatch(/^VM/);
     const subtitle = top.getByTestId("frame-main-cross-ref-pill");
     expect(title.nextElementSibling).toBe(subtitle);
     expect(title.parentElement).toHaveClass("v2-mobile-main-title");
@@ -199,7 +204,7 @@ describe("通常ルートのフレーム", () => {
     mount();
     const bottom = await screen.findByTestId("c1-bottomnav");
     expect(screen.queryAllByRole("separator")).toHaveLength(0);
-    expect(within(bottom).getByRole("button", { name: "チャット" })).toBeVisible();
+    expect(within(bottom).getByRole("button", { name: "会話" })).toBeVisible();
     expect(within(bottom).getByRole("link", { name: "タスク" })).toBeVisible();
     expect(within(bottom).getByRole("button", { name: "ボード" })).toBeVisible();
     expect(within(bottom).getByRole("button", { name: "ノート" })).toBeVisible();
@@ -296,6 +301,201 @@ describe("通常ルートのフレーム", () => {
     expect(screen.getByRole("button", { name: "再試行" })).toBe(
       within(details).getByRole("button", { name: "再試行" }),
     );
+  });
+
+  it("ルートがプロジェクトBのとき、AのdisplayMembersは出ずBの公開後にBの参加者が出る", async () => {
+    const memberA = {
+      id: "m-a",
+      name: "メンバーA",
+      role_title: "担当A",
+      icon_preset_id: null,
+      theme_color: null,
+      is_archived: 0,
+    };
+    const memberB = {
+      id: "m-b",
+      name: "メンバーB",
+      role_title: "担当B",
+      icon_preset_id: null,
+      theme_color: null,
+      is_archived: 0,
+    };
+    let releaseP2Members!: (payload: unknown) => void;
+    let p2MembersRequested = false;
+    const p2MembersGate = new Promise<unknown>((resolve) => {
+      releaseP2Members = resolve;
+    });
+    const makeStream = (id: string, title: string) => ({
+      id: `conv-${id}`,
+      scope_type: "project_stream",
+      project_id: id,
+      parent_conversation_id: null,
+      root_message_id: null,
+      title,
+      reply_count: 0,
+      last_server_seq: 0,
+      last_turn_seq: 0,
+      last_message_at: null,
+      is_archived: 0,
+      created_at: "2026-12-26T00:00:00.000Z",
+      updated_at: "2026-12-26T00:00:00.000Z",
+      project_status: "active",
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/runner/status")) {
+        return Response.json({
+          judged_at: new Date().toISOString(),
+          online_window_sec: 150,
+          runners: [],
+        });
+      }
+      if (url.includes("/providers")) return Response.json({ providers: [{ is_enabled: 1 }] });
+      if (url.includes("/projects?")) {
+        return Response.json({
+          projects: [
+            { id: "p1", name: "案件A", status: "active", sort_order: 1 },
+            { id: "p2", name: "案件B", status: "active", sort_order: 2 },
+          ],
+        });
+      }
+      if (url.includes("/api/v1/conversations?")) {
+        const pid = new URL(url, "http://localhost").searchParams.get("project_id");
+        if (pid === "p1") return Response.json({ conversations: [makeStream("p1", "案件A")] });
+        if (pid === "p2") return Response.json({ conversations: [makeStream("p2", "案件B")] });
+        return Response.json({ conversations: [] });
+      }
+      if (url.includes("/api/v1/members?")) {
+        return Response.json({ members: [memberA, memberB] });
+      }
+      if (url.includes("/api/v1/projects/p1/members")) {
+        return Response.json({
+          assignments: [
+            { id: "a-a", project_id: "p1", member_id: "m-a", is_active: 1, member: memberA },
+          ],
+        });
+      }
+      if (url.includes("/api/v1/projects/p2/members")) {
+        p2MembersRequested = true;
+        // 保留はゲートで表し、応答は呼び出しごとに新しい Response を作る
+        // （同一 Response を複数取得で共有すると本文が二重消費になるため）。
+        return p2MembersGate.then((payload) => Response.json(payload));
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const router = mount("/projects/p1");
+    await screen.findByTestId("project-member-stack");
+    await waitFor(
+      () => {
+        const stackA = screen.getByTestId("project-member-stack");
+        expect(stackA).not.toHaveTextContent("＋");
+        expect(stackA).toHaveTextContent("メ");
+      },
+      { timeout: 15000 },
+    );
+    fireEvent.click(screen.getByTestId("project-member-stack"));
+    const dialogA = await screen.findByRole("dialog", { name: "参加メンバー（1人）" });
+    expect(within(dialogA).getByText("メンバーA")).toBeVisible();
+    fireEvent.click(within(dialogA).getByRole("button", { name: "閉じる" }));
+
+    await act(async () => {
+      await router.navigate({ to: "/projects/$projectId", params: { projectId: "p2" } });
+    });
+    await waitFor(() => expect(p2MembersRequested).toBe(true));
+
+    fireEvent.click(screen.getByTestId("project-member-stack"));
+    const dialogPending = screen.getByRole("dialog", { name: "参加メンバー" });
+    expect(within(dialogPending).getByText("表示できる参加メンバーがありません")).toBeVisible();
+    expect(within(dialogPending).queryByText("メンバーA")).toBeNull();
+    fireEvent.click(within(dialogPending).getByRole("button", { name: "閉じる" }));
+
+    await act(async () => {
+      releaseP2Members({
+        assignments: [
+          { id: "a-b", project_id: "p2", member_id: "m-b", is_active: 1, member: memberB },
+        ],
+      });
+    });
+
+    await waitFor(
+      () => {
+        const stackB = screen.getByTestId("project-member-stack");
+        expect(stackB).not.toHaveTextContent("＋");
+        expect(stackB).toHaveTextContent("メ");
+      },
+      { timeout: 15000 },
+    );
+    fireEvent.click(screen.getByTestId("project-member-stack"));
+    const dialogB = await screen.findByRole("dialog", { name: "参加メンバー（1人）" });
+    expect(within(dialogB).getByText("メンバーB")).toBeVisible();
+    expect(within(dialogB).queryByText("メンバーA")).toBeNull();
+  }, 30000);
+
+  it("参加者0人でもヘッダーのメンバー入口が存在し、開くと編成するボタンが押せる", async () => {
+    let emptyMembersRequested = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/runner/status")) {
+        return Response.json({
+          judged_at: new Date().toISOString(),
+          online_window_sec: 150,
+          runners: [],
+        });
+      }
+      if (url.includes("/providers")) return Response.json({ providers: [{ is_enabled: 1 }] });
+      if (url.includes("/projects?")) {
+        return Response.json({
+          projects: [{ id: "p-empty", name: "空案件", status: "active", sort_order: 1 }],
+        });
+      }
+      if (url.includes("/api/v1/conversations?")) {
+        return Response.json({
+          conversations: [
+            {
+              id: "conv-p-empty",
+              scope_type: "project_stream",
+              project_id: "p-empty",
+              parent_conversation_id: null,
+              root_message_id: null,
+              title: "空案件",
+              reply_count: 0,
+              last_server_seq: 0,
+              last_turn_seq: 0,
+              last_message_at: null,
+              is_archived: 0,
+              created_at: "2026-12-26T00:00:00.000Z",
+              updated_at: "2026-12-26T00:00:00.000Z",
+              project_status: "active",
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/v1/members?")) {
+        return Response.json({ members: [] });
+      }
+      if (url.includes("/api/v1/projects/p-empty/members")) {
+        emptyMembersRequested = true;
+        return Response.json({ assignments: [] });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    mount("/projects/p-empty");
+    await waitFor(() => expect(emptyMembersRequested).toBe(true));
+
+    const stack = await screen.findByTestId("project-member-stack");
+    expect(stack).toHaveAttribute("aria-label", "参加メンバー");
+    fireEvent.click(stack);
+
+    const dialog = screen.getByRole("dialog", { name: "参加メンバー" });
+    expect(within(dialog).getByText("表示できる参加メンバーがありません")).toBeVisible();
+
+    const composeButton = within(dialog).getByRole("button", { name: "編成する" });
+    expect(composeButton).toBeEnabled();
+    fireEvent.click(composeButton);
+    expect(conversationSessionStore.getWorkspaceState("p-empty").activeTab).toBe("members");
   });
 });
 

@@ -76,7 +76,7 @@ export function getJobStatusPresentation(
     case "waiting_approval":
       return {
         badgeState: "awaiting",
-        label: options?.cancelRequested ? "停止要求済み（承認待ち）" : "承認待ち",
+        label: options?.cancelRequested ? "停止要求済み（確認）" : "確認",
         priority: 0,
         isAttention: true,
         isWorking: false,

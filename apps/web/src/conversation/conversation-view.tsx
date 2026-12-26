@@ -21,6 +21,7 @@ import {
   fetchProjectMembers,
 } from "./api";
 import { ConversationComposer, storageBlocked } from "./composer";
+import { ConfirmBar } from "./confirm-bar";
 import { ConversationStopBar } from "./conversation-stop";
 import "./stage-one.css";
 import { InlineThread } from "./inline-thread";
@@ -31,16 +32,9 @@ import {
   isBoardApprovalRequest,
   reportApprovalLanding,
 } from "./landing-feedback";
-import { MessageRow } from "./message-row";
+import { type LocalDisplayRow, MessageRow } from "./message-row";
 import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
-import {
-  CompletionPills,
-  holdNew,
-  LiveMembers,
-  previousOrigin,
-  scopedThreadInfo,
-  shortTime,
-} from "./stage-one";
+import { CompletionPills, holdNew, previousOrigin, scopedThreadInfo, shortTime } from "./stage-one";
 import { conversationSessionStore } from "./store";
 import { conversationSession, useConversationSyncSession } from "./sync-session";
 import { SyncTools, useNoticeJump } from "./sync-tools";
@@ -130,6 +124,7 @@ export function ConversationView({
   const engine = useOutboxEngine();
   const workspace = useThreadWorkspace();
   const publishMembers = useThreadMemberSource();
+  const publishDisplayMembers = workspace?.publishDisplayMembers;
   const surface = useRef(Symbol("conversation-surface"));
   const getLandingHost = workspace?.getLandingHost,
     showLanding = workspace?.showLanding;
@@ -176,10 +171,6 @@ export function ConversationView({
   const [membersLoading, setMembersLoading] = useState(true);
   const [membersError, setMembersError] = useState<string | null>(null);
 
-  const [liveRoster, setLiveRoster] = useState<{
-    project: string;
-    members: readonly ConversationMember[];
-  } | null>(null);
   const memberOwner = useRef<AbortController | null>(null);
   const loadMembers = useCallback(async () => {
     memberOwner.current?.abort();
@@ -197,31 +188,39 @@ export function ConversationView({
       if (projectId) {
         const assignments = await fetchProjectMembers(projectId, signal);
         if (signal?.aborted) return;
-        const roster = assignments
-          .filter(
-            (a) =>
-              a.project_id === projectId &&
-              a.is_active &&
-              a.member_id === a.member.id &&
-              !a.member.is_archived,
-          )
-          .map((a) => a.member);
+        const seen = new Set<string>();
+        const roster: ConversationMember[] = [];
+        for (const a of assignments) {
+          if (
+            a.project_id === projectId &&
+            a.is_active &&
+            a.member_id === a.member.id &&
+            !a.member.is_archived &&
+            !seen.has(a.member.id)
+          ) {
+            seen.add(a.member.id);
+            roster.push(a.member);
+          }
+        }
         setProjectCandidates(roster);
-        setLiveRoster({ project: projectId, members: roster });
+        publishDisplayMembers?.({ projectId, members: roster });
       } else {
-        setProjectCandidates(members.filter((m) => !m.is_archived));
+        const activeMembers = members.filter((m) => !m.is_archived);
+        setProjectCandidates(activeMembers);
+        publishDisplayMembers?.({ projectId: null, members: activeMembers });
       }
     } catch (err) {
       if (signal?.aborted) return;
       setMembersError(
         err instanceof ConversationApiError ? err.message : "メンバー一覧を取得できませんでした",
       );
+      publishDisplayMembers?.({ projectId: projectId ?? null, members: [] });
     } finally {
       if (!signal?.aborted) {
         setMembersLoading(false);
       }
     }
-  }, [projectId, publishMembers]);
+  }, [projectId, publishMembers, publishDisplayMembers]);
 
   useLayoutEffect(() => {
     void loadMembers();
@@ -261,22 +260,11 @@ export function ConversationView({
     return map;
   }, [session.jobSnapshots]);
 
-  const activeOrigins = new Set(
-    session.jobSnapshots.filter((j) => j.status === "running").map((j) => j.message_id),
-  );
-  const working = new Set<string>();
   let paused = 0;
   for (const row of session.displayState.rows) {
     if (row.kind === "local") {
       if (row.entry.conversation_id === conversationId && row.entry.state === "paused_auth")
         paused++;
-    } else if (
-      row.kind === "confirmed" &&
-      row.message.conversation_id === conversationId &&
-      activeOrigins.has(row.message_id)
-    ) {
-      const member = originalRecipient(row.message.structured_actions_json);
-      if (member) working.add(member);
     }
   }
   const composerBusy = useCallback(
@@ -909,6 +897,20 @@ export function ConversationView({
     ],
   );
 
+  const handleResendLocal = useCallback(
+    (row: LocalDisplayRow) => {
+      const { entry } = row;
+      void engine.replaceFailed(entry.message_id, {
+        content_md: entry.request.content_md,
+        recipients: entry.request.recipients,
+        job_type: entry.request.job_type,
+        target_date: entry.request.target_date,
+        cross_reference_project_id: entry.request.cross_reference_project_id,
+      });
+    },
+    [engine],
+  );
+
   return (
     <section
       ref={sectionRef}
@@ -980,18 +982,6 @@ export function ConversationView({
             再試行
           </button>
         </div>
-      )}
-      {!isInWindow && !isMainConversation && projectId && liveRoster?.project === projectId && (
-        <LiveMembers
-          members={liveRoster.members}
-          working={working}
-          jobs={session.jobSnapshots}
-          navigateTo={(_memberId, job, trigger) => {
-            if (job) openJob(job.job_id, "", trigger);
-            else conversationSessionStore.setActiveTab(projectId, "board");
-          }}
-          stale={!!membersError || !!session.syncError}
-        />
       )}
       {/* メッセージ列 */}
       <div
@@ -1100,6 +1090,7 @@ export function ConversationView({
                     threadInfo={threadInfo}
                     isThreadExpanded={expandedThread !== null}
                     onToggleThread={(rootId) => void handleToggleThread(rootId)}
+                    onResendLocal={handleResendLocal}
                     onSyncNow={session.syncNow}
                     onRerunWithProject={isMainConversation ? handleRerunWithProject : undefined}
                     onOpenThreadForOrigin={handleContinueThread}
@@ -1210,6 +1201,17 @@ export function ConversationView({
             onSyncNow={session.syncNow}
           />
         ) : null}
+
+        {/* 確認バー（U-13）：右パネル閉時のみ、入力欄の6px上。件数はボードの要対応件数と同一源 */}
+        {!isInWindow &&
+          projectId &&
+          workspace?.boardPresentation?.projectId === projectId &&
+          !workspace.companionOpen && (
+            <ConfirmBar
+              count={workspace.boardPresentation.confirmationCount ?? 0}
+              onOpen={() => workspace.requestBoardOpen()}
+            />
+          )}
 
         {/* コンポーザ */}
         <ConversationComposer

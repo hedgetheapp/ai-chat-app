@@ -41,7 +41,7 @@ export function ThreadIndex({
     groups = groupCards(data ?? [], scope, project);
   const current = c?.indexState === "ready";
   const count = (n: number) => (!data ? "—" : current ? String(n) : "—（前回 " + n + "）");
-  const labels = { active: "進行中", approval: "承認待ち", complete: "✓ 完了スレッド" } as const;
+  const labels = { active: "進行中", approval: "確認", complete: "✓ 完了スレッド" } as const;
   const member = (id: string) => c?.members.find((m) => m.id === id);
   const actor = (v: string) =>
     v === "user" ? "清志" : (member(v.slice(7))?.name ?? "メンバー " + v.slice(7, 15));
@@ -68,7 +68,7 @@ export function ThreadIndex({
         <b>{r.title || "スレッド"}</b>
         <span>
           {r.state === "approval"
-            ? "承認待ち"
+            ? "確認"
             : r.state === "complete"
               ? "✓ 完了"
               : r.state === "running"

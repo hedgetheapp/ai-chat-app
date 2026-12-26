@@ -13,9 +13,20 @@ import { createPortal } from "react-dom";
 import { fetchMembers } from "./api";
 import { ThreadCardDetail } from "./thread-card-detail";
 import { type IndexSnapshot, requestIndex, type ThreadRef } from "./thread-index-model";
-import type { ConversationMember } from "./types";
+import type { ConversationMember, ProjectViewTab } from "./types";
+
+export type ThreadWorkspaceDisplayMembers = {
+  readonly projectId: string | null;
+  readonly members: readonly ConversationMember[];
+};
 
 export type PanelTab = "thread" | "list" | "board";
+/** プロジェクト作業領域が実ボード表示と確認件数をコンパニオン側へ供給する形。 */
+export type BoardPresentation = {
+  readonly projectId: string;
+  readonly view: ReactNode;
+  readonly confirmationCount?: number;
+};
 type TargetInput =
   | { kind: "card"; ref: ThreadRef }
   | {
@@ -60,6 +71,16 @@ type Workspace = {
   subscribeIndex: () => () => void;
   registerMemberSource: () => () => void;
   publishMembers: (members: readonly ConversationMember[]) => void;
+  displayMembers: ThreadWorkspaceDisplayMembers | null;
+  publishDisplayMembers: (display: ThreadWorkspaceDisplayMembers | null) => void;
+  tabSelect: ((tab: ProjectViewTab) => void) | null;
+  publishTabSelect: (handler: ((tab: ProjectViewTab) => void) | null) => void;
+  boardPresentation: BoardPresentation | null;
+  publishBoardPresentation: (presentation: BoardPresentation | null) => void;
+  boardOpenSeq: number;
+  requestBoardOpen: () => void;
+  companionOpen: boolean;
+  publishCompanionOpen: (open: boolean) => void;
   notice: string | null;
 };
 const Context = createContext<Workspace | null>(null);
@@ -151,6 +172,28 @@ export function ThreadWorkspace({
     return () => setMemberSources((n) => n - 1);
   }, []);
   const publishMembers = useCallback((m: readonly ConversationMember[]) => setMembers(m), []);
+  const [displayMembers, setDisplayMembers] = useState<ThreadWorkspaceDisplayMembers | null>(null);
+  const publishDisplayMembers = useCallback(
+    (display: ThreadWorkspaceDisplayMembers | null) => setDisplayMembers(display),
+    [],
+  );
+  const [tabSelect, setTabSelect] = useState<((tab: ProjectViewTab) => void) | null>(null);
+  const publishTabSelect = useCallback(
+    (handler: ((tab: ProjectViewTab) => void) | null) => setTabSelect(() => handler),
+    [],
+  );
+  const [boardPresentation, setBoardPresentation] = useState<BoardPresentation | null>(null);
+  const publishBoardPresentation = useCallback(
+    (p: BoardPresentation | null) => setBoardPresentation(p),
+    [],
+  );
+  const [boardOpenSeq, setBoardOpenSeq] = useState(0);
+  const requestBoardOpen = useCallback(() => {
+    setTab("board");
+    setBoardOpenSeq((n) => n + 1);
+  }, []);
+  const [companionOpen, setCompanionOpen] = useState(false);
+  const publishCompanionOpen = useCallback((open: boolean) => setCompanionOpen(open), []);
   const requestOwner = useRef<AbortController | null>(null);
   const reload = useCallback(() => {
     requestOwner.current?.abort();
@@ -376,6 +419,16 @@ export function ThreadWorkspace({
       subscribeIndex,
       registerMemberSource,
       publishMembers,
+      displayMembers,
+      publishDisplayMembers,
+      tabSelect,
+      publishTabSelect,
+      boardPresentation,
+      publishBoardPresentation,
+      boardOpenSeq,
+      requestBoardOpen,
+      companionOpen,
+      publishCompanionOpen,
       notice,
     }),
     [
@@ -400,6 +453,16 @@ export function ThreadWorkspace({
       subscribeIndex,
       registerMemberSource,
       publishMembers,
+      displayMembers,
+      publishDisplayMembers,
+      tabSelect,
+      publishTabSelect,
+      boardPresentation,
+      publishBoardPresentation,
+      boardOpenSeq,
+      requestBoardOpen,
+      companionOpen,
+      publishCompanionOpen,
       notice,
     ],
   );

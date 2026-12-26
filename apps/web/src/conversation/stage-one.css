@@ -172,26 +172,28 @@
   margin-inline-start: 8px;
   text-decoration: underline;
 }
-/* Tailwind の bg-surface（@layer utilities）を打ち消す。自発言は後方の self 規則が上書きする。 */
+/* B2：行全体は透明。発言の背景・余白は本文バブル側だけに置く。 */
 [data-cv-row] {
-  --cv-bar-width: 3px;
+  --cv-bubble-max-width: 82%;
+  --cv-bubble-padding: 9px 13px;
+  --cv-bubble-avatar-size: 28px;
+  --cv-bubble-gap: 8px;
+  --cv-bubble-time-reserve: 44px; /* HH:MM と外側の 7px gap */
   position: relative;
   min-width: 0;
   margin-inline-start: 0;
   border: 0;
-  border-left: var(--cv-bar-width) solid var(--cv-ink);
-  border-radius: 4px 12px 12px 4px;
+  border-radius: 0;
   background: transparent;
+  padding: 6px 0 0;
 }
-[data-cv-row="ai"],
-[data-cv-row="ai"]:hover {
-  --cv-ink: var(--cv-member-ink, var(--color-member-blue));
-  padding: 7px 11px;
+[data-cv-row="ai"] {
+  --cv-ink: var(--agent-color, var(--cv-member-ink, #5f6368));
+  --cv-bubble-radius: 4px 16px 16px 16px;
 }
 [data-cv-row="self"] {
   --cv-ink: #1f1f1f;
-  background: #f1f3f4;
-  padding: 8px 11px;
+  --cv-bubble-radius: 16px 16px 4px 16px;
 }
 [data-cv-row] > [data-scroll-content] {
   position: relative;
@@ -247,8 +249,7 @@
 }
 [data-cv-row="self"] > .cv-msg > .cv-avatar,
 [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-avatar {
-  background: #1f1f1f;
-  color: #ffffff;
+  display: none;
 }
 .cv-avatar > * {
   width: 100%;
@@ -576,11 +577,10 @@
   [data-cv-bottom] {
     max-width: var(--container-chat-max);
   }
-  [data-cv-row="ai"] {
-    padding: 7px 12px;
-  }
-  [data-cv-row="self"] {
-    padding: 9px 12px;
+  [data-cv-row] {
+    --cv-bubble-max-width: 72%;
+    --cv-bubble-padding: 9px 14px;
+    --cv-bubble-avatar-size: 30px;
   }
   .cv-msg {
     gap: 12px;
@@ -600,11 +600,6 @@
 [data-cv-row][data-row-kind="local"] {
   --cv-ink: #1f1f1f;
 }
-@media (min-width: 960px) {
-  [data-cv-row="ai"]:hover {
-    padding: 7px 12px;
-  }
-}
 @media (max-width: 959px) {
   [data-cv-running] [data-testid^="job-cancel-"]::after,
   [data-cv-composer] button[type="submit"]::after {
@@ -622,21 +617,23 @@
   }
 }
 
-/* インラインスレッドの確定行・送信箱行にだけスレッド寸法を適用する。 */
+/* スレッド行だけは画面幅にかかわらずスレッドのB2寸法を適用する。 */
 [data-cv-pane] {
   --cv-thread-avatar: var(--member-icon-size-sm);
-  --cv-thread-line: 2.5px;
-  --cv-thread-radius: 4px 10px 10px 4px;
-  --cv-thread-padding: 5px 8px;
 }
+[data-cv-row][data-cv-icon-thread],
 [data-cv-pane] [data-cv-thread] [data-cv-row] {
-  padding: var(--cv-thread-padding);
-  border-radius: var(--cv-thread-radius);
-  --cv-bar-width: var(--cv-thread-line);
+  --cv-bubble-max-width: 82%;
+  --cv-bubble-padding: 7px 11px;
+  --cv-bubble-avatar-size: 24px;
 }
-[data-cv-row][data-cv-icon-thread] > [data-scroll-content] > .cv-msg > .cv-avatar {
-  width: var(--member-icon-size-sm);
-  height: var(--member-icon-size-sm);
+[data-cv-row="ai"][data-cv-icon-thread],
+[data-cv-pane] [data-cv-thread] [data-cv-row="ai"] {
+  --cv-bubble-radius: 4px 14px 14px 14px;
+}
+[data-cv-row="self"][data-cv-icon-thread],
+[data-cv-pane] [data-cv-thread] [data-cv-row="self"] {
+  --cv-bubble-radius: 14px 14px 4px 14px;
 }
 [data-cv-pane] [data-cv-thread] .cv-avatar {
   width: var(--cv-thread-avatar);
@@ -649,32 +646,38 @@
   --agent-color: #1967d2;
   --agent-bg: #e8f0fe;
   --agent-text: #1967d2;
+  --member-color-bubble: var(--color-member-blue-bubble, #f3f7fe);
 }
 [data-color="green"] {
   --agent-color: #137333;
   --agent-bg: #e6f4ea;
   --agent-text: #137333;
+  --member-color-bubble: var(--color-member-green-bubble, #f3faf5);
 }
 [data-color="purple"] {
   --agent-color: #7627bb;
   --agent-bg: #f3e8fd;
   --agent-text: #7627bb;
+  --member-color-bubble: var(--color-member-purple-bubble, #faf5ff);
 }
 [data-color="amber"] {
   --agent-color: #b06000;
   --agent-bg: #fef7e0;
   --agent-text: #b06000;
+  --member-color-bubble: var(--color-member-amber-bubble, #fefbf0);
 }
 [data-color="rose"] {
   --agent-color: #c5221f;
   --agent-bg: #fce8e6;
   --agent-text: #c5221f;
+  --member-color-bubble: var(--color-member-rose-bubble, #fef5f5);
 }
 /* 実行席を同定できない行専用の中立色（他席の色を借りない）。 */
 [data-color="unknown"] {
   --agent-color: #5f6368;
   --agent-bg: #f0f4f9;
   --agent-text: #444746;
+  --member-color-bubble: #f0f4f9;
 }
 
 .cv-thinking {
@@ -729,7 +732,7 @@
   line-height: 18px;
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
   overflow: hidden;
   transition: opacity 180ms cubic-bezier(0.2, 0, 0, 1);
 }
@@ -828,7 +831,7 @@
   cursor: default;
 }
 
-/* 3点の待機ドット：移動せず、濃淡と微細な拡縮で呼吸する。 */
+/* 待機の3点ドットのみ、正本U-09の控えめな上下バウンスを適用する。 */
 .cv-dots {
   display: inline-flex;
   align-items: center;
@@ -837,130 +840,43 @@
 .cv-dots > span {
   width: 5.5px;
   height: 5.5px;
-  border-radius: 50%;
-  background: var(--agent-color, #1c62d2);
-  opacity: 0.24;
+  border-radius: 9999px;
+  background: var(--agent-color, #5f6368);
+  opacity: 0.4;
 }
 .cv-dots[data-animated] > span {
-  animation: cvDotWave 1.45s ease-in-out infinite;
+  animation: thinkingBounce 1.4s ease-in-out infinite;
 }
 .cv-dots[data-animated] > span:nth-child(2) {
-  animation-delay: 0.22s;
+  animation-delay: 0.16s;
 }
 .cv-dots[data-animated] > span:nth-child(3) {
-  animation-delay: 0.44s;
+  animation-delay: 0.32s;
 }
-@keyframes cvDotWave {
+@keyframes thinkingBounce {
   0%,
-  60%,
+  50%,
   100% {
-    transform: scale(0.84);
-    opacity: 0.24;
+    opacity: 0.4;
+    transform: translateY(0);
   }
-  30% {
-    transform: scale(1.08);
-    opacity: 0.96;
+  25% {
+    opacity: 1;
+    transform: translateY(-3px);
   }
 }
 
-/* 思考バッジとパネル */
-.cv-thought {
-  display: grid;
-  grid-template-rows: 0fr;
-  min-width: 0;
-  visibility: hidden;
-  transition:
-    grid-template-rows 180ms cubic-bezier(0.2, 0, 0, 1),
-    visibility 0s linear 180ms;
-}
-.cv-thought[data-open="true"] {
-  grid-template-rows: 1fr;
-  visibility: visible;
-  transition-delay: 0s, 0s;
-}
-.cv-thought-clip {
-  min-height: 0;
-  min-width: 0;
-  overflow: hidden;
-}
-.cv-thought-badge {
-  position: relative;
-  display: inline-flex;
-  box-sizing: border-box;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 20px;
-  padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: 9999px;
-  font-size: 11px;
-  line-height: 1;
-  white-space: nowrap;
-  background-color: #f0f4f9;
-  color: #5f6368;
-  cursor: pointer;
-  transition:
-    background-color 180ms cubic-bezier(0.2, 0, 0, 1),
-    color 180ms cubic-bezier(0.2, 0, 0, 1),
-    border-color 180ms cubic-bezier(0.2, 0, 0, 1);
-}
-.cv-thought-badge::after {
-  content: "";
-  position: absolute;
-  inset: -10px -6px;
-}
-.cv-thought-badge[aria-expanded="true"] {
-  background-color: var(
-    --agent-soft,
-    var(--agent-bg, color-mix(in srgb, var(--agent-color, #1c62d2) 12%, white))
-  );
-  color: var(--agent-text, var(--agent-color, #1c62d2));
-  border-color: color-mix(in srgb, var(--agent-color, #1c62d2) 28%, transparent);
-}
-.cv-thought-badge:focus-visible,
 .cv-thinking-stop:focus-visible {
   outline: 2px solid var(--agent-color, #1c62d2);
   outline-offset: 2px;
-}
-.cv-thought-chevron {
-  display: inline-block;
-  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
-}
-.cv-thought-badge[aria-expanded="true"] .cv-thought-chevron {
-  transform: rotate(90deg);
-}
-.cv-thought-panel {
-  margin-top: 6px;
-  background: #f6f8fc;
-  border: 1px solid #e3e7ed;
-  border-radius: 10px;
-  padding: 8px 10px;
-  font-size: 12.5px;
-  color: #444746;
-}
-.cv-thought-panel ol {
-  list-style: decimal;
-  padding-left: 20px;
-  display: grid;
-  gap: 4px;
-  overflow-wrap: anywhere;
-}
-.cv-thought-note {
-  color: #5f6368;
-  font-size: 12px;
-  margin-top: 6px;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .cv-dots[data-animated] > span {
     animation: none;
     opacity: 0.7;
+    transform: none;
   }
-  .cv-thought,
-  .cv-thought-badge,
-  .cv-thought-chevron,
   .cv-thinking-live {
     transition: none;
   }
@@ -1106,4 +1022,407 @@
   color: #444746;
   padding: 7px 10px;
   border-radius: 8px;
+}
+
+/* B2発言の行・スタック・本文。既存の直下形とスクロール内容包み形のみを対象とする。 */
+:is([data-cv-row] > .cv-msg, [data-cv-row] > [data-scroll-content] > .cv-msg) {
+  align-items: flex-start;
+  gap: var(--cv-bubble-gap);
+  width: 100%;
+}
+:is([data-cv-row="self"] > .cv-msg, [data-cv-row="self"] > [data-scroll-content] > .cv-msg) {
+  justify-content: flex-end;
+  align-items: flex-end;
+  flex-direction: row;
+}
+:is([data-cv-row="ai"] > .cv-msg, [data-cv-row="ai"] > [data-scroll-content] > .cv-msg) {
+  justify-content: flex-start;
+}
+:is(
+  [data-cv-row] > .cv-msg > .cv-msg-main,
+  [data-cv-row] > [data-scroll-content] > .cv-msg > .cv-msg-main
+) {
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  width: fit-content;
+  min-width: 0;
+}
+:is(
+  [data-cv-row="self"] > .cv-msg > .cv-msg-main,
+  [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+) {
+  max-width: min(var(--cv-bubble-max-width), calc(100% - var(--cv-bubble-time-reserve)));
+}
+:is(
+  [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+  [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+) {
+  max-width: min(
+    var(--cv-bubble-max-width),
+    calc(100% - var(--cv-bubble-avatar-size) - var(--cv-bubble-gap) - var(--cv-bubble-time-reserve))
+  );
+}
+:is([data-cv-row="ai"] > .cv-msg, [data-cv-row="ai"] > [data-scroll-content] > .cv-msg)
+  > .cv-avatar {
+  width: var(--cv-bubble-avatar-size);
+  height: var(--cv-bubble-avatar-size);
+  border-radius: 9999px;
+}
+:is(
+    [data-cv-row] > .cv-msg > .cv-msg-main,
+    [data-cv-row] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line {
+  display: flex;
+  align-items: flex-end;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+}
+:is(
+    [data-cv-row="self"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line {
+  justify-content: flex-end;
+}
+:is(
+    [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line {
+  justify-content: flex-start;
+}
+:is(
+    [data-cv-row] > .cv-msg > .cv-msg-main,
+    [data-cv-row] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line
+  > .cv-bubble {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  border: 0;
+  border-radius: var(--cv-bubble-radius);
+  padding: var(--cv-bubble-padding);
+}
+:is(
+    [data-cv-row="self"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line
+  > .cv-bubble {
+  background: #f1f3f4;
+}
+:is(
+    [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line
+  > .cv-bubble {
+  background: var(--member-color-bubble, #f0f4f9);
+}
+/* バブル内の本文は無塗装にし、塗り・枠・余白は .cv-bubble 側だけに置く。 */
+.cv-bubble > .cv-body {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+:is(
+    [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-speaker {
+  align-items: center;
+  margin-bottom: 3px;
+  padding-left: 4px;
+}
+:is(
+    [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-speaker
+  > strong {
+  font-size: 12.5px;
+  line-height: 17px;
+  font-weight: 600;
+  color: var(--agent-color, var(--cv-ink, #5f6368));
+}
+:is(
+    [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-speaker
+  > small:not(.cv-time) {
+  font-size: 10.5px;
+  line-height: 15px;
+  color: #5f6368;
+}
+:is(
+    [data-cv-row="self"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-speaker
+  > strong,
+:is(
+    [data-cv-row="self"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-speaker
+  > .cv-name,
+:is(
+    [data-cv-row="self"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="self"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-speaker
+  > small:not(.cv-time):not(.cv-destination):not(.cv-baton-chip) {
+  display: none;
+}
+/* 時刻はバブル行（.cv-bubble-line）の子として静的配置する。HH:MMの供給自体は行のDOM側で行う。 */
+:is(
+    [data-cv-row] > .cv-msg > .cv-msg-main,
+    [data-cv-row] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line
+  > .cv-time,
+:is(
+    [data-cv-row] > .cv-msg > .cv-msg-main,
+    [data-cv-row] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-speaker
+  .cv-time {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  color: #5f6368;
+  white-space: nowrap;
+}
+
+/* 連続投稿：リストの既存6px gapに加える通常行の余白をなくす。 */
+[data-cv-row][data-continuation]:not([data-continuation="false"]) {
+  padding-block-start: 0;
+}
+:is(
+    [data-cv-row="ai"][data-continuation]:not([data-continuation="false"]) > .cv-msg,
+    [data-cv-row="ai"][data-continuation]:not([data-continuation="false"])
+      > [data-scroll-content]
+      > .cv-msg
+  )
+  > .cv-avatar {
+  visibility: hidden;
+}
+/* DOM側でアバターを省略した場合もバブルの左端を揃える。 */
+:is(
+  [data-cv-row="ai"][data-continuation]:not([data-continuation="false"]) > .cv-msg,
+  [data-cv-row="ai"][data-continuation]:not([data-continuation="false"])
+    > [data-scroll-content]
+    > .cv-msg
+):not(:has(> .cv-avatar))::before {
+  content: "";
+  flex: 0 0 var(--cv-bubble-avatar-size);
+}
+:is(
+    [data-cv-row][data-continuation]:not([data-continuation="false"]) > .cv-msg > .cv-msg-main,
+    [data-cv-row][data-continuation]:not([data-continuation="false"])
+      > [data-scroll-content]
+      > .cv-msg
+      > .cv-msg-main
+  )
+  > .cv-speaker {
+  margin-bottom: 0;
+  padding-left: 0;
+}
+:is(
+    [data-cv-row][data-continuation]:not([data-continuation="false"]) > .cv-msg > .cv-msg-main,
+    [data-cv-row][data-continuation]:not([data-continuation="false"])
+      > [data-scroll-content]
+      > .cv-msg
+      > .cv-msg-main
+  )
+  > .cv-speaker
+  > strong,
+:is(
+    [data-cv-row][data-continuation]:not([data-continuation="false"]) > .cv-msg > .cv-msg-main,
+    [data-cv-row][data-continuation]:not([data-continuation="false"])
+      > [data-scroll-content]
+      > .cv-msg
+      > .cv-msg-main
+  )
+  > .cv-speaker
+  > .cv-name,
+:is(
+    [data-cv-row][data-continuation]:not([data-continuation="false"]) > .cv-msg > .cv-msg-main,
+    [data-cv-row][data-continuation]:not([data-continuation="false"])
+      > [data-scroll-content]
+      > .cv-msg
+      > .cv-msg-main
+  )
+  > .cv-speaker
+  > small:not(.cv-time):not(.cv-destination):not(.cv-baton-chip) {
+  display: none;
+}
+
+/* 中央日付ピル：文言の生成と日付境界の決定はDOM側。 */
+.cv-date-separator {
+  display: block;
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+  margin: 14px auto 10px;
+  padding: 3px 12px;
+  background: #f0f4f9;
+  color: #5f6368;
+  border: 0;
+  border-radius: 9999px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  text-align: center;
+}
+
+/* バブル内のカードだけを白・中立枠にする。外側カードの独自状態色は残す。 */
+[data-cv-row] .cv-bubble :is(.cv-preview, .cv-autonomous, .cv-completed, [data-cv-proposal]),
+[data-cv-row]:has(> section[data-thread-ready="true"])
+  [data-scroll-content]
+  .cv-bubble
+  .cv-preview[data-open] {
+  background: #ffffff;
+  border: 1px solid #e3e7ed;
+  border-radius: 10px;
+}
+
+/* 確認バーは下部スタックの通常フローで入力欄の6px上に置く。
+   未読ジャンプの位置決め、色、寸法、入退場の既存規則は変更しない。 */
+.cv-confirm-bar {
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  margin-block-end: 6px;
+  background: #fef7e0;
+  border: 1px solid #fcd34d;
+  color: #b06000;
+  border-radius: 10px;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  transition:
+    opacity var(--duration-fast, 140ms) var(--ease-standard, cubic-bezier(0.2, 0, 0, 1)),
+    transform var(--duration-toast, 160ms) var(--ease-standard, cubic-bezier(0.2, 0, 0, 1));
+}
+
+/* 昇格の背景ハイライトはAI行全体でなく、B2本文バブルに限定する。 */
+@keyframes cvMessagePromoteIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes cvMessagePromoteHighlight {
+  from {
+    background-color: var(--member-color-soft, var(--agent-bg, #f0f4f9));
+  }
+  to {
+    background-color: var(--member-color-bubble, #f0f4f9);
+  }
+}
+[data-cv-row="ai"].chat-message--promoted,
+[data-cv-row="ai"] > [data-scroll-content].chat-message--promoted,
+:is(
+  [data-cv-row="ai"] > .cv-msg,
+  [data-cv-row="ai"] > [data-scroll-content] > .cv-msg
+).chat-message--promoted,
+:is(
+  [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+  [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+).chat-message--promoted {
+  animation: none;
+}
+[data-cv-row="ai"].chat-message--promoted > .cv-msg > .cv-msg-main > .cv-bubble-line > .cv-bubble,
+[data-cv-row="ai"].chat-message--promoted
+  > [data-scroll-content]
+  > .cv-msg
+  > .cv-msg-main
+  > .cv-bubble-line
+  > .cv-bubble,
+[data-cv-row="ai"]
+  > [data-scroll-content].chat-message--promoted
+  > .cv-msg
+  > .cv-msg-main
+  > .cv-bubble-line
+  > .cv-bubble,
+:is(
+    [data-cv-row="ai"] > .cv-msg,
+    [data-cv-row="ai"] > [data-scroll-content] > .cv-msg
+  ).chat-message--promoted
+  > .cv-msg-main
+  > .cv-bubble-line
+  > .cv-bubble,
+:is(
+    [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  ).chat-message--promoted
+  > .cv-bubble-line
+  > .cv-bubble,
+:is(
+    [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+    [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+  )
+  > .cv-bubble-line
+  > .cv-bubble.chat-message--promoted {
+  animation:
+    cvMessagePromoteIn var(--duration-standard, 180ms)
+    var(--ease-standard, cubic-bezier(0.2, 0, 0, 1)) both,
+    cvMessagePromoteHighlight var(--duration-highlight, 600ms)
+    var(--ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cv-confirm-bar {
+    transition: none;
+  }
+  [data-cv-row="ai"].chat-message--promoted > .cv-msg > .cv-msg-main > .cv-bubble-line > .cv-bubble,
+  [data-cv-row="ai"].chat-message--promoted
+    > [data-scroll-content]
+    > .cv-msg
+    > .cv-msg-main
+    > .cv-bubble-line
+    > .cv-bubble,
+  [data-cv-row="ai"]
+    > [data-scroll-content].chat-message--promoted
+    > .cv-msg
+    > .cv-msg-main
+    > .cv-bubble-line
+    > .cv-bubble,
+  :is(
+      [data-cv-row="ai"] > .cv-msg,
+      [data-cv-row="ai"] > [data-scroll-content] > .cv-msg
+    ).chat-message--promoted
+    > .cv-msg-main
+    > .cv-bubble-line
+    > .cv-bubble,
+  :is(
+      [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+      [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+    ).chat-message--promoted
+    > .cv-bubble-line
+    > .cv-bubble,
+  :is(
+      [data-cv-row="ai"] > .cv-msg > .cv-msg-main,
+      [data-cv-row="ai"] > [data-scroll-content] > .cv-msg > .cv-msg-main
+    )
+    > .cv-bubble-line
+    > .cv-bubble.chat-message--promoted {
+    animation: none;
+  }
 }
