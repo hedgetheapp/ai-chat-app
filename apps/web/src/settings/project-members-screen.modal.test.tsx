@@ -117,8 +117,10 @@ function Harness({ engine }: { engine: OutboxEngine }) {
 describe("ProjectMembersScreen modal behavior", () => {
   let showModalSpy: ReturnType<typeof vi.fn>;
   let closeSpy: ReturnType<typeof vi.fn>;
+  let closeConnectedStates: boolean[];
 
   beforeEach(() => {
+    closeConnectedStates = [];
     showModalSpy = vi.fn(function (this: HTMLDialogElement) {
       const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       dialogReturnFocus.set(this, opener);
@@ -130,10 +132,12 @@ describe("ProjectMembersScreen modal behavior", () => {
       else this.focus();
     });
     closeSpy = vi.fn(function (this: HTMLDialogElement) {
+      const connected = this.isConnected;
+      closeConnectedStates.push(connected);
       this.removeAttribute("open");
       const opener = dialogReturnFocus.get(this);
       dialogReturnFocus.delete(this);
-      if (opener?.isConnected) opener.focus();
+      if (connected && opener?.isConnected) opener.focus();
     });
 
     Object.defineProperty(dialogProto, "showModal", {
@@ -190,5 +194,6 @@ describe("ProjectMembersScreen modal behavior", () => {
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(opener);
+    expect(closeConnectedStates).toEqual([true]);
   });
 });

@@ -602,6 +602,8 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
   const finish = () => {
     begin(null);
     show(false);
+    const node = dialogRef.current;
+    if (node?.isConnected && node.open) node.close();
     onClose?.();
   };
   return (
