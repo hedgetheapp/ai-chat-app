@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createWebSyncClient,
   getSharedWebSyncClient,
+  subscribeSharedWebSyncClient,
   type WebSyncHealth,
 } from "./web-sync-client";
 
@@ -347,5 +348,39 @@ describe("getSharedWebSyncClient (R1)", () => {
     // 破棄済み旧実体の disconnect 再呼び出しは、新しい共有実体の保持を解除しない。
     first.disconnect();
     expect(getSharedWebSyncClient()).toBe(second);
+  });
+
+  it("notifies subscribers only when the held generation actually changes and supports unsubscribe", () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeSharedWebSyncClient(listener);
+
+    try {
+      const first = getSharedWebSyncClient();
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      // 同一世代の再取得では通知しない。
+      expect(getSharedWebSyncClient()).toBe(first);
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      // disconnect による保持解除で 1 回通知する。
+      first.disconnect();
+      expect(listener).toHaveBeenCalledTimes(2);
+
+      // すでに解除済みの旧実体への再 disconnect では通知しない。
+      first.disconnect();
+      expect(listener).toHaveBeenCalledTimes(2);
+
+      // 次世代の新規生成で 1 回通知する。
+      const second = getSharedWebSyncClient();
+      expect(second).not.toBe(first);
+      expect(listener).toHaveBeenCalledTimes(3);
+
+      // 解除後は通知しない。
+      unsubscribe();
+      second.disconnect();
+      expect(listener).toHaveBeenCalledTimes(3);
+    } finally {
+      unsubscribe();
+    }
   });
 });

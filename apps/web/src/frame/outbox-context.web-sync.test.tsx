@@ -11,6 +11,7 @@ interface FakeWebSyncClient extends WebSyncClient {
 
 const clientRegistry = vi.hoisted(() => {
   const instances: FakeWebSyncClient[] = [];
+  const listeners = new Set<() => void>();
   let shared: FakeWebSyncClient | null = null;
   return {
     instances,
@@ -20,8 +21,20 @@ const clientRegistry = vi.hoisted(() => {
     setShared(client: FakeWebSyncClient | null) {
       shared = client;
     },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    notify() {
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    },
     reset() {
       instances.length = 0;
+      listeners.clear();
       shared = null;
     },
   };
@@ -59,22 +72,30 @@ vi.mock("../conversation/web-sync-client", () => {
   }
 
   const createWebSyncClient = vi.fn(() => new FakeWebSyncClientImpl());
+  const subscribeSharedWebSyncClient = vi.fn((listener: () => void) =>
+    clientRegistry.subscribe(listener),
+  );
   const getSharedWebSyncClient = vi.fn(() => {
     const existing = clientRegistry.getShared();
     if (existing !== null) return existing;
     const client = createWebSyncClient();
     const origDisconnect = client.disconnect.bind(client);
     client.disconnect = () => {
-      if (clientRegistry.getShared() === client) {
+      const released = clientRegistry.getShared() === client;
+      if (released) {
         clientRegistry.setShared(null);
       }
       origDisconnect();
+      if (released) {
+        clientRegistry.notify();
+      }
     };
     clientRegistry.setShared(client);
+    clientRegistry.notify();
     return client;
   });
 
-  return { createWebSyncClient, getSharedWebSyncClient };
+  return { createWebSyncClient, getSharedWebSyncClient, subscribeSharedWebSyncClient };
 });
 
 import * as webSyncClientModule from "../conversation/web-sync-client";
@@ -156,7 +177,7 @@ describe("OutboxProvider WebSyncClient ownership", () => {
 
     const createClient = vi.mocked(webSyncClientModule.createWebSyncClient);
     const getSharedClient = vi.mocked(webSyncClientModule.getSharedWebSyncClient);
-    expect(getSharedClient).toHaveBeenCalledTimes(1);
+    expect(getSharedClient).toHaveBeenCalled();
     expect(createClient).toHaveBeenCalledTimes(1);
     expect(getClientRegistry().instances).toHaveLength(1);
     expect(seen.length).toBeGreaterThanOrEqual(2);
@@ -232,5 +253,67 @@ describe("OutboxProvider WebSyncClient ownership", () => {
     });
 
     expect(injectedDisconnect).not.toHaveBeenCalled();
+  });
+
+  it("follows shared client generation changes while mounted and closes the current generation on unmount", async () => {
+    let latestClient: WebSyncClient | null = null;
+    function Probe({ tick }: { tick: number }) {
+      latestClient = useWebSyncClient();
+      return <div data-testid="tick">{tick}</div>;
+    }
+
+    const engine = createFakeEngine();
+    const { rerender, unmount } = render(
+      <OutboxProvider engine={engine}>
+        <Probe tick={1} />
+      </OutboxProvider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      vi.runAllTimers();
+    });
+
+    const first = getClientRegistry().instances[0] as FakeWebSyncClient;
+    expect(first).toBeDefined();
+    expect(latestClient).toBe(first);
+    expect(latestClient).toBe(webSyncClientModule.getSharedWebSyncClient());
+
+    // 同一世代の再レンダリングでは同一実体が返る。
+    rerender(
+      <OutboxProvider engine={engine}>
+        <Probe tick={2} />
+      </OutboxProvider>,
+    );
+    expect(latestClient).toBe(first);
+    expect(getClientRegistry().instances).toHaveLength(1);
+
+    // マウントしたまま disconnect() で世代を交代させる。
+    await act(async () => {
+      first.disconnect();
+    });
+
+    const second = getClientRegistry().instances[1] as FakeWebSyncClient;
+    expect(second).toBeDefined();
+    expect(second).not.toBe(first);
+    expect(latestClient).toBe(second);
+    expect(latestClient).toBe(webSyncClientModule.getSharedWebSyncClient());
+    expect(first.disconnectCalls()).toBe(1);
+
+    // 旧実体への再 disconnect は現世代を交代させない。
+    await act(async () => {
+      first.disconnect();
+    });
+    expect(latestClient).toBe(second);
+    expect(webSyncClientModule.getSharedWebSyncClient()).toBe(second);
+    expect(getClientRegistry().instances).toHaveLength(2);
+
+    // アンマウント時は現世代（second）を閉じる。
+    unmount();
+    await act(async () => {
+      vi.runAllTimers();
+    });
+    expect(second.disconnectCalls()).toBe(1);
+    expect(first.disconnectCalls()).toBe(2);
   });
 });

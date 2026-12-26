@@ -12,7 +12,7 @@
 import "fake-indexeddb/auto";
 import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OutboxProvider, useWebSyncClient } from "../frame";
 import {
   type ConfirmedMessage,
@@ -33,7 +33,7 @@ import {
   useConversationSyncSession,
 } from "./sync-session";
 import type { ConversationSyncResponse, SyncJobSnapshot } from "./types";
-import type { WebSyncClient } from "./web-sync-client";
+import { getSharedWebSyncClient, type WebSyncClient } from "./web-sync-client";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -2639,8 +2639,13 @@ describe("useConversationSyncSession (判断2・4)", () => {
 });
 
 describe("WebSyncClient single instance between OutboxProvider and Session (R1)", () => {
+  beforeEach(() => {
+    getSharedWebSyncClient().disconnect();
+  });
+
   afterEach(() => {
     cleanup();
+    getSharedWebSyncClient().disconnect();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.useRealTimers();
@@ -2694,6 +2699,92 @@ describe("WebSyncClient single instance between OutboxProvider and Session (R1)"
     providerClient!.disconnect();
     expect(sockets[0]?.closeCalls).toBe(1);
     expect(sockets[0]?.readyState).toBe(3);
+
+    unmount();
+    await act(async () => {
+      vi.runAllTimers();
+    });
+    engine.stop();
+  });
+
+  it("tracks shared client generation turnover and shares the new generation with a subsequent Session", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("VITE_WEB_SYNC_MODE", "shadow");
+
+    const sockets: Array<{ closeCalls: number; readyState: number }> = [];
+    class FakeWebSocket {
+      readyState = 1;
+      closeCalls = 0;
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      send(): void {}
+      close(): void {
+        this.closeCalls += 1;
+        this.readyState = 3;
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse(makeSyncResponse()));
+
+    const engine = createTestEngine("r1b-generation-turnover");
+    const latestProviderClient: { current: WebSyncClient | null } = { current: null };
+    function Probe({ conversationId }: { conversationId: string }) {
+      latestProviderClient.current = useWebSyncClient();
+      useConversationSyncSession(conversationId);
+      return null;
+    }
+
+    const { rerender, unmount } = render(
+      <OutboxProvider engine={engine}>
+        <Probe conversationId="conv-r1b-1" />
+      </OutboxProvider>,
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const firstClient = latestProviderClient.current;
+    expect(firstClient).not.toBeNull();
+    expect(firstClient).toBe(getSharedWebSyncClient());
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]?.closeCalls).toBe(0);
+
+    // マウントしたまま disconnect() で世代を交代させる。
+    await act(async () => {
+      firstClient!.disconnect();
+      await flushMicrotasks();
+    });
+
+    expect(sockets[0]?.closeCalls).toBe(1);
+    expect(sockets[0]?.readyState).toBe(3);
+
+    const secondClient = latestProviderClient.current;
+    expect(secondClient).not.toBeNull();
+    expect(secondClient).not.toBe(firstClient);
+    expect(secondClient).toBe(getSharedWebSyncClient());
+
+    // 交代後の状態で新しく作られた Session の push 実体が context 値と同一であること。
+    rerender(
+      <OutboxProvider engine={engine}>
+        <Probe conversationId="conv-r1b-2" />
+      </OutboxProvider>,
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    expect(latestProviderClient.current).toBe(secondClient);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]?.closeCalls).toBe(0);
+
+    secondClient!.disconnect();
+    expect(sockets[1]?.closeCalls).toBe(1);
+    expect(sockets[1]?.readyState).toBe(3);
 
     unmount();
     await act(async () => {

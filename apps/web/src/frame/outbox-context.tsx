@@ -6,9 +6,11 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   getSharedWebSyncClient,
+  subscribeSharedWebSyncClient,
   type WebSyncClient,
 } from "../conversation/web-sync-client";
 import {
@@ -47,6 +49,9 @@ function createDefaultOutboxEngine(): OutboxEngine {
   });
 }
 
+const noopSubscribe = () => () => {};
+const getNullWebSyncClient = () => null;
+
 export function OutboxProvider({
   engine: injectedEngine,
   webSyncClient: injectedWebSyncClient,
@@ -62,13 +67,14 @@ export function OutboxProvider({
     throw new Error("OutboxEngine initialization failed.");
   }
 
-  // タブに 1 つだけ生成する WebSyncClient（配下の Session 群で共有する）。
-  const ownedWebSyncClientRef = useRef<WebSyncClient | null>(null);
-  if (!injectedWebSyncClient && !ownedWebSyncClientRef.current) {
-    ownedWebSyncClientRef.current = getSharedWebSyncClient();
-  }
-  const ownedWebSyncClient = injectedWebSyncClient ? null : ownedWebSyncClientRef.current;
-  const webSyncClient = injectedWebSyncClient ?? ownedWebSyncClient;
+  // タブ内で共有する WebSyncClient（配下の Session 群と同一実体）。
+  // 世代交代（disconnect による保持解除と再生成）に追随して供給実体を常に一致させる。
+  const usesSharedWebSyncClient = !injectedWebSyncClient;
+  const sharedWebSyncClient = useSyncExternalStore(
+    usesSharedWebSyncClient ? subscribeSharedWebSyncClient : noopSubscribe,
+    usesSharedWebSyncClient ? getSharedWebSyncClient : getNullWebSyncClient,
+  );
+  const webSyncClient = injectedWebSyncClient ?? sharedWebSyncClient;
   if (!webSyncClient) {
     throw new Error("WebSyncClient initialization failed.");
   }
@@ -121,7 +127,7 @@ export function OutboxProvider({
     };
   }, [engine, ownedEngine]);
 
-  // 破棄（アンマウント）時にクライアントを閉じる。StrictMode の仮アンマウントで
+  // 破棄（アンマウント）時にホルダの現世代クライアントを閉じる。StrictMode の仮アンマウントで
   // 閉じてしまわないよう、エンジンと同じく次のマクロタスクまで遅らせる。
   const closeClientTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -131,14 +137,15 @@ export function OutboxProvider({
     }
 
     return () => {
-      if (ownedWebSyncClient && webSyncClient === ownedWebSyncClient) {
+      if (usesSharedWebSyncClient) {
+        const current = getSharedWebSyncClient();
         closeClientTimerRef.current = setTimeout(() => {
           closeClientTimerRef.current = null;
-          ownedWebSyncClient.disconnect();
+          current.disconnect();
         }, 0);
       }
     };
-  }, [webSyncClient, ownedWebSyncClient]);
+  }, [usesSharedWebSyncClient]);
 
   const value = useMemo<OutboxContextValue>(
     () => ({

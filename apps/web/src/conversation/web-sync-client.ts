@@ -660,6 +660,28 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
 }
 
 let sharedWebSyncClient: WebSyncClient | null = null;
+const sharedWebSyncClientListeners = new Set<() => void>();
+
+function notifySharedWebSyncClientListeners(): void {
+  const snapshot = [...sharedWebSyncClientListeners];
+  for (const listener of snapshot) {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+/**
+ * 共有 WebSyncClient の世代変更（新規生成・disconnect による保持解除）を購読する。
+ */
+export function subscribeSharedWebSyncClient(listener: () => void): () => void {
+  sharedWebSyncClientListeners.add(listener);
+  return () => {
+    sharedWebSyncClientListeners.delete(listener);
+  };
+}
 
 /**
  * タブ内で共有する単一の WebSyncClient を返す。
@@ -671,11 +693,16 @@ export function getSharedWebSyncClient(): WebSyncClient {
   const client = createWebSyncClient();
   const origDisconnect = client.disconnect;
   client.disconnect = () => {
-    if (sharedWebSyncClient === client) {
+    const released = sharedWebSyncClient === client;
+    if (released) {
       sharedWebSyncClient = null;
     }
     origDisconnect.call(client);
+    if (released) {
+      notifySharedWebSyncClientListeners();
+    }
   };
   sharedWebSyncClient = client;
+  notifySharedWebSyncClientListeners();
   return client;
 }
