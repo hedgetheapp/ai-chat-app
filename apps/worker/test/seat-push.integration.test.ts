@@ -86,13 +86,13 @@ function closeEvent(s: WebSocket): Promise<{ code: number; reason: string }> {
     s.addEventListener("close", (e) => resolve({ code: e.code, reason: e.reason }), { once: true }),
   );
 }
-async function within<T>(promise: Promise<T>, label: string): Promise<T> {
+async function within<T>(promise: Promise<T>, label: string, budgetMs = 30_000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Timed out: " + label)), 30_000);
+        timer = setTimeout(() => reject(new Error("Timed out: " + label)), budgetMs);
       }),
     ]);
   } finally {
@@ -279,7 +279,11 @@ describe("seat push / public Worker and real Miniflare DO alarms", () => {
         const fresh = await connect(h);
         const frame = nextFrame(fresh);
         fresh.accept();
-        expect(await within(closed, "superseded socket")).toEqual({
+        // Miniflare のテストブリッジでは、fetch 内で他ソケットを閉じた場合の
+        // クライアント側 close 配送が約30秒遅れる（プローブ実測：接続+228ms で
+        // 閉鎖実行、close 受信は +30,225ms。alarm 起因の閉鎖は即時配送で本問題なし）。
+        // 製品側の閉鎖自体は同期的に行われるため、この待ちだけ予算を広げる。
+        expect(await within(closed, "superseded socket", 90_000)).toEqual({
           code: 1000,
           reason: "superseded",
         });
