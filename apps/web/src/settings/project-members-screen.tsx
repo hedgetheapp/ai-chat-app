@@ -142,9 +142,14 @@ function AdjustmentForm({
   );
 }
 
-type Props = { projectId: string; projectName: string; isArchived: boolean };
+type Props = {
+  projectId: string;
+  projectName: string;
+  isArchived: boolean;
+  onClose?: () => void;
+};
 type Editor =
-  | { mode: "create" | "pick"; member?: undefined; row?: undefined }
+  | { mode: "create"; member?: undefined; row?: undefined }
   | { mode: "assign"; member: Member; row?: undefined }
   | { mode: "adjust" | "release" | "reactivate"; member: Member; row: Assignment };
 type AssignmentRow = Assignment & { title: string };
@@ -152,15 +157,16 @@ type AssignmentRow = Assignment & { title: string };
 const confirmedAssignments = new WeakMap<object, Map<string, Assignment>>();
 const confirmedOrders = new WeakMap<object, Map<string, string[]>>();
 const switches = new WeakMap<object, Map<string, boolean>>();
+// 名鑑のメンバー作成画面へは、設定領域の他の画面と同じハッシュ遷移で移動する。
+const memberCreateRoute = "#/settings/members/new";
 const labels = {
   create: "このプロジェクトで新規作成",
-  pick: "名鑑から呼ぶ",
   assign: "初回配属の確認",
   adjust: "配属の調整",
   release: "配属を解除",
   reactivate: "再配属の確認",
 };
-export function ProjectMembersScreen({ projectId, projectName, isArchived }: Props) {
+export function ProjectMembersScreen({ projectId, projectName, isArchived, onClose }: Props) {
   const session = useOutboxEngine();
   const [inactive, toggle] = useState(() => switches.get(session)?.get(projectId) ?? false);
   const show = (value: boolean) => {
@@ -209,6 +215,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
   );
   const { data, at, error, loading, refresh } = useSnapshot(load);
   const [view, viewAs] = useState<Editor | null>(null),
+    [avatarPending, setAvatarPending] = useState(false),
     [draft, setDraft] = useState<Profile>(emptyProfile),
     [settings, setSettings] = useState<Overrides>(emptyOverrides);
   const [query, search] = useState(""),
@@ -224,6 +231,21 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     observe(error);
     observe(write.error);
   }, [observe, error, write.error]);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const headingId = useId();
+  const forbidden = [authStop.error, error, write.error].some((e) => e?.kind === "forbidden");
+  useEffect(() => {
+    if (forbidden) return;
+    const node = dialogRef.current;
+    if (!node) return;
+    if (!node.open) node.showModal();
+    if (!node.contains(document.activeElement)) {
+      node.querySelector<HTMLElement>("h2")?.focus({ preventScroll: true });
+    }
+    return () => {
+      if (node.open) node.close();
+    };
+  }, [forbidden]);
   const [partial, setPartial] = useState<Assignment>();
   const [transitionMessage, setTransitionMessage] = useState("");
   const evidence = useVerification<Assignment[]>();
@@ -270,6 +292,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     }
     search("");
     tell("");
+    setAvatarPending(false);
     viewAs(next);
     setDraft(emptyProfile);
     setSettings(next?.row ? overrides(next.row) : emptyOverrides);
@@ -291,11 +314,9 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
     await refresh();
   };
   const submit = () => {
-    if (!view || !p || lock) return;
+    if (!view || !p || lock || avatarPending) return;
     void write.run(async (s) => {
       switch (view.mode) {
-        case "pick":
-          return;
         case "assign":
           await addMember(projectId, view.member.id, overridePatch(settings, p, view.member), s);
           if (!s.aborted) await done("配属しました");
@@ -410,7 +431,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
       }, observe);
     } else if (await refresh()) write.setError(undefined);
   };
-  const render = (a: Assignment) => {
+  const resolved = (a: Assignment) => {
     const m = data?.directory.find((x) => x.id === a.member_id),
       provider = data?.connections.find((x) => x.id === a.member.provider_id);
     if (
@@ -420,8 +441,72 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
       m.provider_id !== a.member.provider_id ||
       m.is_archived !== a.member.is_archived
     )
-      return <p>{a.member.name}：メンバーの最新情報を再取得してください</p>;
-    const act = (mode: "adjust" | "reactivate" | "release") => begin({ mode, member: m, row: a });
+      return null;
+    return { m, provider };
+  };
+  const details = (a: Assignment, m: Member, provider: ProviderItem) => (
+    <>
+      {fields.map(([label, kind, key]) =>
+        supported(provider, kind) ? (
+          <p key={key}>
+            {label}：
+            {kind === "prompt"
+              ? a.effective_settings.custom_prompt === null
+                ? "未設定"
+                : "設定あり"
+              : (a.effective_settings[kind] ?? "未指定")}{" "}
+            ・ {a[key] === null ? "既定（継承）" : "上書き"}{" "}
+            {kind === "prompt" && a.project_prompt_append !== null && "追加指示あり"}
+          </p>
+        ) : null,
+      )}
+      <Growth member={m} />
+    </>
+  );
+  // 参加中：アイコン＋表示名＋役割名の1行。並べ替えは行のドラッグ／長押しドラッグで行う。
+  const renderRow = (a: AssignmentRow) => {
+    const found = resolved(a);
+    if (!found)
+      return <p className="py-2">{a.member.name}：メンバーの最新情報を再取得してください</p>;
+    const { m, provider } = found;
+    return (
+      <div className="flex items-start gap-2 break-words py-2" data-testid={"assignment-" + a.id}>
+        <div className="min-w-0 flex-1 space-y-1">
+          <Identity
+            member={{ ...m, ...a.member }}
+            provider={provider}
+            settings={a.effective_settings}
+          />
+          <details className="text-xs">
+            <summary className="min-h-11">配属の設定を表示</summary>
+            {details(a, m, provider)}
+          </details>
+        </div>
+        <div className={rowClass}>
+          <button
+            type="button"
+            className={action}
+            onClick={() => begin({ mode: "adjust", member: m, row: a })}
+            disabled={lock || drag}
+          >
+            調整
+          </button>
+          <button
+            type="button"
+            className={action}
+            onClick={() => begin({ mode: "release", member: m, row: a })}
+            disabled={lock || drag}
+          >
+            外す
+          </button>
+        </div>
+      </div>
+    );
+  };
+  const renderRemoved = (a: Assignment) => {
+    const found = resolved(a);
+    if (!found) return <p>{a.member.name}：メンバーの最新情報を再取得してください</p>;
+    const { m, provider } = found;
     return (
       <div className="space-y-2 break-words py-2" data-testid={"assignment-" + a.id}>
         <Identity
@@ -429,63 +514,25 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
           provider={provider}
           settings={a.effective_settings}
         />
-        {fields.map(([label, kind, key]) =>
-          supported(provider, kind) ? (
-            <p key={key}>
-              {label}：
-              {kind === "prompt"
-                ? a.effective_settings.custom_prompt === null
-                  ? "未設定"
-                  : "設定あり"
-                : (a.effective_settings[kind] ?? "未指定")}{" "}
-              ・ {a[key] === null ? "既定（継承）" : "上書き"}{" "}
-              {kind === "prompt" && a.project_prompt_append !== null && "追加指示あり"}
-            </p>
-          ) : null,
-        )}
-        <Growth member={m} />
-        {a.is_active ? (
-          <div className={rowClass}>
-            <button
-              type="button"
-              className={action}
-              onClick={() => act("adjust")}
-              disabled={lock || drag}
-            >
-              調整
-            </button>
-            <button
-              type="button"
-              className={action}
-              onClick={() => act("release")}
-              disabled={lock || drag}
-            >
-              配属を解除
-            </button>
-          </div>
-        ) : (
-          <>
-            <p>
-              保持中：モデル {a.override_model ?? "継承"}・推論レベル {a.override_effort ?? "継承"}
-              ・プロンプト {a.override_custom_prompt === null ? "継承" : "上書き"}・追加指示{" "}
-              {a.project_prompt_append === null ? "なし" : "あり"}
-            </p>
-            {m.is_archived === 1 && <p>名鑑で復帰後に再配属できます</p>}
-            <button
-              type="button"
-              className={action}
-              onClick={() => act("reactivate")}
-              disabled={lock || !!m.is_archived}
-            >
-              再配属（再有効化）
-            </button>
-          </>
-        )}
+        {details(a, m, provider)}
+        <p>
+          保持中：モデル {a.override_model ?? "継承"}・推論レベル {a.override_effort ?? "継承"}
+          ・プロンプト {a.override_custom_prompt === null ? "継承" : "上書き"}・追加指示{" "}
+          {a.project_prompt_append === null ? "なし" : "あり"}
+        </p>
+        {m.is_archived === 1 && <p>名鑑で復帰後に再配属できます</p>}
+        <button
+          type="button"
+          className={action}
+          onClick={() => begin({ mode: "reactivate", member: m, row: a })}
+          disabled={lock || !!m.is_archived}
+        >
+          再配属（再有効化）
+        </button>
       </div>
     );
   };
-  if ([authStop.error, error, write.error].some((e) => e?.kind === "forbidden"))
-    return <p>このアカウントでは利用できません</p>;
+  if (forbidden) return <p>このアカウントでは利用できません</p>;
   const feedback = (
     <>
       <Offline at={at} />
@@ -529,7 +576,6 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
       {message && <p role="status">{message}</p>}
     </>
   );
-  const picking = view?.mode === "pick";
   const title =
     view?.mode === "create"
       ? "作成して配属する"
@@ -542,160 +588,162 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
               ? "設定を更新して再配属する"
               : "以前の設定で再配属する"
             : "調整を保存する";
+  const headerNames = active
+    .slice(0, 3)
+    .map((a) => a.title)
+    .join("・");
+  // 名鑑から追加：まだ配属されていない名鑑のメンバーだけを並べる。
+  const candidates = (data?.directory ?? []).filter(
+    (m) =>
+      !m.is_archived &&
+      !list.some((v) => v.member_id === m.id) &&
+      m.name.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
+  );
+  const finish = () => {
+    begin(null);
+    show(false);
+    const node = dialogRef.current;
+    if (node?.isConnected && node.open) node.close();
+    onClose?.();
+  };
   return (
-    <section
+    <dialog
+      ref={dialogRef}
       data-testid="screen-s6"
-      className="mx-auto h-full w-full max-w-[var(--settings-content-max-width)] space-y-3 overflow-y-auto break-words bg-surface p-3 text-sm text-foreground"
+      aria-modal="true"
+      aria-labelledby={headingId}
+      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none flex-col gap-3 overscroll-contain break-words border-0 bg-surface p-3 text-sm text-foreground backdrop:bg-[var(--scrim-modal)] open:flex sm:m-auto sm:h-auto sm:max-h-[90dvh] sm:w-full sm:max-w-[440px] sm:rounded-[var(--radius-lg)] sm:border sm:border-border-strong sm:shadow-md"
+      onCancel={(e) => {
+        e.preventDefault();
+      }}
     >
-      <h2 className="text-lg font-semibold">{projectName}のメンバー編成</h2>
-      <p>ここでの並び順が、{APP_NAME}のボードのメンバー列の順になります</p>
-      {isArchived && <p>アーカイブ済みプロジェクトのためメンバー編成は変更できません</p>}
-      {!view && feedback}
-      {loading && !data && <p>編成を取得中</p>}
-      {data && (
-        <>
-          <div className={rowClass}>
-            {[false, true].map((value) => (
+      <header className="space-y-1">
+        <h2 id={headingId} tabIndex={-1} className="text-lg font-semibold">
+          {projectName}のメンバー編成
+        </h2>
+        <p className="text-xs">
+          先頭3人：{data?.conflict ? "確認できません" : headerNames || "なし"}
+        </p>
+      </header>
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto break-words">
+        <p>ここでの並び順が、{APP_NAME}のボードのメンバー列の順になります</p>
+        {isArchived && <p>アーカイブ済みプロジェクトのためメンバー編成は変更できません</p>}
+        {!view && feedback}
+        {loading && !data && <p>編成を取得中</p>}
+        {data && (
+          <>
+            <div className={rowClass}>
+              {[false, true].map((value) => (
+                <button
+                  key={String(value)}
+                  type="button"
+                  aria-pressed={inactive === value}
+                  className={action + " aria-pressed:border-accent"}
+                  disabled={waiting || drag}
+                  onClick={() => show(value)}
+                >
+                  {value ? "解除済みの配属" : "参加中"}
+                </button>
+              ))}
               <button
-                key={String(value)}
                 type="button"
-                aria-pressed={inactive === value}
-                className={action + " aria-pressed:border-accent"}
+                className={action}
                 disabled={waiting || drag}
-                onClick={() => show(value)}
+                onClick={() => void refresh()}
               >
-                {value ? "解除済みの配属" : "有効な配属"}
+                再取得
               </button>
-            ))}
-            <button
-              type="button"
-              className={action}
-              disabled={waiting || drag}
-              onClick={() => void refresh()}
-            >
-              再取得
-            </button>
-          </div>
-          <div className={rowClass}>
-            <button
-              type="button"
-              className={primary}
-              disabled={lock || drag}
-              onClick={() => begin({ mode: "pick" })}
-            >
-              名鑑から呼ぶ
-            </button>
-            <button
-              type="button"
-              className={action}
-              disabled={lock || drag}
-              onClick={() => begin({ mode: "create" })}
-            >
-              このプロジェクトで新規作成
-            </button>
-          </div>
-          {optimistic && <p role="status">並び順を保存中</p>}
-          {inactive ? (
-            removed.length ? (
+            </div>
+            {optimistic && <p role="status">並び順を保存中</p>}
+            {inactive ? (
+              <>
+                <h3 className="border-t border-border pt-3 font-medium">解除済みの配属</h3>
+                {removed.length ? (
+                  <ul className="divide-y divide-border">
+                    {removed.map((a) => (
+                      <li key={a.id}>{renderRemoved(a)}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p>解除済みの配属はありません</p>
+                )}
+              </>
+            ) : (
+              <>
+                <h3 className="border-t border-border pt-3 font-medium">
+                  参加中（{active.length}人）
+                </h3>
+                {active.length ? (
+                  <SortableList
+                    rows={optimistic ?? active}
+                    disabled={lock || !!view || active.length < 2}
+                    settling={waiting || !!optimistic}
+                    onGrab={(token) => {
+                      if (lock || view || owner.current || active.length < 2) return false;
+                      owner.current = token;
+                      setDrag(true);
+                      return true;
+                    }}
+                    onCancel={(token) => {
+                      if (owner.current === token) {
+                        owner.current = null;
+                        setDrag(false);
+                      }
+                    }}
+                    onCommit={setOrder}
+                  >
+                    {renderRow}
+                  </SortableList>
+                ) : (
+                  <p>このプロジェクトに配属されているメンバーはまだありません</p>
+                )}
+              </>
+            )}
+            <h3 className="border-t border-border pt-3 font-medium">名鑑から追加</h3>
+            <p className="text-xs">まだ配属されていない名鑑のメンバーを追加できます。</p>
+            <input
+              type="search"
+              aria-label="表示名検索"
+              className={control}
+              placeholder="メンバー名で検索"
+              value={query}
+              onChange={(e) => search(e.target.value)}
+            />
+            {candidates.length ? (
               <ul className="divide-y divide-border">
-                {removed.map((a) => (
-                  <li key={a.id}>{render(a)}</li>
-                ))}
+                {candidates.map((m) => {
+                  const candidate = data.connections.find((c) => c.id === m.provider_id);
+                  return (
+                    <li key={m.id} className="space-y-2 py-3">
+                      {candidate ? (
+                        <Identity provider={candidate} member={m} settings={m.effective_settings} />
+                      ) : (
+                        <p>{m.name}：接続情報を取得できません</p>
+                      )}
+                      <p className="text-xs">{stateFor(list, m.id)}</p>
+                      <button
+                        type="button"
+                        className={action}
+                        disabled={lock || !candidate}
+                        onClick={() => begin({ mode: "assign", member: m })}
+                      >
+                        + 追加
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             ) : (
-              <p>解除済みの配属はありません</p>
-            )
-          ) : active.length ? (
-            <SortableList
-              rows={optimistic ?? active}
-              disabled={lock || !!view || active.length < 2}
-              settling={waiting || !!optimistic}
-              onGrab={(token) => {
-                if (lock || view || owner.current || active.length < 2) return false;
-                owner.current = token;
-                setDrag(true);
-                return true;
-              }}
-              onCancel={(token) => {
-                if (owner.current === token) {
-                  owner.current = null;
-                  setDrag(false);
-                }
-              }}
-              onCommit={setOrder}
-            >
-              {render}
-            </SortableList>
-          ) : (
-            <p>このプロジェクトに配属されているメンバーはまだありません</p>
-          )}
-          {view && (
-            <Modal
-              label={labels[view.mode]}
-              busy={write.busy}
-              dirty={dirty}
-              close={() => begin(null)}
-            >
-              {feedback}
-              {picking ? (
-                <>
-                  <input
-                    type="search"
-                    aria-label="表示名検索"
-                    className={control}
-                    placeholder="メンバー名で検索"
-                    value={query}
-                    onChange={(e) => search(e.target.value)}
-                  />
-                  {data.directory
-                    .filter(
-                      (m) =>
-                        !m.is_archived &&
-                        m.name.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
-                    )
-                    .map((m) => {
-                      const a = list.find((v) => v.member_id === m.id);
-                      const candidate = data.connections.find((c) => c.id === m.provider_id);
-                      return (
-                        <div key={m.id} className="space-y-2 border-t border-border py-3">
-                          {candidate ? (
-                            <Identity
-                              provider={candidate}
-                              member={m}
-                              settings={a?.effective_settings ?? m.effective_settings}
-                            />
-                          ) : (
-                            <p>{m.name}：接続情報を取得できません</p>
-                          )}
-                          <p>{stateFor(list, m.id)}</p>
-                          <button
-                            type="button"
-                            className={action}
-                            disabled={
-                              lock ||
-                              !candidate ||
-                              (!!a &&
-                                (a.member.provider_id !== m.provider_id || !!a.member.is_archived))
-                            }
-                            onClick={() =>
-                              begin(
-                                a
-                                  ? {
-                                      mode: a.is_active ? "adjust" : "reactivate",
-                                      member: m,
-                                      row: a,
-                                    }
-                                  : { mode: "assign", member: m },
-                              )
-                            }
-                          >
-                            {a ? (a.is_active ? "現在の配属を調整" : "再配属（再有効化）") : "選択"}
-                          </button>
-                        </div>
-                      );
-                    })}
-                </>
-              ) : (
+              <p>追加できる名鑑のメンバーはいません</p>
+            )}
+            {view && (
+              <Modal
+                label={labels[view.mode]}
+                busy={write.busy}
+                dirty={dirty}
+                close={() => begin(null)}
+              >
+                {feedback}
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -705,7 +753,12 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
                   <fieldset className="space-y-4" disabled={lock}>
                     {view.mode === "create" ? (
                       <>
-                        <MemberForm list={data.connections} value={draft} set={setDraft} />
+                        <MemberForm
+                          list={data.connections}
+                          value={draft}
+                          set={setDraft}
+                          onAvatarPendingChange={setAvatarPending}
+                        />
                         {p && (
                           <details>
                             <summary className="min-h-11">
@@ -758,6 +811,7 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
                       disabled={
                         !p ||
                         lock ||
+                        avatarPending ||
                         (view.mode === "reactivate" &&
                           !changed &&
                           !!saved?.effective_settings.adjustments.length)
@@ -767,11 +821,27 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived }: Pro
                     </button>
                   </fieldset>
                 </form>
-              )}
-            </Modal>
-          )}
-        </>
-      )}
-    </section>
+              </Modal>
+            )}
+          </>
+        )}
+      </div>
+      <footer className="flex items-center justify-between gap-2 border-t border-border pt-3">
+        <button
+          type="button"
+          className={action}
+          disabled={drag}
+          onClick={() => {
+            // 名鑑のメンバー作成画面へ移動する（設定領域の他画面と同じハッシュ遷移）。
+            window.location.hash = memberCreateRoute;
+          }}
+        >
+          + 新規追加
+        </button>
+        <button type="button" className={primary} onClick={finish}>
+          完了
+        </button>
+      </footer>
+    </dialog>
   );
 }

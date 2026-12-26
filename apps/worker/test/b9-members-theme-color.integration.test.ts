@@ -86,7 +86,7 @@ type Member = {
   id: string;
   name: string;
   updated_at: string;
-  theme_color: (typeof colors)[number] | null;
+  theme_color: (typeof colors)[number] | `#${string}` | null;
 };
 type Assignment = {
   id: string;
@@ -166,7 +166,6 @@ test("F-14: invalid values reject POST and PATCH with the field, with no partial
   const listBefore = await api<{ members: Member[] }>(membersPath, 200);
   const invalidValues: unknown[] = [
     "red",
-    "#C5221F",
     1,
     true,
     false,
@@ -202,6 +201,20 @@ test("F-14: invalid values reject POST and PATCH with the field, with no partial
   const listAfter = await api<{ members: Member[] }>(membersPath, 200);
   expect(listAfter.members.map(({ id }) => id)).toEqual(listBefore.members.map(({ id }) => id));
   await expectTheme(member.id, "rose");
+}, 60_000);
+
+test("U-18: POST and PATCH accept #rrggbb hex colors verbatim", async () => {
+  const created = await createMember("theme-hex-create", { theme_color: "#C5221F" });
+  expect(created.theme_color).toBe("#C5221F");
+  await expectTheme(created.id, "#C5221F");
+
+  const updated = await createMember("theme-hex-patch");
+  const path = memberPath(updated.id);
+  expect(await api(path, 200, "PATCH", { theme_color: "#C5221F" })).toMatchObject({
+    id: updated.id,
+    theme_color: "#C5221F",
+  });
+  await expectTheme(updated.id, "#C5221F");
 }, 60_000);
 
 test("F-14: existing assignment returns latest shared member color and null after clear", async () => {

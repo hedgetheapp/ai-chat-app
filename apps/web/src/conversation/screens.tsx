@@ -613,6 +613,7 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
               projectName={projectName}
               isArchived={isArchived}
               projectId={projectId}
+              onClose={() => selectTab("conversation")}
             />
           </div>
         ) : null}

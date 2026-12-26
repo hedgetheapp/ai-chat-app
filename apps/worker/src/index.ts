@@ -21,6 +21,7 @@ import type { UnauthFailureCounter } from "./observability/unauth-failures";
 import { createUnauthFailureCounter } from "./observability/unauth-failures";
 import { registerRunnerHubRoutes } from "./runner-hub";
 import { registerRunnerStatusRoutes } from "./runner-status";
+import { registerSeatEventRoutes } from "./seat-events/routes";
 import { registerSeatWsRoutes } from "./seat-ws";
 import { registerWebSyncRoutes } from "./web-sync-ws";
 import { googleConfig, googlePublicationReady } from "./security/google-binding";
@@ -262,6 +263,12 @@ export function createApp({
   const runnerStatusPath = "/api/v1/runner/status";
   const seatWsPath = "/api/v1/seat/ws";
   const isSeatWsPath = (method: string, path: string) => method === "GET" && path === seatWsPath;
+  // EV-1b 配線時判断（2026-12-26）：中継はブラウザではなく VM のプログラムで、認証は
+  //   routes.ts が接続別 Bearer（actor＋seat_relay）で行う。Origin 検査はブラウザ経由の
+  //   偽装への対策であり、環境資格情報を持たないこの経路では UI ゲートの除外が /mcp と
+  //   同じ扱いになる。ルート側に Origin 検査は置かない。
+  const seatEventsPathPrefix = "/api/v1/seat-events/";
+  const isSeatEventsPath = (path: string) => path.startsWith(seatEventsPathPrefix);
   const isRunnerBearerPath = (method: string, path: string) =>
     (path === "/api/v1/runner" || path.startsWith("/api/v1/runner/")) &&
     path !== disconnectAllPath &&
@@ -273,7 +280,11 @@ export function createApp({
   });
 
   worker.use("/api/v1/*", async (c, next) => {
-    if (isRunnerBearerPath(c.req.method, c.req.path) || isSeatWsPath(c.req.method, c.req.path)) {
+    if (
+      isRunnerBearerPath(c.req.method, c.req.path) ||
+      isSeatWsPath(c.req.method, c.req.path) ||
+      isSeatEventsPath(c.req.path)
+    ) {
       return next();
     }
     await next();
@@ -281,7 +292,11 @@ export function createApp({
   });
   const verifySingleUser = requireSingleUser(failures, authFor, denials);
   worker.use("/api/v1/*", async (c, next) => {
-    if (isRunnerBearerPath(c.req.method, c.req.path) || isSeatWsPath(c.req.method, c.req.path)) {
+    if (
+      isRunnerBearerPath(c.req.method, c.req.path) ||
+      isSeatWsPath(c.req.method, c.req.path) ||
+      isSeatEventsPath(c.req.path)
+    ) {
       return next();
     }
     // 手動で連鎖させる場合、内側ハンドラが返す Response はディスパッチャに届かないため、
@@ -297,6 +312,9 @@ export function createApp({
   registerRunnerHubRoutes(worker);
   registerSeatWsRoutes(worker);
   registerWebSyncRoutes(worker);
+  // EV-1b 配線時判断（2026-12-26）：計数ミドルウェアの分類（GET=polling／POST=admin）は
+  //   観測専用で挙動に影響しないため、中継の反復取得もそのまま数える。
+  registerSeatEventRoutes(worker, { now });
   registerRunnerStatusRoutes(worker, { now: () => new Date(now()) });
   registerJobRoutes(worker, { now, budget });
   registerBoardRoutes(worker, { now });

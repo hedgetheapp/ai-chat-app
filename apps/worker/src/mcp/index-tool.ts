@@ -382,6 +382,7 @@ type MemberSettingsSourceRow = {
   default_model: string | null;
   default_effort: string | null;
   default_custom_prompt: string | null;
+  role_prompt: string | null;
 };
 
 type ModelRow = {
@@ -409,6 +410,7 @@ async function loadMemberSettingsContext(
     default_model: string | null;
     default_effort: string | null;
     default_custom_prompt: string | null;
+    role_prompt: string | null;
   };
 } | null> {
   const source = await db
@@ -417,9 +419,11 @@ async function loadMemberSettingsContext(
               p.supports_effort_selection AS supports_effort_selection,
               p.supports_custom_prompt AS supports_custom_prompt,
               m.default_model AS default_model, m.default_effort AS default_effort,
-              m.default_custom_prompt AS default_custom_prompt
+              m.default_custom_prompt AS default_custom_prompt,
+              r.prompt AS role_prompt
        FROM ai_members m
        JOIN ai_providers p ON p.id = m.provider_id
+       LEFT JOIN roles r ON r.id = m.role_id
        WHERE m.id = ?1`,
     )
     .bind(memberId)
@@ -456,6 +460,7 @@ async function loadMemberSettingsContext(
       default_model: source.default_model,
       default_effort: source.default_effort,
       default_custom_prompt: source.default_custom_prompt,
+      role_prompt: source.role_prompt,
     },
   };
 }

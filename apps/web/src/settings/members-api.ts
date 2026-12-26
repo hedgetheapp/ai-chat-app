@@ -2,6 +2,7 @@ import type { RpgFrameTier } from "@ai-chat-app/shared";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { findMemberIconPreset } from "../components/member/member-icon-presets";
 import { isMemberThemeColor } from "../components/member/member-theme-color";
+import { validProjectImage } from "../frame/project-list-metadata";
 import { fetchProvidersList, parseIsoDateTimeMs } from "./providers-api";
 import type { BinaryFlag, MemberThemePreference, ProviderItem } from "./types";
 
@@ -14,12 +15,18 @@ export type Profile = Defaults &
   MemberThemePreference & {
     name: string;
     role_title: string;
+    // 役職は role_id で紐付け、サーバーが role_title を同期する。
+    role_id: string | null;
+    // 顔写真はデータ URL 文字列で保持する。
+    avatar_image_data: string | null;
     icon_preset_id: string | null;
     provider_id: string;
   };
 export const emptyProfile: Profile = {
   name: "",
   role_title: "",
+  role_id: null,
+  avatar_image_data: null,
   icon_preset_id: null,
   theme_color: null,
   provider_id: "",
@@ -245,6 +252,9 @@ export function parseMember(x: unknown): Member {
     id: id(o.id),
     name: nonempty(o.name),
     role_title: str(o.role_title),
+    // 旧応答では欠落しうるため、欠落・不正値は null として扱う。
+    role_id: typeof o.role_id === "string" ? o.role_id : null,
+    avatar_image_data: validProjectImage(o.avatar_image_data) ? o.avatar_image_data : null,
     icon_preset_id: nullable(o.icon_preset_id),
     // Preserve absence in legacy responses, never accept arbitrary CSS strings.
     theme_color: isMemberThemeColor(o.theme_color)
@@ -294,6 +304,8 @@ export function toProfile(m: Member): Profile {
   return {
     name: m.name,
     role_title: m.role_title,
+    role_id: m.role_id,
+    avatar_image_data: m.avatar_image_data,
     provider_id: m.provider_id,
     // Preserve unknown separately from explicitly confirmed automatic mode.
     theme_color: m.theme_color,
@@ -339,6 +351,9 @@ export function profilePatch(v: Profile, p: ProviderItem, saved?: Member) {
   if (!saved) patch.provider_id = p.id;
   if (v.name.trim() !== saved?.name) patch.name = v.name.trim();
   if (v.role_title !== saved?.role_title) patch.role_title = v.role_title;
+  if (v.role_id !== saved?.role_id) patch.role_id = v.role_id;
+  if (v.avatar_image_data !== saved?.avatar_image_data)
+    patch.avatar_image_data = v.avatar_image_data;
   if (v.icon_preset_id !== saved?.icon_preset_id) patch.icon_preset_id = v.icon_preset_id;
   const theme = v.theme_color;
   if (theme !== undefined && theme !== null && !isMemberThemeColor(theme))

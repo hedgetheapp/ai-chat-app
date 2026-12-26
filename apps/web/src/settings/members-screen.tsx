@@ -53,6 +53,8 @@ type KnownCheck = { before: Member; patch: Partial<Profile>; operation: "edit" |
 const labels: Record<keyof Profile, string> = {
   name: "名前",
   role_title: "役割",
+  role_id: "役割マスタ",
+  avatar_image_data: "アバター画像",
   icon_preset_id: "アイコン",
   theme_color: "テーマカラー",
   provider_id: "接続先",
@@ -119,6 +121,7 @@ export function MembersScreen() {
     root = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState(() => positions.get(engine)?.filter ?? blank);
   const [editor, edit] = useState<Editor | null>(null),
+    [avatarPending, setAvatarPending] = useState(false),
     [switching, setSwitching] = useState<Member | null>(null),
     [restore, setRestore] = useState<Member | null>(null);
   const [message, tell] = useState(""),
@@ -205,9 +208,11 @@ export function MembersScreen() {
   };
   const begin = (m?: Member) => {
     reset();
+    setAvatarPending(false);
     edit({ saved: m, value: m ? toProfile(m) : emptyProfile });
   };
   const finish = async (note: string) => {
+    setAvatarPending(false);
     edit(null);
     setSwitching(null);
     setRestore(null);
@@ -215,12 +220,13 @@ export function MembersScreen() {
     await refresh();
   };
   const stale = () => {
+    setAvatarPending(false);
     edit(null);
     setRestore(null);
     void refresh(true);
   };
   const save = () => {
-    if (!editor || readonly || !editProvider || blocked) return;
+    if (!editor || readonly || !editProvider || blocked || avatarPending) return;
     let submitted: KnownCheck | undefined;
     void write.run(
       async (s) => {
@@ -462,7 +468,17 @@ export function MembersScreen() {
                     list={data.connections}
                     value={editor.value}
                     member={selected}
-                    set={(value) => edit({ ...editor, value })}
+                    onAvatarPendingChange={setAvatarPending}
+                    set={(next) =>
+                      edit((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              value: typeof next === "function" ? next(prev.value) : next,
+                            }
+                          : prev,
+                      )
+                    }
                     onSwitch={
                       selected && !readonly
                         ? () => {
@@ -487,6 +503,7 @@ export function MembersScreen() {
                       className={primary}
                       disabled={
                         blocked ||
+                        avatarPending ||
                         !editProvider ||
                         !editor.value.name.trim() ||
                         (!!selected && !dirty)

@@ -8,11 +8,13 @@ import { incrementThreadReplyCountStatement } from "../conversations/reply-count
 import type { AppEnv } from "../env";
 import type { BudgetTracker } from "../observability/budget";
 import { notifyJobQueued } from "../runner-hub";
+import { enqueueSeatEvent } from "../seat-events/outbox";
 import type { AssignmentRow, RouteOptions as SettingsRouteOptions } from "../settings/members";
 import {
   asInput,
   newId as generateId,
   getMember,
+  getMemberRolePrompt,
   invalid,
   optionalString,
   readConnection,
@@ -129,7 +131,12 @@ export async function checkMemberAcceptance(
     );
   }
   const { provider, models } = connection;
-  const effective = await resolveEffectiveSettings(provider, models, member, assignment);
+  const effective = await resolveEffectiveSettings(
+    provider,
+    models,
+    { ...member, role_prompt: await getMemberRolePrompt(db, member.role_id) },
+    assignment,
+  );
   if (effective.adjustments.length > 0) {
     return Response.json(
       { error: "settings_require_adjustment", adjustments: effective.adjustments },
@@ -510,6 +517,30 @@ export function registerAcceptanceRoutes(
         }
       }
       throw error;
+    }
+
+    // EV-1a: 議席（dots 接続）へ配る配属イベントを outbox へ積む。
+    // ai_jobs の INSERT が実際に行を入れた時だけ積む（insertedOperation）。
+    // generation は作成された job 行から読み戻す。request_sha256 は依頼本文
+    // （この受付で messages.content_md として保存した content）の SHA-256 とする
+    // （2026-12-26 配線時判断。ai_jobs に相当列が無く、受付 fingerprint は読み口に
+    // 露出しないため。受け手は読み口で取得した origin メッセージの content_md を
+    // ハッシュして照合できる）。
+    if (insertedOperation && checked.provider.provider_key === "dots") {
+      const createdJob = await db
+        .prepare("SELECT attempt_generation FROM ai_jobs WHERE id = ?")
+        .bind(jobId)
+        .first<{ attempt_generation: number }>();
+      if (createdJob !== null) {
+        await enqueueSeatEvent(db, {
+          jobId,
+          generation: createdJob.attempt_generation,
+          requestSha256: await defaultWebCryptoSha256Hex(content),
+          kind: "job_assigned",
+          memberId,
+          now: nowIso,
+        });
+      }
     }
 
     const saved = await getOperation(db, appUserId, messageId);

@@ -4,7 +4,7 @@ import { useOpenJobDetail } from "../board";
 import { bindRow } from "../board/pane";
 import { Markdown } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
-import { memberThemeColor, memberThemePaint } from "../components/member/member-theme-color";
+import { memberThemePaintFor } from "../components/member/member-theme-color";
 import { ContextualDateTime, FullDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
@@ -404,11 +404,10 @@ export function MessageRow({
     isAi && row.message.sender_member_id
       ? (membersById.get(row.message.sender_member_id) ?? null)
       : null;
-  const senderTheme = memberThemeColor(
-    row.message.sender_member_id ?? "",
+  const senderPaint = memberThemePaintFor(
     senderMember?.theme_color,
+    row.message.sender_member_id ?? "",
   );
-  const senderPaint = memberThemePaint(senderTheme);
   const senderName = isAi
     ? (senderMember?.name ?? row.message.sender_member_id?.slice(0, 8) ?? "AI メンバー")
     : "清志";
