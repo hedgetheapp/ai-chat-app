@@ -182,4 +182,45 @@ describe("web-sync B9 revision wiring (S3d)", () => {
     },
     testTimeout,
   );
+
+  test(
+    "R5: スレッド会話のアーカイブ切替で b9_revision が +1 され、DB の値と一致する",
+    async () => {
+      const rootMessageId = fixtureId();
+      const postRes = await postMessage(rootMessageId);
+      expect(postRes.status).toBe(200);
+
+      const createThreadRes = await request(`/api/v1/conversations/${conversationId}/threads`, {
+        method: "POST",
+        body: JSON.stringify({ root_message_id: rootMessageId }),
+      });
+      expect(createThreadRes.status).toBe(201);
+      const thread = (await createThreadRes.json()) as {
+        id: string;
+        is_archived: number;
+        b9_revision: number;
+      };
+      expect(thread.is_archived).toBe(0);
+      expect(thread.b9_revision).toBe(0);
+
+      const archiveRes = await request(`/api/v1/conversations/${thread.id}/archive`, {
+        method: "POST",
+        body: JSON.stringify({ is_archived: true }),
+      });
+      expect(archiveRes.status).toBe(200);
+      const archived = (await archiveRes.json()) as {
+        is_archived: number;
+        b9_revision: number;
+      };
+      expect(archived.is_archived).toBe(1);
+      expect(archived.b9_revision).toBe(thread.b9_revision + 1);
+
+      const dbRow = await h.appDb
+        .prepare("SELECT b9_revision FROM conversations WHERE id = ?")
+        .bind(thread.id)
+        .first<{ b9_revision: number }>();
+      expect(dbRow?.b9_revision).toBe(archived.b9_revision);
+    },
+    testTimeout,
+  );
 });
