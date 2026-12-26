@@ -246,12 +246,12 @@ function Workspace({ pathname }: { pathname: string }) {
   const status = useFrameStatus(pathname);
   const mobile = !view.desktop;
   const inProject = !!projectId;
-  const isProjectStack = inProject && !!currentProjectId;
+  const isProjectStack = inProject;
   const isMainConversation = pathname === "/";
   const c = useThreadWorkspace();
   const displayMembers = c?.displayMembers ?? null;
   const stackMembers = isProjectStack
-    ? displayMembers?.projectId === currentProjectId
+    ? displayMembers?.projectId === projectId
       ? displayMembers.members
       : []
     : isMainConversation && displayMembers?.projectId === null
@@ -259,13 +259,11 @@ function Workspace({ pathname }: { pathname: string }) {
       : [];
   const subscribeProjectWorkspace = useCallback(
     (onStoreChange: () => void) =>
-      currentProjectId
-        ? conversationSessionStore.subscribeWorkspace(currentProjectId, onStoreChange)
-        : () => {},
-    [currentProjectId],
+      projectId ? conversationSessionStore.subscribeWorkspace(projectId, onStoreChange) : () => {},
+    [projectId],
   );
   const projectWorkspace = useSyncExternalStore(subscribeProjectWorkspace, () =>
-    currentProjectId ? conversationSessionStore.getWorkspaceState(currentProjectId) : null,
+    projectId ? conversationSessionStore.getWorkspaceState(projectId) : null,
   );
   const chat = inProject || pathname === "/";
   const [sheet, setSheet] = useState(false);
@@ -309,7 +307,7 @@ function Workspace({ pathname }: { pathname: string }) {
   }, [boardOpenSeq, mobile]);
   const boardPresentation = c?.boardPresentation;
   const boardConfirmationCount =
-    currentProjectId && boardPresentation?.projectId === currentProjectId
+    projectId && boardPresentation?.projectId === projectId
       ? boardPresentation.confirmationCount
       : undefined;
   const showBoardConfirmationCount =
@@ -640,8 +638,8 @@ function Workspace({ pathname }: { pathname: string }) {
             <MemberStack
               members={stackMembers}
               onCompose={() => {
-                if (isProjectStack) {
-                  conversationSessionStore.setActiveTab(currentProjectId, "members");
+                if (projectId) {
+                  conversationSessionStore.setActiveTab(projectId, "members");
                 } else {
                   void navigate({ to: "/settings/members" });
                 }
@@ -665,7 +663,7 @@ function Workspace({ pathname }: { pathname: string }) {
                     data-testid={`project-tab-${tab.id}`}
                     onClick={() => {
                       if (c?.tabSelect) c.tabSelect(tab.id);
-                      else conversationSessionStore.setActiveTab(currentProjectId, tab.id);
+                      else if (projectId) conversationSessionStore.setActiveTab(projectId, tab.id);
                     }}
                     className={cn(
                       "inline-flex min-h-9 shrink-0 items-center whitespace-nowrap rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",

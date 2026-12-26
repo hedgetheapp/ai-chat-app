@@ -19,7 +19,7 @@ import { parseConversationSyncResponse } from "./api";
 import { ConversationComposer, explicitRecipients } from "./composer";
 import { landingIdentity } from "./conversation-view";
 import { JobStatusBar } from "./job-status-bar";
-import { MessageRow } from "./message-row";
+import { type LocalDisplayRow, MessageRow } from "./message-row";
 import { RelatedNotePill } from "./proposal-card";
 import {
   BatonTargets,
@@ -42,6 +42,13 @@ import type {
   SyncJobSnapshot,
   ThreadReplyCountEntry,
 } from "./types";
+
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-router")>()),
+  Link: ({ to, children }: { to?: string; children?: ReactNode }) => (
+    <a href={typeof to === "string" ? to : undefined}>{children}</a>
+  ),
+}));
 
 const engines: OutboxEngine[] = [];
 afterEach(() => {
@@ -173,13 +180,16 @@ function confirmedRow(message: ConfirmedMessage): ConversationDisplayRow {
   };
 }
 
-function localRow(entry: OutboxEntry): ConversationDisplayRow {
+function localRow(
+  entry: OutboxEntry,
+  overrides: { readonly is_conflict_separate?: boolean } = {},
+): ConversationDisplayRow {
   return {
     kind: "local",
     message_id: entry.message_id,
     enqueue_seq: entry.enqueue_seq,
     entry,
-    is_conflict_separate: false,
+    is_conflict_separate: overrides.is_conflict_separate ?? false,
     syncing_after_remote_delete: false,
   };
 }
@@ -187,6 +197,7 @@ function localRow(entry: OutboxEntry): ConversationDisplayRow {
 interface RowExtra {
   readonly threadInfo?: ThreadReplyCountEntry;
   readonly onToggleThread?: (rootMessageId: string) => void;
+  readonly onResendLocal?: (row: LocalDisplayRow) => void;
   readonly viewProjectId?: string | null;
   readonly projects?: readonly ProjectSummary[];
   readonly threadSlot?: ReactNode;
@@ -213,6 +224,7 @@ function rowElement(row: ConversationDisplayRow, extra: RowExtra = {}) {
           frozenNowMs={null}
           threadInfo={extra.threadInfo ?? null}
           onToggleThread={extra.onToggleThread}
+          onResendLocal={extra.onResendLocal}
           threadSlot={extra.threadSlot}
           onSyncNow={async () => true}
         />
@@ -910,24 +922,27 @@ it("stage-1 row menu closes on Escape and on pointer-down outside the row", () =
   expect(article.getAttribute("data-menu")).toBeNull();
 });
 
-// §1.2：返信がある行（ThreadEntrance）と、ゲート外の行には行タップの開閉を付けない。
-it("stage-1 rows without the thread action gate get no row tap menu", () => {
+// R8：コピーの可否はスレッド分岐条件から分離され、親会話の stageOne 行は分岐条件によらずメニューへ到達できる。
+it("stage-1 rows get the row tap menu with copy even without the thread action gate", () => {
   mockThreadFetch(false);
   renderRow(confirmedRow(makeMessage({ id: "msg-replies" })), {
     threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-replies", reply_count: 3 },
     onToggleThread: () => {},
   });
+  expect(screen.getByTestId("thread-toggle-msg-replies")).toBeInTheDocument();
   const withReplies = screen.getByTestId("message-row-msg-replies");
   fireEvent.click(withReplies.querySelector(".cv-body") as Element);
-  expect(withReplies.getAttribute("data-menu")).toBeNull();
+  expect(withReplies.getAttribute("data-menu")).toBe("true");
+  expect(screen.getByTestId("message-copy-msg-replies")).toBeInTheDocument();
   cleanup();
 
-  // onToggleThread が無い行（ゲート外）は操作もタップ開閉も持たない。
+  // onToggleThread が無い行もスレッド項目は持たないが、行タップでメニュー（コピー）へ到達できる。
   renderRow(confirmedRow(makeMessage({ id: "msg-gated" })));
   const gated = screen.getByTestId("message-row-msg-gated");
   expect(screen.queryByTestId("thread-toggle-msg-gated")).toBeNull();
   fireEvent.click(gated.querySelector(".cv-body") as Element);
-  expect(gated.getAttribute("data-menu")).toBeNull();
+  expect(gated.getAttribute("data-menu")).toBe("true");
+  expect(screen.getByTestId("message-copy-msg-gated")).toBeInTheDocument();
 });
 
 // §1.2：ProposalCard の <label> と <details><summary> は操作要素なので、そのクリックで
@@ -1973,4 +1988,111 @@ it("R1: with reduced motion the pill unmounts immediately without an exit phase"
     vi.useRealTimers();
     restore();
   }
+});
+
+// R8：操作メニューのコピー／再送（確定行の既存返信つき・ローカル行・失敗行・競合別枠）。
+function mockClipboard() {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  return {
+    writeText,
+    restore: () => {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    },
+  };
+}
+
+it("R8: stage-1 confirmed row with existing replies exposes copy and writes content to clipboard", () => {
+  mockThreadFetch(false);
+  const clipboard = mockClipboard();
+  try {
+    renderRow(confirmedRow(makeMessage({ id: "msg-r8-replies", content_md: "返信つきの本文" })), {
+      threadInfo: {
+        conversation_id: THREAD_ID,
+        root_message_id: "msg-r8-replies",
+        reply_count: 3,
+      },
+      onToggleThread: () => {},
+    });
+    expect(screen.getByTestId("thread-toggle-msg-r8-replies")).toBeInTheDocument();
+    const article = screen.getByTestId("message-row-msg-r8-replies");
+    expect(fireEvent.contextMenu(article)).toBe(false);
+    expect(article.getAttribute("data-menu")).toBe("true");
+    const copyButton = screen.getByTestId("message-copy-msg-r8-replies");
+    fireEvent.click(copyButton);
+    expect(clipboard.writeText).toHaveBeenCalledTimes(1);
+    expect(clipboard.writeText).toHaveBeenCalledWith("返信つきの本文");
+    expect(article.getAttribute("data-menu")).toBeNull();
+  } finally {
+    clipboard.restore();
+  }
+});
+
+it("R8: stage-1 local row exposes copy and writes content to clipboard", () => {
+  const clipboard = mockClipboard();
+  try {
+    renderRow(
+      localRow(
+        makeEntry({
+          message_id: "local-r8-copy",
+          request: {
+            message_id: "local-r8-copy",
+            content_md: "ローカル本文コピー",
+            recipients: [{ member_id: "mem-ai-1" }],
+          },
+        }),
+      ),
+    );
+    const article = screen.getByTestId("message-row-local-local-r8-copy");
+    expect(fireEvent.contextMenu(article)).toBe(false);
+    expect(article.getAttribute("data-menu")).toBe("true");
+    const copyButton = screen.getByTestId("message-copy-local-r8-copy");
+    fireEvent.click(copyButton);
+    expect(clipboard.writeText).toHaveBeenCalledTimes(1);
+    expect(clipboard.writeText).toHaveBeenCalledWith("ローカル本文コピー");
+    expect(article.getAttribute("data-menu")).toBeNull();
+  } finally {
+    clipboard.restore();
+  }
+});
+
+it("R8: stage-1 failed local row shows resend and calls onResendLocal, except for conflict-separate rows", () => {
+  const failedRow = localRow(
+    makeEntry({
+      message_id: "local-r8-fail",
+      state: "failed_permanent",
+      last_error_message: "失敗しました",
+    }),
+  );
+  const onResendLocal = vi.fn();
+  renderRow(failedRow, { onResendLocal });
+  const article = screen.getByTestId("message-row-local-local-r8-fail");
+  expect(fireEvent.contextMenu(article)).toBe(false);
+  expect(article.getAttribute("data-menu")).toBe("true");
+  const resendButton = screen.getByTestId("message-resend-local-r8-fail");
+  expect(resendButton.textContent).toBe("再送");
+  fireEvent.click(resendButton);
+  expect(onResendLocal).toHaveBeenCalledTimes(1);
+  expect(onResendLocal).toHaveBeenCalledWith(failedRow);
+  expect(article.getAttribute("data-menu")).toBeNull();
+
+  cleanup();
+
+  const conflictRow = localRow(
+    makeEntry({
+      message_id: "local-r8-conflict",
+      state: "failed_permanent",
+    }),
+    { is_conflict_separate: true },
+  );
+  renderRow(conflictRow, { onResendLocal: vi.fn() });
+  const conflictArticle = screen.getByTestId("message-row-local-local-r8-conflict");
+  expect(fireEvent.contextMenu(conflictArticle)).toBe(false);
+  expect(screen.getByTestId("message-copy-local-r8-conflict")).toBeInTheDocument();
+  expect(screen.queryByTestId("message-resend-local-r8-conflict")).toBeNull();
 });

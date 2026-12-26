@@ -1773,6 +1773,96 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(screen.getByTestId("layout-mode-panes")).not.toBeDisabled();
       expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
     });
+
+    it("opens the companion board and resets activeTab to conversation when board is selected in wide panes layout", async () => {
+      globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+      const engine = createTestEngine("a1-workspace-panes-board");
+      enginesToStop.push(engine);
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/api/v1/runner/status")) {
+          return jsonResponse({
+            judged_at: new Date().toISOString(),
+            online_window_sec: 150,
+            runners: [],
+          });
+        }
+        if (url.includes("/api/v1/providers")) {
+          return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+        }
+        if (url.includes("/api/v1/projects/proj-alpha/members")) {
+          return jsonResponse({
+            assignments: [
+              {
+                id: "a1",
+                project_id: "proj-alpha",
+                member_id: "mem-ai-2",
+                is_active: true,
+                member: MEMBERS[1],
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/v1/projects")) {
+          return jsonResponse({ projects: PROJECTS });
+        }
+        if (url.includes("/api/v1/members")) {
+          return jsonResponse({ members: MEMBERS });
+        }
+        if (url.includes("/api/v1/conversations?project_id=proj-alpha")) {
+          return jsonResponse({
+            conversations: [
+              makeConversationDetail({
+                id: "conv-proj-alpha",
+                scope_type: "project_stream",
+                project_id: "proj-alpha",
+                title: "Alpha プロジェクト",
+              }),
+            ],
+          });
+        }
+        if (url.includes("/api/v1/conversations/conv-proj-alpha/sync")) {
+          return jsonResponse(makeSyncResponse({ conversation_id: "conv-proj-alpha" }));
+        }
+        return jsonResponse({}, 404);
+      });
+
+      renderWithRouter("/projects/proj-alpha", engine);
+      await waitFor(() => {
+        expect(screen.getByTestId("conversation-view-conv-proj-alpha")).toBeInTheDocument();
+      });
+
+      // 929px 以上の広幅で左右ペイン表示にする
+      const observer = MockResizeObserver.instances[0];
+      expect(observer).toBeDefined();
+      act(() => {
+        observer?.triggerWidth(1100);
+      });
+      fireEvent.click(screen.getByTestId("layout-mode-panes"));
+
+      // U-12: 左右ペイン表示中に activeTab が board になっても中央ボードは表示せず、
+      // 右コンパニオンのボードを開いて会話タブへ戻す。
+      act(() => {
+        conversationSessionStore.setActiveTab("proj-alpha", "board");
+      });
+
+      await waitFor(() => {
+        const companion = screen.getByRole("complementary", { name: "コンパニオン" });
+        expect(within(companion).getByTestId("s14-board")).toBeVisible();
+      });
+      expect(screen.getByTestId("s9-board-pane")).not.toBeVisible();
+      expect(screen.getByTestId("s9-conversation-pane")).not.toHaveClass("hidden");
+      expect(screen.getByTestId("s9-conversation-pane")).toBeVisible();
+      expect(screen.getByTestId("project-tab-conversation")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(conversationSessionStore.getWorkspaceState("proj-alpha").activeTab).toBe(
+        "conversation",
+      );
+    });
   });
 
   describe("S11 スレッド一覧（旧6件の操作契約を移行）", () => {

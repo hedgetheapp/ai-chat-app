@@ -32,7 +32,7 @@ import {
   isBoardApprovalRequest,
   reportApprovalLanding,
 } from "./landing-feedback";
-import { MessageRow } from "./message-row";
+import { type LocalDisplayRow, MessageRow } from "./message-row";
 import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
 import { CompletionPills, holdNew, previousOrigin, scopedThreadInfo, shortTime } from "./stage-one";
 import { conversationSessionStore } from "./store";
@@ -897,6 +897,20 @@ export function ConversationView({
     ],
   );
 
+  const handleResendLocal = useCallback(
+    (row: LocalDisplayRow) => {
+      const { entry } = row;
+      void engine.replaceFailed(entry.message_id, {
+        content_md: entry.request.content_md,
+        recipients: entry.request.recipients,
+        job_type: entry.request.job_type,
+        target_date: entry.request.target_date,
+        cross_reference_project_id: entry.request.cross_reference_project_id,
+      });
+    },
+    [engine],
+  );
+
   return (
     <section
       ref={sectionRef}
@@ -1076,6 +1090,7 @@ export function ConversationView({
                     threadInfo={threadInfo}
                     isThreadExpanded={expandedThread !== null}
                     onToggleThread={(rootId) => void handleToggleThread(rootId)}
+                    onResendLocal={handleResendLocal}
                     onSyncNow={session.syncNow}
                     onRerunWithProject={isMainConversation ? handleRerunWithProject : undefined}
                     onOpenThreadForOrigin={handleContinueThread}

@@ -51,15 +51,12 @@ export function MemberStack({
     setOpen(false);
     trigger.current?.focus({ preventScroll: true });
   }, []);
-  const visibleOpen = open && members.length > 0;
+  const visibleOpen = open;
   useModalDialog({
     open: visibleOpen && mobile,
     containerRef: panel,
     onClose: close,
   });
-  useEffect(() => {
-    if (members.length === 0) setOpen(false);
-  }, [members.length]);
   useEffect(() => {
     if (!visibleOpen) return;
     // 非モーダル側のフォーカス・外側押下・Esc。モバイルは既存のモーダル部品も使う。
@@ -83,11 +80,11 @@ export function MemberStack({
     };
   }, [visibleOpen, mobile, close]);
 
-  if (members.length === 0) return null;
   const overflow = members.length >= 4;
-  const width = members.length === 1 ? 22 : members.length === 2 ? 36 : 50;
+  const width = members.length <= 1 ? 22 : members.length === 2 ? 36 : 50;
   const avatarSize = overflow ? 20 : 22;
   const step = overflow ? 9 : 14;
+  const panelTitle = members.length > 0 ? `参加メンバー（${members.length}人）` : "参加メンバー";
 
   const memberPanel = (
     <div
@@ -95,7 +92,7 @@ export function MemberStack({
       ref={panel}
       role="dialog"
       aria-modal={mobile || undefined}
-      aria-label={`参加メンバー（${members.length}人）`}
+      aria-label={panelTitle}
       tabIndex={-1}
       className={
         mobile
@@ -104,30 +101,34 @@ export function MemberStack({
       }
     >
       <div className="flex items-center justify-between gap-2">
-        <strong className="text-sm">参加メンバー（{members.length}人）</strong>
+        <strong className="text-sm">{panelTitle}</strong>
         <button type="button" className="min-h-11 px-3" onClick={close}>
           閉じる
         </button>
       </div>
-      <ul className="m-0 list-none p-0">
-        {members.map((member) => {
-          const name = publicName(member);
-          const role =
-            typeof member.role_title === "string" && member.role_title.trim().length > 0
-              ? member.role_title
-              : "未確認";
-          return (
-            <li key={member.id} className="flex min-w-0 items-center gap-2 py-1.5">
-              <MemberIcon iconPresetId={member.icon_preset_id} name={name} size="sm" />
-              <div className="min-w-0 text-sm">
-                <strong className="[overflow-wrap:anywhere]">{name}</strong>
-                <div className="text-xs text-muted-foreground">役割：{role}</div>
-                <div className="text-xs text-muted-foreground">状態：未確認</div>
-              </div>
-            </li>
-          );
-        })}
-      </ul>
+      {members.length === 0 ? (
+        <p className="m-0 py-2 text-xs text-muted-foreground">表示できる参加メンバーがありません</p>
+      ) : (
+        <ul className="m-0 list-none p-0">
+          {members.map((member) => {
+            const name = publicName(member);
+            const role =
+              typeof member.role_title === "string" && member.role_title.trim().length > 0
+                ? member.role_title
+                : "未確認";
+            return (
+              <li key={member.id} className="flex min-w-0 items-center gap-2 py-1.5">
+                <MemberIcon iconPresetId={member.icon_preset_id} name={name} size="sm" />
+                <div className="min-w-0 text-sm">
+                  <strong className="[overflow-wrap:anywhere]">{name}</strong>
+                  <div className="text-xs text-muted-foreground">役割：{role}</div>
+                  <div className="text-xs text-muted-foreground">状態：未確認</div>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       <button
         type="button"
         className="min-h-11 w-full rounded-[10px] text-sm text-accent"
@@ -166,44 +167,52 @@ export function MemberStack({
         onClick={() => (visibleOpen ? close() : setOpen(true))}
       >
         <span aria-hidden="true" style={{ position: "relative", width, height: 22 }}>
-          {members.slice(0, 3).map((member, index) => (
-            <span
-              key={member.id}
-              className="grid place-items-center overflow-hidden rounded-full bg-background [&>*]:size-full"
-              style={{
-                width: avatarSize,
-                height: avatarSize,
-                left: index * step,
-                top: (22 - avatarSize) / 2,
-                position: "absolute",
-              }}
-            >
-              <MemberIcon
-                iconPresetId={member.icon_preset_id}
-                name={publicName(member)}
-                size="sm"
-              />
+          {members.length === 0 ? (
+            <span className="box-border grid size-[22px] place-items-center rounded-full border border-dashed border-subtle-foreground text-xs leading-none text-muted-foreground">
+              ＋
             </span>
-          ))}
-          {overflow && (
-            <span
-              style={{
-                position: "absolute",
-                left: 38,
-                width: 12,
-                top: 0,
-                height: 22,
-                display: "grid",
-                placeItems: "center",
-                color: "#9AA0A6",
-                fontSize: 10,
-                letterSpacing: "-0.7px",
-                whiteSpace: "nowrap",
-                border: 0,
-              }}
-            >
-              ...
-            </span>
+          ) : (
+            <>
+              {members.slice(0, 3).map((member, index) => (
+                <span
+                  key={member.id}
+                  className="grid place-items-center overflow-hidden rounded-full bg-background [&>*]:size-full"
+                  style={{
+                    width: avatarSize,
+                    height: avatarSize,
+                    left: index * step,
+                    top: (22 - avatarSize) / 2,
+                    position: "absolute",
+                  }}
+                >
+                  <MemberIcon
+                    iconPresetId={member.icon_preset_id}
+                    name={publicName(member)}
+                    size="sm"
+                  />
+                </span>
+              ))}
+              {overflow && (
+                <span
+                  style={{
+                    position: "absolute",
+                    left: 38,
+                    width: 12,
+                    top: 0,
+                    height: 22,
+                    display: "grid",
+                    placeItems: "center",
+                    color: "#9AA0A6",
+                    fontSize: 10,
+                    letterSpacing: "-0.7px",
+                    whiteSpace: "nowrap",
+                    border: 0,
+                  }}
+                >
+                  ...
+                </span>
+              )}
+            </>
           )}
         </span>
       </button>

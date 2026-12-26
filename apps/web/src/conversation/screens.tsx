@@ -331,10 +331,11 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     (workspace.activeTab === "conversation" || workspace.activeTab === "board");
   const isMobile = useSyncExternalStore(subscribeMobile, readMobile, desktopSnapshot);
 
-  // タブ切替表示かつ PC 幅で activeTab が board になったら、右コンパニオンのボードを開いて会話タブへ戻す。
+  // 中央ボードが実際に表示されない状態（showBoard 相当の !isPanesLayout && isMobile が偽）で
+  // activeTab が board になったら、右コンパニオンのボードを開いて会話タブへ戻す。
   const requestBoardOpen = threadWorkspace?.requestBoardOpen;
   useEffect(() => {
-    if (!isPanesLayout && workspace.activeTab === "board" && !isMobile) {
+    if (workspace.activeTab === "board" && (isPanesLayout || !isMobile)) {
       requestBoardOpen?.();
       conversationSessionStore.setActiveTab(projectId, "conversation");
     }
