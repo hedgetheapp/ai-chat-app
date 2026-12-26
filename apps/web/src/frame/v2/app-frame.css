@@ -296,3 +296,42 @@
 .v2-app:has([data-frame-child], [role="dialog"][aria-modal="true"]) .v2-bottom {
   display: none;
 }
+
+/* Frame density (U-15) */
+.v2-list .v2-item {
+  min-height: 32px;
+  font-size: 13px;
+}
+.v2-list .v2-item svg {
+  width: 15px;
+  height: 15px;
+}
+@media (max-width: 959px) {
+  .v2-list .v2-item {
+    min-height: 38px;
+    font-size: 13.5px;
+  }
+  .v2-list .v2-item svg {
+    width: 16px;
+    height: 16px;
+  }
+}
+/* 現行/アーカイブ済みの実 DOM は li と li > button[data-testid^="project-item-"] が min-h-9 を持つ。 */
+.v2-app[data-desktop="true"]
+  :is(ul[aria-label="現行プロジェクト"], ul[aria-label="アーカイブ済みプロジェクト"])
+  > li,
+.v2-app[data-desktop="true"]
+  :is(ul[aria-label="現行プロジェクト"], ul[aria-label="アーカイブ済みプロジェクト"])
+  > li
+  > button[data-testid^="project-item-"] {
+  min-height: 32px;
+}
+.v2-app[data-desktop="false"]
+  :is(ul[aria-label="現行プロジェクト"], ul[aria-label="アーカイブ済みプロジェクト"])
+  > li,
+.v2-app[data-desktop="false"]
+  :is(ul[aria-label="現行プロジェクト"], ul[aria-label="アーカイブ済みプロジェクト"])
+  > li
+  > button[data-testid^="project-item-"] {
+  min-height: 38px;
+}

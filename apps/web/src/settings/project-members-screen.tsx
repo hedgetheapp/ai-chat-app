@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { MemberIcon } from "../components/member/member-icon";
 import { useOutboxEngine } from "../frame";
 import { SortableList } from "../tasks/sortable-list";
 import type { Adjacent } from "../tasks/store";
-import { APP_NAME } from "./app-name";
 import {
   Adjustments,
   action,
@@ -463,43 +463,74 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
       <Growth member={m} />
     </>
   );
-  // 参加中：アイコン＋表示名＋役割名の1行。並べ替えは行のドラッグ／長押しドラッグで行う。
+  // 参加中：アイコン＋表示名＋副行（役割・プロバイダ）の1行。並べ替えは行のドラッグ／長押しドラッグで行う。
   const renderRow = (a: AssignmentRow) => {
     const found = resolved(a);
     if (!found)
       return <p className="py-2">{a.member.name}：メンバーの最新情報を再取得してください</p>;
     const { m, provider } = found;
+    const display = { ...m, ...a.member };
+    const sublineMain = [display.role_title, display.provider_display_name]
+      .filter(Boolean)
+      .join(" ・ ");
+    const sublineNotes = [
+      provider.is_enabled === 0 ? "接続無効（新規指名不可）" : null,
+      display.is_archived === 1 ? "アーカイブ済み（新規指名不可）" : null,
+    ]
+      .filter(Boolean)
+      .join(" ・ ");
     return (
-      <div className="flex items-start gap-2 break-words py-2" data-testid={"assignment-" + a.id}>
-        <div className="min-w-0 flex-1 space-y-1">
-          <Identity
-            member={{ ...m, ...a.member }}
-            provider={provider}
-            settings={a.effective_settings}
+      <div className="space-y-1 py-2" data-testid={"assignment-" + a.id}>
+        <div className="flex min-w-0 items-center gap-2">
+          <MemberIcon
+            memberId={display.id}
+            themeColor={display.theme_color}
+            name={display.name}
+            iconPresetId={display.icon_preset_id}
+            size="md"
           />
-          <details className="text-xs">
-            <summary className="min-h-11">配属の設定を表示</summary>
-            {details(a, m, provider)}
-          </details>
+          <div className="min-w-0 flex-1">
+            <strong className="block min-w-0 truncate text-sm font-semibold">{display.name}</strong>
+            {(sublineMain || sublineNotes) && (
+              <p className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-xs text-muted-foreground">
+                {sublineMain && <span className="min-w-0 max-w-full truncate">{sublineMain}</span>}
+                {sublineNotes && (
+                  <span className="max-w-full shrink-0">
+                    {sublineMain ? `・ ${sublineNotes}` : sublineNotes}
+                  </span>
+                )}
+              </p>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              className={action}
+              onClick={() => begin({ mode: "adjust", member: m, row: a })}
+              disabled={lock || drag}
+            >
+              調整
+            </button>
+            <button
+              type="button"
+              className={action}
+              onClick={() => begin({ mode: "release", member: m, row: a })}
+              disabled={lock || drag}
+            >
+              外す
+            </button>
+          </div>
         </div>
-        <div className={rowClass}>
-          <button
-            type="button"
-            className={action}
-            onClick={() => begin({ mode: "adjust", member: m, row: a })}
-            disabled={lock || drag}
-          >
-            調整
-          </button>
-          <button
-            type="button"
-            className={action}
-            onClick={() => begin({ mode: "release", member: m, row: a })}
-            disabled={lock || drag}
-          >
-            外す
-          </button>
-        </div>
+        <Adjustments value={a.effective_settings} />
+        {provider.observed_model_only === 1 && display.observed_model && (
+          <p className="text-xs text-muted-foreground">
+            観測モデル（参考）：{display.observed_model}
+          </p>
+        )}
+        <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer py-1">配属の設定を表示</summary>
+          {details(a, m, provider)}
+        </details>
       </div>
     );
   };
@@ -588,10 +619,6 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
               ? "設定を更新して再配属する"
               : "以前の設定で再配属する"
             : "調整を保存する";
-  const headerNames = active
-    .slice(0, 3)
-    .map((a) => a.title)
-    .join("・");
   // 名鑑から追加：まだ配属されていない名鑑のメンバーだけを並べる。
   const candidates = (data?.directory ?? []).filter(
     (m) =>
@@ -621,12 +648,8 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
         <h2 id={headingId} tabIndex={-1} className="text-lg font-semibold">
           {projectName}のメンバー編成
         </h2>
-        <p className="text-xs">
-          先頭3人：{data?.conflict ? "確認できません" : headerNames || "なし"}
-        </p>
       </header>
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto break-words">
-        <p>ここでの並び順が、{APP_NAME}のボードのメンバー列の順になります</p>
         {isArchived && <p>アーカイブ済みプロジェクトのためメンバー編成は変更できません</p>}
         {!view && feedback}
         {loading && !data && <p>編成を取得中</p>}
@@ -670,9 +693,12 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
               </>
             ) : (
               <>
-                <h3 className="border-t border-border pt-3 font-medium">
-                  参加中（{active.length}人）
-                </h3>
+                <div className="flex items-baseline justify-between gap-2 border-t border-border pt-3">
+                  <h3 className="font-medium">参加中（{active.length}人）</h3>
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    ドラッグ／長押しで並び替え
+                  </span>
+                </div>
                 {active.length ? (
                   <SortableList
                     rows={optimistic ?? active}
@@ -699,8 +725,9 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
                 )}
               </>
             )}
-            <h3 className="border-t border-border pt-3 font-medium">名鑑から追加</h3>
-            <p className="text-xs">まだ配属されていない名鑑のメンバーを追加できます。</p>
+            <h3 className="border-t border-border pt-3 font-medium">
+              名鑑から追加できるメンバー（{candidates.length}人）
+            </h3>
             <input
               type="search"
               aria-label="表示名検索"
@@ -713,22 +740,72 @@ export function ProjectMembersScreen({ projectId, projectName, isArchived, onClo
               <ul className="divide-y divide-border">
                 {candidates.map((m) => {
                   const candidate = data.connections.find((c) => c.id === m.provider_id);
-                  return (
-                    <li key={m.id} className="space-y-2 py-3">
-                      {candidate ? (
-                        <Identity provider={candidate} member={m} settings={m.effective_settings} />
-                      ) : (
+                  if (!candidate) {
+                    return (
+                      <li key={m.id} className="space-y-2 py-3">
                         <p>{m.name}：接続情報を取得できません</p>
+                        <p className="text-xs">{stateFor(list, m.id)}</p>
+                        <button
+                          type="button"
+                          className={action}
+                          disabled={lock || !candidate}
+                          onClick={() => begin({ mode: "assign", member: m })}
+                        >
+                          + 追加
+                        </button>
+                      </li>
+                    );
+                  }
+                  const sublineMain = m.provider_display_name;
+                  const sublineNotes = [
+                    candidate.is_enabled === 0 ? "接続無効（新規指名不可）" : null,
+                    m.is_archived === 1 ? "アーカイブ済み（新規指名不可）" : null,
+                    stateFor(list, m.id),
+                  ]
+                    .filter(Boolean)
+                    .join(" ・ ");
+                  return (
+                    <li key={m.id} className="space-y-1 py-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <MemberIcon
+                          memberId={m.id}
+                          themeColor={m.theme_color}
+                          name={m.name}
+                          iconPresetId={m.icon_preset_id}
+                          size="md"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <strong className="block min-w-0 truncate text-sm font-semibold">
+                            {m.name}
+                          </strong>
+                          {(sublineMain || sublineNotes) && (
+                            <p className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-xs text-muted-foreground">
+                              {sublineMain && (
+                                <span className="min-w-0 max-w-full truncate">{sublineMain}</span>
+                              )}
+                              {sublineNotes && (
+                                <span className="max-w-full shrink-0">
+                                  {sublineMain ? `・ ${sublineNotes}` : sublineNotes}
+                                </span>
+                              )}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className={action + " shrink-0"}
+                          disabled={lock}
+                          onClick={() => begin({ mode: "assign", member: m })}
+                        >
+                          + 追加
+                        </button>
+                      </div>
+                      <Adjustments value={m.effective_settings} />
+                      {candidate.observed_model_only === 1 && m.observed_model && (
+                        <p className="text-xs text-muted-foreground">
+                          観測モデル（参考）：{m.observed_model}
+                        </p>
                       )}
-                      <p className="text-xs">{stateFor(list, m.id)}</p>
-                      <button
-                        type="button"
-                        className={action}
-                        disabled={lock || !candidate}
-                        onClick={() => begin({ mode: "assign", member: m })}
-                      >
-                        + 追加
-                      </button>
                     </li>
                   );
                 })}

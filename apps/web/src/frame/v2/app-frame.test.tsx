@@ -211,11 +211,11 @@ describe("通常ルートのフレーム", () => {
     fireEvent.click(screen.getByRole("button", { name: "メニューを開く" }));
     const drawer = screen.getByRole("dialog", { name: "メニュー" });
     expect(screen.queryByTestId("c1-bottomnav")).toBeNull();
-    expect(within(drawer).getByRole("link", { name: "送信箱" })).toBeVisible();
+    // 再照合修正（2026-12-27）: ドロワーは正本 U-14/U-15 の形（送信箱行と利用モード切替は置かない）
+    expect(within(drawer).queryByRole("link", { name: "送信箱" })).toBeNull();
+    expect(within(drawer).queryByText("利用モード（表示選択のみ）")).toBeNull();
+    expect(within(drawer).getByRole("link", { name: "設定" })).toBeVisible();
     expect(within(drawer).getByText("AIチャット")).toBeVisible();
-    const mode = within(drawer).getByRole("button", { name: "会社" });
-    fireEvent.click(mode);
-    expect(mode).toHaveAttribute("aria-pressed", "true");
     const project = await within(drawer).findByTestId("project-item-p1");
     expect(project).toHaveTextContent("要対応 未取得");
     expect(project).toHaveAccessibleName("案件A 要対応 未取得");
@@ -398,7 +398,8 @@ describe("通常ルートのフレーム", () => {
     fireEvent.click(screen.getByTestId("project-member-stack"));
     const dialogA = await screen.findByRole("dialog", { name: "参加メンバー（1人）" });
     expect(within(dialogA).getByText("メンバーA")).toBeVisible();
-    fireEvent.click(within(dialogA).getByRole("button", { name: "閉じる" }));
+    // 再照合修正（2026-12-27）: ポップオーバーに閉じるボタンは無く、Esc で閉じる
+    fireEvent.keyDown(document, { key: "Escape" });
 
     await act(async () => {
       await router.navigate({ to: "/projects/$projectId", params: { projectId: "p2" } });
@@ -409,7 +410,7 @@ describe("通常ルートのフレーム", () => {
     const dialogPending = screen.getByRole("dialog", { name: "参加メンバー" });
     expect(within(dialogPending).getByText("表示できる参加メンバーがありません")).toBeVisible();
     expect(within(dialogPending).queryByText("メンバーA")).toBeNull();
-    fireEvent.click(within(dialogPending).getByRole("button", { name: "閉じる" }));
+    fireEvent.keyDown(document, { key: "Escape" });
 
     await act(async () => {
       releaseP2Members({

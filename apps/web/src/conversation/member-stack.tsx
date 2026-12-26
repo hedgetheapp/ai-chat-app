@@ -100,10 +100,17 @@ export function MemberStack({
           : "absolute right-0 top-full z-30 mt-2 max-h-[70vh] w-[min(20rem,calc(100vw-24px))] overflow-y-auto rounded-[12px] border border-border bg-background p-3 shadow-md"
       }
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-2 pb-1">
         <strong className="text-sm">{panelTitle}</strong>
-        <button type="button" className="min-h-11 px-3" onClick={close}>
-          閉じる
+        <button
+          type="button"
+          className="shrink-0 text-xs font-medium text-accent hover:underline"
+          onClick={() => {
+            close();
+            onCompose();
+          }}
+        >
+          編成する
         </button>
       </div>
       {members.length === 0 ? (
@@ -115,30 +122,21 @@ export function MemberStack({
             const role =
               typeof member.role_title === "string" && member.role_title.trim().length > 0
                 ? member.role_title
-                : "未確認";
+                : null;
             return (
               <li key={member.id} className="flex min-w-0 items-center gap-2 py-1.5">
                 <MemberIcon iconPresetId={member.icon_preset_id} name={name} size="sm" />
-                <div className="min-w-0 text-sm">
-                  <strong className="[overflow-wrap:anywhere]">{name}</strong>
-                  <div className="text-xs text-muted-foreground">役割：{role}</div>
-                  <div className="text-xs text-muted-foreground">状態：未確認</div>
-                </div>
+                <strong className="min-w-0 truncate text-sm font-semibold">{name}</strong>
+                {role && (
+                  <span className="ml-auto max-w-[55%] shrink-0 truncate text-xs text-muted-foreground">
+                    {role}
+                  </span>
+                )}
               </li>
             );
           })}
         </ul>
       )}
-      <button
-        type="button"
-        className="min-h-11 w-full rounded-[10px] text-sm text-accent"
-        onClick={() => {
-          close();
-          onCompose();
-        }}
-      >
-        編成する
-      </button>
     </div>
   );
 

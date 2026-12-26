@@ -95,6 +95,109 @@ function mockProjectMemberApis() {
   });
 }
 
+function mockProjectMemberApisWithNotes() {
+  const stamp = "2026-12-26T00:00:00.000Z";
+  const commonMember = {
+    role_id: null,
+    avatar_image_data: null,
+    icon_preset_id: null,
+    theme_color: null,
+    default_model: null,
+    default_effort: null,
+    default_custom_prompt: null,
+    updated_at: stamp,
+    effective_settings: { model: null, effort: null, custom_prompt: null, adjustments: [] },
+    rpg_level: null,
+    rpg_exp: null,
+    rpg_frame_tier: null,
+    total_active_sec: null,
+    completed_tasks_count: null,
+    created_docs_count: null,
+  };
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+
+    if (url.includes("/api/v1/projects/proj-1/members")) {
+      return Response.json({
+        assignments: [
+          {
+            id: "asg-1",
+            project_id: "proj-1",
+            member_id: "mem-1",
+            sort_order: 0,
+            is_active: 1,
+            override_model: null,
+            override_effort: null,
+            override_custom_prompt: null,
+            project_prompt_append: null,
+            updated_at: stamp,
+            member: {
+              name: "とても長い名前の参加中メンバー",
+              role_title: "とても長い役割名のメンバー",
+              icon_preset_id: null,
+              provider_id: "prov-off",
+              provider_display_name: "とても長いプロバイダ表示名プロバイダ",
+              is_archived: 1,
+            },
+            effective_settings: { model: null, effort: null, custom_prompt: null, adjustments: [] },
+          },
+        ],
+      });
+    }
+    if (url.includes("/api/v1/members")) {
+      return Response.json({
+        members: [
+          {
+            ...commonMember,
+            id: "mem-1",
+            name: "とても長い名前の参加中メンバー",
+            role_title: "とても長い役割名のメンバー",
+            provider_id: "prov-off",
+            provider_display_name: "とても長いプロバイダ表示名プロバイダ",
+            is_archived: 1,
+          },
+          {
+            ...commonMember,
+            id: "mem-2",
+            name: "とても長い名前の候補メンバー",
+            role_title: "候補の役割",
+            provider_id: "prov-off",
+            provider_display_name: "とても長いプロバイダ表示名プロバイダ",
+            is_archived: 0,
+          },
+        ],
+      });
+    }
+    if (url.includes("/api/v1/providers")) {
+      return Response.json({
+        providers: [
+          {
+            id: "prov-off",
+            provider_key: "codex-cli",
+            display_name: "とても長いプロバイダ表示名プロバイダ",
+            adapter_type: "codex_cli",
+            is_enabled: 0,
+            supports_model_selection: 0,
+            supports_effort_selection: 0,
+            supports_custom_prompt: 0,
+            supports_usage_reporting: 0,
+            supports_server_session: 0,
+            supports_file_injection: 0,
+            supports_streaming: 0,
+            observed_model_only: 0,
+            updated_at: stamp,
+            member_count: 0,
+            models: [],
+            jobs: { queued: 0, running: 0 },
+          },
+        ],
+      });
+    }
+
+    return new Response("Not Found", { status: 404 });
+  });
+}
+
 function Harness({ engine }: { engine: OutboxEngine }) {
   const [open, setOpen] = useState(false);
   return (
@@ -195,5 +298,39 @@ describe("ProjectMembersScreen modal behavior", () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(opener);
     expect(closeConnectedStates).toEqual([true]);
+  });
+
+  it("wraps and caps subline notes separately from the truncated main label", async () => {
+    mockProjectMemberApisWithNotes();
+    const engine = createOutboxEngineDouble();
+    render(<Harness engine={engine} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "メンバー編成を開く" }));
+    await screen.findByRole("dialog", { name: "テスト案件のメンバー編成" });
+
+    const assignmentRow = await screen.findByTestId("assignment-asg-1");
+    const assignmentNotes = within(assignmentRow).getByText(
+      (_, element) =>
+        element?.tagName === "SPAN" &&
+        (element.textContent?.includes("接続無効（新規指名不可）") ?? false) &&
+        (element.textContent?.includes("アーカイブ済み（新規指名不可）") ?? false),
+    );
+    expect(assignmentNotes.className).toContain("max-w-full");
+    expect(assignmentNotes.parentElement?.tagName).toBe("P");
+    expect(assignmentNotes.parentElement?.className).toContain("flex-wrap");
+    expect(assignmentNotes.closest("span.truncate")).toBeNull();
+
+    const candidateName = screen.getByText("とても長い名前の候補メンバー");
+    const candidateItem = candidateName.closest("li");
+    expect(candidateItem).not.toBeNull();
+    const candidateNotes = within(candidateItem as HTMLElement).getByText(
+      (_, element) =>
+        element?.tagName === "SPAN" &&
+        (element.textContent?.includes("接続無効（新規指名不可）") ?? false) &&
+        (element.textContent?.includes("未配属") ?? false),
+    );
+    expect(candidateNotes.className).toContain("max-w-full");
+    expect(candidateNotes.parentElement?.tagName).toBe("P");
+    expect(candidateNotes.parentElement?.className).toContain("flex-wrap");
   });
 });
