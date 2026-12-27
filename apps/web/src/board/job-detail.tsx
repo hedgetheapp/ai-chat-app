@@ -313,7 +313,14 @@ function JobBody({
           {job.target_member_name && <p>担当：{job.target_member_name}</p>}
           <BatonView baton={job.baton} name={sourceName} />
         </div>
-        {waiting && <ApprovalSummary job={job} boardTitle={titleFor(job.project_id, job.id)} />}
+        {waiting && (
+          <ApprovalSummary
+            job={job}
+            boardTitle={titleFor(job.project_id, job.id)}
+            conversation={error ? null : conversation}
+            openResult={(id) => open(id)}
+          />
+        )}
         {running && (
           <section aria-label="現在の工程" className="space-y-1 rounded-2xl border border-[#A8DAB5] bg-[#F7FCF8] p-3">
             <h4 className="font-semibold">現在の工程</h4>
@@ -467,19 +474,44 @@ function SessionId({ id }: { id: string | null }) {
   );
 }
 
-// The board's existing title lookup is scoped to (project,job); it identifies a job,
- // not an approval target, a concrete revision, or permission to write.
-export function ApprovalSummary({ job, boardTitle }: {
-  job: Pick<Job, "id" | "status_label" | "error">;
+// baton.ts commits waiting_approval together with result_message_id and records
+// approval_request. approve_job on success completes this job and queues its
+// successor for the same target member. This proves the job-level transition,
+// not the domain action, document, or revision inside the opaque request.
+type ApprovalSummaryJob = Pick<Job, "id" | "status_label" | "error"> & Partial<Pick<Job,
+  "status" | "project_id" | "conversation_id" | "message_id" | "result_message_id" | "target_member_name">>;
+
+export function ApprovalSummary({ job, boardTitle, conversation = null, openResult }: {
+  job: ApprovalSummaryJob;
   boardTitle?: string | null;
+  conversation?: Detail["conversation"];
+  openResult?: (id: string) => void;
 }) {
   const reason = [job.error?.code, job.error?.message].filter(Boolean).join(" / ");
+  // A known result row is the persisted request reference, not a user approval
+  // message. Only expose a read-only visit for the matching conversation/project.
+  const requestId = job.result_message_id;
+  const matched = job.status === "waiting_approval" &&
+    typeof requestId === "string" && requestId.trim() !== "" && requestId !== job.message_id &&
+    !!job.conversation_id && conversation !== null && conversation.id === job.conversation_id &&
+    conversation.project_id === job.project_id;
   return (
     <section aria-label="確認してほしい内容" className="space-y-1 rounded-2xl border border-border p-3">
       <h4 className="font-semibold">確認してほしい内容</h4>
       <p>対象ジョブ：{job.id}</p>
       {boardTitle?.trim() && <p>ボード上のジョブ名：{boardTitle}</p>}
       <p>状態：{job.status_label}</p>
+      {matched && (
+        <>
+          <p>確認内容：この依頼に対する後続作業の承認</p>
+          <p>承認成立時、このジョブは完了し、同じ担当{job.target_member_name?.trim() ? `（${job.target_member_name}）` : ""}の後続ジョブが受付されます。</p>
+          {openResult && (
+            <Button type="button" size="sm" variant="outline" onClick={() => openResult(requestId)}>
+              会話の承認依頼を読む
+            </Button>
+          )}
+        </>
+      )}
       <p>承認する操作・変更対象：未確認。元の会話の承認依頼で確認してください。</p>
       {reason && <p>ジョブに記録された理由：{reason}</p>}
     </section>

@@ -39,7 +39,7 @@ vi.mock("./parts", async (original) => ({
 }));
 
 const time = "2026-01-10T00:00:00Z";
-function fixture(status: string, conversation = true, extra: { job?: Record<string, unknown>; session?: unknown } = {}) {
+function fixture(status: string, conversation = true, extra: { job?: Record<string, unknown>; session?: unknown; relatedNotes?: unknown[] } = {}) {
   return parseDetail({
     job: {
       id: "job-test", job_type: "test", status,
@@ -49,11 +49,11 @@ function fixture(status: string, conversation = true, extra: { job?: Record<stri
       timing: {}, cancel_requested: false, ...extra.job,
     },
     conversation: conversation ? { id: "conv", scope_type: "project", project_id: "p", title: "会話" } : null,
-    execution_session: extra.session ?? null, related_tasks: [], related_notes: [], arrival_history: [], successor_jobs: [],
+    execution_session: extra.session ?? null, related_tasks: [], related_notes: extra.relatedNotes ?? [], arrival_history: [], successor_jobs: [],
   });
 }
 
-function mount(status: string, form: WindowContentProps["form"], conversation = true, extra: { job?: Record<string, unknown>; session?: unknown } = {}) {
+function mount(status: string, form: WindowContentProps["form"], conversation = true, extra: { job?: Record<string, unknown>; session?: unknown; relatedNotes?: unknown[] } = {}) {
   mocks.read.mockResolvedValue(fixture(status, conversation, extra));
   const content: WindowContentProps = {
     target: { kind: "job", id: "job-test" }, dirtyId: "s13-test", windowKey: "job:job-test",
@@ -137,6 +137,54 @@ describe("S13: JobDetail entry", () => {
     expect(region.getByText(/承認する操作・変更対象：未確認/)).toBeTruthy();
     expect(region.queryByText(/差分を見る/)).toBeNull();
     expect(mocks.go).not.toHaveBeenCalled();
+  });
+  it("summarizes the persisted job approval and opens the request read-only, without inventing a domain target", async () => {
+    mount("waiting_approval", "drawer", true, {
+      job: {
+        result_message_id: "request-msg",
+        target_member_name: "担当A",
+        // A payload can contain arbitrary fields. The board parser must still ignore them.
+        approval_payload: { operation: "example", document_id: "doc-unverified", text: "NOT_DISPLAYED" },
+      },
+      relatedNotes: [{ id: "doc-unverified", title: "改訂らしい文書", doc_status: "proposal" }],
+    });
+    const summary = within(await screen.findByRole("region", { name: "確認してほしい内容" }));
+    expect(summary.getByText("確認内容：この依頼に対する後続作業の承認")).toBeTruthy();
+    expect(summary.getByText("承認成立時、このジョブは完了し、同じ担当（担当A）の後続ジョブが受付されます。")).toBeTruthy();
+    expect(summary.getByText(/承認する操作・変更対象：未確認/)).toBeTruthy();
+    expect(summary.queryByText(/NOT_DISPLAYED|doc-unverified|差分を見る/)).toBeNull();
+    const approval = within(screen.getByTestId("s13-actions")).getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement;
+    expect(approval.disabled).toBe(true);
+    fireEvent.click(approval);
+    expect(mocks.go).not.toHaveBeenCalled();
+    fireEvent.click(summary.getByRole("button", { name: "会話の承認依頼を読む" }));
+    expect(mocks.go).toHaveBeenCalledWith(expect.objectContaining({
+      row: "result", projectId: "p", conversationId: "conv",
+      jobId: "job-test", messageId: "request-msg",
+    }));
+    expect(mocks.cancel).not.toHaveBeenCalled();
+  });
+  it.each([
+    { result_message_id: null },
+    { result_message_id: "" },
+    { result_message_id: "  " },
+    { result_message_id: "origin" },
+    { result_message_id: "r", conversation_id: "other" },
+    { result_message_id: "r", project_id: "other" },
+  ])("leaves an unmatched request unresolved (%j)", async (job) => {
+    mount("waiting_approval", "drawer", true, { job });
+    const summary = within(await screen.findByRole("region", { name: "確認してほしい内容" }));
+    expect(summary.getByText(/承認する操作・変更対象：未確認/)).toBeTruthy();
+    expect(summary.queryByText(/確認内容：この依頼/)).toBeNull();
+    expect(summary.queryByRole("button", { name: "会話の承認依頼を読む" })).toBeNull();
+    expect(summary.queryByText(/差分を見る/)).toBeNull();
+    expect(mocks.go).not.toHaveBeenCalled();
+  });
+  it("does not treat a result id alone as a matched request without a conversation", async () => {
+    mount("waiting_approval", "drawer", false, { job: { result_message_id: "request-msg" } });
+    const summary = within(await screen.findByRole("region", { name: "確認してほしい内容" }));
+    expect(summary.queryByRole("button", { name: "会話の承認依頼を読む" })).toBeNull();
+    expect(summary.getByText(/承認する操作・変更対象：未確認/)).toBeTruthy();
   });
   it.each(["sheet", "drawer", "floating"] as const)("reflects the host's effective form %s", async form => {
     mount("waiting_approval", form);
