@@ -3173,3 +3173,211 @@ describe("claim 追い越し後の再 claim 拒否：後続の確保が確定し
     testTimeout,
   );
 });
+
+describe("追い越し後の遅れた書込み拒否：後続の確保が確定した先行の書込みは確定しない（2026-12-27 再レビュー必須1）", () => {
+  let h: Harness;
+  beforeAll(async () => {
+    h = await createHarness();
+    await seed(h.appDb);
+  }, hookTimeout);
+  afterAll(async () => {
+    await h?.dispose();
+  }, hookTimeout);
+
+  async function expireLease(jobId: string): Promise<void> {
+    await h.appDb
+      .prepare("UPDATE ai_jobs SET lease_expires_at = ? WHERE id = ?")
+      .bind(PAST, jobId)
+      .run();
+  }
+
+  /**
+   * 先行の lease を未来へ戻す。
+   * 「失効直前に受け付けられた要求が、DB 到着だけ失効境界をまたいで滞留した」状態の再現。
+   * 書込み側の入口判定（所有・lease 生存）はこの状態では素通りするので、
+   * 止めるかどうかは後続ガードだけが決める。
+   */
+  async function reviveLease(jobId: string, expiresAt: string): Promise<void> {
+    await h.appDb
+      .prepare("UPDATE ai_jobs SET lease_expires_at = ? WHERE id = ?")
+      .bind(expiresAt, jobId)
+      .run();
+  }
+
+  it(
+    "反例1：後続が完了した後に届いた先行の遅れた complete は確定せず、結果は逆順にならない",
+    async () => {
+      await expireLiveLeases(h.appDb);
+      const jobA = "job-wf1-a";
+      const jobB = "job-wf1-b";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobA, turn_seq: 61 }));
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobB, turn_seq: 62 }));
+
+      const claimA = await claimOk(h, jobA, "exec-wf1", "req-wf1-a1");
+      expect(
+        okData(
+          await callTool(h, ACTOR_SECRET, "report_started", {
+            job_id: jobA,
+            attempt_generation: claimA.attempt_generation,
+            lease_token: claimA.lease_token,
+            executor_instance_id: "exec-wf1",
+          }),
+        ).started,
+      ).toBe("recorded");
+      await expireLease(jobA);
+
+      // 後続 B が追い越して確保・完了する。
+      const claimB = await claimOk(h, jobB, "exec-wf1", "req-wf1-b1");
+      const doneB = okData(
+        await callTool(h, ACTOR_SECRET, "complete_job", {
+          job_id: jobB,
+          attempt_generation: claimB.attempt_generation,
+          lease_token: claimB.lease_token,
+          executor_instance_id: "exec-wf1",
+          outcome: "completed",
+          content_md: "reply B",
+        }),
+      );
+      expect(doneB.result_id).toBe(jobB + ":1");
+      expect(await countMessages(h.appDb, jobB)).toBe(1);
+
+      // A の complete は失効直前に受け付けられ、到着だけが境界をまたいだものとして届く。
+      await reviveLease(jobA, FAR);
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "complete_job", {
+          job_id: jobA,
+          attempt_generation: claimA.attempt_generation,
+          lease_token: claimA.lease_token,
+          executor_instance_id: "exec-wf1",
+          outcome: "completed",
+          content_md: "reply A (late)",
+        }),
+        "stale_generation",
+      );
+      // A は終端せず、発言も載らない。結果の並びは B だけのまま。
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        attempt_generation: 1,
+        result_id: null,
+      });
+      expect(await countMessages(h.appDb, jobA)).toBe(0);
+    },
+    testTimeout,
+  );
+
+  it(
+    "反例2：後続が実行中の間に届いた先行の遅れた progress は受理されず、lease も蘇らない",
+    async () => {
+      await expireLiveLeases(h.appDb);
+      const jobA = "job-wf2-a";
+      const jobB = "job-wf2-b";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobA, turn_seq: 71 }));
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobB, turn_seq: 72 }));
+
+      const claimA = await claimOk(h, jobA, "exec-wf2", "req-wf2-a1");
+      expect(claimA.attempt_generation).toBe(1);
+      await expireLease(jobA);
+
+      // 後続 B が追い越して確保し、実行中。
+      const claimB = await claimOk(h, jobB, "exec-wf2", "req-wf2-b1");
+      expect(claimB.attempt_generation).toBe(1);
+      expect(await readJob(h.appDb, jobB)).toMatchObject({ status: "running" });
+
+      // A の progress は失効直前に受け付けられ、到着だけが境界をまたいだものとして届く。
+      // lease は「生きているが、進捗の延長幅（10分）より先に切れる」値に戻す。
+      // 修正前はここで延長が確定し、A の lease が B と並んで生き返る（fail-before）。
+      const revivedExpiry = new Date(Date.now() + 60_000).toISOString();
+      await reviveLease(jobA, revivedExpiry);
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "report_progress", {
+          job_id: jobA,
+          attempt_generation: claimA.attempt_generation,
+          lease_token: claimA.lease_token,
+          executor_instance_id: "exec-wf2",
+          phase: "generating",
+          live_text: "late progress",
+        }),
+        "stale_generation",
+      );
+      // 延長は確定せず、進捗行も残らない。
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        attempt_generation: 1,
+        lease_expires_at: revivedExpiry,
+      });
+      expect(await countProgressRows(h.appDb, jobA)).toBe(0);
+
+      // 対照：現在の保持者 B の進捗と完了は通常どおり進む。
+      const progressB = okData(
+        await callTool(h, ACTOR_SECRET, "report_progress", {
+          job_id: jobB,
+          attempt_generation: claimB.attempt_generation,
+          lease_token: claimB.lease_token,
+          executor_instance_id: "exec-wf2",
+          phase: "generating",
+          live_text: "progress B",
+        }),
+      );
+      expect(progressB.accepted).toBe(true);
+      const doneB = okData(
+        await callTool(h, ACTOR_SECRET, "complete_job", {
+          job_id: jobB,
+          attempt_generation: claimB.attempt_generation,
+          lease_token: claimB.lease_token,
+          executor_instance_id: "exec-wf2",
+          outcome: "completed",
+          content_md: "reply B",
+        }),
+      );
+      expect(doneB.result_id).toBe(jobB + ":1");
+    },
+    testTimeout,
+  );
+
+  it(
+    "反例3：後続が完了した後に届いた先行の遅れた started は記録されない",
+    async () => {
+      await expireLiveLeases(h.appDb);
+      const jobA = "job-wf3-a";
+      const jobB = "job-wf3-b";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobA, turn_seq: 81 }));
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobB, turn_seq: 82 }));
+
+      const claimA = await claimOk(h, jobA, "exec-wf3", "req-wf3-a1");
+      expect(claimA.attempt_generation).toBe(1);
+      // A は started を記録しないまま失効する。
+      await expireLease(jobA);
+
+      const claimB = await claimOk(h, jobB, "exec-wf3", "req-wf3-b1");
+      const doneB = okData(
+        await callTool(h, ACTOR_SECRET, "complete_job", {
+          job_id: jobB,
+          attempt_generation: claimB.attempt_generation,
+          lease_token: claimB.lease_token,
+          executor_instance_id: "exec-wf3",
+          outcome: "completed",
+          content_md: "reply B",
+        }),
+      );
+      expect(doneB.result_id).toBe(jobB + ":1");
+
+      // A の started は失効直前に受け付けられ、到着だけが境界をまたいだものとして届く。
+      await reviveLease(jobA, FAR);
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "report_started", {
+          job_id: jobA,
+          attempt_generation: claimA.attempt_generation,
+          lease_token: claimA.lease_token,
+          executor_instance_id: "exec-wf3",
+        }),
+        "stale_generation",
+      );
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        attempt_generation: 1,
+        started_at: null,
+      });
+    },
+    testTimeout,
+  );
+});
