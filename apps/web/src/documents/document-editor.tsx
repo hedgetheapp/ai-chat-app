@@ -1,6 +1,6 @@
 import { type MouseEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DocumentMarkdown as Markdown } from "./document-markdown";
-import { caretBox, logicalGutter, hitSourcePoint, selectionBoxes } from "./g7-editor-geometry";
+import { caretBox, hitSourcePoint, logicalGutter, selectionBoxes } from "./g7-editor-geometry";
 import {
   type Box,
   computeDisplayLayout,
@@ -73,7 +73,10 @@ export function Editor({
   layoutRef.current = measured;
   const line = sourceLine(body, sel[1] ?? 0);
   const [band, setBand] = useState<{ top: number; height: number } | null>(null);
-  const [gutter, setGutter] = useState<{ layout: NonNullable<typeof measured>; rows: { start: number; top: number }[] } | null>(null);
+  const [gutter, setGutter] = useState<{
+    layout: NonNullable<typeof measured>;
+    rows: { start: number; top: number }[];
+  } | null>(null);
   const [focused, setFocused] = useState(false);
   const [overlay, setOverlay] = useState<{
     layout: NonNullable<typeof measured>;
@@ -102,7 +105,9 @@ export function Editor({
     if (!r || !p || !frame) return;
     const measure = () => {
       const base = r.getBoundingClientRect();
-      const rowHeight = editorRowHeight(getComputedStyle(r).getPropertyValue("--doc-editor-line-height"));
+      const rowHeight = editorRowHeight(
+        getComputedStyle(r).getPropertyValue("--doc-editor-line-height"),
+      );
       const rawNodes = new Map(
         Array.from(r.querySelectorAll<HTMLElement>("[data-start]")).map(
           (n) => [Number(n.dataset.start), n] as const,
@@ -133,7 +138,10 @@ export function Editor({
           .map((row) => row.top);
         const firstTop = rowTops.length ? Math.min(...rowTops) : box.top;
         const physicalHeight = rowTops.length
-          ? Math.max(rowHeight, rowHeight * (1 + Math.round((Math.max(...rowTops) - firstTop) / rowHeight)))
+          ? Math.max(
+              rowHeight,
+              rowHeight * (1 + Math.round((Math.max(...rowTops) - firstTop) / rowHeight)),
+            )
           : box.height;
         const rendered = !unit.blank && !selected(unit, sel[0] ?? 0, sel[1] ?? 0);
         const natural = naturalNodes.get(unit.start);
@@ -200,7 +208,14 @@ export function Editor({
       const chosen = Array.from(r.querySelectorAll<HTMLElement>(".doc-current-line")).map((n) =>
         n.getBoundingClientRect(),
       );
-      setBand(cursorBand(base.top, chosen, measured?.rowHeight ?? editorRowHeight(getComputedStyle(r).getPropertyValue("--doc-editor-line-height"))));
+      setBand(
+        cursorBand(
+          base.top,
+          chosen,
+          measured?.rowHeight ??
+            editorRowHeight(getComputedStyle(r).getPropertyValue("--doc-editor-line-height")),
+        ),
+      );
     }
     measure();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
@@ -544,7 +559,12 @@ export function Editor({
     <fieldset disabled={disabled} className="doc-note-editor">
       <label>
         タイトル
-        <input className="doc-editor-title" readOnly={readOnly} value={title} onChange={(e) => update(e.target.value, body)} />
+        <input
+          className="doc-editor-title"
+          readOnly={readOnly}
+          value={title}
+          onChange={(e) => update(e.target.value, body)}
+        />
       </label>
       <div
         className={`doc-surface${customIndicator ? " doc-transformed-indicator" : ""}`}
@@ -564,7 +584,11 @@ export function Editor({
           {measured && gutter?.layout === measured && (
             <div className="doc-editor-gutter" aria-hidden="true">
               {gutter.rows.map((row, index) => (
-                <span key={row.start} data-current={row.start === line.start || undefined} style={{ top: row.top }}>
+                <span
+                  key={row.start}
+                  data-current={row.start === line.start || undefined}
+                  style={{ top: row.top }}
+                >
                   {index + 1}
                 </span>
               ))}
@@ -719,22 +743,50 @@ export function Editor({
         />
       </div>
       {(focused || auxFocus) && (
-        <div className="doc-editor-aux" role="group" aria-label="モバイル書式補助"
+        <div
+          className="doc-editor-aux"
+          role="group"
+          aria-label="モバイル書式補助"
           onFocus={() => setAuxFocus(true)}
           onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setAuxFocus(false);
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+              setAuxFocus(false);
           }}
         >
-          {([
-            [marks[0], "H2"], [marks[1], "B"], [["箇条書き", "- ", ""], "箇条書き"],
-            [marks[2], "チェック"], [marks[3], "リンク"],
-          ] as const).map(([[name, l, r], label]) => (
-            <button key={name} type="button" aria-label={`補助：${name}`} disabled={readOnly || composing}
-              onMouseDown={(event) => event.preventDefault()} onClick={() => format(l, r)}>{label}</button>
+          {(
+            [
+              [marks[0], "H2"],
+              [marks[1], "B"],
+              [["箇条書き", "- ", ""], "箇条書き"],
+              [marks[2], "チェック"],
+              [marks[3], "リンク"],
+            ] as const
+          ).map(([[name, l, r], label]) => (
+            <button
+              key={name}
+              type="button"
+              aria-label={`補助：${name}`}
+              disabled={readOnly || composing}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => format(l, r)}
+            >
+              {label}
+            </button>
           ))}
-          <button className="doc-aux-dismiss" type="button" aria-label="本文のフォーカスを外す" disabled={composing}
+          <button
+            className="doc-aux-dismiss"
+            type="button"
+            aria-label="本文のフォーカスを外す"
+            disabled={composing}
             onMouseDown={(event) => event.preventDefault()}
-            onClick={(event) => { el.current?.blur(); event.currentTarget.blur(); setAuxFocus(false); }}>⌄</button>
+            onClick={(event) => {
+              el.current?.blur();
+              event.currentTarget.blur();
+              setAuxFocus(false);
+            }}
+          >
+            ⌄
+          </button>
         </div>
       )}
     </fieldset>

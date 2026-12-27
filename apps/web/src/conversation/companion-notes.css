@@ -1,21 +1,131 @@
-.u21-notes { position:relative; min-height:0; min-width:0; flex:1; overflow:auto; }
-.u21-note-bar { display:flex; gap:.5rem; align-items:center; height:36px; box-sizing:border-box; }
-.u21-note-bar span, .u21-row span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.u21-scrim { position:absolute; inset:0; z-index:2; background:rgba(31,31,31,.16); overflow:hidden; }
-.u21-drawer { width:min(100%, 22rem); height:100%; overflow:auto; padding:.5rem; box-sizing:border-box; background:var(--background,Canvas); animation:u21-enter 180ms ease-out both; }
-.u21-scrim[data-closing="true"] .u21-drawer { animation:u21-exit 140ms ease-in both; }
-.u21-row { display:grid; text-align:start; padding:.5rem; width:100%; border:0; border-bottom:1px solid #F0F2F5; }
-.u21-row small { color:inherit; }
-@keyframes u21-enter { from {transform:translateX(-100%)} to {transform:translateX(0)} }
-@keyframes u21-exit { from {transform:translateX(0)} to {transform:translateX(-100%)} }
-@media (prefers-reduced-motion: reduce) { .u21-drawer, .u21-scrim[data-closing="true"] .u21-drawer { animation-duration:1ms; } }
+.u21-notes {
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  overflow: auto;
+}
+.u21-note-bar {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  height: 36px;
+  box-sizing: border-box;
+}
+.u21-note-bar span,
+.u21-row span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.u21-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: rgba(31, 31, 31, 0.16);
+  overflow: hidden;
+}
+.u21-drawer {
+  width: min(100%, 22rem);
+  height: 100%;
+  overflow: auto;
+  padding: 0.5rem;
+  box-sizing: border-box;
+  background: var(--background, Canvas);
+  animation: u21-enter 180ms ease-out both;
+}
+.u21-scrim[data-closing="true"] .u21-drawer {
+  animation: u21-exit 140ms ease-in both;
+}
+.u21-row {
+  display: grid;
+  text-align: start;
+  padding: 0.5rem;
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid #f0f2f5;
+}
+.u21-row small {
+  color: inherit;
+}
+@keyframes u21-enter {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+@keyframes u21-exit {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .u21-drawer,
+  .u21-scrim[data-closing="true"] .u21-drawer {
+    animation-duration: 1ms;
+  }
+}
 
-.u21-zone {position:relative}
-.u21-drop-hint {position:absolute;inset:0;z-index:15;pointer-events:none;display:grid;place-items:center;background:rgba(168,199,250,.23);animation:u21-zone-in 140ms ease-out both}
-.u21-drop-hint span {border-radius:999px;padding:.35rem .8rem;background:#d3e3fd;color:#163663}
-.u21-note-grip {user-select:none;cursor:grab;display:inline-flex;align-items:center;padding-inline:.25rem}
-.u21-note-grip:active,.u21-row[draggable=true]:active,.note-list-main[draggable=true]:active {animation:u21-lift 140ms ease-out both}
-.u21-landing:not([hidden]),.u21-zone .u21-notes:has(.doc-detail) {animation:u21-zone-in 160ms ease-out both}
-@keyframes u21-zone-in {from{opacity:0}to{opacity:1}}
-@keyframes u21-lift {to{transform:translateY(-1px)}}
-@media(prefers-reduced-motion:reduce) {.u21-drop-hint,.u21-landing,.u21-note-grip:active,.u21-notes:has(.doc-detail),.u21-row[draggable=true]:active,.note-list-main[draggable=true]:active {animation:none}}
+.u21-zone {
+  position: relative;
+}
+.u21-drop-hint {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  background: rgba(168, 199, 250, 0.23);
+  animation: u21-zone-in 140ms ease-out both;
+}
+.u21-drop-hint span {
+  border-radius: 999px;
+  padding: 0.35rem 0.8rem;
+  background: #d3e3fd;
+  color: #163663;
+}
+.u21-note-grip {
+  user-select: none;
+  cursor: grab;
+  display: inline-flex;
+  align-items: center;
+  padding-inline: 0.25rem;
+}
+.u21-note-grip:active,
+.u21-row[draggable="true"]:active,
+.note-list-main[draggable="true"]:active {
+  animation: u21-lift 140ms ease-out both;
+}
+.u21-landing:not([hidden]),
+.u21-zone .u21-notes:has(.doc-detail) {
+  animation: u21-zone-in 160ms ease-out both;
+}
+@keyframes u21-zone-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes u21-lift {
+  to {
+    transform: translateY(-1px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .u21-drop-hint,
+  .u21-landing,
+  .u21-note-grip:active,
+  .u21-notes:has(.doc-detail),
+  .u21-row[draggable="true"]:active,
+  .note-list-main[draggable="true"]:active {
+    animation: none;
+  }
+}

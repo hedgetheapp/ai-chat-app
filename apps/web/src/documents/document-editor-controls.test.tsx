@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, expect, expectTypeOf, it, vi } from "vitest";
 import { Editor, type Position } from "./document-editor";
 
@@ -22,29 +22,36 @@ it("has only the draft-editing contract, without persistence controls", () => {
   expect(update).toHaveBeenLastCalledWith("新しい題", "abc");
 });
 
-it.each([390, 959, 960, 1280])("omits the top toolbar and its four commands from the DOM at %ipx", (width) => {
-  const originalWidth = Object.getOwnPropertyDescriptor(window, "innerWidth");
-  Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
-  try {
-    const { container } = render(<Editor title="題" body="abc" update={vi.fn()} position={initial()} />);
-    const assertAbsent = () => {
-      // Inspect the DOM, not visibility: merely hiding the old header must fail.
-      expect(container.querySelector(".doc-editor-desktop-format, [role='toolbar']")).toBeNull();
-      for (const name of ["見出し2", "太字", "チェックリスト", "内部リンク"]) {
-        expect(screen.queryByLabelText(name, { exact: true })).toBeNull();
-      }
-    };
-    assertAbsent();
-    fireEvent.focus(screen.getByRole("textbox", { name: "本文" }));
-    assertAbsent();
-  } finally {
-    if (originalWidth) Object.defineProperty(window, "innerWidth", originalWidth);
-    else Reflect.deleteProperty(window, "innerWidth");
-  }
-});
+it.each([390, 959, 960, 1280])(
+  "omits the top toolbar and its four commands from the DOM at %ipx",
+  (width) => {
+    const originalWidth = Object.getOwnPropertyDescriptor(window, "innerWidth");
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    try {
+      const { container } = render(
+        <Editor title="題" body="abc" update={vi.fn()} position={initial()} />,
+      );
+      const assertAbsent = () => {
+        // Inspect the DOM, not visibility: merely hiding the old header must fail.
+        expect(container.querySelector(".doc-editor-desktop-format, [role='toolbar']")).toBeNull();
+        for (const name of ["見出し2", "太字", "チェックリスト", "内部リンク"]) {
+          expect(screen.queryByLabelText(name, { exact: true })).toBeNull();
+        }
+      };
+      assertAbsent();
+      fireEvent.focus(screen.getByRole("textbox", { name: "本文" }));
+      assertAbsent();
+    } finally {
+      if (originalWidth) Object.defineProperty(window, "innerWidth", originalWidth);
+      else Reflect.deleteProperty(window, "innerWidth");
+    }
+  },
+);
 
 it("accepts typed Markdown and never calls an old save handler on Ctrl+S or blur", () => {
-  const update = vi.fn(), oldSave = vi.fn(), pos = initial();
+  const update = vi.fn(),
+    oldSave = vi.fn(),
+    pos = initial();
   // No component prop is restored. Instrument an old JS caller to catch accidental use.
   const legacyCaller = { save: oldSave, saveDisabled: false };
   render(<Editor {...legacyCaller} title="題" body="abc" update={update} position={pos} />);
@@ -70,12 +77,20 @@ it("wraps the current selection with bold through the mobile accessory", () => {
 });
 
 it("auxiliary insertion uses the selected range; undo restores text and selection, redo reapplies it", () => {
-  const oldSave = vi.fn(), pos = initial();
+  const oldSave = vi.fn(),
+    pos = initial();
   const legacyCaller = { save: oldSave, saveDisabled: false };
   function Host() {
     const [body, setBody] = useState("abc");
-    return <Editor {...legacyCaller} title="題" body={body} position={pos}
-      update={(_title, next) => setBody(next)} />;
+    return (
+      <Editor
+        {...legacyCaller}
+        title="題"
+        body={body}
+        position={pos}
+        update={(_title, next) => setBody(next)}
+      />
+    );
   }
   render(<Host />);
   const field = screen.getByRole("textbox", { name: "本文" }) as HTMLTextAreaElement;
@@ -97,7 +112,8 @@ it("auxiliary insertion uses the selected range; undo restores text and selectio
 });
 
 it("forbids formatting during IME composition, readonly, or disabled states", () => {
-  const update = vi.fn(), pos = initial();
+  const update = vi.fn(),
+    pos = initial();
   const props = { title: "題", body: "abc", position: pos, update };
   const view = render(<Editor {...props} />);
   const field = screen.getByRole("textbox", { name: "本文" }) as HTMLTextAreaElement;

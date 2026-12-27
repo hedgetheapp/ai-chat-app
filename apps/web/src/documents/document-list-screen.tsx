@@ -1,17 +1,17 @@
-import { useNoteSource } from "./note-move";
-import { ordinary } from "./note-move-core";
 import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { Pin, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CreateForm } from "./document-create-form";
 import {
   createDocumentListUpdates,
-  formatNoteDateTime,
-  noteAuthor,
   type Filters,
+  formatNoteDateTime,
   listing,
+  noteAuthor,
   visible,
 } from "./documents-api";
+import { useNoteSource } from "./note-move";
+import { ordinary } from "./note-move-core";
 import { Feedback, useResource } from "./resource";
 import "./style.css";
 
@@ -27,7 +27,7 @@ function DocumentListContents({
   name = "未所属",
   archivedProject = false,
 }: ListProps) {
-  const source=useNoteSource();
+  const source = useNoteSource();
   const navigate = useNavigate();
   const hash = useLocation({ select: (l) => l.hash });
   const target = hash.startsWith("document-") ? hash.slice("document-".length) : null;
@@ -52,7 +52,8 @@ function DocumentListContents({
   // One gate per mounted list owner, including its manual/initial/segment reads.
   const [updates] = useState(createDocumentListUpdates);
   const load = useCallback(
-    (s: AbortSignal) => updates.read(() => listing(project, filters.archived || target !== null, s)),
+    (s: AbortSignal) =>
+      updates.read(() => listing(project, filters.archived || target !== null, s)),
     [project, filters.archived, target, updates],
   );
   const data = useResource(load);
@@ -138,8 +139,11 @@ function DocumentListContents({
       <div className="doc-filters">
         <label className="doc-search">
           <span>タイトル検索</span>
-          <input type="search" value={filters.query}
-            onChange={(e) => patch({ query: e.target.value })} />
+          <input
+            type="search"
+            value={filters.query}
+            onChange={(e) => patch({ query: e.target.value })}
+          />
         </label>
         <fieldset className="doc-segments">
           <legend>表示対象</legend>
@@ -180,34 +184,63 @@ function DocumentListContents({
           return (
             <li key={d.id} className="doc-result-row">
               <Link
-                {...source({id:d.id,project,pane:"center",valid:()=>!data.loading && !data.error && !archivedProject &&
-                  !filters.archived && ordinary(d,{id:d.id,project}),permit:fn=>fn(),release:()=>{/* list remains where it was */}})}
+                {...source({
+                  id: d.id,
+                  project,
+                  pane: "center",
+                  valid: () =>
+                    !data.loading &&
+                    !data.error &&
+                    !archivedProject &&
+                    !filters.archived &&
+                    ordinary(d, { id: d.id, project }),
+                  permit: (fn) => fn(),
+                  release: () => {
+                    /* list remains where it was */
+                  },
+                })}
                 className="note-list-main"
                 data-doc={d.id}
                 to="/documents/$documentId"
                 params={{ documentId: d.id }}
                 search={project ? {} : { fromProject: q.fromProject, fromTasks: q.fromTasks }}
-                onFocus={() => { focus.current = d.id; }}
+                onFocus={() => {
+                  focus.current = d.id;
+                }}
               >
                 <span className="note-list-title">{d.title}</span>
                 <span className="note-list-byline">
-                  <span aria-hidden="true" className="note-list-avatar">{Array.from(author)[0]}</span>
+                  <span aria-hidden="true" className="note-list-avatar">
+                    {Array.from(author)[0]}
+                  </span>
                   <span className="note-list-author">{author}</span>
                   <span aria-hidden="true"> ・ </span>
                   <span className="note-list-time">{formatNoteDateTime(d.updated_at)}</span>
                 </span>
               </Link>
-              {d.doc_status === "proposal" && (
-                d.base_document_id ? (
-                  <a className="note-list-review" href={`/documents/${encodeURIComponent(d.id)}/revision-review`}>
+              {d.doc_status === "proposal" &&
+                (d.base_document_id ? (
+                  <a
+                    className="note-list-review"
+                    href={`/documents/${encodeURIComponent(d.id)}/revision-review`}
+                  >
                     改訂案 比較・承認
                   </a>
-                ) : <span className="note-list-review">提案</span>
-              )}
+                ) : (
+                  <span className="note-list-review">提案</span>
+                ))}
               {(d.is_favorite === 1 || d.is_pinned_context === 1) && (
                 <span className="note-list-icons">
-                  {d.is_favorite === 1 && <span role="img" aria-label="ピン留め" title="ピン留め"><Pin size={14} aria-hidden="true" /></span>}
-                  {d.is_pinned_context === 1 && <span role="img" aria-label="AI参照" title="AI参照"><Sparkles size={14} aria-hidden="true" /></span>}
+                  {d.is_favorite === 1 && (
+                    <span role="img" aria-label="ピン留め" title="ピン留め">
+                      <Pin size={14} aria-hidden="true" />
+                    </span>
+                  )}
+                  {d.is_pinned_context === 1 && (
+                    <span role="img" aria-label="AI参照" title="AI参照">
+                      <Sparkles size={14} aria-hidden="true" />
+                    </span>
+                  )}
                 </span>
               )}
             </li>

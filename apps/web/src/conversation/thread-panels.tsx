@@ -15,12 +15,19 @@ type ExistingBoardPresentation = {
 // Lucide icons via lucide-react (U-16: 線幅 1.75px・丸端で統一)。
 function PanelIcon({ name }: { name: "thread" | "board" | "notes" }) {
   const Icon = name === "thread" ? MessageSquare : name === "board" ? Columns3 : NotebookText;
-  return <Icon aria-hidden="true" focusable="false" size={15} strokeWidth={1.75} className="shrink-0" />;
+  return (
+    <Icon aria-hidden="true" focusable="false" size={15} strokeWidth={1.75} className="shrink-0" />
+  );
 }
 
 // ThreadWorkspace remains the sole owner of list/thread/board. Selecting Notes is a
 // frame-local override, never a release of the thread target or an implicit close.
-export function DesktopPanelTabs({ project, notesSelected, onNotes, onLeaveNotes }: {
+export function DesktopPanelTabs({
+  project,
+  notesSelected,
+  onNotes,
+  onLeaveNotes,
+}: {
   project: string | null;
   notesSelected: boolean;
   onNotes: () => void;
@@ -28,38 +35,59 @@ export function DesktopPanelTabs({ project, notesSelected, onNotes, onLeaveNotes
 }) {
   const c = useThreadWorkspace();
   const board = c?.boardPresentation;
-  const count = project !== null && board?.projectId === project ? board.confirmationCount : undefined;
+  const count =
+    project !== null && board?.projectId === project ? board.confirmationCount : undefined;
   const hasCount = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
-  const button = "inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded px-1 py-1 text-xs aria-pressed:bg-accent aria-pressed:font-semibold focus-visible:outline";
+  const button =
+    "inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded px-1 py-1 text-xs aria-pressed:bg-accent aria-pressed:font-semibold focus-visible:outline";
   return (
     // biome-ignore lint/a11y/useSemanticElements: Preserve the existing button group and pressed semantics.
-    <div role="group" aria-label="パネル" className="flex min-w-0 flex-1 items-center overflow-x-auto">
-      <button type="button" className={button} disabled={!c}
+    <div
+      role="group"
+      aria-label="パネル"
+      className="flex min-w-0 flex-1 items-center overflow-x-auto"
+    >
+      <button
+        type="button"
+        className={button}
+        disabled={!c}
         aria-pressed={!notesSelected && (c?.tab === "thread" || c?.tab === "list")}
         onClick={() => {
           if (!c) return;
           onLeaveNotes();
           if (c.tab === "board") c.setTab(c.target && c.target.path === c.path ? "thread" : "list");
-        }}>
-        <PanelIcon name="thread" />スレッド
+        }}
+      >
+        <PanelIcon name="thread" />
+        スレッド
       </button>
-      <button type="button" className={button} disabled={!c}
+      <button
+        type="button"
+        className={button}
+        disabled={!c}
         aria-pressed={!notesSelected && c?.tab === "board"}
         onClick={() => {
           if (!c) return;
           onLeaveNotes();
           c.setTab("board");
-        }}>
-        <PanelIcon name="board" />ボード
+        }}
+      >
+        <PanelIcon name="board" />
+        ボード
         {hasCount && (
-          <span role="img" aria-label={`確認 ${count} 件`} title={`確認 ${count} 件`}
-            className="rounded-full bg-[#FEF7E0] px-1 text-xs text-[#B06000] tabular-nums">
+          <span
+            role="img"
+            aria-label={`確認 ${count} 件`}
+            title={`確認 ${count} 件`}
+            className="rounded-full bg-[#FEF7E0] px-1 text-xs text-[#B06000] tabular-nums"
+          >
             {count}
           </span>
         )}
       </button>
       <button type="button" className={button} aria-pressed={notesSelected} onClick={onNotes}>
-        <PanelIcon name="notes" />ノート
+        <PanelIcon name="notes" />
+        ノート
       </button>
     </div>
   );
@@ -69,9 +97,15 @@ export function DesktopPanelTabs({ project, notesSelected, onNotes, onLeaveNotes
 // local controls or scroll position on ordinary PC tab changes.
 function VisitedSurface({ visible, children }: { visible: boolean; children: ReactNode }) {
   const [visited, setVisited] = useState(false);
-  useLayoutEffect(() => { if (visible && !visited) setVisited(true); }, [visible, visited]);
+  useLayoutEffect(() => {
+    if (visible && !visited) setVisited(true);
+  }, [visible, visited]);
   if (!visible && !visited) return null;
-  return <div hidden={!visible} style={{ display: visible ? "contents" : "none" }}>{children}</div>;
+  return (
+    <div hidden={!visible} style={{ display: visible ? "contents" : "none" }}>
+      {children}
+    </div>
+  );
 }
 
 export function ThreadPanels({
@@ -147,13 +181,19 @@ export function ThreadPanels({
               if (c.tab === "board") c.setTab(targetInPath ? "thread" : "list");
             }}
           >
-            <span aria-hidden="true" className="mr-1 inline-flex size-4 items-center justify-center">
+            <span
+              aria-hidden="true"
+              className="mr-1 inline-flex size-4 items-center justify-center"
+            >
               💬
             </span>
             スレッド
           </button>
           <button type="button" aria-pressed={c.tab === "board"} onClick={() => c.setTab("board")}>
-            <span aria-hidden="true" className="mr-1 inline-flex size-4 items-center justify-center">
+            <span
+              aria-hidden="true"
+              className="mr-1 inline-flex size-4 items-center justify-center"
+            >
               ▤
             </span>
             ボード
@@ -181,10 +221,18 @@ export function ThreadPanels({
       )}
       {contentsInFrame ? (
         <>
-          <VisitedSurface key={`list:${surfaceKey}`} visible={listVisible}>{list}</VisitedSurface>
-          <VisitedSurface key={`board:${surfaceKey}`} visible={c.tab === "board"}>{board}</VisitedSurface>
+          <VisitedSurface key={`list:${surfaceKey}`} visible={listVisible}>
+            {list}
+          </VisitedSurface>
+          <VisitedSurface key={`board:${surfaceKey}`} visible={c.tab === "board"}>
+            {board}
+          </VisitedSurface>
         </>
-      ) : listVisible ? list : c.tab === "board" ? board : null}
+      ) : listVisible ? (
+        list
+      ) : c.tab === "board" ? (
+        board
+      ) : null}
       {c.notice && <p role="alert">{c.notice}</p>}
       <div ref={hostSlot} className="g3-host" hidden={c.tab !== "thread" || !targetInPath} />
     </div>

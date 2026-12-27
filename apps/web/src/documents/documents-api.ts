@@ -135,8 +135,12 @@ export async function write(path: string, method: "PATCH" | "POST", body: object
 }
 // Use the same authenticated request and response decoder as other document writes.
 export async function setFavorite(doc: Doc, isFavorite: boolean) {
-  const saved = await write(`${docPath(doc.id)}/favorite`, "POST",
-    { expected_revision: doc.revision, is_favorite: isFavorite }, doc.id);
+  const saved = await write(
+    `${docPath(doc.id)}/favorite`,
+    "POST",
+    { expected_revision: doc.revision, is_favorite: isFavorite },
+    doc.id,
+  );
   if (saved.is_favorite !== Number(isFavorite) || saved.revision < doc.revision) return invalid();
   return saved;
 }
@@ -165,8 +169,14 @@ export function formatNoteDateTime(iso: string): string {
   if (!Number.isFinite(ms)) return "日時不明";
   try {
     const parts = new Intl.DateTimeFormat("en-GB", {
-      timeZone: detectUserTimeZone(), calendar: "gregory", numberingSystem: "latn",
-      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+      timeZone: detectUserTimeZone(),
+      calendar: "gregory",
+      numberingSystem: "latn",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
       hourCycle: "h23",
     }).formatToParts(ms);
     const field = (key: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === key)?.value;
@@ -177,12 +187,16 @@ export function formatNoteDateTime(iso: string): string {
 }
 export function visible(rows: Doc[], f: Filters): Doc[] {
   const needle = f.query.trim().toLowerCase();
-  return rows.filter((d) =>
-    (d.doc_status === "archived") === f.archived && d.title.toLowerCase().includes(needle),
-  ).sort((a, b) =>
-    b.is_favorite - a.is_favorite || updatedTime(b.updated_at) - updatedTime(a.updated_at) ||
-    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-  );
+  return rows
+    .filter(
+      (d) => (d.doc_status === "archived") === f.archived && d.title.toLowerCase().includes(needle),
+    )
+    .sort(
+      (a, b) =>
+        b.is_favorite - a.is_favorite ||
+        updatedTime(b.updated_at) - updatedTime(a.updated_at) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
 }
 export function changes(base: Doc, title: string, body: string) {
   return {
@@ -386,7 +400,8 @@ export function createDocumentListUpdates() {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let waitingAt: number | undefined;
       function schedule() {
-        if (!attached || !dirty || reads !== 0 || timer !== undefined || waitingAt === starts) return;
+        if (!attached || !dirty || reads !== 0 || timer !== undefined || waitingAt === starts)
+          return;
         // Yield until the resource's completion handlers have unwound; do not cancel an old read.
         timer = setTimeout(() => {
           timer = undefined;
@@ -394,7 +409,9 @@ export function createDocumentListUpdates() {
           dirty = false;
           const epoch = starts;
           waitingAt = epoch; // several signals before a deferred loader begins share this request
-          const release = () => { if (waitingAt === epoch) waitingAt = undefined; };
+          const release = () => {
+            if (waitingAt === epoch) waitingAt = undefined;
+          };
           try {
             const result = refresh();
             if (result && typeof (result as PromiseLike<unknown>).then === "function") {
@@ -408,8 +425,12 @@ export function createDocumentListUpdates() {
       }
       function receive(event: Event) {
         const detail: unknown = (event as CustomEvent<unknown>).detail;
-        if (!detail || typeof detail !== "object" ||
-            typeof (detail as { id?: unknown }).id !== "string") return;
+        if (
+          !detail ||
+          typeof detail !== "object" ||
+          typeof (detail as { id?: unknown }).id !== "string"
+        )
+          return;
         if (waitingAt === starts) return;
         dirty = true;
         schedule();

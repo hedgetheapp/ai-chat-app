@@ -64,24 +64,32 @@ export function Actions({
       M("最新の状態を取得しました");
     }
   }
-  async function submit(action: "promote" | "archive" | "pinned" | "favorite", snap: Detail, pin?: boolean) {
+  async function submit(
+    action: "promote" | "archive" | "pinned" | "favorite",
+    snap: Detail,
+    pin?: boolean,
+  ) {
     if (readonly || lock.current || unknown) return;
     lock.current = true;
     B(true);
     D(null);
     onHold?.(true);
     let needsCheck = false;
-    P(action === "pinned" ? pin ?? null : null);
+    P(action === "pinned" ? (pin ?? null) : null);
     M("送信中");
     try {
       if (action === "favorite") {
         await setFavorite(snap, !snap.is_favorite);
-      } else await write(
-        `${docPath(snap.id)}/${action}`,
-        "POST",
-        { expected_revision: snap.revision, ...(pin !== undefined && { is_pinned_context: pin }) },
-        snap.id,
-      );
+      } else
+        await write(
+          `${docPath(snap.id)}/${action}`,
+          "POST",
+          {
+            expected_revision: snap.revision,
+            ...(pin !== undefined && { is_pinned_context: pin }),
+          },
+          snap.id,
+        );
       if (!(await refresh())) throw new Error("reload");
       P(null);
       M("保存しました");
@@ -90,7 +98,10 @@ export function Actions({
         M(`変更できませんでした：${e.code}`);
         P(null);
         if (e.status === 409) {
-          if (!(await refresh())) { needsCheck = true; U(true); }
+          if (!(await refresh())) {
+            needsCheck = true;
+            U(true);
+          }
         }
       } else {
         needsCheck = true;
@@ -104,13 +115,20 @@ export function Actions({
     }
   }
   const disabled = busy || unknown;
-  const toggles = <>
-    {showFavorite && <button type="button" className="s18-note-favorite"
-      aria-label="お気に入り" aria-pressed={!!doc.is_favorite}
-      disabled={readonly || disabled || doc.doc_status === "archived"}
-      onClick={() => void submit("favorite", doc)}>
-      <span aria-hidden="true">{doc.is_favorite ? "★" : "☆"}</span>
-    </button>}
+  const toggles = (
+    <>
+      {showFavorite && (
+        <button
+          type="button"
+          className="s18-note-favorite"
+          aria-label="お気に入り"
+          aria-pressed={!!doc.is_favorite}
+          disabled={readonly || disabled || doc.doc_status === "archived"}
+          onClick={() => void submit("favorite", doc)}
+        >
+          <span aria-hidden="true">{doc.is_favorite ? "★" : "☆"}</span>
+        </button>
+      )}
       {doc.project_id && (
         <p>
           {doc.doc_status === "archived" ? (
@@ -135,7 +153,8 @@ export function Actions({
           {desired !== null && `（保存済み：${doc.is_pinned_context ? "ON" : "OFF"}）`}
         </p>
       )}
-  </>;
+    </>
+  );
   return (
     <div>
       {!readonly && doc.doc_status !== "archived" && (
