@@ -45,9 +45,12 @@ describe("C1 only, synthetic sources / semantic structure", () => {
     expect(screen.queryByRole("button", { name: "左ペインを再表示" })).toBeNull();
     expect(screen.queryByRole("button", { name: "右ペインを再表示" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "左ペインを閉じる" }));
-    expect(screen.getByRole("button", { name: "左ペインを再表示" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "左ペインを再表示" })).toBeVisible();
+    expect(screen.queryByRole("navigation", { name: "左ナビ" })).toBeNull();
     expect(screen.queryByRole("button", { name: "右ペインを再表示" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "左ペインを再表示" }));
+    expect(screen.getByRole("navigation", { name: "左ナビ" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "左ペインを閉じる" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "左ペインを再表示" })).toBeNull();
   });
   it("keeps bottom navigation on all four roots and not on their children", () => {

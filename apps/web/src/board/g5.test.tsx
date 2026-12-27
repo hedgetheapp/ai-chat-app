@@ -295,8 +295,8 @@ function memberA() {
 function sectionsA() {
   const scope = within(memberA());
   return {
-    approval: within(scope.getByRole("region", { name: "あなたの承認待ち" })),
-    other: within(scope.getByRole("region", { name: "その他の要対応（承認以外）" })),
+    approval: within(scope.getByRole("region", { name: "あなたの確認" })),
+    other: within(scope.getByRole("region", { name: "その他の要対応" })),
   };
 }
 
@@ -322,7 +322,7 @@ it("R1: approval and manual review are separate within the same group in narrow 
     expect(approval.queryByTestId("board-card-review-one")).toBeNull();
     expect(other.getByTestId("board-card-review-one")).toBeVisible();
     expect(other.queryByTestId("board-card-approval-one")).toBeNull();
-    expect(approval.getByRole("heading", { name: /あなたの承認待ち.*表示 1 件/ })).toBeVisible();
+    expect(approval.getByRole("heading", { name: /あなたの確認.*表示 1 件/ })).toBeVisible();
     expect(other.getByRole("heading", { name: /その他の要対応.*表示 1 件/ })).toBeVisible();
     expect(approval.queryByText(/省略分は状態未確認/)).toBeNull();
   };

@@ -1,4 +1,5 @@
 export const PANE_KEY = "ai-chat-app:ui-v2-panes:v1";
+export const LEFT_RAIL_WIDTH = 56;
 export const bounds = { left: [180, 232, 360], right: [300, 392, 560] } as const;
 export type Side = keyof typeof bounds;
 export interface Pref {
@@ -47,13 +48,21 @@ export function savePanes(prefs: Prefs, storage?: Store) {
 }
 export function layout(viewport: number, p: Prefs, available = viewport) {
   const desktop = viewport >= 960;
-  let left = desktop && (p.left.open ?? true) ? clamp(p.left.width, "left") : 0;
+  const leftExpanded = desktop && (p.left.open ?? true);
+  let left = desktop ? (leftExpanded ? clamp(p.left.width, "left") : LEFT_RAIL_WIDTH) : 0;
   let right = desktop && (p.right.open ?? viewport >= 1200) ? clamp(p.right.width, "right") : 0;
-  const handles = () => (left ? 10 : 0) + (right ? 10 : 0);
+  const leftRail = () => !leftExpanded && left === LEFT_RAIL_WIDTH;
+  const handles = () => (left && !leftRail() ? 10 : 0) + (right ? 10 : 0);
   const short = () => Math.max(0, left + right + handles() + 360 - available);
   if (right) right -= Math.min(short(), right - bounds.right[0]);
-  if (left) left -= Math.min(short(), left - bounds.left[0]);
+  if (left && !leftRail()) left -= Math.min(short(), left - bounds.left[0]);
   if (right && short()) right = 0;
   if (left && short()) left = 0; // a narrow host container, not a preference
-  return { desktop, left, right, center: Math.max(0, available - left - right - handles()) };
+  return {
+    desktop,
+    left,
+    leftRail: leftRail(),
+    right,
+    center: Math.max(0, available - left - right - handles()),
+  };
 }

@@ -11,6 +11,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { fetchMembers } from "./api";
+import { conversationSessionStore } from "./store";
 import { ThreadCardDetail } from "./thread-card-detail";
 import { type IndexSnapshot, requestIndex, type ThreadRef } from "./thread-index-model";
 import type { ConversationMember, ProjectViewTab } from "./types";
@@ -27,11 +28,17 @@ export type BoardPresentation = {
   readonly view: ReactNode;
   readonly confirmationCount?: number;
 };
+export type OriginThreadRef = {
+  readonly id: string | null;
+  readonly parent_id: string;
+  readonly root_id: string;
+  readonly project_id: string | null;
+};
 type TargetInput =
   | { kind: "card"; ref: ThreadRef }
   | {
       kind: "origin";
-      ref: ThreadRef;
+      ref: OriginThreadRef;
       owner: symbol;
       surface: symbol;
       mini: boolean;
@@ -39,15 +46,14 @@ type TargetInput =
     };
 type Target = TargetInput & { path: string; generation: number };
 export type IndexState = "idle" | "loading" | "ready" | "error";
-const equal = (a: ThreadRef, b: ThreadRef) =>
-  a.id === b.id &&
-  a.parent_id === b.parent_id &&
-  a.root_id === b.root_id &&
-  a.project_id === b.project_id;
+const sameOrigin = (a: OriginThreadRef, b: OriginThreadRef) =>
+  a.parent_id === b.parent_id && a.root_id === b.root_id && a.project_id === b.project_id;
+const equal = (a: OriginThreadRef, b: OriginThreadRef) => a.id === b.id && sameOrigin(a, b);
 type Workspace = {
   tab: PanelTab;
   setTab: (t: PanelTab) => void;
   target: Target | null;
+  canOpenOrigin: (ref: OriginThreadRef) => boolean;
   open: (t: TargetInput) => boolean;
   release: (id: symbol) => void;
   close: () => boolean;
@@ -266,6 +272,16 @@ export function ThreadWorkspace({
     return () => ac.abort();
   }, [needMembers, seq]);
   const allowed = useCallback(() => {
+    const current = targetRef.current;
+    if (
+      current?.kind === "origin" &&
+      current.ref.id === null &&
+      conversationSessionStore.isPendingThreadSubmitting(current.ref.parent_id, current.ref.root_id)
+    ) {
+      setNotice("スレッド作成中です。完了するまで閉じたり切り替えたりできません。");
+      setTab("thread");
+      return false;
+    }
     if (!(dirtyNowRef.current?.() ?? dirtyRef.current)) return true;
     setNotice(
       "未保存の入力があります。元のスレッドで保存するか既存の編集操作で取り消してから切り替えてください。",
@@ -307,9 +323,35 @@ export function ThreadWorkspace({
       closePath(old);
     }
   }, [path, closePath]);
+  const canOpenOrigin = useCallback(
+    (ref: OriginThreadRef) => {
+      const old = targetRef.current;
+      if (!old) return true;
+      if (old.path === pathRef.current && equal(old.ref, ref)) return true;
+      return allowed();
+    },
+    [allowed],
+  );
   const open = useCallback(
     (t: TargetInput) => {
       const old = targetRef.current;
+      if (
+        old &&
+        old.kind === "origin" &&
+        t.kind === "origin" &&
+        old.owner === t.owner &&
+        old.path === pathRef.current &&
+        old.ref.id === null &&
+        t.ref.id !== null &&
+        sameOrigin(old.ref, t.ref)
+      ) {
+        // Same origin owner promoted from pending to a real thread ID.
+        // Keep the existing owner, generation, and mounted subtree intact.
+        const next: Target = { ...t, path: pathRef.current, generation: old.generation };
+        targetRef.current = next;
+        setTarget(next);
+        return true;
+      }
       if (old && old.path === pathRef.current && equal(old.ref, t.ref)) {
         if (old.kind === "origin" && t.kind === "origin" && old.owner !== t.owner) {
           // Mini/window and main can share one expanded store. The existing owner is authoritative;
@@ -401,6 +443,7 @@ export function ThreadWorkspace({
       tab,
       setTab,
       target,
+      canOpenOrigin,
       open,
       release,
       close,
@@ -434,6 +477,7 @@ export function ThreadWorkspace({
     [
       tab,
       target,
+      canOpenOrigin,
       open,
       release,
       close,
@@ -493,14 +537,16 @@ export function ThreadHandoff({
   surface,
   mini = false,
   verified = true,
+  claimSeq = 0,
 }: {
-  thread: ThreadRef;
+  thread: OriginThreadRef;
   visible: boolean;
   dismiss: () => void;
   children: ReactNode | ((visible: boolean) => ReactNode);
   surface?: symbol;
   mini?: boolean;
   verified?: boolean;
+  claimSeq?: number;
 }) {
   const c = useThreadWorkspace(),
     owner = useRef(Symbol("origin")),
@@ -514,6 +560,7 @@ export function ThreadHandoff({
     release = c?.release;
   // Register at activation; tab changes and temporary hiding do not release the owner.
   useLayoutEffect(() => {
+    void claimSeq;
     if (!visible || !open) return;
     open({
       kind: "origin",
@@ -523,14 +570,24 @@ export function ThreadHandoff({
       mini,
       dismiss: () => callback.current(),
     });
-  }, [visible, id, parent_id, root_id, project_id, open, mini]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: 依存はレビュー通過時の形に固定する（不足分を足すと購読・取得の発火条件が変わるため、統合では追加しない）
+  }, [visible, id, parent_id, root_id, project_id, open, mini, claimSeq]);
+  const prevIdRef = useRef<string | null>(id);
+  useLayoutEffect(() => {
+    const prevId = prevIdRef.current;
+    prevIdRef.current = id;
+    if (prevId !== null && prevId !== id) release?.(owner.current);
+  }, [release, id]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 親・起点・プロジェクトの切替時にも cleanup で所有権を解放する必要があるため（pending -> confirmed 昇格時の id 変更だけ除外する）
   useLayoutEffect(() => {
     const token = owner.current;
     return () => release?.(token);
-  }, [release, id, parent_id, root_id, project_id]);
+  }, [release, parent_id, root_id, project_id]);
   const t = c?.target,
-    owned = t?.kind === "origin" && t.owner === owner.current && equal(t.ref, thread);
+    owned =
+      t?.kind === "origin" &&
+      t.owner === owner.current &&
+      sameOrigin(t.ref, thread) &&
+      (t.ref.id === thread.id || (t.ref.id === null && thread.id !== null));
   const connected = !!c?.host && !!c.portal && c.portal.parentNode === c.host && c.host.isConnected;
   // Mount the one native editor only once its host exists; keep the same subtree
   // across list/board and temporary slot handoff. Never start a new detached editor.
@@ -555,10 +612,10 @@ export function ThreadHandoff({
           <div
             className="g3-detail"
             data-g3-parent={parent_id}
-            data-g3-thread={id}
+            data-g3-thread={id ?? undefined}
             data-g3-root={root_id}
             data-g3-generation={t?.generation}
-            data-g3-verified={verified}
+            data-g3-verified={id !== null && verified}
             hidden={!visible}
           >
             {typeof children === "function" ? children(!!shown) : children}
