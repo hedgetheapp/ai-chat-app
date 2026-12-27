@@ -26,8 +26,7 @@ import {
 import { ConversationComposer, storageBlocked } from "./composer";
 import { ConfirmBar } from "./confirm-bar";
 import { useOpenNote } from "../documents/use-open-note";
-import { readNoteIndex, type NoteIndex } from "../documents/note-index";
-import type { NoteScope } from "../documents/note-reference";
+import { noteConversationKnown, useNoteReferenceView } from "../documents/use-note-reference-view";
 import { ConversationStopBar } from "./conversation-stop";
 import "./stage-one.css";
 import { InlineThread } from "./inline-thread";
@@ -210,49 +209,19 @@ export function ConversationView({
     () => conversationSessionStore.getViewState(conversationId),
   );
 
-  // ノート参照（U-24）：アクセス確認済みの会話束縛（会話＋プロジェクト）だけを
-  // コンポーザと Markdown へ渡す。プロジェクトが無い会話では渡さない。
-  // 束縛が変わったら旧 scope は isCurrent() が false になり、購読者へも通知する。
-  const noteBinding = useRef({ key: "", listeners: new Set<() => void>() });
-  const noteScope = useMemo<NoteScope | undefined>(() => {
-    if (!projectId) return undefined;
-    const revision = `${conversationId}:${projectId}`;
-    return {
-      conversationId,
-      projectId,
-      revision,
-      isCurrent: () => noteBinding.current.key === revision,
-      subscribe: (onChange: () => void) => {
-        noteBinding.current.listeners.add(onChange);
-        return () => {
-          noteBinding.current.listeners.delete(onChange);
-        };
-      },
-    };
-  }, [conversationId, projectId]);
-  useEffect(() => {
-    const key = projectId ? `${conversationId}:${projectId}` : "";
-    if (noteBinding.current.key !== key) {
-      noteBinding.current.key = key;
-      for (const fn of [...noteBinding.current.listeners]) fn();
-    }
-  }, [conversationId, projectId]);
-
-  // バブル内チップ表示用に、表示中会話のノート一覧（タイトルのみ）を読み込む。
-  const [noteIndex, setNoteIndex] = useState<NoteIndex | null>(null);
-  useEffect(() => {
-    setNoteIndex(null);
-    if (!noteScope) return;
-    const controller = new AbortController();
-    void readNoteIndex(noteScope, conversationId, controller.signal).then((index) => {
-      if (!controller.signal.aborted) setNoteIndex(index);
-    });
-    return () => controller.abort();
-  }, [noteScope, conversationId]);
-  const noteView =
-    noteScope && noteIndex && noteIndex.scope === noteScope
-      ? { conversationId, scope: noteScope, index: noteIndex }
-      : undefined;
+  // U-24: project の存在と既存の会話同期状態は失効の信号として使う。
+  // 会話同期の成功そのものをノートの新しい認可とは扱わない。
+  const readLiveNoteConversation = useCallback(
+    () => noteConversationKnown(conversationSession(engine, conversationId).snapshot(), conversationId),
+    [engine, conversationId],
+  );
+  const { noteScope, noteView } = useNoteReferenceView(
+    engine,
+    conversationId,
+    projectId,
+    !!currentProject && noteConversationKnown(session, conversationId),
+    readLiveNoteConversation,
+  );
 
   // メンバー一覧取得（名前解決用の全メンバー＋指名先候補）
   const [allMembers, setAllMembers] = useState<readonly ConversationMember[]>([]);

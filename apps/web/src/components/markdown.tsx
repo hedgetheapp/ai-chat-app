@@ -31,7 +31,13 @@ export function Markdown({ content, baseUrl, className, noteView, onNoteOpen }: 
     // isCurrent is checked again at activation, even before React commits the invalidation.
     const noteTitle = (id: string) => ok && scope && noteView && scope === noteView.index.scope &&
       scope.isCurrent() && current(scope, noteView.conversationId) ? titles.get(id) : undefined;
-    return renderMarkdownToReact(content, { baseUrl, noteTitle, onNoteOpen: ok ? onNoteOpen : undefined });
+    // Stale DOM handlers must not open a detail between revocation and the next commit.
+    const openCurrent: NoteOpenHandler | undefined = ok && onNoteOpen && scope && noteView
+      ? (...args) => {
+          if (scope === noteView.index.scope && current(scope, noteView.conversationId)) onNoteOpen(...args);
+        }
+      : undefined;
+    return renderMarkdownToReact(content, { baseUrl, noteTitle, onNoteOpen: openCurrent });
   },[content,baseUrl,ok,noteView,scope,onNoteOpen]);
 
   return (
