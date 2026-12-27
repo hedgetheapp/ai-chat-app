@@ -38,7 +38,7 @@ export function MessageActionBubble({
   const [selecting, select] = useState(false);
   const [closing, closeAnim] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
-  const bubble = useRef<HTMLDivElement>(null);
+  const bubble = useRef<HTMLElement>(null);
   const gesture = useRef<(Point & { pointer: number; fired: boolean }) | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const exitTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -88,6 +88,7 @@ export function MessageActionBubble({
   useEffect(() => {
     if (selecting) dialog.current?.querySelector<HTMLElement>(".cv-select-text")?.focus();
   }, [selecting]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 画面モード・操作可否・発言IDの変更自体がタイマー破棄とダイアログ解除の契機。
   useEffect(() => {
     // Invalidate pending gestures/dialog when viewport mode or availability changes.
     open(null);
@@ -99,7 +100,7 @@ export function MessageActionBubble({
       gesture.current = null;
     };
   }, [mobile, enabled, id]);
-  function down(e: ReactPointerEvent<HTMLDivElement>) {
+  function down(e: ReactPointerEvent<HTMLElement>) {
     resetGesture();
     if (
       !mobile ||
@@ -119,13 +120,13 @@ export function MessageActionBubble({
       show(g);
     }, 300);
   }
-  function move(e: ReactPointerEvent<HTMLDivElement>) {
+  function move(e: ReactPointerEvent<HTMLElement>) {
     const g = gesture.current;
     if (!g || g.pointer !== e.pointerId) return;
     if (Math.abs(e.clientY - g.y) > 12) resetGesture();
     else if (Math.abs(e.clientX - g.x) > 8) stopTimer();
   }
-  function up(e: ReactPointerEvent<HTMLDivElement>) {
+  function up(e: ReactPointerEvent<HTMLElement>) {
     const g = gesture.current;
     resetGesture();
     if (
@@ -146,11 +147,12 @@ export function MessageActionBubble({
   const glyph = { size: 17, strokeWidth: 1.75, "aria-hidden": true } as const;
   return (
     <>
-      <div
+      <article
         ref={bubble}
         className="cv-bubble"
         data-cv-bubble=""
         data-unitb-mobile={mobile || undefined}
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: 子の操作とは別に、発言自体にTabで移動しShift+F10で操作を開く。
         tabIndex={0}
         aria-haspopup="dialog"
         aria-label="発言（操作は Shift+F10）"
@@ -176,8 +178,9 @@ export function MessageActionBubble({
         onPointerLeave={resetGesture}
       >
         {children}
-      </div>
+      </article>
       {point && (
+        // biome-ignore lint/a11y/useKeyWithClickEvents: 背景座標のクリックだけを扱う。キーで閉じる処理はネイティブdialogのcancelが担う。
         <dialog
           ref={dialog}
           aria-label={selecting ? "テキストを選択" : "メッセージの操作"}
@@ -203,6 +206,7 @@ export function MessageActionBubble({
         >
           {selecting ? (
             <>
+              {/* biome-ignore lint/a11y/noNoninteractiveTabindex: 選択用本文にフォーカスし、Tabで閉じるボタンからも戻れる順序を保つ。 */}
               <div className="cv-select-text" tabIndex={0}>
                 {text}
               </div>

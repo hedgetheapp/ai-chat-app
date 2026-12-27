@@ -155,6 +155,7 @@ function EditorSurface({
     return !!box && (x < box.left || x >= box.right || y < box.top || y >= box.bottom);
   };
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: 押下とクリックがともに背景の時だけ閉じる。キーボードはcancelと閉じるボタンを使う。
     <dialog
       ref={dialog}
       className="member-editor-surface"

@@ -5,7 +5,6 @@ dialog.member-editor-surface {
   box-sizing: border-box;
   width: 100%;
   height: 100%;
-  height: 100dvh;
   max-width: 100%;
   max-height: 100%;
   margin: 0;
@@ -13,6 +12,11 @@ dialog.member-editor-surface {
   border: 0;
   color: var(--color-foreground, CanvasText);
   background: var(--color-background, Canvas);
+}
+@supports (height: 100dvh) {
+  dialog.member-editor-surface {
+    height: 100dvh;
+  }
 }
 dialog.member-editor-surface[open] {
   display: flex;
