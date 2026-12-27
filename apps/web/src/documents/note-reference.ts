@@ -42,3 +42,57 @@ export function insert(text: string, start: number, end: number, row: NoteMeta) 
   const token = "[📄 "+label+"](note:"+row.id+")";
   return {text:text.slice(0,t.start)+token+text.slice(t.end), caret:t.start+token.length};
 }
+
+// Offsets match the native textarea (UTF-16), not bytes or code points. Only the
+// canonical escape form produced by insert() is interpreted as an editable chip.
+export type NoteRun = { rawStart:number; rawEnd:number; start:number; end:number; label:string };
+export function noteProjection(raw:string) {
+  const runs:NoteRun[]=[]; let text="", pos=0;
+  for (const m of raw.matchAll(/\[📄 ((?:\\[!-/:-@\[-\x60{-~]|[^!-/:-@\[-\x60{-~\r\n])+)\]\(note:([0-9a-f-]{36})\)/gi)) {
+    const startRaw=m.index!, label=m[1]!.replace(/\\([!-/:-@\[-\x60{-~])/g,"$1");
+    if (!validNoteId(m[2]!) || label.replace(/[!-/:-@[-\x60{-~]/g,c=>"\\"+c)!==m[1]) continue;
+    text+=raw.slice(pos,startRaw); const start=text.length;
+    text+="📄 "+label; pos=startRaw+m[0].length;
+    runs.push({rawStart:startRaw,rawEnd:pos,start,end:text.length,label});
+  }
+  return {raw,text:text+raw.slice(pos),runs};
+}
+export type NoteProjection = ReturnType<typeof noteProjection>;
+export function rawOffset(p:NoteProjection,i:number,edge:"left"|"right") {
+  let delta=0;
+  for(const t of p.runs) {
+    if(i<=t.start)break;
+    if(i<t.end)return edge==="left"?t.rawStart:t.rawEnd;
+    delta=t.rawEnd-t.end;
+  }
+  return i+delta;
+}
+export function editorOffset(p:NoteProjection,i:number) {
+  let delta=0;
+  for(const t of p.runs) {
+    if(i<=t.rawStart)break;
+    if(i<t.rawEnd)return t.end;
+    delta=t.rawEnd-t.end;
+  }
+  return i-delta;
+}
+export function editNotes(p:NoteProjection,a:number,b:number,add:string) {
+  // Typing at an interior caret inserts after the chip. Any nonempty
+  // range touching it expands outward, including cut and native deletion.
+  const start=rawOffset(p,a,a===b?"right":"left"),end=rawOffset(p,b,"right");
+  return {text:p.raw.slice(0,start)+add+p.raw.slice(end),caret:start+add.length};
+}
+// Anchor native edits on the pre-input selection where possible (identical
+// labels can refer to different IDs). The diff fallback handles paste,
+// autocorrect and engines without a usable beforeinput event.
+export function changedRange(old:string,next:string,a?:number,b?:number) {
+  if(a!==undefined && b!==undefined){
+    const add=next.length-old.length+b-a;
+    if(add>=0 && next.startsWith(old.slice(0,a)) && next.endsWith(old.slice(b)))
+      return {a,b,add:next.slice(a,a+add)};
+  }
+  let l=0,r=0;
+  while(l<Math.min(old.length,next.length)&&old[l]===next[l])l++;
+  while(r<Math.min(old.length,next.length)-l&&old[old.length-r-1]===next[next.length-r-1])r++;
+  return {a:l,b:old.length-r,add:next.slice(l,next.length-r)};
+}
