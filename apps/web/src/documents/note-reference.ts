@@ -85,12 +85,17 @@ function fenceOpen(text:string, start:number, quotes:number, indent:number):Fenc
   if(!m || fenceMark===undefined || fenceRest===undefined || (fenceMark.startsWith("\x60") && fenceRest.includes("\x60")))return null;
   return {start,mark:fenceMark.charAt(0),count:fenceMark.length,quotes,indent};
 }
+function thematicBreak(text:string) {
+  return /^ {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$/.test(text);
+}
 function blockCodeRanges(raw:string):LiteralRange[] {
   const spans:LiteralRange[]=[];
   let active:Fence|null=null, start=0;
-  let listContext:{quotes:number;indent:number}|null=null;
+  type ListContext={quotes:number;indent:number;base:number;delimiter:string};
+  let listContext:ListContext|null=null;
   let indented:{start:number;quotes:number;indent:number}|null=null;
-  let previousBlank=true; // the beginning of the document is also a block boundary
+  // Only an ordinary paragraph can prevent the next line from starting a block.
+  let paragraphQuotes:number|null=null;
   while(start<raw.length) {
     let end=start;
     while(end<raw.length && raw[end]!=="\n" && raw[end]!=="\r")end++;
@@ -111,15 +116,14 @@ function blockCodeRanges(raw:string):LiteralRange[] {
         if(close && closeMark!==undefined && closeMark.charAt(0)===active.mark && closeMark.length>=active.count) {
           spans.push({start:active.start,end:next});active=null;
         }
-        previousBlank=/^ *$/.test(q.text);
         start=next;continue;
       }
     }
     const q=quotePrefix(line);
     const leading=q.text.match(/^ */)?.[0].length ?? 0;
     const blank=leading===q.text.length;
-    const mayStartIndented=previousBlank;
-    previousBlank=blank;
+    const inParagraph:boolean=paragraphQuotes!==null && q.depth<=paragraphQuotes;
+    paragraphQuotes=null; // code, blank lines and headings never carry a paragraph forward
     if(indented) {
       if(q.depth===indented.quotes && (blank || leading>=indented.indent)) {
         start=next;continue;
@@ -127,18 +131,34 @@ function blockCodeRanges(raw:string):LiteralRange[] {
       spans.push({start:indented.start,end:start});
       indented=null; // reconsider this same line outside the block
     }
+    const priorList:ListContext|null=listContext;
     if(listContext && (q.depth!==listContext.quotes ||
       (q.text.trim() && leading<listContext.indent)))listContext=null;
     const inherited: number = listContext?.indent ?? 0;
-    if(mayStartIndented && !blank && leading>=inherited+4) {
+    if(!inParagraph && !blank && leading>=inherited+4) {
       indented={start,quotes:q.depth,indent:inherited+4};
       start=next;continue; // marker-like text here is code, not a new list or fence
     }
-    // Match list padding on the column-expanded working copy, not raw string length.
-    const list=/^ {0,3}(?:[-+*]|\d{1,9}[.)]) +/.exec(q.text.slice(inherited));
+    const content=q.text.slice(inherited);
+    // A thematic break has precedence over a same-looking list marker (e.g. "- - -").
+    if(blank || thematicBreak(content)) {start=next;continue;}
+    // List padding uses visual columns, but a marker alone cannot manufacture a
+    // container inside a paragraph. A sibling of an existing ordered list is
+    // continuing that list, not interrupting the item to start a new list.
+    const marker=/^ {0,3}([-+*]|\d{1,9}[.)]) +/.exec(content);
+    const tag=marker?.[1] ?? "", delimiter=tag.slice(-1);
+    const sibling=priorList!==null && listContext===null &&
+      priorList.quotes===q.depth && priorList.base===inherited && priorList.delimiter===delimiter;
+    const mayInterrupt=tag.length===1 || tag==="1." || tag==="1)";
+    const list=marker && (!inParagraph || sibling || (mayInterrupt && content.length>marker[0].length))
+      ? marker : null;
     const indent:number=inherited+(list?.[0].length ?? 0);
-    if(list)listContext={quotes:q.depth,indent};
+    if(list)listContext={quotes:q.depth,indent,base:inherited,delimiter};
     active=fenceOpen(q.text,start,q.depth,indent);
+    const body=q.text.slice(indent);
+    const atx=/^ {0,3}#{1,6}(?: |$)/.test(body);
+    const setext=inParagraph && !list && /^ {0,3}(?:=+|-+) *$/.test(body);
+    if(!active && !atx && !setext && !(list && thematicBreak(body)) && /[^ ]/.test(body))paragraphQuotes=q.depth;
     start=next;
   }
   if(active)spans.push({start:active.start,end:raw.length});
