@@ -1,33 +1,15 @@
 import { Mic, Paperclip, SendHorizontal } from "lucide-react";
-import { type FormEvent, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { type FormEvent, useCallback, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { Button } from "../components/ui/button";
-import { useOutboxEngine, useOutboxSnapshot } from "../frame";
-import { conversationSessionStore, selectedRecipientIds } from "./store";
+import { useOutboxSnapshot } from "../frame";
+import { type ComposerController, explicitRecipients, storageBlocked, useConversationComposerController } from "./composer-controller";
+
 import type { NoteIndex } from "../documents/note-index";
 import { ReferenceTextArea } from "./reference-textarea";
 import type { NoteScope } from "../documents/note-reference";
 import type { ConversationMember } from "./types";
 
-/** The existing outbox supports exactly one explicit recipient, not a fan-out. */
-export function explicitRecipients(
-  ids: readonly string[],
-  members: readonly ConversationMember[],
-): readonly [string] | null {
-  const memberId = ids.length === 1 ? ids[0] : undefined;
-  if (!memberId || members.filter((m) => m.id === memberId && !m.is_archived).length !== 1) {
-    return null;
-  }
-  return [memberId];
-}
-
-export function storageBlocked(snapshot: ReturnType<typeof useOutboxSnapshot>) {
-  return (
-    snapshot.readOnly ||
-    snapshot.lockStatus === "unavailable" ||
-    snapshot.storageStatus !== "ready" ||
-    snapshot.meta?.auth_paused === true
-  );
-}
+export { explicitRecipients, storageBlocked } from "./composer-controller";
 
 export interface ConversationComposerProps {
   readonly conversationId: string;
@@ -53,8 +35,23 @@ export interface ConversationComposerProps {
  * - 保存失敗は元会話のコンポーザに本文・宛先を残し直下に理由＋再試行を表示する
  * - 有効接続 0 件時は送信無効化、アーカイブ済みは閲覧専用表示
  */
-export function ConversationComposer({
-  conversationId,
+export function ConversationComposer(props: ConversationComposerProps) {
+  const composing = useRef(false);
+  const controller = useConversationComposerController(props, composing);
+  return <ComposerSurface {...props} surfaceId={props.conversationId} controller={controller} compositionRef={composing} />;
+}
+
+export type ComposerSurfaceProps = Omit<ConversationComposerProps, "conversationId" | "onEnqueued"> & {
+  /** DOM/editor identity only. Never used as a store or outbox address. */
+  readonly surfaceId: string;
+  readonly controller: ComposerController;
+  readonly compositionRef?: { current: boolean };
+};
+
+export function ComposerSurface({
+  controller,
+  surfaceId,
+  compositionRef,
   targetLabel,
   noteScope,
   onNoteIndex,
@@ -66,52 +63,15 @@ export function ConversationComposer({
   hasZeroEnabledProviders,
   compact = false,
   stageOne = false,
-  onEnqueued,
-}: ConversationComposerProps) {
-  const engine = useOutboxEngine();
+}: ComposerSurfaceProps) {
   const outboxSnapshot = useOutboxSnapshot();
-  const submitting = useSyncExternalStore(
-    (notify) => conversationSessionStore.subscribeView(conversationId, notify),
-    () => conversationSessionStore.isSubmitting(conversationId),
-  );
-  const generation = useRef(0);
-  useLayoutEffect(() => {
-    void conversationId;
-    generation.current++;
-    return () => {
-      generation.current++;
-    };
-  }, [conversationId]);
-
-  const viewState = useSyncExternalStore(
-    (onStoreChange) => conversationSessionStore.subscribeView(conversationId, onStoreChange),
-    () => conversationSessionStore.getViewState(conversationId),
-  );
-  const draft = viewState.composerDraft;
-  const gate = useRef<{
-    conversationId: string;
-    candidateMembers: readonly ConversationMember[];
-    blocked: boolean;
-  } | null>(null);
-  useLayoutEffect(() => {
-    gate.current = {
-      conversationId,
-      candidateMembers,
-      blocked: isArchived || membersLoading || !!membersError || hasZeroEnabledProviders,
-    };
-    return () => {
-      gate.current = null;
-    };
-  }, [
-    conversationId,
-    candidateMembers,
-    isArchived,
-    membersLoading,
-    membersError,
-    hasZeroEnabledProviders,
-  ]);
+  const subscribe = useCallback((notify: () => void) => controller.subscribe(notify), [controller]);
+  const draft = useSyncExternalStore(subscribe, () => controller.getDraft());
+  const submitting = useSyncExternalStore(subscribe, () => controller.isSubmitting());
+  const readOnly = useSyncExternalStore(subscribe, () => controller.isReadOnly());
+  const localComposition = useRef(false);
+  const composing = compositionRef ?? localComposition;
   const editor = useRef<HTMLTextAreaElement>(null);
-  const composing = useRef(false);
   useLayoutEffect(() => {
     const node = editor.current;
     if (!node || !stageOne || isArchived) return;
@@ -135,7 +95,7 @@ export function ConversationComposer({
 
   // 保存失敗後の再試行用に直近の失敗ペイロードを会話単位で保持しないよう、draft を直接使う
   const activeCandidates = candidateMembers.filter((m) => !m.is_archived);
-  const ids = selectedRecipientIds(draft);
+  const ids = draft.recipientMemberIds;
   const selectedMember =
     ids.length === 1 ? (activeCandidates.find((m) => m.id === ids[0]) ?? null) : null;
   // Presentation only: a stale or empty selection is never labelled "all".
@@ -147,14 +107,14 @@ export function ConversationComposer({
   const multiPicker = stageOne || ids.length > 1;
   const validIds = explicitRecipients(ids, activeCandidates);
   const changeIds = (next: readonly string[]) =>
-    conversationSessionStore.setComposerDraft(conversationId, {
+    controller.setDraft({
       recipientMemberIds: next,
     });
 
   if (isArchived) {
     return (
       <div
-        data-testid={`conversation-readonly-${conversationId}`}
+        data-testid={`conversation-readonly-${surfaceId}`}
         className="shrink-0 border-t border-border bg-background px-4 py-3 text-sm text-muted-foreground"
       >
         閲覧専用。新規投稿とスレッド分岐はできません
@@ -166,6 +126,7 @@ export function ConversationComposer({
   const authBlocked = outboxSnapshot.meta?.auth_paused === true;
 
   const canSubmit =
+    !readOnly &&
     !submitting &&
     !membersLoading &&
     !membersError &&
@@ -175,86 +136,10 @@ export function ConversationComposer({
     draft.content.trim().length > 0 &&
     validIds !== null;
 
-  const submitDraft = async () => {
-    // Re-check the committed current view and latest engine state, not a cached button.
-    const current = gate.current;
-    const latest = conversationSessionStore.getViewState(conversationId).composerDraft;
-    if (
-      !canSubmit ||
-      latest !== draft ||
-      !current ||
-      current.conversationId !== conversationId ||
-      current.blocked ||
-      latest.saveOutcomeUnknown ||
-      storageBlocked(engine.getSnapshot()) ||
-      composing.current ||
-      !latest.content.trim()
-    )
-      return;
-    const selection = explicitRecipients(selectedRecipientIds(latest), current.candidateMembers);
-    if (selection === null) return;
-    const [memberId] = selection;
-    const capturedRecipients: readonly [{ readonly member_id: string }] = [{ member_id: memberId }];
-    const submittingGeneration = generation.current;
-    const capturedConversationId = conversationId;
-    const capturedContent = latest.content;
-
-    const release = conversationSessionStore.beginSend(capturedConversationId);
-    if (!release) return;
-    try {
-      // beginSend can synchronously notify a writer. Check the current gate again.
-      const acquired = gate.current;
-      if (
-        generation.current !== submittingGeneration ||
-        !acquired ||
-        acquired.blocked ||
-        acquired.conversationId !== capturedConversationId ||
-        composing.current ||
-        conversationSessionStore.getViewState(capturedConversationId).composerDraft !== latest ||
-        storageBlocked(engine.getSnapshot()) ||
-        explicitRecipients(selectedRecipientIds(latest), acquired.candidateMembers)?.[0] !==
-          memberId
-      )
-        return;
-      const result = await engine.enqueue({
-        conversation_id: capturedConversationId,
-        content_md: capturedContent,
-        recipients: capturedRecipients,
-      });
-
-      if (result.ok) {
-        // 保存した入力だけをクリアし、保存後に書き足された入力は消さない（判断5）
-        conversationSessionStore.setComposerDraft(capturedConversationId, (prev) => {
-          const previousIds = selectedRecipientIds(prev);
-          if (previousIds.length !== 1 || previousIds[0] !== memberId) return prev;
-          let remaining = "";
-          if (prev.content === capturedContent) {
-            remaining = "";
-          } else if (prev.content.startsWith(capturedContent)) {
-            remaining = prev.content.slice(capturedContent.length);
-          } else {
-            remaining = prev.content;
-          }
-          return {
-            ...prev,
-            content: remaining,
-            saveError: null,
-          };
-        });
-        if (submittingGeneration === generation.current) onEnqueued?.();
-      } else {
-        // 保存失敗：元の会話のコンポーザに本文・宛先を残し直下に理由を表示（判断5）
-        conversationSessionStore.setComposerDraft(capturedConversationId, {
-          saveError: result.message || "送信箱への保存に失敗しました",
-        });
-      }
-    } catch {
-      conversationSessionStore.setComposerDraft(capturedConversationId, {
-        saveError: "送信箱への保存結果が未確認です。既存の送信箱記録を確認するまで再送しません。",
-        saveOutcomeUnknown: true,
-      });
-    } finally {
-      release();
+  const submitDraft = () => {
+    // Do not send newer data than the draft displayed by this event handler.
+    if (canSubmit && !composing.current && controller.getDraft() === draft) {
+      return controller.submit();
     }
   };
 
@@ -267,7 +152,7 @@ export function ConversationComposer({
     <form
       data-cv-composer={stageOne || undefined}
       onSubmit={handleSubmit}
-      data-testid={`conversation-composer-${conversationId}`}
+      data-testid={`conversation-composer-${surfaceId}`}
       className={
         compact
           ? "shrink-0 space-y-2 border-t border-border bg-surface p-3"
@@ -322,7 +207,7 @@ export function ConversationComposer({
                   ))
                 )}
               </summary>
-              <fieldset disabled={membersLoading || submitting || !!membersError}>
+              <fieldset disabled={readOnly || membersLoading || submitting || !!membersError}>
                 <legend>送信する相手を選択</legend>
                 <button type="button" onClick={() => changeIds(activeCandidates.map((m) => m.id))}>
                   宛先：全員 ▾
@@ -353,9 +238,9 @@ export function ConversationComposer({
               <span className="shrink-0 whitespace-nowrap">指名先：</span>
               <select
                 aria-label="指名先メンバー"
-                data-testid={`composer-recipient-${conversationId}`}
+                data-testid={`composer-recipient-${surfaceId}`}
                 value={selectedMember ? selectedMember.id : ""}
-                disabled={membersLoading || submitting || !!membersError}
+                disabled={readOnly || membersLoading || submitting || !!membersError}
                 onChange={(event) => changeIds(event.target.value ? [event.target.value] : [])}
                 className="min-h-8 min-w-0 rounded-[var(--radius-md)] border border-input bg-surface px-2 py-1 text-xs text-foreground"
               >
@@ -420,19 +305,14 @@ export function ConversationComposer({
 
       <div className="cv-note-anchor flex items-end gap-2">
         <ReferenceTextArea
-          key={JSON.stringify([conversationId,noteScope?.projectId,noteScope?.revision])}
-          conversation={conversationId}
+          key={JSON.stringify([surfaceId,noteScope?.projectId,noteScope?.revision])}
+          conversation={surfaceId}
           onIndex={onNoteIndex}
-          scope={authBlocked || submitting || draft.saveOutcomeUnknown ? undefined : noteScope}
-          replaceDraft={(before,after)=>{
-            if (engine.getSnapshot().meta?.auth_paused || conversationSessionStore.isSubmitting(conversationId)) return false;
-            const latest=conversationSessionStore.getViewState(conversationId).composerDraft;
-            if (latest.content!==before || latest.saveOutcomeUnknown || !gate.current || gate.current.conversationId!==conversationId) return false;
-            conversationSessionStore.setComposerDraft(conversationId,{content:after});
-            return true;
-          }}
+          readOnly={readOnly}
+          scope={readOnly || authBlocked || submitting || draft.saveOutcomeUnknown ? undefined : noteScope}
+          replaceDraft={(before, after) => controller.replaceDraftText(before, after)}
           aria-label={`${targetLabel}へのメッセージ`}
-          data-testid={`composer-input-${conversationId}`}
+          data-testid={`composer-input-${surfaceId}`}
           editor={editor}
           rows={stageOne ? 1 : compact ? 2 : 3}
           onCompositionStart={() => {
@@ -443,7 +323,7 @@ export function ConversationComposer({
           }}
           value={draft.content}
           onChange={(event) =>
-            conversationSessionStore.setComposerDraft(conversationId, {
+            controller.setDraft({
               content: event.target.value,
             })
           }
@@ -455,7 +335,7 @@ export function ConversationComposer({
           type="submit"
           variant="default"
           size="default"
-          data-testid={`composer-submit-${conversationId}`}
+          data-testid={`composer-submit-${surfaceId}`}
           disabled={!canSubmit}
           className="min-h-[var(--size-touch-target-min)] shrink-0"
         >
@@ -472,7 +352,7 @@ export function ConversationComposer({
       {draft.saveError ? (
         <div
           role="alert"
-          data-testid={`composer-save-error-${conversationId}`}
+          data-testid={`composer-save-error-${surfaceId}`}
           className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-border-strong bg-background px-3 py-2 text-xs text-foreground"
         >
           <span className="font-medium text-state-failed-foreground">
