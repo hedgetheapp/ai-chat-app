@@ -3358,4 +3358,140 @@ describe("live_progress overlay and reconciliation (単位C)", () => {
     expect(result.current.jobSnapshots[0]?.live_phase).toBeNull();
     expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
   });
+
+  it("失効後のクライアント交代と再投影だけでは失効前の回復値が復活せず、新しい /sync でのみ表示を再開する", async () => {
+    let phase: "initial" | "fail" | "recovered" = "initial";
+    vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () => {
+      if (phase === "fail") {
+        throw new conversationApi.ConversationApiError("temporary error", 503);
+      }
+      if (phase === "recovered") {
+        return makeLiveSyncResponse([
+          makeLiveJob({
+            job_id: "job-1",
+            message_id: "msg-1",
+            job_generation: 2,
+            live_generation: 2,
+            live_seq: 5,
+            live_phase: "再確認工程",
+            live_summary: "再確認要約",
+          }),
+          makeLiveJob({
+            job_id: "job-2",
+            message_id: "msg-2",
+            job_generation: 2,
+            live_generation: null,
+            live_seq: null,
+            live_phase: null,
+            live_summary: null,
+          }),
+        ]);
+      }
+      return makeLiveSyncResponse([
+        makeLiveJob({
+          job_id: "job-1",
+          message_id: "msg-1",
+          job_generation: 2,
+          live_generation: 2,
+          live_seq: 1,
+          live_phase: "回復工程",
+          live_summary: "回復要約",
+        }),
+        makeLiveJob({
+          job_id: "job-2",
+          message_id: "msg-2",
+          job_generation: 2,
+          live_generation: null,
+          live_seq: null,
+          live_phase: null,
+          live_summary: null,
+        }),
+      ]);
+    });
+
+    const engine = createTestEngine("live-overlay-client-handover-no-revive");
+    const { result, rerender } = mountLiveSession(engine, "conv-live", {
+      visible: true,
+      enabled: true,
+    });
+
+    const firstClient = getSharedWebSyncClient();
+    const ws1 = LiveFakeWebSocket.instances[0]!;
+    ws1.open();
+    await act(async () => {
+      ws1.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      ws1.sendLive({
+        job_id: "job-1",
+        attempt_generation: 2,
+        seq: 2,
+        kind: "public_summary",
+        phase: null,
+        live_text: "失効前ライブ",
+      });
+      await flushMicrotasks();
+    });
+    const job1Before = result.current.jobSnapshots.find((j) => j.job_id === "job-1");
+    expect(job1Before?.live_phase).toBeNull();
+    expect(job1Before?.live_summary).toBe("失効前ライブ");
+
+    // 失効：オーバーレイも回復値も撤去される
+    await act(async () => {
+      firstClient.disconnect();
+      await flushMicrotasks();
+    });
+    const job1Invalidated = result.current.jobSnapshots.find((j) => j.job_id === "job-1");
+    expect(job1Invalidated?.live_phase).toBeNull();
+    expect(job1Invalidated?.live_summary).toBeNull();
+
+    // クライアント世代交代・再購読（/sync 再確認はまだ失敗しており正本を取得できていない）
+    phase = "fail";
+    await act(async () => {
+      rerender({ visible: false, enabled: true });
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      rerender({ visible: true, enabled: true });
+      await flushMicrotasks();
+    });
+    const secondClient = getSharedWebSyncClient();
+    expect(secondClient).not.toBe(firstClient);
+    const ws2 = LiveFakeWebSocket.instances[1]!;
+    expect(ws2).toBeTruthy();
+    ws2.open();
+    await act(async () => {
+      ws2.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+
+    // job-2 宛の live フレームで /sync を介さない再投影が走っても、job-1 の失効前回復値は復活しない
+    await act(async () => {
+      ws2.sendLive({
+        job_id: "job-2",
+        attempt_generation: 2,
+        seq: 1,
+        kind: "public_summary",
+        phase: null,
+        live_text: "ジョブ2進捗",
+      });
+      await flushMicrotasks();
+    });
+    const job2After = result.current.jobSnapshots.find((j) => j.job_id === "job-2");
+    expect(job2After?.live_summary).toBe("ジョブ2進捗");
+    const job1AfterReproject = result.current.jobSnapshots.find((j) => j.job_id === "job-1");
+    expect(job1AfterReproject?.live_phase).toBeNull();
+    expect(job1AfterReproject?.live_summary).toBeNull();
+
+    // 新しい /sync 応答で job-1 の現在値が確認できたら表示を再開する
+    phase = "recovered";
+    await act(async () => {
+      await result.current.syncNow();
+      await flushMicrotasks();
+    });
+    const job1Recovered = result.current.jobSnapshots.find((j) => j.job_id === "job-1");
+    expect(job1Recovered?.live_phase).toBe("再確認工程");
+    expect(job1Recovered?.live_summary).toBe("再確認要約");
+  });
 });

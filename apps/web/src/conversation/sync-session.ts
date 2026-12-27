@@ -651,8 +651,45 @@ class Session {
   }
 
   private invalidateLiveSession(client: WebSyncClient | null = this.pushClient) {
+    let rawChanged = false;
+    const clearedSnapshots = this.rawJobSnapshots.map((job): SyncJobSnapshotWithLive => {
+      const hasPublicPhase = "public_phase" in job && job.public_phase !== undefined;
+      if (
+        job.live_phase === null &&
+        job.live_summary === null &&
+        job.live_generation === null &&
+        job.live_seq === null &&
+        !hasPublicPhase
+      ) {
+        return job;
+      }
+      rawChanged = true;
+      if (hasPublicPhase) {
+        return {
+          ...job,
+          live_phase: null,
+          live_summary: null,
+          live_generation: null,
+          live_seq: null,
+          public_phase: undefined,
+        };
+      }
+      return {
+        ...job,
+        live_phase: null,
+        live_summary: null,
+        live_generation: null,
+        live_seq: null,
+      };
+    });
+    if (rawChanged) {
+      this.rawJobSnapshots = clearedSnapshots;
+    }
     const changed =
-      !this.sessionInvalidated || this.liveOverlays.size > 0 || this.liveLastSeqByJob.size > 0;
+      !this.sessionInvalidated ||
+      this.liveOverlays.size > 0 ||
+      this.liveLastSeqByJob.size > 0 ||
+      rawChanged;
     this.sessionInvalidated = true;
     this.invalidatedClient = client;
     this.liveOverlays.clear();
