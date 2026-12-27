@@ -153,6 +153,7 @@ export type PinnedDocumentSnapshot = Pick<AuxiliaryPinnedDocument, "id"> & { rev
 export type AuxiliaryCrossReferenceProject = {
   documents_total?: number;
   documents_truncated?: true;
+  documents_excluded_count?: number;
   tasks_total?: number;
   tasks_truncated?: true;
   project: {

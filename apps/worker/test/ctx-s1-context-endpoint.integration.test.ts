@@ -1,5 +1,5 @@
 import { defaultWebCryptoSha256Hex, type HistoryMessage } from "@ai-chat-app/shared";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { createAuth } from "../src/auth";
 import { createApp } from "../src/index";
 import type { JobRow } from "../src/jobs/shared";
@@ -87,7 +87,7 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
     clock = initial;
   });
 
-  function post(path: string, body: object, runner: boolean) {
+  function post(path: string, body: object, runner: boolean, env = harness.env) {
     return app.request(
       `${PUBLIC_ORIGIN}${path}`,
       {
@@ -100,7 +100,7 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
         },
         body: JSON.stringify(body),
       },
-      harness.env,
+      env,
     );
   }
 
@@ -156,7 +156,11 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
     return { jobId, messageId };
   }
 
-  function claim(fixture: Fixture, capabilities: unknown = { context_fetch_v1: true }) {
+  function claim(
+    fixture: Fixture,
+    capabilities: unknown = { context_fetch_v1: true },
+    env = harness.env,
+  ) {
     return post(
       "/api/v1/runner/jobs/claim",
       {
@@ -166,6 +170,7 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
         capabilities,
       },
       true,
+      env,
     );
   }
 
@@ -173,8 +178,9 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
     fixture: Fixture,
     expectedJob: string,
     capabilities?: unknown,
+    env = harness.env,
   ): Promise<Claim> {
-    const response = await claim(fixture, capabilities);
+    const response = await claim(fixture, capabilities, env);
     expect(response.status).toBe(200);
     const result = (await response.json()) as Claim;
     expect(result.job.id).toBe(expectedJob);
@@ -282,6 +288,9 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
       expect(docs).toEqual([{ id: a, title: "文書", content_md: "最初", updated_at: iso() }]);
       expect(JSON.stringify(r)).not.toContain("pinned_snapshot");
       expect(r.job).not.toHaveProperty("auxiliary_document_snapshot");
+      expect(r.job).not.toHaveProperty("synced_history_fingerprint");
+      expect(r.job).not.toHaveProperty("synced_through_turn_seq");
+      expect(r.job).not.toHaveProperty("synced_through_server_seq");
       await harness.appDb
         .prepare("UPDATE documents SET is_pinned_context=0 WHERE id IN (?,?)")
         .bind(a, b)
@@ -289,11 +298,75 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
       clock = Date.parse(r.lease_expires_at) + 1000;
       const again = await take(f, r.job.id, { context_fetch_v1: true, pinned_caps_v1: "bad" });
       expect((await snapshot(again.job.id))?.s).toBeNull();
-      expect((await document(again, a)).status).toBe(409); // malformed capabilities: no features
+      const revoked = await document(again, a);
+      expect(revoked.status).toBe(200); // Bad pinned_caps_v1 does not disable context_fetch_v1.
+      expect(await revoked.json()).toMatchObject({ error: "qualification_lost" });
       const noDocs = await active(await seed());
       expect((await snapshot(noDocs.job.id))?.s).toBeNull();
     },
     testTimeout,
+  );
+  test(
+    "capability fields are independent; a pin can be downgraded only when it can also be fetched",
+    async () => {
+      const large = "文".repeat(240_000); // Large enough to downgrade; still retrievable in full.
+      const yes = { pinned_caps_v1: true, crossref_v2: true, context_fetch_v1: true };
+      const extra = { history_delta_v1: { fingerprint: "future-format" } };
+      const cases = [
+        { caps: { ...yes, ...extra }, on: true, pinned: true, cross: true, fetch: true },
+        { caps: { ...yes, pinned_caps_v1: "true" }, on: true, pinned: false, cross: true, fetch: true },
+        { caps: { ...yes, crossref_v2: "true" }, on: true, pinned: true, cross: false, fetch: true },
+        { caps: { pinned_caps_v1: true, crossref_v2: true }, on: true, pinned: false, cross: true, fetch: false },
+        { caps: { ...yes, context_fetch_v1: "true" }, on: true, pinned: false, cross: true, fetch: false },
+        { caps: yes, on: false, pinned: false, cross: true, fetch: true },
+        { caps: ["context_fetch_v1"], on: true, pinned: false, cross: false, fetch: false },
+      ];
+      const audit = vi.spyOn(console, "log");
+      try {
+        for (const c of cases) {
+          const f = await projectFixture();
+          const key = await doc(f.p);
+          await harness.appDb
+            .prepare("UPDATE documents SET content_md=? WHERE id=?")
+            .bind(large, key)
+            .run();
+          const env = { ...harness.env };
+          if (c.on) env.CONTEXT_PINNED_CAPS = "on";
+          else delete env.CONTEXT_PINNED_CAPS;
+          const r = await take(f, (await accept(f)).jobId, c.caps, env);
+          // This fixture has no cross-reference candidates; inspect the claim's effective gate log.
+          const auditLine = audit.mock.calls
+            .map(([value]) => value)
+            .find(
+              (value) =>
+                typeof value === "string" &&
+                value.includes('"event":"claim_response_bytes"') &&
+                value.includes(r.job.id),
+            );
+          expect(JSON.parse(String(auditLine)).gates).toEqual({
+            pinnedCaps: c.pinned,
+            crossrefV2: c.cross,
+            contextFetch: c.fetch,
+          });
+          const docs = r.auxiliary_context?.project_documents;
+          if (!c.pinned) {
+            expect(docs).toEqual([{ id: key, title: "文書", content_md: large, updated_at: iso() }]);
+          } else {
+            expect(docs).toHaveLength(1);
+            expect(docs?.[0]).toHaveProperty("content_mode");
+            expect(docs?.[0]?.content_md).not.toBe(large);
+          }
+          const fetched = await document(r, key);
+          expect(fetched.status).toBe(c.fetch ? 200 : 409);
+          if (c.fetch) {
+            expect(await fetched.json()).toMatchObject({ document: { id: key, content_md: large } });
+          }
+        }
+      } finally {
+        audit.mockRestore();
+      }
+    },
+    hookTimeout,
   );
   test(
     "2. current document body, byte length and claim/current revision",
@@ -446,7 +519,7 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
     testTimeout,
   );
   test(
-    "6. history concatenates to claim with 50-count / 64KiB caps, singleton, cursor and baton display",
+    "6. only the indivisible oversized entry exceeds 64 KiB; pages concatenate to the claim",
     async () => {
       const f = await seed(),
         db = harness.appDb,
@@ -492,7 +565,7 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
       const seen: Claim["confirmed_history"] = [],
         cursors = new Set<string>();
       let cursor: string | null = null;
-      let oversized = false;
+      let oversizedPages = 0;
       do {
         const response = await report(r, "context", {
           kind: "history_full",
@@ -507,10 +580,13 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
         if (!seen.length) expect(p.entries.length).toBe(50);
         expect(p.entries.length).toBeLessThanOrEqual(50);
         expect(p.entries.length).toBeGreaterThan(0);
-        if (new TextEncoder().encode(text).length > 65536) {
-          expect(p.entries.length).toBe(1);
-          expect(new TextEncoder().encode(p.entries[0]?.content_md).length).toBeGreaterThan(65536);
-          oversized = true;
+        const wireBytes = new TextEncoder().encode(text).length;
+        if (p.entries.some((entry) => entry.content_md === docs[55])) {
+          expect(p.entries).toHaveLength(1);
+          expect(wireBytes).toBeGreaterThan(65536);
+          oversizedPages++;
+        } else {
+          expect(wireBytes).toBeLessThanOrEqual(65536);
         }
         seen.push(...p.entries);
         cursor = p.next_cursor;
@@ -519,41 +595,94 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
           cursors.add(cursor);
         }
       } while (cursor);
-      expect(oversized).toBe(true);
+      expect(oversizedPages).toBe(1);
       expect(seen).toEqual(r.confirmed_history);
     },
     testTimeout,
   );
   test(
-    "7. completed message and session head agree; replay matches, old session fallback remains compatible",
+    "7. replay keeps the original job's complete ACK after a successor commits to the same session",
     async () => {
-      const r = await active(await seed()),
-        body = await completion(r),
-        response = await report(r, "complete", body);
+      const f = await seed();
+      const first = await active(f);
+      const body = await completion(first);
+      const response = await report(first, "complete", body);
       expect(response.status).toBe(200);
+      type SavedAck = Pick<
+        JobRow,
+        | "result_message_id"
+        | "synced_history_fingerprint"
+        | "synced_through_turn_seq"
+        | "synced_through_server_seq"
+      >;
+      const readJob = (jobId: string) =>
+        harness.appDb
+          .prepare(
+            `SELECT result_message_id, synced_history_fingerprint,
+                    synced_through_turn_seq, synced_through_server_seq FROM ai_jobs WHERE id=?`,
+          )
+          .bind(jobId)
+          .first<SavedAck>();
+      const one = await readJob(first.job.id);
+      if (!one) throw new Error("Missing first completion");
+      expect(one.result_message_id).toEqual(expect.any(String));
+      expect(one.synced_history_fingerprint).toEqual(expect.any(String));
+      expect(one.synced_through_turn_seq).toBe(first.job.turn_seq);
+      expect(one.synced_through_server_seq).toEqual(expect.any(Number));
       const ack = await response.json();
-      const row = await harness.appDb
-        .prepare(
-          "SELECT j.result_message_id AS result_message_id,s.synced_history_fingerprint,s.synced_through_turn_seq,s.synced_through_server_seq FROM ai_execution_sessions s JOIN ai_jobs j ON j.id=s.last_committed_job_id WHERE j.id=?",
-        )
-        .bind(r.job.id)
-        .first();
-      expect(row).not.toBeNull();
-      expect(ack).toMatchObject({ ...row, committed: true, result_id: body.result_id });
-      const replay = await report(r, "complete", body);
+      expect(ack).toEqual({
+        ...one, result_id: body.result_id, server_seq: one.synced_through_server_seq, committed: true,
+      });
+      const session = await harness.appDb.prepare(
+        "SELECT id FROM ai_execution_sessions WHERE last_committed_job_id=?",
+      ).bind(first.job.id).first<string>("id");
+      if (!session) throw new Error("Missing first committed session");
+      const second = await active(f);
+      // Arrange only the reservation, not either completion or the committed head. Auxiliary
+      // context may force a fresh claim; session selection is not the contract under test.
+      if (second.job.execution_session_id !== session) {
+        await harness.appDb.batch([
+          harness.appDb.prepare(
+            "UPDATE ai_execution_sessions SET in_flight_job_id=?,in_flight_generation=? WHERE id=? AND in_flight_job_id IS NULL",
+          ).bind(second.job.id, second.attempt_generation, session),
+          harness.appDb.prepare(
+            "UPDATE ai_jobs SET execution_session_id=? WHERE id=? AND status='running'",
+          ).bind(session, second.job.id),
+        ]);
+      }
+      const body2 = await completion(second);
+      const reply2 = await report(second, "complete", body2);
+      expect(reply2.status).toBe(200);
+      const two = await readJob(second.job.id);
+      if (!two) throw new Error("Missing successor completion");
+      expect(two.result_message_id).not.toBe(one.result_message_id);
+      expect(two.synced_history_fingerprint).not.toBe(one.synced_history_fingerprint);
+      expect(two.synced_through_turn_seq).toBeGreaterThan(Number(one.synced_through_turn_seq));
+      expect(two.synced_through_server_seq).toBeGreaterThan(Number(one.synced_through_server_seq));
+      expect(await reply2.json()).toMatchObject(two);
+      const head = await harness.appDb.prepare(
+        "SELECT last_committed_job_id,synced_history_fingerprint,synced_through_turn_seq,synced_through_server_seq FROM ai_execution_sessions WHERE id=?",
+      ).bind(session).first();
+      expect(head).toEqual({
+        last_committed_job_id: second.job.id,
+        synced_history_fingerprint: two.synced_history_fingerprint,
+        synced_through_turn_seq: two.synced_through_turn_seq,
+        synced_through_server_seq: two.synced_through_server_seq,
+      });
+      const replay = await report(first, "complete", body);
       expect(replay.status).toBe(200);
       expect(await replay.json()).toEqual(ack);
-      await harness.appDb
-        .prepare(
-          "UPDATE ai_execution_sessions SET last_committed_job_id=NULL WHERE last_committed_job_id=?",
-        )
-        .bind(r.job.id)
-        .run();
-      const fallback = await report(r, "complete", body);
-      expect(fallback.status).toBe(200);
-      expect(await fallback.json()).toEqual({
-        result_id: body.result_id,
-        server_seq: row?.synced_through_server_seq,
+
+      // Simulate a pre-migration completion on the *current* head. Even when this session
+      // could supply a snapshot, a legacy job must not acquire the four additional ACK keys.
+      await harness.appDb.prepare(
+        "UPDATE ai_jobs SET synced_history_fingerprint=NULL,synced_through_turn_seq=NULL,synced_through_server_seq=NULL WHERE id=?",
+      ).bind(second.job.id).run();
+      const legacy = await report(second, "complete", body2);
+      expect(legacy.status).toBe(200);
+      expect(await legacy.json()).toEqual({
+        result_id: body2.result_id,
+        server_seq: two.synced_through_server_seq,
         committed: true,
       });
     },

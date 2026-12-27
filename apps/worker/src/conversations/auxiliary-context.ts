@@ -97,17 +97,28 @@ type DocMetadata = Omit<PackDocRow, "content_md"> & {
 };
 type ResolvedDoc = Omit<PackDocRow, "content_md"> & { resolvedSummary: string | null };
 
+export const SUMMARY_WRITEBACK_MAX_PER_ASSEMBLE = 50;
+const SUMMARY_WRITEBACK_BATCH_SIZE = 25;
+
 const S5_METADATA = "id, project_id, title, updated_at, revision, summary_cache, summary_source_sha256, summary_algo_version, content_sha256";
 
+async function prepareSummaryWriteback(
+  db: D1Database, id: string, revision: number, body: string, summary: string | null,
+): Promise<D1PreparedStatement> {
+  const hash = await defaultWebCryptoSha256Hex(body);
+  return db.prepare(
+    `UPDATE documents SET summary_cache = ?, summary_source_sha256 = ?, summary_algo_version = ?,
+     content_sha256 = ? WHERE id = ? AND revision = ? AND content_md = ?`,
+  ).bind(summary, hash, SUMMARY_ALGO_VERSION, hash, id, revision, body);
+}
+
+// Single-row CAS API retained for its existing callers. Assembly batches the same statement.
 export async function writeBackDocumentSummary(
   db: D1Database, id: string, revision: number, body: string, summary: string | null,
 ): Promise<number> {
   try {
-    const hash = await defaultWebCryptoSha256Hex(body);
-    const result = await db.prepare(
-      `UPDATE documents SET summary_cache = ?, summary_source_sha256 = ?, summary_algo_version = ?,
-       content_sha256 = ? WHERE id = ? AND revision = ? AND content_md = ?`,
-    ).bind(summary, hash, SUMMARY_ALGO_VERSION, hash, id, revision, body).run();
+    const stmt = await prepareSummaryWriteback(db, id, revision, body, summary);
+    const result = await stmt.run();
     return result.meta.changes;
   } catch {
     // The summary in the pack remains useful even when best-effort cache maintenance fails.
@@ -132,28 +143,53 @@ export async function resolveCrossRefSummaries(db: D1Database, metadata: readonl
     for (const body of bodies.results) rows.set(body.id, body);
   }
   const docs: ResolvedDoc[] = [];
+  const selectedByProject = new Map<string, number>();
+  const excludedByProject = new Map<string, number>();
+  const repairs: D1PreparedStatement[] = [];
+  let repairAttempts = 0;
   let excluded = 0;
   for (const m of metadata) {
+    selectedByProject.set(m.project_id, (selectedByProject.get(m.project_id) ?? 0) + 1);
     let summary = m.summary_cache;
     if (!valid(m)) {
       const body = rows.get(m.id);
       if (!body || body.revision !== m.revision || body.project_id !== m.project_id) {
+        excludedByProject.set(m.project_id, (excludedByProject.get(m.project_id) ?? 0) + 1);
         excluded++;
         continue;
       }
       summary = extractDocumentSummary(body.content_md);
-      await writeBackDocumentSummary(db, m.id, m.revision, body.content_md, summary);
+      if (repairAttempts < SUMMARY_WRITEBACK_MAX_PER_ASSEMBLE) {
+        repairAttempts++;
+        try {
+          repairs.push(await prepareSummaryWriteback(db, m.id, m.revision, body.content_md, summary));
+        } catch {
+          // Hash/prepare/bind failures must not suppress the computed summary.
+        }
+      }
     }
     docs.push({ id: m.id, project_id: m.project_id, title: m.title, updated_at: m.updated_at, resolvedSummary: summary });
   }
-  return { docs, excluded };
+  for (let i = 0; i < repairs.length; i += SUMMARY_WRITEBACK_BATCH_SIZE) {
+    try {
+      await db.batch(repairs.slice(i, i + SUMMARY_WRITEBACK_BATCH_SIZE));
+    } catch {
+      // Best effort only. No retry or individual writes on batch failure.
+    }
+  }
+  return { docs, excluded, selectedByProject, excludedByProject };
 }
 
 async function assembleCrossRefPack(db: D1Database, projects: ActiveProjectRow[], tasks: PackTaskRow[],
   input: unknown[], totals?: ReturnType<typeof crossRefTotals>): Promise<NonNullable<AuxiliaryContext["cross_reference_pack"]>> {
   if (!totals) return buildCrossReferencePack(projects, tasks, input as PackDocRow[]);
-  const { docs, excluded } = await resolveCrossRefSummaries(db, input as DocMetadata[]);
-  const items = buildCrossReferencePack(projects, tasks, docs, totals);
+  const resolved = await resolveCrossRefSummaries(db, input as DocMetadata[]);
+  const { docs, excluded } = resolved;
+  const items = buildCrossReferencePack(projects, tasks, docs, {
+    ...totals,
+    selectedByProject: resolved.selectedByProject,
+    excludedByProject: resolved.excludedByProject,
+  });
   // Named properties of arrays are lost by JSON.stringify. Use a gated envelope only for a partial pack.
   return excluded ? { projects: items, documents_incomplete: true, documents_excluded_count: excluded } : items;
 }
@@ -162,7 +198,10 @@ function buildCrossReferencePack(
   projects: readonly ActiveProjectRow[],
   tasks: readonly PackTaskRow[],
   docs: readonly (PackDocRow | ResolvedDoc)[],
-  totals?: ReturnType<typeof crossRefTotals>,
+  totals?: ReturnType<typeof crossRefTotals> & {
+    selectedByProject: ReadonlyMap<string, number>;
+    excludedByProject: ReadonlyMap<string, number>;
+  },
 ): AuxiliaryCrossReferenceProject[] {
   const tasksByProject = new Map<string, PackTaskRow[]>();
   for (const task of tasks) {
@@ -187,6 +226,8 @@ function buildCrossReferencePack(
     const taskCounts = totals?.tasks.get(project.id);
     const tasksTotal = taskCounts?.total ?? 0;
     const documentsTotal = totals?.documents.get(project.id) ?? 0;
+    const selectedCount = totals?.selectedByProject.get(project.id) ?? 0;
+    const excludedCount = totals?.excludedByProject.get(project.id) ?? 0;
     if (!totals) {
       for (const task of projTasks) {
         countsByStatus[task.status] = (countsByStatus[task.status] ?? 0) + 1;
@@ -213,7 +254,8 @@ function buildCrossReferencePack(
         tasks_total: tasksTotal,
         documents_total: documentsTotal,
         ...(tasksTotal > projTasks.length && { tasks_truncated: true as const }),
-        ...(documentsTotal > projDocs.length && { documents_truncated: true as const }),
+        ...(documentsTotal > selectedCount && { documents_truncated: true as const }),
+        ...(excludedCount > 0 && { documents_excluded_count: excludedCount }),
       }),
       documents: projDocs.map((doc) => {
         const summary = "resolvedSummary" in doc ? doc.resolvedSummary : extractDocumentSummary(doc.content_md);

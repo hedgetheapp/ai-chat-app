@@ -409,16 +409,14 @@ type ClaimGates = { pinnedCaps: boolean; crossrefV2: boolean; contextFetch: bool
 
 function resolveClaimGates(raw: unknown, env: WorkerEnv): ClaimGates {
   const caps =
-    raw &&
-    typeof raw === "object" &&
-    !Array.isArray(raw) &&
-    Object.values(raw).every((v) => typeof v === "boolean")
+    raw !== null && typeof raw === "object" && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
       : {};
+  const contextFetch = caps.context_fetch_v1 === true;
   return {
-    pinnedCaps: caps.pinned_caps_v1 === true && env.CONTEXT_PINNED_CAPS === "on",
+    pinnedCaps: caps.pinned_caps_v1 === true && contextFetch && env.CONTEXT_PINNED_CAPS === "on",
     crossrefV2: caps.crossref_v2 === true,
-    contextFetch: caps.context_fetch_v1 === true,
+    contextFetch,
   };
 }
 
@@ -484,6 +482,7 @@ async function claimDisplayHistory(
 }
 
 const utf8 = new TextEncoder();
+const HISTORY_PAGE_BYTES = 64 * 1024;
 function jsonBytes(value: unknown) {
   return value === undefined ? 0 : utf8.encode(JSON.stringify(value)).length;
 }
@@ -530,11 +529,14 @@ export function pageClaimHistory(
     if (!row) return null;
     const next = i + 1 < history.length ? cursorFor(row) : null;
     const add = jsonBytes(row) + (entries.length ? 1 : 0);
-    if (
-      entries.length &&
-      jsonBytes({ ...identity, entries: [], next_cursor: next }) + entryBytes + add > 65536
-    )
-      break;
+    const candidateBytes =
+      jsonBytes({ ...identity, entries: [], next_cursor: next }) + entryBytes + add;
+    if (candidateBytes > HISTORY_PAGE_BYTES) {
+      if (entries.length > 0) break; // Leave this row for the next page.
+      // Only exception to the 64 KiB wire budget: an indivisible first row.
+      // Emit it alone so the cursor advances and concatenation reproduces claim history exactly.
+      return { ...identity, entries: [row], next_cursor: next };
+    }
     entries.push(row);
     entryBytes += add;
     next_cursor = next;
@@ -956,6 +958,9 @@ async function claimCandidate(
   const {
     failure_diagnostic: _privateDiagnostic,
     auxiliary_document_snapshot: _privateSnapshot,
+    synced_history_fingerprint: _privateFingerprint,
+    synced_through_turn_seq: _privateTurn,
+    synced_through_server_seq: _privateServer,
     ...claimPayload
   } = claimedJob;
   const payload = {
@@ -1060,6 +1065,8 @@ function usageValues(outcome: SessionOutcome) {
   };
 }
 
+const resultServerSeqSql = "(SELECT server_seq FROM messages WHERE id = ?)";
+
 function commitSession(
   db: D1Database,
   job: JobRow,
@@ -1092,7 +1099,6 @@ function commitSession(
     ...usageValues(outcome),
     last_used_at: nowIso,
   };
-  const serverSeq = "(SELECT server_seq FROM messages WHERE id = ?)";
   const columns = Object.keys(values);
   const statements: D1PreparedStatement[] = [];
 
@@ -1123,7 +1129,7 @@ function commitSession(
         .prepare(
           `UPDATE ai_execution_sessions
        SET ${columns.map((column) => `${column} = ?`).join(", ")},
-           synced_through_server_seq = ${serverSeq}, runtime_env_id = coalesce(?, runtime_env_id),
+           synced_through_server_seq = ${resultServerSeqSql}, runtime_env_id = coalesce(?, runtime_env_id),
            committed_turn_count = committed_turn_count + 1, updated_at = ${nextUpdatedAtSql}
        WHERE id = ? AND ${guard.sql}`,
         )
@@ -1145,7 +1151,7 @@ function commitSession(
          id, provider_id, member_id, project_id, conversation_id,
          committed_turn_count, created_at, updated_at
        )
-       SELECT ${columns.map(() => "?").join(", ")}, ${serverSeq}, ?, ?, ?, ?, ?, ?, 1, ?, ?
+       SELECT ${columns.map(() => "?").join(", ")}, ${resultServerSeqSql}, ?, ?, ?, ?, ?, ?, 1, ?, ?
        WHERE ${guard.sql}`,
         )
         .bind(
@@ -1334,7 +1340,9 @@ export async function buildCompleteBatch(
       .prepare(
         `UPDATE ai_jobs
        SET status = 'completed', execution_session_id = ?, result_id = ?,
-           result_payload_hash = ?, result_message_id = ?, ended_at = ?,
+           result_payload_hash = ?, result_message_id = ?, synced_history_fingerprint = ?,
+           synced_through_turn_seq = ?, synced_through_server_seq = ${resultServerSeqSql},
+           ended_at = ?,
            actual_sec = ${actualSecExprSql},
            usage_input_tokens = ?, usage_output_tokens = ?, usage_thinking_tokens = ?,
            usage_total_tokens = ?, usage_cached_tokens = ?,
@@ -1346,6 +1354,9 @@ export async function buildCompleteBatch(
         sessionId,
         resultId,
         payloadHash,
+        messageId,
+        fingerprint,
+        job.turn_seq,
         messageId,
         nowIso,
         nowIso,
@@ -1364,8 +1375,7 @@ async function completeAck(
   db: D1Database,
   resultId: string,
   messageId: string,
-  jobId: string,
-  fresh: { fingerprint: string; turnSeq: number } | null,
+  source: { fresh: true; fingerprint: string; turnSeq: number } | { fresh: false; job: JobRow },
   budget?: BudgetTracker,
 ): Promise<Response> {
   // ACK 生成の SELECT も result_commit の実績に含める（budget がある場合は meta の取れる
@@ -1385,29 +1395,42 @@ async function completeAck(
   }
   if (serverSeq === null) throw new Error("Committed result message is missing");
   const ack = { result_id: resultId, server_seq: serverSeq, committed: true };
-  if (fresh)
+  if (source.fresh)
     return Response.json({
       ...ack,
       result_message_id: messageId,
-      synced_history_fingerprint: fresh.fingerprint,
-      synced_through_turn_seq: fresh.turnSeq,
+      synced_history_fingerprint: source.fingerprint,
+      synced_through_turn_seq: source.turnSeq,
       synced_through_server_seq: serverSeq,
     });
-  // result_message_id lives on the job, not the session; never use a later session head.
-  const [res] = await db.batch<{
-    synced_history_fingerprint: string;
-    synced_through_turn_seq: number;
-    synced_through_server_seq: number;
-  }>([
-    db
-      .prepare(
-        "SELECT synced_history_fingerprint, synced_through_turn_seq, synced_through_server_seq FROM ai_execution_sessions WHERE last_committed_job_id = ? LIMIT 1",
-      )
-      .bind(jobId),
-  ]);
-  budget?.recordD1("result_commit", res?.meta.rows_read ?? 0, res?.meta.rows_written ?? 0);
-  const saved = res?.results[0];
-  return Response.json(saved ? { ...ack, result_message_id: messageId, ...saved } : ack);
+  // Use the same job snapshot that passed the replay checks; the session head can move.
+  const {
+    result_message_id,
+    synced_history_fingerprint,
+    synced_through_turn_seq,
+    synced_through_server_seq,
+  } = source.job;
+  if (
+    synced_history_fingerprint === null &&
+    synced_through_turn_seq === null &&
+    synced_through_server_seq === null
+  ) {
+    return Response.json(ack); // Pre-0029 completion. Do not infer missing job data.
+  }
+  if (
+    synced_history_fingerprint == null ||
+    synced_through_turn_seq == null ||
+    synced_through_server_seq == null
+  ) {
+    throw new Error("Incomplete job completion snapshot");
+  }
+  return Response.json({
+    ...ack,
+    result_message_id,
+    synced_history_fingerprint,
+    synced_through_turn_seq,
+    synced_through_server_seq,
+  });
 }
 
 const permanentErrors = new Set([
@@ -1732,7 +1755,7 @@ export function registerRunnerJobRoutes(
           job.result_payload_hash === payloadHash &&
           job.result_message_id
         ) {
-          return completeAck(db, resultId, job.result_message_id, job.id, null, budget);
+          return completeAck(db, resultId, job.result_message_id, { fresh: false, job }, budget);
         }
         if (job.lease_token === ownership.leaseToken) return conflict("result_mismatch");
       }
@@ -1896,8 +1919,7 @@ export function registerRunnerJobRoutes(
         db,
         resultId,
         messageId,
-        job.id,
-        { fingerprint, turnSeq: job.turn_seq },
+        { fresh: true, fingerprint, turnSeq: job.turn_seq },
         budget,
       );
     }
