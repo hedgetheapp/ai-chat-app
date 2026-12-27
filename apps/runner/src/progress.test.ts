@@ -78,7 +78,7 @@ describe("ProgressPipeline", () => {
       { kind: "thought", text: "一" },
       { kind: "summary", text: "要約" },
     ]);
-    await pipeline.flush();
+    pipeline.discard();
   });
 
   it("keeps only the latest event while a send is in flight", async () => {
@@ -110,7 +110,7 @@ describe("ProgressPipeline", () => {
     expect(sender.calls[1]?.body).toEqual({ seq: 2, kind: "public_summary", text: "間隔後" });
   });
 
-  it("stops intermediate sends at the cap and reserves the flush slot", async () => {
+  it("stops intermediate sends at the cap", async () => {
     const sender = fakeSender();
     const pipeline = new ProgressPipeline(sender, "job-1", ownership, {
       minIntervalMs: 0,
@@ -123,24 +123,35 @@ describe("ProgressPipeline", () => {
     pipeline.push(summary("c"));
     await sleep(20);
     expect(sender.calls).toHaveLength(2);
-    await pipeline.flush();
-    expect(sender.calls).toHaveLength(3);
-    expect(sender.calls[2]?.body).toEqual({ seq: 3, kind: "public_summary", text: "c" });
+    pipeline.discard();
+    await sleep(20);
+    expect(sender.calls).toHaveLength(2);
   });
 
   it("swallows send failures and still accumulates steps", async () => {
     const sender = fakeSender({ fail: true });
     const pipeline = new ProgressPipeline(sender, "job-1", ownership, { minIntervalMs: 0 });
     pipeline.push(thought("失敗しても残る"));
-    await pipeline.flush();
+    await tick();
+    pipeline.discard();
     expect(pipeline.accumulatedSteps()).toEqual([{ kind: "thought", text: "失敗しても残る" }]);
   });
 
-  it("flush sends nothing when there is no pending event", async () => {
+  it("discard keeps accumulated steps and sends no pending event", async () => {
     const sender = fakeSender();
-    const pipeline = new ProgressPipeline(sender, "job-1", ownership, { minIntervalMs: 0 });
-    await pipeline.flush();
-    expect(sender.calls).toHaveLength(0);
+    const pipeline = new ProgressPipeline(sender, "job-1", ownership, { minIntervalMs: 40 });
+    pipeline.push(thought("即時"));
+    await tick();
+    pipeline.push(thought("保留中"));
+    pipeline.discard();
+    await sleep(60);
+    expect(sender.calls.map((call) => call.body)).toEqual([
+      { seq: 1, kind: "public_summary", text: "即時" },
+    ]);
+    expect(pipeline.accumulatedSteps()).toEqual([
+      { kind: "thought", text: "即時" },
+      { kind: "thought", text: "保留中" },
+    ]);
   });
 
   it("discard stops pending sends", async () => {
@@ -395,21 +406,8 @@ describe("ProgressPipeline live progress", () => {
     pipeline.discard();
   });
 
-  it("cancels resend on flush and discard and does not resend after thrown errors", async () => {
+  it("cancels resend on discard and does not resend after thrown errors", async () => {
     vi.useFakeTimers();
-
-    const flushSender = fakeSender({ reply: () => unconfirmed });
-    const flushPipeline = new ProgressPipeline(flushSender, "job-1", ownership, {
-      minIntervalMs: 900,
-      liveProgress: true,
-    });
-    flushPipeline.push(summary("a"));
-    await vi.advanceTimersByTimeAsync(0);
-    flushPipeline.push(summary("b"));
-    await flushPipeline.flush();
-    expect(flushSender.calls).toHaveLength(2);
-    await vi.advanceTimersByTimeAsync(PROGRESS_RESEND_INTERVAL_MS * 3);
-    expect(flushSender.calls).toHaveLength(2);
 
     const discardSender = fakeSender({ reply: () => unconfirmed });
     const discardPipeline = new ProgressPipeline(discardSender, "job-2", ownership, {

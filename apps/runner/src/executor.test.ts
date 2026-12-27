@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type ExecutionHandle,
@@ -25,6 +26,8 @@ type Action = "claim" | "started" | "heartbeat" | "complete" | "fail" | "cancell
 type RequestBody = Record<string, unknown>;
 type Script = (body: RequestBody) => Response | Promise<Response>;
 type Call = { action: Action; jobId: string | null; body: RequestBody };
+/** claim の同時実行数を数えるための観測点（時間ではなくカウンタで数える）。 */
+type ClaimState = { latencyMs: number; inFlight: number; maxInFlight: number };
 
 class FakeWorkerApi extends WorkerApi {
   readonly calls: Call[] = [];
@@ -33,6 +36,36 @@ class FakeWorkerApi extends WorkerApi {
     const calls: Call[] = [];
     const jobs: ClaimResponse[] = [];
     const scripts = new Map<Action, Script[]>();
+    const claimState: ClaimState = { latencyMs: 0, inFlight: 0, maxInFlight: 0 };
+
+    function respond(action: Action, body: RequestBody): Response | Promise<Response> {
+      const script = scripts.get(action)?.shift();
+      if (script) return script(body);
+
+      switch (action) {
+        case "claim": {
+          const eligible = body.eligible_provider_ids as string[];
+          const index = jobs.findIndex(({ job }) => eligible.includes(job.provider_key));
+          if (index < 0) return new Response(null, { status: 204 });
+          return Response.json(jobs.splice(index, 1)[0]);
+        }
+        case "started":
+          return Response.json({ started_at: new Date(now()).toISOString() });
+        case "heartbeat":
+          return Response.json({
+            cancel_requested: false,
+            lease_expires_at: new Date(now() + 60_000).toISOString(),
+          });
+        case "complete":
+          return Response.json({ server_seq: 1 });
+        case "fail":
+          return Response.json({ status: "failed", retry_pending: false });
+        case "cancelled":
+          return Response.json({ status: "cancelled" });
+        case "progress":
+          return Response.json({ accepted: true });
+      }
+    }
 
     super({
       baseUrl: "https://worker.invalid",
@@ -43,31 +76,15 @@ class FakeWorkerApi extends WorkerApi {
         const jobId = action === "claim" ? null : decodeURIComponent(path.at(-2) ?? "");
         const body = JSON.parse(String(init?.body)) as RequestBody;
         calls.push({ action, jobId, body });
-        const script = scripts.get(action)?.shift();
-        if (script) return script(body);
+        if (action !== "claim") return respond(action, body);
 
-        switch (action) {
-          case "claim": {
-            const eligible = body.eligible_provider_ids as string[];
-            const index = jobs.findIndex(({ job }) => eligible.includes(job.provider_key));
-            if (index < 0) return new Response(null, { status: 204 });
-            return Response.json(jobs.splice(index, 1)[0]);
-          }
-          case "started":
-            return Response.json({ started_at: new Date(now()).toISOString() });
-          case "heartbeat":
-            return Response.json({
-              cancel_requested: false,
-              lease_expires_at: new Date(now() + 60_000).toISOString(),
-            });
-          case "complete":
-            return Response.json({ server_seq: 1 });
-          case "fail":
-            return Response.json({ status: "failed", retry_pending: false });
-          case "cancelled":
-            return Response.json({ status: "cancelled" });
-          case "progress":
-            return Response.json({ accepted: true });
+        claimState.inFlight += 1;
+        claimState.maxInFlight = Math.max(claimState.maxInFlight, claimState.inFlight);
+        try {
+          if (claimState.latencyMs > 0) await delay(claimState.latencyMs);
+          return await respond(action, body);
+        } finally {
+          claimState.inFlight -= 1;
         }
       },
     });
@@ -75,10 +92,12 @@ class FakeWorkerApi extends WorkerApi {
     this.calls = calls;
     this.jobs = jobs;
     this.scripts = scripts;
+    this.claimState = claimState;
   }
 
   private readonly jobs: ClaimResponse[];
   private readonly scripts: Map<Action, Script[]>;
+  readonly claimState: ClaimState;
 
   enqueue(claim: ClaimResponse): void {
     this.jobs.push(claim);
@@ -149,6 +168,9 @@ async function setup(
     heartbeatMs?: number;
     outcome?: ExecutionOutcome;
     providerKey?: string;
+    maxTotal?: number;
+    maxPerProvider?: number;
+    claimLatencyMs?: number;
   } = {},
 ) {
   const stateDir = await mkdtemp(join(tmpdir(), "runner-executor-"));
@@ -163,6 +185,8 @@ async function setup(
     RUNTIME_ENV_ID: "runtime",
     RUNNER_STATE_DIR: stateDir,
     RUNNER_TMP_DIR: stateDir,
+    RUNNER_MAX_SLOTS_TOTAL: String(options.maxTotal ?? 2),
+    RUNNER_MAX_SLOTS_PER_PROVIDER: String(options.maxPerProvider ?? 1),
     RUNNER_JOB_HEARTBEAT_INTERVAL_MS: String(options.heartbeatMs ?? 1_000),
     RUNNER_STOP_GRACE_MS: "5",
     RUNNER_EXECUTION_CONFIRM_MS: "10",
@@ -171,6 +195,7 @@ async function setup(
   });
 
   const api = new FakeWorkerApi(now);
+  api.claimState.latencyMs = options.claimLatencyMs ?? 0;
   const slots = new SlotManager({
     maxTotal: config.maxSlotsTotal,
     maxPerProvider: config.maxSlotsPerProvider,
@@ -282,7 +307,8 @@ describe("JobExecutor", () => {
       expect(executor.activeCount()).toBe(0);
     });
 
-    // ライブ送信は最初の変化が即時、残りは完了直前の flush で最新1件だけ。
+    // ライブ送信は最初の変化が即時。残りは最小間隔（4秒）内なので保持されたまま
+    // 完了時に捨てられ、蓄積ステップとして complete に同梱される。
     const progressCalls = api.callsFor("progress");
     expect(progressCalls.map((call) => call.body)).toEqual([
       {
@@ -292,18 +318,10 @@ describe("JobExecutor", () => {
         kind: "phase",
         phase: "考え中",
       },
-      {
-        lease_token: "lease-job",
-        attempt_generation: 2,
-        seq: 2,
-        kind: "public_summary",
-        text: "要約2",
-      },
     ]);
     expect(api.calls.map(({ action }) => action)).toEqual([
       "claim",
       "started",
-      "progress",
       "progress",
       "complete",
     ]);
@@ -341,6 +359,52 @@ describe("JobExecutor", () => {
       session_outcome: normalized,
       runtime_env_id: "runtime",
     });
+  });
+
+  it("進捗送信が保留したままでも complete を待たせず、蓄積ステップを同梱する", async () => {
+    const { api, adapter, executor, enqueue } = await setup();
+    const start = adapter.start.bind(adapter);
+    vi.spyOn(adapter, "start").mockImplementation((input) => {
+      input.onProgress?.({ kind: "public_summary", text: "思考1", stepKind: "thought" });
+      return start(input);
+    });
+
+    // 進捗 POST は応答が返らないまま（送信が保留したまま）にする。
+    let progressSettled = false;
+    let releaseProgress: ((response: Response) => void) | undefined;
+    api.next("progress", () =>
+      new Promise<Response>((resolve) => {
+        releaseProgress = resolve;
+      }).finally(() => {
+        progressSettled = true;
+      }),
+    );
+
+    enqueue();
+    executor.requestClaim();
+
+    await vi.waitFor(() => expect(api.callsFor("progress")).toHaveLength(1));
+    // 保留中の進捗送信を待つ実装では 1000ms 待たされるため、
+    // それより十分短い上限で「待たずに complete へ進む」ことを判定する。
+    await vi.waitFor(() => expect(api.callsFor("complete")).toHaveLength(1), {
+      timeout: 600,
+      interval: 10,
+    });
+
+    expect(progressSettled).toBe(false);
+    expect(api.calls.map(({ action }) => action)).toEqual([
+      "claim",
+      "started",
+      "progress",
+      "complete",
+    ]);
+    expect(api.callsFor("complete")[0]?.body.payload).toEqual({
+      content_md: "回答",
+      public_steps: { v: 1, items: [{ kind: "thought", text: "思考1" }] },
+    });
+
+    await vi.waitFor(() => expect(executor.activeCount()).toBe(0));
+    releaseProgress?.(Response.json({ accepted: true }));
   });
 
   it("失敗時はステップを保存せず complete を送らない", async () => {
@@ -1011,6 +1075,202 @@ describe("JobExecutor", () => {
     await new Promise((resolve) => setTimeout(resolve, 1_100));
     expect(api.callsFor("progress")).toHaveLength(1);
     await vi.waitFor(() => expect(api.callsFor("complete")).toHaveLength(1), { timeout: 3_000 });
-    expect(api.callsFor("progress").map((c) => c.body.seq)).toEqual([1, 2]);
+    // B-1 により完了時は discard で保持中の 2 件目を送らずに捨てる。
+    expect(api.callsFor("progress").map((c) => c.body.seq)).toEqual([1]);
   }, 10_000);
+
+  it("B-3: 空き枠が複数なら claim を並列に投げ、待ち行列のジョブをすべて起動する", async () => {
+    const { api, adapter, executor, enqueue } = await setup({
+      maxTotal: 4,
+      maxPerProvider: 2,
+      claimLatencyMs: 20,
+    });
+    for (const id of ["job-1", "job-2", "job-3", "job-4"]) enqueue(id);
+    executor.requestClaim();
+
+    // 時間ではなく同時実行カウンタで数える（逐次実装では 1 のままなのでここで落ちる）。
+    await vi.waitFor(() => expect(api.claimState.maxInFlight).toBeGreaterThanOrEqual(2));
+    await vi.waitFor(() => expect(adapter.starts).toHaveLength(2));
+    await vi.waitFor(() => expect(api.callsFor("complete")).toHaveLength(2));
+
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("complete")).toHaveLength(4));
+    expect(adapter.starts.map(({ jobId }) => jobId).sort()).toEqual([
+      "job-1",
+      "job-2",
+      "job-3",
+      "job-4",
+    ]);
+    expect(api.claimState.maxInFlight).toBeGreaterThanOrEqual(2);
+    expect(executor.activeCount()).toBe(0);
+  });
+
+  it("B-3: provider 別の枠が 1 なら同じ provider のジョブを並列取得せず、起動できる分しか claim しない", async () => {
+    const { api, adapter, executor, enqueue, slots } = await setup({
+      maxTotal: 4,
+      maxPerProvider: 1,
+    });
+    // 完了を外から制御して、枠の観察を時間に依存させない。
+    const finishes: (() => void)[] = [];
+    let running = 0;
+    let maxRunning = 0;
+    const start = adapter.start.bind(adapter);
+    vi.spyOn(adapter, "start").mockImplementation((input) => {
+      running += 1;
+      maxRunning = Math.max(maxRunning, running);
+      const handle = start(input);
+      const completion = new Promise<ExecutionOutcome>((resolve) => {
+        finishes.push(() => {
+          running -= 1;
+          resolve(completed);
+        });
+      });
+      return { ...handle, completion };
+    });
+
+    for (const id of ["one", "two", "three"]) enqueue(id);
+    executor.requestClaim();
+
+    await vi.waitFor(() => expect(adapter.starts).toHaveLength(1));
+    await delay(20);
+    // 枠が埋まった後に追加の claim を投げない（起動できない job を抱え込まない）。
+    expect(api.callsFor("claim")).toHaveLength(1);
+    expect(api.claimState.maxInFlight).toBe(1);
+    expect(slots.activeFor("provider")).toBe(1);
+    expect(maxRunning).toBe(1);
+
+    finishes.shift()?.();
+    await vi.waitFor(() => expect(api.callsFor("complete")).toHaveLength(1));
+    await vi.waitFor(() => expect(executor.activeCount()).toBe(0));
+    expect(api.callsFor("claim")).toHaveLength(1);
+    expect(adapter.starts).toHaveLength(1);
+
+    executor.requestClaim();
+    await vi.waitFor(() => expect(adapter.starts).toHaveLength(2));
+    await delay(20);
+    expect(api.callsFor("claim")).toHaveLength(2);
+    expect(api.claimState.maxInFlight).toBe(1);
+    expect(maxRunning).toBe(1);
+    expect(slots.activeFor("provider")).toBe(1);
+
+    finishes.shift()?.();
+    await vi.waitFor(() => expect(api.callsFor("complete")).toHaveLength(2));
+    await vi.waitFor(() => expect(executor.activeCount()).toBe(0));
+  });
+
+  it("B-3: 待ち行列が空なら空応答で claim を止め、繰り返し投げない", async () => {
+    const { api, executor } = await setup({ maxTotal: 4, maxPerProvider: 2 });
+
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("claim")).toHaveLength(2));
+    await delay(50);
+    expect(api.callsFor("claim")).toHaveLength(2);
+
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("claim")).toHaveLength(4));
+    await delay(50);
+    expect(api.callsFor("claim")).toHaveLength(4);
+    expect(executor.activeCount()).toBe(0);
+  });
+
+  it("B-3: conflict と空応答が混ざったら conflict の再試行をせずラウンドを終える", async () => {
+    const { api, executor } = await setup({ maxTotal: 4, maxPerProvider: 2 });
+    // 空き枠 2 なので 1 ラウンドは 2 件。1 件目は conflict、2 件目は空応答（待ち行列が空）。
+    api.next("claim", () => Response.json({ error: "conflict" }, { status: 409 }));
+
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("claim")).toHaveLength(2));
+    // conflict の遅延（claimConflictDelayMs）を十分に超えて待っても再試行しない。
+    await delay(200);
+    expect(api.callsFor("claim")).toHaveLength(2);
+    expect(executor.activeCount()).toBe(0);
+  });
+
+  it("B-3: conflict と起動できた job が混ざったら job を起動しつつ遅延後に再試行する", async () => {
+    const { api, adapter, executor, enqueue } = await setup({
+      maxTotal: 4,
+      maxPerProvider: 2,
+      delayMs: 60_000,
+    });
+    const claimTimes: number[] = [];
+    const realClaim = api.claim.bind(api);
+    vi.spyOn(api, "claim").mockImplementation((input) => {
+      claimTimes.push(Date.now());
+      return realClaim(input);
+    });
+    api.next("claim", () => Response.json({ error: "conflict" }, { status: 409 }));
+    enqueue("job-1");
+
+    executor.requestClaim();
+    await vi.waitFor(() => expect(adapter.starts).toHaveLength(1));
+    expect(adapter.starts[0]?.jobId).toBe("job-1");
+
+    // 起動できた job が枠を 1 つ使うので、再試行の同時数は 1（合計 3 件目で止まる）。
+    await vi.waitFor(() => expect(api.callsFor("claim")).toHaveLength(3));
+    await delay(50);
+    expect(api.callsFor("claim")).toHaveLength(3);
+    // 再試行は conflict の遅延を挟んで投げられる（即時の連投ではない）。
+    const firstBatchAt = claimTimes[0] ?? Number.POSITIVE_INFINITY;
+    const retryAt = claimTimes[2] ?? 0;
+    expect(retryAt - firstBatchAt).toBeGreaterThanOrEqual(80);
+    expect(executor.activeCount()).toBe(1);
+  });
+
+  it("B-3: 飛行中に provider のクールダウンが入ると、枠に入れなかった job を Worker に返す", async () => {
+    const { api, adapter, events, executor, now } = await setup({
+      maxTotal: 4,
+      maxPerProvider: 2,
+    });
+
+    // 1 件目: started の応答を止めておき、アダプタ起動失敗（＝クールダウン）を
+    // 2 件目の claim 応答の処理より後に確定させる。
+    let releaseStarted!: () => void;
+    const startedGate = new Promise<void>((resolve) => {
+      releaseStarted = resolve;
+    });
+    api.next("started", async () => {
+      await startedGate;
+      return Response.json({ started_at: new Date(now()).toISOString() });
+    });
+    const startSpy = vi.spyOn(adapter, "start");
+    startSpy.mockImplementationOnce(() => {
+      throw new Error("synthetic adapter start failure");
+    });
+
+    api.enqueue(claim("first", now()));
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("started")).toHaveLength(1));
+
+    // 2 件目: claim の応答を止めておき、クールダウンが確定してから返す。
+    let releaseClaim!: () => void;
+    const claimGate = new Promise<void>((resolve) => {
+      releaseClaim = resolve;
+    });
+    const second = claim("second", now());
+    api.next("claim", async () => {
+      await claimGate;
+      return Response.json(second);
+    });
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("claim")).toHaveLength(3));
+
+    releaseStarted();
+    await vi.waitFor(() =>
+      expect(events).toContainEqual({ type: "provider_cooldown", providerId: "provider" }),
+    );
+    releaseClaim();
+
+    await vi.waitFor(() =>
+      expect(api.callsFor("fail").filter(({ jobId }) => jobId === "second")).toHaveLength(1),
+    );
+    const reported = api.callsFor("fail").filter(({ jobId }) => jobId === "second")[0];
+    expect(reported?.body).toMatchObject({
+      lease_token: second.lease_token,
+      attempt_generation: second.attempt_generation,
+      error_code: "ADAPTER_START_FAILED",
+    });
+    // 2 件目は起動していない（started も投げていない）。
+    expect(startSpy.mock.calls.map(([input]) => input.jobId)).toEqual(["first"]);
+    expect(api.callsFor("started").map(({ jobId }) => jobId)).toEqual(["first"]);
+  });
 });
