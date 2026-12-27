@@ -2724,3 +2724,110 @@ describe("MCP 書き口 D1：レビュー修正の回帰", () => {
     testTimeout,
   );
 });
+
+describe("claim 詰まり再現：lease 期限切れの running な先行ジョブ（2026-12-27 切り分け）", () => {
+  let h: Harness;
+  beforeAll(async () => {
+    h = await createHarness();
+    await seed(h.appDb);
+  }, hookTimeout);
+  afterAll(async () => {
+    await h?.dispose();
+  }, hookTimeout);
+
+  it(
+    "先行ジョブが失敗無報告のまま lease 期限切れになっても、後続は順序どおり進む",
+    async () => {
+      // addJob の extras は固定列（turn_seq=1）を差し替えられないため、jobRow で直接入れる。
+      const jobA = "job-repro-a";
+      const jobB = "job-repro-b";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobA, turn_seq: 1 }));
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobB, turn_seq: 2 }));
+
+      // A を claim → started まで成功させる（本番 01a2b5ee の 05:17:29/30Z と同じ形）。
+      const claimA = await claimOk(h, jobA, "exec-repro", "req-repro-a1");
+      expect(claimA.attempt_generation).toBe(1);
+      expect(
+        okData(
+          await callTool(h, ACTOR_SECRET, "report_started", {
+            job_id: jobA,
+            attempt_generation: claimA.attempt_generation,
+            lease_token: claimA.lease_token,
+            executor_instance_id: "exec-repro",
+          }),
+        ).started,
+      ).toBe("recorded");
+
+      // A の lease が生きている間は、B は順序ガードで止まる（対照：ガード自体は生きている）。
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "claim_job", {
+          job_id: jobB,
+          executor_instance_id: "exec-repro",
+          claim_request_id: "req-repro-b1",
+        }),
+        "already_claimed",
+      );
+
+      // A が失敗を報告しないまま lease 期限切れになる（起点の再現）。
+      await h.appDb
+        .prepare("UPDATE ai_jobs SET lease_expires_at = ? WHERE id = ?")
+        .bind(PAST, jobA)
+        .run();
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        attempt_generation: 1,
+        lease_expires_at: PAST,
+      });
+
+      // 死んだ A 自身は再 claim できる（at_least_once・世代 1 < 3）。
+      const reclaimA = await claimOk(h, jobA, "exec-repro", "req-repro-a2");
+      expect(reclaimA.attempt_generation).toBe(2);
+
+      // 再 claim した A がまた報告なしに lease 期限切れになる。
+      await h.appDb
+        .prepare("UPDATE ai_jobs SET lease_expires_at = ? WHERE id = ?")
+        .bind(PAST, jobA)
+        .run();
+
+      // 本命の断言：lease 期限切れの running な A は B のブロッカーにならない。
+      // 修正前はここが already_claimed で詰まる（fail-before）。
+      const claimB = await claimOk(h, jobB, "exec-repro", "req-repro-b2");
+      expect(claimB.attempt_generation).toBe(1);
+      expect(await readJob(h.appDb, jobB)).toMatchObject({
+        status: "running",
+        attempt_generation: 1,
+      });
+      // A の行は claim では変わらない（処分は claim の仕事ではない）。
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        attempt_generation: 2,
+        lease_expires_at: PAST,
+      });
+
+      // 対照1：lease が生きている running な先行（B）は後続 C を止め続ける。
+      const jobC = "job-repro-c";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobC, turn_seq: 3 }));
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "claim_job", {
+          job_id: jobC,
+          executor_instance_id: "exec-repro",
+          claim_request_id: "req-repro-c1",
+        }),
+        "already_claimed",
+      );
+
+      // 対照2：queued のままの先行（C）も後続 D を止め続ける（queued の扱いは不変）。
+      const jobD = "job-repro-d";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobD, turn_seq: 4 }));
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "claim_job", {
+          job_id: jobD,
+          executor_instance_id: "exec-repro",
+          claim_request_id: "req-repro-d1",
+        }),
+        "already_claimed",
+      );
+    },
+    testTimeout,
+  );
+});
