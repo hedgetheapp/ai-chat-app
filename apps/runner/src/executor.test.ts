@@ -1110,4 +1110,105 @@ describe("JobExecutor", () => {
     expect(api.callsFor("claim")).toHaveLength(4);
     expect(executor.activeCount()).toBe(0);
   });
+
+  it("B-3: conflict と空応答が混ざったら conflict の再試行をせずラウンドを終える", async () => {
+    const { api, executor } = await setup({ maxTotal: 4, maxPerProvider: 2 });
+    // 空き枠 2 なので 1 ラウンドは 2 件。1 件目は conflict、2 件目は空応答（待ち行列が空）。
+    api.next("claim", () => Response.json({ error: "conflict" }, { status: 409 }));
+
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("claim")).toHaveLength(2));
+    // conflict の遅延（claimConflictDelayMs）を十分に超えて待っても再試行しない。
+    await delay(200);
+    expect(api.callsFor("claim")).toHaveLength(2);
+    expect(executor.activeCount()).toBe(0);
+  });
+
+  it("B-3: conflict と起動できた job が混ざったら job を起動しつつ遅延後に再試行する", async () => {
+    const { api, adapter, executor, enqueue } = await setup({
+      maxTotal: 4,
+      maxPerProvider: 2,
+      delayMs: 60_000,
+    });
+    const claimTimes: number[] = [];
+    const realClaim = api.claim.bind(api);
+    vi.spyOn(api, "claim").mockImplementation((input) => {
+      claimTimes.push(Date.now());
+      return realClaim(input);
+    });
+    api.next("claim", () => Response.json({ error: "conflict" }, { status: 409 }));
+    enqueue("job-1");
+
+    executor.requestClaim();
+    await vi.waitFor(() => expect(adapter.starts).toHaveLength(1));
+    expect(adapter.starts[0]?.jobId).toBe("job-1");
+
+    // 起動できた job が枠を 1 つ使うので、再試行の同時数は 1（合計 3 件目で止まる）。
+    await vi.waitFor(() => expect(api.callsFor("claim")).toHaveLength(3));
+    await delay(50);
+    expect(api.callsFor("claim")).toHaveLength(3);
+    // 再試行は conflict の遅延を挟んで投げられる（即時の連投ではない）。
+    const firstBatchAt = claimTimes[0] ?? Number.POSITIVE_INFINITY;
+    const retryAt = claimTimes[2] ?? 0;
+    expect(retryAt - firstBatchAt).toBeGreaterThanOrEqual(80);
+    expect(executor.activeCount()).toBe(1);
+  });
+
+  it("B-3: 飛行中に provider のクールダウンが入ると、枠に入れなかった job を Worker に返す", async () => {
+    const { api, adapter, events, executor, now } = await setup({
+      maxTotal: 4,
+      maxPerProvider: 2,
+    });
+
+    // 1 件目: started の応答を止めておき、アダプタ起動失敗（＝クールダウン）を
+    // 2 件目の claim 応答の処理より後に確定させる。
+    let releaseStarted!: () => void;
+    const startedGate = new Promise<void>((resolve) => {
+      releaseStarted = resolve;
+    });
+    api.next("started", async () => {
+      await startedGate;
+      return Response.json({ started_at: new Date(now()).toISOString() });
+    });
+    const startSpy = vi.spyOn(adapter, "start");
+    startSpy.mockImplementationOnce(() => {
+      throw new Error("synthetic adapter start failure");
+    });
+
+    api.enqueue(claim("first", now()));
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("started")).toHaveLength(1));
+
+    // 2 件目: claim の応答を止めておき、クールダウンが確定してから返す。
+    let releaseClaim!: () => void;
+    const claimGate = new Promise<void>((resolve) => {
+      releaseClaim = resolve;
+    });
+    const second = claim("second", now());
+    api.next("claim", async () => {
+      await claimGate;
+      return Response.json(second);
+    });
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("claim")).toHaveLength(3));
+
+    releaseStarted();
+    await vi.waitFor(() =>
+      expect(events).toContainEqual({ type: "provider_cooldown", providerId: "provider" }),
+    );
+    releaseClaim();
+
+    await vi.waitFor(() =>
+      expect(api.callsFor("fail").filter(({ jobId }) => jobId === "second")).toHaveLength(1),
+    );
+    const reported = api.callsFor("fail").filter(({ jobId }) => jobId === "second")[0];
+    expect(reported?.body).toMatchObject({
+      lease_token: second.lease_token,
+      attempt_generation: second.attempt_generation,
+      error_code: "ADAPTER_START_FAILED",
+    });
+    // 2 件目は起動していない（started も投げていない）。
+    expect(startSpy.mock.calls.map(([input]) => input.jobId)).toEqual(["first"]);
+    expect(api.callsFor("started").map(({ jobId }) => jobId)).toEqual(["first"]);
+  });
 });

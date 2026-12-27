@@ -475,6 +475,9 @@ export class JobExecutor {
       }
 
       if (fatal) throw fatal.error;
+      // ラウンドの終了が決まっているなら、conflict の再試行より終了を優先する
+      // （[conflict, none] や [conflict, 起動失敗] で余計な claim を投げない）。
+      if (stopRound) return;
       if (conflict) {
         if (probing || retryingConflict) {
           this.claimRequested = false;
@@ -484,7 +487,6 @@ export class JobExecutor {
         await delay(claimConflictDelayMs, undefined, { signal: this.shutdown.signal });
         continue;
       }
-      if (stopRound) return;
       retryingConflict = false;
     }
   }
@@ -510,7 +512,13 @@ export class JobExecutor {
     const { id, provider_key: providerKey } = claim.job;
     const adapter = adapters.get(providerKey);
     if (!adapter || !eligible.includes(providerKey) || this.active.has(id)) return false;
-    if (!slots.tryAcquire(providerKey)) return false;
+    if (!slots.tryAcquire(providerKey)) {
+      // 枠の受け入れだけが失敗した job はローカルで握り潰さず Worker に返す
+      // （飛行中に provider のクールダウンが入ると起こり得る）。非恒久的なコードなので
+      // Worker は再試行の処分を取り、lease を後続の claim へ明け渡す。
+      this.reportAdmissionFailure(claim);
+      return false;
+    }
 
     const job: ActiveJob = {
       claim,
@@ -524,6 +532,22 @@ export class JobExecutor {
     this.active.set(id, job);
     job.done = this.runJob(job, adapter);
     return true;
+  }
+
+  /**
+   * 枠の受け入れに失敗した claim を Worker に返す。best-effort で、送信自体が失敗しても
+   * 握り潰す（lease の期限切れが従来どおりの保険）。claim 経路を止めないため待たない。
+   */
+  private reportAdmissionFailure(claim: ClaimResponse): void {
+    const body: FailBody = {
+      leaseToken: claim.lease_token,
+      generation: claim.attempt_generation,
+      error_code: "ADAPTER_START_FAILED",
+      error_message: "Runner could not admit the job into a slot",
+    };
+    void this.deps.api.fail(claim.job.id, body).catch((error: unknown) => {
+      console.error("Runner admission failure report failed", claim.job.id, error);
+    });
   }
 
   private interrupt(job: ActiveJob, reason: StopReason): void {
