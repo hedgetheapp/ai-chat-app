@@ -337,11 +337,11 @@ describe("Conversation screen & component tests (T-23)", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     for (const engine of enginesToStop.splice(0)) {
       engine.stop();
     }
-    vi.useRealTimers();
     vi.restoreAllMocks();
     globalThis.ResizeObserver = originalResizeObserver;
   });
@@ -3033,398 +3033,6 @@ describe("Conversation screen & component tests (T-23)", () => {
     expect(screen.queryByText("同期中…")).toBeNull();
   });
 
-  it("R3 E: parent and child coalesce scroll and remember empty visible turns", async () => {
-    const engine = createTestEngine("scroll");
-    enginesToStop.push(engine);
-    const ids = ["conv-main", "child"];
-    let visible = 80;
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
-      this: HTMLElement,
-    ) {
-      return new DOMRect(
-        0,
-        !this.dataset.turn || Number(this.dataset.turn) === visible ? 0 : 900,
-        320,
-        80,
-      );
-    });
-    const reads: string[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = new URL(String(input), "http://localhost");
-      if (url.pathname.endsWith("/members")) return jsonResponse({ members: MEMBERS });
-      if (url.pathname.endsWith("/projects")) return jsonResponse({ projects: PROJECTS });
-      if (url.pathname.endsWith("/conversations/main"))
-        return jsonResponse(makeConversationDetail());
-      if (url.pathname.endsWith("/conversations/child"))
-        return jsonResponse(
-          makeConversationDetail({
-            id: "child",
-            scope_type: "thread",
-            parent_conversation_id: "conv-main",
-            root_message_id: "conv-main-80",
-          }),
-        );
-      const id = ids.find((key) => url.pathname.endsWith(`/${key}/sync`));
-      if (!id) return jsonResponse({ providers: [] });
-      const turns = (url.searchParams.get("visible_turn_seqs") ?? "").split(",").map(Number);
-      reads.push(id);
-      return jsonResponse(
-        makeSyncResponse({
-          conversation_id: id,
-          boundary_seq: 80,
-          applied_last_seq: 80,
-          messages: Number(url.searchParams.get("after_seq"))
-            ? []
-            : Array.from({ length: 80 }, (_, i) =>
-                makeMessage({
-                  conversation_id: id,
-                  id: `${id}-${i + 1}`,
-                  turn_seq: i + 1,
-                  server_seq: i + 1,
-                }),
-              ),
-          job_snapshot: turns.includes(1)
-            ? [makeJob({ job_id: `${id}-old`, message_id: `${id}-1`, status: "completed" })]
-            : [],
-          thread_reply_counts:
-            id === "conv-main"
-              ? [{ root_message_id: "conv-main-80", conversation_id: "child", reply_count: 80 }]
-              : [],
-        }),
-      );
-    });
-    renderWithRouter("/", engine);
-    fireEvent.click(await screen.findByTestId("thread-toggle-conv-main-80"));
-    await screen.findByTestId("message-row-child-80");
-    await act(async () => {
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      );
-    });
-    // 既知範囲を明示してからアイドルにする。追加読取は可視ターンの変更だけで起こす。
-    await act(async () => {
-      window.dispatchEvent(new Event("online"));
-    });
-    for (const id of ids) expect(screen.queryByTestId(`job-status-item-${id}-old`)).toBeNull();
-    vi.useFakeTimers();
-    const scroll = async (turn: number) => {
-      visible = turn;
-      await act(async () => {
-        for (const id of ["message-list-conv-main", "thread-message-list-child"]) {
-          const list = screen.getByTestId(id);
-          for (let i = 0; i < 5; i++) fireEvent.scroll(list);
-        }
-        await vi.advanceTimersByTimeAsync(300);
-      });
-      return reads.splice(0).sort();
-    };
-    reads.length = 0;
-    expect(await scroll(80)).toEqual([]);
-    expect(await scroll(1)).toEqual(["child", "conv-main"]);
-    for (const id of ids)
-      expect(screen.getByTestId(`job-status-item-${id}-old`)).toBeInTheDocument();
-    expect(await scroll(2)).toEqual(["child", "conv-main"]);
-    expect(await scroll(1)).toEqual([]);
-    expect(await scroll(2)).toEqual([]);
-  });
-
-  it.each(["empty", "partial", "system", "normal", "conflict"] as const)(
-    "R3 D: normal vs reset classification, body wake and notice jump (%s)",
-    async (kind) => {
-      const inspect = async (reset: boolean) => {
-        const engine = createTestEngine("display-contract");
-        enginesToStop.push(engine);
-        const raw = engine.getConversationDisplay.bind(engine);
-        const entry = makeLocalEntry({ message_id: "answer", state: "failed_permanent" });
-        const queued = makeLocalEntry({ message_id: "optimistic" });
-        vi.spyOn(engine, "getConversationDisplay").mockImplementation((id) => {
-          const view = raw(id);
-          const local = (value: OutboxEntry, separate: boolean) => ({
-            kind: "local" as const,
-            message_id: value.message_id,
-            enqueue_seq: value.enqueue_seq,
-            entry: value,
-            is_conflict_separate: separate,
-            syncing_after_remote_delete: false,
-          });
-          return {
-            ...view,
-            rows: [
-              ...view.rows,
-              local(queued, false),
-              ...(kind === "conflict" ? [local(entry, true)] : []),
-            ],
-          };
-        });
-        const answer = makeMessage({
-          id: "answer",
-          server_seq: 2,
-          sender_type: kind === "system" ? "system" : "ai_member",
-          delivery_status: kind === "partial" ? "cancelled" : "completed",
-          content_md: kind === "empty" ? "" : "返答",
-          job_id: "job-1",
-        });
-        vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
-          new DOMRect(0, 0, 320, 80),
-        );
-        let reads = 0;
-        installMainRead(() => {
-          const n = ++reads;
-          // サーバー契約（conversations/routes.ts）：reset_required の応答は本文ページを
-          // 伴わず applied_last_seq は null。reset 時は先にその形を1回返し、以降は
-          // 通常 run の n-1 番目の応答を返す（余分な読み直し1回分だけずれる）。
-          if (reset && n === 1) {
-            return jsonResponse(
-              makeSyncResponse({
-                reset_required: true,
-                boundary_seq: 1,
-                applied_last_seq: null,
-                messages: [],
-                job_snapshot: [makeJob({})],
-              }),
-            );
-          }
-          const m = reset ? n - 1 : n;
-          return jsonResponse(
-            makeSyncResponse({
-              boundary_seq: m === 1 ? 1 : 2,
-              applied_last_seq: m === 1 ? 1 : 2,
-              messages: m === 1 ? [makeMessage()] : m === 2 ? [answer] : [],
-              job_snapshot: [
-                makeJob(m === 1 ? {} : { status: "completed", result_message_id: "answer" }),
-              ],
-            }),
-          );
-        });
-        renderWithRouter("/", engine);
-        await screen.findByTestId("thinking-item-job-1");
-        vi.useFakeTimers();
-        await act(async () => {
-          window.dispatchEvent(new Event("online"));
-          await vi.advanceTimersByTimeAsync(1700);
-        });
-        const snapshot = conversationSession(engine, "conv-main").snapshot();
-        const confirmed = snapshot.displayState.rows.find(
-          (row) => row.kind === "confirmed" && row.message_id === "answer",
-        );
-        if (confirmed?.kind !== "confirmed") throw new Error("確定行なし");
-        const available =
-          confirmed.has_body && confirmed.display_category !== "system_status_notice";
-        expect(snapshot.pendingBodies).toBe(!available);
-        expect(reads).toBe((available ? 2 : 3) + (reset ? 1 : 0));
-        expect(screen.getByTestId("message-row-local-optimistic")).toBeVisible();
-        if (kind === "conflict")
-          expect(screen.getByTestId("message-row-local-answer")).toBeVisible();
-        const jump = within(screen.getByTestId("completed-notices-conv-main")).getByRole("button", {
-          name: "対象行へ移動",
-        });
-        await act(async () => {
-          fireEvent.click(jump);
-          await vi.advanceTimersByTimeAsync(100);
-        });
-        const target = document.activeElement?.getAttribute("data-testid");
-        expect(target).toBe(available ? "message-row-answer" : "thinking-bar-msg-1");
-        const result = [
-          confirmed.display_category,
-          confirmed.has_body,
-          snapshot.pendingBodies,
-          target,
-          reads,
-        ];
-        cleanup();
-        vi.useRealTimers();
-        vi.restoreAllMocks();
-        conversationSessionStore.resetForTest();
-        return result;
-      };
-      const normal = await inspect(false);
-      const resetResult = await inspect(true);
-      // 最終状態は通常 run と同一。読み回数だけ reset の読み直し分（+1）が増える。
-      expect(resetResult.slice(0, 4)).toEqual(normal.slice(0, 4));
-      expect(resetResult[4]).toBe((normal[4] as number) + 1);
-    },
-  );
-
-  it("keeps parent-archived threads readable with accepted job actions and code-only notices", async () => {
-    const engine = createTestEngine("parent-archive");
-    enginesToStop.push(engine);
-    const enqueue = vi.spyOn(engine, "enqueue");
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
-      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
-      if (url.endsWith("/conversations/main"))
-        return jsonResponse(makeConversationDetail({ is_archived: 1 }));
-      if (url.includes("/conv-main/sync"))
-        return jsonResponse(
-          makeSyncResponse({
-            messages: [makeMessage()],
-            boundary_seq: 1,
-            applied_last_seq: 1,
-            thread_reply_counts: [
-              { root_message_id: "msg-1", conversation_id: "child", reply_count: 1 },
-            ],
-          }),
-        );
-      if (url.endsWith("/conversations/child"))
-        return jsonResponse(
-          makeConversationDetail({
-            id: "child",
-            scope_type: "thread",
-            parent_conversation_id: "conv-main",
-            root_message_id: "msg-1",
-            title: "継続ログ",
-          }),
-        );
-      if (url.includes("/child/sync"))
-        return jsonResponse(
-          makeSyncResponse({
-            conversation_id: "child",
-            boundary_seq: 2,
-            applied_last_seq: 2,
-            messages: [
-              makeMessage({ conversation_id: "child", id: "old" }),
-              makeMessage({
-                conversation_id: "child",
-                id: "notice",
-                server_seq: 2,
-                sender_type: "system",
-                delivery_status: "failed",
-                structured_actions_json: JSON.stringify({
-                  job_id: "old-job",
-                  status: "failed",
-                  error_code: "E_TEST",
-                }),
-              }),
-            ],
-            job_snapshot: [makeJob({ message_id: "old", status: "running" })],
-          }),
-        );
-      return jsonResponse({ providers: [] });
-    });
-    renderWithRouter("/", engine);
-    fireEvent.click(await screen.findByTestId("thread-toggle-msg-1"));
-    await screen.findByText("継続ログ");
-    expect(await screen.findByTestId("message-row-old")).toBeVisible();
-    expect(screen.getByTestId("message-row-system-notice")).toHaveTextContent(
-      "詳しい理由を取得できませんでした。",
-    );
-    expect(screen.getByTestId("message-row-system-notice")).not.toHaveTextContent("E_TEST");
-    expect(screen.getByTestId("job-cancel-job-1")).toBeEnabled();
-    expect(screen.getByTestId("conversation-readonly-child")).toBeVisible();
-    expect(screen.queryByTestId("composer-submit-child")).toBeNull();
-    expect(enqueue).not.toHaveBeenCalled();
-  });
-
-  it("settles the integrated parent with multiple children; never polls in a hidden tab", async () => {
-    const engine = createTestEngine("parent-bounded");
-    enginesToStop.push(engine);
-    const calls: string[] = [];
-    const roots = ["a", "b"];
-    let replies = 1;
-    let auto = false;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
-      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
-      if (url.endsWith("/conversations/main")) return jsonResponse(makeConversationDetail());
-      const match = /conversations\/(conv-main|child-a|child-b)(\/sync)?/.exec(url);
-      const id = match?.[1];
-      if (!id) return jsonResponse({ providers: [] });
-      if (!match?.[2])
-        return jsonResponse(
-          makeConversationDetail({
-            id,
-            scope_type: "thread",
-            root_message_id: id.at(-1),
-            parent_conversation_id: "conv-main",
-          }),
-        );
-      calls.push(id);
-      if (calls.length > 24) return jsonResponse({}, 503);
-      const parent = id === "conv-main";
-      const size = parent ? 2 : id === "child-a" ? replies : 1;
-      return jsonResponse(
-        makeSyncResponse({
-          conversation_id: id,
-          boundary_seq: size,
-          applied_last_seq: size,
-          messages: Array.from({ length: size }, (_, i) =>
-            makeMessage({
-              id: parent ? (roots[i] ?? "x") : `${id}-${i}`,
-              conversation_id: id,
-              server_seq: i + 1,
-              turn_seq: i + 1,
-            }),
-          ),
-          thread_reply_counts: parent
-            ? roots.map((root) => ({
-                conversation_id: `child-${root}`,
-                root_message_id: root,
-                reply_count: root === "a" ? replies : 1,
-              }))
-            : [],
-          summary: { auto_progressing: auto, needs_attention: false },
-        }),
-      );
-    });
-    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
-    renderWithRouter("/", engine);
-    await screen.findByTestId("thread-toggle-b");
-    vi.useFakeTimers();
-    const advance = async (ms: number) =>
-      act(async () => {
-        await vi.advanceTimersByTimeAsync(ms);
-      });
-    fireEvent.click(screen.getByTestId("thread-toggle-a"));
-    await advance(100);
-    const single = calls.length;
-    await advance(6000);
-    expect(calls).toHaveLength(single);
-    expect(single).toBeLessThan(6);
-    fireEvent.click(screen.getByTestId("thread-toggle-b"));
-    await advance(200);
-    const both = calls.length;
-    fireEvent.change(screen.getByTestId("composer-input-conv-main"), { target: { value: "文字" } });
-    fireEvent.scroll(screen.getByTestId("message-list-conv-main"));
-    await advance(6000);
-    expect(calls).toHaveLength(both);
-    expect(both).toBeLessThan(10);
-    expect(screen.getByTestId("message-row-child-b-0")).toBeInTheDocument();
-    replies = 2;
-    act(() =>
-      engine.applyConfirmedMessages(
-        "child-a",
-        [makeMessage({ id: "child-a-1", server_seq: 2, conversation_id: "child-a" })],
-        2,
-      ),
-    );
-    await advance(150);
-    // Aは閉じているため現時点の件数は再取得前には確定させない。
-    // 新しい専用パネルは1子のみ。別の子からの更新はアクティブなBへ混ぜない。
-    expect(screen.queryByTestId("inline-thread-child-a")).toBeNull();
-    expect(screen.getByTestId("message-row-child-b-0")).toBeVisible();
-    // 旧Aを明示的に開き直して、追加返信の正しい所有・親との収束を検証する。
-    // メインの未保存入力は先に利用者が解消し、切替で黙って捨てない。
-    fireEvent.change(screen.getByTestId("composer-input-conv-main"), { target: { value: "" } });
-    fireEvent.click(screen.getByTestId("thread-toggle-a"));
-    await advance(200);
-    expect(screen.getByTestId("inline-thread-child-a")).toBeInTheDocument();
-    expect(screen.queryByTestId("inline-thread-child-b")).toBeNull();
-    expect(screen.getByTestId("message-row-child-a-1")).toBeVisible();
-    expect(screen.getByTestId("thread-toggle-a")).toHaveTextContent("返信 2件");
-    expect(calls.slice(both).filter((id) => id === "conv-main").length).toBeLessThanOrEqual(3);
-    auto = true;
-    await act(async () => {
-      window.dispatchEvent(new Event("online"));
-      await vi.advanceTimersByTimeAsync(100);
-    });
-    visibility.mockReturnValue("hidden");
-    const hidden = calls.length;
-    await advance(16000);
-    expect(calls).toHaveLength(hidden);
-  });
-
   describe("U-26③ スレッド永続化契約（fetch / Outbox 境界）", () => {
     function setupDialogAndMedia() {
       const media = Object.getOwnPropertyDescriptor(window, "matchMedia");
@@ -3460,6 +3068,7 @@ describe("Conversation screen & component tests (T-23)", () => {
       }
       return () => {
         if (media) Object.defineProperty(window, "matchMedia", media);
+        else delete (window as { matchMedia?: unknown }).matchMedia;
         if (fallback) {
           if (show) Object.defineProperty(proto, "showModal", show);
           else delete (proto as { showModal?: unknown }).showModal;
@@ -3973,5 +3582,397 @@ describe("Conversation screen & component tests (T-23)", () => {
         restore();
       }
     });
+  });
+
+  it("R3 E: parent and child coalesce scroll and remember empty visible turns", async () => {
+    const engine = createTestEngine("scroll");
+    enginesToStop.push(engine);
+    const ids = ["conv-main", "child"];
+    let visible = 80;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return new DOMRect(
+        0,
+        !this.dataset.turn || Number(this.dataset.turn) === visible ? 0 : 900,
+        320,
+        80,
+      );
+    });
+    const reads: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/members")) return jsonResponse({ members: MEMBERS });
+      if (url.pathname.endsWith("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.pathname.endsWith("/conversations/main"))
+        return jsonResponse(makeConversationDetail());
+      if (url.pathname.endsWith("/conversations/child"))
+        return jsonResponse(
+          makeConversationDetail({
+            id: "child",
+            scope_type: "thread",
+            parent_conversation_id: "conv-main",
+            root_message_id: "conv-main-80",
+          }),
+        );
+      const id = ids.find((key) => url.pathname.endsWith(`/${key}/sync`));
+      if (!id) return jsonResponse({ providers: [] });
+      const turns = (url.searchParams.get("visible_turn_seqs") ?? "").split(",").map(Number);
+      reads.push(id);
+      return jsonResponse(
+        makeSyncResponse({
+          conversation_id: id,
+          boundary_seq: 80,
+          applied_last_seq: 80,
+          messages: Number(url.searchParams.get("after_seq"))
+            ? []
+            : Array.from({ length: 80 }, (_, i) =>
+                makeMessage({
+                  conversation_id: id,
+                  id: `${id}-${i + 1}`,
+                  turn_seq: i + 1,
+                  server_seq: i + 1,
+                }),
+              ),
+          job_snapshot: turns.includes(1)
+            ? [makeJob({ job_id: `${id}-old`, message_id: `${id}-1`, status: "completed" })]
+            : [],
+          thread_reply_counts:
+            id === "conv-main"
+              ? [{ root_message_id: "conv-main-80", conversation_id: "child", reply_count: 80 }]
+              : [],
+        }),
+      );
+    });
+    renderWithRouter("/", engine);
+    fireEvent.click(await screen.findByTestId("thread-toggle-conv-main-80"));
+    await screen.findByTestId("message-row-child-80");
+    await act(async () => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+    // 既知範囲を明示してからアイドルにする。追加読取は可視ターンの変更だけで起こす。
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    for (const id of ids) expect(screen.queryByTestId(`job-status-item-${id}-old`)).toBeNull();
+    vi.useFakeTimers();
+    const scroll = async (turn: number) => {
+      visible = turn;
+      await act(async () => {
+        for (const id of ["message-list-conv-main", "thread-message-list-child"]) {
+          const list = screen.getByTestId(id);
+          for (let i = 0; i < 5; i++) fireEvent.scroll(list);
+        }
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      return reads.splice(0).sort();
+    };
+    reads.length = 0;
+    expect(await scroll(80)).toEqual([]);
+    expect(await scroll(1)).toEqual(["child", "conv-main"]);
+    for (const id of ids)
+      expect(screen.getByTestId(`job-status-item-${id}-old`)).toBeInTheDocument();
+    expect(await scroll(2)).toEqual(["child", "conv-main"]);
+    expect(await scroll(1)).toEqual([]);
+    expect(await scroll(2)).toEqual([]);
+  });
+
+  it.each(["empty", "partial", "system", "normal", "conflict"] as const)(
+    "R3 D: normal vs reset classification, body wake and notice jump (%s)",
+    async (kind) => {
+      const inspect = async (reset: boolean) => {
+        const engine = createTestEngine("display-contract");
+        enginesToStop.push(engine);
+        const raw = engine.getConversationDisplay.bind(engine);
+        const entry = makeLocalEntry({ message_id: "answer", state: "failed_permanent" });
+        const queued = makeLocalEntry({ message_id: "optimistic" });
+        vi.spyOn(engine, "getConversationDisplay").mockImplementation((id) => {
+          const view = raw(id);
+          const local = (value: OutboxEntry, separate: boolean) => ({
+            kind: "local" as const,
+            message_id: value.message_id,
+            enqueue_seq: value.enqueue_seq,
+            entry: value,
+            is_conflict_separate: separate,
+            syncing_after_remote_delete: false,
+          });
+          return {
+            ...view,
+            rows: [
+              ...view.rows,
+              local(queued, false),
+              ...(kind === "conflict" ? [local(entry, true)] : []),
+            ],
+          };
+        });
+        const answer = makeMessage({
+          id: "answer",
+          server_seq: 2,
+          sender_type: kind === "system" ? "system" : "ai_member",
+          delivery_status: kind === "partial" ? "cancelled" : "completed",
+          content_md: kind === "empty" ? "" : "返答",
+          job_id: "job-1",
+        });
+        vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+          new DOMRect(0, 0, 320, 80),
+        );
+        let reads = 0;
+        installMainRead(() => {
+          const n = ++reads;
+          // サーバー契約（conversations/routes.ts）：reset_required の応答は本文ページを
+          // 伴わず applied_last_seq は null。reset 時は先にその形を1回返し、以降は
+          // 通常 run の n-1 番目の応答を返す（余分な読み直し1回分だけずれる）。
+          if (reset && n === 1) {
+            return jsonResponse(
+              makeSyncResponse({
+                reset_required: true,
+                boundary_seq: 1,
+                applied_last_seq: null,
+                messages: [],
+                job_snapshot: [makeJob({})],
+              }),
+            );
+          }
+          const m = reset ? n - 1 : n;
+          return jsonResponse(
+            makeSyncResponse({
+              boundary_seq: m === 1 ? 1 : 2,
+              applied_last_seq: m === 1 ? 1 : 2,
+              messages: m === 1 ? [makeMessage()] : m === 2 ? [answer] : [],
+              job_snapshot: [
+                makeJob(m === 1 ? {} : { status: "completed", result_message_id: "answer" }),
+              ],
+            }),
+          );
+        });
+        renderWithRouter("/", engine);
+        await screen.findByTestId("thinking-item-job-1");
+        vi.useFakeTimers();
+        await act(async () => {
+          window.dispatchEvent(new Event("online"));
+          await vi.advanceTimersByTimeAsync(1700);
+        });
+        const snapshot = conversationSession(engine, "conv-main").snapshot();
+        const confirmed = snapshot.displayState.rows.find(
+          (row) => row.kind === "confirmed" && row.message_id === "answer",
+        );
+        if (confirmed?.kind !== "confirmed") throw new Error("確定行なし");
+        const available =
+          confirmed.has_body && confirmed.display_category !== "system_status_notice";
+        expect(snapshot.pendingBodies).toBe(!available);
+        expect(reads).toBe((available ? 2 : 3) + (reset ? 1 : 0));
+        expect(screen.getByTestId("message-row-local-optimistic")).toBeVisible();
+        if (kind === "conflict")
+          expect(screen.getByTestId("message-row-local-answer")).toBeVisible();
+        const jump = within(screen.getByTestId("completed-notices-conv-main")).getByRole("button", {
+          name: "対象行へ移動",
+        });
+        await act(async () => {
+          fireEvent.click(jump);
+          await vi.advanceTimersByTimeAsync(100);
+        });
+        const target = document.activeElement?.getAttribute("data-testid");
+        expect(target).toBe(available ? "message-row-answer" : "thinking-bar-msg-1");
+        const result = [
+          confirmed.display_category,
+          confirmed.has_body,
+          snapshot.pendingBodies,
+          target,
+          reads,
+        ];
+        cleanup();
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        conversationSessionStore.resetForTest();
+        return result;
+      };
+      const normal = await inspect(false);
+      const resetResult = await inspect(true);
+      // 最終状態は通常 run と同一。読み回数だけ reset の読み直し分（+1）が増える。
+      expect(resetResult.slice(0, 4)).toEqual(normal.slice(0, 4));
+      expect(resetResult[4]).toBe((normal[4] as number) + 1);
+    },
+  );
+
+  it("keeps parent-archived threads readable with accepted job actions and code-only notices", async () => {
+    const engine = createTestEngine("parent-archive");
+    enginesToStop.push(engine);
+    const enqueue = vi.spyOn(engine, "enqueue");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.endsWith("/conversations/main"))
+        return jsonResponse(makeConversationDetail({ is_archived: 1 }));
+      if (url.includes("/conv-main/sync"))
+        return jsonResponse(
+          makeSyncResponse({
+            messages: [makeMessage()],
+            boundary_seq: 1,
+            applied_last_seq: 1,
+            thread_reply_counts: [
+              { root_message_id: "msg-1", conversation_id: "child", reply_count: 1 },
+            ],
+          }),
+        );
+      if (url.endsWith("/conversations/child"))
+        return jsonResponse(
+          makeConversationDetail({
+            id: "child",
+            scope_type: "thread",
+            parent_conversation_id: "conv-main",
+            root_message_id: "msg-1",
+            title: "継続ログ",
+          }),
+        );
+      if (url.includes("/child/sync"))
+        return jsonResponse(
+          makeSyncResponse({
+            conversation_id: "child",
+            boundary_seq: 2,
+            applied_last_seq: 2,
+            messages: [
+              makeMessage({ conversation_id: "child", id: "old" }),
+              makeMessage({
+                conversation_id: "child",
+                id: "notice",
+                server_seq: 2,
+                sender_type: "system",
+                delivery_status: "failed",
+                structured_actions_json: JSON.stringify({
+                  job_id: "old-job",
+                  status: "failed",
+                  error_code: "E_TEST",
+                }),
+              }),
+            ],
+            job_snapshot: [makeJob({ message_id: "old", status: "running" })],
+          }),
+        );
+      return jsonResponse({ providers: [] });
+    });
+    renderWithRouter("/", engine);
+    fireEvent.click(await screen.findByTestId("thread-toggle-msg-1"));
+    await screen.findByText("継続ログ");
+    expect(await screen.findByTestId("message-row-old")).toBeVisible();
+    expect(screen.getByTestId("message-row-system-notice")).toHaveTextContent(
+      "詳しい理由を取得できませんでした。",
+    );
+    expect(screen.getByTestId("message-row-system-notice")).not.toHaveTextContent("E_TEST");
+    expect(screen.getByTestId("job-cancel-job-1")).toBeEnabled();
+    expect(screen.getByTestId("conversation-readonly-child")).toBeVisible();
+    expect(screen.queryByTestId("composer-submit-child")).toBeNull();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it("settles the integrated parent with multiple children; never polls in a hidden tab", async () => {
+    const engine = createTestEngine("parent-bounded");
+    enginesToStop.push(engine);
+    const calls: string[] = [];
+    const roots = ["a", "b"];
+    let replies = 1;
+    let auto = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/members")) return jsonResponse({ members: MEMBERS });
+      if (url.includes("/projects")) return jsonResponse({ projects: PROJECTS });
+      if (url.endsWith("/conversations/main")) return jsonResponse(makeConversationDetail());
+      const match = /conversations\/(conv-main|child-a|child-b)(\/sync)?/.exec(url);
+      const id = match?.[1];
+      if (!id) return jsonResponse({ providers: [] });
+      if (!match?.[2])
+        return jsonResponse(
+          makeConversationDetail({
+            id,
+            scope_type: "thread",
+            root_message_id: id.at(-1),
+            parent_conversation_id: "conv-main",
+          }),
+        );
+      calls.push(id);
+      if (calls.length > 24) return jsonResponse({}, 503);
+      const parent = id === "conv-main";
+      const size = parent ? 2 : id === "child-a" ? replies : 1;
+      return jsonResponse(
+        makeSyncResponse({
+          conversation_id: id,
+          boundary_seq: size,
+          applied_last_seq: size,
+          messages: Array.from({ length: size }, (_, i) =>
+            makeMessage({
+              id: parent ? (roots[i] ?? "x") : `${id}-${i}`,
+              conversation_id: id,
+              server_seq: i + 1,
+              turn_seq: i + 1,
+            }),
+          ),
+          thread_reply_counts: parent
+            ? roots.map((root) => ({
+                conversation_id: `child-${root}`,
+                root_message_id: root,
+                reply_count: root === "a" ? replies : 1,
+              }))
+            : [],
+          summary: { auto_progressing: auto, needs_attention: false },
+        }),
+      );
+    });
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    renderWithRouter("/", engine);
+    await screen.findByTestId("thread-toggle-b");
+    vi.useFakeTimers();
+    const advance = async (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    fireEvent.click(screen.getByTestId("thread-toggle-a"));
+    await advance(100);
+    const single = calls.length;
+    await advance(6000);
+    expect(calls).toHaveLength(single);
+    expect(single).toBeLessThan(6);
+    fireEvent.click(screen.getByTestId("thread-toggle-b"));
+    await advance(200);
+    const both = calls.length;
+    fireEvent.change(screen.getByTestId("composer-input-conv-main"), { target: { value: "文字" } });
+    fireEvent.scroll(screen.getByTestId("message-list-conv-main"));
+    await advance(6000);
+    expect(calls).toHaveLength(both);
+    expect(both).toBeLessThan(10);
+    expect(screen.getByTestId("message-row-child-b-0")).toBeInTheDocument();
+    replies = 2;
+    act(() =>
+      engine.applyConfirmedMessages(
+        "child-a",
+        [makeMessage({ id: "child-a-1", server_seq: 2, conversation_id: "child-a" })],
+        2,
+      ),
+    );
+    await advance(150);
+    // Aは閉じているため現時点の件数は再取得前には確定させない。
+    // 新しい専用パネルは1子のみ。別の子からの更新はアクティブなBへ混ぜない。
+    expect(screen.queryByTestId("inline-thread-child-a")).toBeNull();
+    expect(screen.getByTestId("message-row-child-b-0")).toBeVisible();
+    // 旧Aを明示的に開き直して、追加返信の正しい所有・親との収束を検証する。
+    // メインの未保存入力は先に利用者が解消し、切替で黙って捨てない。
+    fireEvent.change(screen.getByTestId("composer-input-conv-main"), { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("thread-toggle-a"));
+    await advance(200);
+    expect(screen.getByTestId("inline-thread-child-a")).toBeInTheDocument();
+    expect(screen.queryByTestId("inline-thread-child-b")).toBeNull();
+    expect(screen.getByTestId("message-row-child-a-1")).toBeVisible();
+    expect(screen.getByTestId("thread-toggle-a")).toHaveTextContent("返信 2件");
+    expect(calls.slice(both).filter((id) => id === "conv-main").length).toBeLessThanOrEqual(3);
+    auto = true;
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    visibility.mockReturnValue("hidden");
+    const hidden = calls.length;
+    await advance(16000);
+    expect(calls).toHaveLength(hidden);
   });
 });
