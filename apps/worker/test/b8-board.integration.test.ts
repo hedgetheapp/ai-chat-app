@@ -987,7 +987,7 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
       expect(board.action_required_total).toBe(2);
       expect(board.columns[0]?.action_required_count).toBe(2);
 
-      // 完了グループ：直近7日かつ20件、省略5件（直近超過2件＋7日より前3件）
+      // 完了グループ：全期間から先頭20件、省略5件（直近超過2件＋7日より前3件）
       const completedGroup = board.columns[0]?.groups.completed;
       expect(completedGroup?.cards).toHaveLength(20);
       expect(completedGroup?.total_count).toBe(25);
@@ -1783,7 +1783,7 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
   );
 
   test(
-    "C-06 / I-03 / M-01 / M-02: セッション queued 絞り込み・優先順位・未取得項目省略と0保持・期間外完了のみボードの next_cursor",
+    "C-06 / I-03 / M-01 / M-02: セッション queued 絞り込み・優先順位・未取得項目省略と0保持・古い完了のみのボード",
     async () => {
       const fixture = await seedFixture();
       const [memberA] = fixture.members;
@@ -1886,7 +1886,7 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
       expect(i03Detail.execution_session.session_state).toBe("waiting");
       expect(i03Detail.execution_session.session_state_label).toBe("待機中");
 
-      // M-02: ボードの完了グループで表示分が0件でも期間外の完了がある場合は has_more=true と有効な next_cursor を返す
+      // M-02: 7日より前のみでも初期ページに収まり、旧履歴の先頭 /cards も同じ全期間を取得する
       const fixtureM02 = await seedFixture();
       const [memberM02] = fixtureM02.members;
       const oldIso1 = new Date(clock - 10 * 24 * 60 * 60 * 1000).toISOString();
@@ -1926,16 +1926,19 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
         }>;
       };
       const col = m02Board.columns.find((c) => c.member_id === memberM02);
-      expect(col?.groups.completed.cards).toHaveLength(0);
+      expect(col?.groups.completed.cards.map((c) => c.card_key)).toEqual([
+        "old-task-1",
+        "old-task-2",
+      ]);
       expect(col?.groups.completed.total_count).toBe(2);
-      expect(col?.groups.completed.omitted_count).toBe(2);
+      expect(col?.groups.completed.omitted_count).toBe(0);
       expect(col?.groups.completed.older_count).toBe(2);
-      expect(col?.groups.completed.has_more).toBe(true);
+      expect(col?.groups.completed.has_more).toBe(false);
       const nextCursor = col?.groups.completed.next_cursor;
-      expect(nextCursor).toBeTruthy();
+      expect(nextCursor).toBeNull();
 
       const olderCardsRes = await userReq(
-        `/api/v1/projects/${fixtureM02.projectId}/board/cards?member_id=${memberM02}&group=completed&cursor=${encodeURIComponent(nextCursor ?? "")}`,
+        `/api/v1/projects/${fixtureM02.projectId}/board/cards?member_id=${memberM02}&group=completed`,
         "GET",
       );
       expect(olderCardsRes.status).toBe(200);
@@ -2443,45 +2446,21 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
 
       const sameOldIso1 = new Date(clock - 10 * 24 * 60 * 60 * 1000).toISOString();
       const sameOldIso2 = new Date(clock - 12 * 24 * 60 * 60 * 1000).toISOString();
-      const expectedKeys = ["t5-card-1", "t5-card-2", "t5-card-3", "t5-card-4", "t5-card-5"];
-
-      await db.batch([
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-1', 'ai_member', ?, ?, '同一時刻A-1', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso1, sameOldIso1),
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-2', 'ai_member', ?, ?, '同一時刻A-2', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso1, sameOldIso1),
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-3', 'ai_member', ?, ?, '同一時刻A-3', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso1, sameOldIso1),
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-4', 'ai_member', ?, ?, '同一時刻B-1', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso2, sameOldIso2),
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-5', 'ai_member', ?, ?, '同一時刻B-2', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso2, sameOldIso2),
-      ]);
+      const expectedKeys = Array.from(
+        { length: 25 },
+        (_, index) => `t5-card-${String(index + 1).padStart(2, "0")}`,
+      );
+      await db.batch(
+        expectedKeys.map((key, index) => {
+          const stamp = index < 22 ? sameOldIso1 : sameOldIso2;
+          return db
+            .prepare(
+              `INSERT INTO tasks (id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at)
+             VALUES (?, 'ai_member', ?, ?, ?, 'done', ?, ?)`,
+            )
+            .bind(key, memberA, fixture.projectId, key, stamp, stamp);
+        }),
+      );
 
       const boardRes = await userReq(`/api/v1/projects/${fixture.projectId}/board`, "GET");
       expect(boardRes.status).toBe(200);
@@ -2500,13 +2479,13 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
         }>;
       };
       const completed = board.columns.find((c) => c.member_id === memberA)?.groups.completed;
-      expect(completed?.cards).toHaveLength(0);
-      expect(completed?.total_count).toBe(5);
-      expect(completed?.older_count).toBe(5);
+      expect(completed?.cards.map((card) => card.card_key)).toEqual(expectedKeys.slice(0, 20));
+      expect(completed?.total_count).toBe(25);
+      expect(completed?.older_count).toBe(25);
       expect(completed?.has_more).toBe(true);
       expect(completed?.next_cursor).toBeTruthy();
 
-      const collected: string[] = [];
+      const collected = completed?.cards.map((card) => card.card_key) ?? [];
       let cursor: string | null = completed?.next_cursor ?? null;
       let pages = 0;
       while (cursor !== null) {

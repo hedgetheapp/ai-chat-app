@@ -27,7 +27,7 @@ const BOARD_GROUPS: readonly BoardGroupKey[] = [
 ];
 
 const INITIAL_GROUP_LIMIT = 20;
-const COMPLETED_WINDOW_DAYS = 7;
+const HISTORY_WINDOW_DAYS = 7;
 const MAX_CARDS_LIMIT = 100;
 
 type BoardRouteOptions = {
@@ -556,8 +556,8 @@ export function registerBoardRoutes(
 
     const nowMs = now();
     const nowIso = new Date(nowMs).toISOString();
-    const completedCutoffIso = new Date(
-      nowMs - COMPLETED_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+    const historyCutoffIso = new Date(
+      nowMs - HISTORY_WINDOW_DAYS * 24 * 60 * 60 * 1000,
     ).toISOString();
 
     const [assignmentsRes, commanderRes, heartbeatRes, allCards] = await Promise.all([
@@ -736,43 +736,28 @@ export function registerBoardRoutes(
           const allInGroup = grouped[groupKey];
           allInGroup.sort((a, b) => compareCards(groupKey, a, b));
 
-          if (groupKey === "completed") {
-            const recent = allInGroup.filter((card) => card.updated_at >= completedCutoffIso);
-            const olderCount = allInGroup.length - recent.length;
-            const visible = recent.slice(0, INITIAL_GROUP_LIMIT);
-            const omittedCount = allInGroup.length - visible.length;
-            const hasMore = omittedCount > 0;
-            const lastVisible = visible.at(-1);
-            const nextCursor = hasMore
-              ? lastVisible
+          const visible = allInGroup.slice(0, INITIAL_GROUP_LIMIT);
+          const omittedCount = allInGroup.length - visible.length;
+          const hasMore = omittedCount > 0;
+          const lastVisible = visible.at(-1);
+          groupsResponse[groupKey] = {
+            cards: visible.map(stripSortKey),
+            total_count: allInGroup.length,
+            omitted_count: omittedCount,
+            has_more: hasMore,
+            next_cursor:
+              hasMore && lastVisible
                 ? encodeCursor({ sort_key: lastVisible._sort_key, card_id: lastVisible.card_key })
-                : encodeCursor({ sort_key: completedCutoffIso, card_id: "" })
-              : null;
-            groupsResponse[groupKey] = {
-              cards: visible.map(stripSortKey),
-              total_count: allInGroup.length,
-              omitted_count: omittedCount,
-              has_more: hasMore,
-              next_cursor: nextCursor,
-              window_days: COMPLETED_WINDOW_DAYS,
-              older_count: olderCount,
-            };
-          } else {
-            const visible = allInGroup.slice(0, INITIAL_GROUP_LIMIT);
-            const omittedCount = allInGroup.length - visible.length;
-            const hasMore = omittedCount > 0;
-            const lastVisible = visible.at(-1);
-            groupsResponse[groupKey] = {
-              cards: visible.map(stripSortKey),
-              total_count: allInGroup.length,
-              omitted_count: omittedCount,
-              has_more: hasMore,
-              next_cursor:
-                hasMore && lastVisible
-                  ? encodeCursor({ sort_key: lastVisible._sort_key, card_id: lastVisible.card_key })
-                  : null,
-            };
-          }
+                : null,
+            // Metadata for the separate legacy history view, never a page predicate.
+            ...(groupKey === "completed" && {
+              window_days: HISTORY_WINDOW_DAYS,
+              older_count: allInGroup.reduce(
+                (n, card) => n + Number(card.updated_at < historyCutoffIso),
+                0,
+              ),
+            }),
+          };
         }
 
         return {

@@ -16,6 +16,7 @@ import {
   beginRead,
   cancel,
   cardTime,
+  completedPrefix,
   cutoff,
   elapsed,
   findTitle,
@@ -205,9 +206,9 @@ function first() {
   return col;
 }
 
-it("keeps seven-day omissions and deduplicates across the entire snapshot", () => {
+it("counts all-period omissions and deduplicates across the entire snapshot", () => {
   const data = parseBoard(board);
-  expect(omitted(first(), "completed")).toBe(1);
+  expect(omitted(first(), "completed")).toBe(4);
   expect(cutoff(data, "alice")).toBe(Date.parse("2026-12-09T00:00:00Z"));
   const extra = {
     ...card,
@@ -228,8 +229,12 @@ it("keeps seven-day omissions and deduplicates across the entire snapshot", () =
   });
   const col = appendPage(data, page).columns[0];
   if (!col) throw new Error("missing");
-  expect(col.groups.completed.cards.map((item) => item.card_key)).toEqual(["finished", "extra"]);
-  expect(omitted(col, "completed")).toBe(0);
+  expect(col.groups.completed.cards.map((item) => item.card_key)).toEqual([
+    "finished",
+    "outside",
+    "extra",
+  ]);
+  expect(omitted(col, "completed")).toBe(2);
   expect(col.groups.completed.older_count).toBe(3);
   expect(data.action_required_total).toBe(7);
 });
@@ -367,7 +372,10 @@ it("drops a late generation; keeps the group on failure and retries the same opa
   await store.more("alice", "completed");
   expect(request.mock.calls[2]?.[0]).toBe(request.mock.calls[3]?.[0]);
   expect(request.mock.calls[3]?.[0]).toContain("cursor=opaque%231");
-  expect(store.snapshot().data?.columns[0]?.groups.completed.cards).toHaveLength(2);
+  expect(
+    store.snapshot().data?.columns[0]?.groups.completed.cards.map((item) => item.card_key),
+  ).toEqual(["finished", "extra", "x", "y", "z"]);
+  expect(store.snapshot().data?.columns[0]?.groups.completed.next_cursor).toBeNull();
 });
 
 it("rejects a different project and removes a stale badge while retaining last good data", async () => {
@@ -569,7 +577,7 @@ it("requires a fresh matching observation after refusal, claim and unknown", () 
   expect(operationFor(job.id)?.state).toBe("requested");
 });
 
-it("reconciles empty, duplicate and out-of-window terminal pages once, then retries the head", async () => {
+it("reconciles empty, duplicate and short terminal pages once, then retries the head", async () => {
   for (const cards of [
     [],
     [{ ...card, group: "completed", card_key: "finished" }],
@@ -590,7 +598,7 @@ it("reconciles empty, duplicate and out-of-window terminal pages once, then retr
     expect(store.pageState("alice", "completed")).toBe("retry");
     const col = store.snapshot().data?.columns[0];
     if (!col) throw new Error("missing");
-    expect(omitted(col, "completed")).toBe(1);
+    expect(omitted(col, "completed")).toBe(4);
     await store.more("alice", "completed");
     expect(request.mock.calls[4]?.[0]).toBe("/api/v1/projects/p/board");
   }
@@ -1295,7 +1303,7 @@ it("I1: a 409 cannot grant automatic re-POST; an authoritative GET can establish
   expect(posts).toBe(1);
 });
 
-it("I5: completed uses the worker updated_at boundary and tie order, not ended_at", () => {
+it("I5: completed preserves worker tie order across the historic boundary, not ended_at", () => {
   const data = parseBoard(board);
   const boundary = cutoff(data, "alice");
   const rows = [
@@ -1329,6 +1337,7 @@ it("I5: completed uses the worker updated_at boundary and tie order, not ended_a
     "edited",
     "tie-a",
     "tie-z",
+    "old",
   ]);
   expect(omitted(result, "completed")).toBe(0);
   expect(result.groups.completed.older_count).toBe(1);
@@ -1415,3 +1424,63 @@ for (const manual of [false, true]) {
     }
   });
 }
+
+it("merges only the proven completed prefix and keeps per-member cursors independent", () => {
+  const data = parseBoard(board);
+  const col = data.columns[0];
+  if (!col?.groups.completed.cards[0]) throw new Error("fixture");
+  const base = col.groups.completed.cards[0];
+  const row = (key: string, member: string, day: string) => ({
+    ...base,
+    card_key: key,
+    member_id: member,
+    updated_at: `2026-10-${day}T00:00:00.000Z`,
+  });
+  const alice = Array.from({ length: 20 }, (_, index) =>
+    row(`a-${String(index).padStart(2, "0")}`, "alice", "09"),
+  );
+  const bob = row("bob-old", "bob", "01");
+  col.groups.completed = {
+    ...col.groups.completed,
+    total_count: 21,
+    omitted_count: 1,
+    older_count: 21,
+    cards: alice,
+  };
+  data.columns.push({
+    ...col,
+    member_id: "bob",
+    groups: {
+      ...col.groups,
+      completed: {
+        ...col.groups.completed,
+        total_count: 1,
+        omitted_count: 0,
+        older_count: 1,
+        cards: [bob],
+        has_more: false,
+        next_cursor: null,
+      },
+    },
+  });
+  expect(completedPrefix(data).cards).toHaveLength(20);
+  expect(completedPrefix(data).needMoreFrom).toEqual([]);
+  const next = completedPrefix(data, null, 40);
+  expect(next.cards).not.toContain(bob);
+  expect(next.needMoreFrom).toEqual(["alice"]);
+  expect(completedPrefix(data, "bob")).toMatchObject({ cards: [bob], hasMore: false });
+  const last = row("alice-tail", "alice", "07");
+  const after = appendPage(data, {
+    member_id: "alice",
+    group: "completed",
+    cards: [last],
+    has_more: false,
+    next_cursor: null,
+  });
+  expect(completedPrefix(after, null, 40).cards.slice(-2)).toEqual([last, bob]);
+  expect(completedPrefix(after, null, 40)).toMatchObject({
+    total: 22,
+    hasMore: false,
+    needMoreFrom: [],
+  });
+});

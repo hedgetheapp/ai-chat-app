@@ -1,5 +1,5 @@
 import { useSearch } from "@tanstack/react-router";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { projects as getProjects } from "./api";
 import { DatePicker, useTokyo } from "./date-picker";
 import { groupedMove, taskGroups } from "./grouping";
@@ -14,6 +14,8 @@ import { TaskRow } from "./task-row";
 import { type Day, isDay, type Option, type Task } from "./types";
 import "./style.css";
 export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
+  const accordion = useId();
+  const [expandedDay, setExpandedDay] = useState<Day | undefined>(undefined);
   const [showReorderDraft, setShowReorderDraft] = useState(false);
   const state = useSyncExternalStore(tasks.subscribe, tasks.snapshot);
   const {
@@ -108,6 +110,13 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
       restored.current = true;
     }
     if (state.focusId && !loading && !failed && !belowFloor) {
+      if (
+        expandedDay !== day &&
+        data.rows.some((r) => r.id === state.focusId && r.status === "done")
+      ) {
+        setExpandedDay(day);
+        return;
+      }
       const target = Array.from(box.current.querySelectorAll<HTMLElement>("[data-task-id]")).find(
         (el) => el.dataset.taskId === state.focusId,
       );
@@ -118,11 +127,12 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
         tasks.consumeFocus();
       }
     }
-  }, [data, loading, failed, belowFloor, state.focusId]);
+  }, [data, loading, failed, belowFloor, state.focusId, expandedDay, day]);
   const select = (d: Day) => {
     if (saving) return;
     tasks.remember(box.current?.scrollTop ?? 0);
     restored.current = false;
+    setExpandedDay(undefined);
     setRow(null);
     setProposalArrived(false);
     tasks.select(d);
@@ -143,20 +153,8 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
   return (
     <section
       aria-label="日付別タスク"
-      className="t25-page mx-auto max-w-[var(--container-conversation)] bg-surface text-foreground rounded-[var(--radius-lg)] p-3 border border-border"
+      className="t25-page mx-auto max-w-[var(--container-conversation)] bg-surface text-foreground"
     >
-      <header className="t25-header">
-        <h1 className="text-xl font-semibold">今日のタスク</h1>
-        <button
-          type="button"
-          className="t25-control t25-primary"
-          aria-label="タスクを追加"
-          disabled={!data || busy || !!failed}
-          onClick={() => open("edit", null)}
-        >
-          ＋ <span className="t25-wide">タスクを</span>追加
-        </button>
-      </header>
       <nav aria-label="表示日" className="t25-datebar">
         <span className="t25-datepill">
           <button
@@ -188,7 +186,25 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
         >
           日付未指定
         </button>
+        {day !== clock && (
+          <button
+            type="button"
+            className="t25-control t25-pill"
+            disabled={saving}
+            onClick={() => select(clock)}
+          >
+            今日
+          </button>
+        )}
       </nav>
+      <button
+        type="button"
+        className="t25-quick"
+        disabled={!data || busy || !!failed}
+        onClick={() => open("edit", null)}
+      >
+        + タスクを追加…
+      </button>
       {needsZone() && <p className="text-sm">日本時間（Asia/Tokyo）の日付で表示しています</p>}
       {noProjects && (
         <p>
@@ -251,11 +267,7 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
         >
           {data && !rows.length && !belowFloor && (
             <>
-              <p className="py-6">
-                {day === null
-                  ? empty(data)
-                  : "この日のタスクはありません。右上の「＋ 追加」またはチャットからAI整理で追加できます。"}
-              </p>
+              <p className="py-6">{day === null ? empty(data) : "この日のタスクはありません。"}</p>
               {day !== null && (!data.any || data.undated > 0) && <p>{empty(data)}</p>}
               {day !== null && data.undated > 0 && (
                 <button type="button" className="t25-control" onClick={() => select(null)}>
@@ -268,9 +280,20 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
             taskGroups(rows).map((group) => (
               <section key={group.key} aria-label={group.title}>
                 <header className="t25-header">
-                  <h2>
-                    {group.title}（{group.rows.length}）
-                  </h2>
+                  {group.key === "done" && (
+                    <h2>
+                      <button
+                        type="button"
+                        className="t25-accordion-toggle"
+                        aria-controls={accordion}
+                        aria-expanded={expandedDay === day}
+                        disabled={locked === "drag"}
+                        onClick={() => setExpandedDay(expandedDay === day ? undefined : day)}
+                      >
+                        <span aria-hidden="true">›</span> 完了（{group.rows.length}件）
+                      </button>
+                    </h2>
+                  )}
                   {group.key === "active" && day !== null && (
                     <button
                       type="button"
@@ -282,34 +305,45 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
                     </button>
                   )}
                 </header>
-                <SortableList
-                  rows={group.rows}
-                  resolveMove={(key, to) => groupedMove(rows, key, to)}
-                  disabled={!canSort(state) || group.rows.length < 2}
-                  settling={saving || loading || (!failed && syncing)}
-                  onGrab={(owner) => {
-                    if (!tasks.lock("drag", owner)) return false;
-                    setProposalArrived(false);
-                    return true;
-                  }}
-                  onCancel={(owner) => {
-                    if (tasks.unlock(owner)) setProposalArrived(false);
-                  }}
-                  onCommit={(move, owner) => void tasks.sort(move, owner)}
+                <div
+                  className={group.key === "done" ? "t25-collapse" : undefined}
+                  id={group.key === "done" ? accordion : undefined}
+                  data-expanded={expandedDay === day}
+                  inert={group.key === "done" && expandedDay !== day}
+                  aria-hidden={group.key === "done" && expandedDay !== day ? true : undefined}
                 >
-                  {(r) => (
-                    <TaskRow
-                      row={r}
-                      projects={projects}
-                      disabled={busy || failed}
-                      open={(mode) => open(mode, r)}
-                    />
-                  )}
-                </SortableList>
+                  <div className={group.key === "done" ? "t25-collapse-inner" : undefined}>
+                    <SortableList
+                      taskCards
+                      rows={group.rows}
+                      resolveMove={(key, to) => groupedMove(rows, key, to)}
+                      disabled={!canSort(state) || group.rows.length < 2}
+                      settling={saving || loading || (!failed && syncing)}
+                      onGrab={(owner) => {
+                        if (!tasks.lock("drag", owner)) return false;
+                        setProposalArrived(false);
+                        return true;
+                      }}
+                      onCancel={(owner) => {
+                        if (tasks.unlock(owner)) setProposalArrived(false);
+                      }}
+                      onCommit={(move, owner) => void tasks.sort(move, owner)}
+                    >
+                      {(r) => (
+                        <TaskRow
+                          row={r}
+                          projects={projects}
+                          disabled={busy || failed}
+                          open={(mode) => open(mode, r)}
+                        />
+                      )}
+                    </SortableList>
+                  </div>
+                </div>
               </section>
             ))}
         </div>
-        <ApprovalPanel chat={chat} />
+        <ApprovalPanel chat={chat} projects={projects} />
       </div>
       {showReorderDraft && (
         <Modal
@@ -349,6 +383,7 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
       {locked === "notes" && row && <NoteLinks initial={row} close={close} />}
       {data && locked === "edit" && (
         <Modal
+          editSheet
           title={row ? "タスクを編集" : "タスクを追加"}
           onClose={close}
           locked={saving}

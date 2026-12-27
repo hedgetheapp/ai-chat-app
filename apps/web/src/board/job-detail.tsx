@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { FullDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { fetchConversationDetail, fetchMembers } from "../conversation/api";
@@ -46,6 +46,45 @@ function publicSessionReason(value: string | null | undefined): string | null {
   }
 }
 
+// The windows host owns overlay geometry, focus, backdrop, Esc and dirty-close.
+export function DetailFrame({
+  form, close, children,
+}: {
+  form: WindowContentProps["form"];
+  close: () => void;
+  children: ReactNode;
+}) {
+  const drag = useRef<{ id: number; x: number; y: number } | null>(null);
+  return (
+    <div data-s13-form={form} className="flex h-full min-h-0 flex-col">
+      {form === "sheet" && (
+        <div
+          aria-hidden="true"
+          data-testid="s13-drag-handle"
+          className="flex h-8 shrink-0 touch-none select-none items-center justify-center"
+          onPointerDown={(e) => {
+            if (!e.isPrimary || e.button !== 0) return;
+            e.currentTarget.setPointerCapture(e.pointerId);
+            drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+          }}
+          onPointerCancel={() => { drag.current = null; }}
+          onLostPointerCapture={() => { drag.current = null; }}
+          onPointerUp={(e) => {
+            const start = drag.current;
+            drag.current = null;
+            if (!start || start.id !== e.pointerId) return;
+            const dy = e.clientY - start.y;
+            if (dy >= 48 && dy > Math.abs(e.clientX - start.x)) close();
+          }}
+        >
+          <span className="h-1 w-10 rounded-full bg-border-strong" />
+        </div>
+      )}
+      <div className="min-h-0 flex-1">{children}</div>
+    </div>
+  );
+}
+
 type Route = { id: string; title: string };
 export function JobDetail({ content, title }: { content: WindowContentProps; title: string }) {
   const manager = useWindows();
@@ -56,11 +95,13 @@ export function JobDetail({ content, title }: { content: WindowContentProps; tit
       aria-label={`ジョブ詳細（${content.target.id}）`}
       className="h-full min-h-0 text-sm [overflow-wrap:anywhere]"
     >
-      <JobBody
-        key={content.target.id}
-        route={{ id: content.target.id, title }}
-        visit={(target) => manager.requestClose(content.windowKey, () => go(target))}
-      />
+      <DetailFrame form={content.form} close={content.requestClose}>
+        <JobBody
+          key={content.target.id}
+          route={{ id: content.target.id, title }}
+          visit={(target) => manager.requestClose(content.windowKey, () => go(target))}
+        />
+      </DetailFrame>
     </section>
   );
 }
@@ -226,6 +267,15 @@ function JobBody({
   const { job, conversation, execution_session: session } = detail;
   const sessionReason = publicSessionReason(session?.session_state_reason);
   const conv = job.conversation_id;
+  const waiting = job.status === "waiting_approval";
+  const running = job.status === "running" || job.status === "handoff";
+  const reason = [job.error?.code, job.error?.message].filter(Boolean).join(" / ");
+  // Reason UI only; never infer permission or an actionable retry from display text.
+  const showReason = !waiting && (!!reason || job.status === "failed"
+    || job.status === "manual_review" || job.status === "unresumable"
+    || (!isMoving(job.status) && job.status_label.includes("認証")));
+  const history = [...detail.arrival_history].sort((a, b) =>
+    Date.parse(a.created_at) - Date.parse(b.created_at) || a.server_seq - b.server_seq);
   const open = (messageId: string | null, origin = false, serverSeq?: number) => {
     if (conv)
       visit({
@@ -240,6 +290,7 @@ function JobBody({
             : { row: "notice" as const, serverSeq }),
       });
   };
+  const origin = () => open(job.message_id, true);
   return (
     <div
       className="flex h-full min-h-0 flex-col"
@@ -253,16 +304,37 @@ function JobBody({
       >
         {error && <FetchFailure received={received} retry={retry} />}
         <div className="space-y-2">
-          <h3 className="text-base font-semibold">{title}</h3>
-          <p className="text-xs text-muted-foreground">ジョブ ID：{job.id}</p>
           <div ref={focus} tabIndex={-1} className="space-y-2">
-            <Status item={job} operations={operations} />
+            <Status item={job} operations={operations} compact />
             {changed && <p role="status">状態が更新されました</p>}
           </div>
+          <h3 className="text-lg font-semibold">{title}</h3>
+          <p className="text-xs text-muted-foreground">ジョブ ID：{job.id}</p>
           {job.target_member_name && <p>担当：{job.target_member_name}</p>}
           <BatonView baton={job.baton} name={sourceName} />
         </div>
-        <Section title="両セッション情報">
+        {waiting && <ApprovalSummary job={job} />}
+        {running && (
+          <section aria-label="現在の工程" className="space-y-1 rounded-2xl border border-[#A8DAB5] bg-[#F7FCF8] p-3">
+            <h4 className="font-semibold">現在の工程</h4>
+            <p>工程名・ステップ数は未確認です。</p>
+            <p className="text-xs">現在の状態：{job.status_label}</p>
+          </section>
+        )}
+        {showReason && (
+          <section aria-label="状態の理由" className="space-y-2 rounded-2xl border border-border p-3">
+            <h4 className="font-semibold">状態の理由</h4>
+            <p>{reason || "公開された理由はありません。"}</p>
+            {job.status === "manual_review" && <p>会話で外部の結果を確認し、破棄または再実行を判断してください。</p>}
+            {job.status === "unresumable" && <p>会話で同一実行セッションへの追加指示、または新規セッションでの再実行を確認してください。</p>}
+            <Button size="sm" variant="outline" disabled={!conv} onClick={origin}>
+              {job.status === "manual_review" ? "会話で外部の結果を確認" : "会話で再試行の可否を確認"}
+            </Button>
+          </section>
+        )}
+        <section aria-label="実行情報" className="space-y-2 rounded-2xl border border-border p-3">
+          <h4 className="font-semibold">実行情報</h4>
+          <p>接続先：{job.provider_id || "未確認"}</p>
           {parentName && <p>親会話：{parentName}</p>}
           {conversation?.id === conv && conversation?.title && <p>会話名：{conversation.title}</p>}
           <p>
@@ -279,7 +351,7 @@ function JobBody({
               "未確認"
             )}
           </p>
-          <p>AI実行セッションID：未確認（公開用IDなし）</p>
+          <p>AI実行セッションID：未確認</p>
           <p>実使用モデル：{session?.actual_model || "未確認"}</p>
           <p>推論レベル：{session?.actual_effort || "未確認"}</p>
           {session?.session_state_label && <p>セッション状態：{session.session_state_label}</p>}
@@ -305,7 +377,7 @@ function JobBody({
             job.status_label === "中断済み（途中出力）" && (
               <p>回収された途中出力は会話から確認できます。</p>
             )}
-        </Section>
+        </section>
         <Times
           timing={job.timing}
           measured={session?.app_measured_total_sec}
@@ -315,10 +387,10 @@ function JobBody({
           held={error}
         />
         <Records tasks={detail.related_tasks} notes={detail.related_notes} />
-        {!!detail.arrival_history.length && (
-          <Section title="状態到達の履歴">
+        <Section title="状態到達記録">
+          {!history.length ? <p>到達記録はありません。</p> : (
             <ol className="space-y-3">
-              {detail.arrival_history.map((entry) => (
+              {history.map((entry) => (
                 <li key={entry.id} className="flex flex-wrap items-center gap-2">
                   <FullDateTime value={entry.created_at} />
                   <span>
@@ -339,32 +411,65 @@ function JobBody({
                 </li>
               ))}
             </ol>
-          </Section>
-        )}
+          )}
+        </Section>
       </div>
       <footer
         data-testid="s13-actions"
         className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-surface p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
       >
-        {isMoving(job.status) ? (
-          <CancelControl
-            confirmStop
-            label="手動停止"
-            operations={operations}
-            key={job.status}
-            project={job.project_id}
-            item={job}
-          />
+        {waiting ? (
+          <ApprovalActions canVisit={!!conv} visit={origin} />
         ) : (
-          <Button size="sm" variant="outline" disabled>
-            手動停止
-          </Button>
+          <>
+            {isMoving(job.status) && (
+              <CancelControl
+                confirmStop
+                label="手動停止"
+                className="rounded-full border-red-200 bg-white text-slate-900"
+                operations={operations}
+                key={job.status}
+                project={job.project_id}
+                item={job}
+              />
+            )}
+            <Button size="sm" className="rounded-full bg-blue-700 text-white" disabled={!conv} onClick={origin}>
+              元の会話を開く
+            </Button>
+          </>
         )}
-        <Button size="sm" disabled={!conv} onClick={() => open(job.message_id, true)}>
-          元の会話を開く
-        </Button>
       </footer>
     </div>
+  );
+}
+
+// Only fields actually returned by parseDetail. Job and member are not write targets.
+export function ApprovalSummary({ job }: { job: Pick<Job, "id" | "status_label" | "error"> }) {
+  const reason = [job.error?.code, job.error?.message].filter(Boolean).join(" / ");
+  return (
+    <section aria-label="確認してほしい内容" className="space-y-1 rounded-2xl border border-border p-3">
+      <h4 className="font-semibold">確認してほしい内容</h4>
+      <p>対象ジョブ：{job.id}</p>
+      <p>状態：{job.status_label}</p>
+      {reason && <p>ジョブに記録された理由：{reason}</p>}
+      <p>書き込み先と変更理由は、元の会話の承認依頼で確認してください。</p>
+    </section>
+  );
+}
+
+export function ApprovalActions({ canVisit, visit }: { canVisit: boolean; visit: () => void }) {
+  const hint = useId();
+  return (
+    <>
+      <p id={hint} className="w-full text-xs text-muted-foreground">
+        {canVisit ? "ここでは書き込み先と変更理由を確認できないため、承認は元の会話で行ってください。"
+          : "ここでは書き込み先と変更理由を確認できません。元の会話のリンクも未確認です。"}
+      </p>
+      <Button size="sm" variant="outline" className="rounded-full bg-white text-slate-900"
+        disabled={!canVisit} onClick={visit}>会話で返信・調整</Button>
+      <Button size="sm" className="rounded-full bg-blue-700 text-white"
+        disabled aria-describedby={hint}>✓ 承認する</Button>
+    </>
   );
 }
 

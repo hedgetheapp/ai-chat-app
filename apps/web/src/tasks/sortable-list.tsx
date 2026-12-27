@@ -3,8 +3,10 @@ import {
   closestCenter,
   DndContext,
   KeyboardSensor,
+  MouseSensor,
   PointerSensor,
   pointerWithin,
+  TouchSensor,
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
@@ -14,6 +16,7 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { type Adjacent, position } from "./store";
 
@@ -22,6 +25,7 @@ type Props<T extends Row> = {
   rows: readonly T[];
   disabled: boolean;
   settling?: boolean;
+  taskCards?: boolean;
   resolveMove?: (key: string, to: number) => Adjacent | null;
   onGrab: (owner: symbol) => boolean;
   onCancel: (owner: symbol) => void;
@@ -31,37 +35,63 @@ type Props<T extends Row> = {
 export const directionAt = (index: number, size: number, by: number) =>
   index + by < 0 || index + by >= size ? -by : by;
 function Item({
+  taskCards,
   row,
   index,
   size,
   line,
   active,
+  released,
   disabled,
   move,
   children,
 }: {
   row: Row;
+  taskCards: boolean;
   index: number;
   size: number;
   line: "top" | "bottom" | null;
   active: boolean;
+  released: boolean;
   disabled: boolean;
   move: (by: number) => void;
   children: ReactNode;
 }) {
-  const { attributes, listeners, setNodeRef, setActivatorNodeRef } = useSortable({
-    id: row.id,
-    disabled,
-  });
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition } =
+    useSortable({
+      id: row.id,
+      ...(taskCards
+        ? { transition: { duration: active || released ? 140 : 160, easing: "ease-out" } }
+        : {}),
+      disabled,
+    });
   return (
     <li
       ref={setNodeRef}
       data-task-id={row.id}
       data-state={row.status}
+      data-lifted={(taskCards && active) || undefined}
+      style={
+        taskCards
+          ? {
+              transform: CSS.Transform.toString(transform),
+              transition: [
+                transition,
+                "box-shadow 140ms ease-out",
+                "background-color 140ms ease-out",
+                "border-color 140ms ease-out",
+              ]
+                .filter(Boolean)
+                .join(", "),
+            }
+          : undefined
+      }
       tabIndex={-1}
       data-line={line}
       className={
-        "t25-row border-border " + (active ? "bg-background ring-2 ring-accent" : "bg-surface")
+        taskCards
+          ? "t25-row"
+          : "t25-row border-border " + (active ? "bg-background ring-2 ring-accent" : "bg-surface")
       }
     >
       <div className="t25-main">{children}</div>
@@ -99,20 +129,31 @@ export function SortableList<T extends Row>({
   rows,
   disabled,
   settling = false,
+  taskCards = false,
   resolveMove,
   onGrab,
   onCancel,
   onCommit,
   children,
 }: Props<T>) {
+  const mouse = useSensor(MouseSensor, { activationConstraint: { distance: 6 } });
+  const touch = useSensor(TouchSensor, { activationConstraint: { delay: 300, tolerance: 6 } });
+  const pointer = useSensor(PointerSensor, { activationConstraint: { distance: 6 } });
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    taskCards ? mouse : pointer,
+    taskCards ? touch : undefined,
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const container = useRef<HTMLOListElement>(null),
     pending = useRef<{ key: string; by: number } | null>(null);
   const [drag, setDrag] = useState<{ key: string; over: string | null } | null>(null),
     grabbed = useRef<symbol | null>(null);
+  const [released, setReleased] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (!released) return;
+    const timer = window.setTimeout(() => setReleased(null), 140);
+    return () => window.clearTimeout(timer);
+  }, [released]);
   const ids = rows.map((row) => row.id);
   const say = (id: string | number, over: string | number | null) => {
     const name = rows.find((r) => r.id === id)?.title ?? "タスク",
@@ -152,6 +193,7 @@ export function SortableList<T extends Row>({
     onCommit(p, owner);
   };
   const cancel = () => {
+    if (taskCards && drag) setReleased(drag.key);
     setDrag(null);
     const owner = grabbed.current;
     grabbed.current = null;
@@ -171,6 +213,7 @@ export function SortableList<T extends Row>({
         args.pointerCoordinates ? pointerWithin(args) : closestCenter(args)
       }
       onDragStart={({ active }) => {
+        setReleased(null);
         const owner = Symbol();
         grabbed.current = onGrab(owner) ? owner : null;
         if (grabbed.current) setDrag({ key: String(active.id), over: String(active.id) });
@@ -186,6 +229,7 @@ export function SortableList<T extends Row>({
           return;
         }
         grabbed.current = null;
+        if (taskCards) setReleased(String(active.id));
         setDrag(null);
         commit(String(active.id), ids.indexOf(String(over.id)), 0, owner);
       }}
@@ -194,12 +238,14 @@ export function SortableList<T extends Row>({
         <ol ref={container} tabIndex={-1}>
           {rows.map((row, i) => (
             <Item
+              taskCards={taskCards}
               key={row.id}
               row={row}
               index={i}
               size={rows.length}
               disabled={disabled && !drag}
               active={drag?.key === row.id}
+              released={released === row.id}
               line={
                 drag?.over === row.id && drag.key !== row.id
                   ? ids.indexOf(drag.key) > i
