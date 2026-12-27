@@ -229,7 +229,7 @@ function ConfirmedBubble({ children, rowId, text, quote, jumpToQuote, reply, thr
       </div>
     </div>
   );
-  return <div className="cv-bubble cv-b2-bubble" data-cv-bubble="" ref={bubble} tabIndex={0}
+  return <div className={cn("cv-bubble cv-b2-bubble", android && "cv-b2-android-select")} data-cv-bubble="" ref={bubble} tabIndex={0}
     aria-haspopup="dialog" aria-expanded={Boolean(point && !closing)}
     onContextMenu={e => {
       if (!plain(e.target)) return;

@@ -1561,7 +1561,7 @@
   to { opacity: 1; transform: translateY(0); }
 }
 @media (max-width: 959.98px) {
-  [data-confirmed-actions="true"][data-menu="true"] > [data-scroll-content] > .cv-msg > .cv-msg-main > .cv-bubble-line > .cv-bubble > .cv-body {
+  [data-confirmed-actions="true"][data-menu="true"] > [data-scroll-content] > .cv-msg > .cv-msg-main > .cv-bubble-line > .cv-bubble:where(:not(.cv-b2-bubble)) > .cv-body {
     user-select: none;
     -webkit-touch-callout: none;
   }
@@ -1598,6 +1598,19 @@
 
 /* B2: only an explicitly opened ordinary-confirmed bubble has a menu. */
 .cv-b2-bubble { touch-action: pan-y pinch-zoom; }
+/* B2 ordinary message body: selectable unless the existing Android touch menu is available.
+   The portal selection sheet is outside this direct-child selector. */
+.cv-b2-bubble > .cv-body {
+  -webkit-user-select: text;
+  user-select: text;
+}
+@media (max-width: 959px) {
+  .cv-b2-bubble.cv-b2-android-select > .cv-body {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
 .cv-b2-panel { position: fixed; z-index: 90; width: min(176px, calc(100vw - 8px)); max-height: calc(100dvh - 8px);
   overflow-y: auto; box-sizing: border-box; padding: 3px; border-radius: 11px; background: var(--color-surface, white);
   color: var(--color-foreground, #202124); box-shadow: 0 3px 14px rgb(0 0 0 / 18%); }
