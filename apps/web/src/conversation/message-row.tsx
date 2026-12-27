@@ -1,13 +1,13 @@
 import { Link } from "@tanstack/react-router";
 import {
   type CSSProperties,
-  type MouseEvent,
   type ReactNode,
   useEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
+import { MessageActionBubble } from "./message-action-bubble";
 import { useOpenJobDetail } from "../board";
 import { bindRow } from "../board/pane";
 import { Markdown } from "../components/markdown";
@@ -43,9 +43,6 @@ import {
 import { ThinkingBar } from "./thinking-bar";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
 
-/** 行タップでのメニュー開閉から除外する操作要素（クリックは各要素自身が扱う）。 */
-const ROW_MENU_IGNORE_SELECTOR =
-  'a, button, summary, label, select, input, textarea, [role="button"], [contenteditable="true"], .cv-actions, [data-message-menu-sheet]';
 
 const mobileQuery = "(max-width: 959px)";
 
@@ -68,14 +65,6 @@ function subscribeMobile(notify: () => void): () => void {
 
 const desktopSnapshot = () => false;
 
-/**
- * インライン展開スレッド（`[data-cv-thread]`）の内側か。
- * スレッドは親と同じ `<article>` の中に描画されるため、この判定をしないと
- * スレッド内のタップ・長押しが親行のメニュー開閉へ吸われてしまう。
- */
-function insideInlineThread(target: EventTarget | null): boolean {
-  return target instanceof Element && target.closest("[data-cv-thread]") !== null;
-}
 
 function MessageTimestamp({ value }: { readonly value: string | number }) {
   const [showFull, setShowFull] = useState(false);
@@ -182,6 +171,8 @@ export interface MessageRowProps {
   readonly threadInfo?: ThreadReplyCountEntry | null;
   readonly isThreadExpanded?: boolean;
   readonly onToggleThread?: (rootMessageId: string) => void;
+  /** Optional adapter to the existing composer. */
+  readonly onQuoteMessage?: (messageId: string) => void;
   readonly onResendLocal?: (row: LocalDisplayRow) => void;
   readonly onSyncNow: (options?: { readonly targetTurn?: number }) => Promise<boolean>;
   readonly onRerunWithProject?: (params: {
@@ -218,6 +209,7 @@ export function MessageRow({
   threadInfo: rawThreadInfo = null,
   isThreadExpanded = false,
   onToggleThread,
+  onQuoteMessage,
   onResendLocal,
   onSyncNow,
   onRerunWithProject,
@@ -225,7 +217,6 @@ export function MessageRow({
   threadSlot,
 }: MessageRowProps) {
   const openJob = useOpenJobDetail();
-  const [menu, setMenu] = useState(false);
   const isMobile = useSyncExternalStore(subscribeMobile, readMobile, desktopSnapshot);
   const readParent = stageOne && row.kind === "confirmed" ? row.message.conversation_id : null;
   const staleThread = hasSyncError || !hasCaughtUpToBoundary;
@@ -256,8 +247,6 @@ export function MessageRow({
   const hasExistingThread = threadInfo !== null;
   const isSystemNotice =
     row.kind === "confirmed" && row.display_category === "system_status_notice";
-  // 親会話の stageOne 行（system_status_notice は除く）では、スレッド分岐条件によらず
-  // 行タップ／長押しで操作メニューを開閉できる。
   const rowMenuEnabled = stageOne && !isThread && !isSystemNotice;
   const rowRef = useRef<HTMLElement | null>(null);
 
@@ -272,82 +261,6 @@ export function MessageRow({
     }
   };
 
-  // ⋯ トリガを常設しない代わりに、操作メニューは行の長押し（contextmenu）と
-  // 行タップで開閉する。操作要素のクリック・文字選択中・行内スレッドの内側では開閉しない。
-  const rowMenuHandlers = rowMenuEnabled
-    ? {
-        onContextMenu: (e: MouseEvent<HTMLElement>) => {
-          if (insideInlineThread(e.target)) return;
-          e.preventDefault();
-          setMenu(true);
-        },
-        onClick: (e: MouseEvent<HTMLElement>) => {
-          const target = e.target;
-          if (insideInlineThread(target)) return;
-          if (target instanceof Element && target.closest(ROW_MENU_IGNORE_SELECTOR)) return;
-          if ((window.getSelection()?.toString() ?? "") !== "") return;
-          setMenu((v) => !v);
-        },
-      }
-    : {};
-
-  const renderMobileSheet = (sheetId: string, actions: ReactNode) =>
-    rowMenuEnabled && isMobile && menu ? (
-      // biome-ignore lint/a11y/useKeyWithClickEvents: Escape キーで閉じる処理は document の keydown ハンドラが担う
-      // biome-ignore lint/a11y/noStaticElementInteractions: 背景タップで閉じるためのオーバーレイ
-      <div
-        data-message-menu-sheet=""
-        data-testid={`message-menu-sheet-${sheetId}`}
-        className="fixed inset-0 z-50 flex items-end bg-black/20"
-        onClick={(event) => {
-          event.stopPropagation();
-          if (event.target === event.currentTarget) setMenu(false);
-        }}
-      >
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="メッセージの操作"
-          className="w-full rounded-t-2xl bg-white p-3 pb-5 shadow-xl"
-        >
-          <div className="flex flex-col gap-1">
-            {actions}
-            <button
-              type="button"
-              className="min-h-11 w-full rounded-lg px-3 text-left text-sm text-muted-foreground hover:bg-surface-subtle"
-              onClick={(event) => {
-                event.stopPropagation();
-                setMenu(false);
-              }}
-            >
-              閉じる
-            </button>
-          </div>
-        </div>
-      </div>
-    ) : null;
-
-  // メニューを開いている間だけ、Escape と行外のポインタ押下で閉じる。
-  useEffect(() => {
-    if (!rowMenuEnabled || !menu) return;
-    const closeOnKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenu(false);
-    };
-    const closeOnOutsidePointer = (event: PointerEvent) => {
-      const node = rowRef.current;
-      if (node && event.target instanceof Node && node.contains(event.target)) return;
-      if (event.target instanceof Element && event.target.closest("[data-message-menu-sheet]")) {
-        return;
-      }
-      setMenu(false);
-    };
-    document.addEventListener("keydown", closeOnKey);
-    document.addEventListener("pointerdown", closeOnOutsidePointer);
-    return () => {
-      document.removeEventListener("keydown", closeOnKey);
-      document.removeEventListener("pointerdown", closeOnOutsidePointer);
-    };
-  }, [menu, rowMenuEnabled]);
 
   const destination = (id: string | null) =>
     id ? (projects.find((p) => p.id === id)?.name ?? id) : "メイン会話";
@@ -400,8 +313,6 @@ export function MessageRow({
           data-cv-icon-thread={(stageOne && isThread) || undefined}
           data-cv-row={stageOne ? "self" : undefined}
           data-continuation={(stageOne && adjacent.continuation) || undefined}
-          data-menu={(rowMenuEnabled && menu) || undefined}
-          {...rowMenuHandlers}
           data-conversation={row.entry.conversation_id}
           data-row-kind={row.kind}
           data-message-id={row.message_id}
@@ -422,43 +333,13 @@ export function MessageRow({
                       value={row.entry.enqueued_at}
                       testId={`stage-time-${row.message_id}`}
                     />
-                    <div className="cv-bubble" data-cv-bubble="">
+                    <MessageActionBubble key={row.message_id} enabled={rowMenuEnabled} id={row.message_id} mobile={isMobile}
+                      text={row.entry.request.content_md} copy={copyLocal}
+                      retry={canResend && onResendLocal ? () => onResendLocal(row) : undefined}>
                       <div className="cv-body">
                         <Markdown content={row.entry.request.content_md} />
                       </div>
-                      {rowMenuEnabled && !isMobile ? (
-                        <div className="cv-actions">
-                          <button
-                            className="cv-branch"
-                            type="button"
-                            data-testid={`message-copy-${row.message_id}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              copyLocal();
-                              setMenu(false);
-                              if (event.detail !== 0) event.currentTarget.blur();
-                            }}
-                          >
-                            コピー
-                          </button>
-                          {canResend && onResendLocal ? (
-                            <button
-                              className="cv-branch"
-                              type="button"
-                              data-testid={`message-resend-${row.message_id}`}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                setMenu(false);
-                                onResendLocal(row);
-                                if (event.detail !== 0) event.currentTarget.blur();
-                              }}
-                            >
-                              再送
-                            </button>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
+                    </MessageActionBubble>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                     {recipientMember ? <small>→ {recipientMember.name}</small> : null}
@@ -496,39 +377,6 @@ export function MessageRow({
               {notices}
             </>
           )}
-          {renderMobileSheet(
-            row.message_id,
-            <>
-              <button
-                type="button"
-                className="min-h-11 w-full rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-subtle"
-                data-testid={`message-copy-${row.message_id}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  copyLocal();
-                  setMenu(false);
-                  if (event.detail !== 0) event.currentTarget.blur();
-                }}
-              >
-                コピー
-              </button>
-              {canResend && onResendLocal ? (
-                <button
-                  type="button"
-                  className="min-h-11 w-full rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-subtle"
-                  data-testid={`message-resend-${row.message_id}`}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    setMenu(false);
-                    onResendLocal(row);
-                    if (event.detail !== 0) event.currentTarget.blur();
-                  }}
-                >
-                  再送
-                </button>
-              ) : null}
-            </>,
-          )}
         </article>
       </>
     );
@@ -545,8 +393,6 @@ export function MessageRow({
           data-cv-icon-thread={(stageOne && isThread) || undefined}
           data-cv-row={stageOne ? "self" : undefined}
           data-continuation={(stageOne && adjacent.continuation) || undefined}
-          data-menu={(rowMenuEnabled && menu) || undefined}
-          {...rowMenuHandlers}
           data-conversation={row.entry.conversation_id}
           data-row-kind="local"
           data-display-kind={row.kind}
@@ -567,28 +413,12 @@ export function MessageRow({
                       value={row.entry.enqueued_at}
                       testId={`stage-time-${row.message_id}`}
                     />
-                    <div className="cv-bubble" data-cv-bubble="">
+                    <MessageActionBubble key={row.message_id} enabled={rowMenuEnabled} id={row.message_id} mobile={isMobile}
+                      text={row.entry.request.content_md} copy={copyProvisional}>
                       <div className="cv-body">
                         <Markdown content={row.entry.request.content_md} />
                       </div>
-                      {rowMenuEnabled && !isMobile ? (
-                        <div className="cv-actions">
-                          <button
-                            className="cv-branch"
-                            type="button"
-                            data-testid={`message-copy-${row.message_id}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              copyProvisional();
-                              setMenu(false);
-                              if (event.detail !== 0) event.currentTarget.blur();
-                            }}
-                          >
-                            コピー
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
+                    </MessageActionBubble>
                   </div>
                 </div>
               </div>
@@ -606,22 +436,6 @@ export function MessageRow({
               </>
             )}
           </div>
-          {renderMobileSheet(
-            row.message_id,
-            <button
-              type="button"
-              className="min-h-11 w-full rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-subtle"
-              data-testid={`message-copy-${row.message_id}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                copyProvisional();
-                setMenu(false);
-                if (event.detail !== 0) event.currentTarget.blur();
-              }}
-            >
-              コピー
-            </button>,
-          )}
         </article>
       </>
     );
@@ -811,7 +625,8 @@ export function MessageRow({
       {stageOne ? (
         <>
           {hasThreadEntrance && threadInfo && onToggleThread ? (
-            <ThreadEntrance
+            <div data-cv-unitb-preview="" data-selected={isThreadExpanded && !isMobile || undefined}>
+              <ThreadEntrance
               info={threadInfo}
               selected={isThreadExpanded}
               previews={previews}
@@ -822,41 +637,9 @@ export function MessageRow({
               title={row.message.content_md.split(/\r?\n/, 1)[0] || "スレッド"}
               testId={`thread-toggle-${row.message_id}`}
               toggle={() => onToggleThread(row.message_id)}
-            />
-          ) : null}
-          {rowMenuEnabled && !isMobile ? (
-            <div className="cv-actions">
-              {canToggleThread && !hasThreadEntrance && onToggleThread ? (
-                <button
-                  className="cv-branch"
-                  type="button"
-                  aria-label={hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
-                  data-testid={`thread-toggle-${row.message_id}`}
-                  onClick={(event) => {
-                    setMenu(false);
-                    onToggleThread(row.message_id);
-                    // ポインタ操作（detail >= 1）ではボタンに DOM フォーカスが残り、
-                    // `.cv-actions:focus-within .cv-branch` の開示ルールがメニューを閉じた後も
-                    // ボタンを見せ続ける。ポインタ起点のときだけフォーカスを解放する。
-                    // キーボード起動（Enter／Space、detail === 0）はフォーカスを保つ（C6）。
-                    if (event.detail !== 0) event.currentTarget.blur();
-                  }}
-                >
-                  {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
-                </button>
-              ) : null}
-              <button
-                className="cv-branch"
-                type="button"
-                data-testid={`message-copy-${row.message.id}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  copyContent();
-                  setMenu(false);
-                  if (event.detail !== 0) event.currentTarget.blur();
-                }}
-              >
-                コピー
+              />
+              <button type="button" className="cv-thread-reply-entry" onClick={() => onToggleThread(row.message_id)}>
+                スレッドで返信 ›
               </button>
             </div>
           ) : null}
@@ -878,8 +661,6 @@ export function MessageRow({
     </>
   );
 
-  // ⋯ トリガを常設しない代わりに、スレッド操作メニューは行の長押し（contextmenu）と
-  // 行タップで開閉する。操作要素のクリック・文字選択中・行内スレッドの内側では開閉しない。
   return (
     <>
       {dateSeparator}
@@ -896,9 +677,7 @@ export function MessageRow({
         data-cv-row={stageOne ? (isAi ? "ai" : "self") : undefined}
         data-continuation={(stageOne && adjacent.continuation) || undefined}
         data-color={stageOne && isAi ? memberColor(senderMember ?? undefined) : undefined}
-        data-menu={(rowMenuEnabled && menu) || undefined}
         data-board-kind={isAi ? "result" : "message"}
-        {...rowMenuHandlers}
         onFocus={
           proposal
             ? (e) => {
@@ -946,7 +725,10 @@ export function MessageRow({
                 ) : null}
                 <div className="cv-bubble-line" data-cv-bubble-line="">
                   {!isAi ? stageTimestamp : null}
-                  <div className="cv-bubble" data-cv-bubble="">
+                  <MessageActionBubble key={row.message_id} enabled={rowMenuEnabled} id={row.message.id} mobile={isMobile}
+                    text={row.message.content_md} copy={copyContent}
+                    quote={!isArchived && onQuoteMessage ? () => onQuoteMessage(row.message.id) : undefined}
+                    thread={canToggleThread && onToggleThread ? () => onToggleThread(row.message_id) : undefined}>
                     {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
                     {row.message.project_id !== viewProjectId && (
                       <small className="cv-destination">
@@ -963,7 +745,7 @@ export function MessageRow({
                     )}
                     <div className="cv-body">{body}</div>
                     {details}
-                  </div>
+                  </MessageActionBubble>
                   {isAi ? stageTimestamp : null}
                 </div>
                 {waitingDisplay}
@@ -1007,41 +789,6 @@ export function MessageRow({
         {/* インライン展開スレッド */}
         {threadSlot}
 
-        {/* モバイル操作メニュー（ボトムシート） */}
-        {renderMobileSheet(
-          row.message.id,
-          <>
-            {canToggleThread && onToggleThread ? (
-              <button
-                type="button"
-                className="min-h-11 w-full rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-subtle"
-                aria-label={hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
-                data-testid={hasThreadEntrance ? undefined : `thread-toggle-${row.message_id}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  setMenu(false);
-                  onToggleThread(row.message_id);
-                  if (event.detail !== 0) event.currentTarget.blur();
-                }}
-              >
-                {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="min-h-11 w-full rounded-lg px-3 text-left text-sm text-foreground hover:bg-surface-subtle"
-              data-testid={`message-copy-${row.message.id}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                copyContent();
-                setMenu(false);
-                if (event.detail !== 0) event.currentTarget.blur();
-              }}
-            >
-              コピー
-            </button>
-          </>,
-        )}
       </article>
     </>
   );

@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MemberIcon } from "../components/member/member-icon";
 import { isMemberThemeColor } from "../components/member/member-theme-color";
 import { conversationSessionStore } from "../conversation/store";
@@ -44,6 +44,8 @@ import {
 import { activeFor, affected, allAssignments, type Membership } from "./project-members-api";
 import { SettingsShell } from "./settings-shell";
 import { SwitchProviderDialog } from "./switch-provider-dialog";
+
+import "./member-editor-surface.css";
 
 type Filter = { q: string; archived: boolean; provider: string };
 const blank: Filter = { q: "", archived: false, provider: "" };
@@ -116,6 +118,48 @@ function scrollNode(node: HTMLElement | null) {
   }
   return document.scrollingElement ?? document.documentElement;
 }
+function EditorSurface({
+  children, title, suspended, busy, onDismiss,
+}: {
+  children: ReactNode; title: string; suspended: boolean; busy: boolean; onDismiss: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const pressedOutside = useRef(false);
+  useLayoutEffect(() => {
+    const node = dialog.current;
+    if (!node || suspended) return;
+    const previous = document.activeElement;
+    node.showModal();
+    const first = node.querySelector<HTMLElement>("fieldset input:not([type=hidden]):enabled, fieldset select:enabled, fieldset textarea:enabled");
+    (first ?? node.querySelector<HTMLElement>("[data-editor-close]"))?.focus({ preventScroll: true });
+    return () => {
+      node.close();
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, [suspended]);
+  const outside = (x: number, y: number) => {
+    const box = dialog.current?.getBoundingClientRect();
+    return !!box && (x < box.left || x >= box.right || y < box.top || y >= box.bottom);
+  };
+  return (
+    <dialog ref={dialog} className="member-editor-surface" aria-label={title}
+      onCancel={(event) => { event.preventDefault(); if (!busy) onDismiss(); }}
+      onPointerDown={(event) => {
+        pressedOutside.current = event.target === event.currentTarget && outside(event.clientX, event.clientY);
+      }}
+      onPointerCancel={() => { pressedOutside.current = false; }}
+      onClick={(event) => {
+        if (!busy && pressedOutside.current && event.target === event.currentTarget && outside(event.clientX, event.clientY)) onDismiss();
+        pressedOutside.current = false;
+      }}
+    >
+      <button type="button" className="member-editor-close" data-editor-close=""
+        aria-label="閉じる" disabled={busy} onClick={onDismiss}>×</button>
+      {children}
+    </dialog>
+  );
+}
+
 export function MembersScreen() {
   const engine = useOutboxEngine(),
     root = useRef<HTMLDivElement>(null);
@@ -409,16 +453,23 @@ export function MembersScreen() {
       {message && <p role="status">{message}</p>}
     </>
   );
+  const dismissEditor = () => {
+    if (write.busy || switching) return;
+    if (!dirty || discard()) {
+      edit(null);
+      reset();
+    }
+  };
   return (
     <SettingsShell
       testId="screen-s5"
       headerAction={
-        !editor && data ? (
+        data ? (
           <button
             type="button"
             className={primary.replace("rounded-md", "rounded-full")}
-            disabled={blocked}
-            onClick={() => begin()}
+            disabled={blocked || !!switching}
+            onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); begin(); }}
           >
             ＋ 新規メンバー
           </button>
@@ -427,7 +478,7 @@ export function MembersScreen() {
     >
       <div ref={root} className="space-y-4 break-words text-sm text-foreground">
         <h1 className="text-lg font-semibold">メンバー名鑑</h1>
-        {!restore && feedback}
+        {!restore && !(editor && data) && feedback}
         {impact === null ? (
           <p role="alert">既定値を保存しました。影響を確認できませんでした</p>
         ) : impact?.length ? (
@@ -442,7 +493,10 @@ export function MembersScreen() {
             {!data.connections.some((p) => p.is_enabled === 1) && (
               <p>有効な接続がありません。接続設定で有効にしてください。</p>
             )}
-            {editor ? (
+            {editor && (
+              <EditorSurface title={readonly ? "詳細" : selected ? "メンバーの編集" : "新しいメンバーを作成"}
+                suspended={!!switching} busy={write.busy} onDismiss={dismissEditor}>
+              <div className="member-editor-feedback">{feedback}</div>
               <form
                 className={panel}
                 onSubmit={(e) => {
@@ -496,7 +550,7 @@ export function MembersScreen() {
                     }
                   />
                 </fieldset>
-                <div className={rowClass}>
+                <div className={rowClass + " member-editor-actions"}>
                   {!readonly && (
                     <button
                       type="submit"
@@ -516,19 +570,15 @@ export function MembersScreen() {
                     type="button"
                     className={action}
                     disabled={write.busy}
-                    onClick={() => {
-                      if (!dirty || discard()) {
-                        edit(null);
-                        reset();
-                      }
-                    }}
+                    onClick={dismissEditor}
                   >
                     {readonly ? "戻る" : "キャンセル"}
                   </button>
                 </div>
               </form>
-            ) : (
-              <>
+              </EditorSurface>
+            )}
+            <div inert={!!switching} className="space-y-4">
                 <div className={rowClass}>
                   <label className="min-w-0 grow">
                     表示名検索
@@ -649,7 +699,7 @@ export function MembersScreen() {
                             type="button"
                             className={action + " shrink-0"}
                             disabled={blocked}
-                            onClick={() => begin(m)}
+                            onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); begin(m); }}
                           >
                             {data.archived ? "詳細" : "編集"} ›
                           </button>
@@ -710,8 +760,7 @@ export function MembersScreen() {
                     );
                   })}
                 </ul>
-              </>
-            )}
+            </div>
             {restore && (
               <Modal
                 label="メンバーの復帰"

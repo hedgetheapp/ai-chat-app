@@ -822,123 +822,191 @@ it.each([
   },
 );
 
-// §1.2：スレッド作成の常設行を置かない。返信の無い分岐可能行は ⋯ トリガを出さず、
-// スレッド操作ボタンだけを DOM に残す（開閉は行タップ／長押しが担う）。
-it("stage-1 branchable row without replies renders no permanent trigger, only the thread action", () => {
-  renderRow(confirmedRow(makeMessage({ id: "msg-actions" })), { onToggleThread: () => {} });
-  expect(screen.queryByRole("button", { name: "発言の操作" })).toBeNull();
-  expect(document.querySelector(".cv-trigger")).toBeNull();
-  const action = screen.getByTestId("thread-toggle-msg-actions");
-  expect(action.getAttribute("aria-label")).toBe("スレッドを作成");
-  expect(action.textContent).toBe("スレッドを作成");
-});
+// Unit B helpers are scoped to the migrated tests; no non-stageOne test installs these shims.
+function unitBCase(run: () => void | Promise<void>, mobile = false) {
+  return async () => {
+    const media = Object.getOwnPropertyDescriptor(window, "matchMedia");
+    const proto = HTMLDialogElement.prototype;
+    const show = Object.getOwnPropertyDescriptor(proto, "showModal");
+    const close = Object.getOwnPropertyDescriptor(proto, "close");
+    const fallback = typeof proto.showModal !== "function" || typeof proto.close !== "function";
+    const previous = new WeakMap<HTMLDialogElement, HTMLElement>();
+    try {
+      Object.defineProperty(window, "matchMedia", { configurable: true, value: (query: string) => ({
+        matches: mobile && query === "(max-width: 959px)", media: query,
+        addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {},
+      }) });
+      if (fallback) {
+        // jsdom without modal methods: model open/close and native focus restoration only.
+        Object.defineProperty(proto, "showModal", { configurable: true, value(this: HTMLDialogElement) {
+          if (document.activeElement instanceof HTMLElement) previous.set(this, document.activeElement);
+          this.setAttribute("open", "");
+        } });
+        Object.defineProperty(proto, "close", { configurable: true, value(this: HTMLDialogElement) {
+          this.removeAttribute("open");
+          previous.get(this)?.focus();
+          previous.delete(this);
+        } });
+      }
+      await run();
+    } finally {
+      cleanup();
+      if (media) Object.defineProperty(window, "matchMedia", media); else Reflect.deleteProperty(window, "matchMedia");
+      if (fallback) {
+        if (show) Object.defineProperty(proto, "showModal", show); else Reflect.deleteProperty(proto, "showModal");
+        if (close) Object.defineProperty(proto, "close", close); else Reflect.deleteProperty(proto, "close");
+      }
+    }
+  };
+}
 
-// §1.2：既存スレッドがある行は、返信が 0 件でも従来どおり「スレッドを開く」を出す。
-it("stage-1 row with an existing empty thread keeps the open-thread label and no trigger", () => {
+function unitBBubble(article: HTMLElement) {
+  const node = article.querySelector<HTMLElement>("[data-cv-bubble]");
+  if (!node) throw new Error("missing Unit B message bubble");
+  return node;
+}
+
+const unitBDialog = () => screen.queryByRole("dialog", { name: "メッセージの操作" });
+function unitBOpen(article: HTMLElement) {
+  expect(unitBDialog()).toBeNull();
+  expect(fireEvent.contextMenu(unitBBubble(article))).toBe(false);
+  expect(screen.getByRole("dialog", { name: "メッセージの操作" })).toHaveAttribute("open");
+}
+function unitBTouch(target: Element, type: "pointerdown" | "pointerup") {
+  const event = new MouseEvent(type, { bubbles: true, button: 0, clientX: 10, clientY: 10 });
+  Object.defineProperties(event, { pointerType: { value: "touch" }, pointerId: { value: 1 }, isPrimary: { value: true } });
+  fireEvent(target, event);
+}
+
+it("stage-1 branchable row without replies renders no permanent trigger, only the thread action", unitBCase(async () => {
+  renderRow(confirmedRow(makeMessage({ id: "msg-actions" })), { onToggleThread: () => {} });
+  const article = screen.getByTestId("message-row-msg-actions");
+  expect(article.querySelector(".cv-trigger")).toBeNull();
+  expect(screen.queryByRole("button", { name: "発言の操作" })).toBeNull();
+  expect(screen.queryByTestId("thread-toggle-msg-actions")).toBeNull();
+  expect(screen.queryByRole("button", { name: /スレッドを作成|スレッドを開く|スレッドで話す|全文をコピー/ })).toBeNull();
+  unitBOpen(article);
+  expect(screen.getByRole("button", { name: "スレッドで話す" })).toBeEnabled();
+}));
+
+// 返信0件の既存スレッドも、常設ボタンではなく操作バブルから到達する。
+it("stage-1 empty thread has no permanent trigger and has a dialog action", unitBCase(async () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-open" })), {
     threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-open", reply_count: 0 },
     onToggleThread: () => {},
   });
+  const article = screen.getByTestId("message-row-msg-open");
+  expect(article.querySelector(".cv-trigger")).toBeNull();
   expect(screen.queryByRole("button", { name: "発言の操作" })).toBeNull();
-  const action = screen.getByTestId("thread-toggle-msg-open");
-  expect(action.getAttribute("aria-label")).toBe("スレッドを開く");
-  expect(action.textContent).toBe("スレッドを開く");
-});
+  expect(screen.queryByTestId("thread-toggle-msg-open")).toBeNull();
+  expect(screen.queryByRole("button", { name: /スレッドを作成|スレッドを開く|スレッドで話す|全文をコピー/ })).toBeNull();
+  unitBOpen(article);
+  expect(screen.getByRole("button", { name: "スレッドで話す" })).toBeEnabled();
+}));
 
-// §1.2：長押し（contextmenu）で行の操作メニューを開く。既定動作（ネイティブの
-// コンテキストメニュー）は抑止する（fireEvent は preventDefault されると false を返す）。
-it("stage-1 row context menu opens the thread action menu", () => {
+// PCの本文バブルの右クリックはネイティブメニューを抑止する。
+it("stage-1 row context menu opens the thread action menu", unitBCase(async () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-ctx" })), { onToggleThread: () => {} });
   const article = screen.getByTestId("message-row-msg-ctx");
-  expect(article.getAttribute("data-menu")).toBeNull();
-  expect(fireEvent.contextMenu(article)).toBe(false);
-  expect(article.getAttribute("data-menu")).toBe("true");
-});
+  unitBOpen(article);
+  expect(screen.getByTestId("message-context-msg-ctx")).toBe(unitBDialog());
+  expect(screen.getByRole("button", { name: "スレッドで話す" })).toBeEnabled();
+}));
 
-// §1.2：行タップで開閉するが、操作要素のクリックでは開閉しない。
-it("stage-1 row tap toggles the thread action menu except on interactive children", () => {
+// 狭幅タッチは単タップで開かない。300ms継続した時だけシートを開く。
+it("stage-1 touch requires a 300ms press; a tap does not open actions", unitBCase(async () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-tap" })), { onToggleThread: () => {} });
   const article = screen.getByTestId("message-row-msg-tap");
   const body = article.querySelector(".cv-body");
   expect(body).toBeTruthy();
-  fireEvent.click(body as Element);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  fireEvent.click(body as Element);
-  expect(article.getAttribute("data-menu")).toBeNull();
-  // 時刻表示は静的 span になったため、タップは通常の行タップとしてメニューを開閉する。
-  fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
-  expect(article.getAttribute("data-menu")).toBe("true");
-  fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
-  expect(article.getAttribute("data-menu")).toBeNull();
-});
+  vi.useFakeTimers();
+  try {
+    const target = body as Element;
+    unitBTouch(target, "pointerdown");
+    unitBTouch(target, "pointerup");
+    fireEvent.click(target);
+    fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(unitBDialog()).toBeNull();
+    unitBTouch(target, "pointerdown");
+    act(() => { vi.advanceTimersByTime(299); });
+    expect(unitBDialog()).toBeNull();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(screen.getByTestId("message-menu-sheet-msg-tap")).toBe(unitBDialog());
+    unitBTouch(target, "pointerup");
+  } finally { vi.useRealTimers(); }
+}, true));
 
 // §1.2：スレッド操作ボタンは従来どおりハンドラを呼び、メニューを閉じる。
-it("stage-1 thread action button calls the toggle handler and closes the menu", () => {
+it("stage-1 thread action button calls the toggle handler and closes the menu", unitBCase(async () => {
   const toggle = vi.fn();
-  renderRow(confirmedRow(makeMessage({ id: "msg-act" })), { onToggleThread: toggle });
+  renderRow(confirmedRow(makeMessage({ id: "msg-act" })), { onToggleThread: toggle, threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-act", reply_count: 0 } });
   const article = screen.getByTestId("message-row-msg-act");
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  fireEvent.click(screen.getByTestId("thread-toggle-msg-act"));
+  unitBOpen(article);
+  const action = screen.getByRole("button", { name: "スレッドで話す" });
+  action.focus();
+  expect(document.activeElement).toBe(action);
+  fireEvent.click(action, { detail: 1 });
   expect(toggle).toHaveBeenCalledTimes(1);
   expect(toggle).toHaveBeenCalledWith("msg-act");
-  expect(article.getAttribute("data-menu")).toBeNull();
-});
+  expect(unitBDialog()).toBeNull();
+}));
 
-// §1.2／C2・C3：ポインタ起点のクリック（detail >= 1）では、メニューを閉じた後に
-// ボタンへ残る DOM フォーカスを解放する。残ったままだと :focus-within の開示ルールが
-// 効き続け、メニューが閉じても操作ボタンが見えたままになる。
-it("stage-1 thread action button releases focus after a pointer click", () => {
+// 操作ボタンはダイアログと一緒に消え、ポインタ操作後にフォーカスを残さない。
+it("stage-1 thread action button releases focus after a pointer click", unitBCase(async () => {
   const toggle = vi.fn();
-  renderRow(confirmedRow(makeMessage({ id: "msg-pointer" })), { onToggleThread: toggle });
+  renderRow(confirmedRow(makeMessage({ id: "msg-pointer" })), { onToggleThread: toggle, threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-pointer", reply_count: 0 } });
   const article = screen.getByTestId("message-row-msg-pointer");
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  const action = screen.getByTestId("thread-toggle-msg-pointer");
+  unitBOpen(article);
+  const action = screen.getByRole("button", { name: "スレッドで話す" });
   action.focus();
   expect(document.activeElement).toBe(action);
   fireEvent.click(action, { detail: 1 });
   expect(toggle).toHaveBeenCalledTimes(1);
   expect(toggle).toHaveBeenCalledWith("msg-pointer");
-  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(unitBDialog()).toBeNull();
   expect(document.activeElement).not.toBe(action);
-});
+}));
 
-// §1.2／C6：キーボード起動（Enter／Space は detail === 0 の click になる）では
-// フォーカスを保持し、focus-within による可視化＝到達性を損なわない。
-it("stage-1 thread action button keeps focus on keyboard activation", () => {
+// キーボード起動後は、取り除かれたメニュー項目ではなく起点バブルで再操作できる。
+it("stage-1 keyboard activation restores focus to the invoking bubble", unitBCase(async () => {
   const toggle = vi.fn();
-  renderRow(confirmedRow(makeMessage({ id: "msg-key" })), { onToggleThread: toggle });
+  renderRow(confirmedRow(makeMessage({ id: "msg-key" })), { onToggleThread: toggle, threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-key", reply_count: 0 } });
   const article = screen.getByTestId("message-row-msg-key");
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  const action = screen.getByTestId("thread-toggle-msg-key");
+  const bubble = unitBBubble(article);
+  bubble.focus();
+  expect(document.activeElement).toBe(bubble);
+  expect(fireEvent.keyDown(bubble, { key: "F10", shiftKey: true })).toBe(false);
+  expect(unitBDialog()).not.toBeNull();
+  const action = screen.getByRole("button", { name: "スレッドで話す" });
   action.focus();
   expect(document.activeElement).toBe(action);
   fireEvent.click(action, { detail: 0 });
   expect(toggle).toHaveBeenCalledTimes(1);
   expect(toggle).toHaveBeenCalledWith("msg-key");
-  expect(article.getAttribute("data-menu")).toBeNull();
-  expect(document.activeElement).toBe(action);
-});
+  expect(unitBDialog()).toBeNull();
+  expect(document.activeElement).toBe(bubble);
+  expect(fireEvent.keyDown(bubble, { key: "ContextMenu" })).toBe(false);
+  expect(unitBDialog()).not.toBeNull();
+}));
 
-// §1.2：開いたメニューは Escape と行外のポインタ押下でも閉じる。
-it("stage-1 row menu closes on Escape and on pointer-down outside the row", () => {
+// native cancel とダイアログ背景のクリックはいずれも閉じる。
+it("stage-1 dialog dismisses on native cancel and backdrop click", unitBCase(async () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-close" })), { onToggleThread: () => {} });
   const article = screen.getByTestId("message-row-msg-close");
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  fireEvent.keyDown(document, { key: "Escape" });
-  expect(article.getAttribute("data-menu")).toBeNull();
-
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  fireEvent.pointerDown(document.body);
-  expect(article.getAttribute("data-menu")).toBeNull();
-});
+  unitBOpen(article);
+  const dialog = screen.getByRole("dialog", { name: "メッセージの操作" });
+  expect(fireEvent(dialog, new Event("cancel", { bubbles: false, cancelable: true }))).toBe(false);
+  await waitFor(() => expect(unitBDialog()).toBeNull());
+  unitBOpen(article);
+  const reopened = screen.getByRole("dialog", { name: "メッセージの操作" });
+  const bounds = reopened.getBoundingClientRect();
+  fireEvent.click(reopened, { clientX: bounds.left - 1, clientY: bounds.top - 1 });
+  await waitFor(() => expect(unitBDialog()).toBeNull());
+}));
 
 // R8：コピーの可否はスレッド分岐条件から分離され、親会話の stageOne 行は分岐条件によらずメニューへ到達できる。
-it("stage-1 rows get the row tap menu with copy even without the thread action gate", () => {
+it("stage-1 dialog retains copy when the thread action is disabled", unitBCase(async () => {
   mockThreadFetch(false);
   renderRow(confirmedRow(makeMessage({ id: "msg-replies" })), {
     threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-replies", reply_count: 3 },
@@ -946,23 +1014,21 @@ it("stage-1 rows get the row tap menu with copy even without the thread action g
   });
   expect(screen.getByTestId("thread-toggle-msg-replies")).toBeInTheDocument();
   const withReplies = screen.getByTestId("message-row-msg-replies");
-  fireEvent.click(withReplies.querySelector(".cv-body") as Element);
-  expect(withReplies.getAttribute("data-menu")).toBe("true");
+  unitBOpen(withReplies);
   expect(screen.getByTestId("message-copy-msg-replies")).toBeInTheDocument();
   cleanup();
 
-  // onToggleThread が無い行もスレッド項目は持たないが、行タップでメニュー（コピー）へ到達できる。
   renderRow(confirmedRow(makeMessage({ id: "msg-gated" })));
   const gated = screen.getByTestId("message-row-msg-gated");
   expect(screen.queryByTestId("thread-toggle-msg-gated")).toBeNull();
-  fireEvent.click(gated.querySelector(".cv-body") as Element);
-  expect(gated.getAttribute("data-menu")).toBe("true");
+  unitBOpen(gated);
+  expect(screen.getByRole("button", { name: "スレッドで話す" })).toBeDisabled();
   expect(screen.getByTestId("message-copy-msg-gated")).toBeInTheDocument();
-});
+}));
 
 // §1.2：ProposalCard の <label> と <details><summary> は操作要素なので、そのクリックで
 // 行のメニューを開閉しない（label の文字を押すと target は label、開閉は summary が受ける）。
-it("stage-1 row tap ignores label and summary inside a proposal card", () => {
+it("stage-1 row tap ignores label and summary inside a proposal card", unitBCase(async () => {
   const proposal = JSON.stringify({
     target_date: "2026-12-16",
     base_list_version: 1,
@@ -988,19 +1054,21 @@ it("stage-1 row tap ignores label and summary inside a proposal card", () => {
   const label = article.querySelector("label");
   expect(label).toBeTruthy();
   fireEvent.click(label as Element);
-  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(unitBDialog()).toBeNull();
+  expect(fireEvent.contextMenu(label as Element)).toBe(true);
+  expect(unitBDialog()).toBeNull();
   const summary = article.querySelector("summary");
   expect(summary).toBeTruthy();
   fireEvent.click(summary as Element);
-  expect(article.getAttribute("data-menu")).toBeNull();
-  // 非インタラクティブ領域（本文）のタップでは従来どおり開閉する。
-  fireEvent.click(article.querySelector(".cv-body") as Element);
-  expect(article.getAttribute("data-menu")).toBe("true");
-});
+  expect(unitBDialog()).toBeNull();
+  expect(fireEvent.contextMenu(summary as Element)).toBe(true);
+  expect(unitBDialog()).toBeNull();
+  unitBOpen(article);
+}));
 
 // §1.2：インライン展開スレッドは親と同じ <article> の中に描画されるため、スレッド内の
 // タップ・右クリックを親行のメニュー開閉へ継承させない（スレッド自身の行が扱う）。
-it("stage-1 row tap and context menu ignore the inside of an inline thread", () => {
+it("stage-1 row tap and context menu ignore the inside of an inline thread", unitBCase(async () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-inline" })), {
     onToggleThread: () => {},
     threadSlot: (
@@ -1012,14 +1080,12 @@ it("stage-1 row tap and context menu ignore the inside of an inline thread", () 
   const article = screen.getByTestId("message-row-msg-inline");
   const inside = screen.getByTestId("inline-thread-body");
   fireEvent.click(inside);
-  expect(article.getAttribute("data-menu")).toBeNull();
+  expect(unitBDialog()).toBeNull();
   // スレッド内ではネイティブのコンテキストメニューを抑止しない。
   expect(fireEvent.contextMenu(inside)).toBe(true);
-  expect(article.getAttribute("data-menu")).toBeNull();
-  // 親行の本文タップは従来どおり開閉する。
-  fireEvent.click(article.querySelector(".cv-body") as Element);
-  expect(article.getAttribute("data-menu")).toBe("true");
-});
+  expect(unitBDialog()).toBeNull();
+  unitBOpen(article);
+}));
 
 /** 指定セレクタの最初の宣言ブロックを取り出す（整形の改行・字下げに依存しない）。 */
 function ruleBody(css: string, selector: string): string {
@@ -2022,7 +2088,7 @@ function mockClipboard() {
   };
 }
 
-it("R8: stage-1 confirmed row with existing replies exposes copy and writes content to clipboard", () => {
+it("R8: stage-1 confirmed row with existing replies exposes copy and writes content to clipboard", unitBCase(async () => {
   mockThreadFetch(false);
   const clipboard = mockClipboard();
   try {
@@ -2036,19 +2102,18 @@ it("R8: stage-1 confirmed row with existing replies exposes copy and writes cont
     });
     expect(screen.getByTestId("thread-toggle-msg-r8-replies")).toBeInTheDocument();
     const article = screen.getByTestId("message-row-msg-r8-replies");
-    expect(fireEvent.contextMenu(article)).toBe(false);
-    expect(article.getAttribute("data-menu")).toBe("true");
+    unitBOpen(article);
     const copyButton = screen.getByTestId("message-copy-msg-r8-replies");
     fireEvent.click(copyButton);
     expect(clipboard.writeText).toHaveBeenCalledTimes(1);
     expect(clipboard.writeText).toHaveBeenCalledWith("返信つきの本文");
-    expect(article.getAttribute("data-menu")).toBeNull();
+    await waitFor(() => expect(unitBDialog()).toBeNull());
   } finally {
     clipboard.restore();
   }
-});
+}));
 
-it("R8: stage-1 local row exposes copy and writes content to clipboard", () => {
+it("R8: stage-1 local row exposes copy and writes content to clipboard", unitBCase(async () => {
   const clipboard = mockClipboard();
   try {
     renderRow(
@@ -2064,19 +2129,18 @@ it("R8: stage-1 local row exposes copy and writes content to clipboard", () => {
       ),
     );
     const article = screen.getByTestId("message-row-local-local-r8-copy");
-    expect(fireEvent.contextMenu(article)).toBe(false);
-    expect(article.getAttribute("data-menu")).toBe("true");
+    unitBOpen(article);
     const copyButton = screen.getByTestId("message-copy-local-r8-copy");
     fireEvent.click(copyButton);
     expect(clipboard.writeText).toHaveBeenCalledTimes(1);
     expect(clipboard.writeText).toHaveBeenCalledWith("ローカル本文コピー");
-    expect(article.getAttribute("data-menu")).toBeNull();
+    await waitFor(() => expect(unitBDialog()).toBeNull());
   } finally {
     clipboard.restore();
   }
-});
+}));
 
-it("R8: stage-1 failed local row shows resend and calls onResendLocal, except for conflict-separate rows", () => {
+it("R8: stage-1 failed local row shows resend and calls onResendLocal, except for conflict-separate rows", unitBCase(async () => {
   const failedRow = localRow(
     makeEntry({
       message_id: "local-r8-fail",
@@ -2087,14 +2151,13 @@ it("R8: stage-1 failed local row shows resend and calls onResendLocal, except fo
   const onResendLocal = vi.fn();
   renderRow(failedRow, { onResendLocal });
   const article = screen.getByTestId("message-row-local-local-r8-fail");
-  expect(fireEvent.contextMenu(article)).toBe(false);
-  expect(article.getAttribute("data-menu")).toBe("true");
+  unitBOpen(article);
   const resendButton = screen.getByTestId("message-resend-local-r8-fail");
   expect(resendButton.textContent).toBe("再送");
   fireEvent.click(resendButton);
   expect(onResendLocal).toHaveBeenCalledTimes(1);
   expect(onResendLocal).toHaveBeenCalledWith(failedRow);
-  expect(article.getAttribute("data-menu")).toBeNull();
+  await waitFor(() => expect(unitBDialog()).toBeNull());
 
   cleanup();
 
@@ -2107,7 +2170,7 @@ it("R8: stage-1 failed local row shows resend and calls onResendLocal, except fo
   );
   renderRow(conflictRow, { onResendLocal: vi.fn() });
   const conflictArticle = screen.getByTestId("message-row-local-local-r8-conflict");
-  expect(fireEvent.contextMenu(conflictArticle)).toBe(false);
+  unitBOpen(conflictArticle);
   expect(screen.getByTestId("message-copy-local-r8-conflict")).toBeInTheDocument();
   expect(screen.queryByTestId("message-resend-local-r8-conflict")).toBeNull();
-});
+}));

@@ -107,7 +107,15 @@ describe("通常ルートのフレーム", () => {
     const right = within(frame).getByRole("complementary", { name: "コンパニオン" });
     const sidebar = screen.getByTestId("c1-sidebar");
     // A-13: the operating-status exit is the left-nav fold, not the right pane.
-    expect(await within(sidebar).findByText("オンライン")).toBeVisible();
+    // D-04: VM state is expressed via the dot tooltip, not duplicated text in topbar/summary.
+    expect(within(sidebar).getByText("VM 状態")).toBeVisible();
+    await waitFor(() => {
+      expect(within(frame).getByTestId("frame-vm-status-dot")).toHaveAttribute(
+        "aria-label",
+        "VM オンライン",
+      );
+    });
+    expect(within(sidebar).queryByText("オンライン")).toBeNull();
     expect(within(sidebar).getByText("指揮官 Lv. 未取得")).toBeVisible();
     expect(within(right).queryByText("オンライン")).toBeNull();
     // G3 companion content occupies the companion slot on conversation routes.
@@ -119,8 +127,10 @@ describe("通常ルートのフレーム", () => {
     expect(nav.queryByRole("link", { name: "送信箱" })).toBeNull();
     expect(await nav.findByText("案件A")).toBeVisible();
     expect(within(sidebar).getByText("AIチャット")).toBeVisible();
-    expect(nav.getByTestId("project-item-p1")).toHaveTextContent("要対応 未取得");
-    expect(nav.getByTestId("project-item-p1")).toHaveAccessibleName("案件A 要対応 未取得");
+    expect(nav.getByRole("heading", { name: "📁 プロジェクト" })).toBeVisible();
+    expect(nav.getByRole("region", { name: "プロジェクト" })).toBeVisible();
+    expect(nav.getByTestId("project-item-p1")).not.toHaveTextContent("要対応 未取得");
+    expect(nav.getByTestId("project-item-p1")).toHaveAccessibleName("案件A");
     expect(nav.getByRole("link", { name: "今日のタスク" })).toBeVisible();
     expect(nav.getByTestId("frame-s12-create")).toBeDisabled();
     const left = screen.getByRole("separator", { name: "左ペインの幅" });
@@ -133,6 +143,61 @@ describe("通常ルートのフレーム", () => {
     expect(open).toHaveFocus();
     fireEvent.click(open);
     expect(screen.getAllByRole("separator")).toHaveLength(2);
+  });
+
+  it("D-01: PC左ペインを閉じると56pxミニレールになり、◧で展開状態に戻る", async () => {
+    mount();
+    const frame = await screen.findByTestId("ui-v2-app-frame");
+    expect(await within(screen.getByTestId("c1-sidebar")).findByText("案件A")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "左ペインを閉じる" }));
+    expect(loadPanes().left.open).toBe(false);
+
+    const rail = screen.getByTestId("c1-sidebar");
+    expect(rail).toHaveAttribute("data-rail", "true");
+    expect(rail).toHaveClass("v2-side-rail");
+    expect(frame.style.gridTemplateColumns).toMatch(/^56px\s+0px\s+/);
+    expect(screen.queryByRole("separator", { name: "左ペインの幅" })).toBeNull();
+    expect(
+      within(screen.getByTestId("c1-topbar")).queryByRole("button", { name: /^左ペイン/ }),
+    ).toBeNull();
+
+    // レールではテキスト見出し・ステータス折りたたみ・作成ボタンを出さない
+    expect(within(rail).queryByText("AIチャット")).toBeNull();
+    expect(within(rail).queryByRole("heading")).toBeNull();
+    expect(within(rail).queryByText("指揮官 Lv. 未取得")).toBeNull();
+    expect(within(rail).queryByText("VM 状態")).toBeNull();
+    expect(within(rail).queryByTestId("frame-s12-create")).toBeNull();
+
+    // アイコンのみ＋ツールチップ
+    expect(within(rail).getByRole("link", { name: "メイン会話" })).toHaveAttribute(
+      "title",
+      "メイン会話",
+    );
+    expect(within(rail).getByRole("link", { name: "全スレッド" })).toHaveAttribute(
+      "title",
+      "全スレッド",
+    );
+    expect(within(rail).getByRole("link", { name: "今日のタスク" })).toHaveAttribute(
+      "title",
+      "今日のタスク",
+    );
+    expect(within(rail).getByRole("link", { name: "設定" })).toHaveAttribute("title", "設定");
+    const railProject = within(rail).getByTestId("project-item-p1");
+    expect(railProject).toHaveAttribute("title", "案件A");
+    expect(railProject).toHaveTextContent("");
+
+    // ◧ で従来幅へ戻る
+    const expand = within(rail).getByRole("button", { name: "左ペインを再表示" });
+    expect(expand).toHaveFocus();
+    fireEvent.click(expand);
+    expect(loadPanes().left.open).toBe(true);
+    expect(screen.getByTestId("c1-sidebar")).not.toHaveAttribute("data-rail");
+    expect(screen.getByRole("separator", { name: "左ペインの幅" })).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("c1-sidebar")).getByRole("heading", { name: "📁 プロジェクト" }),
+    ).toBeVisible();
+    expect(within(screen.getByTestId("c1-sidebar")).getByText("VM 状態")).toBeVisible();
   });
 
   it("メイン会話では上部バーに全プロジェクト横断参照ピルを表示する", async () => {
@@ -217,8 +282,8 @@ describe("通常ルートのフレーム", () => {
     expect(within(drawer).getByRole("link", { name: "設定" })).toBeVisible();
     expect(within(drawer).getByText("AIチャット")).toBeVisible();
     const project = await within(drawer).findByTestId("project-item-p1");
-    expect(project).toHaveTextContent("要対応 未取得");
-    expect(project).toHaveAccessibleName("案件A 要対応 未取得");
+    expect(project).not.toHaveTextContent("要対応 未取得");
+    expect(project).toHaveAccessibleName("案件A");
     fireEvent.click(project);
     expect(await screen.findByTestId("android-project-title-button")).toHaveTextContent("案件A");
     const top = within(screen.getByTestId("c1-topbar"));
@@ -267,7 +332,11 @@ describe("通常ルートのフレーム", () => {
     fail = true;
     fireEvent(window, new Event("online"));
     expect(await screen.findByText(/最新状態の取得に失敗/)).toBeVisible();
-    expect(screen.getByText("前回 オフライン")).toBeVisible();
+    expect(screen.queryByText("前回 オフライン")).toBeNull();
+    expect(screen.getByTestId("frame-vm-status-dot")).toHaveAttribute(
+      "aria-label",
+      "前回確認：VM オフライン（最新状態は未取得）",
+    );
 
     const frame = screen.getByTestId("ui-v2-app-frame");
     const banners = screen.getByTestId("c1-banners");
@@ -292,7 +361,10 @@ describe("通常ルートのフレーム", () => {
 
     await waitFor(() => {
       expect(screen.queryByText(/最新状態の取得に失敗/)).not.toBeInTheDocument();
-      expect(within(sidebar).getByText("オンライン")).toBeVisible();
+      expect(screen.getByTestId("frame-vm-status-dot")).toHaveAttribute(
+        "aria-label",
+        "VM オンライン",
+      );
       expect(within(details).getByRole("button", { name: "再試行" })).toBeEnabled();
     });
     expect(runnerRequestCount - beforeRetry).toBe(1);
@@ -580,7 +652,9 @@ describe("mobile-only thread shortcut", () => {
       expect(actual).toHaveClass("v2-mobile-thread-badge");
     } else {
       expect(actual).toBeNull();
-      expect(button).toHaveTextContent(/^💬$/);
+      // D-17: 絵文字でなく線アイコン（svg）のみで、件数テキストは出ない
+      expect(button.querySelector("svg")).not.toBeNull();
+      expect(button).toHaveTextContent(/^$/);
     }
     expect(button).toHaveAttribute("title", "2026-12-25T00:00:00Z");
     fireEvent.click(button);

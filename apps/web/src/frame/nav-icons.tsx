@@ -19,6 +19,24 @@ export function ChatBubbleIcon(props: IconProps) {
   );
 }
 
+export function BoardIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <rect x="2.75" y="3" width="14.5" height="14" rx="2" />
+      <path d="M7.5 6.5v6.25m5-6.25v3.75" />
+    </svg>
+  );
+}
+
 export function FolderIcon(props: IconProps) {
   return (
     <svg
