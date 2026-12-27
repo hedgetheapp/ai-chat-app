@@ -9,6 +9,7 @@ import dev.hedgetheapp.aichat.core.outbox.SendOutcome
 import dev.hedgetheapp.aichat.ui.session.Send401Generation
 import dev.hedgetheapp.aichat.ui.session.SendAuthCheck
 import dev.hedgetheapp.aichat.ui.session.monitorSend401
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.flow
@@ -285,5 +286,74 @@ class OutboxContractTest {
             paused.copy(attemptAuthGeneration = null),
             paused.copy(lastError = HttpKind.FORBIDDEN.name),
         )), { true }, { 1L }, { fail("unexpected check"); SendAuthCheck.EXPIRED }, { fail("unexpected expiration") })
+    }
+
+    @Test fun reloginRollbackStillResumesWebSyncOnceWithoutCheckingStale401() = runBlocking {
+        withTimeout(5_000) {
+            var reads = 0
+            var checks = 0
+            var resumes = 0
+            var failures = 0
+            val gate = Send401Generation({ reads++; 7L }, needsRotation = true)
+            gate.resumeAfterRelogin(
+                advance = { throw IllegalStateException("Room rollback") },
+                resumeWebSync = { resumes++ },
+                reportRotationFailure = { failures++ },
+            )
+            monitorSend401(flowOf(listOf(pausedSend(7L))), { true }, gate::current,
+                { checks++; SendAuthCheck.VALID }, { fail("unexpected expiration") })
+            assertEquals(1, failures)
+            assertEquals(1, resumes)
+            assertEquals(0, reads)
+            assertEquals(0, checks)
+        }
+    }
+
+    @Test fun reloginCommitResumesWebSyncOnceAndChecksOnlyCurrent401() = runBlocking {
+        withTimeout(5_000) {
+            var durable = 7L
+            var checks = 0
+            var resumes = 0
+            val gate = Send401Generation({ durable }, needsRotation = true)
+            gate.resumeAfterRelogin(
+                advance = { durable = 8L },
+                resumeWebSync = { assertEquals(8L, durable); resumes++ },
+                reportRotationFailure = { fail("unexpected rollback") },
+            )
+            suspend fun observe(generation: Long) {
+                monitorSend401(flowOf(listOf(pausedSend(generation))), { true }, gate::current,
+                    { checks++; SendAuthCheck.VALID }, { fail("unexpected expiration") })
+            }
+            observe(7L)
+            assertEquals(0, checks)
+            observe(8L)
+            assertEquals(1, checks)
+            assertEquals(1, resumes)
+        }
+    }
+
+    @Test fun reloginRotationCancellationPropagatesWithoutResumeOr401Check() = runBlocking {
+        withTimeout(5_000) {
+            var reads = 0
+            var checks = 0
+            var resumes = 0
+            val gate = Send401Generation({ reads++; 7L }, needsRotation = true)
+            val cancelled = CancellationException("cancel rotation")
+            try {
+                gate.resumeAfterRelogin(
+                    advance = { throw cancelled },
+                    resumeWebSync = { resumes++ },
+                    reportRotationFailure = { fail("cancellation is not an outbox failure") },
+                )
+                fail("rotation cancellation swallowed")
+            } catch (caught: CancellationException) {
+                assertSame(cancelled, caught)
+            }
+            monitorSend401(flowOf(listOf(pausedSend(7L))), { true }, gate::current,
+                { checks++; SendAuthCheck.VALID }, { fail("unexpected expiration") })
+            assertEquals(0, resumes)
+            assertEquals(0, reads)
+            assertEquals(0, checks)
+        }
     }
 }

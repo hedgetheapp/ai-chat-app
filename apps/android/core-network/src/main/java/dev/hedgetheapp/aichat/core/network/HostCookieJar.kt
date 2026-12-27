@@ -64,10 +64,18 @@ internal class HostCookieJar(
                 try {
                     runBlocking { store.receive(exchange, response.code, updates, receivedAt) }
                 } catch (failure: IOException) {
-                    // ApiClient consumes BOTH outcomes before parsing/returning a successful body.
-                    // Raw OkHttp/WebSocket users have no ApiResult: keep their fail-closed contract.
-                    if (bound == null) throw failure
-                    bound.markCookiePersistenceFailed()
+                    if (bound != null) {
+                        // The synchronous caller consumes both outcomes before parsing any success.
+                        bound.markCookiePersistenceFailed()
+                    } else {
+                        // Only an already rejected WS upgrade can pass here. OkHttp rejects
+                        // non-101 and calls onFailure with this original response. Do not
+                        // swallow failures on successful upgrades or ordinary raw requests.
+                        val deniedUpgrade = request.method == "GET" &&
+                            "websocket".equals(request.header("Upgrade"), ignoreCase = true) &&
+                            (response.code == 401 || response.code == 403)
+                        if (!deniedUpgrade) throw failure
+                    }
                 }
                 return response
             } catch (t: Throwable) {

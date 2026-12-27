@@ -6,6 +6,8 @@ import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.core.outbox.EntryState
 import dev.hedgetheapp.aichat.core.outbox.OutboxEntry
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
@@ -135,17 +137,19 @@ class SessionHolder(
                     resumeOutbox = false
                     // Outbox health is not authentication. Order transitions even if
                     // sign-out follows immediately while the Room operation is suspended.
+                    fun reportFailure() {
+                        if (state.value === signed) _outboxNotice.value =
+                            "ログイン済みですが、送信箱を再開できませんでした。送信箱の状態を確認してください"
+                    }
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
                             outboxTransitions.withLock {
-                                generation.rotate(onRelogin)
-                                afterOutboxRelogin() // independent of Room commit
+                                generation.resumeAfterRelogin(onRelogin, afterOutboxRelogin, ::reportFailure)
                             }
                         }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) {
-                            if (state.value === signed) _outboxNotice.value =
-                                "ログイン済みですが、送信箱を再開できませんでした。送信箱の状態を確認してください"
+                            reportFailure()
                         }
                     }
                 }
@@ -235,6 +239,24 @@ internal class Send401Generation(
             // login's generation. It must never authorize checks for this login.
             ready.complete(committed)
         }
+    }
+
+    /** Called under the existing transition lock. A Room failure closes the send gate
+     * in rotate's finally, but is not evidence against WebSync's own session check. */
+    suspend fun resumeAfterRelogin(
+        advance: suspend () -> Unit,
+        resumeWebSync: suspend () -> Unit,
+        reportRotationFailure: () -> Unit,
+    ) {
+        try {
+            rotate(advance)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            reportRotationFailure()
+        }
+        currentCoroutineContext().ensureActive()
+        resumeWebSync()
     }
 
     suspend fun current(): Long? = if (ready.await()) read() else null

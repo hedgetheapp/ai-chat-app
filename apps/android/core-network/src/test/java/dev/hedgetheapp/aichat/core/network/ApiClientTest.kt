@@ -125,6 +125,82 @@ class ApiClientTest {
         }
     }
 
+    // Observe RealWebSocket's actual onFailure, not a reconstructed Response or ApiResult.
+    @Test fun rawHandshakePreservesOnlyAnObservedAuthRefusalAcrossAFailedWrite() {
+        for (status in listOf(401, 403, 503, null)) {
+            MockWebServer().use { server ->
+                server.start()
+                val base = server.url("/")
+                val store = MemoryStore()
+                val client = ApiClient(base.toString(), store)
+                val failedWrites = java.util.concurrent.atomic.AtomicInteger()
+                val outcome = java.util.concurrent.CompletableFuture<Int?>()
+                runBlocking { store.clear(base.host); store.seed(base.host, "sid", "old") }
+                try {
+                    store.rejectWrite = { failedWrites.incrementAndGet(); true }
+                    if (status == null) {
+                        server.dispatcher = object : Dispatcher() {
+                            override fun dispatch(request: RecordedRequest) = MockResponse()
+                                .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                        }
+                    } else server.enqueue(MockResponse().setResponseCode(status)
+                        .addHeader("Set-Cookie", "sid=ignored; Path=/"))
+                    val ws = client.okHttpClient.newWebSocket(
+                        Request.Builder().url(server.url("/api/v1/web-sync/ws")).build(),
+                        object : okhttp3.WebSocketListener() {
+                            override fun onOpen(webSocket: okhttp3.WebSocket, response: okhttp3.Response) {
+                                outcome.completeExceptionally(AssertionError("unexpected upgrade"))
+                            }
+                            override fun onFailure(webSocket: okhttp3.WebSocket, t: Throwable,
+                                                   response: okhttp3.Response?) {
+                                outcome.complete(response?.code)
+                            }
+                        })
+                    try {
+                        val actual = outcome.get(5, TimeUnit.SECONDS)
+                        assertEquals(if (status == 401 || status == 403) status else null, actual)
+                        val request = checkNotNull(server.takeRequest(1, TimeUnit.SECONDS))
+                        assertEquals("websocket", request.getHeader("Upgrade"))
+                        assertEquals("sid=old", request.getHeader("Cookie"))
+                        assertEquals(if (status == null) 0 else 1, failedWrites.get())
+                        if (status != null) {
+                            assertEquals("old", store.persisted(base.host).single().value)
+                            runBlocking { assertTrue(store.begin(base.host).cookies.isEmpty()) }
+                        }
+                    } finally { ws.cancel() }
+                } finally {
+                    store.rejectWrite = { false }
+                    runBlocking { store.clear(base.host) }
+                }
+            }
+        }
+    }
+
+    @Test fun ordinaryRawGetStillFailsClosedOnAnUnpersisted401() {
+        MockWebServer().use { server ->
+            server.start()
+            val base = server.url("/")
+            val store = MemoryStore()
+            val client = ApiClient(base.toString(), store)
+            runBlocking { store.clear(base.host); store.seed(base.host, "sid", "old") }
+            try {
+                store.rejectWrite = { it.isEmpty() }
+                server.enqueue(MockResponse().setResponseCode(401))
+                try {
+                    client.okHttpClient.newCall(Request.Builder().url(base).build()).execute().use {
+                        fail("an ordinary unbound GET must not return a response on failed deletion")
+                    }
+                } catch (expected: IOException) {
+                    assertEquals("synthetic store write rejected", expected.message)
+                }
+                runBlocking { assertTrue(store.begin(base.host).cookies.isEmpty()) }
+            } finally {
+                store.rejectWrite = { false }
+                runBlocking { store.clear(base.host) }
+            }
+        }
+    }
+
     @Test fun failedCookieWritePreserves429AndDoesNotCommitA2xxSignIn() {
         MockWebServer().use { server ->
             server.start()
