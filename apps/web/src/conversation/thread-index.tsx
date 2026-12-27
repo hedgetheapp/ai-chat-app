@@ -126,9 +126,6 @@ export function ThreadIndex({
             </button>
           ))}
         </div>
-        <button type="button" onClick={c?.reload} disabled={!c || !visible}>
-          最新を取得
-        </button>
         {/* biome-ignore lint/a11y/useSemanticElements: 切替ボタンのグループで、fieldset 化すると表示が変わるため role="group" を使う */}
         <div role="group" aria-label="表示状態">
           {(["active", "approval", "complete"] as const).map((k) => (

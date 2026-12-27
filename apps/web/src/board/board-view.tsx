@@ -33,7 +33,7 @@ import {
 import { type Board, type Card, type Column, type Group, groups } from "./types";
 
 const titles: Record<Group, string> = {
-  awaiting_action: "あなたの承認待ち",
+  awaiting_action: "あなたの確認",
   failed: "失敗",
   working: "実行中 / バトン引き継ぎ",
   waiting: "待機中",
@@ -383,21 +383,18 @@ function MemberColumn({
       <section key={key} data-group={key} className="space-y-[var(--board-group-heading-gap)]">
         {key === "awaiting_action" ? (
           <>
-            <section
-              aria-label="あなたの承認待ち"
-              className="space-y-[var(--board-group-heading-gap)]"
-            >
+            <section aria-label="あなたの確認" className="space-y-[var(--board-group-heading-gap)]">
               <h4 className="text-xs font-semibold">
                 {titles[key]}　{countNote(approvalRows.length)}
               </h4>
               {renderRows(approvalRows)}
             </section>
             <section
-              aria-label="その他の要対応（承認以外）"
+              aria-label="その他の要対応"
               className="space-y-[var(--board-group-heading-gap)]"
             >
               <h4 className="text-xs font-semibold">
-                その他の要対応（承認以外）　{countNote(otherActionRows.length)}
+                その他の要対応　{countNote(otherActionRows.length)}
               </h4>
               {renderRows(otherActionRows)}
             </section>

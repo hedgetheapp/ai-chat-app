@@ -20,7 +20,6 @@ import {
   statusNames,
   write,
 } from "./documents-api";
-import { RelatedTasks } from "./related-tasks";
 import { Feedback, useResource } from "./resource";
 import { RevisionPeek } from "./revision-review-screen";
 import { approvalNotices } from "./revision-state";
@@ -142,8 +141,6 @@ export function DocumentDetail({
       ? { base: doc, title: doc.title, body: doc.content_md, state: "normal" }
       : null);
   const [notice] = useState(() => (content ? undefined : approvalNotices.get(id)));
-  const [openRelated, setOpenRelated] = useState(false);
-  const consumeRelated = useCallback(() => setOpenRelated(false), []);
   useEffect(() => {
     if (notice) approvalNotices.delete(id);
   }, [id, notice]);
@@ -335,7 +332,6 @@ export function DocumentDetail({
           }
         />
       )}
-      <RelatedTasks doc={doc} openPicker={openRelated} consumePicker={consumeRelated} />
     </div>
   );
   return (
@@ -367,11 +363,6 @@ export function DocumentDetail({
             >
               自動参照を再指定する
             </button>
-          )}{" "}
-          {notice.tasks > 0 && (
-            <button type="button" onClick={() => setOpenRelated(true)}>
-              旧版のリンクを確認し、既存タスクを紐づける
-            </button>
           )}
         </aside>
       )}
@@ -384,7 +375,7 @@ export function DocumentDetail({
       <Feedback {...data} retry={() => void data.refresh()} />
       {doc.doc_status === "archived" && (
         <aside>
-          この文書はアーカイブされています（本文は編集できません。既存のタスクリンクは確認・解除できます）{" "}
+          この文書はアーカイブされています（本文は編集できません）{" "}
           {doc.latest_canonical_document_id || doc.successor_document_id ? (
             <Related
               inside={!!content}

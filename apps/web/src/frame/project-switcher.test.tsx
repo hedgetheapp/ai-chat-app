@@ -8,7 +8,7 @@ import {
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProjectSwitcherSheet } from "./project-switcher";
+import { ProjectListContent, ProjectSwitcherSheet } from "./project-switcher";
 import { ProjectsProvider } from "./projects-context";
 
 function SheetHarness({ fetchFn }: { readonly fetchFn: typeof fetch }) {
@@ -195,5 +195,62 @@ describe("ProjectSwitcherSheet modal focus management (L-2)", () => {
     await waitFor(() => expect(closeBtn).toHaveFocus());
     expect(sheet).toBeInTheDocument();
     expect(sheet.contains(document.activeElement)).toBe(true);
+  });
+});
+
+describe("ProjectListContent attention badge (D-03)", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("renders amber count badge when ready count is positive and hides text/badge when unknown or zero", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          projects: [
+            { id: "p1", name: "案件A", status: "active", sort_order: 1 },
+            { id: "p2", name: "案件B", status: "active", sort_order: 2 },
+            { id: "p3", name: "案件C", status: "active", sort_order: 3 },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const { rerender } = render(
+      <ProjectsProvider fetchFn={fetchMock}>
+        <ProjectListContent showAttention isProjectRouteActive={false} onSelectProject={() => {}} />
+      </ProjectsProvider>,
+    );
+
+    const p1 = await screen.findByTestId("project-item-p1");
+    expect(p1).not.toHaveTextContent("要対応");
+    expect(screen.queryByTestId("project-attention-badge-p1")).toBeNull();
+
+    rerender(
+      <ProjectsProvider fetchFn={fetchMock}>
+        <ProjectListContent
+          showAttention
+          attentionByProject={
+            new Map([
+              ["p1", 3],
+              ["p2", 0],
+            ])
+          }
+          isProjectRouteActive={false}
+          onSelectProject={() => {}}
+        />
+      </ProjectsProvider>,
+    );
+
+    const badge = await screen.findByTestId("project-attention-badge-p1");
+    expect(badge).toHaveTextContent("3");
+    expect(badge).toHaveAttribute("aria-label", "要対応 3 件");
+    expect(badge).toHaveClass("rounded-full", "bg-[#FEF7E0]", "text-[#B06000]");
+    expect(screen.queryByTestId("project-attention-badge-p2")).toBeNull();
+    expect(screen.queryByTestId("project-attention-badge-p3")).toBeNull();
+    expect(screen.getByTestId("project-item-p2")).not.toHaveTextContent("要対応");
+    expect(screen.getByTestId("project-item-p3")).not.toHaveTextContent("要対応");
   });
 });
