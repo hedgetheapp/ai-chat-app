@@ -457,10 +457,7 @@ export function ConversationComposer({
           const msg = "送信条件を満たさないため送信を停止しています";
           const rec = recordRecovery(created, msg, submittingPendingSessionId);
           if (stillPending() && !latestPendingDraft.saveOutcomeUnknown) {
-            conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
-              saveError: msg,
-            });
-            conversationSessionStore.bindRecoveryPendingDraft(rec.id);
+            conversationSessionStore.bindRecoveryPendingDraft(rec.id, latest);
           }
           return;
         }
@@ -469,10 +466,7 @@ export function ConversationComposer({
           const msg = "このスレッドは別の表示で送信中です。完了後に確認して再送してください。";
           const rec = recordRecovery(created, msg, submittingPendingSessionId);
           if (stillPending()) {
-            conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
-              saveError: msg,
-            });
-            conversationSessionStore.bindRecoveryPendingDraft(rec.id);
+            conversationSessionStore.bindRecoveryPendingDraft(rec.id, latest);
           }
           return;
         }
@@ -503,10 +497,7 @@ export function ConversationComposer({
               : "既存スレッドに未送信の下書きがあるため自動統合を停止しました。既存スレッドを確認して再送してください。";
           const rec = recordRecovery(created, msg, submittingPendingSessionId);
           if (stillPending()) {
-            conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
-              saveError: msg,
-            });
-            conversationSessionStore.bindRecoveryPendingDraft(rec.id);
+            conversationSessionStore.bindRecoveryPendingDraft(rec.id, latest);
           }
           return;
         }

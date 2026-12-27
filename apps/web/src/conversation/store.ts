@@ -707,10 +707,12 @@ class ConversationSessionStore {
   }
 
   /**
-   * 停止直後の pending 下書きが当該回復操作と同一内容かつ未編集（結果不明でない）なら、
-   * そのオブジェクト参照を当該操作のものとして記録する。以後の編集（同内容へ戻す編集含む）は別参照となり保護される。
+   * 停止直後の pending 下書きへエラー理由を書き込む。
+   * 書き込み直前の参照が POST 開始時の版（expectedDraft）と同一かつ未編集（結果不明でない）だった場合だけ、
+   * 書き込み直後のオブジェクト参照を当該操作のものとして記録する。
+   * POST 待機中の編集（同内容へ戻す A→B→A を含む）や以後の編集は別参照となり保護される。
    */
-  bindRecoveryPendingDraft(id: string): void {
+  bindRecoveryPendingDraft(id: string, expectedDraft: ComposerDraftState): void {
     const rec = this.pendingSendRecoveries.get(id);
     if (!rec || rec.resumedAt !== null) return;
     const currentEntry =
@@ -721,14 +723,19 @@ class ConversationSessionStore {
     ) {
       return;
     }
-    const pendingDraft = this.getPendingThreadDraft(rec.parentConversationId, rec.rootMessageId);
-    if (
-      pendingDraft.saveOutcomeUnknown !== true &&
-      isSameDraftContent(pendingDraft, rec) &&
-      (pendingDraft.saveError === null || pendingDraft.saveError === rec.reason)
-    ) {
-      this.recoveryPendingDraftRefs.set(rec.id, pendingDraft);
+    const key = this.pendingThreadKey(rec.parentConversationId, rec.rootMessageId);
+    const oldDraft = this.getPendingThreadDraft(rec.parentConversationId, rec.rootMessageId);
+    if (oldDraft.saveOutcomeUnknown === true) return;
+    const canBind = oldDraft === expectedDraft && isSameDraftContent(oldDraft, rec);
+    const normalized = snapshotDraft(oldDraft, {
+      ...oldDraft,
+      saveError: rec.reason,
+    });
+    if (canBind) {
+      this.recoveryPendingDraftRefs.set(rec.id, normalized);
     }
+    this.pendingThreadDrafts.set(key, normalized);
+    this.emitPendingThreadDraft(key);
   }
 
   private isOwnPendingDraft(
@@ -1046,6 +1053,12 @@ class ConversationSessionStore {
           pendingSessionId: activeEntry.pendingSessionId,
         });
       }
+    } else if (currentEntry.threadConversationId === null && currentEntry.pendingSessionId) {
+      this.recoveryResumedSessions.set(rec.id, {
+        parentConversationId: rec.parentConversationId,
+        rootMessageId: rec.rootMessageId,
+        pendingSessionId: currentEntry.pendingSessionId,
+      });
     }
 
     return {
