@@ -32,7 +32,6 @@ import {
 } from "./documents-api";
 import { NoteGrip, useNoteSource } from "./note-move";
 import { ordinary as isMovableNote } from "./note-move-core";
-import { RelatedTasks } from "./related-tasks";
 import { Feedback, useResource } from "./resource";
 import { approvalNotices } from "./revision-state";
 import { useOpenNote } from "./use-open-note";
@@ -437,8 +436,6 @@ function DetailView({
       ? { base: doc, title: doc.title, body: doc.content_md, state: "normal" }
       : null);
   const [notice] = useState(() => (content || scopedEditor ? undefined : approvalNotices.get(id)));
-  const [openRelated, setOpenRelated] = useState(false);
-  const consumeRelated = useCallback(() => setOpenRelated(false), []);
   useEffect(() => {
     if (notice) approvalNotices.delete(id);
   }, [id, notice]);
@@ -909,9 +906,7 @@ function DetailView({
     !proposals?.length;
   const panelList = noteChrome && chrome === "panel" && !!onOpenNoteList;
   const companion = (
-    <div className={companionTarget ? "doc doc-companion" : "doc-companion"}>
-      <RelatedTasks doc={doc} openPicker={openRelated} consumePicker={consumeRelated} />
-    </div>
+    <div className={companionTarget ? "doc doc-companion" : "doc-companion"} />
   );
   const headingOwnsTitle = ordinary || (ordinaryKind && !!savedDraft);
   const startComposition = () => {
@@ -1016,11 +1011,6 @@ function DetailView({
             >
               自動参照を再指定する
             </button>
-          )}{" "}
-          {notice.tasks > 0 && (
-            <button type="button" onClick={() => setOpenRelated(true)}>
-              旧版のリンクを確認し、既存タスクを紐づける
-            </button>
           )}
         </aside>
       )}
@@ -1097,7 +1087,7 @@ function DetailView({
       <Feedback {...data} retry={() => void data.refresh()} />
       {doc.doc_status === "archived" && (
         <aside>
-          この文書はアーカイブされています（本文は編集できません。既存のタスクリンクは確認・解除できます）{" "}
+          この文書はアーカイブされています（本文は編集できません）{" "}
           {doc.latest_canonical_document_id || doc.successor_document_id ? (
             <Related
               inside={!!content}

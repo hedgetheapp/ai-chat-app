@@ -101,8 +101,24 @@ export function formatAiAuthorFallback(memberId: string | null): string {
   return `AI メンバー（ID：${memberId ?? ""}）`;
 }
 
-export function attachAuthor(row: DocumentRowWithMemberName): DocumentWithAuthor {
-  const { author_member_name: memberName, ...doc } = row;
+// Migration 0028 adds storage-only columns to SELECT d.* and RETURNING *.
+// Use a runtime projection, not a narrower type assertion on the response.
+type DocumentProjectionInput = DocumentRowWithMemberName & {
+  summary_cache?: string | null;
+  summary_source_sha256?: string | null;
+  summary_algo_version?: number | null;
+  content_sha256?: string | null;
+};
+
+export function attachAuthor(row: DocumentProjectionInput): DocumentWithAuthor {
+  const {
+    author_member_name: memberName,
+    summary_cache: _summaryCache,
+    summary_source_sha256: _summarySourceSha256,
+    summary_algo_version: _summaryAlgoVersion,
+    content_sha256: _contentSha256,
+    ...doc
+  } = row;
   const displayName =
     doc.author_type === "user"
       ? null

@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { Columns3, MessageSquare, NotebookText } from "lucide-react";
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
+import { BoardIcon, ChatBubbleIcon } from "../frame/nav-icons";
 import { ThreadIndex } from "./thread-index";
 import { useThreadWorkspace } from "./thread-workspace";
 
@@ -185,7 +186,7 @@ export function ThreadPanels({
               aria-hidden="true"
               className="mr-1 inline-flex size-4 items-center justify-center"
             >
-              💬
+              <ChatBubbleIcon className="size-4" />
             </span>
             スレッド
           </button>
@@ -194,7 +195,7 @@ export function ThreadPanels({
               aria-hidden="true"
               className="mr-1 inline-flex size-4 items-center justify-center"
             >
-              ▤
+              <BoardIcon className="size-4" />
             </span>
             ボード
             {showCount && (

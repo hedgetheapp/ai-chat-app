@@ -461,12 +461,20 @@ describe("T-09 B1 Runner API", () => {
 
       const body = await completion(firstClaim);
       const response = await report(firstClaim, "complete", body);
-      const ack = { result_id: body.result_id, server_seq: 3, committed: true };
-      await expectJson(response, 200, ack);
-
       const saved = await state(fixture);
       const preceding = saved.messages.filter((message) => message.turn_seq === 1);
       const fingerprint = await computeHistoryFingerprint(preceding);
+      const ack = {
+        result_id: body.result_id,
+        server_seq: 3,
+        committed: true,
+        result_message_id: preceding[1]?.id,
+        synced_history_fingerprint: fingerprint,
+        synced_through_turn_seq: firstClaim.job.turn_seq,
+        synced_through_server_seq: 3,
+      };
+      await expectJson(response, 200, ack);
+
       expect(saved.conversation).toMatchObject({ last_server_seq: 3 });
       expect(saved.messages).toHaveLength(3);
       expect(preceding[1]).toMatchObject({
@@ -553,10 +561,16 @@ describe("T-09 B1 Runner API", () => {
         providerSessionId: "replacement-provider-session",
         discardSessionId: oldSessionId,
       });
-      await expectJson(await report(next, "complete", body), 200, {
+      const discardResponse = await report(next, "complete", body);
+      const saved = await state(fixture);
+      await expectJson(discardResponse, 200, {
         result_id: body.result_id,
         server_seq: 4,
         committed: true,
+        result_message_id: saved.messages.find((message) => message.server_seq === 4)?.id,
+        synced_history_fingerprint: await computeHistoryFingerprint(saved.messages),
+        synced_through_turn_seq: next.job.turn_seq,
+        synced_through_server_seq: 4,
       });
 
       const completed = await getJob(harness.appDb, next.job.id);
@@ -570,7 +584,6 @@ describe("T-09 B1 Runner API", () => {
         in_flight_job_id: null,
         in_flight_generation: null,
       });
-      const saved = await state(fixture);
       expect(saved.sessions).toHaveLength(2);
       expect(await session(newSessionId)).toMatchObject({
         continuity_state: "clean",
@@ -634,7 +647,7 @@ describe("T-09 B1 Runner API", () => {
       ]);
 
       // ハンドラの事前判定を経由せず、旧世代または取消前の値を SQL に渡す。
-      const statements = buildCompleteBatch(
+      const statements = await buildCompleteBatch(
         db,
         running.job,
         {

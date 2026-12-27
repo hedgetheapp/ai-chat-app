@@ -27,7 +27,11 @@ import {
   type LinkedTaskItem,
   type TaskDocumentLinkRow,
 } from "./types";
-import { buildApproveRevisionWriteBatch, buildCreateAndLinkWriteBatch } from "./write-batches";
+import {
+  buildApproveRevisionWriteBatch,
+  buildCreateAndLinkWriteBatch,
+  documentCacheBinds,
+} from "./write-batches";
 
 export type DocumentRouteOptions = {
   now?: () => number;
@@ -498,20 +502,21 @@ export function registerDocumentRoutes(
       author_member_name: null,
     });
     const responseJson = JSON.stringify({ document: createdDoc });
+    const cache = await documentCacheBinds(contentMd);
 
     try {
       await db.batch([
         db
           .prepare(
             `INSERT INTO documents (
-               id, project_id, doc_kind, title, content_md,
+               id, project_id, doc_kind, title, content_md, content_sha256, summary_cache, summary_source_sha256, summary_algo_version,
                author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
                doc_status, base_document_id, base_document_revision,
                is_pinned_context, revision, created_at, updated_at
              )
-             VALUES (?, ?, ?, ?, ?, 'user', NULL, NULL, NULL, ?, NULL, NULL, 0, 1, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'user', NULL, NULL, NULL, ?, NULL, NULL, 0, 1, ?, ?)`,
           )
-          .bind(docId, projectId, docKind, title, contentMd, docStatus, nowIso, nowIso),
+          .bind(docId, projectId, docKind, title, contentMd, ...cache, docStatus, nowIso, nowIso),
         db
           .prepare(
             `INSERT INTO operations (
@@ -585,7 +590,19 @@ export function registerDocumentRoutes(
       return invalid("body", "at_least_one_field_required");
     }
 
-    const updates: Array<readonly ["title" | "content_md", string]> = [];
+    const updates: Array<
+      readonly [
+        (
+          | "title"
+          | "content_md"
+          | "content_sha256"
+          | "summary_cache"
+          | "summary_source_sha256"
+          | "summary_algo_version"
+        ),
+        string | number | null,
+      ]
+    > = [];
     if (hasTitle) {
       updates.push(["title", requiredString(input, "title")]);
     }
@@ -594,7 +611,14 @@ export function registerDocumentRoutes(
       if (contentMd === undefined) {
         return invalid("content_md", "expected_string");
       }
-      updates.push(["content_md", contentMd]);
+      const [hash, summary, source, version] = await documentCacheBinds(contentMd);
+      updates.push(
+        ["content_md", contentMd],
+        ["content_sha256", hash],
+        ["summary_cache", summary],
+        ["summary_source_sha256", source],
+        ["summary_algo_version", version],
+      );
     }
 
     const db = c.env.APP_DB;
@@ -1380,7 +1404,7 @@ export function registerDocumentRoutes(
     const docKind: DocumentKind = projectId !== null ? "project_note" : "standalone";
     const nowIso = toUtcIsoString(now());
 
-    const batch = buildCreateAndLinkWriteBatch(db, {
+    const batch = await buildCreateAndLinkWriteBatch(db, {
       taskId,
       documentId,
       projectId,
