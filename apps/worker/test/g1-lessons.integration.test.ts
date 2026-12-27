@@ -421,6 +421,8 @@ describe("G1 lessons data layer on empty DB migrated through 0007", () => {
       db.prepare("DELETE FROM documents"),
       db.prepare("DELETE FROM project_members"),
       db.prepare("DELETE FROM ai_members"),
+      // migration 0032 が ai_provider_models へ登録行を持つため、親より先に消す
+      db.prepare("DELETE FROM ai_provider_models"),
       db.prepare("DELETE FROM ai_providers"),
       db.prepare("DELETE FROM projects"),
     ]);

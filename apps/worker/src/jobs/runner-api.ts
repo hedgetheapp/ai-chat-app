@@ -84,6 +84,7 @@ type Ownership = {
 
 type Provider = {
   provider_key: string;
+  adapter_type: string;
   supports_server_session: number;
 };
 
@@ -297,7 +298,9 @@ function readCompleteArtifact(raw: unknown): CompleteArtifact | null {
 
 function readProvider(db: D1Database, id: string): Promise<Provider | null> {
   return db
-    .prepare("SELECT provider_key, supports_server_session FROM ai_providers WHERE id = ?")
+    .prepare(
+      "SELECT provider_key, adapter_type, supports_server_session FROM ai_providers WHERE id = ?",
+    )
     .bind(id)
     .first<Provider>();
 }
@@ -342,7 +345,9 @@ async function countedProvider(
   if (!budget) return readProvider(db, id);
   const [result] = await db.batch<Provider>([
     db
-      .prepare("SELECT provider_key, supports_server_session FROM ai_providers WHERE id = ?")
+      .prepare(
+        "SELECT provider_key, adapter_type, supports_server_session FROM ai_providers WHERE id = ?",
+      )
       .bind(id),
   ]);
   budget.recordD1("result_commit", result?.meta.rows_read ?? 0, result?.meta.rows_written ?? 0);
@@ -772,7 +777,8 @@ async function claimCandidate(
   const fingerprint = firstClaim
     ? await computeHistoryFingerprint(base)
     : job.base_history_fingerprint;
-  const replay = provider.provider_key === "chatgpt_plan";
+  const replay =
+    provider.provider_key === "chatgpt_plan" || provider.adapter_type === "openai_http";
   const sessionBinds = [
     job.conversation_id,
     job.target_member_id,
@@ -1130,7 +1136,8 @@ function commitSession(
   nowIso: string,
   guard: GenerationGuard,
 ): D1PreparedStatement[] {
-  const replay = provider.provider_key === "chatgpt_plan";
+  const replay =
+    provider.provider_key === "chatgpt_plan" || provider.adapter_type === "openai_http";
   const values = {
     provider_session_id: replay ? null : (outcome.provider_session_id ?? null),
     session_mode: replay ? "client_history_replay" : "server_managed_aux",
