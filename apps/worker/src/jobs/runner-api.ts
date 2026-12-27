@@ -32,6 +32,7 @@ import {
   buildClaimLessonRecheckStatement,
   buildClaimLessonSelectionStatement,
 } from "../lessons/usage";
+import { LIVE_PROGRESS_INTERVAL_MS, resolveLiveProgressMode } from "../live-progress";
 import type { BudgetTracker } from "../observability/budget";
 import {
   explanation,
@@ -55,7 +56,7 @@ import {
   type TaskOrganizeContext,
   validateAndNormalizeProposal,
 } from "../tasks/organize-proposal";
-import { notifyConversationChanged } from "../web-sync-notify";
+import { notifyConversationChanged, notifyLiveClear } from "../web-sync-notify";
 import type { RouteOptions } from "./acceptance";
 import { processPendingHandoffs } from "./baton";
 import { normalizePublicSteps, readPublicSteps, serializePublicSteps } from "./public-steps";
@@ -405,6 +406,15 @@ function invalidateAttemptSessions(
     );
 }
 
+async function clearLiveProgress(env: WorkerEnv, jobId: string): Promise<void> {
+  try {
+    if (resolveLiveProgressMode(env) === "off") return;
+    await notifyLiveClear(env, jobId);
+  } catch {
+    // 掃除経路の失敗は確定済みの業務応答へ波及させない。
+  }
+}
+
 type ClaimGates = { pinnedCaps: boolean; crossrefV2: boolean; contextFetch: boolean };
 
 function resolveClaimGates(raw: unknown, env: WorkerEnv): ClaimGates {
@@ -685,6 +695,7 @@ async function claimCandidate(
       } catch {
         // 通知経路の失敗は確定済みの状態遷移へ波及させない。
       }
+      await clearLiveProgress(env, job.id);
     }
     return "unresumable";
   }
@@ -982,6 +993,7 @@ async function claimCandidate(
     // 通知経路の失敗は確定済みの業務応答へ波及させない。
   }
 
+  const liveProgressMode = resolveLiveProgressMode(env);
   const {
     failure_diagnostic: _privateDiagnostic,
     auxiliary_document_snapshot: _privateSnapshot,
@@ -1001,6 +1013,7 @@ async function claimCandidate(
       execution_session_id: session?.id ?? null,
     },
     confirmed_history: displayHistory,
+    ...(liveProgressMode === "on" ? { live_progress_interval_ms: LIVE_PROGRESS_INTERVAL_MS } : {}),
     ...(organizeContext ? { organize_context: organizeContext } : {}),
     ...(auxiliaryContext ? { auxiliary_context: auxiliaryContext } : {}),
   };
@@ -1967,6 +1980,7 @@ export function registerRunnerJobRoutes(
           // 通知経路の失敗は確定済みの業務応答へ波及させない。
         }
       }
+      await clearLiveProgress(c.env, id);
       return completeAck(
         db,
         resultId,
@@ -2078,6 +2092,7 @@ export function registerRunnerJobRoutes(
           } catch {
             // 通知経路の失敗は確定済みの業務応答へ波及させない。
           }
+          await clearLiveProgress(c.env, id);
         }
         // B6: 再試行を続ける時（状態は running のまま）のエラー表示の変化を通知する。
         if (retry) {
@@ -2183,6 +2198,7 @@ export function registerRunnerJobRoutes(
             // 通知経路の失敗は確定済みの業務応答へ波及させない。
           }
         }
+        await clearLiveProgress(c.env, id);
         return c.json({ status });
       }
       job = await getJob(db, id);

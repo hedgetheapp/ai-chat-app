@@ -1,4 +1,19 @@
 export type WebSyncHealth = "healthy" | "degraded";
+export type WebSyncInvalidationReason = "session_invalid" | "disconnected";
+export type LiveProgressKind = "phase" | "public_summary";
+
+export interface LiveProgressFrame {
+  readonly v: 1;
+  readonly type: "live_progress";
+  readonly conversation_id: string;
+  readonly job_id: string;
+  readonly attempt_generation: number;
+  readonly seq: number;
+  readonly kind: LiveProgressKind;
+  readonly phase: string | null;
+  readonly live_text: string | null;
+  readonly updated_at: string;
+}
 
 export interface WebSyncClientOptions {
   url?: string;
@@ -11,6 +26,8 @@ export interface WebSyncClient {
   subscribe(conversationId: string): void;
   unsubscribe(conversationId: string): void;
   onChanged(listener: (conversationId: string) => void): () => void;
+  onLiveProgress?(listener: (frame: LiveProgressFrame) => void): () => void;
+  onInvalidated?(listener: (reason: WebSyncInvalidationReason) => void): () => void;
   onHealth(listener: (conversationId: string, health: WebSyncHealth) => void): () => void;
   disconnect(): void;
 }
@@ -19,6 +36,29 @@ const ACK_TIMEOUT_MS = 5_000;
 const PING_INTERVAL_MS = 30_000;
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 60_000;
+const MAX_LIVE_PHASE_BYTES = 128;
+const MAX_LIVE_TEXT_BYTES = 384;
+const LIVE_PROGRESS_KEYS: ReadonlySet<string> = new Set([
+  "v",
+  "type",
+  "conversation_id",
+  "job_id",
+  "attempt_generation",
+  "seq",
+  "kind",
+  "phase",
+  "live_text",
+  "updated_at",
+]);
+const utf8Encoder = new TextEncoder();
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -59,6 +99,8 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
   const pendingSubscribeRequests = new Map<string, string>();
 
   const changedListeners = new Set<(conversationId: string) => void>();
+  const liveProgressListeners = new Set<(frame: LiveProgressFrame) => void>();
+  const invalidatedListeners = new Set<(reason: WebSyncInvalidationReason) => void>();
   const healthListeners = new Set<(conversationId: string, health: WebSyncHealth) => void>();
 
   let currentSocket: WebSocket | null = null;
@@ -114,6 +156,30 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
       if (disconnected) return;
       try {
         listener(conversationId);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  function notifyLiveProgress(frame: LiveProgressFrame): void {
+    if (disconnected) return;
+    const snapshot = [...liveProgressListeners];
+    for (const listener of snapshot) {
+      if (disconnected) return;
+      try {
+        listener(frame);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  function notifyInvalidated(reason: WebSyncInvalidationReason): void {
+    const snapshot = [...invalidatedListeners];
+    for (const listener of snapshot) {
+      try {
+        listener(reason);
       } catch {
         // ignore listener errors
       }
@@ -317,6 +383,64 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
     notifyChanged(conversationId);
   }
 
+  function handleLiveProgressFrame(frame: Record<string, unknown>): void {
+    // 検証に落ちたフレームは黙って捨てる（接続は切らない）。
+    const keys = Object.keys(frame);
+    if (keys.length !== LIVE_PROGRESS_KEYS.size) return;
+    for (const key of keys) {
+      if (!LIVE_PROGRESS_KEYS.has(key)) return;
+    }
+
+    if (frame.v !== 1) return;
+    if (frame.type !== "live_progress") return;
+
+    const conversationId = frame.conversation_id;
+    if (typeof conversationId !== "string" || conversationId.length === 0) return;
+    if (!desired.has(conversationId) || !acked.has(conversationId)) return;
+
+    const jobId = frame.job_id;
+    if (typeof jobId !== "string" || jobId.length === 0) return;
+
+    const attemptGeneration = frame.attempt_generation;
+    if (!isPositiveSafeInteger(attemptGeneration)) return;
+
+    const seq = frame.seq;
+    if (!isPositiveSafeInteger(seq)) return;
+
+    const kind = frame.kind;
+    if (kind !== "phase" && kind !== "public_summary") return;
+
+    const updatedAt = frame.updated_at;
+    if (typeof updatedAt !== "string" || updatedAt.length === 0) return;
+
+    let phase: string | null = null;
+    let liveText: string | null = null;
+    if (kind === "phase") {
+      if (frame.live_text !== null) return;
+      if (typeof frame.phase !== "string" || frame.phase.length === 0) return;
+      if (utf8ByteLength(frame.phase) > MAX_LIVE_PHASE_BYTES) return;
+      phase = frame.phase;
+    } else {
+      if (frame.phase !== null) return;
+      if (typeof frame.live_text !== "string") return;
+      if (utf8ByteLength(frame.live_text) > MAX_LIVE_TEXT_BYTES) return;
+      liveText = frame.live_text;
+    }
+
+    notifyLiveProgress({
+      v: 1,
+      type: "live_progress",
+      conversation_id: conversationId,
+      job_id: jobId,
+      attempt_generation: attemptGeneration,
+      seq,
+      kind,
+      phase,
+      live_text: liveText,
+      updated_at: updatedAt,
+    });
+  }
+
   function handleErrorFrame(frame: Record<string, unknown>): void {
     if (typeof frame.code !== "string") return;
     if (frame.request_id !== undefined && typeof frame.request_id !== "string") return;
@@ -361,6 +485,10 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
     }
     if (type === "changed") {
       handleChangedFrame(parsed);
+      return;
+    }
+    if (type === "live_progress") {
+      handleLiveProgressFrame(parsed);
       return;
     }
     if (type === "error") {
@@ -447,6 +575,7 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
       if (status === 401 || status === 403) {
         reconnectStopped = true;
         clearReconnectTimer();
+        notifyInvalidated("session_invalid");
         return;
       }
 
@@ -587,6 +716,30 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
     }
   }
 
+  function onLiveProgress(listener: (frame: LiveProgressFrame) => void): () => void {
+    try {
+      if (disconnected) return () => {};
+      liveProgressListeners.add(listener);
+      return () => {
+        liveProgressListeners.delete(listener);
+      };
+    } catch {
+      return () => {};
+    }
+  }
+
+  function onInvalidated(listener: (reason: WebSyncInvalidationReason) => void): () => void {
+    try {
+      if (disconnected) return () => {};
+      invalidatedListeners.add(listener);
+      return () => {
+        invalidatedListeners.delete(listener);
+      };
+    } catch {
+      return () => {};
+    }
+  }
+
   function onHealth(listener: (conversationId: string, health: WebSyncHealth) => void): () => void {
     try {
       if (disconnected) return () => {};
@@ -625,7 +778,10 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
       pendingSubscribeRequests.clear();
       desired.clear();
       healthStates.clear();
+      notifyInvalidated("disconnected");
       changedListeners.clear();
+      liveProgressListeners.clear();
+      invalidatedListeners.clear();
       healthListeners.clear();
 
       if (ws !== null) {
@@ -649,6 +805,8 @@ export function createWebSyncClient(options?: WebSyncClientOptions): WebSyncClie
     subscribe,
     unsubscribe,
     onChanged,
+    onLiveProgress,
+    onInvalidated,
     onHealth,
     disconnect,
   };

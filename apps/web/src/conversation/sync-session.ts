@@ -19,7 +19,25 @@ import type {
   SyncSummary,
   ThreadReplyCountEntry,
 } from "./types";
-import { getSharedWebSyncClient, type WebSyncClient, type WebSyncHealth } from "./web-sync-client";
+import {
+  getSharedWebSyncClient,
+  type LiveProgressFrame,
+  type WebSyncClient,
+  type WebSyncHealth,
+} from "./web-sync-client";
+
+/** /sync が別単位で追加するライブ進捗比較用フィールド（未実装 Worker では欠落しうるため任意）。 */
+type LiveProgressSyncFields = {
+  readonly live_generation?: number | null;
+  readonly live_seq?: number | null;
+  readonly job_generation?: number | null;
+};
+
+type SyncJobSnapshotWithLive = SyncJobSnapshot & LiveProgressSyncFields;
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
 
 /** 進行中ポーリングの速い相（活動直後）の間隔 */
 export const ACTIVE_SYNC_POLL_FAST_MS = 1_000;
@@ -332,6 +350,8 @@ class Session {
   private displayRevision: number | null = null;
   private pushClient: WebSyncClient | null = null;
   private pushChangedOff: (() => void) | null = null;
+  private pushLiveProgressOff: (() => void) | null = null;
+  private pushInvalidatedOff: (() => void) | null = null;
   private pushHealthOff: (() => void) | null = null;
   private pushSubscribed = false;
   private pushAwaitingAck = false;
@@ -343,6 +363,11 @@ class Session {
   private reconcileDueAt = 0;
   private lastReconcileFiredAt = 0;
   private reconcileDue = false;
+  private rawJobSnapshots: readonly SyncJobSnapshotWithLive[] = [];
+  private readonly liveOverlays = new Map<string, LiveProgressFrame>();
+  private readonly liveLastSeqByJob = new Map<string, { generation: number; seq: number }>();
+  private sessionInvalidated = false;
+  private invalidatedClient: WebSyncClient | null = null;
 
   constructor(engine: OutboxEngine, id: string) {
     this.engine = engine;
@@ -510,14 +535,305 @@ class Session {
     this.fireReconcile();
   }
 
+  private isLiveSubscriptionActive(): boolean {
+    return (
+      this.pushSubscribed &&
+      this.pushHealth === "healthy" &&
+      !this.pushAwaitingAck &&
+      !this.sessionInvalidated
+    );
+  }
+
+  private clearSnapshotLiveFields(job: SyncJobSnapshotWithLive): SyncJobSnapshot {
+    const hasPublicPhase = "public_phase" in job && job.public_phase !== undefined;
+    if (job.live_phase === null && job.live_summary === null && !hasPublicPhase) {
+      return job;
+    }
+    if (hasPublicPhase) {
+      return {
+        ...job,
+        live_phase: null,
+        live_summary: null,
+        public_phase: undefined,
+      };
+    }
+    return {
+      ...job,
+      live_phase: null,
+      live_summary: null,
+    };
+  }
+
+  private projectJobSnapshot(job: SyncJobSnapshotWithLive): SyncJobSnapshot {
+    if (getJobStatusPresentation(job.status).isTerminal) {
+      return this.clearSnapshotLiveFields(job);
+    }
+    if (this.sessionInvalidated) {
+      return this.clearSnapshotLiveFields(job);
+    }
+
+    const jobGen = isPositiveSafeInt(job.job_generation) ? job.job_generation : null;
+    if (jobGen === null) {
+      // 現在世代がスナップショットに無い場合は進捗を表示しない側に倒す。
+      return this.clearSnapshotLiveFields(job);
+    }
+
+    const liveGen = isPositiveSafeInt(job.live_generation) ? job.live_generation : null;
+    const liveSeq = isPositiveSafeInt(job.live_seq) ? job.live_seq : null;
+    const recoveryValid = liveGen !== null && liveGen === jobGen;
+    const basePhase = recoveryValid ? (job.live_phase ?? null) : null;
+    const baseSummary = recoveryValid ? (job.live_summary ?? null) : null;
+
+    const overlay = this.liveOverlays.get(job.job_id);
+    const overlayEligible =
+      overlay !== undefined &&
+      overlay.conversation_id === this.id &&
+      overlay.job_id === job.job_id &&
+      overlay.attempt_generation === jobGen &&
+      this.isLiveSubscriptionActive();
+
+    // 回復行が無い（live_seq が無い）場合でも、現在世代が分かっていて一致する有効なオーバーレイがあれば表示してよい。
+    const overlayNewer =
+      overlayEligible && (!recoveryValid || liveSeq === null || overlay.seq > liveSeq);
+
+    if (overlayNewer) {
+      const nextPhase = overlay.kind === "phase" ? overlay.phase : null;
+      const nextSummary = overlay.kind === "public_summary" ? overlay.live_text : null;
+      if (
+        job.live_phase === nextPhase &&
+        job.live_summary === nextSummary &&
+        !(job.public_phase !== undefined && !recoveryValid)
+      ) {
+        return job;
+      }
+      if (!recoveryValid && job.public_phase !== undefined) {
+        return {
+          ...job,
+          live_phase: nextPhase,
+          live_summary: nextSummary,
+          public_phase: undefined,
+        };
+      }
+      return {
+        ...job,
+        live_phase: nextPhase,
+        live_summary: nextSummary,
+      };
+    }
+
+    if (!recoveryValid) {
+      return this.clearSnapshotLiveFields(job);
+    }
+    if (job.live_phase === basePhase && job.live_summary === baseSummary) {
+      return job;
+    }
+    return {
+      ...job,
+      live_phase: basePhase,
+      live_summary: baseSummary,
+    };
+  }
+
+  // 表示への唯一の統合地点：正本スナップショット（rawJobSnapshots）に条件付きオーバーレイを重ねる。
+  private projectJobSnapshots(): SyncJobSnapshot[] {
+    return this.rawJobSnapshots.map((job) => this.projectJobSnapshot(job));
+  }
+
+  private refreshJobSnapshots() {
+    this.update({ jobSnapshots: this.projectJobSnapshots() });
+  }
+
+  private clearLiveOverlays() {
+    const hadState = this.liveOverlays.size > 0 || this.liveLastSeqByJob.size > 0;
+    this.liveOverlays.clear();
+    this.liveLastSeqByJob.clear();
+    return hadState;
+  }
+
+  private invalidateLiveSession(client: WebSyncClient | null = this.pushClient) {
+    let rawChanged = false;
+    const clearedSnapshots = this.rawJobSnapshots.map((job): SyncJobSnapshotWithLive => {
+      const hasPublicPhase = "public_phase" in job && job.public_phase !== undefined;
+      if (
+        job.live_phase === null &&
+        job.live_summary === null &&
+        job.live_generation === null &&
+        job.live_seq === null &&
+        !hasPublicPhase
+      ) {
+        return job;
+      }
+      rawChanged = true;
+      if (hasPublicPhase) {
+        return {
+          ...job,
+          live_phase: null,
+          live_summary: null,
+          live_generation: null,
+          live_seq: null,
+          public_phase: undefined,
+        };
+      }
+      return {
+        ...job,
+        live_phase: null,
+        live_summary: null,
+        live_generation: null,
+        live_seq: null,
+      };
+    });
+    if (rawChanged) {
+      this.rawJobSnapshots = clearedSnapshots;
+    }
+    const changed =
+      !this.sessionInvalidated ||
+      this.liveOverlays.size > 0 ||
+      this.liveLastSeqByJob.size > 0 ||
+      rawChanged;
+    this.sessionInvalidated = true;
+    this.invalidatedClient = client;
+    this.liveOverlays.clear();
+    this.liveLastSeqByJob.clear();
+    if (changed) {
+      this.refreshJobSnapshots();
+    }
+  }
+
+  private invalidateEngineSessions() {
+    const pool = sessions.get(this.engine);
+    if (!pool) {
+      this.invalidateLiveSession();
+      return;
+    }
+    for (const session of pool.values()) {
+      session.invalidateLiveSession();
+    }
+  }
+
+  private pruneLiveOverlays(
+    snapshots: ReadonlyMap<string, SyncJobSnapshotWithLive>,
+    reset: boolean,
+  ) {
+    for (const [jobId, overlay] of this.liveOverlays) {
+      if (!this.isLiveSubscriptionActive() || overlay.conversation_id !== this.id) {
+        this.liveOverlays.delete(jobId);
+        continue;
+      }
+      const job = snapshots.get(jobId);
+      if (!job) {
+        if (reset) {
+          this.liveOverlays.delete(jobId);
+          this.liveLastSeqByJob.delete(jobId);
+        }
+        continue;
+      }
+      if (getJobStatusPresentation(job.status).isTerminal) {
+        this.liveOverlays.delete(jobId);
+        this.liveLastSeqByJob.delete(jobId);
+        continue;
+      }
+      const jobGen = isPositiveSafeInt(job.job_generation) ? job.job_generation : null;
+      if (jobGen === null || overlay.attempt_generation !== jobGen) {
+        this.liveOverlays.delete(jobId);
+        const tracked = this.liveLastSeqByJob.get(jobId);
+        if (tracked && (jobGen === null || tracked.generation !== jobGen)) {
+          this.liveLastSeqByJob.delete(jobId);
+        }
+        continue;
+      }
+      const liveGen = isPositiveSafeInt(job.live_generation) ? job.live_generation : null;
+      const liveSeq = isPositiveSafeInt(job.live_seq) ? job.live_seq : null;
+      if (liveGen === jobGen && liveSeq !== null && overlay.seq <= liveSeq) {
+        this.liveOverlays.delete(jobId);
+      }
+    }
+
+    for (const [jobId, tracked] of this.liveLastSeqByJob) {
+      const job = snapshots.get(jobId);
+      if (!job) {
+        if (reset) this.liveLastSeqByJob.delete(jobId);
+        continue;
+      }
+      if (getJobStatusPresentation(job.status).isTerminal) {
+        this.liveLastSeqByJob.delete(jobId);
+        continue;
+      }
+      const jobGen = isPositiveSafeInt(job.job_generation) ? job.job_generation : null;
+      if (jobGen !== null && tracked.generation < jobGen) {
+        this.liveLastSeqByJob.delete(jobId);
+      }
+    }
+  }
+
+  private handleLiveProgress(frame: LiveProgressFrame) {
+    if (frame.conversation_id !== this.id) return;
+    if (!this.isLiveSubscriptionActive()) return;
+
+    const job = this.rawJobSnapshots.find((item) => item.job_id === frame.job_id);
+    if (job && getJobStatusPresentation(job.status).isTerminal) {
+      const removed = this.liveOverlays.delete(frame.job_id);
+      this.liveLastSeqByJob.delete(frame.job_id);
+      if (removed) this.refreshJobSnapshots();
+      return;
+    }
+
+    const jobGen = job && isPositiveSafeInt(job.job_generation) ? job.job_generation : null;
+    if (jobGen !== null && frame.attempt_generation !== jobGen) {
+      return;
+    }
+
+    const prev = this.liveLastSeqByJob.get(frame.job_id);
+    let hasGap = false;
+    if (!prev || prev.generation !== frame.attempt_generation) {
+      if (prev && frame.attempt_generation < prev.generation) {
+        return;
+      }
+      this.liveLastSeqByJob.set(frame.job_id, {
+        generation: frame.attempt_generation,
+        seq: frame.seq,
+      });
+    } else {
+      if (frame.seq <= prev.seq) {
+        return;
+      }
+      if (frame.seq > prev.seq + 1) {
+        hasGap = true;
+      }
+      this.liveLastSeqByJob.set(frame.job_id, {
+        generation: frame.attempt_generation,
+        seq: frame.seq,
+      });
+    }
+
+    this.liveOverlays.set(frame.job_id, frame);
+    this.refreshJobSnapshots();
+    if (hasGap) {
+      this.handlePushChanged();
+    }
+  }
+
   private ensurePushClient(): WebSyncClient {
-    if (this.pushClient) return this.pushClient;
     const client = getSharedWebSyncClient();
+    if (this.pushClient === client) return client;
+    this.detachPushClient();
+    if (this.invalidatedClient !== client) {
+      this.sessionInvalidated = false;
+      this.invalidatedClient = null;
+    }
     this.pushClient = client;
     this.pushChangedOff = client.onChanged((conversationId) => {
       if (conversationId !== this.id || !this.pushSubscribed) return;
       this.handlePushChanged();
     });
+    this.pushLiveProgressOff =
+      client.onLiveProgress?.((frame) => {
+        if (frame.conversation_id !== this.id || !this.pushSubscribed) return;
+        this.handleLiveProgress(frame);
+      }) ?? null;
+    this.pushInvalidatedOff =
+      client.onInvalidated?.(() => {
+        this.invalidateLiveSession(client);
+      }) ?? null;
     this.pushHealthOff = client.onHealth((conversationId, health) => {
       if (conversationId !== this.id || !this.pushSubscribed) return;
       this.handlePushHealth(health);
@@ -527,8 +843,12 @@ class Session {
 
   private detachPushClient() {
     this.pushChangedOff?.();
+    this.pushLiveProgressOff?.();
+    this.pushInvalidatedOff?.();
     this.pushHealthOff?.();
     this.pushChangedOff = null;
+    this.pushLiveProgressOff = null;
+    this.pushInvalidatedOff = null;
     this.pushHealthOff = null;
     this.pushClient = null;
   }
@@ -588,6 +908,9 @@ class Session {
       this.clearPushAckTimer();
       this.fallbackInitialFetch();
     }
+    if (this.clearLiveOverlays()) {
+      this.refreshJobSnapshots();
+    }
     this.schedulePoll();
     this.scheduleReconcile();
   }
@@ -618,7 +941,11 @@ class Session {
     this.pushPendingChange = false;
     this.pushHealth = "degraded";
     this.clearPushAckTimer();
+    const hadOverlays = this.clearLiveOverlays();
     this.pushClient?.unsubscribe(this.id);
+    if (hadOverlays) {
+      this.refreshJobSnapshots();
+    }
     this.schedulePoll();
     this.scheduleReconcile();
   }
@@ -978,6 +1305,12 @@ class Session {
         },
         (error: unknown) => {
           if (valid()) {
+            if (
+              error instanceof ConversationApiError &&
+              (error.status === 401 || error.status === 403)
+            ) {
+              this.invalidateEngineSessions();
+            }
             this.update({
               syncError:
                 error instanceof ConversationApiError
@@ -1130,15 +1463,15 @@ class Session {
       this.committing = false;
     }
     const now = Date.now();
-    const snapshots = new Map<string, SyncJobSnapshot>();
+    const snapshots = new Map<string, SyncJobSnapshotWithLive>();
     if (!reset) {
-      for (const job of this.state.jobSnapshots) {
+      for (const job of this.rawJobSnapshots) {
         if (getJobStatusPresentation(job.status).isTerminal) snapshots.set(job.job_id, job);
       }
     }
     const notices = reset ? [] : [...this.state.completedNotices];
     if (reset) this.observed.clear();
-    for (const job of res.job_snapshot) {
+    for (const job of res.job_snapshot as readonly SyncJobSnapshotWithLive[]) {
       const op = this.operations.get(job.job_id);
       if (op && (job.message_id !== op.before.message_id || job.turn_seq !== op.before.turn_seq)) {
         continue;
@@ -1164,9 +1497,12 @@ class Session {
       }
     }
     // 対象ターンが今回の応答に無くても、以前の表示と照会手段を保持する。
+    const rawById = new Map(this.rawJobSnapshots.map((j) => [j.job_id, j] as const));
     for (const [id, op] of this.operations) {
-      if (!snapshots.has(id)) snapshots.set(id, op.before);
+      if (!snapshots.has(id)) snapshots.set(id, rawById.get(id) ?? op.before);
     }
+    this.rawJobSnapshots = [...snapshots.values()];
+    this.pruneLiveOverlays(snapshots, reset);
     const counts: Record<string, ThreadReplyCountEntry> = reset
       ? {}
       : { ...this.state.threadReplyCounts };
@@ -1215,7 +1551,7 @@ class Session {
     this.summaryStamp = summaryStamp;
     this.update({
       displayState,
-      jobSnapshots: [...snapshots.values()],
+      jobSnapshots: this.projectJobSnapshots(),
       summary: res.summary,
       threadReplyCounts: counts,
       hasLoadedOnce: true,

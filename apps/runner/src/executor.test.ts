@@ -1017,6 +1017,68 @@ describe("JobExecutor", () => {
     });
   });
 
+  it("claim の live_progress_interval_ms が 900 の時だけ短縮間隔と liveProgress を有効化する", async () => {
+    const { api, adapter, executor, now } = await setup({ delayMs: 6_500 });
+    const start = adapter.start.bind(adapter);
+    vi.spyOn(adapter, "start").mockImplementation((input) => {
+      input.onProgress?.({ kind: "phase", phase: "1件目" });
+      input.onProgress?.({ kind: "public_summary", text: "2件目" });
+      return start(input);
+    });
+
+    api.enqueue({ ...claim("job-live", now()), live_progress_interval_ms: 900 });
+    executor.requestClaim();
+
+    // 900ms 間隔で 2 件目が届き、応答に snapshot 識別子が無いので 5 秒後に resend: true が飛ぶ。
+    await vi.waitFor(() => expect(api.callsFor("progress")).toHaveLength(2), { timeout: 2_500 });
+    expect(api.callsFor("progress").map((c) => c.body)).toEqual([
+      {
+        lease_token: "lease-job-live",
+        attempt_generation: 2,
+        seq: 1,
+        kind: "phase",
+        phase: "1件目",
+      },
+      {
+        lease_token: "lease-job-live",
+        attempt_generation: 2,
+        seq: 2,
+        kind: "public_summary",
+        text: "2件目",
+      },
+    ]);
+
+    await vi.waitFor(() => expect(api.callsFor("progress")).toHaveLength(3), { timeout: 6_000 });
+    expect(api.callsFor("progress")[2]?.body).toEqual({
+      lease_token: "lease-job-live",
+      attempt_generation: 2,
+      seq: 2,
+      kind: "public_summary",
+      text: "2件目",
+      resend: true,
+    });
+  }, 15_000);
+
+  it("claim の live_progress_interval_ms が 900 以外の場合は liveProgress を有効化しない", async () => {
+    const { api, adapter, executor, now } = await setup({ delayMs: 2_000 });
+    const start = adapter.start.bind(adapter);
+    vi.spyOn(adapter, "start").mockImplementation((input) => {
+      input.onProgress?.({ kind: "phase", phase: "1件目" });
+      input.onProgress?.({ kind: "public_summary", text: "2件目" });
+      return start(input);
+    });
+
+    api.enqueue({ ...claim("job-default-interval", now()), live_progress_interval_ms: 4000 });
+    executor.requestClaim();
+
+    await vi.waitFor(() => expect(api.callsFor("progress")).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    expect(api.callsFor("progress")).toHaveLength(1);
+    await vi.waitFor(() => expect(api.callsFor("complete")).toHaveLength(1), { timeout: 3_000 });
+    // B-1 により完了時は discard で保持中の 2 件目を送らずに捨てる。
+    expect(api.callsFor("progress").map((c) => c.body.seq)).toEqual([1]);
+  }, 10_000);
+
   it("B-3: 空き枠が複数なら claim を並列に投げ、待ち行列のジョブをすべて起動する", async () => {
     const { api, adapter, executor, enqueue } = await setup({
       maxTotal: 4,
