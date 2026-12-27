@@ -22,6 +22,14 @@ type ListState =
   | { seq: number; rows: readonly Summary[]; detailRevision: number }
   | { seq: number; reason: "reading" | "unknown" | "forbidden" };
 type EditorRecord = { id: string; floor: number; detailRevision: number; generation?: string };
+function sameEditor(a: EditorRecord | null, b: EditorRecord) {
+  return (
+    a?.id === b.id &&
+    a.floor === b.floor &&
+    a.detailRevision === b.detailRevision &&
+    a.generation === b.generation
+  );
+}
 type Incoming = {
   id: string;
   project: string | null;
@@ -75,6 +83,11 @@ function BoundNotes({
   // Only the already-mounted editor may use previous proof during a named refresh.
   const noticeEpoch = useRef(0);
   const [changedIds, setChangedIds] = useState<ReadonlySet<string> | null>(null);
+  // Selection and transfer records prove intent, not a confirmed, mounted input.
+  // Scope changes remount BoundNotes. No proof crosses scopes.
+  const verifiedDisplay = useRef<EditorRecord | null>(null);
+  const visiblePanel = useRef<HTMLDivElement>(null);
+  const renderEpoch = noticeEpoch.current;
   const readOwner = useRef<string | undefined>(undefined);
   const [state, settle] = useState<ListState>({ seq: 0, reason: "reading" });
   const [wanted, want] = useState(() => choices.get(scopeKey));
@@ -293,10 +306,29 @@ function BoundNotes({
     if (rows || (state.seq === seq && "reason" in state && state.reason !== "reading"))
       readOwner.current = selectedId;
   }, [rows, state, seq, selectedId]);
+  useLayoutEffect(() => {
+    if (
+      !visible ||
+      scope.locked ||
+      requested ||
+      !selected ||
+      !sameEditor(verifiedDisplay.current, selected) ||
+      !cachedRows?.some((r) => r.id === selected.id)
+    )
+      verifiedDisplay.current = null;
+  });
   useEffect(() => {
     const changed = (event: Event) => {
       const id: unknown = (event as CustomEvent<{ id?: unknown }>).detail?.id;
       if (typeof id !== "string") return;
+      // An unrelated notice may preserve an input that already exists; it
+      // cannot authorize first mount (or resurrect an input since withdrawn).
+      if (
+        id === "" ||
+        id === verifiedDisplay.current?.id ||
+        !visiblePanel.current?.querySelector("input.s18-heading-title")
+      )
+        verifiedDisplay.current = null;
       noticeEpoch.current++;
       setChangedIds((ids) => new Set(ids).add(id));
       if (id === readOwner.current) pendingDetailRevision.current++;
@@ -328,6 +360,7 @@ function BoundNotes({
       release: () => {
         // createMove already checked valid immediately before commit.
         if (selectedId === id) {
+          verifiedDisplay.current = null;
           choices.set(scopeKey, "");
           want("");
           retain(null);
@@ -387,7 +420,12 @@ function BoundNotes({
           const isStaged = !!(isTarget && staged);
           const display = selectedId === item.id && !isStaged;
           return (
-            <div key={item.id} hidden={!display} inert={!display}>
+            <div
+              key={item.id}
+              ref={display ? visiblePanel : undefined}
+              hidden={!display}
+              inert={!display}
+            >
               <DocumentDetail
                 key={item.id}
                 id={item.id}
@@ -397,6 +435,17 @@ function BoundNotes({
                 panelProof={{
                   ready: () => {
                     markDetail(item.id, false);
+                    // Only a settled, already-visible base surface can earn this
+                    // proof; late ready effects from before a notice cannot.
+                    if (
+                      display &&
+                      visible &&
+                      !scope.locked &&
+                      !requested &&
+                      rows?.some((r) => r.id === item.id) &&
+                      renderEpoch === noticeEpoch.current
+                    )
+                      verifiedDisplay.current = item;
                     if (isTarget && requested && !requested.adopted) {
                       if (
                         visible &&
@@ -409,6 +458,7 @@ function BoundNotes({
                     }
                   },
                   fail: () => {
+                    if (verifiedDisplay.current?.id === item.id) verifiedDisplay.current = null;
                     markDetail(item.id, true);
                     if (isTarget && requested && !requested.adopted) refuse?.(requested.t);
                   },
@@ -425,9 +475,10 @@ function BoundNotes({
                       !changedIds.has(item.id) &&
                       !requested &&
                       display &&
-                      held?.id === item.id &&
-                      readOwner.current === item.id &&
-                      !!cachedRows?.some((r) => r.id === item.id && r.revision >= item.floor)),
+                      visible &&
+                      !scope.locked &&
+                      sameEditor(verifiedDisplay.current, item) &&
+                      !!cachedRows?.some((r) => r.id === item.id)),
                   locked: scope.locked,
                   staged: isStaged,
                   generation: item.generation,
@@ -484,7 +535,10 @@ function BoundNotes({
                     blockReplace(false);
                     choices.set(scopeKey, row.id);
                     want(row.id);
-                    if (selectedId !== row.id) retain(null);
+                    if (selectedId !== row.id) {
+                      verifiedDisplay.current = null;
+                      retain(null);
+                    }
                     close();
                   }}
                 >
