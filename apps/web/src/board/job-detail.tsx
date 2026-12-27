@@ -313,7 +313,7 @@ function JobBody({
           {job.target_member_name && <p>担当：{job.target_member_name}</p>}
           <BatonView baton={job.baton} name={sourceName} />
         </div>
-        {waiting && <ApprovalSummary job={job} />}
+        {waiting && <ApprovalSummary job={job} boardTitle={titleFor(job.project_id, job.id)} />}
         {running && (
           <section aria-label="現在の工程" className="space-y-1 rounded-2xl border border-[#A8DAB5] bg-[#F7FCF8] p-3">
             <h4 className="font-semibold">現在の工程</h4>
@@ -351,7 +351,7 @@ function JobBody({
               "未確認"
             )}
           </p>
-          <p>AI実行セッションID：未確認</p>
+          <SessionId key={session?.id ?? ""} id={session?.id ?? null} />
           <p>実使用モデル：{session?.actual_model || "未確認"}</p>
           <p>推論レベル：{session?.actual_effort || "未確認"}</p>
           {session?.session_state_label && <p>セッション状態：{session.session_state_label}</p>}
@@ -443,16 +443,45 @@ function JobBody({
   );
 }
 
-// Only fields actually returned by parseDetail. Job and member are not write targets.
-export function ApprovalSummary({ job }: { job: Pick<Job, "id" | "status_label" | "error"> }) {
+// Clipboard is attempted only from an explicit click; a missing API is a failure.
+function SessionId({ id }: { id: string | null }) {
+  const [message, setMessage] = useState("");
+  const last = useRef(0);
+  if (!id?.trim()) return <p>AI実行セッションID：未確認</p>;
+  const copy = async () => {
+    const attempt = ++last.current;
+    setMessage("");
+    try {
+      await navigator.clipboard.writeText(id);
+      if (attempt === last.current) setMessage("コピーしました");
+    } catch {
+      if (attempt === last.current) setMessage("コピーできませんでした");
+    }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <p>AI実行セッションID：{id}</p>
+      <Button type="button" size="sm" variant="outline" aria-label="AI実行セッションIDをコピー" onClick={copy}>コピー</Button>
+      <span role="status" aria-live="polite">{message}</span>
+    </div>
+  );
+}
+
+// The board's existing title lookup is scoped to (project,job); it identifies a job,
+ // not an approval target, a concrete revision, or permission to write.
+export function ApprovalSummary({ job, boardTitle }: {
+  job: Pick<Job, "id" | "status_label" | "error">;
+  boardTitle?: string | null;
+}) {
   const reason = [job.error?.code, job.error?.message].filter(Boolean).join(" / ");
   return (
     <section aria-label="確認してほしい内容" className="space-y-1 rounded-2xl border border-border p-3">
       <h4 className="font-semibold">確認してほしい内容</h4>
       <p>対象ジョブ：{job.id}</p>
+      {boardTitle?.trim() && <p>ボード上のジョブ名：{boardTitle}</p>}
       <p>状態：{job.status_label}</p>
+      <p>承認する操作・変更対象：未確認。元の会話の承認依頼で確認してください。</p>
       {reason && <p>ジョブに記録された理由：{reason}</p>}
-      <p>書き込み先と変更理由は、元の会話の承認依頼で確認してください。</p>
     </section>
   );
 }

@@ -7,6 +7,7 @@ import { parseDetail } from "./types";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn(),
+  title: vi.fn<(_project: string | null, _job: string) => string | undefined>(),
   go: vi.fn(),
   close: vi.fn((_key: string, done: () => void) => done()),
   cancel: vi.fn(),
@@ -26,7 +27,7 @@ vi.mock("./store", () => {
     permits: () => true, cancel: mocks.cancel, verifyOperation: mocks.idle,
   };
   return {
-    beginRead: () => 1, findTitle: async () => {}, titleFor: mocks.idle,
+    beginRead: () => 1, findTitle: async () => {}, titleFor: mocks.title,
     isMoving: (s: string) => ["running", "handoff", "queued"].includes(s), POLL_MS: 60000,
     subscribeTitles: mocks.events, operationsFor: () => operations, standalone: operations,
     elapsed: () => 0,
@@ -38,22 +39,22 @@ vi.mock("./parts", async (original) => ({
 }));
 
 const time = "2026-01-10T00:00:00Z";
-function fixture(status: string, conversation = true) {
+function fixture(status: string, conversation = true, extra: { job?: Record<string, unknown>; session?: unknown } = {}) {
   return parseDetail({
     job: {
       id: "job-test", job_type: "test", status,
       status_label: status === "waiting_approval" ? "承認待ち" : status,
       created_at: time, updated_at: time, project_id: "p",
       conversation_id: conversation ? "conv" : null, message_id: "origin",
-      timing: {}, cancel_requested: false,
+      timing: {}, cancel_requested: false, ...extra.job,
     },
     conversation: conversation ? { id: "conv", scope_type: "project", project_id: "p", title: "会話" } : null,
-    execution_session: null, related_tasks: [], related_notes: [], arrival_history: [], successor_jobs: [],
+    execution_session: extra.session ?? null, related_tasks: [], related_notes: [], arrival_history: [], successor_jobs: [],
   });
 }
 
-function mount(status: string, form: WindowContentProps["form"], conversation = true) {
-  mocks.read.mockResolvedValue(fixture(status, conversation));
+function mount(status: string, form: WindowContentProps["form"], conversation = true, extra: { job?: Record<string, unknown>; session?: unknown } = {}) {
+  mocks.read.mockResolvedValue(fixture(status, conversation, extra));
   const content: WindowContentProps = {
     target: { kind: "job", id: "job-test" }, dirtyId: "s13-test", windowKey: "job:job-test",
     form, requestClose: vi.fn(), registerSaveHandler: () => () => {},
@@ -63,6 +64,7 @@ function mount(status: string, form: WindowContentProps["form"], conversation = 
 
 afterEach(() => {
   cleanup();
+  mocks.title.mockReset();
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -102,6 +104,39 @@ describe("S13: JobDetail entry", () => {
     expect(mocks.cancel).not.toHaveBeenCalled();
     expect(footer.getByRole("button", { name: "元の会話を開く" })).toBeTruthy();
     expect(footer.queryByRole("button", { name: "✓ 承認する" })).toBeNull();
+  });
+  it.each([false, true])("copies the public execution id, reports clipboard failure=%s", async (fail) => {
+    const writeText = fail ? vi.fn().mockRejectedValue(new Error("denied")) : vi.fn().mockResolvedValue(undefined);
+    // Shadow the optional Clipboard API, not the entire navigator object.
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      mount("running", "drawer", true, { session: { id: "exec-42", provider_session_id: "private-provider" } });
+      await screen.findByText("AI実行セッションID：exec-42");
+      fireEvent.click(screen.getByRole("button", { name: "AI実行セッションIDをコピー" }));
+      expect(writeText).toHaveBeenCalledWith("exec-42");
+      expect(await screen.findByText(fail ? "コピーできませんでした" : "コピーしました")).toBeTruthy();
+      expect(screen.queryByText(/private-provider/)).toBeNull();
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+  it.each([null, "", "  "])("never substitutes another id when execution id is missing (%s)", async (id) => {
+    mount("running", "sheet", true, { session: { id, provider_session_id: "private-provider" } });
+    expect(await screen.findByText("AI実行セッションID：未確認")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "AI実行セッションIDをコピー" })).toBeNull();
+    expect(screen.queryByText(/private-provider/)).toBeNull();
+  });
+  it("labels the matched public board title as context, not an approval target or revision", async () => {
+    mocks.title.mockReturnValue("日別タスクの整理");
+    mount("waiting_approval", "drawer");
+    const region = within(await screen.findByRole("region", { name: "確認してほしい内容" }));
+    expect(mocks.title).toHaveBeenCalledWith("p", "job-test");
+    expect(region.getByText("ボード上のジョブ名：日別タスクの整理")).toBeTruthy();
+    expect(region.getByText(/承認する操作・変更対象：未確認/)).toBeTruthy();
+    expect(region.queryByText(/差分を見る/)).toBeNull();
+    expect(mocks.go).not.toHaveBeenCalled();
   });
   it.each(["sheet", "drawer", "floating"] as const)("reflects the host's effective form %s", async form => {
     mount("waiting_approval", form);
