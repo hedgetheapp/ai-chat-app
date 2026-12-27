@@ -1,6 +1,6 @@
 import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FetchErrorView } from "../components/anomaly";
-import { Markdown } from "../components/markdown";
+import { Markdown, type MarkdownProps } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
 import { Button } from "../components/ui/button";
 import type { ProjectSummary } from "../frame";
@@ -25,6 +25,8 @@ export interface InlineThreadProps {
   /** 表示中の会話のプロジェクト（null はメイン会話を表示中）。 */
   readonly viewProjectId: string | null;
   readonly rootMessage: ConfirmedMessage;
+  readonly rootNoteView?: MarkdownProps["noteView"];
+  readonly onNoteOpen?: MarkdownProps["onNoteOpen"];
   readonly membersById: ReadonlyMap<string, ConversationMember>;
   readonly candidateMembers: readonly ConversationMember[];
   readonly membersLoading?: boolean;
@@ -56,6 +58,8 @@ export function InlineThread({
   isMainConversation,
   viewProjectId,
   rootMessage,
+  rootNoteView,
+  onNoteOpen,
   membersById,
   candidateMembers,
   membersLoading,
@@ -243,7 +247,12 @@ export function InlineThread({
           {rootMember?.role_title && <small>{rootMember.role_title}</small>}
         </div>
         <div className="mt-1.5">
-          <Markdown content={rootMessage.content_md} />
+          <Markdown
+            content={rootMessage.content_md}
+            noteView={rootNoteView && rootNoteView.conversationId === parentId &&
+              rootNoteView.scope.projectId === projectId && projectId === viewProjectId ? rootNoteView : undefined}
+            onNoteOpen={onNoteOpen}
+          />
         </div>
       </div>
 

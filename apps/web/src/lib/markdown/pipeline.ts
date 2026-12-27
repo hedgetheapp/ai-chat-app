@@ -11,7 +11,7 @@ import type {
   Parent as MdastParent,
   Root as MdastRoot,
 } from "mdast";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import rehypeSanitize, { type Options as SanitizeSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
@@ -70,7 +70,7 @@ const STRICT_SANITIZE_SCHEMA: SanitizeSchema = {
     "h6",
     "p",
     "br",
-    "span", // generated text-only note chip, never a navigation target
+    "span", // a generated note chip; no href or DOM event attributes
     "hr",
     "blockquote",
     "ol",
@@ -91,6 +91,7 @@ const STRICT_SANITIZE_SCHEMA: SanitizeSchema = {
   ],
   attributes: {
     a: ["href", "title", ["target", "_blank"], ["rel", "noopener", "noreferrer"]],
+    span: ["dataNoteSlot"], // renderer-local ordinal only; never spread into the DOM
     ol: ["start"],
     th: [["align", "left", "center", "right"]],
     td: [["align", "left", "center", "right"]],
@@ -164,6 +165,7 @@ function sanitizeMdastTree(
   baseUrl: string,
   definitions: ReadonlyMap<string, Definition>,
   noteTitle?: (id:string)=>string | undefined,
+  registerNote?: (id: string) => string,
 ): void {
   const nextChildren: MdastNode[] = [];
 
@@ -195,12 +197,16 @@ function sanitizeMdastTree(
 
     // 3. リンク・参照式リンクノードは共通ヘルパーで URL を検証・解決し、拒否時はラベルをテキスト（子要素）として残す
     if (child.type === "link" || child.type === "linkReference") {
-      sanitizeMdastTree(child, baseUrl, definitions, noteTitle);
+      sanitizeMdastTree(child, baseUrl, definitions, noteTitle, registerNote);
 
       if (child.type==="link" && child.url.startsWith("note:")) {
         const id=child.url.slice(5);
         const title=validNoteId(id) ? noteTitle?.(id) : undefined;
-        if (title) nextChildren.push({type:"emphasis",data:{hName:"span"},children:[{type:"text",value:title}]});
+        if (title) nextChildren.push({
+          type: "emphasis",
+          data: { hName: "span", ...(registerNote ? { hProperties: { dataNoteSlot: registerNote(id) } } : {}) },
+          children: [{ type: "text", value: title }],
+        });
         else nextChildren.push({type:"text",value:"ノート参照"});
         continue;
       }
@@ -253,7 +259,7 @@ function sanitizeMdastTree(
       } else {
         child.start = null;
       }
-      sanitizeMdastTree(child, baseUrl, definitions, noteTitle);
+      sanitizeMdastTree(child, baseUrl, definitions, noteTitle, registerNote);
       nextChildren.push(child);
       continue;
     }
@@ -261,13 +267,13 @@ function sanitizeMdastTree(
     // 6. GFM タスクリストのチェックボックス（<input> フォーム要素）を抑止する
     if (child.type === "listItem") {
       child.checked = null;
-      sanitizeMdastTree(child, baseUrl, definitions, noteTitle);
+      sanitizeMdastTree(child, baseUrl, definitions, noteTitle, registerNote);
       nextChildren.push(child);
       continue;
     }
 
     if (isParentNode(child)) {
-      sanitizeMdastTree(child, baseUrl, definitions, noteTitle);
+      sanitizeMdastTree(child, baseUrl, definitions, noteTitle, registerNote);
     }
     nextChildren.push(child);
   }
@@ -275,15 +281,18 @@ function sanitizeMdastTree(
   node.children = nextChildren as MdastParent["children"];
 }
 
-function remarkEnforceMarkdownPolicy(options: { readonly baseUrl: string; readonly noteTitle?: (id:string)=>string | undefined }) {
+function remarkEnforceMarkdownPolicy(options: { readonly baseUrl: string; readonly noteTitle?: (id:string)=>string | undefined; readonly registerNote?: (id: string) => string }) {
   return (tree: MdastRoot) => {
     const definitions = new Map<string, Definition>();
     collectDefinitions(tree, definitions);
-    sanitizeMdastTree(tree, options.baseUrl, definitions, options.noteTitle);
+    sanitizeMdastTree(tree, options.baseUrl, definitions, options.noteTitle, options.registerNote);
   };
 }
 
+export type NoteOpenHandler = (id: string, triggerElement: HTMLElement) => void;
+
 export interface RenderMarkdownOptions {
+  readonly onNoteOpen?: NoteOpenHandler;
   /** Only metadata from an explicitly bound, CURRENT project listing. No IO. */
   readonly noteTitle?: (id:string)=>string | undefined;
   /** 同一オリジン判定および相対 URL 解決に使う基準 URL（テストで注入可能） */
@@ -297,11 +306,19 @@ export function renderMarkdownToHast(
   source: string,
   options: RenderMarkdownOptions = {},
 ): HastRoot {
+  return buildMarkdownHast(source, options);
+}
+
+function buildMarkdownHast(
+  source: string,
+  options: RenderMarkdownOptions,
+  registerNote?: (id: string) => string,
+): HastRoot {
   const baseUrl = options.baseUrl ?? resolveDefaultBaseUrl();
   const processor = unified()
     .use(remarkParse)
     .use(remarkGfm)
-    .use(remarkEnforceMarkdownPolicy, { baseUrl, noteTitle: options.noteTitle })
+    .use(remarkEnforceMarkdownPolicy, { baseUrl, noteTitle: options.noteTitle, registerNote })
     .use(remarkRehype, { allowDangerousHtml: false })
     .use(rehypeSanitize, STRICT_SANITIZE_SCHEMA);
 
@@ -316,12 +333,35 @@ export function renderMarkdownToReact(
   source: string,
   options: RenderMarkdownOptions = {},
 ): ReactNode {
-  const hast = renderMarkdownToHast(source, options);
+  // No document ID in the HTML/DOM. Only the actual note: transformer can allocate a slot.
+  const resolved = new Map<string, string>();
+  const open = options.onNoteOpen;
+  const hast = buildMarkdownHast(source, options, open ? (id) => {
+    const slot = String(resolved.size);
+    resolved.set(slot, id);
+    return slot;
+  } : undefined);
   return toJsxRuntime(hast, {
     Fragment,
     jsx,
     jsxs,
-    components: { pre: CodeBlockWithCopy, span: ({children}: {children?:ReactNode}) => createElement("span",{className:"cv-note-chip"},createElement(FileText,{"aria-hidden":true,size:14}),children) },
+    components: {
+      pre: CodeBlockWithCopy,
+      span: (props: { children?: ReactNode; "data-note-slot"?: string }) => {
+        const slot = props["data-note-slot"];
+        const id = typeof slot === "string" ? resolved.get(slot) : undefined;
+        const icon = createElement(FileText, { "aria-hidden": true, size: 14 });
+        if (!open || !id) return createElement("span", { className: "cv-note-chip" }, icon, props.children);
+        return createElement("button", {
+          className: "cv-note-chip",
+          type: "button",
+          onClick: (event: MouseEvent<HTMLButtonElement>) => {
+            event.stopPropagation();
+            if (validNoteId(id) && options.noteTitle?.(id)) open(id, event.currentTarget);
+          },
+        }, icon, props.children);
+      },
+    },
     tableCellAlignToStyle: false,
   });
 }

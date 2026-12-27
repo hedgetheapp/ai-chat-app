@@ -1,12 +1,13 @@
 import type { NoteIndex } from "../documents/note-index";
 import { current, type NoteScope } from "../documents/note-reference";
 import { useMemo, useSyncExternalStore } from "react";
-import { renderMarkdownToReact } from "../lib/markdown/pipeline";
+import { type NoteOpenHandler, renderMarkdownToReact } from "../lib/markdown/pipeline";
 import { cn } from "../lib/utils";
 
 const none=()=>false;
 const noSubscribe=()=>()=>{};
 export interface MarkdownProps {
+  readonly onNoteOpen?: NoteOpenHandler;
   /** Supply only a current authenticated conversation binding and title-only snapshot
    * of its project listing. Never pass a global/project-switch cache. */
   readonly noteView?: { readonly conversationId:string; readonly scope:NoteScope; readonly index:NoteIndex };
@@ -21,14 +22,17 @@ export interface MarkdownProps {
  * B4s1 §1.6 準拠の安全な Markdown 表示コンポーネント。
  * 派生文字列（タイトル・抜粋・ラベル等）には使わず、明示指定した本文のみに使用する。
  */
-export function Markdown({ content, baseUrl, className, noteView }: MarkdownProps) {
+export function Markdown({ content, baseUrl, className, noteView, onNoteOpen }: MarkdownProps) {
   const scope=noteView?.scope;
   const live=useSyncExternalStore(scope?.subscribe ?? noSubscribe,scope?.isCurrent ?? none,none);
   const ok=live && !!noteView && scope===noteView.index.scope && current(scope,noteView.conversationId);
   const rendered=useMemo(()=> {
     const titles = new Map(ok ? noteView?.index.notes.map(n=>[n.id,n.title] as const) : []);
-    return renderMarkdownToReact(content,{baseUrl, noteTitle:id => titles.get(id)});
-  },[content,baseUrl,ok,noteView]);
+    // isCurrent is checked again at activation, even before React commits the invalidation.
+    const noteTitle = (id: string) => ok && scope && noteView && scope === noteView.index.scope &&
+      scope.isCurrent() && current(scope, noteView.conversationId) ? titles.get(id) : undefined;
+    return renderMarkdownToReact(content, { baseUrl, noteTitle, onNoteOpen: ok ? onNoteOpen : undefined });
+  },[content,baseUrl,ok,noteView,scope,onNoteOpen]);
 
   return (
     <div

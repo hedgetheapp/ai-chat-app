@@ -24,6 +24,7 @@ import {
 } from "./api";
 import { ConversationComposer, storageBlocked } from "./composer";
 import { ConfirmBar } from "./confirm-bar";
+import { useOpenNote } from "../documents/use-open-note";
 import { readNoteIndex, type NoteIndex } from "../documents/note-index";
 import type { NoteScope } from "../documents/note-reference";
 import { ConversationStopBar } from "./conversation-stop";
@@ -157,6 +158,7 @@ export function ConversationView({
   className,
 }: ConversationViewProps) {
   const openJob = useOpenJobDetail();
+  const openNote = useOpenNote();
   const engine = useOutboxEngine();
   const workspace = useThreadWorkspace();
   const publishMembers = useThreadMemberSource();
@@ -1211,6 +1213,7 @@ export function ConversationView({
                     }
                     membersById={membersById}
                     noteView={noteView}
+                    onNoteOpen={openNote}
                     projects={projects}
                     isMainConversation={isMainConversation}
                     viewProjectId={projectId}
@@ -1267,6 +1270,8 @@ export function ConversationView({
                               isMainConversation={isMainConversation}
                               viewProjectId={projectId}
                               rootMessage={row.message}
+                              rootNoteView={noteView}
+                              onNoteOpen={openNote}
                               membersById={membersById}
                               candidateMembers={candidateMembers}
                               membersLoading={membersLoading}
