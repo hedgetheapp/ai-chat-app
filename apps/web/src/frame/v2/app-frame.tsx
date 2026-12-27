@@ -13,7 +13,7 @@ import { PROJECT_TABS } from "../../conversation/screens";
 import { conversationSessionStore } from "../../conversation/store";
 import { groupCards } from "../../conversation/thread-index-model";
 import { CompanionNotes } from "../../conversation/companion-notes";
-import { ThreadPanels } from "../../conversation/thread-panels";
+import { DesktopPanelTabs, ThreadPanels } from "../../conversation/thread-panels";
 import { useThreadWorkspace } from "../../conversation/thread-workspace";
 import { cn } from "../../lib/utils";
 import { useWindows, WindowHost } from "../../windows";
@@ -714,9 +714,16 @@ function Workspace({ pathname }: { pathname: string }) {
           {seam("right")}
           <aside id="c1-right" aria-label="コンパニオン" className="v2-side">
             <header className="v2-bar">
-              <strong className="flex-1">コンパニオン</strong>
-              {panelActive && <button type="button" aria-pressed={showingNotes}
-                onClick={() => visitNotes(showingNotes ? null : requestKey)}>ノート</button>}
+              {panelActive ? (
+                <DesktopPanelTabs
+                  project={currentProjectKey}
+                  notesSelected={showingNotes}
+                  onNotes={() => visitNotes(requestKey)}
+                  onLeaveNotes={() => visitNotes(null)}
+                />
+              ) : (
+                <span aria-hidden="true" className="flex-1" />
+              )}
               {toggle("right")}
             </header>
             {/* G3 companion content. The operating-status exit lives in the left-nav
@@ -724,7 +731,7 @@ function Workspace({ pathname }: { pathname: string }) {
             {panelActive ? (
               <>
                 <div hidden={showingNotes} style={{ display: showingNotes ? "none" : "contents" }}>
-                  <ThreadPanels project={currentProjectKey} />
+                  <ThreadPanels project={currentProjectKey} headerInFrame />
                 </div>
                 {showingNotes && <CompanionNotes scope={noteScope} choices={noteChoices.current}
                   onOpenCreateArea={() => {
