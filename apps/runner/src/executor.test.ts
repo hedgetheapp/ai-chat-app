@@ -282,7 +282,8 @@ describe("JobExecutor", () => {
       expect(executor.activeCount()).toBe(0);
     });
 
-    // ライブ送信は最初の変化が即時、残りは完了直前の flush で最新1件だけ。
+    // ライブ送信は最初の変化が即時。残りは最小間隔（4秒）内なので保持されたまま
+    // 完了時に捨てられ、蓄積ステップとして complete に同梱される。
     const progressCalls = api.callsFor("progress");
     expect(progressCalls.map((call) => call.body)).toEqual([
       {
@@ -292,18 +293,10 @@ describe("JobExecutor", () => {
         kind: "phase",
         phase: "考え中",
       },
-      {
-        lease_token: "lease-job",
-        attempt_generation: 2,
-        seq: 2,
-        kind: "public_summary",
-        text: "要約2",
-      },
     ]);
     expect(api.calls.map(({ action }) => action)).toEqual([
       "claim",
       "started",
-      "progress",
       "progress",
       "complete",
     ]);
@@ -341,6 +334,52 @@ describe("JobExecutor", () => {
       session_outcome: normalized,
       runtime_env_id: "runtime",
     });
+  });
+
+  it("進捗送信が保留したままでも complete を待たせず、蓄積ステップを同梱する", async () => {
+    const { api, adapter, executor, enqueue } = await setup();
+    const start = adapter.start.bind(adapter);
+    vi.spyOn(adapter, "start").mockImplementation((input) => {
+      input.onProgress?.({ kind: "public_summary", text: "思考1", stepKind: "thought" });
+      return start(input);
+    });
+
+    // 進捗 POST は応答が返らないまま（送信が保留したまま）にする。
+    let progressSettled = false;
+    let releaseProgress: ((response: Response) => void) | undefined;
+    api.next("progress", () =>
+      new Promise<Response>((resolve) => {
+        releaseProgress = resolve;
+      }).finally(() => {
+        progressSettled = true;
+      }),
+    );
+
+    enqueue();
+    executor.requestClaim();
+
+    await vi.waitFor(() => expect(api.callsFor("progress")).toHaveLength(1));
+    // 保留中の進捗送信を待つ実装では 1000ms 待たされるため、
+    // それより十分短い上限で「待たずに complete へ進む」ことを判定する。
+    await vi.waitFor(() => expect(api.callsFor("complete")).toHaveLength(1), {
+      timeout: 600,
+      interval: 10,
+    });
+
+    expect(progressSettled).toBe(false);
+    expect(api.calls.map(({ action }) => action)).toEqual([
+      "claim",
+      "started",
+      "progress",
+      "complete",
+    ]);
+    expect(api.callsFor("complete")[0]?.body.payload).toEqual({
+      content_md: "回答",
+      public_steps: { v: 1, items: [{ kind: "thought", text: "思考1" }] },
+    });
+
+    await vi.waitFor(() => expect(executor.activeCount()).toBe(0));
+    releaseProgress?.(Response.json({ accepted: true }));
   });
 
   it("失敗時はステップを保存せず complete を送らない", async () => {

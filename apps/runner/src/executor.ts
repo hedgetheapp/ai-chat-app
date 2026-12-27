@@ -658,8 +658,9 @@ export class JobExecutor {
       return;
     }
 
-    // 完了直前に保持中の最新進捗を送り切り、蓄積ステップを complete に同梱する。
-    await progress.flush();
+    // 完了直前：保持中の最新進捗は送らずに捨て（complete を待たせない）、
+    // 蓄積ステップだけを complete に同梱する。
+    progress.discard();
     const steps = progress.accumulatedSteps();
     const body = completeBody(
       job,
