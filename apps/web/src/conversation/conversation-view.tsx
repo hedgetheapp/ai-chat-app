@@ -1,3 +1,5 @@
+import { openPendingFromMessage } from "./pending-thread-entry";
+import { PendingThreadPanel } from "./pending-thread-panel";
 import { Link } from "@tanstack/react-router";
 import {
   useCallback,
@@ -17,7 +19,6 @@ import { useOutboxEngine, useProjects, useProvidersStatus } from "../frame";
 import { cn } from "../lib/utils";
 import {
   ConversationApiError,
-  createOrOpenThread,
   fetchConversations,
   fetchMembers,
   fetchProjectMembers,
@@ -164,6 +165,12 @@ export function ConversationView({
   const publishMembers = useThreadMemberSource();
   const publishDisplayMembers = workspace?.publishDisplayMembers;
   const surface = useRef(Symbol("conversation-surface"));
+  const pendingOwner = useMemo(()=>Symbol("pending-owner"),[conversationId,projectId]);
+  const slot=workspace?.slot;
+  useLayoutEffect(()=> {
+    slot?.attach(pendingOwner);
+    return ()=>slot?.detach(pendingOwner);
+  },[slot,pendingOwner]);
   const getLandingHost = workspace?.getLandingHost,
     showLanding = workspace?.showLanding;
   const activeWorkspace = useRef(workspace);
@@ -823,6 +830,17 @@ export function ConversationView({
   const handleToggleThread = useCallback(
     async (rootMessageId: string, openOnly = false): Promise<string | null> => {
       setThreadActionError(null);
+      const live=activeWorkspace.current, current=live?.slot.get();
+      if (live && current?.local.binding.parentId===conversationId &&
+          current.local.binding.rootMessageId===rootMessageId && current.local.binding.projectId===projectId) {
+        const prev=current.local.binding;
+        if (prev.owner !== pendingOwner) {
+          if (!live.slot.adopt(current,{...prev,owner:pendingOwner,surface:surface.current,activation:Symbol(),path:live.path}))
+            return "このスレッドは別の表示が所有しています";
+        }
+        if(openOnly) {live.setTab("thread");return null;}
+        return live.close()?null:"未保存の入力があります";
+      }
       if (conversationSessionStore.getViewState(conversationId).expandedThreads[rootMessageId]) {
         const existing =
           conversationSessionStore.getViewState(conversationId).expandedThreads[rootMessageId];
@@ -867,34 +885,14 @@ export function ConversationView({
         return msg;
       }
 
-      try {
-        const threadDetail = await createOrOpenThread(conversationId, rootMessageId);
-        if (!matchesThread(threadDetail, conversationId, projectId, rootMessageId)) {
-          setThreadActionError("スレッドの分岐元を確認できません");
-          return "スレッドの分岐元を確認できません";
-        }
-        conversationSessionStore.expandThread(conversationId, {
-          verifiedParent: true,
-          threadConversationId: threadDetail.id,
-          rootMessageId,
-          title: threadDetail.title,
-          isArchived: threadDetail.is_archived === 1,
-        });
-        return null;
-      } catch (err) {
-        const msg =
-          err instanceof ConversationApiError
-            ? err.code === "root_not_branchable"
-              ? "この発言からはスレッドを作成できません"
-              : err.code === "conversation_archived"
-                ? "アーカイブ済みのためスレッドを作成できません"
-                : err.message
-            : "スレッドを開けませんでした";
-        setThreadActionError(msg);
-        return msg;
-      }
+      const root=session.displayState.rows.find(r=>r.kind==="confirmed" && r.message_id===rootMessageId);
+      if (!live || !visible || !root || root.kind!=="confirmed") return "表示中の分岐元を確認できません";
+      const opened=openPendingFromMessage(root.message,{parentId:conversationId,projectId,rootMessageId,
+        path:live.path,owner:pendingOwner,surface:surface.current},live.openPending);
+      if (!opened) {const msg="未保存の入力または未確認の作成結果があります。既存のパネルと一覧を確認してください。";setThreadActionError(msg);return msg;}
+      return null;
     },
-    [conversationId, isArchived, projectId, session.threadReplyCounts],
+    [conversationId, isArchived, projectId, session.threadReplyCounts,session.displayState.rows,visible,pendingOwner],
   );
   const handleContinueThread = async (rootId: string) => {
     if (continuing.current.has(rootId)) return null;
@@ -1049,6 +1047,25 @@ export function ConversationView({
         className,
       )}
     >
+      {workspace && workspace.pending && workspace.portal &&
+       workspace.pending.local.binding.owner===pendingOwner &&
+       workspace.pending.local.binding.path===workspace.path && (
+        <PendingThreadPanel slot={workspace.slot} state={workspace.pending} portal={workspace.portal}
+          visible={visible && workspace.tab==="thread" && !!workspace.host?.isConnected}
+          members={candidateMembers} blocked={isArchived || paused>0 || hasZeroEnabledProviders || membersLoading || !!membersError}
+          eligibleRoot={()=>{
+            const w=activeWorkspace.current, b=workspace.pending?.local.binding;
+            if (!w || !b || !visible || w.slot.get()?.local.binding!==b || w.tab!=="thread" || w.path!==b.path ||
+              w.portal?.parentNode!==w.host || !w.host?.isConnected || w.host.closest("[hidden]")) return false;
+            const snapshot=conversationSession(engine,conversationId).snapshot();
+            if(snapshot.syncError || !snapshot.hasCaughtUpToBoundary ||
+              snapshot.displayState.rows.some(r=>r.kind==="local" && r.entry.state==="paused_auth")) return false;
+            return snapshot.displayState.rows.some(r=>r.kind==="confirmed" && r.message_id===b.rootMessageId &&
+              r.message.id===b.rootMessageId && r.message.sender_member_id===b.rootMemberId &&
+              isPublicThreadRoot(r.message,conversationId,projectId));
+          }}
+          close={()=>workspace.close()} onSent={()=>{refreshCount();}}/>
+      )}
       {!isInWindow && paused > 0 && (
         <div className="cv-warning" role="alert">
           認証が期限切れのため送信を停止しています（未達 {paused}件）{" "}
@@ -1231,7 +1248,8 @@ export function ConversationView({
                     onRerunWithProject={isMainConversation ? handleRerunWithProject : undefined}
                     onOpenThreadForOrigin={handleContinueThread}
                     threadSlot={
-                      row.kind === "confirmed" && expandedThread ? (
+                      row.kind === "confirmed" && expandedThread && !(workspace?.pending?.local.binding.rootMessageId===row.message_id &&
+                       workspace.pending.local.binding.parentId===conversationId) ? (
                         <ThreadHandoff
                           surface={surface.current}
                           mini={isInWindow}

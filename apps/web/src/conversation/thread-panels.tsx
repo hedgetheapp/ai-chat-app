@@ -41,8 +41,8 @@ export function ThreadPanels({
     project !== null && suppliedBoard?.projectId === project ? suppliedBoard : undefined;
   const count = matchingBoard?.confirmationCount;
   const showCount = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
-  const targetInPath = !!c.target && c.target.path === c.path;
-  const listVisible = c.tab === "list" || (c.tab === "thread" && !c.target);
+  const targetInPath = (!!c.target && c.target.path === c.path) || c.pending?.local.binding.path === c.path;
+  const listVisible = c.tab === "list" || (c.tab === "thread" && !c.target && !c.pending);
   return (
     // biome-ignore lint/a11y/useAriaPropsSupportedByRole: aria-modal はモバイル時（role="dialog"）にだけ付き、PC 時は region として aria-label のみを使うため
     <div
@@ -92,6 +92,7 @@ export function ThreadPanels({
           ← 一覧へ
         </button>
       )}
+      {c.tab !== "thread" && targetInPath && <button type="button" onClick={()=>c.setTab("thread")}>開いているスレッドに戻る</button>}
       {listVisible ? (
         <ThreadIndex key={project ?? ""} origin="chat" project={project} />
       ) : c.tab === "board" ? (

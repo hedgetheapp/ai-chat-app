@@ -1,3 +1,5 @@
+import { PendingThreadSlot } from "./pending-thread-slot";
+import type { PendingThreadBinding } from "./pending-thread-local";
 import {
   createContext,
   type ReactNode,
@@ -8,6 +10,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
 import { fetchMembers } from "./api";
@@ -44,10 +47,15 @@ const equal = (a: ThreadRef, b: ThreadRef) =>
   a.parent_id === b.parent_id &&
   a.root_id === b.root_id &&
   a.project_id === b.project_id;
+type PendingPresentation = {kind:"pending";path:string;owner:symbol;surface:symbol;
+  ref:{id:null;parent_id:string;project_id:string|null;root_id:string}};
 type Workspace = {
+  slot: PendingThreadSlot;
+  pending: ReturnType<PendingThreadSlot["get"]>;
+  openPending: (b:PendingThreadBinding)=>boolean;
   tab: PanelTab;
   setTab: (t: PanelTab) => void;
-  target: Target | null;
+  target: Target | PendingPresentation | null;
   open: (t: TargetInput) => boolean;
   release: (id: symbol) => void;
   close: () => boolean;
@@ -103,13 +111,18 @@ export function ThreadWorkspace({
   dirty = false,
   isDirtyNow,
   authPaused = false,
+  pendingSlot,
 }: {
   children: ReactNode;
   path?: string;
   dirty?: boolean;
   isDirtyNow?: () => boolean;
   authPaused?: boolean;
+  pendingSlot?: PendingThreadSlot;
 }) {
+  const [privateSlot] = useState(()=>new PendingThreadSlot());
+  const slot = pendingSlot ?? privateSlot;
+  const pending = useSyncExternalStore(slot.subscribe,slot.get);
   const [tab, setTab] = useState<PanelTab>("list"),
     [target, setTarget] = useState<Target | null>(null);
   const targetRef = useRef<Target | null>(null),
@@ -266,13 +279,13 @@ export function ThreadWorkspace({
     return () => ac.abort();
   }, [needMembers, seq]);
   const allowed = useCallback(() => {
-    if (!(dirtyNowRef.current?.() ?? dirtyRef.current)) return true;
+    if (!slot.dirty() && !(dirtyNowRef.current?.() ?? dirtyRef.current)) return true;
     setNotice(
       "未保存の入力があります。元のスレッドで保存するか既存の編集操作で取り消してから切り替えてください。",
     );
     setTab("thread");
     return false;
-  }, []);
+  }, [slot]);
   const clear = useCallback((old: Target) => {
     if (targetRef.current !== old) return;
     targetRef.current = null;
@@ -282,22 +295,29 @@ export function ThreadWorkspace({
   }, []);
   const close = useCallback(() => {
     const old = targetRef.current;
+    if (slot.get()) {
+      if (!allowed() || !slot.close(true)) return false;
+      setTab("list"); setNotice(null); return true;
+    }
     if (!old) return true;
     if (!allowed()) return false;
     clear(old);
     setTab("list");
     return true;
-  }, [allowed, clear]);
+  }, [allowed, clear, slot]);
   const closePath = useCallback(
     (oldPath: string) => {
       const old = targetRef.current;
+      if (slot.get()?.local.binding.path === oldPath && allowed()) {
+        slot.close(true);setTab("list");
+      }
       if (old?.path === oldPath) {
         if (!allowed()) return;
         clear(old);
         setTab("list");
       }
     },
-    [allowed, clear],
+    [allowed, clear, slot],
   );
   const previousPath = useRef(path);
   useLayoutEffect(() => {
@@ -309,6 +329,7 @@ export function ThreadWorkspace({
   }, [path, closePath]);
   const open = useCallback(
     (t: TargetInput) => {
+      if (slot.get() && (!allowed() || !slot.close(true))) return false;
       const old = targetRef.current;
       if (old && old.path === pathRef.current && equal(old.ref, t.ref)) {
         if (old.kind === "origin" && t.kind === "origin" && old.owner !== t.owner) {
@@ -338,8 +359,18 @@ export function ThreadWorkspace({
       if (old?.kind === "origin" && (t.kind !== "origin" || old.owner !== t.owner)) old.dismiss();
       return true;
     },
-    [allowed],
+    [allowed, slot],
   );
+  const openPending = useCallback((b:PendingThreadBinding)=>{
+    if (b.path !== pathRef.current) return false;
+    const curr=slot.get();
+    if (curr && curr.local.binding === b) {setTab("thread");return true;}
+    if (!allowed()) return false;
+    if (curr && !slot.close(true)) return false;
+    if (!slot.open(b,true)) return false;
+    const old=targetRef.current;if(old) clear(old);
+    setTab("thread");setNotice(null);return true;
+  },[allowed,clear,slot]);
   const release = useCallback((id: symbol) => {
     const old = targetRef.current;
     if (old?.kind === "origin" && old.owner === id) {
@@ -396,11 +427,19 @@ export function ThreadWorkspace({
     },
     [portal],
   );
+  const pb=pending?.local.binding;
+  // The existing frame opens its actual desktop/mobile host on a truthy
+  // target. This presentation is NOT a ThreadRef: it has no server id.
+  const presented=useMemo<PendingPresentation|null>(()=>pb?{
+    kind:"pending",path:pb.path,owner:pb.owner,surface:pb.surface,
+    ref:{id:null,parent_id:pb.parentId,project_id:pb.projectId,root_id:pb.rootMessageId}
+  }:null,[pb]);
   const v = useMemo(
     () => ({
+      slot, pending, openPending,
       tab,
       setTab,
-      target,
+      target: presented ?? target,
       open,
       release,
       close,
@@ -432,6 +471,7 @@ export function ThreadWorkspace({
       notice,
     }),
     [
+      presented, slot, pending, openPending,
       tab,
       target,
       open,

@@ -1,3 +1,4 @@
+import { PendingThreadSlot } from "./conversation/pending-thread-slot";
 import {
   createRootRoute,
   createRoute,
@@ -5,8 +6,9 @@ import {
   Outlet,
   type RouterHistory,
   useRouterState,
+  useBlocker,
 } from "@tanstack/react-router";
-import { lazy, type ReactNode, Suspense } from "react";
+import { lazy, type ReactNode, Suspense, useState, useSyncExternalStore, useLayoutEffect } from "react";
 import {
   MainConversationScreen,
   ProjectWorkspaceScreen,
@@ -102,11 +104,20 @@ function buildRouteTree(options?: AppRouterOptions) {
   // biome-ignore lint/correctness/noComponentHookFactories: AppWithThreads is defined once per route tree, outside React's render cycle.
   function AppWithThreads() {
     const path = useRouterState({ select: (s) => s.location.pathname });
-    const { hasUnsavedChanges, hasUnsavedChangesNow } = useUnsavedChanges();
+    const { hasUnsavedChanges, hasUnsavedChangesNow, setDirty } = useUnsavedChanges();
     const authPaused = useOutboxSnapshot().meta?.auth_paused === true;
+    const [slot]=useState(()=>new PendingThreadSlot());
+    const dirtyPending=useSyncExternalStore(slot.subscribe,slot.dirty);
+    useLayoutEffect(()=>{
+      const sync=()=>setDirty("thread-workspace:pending",slot.dirty());
+      sync();const stop=slot.subscribe(sync);
+      return ()=>{stop();setDirty("thread-workspace:pending",false);};
+    },[slot,setDirty]);
+    useBlocker({shouldBlockFn:()=>slot.dirty(), enableBeforeUnload:dirtyPending});
     if (path === "/login") return <AppFrame />;
     return (
       <ThreadWorkspace
+        pendingSlot={slot}
         path={path.replace(/\/+$/, "") || "/"}
         dirty={hasUnsavedChanges}
         isDirtyNow={hasUnsavedChangesNow}
