@@ -66,7 +66,7 @@ export function createAuth(
       },
       expiresIn: 7 * 24 * 60 * 60,
       updateAge: 24 * 60 * 60,
-      cookieCache: { enabled: false },
+      cookieCache: { enabled: true, maxAge: 300 },
     },
     // B7 の試行制限は Worker がパスワード検証前に IP 単位で行う。
     // 二重制限でしきい値が不定になるのを避けるため、組み込み制限は無効化する。

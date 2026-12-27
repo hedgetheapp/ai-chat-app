@@ -187,7 +187,7 @@ function stubDeferredAvatarDecode() {
       const url = `blob:avatar-${++nextId}`;
       if (file instanceof File) {
         urlByFile.set(file, url);
-        dataUrlBySrc.set(url, `data:image/png;base64,${btoa(file.name)}`);
+        dataUrlBySrc.set(url, `data:image/webp;base64,${btoa(file.name)}`);
       }
       return url;
     }),
@@ -227,7 +227,7 @@ function stubDeferredAvatarDecode() {
       }) as unknown as CanvasRenderingContext2D,
   );
   vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockImplementation(
-    () => dataUrlBySrc.get(drawnSrc) ?? "data:image/png;base64,AAAA",
+    () => dataUrlBySrc.get(drawnSrc) ?? "data:image/webp;base64,AAAA",
   );
 
   return {
