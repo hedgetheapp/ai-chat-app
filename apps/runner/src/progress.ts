@@ -109,7 +109,6 @@ export class ProgressPipeline {
     this.clearResendTimer();
   }
 
-
   private pump(): void {
     if (this.closed || this.inFlight || !this.pending || this.timer) return;
     if (!this.isLiveProgress && this.intermediateSent >= this.maxIntermediateSends) return;
