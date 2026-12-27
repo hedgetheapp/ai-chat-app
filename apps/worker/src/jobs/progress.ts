@@ -356,7 +356,9 @@ export function registerProgressRoutes(
     if (ownershipVerified) {
       try {
         const snapshot = await db
-          .prepare("SELECT attempt_generation, accepted_seq FROM job_live_progress WHERE job_id = ?")
+          .prepare(
+            "SELECT attempt_generation, accepted_seq FROM job_live_progress WHERE job_id = ?",
+          )
           .bind(id)
           .first<{ attempt_generation: number; accepted_seq: number }>();
         if (
