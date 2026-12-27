@@ -4085,6 +4085,616 @@ describe("Conversation screen & component tests (T-23)", () => {
         restore();
       }
     }, 15000);
+
+    it("10. 世代変化と実ID側の既存下書き／送信ロックが重なっても両方残り、重複送信せず回復先から再開できる", async () => {
+      const restore = setupDialogAndMedia();
+      let releaseStalePost: (() => void) | undefined;
+      let releaseRealLock: (() => void) | null = null;
+      try {
+        const staleGate = new Promise<void>((resolve) => {
+          releaseStalePost = resolve;
+        });
+        let postCount = 0;
+        const sentMessages: { conversation_id: string; content_md: string }[] = [];
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (method === "POST" && url.includes("/api/v1/conversations/conv-main/threads")) {
+            postCount++;
+            await staleGate;
+            return jsonResponse(
+              makeConversationDetail({
+                id: "thread-stale-conflict-1",
+                scope_type: "thread",
+                parent_conversation_id: "conv-main",
+                root_message_id: "msg-new",
+                title: "競合回復スレッド",
+                is_archived: 0,
+              }),
+            );
+          }
+          if (url.includes("/api/v1/runner/status")) {
+            return jsonResponse({
+              judged_at: new Date().toISOString(),
+              online_window_sec: 150,
+              runners: [],
+            });
+          }
+          if (url.includes("/api/v1/providers")) {
+            return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+          }
+          if (url.includes("/api/v1/projects")) return jsonResponse({ projects: PROJECTS });
+          if (url.includes("/api/v1/members")) return jsonResponse({ members: MEMBERS });
+          if (url.includes("/api/v1/conversations/conv-main/sync")) {
+            return jsonResponse(
+              makeSyncResponse({
+                conversation_id: "conv-main",
+                boundary_seq: 1,
+                applied_last_seq: 1,
+                messages: [
+                  makeMessage({
+                    id: "msg-new",
+                    server_seq: 1,
+                    turn_seq: 1,
+                    content_md: "新規スレッド起点",
+                  }),
+                ],
+              }),
+            );
+          }
+          if (url.endsWith("/api/v1/conversations/thread-stale-conflict-1")) {
+            return jsonResponse(
+              makeConversationDetail({
+                id: "thread-stale-conflict-1",
+                scope_type: "thread",
+                parent_conversation_id: "conv-main",
+                root_message_id: "msg-new",
+                title: "競合回復スレッド",
+                is_archived: 0,
+              }),
+            );
+          }
+          if (url.includes("/api/v1/conversations/thread-stale-conflict-1/sync")) {
+            return jsonResponse(
+              makeSyncResponse({
+                conversation_id: "thread-stale-conflict-1",
+                boundary_seq: 0,
+                applied_last_seq: 0,
+                messages: [],
+              }),
+            );
+          }
+          return jsonResponse({}, 404);
+        });
+        const engine = createTestEngine("u26-stale-real-conflict", {
+          sendMessage: async (conversationId, payload) => {
+            sentMessages.push({
+              conversation_id: conversationId,
+              content_md: payload.content_md,
+            });
+            return {
+              status: 200,
+              body: {
+                id: "srv-msg-stale-conflict",
+                conversation_id: conversationId,
+                server_seq: 1,
+                turn_seq: 1,
+              },
+            };
+          },
+        });
+        const enqueueSpy = vi.spyOn(engine, "enqueue");
+
+        // 実ID側に既存下書きと送信ロックを事前配置
+        conversationSessionStore.setComposerDraft("thread-stale-conflict-1", {
+          content: "実ID側の既存本文",
+          recipientMemberIds: ["mem-ai-1"],
+          saveError: null,
+        });
+        releaseRealLock = conversationSessionStore.beginSend("thread-stale-conflict-1");
+        expect(releaseRealLock).not.toBeNull();
+
+        renderInProviders(
+          <ConversationView
+            conversationId="conv-main"
+            displayTitle="メイン会話"
+            isMainConversation
+            projectId={null}
+            isArchived={false}
+          />,
+          engine,
+        );
+        await screen.findByTestId("message-row-msg-new");
+        openThreadFromMenu("message-row-msg-new");
+        const firstPending = await screen.findByTestId("inline-thread-pending-msg-new");
+        const firstComposer = within(firstPending).getByTestId(
+          "conversation-composer-pending-msg-new",
+        );
+        fireEvent.change(within(firstComposer).getByTestId("composer-input-pending-msg-new"), {
+          target: { value: "古いセッションの本文" },
+        });
+        selectStageOneRecipient(firstComposer, "ボブ");
+        fireEvent.click(within(firstComposer).getByTestId("composer-submit-pending-msg-new"));
+        await waitFor(() => expect(postCount).toBe(1));
+
+        // 作成POST中に閉じて開き直す（別セッション）
+        act(() => {
+          conversationSessionStore.collapseThread("conv-main", "msg-new");
+        });
+        await waitFor(() =>
+          expect(screen.queryByTestId("inline-thread-pending-msg-new")).toBeNull(),
+        );
+        openThreadFromMenu("message-row-msg-new");
+        const reopened = await screen.findByTestId("inline-thread-pending-msg-new");
+        fireEvent.change(within(reopened).getByTestId("composer-input-pending-msg-new"), {
+          target: { value: "新しいセッションの下書き" },
+        });
+
+        await act(async () => releaseStalePost?.());
+        await waitFor(
+          () =>
+            expect(conversationSessionStore.isPendingThreadSubmitting("conv-main", "msg-new")).toBe(
+              false,
+            ),
+          { timeout: 5000 },
+        );
+
+        // 旧本文は専用回復レコードへ保持され、実IDの既存下書き・ロック・新セッション下書きをすべて保持
+        expect(enqueueSpy).not.toHaveBeenCalled();
+        expect(sentMessages).toHaveLength(0);
+        expect(
+          conversationSessionStore.getViewState("thread-stale-conflict-1").composerDraft,
+        ).toEqual({
+          content: "実ID側の既存本文",
+          recipientMemberIds: ["mem-ai-1"],
+          saveError: null,
+          saveOutcomeUnknown: false,
+        });
+        expect(conversationSessionStore.isSubmitting("thread-stale-conflict-1")).toBe(true);
+        expect(within(reopened).getByTestId("composer-input-pending-msg-new")).toHaveValue(
+          "新しいセッションの下書き",
+        );
+
+        const recoveries = conversationSessionStore.getPendingSendRecoveries("conv-main");
+        expect(recoveries).toHaveLength(1);
+        expect(recoveries[0]).toMatchObject({
+          parentConversationId: "conv-main",
+          rootMessageId: "msg-new",
+          threadConversationId: "thread-stale-conflict-1",
+          content: "古いセッションの本文",
+          recipientMemberIds: ["mem-ai-2"],
+        });
+
+        const recoveryRegion = await screen.findByTestId("pending-send-recoveries");
+        expect(recoveryRegion).toHaveTextContent("古いセッションの本文");
+        expect(recoveryRegion).toHaveTextContent("競合回復スレッド");
+        expect(recoveryRegion).toHaveTextContent("ボブ");
+
+        // ロック中は再開を拒否し、実ID・新セッション・回復レコードをすべて保持
+        const resumeBtn = within(recoveryRegion).getByRole("button", { name: "確認して再開" });
+        fireEvent.click(resumeBtn);
+        expect(within(recoveryRegion).getByRole("status")).toHaveTextContent(/送信中/);
+        expect(conversationSessionStore.getPendingSendRecoveries("conv-main")).toHaveLength(1);
+        expect(
+          conversationSessionStore.getViewState("thread-stale-conflict-1").composerDraft.content,
+        ).toBe("実ID側の既存本文");
+
+        // ロック解除後も実IDに既存下書きがある間は再開を拒否
+        act(() => {
+          releaseRealLock?.();
+          releaseRealLock = null;
+        });
+        fireEvent.click(resumeBtn);
+        expect(within(recoveryRegion).getByRole("status")).toHaveTextContent(/未送信の下書き/);
+        expect(
+          conversationSessionStore.getViewState("thread-stale-conflict-1").composerDraft.content,
+        ).toBe("実ID側の既存本文");
+        expect(conversationSessionStore.getPendingSendRecoveries("conv-main")).toHaveLength(1);
+
+        // 実IDと新セッションを整理してから再開すると、作成POSTを増やさず実IDへ直接結び付く
+        act(() => {
+          conversationSessionStore.setComposerDraft("thread-stale-conflict-1", {
+            content: "",
+            recipientMemberIds: [],
+            saveError: null,
+          });
+          conversationSessionStore.collapseThread("conv-main", "msg-new");
+        });
+        fireEvent.click(resumeBtn);
+        const confirmed = await screen.findByTestId("inline-thread-thread-stale-conflict-1");
+        await waitFor(() => expect(confirmed).toHaveAttribute("data-thread-ready", "true"));
+        expect(postCount).toBe(1);
+        expect(sentMessages).toHaveLength(0);
+        expect(within(confirmed).getByTestId("composer-input-thread-stale-conflict-1")).toHaveValue(
+          "古いセッションの本文",
+        );
+        expect(
+          conversationSessionStore.getViewState("thread-stale-conflict-1").composerDraft
+            .recipientMemberIds,
+        ).toEqual(["mem-ai-2"]);
+        // 明示的に破棄するまでは回復レコードを残す
+        expect(conversationSessionStore.getPendingSendRecoveries("conv-main")).toHaveLength(1);
+        fireEvent.click(within(recoveryRegion).getByRole("button", { name: "破棄" }));
+        expect(conversationSessionStore.getPendingSendRecoveries("conv-main")).toHaveLength(0);
+        expect(screen.queryByTestId("pending-send-recoveries")).toBeNull();
+      } finally {
+        releaseStalePost?.();
+        releaseRealLock?.();
+        restore();
+      }
+    }, 15000);
+
+    it("11. 作成成功後にロック取得失敗で止まった場合、回復先から再開しても作成POSTの総数は増えない", async () => {
+      const restore = setupDialogAndMedia();
+      let releaseRealLock: (() => void) | null = null;
+      try {
+        const net = setupPersistenceFetch({ createThreadId: "thread-lock-recovery-1" });
+        const sentMessages: { conversation_id: string; content_md: string }[] = [];
+        const engine = createTestEngine("u26-lock-recovery-resume", {
+          sendMessage: async (conversationId, payload) => {
+            sentMessages.push({
+              conversation_id: conversationId,
+              content_md: payload.content_md,
+            });
+            return {
+              status: 200,
+              body: {
+                id: "srv-msg-lock-rec",
+                conversation_id: conversationId,
+                server_seq: 1,
+                turn_seq: 1,
+              },
+            };
+          },
+        });
+        releaseRealLock = conversationSessionStore.beginSend("thread-lock-recovery-1");
+        expect(releaseRealLock).not.toBeNull();
+
+        renderInProviders(
+          <ConversationView
+            conversationId="conv-main"
+            displayTitle="メイン会話"
+            isMainConversation
+            projectId={null}
+            isArchived={false}
+          />,
+          engine,
+        );
+        await screen.findByTestId("message-row-msg-new");
+        openThreadFromMenu("message-row-msg-new");
+        const pendingThread = await screen.findByTestId("inline-thread-pending-msg-new");
+        const composer = within(pendingThread).getByTestId("conversation-composer-pending-msg-new");
+        fireEvent.change(within(composer).getByTestId("composer-input-pending-msg-new"), {
+          target: { value: "ロック失敗後の回復本文" },
+        });
+        selectStageOneRecipient(composer, "ボブ");
+        fireEvent.click(within(composer).getByTestId("composer-submit-pending-msg-new"));
+
+        await waitFor(() =>
+          expect(
+            within(pendingThread).getByTestId("composer-save-error-pending-msg-new"),
+          ).toHaveTextContent(/別の表示で送信中/),
+        );
+        expect(net.postThreads).toHaveLength(1);
+        expect(sentMessages).toHaveLength(0);
+
+        const recoveryRegion = await screen.findByTestId("pending-send-recoveries");
+        expect(recoveryRegion).toHaveTextContent("確定済みスレッド：確定スレッド");
+        expect(recoveryRegion).toHaveTextContent("ロック失敗後の回復本文");
+
+        // ロック中は再開できない
+        const resumeBtn = within(recoveryRegion).getByRole("button", { name: "確認して再開" });
+        fireEvent.click(resumeBtn);
+        expect(within(recoveryRegion).getByRole("status")).toHaveTextContent(/送信中/);
+        expect(net.postThreads).toHaveLength(1);
+
+        // ロック解除後に回復先から再開すると作成POSTなしで実スレッドへ直結し送信できる
+        act(() => {
+          releaseRealLock?.();
+          releaseRealLock = null;
+        });
+        fireEvent.click(resumeBtn);
+        const confirmed = await screen.findByTestId("inline-thread-thread-lock-recovery-1");
+        await waitFor(() => expect(confirmed).toHaveAttribute("data-thread-ready", "true"));
+        expect(net.postThreads).toHaveLength(1);
+        expect(sentMessages).toHaveLength(0);
+        expect(within(confirmed).getByTestId("composer-input-thread-lock-recovery-1")).toHaveValue(
+          "ロック失敗後の回復本文",
+        );
+
+        fireEvent.click(within(confirmed).getByTestId("composer-submit-thread-lock-recovery-1"));
+        await waitFor(() => expect(sentMessages).toHaveLength(1));
+        expect(net.postThreads).toHaveLength(1);
+        expect(sentMessages[0]).toEqual({
+          conversation_id: "thread-lock-recovery-1",
+          content_md: "ロック失敗後の回復本文",
+        });
+        expect(conversationSessionStore.getPendingSendRecoveries("conv-main")).toHaveLength(1);
+        fireEvent.click(within(recoveryRegion).getByRole("button", { name: "破棄" }));
+        expect(conversationSessionStore.getPendingSendRecoveries("conv-main")).toHaveLength(0);
+      } finally {
+        releaseRealLock?.();
+        restore();
+      }
+    }, 15000);
+
+    it("12. 作成POST失敗と世代変化が重なっても確定実IDなしで本文・宛先が専用レコードに残る", async () => {
+      const restore = setupDialogAndMedia();
+      let releaseFailedPost: (() => void) | undefined;
+      try {
+        const failGate = new Promise<void>((resolve) => {
+          releaseFailedPost = resolve;
+        });
+        let postCount = 0;
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (method === "POST" && url.includes("/api/v1/conversations/conv-main/threads")) {
+            postCount++;
+            await failGate;
+            return jsonResponse({ error: "internal_error", message: "作成失敗" }, 500);
+          }
+          if (url.includes("/api/v1/runner/status")) {
+            return jsonResponse({
+              judged_at: new Date().toISOString(),
+              online_window_sec: 150,
+              runners: [],
+            });
+          }
+          if (url.includes("/api/v1/providers")) {
+            return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+          }
+          if (url.includes("/api/v1/projects")) return jsonResponse({ projects: PROJECTS });
+          if (url.includes("/api/v1/members")) return jsonResponse({ members: MEMBERS });
+          if (url.includes("/api/v1/conversations/conv-main/sync")) {
+            return jsonResponse(
+              makeSyncResponse({
+                conversation_id: "conv-main",
+                boundary_seq: 1,
+                applied_last_seq: 1,
+                messages: [
+                  makeMessage({
+                    id: "msg-new",
+                    server_seq: 1,
+                    turn_seq: 1,
+                    content_md: "新規スレッド起点",
+                  }),
+                ],
+              }),
+            );
+          }
+          return jsonResponse({}, 404);
+        });
+        const engine = createTestEngine("u26-create-fail-stale");
+        const enqueueSpy = vi.spyOn(engine, "enqueue");
+
+        renderInProviders(
+          <ConversationView
+            conversationId="conv-main"
+            displayTitle="メイン会話"
+            isMainConversation
+            projectId={null}
+            isArchived={false}
+          />,
+          engine,
+        );
+        await screen.findByTestId("message-row-msg-new");
+        openThreadFromMenu("message-row-msg-new");
+        const firstPending = await screen.findByTestId("inline-thread-pending-msg-new");
+        const firstComposer = within(firstPending).getByTestId(
+          "conversation-composer-pending-msg-new",
+        );
+        fireEvent.change(within(firstComposer).getByTestId("composer-input-pending-msg-new"), {
+          target: { value: "作成失敗で残すべき本文" },
+        });
+        selectStageOneRecipient(firstComposer, "ボブ");
+        fireEvent.click(within(firstComposer).getByTestId("composer-submit-pending-msg-new"));
+        await waitFor(() => expect(postCount).toBe(1));
+
+        act(() => {
+          conversationSessionStore.collapseThread("conv-main", "msg-new");
+        });
+        await waitFor(() =>
+          expect(screen.queryByTestId("inline-thread-pending-msg-new")).toBeNull(),
+        );
+        await act(async () => releaseFailedPost?.());
+        await waitFor(
+          () =>
+            expect(conversationSessionStore.isPendingThreadSubmitting("conv-main", "msg-new")).toBe(
+              false,
+            ),
+          { timeout: 5000 },
+        );
+
+        expect(enqueueSpy).not.toHaveBeenCalled();
+        const recoveries = conversationSessionStore.getPendingSendRecoveries("conv-main");
+        expect(recoveries).toHaveLength(1);
+        expect(recoveries[0]).toMatchObject({
+          threadConversationId: null,
+          content: "作成失敗で残すべき本文",
+          recipientMemberIds: ["mem-ai-2"],
+        });
+
+        const recoveryRegion = await screen.findByTestId("pending-send-recoveries");
+        expect(recoveryRegion).toHaveTextContent("スレッド未作成");
+        fireEvent.click(within(recoveryRegion).getByRole("button", { name: "確認して再開" }));
+        const reopened = await screen.findByTestId("inline-thread-pending-msg-new");
+        expect(within(reopened).getByTestId("composer-input-pending-msg-new")).toHaveValue(
+          "作成失敗で残すべき本文",
+        );
+        expect(
+          conversationSessionStore.getPendingThreadDraft("conv-main", "msg-new").recipientMemberIds,
+        ).toEqual(["mem-ai-2"]);
+        expect(enqueueSpy).not.toHaveBeenCalled();
+        fireEvent.click(within(recoveryRegion).getByRole("button", { name: "破棄" }));
+        expect(conversationSessionStore.getPendingSendRecoveries("conv-main")).toHaveLength(0);
+      } finally {
+        releaseFailedPost?.();
+        restore();
+      }
+    }, 15000);
+
+    it("13. Aの作成POST中に拒否された未展開Bは、A完了後に同じメニューを選び直すと入力面が見えBの作成POSTは0", async () => {
+      const restore = setupDialogAndMedia();
+      let releasePost: (() => void) | undefined;
+      try {
+        const postGate = new Promise<void>((resolve) => {
+          releasePost = resolve;
+        });
+        const postBodies: unknown[] = [];
+        let created = false;
+        const sentMessages: { conversation_id: string; content_md: string }[] = [];
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (method === "POST" && url.includes("/api/v1/conversations/conv-main/threads")) {
+            postBodies.push(typeof init?.body === "string" ? JSON.parse(init.body) : init?.body);
+            await postGate;
+            created = true;
+            return jsonResponse(
+              makeConversationDetail({
+                id: "thread-delayed-a",
+                scope_type: "thread",
+                parent_conversation_id: "conv-main",
+                root_message_id: "msg-new",
+                title: "Aのスレッド",
+                is_archived: 0,
+              }),
+            );
+          }
+          if (url.includes("/api/v1/runner/status")) {
+            return jsonResponse({
+              judged_at: new Date().toISOString(),
+              online_window_sec: 150,
+              runners: [],
+            });
+          }
+          if (url.includes("/api/v1/providers")) {
+            return jsonResponse({ providers: [{ id: "p1", name: "Claude", is_enabled: 1 }] });
+          }
+          if (url.includes("/api/v1/projects")) return jsonResponse({ projects: PROJECTS });
+          if (url.includes("/api/v1/members")) return jsonResponse({ members: MEMBERS });
+          if (url.includes("/api/v1/conversations/conv-main/sync")) {
+            return jsonResponse(
+              makeSyncResponse({
+                conversation_id: "conv-main",
+                boundary_seq: 2,
+                applied_last_seq: 2,
+                messages: [
+                  makeMessage({
+                    id: "msg-new",
+                    server_seq: 1,
+                    turn_seq: 1,
+                    content_md: "Aの起点",
+                  }),
+                  makeMessage({
+                    id: "msg-other",
+                    server_seq: 2,
+                    turn_seq: 2,
+                    content_md: "Bの起点",
+                  }),
+                ],
+              }),
+            );
+          }
+          if (url.endsWith("/api/v1/conversations/thread-delayed-a")) {
+            if (!created) return jsonResponse({ error: "not_found" }, 404);
+            return jsonResponse(
+              makeConversationDetail({
+                id: "thread-delayed-a",
+                scope_type: "thread",
+                parent_conversation_id: "conv-main",
+                root_message_id: "msg-new",
+                title: "Aのスレッド",
+                is_archived: 0,
+              }),
+            );
+          }
+          if (url.includes("/api/v1/conversations/thread-delayed-a/sync")) {
+            return jsonResponse(
+              makeSyncResponse({
+                conversation_id: "thread-delayed-a",
+                boundary_seq: 0,
+                applied_last_seq: 0,
+                messages: [],
+              }),
+            );
+          }
+          return jsonResponse({}, 404);
+        });
+        const engine = createTestEngine("u26-reselect-b-after-reject", {
+          sendMessage: async (conversationId, payload) => {
+            sentMessages.push({
+              conversation_id: conversationId,
+              content_md: payload.content_md,
+            });
+            return {
+              status: 200,
+              body: {
+                id: "srv-msg-a",
+                conversation_id: conversationId,
+                server_seq: 1,
+                turn_seq: 1,
+              },
+            };
+          },
+        });
+        renderInProviders(
+          <ConversationView
+            conversationId="conv-main"
+            displayTitle="メイン会話"
+            isMainConversation
+            projectId={null}
+            isArchived={false}
+          />,
+          engine,
+        );
+        await screen.findByTestId("message-row-msg-new");
+        openThreadFromMenu("message-row-msg-new");
+        const pendingA = await screen.findByTestId("inline-thread-pending-msg-new");
+        const composerA = within(pendingA).getByTestId("conversation-composer-pending-msg-new");
+        fireEvent.change(within(composerA).getByTestId("composer-input-pending-msg-new"), {
+          target: { value: "Aの送信本文" },
+        });
+        selectStageOneRecipient(composerA, "ボブ");
+        fireEvent.click(within(composerA).getByTestId("composer-submit-pending-msg-new"));
+
+        await waitFor(() => expect(postBodies).toHaveLength(1));
+
+        // Aの作成POST中に未展開Bのメニューを選ぶと拒否され、Bは仮展開されない
+        openThreadFromMenu("message-row-msg-other");
+        expect(screen.getByTestId("inline-thread-pending-msg-new")).toBeVisible();
+        expect(screen.queryByTestId("inline-thread-pending-msg-other")).toBeNull();
+        expect(
+          conversationSessionStore.getViewState("conv-main").expandedThreads["msg-other"],
+        ).toBeUndefined();
+        expect(
+          within(screen.getByLabelText("スレッドパネル")).getByRole("alert"),
+        ).toHaveTextContent(/スレッド作成中/);
+
+        // Aの作成・送信完了を待つ
+        await act(async () => releasePost?.());
+        await waitFor(() => expect(sentMessages).toHaveLength(1), { timeout: 5000 });
+        const confirmedA = await screen.findByTestId("inline-thread-thread-delayed-a");
+        await waitFor(() => expect(confirmedA).toHaveAttribute("data-thread-ready", "true"));
+
+        // 同じBのメニューを選び直すとBの入力面が見え、未送信なのでBの作成POSTは0
+        openThreadFromMenu("message-row-msg-other");
+        const pendingB = await screen.findByTestId("inline-thread-pending-msg-other");
+        expect(pendingB).toBeVisible();
+        expect(within(pendingB).getByTestId("composer-input-pending-msg-other")).toBeVisible();
+        expect(postBodies).toHaveLength(1);
+        expect(
+          postBodies.filter((body) => JSON.stringify(body).includes("msg-other")),
+        ).toHaveLength(0);
+      } finally {
+        releasePost?.();
+        restore();
+      }
+    }, 15000);
   });
 
   it("R3 E: parent and child coalesce scroll and remember empty visible turns", async () => {

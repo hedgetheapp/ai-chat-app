@@ -53,6 +53,7 @@ type Workspace = {
   tab: PanelTab;
   setTab: (t: PanelTab) => void;
   target: Target | null;
+  canOpenOrigin: (ref: OriginThreadRef) => boolean;
   open: (t: TargetInput) => boolean;
   release: (id: symbol) => void;
   close: () => boolean;
@@ -322,6 +323,15 @@ export function ThreadWorkspace({
       closePath(old);
     }
   }, [path, closePath]);
+  const canOpenOrigin = useCallback(
+    (ref: OriginThreadRef) => {
+      const old = targetRef.current;
+      if (!old) return true;
+      if (old.path === pathRef.current && equal(old.ref, ref)) return true;
+      return allowed();
+    },
+    [allowed],
+  );
   const open = useCallback(
     (t: TargetInput) => {
       const old = targetRef.current;
@@ -433,6 +443,7 @@ export function ThreadWorkspace({
       tab,
       setTab,
       target,
+      canOpenOrigin,
       open,
       release,
       close,
@@ -466,6 +477,7 @@ export function ThreadWorkspace({
     [
       tab,
       target,
+      canOpenOrigin,
       open,
       release,
       close,
@@ -525,6 +537,7 @@ export function ThreadHandoff({
   surface,
   mini = false,
   verified = true,
+  claimSeq = 0,
 }: {
   thread: OriginThreadRef;
   visible: boolean;
@@ -533,6 +546,7 @@ export function ThreadHandoff({
   surface?: symbol;
   mini?: boolean;
   verified?: boolean;
+  claimSeq?: number;
 }) {
   const c = useThreadWorkspace(),
     owner = useRef(Symbol("origin")),
@@ -546,6 +560,7 @@ export function ThreadHandoff({
     release = c?.release;
   // Register at activation; tab changes and temporary hiding do not release the owner.
   useLayoutEffect(() => {
+    void claimSeq;
     if (!visible || !open) return;
     open({
       kind: "origin",
@@ -555,7 +570,7 @@ export function ThreadHandoff({
       mini,
       dismiss: () => callback.current(),
     });
-  }, [visible, id, parent_id, root_id, project_id, open, mini]);
+  }, [visible, id, parent_id, root_id, project_id, open, mini, claimSeq]);
   const prevIdRef = useRef<string | null>(id);
   useLayoutEffect(() => {
     const prevId = prevIdRef.current;

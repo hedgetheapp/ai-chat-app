@@ -3,6 +3,7 @@ import type {
   ComposerDraftState,
   ConversationViewState,
   ExpandedThreadEntry,
+  PendingSendRecoveryRecord,
   ProjectLayoutMode,
   ProjectViewTab,
   ProjectWorkspaceState,
@@ -40,6 +41,26 @@ export type PromotePendingResult =
       readonly reason: "locked" | "existing_draft" | "save_outcome_unknown" | "stale_session";
     };
 
+export type ResumeRecoveryResult =
+  | {
+      readonly ok: true;
+      readonly mode: "transferred_to_thread" | "transferred_to_pending" | "reopened";
+      readonly threadConversationId: string | null;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "not_found"
+        | "thread_locked"
+        | "thread_has_draft"
+        | "thread_save_outcome_unknown"
+        | "pending_locked"
+        | "pending_has_draft";
+      readonly message: string;
+    };
+
+const EMPTY_RECOVERIES: readonly PendingSendRecoveryRecord[] = [];
+
 const DEFAULT_COMPOSER_DRAFT: ComposerDraftState = {
   content: "",
   recipientMemberIds: [],
@@ -75,6 +96,10 @@ class ConversationSessionStore {
   private readonly pendingThreadDraftListeners = new Map<string, Set<() => void>>();
   private readonly pendingThreadSends = new Map<string, symbol>();
   private pendingSessionSeq = 0;
+  private readonly pendingSendRecoveries = new Map<string, PendingSendRecoveryRecord>();
+  private readonly recoveryListeners = new Map<string, Set<() => void>>();
+  private readonly recoverySnapshots = new Map<string, readonly PendingSendRecoveryRecord[]>();
+  private recoverySeq = 0;
   private readonly threadPositions = new Map<string, ScrollPosition>();
   private readonly workspaces = new Map<string, ProjectWorkspaceState>();
   private readonly viewListeners = new Map<string, Set<() => void>>();
@@ -495,11 +520,308 @@ class ConversationSessionStore {
     };
   }
 
+  /**
+   * 作成POST中に編集世代が変わった場合や作成後に昇格・ロック取得・ゲート検証で止まった場合に、
+   * pending 下書きや実IDの composerDraft とは独立した操作単位の回復レコードを保持する。
+   * 明示的に dismissPendingSendRecovery が呼ばれるまで削除されない。
+   */
+  recordPendingSendRecovery(
+    input: Omit<PendingSendRecoveryRecord, "id" | "createdAt" | "resumedAt">,
+  ): PendingSendRecoveryRecord {
+    for (const existing of this.pendingSendRecoveries.values()) {
+      if (
+        existing.resumedAt === null &&
+        existing.parentConversationId === input.parentConversationId &&
+        existing.rootMessageId === input.rootMessageId &&
+        existing.pendingSessionId === input.pendingSessionId &&
+        existing.generation === input.generation &&
+        existing.threadConversationId === input.threadConversationId &&
+        existing.content === input.content &&
+        existing.recipientMemberIds.length === input.recipientMemberIds.length &&
+        existing.recipientMemberIds.every((id, i) => id === input.recipientMemberIds[i])
+      ) {
+        const updated: PendingSendRecoveryRecord = {
+          ...existing,
+          threadTitle: input.threadTitle ?? existing.threadTitle,
+          threadIsArchived: input.threadIsArchived,
+          reason: input.reason,
+        };
+        this.pendingSendRecoveries.set(existing.id, updated);
+        this.emitRecoveries(existing.parentConversationId);
+        return updated;
+      }
+    }
+    const record: PendingSendRecoveryRecord = {
+      id: `recovery-${++this.recoverySeq}`,
+      generation: input.generation,
+      parentConversationId: input.parentConversationId,
+      rootMessageId: input.rootMessageId,
+      pendingSessionId: input.pendingSessionId,
+      threadConversationId: input.threadConversationId,
+      threadTitle: input.threadTitle,
+      threadIsArchived: input.threadIsArchived,
+      content: input.content,
+      recipientMemberIds: [...input.recipientMemberIds],
+      reason: input.reason,
+      createdAt: Date.now(),
+      resumedAt: null,
+    };
+    this.pendingSendRecoveries.set(record.id, record);
+    this.emitRecoveries(record.parentConversationId);
+    return record;
+  }
+
+  getPendingSendRecoveries(parentConversationId?: string): readonly PendingSendRecoveryRecord[] {
+    if (parentConversationId === undefined) {
+      return Array.from(this.pendingSendRecoveries.values());
+    }
+    const cached = this.recoverySnapshots.get(parentConversationId);
+    if (cached) return cached;
+    const list: PendingSendRecoveryRecord[] = [];
+    for (const rec of this.pendingSendRecoveries.values()) {
+      if (rec.parentConversationId === parentConversationId) list.push(rec);
+    }
+    const snapshot = list.length === 0 ? EMPTY_RECOVERIES : list;
+    this.recoverySnapshots.set(parentConversationId, snapshot);
+    return snapshot;
+  }
+
+  subscribePendingSendRecoveries(parentConversationId: string, listener: () => void): () => void {
+    let set = this.recoveryListeners.get(parentConversationId);
+    if (!set) {
+      set = new Set();
+      this.recoveryListeners.set(parentConversationId, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) {
+        this.recoveryListeners.delete(parentConversationId);
+      }
+    };
+  }
+
+  private emitRecoveries(parentConversationId: string): void {
+    this.recoverySnapshots.delete(parentConversationId);
+    const set = this.recoveryListeners.get(parentConversationId);
+    if (!set) return;
+    for (const listener of set) {
+      listener();
+    }
+  }
+
+  /** 本人の明示的な破棄操作でのみ回復レコードを削除する。 */
+  dismissPendingSendRecovery(id: string): boolean {
+    const existing = this.pendingSendRecoveries.get(id);
+    if (!existing) return false;
+    this.pendingSendRecoveries.delete(id);
+    this.emitRecoveries(existing.parentConversationId);
+    return true;
+  }
+
+  /**
+   * 回復レコードから再開する。
+   * - 確定済み実IDがある場合は再度の作成POSTを要求せず実IDへ直接結び付ける。
+   * - 実ID側が空・未ロックの時だけ内容をその下書きへ移し、それ以外はレコードを保持したまま拒否する。
+   * - 自動送信やレコードの自動削除は行わない（明示破棄まで保持）。
+   */
+  resumePendingSendRecovery(id: string): ResumeRecoveryResult {
+    const rec = this.pendingSendRecoveries.get(id);
+    if (!rec) {
+      return {
+        ok: false,
+        reason: "not_found",
+        message: "回復レコードが見つかりませんでした。",
+      };
+    }
+    const currentEntry =
+      this.getViewState(rec.parentConversationId).expandedThreads[rec.rootMessageId] ?? null;
+    const confirmedThreadId =
+      rec.threadConversationId ??
+      (currentEntry && currentEntry.threadConversationId !== null
+        ? currentEntry.threadConversationId
+        : null);
+
+    if (confirmedThreadId !== null) {
+      if (
+        currentEntry?.threadConversationId === null &&
+        this.isPendingThreadSubmitting(rec.parentConversationId, rec.rootMessageId)
+      ) {
+        return {
+          ok: false,
+          reason: "pending_locked",
+          message: "この起点はスレッド作成中です。完了後に再開してください。",
+        };
+      }
+
+      if (rec.resumedAt === null) {
+        if (this.sends.has(confirmedThreadId)) {
+          return {
+            ok: false,
+            reason: "thread_locked",
+            message:
+              "このスレッドは別の表示で送信中です。完了後に確認して再開してください（内容は回復先に保持しています）。",
+          };
+        }
+        const targetDraft = this.getViewState(confirmedThreadId).composerDraft;
+        if (targetDraft.saveOutcomeUnknown === true) {
+          return {
+            ok: false,
+            reason: "thread_save_outcome_unknown",
+            message: "既存スレッドの送信結果が未確認のため、内容は回復先に保持したままです。",
+          };
+        }
+        if (!isDraftEmptyAndClean(targetDraft)) {
+          return {
+            ok: false,
+            reason: "thread_has_draft",
+            message:
+              "既存スレッドに未送信の下書きまたはエラーがあるため、内容は回復先に保持したままです。",
+          };
+        }
+      }
+
+      if (currentEntry?.threadConversationId === null) {
+        if (
+          currentEntry.pendingSessionId !== rec.pendingSessionId &&
+          !isDraftEmptyAndClean(
+            this.getPendingThreadDraft(rec.parentConversationId, rec.rootMessageId),
+          )
+        ) {
+          return {
+            ok: false,
+            reason: "pending_has_draft",
+            message:
+              "この起点に別の未送信入力があるため、内容は回復先に保持したままです。先に現在の入力を整理してください。",
+          };
+        }
+      } else if (currentEntry && currentEntry.threadConversationId !== confirmedThreadId) {
+        return {
+          ok: false,
+          reason: "pending_has_draft",
+          message: "この起点は別スレッドとして開かれているため、内容は回復先に保持したままです。",
+        };
+      }
+
+      if (rec.resumedAt === null) {
+        this.setComposerDraft(confirmedThreadId, {
+          content: rec.content,
+          recipientMemberIds: [...rec.recipientMemberIds],
+          saveError: null,
+        });
+        this.pendingSendRecoveries.set(rec.id, {
+          ...rec,
+          threadConversationId: confirmedThreadId,
+          resumedAt: Date.now(),
+        });
+        this.emitRecoveries(rec.parentConversationId);
+      }
+
+      if (currentEntry?.threadConversationId === null) {
+        this.clearPendingThreadDraft(rec.parentConversationId, rec.rootMessageId);
+      }
+      if (!currentEntry || currentEntry.threadConversationId !== confirmedThreadId) {
+        this.expandThread(rec.parentConversationId, {
+          verifiedParent: true,
+          threadConversationId: confirmedThreadId,
+          rootMessageId: rec.rootMessageId,
+          title: rec.threadTitle ?? currentEntry?.title ?? "スレッド",
+          isArchived: rec.threadIsArchived,
+        });
+      }
+      return {
+        ok: true,
+        mode: rec.resumedAt === null ? "transferred_to_thread" : "reopened",
+        threadConversationId: confirmedThreadId,
+      };
+    }
+
+    if (currentEntry?.threadConversationId === null) {
+      if (this.isPendingThreadSubmitting(rec.parentConversationId, rec.rootMessageId)) {
+        return {
+          ok: false,
+          reason: "pending_locked",
+          message: "この起点はスレッド作成中です。完了後に再開してください。",
+        };
+      }
+      if (
+        currentEntry.pendingSessionId !== rec.pendingSessionId &&
+        !isDraftEmptyAndClean(
+          this.getPendingThreadDraft(rec.parentConversationId, rec.rootMessageId),
+        )
+      ) {
+        return {
+          ok: false,
+          reason: "pending_has_draft",
+          message:
+            "この起点に別の未送信入力があるため、内容は回復先に保持したままです。先に現在の入力を整理してください。",
+        };
+      }
+    }
+
+    if (rec.resumedAt === null) {
+      const pendingDraft = this.getPendingThreadDraft(rec.parentConversationId, rec.rootMessageId);
+      if (pendingDraft.saveOutcomeUnknown === true) {
+        return {
+          ok: false,
+          reason: "pending_has_draft",
+          message: "現在の入力の送信結果が未確認のため、内容は回復先に保持したままです。",
+        };
+      }
+      if (
+        currentEntry?.threadConversationId === null &&
+        currentEntry.pendingSessionId !== rec.pendingSessionId &&
+        !isDraftEmptyAndClean(pendingDraft)
+      ) {
+        return {
+          ok: false,
+          reason: "pending_has_draft",
+          message: "この起点に別の未送信入力があるため、内容は回復先に保持したままです。",
+        };
+      }
+      if (!currentEntry) {
+        this.expandThread(rec.parentConversationId, {
+          threadConversationId: null,
+          rootMessageId: rec.rootMessageId,
+          title: "スレッド",
+          isArchived: false,
+        });
+      }
+      this.setPendingThreadDraft(rec.parentConversationId, rec.rootMessageId, {
+        content: rec.content,
+        recipientMemberIds: [...rec.recipientMemberIds],
+        saveError: null,
+      });
+      this.pendingSendRecoveries.set(rec.id, {
+        ...rec,
+        resumedAt: Date.now(),
+      });
+      this.emitRecoveries(rec.parentConversationId);
+    } else if (!currentEntry) {
+      this.expandThread(rec.parentConversationId, {
+        threadConversationId: null,
+        rootMessageId: rec.rootMessageId,
+        title: "スレッド",
+        isArchived: false,
+      });
+    }
+
+    return {
+      ok: true,
+      mode: rec.resumedAt === null ? "transferred_to_pending" : "reopened",
+      threadConversationId: null,
+    };
+  }
+
   /** テスト用リセット */
   resetForTest(): void {
     this.sends.clear();
     this.pendingThreadSends.clear();
     this.pendingSessionSeq = 0;
+    this.pendingSendRecoveries.clear();
+    this.recoveryListeners.clear();
+    this.recoverySnapshots.clear();
+    this.recoverySeq = 0;
     this.pendingThreadDrafts.clear();
     this.pendingThreadDraftListeners.clear();
     this.threadPositions.clear();

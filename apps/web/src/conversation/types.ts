@@ -177,6 +177,22 @@ export interface ComposerDraftState {
   readonly saveOutcomeUnknown?: boolean;
 }
 
+export interface PendingSendRecoveryRecord {
+  readonly id: string;
+  readonly generation: number;
+  readonly parentConversationId: string;
+  readonly rootMessageId: string;
+  readonly pendingSessionId: string;
+  readonly threadConversationId: string | null;
+  readonly threadTitle: string | null;
+  readonly threadIsArchived: boolean;
+  readonly content: string;
+  readonly recipientMemberIds: readonly string[];
+  readonly reason: string;
+  readonly createdAt: number;
+  readonly resumedAt: number | null;
+}
+
 export interface ConversationViewState {
   readonly followTail: boolean;
   readonly anchorMessageId: string | null;
