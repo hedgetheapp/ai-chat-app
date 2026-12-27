@@ -328,7 +328,7 @@ describe("progress route live-progress mode branches", () => {
     expect(s.liveCalls()[1]?.body.seq).toBe(2);
     expect(s.liveCalls()[1]?.body.deliver).toBe(true);
 
-    // 所有権不一致（4秒未満スキップ経路） → accepted:false、/live 送らない、snapshot は実値(1,1)
+    // 所有権不一致（4秒未満スキップ経路） → accepted:false、/live 送らない、snapshot は両方 null（拒否された要求へは開示しない）
     const rBad = await s.post("job-1", {
       lease_token: "wrong-lease",
       attempt_generation: 1,
@@ -336,7 +336,7 @@ describe("progress route live-progress mode branches", () => {
       kind: "public_summary",
       text: "step 3",
     });
-    expect(rBad.json).toEqual({ accepted: false, snapshot_generation: 1, snapshot_seq: 1 });
+    expect(rBad.json).toEqual({ accepted: false, snapshot_generation: null, snapshot_seq: null });
     expect(s.db.progressWrites).toBe(1);
     expect(s.liveCalls()).toHaveLength(2);
 
@@ -367,6 +367,23 @@ describe("progress route live-progress mode branches", () => {
     expect(s.db.progressWrites).toBe(2);
     expect(s.liveCalls()).toHaveLength(3);
 
+    // 保存済み seq(3) と同値の resend でも所有権不一致なら accepted:false かつ識別子は両方 null
+    const r3DupBad = await s.post("job-1", {
+      lease_token: "wrong-lease",
+      attempt_generation: 1,
+      seq: 3,
+      kind: "public_summary",
+      text: "step 3",
+      resend: true,
+    });
+    expect(r3DupBad.json).toEqual({
+      accepted: false,
+      snapshot_generation: null,
+      snapshot_seq: null,
+    });
+    expect(s.db.progressWrites).toBe(2);
+    expect(s.liveCalls()).toHaveLength(3);
+
     // 4秒経過しても表示内容が同じ（resend なし） → 書かない
     s.advanceMs(4_000);
     const r4Same = await s.post("job-1", {
@@ -377,6 +394,23 @@ describe("progress route live-progress mode branches", () => {
       text: "step 3",
     });
     expect(r4Same.json).toEqual({ accepted: true, snapshot_generation: 1, snapshot_seq: 3 });
+    expect(s.db.progressWrites).toBe(2);
+    expect(s.notifyCalls()).toHaveLength(2);
+    expect(s.liveCalls()).toHaveLength(4);
+
+    // 書込み経路の所有権不一致（4秒以上経過・新 seq・表示変化） → 書かず accepted:false かつ識別子は両方 null
+    const rWriteBad = await s.post("job-1", {
+      lease_token: "wrong-lease",
+      attempt_generation: 1,
+      seq: 5,
+      kind: "public_summary",
+      text: "step 5",
+    });
+    expect(rWriteBad.json).toEqual({
+      accepted: false,
+      snapshot_generation: null,
+      snapshot_seq: null,
+    });
     expect(s.db.progressWrites).toBe(2);
     expect(s.notifyCalls()).toHaveLength(2);
     expect(s.liveCalls()).toHaveLength(4);

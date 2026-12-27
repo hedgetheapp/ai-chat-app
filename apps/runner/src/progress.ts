@@ -128,6 +128,8 @@ export class ProgressPipeline {
     void this.send(event);
   }
 
+  // 保存済み識別子は Worker が所有権を確認できた要求にだけ返す契約。
+  // 識別子が null の応答は拒否・未確認扱いのため、下の null 判定で保存確認から除外する。
   private isConfirmed(reply: ProgressReply, targetSeq: number): boolean {
     return (
       reply.snapshotGeneration !== null &&

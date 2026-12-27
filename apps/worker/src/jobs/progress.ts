@@ -134,10 +134,26 @@ export function registerProgressRoutes(
          updated_at = excluded.updated_at`;
     const baseValues = [id, generation, seq, kind, phase, text, nowIso, id, leaseToken, generation];
 
+    const verifyOwnership = async (): Promise<string | null> => {
+      try {
+        const job = await db
+          .prepare(
+            `SELECT conversation_id FROM ai_jobs
+             WHERE id = ? AND status = 'running' AND lease_token = ? AND attempt_generation = ?`,
+          )
+          .bind(id, leaseToken, generation)
+          .first<{ conversation_id: string }>();
+        return job ? job.conversation_id : null;
+      } catch {
+        return null;
+      }
+    };
+
     let previousKnown = false;
     let previous: LiveProgressRow | null = null;
     let accepted = false;
     let wroteSnapshot = false;
+    let ownershipVerified = false;
     let verifiedConversationId: string | null = null;
 
     for (let attempt = 0; attempt < MAX_UPSERT_ATTEMPTS; attempt += 1) {
@@ -169,6 +185,9 @@ export function registerProgressRoutes(
           .run();
         accepted = result.meta.changes === 1;
         wroteSnapshot = accepted;
+        if (accepted) {
+          ownershipVerified = true;
+        }
         break;
       }
 
@@ -180,6 +199,9 @@ export function registerProgressRoutes(
           previous.attempt_generation === generation &&
           seq <= previous.accepted_seq
         ) {
+          if ((await verifyOwnership()) !== null) {
+            ownershipVerified = true;
+          }
           accepted = false;
           wroteSnapshot = false;
           break;
@@ -197,19 +219,12 @@ export function registerProgressRoutes(
         const shouldWrite = isFirstForGeneration || isChangeAfterInterval || isResendNewer;
 
         if (!shouldWrite) {
-          try {
-            const job = await db
-              .prepare(
-                `SELECT conversation_id FROM ai_jobs
-                 WHERE id = ? AND status = 'running' AND lease_token = ? AND attempt_generation = ?`,
-              )
-              .bind(id, leaseToken, generation)
-              .first<{ conversation_id: string }>();
-            if (job) {
-              accepted = true;
-              verifiedConversationId = job.conversation_id;
-            }
-          } catch {
+          const matchedConversationId = await verifyOwnership();
+          if (matchedConversationId !== null) {
+            accepted = true;
+            ownershipVerified = true;
+            verifiedConversationId = matchedConversationId;
+          } else {
             accepted = false;
           }
           wroteSnapshot = false;
@@ -251,6 +266,7 @@ export function registerProgressRoutes(
       if (result.meta.changes === 1) {
         accepted = true;
         wroteSnapshot = true;
+        ownershipVerified = true;
         break;
       }
     }
@@ -337,21 +353,23 @@ export function registerProgressRoutes(
 
     let snapshotGeneration: number | null = null;
     let snapshotSeq: number | null = null;
-    try {
-      const snapshot = await db
-        .prepare("SELECT attempt_generation, accepted_seq FROM job_live_progress WHERE job_id = ?")
-        .bind(id)
-        .first<{ attempt_generation: number; accepted_seq: number }>();
-      if (
-        snapshot &&
-        typeof snapshot.attempt_generation === "number" &&
-        typeof snapshot.accepted_seq === "number"
-      ) {
-        snapshotGeneration = snapshot.attempt_generation;
-        snapshotSeq = snapshot.accepted_seq;
+    if (ownershipVerified) {
+      try {
+        const snapshot = await db
+          .prepare("SELECT attempt_generation, accepted_seq FROM job_live_progress WHERE job_id = ?")
+          .bind(id)
+          .first<{ attempt_generation: number; accepted_seq: number }>();
+        if (
+          snapshot &&
+          typeof snapshot.attempt_generation === "number" &&
+          typeof snapshot.accepted_seq === "number"
+        ) {
+          snapshotGeneration = snapshot.attempt_generation;
+          snapshotSeq = snapshot.accepted_seq;
+        }
+      } catch {
+        // 回復行が読めない場合は両方 null（未確認扱い）を返す。
       }
-    } catch {
-      // 回復行が読めない場合は両方 null（未確認扱い）を返す。
     }
 
     return c.json({
