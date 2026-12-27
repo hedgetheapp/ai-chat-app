@@ -160,6 +160,7 @@ export interface ExpandedThreadEntry {
 }
 
 export interface ComposerDraftState {
+  readonly quote: { readonly messageId: string; readonly authorName: string; readonly excerpt: string; readonly memberColor: string | null } | null;
   readonly content: string;
   readonly recipientMemberIds: readonly string[]; // explicit snapshot; never dynamic fan-out
   readonly saveError: string | null;

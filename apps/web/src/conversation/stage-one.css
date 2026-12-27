@@ -1595,3 +1595,28 @@
     .cv-selection-dialog[open] { animation: cvSelectionEnter 160ms ease-out both; }
   }
 }
+
+/* B2: only an explicitly opened ordinary-confirmed bubble has a menu. */
+.cv-b2-bubble { touch-action: pan-y pinch-zoom; }
+.cv-b2-panel { position: fixed; z-index: 90; width: min(176px, calc(100vw - 8px)); max-height: calc(100dvh - 8px);
+  overflow-y: auto; box-sizing: border-box; padding: 3px; border-radius: 11px; background: var(--color-surface, white);
+  color: var(--color-foreground, #202124); box-shadow: 0 3px 14px rgb(0 0 0 / 18%); }
+.cv-b2-panel > button { display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 8px;
+  text-align: start; border-radius: 7px; }
+.cv-b2-panel > button:enabled:is(:hover,:focus-visible) { background-color: var(--color-surface-subtle, #eef2f6); }
+.cv-b2-panel > button:disabled { opacity: .55; }
+.cv-b2-backdrop { position: fixed; inset: 0; z-index: 89; background: rgb(0 0 0 / 20%); }
+.cv-b2-sheet { inset: auto 0 0; margin-inline: auto; width: min(100%, 40rem); padding: 8px 12px max(8px, env(safe-area-inset-bottom)); }
+.cv-b2-sheet > button { height: 44px; }
+.cv-b2-quote { display: grid; width: 100%; min-width: 0; overflow: hidden; text-align: start;
+  background: rgba(255,255,255,.72); color: #202124; border-radius: 8px; padding: 5px 8px; margin-bottom: 6px; border-inline-start: 2.5px solid; }
+.cv-b2-quote strong { font-size: 10px; font-weight: 600; }
+.cv-b2-quote span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-quote-flash="true"] > [data-scroll-content] > .cv-msg > .cv-msg-main > .cv-bubble-line > .cv-bubble {
+  outline: 2px solid var(--color-accent, #2563eb); outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  .cv-b2-panel { animation: cvSelectionEnter 120ms ease-out both; }
+  .cv-b2-sheet { animation-duration: 160ms; }
+  .cv-b2-panel[data-closing="true"] { animation: cvB2Exit 100ms ease-in both; pointer-events: none; }
+  @keyframes cvB2Exit { from { opacity: 1; } to { opacity: 0; } }
+}

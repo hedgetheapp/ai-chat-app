@@ -25,6 +25,7 @@ function snapshotDraft(prev: ComposerDraftState, next: ComposerDraftState): Comp
 }
 
 const DEFAULT_COMPOSER_DRAFT: ComposerDraftState = {
+  quote: null,
   content: "",
   recipientMemberIds: [],
   saveError: null,

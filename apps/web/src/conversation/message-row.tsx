@@ -1,4 +1,5 @@
-import { Copy, MessageSquareText, TextSelect } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Copy, Reply, MessageSquareText, TextSelect } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import {
   type CSSProperties,
@@ -42,7 +43,7 @@ import {
   usePreview,
 } from "./stage-one";
 import { ThinkingBar } from "./thinking-bar";
-import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
+import type { ComposerDraftState, ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
 
 /** 行タップでのメニュー開閉から除外する操作要素（クリックは各要素自身が扱う）。 */
 const ROW_MENU_IGNORE_SELECTOR =
@@ -97,7 +98,7 @@ export function SelectionTextAction({ text }: { readonly text: string }) {
           if (!dialog.open) dialog.showModal();
         }}
       >
-        <TextSelect size={16} strokeWidth={1.75} aria-hidden="true" /> テキストを選択
+        <TextSelect size={16} strokeWidth={1.75} aria-hidden="true" /><span>テキストを選択</span>
       </button>
       {unavailable && <span role="status">このブラウザーでは選択画面を開けません。</span>}
       <dialog
@@ -116,6 +117,159 @@ export function SelectionTextAction({ text }: { readonly text: string }) {
       </dialog>
     </>
   );
+}
+
+type DraftQuote = NonNullable<ComposerDraftState["quote"]>;
+type MenuPoint = { x: number; y: number };
+type BubbleGesture = { id: number; x: number; y: number; pressed: boolean; cancelled: boolean; timer: number };
+
+function ConfirmedBubble({ children, rowId, text, quote, jumpToQuote, reply, thread, threadLabel, threadTestId, copy }: {
+  children: ReactNode; rowId: string; text: string;
+  quote?: DraftQuote; jumpToQuote?: (id: string) => void; reply?: () => void;
+  thread?: () => void; threadLabel: string; threadTestId?: string; copy: () => void;
+}) {
+  const mobile = useSyncExternalStore(subscribeMobile, readMobile, desktopSnapshot);
+  const [point, setPoint] = useState<MenuPoint | null>(null);
+  const [closing, setClosing] = useState(false);
+  const bubble = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const gesture = useRef<BubbleGesture | null>(null);
+  const closeTimer = useRef<number | null>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const cancelGesture = () => {
+    if (gesture.current) window.clearTimeout(gesture.current.timer);
+    gesture.current = null;
+  };
+  useEffect(() => () => {
+    cancelGesture();
+    if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
+  }, []);
+  const close = (restore = true) => {
+    if (closeTimer.current !== null) return;
+    setClosing(true);
+    if (restore && panel.current?.contains(document.activeElement))
+      (returnFocus.current?.isConnected ? returnFocus.current : bubble.current)?.focus({ preventScroll: true });
+    closeTimer.current = window.setTimeout(() => {
+      setPoint(null);
+      setClosing(false);
+      closeTimer.current = null;
+    }, 100);
+  };
+  const open = (x: number, y: number) => {
+    if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
+    closeTimer.current = null;
+    setClosing(false);
+    returnFocus.current = document.activeElement instanceof HTMLElement && bubble.current?.contains(document.activeElement)
+      ? document.activeElement : bubble.current;
+    setPoint({ x, y });
+  };
+  useEffect(() => {
+    if (!point) return;
+    const node = panel.current;
+    node?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !node?.contains(event.target)) close(false);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || node?.querySelector("dialog[open]")) return;
+      if (event.key === "Escape") { event.preventDefault(); close(); }
+      if (event.key === "Tab" && node) {
+        const buttons = Array.from(node.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"))
+          .filter(button => !button.closest("dialog:not([open])"));
+        const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        if (buttons.length && ((event.shiftKey && i <= 0) || (!event.shiftKey && i === buttons.length - 1))) {
+          event.preventDefault();
+          buttons[event.shiftKey ? buttons.length - 1 : 0]?.focus();
+        }
+      }
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", key);
+    };
+  }, [point]);
+  const plain = (target: EventTarget | null) => target instanceof Element &&
+    bubble.current?.contains(target) && !target.closest(ROW_MENU_IGNORE_SELECTOR) &&
+    !insideInlineThread(target) && !(window.getSelection()?.toString());
+  const choose = (action: (() => void) | undefined) => {
+    if (!action || closing || closeTimer.current !== null) return;
+    close();
+    action();
+  };
+  const android = mobile && typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+  const menu = point && (
+    <div className={mobile ? "cv-b2-backdrop" : "cv-b2-portal"} onClick={e => e.stopPropagation()}>
+      <div ref={panel} role="dialog" aria-label="メッセージの操作" aria-modal={mobile || undefined}
+        className={mobile ? "cv-b2-panel cv-b2-sheet" : "cv-b2-panel"}
+        data-closing={closing || undefined} inert={closing || undefined}
+        style={mobile ? undefined : {
+          left: Math.max(4, Math.min(point.x, window.innerWidth - 180)),
+          top: Math.max(4, Math.min(point.y, window.innerHeight - 112)),
+        }}>
+        <button type="button" disabled={!reply} onClick={() => choose(reply)}><Reply aria-hidden="true" size={16}/><span>引用して返信</span></button>
+        <button type="button" disabled={!thread} aria-label={threadLabel} data-testid={threadTestId}
+          onClick={() => choose(thread)}><MessageSquareText aria-hidden="true" size={16}/><span>スレッドで話す</span></button>
+        <button type="button" data-testid={`message-copy-${rowId}`} onClick={() => choose(copy)}><Copy aria-hidden="true" size={16}/><span>全文をコピー</span></button>
+        {android && <SelectionTextAction text={text} />}
+        {mobile && <button type="button" onClick={() => close()}>閉じる</button>}
+      </div>
+    </div>
+  );
+  return <div className="cv-bubble cv-b2-bubble" data-cv-bubble="" ref={bubble} tabIndex={0}
+    aria-haspopup="dialog" aria-expanded={Boolean(point && !closing)}
+    onContextMenu={e => {
+      if (!plain(e.target)) return;
+      e.preventDefault();
+      if (android && gesture.current && !gesture.current.pressed) return;
+      if (!point) open(e.clientX, e.clientY);
+    }}
+    onKeyDown={e => {
+      if (e.target !== e.currentTarget) return;
+      if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10") || e.key === "Enter") {
+        e.preventDefault();
+        const box = e.currentTarget.getBoundingClientRect();
+        open(box.left + 6, box.top + 6);
+      }
+    }}
+    onPointerDown={e => {
+      if (!android || e.pointerType !== "touch" || !e.isPrimary || !plain(e.target)) return;
+      cancelGesture();
+      const g = { id: e.pointerId, x: e.clientX, y: e.clientY, pressed: false, cancelled: false, timer: 0 };
+      gesture.current = g;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      g.timer = window.setTimeout(() => {
+        if (gesture.current !== g || g.cancelled) return;
+        g.pressed = true;
+        navigator.vibrate?.(10);
+        open(g.x, g.y);
+      }, 300);
+    }}
+    onPointerMove={e => {
+      const g = gesture.current;
+      if (!g || g.id !== e.pointerId) return;
+      const dx = e.clientX - g.x, dy = Math.abs(e.clientY - g.y);
+      if (Math.abs(dx) > 8 || dy > 8) window.clearTimeout(g.timer);
+      if (dy > 16 || dx < -8) g.cancelled = true;
+    }}
+    onPointerUp={e => {
+      const g = gesture.current;
+      if (!g || g.id !== e.pointerId) return;
+      cancelGesture();
+      if (!g.pressed && !g.cancelled && !point && e.clientX - g.x >= 48 &&
+          Math.abs(e.clientY - g.y) <= 16 && !window.getSelection()?.toString()) reply?.();
+    }}
+    onPointerCancel={cancelGesture} onLostPointerCapture={cancelGesture}
+  >
+    {quote && jumpToQuote && <button type="button" className="cv-b2-quote"
+      style={{ borderInlineStartColor: quote.memberColor ?? "currentColor" }}
+      onClick={() => jumpToQuote(quote.messageId)}>
+      <strong>↩ {quote.authorName} を引用</strong><span>{quote.excerpt}</span>
+    </button>}
+    {children}
+    {menu && createPortal(menu, document.body)}
+  </div>;
 }
 
 function MessageTimestamp({ value }: { readonly value: string | number }) {
@@ -232,6 +386,9 @@ export interface MessageRowProps {
     readonly projectId: string;
   }) => Promise<string | null>;
   readonly onOpenThreadForOrigin?: (rootMessageId: string) => Promise<string | null>;
+  readonly replyToDisplayed?: (id: string) => void;
+  readonly quotedSource?: DraftQuote;
+  readonly jumpToQuote?: (id: string) => void;
   readonly threadSlot?: ReactNode;
 }
 
@@ -263,6 +420,9 @@ export function MessageRow({
   onSyncNow,
   onRerunWithProject,
   onOpenThreadForOrigin,
+  replyToDisplayed,
+  quotedSource,
+  jumpToQuote,
   threadSlot,
 }: MessageRowProps) {
   const openJob = useOpenJobDetail();
@@ -795,6 +955,9 @@ export function MessageRow({
 
   const copyContent = () => copyText(row.message.content_md);
 
+  const ordinaryActions = rowMenuEnabled && row.display_category === "normal" &&
+    (row.message.sender_type === "user" || row.message.sender_type === "ai_member") &&
+    row.message.delivery_status === "accepted";
   const canToggleThread =
     branchable && Boolean(onToggleThread) && (hasExistingThread || !isArchived);
   const hasThreadEntrance =
@@ -865,7 +1028,7 @@ export function MessageRow({
               toggle={() => onToggleThread(row.message_id)}
             />
           ) : null}
-          {rowMenuEnabled && !isMobile ? (
+          {!ordinaryActions && rowMenuEnabled && !isMobile ? (
             <div className="cv-actions cv-confirmed-actions">
               {canToggleThread && !hasThreadEntrance && onToggleThread ? (
                 <button
@@ -883,7 +1046,7 @@ export function MessageRow({
                     if (event.detail !== 0) event.currentTarget.blur();
                   }}
                 >
-                  <MessageSquareText size={16} strokeWidth={1.75} aria-hidden="true" /> {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
+                  <MessageSquareText size={16} strokeWidth={1.75} aria-hidden="true" /><span>{hasExistingThread ? "スレッドを開く" : "スレッドを作成"}</span>
                 </button>
               ) : null}
               <button
@@ -897,7 +1060,7 @@ export function MessageRow({
                   if (event.detail !== 0) event.currentTarget.blur();
                 }}
               >
-                <Copy size={16} strokeWidth={1.75} aria-hidden="true" /> 全文をコピー
+                <Copy size={16} strokeWidth={1.75} aria-hidden="true" /><span>全文をコピー</span>
               </button>
             </div>
           ) : null}
@@ -919,6 +1082,24 @@ export function MessageRow({
     </>
   );
 
+  const ordinaryBody = <>
+                    {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
+                    {row.message.project_id !== viewProjectId && (
+                      <small className="cv-destination">
+                        {destination(row.message.project_id)}
+                      </small>
+                    )}
+                    {isThread && isAi && senderMember && (
+                      <BatonTargets
+                        origin={row.message.id}
+                        sender={senderMember.id}
+                        jobs={jobsForOrigin}
+                        members={membersById}
+                      />
+                    )}
+                    <div className="cv-body">{body}</div>
+                    {details}
+  </>;
   // ⋯ トリガを常設しない代わりに、スレッド操作メニューは行の長押し（contextmenu）と
   // 行タップで開閉する。操作要素のクリック・文字選択中・行内スレッドの内側では開閉しない。
   return (
@@ -940,7 +1121,7 @@ export function MessageRow({
         data-menu={(rowMenuEnabled && menu) || undefined}
         data-confirmed-actions={rowMenuEnabled || undefined}
         data-board-kind={isAi ? "result" : "message"}
-        {...rowMenuHandlers}
+        {...(!ordinaryActions ? rowMenuHandlers : {})}
         onFocus={
           proposal
             ? (e) => {
@@ -988,24 +1169,15 @@ export function MessageRow({
                 ) : null}
                 <div className="cv-bubble-line" data-cv-bubble-line="">
                   {!isAi ? stageTimestamp : null}
-                  <div className="cv-bubble" data-cv-bubble="">
-                    {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
-                    {row.message.project_id !== viewProjectId && (
-                      <small className="cv-destination">
-                        {destination(row.message.project_id)}
-                      </small>
-                    )}
-                    {isThread && isAi && senderMember && (
-                      <BatonTargets
-                        origin={row.message.id}
-                        sender={senderMember.id}
-                        jobs={jobsForOrigin}
-                        members={membersById}
-                      />
-                    )}
-                    <div className="cv-body">{body}</div>
-                    {details}
-                  </div>
+                  {ordinaryActions ? (
+                    <ConfirmedBubble rowId={row.message.id} text={row.message.content_md}
+                      quote={quotedSource} jumpToQuote={jumpToQuote}
+                      reply={replyToDisplayed ? () => replyToDisplayed(row.message_id) : undefined}
+                      thread={canToggleThread && onToggleThread ? () => onToggleThread(row.message_id) : undefined}
+                      threadLabel={hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
+                      threadTestId={hasThreadEntrance ? undefined : `thread-toggle-${row.message_id}`}
+                      copy={copyContent}>{ordinaryBody}</ConfirmedBubble>
+                  ) : <div className="cv-bubble" data-cv-bubble="">{ordinaryBody}</div>}
                   {isAi ? stageTimestamp : null}
                 </div>
                 {waitingDisplay}
@@ -1050,7 +1222,7 @@ export function MessageRow({
         {threadSlot}
 
         {/* モバイル操作メニュー（ボトムシート） */}
-        {renderMobileSheet(
+        {!ordinaryActions && renderMobileSheet(
           row.message.id,
           <>
             {canToggleThread && onToggleThread ? (
@@ -1066,7 +1238,7 @@ export function MessageRow({
                   if (event.detail !== 0) event.currentTarget.blur();
                 }}
               >
-                <MessageSquareText size={16} strokeWidth={1.75} aria-hidden="true" /> {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
+                <MessageSquareText size={16} strokeWidth={1.75} aria-hidden="true" /><span>{hasExistingThread ? "スレッドを開く" : "スレッドを作成"}</span>
               </button>
             ) : null}
             <button
@@ -1080,7 +1252,7 @@ export function MessageRow({
                 if (event.detail !== 0) event.currentTarget.blur();
               }}
             >
-              <Copy size={16} strokeWidth={1.75} aria-hidden="true" /> 全文をコピー
+              <Copy size={16} strokeWidth={1.75} aria-hidden="true" /><span>全文をコピー</span>
             </button>
             <SelectionTextAction text={row.message.content_md} />
           </>,

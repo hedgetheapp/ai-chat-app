@@ -10,6 +10,8 @@ import {
 } from "react";
 import { useOpenJobDetail } from "../board";
 import { FetchErrorView, StatusBanner } from "../components/anomaly";
+import { memberThemePaintFor } from "../components/member/member-theme-color";
+import type { ConversationDisplayRow } from "../lib/outbox";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useProjects, useProvidersStatus } from "../frame";
 import { cn } from "../lib/utils";
@@ -39,7 +41,39 @@ import { conversationSessionStore } from "./store";
 import { conversationSession, useConversationSyncSession } from "./sync-session";
 import { SyncTools, useNoticeJump } from "./sync-tools";
 import { ThreadHandoff, useThreadMemberSource, useThreadWorkspace } from "./thread-workspace";
-import type { ConversationMember, LandingRequest, SyncJobSnapshot } from "./types";
+import type { ComposerDraftState, ConversationMember, LandingRequest, SyncJobSnapshot } from "./types";
+
+type LocalQuote = NonNullable<ComposerDraftState["quote"]>;
+
+function ordinaryQuoteRow(row: ConversationDisplayRow, conversation: string) {
+  return row.kind === "confirmed" && row.display_category === "normal" &&
+    row.message.conversation_id === conversation && row.message.id === row.message_id &&
+    row.message.delivery_status === "accepted" &&
+    (row.message.sender_type === "user" || row.message.sender_type === "ai_member");
+}
+
+/** Only build from this surface's existing rendered-row input. Ambiguous IDs fail closed. */
+export function indexDisplayedQuotes(rows: readonly ConversationDisplayRow[], conversation: string,
+  members: ReadonlyMap<string, ConversationMember>): Map<string, LocalQuote> {
+  const found = new Map<string, LocalQuote>();
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (row.kind !== "confirmed" || row.message.conversation_id !== conversation) continue;
+    if (seen.has(row.message_id)) { found.delete(row.message_id); continue; }
+    seen.add(row.message_id);
+    if (!ordinaryQuoteRow(row, conversation)) continue;
+    const m = row.message;
+    const ai = m.sender_type === "ai_member";
+    const sender = ai && m.sender_member_id ? members.get(m.sender_member_id) : undefined;
+    found.set(m.id, {
+      messageId: m.id,
+      authorName: ai ? (sender?.name ?? m.sender_member_id?.slice(0, 8) ?? "AI メンバー") : "清志",
+      excerpt: m.content_md.split(/\r\n|\r|\n/, 1)[0] ?? "",
+      memberColor: ai ? memberThemePaintFor(sender?.theme_color, m.sender_member_id ?? "").color : null,
+    });
+  }
+  return found;
+}
 
 /**
  * S8/S9 の着地対象。ルート側が同じ依頼を新しいオブジェクトで描画し直しても、
@@ -267,6 +301,51 @@ export function ConversationView({
         paused++;
     }
   }
+  const quotes = useMemo(() => (!visible || isInWindow || session.syncError || !session.hasCaughtUpToBoundary)
+    ? new Map<string, LocalQuote>() : indexDisplayedQuotes(session.displayState.rows, conversationId, membersById),
+    [visible, isInWindow, session.syncError, session.hasCaughtUpToBoundary, session.displayState.rows, conversationId, membersById]);
+
+  // A quote never changes the draft's text, recipients, uncertainty, or any outbound action.
+  const writeShownQuote = (id: string) => {
+    if (!visible || isInWindow || isArchived || hasZeroEnabledProviders || paused || membersLoading || membersError ||
+        !quotes.has(id) || storageBlocked(engine.getSnapshot()) ||
+        conversationSessionStore.getViewState(conversationId).composerDraft.saveOutcomeUnknown) return;
+    const fresh = conversationSession(engine, conversationId).snapshot();
+    if (fresh.syncError || !fresh.hasCaughtUpToBoundary ||
+        fresh.displayState.rows.some(r => r.kind === "local" && r.entry.conversation_id === conversationId && r.entry.state === "paused_auth")) return;
+    const q = indexDisplayedQuotes(fresh.displayState.rows, conversationId, membersById).get(id);
+    const rendered = quotes.get(id);
+    if (!q || !rendered || q.authorName !== rendered.authorName || q.excerpt !== rendered.excerpt ||
+        q.memberColor !== rendered.memberColor) return;
+    conversationSessionStore.setComposerDraft(conversationId, { quote: q });
+  };
+  const quoteFlash = useRef<{ node: HTMLElement; timer: number } | null>(null);
+  useLayoutEffect(() => () => {
+    if (quoteFlash.current) {
+      window.clearTimeout(quoteFlash.current.timer);
+      delete quoteFlash.current.node.dataset.quoteFlash;
+      quoteFlash.current = null;
+    }
+  }, [conversationId, visible]);
+  const jumpToShownQuote = (id: string) => {
+    if (!quotes.has(id) || !scrollContainerRef.current) return;
+    const nodes = Array.from(scrollContainerRef.current.querySelectorAll<HTMLElement>('article[data-row-kind="confirmed"]'))
+      .filter(n => n.dataset.messageId === id && n.dataset.conversation === conversationId &&
+        n.closest("[data-sync-viewport]") === scrollContainerRef.current && !n.closest("[data-cv-thread]"));
+    if (nodes.length !== 1) return;
+    const node = nodes[0];
+    if (!node) return;
+    if (quoteFlash.current) {
+      window.clearTimeout(quoteFlash.current.timer);
+      delete quoteFlash.current.node.dataset.quoteFlash;
+    }
+    node.scrollIntoView({ block: "nearest", behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    node.dataset.quoteFlash = "true";
+    quoteFlash.current = { node, timer: window.setTimeout(() => {
+      delete node.dataset.quoteFlash;
+      quoteFlash.current = null;
+    }, 600) };
+  };
   const composerBusy = useCallback(
     () =>
       !!sectionRef.current?.querySelector("[data-cv-composer]:focus-within") ||
@@ -1073,6 +1152,13 @@ export function ConversationView({
                         : null
                     }
                     row={row}
+                    replyToDisplayed={quotes.has(row.message_id) && !isArchived && !hasZeroEnabledProviders &&
+                      !paused && !membersLoading && !membersError && !viewState.composerDraft.saveOutcomeUnknown &&
+                      !storageBlocked(engine.getSnapshot()) ? writeShownQuote : undefined}
+                    quotedSource={row.kind === "confirmed" && quotes.has(row.message_id) &&
+                      "quote_message_id" in row.message && typeof row.message.quote_message_id === "string" &&
+                      row.message.quote_message_id !== row.message_id ? quotes.get(row.message.quote_message_id) : undefined}
+                    jumpToQuote={jumpToShownQuote}
                     allRows={session.displayState.rows}
                     jobsForOrigin={
                       row.kind === "confirmed" ? (jobsByOrigin.get(row.message_id) ?? []) : []
