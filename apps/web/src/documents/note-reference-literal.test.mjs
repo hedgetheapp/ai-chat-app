@@ -160,4 +160,12 @@ test("real references around the nested-list fence stay atomic chips", () => {
   const sel = wholeNoteSelection(p, chipStart + 2, chipStart + 3);
   assert.equal(sel.a, chipStart);
   assert.equal(p.text.slice(sel.a, sel.b), "📄 Note1");
+  // 両端の保証（第6ラウンド任意指摘）：前側チップも全体単位でだけ消え、
+  // 後側チップの削除でも消えるのはその参照1個だけ
+  const headSel = wholeNoteSelection(p, 2, 3);
+  assert.equal(headSel.a, 0);
+  assert.equal(p.text.slice(headSel.a, headSel.b), "📄 Note1");
+  assert.equal(editNotes(p, headSel.a + 1, headSel.a + 2, "").text, raw.slice(token.length));
+  const tailStart = raw.lastIndexOf(token);
+  assert.equal(editNotes(p, chipStart + 1, chipStart + 2, "").text, raw.slice(0, tailStart));
 });
