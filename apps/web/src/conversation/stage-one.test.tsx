@@ -2354,7 +2354,8 @@ for (const state of ["closed", "open", "draft"] as const) {
       unitBOpen(row);
       fireEvent.click(screen.getByRole("button", { name: "スレッドで話す" }));
       if (selected) {
-        expect(toggle).not.toHaveBeenCalled();
+        expect(toggle).toHaveBeenCalledTimes(1);
+        expect(toggle).toHaveBeenCalledWith(id, true);
         expect(screen.getByRole("textbox", { name: "試験下書き" })).toHaveValue(
           state === "draft" ? "作業中" : "",
         );
