@@ -71,8 +71,9 @@ function fenceOpen(line:string, start:number, inherited=0):Fence|null {
   const list=/^ {0,3}(?:[-+*]|\d{1,9}[.)]) +/.exec(q.text.slice(inherited));
   const indent=inherited+(list?.[0].length ?? 0);
   const m=/^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(q.text.slice(indent));
-  if(!m || (m[1][0]==="\x60" && m[2].includes("\x60")))return null;
-  return {start,mark:m[1][0],count:m[1].length,quotes:q.depth,indent};
+  const fenceMark=m?.[1], fenceRest=m?.[2];
+  if(!m || fenceMark===undefined || fenceRest===undefined || (fenceMark.startsWith("\x60") && fenceRest.includes("\x60")))return null;
+  return {start,mark:fenceMark.charAt(0),count:fenceMark.length,quotes:q.depth,indent};
 }
 function fenceRanges(raw:string):LiteralRange[] {
   const spans:LiteralRange[]=[];
@@ -94,7 +95,8 @@ function fenceRanges(raw:string):LiteralRange[] {
         active=null;
       } else {
         const close=/^ {0,3}(\x60{3,}|~{3,})[ \t]*$/.exec(q.text.slice(active.indent));
-        if(close && close[1][0]===active.mark && close[1].length>=active.count) {
+        const closeMark=close?.[1];
+        if(close && closeMark!==undefined && closeMark.charAt(0)===active.mark && closeMark.length>=active.count) {
           spans.push({start:active.start,end:next});active=null;
         }
         start=next;continue;
@@ -104,7 +106,7 @@ function fenceRanges(raw:string):LiteralRange[] {
     const leading=q.text.match(/^ */)?.[0].length ?? 0;
     if(listContext && (q.depth!==listContext.quotes ||
       (q.text.trim() && leading<listContext.indent)))listContext=null;
-    const inherited=listContext?.indent ?? 0;
+    const inherited: number = listContext?.indent ?? 0;
     active=fenceOpen(line,start,inherited);
     const list=/^ {0,3}(?:[-+*]|\d{1,9}[.)]) +/.exec(q.text.slice(inherited));
     if(list)listContext={quotes:q.depth,indent:inherited+list[0].length};
