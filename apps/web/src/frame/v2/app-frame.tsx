@@ -1,6 +1,6 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
-import type { DragEvent } from "react";
 import { Folder, MessageSquareText, PanelLeft, PanelRight } from "lucide-react";
+import type { DragEvent } from "react";
 import {
   useCallback,
   useEffect,
@@ -1057,11 +1057,23 @@ function Workspace({ pathname }: { pathname: string }) {
             >
               <Outlet />
             </div>
-            {centerMove && (
+            {centerMove && noteScope && (
               <div hidden={!centerMove.adopted} inert={!centerMove.adopted} className="u21-landing">
                 <DocumentDetail
                   key={centerMove.t}
                   id={centerMove.id}
+                  surface="central"
+                  readScope={{
+                    project: centerMove.project,
+                    conversation: noteScope.conversation,
+                    minimumRevision: centerMove.minimumRevision,
+                    revision: centerMove.minimumRevision,
+                    generation: centerMove.t,
+                    displayAllowed: true,
+                    locked: false,
+                    staged: !centerMove.adopted,
+                    active: centerMove.adopted,
+                  }}
                   moveTarget={{
                     ...centerMove,
                     ready: onMoveReady,

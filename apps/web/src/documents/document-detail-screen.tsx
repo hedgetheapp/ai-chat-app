@@ -46,6 +46,8 @@ type Draft = {
 };
 type Session = { draft: Draft | null; pos: Position; scroll: number };
 const handoffs = new Map<string, Session>();
+// In-memory only. The validated view's React key is also its draft owner.
+const scopedSessions = new Map<string, Session>();
 export function DetailRoute() {
   const { documentId } = useParams({ from: "/documents/$documentId" });
   return <DocumentDetail key={documentId} id={documentId} />;
@@ -182,7 +184,11 @@ export function DocumentDetail(props: DetailProps) {
     if (
       !scope ||
       props.content ||
-      props.moveTarget ||
+      (props.moveTarget &&
+        (props.moveTarget.project !== scope.project ||
+          props.moveTarget.t !== scope.generation ||
+          (props.moveTarget.minimumRevision !== undefined &&
+            props.moveTarget.minimumRevision !== scope.minimumRevision))) ||
       props.chrome === "panel" ||
       (scope.project !== null && (!scope.project || !scope.conversation)) ||
       typeof scope.minimumRevision !== "number" ||
@@ -192,22 +198,23 @@ export function DocumentDetail(props: DetailProps) {
       !scope.generation
     )
       return <p role="status">ノートの所属を確認できません</p>;
-    return (
-      <DetailView
-        key={JSON.stringify(["central", scope.conversation ?? null, scope.project, props.id])}
-        {...props}
-      />
-    );
+    const sessionKey = JSON.stringify([
+      "central",
+      scope.conversation ?? null,
+      scope.project,
+      props.id,
+    ]);
+    return <DetailView key={sessionKey} {...props} sessionKey={sessionKey} />;
   }
   if (props.surface === "panel") {
     if (props.chrome !== "panel" || !props.readScope?.conversation)
       return <p role="status">ノートの所属を確認できません</p>;
-    return (
-      <DetailView
-        key={JSON.stringify([props.readScope.conversation, props.readScope.project, props.id])}
-        {...props}
-      />
-    );
+    const sessionKey = JSON.stringify([
+      props.readScope.conversation,
+      props.readScope.project,
+      props.id,
+    ]);
+    return <DetailView key={sessionKey} {...props} sessionKey={sessionKey} />;
   }
   if (props.chrome === "panel" && props.readScope) {
     return (
@@ -313,7 +320,8 @@ function DetailView({
   panelProof,
   registerPanelControl,
   registerCentralControl,
-}: DetailProps) {
+  sessionKey,
+}: DetailProps & { sessionKey?: string }) {
   const noteSource = useNoteSource();
   const panel = surface === "panel";
   const central = surface === "central";
@@ -400,14 +408,17 @@ function DetailView({
     nav = useNavigate(),
     openNote = useOpenNote(),
     root = useRef<HTMLElement>(null);
-  const [session] = useState<Session>(
-    () =>
-      (scopedEditor ? undefined : moveTarget ? moveTarget.draftSlot.session : handoffs.get(id)) ?? {
-        draft: null,
-        pos: { a: 0, z: 0, top: 0 },
-        scroll: 0,
-      },
-  );
+  const [session] = useState<Session>(() => {
+    const retained =
+      sessionKey !== undefined
+        ? (scopedSessions.get(sessionKey) ?? moveTarget?.draftSlot.session)
+        : moveTarget
+          ? moveTarget.draftSlot.session
+          : handoffs.get(id);
+    const next = retained ?? { draft: null, pos: { a: 0, z: 0, top: 0 }, scroll: 0 };
+    if (sessionKey !== undefined) scopedSessions.set(sessionKey, next);
+    return next;
+  });
   const [editOpen, setEditOpen] = useState(true);
   const metaHeld = useRef(false);
   const [metadataHeld, setMetadataHeld] = useState(false);
@@ -526,6 +537,7 @@ function DetailView({
     if (projects.isLoading) return;
     if (
       accessBlocked ||
+      (central && (!panelReadOK || readScope?.locked || unverifiedPatch.current)) ||
       !doc ||
       confirmed.current !== doc ||
       !isMovableNote(doc, { id, project: moveTarget.project })
@@ -534,7 +546,18 @@ function DetailView({
       return;
     }
     moveTarget.ready(moveTarget.t);
-  }, [moveTarget, doc, id, data.loading, data.error, accessBlocked, projects.isLoading]);
+  }, [
+    moveTarget,
+    doc,
+    id,
+    data.loading,
+    data.error,
+    accessBlocked,
+    projects.isLoading,
+    central,
+    panelReadOK,
+    readScope?.locked,
+  ]);
   // Keep the existing editor mounted across list invalidation. Readiness is from
   // this instance's actual load, never a read-only predecessor or a PATCH.
   const canReplace = () => {
@@ -648,8 +671,8 @@ function DetailView({
     observedDenial,
   ]);
 
-  // Keep the draft bound to this accepted move only, never to a global ID or another login.
-  const draftSlot = scopedEditor ? undefined : moveTarget?.draftSlot;
+  // The move owner inspects this same session when the landing is temporarily hidden.
+  const draftSlot = moveTarget?.draftSlot;
   useLayoutEffect(() => {
     if (!draftSlot) return;
     draftSlot.session = session;
@@ -1025,16 +1048,23 @@ function DetailView({
             >
               <span aria-hidden="true">≡</span>
             </button>
-          ) : scopedEditor ? null : moveTarget ? (
+          ) : moveTarget ? (
             <button
               type="button"
               className="s18-note-nav-icon"
               aria-label="前の中央表示に戻る"
-              onClick={() => leave.ask(moveTarget.close)}
+              onClick={() => {
+                if (central) {
+                  requestCentralLeave(() => {
+                    moveTarget.close();
+                    return true;
+                  });
+                } else leave.ask(moveTarget.close);
+              }}
             >
               ←
             </button>
-          ) : (
+          ) : scopedEditor ? null : (
             <Back project={doc.project_id} content={content} icon />
           )}
           {moveTarget && (
