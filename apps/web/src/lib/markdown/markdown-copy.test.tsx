@@ -16,7 +16,9 @@ it("copies only the clicked fenced block via the public Markdown component", asy
   const buttons=screen.getAllByRole("button",{name:"コードをコピー"});
   expect(buttons).toHaveLength(2);
   expect(writeText).not.toHaveBeenCalled();
-  fireEvent.click(buttons[1]);
+  const secondButton = buttons[1];
+  if (!secondButton) throw new Error("expected a second copy button");
+  fireEvent.click(secondButton);
   await waitFor(() => expect(screen.getByText("コピーしました")).toBeTruthy());
   expect(writeText.mock.calls).toEqual([["  second\n"]]);
 });
