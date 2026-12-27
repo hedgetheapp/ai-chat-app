@@ -7,7 +7,7 @@ import { MessageRow, type MessageRowProps } from "./message-row";
 vi.mock("../board", () => ({useOpenJobDetail: () => vi.fn()}));
 vi.mock("../board/pane", () => ({bindRow: vi.fn()}));
 vi.mock("./stage-one", async (orig) => ({...await orig<typeof import("./stage-one")>(), usePreview: () => []}));
-vi.mock("../components/markdown", () => ({Markdown: ({content}:{content:string})=><span>{content}</span>}));
+vi.mock("../components/markdown", () => ({Markdown: ({content}:{content:string})=><span>{content}</span>, useBoundNoteTitle: () => undefined}));
 const row = {kind:"confirmed",display_category:"normal",message_id:"m1",message:{
   id:"m1",conversation_id:"fixture",project_id:null,turn_seq:1,server_seq:1,sender_type:"user",
   sender_member_id:null,delivery_status:"accepted",structured_actions_json:null,
