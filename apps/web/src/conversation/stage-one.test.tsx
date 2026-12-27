@@ -1366,11 +1366,11 @@ it("B07–09: main and thread placeholders, unconfirmed all never enables send w
     </OutboxProvider>
   );
   const view = render(renderComposer(false));
-  const input = screen.getByPlaceholderText("何でも相談・タスクを投げ込む…");
+  const input = screen.getByPlaceholderText("メッセージを入力");
   fireEvent.change(input, { target: { value: "テスト" } });
   expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
   view.rerender(renderComposer(true));
-  expect(screen.getByPlaceholderText("スレッドに返信…")).toBeVisible();
+  expect(screen.getByPlaceholderText("メッセージを入力")).toBeVisible();
 });
 it("B34: a resolved related note is a named pill link with its original destination", () => {
   render(<RelatedNotePill title="設計v2" href="/documents/test-note" />);
