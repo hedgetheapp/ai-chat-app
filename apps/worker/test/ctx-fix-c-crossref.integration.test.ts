@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, it } from "vitest";
 import {
   assembleAuxiliaryContext, SUMMARY_WRITEBACK_MAX_PER_ASSEMBLE,
 } from "../src/conversations/auxiliary-context";
+import { runCommittedSummaryRepairs } from "../src/jobs/runner-api";
 import type { JobRow } from "../src/jobs/shared";
 
 describe("Fix C: public assembler with isolated SQLite and traced D1 calls", () => {
@@ -79,10 +80,12 @@ describe("Fix C: public assembler with isolated SQLite and traced D1 calls", () 
   function cached() {
     return sql.prepare("SELECT count(*) AS n FROM documents WHERE summary_source_sha256 IS NOT NULL").get()?.n;
   }
+  let deferred: D1PreparedStatement[] = [];
   async function assemble(thread = false, gated = true) {
     const job = { conversation_id: thread ? "thread" : "main", message_id: thread ? "r" : "m" } as JobRow;
     const result = await assembleAuxiliaryContext(db, job, { pinnedCaps:false, contextFetch:false, crossrefV2:gated });
     assert(result.kind === "ok" && result.context?.cross_reference_pack);
+    deferred = result.deferredSummaryRepairs ?? [];
     return result.context.cross_reference_pack;
   }
   it("caps attempts across projects, not per project; overflow remains in pack and repairs on a later claim", async () => {
@@ -91,8 +94,11 @@ describe("Fix C: public assembler with isolated SQLite and traced D1 calls", () 
     const pack = await assemble();
     assert(Array.isArray(pack));
     assert.equal(direct, 0);
-    assert.equal(batches.reduce((a,b) => a+b,0), 50);
-    assert(batches.length < 50);
+    assert.deepEqual(batches, []);
+    assert.equal(cached(), 0);
+    assert.equal(deferred.length, 50);
+    await runCommittedSummaryRepairs(db, deferred, { remaining: 50 });
+    assert.deepEqual(batches, [25,25]);
     assert.equal(cached(), 50);
     for (const p of pack) {
       assert.equal(p.documents.length, 40);
@@ -100,6 +106,10 @@ describe("Fix C: public assembler with isolated SQLite and traced D1 calls", () 
     }
     batches = [];
     assert.deepEqual(await assemble(), pack);
+    assert.equal(cached(), 50);
+    assert.deepEqual(batches, []);
+    assert.equal(deferred.length, 30);
+    await runCommittedSummaryRepairs(db, deferred, { remaining: 50 });
     assert.equal(cached(), 80);
     assert.equal(batches.reduce((a,b) => a+b,0), 30);
   });
@@ -111,7 +121,11 @@ describe("Fix C: public assembler with isolated SQLite and traced D1 calls", () 
     assert(pack[0]?.documents.every(d => d.summary === "body " + d.id));
     assert.equal(cached(), 0);
     assert.equal(direct, 0);
-    assert.equal(batches.reduce((a,b) => a+b,0), 50);
+    assert.deepEqual(batches, []);
+    assert.equal(deferred.length, 50);
+    await runCommittedSummaryRepairs(db, deferred, { remaining: 50 });
+    assert.deepEqual(batches, [25]);
+    assert.equal(cached(), 0);
   });
   it.each([
     { n:3, raced:true, other:false }, { n:101, raced:false, other:false },
@@ -152,6 +166,7 @@ describe("Fix C: public assembler with isolated SQLite and traced D1 calls", () 
     }
     assert.equal(cached(), 0);
     assert.deepEqual(batches, []);
+    assert.deepEqual(deferred, []);
     assert.equal(direct, 0);
   });
   it("batched CAS skips changed revision and changed same-revision body, without suppressing this response", async () => {
@@ -160,6 +175,8 @@ describe("Fix C: public assembler with isolated SQLite and traced D1 calls", () 
     const pack = await assemble();
     assert(Array.isArray(pack));
     assert.deepEqual(pack[0]?.documents.map(d => d.summary), ["body a000","body a001","body a002"]);
+    assert.equal(cached(), 0);
+    await runCommittedSummaryRepairs(db, deferred, { remaining: 50 });
     assert.equal(cached(), 1);
     assert.equal(sql.prepare("SELECT id FROM documents WHERE summary_source_sha256 IS NOT NULL").get()?.id,"a002");
   });

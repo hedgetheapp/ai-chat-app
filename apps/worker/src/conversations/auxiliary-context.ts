@@ -23,6 +23,8 @@ export type AuxiliaryContextResult =
       context: AuxiliaryContext | null;
       lessonClaimAudit?: LessonClaimAudit;
       pinned_snapshot?: PinnedDocumentSnapshot[];
+      /** Private candidate-local CAS statements, never part of the wire context. */
+      deferredSummaryRepairs?: D1PreparedStatement[];
     }
   | { kind: "missing_required"; reason: string };
 
@@ -98,7 +100,6 @@ type DocMetadata = Omit<PackDocRow, "content_md"> & {
 type ResolvedDoc = Omit<PackDocRow, "content_md"> & { resolvedSummary: string | null };
 
 export const SUMMARY_WRITEBACK_MAX_PER_ASSEMBLE = 50;
-const SUMMARY_WRITEBACK_BATCH_SIZE = 25;
 
 const S5_METADATA = "id, project_id, title, updated_at, revision, summary_cache, summary_source_sha256, summary_algo_version, content_sha256";
 
@@ -112,7 +113,7 @@ async function prepareSummaryWriteback(
   ).bind(summary, hash, SUMMARY_ALGO_VERSION, hash, id, revision, body);
 }
 
-// Single-row CAS API retained for its existing callers. Assembly batches the same statement.
+// Stand-alone CAS API retained for its existing callers; assembly only prepares statements.
 export async function writeBackDocumentSummary(
   db: D1Database, id: string, revision: number, body: string, summary: string | null,
 ): Promise<number> {
@@ -170,19 +171,16 @@ export async function resolveCrossRefSummaries(db: D1Database, metadata: readonl
     }
     docs.push({ id: m.id, project_id: m.project_id, title: m.title, updated_at: m.updated_at, resolvedSummary: summary });
   }
-  for (let i = 0; i < repairs.length; i += SUMMARY_WRITEBACK_BATCH_SIZE) {
-    try {
-      await db.batch(repairs.slice(i, i + SUMMARY_WRITEBACK_BATCH_SIZE));
-    } catch {
-      // Best effort only. No retry or individual writes on batch failure.
-    }
-  }
-  return { docs, excluded, selectedByProject, excludedByProject };
+  return { docs, excluded, selectedByProject, excludedByProject, repairs };
 }
 
+type CrossRefAssembly = {
+  pack: NonNullable<AuxiliaryContext["cross_reference_pack"]>;
+  deferredSummaryRepairs?: D1PreparedStatement[];
+};
 async function assembleCrossRefPack(db: D1Database, projects: ActiveProjectRow[], tasks: PackTaskRow[],
-  input: unknown[], totals?: ReturnType<typeof crossRefTotals>): Promise<NonNullable<AuxiliaryContext["cross_reference_pack"]>> {
-  if (!totals) return buildCrossReferencePack(projects, tasks, input as PackDocRow[]);
+  input: unknown[], totals?: ReturnType<typeof crossRefTotals>): Promise<CrossRefAssembly> {
+  if (!totals) return { pack: buildCrossReferencePack(projects, tasks, input as PackDocRow[]) };
   const resolved = await resolveCrossRefSummaries(db, input as DocMetadata[]);
   const { docs, excluded } = resolved;
   const items = buildCrossReferencePack(projects, tasks, docs, {
@@ -191,7 +189,10 @@ async function assembleCrossRefPack(db: D1Database, projects: ActiveProjectRow[]
     excludedByProject: resolved.excludedByProject,
   });
   // Named properties of arrays are lost by JSON.stringify. Use a gated envelope only for a partial pack.
-  return excluded ? { projects: items, documents_incomplete: true, documents_excluded_count: excluded } : items;
+  return {
+    pack: excluded ? { projects: items, documents_incomplete: true, documents_excluded_count: excluded } : items,
+    ...(resolved.repairs.length ? { deferredSummaryRepairs: resolved.repairs } : {}),
+  };
 }
 
 function buildCrossReferencePack(
@@ -670,7 +671,7 @@ export async function assembleAuxiliaryContext(
     if (projects.length === 0) {
       return { kind: "ok", context: null };
     }
-    const pack = await assembleCrossRefPack(
+    const { pack, ...maintenance } = await assembleCrossRefPack(
       db, projects,
       (tasksRes?.results ?? []) as PackTaskRow[],
       docsRes?.results ?? [],
@@ -678,7 +679,7 @@ export async function assembleAuxiliaryContext(
         ? crossRefTotals(statusCounts, docCounts)
         : undefined,
     );
-    return { kind: "ok", context: { cross_reference_pack: pack } };
+    return { kind: "ok", context: { cross_reference_pack: pack }, ...maintenance };
   }
 
   if (conversation.scope_type !== "thread") {
@@ -746,7 +747,7 @@ export async function assembleAuxiliaryContext(
   if (crossRefProjectId !== null && projects.length === 0) {
     return { kind: "missing_required", reason: "cross_reference_project_not_active" };
   }
-  const pack =
+  const { pack, ...maintenance } =
     projects.length > 0
       ? await assembleCrossRefPack(
           db, projects,
@@ -756,10 +757,10 @@ export async function assembleAuxiliaryContext(
             ? crossRefTotals(statusCounts, docCounts)
             : undefined,
         )
-      : [];
+      : { pack: [] } satisfies CrossRefAssembly;
   const context: AuxiliaryContext = {
     root_message: rootMsg,
     ...(projects.length > 0 ? { cross_reference_pack: pack } : {}),
   };
-  return { kind: "ok", context };
+  return { kind: "ok", context, ...maintenance };
 }

@@ -588,6 +588,29 @@ async function readClaimDocument(
   );
 }
 
+const SUMMARY_REPAIR_MAX_PER_CLAIM = 50;
+const SUMMARY_REPAIR_BATCH_SIZE = 25;
+type SummaryRepairBudget = { remaining: number };
+
+// Charge attempts, not successes; an uncertain or rejected batch is never retried.
+export async function runCommittedSummaryRepairs(
+  db: D1Database, statements: readonly D1PreparedStatement[], budget: SummaryRepairBudget,
+): Promise<void> {
+  let offset = 0;
+  while (offset < statements.length && budget.remaining > 0) {
+    const size = Math.min(statements.length - offset, SUMMARY_REPAIR_BATCH_SIZE, budget.remaining);
+    budget.remaining -= size;
+    const batch = statements.slice(offset, offset + size);
+    offset += size;
+    try {
+      await db.batch(batch);
+    } catch {
+      // Cache only; abandon the rest rather than spending more calls at the quota edge.
+      return;
+    }
+  }
+}
+
 async function claimCandidate(
   env: WorkerEnv,
   db: D1Database,
@@ -597,6 +620,8 @@ async function claimCandidate(
   nowIso: string,
   expiresAt: string,
   gates: ClaimGates,
+  repairBudget: SummaryRepairBudget,
+  scheduleRepairs: (task: () => Promise<void>) => void | Promise<void>,
 ): Promise<Response | "unresumable" | null> {
   const provider = await readProvider(db, job.provider_id);
   if (!provider) return null;
@@ -988,7 +1013,18 @@ async function claimCandidate(
       gates,
     }),
   );
-  return Response.json(payload);
+  const response = Response.json(payload);
+  const repairs = auxResult.deferredSummaryRepairs;
+  // Only reachable after the guarded UPDATE returned a row with changes=1 and
+  // the full claim batch (including any audit/invariant checks) succeeded.
+  if (repairs?.length && repairBudget.remaining > 0) {
+    try {
+      await scheduleRepairs(() => runCommittedSummaryRepairs(db, repairs, repairBudget));
+    } catch {
+      // Even a scheduling failure must not change the already constructed claim response.
+    }
+  }
+  return response;
 }
 
 export function replyStatements(
@@ -1582,6 +1618,18 @@ export function registerRunnerJobRoutes(
       .bind(nowIso, nowIso, ...(eligible === undefined ? [] : [JSON.stringify(eligible)]))
       .all<JobRow>();
 
+    const repairBudget = { remaining: SUMMARY_REPAIR_MAX_PER_CLAIM };
+    const scheduleRepairs = (task: () => Promise<void>) => {
+      // A direct Hono caller may have no Worker execution context. Finish
+      // best-effort work inline there; the Worker response never awaits D1 maintenance.
+      let execution: typeof c.executionCtx;
+      try {
+        execution = c.executionCtx;
+      } catch {
+        return task();
+      }
+      execution.waitUntil(task());
+    };
     let hadConflict = false;
     for (const job of results) {
       const response = await claimCandidate(
@@ -1593,6 +1641,8 @@ export function registerRunnerJobRoutes(
         nowIso,
         expiresAt,
         resolveClaimGates(input.capabilities, c.env),
+        repairBudget,
+        scheduleRepairs,
       );
       if (response instanceof Response) return response;
       if (response === null) hadConflict = true;

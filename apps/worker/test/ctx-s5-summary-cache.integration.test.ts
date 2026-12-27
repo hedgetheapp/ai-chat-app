@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { defaultWebCryptoSha256Hex, extractDocumentSummary, SUMMARY_ALGO_VERSION } from "@ai-chat-app/shared";
 import { assembleAuxiliaryContext, writeBackDocumentSummary } from "../src/conversations/auxiliary-context";
+import { runCommittedSummaryRepairs } from "../src/jobs/runner-api";
 import { registerDocumentRoutes } from "../src/documents/routes";
 import type { AppEnv } from "../src/env";
 import type { JobRow } from "../src/jobs/shared";
@@ -24,9 +25,11 @@ function statement(query: string, values: SQLInputValue[] = []) {
     query,
   };
 }
+let deferred: D1PreparedStatement[] = [];
 async function assemble(useCache = true) {
   const res = await assembleAuxiliaryContext(db, job, { pinnedCaps: false, crossrefV2: useCache, contextFetch: false });
   if (res.kind !== "ok" || !res.context?.cross_reference_pack) throw new Error("missing pack");
+  deferred = res.deferredSummaryRepairs ?? [];
   return res.context.cross_reference_pack;
 }
 async function docs() {
@@ -98,12 +101,16 @@ describe("S5 read/repair and document update", () => {
     sql.exec("UPDATE documents SET content_md='direct'");
     expect(sql.prepare("SELECT summary_source_sha256 AS s FROM documents").get()?.s).toBeNull();
     expect((await docs())[0]?.summary).toBe("direct");
+    expect(sql.prepare("SELECT summary_source_sha256 AS s FROM documents").get()?.s).toBeNull();
+    await runCommittedSummaryRepairs(db, deferred, { remaining: 50 });
     const h = await defaultWebCryptoSha256Hex("direct");
     expect(sql.prepare("SELECT * FROM documents").get()).toMatchObject({summary_source_sha256:h, content_sha256:h});
   });
   it("falls back for another algorithm version", async () => {
     sql.exec("UPDATE documents SET summary_algo_version=999");
     expect((await docs())[0]?.summary).toBe("old");
+    expect(sql.prepare("SELECT summary_algo_version AS v FROM documents").get()?.v).toBe(999);
+    await runCommittedSummaryRepairs(db, deferred, { remaining: 50 });
     expect(sql.prepare("SELECT summary_algo_version AS v FROM documents").get()?.v).toBe(SUMMARY_ALGO_VERSION);
   });
   it("neither a stale revision nor changed same-revision body can restore stale cache", async () => {

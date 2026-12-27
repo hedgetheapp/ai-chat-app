@@ -105,7 +105,10 @@ describe("cross-reference pack stage 1", () => {
   it("keeps the thread root, project filter and inactive-project disposition", async () => {
     const [a] = await mainPack(true);
     const result = await assembleAuxiliaryContext(db, job("thread", "A"), gates(true));
-    expect(result).toStrictEqual({
+    if (result.kind !== "ok") throw new Error("expected complete thread context");
+    const { deferredSummaryRepairs, ...wireCompatibleResult } = result;
+    expect(deferredSummaryRepairs).toHaveLength(50);
+    expect(wireCompatibleResult).toStrictEqual({
       kind: "ok", context: {
         root_message: { id: "root", sender_type: "user", sender_member_id: null, content_md: "root body" },
         cross_reference_pack: [a],
