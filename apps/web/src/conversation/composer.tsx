@@ -127,6 +127,36 @@ export function ConversationComposer({
         ? conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId)
         : conversationSessionStore.getViewState("").composerDraft,
   );
+  const knownPendingThread = useSyncExternalStore(
+    (notify) =>
+      pendingParentId !== null && pendingRootId !== null
+        ? (() => {
+            const unsubDraft = conversationSessionStore.subscribePendingThreadDraft(
+              pendingParentId,
+              pendingRootId,
+              notify,
+            );
+            const unsubView = conversationSessionStore.subscribeView(pendingParentId, notify);
+            return () => {
+              unsubDraft();
+              unsubView();
+            };
+          })()
+        : () => {},
+    () => {
+      if (conversationId !== null || pendingParentId === null || pendingRootId === null) {
+        return null;
+      }
+      const entry =
+        conversationSessionStore.getViewState(pendingParentId).expandedThreads[pendingRootId];
+      if (entry?.threadConversationId !== null) return null;
+      return conversationSessionStore.getKnownThreadForPendingSession(
+        pendingParentId,
+        pendingRootId,
+        entry.pendingSessionId,
+      );
+    },
+  );
   const updateDraft = (
     patch: Partial<ComposerDraftState> | ((prev: ComposerDraftState) => ComposerDraftState),
   ) => {
@@ -273,20 +303,23 @@ export function ConversationComposer({
           } | null,
           reason: string,
           sessionId: string,
-        ) => {
-          conversationSessionStore.recordPendingSendRecovery({
-            generation: submittingGeneration,
-            parentConversationId: pendingParentId,
-            rootMessageId: pendingRootId,
-            pendingSessionId: sessionId,
-            threadConversationId: threadInfo?.threadConversationId ?? null,
-            threadTitle: threadInfo?.title ?? null,
-            threadIsArchived: threadInfo?.isArchived ?? false,
-            content: capturedContent,
-            recipientMemberIds: [memberId],
-            reason,
-          });
-        };
+          preservedThreadDraft = false,
+        ) =>
+          conversationSessionStore.recordPendingSendRecovery(
+            {
+              generation: submittingGeneration,
+              parentConversationId: pendingParentId,
+              rootMessageId: pendingRootId,
+              pendingSessionId: sessionId,
+              threadConversationId: threadInfo?.threadConversationId ?? null,
+              threadTitle: threadInfo?.title ?? null,
+              threadIsArchived: threadInfo?.isArchived ?? false,
+              content: capturedContent,
+              recipientMemberIds: [memberId],
+              reason,
+            },
+            preservedThreadDraft ? { preservedThreadDraft: true } : undefined,
+          );
         if (
           generation.current !== submittingGeneration ||
           initialEntry?.threadConversationId !== null
@@ -331,22 +364,36 @@ export function ConversationComposer({
           }
           return;
         }
+        const knownThread = conversationSessionStore.getKnownThreadForPendingSession(
+          pendingParentId,
+          pendingRootId,
+          submittingPendingSessionId,
+        );
         let created: PendingThreadCreateResult;
-        try {
-          created = await pendingThread.onCreateThread();
-        } catch {
-          if (stillPending()) {
-            conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
-              saveError: "スレッドを開けませんでした",
-            });
-          } else {
-            recordRecovery(
-              null,
-              "スレッド作成に失敗し、編集状態も変わったため内容を保持しました。",
-              submittingPendingSessionId,
-            );
+        if (knownThread) {
+          created = {
+            ok: true,
+            threadConversationId: knownThread.threadConversationId,
+            title: knownThread.title,
+            isArchived: knownThread.isArchived,
+          };
+        } else {
+          try {
+            created = await pendingThread.onCreateThread();
+          } catch {
+            if (stillPending()) {
+              conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
+                saveError: "スレッドを開けませんでした",
+              });
+            } else {
+              recordRecovery(
+                null,
+                "スレッド作成に失敗し、編集状態も変わったため内容を保持しました。",
+                submittingPendingSessionId,
+              );
+            }
+            return;
           }
-          return;
         }
         if (!created.ok) {
           const msg = created.message || "スレッドを開けませんでした";
@@ -364,18 +411,28 @@ export function ConversationComposer({
           return;
         }
         targetConversationId = created.threadConversationId;
+        conversationSessionStore.bindConfirmedThreadToPendingSession(
+          pendingParentId,
+          pendingRootId,
+          submittingPendingSessionId,
+          {
+            threadConversationId: created.threadConversationId,
+            title: created.title,
+            isArchived: created.isArchived,
+          },
+        );
         if (!stillPending()) {
           // 作成待ち中に編集面が閉じられた／開き直された場合、新しい編集面は昇格させない。
           // 実スレッドが空・未ロックなら従来どおり退避しつつ、操作単位の回復レコードへ必ず保持する。
           const staleMsg =
             "送信前に編集状態が変わったため自動送信を停止しました。内容を確認して再送してください。";
-          conversationSessionStore.preservePendingDraftForRecovery(
+          const preserved = conversationSessionStore.preservePendingDraftForRecovery(
             targetConversationId,
             capturedContent,
             [memberId],
             staleMsg,
           );
-          recordRecovery(created, staleMsg, submittingPendingSessionId);
+          recordRecovery(created, staleMsg, submittingPendingSessionId, preserved);
           return;
         }
         const latestPendingDraft = conversationSessionStore.getPendingThreadDraft(
@@ -398,22 +455,24 @@ export function ConversationComposer({
           )?.[0] !== memberId
         ) {
           const msg = "送信条件を満たさないため送信を停止しています";
-          recordRecovery(created, msg, submittingPendingSessionId);
+          const rec = recordRecovery(created, msg, submittingPendingSessionId);
           if (stillPending() && !latestPendingDraft.saveOutcomeUnknown) {
             conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
               saveError: msg,
             });
+            conversationSessionStore.bindRecoveryPendingDraft(rec.id);
           }
           return;
         }
         releaseReal = conversationSessionStore.beginSend(targetConversationId);
         if (!releaseReal) {
           const msg = "このスレッドは別の表示で送信中です。完了後に確認して再送してください。";
-          recordRecovery(created, msg, submittingPendingSessionId);
+          const rec = recordRecovery(created, msg, submittingPendingSessionId);
           if (stillPending()) {
             conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
               saveError: msg,
             });
+            conversationSessionStore.bindRecoveryPendingDraft(rec.id);
           }
           return;
         }
@@ -429,24 +488,25 @@ export function ConversationComposer({
             releaseReal = null;
             const staleMsg =
               "送信前に編集状態が変わったため自動送信を停止しました。内容を確認して再送してください。";
-            conversationSessionStore.preservePendingDraftForRecovery(
+            const preserved = conversationSessionStore.preservePendingDraftForRecovery(
               targetConversationId,
               capturedContent,
               [memberId],
               staleMsg,
             );
-            recordRecovery(created, staleMsg, submittingPendingSessionId);
+            recordRecovery(created, staleMsg, submittingPendingSessionId, preserved);
             return;
           }
           const msg =
             promoteResult.reason === "save_outcome_unknown"
               ? "既存スレッドの送信結果が未確認のため自動統合を停止しました。既存スレッドを確認してください。"
               : "既存スレッドに未送信の下書きがあるため自動統合を停止しました。既存スレッドを確認して再送してください。";
-          recordRecovery(created, msg, submittingPendingSessionId);
+          const rec = recordRecovery(created, msg, submittingPendingSessionId);
           if (stillPending()) {
             conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
               saveError: msg,
             });
+            conversationSessionStore.bindRecoveryPendingDraft(rec.id);
           }
           return;
         }
@@ -693,6 +753,18 @@ export function ConversationComposer({
           認証が停止中のため送信できません。
         </p>
       )}
+      {knownPendingThread ? (
+        <p
+          role="status"
+          data-testid={`composer-known-thread-${domId}`}
+          className="text-xs text-muted-foreground"
+        >
+          確定済みスレッド（
+          {knownPendingThread.title.trim() || knownPendingThread.threadConversationId}
+          ）へ回復・投稿します（新規作成は行いません）。
+        </p>
+      ) : null}
+
       {isStorageBlocked && !authBlocked ? (
         <p role="alert" className="text-xs font-medium text-state-failed-foreground">
           端末の送信箱が利用できないため送信を停止しています（入力内容は保持されます）。

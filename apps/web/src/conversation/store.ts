@@ -34,6 +34,30 @@ function isDraftEmptyAndClean(draft: ComposerDraftState): boolean {
   );
 }
 
+function sameRecipients(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, i) => id === b[i]);
+}
+
+function isSameDraftContent(
+  draft: ComposerDraftState,
+  target: { readonly content: string; readonly recipientMemberIds: readonly string[] },
+): boolean {
+  return (
+    draft.content === target.content &&
+    sameRecipients(draft.recipientMemberIds, target.recipientMemberIds)
+  );
+}
+
+export interface KnownPendingThread {
+  readonly threadConversationId: string;
+  readonly title: string;
+  readonly isArchived: boolean;
+}
+
+export interface RecordRecoveryOptions {
+  readonly preservedThreadDraft?: boolean;
+}
+
 export type PromotePendingResult =
   | { readonly ok: true }
   | {
@@ -96,7 +120,21 @@ class ConversationSessionStore {
   private readonly pendingThreadDraftListeners = new Map<string, Set<() => void>>();
   private readonly pendingThreadSends = new Map<string, symbol>();
   private pendingSessionSeq = 0;
+  private readonly knownPendingThreads = new Map<string, KnownPendingThread>();
   private readonly pendingSendRecoveries = new Map<string, PendingSendRecoveryRecord>();
+  private readonly recoveryPendingDraftRefs = new Map<string, ComposerDraftState>();
+  private readonly recoveryPreservedThreadDraftRefs = new Map<
+    string,
+    { readonly threadId: string; readonly draft: ComposerDraftState }
+  >();
+  private readonly recoveryResumedSessions = new Map<
+    string,
+    {
+      readonly parentConversationId: string;
+      readonly rootMessageId: string;
+      readonly pendingSessionId: string;
+    }
+  >();
   private readonly recoveryListeners = new Map<string, Set<() => void>>();
   private readonly recoverySnapshots = new Map<string, readonly PendingSendRecoveryRecord[]>();
   private recoverySeq = 0;
@@ -227,6 +265,11 @@ class ConversationSessionStore {
               nextEntry.pendingSessionId !== prevEntry.pendingSessionId))
         ) {
           this.clearPendingThreadDraft(conversationId, rootMsgId);
+          if (prevEntry.pendingSessionId) {
+            this.knownPendingThreads.delete(
+              this.pendingSessionKey(conversationId, rootMsgId, prevEntry.pendingSessionId),
+            );
+          }
         }
       }
       this.persistExpandedThreads();
@@ -391,6 +434,81 @@ class ConversationSessionStore {
     return JSON.stringify([parentConversationId, rootMessageId]);
   }
 
+  private pendingSessionKey(
+    parentConversationId: string,
+    rootMessageId: string,
+    pendingSessionId: string,
+  ): string {
+    return JSON.stringify([parentConversationId, rootMessageId, pendingSessionId]);
+  }
+
+  /**
+   * 同一の pending セッションで既に作成POSTが成功している確定スレッド情報を返す。
+   * ロック失敗等で同一面から通常送信をやり直す際に再度の作成POSTを避けるために使う。
+   */
+  getKnownThreadForPendingSession(
+    parentConversationId: string,
+    rootMessageId: string,
+    pendingSessionId: string | undefined,
+  ): KnownPendingThread | null {
+    if (!pendingSessionId) return null;
+    return (
+      this.knownPendingThreads.get(
+        this.pendingSessionKey(parentConversationId, rootMessageId, pendingSessionId),
+      ) ?? null
+    );
+  }
+
+  /**
+   * pending セッションの作成POSTが成功して実スレッドIDが確定した際に、
+   * セッション自身およびそのセッションへ再開・対応付けされた未確定回復レコードへ実IDを結び付ける。
+   */
+  bindConfirmedThreadToPendingSession(
+    parentConversationId: string,
+    rootMessageId: string,
+    pendingSessionId: string,
+    thread: KnownPendingThread,
+  ): void {
+    if (pendingSessionId) {
+      this.knownPendingThreads.set(
+        this.pendingSessionKey(parentConversationId, rootMessageId, pendingSessionId),
+        thread,
+      );
+      this.emitPendingThreadDraft(this.pendingThreadKey(parentConversationId, rootMessageId));
+    }
+    let changed = false;
+    for (const [id, rec] of this.pendingSendRecoveries.entries()) {
+      if (
+        rec.threadConversationId !== null ||
+        rec.parentConversationId !== parentConversationId ||
+        rec.rootMessageId !== rootMessageId
+      ) {
+        continue;
+      }
+      const resumed = this.recoveryResumedSessions.get(id);
+      const matchesResumed =
+        resumed !== undefined &&
+        resumed.parentConversationId === parentConversationId &&
+        resumed.rootMessageId === rootMessageId &&
+        resumed.pendingSessionId === pendingSessionId;
+      const matchesOriginal =
+        pendingSessionId !== "" &&
+        rec.resumedAt === null &&
+        rec.pendingSessionId === pendingSessionId;
+      if (!matchesResumed && !matchesOriginal) continue;
+      this.pendingSendRecoveries.set(id, {
+        ...rec,
+        threadConversationId: thread.threadConversationId,
+        threadTitle: thread.title,
+        threadIsArchived: thread.isArchived,
+      });
+      changed = true;
+    }
+    if (changed) {
+      this.emitRecoveries(parentConversationId);
+    }
+  }
+
   getPendingThreadDraft(parentConversationId: string, rootMessageId: string): ComposerDraftState {
     return (
       this.pendingThreadDrafts.get(this.pendingThreadKey(parentConversationId, rootMessageId)) ??
@@ -527,7 +645,23 @@ class ConversationSessionStore {
    */
   recordPendingSendRecovery(
     input: Omit<PendingSendRecoveryRecord, "id" | "createdAt" | "resumedAt">,
+    options?: RecordRecoveryOptions,
   ): PendingSendRecoveryRecord {
+    const bindPreservedThreadDraft = (record: PendingSendRecoveryRecord): void => {
+      if (options?.preservedThreadDraft !== true || record.threadConversationId === null) return;
+      const targetDraft = this.getViewState(record.threadConversationId).composerDraft;
+      if (
+        targetDraft.saveOutcomeUnknown !== true &&
+        isSameDraftContent(targetDraft, record) &&
+        targetDraft.saveError === record.reason
+      ) {
+        this.recoveryPreservedThreadDraftRefs.set(record.id, {
+          threadId: record.threadConversationId,
+          draft: targetDraft,
+        });
+      }
+    };
+
     for (const existing of this.pendingSendRecoveries.values()) {
       if (
         existing.resumedAt === null &&
@@ -537,8 +671,7 @@ class ConversationSessionStore {
         existing.generation === input.generation &&
         existing.threadConversationId === input.threadConversationId &&
         existing.content === input.content &&
-        existing.recipientMemberIds.length === input.recipientMemberIds.length &&
-        existing.recipientMemberIds.every((id, i) => id === input.recipientMemberIds[i])
+        sameRecipients(existing.recipientMemberIds, input.recipientMemberIds)
       ) {
         const updated: PendingSendRecoveryRecord = {
           ...existing,
@@ -547,6 +680,7 @@ class ConversationSessionStore {
           reason: input.reason,
         };
         this.pendingSendRecoveries.set(existing.id, updated);
+        bindPreservedThreadDraft(updated);
         this.emitRecoveries(existing.parentConversationId);
         return updated;
       }
@@ -567,8 +701,64 @@ class ConversationSessionStore {
       resumedAt: null,
     };
     this.pendingSendRecoveries.set(record.id, record);
+    bindPreservedThreadDraft(record);
     this.emitRecoveries(record.parentConversationId);
     return record;
+  }
+
+  /**
+   * 停止直後の pending 下書きが当該回復操作と同一内容かつ未編集（結果不明でない）なら、
+   * そのオブジェクト参照を当該操作のものとして記録する。以後の編集（同内容へ戻す編集含む）は別参照となり保護される。
+   */
+  bindRecoveryPendingDraft(id: string): void {
+    const rec = this.pendingSendRecoveries.get(id);
+    if (!rec || rec.resumedAt !== null) return;
+    const currentEntry =
+      this.getViewState(rec.parentConversationId).expandedThreads[rec.rootMessageId] ?? null;
+    if (
+      currentEntry?.threadConversationId !== null ||
+      currentEntry.pendingSessionId !== rec.pendingSessionId
+    ) {
+      return;
+    }
+    const pendingDraft = this.getPendingThreadDraft(rec.parentConversationId, rec.rootMessageId);
+    if (
+      pendingDraft.saveOutcomeUnknown !== true &&
+      isSameDraftContent(pendingDraft, rec) &&
+      (pendingDraft.saveError === null || pendingDraft.saveError === rec.reason)
+    ) {
+      this.recoveryPendingDraftRefs.set(rec.id, pendingDraft);
+    }
+  }
+
+  private isOwnPendingDraft(
+    rec: PendingSendRecoveryRecord,
+    pendingSessionId: string | undefined,
+    draft: ComposerDraftState,
+  ): boolean {
+    const bound = this.recoveryPendingDraftRefs.get(rec.id);
+    return (
+      bound !== undefined &&
+      pendingSessionId === rec.pendingSessionId &&
+      draft === bound &&
+      draft.saveOutcomeUnknown !== true &&
+      isSameDraftContent(draft, rec)
+    );
+  }
+
+  private isOwnPreservedThreadDraft(
+    rec: PendingSendRecoveryRecord,
+    threadId: string,
+    draft: ComposerDraftState,
+  ): boolean {
+    const preserved = this.recoveryPreservedThreadDraftRefs.get(rec.id);
+    return (
+      preserved !== undefined &&
+      preserved.threadId === threadId &&
+      preserved.draft === draft &&
+      draft.saveOutcomeUnknown !== true &&
+      isSameDraftContent(draft, rec)
+    );
   }
 
   getPendingSendRecoveries(parentConversationId?: string): readonly PendingSendRecoveryRecord[] {
@@ -615,6 +805,9 @@ class ConversationSessionStore {
     const existing = this.pendingSendRecoveries.get(id);
     if (!existing) return false;
     this.pendingSendRecoveries.delete(id);
+    this.recoveryPendingDraftRefs.delete(id);
+    this.recoveryPreservedThreadDraftRefs.delete(id);
+    this.recoveryResumedSessions.delete(id);
     this.emitRecoveries(existing.parentConversationId);
     return true;
   }
@@ -654,6 +847,7 @@ class ConversationSessionStore {
         };
       }
 
+      let ownPreservedDraft = false;
       if (rec.resumedAt === null) {
         if (this.sends.has(confirmedThreadId)) {
           return {
@@ -671,7 +865,8 @@ class ConversationSessionStore {
             message: "既存スレッドの送信結果が未確認のため、内容は回復先に保持したままです。",
           };
         }
-        if (!isDraftEmptyAndClean(targetDraft)) {
+        ownPreservedDraft = this.isOwnPreservedThreadDraft(rec, confirmedThreadId, targetDraft);
+        if (!isDraftEmptyAndClean(targetDraft) && !ownPreservedDraft) {
           return {
             ok: false,
             reason: "thread_has_draft",
@@ -682,12 +877,22 @@ class ConversationSessionStore {
       }
 
       if (currentEntry?.threadConversationId === null) {
-        if (
-          currentEntry.pendingSessionId !== rec.pendingSessionId &&
-          !isDraftEmptyAndClean(
-            this.getPendingThreadDraft(rec.parentConversationId, rec.rootMessageId),
-          )
-        ) {
+        const pendingDraft = this.getPendingThreadDraft(
+          rec.parentConversationId,
+          rec.rootMessageId,
+        );
+        if (pendingDraft.saveOutcomeUnknown === true) {
+          return {
+            ok: false,
+            reason: "pending_has_draft",
+            message: "現在の入力の送信結果が未確認のため、内容は回復先に保持したままです。",
+          };
+        }
+        const canReplacePending =
+          isDraftEmptyAndClean(pendingDraft) ||
+          (rec.resumedAt === null &&
+            this.isOwnPendingDraft(rec, currentEntry.pendingSessionId, pendingDraft));
+        if (!canReplacePending) {
           return {
             ok: false,
             reason: "pending_has_draft",
@@ -704,11 +909,17 @@ class ConversationSessionStore {
       }
 
       if (rec.resumedAt === null) {
-        this.setComposerDraft(confirmedThreadId, {
-          content: rec.content,
-          recipientMemberIds: [...rec.recipientMemberIds],
-          saveError: null,
-        });
+        if (ownPreservedDraft) {
+          this.recoveryPreservedThreadDraftRefs.delete(rec.id);
+        } else {
+          this.setComposerDraft(confirmedThreadId, {
+            content: rec.content,
+            recipientMemberIds: [...rec.recipientMemberIds],
+            saveError: null,
+          });
+        }
+        this.recoveryPendingDraftRefs.delete(rec.id);
+        this.recoveryResumedSessions.delete(rec.id);
         this.pendingSendRecoveries.set(rec.id, {
           ...rec,
           threadConversationId: confirmedThreadId,
@@ -719,6 +930,15 @@ class ConversationSessionStore {
 
       if (currentEntry?.threadConversationId === null) {
         this.clearPendingThreadDraft(rec.parentConversationId, rec.rootMessageId);
+        if (currentEntry.pendingSessionId) {
+          this.knownPendingThreads.delete(
+            this.pendingSessionKey(
+              rec.parentConversationId,
+              rec.rootMessageId,
+              currentEntry.pendingSessionId,
+            ),
+          );
+        }
       }
       if (!currentEntry || currentEntry.threadConversationId !== confirmedThreadId) {
         this.expandThread(rec.parentConversationId, {
@@ -731,11 +951,13 @@ class ConversationSessionStore {
       }
       return {
         ok: true,
-        mode: rec.resumedAt === null ? "transferred_to_thread" : "reopened",
+        mode: rec.resumedAt === null && !ownPreservedDraft ? "transferred_to_thread" : "reopened",
         threadConversationId: confirmedThreadId,
       };
     }
 
+    const expectedResumedSessionId =
+      this.recoveryResumedSessions.get(rec.id)?.pendingSessionId ?? rec.pendingSessionId;
     if (currentEntry?.threadConversationId === null) {
       if (this.isPendingThreadSubmitting(rec.parentConversationId, rec.rootMessageId)) {
         return {
@@ -745,7 +967,8 @@ class ConversationSessionStore {
         };
       }
       if (
-        currentEntry.pendingSessionId !== rec.pendingSessionId &&
+        rec.resumedAt !== null &&
+        currentEntry.pendingSessionId !== expectedResumedSessionId &&
         !isDraftEmptyAndClean(
           this.getPendingThreadDraft(rec.parentConversationId, rec.rootMessageId),
         )
@@ -768,11 +991,11 @@ class ConversationSessionStore {
           message: "現在の入力の送信結果が未確認のため、内容は回復先に保持したままです。",
         };
       }
-      if (
-        currentEntry?.threadConversationId === null &&
-        currentEntry.pendingSessionId !== rec.pendingSessionId &&
-        !isDraftEmptyAndClean(pendingDraft)
-      ) {
+      const canReplacePending =
+        isDraftEmptyAndClean(pendingDraft) ||
+        (currentEntry?.threadConversationId === null &&
+          this.isOwnPendingDraft(rec, currentEntry.pendingSessionId, pendingDraft));
+      if (!canReplacePending) {
         return {
           ok: false,
           reason: "pending_has_draft",
@@ -787,11 +1010,21 @@ class ConversationSessionStore {
           isArchived: false,
         });
       }
+      const activeEntry =
+        this.getViewState(rec.parentConversationId).expandedThreads[rec.rootMessageId] ?? null;
+      if (activeEntry?.threadConversationId === null && activeEntry.pendingSessionId) {
+        this.recoveryResumedSessions.set(rec.id, {
+          parentConversationId: rec.parentConversationId,
+          rootMessageId: rec.rootMessageId,
+          pendingSessionId: activeEntry.pendingSessionId,
+        });
+      }
       this.setPendingThreadDraft(rec.parentConversationId, rec.rootMessageId, {
         content: rec.content,
         recipientMemberIds: [...rec.recipientMemberIds],
         saveError: null,
       });
+      this.recoveryPendingDraftRefs.delete(rec.id);
       this.pendingSendRecoveries.set(rec.id, {
         ...rec,
         resumedAt: Date.now(),
@@ -804,6 +1037,15 @@ class ConversationSessionStore {
         title: "スレッド",
         isArchived: false,
       });
+      const activeEntry =
+        this.getViewState(rec.parentConversationId).expandedThreads[rec.rootMessageId] ?? null;
+      if (activeEntry?.threadConversationId === null && activeEntry.pendingSessionId) {
+        this.recoveryResumedSessions.set(rec.id, {
+          parentConversationId: rec.parentConversationId,
+          rootMessageId: rec.rootMessageId,
+          pendingSessionId: activeEntry.pendingSessionId,
+        });
+      }
     }
 
     return {
@@ -818,7 +1060,11 @@ class ConversationSessionStore {
     this.sends.clear();
     this.pendingThreadSends.clear();
     this.pendingSessionSeq = 0;
+    this.knownPendingThreads.clear();
     this.pendingSendRecoveries.clear();
+    this.recoveryPendingDraftRefs.clear();
+    this.recoveryPreservedThreadDraftRefs.clear();
+    this.recoveryResumedSessions.clear();
     this.recoveryListeners.clear();
     this.recoverySnapshots.clear();
     this.recoverySeq = 0;
