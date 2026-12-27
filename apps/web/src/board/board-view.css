@@ -1,0 +1,28 @@
+/* S14 content only; the host supplies the panel width. */
+.bt4-filters { position: relative; min-width: 0; }
+.bt4-filters::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  inset: 0 0 0 auto;
+  width: 12px;
+  background: linear-gradient(to right, transparent, var(--color-surface, white));
+}
+.bt4-filters nav {
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+  height: 26px; overflow-x: auto; padding-inline-end: 12px; scrollbar-width: none;
+}
+.bt4-filters nav::-webkit-scrollbar { display: none; }
+.bt4-filters button {
+  flex: 0 0 auto; height: 26px; padding-inline: 10px; border: 0; border-radius: 9999px;
+  white-space: nowrap; background: #f1f3f6; color: #394557; font-size: 12px;
+}
+.bt4-filters button[aria-pressed="true"] { background: #deebff; color: #143f79; }
+.bt4-filters button:focus-visible { outline: 2px solid #135aba; outline-offset: -2px; }
+.bt4-chevron { display: inline-block; transition: transform 140ms ease; }
+.bt4-chevron[data-open="true"] { transform: rotate(90deg); transition-duration: 180ms; }
+.bt4-fold { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 140ms ease; }
+.bt4-fold[data-open="true"] { grid-template-rows: 1fr; transition-duration: 180ms; }
+@media (prefers-reduced-motion: reduce) {
+  .bt4-chevron, .bt4-fold { transition: none; }
+}

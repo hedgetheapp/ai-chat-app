@@ -1,10 +1,12 @@
 import * as shared from "@ai-chat-app/shared";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup as html } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ConversationDetail } from "../conversation/types";
 import type { OutboxEntry } from "../lib/outbox/types";
 import { blockedQueue, confirmEmptyTail } from "./api";
-import { BoardView, ColumnHead, Commander, localStatusLabel } from "./board-view";
+import { BoardView, Commander, localStatusLabel } from "./board-view";
 import { Consumption, representative } from "./job-detail";
 import { buildLanding, navigationTo, watchDestination } from "./landing";
 import { bindRow } from "./pane";
@@ -34,13 +36,14 @@ import {
   shouldPoll,
   titleFor,
 } from "./store";
-import { parseBoard, parseDetail, parsePage } from "./types";
+import { type Board, type Card, type Column, type Group, parseBoard, parseDetail, parsePage } from "./types";
 
 let localEntries: OutboxEntry[] = [];
 vi.mock("../frame/outbox-context", () => ({
   useOutboxSnapshot: () => ({ entries: localEntries }),
 }));
-vi.mock("../windows", () => ({ useWindows: () => ({}) }));
+const openWindow = vi.hoisted(() => vi.fn());
+vi.mock("../windows", () => ({ useWindows: () => ({ open: openWindow }) }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => vi.fn(),
   useRouter: () => ({ history: { location: { href: "/" } } }),
@@ -291,7 +294,8 @@ it("merges only eligible entries without changing counts; recognition survives r
   const local = { ...entry, message_id: "pending-other" };
   localEntries = [local];
   expect(draw()).toContain("local-card-pending-other");
-  expect(draw()).toContain("表示 0 件・省略 0 件");
+  expect(draw()).toContain('aria-label="実行中"');
+  expect(data.columns[0]?.groups.waiting.total_count).toBe(0);
   conversations.clear();
   expect(draw()).not.toContain("local-card-pending-other");
   conversations.set("c", conversation as ConversationDetail);
@@ -454,13 +458,8 @@ it("keeps sending, requested, unknown and confirmed distinct without resending o
   expect(html(<CancelControl project="p" item={job} />)).toContain("停止を要求しました");
 });
 
-it("renders 24px and S7 in order, never a commander frame or fabricated remaining EXP", () => {
-  const header = html(<ColumnHead col={first()} icon={null} />);
-  expect(header).toContain('data-size="sm"');
-  expect(header).toMatch(/アリス.*model-x.*フレーム帯.*累計 EXP.*累計稼働/);
-  const commander = html(<Commander value={{ ...board.commander, commander_exp: null }} />);
-  expect(commander).toContain("Lv 1");
-  expect(commander).not.toMatch(/次の Lv|フレーム帯|data-icon/);
+it("removes Commander from S14 even when the old host passes growth data", () => {
+  expect(html(<Commander value={parseBoard(board).commander} />)).toBe("");
 });
 
 it("shows three kinds of empty state, initial and retained errors", () => {
@@ -469,15 +468,15 @@ it("shows three kinds of empty state, initial and retained errors", () => {
   const base = store.snapshot();
   const data = parseBoard(board);
   const col = first();
-  col.groups.completed.cards = [];
-  col.groups.awaiting_action.cards = [];
+  col.groups.completed = { ...empty, window_days: 7, older_count: 0 };
+  col.groups.awaiting_action = { ...empty };
   const render = (value: typeof base) => {
     store.snapshot = () => value;
     return html(<BoardView store={store} visible />);
   };
   expect(render({ ...base, error: true })).toContain("ボードを取得できませんでした");
   expect(render({ ...base, data: { ...data, columns: [] } })).toContain(
-    "表示できるメンバー列はありません",
+    "表示できるメンバーはいません",
   );
   const unresolved = render({ ...base, data: { ...data, columns: [col] } });
   expect(unresolved).toContain("会話一覧を取得中");
@@ -492,7 +491,8 @@ it("shows three kinds of empty state, initial and retained errors", () => {
   expect(held).toContain("最新の状態を取得できません");
   expect(held).toContain("最終取得");
   expect(held).toContain("このプロジェクトに表示できるカードはありません");
-  expect(held).toContain(">表示できるカードはありません<");
+  expect(held).not.toContain("完了履歴を開く");
+  expect(held).not.toMatch(/aria-label="(確認|実行中|完了)"/);
 });
 
 it("tracks the member rather than the old index; plain opens never claim a status landing", () => {
@@ -1483,4 +1483,154 @@ it("merges only the proven completed prefix and keeps per-member cursors indepen
     hasMore: false,
     needMoreFrom: [],
   });
+});
+
+/* S14: click the actual BoardView; use only in-memory responses. */
+function s14Card(group: Group, status: string, key: string, member = "alice", kind: "job" | "task" = "job"): Card {
+  const seed = first().groups.awaiting_action.cards[0];
+  if (!seed) throw new Error("card fixture missing");
+  const labels: Record<string, string> = { queued: "待機中", todo: "未着手", running: "実行中", waiting_approval: "承認待ち", completed: "完了", failed: "失敗" };
+  return { ...seed, card_type: kind, card_key: key, member_id: member, group, status,
+    status_label: labels[status] ?? status, canonical_status: status, title: key };
+}
+function s14Column(id: string, name: string, rows: Card[], more = 0): Column {
+  const col = first();
+  col.member_id = id; col.name = name; col.role_title = "設計";
+  for (const group of ["awaiting_action", "failed", "working", "waiting", "completed"] as const) {
+    const cards = rows.filter((row) => row.group === group);
+    Object.assign(col.groups[group], empty, { cards, total_count: cards.length });
+  }
+  Object.assign(col.groups.completed, { total_count: col.groups.completed.cards.length + more,
+    older_count: 0, omitted_count: more, has_more: !!more, next_cursor: more ? "member-cursor" : null });
+  return col;
+}
+function s14Board(columns: Column[]): Board { return { ...parseBoard(board), columns }; }
+function fixtureStore(data: Board) {
+  const store = new BoardStore("p");
+  const snap = { ...store.snapshot(), data, missingDirectory: false };
+  store.snapshot = () => snap;
+  return store;
+}
+function mountBoard(store: BoardStore, hash?: string) {
+  const el = document.createElement("div");
+  document.body.append(el);
+  const root = createRoot(el);
+  flushSync(() => root.render(<BoardView store={store} visible taskLandingHash={hash} />));
+  const button = (label: string) => {
+    const b = Array.from(el.querySelectorAll("button")).find((b) => b.textContent?.replace("›", "").trim() === label);
+    if (!b) throw new Error("button not found: " + label);
+    return b;
+  };
+  const cards = (section: string) => Array.from(el.querySelectorAll<HTMLElement>(
+    `section[aria-label="${section}"] [data-card]`)).map((n) => n.dataset.card);
+  return { el, button, cards, click: (b: HTMLElement) => flushSync(() => b.click()),
+    close: () => { flushSync(() => root.unmount()); el.remove(); } };
+}
+
+it("U-27 maps all five groups once, keeps queued jobs and untouched tasks, and opens S13", () => {
+  const alice = s14Column("alice", "アリス", [
+    s14Card("awaiting_action", "waiting_approval", "approve"), s14Card("working", "running", "run"),
+    s14Card("waiting", "todo", "not-started", "alice", "task"),
+  ]);
+  const bob = s14Column("bob", "ボブ", [s14Card("failed", "failed", "error", "bob"),
+    s14Card("waiting", "queued", "queued", "bob"), s14Card("completed", "completed", "done", "bob")]);
+  const ui = mountBoard(fixtureStore(s14Board([alice, bob])));
+  try {
+    expect([...ui.el.querySelectorAll("h3")].map((e) => e.textContent?.replace("›", ""))).toEqual(["確認", "実行中", "完了"]);
+    expect(ui.cards("確認")).toEqual(["approve", "error"]);
+    expect(ui.cards("実行中")).toEqual(["run", "not-started", "queued"]);
+    expect(ui.el.querySelector('[data-card="not-started"]')?.textContent).toContain("未着手");
+    expect(ui.el.querySelector('[data-card="queued"] button')?.getAttribute("aria-label")).toBe("ジョブ詳細：queued");
+    expect(ui.button("完了").getAttribute("aria-expanded")).toBe("false");
+    expect(ui.cards("完了")).toEqual([]);
+    const detail = ui.el.querySelector<HTMLButtonElement>('[data-card="approve"] button:not([aria-label])');
+    if (!detail || detail.textContent !== "詳細") throw new Error("detail missing");
+    openWindow.mockClear();
+    ui.click(detail);
+    expect(openWindow).toHaveBeenCalledWith(expect.objectContaining({ target: { kind: "job", id: "approve" },
+      presentation: "single-job-detail", triggerElement: detail }));
+    expect(ui.el.querySelector('[data-card="run"]')?.textContent).toContain("停止");
+    expect(ui.el.querySelector('[data-card="queued"]')?.textContent).not.toContain("停止");
+  } finally { ui.close(); }
+});
+
+it("U-27 filters by ID, shows compact member facts only for one, and auto-opens completed-only", () => {
+  const ui = mountBoard(fixtureStore(s14Board([
+    s14Column("alice", "アリス", [s14Card("awaiting_action", "waiting_approval", "approve")]),
+    s14Column("bob", "ボブ", [s14Card("completed", "completed", "old", "bob")]),
+    s14Column("empty", "空", []),
+  ])));
+  try {
+    expect(ui.button("全員").getAttribute("aria-pressed")).toBe("true");
+    expect(ui.el.querySelector('[aria-label="メンバー状態"]')).toBeNull();
+    expect(ui.el.querySelector('section[aria-label="実行中"]')).toBeNull();
+    ui.click(ui.button("ボブ"));
+    expect(ui.button("ボブ").getAttribute("aria-pressed")).toBe("true");
+    expect(ui.el.querySelector('[aria-label="メンバー状態"]')?.textContent).toMatch(/ボブ.*稼働中のカードなし.*設計.*接続先：未確認.*model-x/);
+    expect(ui.el.querySelector('section[aria-label="確認"]')).toBeNull();
+    expect(ui.cards("完了")).toEqual(["old"]);
+    expect(ui.button("完了").getAttribute("aria-expanded")).toBe("true");
+    ui.click(ui.button("完了"));
+    expect(ui.button("完了").getAttribute("aria-expanded")).toBe("false");
+    ui.click(ui.button("空"));
+    expect(ui.el.querySelectorAll("h3")).toHaveLength(0);
+    expect(ui.el.textContent).toContain("このメンバーに表示できるカードはありません");
+    ui.click(ui.button("全員"));
+    expect(ui.button("完了").getAttribute("aria-expanded")).toBe("false");
+    expect(ui.el.querySelector('[aria-label="メンバー状態"]')).toBeNull();
+    expect(ui.el.textContent).not.toMatch(/直近7日|完了履歴|Lv|EXP|指揮官/);
+  } finally { ui.close(); }
+});
+
+function pagesFixture() {
+  const ids = Array.from({ length: 41 }, (_, i) => "a" + String(i).padStart(2, "0"));
+  const rows = ids.map((id) => s14Card("completed", "completed", id));
+  const bob = s14Card("completed", "completed", "z", "bob");
+  const head = s14Board([s14Column("alice", "アリス", rows.slice(0, 20), 21), s14Column("bob", "ボブ", [bob])]);
+  return { ids, rows, head };
+}
+it("U-27 reveals exactly 20, 40, then 42 through only the needed member cursor", async () => {
+  const { head, ids, rows } = pagesFixture();
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.endsWith("/board")) return Response.json(head);
+    const q = new URL(path, "https://example.invalid").searchParams;
+    if (q.get("member_id") !== "alice" || q.get("group") !== "completed" || q.get("limit") !== "20") throw new Error("wrong page request");
+    const firstPage = q.get("cursor") === "member-cursor";
+    reads.push(q.get("cursor") ?? "");
+    return Response.json({ member_id: "alice", group: "completed", cards: firstPage ? rows.slice(20, 40) : rows.slice(40),
+      has_more: firstPage, next_cursor: firstPage ? "tail" : null });
+  });
+  const store = new BoardStore("p"); await store.refresh();
+  const ui = mountBoard(store);
+  try {
+    expect(ui.cards("完了")).toEqual(ids.slice(0, 20)); expect(reads).toEqual([]);
+    ui.click(ui.button("もっと見る"));
+    await vi.waitFor(() => expect(ui.cards("完了")).toEqual(ids.slice(0, 40)));
+    expect(reads).toEqual(["member-cursor"]); expect(ui.cards("完了")).not.toContain("z");
+    ui.click(ui.button("もっと見る"));
+    await vi.waitFor(() => expect(ui.cards("完了")).toEqual([...ids, "z"]));
+    expect(reads).toEqual(["member-cursor", "tail"]);
+    expect(ui.el.textContent).not.toContain("もっと見る");
+  } finally { ui.close(); }
+});
+
+it("U-27 failed pagination holds the prefix; retry uses the same cursor without raising the limit", async () => {
+  const { head, ids, rows } = pagesFixture();
+  let reads = 0;
+  vi.stubGlobal("fetch", async (path: string) => {
+    if (path.endsWith("/board")) return Response.json(head);
+    if (++reads === 1) throw new Error("offline");
+    return Response.json({ member_id: "alice", group: "completed", cards: rows.slice(20, 40), has_more: true, next_cursor: "tail" });
+  });
+  const store = new BoardStore("p"); await store.refresh();
+  const ui = mountBoard(store);
+  try {
+    ui.click(ui.button("もっと見る"));
+    await vi.waitFor(() => expect(ui.el.textContent).toContain("続きを再取得"));
+    expect(ui.cards("完了")).toEqual(ids.slice(0, 20));
+    expect(reads).toBe(1); ui.click(ui.button("続きを再取得"));
+    await vi.waitFor(() => expect(ui.cards("完了")).toEqual(ids.slice(0, 40)));
+    expect(reads).toBe(2);
+  } finally { ui.close(); }
 });
