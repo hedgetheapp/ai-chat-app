@@ -1,6 +1,9 @@
 package dev.hedgetheapp.aichat.ui.thread
 
 import dev.hedgetheapp.aichat.core.model.Message
+import java.io.IOException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -48,4 +51,107 @@ class ThreadRulesTest {
         assertFalse(ready.copy(recipient = "gone").canSend)
         assertFalse(ready.copy(sending = true).canSend)
     }
+
+    private fun loadedHistory() = ThreadState(
+        threadId = "thread", members = members, recipient = "a", draft = "keep",
+        replies = listOf(m("discard", 89)), syncCursor = 89L, historyEpoch = 4L,
+        ready = true, more = true, paging = true,
+    )
+
+    private fun assertResetClosed(s: ThreadState) {
+        assertTrue(s.replies.isEmpty())
+        assertEquals(0L, s.syncCursor)
+        assertFalse(s.more)
+        assertFalse(s.paging)
+        assertFalse(s.ready)
+        assertFalse(s.canSend)
+        assertEquals("thread", s.resetFor)
+    }
+
+    @Test fun resetFailedPageThenRetryPublishesOnlyRebuiltRows() = runBlocking {
+        val state = MutableStateFlow(loadedHistory())
+        val oldEpoch = state.value.historyEpoch
+        assertTrue(state.value.ownsOlder("thread", oldEpoch))
+        assertTrue(state.value.canSend)
+        try {
+            syncThreadHistory(state, "thread", after = { cursor ->
+                assertEquals(89L, cursor)
+                ThreadDelta(true, listOf(m("ignored-reset-row", 90)), 90L, false)
+            }, latest = {
+                // Observed at the first point at which the replacement read could suspend.
+                assertResetClosed(state.value)
+                assertFalse(state.value.ownsOlder("thread", oldEpoch))
+                throw IOException("page unavailable")
+            })
+            fail("page failure must propagate to the existing retry/error handler")
+        } catch (e: IOException) {
+            assertEquals("page unavailable", e.message)
+        }
+        assertResetClosed(state.value)
+        assertEquals("keep", state.value.draft)
+
+        // Same-identity restart after parent/thread verification, as in ThreadHolder.start().
+        state.value = state.value.emptyHistory(state.value.resetFor).copy(busy = true)
+        val cursors = mutableListOf<Long>()
+        var pages = 0
+        syncThreadHistory(state, "thread", after = { cursor ->
+            assertResetClosed(state.value) // neither the page nor intermediate deltas leak
+            cursors.add(cursor)
+            when (cursor) {
+                10L -> ThreadDelta(false, listOf(m("update", 11)), 11L, true)
+                11L -> ThreadDelta(false, listOf(m("tail", 12)), 12L, false)
+                else -> throw AssertionError("stale or unexpected cursor: " + cursor)
+            }
+        }, latest = {
+            pages++
+            assertResetClosed(state.value)
+            ThreadPage(listOf(m("new-page", 10)), has_more = true)
+        })
+        assertEquals(1, pages)
+        assertEquals(listOf(10L, 11L), cursors)
+        with(state.value) {
+            assertEquals(listOf("new-page", "update", "tail"), replies.map { it.id })
+            assertEquals(12L, syncCursor)
+            assertTrue(ready && canSend && more)
+            assertNull(resetFor)
+            assertFalse(paging)
+            assertFalse(copy(paging = true).ownsOlder("thread", oldEpoch))
+            assertTrue(copy(paging = true).ownsOlder("thread", historyEpoch))
+        }
+    }
+
+    @Test fun secondResetNeverPublishesEvenTheProvisionalPage() = runBlocking {
+        val state = MutableStateFlow(loadedHistory())
+        val cursors = mutableListOf<Long>()
+        var pages = 0
+        try {
+            syncThreadHistory(state, "thread", after = { cursor ->
+                cursors.add(cursor)
+                ThreadDelta(true, emptyList(), null, false)
+            }, latest = {
+                pages++
+                assertResetClosed(state.value)
+                ThreadPage(listOf(m("unconfirmed", 7)), has_more = false)
+            })
+            fail("repeated reset must stop rather than loop or declare success")
+        } catch (e: IllegalStateException) {
+            assertEquals("Repeated thread history reset", e.message)
+        }
+        assertEquals(1, pages)
+        assertEquals(listOf(89L, 7L), cursors)
+        assertResetClosed(state.value)
+    }
+
+    @Test fun ordinarySyncKeepsExistingRowsAndDoesNotReadTheResetPage() = runBlocking {
+        val state = MutableStateFlow(loadedHistory().copy(paging = false))
+        syncThreadHistory(state, "thread", after = { cursor ->
+            assertEquals(89L, cursor)
+            ThreadDelta(false, listOf(m("addition", 92)), null, false)
+        }, latest = { throw AssertionError("unexpected reset page") })
+        assertEquals(listOf("discard", "addition"), state.value.replies.map { it.id })
+        assertEquals(92L, state.value.syncCursor)
+        assertEquals(4L, state.value.historyEpoch)
+        assertTrue(state.value.canSend)
+    }
+
 }

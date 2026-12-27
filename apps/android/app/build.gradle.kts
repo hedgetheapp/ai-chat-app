@@ -6,12 +6,25 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val apiEndpoint = providers.gradleProperty("apiBaseUrl")
-    .orElse("https://ai-chat-app-worker-staging.taskfulness-sync.workers.dev").get()
+val stagingOrigin = "https://ai-chat-app-worker-staging.taskfulness-sync.workers.dev"
+val apiEndpoint = providers.gradleProperty("apiBaseUrl").orElse(stagingOrigin).get()
 val endpointUri = URI(apiEndpoint)
 require(endpointUri.host != null && endpointUri.scheme in setOf("https", "http")) {
     "apiBaseUrl must be an absolute HTTP(S) URL with a host"
 }
+
+// Validate the requested input, not just the fallback. The release constant itself
+// is fixed below. Wiring the gate into the release graph also covers aggregate builds.
+val verifyReleaseApiBaseUrl = tasks.register("verifyReleaseApiBaseUrl") {
+    inputs.property("apiBaseUrl", apiEndpoint)
+    doLast {
+        require(apiEndpoint == stagingOrigin || apiEndpoint == "$stagingOrigin/") {
+            "Release apiBaseUrl must be the approved HTTPS staging origin"
+        }
+    }
+}
+tasks.matching { it.name in setOf("preReleaseBuild", "generateReleaseBuildConfig", "packageRelease", "packageReleaseBundle") }
+    .configureEach { dependsOn(verifyReleaseApiBaseUrl) }
 
 android {
     namespace = "dev.hedgetheapp.aichat"
@@ -22,30 +35,40 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1"
-        buildConfigField("String", "API_BASE_URL", "\"" + endpointUri.toASCIIString() + "\"")
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    // Release signing: active only when the keystore file and credentials are
-    // supplied (CI decodes them from repository secrets; see .github/workflows/android.yml).
-    // Without them the release build stays unsigned and is not produced by CI.
-    val keystoreFile = System.getenv("ANDROID_KEYSTORE_FILE")?.let { file(it) }
-    if (keystoreFile != null && keystoreFile.exists()) {
-        signingConfigs {
-            create("release") {
-                storeFile = keystoreFile
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
-            }
+    // All absent = intentional unsigned local build; partial = configuration error.
+    val keyPath = System.getenv("ANDROID_KEYSTORE_FILE")
+    val storePass = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    val alias = System.getenv("ANDROID_KEY_ALIAS")
+    val keyPass = System.getenv("ANDROID_KEY_PASSWORD")
+    val signingInputs = listOf(keyPath, storePass, alias, keyPass)
+    val releaseKey = if (signingInputs.any { !it.isNullOrEmpty() }) {
+        require(signingInputs.all { !it.isNullOrBlank() }) {
+            "Release signing configuration is incomplete"
         }
-    }
+        val keyFile = file(requireNotNull(keyPath))
+        require(keyFile.isFile && keyFile.canRead()) {
+            "Release signing requires a readable keystore file"
+        }
+        signingConfigs.create("release") {
+            storeFile = keyFile
+            storePassword = storePass
+            keyAlias = alias
+            keyPassword = keyPass
+        }
+    } else null
     buildTypes {
+        getByName("debug") {
+            buildConfigField("String", "API_BASE_URL", "\"" + endpointUri.toASCIIString() + "\"")
+        }
         getByName("release") {
-            signingConfigs.findByName("release")?.let { signingConfig = it }
+            buildConfigField("String", "API_BASE_URL", "\"" + stagingOrigin + "\"")
+            signingConfig = releaseKey
         }
     }
     buildFeatures {

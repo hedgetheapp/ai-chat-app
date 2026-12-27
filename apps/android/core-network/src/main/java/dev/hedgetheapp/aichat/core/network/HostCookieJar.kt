@@ -1,51 +1,77 @@
 package dev.hedgetheapp.aichat.core.network
 
+import dev.hedgetheapp.aichat.core.session.CookieExchange
 import dev.hedgetheapp.aichat.core.session.CookieStore
+import dev.hedgetheapp.aichat.core.session.CookieUse
+import dev.hedgetheapp.aichat.core.session.StoredCookie
+import java.io.IOException
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import okhttp3.Cookie
-import okhttp3.CookieJar
 import okhttp3.HttpUrl
+import okhttp3.Interceptor
+import okhttp3.Response
 
 internal fun HttpUrl.sameOrigin(other: HttpUrl): Boolean =
     scheme == other.scheme && host == other.host && port == other.port
 
-/** CookieJar has synchronous hooks; these run on OkHttp / API I/O threads.
- * One shared client per session keeps read–merge–save and clear ordered.
- * F6 stores only names/values. Never persist or reconstruct a broader domain.
+internal class BoundExchange(val value: CookieExchange)
+
+internal fun cookieUse(method: String, url: HttpUrl): CookieUse = when {
+    method != "POST" -> CookieUse.REQUEST
+    url.encodedPath == "/api/auth/sign-in/email" -> CookieUse.SIGN_IN
+    url.encodedPath == "/api/auth/sign-out" -> CookieUse.SIGN_OUT
+    else -> CookieUse.REQUEST
+}
+
+/** A CookieJar callback gets a URL, not a Call. Carry one local ticket across proceed()
+ * instead, including raw OkHttp calls and WebSocket handshakes. The stock jar stays disabled.
  */
-internal class HostCookieJar(private val base: HttpUrl, private val store: CookieStore) : CookieJar {
-    private val lock = Mutex()
+internal class HostCookieJar(
+    private val base: HttpUrl,
+    private val store: CookieStore,
+    private val now: () -> Long = System::currentTimeMillis,
+) : Interceptor {
+    private val origin = base.newBuilder().encodedPath("/").build().toString().removeSuffix("/")
 
-    override fun loadForRequest(url: HttpUrl): List<Cookie> {
-        if (!url.sameOrigin(base)) return emptyList()
-        return runBlocking {
-            lock.withLock {
-                store.load(base.host).map { (name, value) ->
-                    Cookie.Builder().name(name).value(value).hostOnlyDomain(base.host).path("/")
-                        .apply { if (url.isHttps) secure() }.build()
-                }
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val url = request.url
+        if (!url.sameOrigin(base) || url.username.isNotEmpty() || url.password.isNotEmpty())
+            throw IOException("Outside configured API origin")
+        val use = cookieUse(request.method, url)
+        val bound = request.tag(BoundExchange::class.java)
+        val exchange = bound?.value ?: runBlocking { store.begin(base.host, use) }
+        check(exchange.host == base.host && exchange.use == use)
+        try {
+            val builder = request.newBuilder().removeHeader("Cookie").header("Accept", "application/json")
+            if (request.method in setOf("POST", "PUT", "PATCH", "DELETE")) builder.header("Origin", origin)
+            val header = cookieHeader(exchange, url, now())
+            if (header.isNotEmpty()) builder.header("Cookie", header)
+            val response = chain.proceed(builder.build())
+            try {
+                // A 401 wins over every Set-Cookie in the very same response.
+                val updates = if (response.code == 401 || use == CookieUse.SIGN_OUT) emptyList() else
+                    Cookie.parseAll(url, response.headers).filter { !it.secure || url.isHttps }.map {
+                        StoredCookie(it.name, it.value, it.path, it.expiresAt, it.secure, it.httpOnly, it.persistent)
+                    }
+                runBlocking { store.receive(exchange, response.code, updates, now()) }
+                return response
+            } catch (t: Throwable) {
+                response.close()
+                throw t
             }
+        } finally {
+            // No stale finally may clear a later sign-in. Also covers failed/cancelled handshakes.
+            if (bound == null && use != CookieUse.REQUEST) runBlocking { store.finishAuth(exchange) }
         }
     }
 
-    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-        if (!url.sameOrigin(base) || cookies.isEmpty()) return
-        runBlocking {
-            lock.withLock {
-                val next = store.load(base.host).toMutableMap()
-                val now = System.currentTimeMillis()
-                for (cookie in cookies) {
-                    // OkHttp has already checked the Domain attribute; keep at most this host.
-                    if (cookie.secure && !url.isHttps) continue
-                    if (cookie.expiresAt <= now) next.remove(cookie.name)
-                    else next[cookie.name] = cookie.value
-                }
-                if (next.isEmpty()) store.clear(base.host) else store.save(base.host, next)
-            }
-        }
+    internal fun cookieHeader(exchange: CookieExchange, url: HttpUrl, at: Long): String {
+        if (exchange.host != base.host || !url.sameOrigin(base)) return ""
+        return exchange.cookies.asSequence().filter { c ->
+            c.expiresAt > at && (!c.secure || url.isHttps) &&
+                (url.encodedPath == c.path || (url.encodedPath.startsWith(c.path) &&
+                    (c.path.endsWith("/") || url.encodedPath.getOrNull(c.path.length) == '/')))
+        }.sortedByDescending { it.path.length }.joinToString("; ") { "${it.name}=${it.value}" }
     }
-
-    suspend fun clear() = lock.withLock { store.clear(base.host) }
 }

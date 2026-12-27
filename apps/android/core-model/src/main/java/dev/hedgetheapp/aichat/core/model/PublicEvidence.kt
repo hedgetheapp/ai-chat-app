@@ -17,7 +17,12 @@ fun Conversation.publicView(): Conversation {
     val ok = scope_type == "thread" && !parent_conversation_id.isNullOrEmpty() &&
         !root_message_id.isNullOrEmpty() && parent_conversation_id != id
     val ps = project_status?.takeIf { it == "active" || it == "archived" }
-    return copy(project_status = ps, project_is_archived = project_is_archived ?: (ps == "archived"),
+    val archived = project_is_archived ?: when (ps) {
+        "active" -> false
+        "archived" -> true
+        else -> null
+    }
+    return copy(project_status = ps, project_is_archived = archived,
         thread_kind = thread_kind.kind(ok), public_status = public_status.state(ok),
         baton_limit_state = baton_limit_state.limit(ok), public_stages = if (ok) stages(public_stages) else null)
 }

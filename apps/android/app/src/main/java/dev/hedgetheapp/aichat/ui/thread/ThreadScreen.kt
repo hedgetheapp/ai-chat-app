@@ -72,13 +72,13 @@ fun ThreadScreen(
                 }
             }
             LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
-                if (state.more) item(key = "control:older") {
+                if (state.resetFor == null && state.more) item(key = "control:older") {
                     TextButton(onClick = holder::older, enabled = state.ready && !state.paging) {
                         Text(if (state.paging) "読み込み中" else "過去の返信を読む")
                     }
                 }
                 if (state.ready && state.replies.isEmpty()) item { Text("まだ返信はありません") }
-                items(state.replies, key = { "message:" + it.id }) { message ->
+                if (state.resetFor == null) items(state.replies, key = { "message:" + it.id }) { message ->
                     Reply(message, state.members)
                 }
             }

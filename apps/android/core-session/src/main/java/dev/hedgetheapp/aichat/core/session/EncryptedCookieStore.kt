@@ -7,10 +7,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.security.GeneralSecurityException
-import java.util.Locale
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Only encrypted envelopes cross the persistence boundary. Hosts are not secrets. */
@@ -28,87 +25,79 @@ internal interface SessionCipher {
 class EncryptedCookieStore internal constructor(
     private val disk: EnvelopeStore,
     private val cipher: SessionCipher,
-) : CookieStore {
+) : AtomicCookieStore() {
     constructor(context: Context) : this(
         PreferenceEnvelopes(context.applicationContext),
         KeystoreSessionCipher(),
     )
 
-    companion object {
-        // Multiple store objects in this app process must not race a corrupt-read cleanup
-        // against a successful replacement. No lock held while calling client code.
-        private val gate = Mutex()
-    }
-
-    private fun hostKey(value: String): String =
-        value.trim().lowercase(Locale.ROOT).also { require(it.isNotEmpty()) }
-
-    override suspend fun load(host: String): Map<String, String> = withContext(Dispatchers.IO) {
-        val key = hostKey(host)
-        gate.withLock {
-            try {
-                val envelope = disk.get(key) ?: return@withLock emptyMap()
-                val plain = cipher.open(key, envelope)
-                try { CookieBytes.decode(plain) } finally { plain.fill(0) }
-            } catch (_: GeneralSecurityException) {
-                forgetUnreadable(key)
-            } catch (_: IllegalArgumentException) {  // invalid envelope, base64 or payload
-                forgetUnreadable(key)
-            } catch (_: IOException) {               // truncated payload / inaccessible key
-                forgetUnreadable(key)
-            } catch (_: ClassCastException) {         // wrong SharedPreferences value type
-                forgetUnreadable(key)
-            } catch (_: java.security.ProviderException) {
-                forgetUnreadable(key)
-            }
+    override suspend fun readRecords(host: String): List<StoredCookie> = withContext(Dispatchers.IO) {
+        try {
+            val envelope = disk.get(host) ?: return@withContext emptyList()
+            val plain = cipher.open(host, envelope)
+            try { CookieBytes.decode(plain) } finally { plain.fill(0) }
+        } catch (_: GeneralSecurityException) {
+            forgetUnreadable(host)
+        } catch (_: IllegalArgumentException) {
+            forgetUnreadable(host)
+        } catch (_: IOException) {
+            forgetUnreadable(host)
+        } catch (_: ClassCastException) {
+            forgetUnreadable(host)
+        } catch (_: java.security.ProviderException) {
+            forgetUnreadable(host)
         }
     }
 
-    private fun forgetUnreadable(key: String): Map<String, String> {
-        // Failure to persist an eviction must never authenticate the unreadable session.
-        // A value still on disk is checked again after restart. No cookies go to logs.
-        try { disk.remove(key) } catch (_: IOException) { }
-        return emptyMap()
+    private fun forgetUnreadable(host: String): List<StoredCookie> {
+        try { disk.remove(host) } catch (_: IOException) { }
+        return emptyList()
     }
 
-    override suspend fun save(host: String, cookies: Map<String, String>) = withContext(Dispatchers.IO) {
-        val key = hostKey(host)
-        gate.withLock {
-            if (cookies.isEmpty()) {
-                disk.remove(key)
-            } else {
-                val plain = CookieBytes.encode(cookies)
-                try { disk.replace(key, cipher.seal(key, plain)) } finally { plain.fill(0) }
-            }
+    override suspend fun writeRecords(host: String, cookies: List<StoredCookie>) = withContext(Dispatchers.IO) {
+        if (cookies.isEmpty()) disk.remove(host)
+        else {
+            val plain = CookieBytes.encode(cookies)
+            try { disk.replace(host, cipher.seal(host, plain)) } finally { plain.fill(0) }
         }
-    }
-
-    override suspend fun clear(host: String) = withContext(Dispatchers.IO) {
-        val key = hostKey(host)
-        gate.withLock { disk.remove(key) }
     }
 }
 
 private object CookieBytes {
-    // Length-framed fields; no delimiter assumptions about cookie values.
-    fun encode(values: Map<String, String>): ByteArray {
-        val out = ByteArrayOutputStream()
-        DataOutputStream(out).use { stream ->
-            stream.writeInt(values.size)
-            for ((name, value) in values) {
-                stream.writeUTF(name)
-                stream.writeUTF(value)
+    // Negative discriminator: cannot be a valid record count of the old name/value format.
+    private const val FORMAT_V2 = -2
+
+    fun encode(values: List<StoredCookie>): ByteArray {
+        val buffer = ByteArrayOutputStream()
+        DataOutputStream(buffer).use { out ->
+            out.writeInt(FORMAT_V2)
+            out.writeInt(values.size)
+            for (c in values) {
+                out.writeUTF(c.name)
+                out.writeUTF(c.value)
+                out.writeUTF(c.path)
+                out.writeLong(c.expiresAt)
+                out.writeBoolean(c.secure)
+                out.writeBoolean(c.httpOnly)
+                out.writeBoolean(c.persistent)
             }
         }
-        return out.toByteArray()
+        return buffer.toByteArray()
     }
 
-    fun decode(bytes: ByteArray): Map<String, String> =
+    fun decode(bytes: ByteArray): List<StoredCookie> =
         DataInputStream(ByteArrayInputStream(bytes)).use { src ->
-            val n = src.readInt()
-            require(n >= 0 && n <= src.available() / 4)
-            val result = mutableMapOf<String, String>()
-            repeat(n) { require(result.put(src.readUTF(), src.readUTF()) == null) }
+            require(src.readInt() == FORMAT_V2) { "Unsupported session payload" }
+            val count = src.readInt()
+            require(count in 0..(src.available() / 17))
+            val ids = mutableSetOf<Pair<String, String>>()
+            val result = ArrayList<StoredCookie>(count)
+            repeat(count) {
+                val c = StoredCookie(src.readUTF(), src.readUTF(), src.readUTF(), src.readLong(),
+                    src.readBoolean(), src.readBoolean(), src.readBoolean())
+                require(c.name.isNotBlank() && c.path.startsWith("/") && ids.add(c.name to c.path))
+                result.add(c)
+            }
             require(src.available() == 0)
             result
         }

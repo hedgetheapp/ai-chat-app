@@ -26,8 +26,8 @@ internal sealed interface OutboxView {
     object Loading : OutboxView
     object ReadError : OutboxView
     data class Ready(val groups: Map<EntryState, List<OutboxEntry>>) : OutboxView {
-        // A requeued late 401 from an older login is NOT a new expiration.
-        val authPaused: Boolean get() = !groups[EntryState.PAUSED_AUTH].isNullOrEmpty()
+        // Display only: these rows may have survived a successful new login.
+        val hasPausedRows: Boolean get() = !groups[EntryState.PAUSED_AUTH].isNullOrEmpty()
         fun find(id: String): OutboxEntry? =
             groups.values.asSequence().flatten().firstOrNull { it.messageId == id }
     }

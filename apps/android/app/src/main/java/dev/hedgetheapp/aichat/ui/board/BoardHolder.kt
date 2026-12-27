@@ -2,7 +2,6 @@ package dev.hedgetheapp.aichat.ui.board
 
 import dev.hedgetheapp.aichat.core.model.*
 import dev.hedgetheapp.aichat.core.network.*
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,13 +71,32 @@ internal data class Snapshot(
     val columns: List<BoardColumn> = emptyList(), val lanes: Map<Lane, Slice> = emptyMap(),
     val boardLoading: Boolean = true, val boardError: String? = null, val loaded: Boolean = false,
     val selected: String? = null, val detail: JobDetail? = null, val detailError: String? = null,
-    val uncertain: Map<String, String> = emptyMap(), val writing: Boolean = false, val notice: String? = null, val expired: Boolean = false,
+    val writing: Boolean = false, val notice: String? = null, val expired: Boolean = false,
 )
-internal data class Target(val id: String, val version: String, val status: String)
-internal fun Job.target() = Target(id, updated_at, status)
+internal data class Target(
+    val id: String, val project: String?, val version: String, val status: String,
+    val cancelRequested: Boolean,
+)
+internal fun Job.target() = Target(id, project_id, updated_at, status, cancel_requested)
+
+// Only the existing endpoints are adapted; the port also drives JVM holder tests without a network.
+internal class BoardIo(
+    val board: suspend (String) -> ApiResult<Board>,
+    val cards: suspend (String, String, String, String) -> ApiResult<CardsPage>,
+    val detail: suspend (String) -> ApiResult<JobDetail>,
+    val reject: suspend (String, String) -> ApiResult<*>,
+    val cancel: suspend (String) -> ApiResult<*>,
+) {
+    constructor(api: BoardJobsApi) : this(
+        { api.board(it) }, { p, m, g, cursor -> api.cards(p, m, g, cursor) },
+        { api.detail(it) }, { id, op -> api.reject(id, Rejection(operation_id = op)) },
+        { api.cancel(it) },
+    )
+}
 
 internal class BoardHolder(
-    private val api: BoardJobsApi, private val projectId: String,
+    private val api: BoardIo, private val projectId: String,
+    private val guard: BoardWriteGuard,
     private val scope: CoroutineScope, private val onAuthExpired: () -> Unit,
 ) {
     // All entry points and continuations are confined to the rememberCoroutineScope main dispatcher.
@@ -147,11 +165,13 @@ internal class BoardHolder(
         scope.launch { readDetail(id, token) }
     }
     private suspend fun readDetail(id: String, token: Long) {
+        // A GET that began before an unknown outcome cannot settle that outcome.
+        val observed = guard.current(BoardWriteGuard.Key(projectId, id))
         val r = call { api.detail(id) }
         if (auth(r) || token != detailGeneration || now.selected != id) return
         if (r is ApiResult.Ok && r.value.job.id == id && r.value.job.project_id == projectId) {
-            change { old -> old.copy(detail = r.value, detailError = null,
-                uncertain = if (old.uncertain[id] == r.value.job.status) old.uncertain else old.uncertain - id) }
+            guard.reconcile(observed, r.value.job.target())
+            change { it.copy(detail = r.value, detailError = null) }
         } else {
             change { it.copy(detail = null, detailError = "このプロジェクトのジョブ詳細を確認できませんでした") }
         }
@@ -164,31 +184,59 @@ internal class BoardHolder(
 
     /** Called only by a new explicit dialog confirmation for this exact job/version. */
     fun perform(target: Target, action: Write) {
-        val j = now.detail?.job ?: return
-        if (now.expired || now.writing || now.uncertain[j.id] == j.status || now.selected != target.id || target != j.target() || j.project_id != projectId) return
-        val opts = choices(j.status, j.cancel_requested)
+        val cached = now.detail?.job ?: return
+        val key = BoardWriteGuard.Key(projectId, target.id)
+        if (now.expired || now.writing || target.project != projectId ||
+            target.version.isBlank() || target != cached.target() || now.selected != target.id) return
+        val opts = choices(target.status, target.cancelRequested)
         if (!(when (action) { Write.Reject -> opts.reject; Write.Cancel -> opts.stop })) return
+        // A second holder cannot send on a preflight that overlaps a prior completed write.
+        val epoch = guard.ifIdle(key) ?: return
         val token = ++detailGeneration
         change { it.copy(writing = true, notice = null) }
         scope.launch {
-            val r: ApiResult<*> = call {
-                when (action) {
-                    Write.Reject -> api.reject(j.id, Rejection(operation_id = UUID.randomUUID().toString()))
-                    Write.Cancel -> api.cancel(j.id) // F3 defines no operation ID argument for cancellation.
+            try {
+                val fresh = call { api.detail(target.id) }
+                if (auth(fresh) || token != detailGeneration || now.selected != target.id) return@launch
+                if (fresh !is ApiResult.Ok || fresh.value.job.id != target.id ||
+                    fresh.value.job.project_id != projectId) {
+                    change { it.copy(detail = null, detailError = "送信していません。最新の詳細を再取得して確認してください") }
+                    return@launch
                 }
+                if (fresh.value.job.target() != target) {
+                    change { it.copy(detail = fresh.value, detailError = null,
+                        notice = "送信していません。状態が変わりました。最新の内容を確認してください") }
+                    return@launch
+                }
+                val entry = guard.begin(key, epoch, target, action)
+                if (entry == null) {
+                    change { it.copy(detail = null, detailError = "別の操作がありました。再送せず、最新の状態を再取得してください") }
+                    return@launch
+                }
+                // Record ownership BEFORE dispatch. Cancellation before a reply is ambiguous.
+                val reply = try {
+                    call {
+                        when (action) {
+                            Write.Reject -> api.reject(target.id, entry.requestId)
+                            Write.Cancel -> api.cancel(target.id) // F3 has no cancel operation_id.
+                        }
+                    }.also { if (it is ApiResult.Ok) guard.success(entry) }
+                } finally {
+                    guard.awaitEvidence(entry) // no-op after success, retained across screen loss/401
+                }
+                if (auth(reply)) return@launch
+                val msg = when (disposition(reply)) {
+                    Disposition.Conflict -> "操作が競合しました。最新の状態を確認します"
+                    Disposition.Reconcile -> "操作を受け付けました"
+                    Disposition.Unknown -> "操作結果は未確認です。再送せず、最新の状態を表示します"
+                    Disposition.Auth -> return@launch
+                }
+                change { it.copy(detail = null, notice = msg) }
+                readDetail(target.id, token)
+                if (!now.expired) readBoard()
+            } finally {
+                if (!now.expired) change { it.copy(writing = false) }
             }
-            if (auth(r)) return@launch
-            val msg = when (disposition(r)) {
-                Disposition.Conflict -> "状態が変わりました"
-                Disposition.Reconcile -> "操作を受け付けました"
-                Disposition.Unknown -> "操作結果は未確認です。再送せず、最新の状態を表示します"
-                Disposition.Auth -> return@launch
-            }
-            change { it.copy(detail = null, notice = msg, uncertain = if (disposition(r) == Disposition.Unknown)
-                it.uncertain + (j.id to j.status) else it.uncertain) }
-            readDetail(j.id, token)
-            if (!now.expired) readBoard()
-            if (!now.expired) change { it.copy(writing = false) }
         }
     }
 }

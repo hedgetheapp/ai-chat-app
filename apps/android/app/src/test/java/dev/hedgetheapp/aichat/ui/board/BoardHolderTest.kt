@@ -1,7 +1,11 @@
 package dev.hedgetheapp.aichat.ui.board
 
-import dev.hedgetheapp.aichat.core.model.Card
-import dev.hedgetheapp.aichat.core.model.CardsPage
+import dev.hedgetheapp.aichat.core.model.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
 import org.junit.Assert.*
@@ -60,5 +64,146 @@ class BoardHolderTest {
         for (kind in listOf(HttpKind.UNKNOWN, HttpKind.SERVER_ERROR, HttpKind.CLIENT_ERROR, HttpKind.FORBIDDEN)) {
             assertEquals(Disposition.Unknown, disposition(ApiResult.Err(kind, 0, null)))
         }
+    }
+
+    // No Android APIs, network or coroutine-test clock: Unconfined runs inline until the explicit
+    // deferred. New scope + new holder + same guard models replacement while AppServices survives.
+    private class Fixture(status: String = "waiting_approval") {
+        val guard = BoardWriteGuard()
+        val key = BoardWriteGuard.Key("project", "j")
+        var latest = JobDetail(
+            job = Job(id = "j", project_id = "project", status = status, status_label = status,
+                job_type = "test", created_at = "v0", updated_at = "v1", timing = Timing(),
+                cancel_requested = false),
+            related_tasks = emptyList(), related_notes = emptyList(), arrival_history = emptyList(),
+            successor_jobs = emptyList(),
+        )
+        var readFailure: ApiResult.Err? = null
+        var reads = 0
+        var expired = 0
+        val writes = mutableListOf<Pair<Write, String?>>()
+        var response: suspend () -> ApiResult<*> = { ApiResult.Ok(Unit, 200) }
+        private val io = BoardIo(
+            board = { ApiResult.Ok(Board(BoardProject("project", "p", "active"), "now", 0, columns = emptyList()), 200) },
+            cards = { _, _, _, _ -> error("unexpected pagination") },
+            detail = { reads++; readFailure ?: ApiResult.Ok(latest, 200) },
+            reject = { _, op ->
+                check(guard.current(key)?.requestId == op)
+                writes.add(Write.Reject to op); response()
+            },
+            cancel = { _ ->
+                check(guard.current(key)?.action == Write.Cancel)
+                writes.add(Write.Cancel to null); response()
+            },
+        )
+        fun holder(scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)) =
+            BoardHolder(io, "project", guard, scope) { expired++ }.also { it.open("j") }
+        fun update(transform: (Job) -> Job) { latest = latest.copy(job = transform(latest.job)) }
+    }
+    private fun BoardHolder.agreed() = flow.value.detail!!.job.target()
+
+    @Test fun onlyVersionChangedShowsNewDetailAndRequiresAnotherConfirmation() {
+        val f = Fixture(); val h = f.holder()
+        val agreed = h.agreed(); f.update { it.copy(updated_at = "v2") }
+        h.perform(agreed, Write.Reject)
+        assertEquals(2, f.reads); assertTrue(f.writes.isEmpty())
+        assertEquals("v2", h.agreed().version); assertNotNull(h.flow.value.notice)
+        h.perform(agreed, Write.Reject); assertTrue(f.writes.isEmpty())
+        h.perform(h.agreed(), Write.Reject)
+        assertEquals(1, f.writes.size)
+    }
+    @Test fun alreadyRequestedStopEvenWithUnchangedVersionCannotSend() {
+        val f = Fixture("running"); val h = f.holder(); val agreed = h.agreed()
+        f.update { it.copy(cancel_requested = true) }
+        h.perform(agreed, Write.Cancel)
+        assertTrue(f.writes.isEmpty()); assertTrue(h.agreed().cancelRequested)
+        assertFalse(choices(h.agreed().status, h.agreed().cancelRequested).stop)
+    }
+    @Test fun authFailureOnPreflightExpiresWithoutMarkOrPost() {
+        val f = Fixture(); val h = f.holder(); val agreed = h.agreed()
+        f.readFailure = ApiResult.Err(HttpKind.AUTH_REQUIRED, 401, null)
+        h.perform(agreed, Write.Reject)
+        assertEquals(2, f.reads); assertEquals(1, f.expired); assertTrue(h.flow.value.expired)
+        assertTrue(f.writes.isEmpty()); assertNull(f.guard.current(f.key))
+    }
+    @Test fun failedFetchAndForeignIdOrProjectDoNotExposeOrWrite() {
+        for (branch in 0..2) {
+            val f = Fixture(); val h = f.holder(); val agreed = h.agreed()
+            when (branch) {
+                0 -> f.readFailure = ApiResult.Err(HttpKind.UNKNOWN, 0, null)
+                1 -> f.update { it.copy(id = "other") }
+                2 -> f.update { it.copy(project_id = "other") }
+            }
+            h.perform(agreed, Write.Reject)
+            assertTrue(f.writes.isEmpty()); assertNull(h.flow.value.detail)
+            assertNotNull(h.flow.value.detailError); assertFalse(h.flow.value.writing)
+        }
+    }
+    @Test fun differentStatusWithoutVersionChangeAlsoRequiresNewConfirmation() {
+        val f = Fixture(); val h = f.holder(); val agreed = h.agreed()
+        f.update { it.copy(status = "running") }; h.perform(agreed, Write.Reject)
+        assertTrue(f.writes.isEmpty()); assertEquals("running", h.agreed().status)
+    }
+    @Test fun unchangedDetailSendsOnceAfterPreflightOnBothRoutes() {
+        for (action in listOf(Write.Reject, Write.Cancel)) {
+            val f = Fixture(if (action == Write.Reject) "waiting_approval" else "running")
+            f.response = {
+                assertEquals(2, f.reads); assertEquals(action, f.guard.current(f.key)?.action)
+                ApiResult.Ok(Unit, 200)
+            }
+            val h = f.holder(); h.perform(h.agreed(), action)
+            assertEquals(listOf(action), f.writes.map { it.first })
+            assertEquals(3, f.reads); assertNull(f.guard.current(f.key)); assertFalse(h.flow.value.writing)
+        }
+    }
+    @Test fun lostResponseRetainsRequestIdAndDoesNotResendAfterRecreation() {
+        val f = Fixture(); f.response = { ApiResult.Err(HttpKind.UNKNOWN, 0, null) }
+        val s = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val first = f.holder(s); first.perform(first.agreed(), Write.Reject)
+        val op = f.writes.single().second!!; s.cancel()
+        val next = f.holder(); next.perform(next.agreed(), Write.Reject)
+        f.update { it.copy(updated_at = "v2") }; next.reread(); next.perform(next.agreed(), Write.Reject)
+        assertEquals(op, f.guard.current(f.key)?.requestId); assertEquals(1, f.writes.size)
+        f.update { it.copy(status = "completed", updated_at = "v3") }; next.reread()
+        assertEquals("completed", next.agreed().status); assertNull(f.guard.current(f.key))
+        assertEquals(1, f.writes.size)
+    }
+    @Test fun destructionAfterDispatchBeforeReplyLeavesGuardForNextHolder() {
+        val f = Fixture(); val reply = CompletableDeferred<ApiResult<*>>()
+        f.response = { reply.await() }
+        val s = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val outgoing = f.holder(s); outgoing.perform(outgoing.agreed(), Write.Reject)
+        val op = f.writes.single().second!!
+        // A different holder already sees the in-flight entry, before the first scope dies.
+        val overlapping = f.holder(); overlapping.perform(overlapping.agreed(), Write.Reject)
+        assertEquals(false, f.guard.current(f.key)?.awaitingEvidence); s.cancel()
+        val next = f.holder(); next.perform(next.agreed(), Write.Reject)
+        assertEquals(true, f.guard.current(f.key)?.awaitingEvidence)
+        assertEquals(op, f.guard.current(f.key)?.requestId); assertEquals(1, f.writes.size)
+        reply.complete(ApiResult.Ok(Unit, 200))
+        assertEquals(op, f.guard.current(f.key)?.requestId)
+    }
+    @Test fun conflictStaysLockedUntilConfirmedStopEvenWithSameRunningStatus() {
+        val f = Fixture("running"); f.response = { ApiResult.Err(HttpKind.CONFLICT, 409, null) }
+        val h = f.holder(); h.perform(h.agreed(), Write.Cancel)
+        val next = f.holder(); next.perform(next.agreed(), Write.Cancel)
+        assertNotNull(f.guard.current(f.key)); assertEquals(1, f.writes.size)
+        f.update { it.copy(cancel_requested = true) }; next.reread()
+        assertTrue(next.agreed().cancelRequested); assertNull(f.guard.current(f.key))
+        assertEquals(1, f.writes.size)
+    }
+    @Test fun staleReadAndOverlappingPreflightCannotSettleOrSendNewAttempt() {
+        val g = BoardWriteGuard(); val k = BoardWriteGuard.Key("p", "j")
+        val t = Target("j", "p", "1", "running", false)
+        val ep = g.ifIdle(k)!!; val e = g.begin(k, ep, t, Write.Cancel)!!
+        g.awaitEvidence(e); g.reconcile(e, t.copy(cancelRequested = true))
+        assertNotNull(g.current(k)) // observed before outcome became unknown
+        val waiting = g.current(k)!!
+        g.reconcile(waiting, t.copy(project = "elsewhere", cancelRequested = true))
+        assertSame(waiting, g.current(k))
+        g.reconcile(waiting, t.copy(cancelRequested = true)); assertNull(g.current(k))
+        assertNull(g.begin(k, ep, t, Write.Cancel)) // stale preflight from before e started
+        val newer = g.begin(k, g.ifIdle(k)!!, t, Write.Cancel)!!
+        g.reconcile(waiting, t.copy(cancelRequested = true)); assertSame(newer, g.current(k))
     }
 }

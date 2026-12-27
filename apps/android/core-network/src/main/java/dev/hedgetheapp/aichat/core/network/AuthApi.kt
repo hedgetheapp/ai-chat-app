@@ -13,9 +13,7 @@ class AuthApi(private val client: ApiClient) {
 
     suspend fun getSession(): ApiResult<JsonElement> = client.getJson("/api/auth/get-session")
 
-    suspend fun signOut(): ApiResult<JsonElement> = try {
-        client.postJson("/api/auth/sign-out", null)
-    } finally {
-        client.clearSession()
-    }
+    // Session rotation and conditional cleanup happen at the actual transport boundary.
+    suspend fun signOut(): ApiResult<JsonElement> =
+        client.postIgnoringBody("/api/auth/sign-out", null).asLegacyBodylessResult()
 }

@@ -17,6 +17,12 @@ import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
+/** A conversation row opens its root; resolving the child and sending belong to the thread screen. */
+internal class ThreadEntry(private val rootMessageId: String, replyCount: Long?) {
+    val label = if (replyCount != null && replyCount > 0L) "返信 " + replyCount + "件" else "返信する"
+    fun open(onOpenThread: (String) -> Unit) = onOpenThread(rootMessageId)
+}
+
 @Composable
 fun ConversationScreen(
     services: AppServices, conversationId: String, onAuthExpired: () -> Unit,
@@ -68,9 +74,8 @@ fun ConversationScreen(
                         contentColor = MaterialTheme.colorScheme.onSurface) {
                         Column {
                             MessageBody(message.content_md)
-                            s.timeline.replies[message.id]?.takeIf { it > 0 }?.let { count ->
-                                TextButton(onClick = { onOpenThread(message.id) }) { Text("返信 " + count + "件") }
-                            }
+                            val entry = ThreadEntry(message.id, s.timeline.replies[message.id])
+                            TextButton(onClick = { entry.open(onOpenThread) }) { Text(entry.label) }
                         }
                     }
                 }

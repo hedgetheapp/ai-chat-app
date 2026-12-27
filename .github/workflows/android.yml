@@ -55,36 +55,63 @@ jobs:
       - name: Assemble debug
         run: gradle :app:assembleDebug --no-daemon -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8"
 
-      - name: Decode release keystore
+      - name: Upload debug APK (not a signed release)
         if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aichat-debug-apk
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build and verify signed release when signing is configured
+        if: github.event_name != 'pull_request'
+        id: release
+        shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/aichat-release.jks"
-          fi
-
-      - name: Assemble signed release
-        if: github.event_name != 'pull_request'
-        env:
-          ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/aichat-release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -f "$ANDROID_KEYSTORE_FILE" ]; then
-            gradle :app:assembleRelease --no-daemon -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8"
-          else
-            echo "keystore secret not available; skipping release build"
+          set -euo pipefail
+          fields=(ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD)
+          supplied=0
+          complete=0
+          for field in "${fields[@]}"; do
+            value=${!field-}
+            if [[ -n "$value" ]]; then supplied=$((supplied + 1)); fi
+            if [[ "$value" =~ [^[:space:]] ]]; then complete=$((complete + 1)); fi
+          done
+          unset value
+          if (( supplied == 0 )); then
+            echo "Release signing not configured; no release APK will be published."
+            exit 0
+          fi
+          if (( complete != 4 )); then
+            echo "::error::Incomplete release signing configuration."
+            exit 1
           fi
 
-      - name: Upload APK artifacts
-        if: github.event_name != 'pull_request'
+          umask 077
+          keydir=$(mktemp -d "$RUNNER_TEMP/aichat-signing.XXXXXXXX")
+          export ANDROID_KEYSTORE_FILE="$keydir/release.jks"
+          trap 'rm -f -- "$ANDROID_KEYSTORE_FILE"; rmdir -- "$keydir"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_FILE"
+          unset ANDROID_KEYSTORE_BASE64
+          [[ -s "$ANDROID_KEYSTORE_FILE" ]] || { echo "::error::Empty release keystore."; exit 1; }
+
+          gradle :app:assembleRelease --no-daemon -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8"
+          apk=app/build/outputs/apk/release/app-release.apk
+          [[ -f "$apk" && -s "$apk" ]] || { echo "::error::Expected signed release APK is missing."; exit 1; }
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified signed release APK
+        if: github.event_name != 'pull_request' && steps.release.outputs.verified == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: aichat-apk
-          path: |
-            apps/android/app/build/outputs/apk/release/*.apk
-            apps/android/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
+          name: aichat-signed-release-apk
+          path: apps/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
           retention-days: 30

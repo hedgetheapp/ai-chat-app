@@ -13,14 +13,14 @@ import dev.hedgetheapp.aichat.core.model.Usage
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun JobDetailSheet(s: Snapshot, close: () -> Unit, refresh: () -> Unit,
+@Composable internal fun JobDetailSheet(s: Snapshot, unconfirmed: Boolean, close: () -> Unit, refresh: () -> Unit,
                                        perform: (Target, Write) -> Unit, navigate: (String) -> Unit) {
     val detail = s.detail
     val job = detail?.job
     val target = job?.target()
     var dialog by remember(target) { mutableStateOf<Write?>(null) }
+    val writeReady = !s.writing && !unconfirmed && !target?.version.isNullOrBlank()
     val opts = job?.let { choices(it.status, it.cancel_requested) }
-    val unconfirmed = job != null && s.uncertain[job.id] == job.status
     val conversation = detail?.conversation?.takeIf { it.id == job?.conversation_id && it.project_id == job?.project_id }
     val convId = conversation?.id?.takeIf(::usableId) ?: job?.conversation_id?.takeIf(::usableId)
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -36,6 +36,7 @@ import dev.hedgetheapp.aichat.ui.theme.ChatColor
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(ButtonDefaults.TextButtonContentPadding)) {
                 s.notice?.let { Text(it) }
+                if (job != null && job.updated_at.isBlank()) Text("対象の版を確認できません。最新の状態を再取得してください。")
                 if (unconfirmed) Text("前の操作が確定していません。再送はできません。元の会話または最新の状態を確認してください。")
                 s.detailError?.let { Text(it, color = ChatColor.StateFailedForeground) }
                 if (s.writing || (detail == null && s.detailError == null)) LinearProgressIndicator()
@@ -58,9 +59,9 @@ import dev.hedgetheapp.aichat.ui.theme.ChatColor
                         // No approved message reference exists in the supplied wire contract.
                         Button(onClick = {}, enabled = false) { Text("承認する") }
                     }
-                    TextButtonLite("差し戻し", !s.writing && !unconfirmed && opts.reject) { dialog = Write.Reject }
+                    TextButtonLite("差し戻し", writeReady && opts.reject) { dialog = Write.Reject }
                 } else {
-                    if (opts?.stop == true) OutlinedButton({ dialog = Write.Cancel }, enabled = !s.writing && !unconfirmed) { Text("手動停止") }
+                    if (opts?.stop == true) OutlinedButton({ dialog = Write.Cancel }, enabled = writeReady) { Text("手動停止") }
                     if (job?.cancel_requested == true) Text("停止を要求済み")
                     TextButtonLite("元の会話を開く", convId != null && !s.writing) { convId?.let(navigate) }
                 }
@@ -68,10 +69,10 @@ import dev.hedgetheapp.aichat.ui.theme.ChatColor
         }
     }
     val ask = dialog
-    if (ask != null && target != null && !s.writing && !unconfirmed) {
+    if (ask != null && target != null && writeReady) {
         val name = if (ask == Write.Reject) "差し戻し" else "手動停止"
         AlertDialog(onDismissRequest = { dialog = null }, title = { Text(name) },
-            text = { Text("ジョブ ${target.id} を${name}しますか？") },
+            text = { Text("ジョブ ${target.id} を${name}しますか？\n状態：${target.status}\n更新：${target.version}") },
             dismissButton = { TextButtonLite("戻る") { dialog = null } },
             confirmButton = { TextButtonLite(name) { dialog = null; perform(target, ask) } })
     }

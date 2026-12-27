@@ -77,6 +77,66 @@ class ConversationHolderTest {
         assertFalse(h.state.value.timeline.canLoadOlder)
         assertEquals(5L, h.state.value.timeline.applied)
     }
+    @Test fun threadEntryForMissingZeroAndExistingCountHandsOffOnlyTheTouchedRoot() {
+        val counts = mapOf("zero" to 0L, "existing" to 4L)
+        for ((root, label) in listOf("missing" to "返信する", "zero" to "返信する", "existing" to "返信 4件")) {
+            val opened = mutableListOf<String>()
+            val entry = ThreadEntry(root, counts[root])
+            assertEquals(label, entry.label)
+            entry.open { opened += it }
+            assertEquals(listOf(root), opened)
+        }
+    }
+
+    // Literal JSON rows, not Message serialization: missing or renamed wire keys must be visible here.
+    private val olderRow = """{"id":"old","conversation_id":"c","project_id":null,"server_seq":2,
+        "turn_seq":2,"sender_type":"user","sender_member_id":null,"content_md":"older",
+        "delivery_status":"accepted","job_id":null,"created_at":"","updated_at":""}"""
+    private val staleRow = """{"id":"current","conversation_id":"c","project_id":null,"server_seq":5,
+        "turn_seq":5,"sender_type":"user","sender_member_id":null,"content_md":"stale",
+        "delivery_status":"accepted","job_id":null,"created_at":"","updated_at":""}"""
+
+    @Test fun rawPagePreservesLiveOverlapThenEmptyPageEndsHistory() = runBlocking {
+        val p = Fake()
+        val live = message("current", 5, "live")
+        p.queue.add(ok(sync(5, live)))
+        val pages = ArrayDeque(listOf(
+            """{"conversation_id":"c","messages":[$olderRow,$staleRow],"has_more":true}""",
+            """{"conversation_id":"c","messages":[],"has_more":false}"""
+        ))
+        p.pageImpl = { decodeOlderPage(Json.parseToJsonElement(pages.removeFirst())) }
+        val h = ConversationHolder("c", p) {}; h.refresh(); h.older()
+        val first = h.state.value.timeline
+        assertFalse(Operation.PAGE in h.state.value.failures)
+        assertEquals(listOf("old", "current"), first.messages.map { it.id })
+        assertEquals("older", first.messages.first().content_md)
+        assertEquals(live, first.messages.last())
+        assertTrue(first.canLoadOlder)
+        h.older(); h.older()
+        assertFalse(Operation.PAGE in h.state.value.failures)
+        assertEquals(first.copy(canLoadOlder = false), h.state.value.timeline)
+        assertEquals(listOf(5L, 2L), p.history)
+    }
+
+    @Test fun rawPageRejectsForeignEnvelopeOrRowAtomically() = runBlocking {
+        val foreign = olderRow.replace("\"conversation_id\":\"c\"", "\"conversation_id\":\"other\"")
+        for (invalid in listOf(
+            """{"conversation_id":"other","messages":[$olderRow],"has_more":false}""",
+            """{"conversation_id":"c","messages":[$staleRow,$foreign],"has_more":false}"""
+        )) {
+            val p = Fake()
+            p.queue.add(ok(sync(5, message("current", 5, "live"))))
+            p.pageImpl = { decodeOlderPage(Json.parseToJsonElement(invalid)) }
+            val h = ConversationHolder("c", p) {}; h.refresh()
+            val original = h.state.value.timeline
+            h.older()
+            assertEquals(listOf(5L), p.history)
+            assertTrue(Operation.PAGE in h.state.value.failures)
+            assertEquals(original, h.state.value.timeline)
+            assertFalse(h.state.value.paging)
+        }
+    }
+
     @Test fun repeatedResetStopsAndUnauthorizedRequiresAuthentication() = runBlocking {
         val p = Fake(); val h = ConversationHolder("c", p) { p.failSend = true }
         repeat(2) { p.queue.add(ok(sync(0, reset = true))) }

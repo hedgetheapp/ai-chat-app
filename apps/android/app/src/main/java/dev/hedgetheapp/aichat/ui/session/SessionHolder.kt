@@ -4,6 +4,14 @@ import dev.hedgetheapp.aichat.core.model.SessionUser
 import dev.hedgetheapp.aichat.core.model.SessionView
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
+import dev.hedgetheapp.aichat.core.outbox.EntryState
+import dev.hedgetheapp.aichat.core.outbox.OutboxEntry
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -161,6 +169,20 @@ class SessionHolder(
         }
     }
 
+    /** Root-only read. Reuse the same authenticated session endpoint as the startup check.
+     * Checking failed/anonymous are distinct: a transport error does not sign anyone out.
+     */
+    internal suspend fun watchSend401(expected: SessionState.SignedIn, entries: Flow<List<OutboxEntry>>) {
+        monitorSend401(entries, { state.value === expected }, {
+            when (val reply = fetchSession()) {
+                is ApiResult.Err -> if (reply.kind == HttpKind.AUTH_REQUIRED) SendAuthCheck.EXPIRED
+                    else SendAuthCheck.UNKNOWN
+                is ApiResult.Ok -> if (reply.value?.user == null) SendAuthCheck.EXPIRED
+                    else SendAuthCheck.VALID
+            }
+        }, { onAuthExpired(expected) })
+    }
+
     /** No cookie manipulation here. Old screens cannot expire a later login for the same user. */
     fun onAuthExpired(expected: SessionState.SignedIn? = state.value as? SessionState.SignedIn) {
         scope.launch {
@@ -175,5 +197,54 @@ class SessionHolder(
     private companion object {
         const val NETWORK = "通信エラーが発生しました。接続を確認してください"
         const val CHECK = "セッションを確認できませんでした。接続を確認して再試行してください"
+    }
+}
+
+internal enum class SendAuthCheck { VALID, EXPIRED, UNKNOWN }
+
+/**
+ * Only a settled POST 401 is a wake-up to recheck, never proof about the live cookie.
+ * claim/settle record the attempt generation; a late failed claim requeued by settle
+ * cannot trigger this path. On relogin, an old PAUSED_AUTH row may still pass the
+ * filter if resume is delayed/failed: the current-session GET decides, not the row.
+ */
+internal suspend fun monitorSend401(
+    entries: Flow<List<OutboxEntry>>,
+    stillCurrent: () -> Boolean,
+    check: suspend () -> SendAuthCheck,
+    expire: () -> Unit,
+) {
+    // This observer belongs to one SignedIn object, not to an account ID or screen.
+    var notified = false
+    entries.map { rows ->
+        rows.mapNotNull { row ->
+            if (row.state == EntryState.PAUSED_AUTH && row.lastError == HttpKind.AUTH_REQUIRED.name) {
+                row.attemptAuthGeneration?.let { Triple(row.messageId, row.attemptCount, it) }
+            } else null
+        }.toSet()
+    }.retryWhen { cause, _ ->
+        if (cause !is Exception || cause is CancellationException) false
+        else { delay(5_000); true }
+    }.distinctUntilChanged().collectLatest { failures ->
+        if (failures.isEmpty() || notified) return@collectLatest
+        var retryMs = 1_000L
+        while (stillCurrent()) {
+            val result = try { check() }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { SendAuthCheck.UNKNOWN }
+            if (!stillCurrent()) return@collectLatest
+            when (result) {
+                SendAuthCheck.VALID -> return@collectLatest
+                SendAuthCheck.EXPIRED -> {
+                    notified = true
+                    expire() // SessionHolder additionally checks identity on the serial UI scope.
+                    return@collectLatest
+                }
+                SendAuthCheck.UNKNOWN -> {
+                    delay(retryMs)
+                    retryMs = minOf(retryMs * 2, 30_000L)
+                }
+            }
+        }
     }
 }

@@ -35,9 +35,70 @@ internal data class ThreadState(
     val ready: Boolean = false, val archived: Boolean = false, val more: Boolean = false,
     val paging: Boolean = false, val sending: Boolean = false, val failure: String? = null,
     val sendNotice: String? = null,
+    val syncCursor: Long = 0L, val historyEpoch: Long = 0L, val resetFor: String? = null,
 ) {
-    val canSend: Boolean get() = ready && !archived && threadId != null &&
+    // A retry may re-open the same thread. Its reset obligation survives lifecycle restarts.
+    fun emptyHistory(reset: String?) = copy(replies = emptyList(), syncCursor = 0L,
+        more = false, paging = false, ready = false, historyEpoch = historyEpoch + 1, resetFor = reset)
+
+    fun ownsOlder(id: String, epoch: Long) =
+        threadId == id && historyEpoch == epoch && resetFor == null && ready && paging && more
+
+    val canSend: Boolean get() = resetFor == null && ready && !archived && threadId != null &&
         !sending && draft.isNotBlank() && members.any { it.id == recipient && !it.archived }
+}
+
+// Local view of the existing sync envelope; no new endpoint or transport contract.
+internal data class ThreadDelta(
+    val reset: Boolean, val rows: List<Message>, val applied: Long?, val hasMore: Boolean,
+)
+
+// Called under the holder's read mutex on main. A pending replacement is private until the
+// latest page AND all subsequent deltas succeed. Read callbacks check cancellation on return.
+internal suspend fun syncThreadHistory(
+    state: MutableStateFlow<ThreadState>, id: String,
+    after: suspend (Long) -> ThreadDelta, latest: suspend () -> ThreadPage,
+) {
+    var rows = state.value.replies
+    var cursor = state.value.syncCursor
+    var more = state.value.more
+    var needsPage = state.value.resetFor == id
+    var rebuilding = needsPage
+    while (true) {
+        if (needsPage) {
+            val page = latest()
+            rows = ThreadRules.merge(id, emptyList(), page.messages)
+            cursor = rows.lastOrNull()?.server_seq ?: 0L
+            more = page.has_more ?: ((rows.firstOrNull()?.server_seq ?: 0L) > 1L)
+            needsPage = false
+        }
+        val delta = after(cursor)
+        if (delta.reset) {
+            // Invalidate BEFORE validating a repeated reset or suspending on the page.
+            // Never publish delta.rows from a reset response.
+            state.value = state.value.emptyHistory(id).copy(busy = true)
+            rows = emptyList()
+            cursor = 0L
+            more = false
+            check(!rebuilding) { "Repeated thread history reset" }
+            rebuilding = true
+            needsPage = true
+            continue
+        }
+        val firstBatch = rows.isEmpty()
+        rows = ThreadRules.merge(id, rows, delta.rows)
+        val next = delta.applied ?: (delta.rows.maxOfOrNull { it.server_seq } ?: cursor)
+        require(next >= cursor && (!delta.hasMore || next > cursor))
+        cursor = next
+        if (firstBatch && !rebuilding) more = (rows.firstOrNull()?.server_seq ?: 0L) > 1
+        if (!delta.hasMore) {
+            state.value = state.value.copy(replies = rows, syncCursor = cursor, more = more,
+                resetFor = null, ready = true, busy = false)
+            return
+        }
+        // Preserve the existing incremental display for ordinary (non-reset) sync.
+        if (!rebuilding) state.value = state.value.copy(replies = rows, syncCursor = cursor, more = more)
+    }
 }
 
 private class ReadFailure(val auth: Boolean, val contextLabel: String) : Exception()
@@ -63,7 +124,6 @@ internal class ThreadHolder(
     private var unlisten: (() -> Unit)? = null
     private var health: (() -> Unit)? = null
     private var subscribed: String? = null
-    private var cursor = 0L
     private var authLost = false
     private val reads = Mutex()
 
@@ -82,10 +142,10 @@ internal class ThreadHolder(
                 val members = api.members().need("宛先を取得できません")
                 val selected = members.firstOrNull { !it.archived && it.id == preferred }?.id
                     ?: ThreadRules.recipient(root.sender_member_id, members)
-                mutable.value = s.copy(threadId = thread.id, members = members, recipient = selected,
+                mutable.value = s.emptyHistory(s.resetFor?.takeIf { it == thread.id }).copy(
+                    threadId = thread.id, members = members, recipient = selected,
                     archived = thread.is_archived != 0 || thread.project_is_archived == true ||
-                        thread.project_status == "archived", replies = emptyList(), more = false)
-                cursor = 0
+                        thread.project_status == "archived")
                 unlisten = services.webSyncClient.onChanged { if (it == thread.id) signal.trySend(Unit) }
                 health = services.webSyncClient.onHealth { id, status ->
                     if (id == thread.id && status == WebSyncHealth.HEALTHY) signal.trySend(Unit)
@@ -96,20 +156,21 @@ internal class ThreadHolder(
                 for (ignored in signal) {
                     try {
                         reads.withLock { sync(thread.id) }
-                        mutable.value = s.copy(busy = false, ready = true)
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
-                        showFailure(e, "返信を同期できません")
+                        showFailure(active, e, "返信を同期できません")
                         break  // explicit retry restarts from the verified parent/root
                     }
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { showFailure(e, "スレッドを読み込めません") }
+            catch (e: Exception) { showFailure(active, e, "スレッドを読み込めません") }
             finally { signal.close() }
         }
     }
 
-    private fun showFailure(e: Exception, fallback: String) {
+    private fun showFailure(owner: CoroutineScope, e: Exception, fallback: String) {
+        // Some transports throw directly on cancellation, before an ApiResult reaches need().
+        if (run !== owner) return
         if (e is ReadFailure && e.auth) {
             if (!authLost) {
                 authLost = true
@@ -136,49 +197,36 @@ internal class ThreadHolder(
 
     fun retry() { if (!authLost) { stop(); start() } }
 
-    private suspend fun sync(id: String) {
-        var resetSeen = false
-        do {
+    private suspend fun sync(id: String) = syncThreadHistory(mutable, id,
+        after = { cursor ->
             val result = services.conversationApi.sync(id, afterSeq = cursor).need("返信を同期できません")
             require(result.conversation_id == id && result.boundary_seq >= 0)
-            if (result.reset_required) {
-                require(!resetSeen)
-                resetSeen = true
-                val page = api.page(id).need("返信を取り直せません")
-                val rows = ThreadRules.merge(id, emptyList(), page.messages)
-                cursor = rows.lastOrNull()?.server_seq ?: 0L
-                mutable.value = s.copy(replies = rows, more = page.has_more ?: (rows.isNotEmpty() && rows.first().server_seq > 1))
-                continue
-            }
-            val rows = ThreadRules.merge(id, s.replies, result.messages)
-            val next = result.applied_last_seq ?: (result.messages.maxOfOrNull { it.server_seq } ?: cursor)
-            require(next >= cursor && (!result.has_more || next > cursor))
-            val firstBatch = s.replies.isEmpty()
-            cursor = next
-            mutable.value = s.copy(replies = rows,
-                more = if (firstBatch) (rows.firstOrNull()?.server_seq ?: 0L) > 1 else s.more)
-            if (!result.has_more) return
-        } while (true)
-    }
+            ThreadDelta(result.reset_required, result.messages, result.applied_last_seq, result.has_more)
+        },
+        latest = { api.page(id).need("返信を取り直せません") },
+    )
 
     fun older() {
         val active = run ?: return
         val id = s.threadId ?: return
         if (!s.ready || !s.more || s.paging) return
+        val epoch = s.historyEpoch
         mutable.value = s.copy(paging = true)
         active.launch {
             try {
                 reads.withLock {
+                    if (run !== active || !s.ownsOlder(id, epoch)) return@withLock
                     val before = s.replies.firstOrNull()?.server_seq ?: return@withLock
                     val page = api.page(id, before).need("過去の返信を取得できません")
+                    if (run !== active || !s.ownsOlder(id, epoch)) return@withLock
                     // Older snapshots never overwrite newer live versions with the same ID.
                     val rows = ThreadRules.merge(id, page.messages, s.replies)
                     mutable.value = s.copy(replies = rows, more = rows.first().server_seq < before &&
                         (page.has_more ?: (rows.first().server_seq > 1)))
                 }
-                mutable.value = s.copy(paging = false)
+                if (run === active && s.historyEpoch == epoch) mutable.value = s.copy(paging = false)
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { showFailure(e, "過去の返信を取得できません") }
+            catch (e: Exception) { if (s.historyEpoch == epoch) showFailure(active, e, "過去の返信を取得できません") }
         }
     }
 

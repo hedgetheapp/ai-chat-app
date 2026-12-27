@@ -53,6 +53,10 @@ fun AppRoot(services: AppServices) {
                         LoginScreen(holder, s, email, password, { email = it }, { password = it }, sending)
                     }
                     is SessionState.SignedIn -> key(s) {
+                        // Independent of destination. Room replays settled failures after UI absence.
+                        LaunchedEffect(holder, services.outboxEngine, s) {
+                            holder.watchSend401(s, services.outboxEngine.observeEntries())
+                        }
                         val notice by holder.outboxNotice.collectAsState()
                         Column(Modifier.fillMaxSize()) {
                             notice?.let { Text(it, color = MaterialTheme.colorScheme.error,
@@ -118,7 +122,7 @@ private fun SignedInFrame(services: AppServices, session: SessionState.SignedIn,
                         destination = AppDestination.Conversation(d.parentConversationId)
                     })
                 }
-                AppDestination.Outbox -> OutboxScreen(services, expire)
+                AppDestination.Outbox -> OutboxScreen(services)
                 null -> Centered { Text("ドロワーから会話を選んでください", style = MaterialTheme.typography.bodyMedium) }
             }
         },

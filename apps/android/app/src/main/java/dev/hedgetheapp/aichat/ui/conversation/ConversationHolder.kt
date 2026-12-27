@@ -17,6 +17,15 @@ import kotlinx.serialization.json.*
 
 internal data class OlderPage(val conversation_id: String, val messages: List<Message>, val has_more: Boolean)
 private val pageWire = Json { ignoreUnknownKeys = true }
+internal fun decodeOlderPage(value: JsonElement): OlderPage {
+    val obj = value.jsonObject
+    val key = obj.getValue("conversation_id").jsonPrimitive
+    val more = obj.getValue("has_more").jsonPrimitive
+    require(key.isString && !more.isString)
+    return OlderPage(key.content,
+        pageWire.decodeFromJsonElement<List<Message>>(obj.getValue("messages")), more.boolean)
+}
+
 internal interface ConversationPort {
     suspend fun sync(after: Long): ApiResult<Sync>
     suspend fun page(before: Long): ApiResult<OlderPage>
@@ -38,13 +47,7 @@ internal class ConversationServices(private val services: AppServices, private v
         return when (val r = services.apiClient.getJson(path)) {
             is ApiResult.Err -> r
             is ApiResult.Ok -> try {
-                val obj = r.value.jsonObject
-                val key = obj.getValue("conversation_id").jsonPrimitive
-                val more = obj.getValue("has_more").jsonPrimitive
-                require(key.isString && !more.isString)
-                ApiResult.Ok(OlderPage(key.content,
-                    pageWire.decodeFromJsonElement<List<Message>>(obj.getValue("messages")),
-                    more.boolean), r.status)
+                ApiResult.Ok(decodeOlderPage(r.value), r.status)
             } catch (_: RuntimeException) { ApiResult.Err(HttpKind.UNKNOWN, r.status, null) }
         }
     }

@@ -1,6 +1,15 @@
 package dev.hedgetheapp.aichat.core.network
 
-import dev.hedgetheapp.aichat.core.session.CookieStore
+import dev.hedgetheapp.aichat.core.session.*
+import java.util.concurrent.CountDownLatch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.RecordedRequest
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -15,11 +24,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ApiClientTest {
-    private class MemoryStore : CookieStore {
-        val values = mutableMapOf<String, Map<String, String>>()
-        override suspend fun load(host: String) = values[host].orEmpty()
-        override suspend fun save(host: String, cookies: Map<String, String>) { values[host] = cookies }
-        override suspend fun clear(host: String) { values.remove(host) }
+    private class MemoryStore : AtomicCookieStore() {
+        private val rows = mutableMapOf<String, List<StoredCookie>>()
+        override suspend fun readRecords(host: String) = rows[host].orEmpty()
+        override suspend fun writeRecords(host: String, cookies: List<StoredCookie>) {
+            rows[host] = cookies.toList()
+        }
+        suspend fun values(host: String) = begin(host).cookies.associate { it.name to it.value }
+        suspend fun seed(host: String, name: String, value: String) {
+            receive(begin(host), 200, listOf(StoredCookie(name, value, "/", Long.MAX_VALUE,
+                false, false, false)), 0L)
+        }
     }
 
     @Test fun authRoundTripAndLogout() {
@@ -35,9 +50,9 @@ class ApiClientTest {
             runBlocking {
                 assertTrue(auth.signInEmail("fixture@example.invalid", "dummy") is ApiResult.Ok<*>)
                 assertTrue(auth.getSession() is ApiResult.Ok<*>)
-                assertEquals(mapOf("sid" to "s1", "other" to "ok"), store.load(base.host))
+                assertEquals(mapOf("sid" to "s1", "other" to "ok"), store.values(base.host))
                 assertEquals(ApiResult.Err(HttpKind.SERVER_ERROR, 503, "{}"), auth.signOut())
-                assertTrue(store.load(base.host).isEmpty())
+                assertTrue(store.values(base.host).isEmpty())
             }
             val signIn = checkNotNull(server.takeRequest(1, TimeUnit.SECONDS))
             assertEquals("/api/auth/sign-in/email", signIn.path)
@@ -67,11 +82,11 @@ class ApiClientTest {
             server.enqueue(MockResponse().setResponseCode(401).setBody("not-json"))
             server.enqueue(MockResponse().setBody("null"))
             runBlocking {
-                store.save(base.host, mapOf("sid" to "stale"))
-                store.save("elsewhere.invalid", mapOf("sid" to "separate"))
-                assertEquals(ApiResult.Err(HttpKind.UNKNOWN, 401, "not-json"), client.getJson("/expired"))
-                assertTrue(store.load(base.host).isEmpty())
-                assertEquals("separate", store.load("elsewhere.invalid")["sid"])
+                store.seed(base.host, "sid", "stale")
+                store.seed("elsewhere.invalid", "sid", "separate")
+                assertEquals(ApiResult.Err(HttpKind.AUTH_REQUIRED, 401, "not-json"), client.getJson("/expired"))
+                assertTrue(store.values(base.host).isEmpty())
+                assertEquals("separate", store.values("elsewhere.invalid")["sid"])
                 assertEquals(ApiResult.Ok(JsonNull, 200), client.getJson("/valid-null"))
             }
         }
@@ -98,5 +113,121 @@ class ApiClientTest {
             }
             assertEquals(0, other.requestCount)
         } }
+    }
+
+    // A latch gates response HEADERS, not the body: cookie changes and finally must run late.
+    private fun race(oldLogout: Boolean, laterLogout: Boolean, oldCode: Int) {
+        MockWebServer().use { server ->
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path
+                    if (path == "/delayed" || (oldLogout && path == "/api/auth/sign-out")) {
+                        entered.countDown()
+                        if (!release.await(10, TimeUnit.SECONDS)) return MockResponse().setResponseCode(500)
+                        return MockResponse().setResponseCode(oldCode).setBody("{}")
+                            .addHeader("Set-Cookie", "sid=late; Path=/")
+                    }
+                    if (path == "/api/auth/sign-in/email") return MockResponse().setBody("{}")
+                        .addHeader("Set-Cookie", "sid=fresh; Path=/")
+                    return MockResponse().setResponseCode(204)
+                }
+            }
+            server.start()
+            val base = server.url("/")
+            val store = MemoryStore()
+            val client = ApiClient(base.toString(), store)
+            val auth = AuthApi(client)
+            runBlocking {
+                store.seed(base.host, "sid", "old")
+                val delayed = async(Dispatchers.IO) {
+                    if (oldLogout) auth.signOut() else client.getJson("/delayed")
+                }
+                try {
+                    assertTrue(entered.await(10, TimeUnit.SECONDS))
+                    if (laterLogout) assertEquals(ApiResult.Ok(JsonNull, 204), auth.signOut())
+                    else assertTrue(auth.signInEmail("fixture@example.invalid", "dummy") is ApiResult.Ok<*>)
+                } finally { release.countDown() }
+                val result = delayed.await()
+                if (oldCode == 401) assertEquals(ApiResult.Err(HttpKind.AUTH_REQUIRED, 401, "{}"), result)
+                else assertTrue(result is ApiResult.Ok<*>)
+                assertEquals(if (laterLogout) emptyMap<String,String>() else mapOf("sid" to "fresh"),
+                    store.values(base.host))
+            }
+        }
+    }
+
+    @Test fun old401CannotEraseNewLogin() = race(false, false, 401)
+    @Test fun oldSetCookieCannotResurrectAfterLogout() = race(false, true, 200)
+    @Test fun oldLogoutFinallyCannotEraseNewLogin() = race(true, false, 200)
+
+    @Test fun cancelledLogoutCannotLeaveAnOldSessionBehind() {
+        MockWebServer().use { server ->
+            server.start()
+            val base = server.url("/")
+            val store = MemoryStore()
+            val auth = AuthApi(ApiClient(base.toString(), store))
+            runBlocking {
+                store.seed(base.host, "sid", "old")
+                val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                    currentCoroutineContext().cancel()
+                    auth.signOut()
+                }
+                job.join()
+                assertTrue(job.isCancelled)
+                assertTrue(store.values(base.host).isEmpty())
+            }
+            assertEquals(0, server.requestCount)
+        }
+    }
+
+    @Test fun statusBeforeBodyAndNarrowBodylessContracts() {
+        MockWebServer().use { server ->
+            server.start()
+            val client = ApiClient(server.url("/").toString(), MemoryStore())
+            server.enqueue(MockResponse().setResponseCode(429))
+            server.enqueue(MockResponse().setResponseCode(401))
+            runBlocking {
+                assertEquals(ApiResult.Err(HttpKind.RATE_LIMITED, 429, ""), client.getJson("/x"))
+                assertEquals(ApiResult.Err(HttpKind.AUTH_REQUIRED, 401, ""), client.getJson("/x"))
+                for (suffix in listOf("approve", "reject", "confirm-handoff")) {
+                    server.enqueue(MockResponse().setResponseCode(204))
+                    assertEquals(ApiResult.Ok(JsonNull, 204), client.postJson("/api/v1/jobs/42/" + suffix, null))
+                }
+                for (path in listOf("/api/v1/conversations/c/messages", "/api/v1/jobs/42/cancel")) {
+                    server.enqueue(MockResponse().setResponseCode(204))
+                    assertEquals(ApiResult.Err(HttpKind.UNKNOWN, 204, ""), client.postJson(path, null))
+                }
+            }
+        }
+    }
+
+    @Test fun newClientStillSelectsByPathExpiryAndCookieIdentity() {
+        MockWebServer().use { server ->
+            server.start()
+            val base = server.url("/")
+            val store = MemoryStore()
+            val client = ApiClient(base.toString(), store)
+            server.enqueue(MockResponse().setBody("{}")
+                .addHeader("Set-Cookie", "sid=root; Path=/")
+                .addHeader("Set-Cookie", "sid=scoped; Path=/private; Max-Age=60; HttpOnly"))
+            runBlocking {
+                assertTrue(client.getJson("/private/login") is ApiResult.Ok<*>)
+                val saved = store.begin(base.host)
+                val scoped = saved.cookies.single { it.path == "/private" }
+                assertTrue(scoped.httpOnly && scoped.persistent)
+                val rebuilt = HostCookieJar(base, store)
+                assertEquals("sid=scoped; sid=root", rebuilt.cookieHeader(saved, base.resolve("/private/x")!!, scoped.expiresAt - 1))
+                assertEquals("sid=root", rebuilt.cookieHeader(saved, base.resolve("/private")!!, scoped.expiresAt))
+                assertEquals("sid=root", rebuilt.cookieHeader(saved, base.resolve("/private2")!!, scoped.expiresAt - 1))
+                server.enqueue(MockResponse().setBody("{}").addHeader("Set-Cookie", "sid=gone; Path=/private; Max-Age=0"))
+                val newClient = ApiClient(base.toString(), store)
+                assertTrue(newClient.getJson("/private") is ApiResult.Ok<*>)
+                server.takeRequest(1, TimeUnit.SECONDS)
+                assertEquals("sid=scoped; sid=root", checkNotNull(server.takeRequest(1, TimeUnit.SECONDS)).getHeader("Cookie"))
+                assertEquals(mapOf("sid" to "root"), store.values(base.host))
+            }
+        }
     }
 }

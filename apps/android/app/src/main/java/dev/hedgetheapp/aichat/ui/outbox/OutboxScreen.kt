@@ -20,7 +20,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,15 +43,13 @@ private val RowAction.label: String get() = when (this) {
 private data class Confirmation(val id: String, val action: RowAction)
 
 @Composable
-fun OutboxScreen(services: AppServices, onAuthExpired: () -> Unit) {
+fun OutboxScreen(services: AppServices) {
     key(services.outboxEngine) {
         val scope = rememberCoroutineScope()
         val state = remember { OutboxScreenState(services.outboxEngine, scope) }
         val view by state.view.collectAsState()
         val ready = view as? OutboxView.Ready
-        val latestExpired by rememberUpdatedState(onAuthExpired)
-        val authPaused = ready?.authPaused == true
-        LaunchedEffect(authPaused) { if (authPaused) latestExpired() }
+        val hasPausedRows = ready?.hasPausedRows == true
 
         var pending by remember { mutableStateOf<Confirmation?>(null) }
         var alert by remember { mutableStateOf<String?>(null) }
@@ -75,8 +72,8 @@ fun OutboxScreen(services: AppServices, onAuthExpired: () -> Unit) {
                 ready == null -> Text("送信箱を読み取れません。開き直してください。")
                 ready.groups.isEmpty() -> Text("未達のメッセージはありません。")
                 else -> LazyColumn(Modifier.fillMaxWidth()) {
-                    if (authPaused) item(key = "auth") {
-                        Text("認証が切れたため、再ログインするまで送信を停止しています。",
+                    if (hasPausedRows) item(key = "auth") {
+                        Text("認証待ちで休止している送信があります。",
                             color = MaterialTheme.colorScheme.error)
                     }
                     for (group in EntryState.values()) {

@@ -22,6 +22,7 @@ class AppServices(context: Context) {
     val conversationApi: ConversationApi = ConversationApi(apiClient)
     val projectsApi: ProjectsApi = ProjectsApi(apiClient)
     val boardJobsApi: BoardJobsApi = BoardJobsApi(apiClient)
+    internal val boardWriteGuard = dev.hedgetheapp.aichat.ui.board.BoardWriteGuard()
     val webSyncClient: WebSyncClient = WebSyncClient(apiClient)
     val outboxDatabase: OutboxDatabase = OutboxDatabase.open(appContext)
     val outboxEngine: OutboxEngine = OutboxEngine(
@@ -43,7 +44,12 @@ class AppServices(context: Context) {
                 if (reply is ApiResult.Err && reply.kind != HttpKind.AUTH_REQUIRED)
                     throw IllegalStateException("Remote sign-out was not confirmed")
             },
-            onRelogin = { outboxEngine.notifyReloginSuccess() },
+            onRelogin = {
+                outboxEngine.notifyReloginSuccess()
+                // FIX-B: after a successful sign-in, let WebSync re-verify the
+                // session through its typed check before reconnecting.
+                webSyncClient.resumeAfterAuthentication()
+            },
             onLogout = { outboxEngine.notifyLogout() },
         )
     }
