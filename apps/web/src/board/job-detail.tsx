@@ -474,6 +474,66 @@ function SessionId({ id }: { id: string | null }) {
   );
 }
 
+type PublicTarget = { kind: "document_revision"; document_id: string; revision: number };
+function record(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+export function publicTarget(v: unknown): PublicTarget | null {
+  if (!record(v) || v.kind !== "document_revision" || typeof v.document_id !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(v.document_id) || typeof v.revision !== "number" ||
+      !Number.isSafeInteger(v.revision) || v.revision < 1) return null;
+  return { kind: v.kind, document_id: v.document_id, revision: v.revision };
+}
+
+// Read a single response from the existing comparison GET. Do not navigate to
+// an unpinned URL after checking: that second request might return a later edit.
+type Snapshot = { base: string; proposal: string };
+function body(row: Record<string, unknown>): string | null {
+  if (typeof row.body_md === "string") return row.body_md;
+  return typeof row.content_md === "string" ? row.content_md : null;
+}
+export function checkedComparison(raw: unknown, target: PublicTarget, project: string): Snapshot | null {
+  if (!record(raw) || !record(raw.proposal) || !record(raw.base)) return null;
+  const p = raw.proposal, b = raw.base;
+  if (p.id !== target.document_id || p.revision !== target.revision || p.doc_status !== "proposal" ||
+      typeof p.base_document_id !== "string" || !p.base_document_id || p.base_document_id !== b.id ||
+      b.doc_status !== "canonical" || p.project_id !== project || b.project_id !== project ||
+      typeof b.revision !== "number" || !Number.isSafeInteger(b.revision) || b.revision < 1 ||
+      p.base_document_revision !== b.revision) return null;
+  const before = body(b), after = body(p);
+  return before === null || after === null ? null : { base: before, proposal: after };
+}
+function RevisionRead({ target, project }: { target: PublicTarget; project: string }) {
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [status, setStatus] = useState("");
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+  async function read() {
+    pending.current?.abort();
+    const owner = new AbortController();
+    pending.current = owner;
+    setSnapshot(null); setStatus("読み込み中");
+    try {
+      const r = await fetch("/api/v1/documents/" + encodeURIComponent(target.document_id) + "/revision-comparison",
+        { method: "GET", credentials: "same-origin", redirect: "error", cache: "no-store", signal: owner.signal });
+      if (!r.ok) throw new Error("unavailable");
+      const pair = checkedComparison(await r.json(), target, project);
+      if (owner.signal.aborted) return;
+      if (!pair) throw new Error("not the saved revision");
+      setSnapshot(pair); setStatus("");
+    } catch {
+      if (!owner.signal.aborted) setStatus("指定された版の差分を確認できません。");
+    }
+  }
+  return <div>
+    <p>承認する操作：文書改訂（対象：{target.document_id}、改訂番号：{target.revision}）</p>
+    <Button type="button" size="sm" variant="outline" onClick={() => void read()}>この改訂の差分を見る</Button>
+    <span role="status">{status}</span>
+    {snapshot && <section aria-label="指定版の比較"><h5>変更前</h5><pre className="whitespace-pre-wrap">{snapshot.base}</pre>
+      <h5>変更案</h5><pre className="whitespace-pre-wrap">{snapshot.proposal}</pre></section>}
+  </div>;
+}
+
 // baton.ts commits waiting_approval together with result_message_id and records
 // approval_request. approve_job on success completes this job and queues its
 // successor for the same target member. This proves the job-level transition,
@@ -495,6 +555,7 @@ export function ApprovalSummary({ job, boardTitle, conversation = null, openResu
     typeof requestId === "string" && requestId.trim() !== "" && requestId !== job.message_id &&
     !!job.conversation_id && conversation !== null && conversation.id === job.conversation_id &&
     conversation.project_id === job.project_id;
+  const target = matched && job.project_id && "verified_approval_target" in job ? publicTarget(job.verified_approval_target) : null;
   return (
     <section aria-label="確認してほしい内容" className="space-y-1 rounded-2xl border border-border p-3">
       <h4 className="font-semibold">確認してほしい内容</h4>
@@ -512,7 +573,8 @@ export function ApprovalSummary({ job, boardTitle, conversation = null, openResu
           )}
         </>
       )}
-      <p>承認する操作・変更対象：未確認。元の会話の承認依頼で確認してください。</p>
+      {target && job.project_id ? <RevisionRead key={JSON.stringify([job.id, job.result_message_id, job.project_id, target.document_id, target.revision])}
+        target={target} project={job.project_id} /> : <p>承認する操作・変更対象：未確認。元の会話の承認依頼で確認してください。</p>}
       {reason && <p>ジョブに記録された理由：{reason}</p>}
     </section>
   );

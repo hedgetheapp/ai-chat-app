@@ -70,6 +70,31 @@ afterEach(() => {
 });
 
 describe("S13: JobDetail entry", () => {
+  it("reads only the stored revision and never displays a newer comparison", async () => {
+    const get = vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      proposal: { id: "rev-1", revision: 4, doc_status: "proposal", project_id: "p",
+        base_document_id: "base-1", base_document_revision: 2, body_md: "LATER-EDIT" },
+      base: { id: "base-1", revision: 2, doc_status: "canonical", project_id: "p", body_md: "Before" }
+    }) });
+    vi.stubGlobal("fetch", get);
+    try {
+      mount("waiting_approval","drawer",true,{job:{result_message_id:"r",verified_approval_target:{
+        kind:"document_revision",document_id:"rev-1",revision:3}}});
+      const open = await screen.findByRole("button",{name:"この改訂の差分を見る"});
+      expect(screen.getByText(/対象：rev-1、改訂番号：3/)).toBeTruthy();
+      expect(get).not.toHaveBeenCalled();
+      fireEvent.click(open);
+      await screen.findByText("指定された版の差分を確認できません。");
+      expect(screen.queryByText("LATER-EDIT")).toBeNull();
+      expect(get).toHaveBeenCalledWith("/api/v1/documents/rev-1/revision-comparison",expect.objectContaining({method:"GET"}));
+      get.mockResolvedValue({ ok: true, json: async () => ({
+        proposal: { id:"rev-1",revision:3,doc_status:"proposal",project_id:"p",base_document_id:"base-1",base_document_revision:2,body_md:"After" },
+        base: { id:"base-1",revision:2,doc_status:"canonical",project_id:"p",body_md:"Before" }
+      }) });
+      fireEvent.click(open);
+      await screen.findByText("After"); expect(screen.getByText("Before")).toBeTruthy();
+    } finally { vi.unstubAllGlobals(); }
+  });
   it("wait: separates a job reference from a write target; only the conversation button acts", async () => {
     mount("waiting_approval", "drawer");
     const summary = await screen.findByRole("region", { name: "確認してほしい内容" });
