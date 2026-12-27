@@ -1,7 +1,7 @@
 import { Pin, Sparkles } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
-import { DocumentDetail } from "../documents/document-detail-screen";
+import { DocumentDetail, type PanelEditorControl } from "../documents/document-detail-screen";
 import {
   createDocumentListUpdates,
   type Doc,
@@ -21,6 +21,7 @@ type Summary = Pick<
 type ListState =
   | { seq: number; rows: readonly Summary[]; detailRevision: number }
   | { seq: number; reason: "reading" | "unknown" | "forbidden" };
+type EditorRecord = { id: string; floor: number; detailRevision: number; generation?: string };
 type Incoming = {
   id: string;
   project: string | null;
@@ -73,6 +74,26 @@ function BoundNotes({
   const readOwner = useRef<string | undefined>(undefined);
   const [state, settle] = useState<ListState>({ seq: 0, reason: "reading" });
   const [wanted, want] = useState(() => choices.get(scopeKey));
+  const [held, retain] = useState<EditorRecord | null>(null);
+  const [heldTarget, retainTarget] = useState<EditorRecord | null>(null);
+  const controls = useRef(new Map<string, PanelEditorControl>());
+  const [, bumpControl] = useState(0);
+  const registerPanelControl = useCallback((id: string, value: PanelEditorControl | null) => {
+    const prior = controls.current.get(id);
+    if (value) controls.current.set(id, value);
+    else controls.current.delete(id);
+    if (prior?.movable !== value?.movable) bumpControl((n) => n + 1);
+  }, []);
+  const [replaceBlocked, blockReplace] = useState(false);
+  const [failedDetails, setFailedDetails] = useState<ReadonlySet<string>>(() => new Set());
+  const markDetail = (id: string, failed: boolean) =>
+    setFailedDetails((prior) => {
+      if (prior.has(id) === failed) return prior;
+      const next = new Set(prior);
+      if (failed) next.add(id);
+      else next.delete(id);
+      return next;
+    });
   const [floors, setFloors] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [drawer, draw] = useState<"closed" | "open" | "closing">("closed");
   const [query, search] = useState("");
@@ -150,51 +171,97 @@ function BoundNotes({
 
   const rows = state.seq === seq && "rows" in state ? state.rows : null;
   const requested = incoming && incoming.project === scope.project ? incoming : null;
-  // Preserve only the existing instance while list verification is pending; the
-  // list and its stale detail are not visible and cannot give move proof then.
-  const cachedRows = "rows" in state ? state.rows : null;
-  const selected = requested
-    ? rows?.find((r) => r.id === requested.id)
-    : wanted === ""
-      ? undefined
-      : (cachedRows?.find((row) => row.id === wanted) ?? cachedRows?.[0]);
-  const selectedId = selected?.id;
   const detailRevision = "rows" in state ? state.detailRevision : 0;
-  const minimumRevision = selected
-    ? Math.max(
-        selected.revision,
-        floors.get(selected.id) ?? selected.revision,
-        requested?.minimumRevision ?? selected.revision,
-      )
-    : undefined;
-  const detailStamp = JSON.stringify([detailRevision, selectedId, minimumRevision]);
-  const [verifiedStamp, verifyStamp] = useState<string | null>(null);
+  const cachedRows = "rows" in state ? state.rows : null;
+  const activeId =
+    wanted === ""
+      ? undefined
+      : wanted && (held?.id === wanted || cachedRows?.some((r) => r.id === wanted))
+        ? wanted
+        : (cachedRows?.[0]?.id ?? wanted);
+  const baseRow = cachedRows?.find((r) => r.id === activeId);
+  const record = (row: Summary): EditorRecord => ({
+    id: row.id,
+    floor: Math.max(
+      row.revision,
+      floors.get(row.id) ?? row.revision,
+      held?.id === row.id ? held.floor : row.revision,
+    ),
+    detailRevision,
+    generation: held?.id === row.id ? held.generation : undefined,
+  });
+  // If a previously confirmed selection disappears or a read fails, keep the
+  // editor instance/draft but make its display and mutation gate false.
+  const base = baseRow ? record(baseRow) : held?.id === activeId ? held : null;
+  const nextRow = requested ? rows?.find((r) => r.id === requested.id) : undefined;
+  const target = nextRow
+    ? {
+        ...record(nextRow),
+        generation: requested?.t,
+        floor: Math.max(
+          record(nextRow).floor,
+          requested?.minimumRevision ?? nextRow.revision,
+          heldTarget?.id === nextRow.id && heldTarget.generation === requested?.t
+            ? heldTarget.floor
+            : nextRow.revision,
+        ),
+      }
+    : requested && heldTarget?.id === requested.id && heldTarget.generation === requested.t
+      ? heldTarget
+      : null;
+  const replaceable = () => !base || controls.current.get(base.id)?.canReplace() === true;
+  const replacementAllowed = !base || controls.current.get(base.id)?.canReplace() === true;
+  // Stage a different final editor alongside the existing one. Do not dispose
+  // the latter before adoption. Same-ID target uses its existing instance.
+  const staged = requested && !requested.adopted;
+  const showTarget = !!requested && !!target && (requested.adopted || replacementAllowed);
+  const selected = requested?.adopted && target ? target : base;
+  const selectedId = selected?.id;
+
   useLayoutEffect(() => {
     if (!requested) {
-      // An update to an unselected row must not switch an already visible note.
-      if (rows && selectedId && wanted !== selectedId) {
-        choices.set(scopeKey, selectedId);
-        want(selectedId);
+      if (heldTarget) retainTarget(null);
+      if (rows && baseRow && wanted !== baseRow.id) {
+        choices.set(scopeKey, baseRow.id);
+        want(baseRow.id);
       }
+      if (base)
+        retain((old) =>
+          old?.id === base.id &&
+          old.floor === base.floor &&
+          old.detailRevision === base.detailRevision &&
+          old.generation === base.generation
+            ? old
+            : base,
+        );
       return;
     }
-    if (requested.adopted) {
-      // Keep the revision floor as the incoming handle is consumed. Lowering it
-      // would remount the verified final instance after release.
-      if (minimumRevision !== undefined)
-        setFloors((prior) =>
-          prior.get(requested.id) === minimumRevision
-            ? prior
-            : new Map(prior).set(requested.id, minimumRevision),
-        );
-      choices.set(scopeKey, requested.id);
-      want(requested.id);
+    if (target)
+      retainTarget((old) =>
+        old?.id === target.id &&
+        old.floor === target.floor &&
+        old.detailRevision === target.detailRevision &&
+        old.generation === target.generation
+          ? old
+          : target,
+      );
+    if (requested.adopted && target) {
+      setFloors((prior) =>
+        prior.get(target.id) === target.floor ? prior : new Map(prior).set(target.id, target.floor),
+      );
+      retain(target);
+      choices.set(scopeKey, target.id);
+      want(target.id);
       consume?.();
       return;
     }
     if (
-      (rows && !selected) ||
-      (state.seq === seq && "reason" in state && state.reason !== "reading")
+      !requested.adopted &&
+      (!visible ||
+        scope.locked ||
+        !replacementAllowed ||
+        (rows && !nextRow) ||
+        (state.seq === seq && "reason" in state && state.reason !== "reading"))
     )
       refuse?.(requested.t);
   }, [
@@ -203,13 +270,18 @@ function BoundNotes({
     scopeKey,
     consume,
     rows,
-    selected,
-    selectedId,
+    baseRow,
+    base,
+    target,
     wanted,
     state,
     seq,
     refuse,
-    minimumRevision,
+    visible,
+    scope.locked,
+    replacementAllowed,
+    nextRow,
+    heldTarget,
   ]);
   useLayoutEffect(() => {
     if (rows || (state.seq === seq && "reason" in state && state.reason !== "reading"))
@@ -239,17 +311,31 @@ function BoundNotes({
         visible &&
         !requested &&
         !scope.locked &&
+        !failedDetails.has(id) &&
+        replaceable() &&
         !!rows?.some((r) => r.id === id) &&
-        (!fromDetail || (selectedId === id && verifiedStamp === detailStamp)),
+        (selectedId === id ? controls.current.get(id)?.canMove() === true : !fromDetail),
       permit: (fn) => fn(),
       release: () => {
+        // createMove already checked valid immediately before commit.
         if (selectedId === id) {
           choices.set(scopeKey, "");
           want("");
+          retain(null);
         }
         if (drawer === "open") close();
       },
     });
+  const safeRows = rows?.map((row) =>
+    failedDetails.has(row.id)
+      ? {
+          ...row,
+          title: "ノートの確認が必要です",
+          is_favorite: 0 as const,
+          is_pinned_context: 0 as const,
+        }
+      : row,
+  );
   const reason = state.seq === seq && "reason" in state ? state.reason : "reading";
   const feedback = rows
     ? rows.length === 0
@@ -274,7 +360,7 @@ function BoundNotes({
           ≡
         </button>
         {rows && selected && <NoteGrip attrs={attrs(selected.id, true)} />}
-        <span>{rows ? (selected?.title ?? "ノート") : "ノート"}</span>
+        <span>ノート</span>
       </header>
       {feedback && <p role="status">{feedback}</p>}
       {!rows && reason !== "reading" && (
@@ -282,32 +368,56 @@ function BoundNotes({
           一覧を再確認
         </button>
       )}
-      {selected && (
-        <DocumentDetail
-          key={selected.id}
-          id={selected.id}
-          chrome="panel"
-          panelProof={{
-            ready: () => {
-              verifyStamp(detailStamp);
-              if (requested && !requested.adopted) {
-                if (visible && !scope.locked && rows) ready?.(requested.t);
-                else refuse?.(requested.t);
-              }
-            },
-            fail: () => {
-              verifyStamp(null);
-              if (requested && !requested.adopted) refuse?.(requested.t);
-            },
-          }}
-          readScope={{
-            project: scope.project,
-            revision: detailRevision,
-            minimumRevision,
-            displayAllowed: !!rows,
-          }}
-        />
+      {replaceBlocked && (
+        <p role="status">保存・入力の確認が済んでから別のノートを選んでください。</p>
       )}
+      {[base && (!showTarget || base.id !== target?.id) ? base : null, showTarget ? target : null]
+        .filter((item): item is EditorRecord => !!item)
+        .map((item) => {
+          const isTarget = showTarget && item.id === target?.id;
+          const isStaged = !!(isTarget && staged);
+          const display = selectedId === item.id && !isStaged;
+          return (
+            <div key={item.id} hidden={!display} inert={!display}>
+              <DocumentDetail
+                key={item.id}
+                id={item.id}
+                surface="panel"
+                chrome="panel"
+                registerPanelControl={registerPanelControl}
+                panelProof={{
+                  ready: () => {
+                    markDetail(item.id, false);
+                    if (isTarget && requested && !requested.adopted) {
+                      if (
+                        visible &&
+                        !scope.locked &&
+                        rows?.some((r) => r.id === item.id) &&
+                        replaceable()
+                      )
+                        ready?.(requested.t);
+                      else refuse?.(requested.t);
+                    }
+                  },
+                  fail: () => {
+                    markDetail(item.id, true);
+                    if (isTarget && requested && !requested.adopted) refuse?.(requested.t);
+                  },
+                }}
+                readScope={{
+                  project: scope.project,
+                  conversation: scope.conversation,
+                  revision: item.detailRevision,
+                  minimumRevision: item.floor,
+                  displayAllowed: !!rows?.some((r) => r.id === item.id),
+                  locked: scope.locked,
+                  staged: isStaged,
+                  generation: item.generation,
+                }}
+              />
+            </div>
+          );
+        })}
       {drawer !== "closed" && (
         // biome-ignore lint/a11y/noStaticElementInteractions: 背景スクリム自体のクリックで閉じるのはモーダルの定型で、操作対象は内側の dialog とその閉じるボタン（キーボード経路は Escape／閉じるボタン）にあり、背景へ role を与えると支援技術へ誤って伝わるため
         <div
@@ -340,17 +450,23 @@ function BoundNotes({
               <input value={query} onChange={(e) => search(e.target.value)} />
             </label>
             {feedback && <p role="status">{feedback}</p>}
-            {rows &&
-              visibleNotes(rows, { archived: false, query }).map((row) => (
+            {safeRows &&
+              visibleNotes(safeRows, { archived: false, query }).map((row) => (
                 <button
                   type="button"
                   className="u21-row"
                   {...attrs(row.id)}
                   key={row.id}
-                  aria-pressed={row.id === selected?.id}
+                  aria-pressed={row.id === selectedId}
                   onClick={() => {
+                    if (requested || (selectedId !== row.id && !replaceable())) {
+                      blockReplace(true);
+                      return;
+                    }
+                    blockReplace(false);
                     choices.set(scopeKey, row.id);
                     want(row.id);
+                    if (selectedId !== row.id) retain(null);
                     close();
                   }}
                 >
@@ -362,15 +478,20 @@ function BoundNotes({
                   <small>更新者：不明 · {formatNoteDateTime(row.updated_at)}</small>
                 </button>
               ))}
-            {rows &&
-              rows.length > 0 &&
-              visibleNotes(rows, { archived: false, query }).length === 0 && (
+            {safeRows &&
+              safeRows.length > 0 &&
+              visibleNotes(safeRows, { archived: false, query }).length === 0 && (
                 <p>条件に一致するノートはありません</p>
               )}
             {rows && !scope.locked && (
               <button
                 type="button"
                 onClick={() => {
+                  if (!replaceable()) {
+                    blockReplace(true);
+                    return;
+                  }
+                  blockReplace(false);
                   close();
                   onOpenCreateArea();
                 }}

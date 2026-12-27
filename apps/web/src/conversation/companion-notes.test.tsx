@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PanelEditorControl } from "../documents/document-detail-screen";
 import { type Doc, listing, visible } from "../documents/documents-api";
 import { CompanionNotes } from "./companion-notes";
 import { VisitedSurface } from "./thread-panels";
@@ -14,12 +15,19 @@ vi.mock("../documents/document-detail-screen", () => ({
   DocumentDetail: ({
     id,
     readScope,
+    registerPanelControl,
   }: {
     id: string;
     readScope: { revision: number; displayAllowed?: boolean };
+    registerPanelControl?: (id: string, control: PanelEditorControl | null) => void;
   }) => {
     // Fixture only: a local input represents the mounting lifetime, not a real note editor.
     const [typed, setTyped] = useState("");
+    useLayoutEffect(() => {
+      const clear = () => typed === "";
+      registerPanelControl?.(id, { canReplace: clear, canMove: clear, movable: clear() });
+    });
+    useLayoutEffect(() => () => registerPanelControl?.(id, null), [id, registerPanelControl]);
     return readScope.displayAllowed === false ? null : (
       <>
         <output data-testid="detail">
@@ -231,5 +239,21 @@ describe("普通ノートのコンパニオン", () => {
     await screen.findByText("ノート一覧を確認できません");
     expect(screen.queryByText("PRIVATE")).toBeNull();
     expect(screen.queryByTestId("detail")).toBeNull();
+  });
+  it("入力保留の間は一覧の別ノートを選んでも現在のfixtureを解放しない", async () => {
+    list.mockResolvedValue([
+      row("n", "現在", "2026-01-02T00:00:00Z", "pa"),
+      row("m", "別", "2026-01-01T00:00:00Z", "pa"),
+    ]);
+    render(options(A, new Map()));
+    const input = (await screen.findByRole("textbox", {
+      name: "隔離fixture入力",
+    })) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "未保存" } });
+    fireEvent.click(button("ノート一覧を開く"));
+    fireEvent.click(screen.getByRole("button", { name: /^別/ }));
+    expect(screen.getByTestId("detail").textContent).toBe("n:0");
+    expect(input.value).toBe("未保存");
+    expect(screen.getByText(/保存・入力の確認/)).toBeTruthy();
   });
 });

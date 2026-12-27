@@ -1,9 +1,18 @@
 import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { Pin, Sparkles } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type MouseEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { CreateForm } from "./document-create-form";
 import {
   createDocumentListUpdates,
+  type Doc,
   type Filters,
   formatNoteDateTime,
   listing,
@@ -16,7 +25,25 @@ import "./style.css";
 
 const memory = new Map<string, { filters: Filters; top: number; focus: string }>();
 const initial = (): Filters => ({ archived: false, query: "" });
-type ListProps = { project?: string | null; name?: string; archivedProject?: boolean };
+/** A selection intent, not an authorization, save or ownership proof. */
+export type NoteSelectionIntent = {
+  id: string;
+  project: string | null;
+  revision: number;
+  reason: "initial" | "row" | "hash";
+};
+
+type SelectionMode = {
+  selectedId: string | null;
+  onSelect: (intent: NoteSelectionIntent) => void;
+};
+
+type ListProps = {
+  project?: string | null;
+  name?: string;
+  archivedProject?: boolean;
+  selection?: SelectionMode;
+};
 export function DocumentList(props: ListProps) {
   // Memory belongs to the list owner even if the router reuses the same component.
   return <DocumentListContents key={props.project ?? ""} {...props} />;
@@ -25,6 +52,7 @@ function DocumentListContents({
   project = null,
   name = "未所属",
   archivedProject = false,
+  selection,
 }: ListProps) {
   const source = useNoteSource();
   const navigate = useNavigate();
@@ -68,14 +96,48 @@ function DocumentListContents({
     target !== null &&
     data.value?.find((d) => d.project_id === project && encodeURIComponent(d.id) === target);
   useEffect(() => {
-    if (!match || data.loading || data.error) return;
+    if (selection || !match || data.loading || data.error) return;
     void navigate({
       to: "/documents/$documentId",
       params: { documentId: match.id },
       search: project ? {} : { fromProject: q.fromProject, fromTasks: q.fromTasks },
       replace: true,
     });
-  }, [match, data.loading, data.error, navigate, project, q.fromProject, q.fromTasks]);
+  }, [match, data.loading, data.error, navigate, project, q.fromProject, q.fromTasks, selection]);
+  // Selection mode never infers authority from the list. The parent may decline
+  // any intent (dirty editor, loss of scope, another owner, etc.).
+  const rows = useMemo(() => visible(data.value ?? [], filters), [data.value, filters]);
+  const initialOffered = useRef(false);
+  const hashObserved = useRef<string | null>(null);
+  const hashOffered = useRef<string | null>(null);
+  const fresh = !!data.value && !data.loading && !data.error && !create;
+  const selectable = (d: Doc) => !archivedProject && ordinary(d, { id: d.id, project });
+  const intent = (d: Doc, reason: NoteSelectionIntent["reason"]): NoteSelectionIntent => ({
+    id: d.id,
+    project,
+    revision: d.revision,
+    reason,
+  });
+  useEffect(() => {
+    if (hashObserved.current !== target) {
+      hashObserved.current = target;
+      hashOffered.current = null;
+    }
+    if (!selection || !fresh || archivedProject) return;
+    if (target !== null) {
+      if (hashOffered.current === target || !match || !ordinary(match, { id: match.id, project }))
+        return;
+      hashOffered.current = target;
+      initialOffered.current = true;
+      selection.onSelect({ id: match.id, project, revision: match.revision, reason: "hash" });
+    } else {
+      if (initialOffered.current || selection.selectedId !== null) return;
+      const first = rows[0];
+      if (!first || !ordinary(first, { id: first.id, project })) return;
+      initialOffered.current = true;
+      selection.onSelect({ id: first.id, project, revision: first.revision, reason: "initial" });
+    }
+  }, [target, selection, fresh, archivedProject, match, project, rows]);
   useEffect(() => {
     const remember = () => memory.set(key, { filters, top: top.current, focus: focus.current });
     remember();
@@ -95,10 +157,9 @@ function DocumentListContents({
     return (
       <CreateForm locked={archivedProject} project={project} name={name} cancel={() => C(false)} />
     );
-  const rows = visible(data.value ?? [], filters),
-    total = (data.value ?? []).filter(
-      (d) => (d.doc_status === "archived") === filters.archived,
-    ).length;
+  const total = (data.value ?? []).filter(
+    (d) => (d.doc_status === "archived") === filters.archived,
+  ).length;
   return (
     <section
       className="doc doc-list"
@@ -181,24 +242,55 @@ function DocumentListContents({
         {rows.map((d) => {
           const aiReferenceOn =
             !!d.project_id && d.doc_status === "canonical" && d.is_pinned_context === 1;
+          const sourceAttrs = source({
+            id: d.id,
+            project,
+            pane: "center",
+            valid: () =>
+              !data.loading &&
+              !data.error &&
+              !archivedProject &&
+              !filters.archived &&
+              ordinary(d, { id: d.id, project }),
+            permit: (fn) => fn(),
+            release: () => {
+              /* list remains where it was */
+            },
+          });
+          const inPlace = !!selection && selectable(d);
+          const selected = inPlace && fresh && selection?.selectedId === d.id;
+          const handleSelection = (event: MouseEvent<HTMLAnchorElement>) => {
+            if (
+              sourceAttrs &&
+              "onClick" in sourceAttrs &&
+              typeof sourceAttrs.onClick === "function"
+            )
+              sourceAttrs.onClick(event);
+            if (
+              event.defaultPrevented ||
+              event.button !== 0 ||
+              event.altKey ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.shiftKey
+            )
+              return;
+            event.preventDefault();
+            if (!fresh || !selection) return;
+            initialOffered.current = true;
+            selection.onSelect(intent(d, "row"));
+          };
           return (
             <li key={d.id} className="doc-result-row">
               <Link
-                {...source({
-                  id: d.id,
-                  project,
-                  pane: "center",
-                  valid: () =>
-                    !data.loading &&
-                    !data.error &&
-                    !archivedProject &&
-                    !filters.archived &&
-                    ordinary(d, { id: d.id, project }),
-                  permit: (fn) => fn(),
-                  release: () => {
-                    /* list remains where it was */
-                  },
-                })}
+                {...sourceAttrs}
+                {...(inPlace
+                  ? {
+                      onClick: handleSelection,
+                      "aria-current": selected ? ("true" as const) : undefined,
+                      "data-note-selected": selected ? "true" : undefined,
+                    }
+                  : {})}
                 className="note-list-main"
                 data-doc={d.id}
                 to="/documents/$documentId"
