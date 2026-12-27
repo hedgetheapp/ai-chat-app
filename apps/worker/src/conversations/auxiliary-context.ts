@@ -1,4 +1,9 @@
-import { defaultWebCryptoSha256Hex, extractDocumentSummary, SUMMARY_ALGO_VERSION, TASK_STATUSES } from "@ai-chat-app/shared";
+import {
+  defaultWebCryptoSha256Hex,
+  extractDocumentSummary,
+  SUMMARY_ALGO_VERSION,
+  TASK_STATUSES,
+} from "@ai-chat-app/shared";
 import type { JobRow } from "../jobs/shared";
 import { listRecallCandidates } from "../lessons/recall";
 import type {
@@ -94,28 +99,42 @@ function crossRefTotals(statusResult?: D1Result, docResult?: D1Result) {
 }
 
 type DocMetadata = Omit<PackDocRow, "content_md"> & {
-  revision: number; summary_cache: string | null; summary_source_sha256: string | null;
-  content_sha256: string | null; summary_algo_version: number | null;
+  revision: number;
+  summary_cache: string | null;
+  summary_source_sha256: string | null;
+  content_sha256: string | null;
+  summary_algo_version: number | null;
 };
 type ResolvedDoc = Omit<PackDocRow, "content_md"> & { resolvedSummary: string | null };
 
 export const SUMMARY_WRITEBACK_MAX_PER_ASSEMBLE = 50;
 
-const S5_METADATA = "id, project_id, title, updated_at, revision, summary_cache, summary_source_sha256, summary_algo_version, content_sha256";
+const S5_METADATA =
+  "id, project_id, title, updated_at, revision, summary_cache, summary_source_sha256, summary_algo_version, content_sha256";
 
 async function prepareSummaryWriteback(
-  db: D1Database, id: string, revision: number, body: string, summary: string | null,
+  db: D1Database,
+  id: string,
+  revision: number,
+  body: string,
+  summary: string | null,
 ): Promise<D1PreparedStatement> {
   const hash = await defaultWebCryptoSha256Hex(body);
-  return db.prepare(
-    `UPDATE documents SET summary_cache = ?, summary_source_sha256 = ?, summary_algo_version = ?,
+  return db
+    .prepare(
+      `UPDATE documents SET summary_cache = ?, summary_source_sha256 = ?, summary_algo_version = ?,
      content_sha256 = ? WHERE id = ? AND revision = ? AND content_md = ?`,
-  ).bind(summary, hash, SUMMARY_ALGO_VERSION, hash, id, revision, body);
+    )
+    .bind(summary, hash, SUMMARY_ALGO_VERSION, hash, id, revision, body);
 }
 
 // Stand-alone CAS API retained for its existing callers; assembly only prepares statements.
 export async function writeBackDocumentSummary(
-  db: D1Database, id: string, revision: number, body: string, summary: string | null,
+  db: D1Database,
+  id: string,
+  revision: number,
+  body: string,
+  summary: string | null,
 ): Promise<number> {
   try {
     const stmt = await prepareSummaryWriteback(db, id, revision, body, summary);
@@ -128,19 +147,24 @@ export async function writeBackDocumentSummary(
 }
 
 export async function resolveCrossRefSummaries(db: D1Database, metadata: readonly DocMetadata[]) {
-  const valid = (m: DocMetadata) => m.summary_source_sha256 !== null &&
-    m.summary_source_sha256 === m.content_sha256 && m.summary_algo_version === SUMMARY_ALGO_VERSION;
-  const misses = metadata.filter(m => !valid(m));
+  const valid = (m: DocMetadata) =>
+    m.summary_source_sha256 !== null &&
+    m.summary_source_sha256 === m.content_sha256 &&
+    m.summary_algo_version === SUMMARY_ALGO_VERSION;
+  const misses = metadata.filter((m) => !valid(m));
   type Body = { id: string; project_id: string; revision: number; content_md: string };
   const rows = new Map<string, Body>();
   // Keep each fallback SELECT within D1's bound variable limit.
   for (let i = 0; i < misses.length; i += 80) {
     const chunk = misses.slice(i, i + 80);
-    const bodies = await db.prepare(
-      `SELECT id, project_id, revision, content_md FROM documents
+    const bodies = await db
+      .prepare(
+        `SELECT id, project_id, revision, content_md FROM documents
        WHERE doc_status = 'canonical' AND project_id IN (SELECT id FROM projects WHERE status = 'active')
        AND id IN (${chunk.map(() => "?").join(",")})`,
-    ).bind(...chunk.map(m => m.id)).all<Body>();
+      )
+      .bind(...chunk.map((m) => m.id))
+      .all<Body>();
     for (const body of bodies.results) rows.set(body.id, body);
   }
   const docs: ResolvedDoc[] = [];
@@ -163,13 +187,21 @@ export async function resolveCrossRefSummaries(db: D1Database, metadata: readonl
       if (repairAttempts < SUMMARY_WRITEBACK_MAX_PER_ASSEMBLE) {
         repairAttempts++;
         try {
-          repairs.push(await prepareSummaryWriteback(db, m.id, m.revision, body.content_md, summary));
+          repairs.push(
+            await prepareSummaryWriteback(db, m.id, m.revision, body.content_md, summary),
+          );
         } catch {
           // Hash/prepare/bind failures must not suppress the computed summary.
         }
       }
     }
-    docs.push({ id: m.id, project_id: m.project_id, title: m.title, updated_at: m.updated_at, resolvedSummary: summary });
+    docs.push({
+      id: m.id,
+      project_id: m.project_id,
+      title: m.title,
+      updated_at: m.updated_at,
+      resolvedSummary: summary,
+    });
   }
   return { docs, excluded, selectedByProject, excludedByProject, repairs };
 }
@@ -178,8 +210,13 @@ type CrossRefAssembly = {
   pack: NonNullable<AuxiliaryContext["cross_reference_pack"]>;
   deferredSummaryRepairs?: D1PreparedStatement[];
 };
-async function assembleCrossRefPack(db: D1Database, projects: ActiveProjectRow[], tasks: PackTaskRow[],
-  input: unknown[], totals?: ReturnType<typeof crossRefTotals>): Promise<CrossRefAssembly> {
+async function assembleCrossRefPack(
+  db: D1Database,
+  projects: ActiveProjectRow[],
+  tasks: PackTaskRow[],
+  input: unknown[],
+  totals?: ReturnType<typeof crossRefTotals>,
+): Promise<CrossRefAssembly> {
   if (!totals) return { pack: buildCrossReferencePack(projects, tasks, input as PackDocRow[]) };
   const resolved = await resolveCrossRefSummaries(db, input as DocMetadata[]);
   const { docs, excluded } = resolved;
@@ -190,7 +227,9 @@ async function assembleCrossRefPack(db: D1Database, projects: ActiveProjectRow[]
   });
   // Named properties of arrays are lost by JSON.stringify. Use a gated envelope only for a partial pack.
   return {
-    pack: excluded ? { projects: items, documents_incomplete: true, documents_excluded_count: excluded } : items,
+    pack: excluded
+      ? { projects: items, documents_incomplete: true, documents_excluded_count: excluded }
+      : items,
     ...(resolved.repairs.length ? { deferredSummaryRepairs: resolved.repairs } : {}),
   };
 }
@@ -259,7 +298,8 @@ function buildCrossReferencePack(
         ...(excludedCount > 0 && { documents_excluded_count: excludedCount }),
       }),
       documents: projDocs.map((doc) => {
-        const summary = "resolvedSummary" in doc ? doc.resolvedSummary : extractDocumentSummary(doc.content_md);
+        const summary =
+          "resolvedSummary" in doc ? doc.resolvedSummary : extractDocumentSummary(doc.content_md);
         return {
           id: doc.id,
           title: doc.title,
@@ -322,7 +362,6 @@ function buildCrossRefStatements(
   ];
 }
 
-
 function buildCappedCrossRefStatements(db: D1Database, filterProjectId: string | null) {
   const active =
     "FROM projects WHERE status = 'active'" + (filterProjectId === null ? "" : " AND id = ?");
@@ -334,17 +373,25 @@ function buildCappedCrossRefStatements(db: D1Database, filterProjectId: string |
   };
   return [
     prepare(`SELECT id, name, description ${active} ORDER BY sort_order ASC, id ASC`),
-    prepare(`SELECT id, project_id, title, status, owner_type FROM (
+    prepare(
+      `SELECT id, project_id, title, status, owner_type FROM (
       SELECT id, project_id, title, status, owner_type, updated_at,
              ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY updated_at DESC, id ASC) AS rn
       FROM tasks WHERE ${members}
-    ) WHERE rn <= ? ORDER BY project_id, updated_at DESC, id ASC`, CROSSREF_TASKS_PER_PROJECT_MAX),
-    prepare(`SELECT d.id, ranked.project_id, d.title, d.updated_at, d.revision, d.summary_cache, d.summary_source_sha256, d.summary_algo_version, d.content_sha256 FROM (
+    ) WHERE rn <= ? ORDER BY project_id, updated_at DESC, id ASC`,
+      CROSSREF_TASKS_PER_PROJECT_MAX,
+    ),
+    prepare(
+      `SELECT d.id, ranked.project_id, d.title, d.updated_at, d.revision, d.summary_cache, d.summary_source_sha256, d.summary_algo_version, d.content_sha256 FROM (
       SELECT id, project_id, ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY updated_at DESC, id ASC) AS rn
       FROM documents WHERE doc_status = 'canonical' AND ${members}
     ) AS ranked JOIN documents AS d ON d.id = ranked.id AND d.project_id = ranked.project_id
-    WHERE ranked.rn <= ? ORDER BY ranked.project_id, d.updated_at DESC, d.id ASC`, CROSSREF_DOCS_PER_PROJECT_MAX),
-    prepare(`SELECT project_id, status, COUNT(*) AS n FROM tasks WHERE ${members} GROUP BY project_id, status`),
+    WHERE ranked.rn <= ? ORDER BY ranked.project_id, d.updated_at DESC, d.id ASC`,
+      CROSSREF_DOCS_PER_PROJECT_MAX,
+    ),
+    prepare(
+      `SELECT project_id, status, COUNT(*) AS n FROM tasks WHERE ${members} GROUP BY project_id, status`,
+    ),
     prepare(`SELECT project_id, COUNT(*) AS n FROM documents
       WHERE doc_status = 'canonical' AND ${members} GROUP BY project_id`),
   ];
@@ -672,12 +719,11 @@ export async function assembleAuxiliaryContext(
       return { kind: "ok", context: null };
     }
     const { pack, ...maintenance } = await assembleCrossRefPack(
-      db, projects,
+      db,
+      projects,
       (tasksRes?.results ?? []) as PackTaskRow[],
       docsRes?.results ?? [],
-      gates.crossrefV2
-        ? crossRefTotals(statusCounts, docCounts)
-        : undefined,
+      gates.crossrefV2 ? crossRefTotals(statusCounts, docCounts) : undefined,
     );
     return { kind: "ok", context: { cross_reference_pack: pack }, ...maintenance };
   }
@@ -750,14 +796,13 @@ export async function assembleAuxiliaryContext(
   const { pack, ...maintenance } =
     projects.length > 0
       ? await assembleCrossRefPack(
-          db, projects,
+          db,
+          projects,
           (tasksRes?.results ?? []) as PackTaskRow[],
           docsRes?.results ?? [],
-          gates.crossrefV2
-            ? crossRefTotals(statusCounts, docCounts)
-            : undefined,
+          gates.crossrefV2 ? crossRefTotals(statusCounts, docCounts) : undefined,
         )
-      : { pack: [] } satisfies CrossRefAssembly;
+      : ({ pack: [] } satisfies CrossRefAssembly);
   const context: AuxiliaryContext = {
     root_message: rootMsg,
     ...(projects.length > 0 ? { cross_reference_pack: pack } : {}),

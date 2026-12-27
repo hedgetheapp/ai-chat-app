@@ -1,7 +1,7 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
 import type { GenerationGuard, JobRow } from "../jobs/shared";
-import { documentCacheBinds } from "./write-batches";
 import type { CompleteArtifact } from "./types";
+import { documentCacheBinds } from "./write-batches";
 
 export const COMPLETE_ARTIFACT_DOC_STATUSES = ["draft", "proposal", "minutes"] as const;
 

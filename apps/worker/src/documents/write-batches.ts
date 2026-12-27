@@ -1,4 +1,9 @@
-import { defaultWebCryptoSha256Hex, type DocumentKind, extractDocumentSummary, SUMMARY_ALGO_VERSION } from "@ai-chat-app/shared";
+import {
+  type DocumentKind,
+  defaultWebCryptoSha256Hex,
+  extractDocumentSummary,
+  SUMMARY_ALGO_VERSION,
+} from "@ai-chat-app/shared";
 import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
 import {
   incrementTaskListVersionStatement,
@@ -248,7 +253,17 @@ export async function buildCreateAndLinkWriteBatch(
                 0, 1, ?, ?
          WHERE ${taskGuard.sql}`,
       )
-      .bind(documentId, projectId, docKind, title, contentMd, ...cache, nowIso, nowIso, ...taskGuard.binds),
+      .bind(
+        documentId,
+        projectId,
+        docKind,
+        title,
+        contentMd,
+        ...cache,
+        nowIso,
+        nowIso,
+        ...taskGuard.binds,
+      ),
   );
 
   const linkInsertIndex = statements.length;
@@ -312,7 +327,9 @@ export async function buildCreateAndLinkWriteBatch(
 }
 
 /** Values are bound into the same statement as the exact contentMd used here. */
-export async function documentCacheBinds(contentMd: string): Promise<[string, string | null, string, number]> {
+export async function documentCacheBinds(
+  contentMd: string,
+): Promise<[string, string | null, string, number]> {
   const hash = await defaultWebCryptoSha256Hex(contentMd);
   return [hash, extractDocumentSummary(contentMd), hash, SUMMARY_ALGO_VERSION];
 }

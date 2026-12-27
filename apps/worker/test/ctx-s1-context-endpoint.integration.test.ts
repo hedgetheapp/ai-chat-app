@@ -314,10 +314,34 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
       const extra = { history_delta_v1: { fingerprint: "future-format" } };
       const cases = [
         { caps: { ...yes, ...extra }, on: true, pinned: true, cross: true, fetch: true },
-        { caps: { ...yes, pinned_caps_v1: "true" }, on: true, pinned: false, cross: true, fetch: true },
-        { caps: { ...yes, crossref_v2: "true" }, on: true, pinned: true, cross: false, fetch: true },
-        { caps: { pinned_caps_v1: true, crossref_v2: true }, on: true, pinned: false, cross: true, fetch: false },
-        { caps: { ...yes, context_fetch_v1: "true" }, on: true, pinned: false, cross: true, fetch: false },
+        {
+          caps: { ...yes, pinned_caps_v1: "true" },
+          on: true,
+          pinned: false,
+          cross: true,
+          fetch: true,
+        },
+        {
+          caps: { ...yes, crossref_v2: "true" },
+          on: true,
+          pinned: true,
+          cross: false,
+          fetch: true,
+        },
+        {
+          caps: { pinned_caps_v1: true, crossref_v2: true },
+          on: true,
+          pinned: false,
+          cross: true,
+          fetch: false,
+        },
+        {
+          caps: { ...yes, context_fetch_v1: "true" },
+          on: true,
+          pinned: false,
+          cross: true,
+          fetch: false,
+        },
         { caps: yes, on: false, pinned: false, cross: true, fetch: true },
         { caps: ["context_fetch_v1"], on: true, pinned: false, cross: false, fetch: false },
       ];
@@ -350,7 +374,9 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
           });
           const docs = r.auxiliary_context?.project_documents;
           if (!c.pinned) {
-            expect(docs).toEqual([{ id: key, title: "文書", content_md: large, updated_at: iso() }]);
+            expect(docs).toEqual([
+              { id: key, title: "文書", content_md: large, updated_at: iso() },
+            ]);
           } else {
             expect(docs).toHaveLength(1);
             expect(docs?.[0]).toHaveProperty("content_mode");
@@ -359,7 +385,9 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
           const fetched = await document(r, key);
           expect(fetched.status).toBe(c.fetch ? 200 : 409);
           if (c.fetch) {
-            expect(await fetched.json()).toMatchObject({ document: { id: key, content_md: large } });
+            expect(await fetched.json()).toMatchObject({
+              document: { id: key, content_md: large },
+            });
           }
         }
       } finally {
@@ -631,23 +659,29 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
       expect(one.synced_through_server_seq).toEqual(expect.any(Number));
       const ack = await response.json();
       expect(ack).toEqual({
-        ...one, result_id: body.result_id, server_seq: one.synced_through_server_seq, committed: true,
+        ...one,
+        result_id: body.result_id,
+        server_seq: one.synced_through_server_seq,
+        committed: true,
       });
-      const session = await harness.appDb.prepare(
-        "SELECT id FROM ai_execution_sessions WHERE last_committed_job_id=?",
-      ).bind(first.job.id).first<string>("id");
+      const session = await harness.appDb
+        .prepare("SELECT id FROM ai_execution_sessions WHERE last_committed_job_id=?")
+        .bind(first.job.id)
+        .first<string>("id");
       if (!session) throw new Error("Missing first committed session");
       const second = await active(f);
       // Arrange only the reservation, not either completion or the committed head. Auxiliary
       // context may force a fresh claim; session selection is not the contract under test.
       if (second.job.execution_session_id !== session) {
         await harness.appDb.batch([
-          harness.appDb.prepare(
-            "UPDATE ai_execution_sessions SET in_flight_job_id=?,in_flight_generation=? WHERE id=? AND in_flight_job_id IS NULL",
-          ).bind(second.job.id, second.attempt_generation, session),
-          harness.appDb.prepare(
-            "UPDATE ai_jobs SET execution_session_id=? WHERE id=? AND status='running'",
-          ).bind(session, second.job.id),
+          harness.appDb
+            .prepare(
+              "UPDATE ai_execution_sessions SET in_flight_job_id=?,in_flight_generation=? WHERE id=? AND in_flight_job_id IS NULL",
+            )
+            .bind(second.job.id, second.attempt_generation, session),
+          harness.appDb
+            .prepare("UPDATE ai_jobs SET execution_session_id=? WHERE id=? AND status='running'")
+            .bind(session, second.job.id),
         ]);
       }
       const body2 = await completion(second);
@@ -660,9 +694,12 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
       expect(two.synced_through_turn_seq).toBeGreaterThan(Number(one.synced_through_turn_seq));
       expect(two.synced_through_server_seq).toBeGreaterThan(Number(one.synced_through_server_seq));
       expect(await reply2.json()).toMatchObject(two);
-      const head = await harness.appDb.prepare(
-        "SELECT last_committed_job_id,synced_history_fingerprint,synced_through_turn_seq,synced_through_server_seq FROM ai_execution_sessions WHERE id=?",
-      ).bind(session).first();
+      const head = await harness.appDb
+        .prepare(
+          "SELECT last_committed_job_id,synced_history_fingerprint,synced_through_turn_seq,synced_through_server_seq FROM ai_execution_sessions WHERE id=?",
+        )
+        .bind(session)
+        .first();
       expect(head).toEqual({
         last_committed_job_id: second.job.id,
         synced_history_fingerprint: two.synced_history_fingerprint,
@@ -675,9 +712,12 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
 
       // Simulate a pre-migration completion on the *current* head. Even when this session
       // could supply a snapshot, a legacy job must not acquire the four additional ACK keys.
-      await harness.appDb.prepare(
-        "UPDATE ai_jobs SET synced_history_fingerprint=NULL,synced_through_turn_seq=NULL,synced_through_server_seq=NULL WHERE id=?",
-      ).bind(second.job.id).run();
+      await harness.appDb
+        .prepare(
+          "UPDATE ai_jobs SET synced_history_fingerprint=NULL,synced_through_turn_seq=NULL,synced_through_server_seq=NULL WHERE id=?",
+        )
+        .bind(second.job.id)
+        .run();
       const legacy = await report(second, "complete", body2);
       expect(legacy.status).toBe(200);
       expect(await legacy.json()).toEqual({

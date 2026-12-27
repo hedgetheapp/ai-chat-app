@@ -594,7 +594,9 @@ type SummaryRepairBudget = { remaining: number };
 
 // Charge attempts, not successes; an uncertain or rejected batch is never retried.
 export async function runCommittedSummaryRepairs(
-  db: D1Database, statements: readonly D1PreparedStatement[], budget: SummaryRepairBudget,
+  db: D1Database,
+  statements: readonly D1PreparedStatement[],
+  budget: SummaryRepairBudget,
 ): Promise<void> {
   let offset = 0;
   while (offset < statements.length && budget.remaining > 0) {

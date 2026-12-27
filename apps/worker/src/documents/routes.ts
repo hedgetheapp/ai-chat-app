@@ -27,7 +27,11 @@ import {
   type LinkedTaskItem,
   type TaskDocumentLinkRow,
 } from "./types";
-import { buildApproveRevisionWriteBatch, buildCreateAndLinkWriteBatch, documentCacheBinds } from "./write-batches";
+import {
+  buildApproveRevisionWriteBatch,
+  buildCreateAndLinkWriteBatch,
+  documentCacheBinds,
+} from "./write-batches";
 
 export type DocumentRouteOptions = {
   now?: () => number;
@@ -578,7 +582,19 @@ export function registerDocumentRoutes(
       return invalid("body", "at_least_one_field_required");
     }
 
-    const updates: Array<readonly ["title" | "content_md" | "content_sha256" | "summary_cache" | "summary_source_sha256" | "summary_algo_version", string | number | null]> = [];
+    const updates: Array<
+      readonly [
+        (
+          | "title"
+          | "content_md"
+          | "content_sha256"
+          | "summary_cache"
+          | "summary_source_sha256"
+          | "summary_algo_version"
+        ),
+        string | number | null,
+      ]
+    > = [];
     if (hasTitle) {
       updates.push(["title", requiredString(input, "title")]);
     }
@@ -588,8 +604,13 @@ export function registerDocumentRoutes(
         return invalid("content_md", "expected_string");
       }
       const [hash, summary, source, version] = await documentCacheBinds(contentMd);
-      updates.push(["content_md", contentMd], ["content_sha256", hash], ["summary_cache", summary],
-        ["summary_source_sha256", source], ["summary_algo_version", version]);
+      updates.push(
+        ["content_md", contentMd],
+        ["content_sha256", hash],
+        ["summary_cache", summary],
+        ["summary_source_sha256", source],
+        ["summary_algo_version", version],
+      );
     }
 
     const db = c.env.APP_DB;

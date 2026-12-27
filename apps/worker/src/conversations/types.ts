@@ -182,11 +182,13 @@ export type AuxiliaryContext = {
   root_message?: AuxiliaryRootMessage;
   project_documents?: LegacyAuxiliaryPinnedDocument[] | AuxiliaryPinnedDocument[];
   project_documents_omitted?: PinnedMetadata[];
-  cross_reference_pack?: AuxiliaryCrossReferenceProject[] | {
-    projects: AuxiliaryCrossReferenceProject[];
-    documents_incomplete: true;
-    documents_excluded_count: number;
-  };
+  cross_reference_pack?:
+    | AuxiliaryCrossReferenceProject[]
+    | {
+        projects: AuxiliaryCrossReferenceProject[];
+        documents_incomplete: true;
+        documents_excluded_count: number;
+      };
   lessons?: {
     index: Array<{
       id: string;

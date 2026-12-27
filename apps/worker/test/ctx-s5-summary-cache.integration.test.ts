@@ -1,12 +1,19 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import {
+  defaultWebCryptoSha256Hex,
+  extractDocumentSummary,
+  SUMMARY_ALGO_VERSION,
+} from "@ai-chat-app/shared";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { defaultWebCryptoSha256Hex, extractDocumentSummary, SUMMARY_ALGO_VERSION } from "@ai-chat-app/shared";
-import { assembleAuxiliaryContext, writeBackDocumentSummary } from "../src/conversations/auxiliary-context";
-import { runCommittedSummaryRepairs } from "../src/jobs/runner-api";
+import {
+  assembleAuxiliaryContext,
+  writeBackDocumentSummary,
+} from "../src/conversations/auxiliary-context";
 import { registerDocumentRoutes } from "../src/documents/routes";
 import type { AppEnv } from "../src/env";
+import { runCommittedSummaryRepairs } from "../src/jobs/runner-api";
 import type { JobRow } from "../src/jobs/shared";
 
 // Isolated SQLite-backed D1 surface; use the repository's actual Unit M migration, not a mock trigger.
@@ -16,7 +23,10 @@ let afterMetadata: (() => void) | undefined;
 const job = { conversation_id: "c", message_id: "m" } as JobRow;
 const trace: string[] = [];
 function statement(query: string, values: SQLInputValue[] = []) {
-  const read = () => { trace.push(query); return sql.prepare(query).all(...values); };
+  const read = () => {
+    trace.push(query);
+    return sql.prepare(query).all(...values);
+  };
   return {
     bind: (...args: SQLInputValue[]) => statement(query, args),
     all: async () => ({ results: read() }),
@@ -27,7 +37,11 @@ function statement(query: string, values: SQLInputValue[] = []) {
 }
 let deferred: D1PreparedStatement[] = [];
 async function assemble(useCache = true) {
-  const res = await assembleAuxiliaryContext(db, job, { pinnedCaps: false, crossrefV2: useCache, contextFetch: false });
+  const res = await assembleAuxiliaryContext(db, job, {
+    pinnedCaps: false,
+    crossrefV2: useCache,
+    contextFetch: false,
+  });
   if (res.kind !== "ok" || !res.context?.cross_reference_pack) throw new Error("missing pack");
   deferred = res.deferredSummaryRepairs ?? [];
   return res.context.cross_reference_pack;
@@ -44,8 +58,8 @@ beforeEach(async () => {
   db = {
     prepare: statement,
     batch: async (xs: ReturnType<typeof statement>[]) => {
-      const results = await Promise.all(xs.map(x => x.all()));
-      if (xs.some(x => x.query.includes("summary_cache"))) afterMetadata?.();
+      const results = await Promise.all(xs.map((x) => x.all()));
+      if (xs.some((x) => x.query.includes("summary_cache"))) afterMetadata?.();
       return results;
     },
   } as unknown as D1Database;
@@ -66,18 +80,23 @@ beforeEach(async () => {
     INSERT INTO documents VALUES ('d','p','project_note','T','old','user',NULL,NULL,NULL,'canonical',NULL,NULL,0,1,'t','t');
   `);
   const dir = new URL("../../../migrations/app/", import.meta.url);
-  const migrations = readdirSync(dir).filter(f => /^0028_.*\.sql$/.test(f));
+  const migrations = readdirSync(dir).filter((f) => /^0028_.*\.sql$/.test(f));
   if (migrations.length !== 1) throw new Error("matching Unit M migration required");
   sql.exec(readFileSync(new URL(migrations[0]!, dir), "utf8"));
   const hash = await defaultWebCryptoSha256Hex("old");
-  sql.prepare("UPDATE documents SET summary_cache=?, summary_source_sha256=?, content_sha256=?, summary_algo_version=?")
-    .run("sentinel",hash,hash,SUMMARY_ALGO_VERSION);
+  sql
+    .prepare(
+      "UPDATE documents SET summary_cache=?, summary_source_sha256=?, content_sha256=?, summary_algo_version=?",
+    )
+    .run("sentinel", hash, hash, SUMMARY_ALGO_VERSION);
 });
 afterEach(() => sql.close());
 describe("S5 read/repair and document update", () => {
   it("uses cached text or computed NULL without fetching bodies; gate off computes old shape", async () => {
     expect((await docs())[0]?.summary).toBe("sentinel");
-    expect(trace.filter(q => /SELECT[^;]*content_md[^;]*FROM documents/i.test(q))).toHaveLength(0);
+    expect(trace.filter((q) => /SELECT[^;]*content_md[^;]*FROM documents/i.test(q))).toHaveLength(
+      0,
+    );
     sql.exec("UPDATE documents SET summary_cache=NULL");
     expect((await docs())[0]).not.toHaveProperty("summary");
     const legacy = await assemble(false);
@@ -86,15 +105,26 @@ describe("S5 read/repair and document update", () => {
   it("PATCH replaces the body and cache atomically, read sees the new result", async () => {
     const app = new Hono<AppEnv>();
     registerDocumentRoutes(app);
-    const patch = (body: object) => app.request("http://local/api/v1/documents/d", {
-      method:"PATCH", headers:{"content-type":"application/json"}, body:JSON.stringify(body),
-    }, { APP_DB:db });
-    expect((await patch({title:"rename",expected_revision:1})).status).toBe(200);
+    const patch = (body: object) =>
+      app.request(
+        "http://local/api/v1/documents/d",
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        },
+        { APP_DB: db },
+      );
+    expect((await patch({ title: "rename", expected_revision: 1 })).status).toBe(200);
     expect((await docs())[0]?.summary).toBe("sentinel");
-    expect((await patch({content_md:"**new** text",expected_revision:2})).status).toBe(200);
+    expect((await patch({ content_md: "**new** text", expected_revision: 2 })).status).toBe(200);
     const hash = await defaultWebCryptoSha256Hex("**new** text");
-    expect(sql.prepare("SELECT * FROM documents").get()).toMatchObject({ content_sha256:hash, summary_source_sha256:hash,
-      summary_algo_version:SUMMARY_ALGO_VERSION, summary_cache:extractDocumentSummary("**new** text") });
+    expect(sql.prepare("SELECT * FROM documents").get()).toMatchObject({
+      content_sha256: hash,
+      summary_source_sha256: hash,
+      summary_algo_version: SUMMARY_ALGO_VERSION,
+      summary_cache: extractDocumentSummary("**new** text"),
+    });
     expect((await docs())[0]?.summary).toBe("new text");
   });
   it("a body-only SQL update is invalidated by Unit M and repaired", async () => {
@@ -104,27 +134,38 @@ describe("S5 read/repair and document update", () => {
     expect(sql.prepare("SELECT summary_source_sha256 AS s FROM documents").get()?.s).toBeNull();
     await runCommittedSummaryRepairs(db, deferred, { remaining: 50 });
     const h = await defaultWebCryptoSha256Hex("direct");
-    expect(sql.prepare("SELECT * FROM documents").get()).toMatchObject({summary_source_sha256:h, content_sha256:h});
+    expect(sql.prepare("SELECT * FROM documents").get()).toMatchObject({
+      summary_source_sha256: h,
+      content_sha256: h,
+    });
   });
   it("falls back for another algorithm version", async () => {
     sql.exec("UPDATE documents SET summary_algo_version=999");
     expect((await docs())[0]?.summary).toBe("old");
     expect(sql.prepare("SELECT summary_algo_version AS v FROM documents").get()?.v).toBe(999);
     await runCommittedSummaryRepairs(db, deferred, { remaining: 50 });
-    expect(sql.prepare("SELECT summary_algo_version AS v FROM documents").get()?.v).toBe(SUMMARY_ALGO_VERSION);
+    expect(sql.prepare("SELECT summary_algo_version AS v FROM documents").get()?.v).toBe(
+      SUMMARY_ALGO_VERSION,
+    );
   });
   it("neither a stale revision nor changed same-revision body can restore stale cache", async () => {
-    expect(await writeBackDocumentSummary(db,"d",2,"old","wrong")).toBe(0);
+    expect(await writeBackDocumentSummary(db, "d", 2, "old", "wrong")).toBe(0);
     sql.exec("UPDATE documents SET content_md='new'");
     const before = sql.prepare("SELECT * FROM documents").get();
-    expect(await writeBackDocumentSummary(db,"d",1,"old","wrong")).toBe(0);
+    expect(await writeBackDocumentSummary(db, "d", 1, "old", "wrong")).toBe(0);
     expect(sql.prepare("SELECT * FROM documents").get()).toEqual(before);
   });
   it("excludes the changed revision and serializes one pack-wide exclusion", async () => {
     sql.exec("UPDATE documents SET summary_algo_version=999");
     afterMetadata = () => sql.exec("UPDATE documents SET revision=2, content_md='raced'");
     const pack = JSON.parse(JSON.stringify(await assemble()));
-    expect(pack).toMatchObject({documents_incomplete:true, documents_excluded_count:1, projects:[{documents:[]}]});
-    expect(sql.prepare("SELECT summary_cache FROM documents").get()?.summary_cache).toBe("sentinel");
+    expect(pack).toMatchObject({
+      documents_incomplete: true,
+      documents_excluded_count: 1,
+      projects: [{ documents: [] }],
+    });
+    expect(sql.prepare("SELECT summary_cache FROM documents").get()?.summary_cache).toBe(
+      "sentinel",
+    );
   });
 });

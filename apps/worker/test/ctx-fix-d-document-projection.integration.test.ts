@@ -137,7 +137,12 @@ afterAll(async () => {
   await harness?.dispose();
 }, hookTimeout);
 
-const internal = new Set(["summary_cache", "summary_source_sha256", "summary_algo_version", "content_sha256"]);
+const internal = new Set([
+  "summary_cache",
+  "summary_source_sha256",
+  "summary_algo_version",
+  "content_sha256",
+]);
 function expectPublic(value: unknown): void {
   if (value === null || typeof value !== "object") return;
   for (const [key, child] of Object.entries(value)) {
@@ -146,65 +151,115 @@ function expectPublic(value: unknown): void {
   }
 }
 
-test("create, replay, get, list and patch expose the public document only", async () => {
-  const body = { operation_id: nextId(), title: "Fix D", content_md: "original text", project_id: "proj-1" };
-  const created = await api<{ document: DocumentWithAuthor }>("/api/v1/documents", 201, "POST", body);
-  expectPublic(created);
-  expect(created.document.author.type).toBe("user");
-  const id = created.document.id;
-  const replay = await api("/api/v1/documents", 200, "POST", body);
-  expectPublic(replay);
-  expect(replay).toEqual(created);
-  const url = `/api/v1/documents/${id}`;
-  const old = "OLD-CACHE-FIX-D-DO-NOT-EXPOSE";
-  const db = harness.appDb;
-  // Deliberately use a unique cached summary; don't confuse a test match with public text.
-  await db.prepare("UPDATE documents SET summary_cache = ? WHERE id = ?").bind(old, id).run();
-  const before = await db.prepare("SELECT summary_source_sha256 FROM documents WHERE id = ?")
-    .bind(id).first<{summary_source_sha256: string | null}>();
-  expect(before?.summary_source_sha256).toMatch(/^[0-9a-f]{64}$/);
-  await db.prepare("UPDATE documents SET content_md = ? WHERE id = ?").bind("corrected text", id).run();
-  const stale = await db.prepare("SELECT summary_source_sha256, summary_cache FROM documents WHERE id = ?")
-    .bind(id).first();
-  expect(stale).toEqual({ summary_source_sha256: null, summary_cache: old });
-  const detail = await api<{document: DocumentDetail}>(url, 200);
-  expectPublic(detail);
-  expect(JSON.stringify(detail)).not.toContain(old);
-  expect(detail.document.content_md).toBe("corrected text");
-  const list = await api<{ documents: DocumentWithAuthor[] }>("/api/v1/projects/proj-1/documents", 200);
-  expectPublic(list);
-  expect(list.documents.some(row => row.id === id)).toBe(true);
-  const edited = await api<{document: DocumentWithAuthor}>(url, 200, "PATCH", {
-    expected_revision: detail.document.revision, title: "corrected title",
-  });
-  expectPublic(edited);
-  expect(edited.document.title).toBe("corrected title");
-  expect(JSON.stringify(edited)).not.toContain(old);
-}, testTimeout);
+test(
+  "create, replay, get, list and patch expose the public document only",
+  async () => {
+    const body = {
+      operation_id: nextId(),
+      title: "Fix D",
+      content_md: "original text",
+      project_id: "proj-1",
+    };
+    const created = await api<{ document: DocumentWithAuthor }>(
+      "/api/v1/documents",
+      201,
+      "POST",
+      body,
+    );
+    expectPublic(created);
+    expect(created.document.author.type).toBe("user");
+    const id = created.document.id;
+    const replay = await api("/api/v1/documents", 200, "POST", body);
+    expectPublic(replay);
+    expect(replay).toEqual(created);
+    const url = `/api/v1/documents/${id}`;
+    const old = "OLD-CACHE-FIX-D-DO-NOT-EXPOSE";
+    const db = harness.appDb;
+    // Deliberately use a unique cached summary; don't confuse a test match with public text.
+    await db.prepare("UPDATE documents SET summary_cache = ? WHERE id = ?").bind(old, id).run();
+    const before = await db
+      .prepare("SELECT summary_source_sha256 FROM documents WHERE id = ?")
+      .bind(id)
+      .first<{ summary_source_sha256: string | null }>();
+    expect(before?.summary_source_sha256).toMatch(/^[0-9a-f]{64}$/);
+    await db
+      .prepare("UPDATE documents SET content_md = ? WHERE id = ?")
+      .bind("corrected text", id)
+      .run();
+    const stale = await db
+      .prepare("SELECT summary_source_sha256, summary_cache FROM documents WHERE id = ?")
+      .bind(id)
+      .first();
+    expect(stale).toEqual({ summary_source_sha256: null, summary_cache: old });
+    const detail = await api<{ document: DocumentDetail }>(url, 200);
+    expectPublic(detail);
+    expect(JSON.stringify(detail)).not.toContain(old);
+    expect(detail.document.content_md).toBe("corrected text");
+    const list = await api<{ documents: DocumentWithAuthor[] }>(
+      "/api/v1/projects/proj-1/documents",
+      200,
+    );
+    expectPublic(list);
+    expect(list.documents.some((row) => row.id === id)).toBe(true);
+    const edited = await api<{ document: DocumentWithAuthor }>(url, 200, "PATCH", {
+      expected_revision: detail.document.revision,
+      title: "corrected title",
+    });
+    expectPublic(edited);
+    expect(edited.document.title).toBe("corrected title");
+    expect(JSON.stringify(edited)).not.toContain(old);
+  },
+  testTimeout,
+);
 
-test("both comparison records and the approval response keep author but omit storage columns", async () => {
-  const { document: base } = await api<{document: DocumentWithAuthor}>("/api/v1/documents", 201, "POST", {
-    operation_id: nextId(), title: "base", content_md: "initial", project_id: "proj-1",
-    doc_kind: "project_primary", doc_status: "canonical",
-  });
-  const id = nextId();
-  await harness.appDb.prepare(`
+test(
+  "both comparison records and the approval response keep author but omit storage columns",
+  async () => {
+    const { document: base } = await api<{ document: DocumentWithAuthor }>(
+      "/api/v1/documents",
+      201,
+      "POST",
+      {
+        operation_id: nextId(),
+        title: "base",
+        content_md: "initial",
+        project_id: "proj-1",
+        doc_kind: "project_primary",
+        doc_status: "canonical",
+      },
+    );
+    const id = nextId();
+    await harness.appDb
+      .prepare(`
     INSERT INTO documents (id, project_id, doc_kind, title, content_md, author_type, author_member_id,
       doc_status, base_document_id, base_document_revision, is_pinned_context, revision, created_at, updated_at)
     VALUES (?, 'proj-1', 'ai_artifact', 'updated', 'replacement', 'ai_member', 'member-1',
       'proposal', ?, ?, 0, 1, ?, ?)
-  `).bind(id, base.id, base.revision, seedTimestamp, seedTimestamp).run();
-  const url = `/api/v1/documents/${id}`;
-  const compared = await api<{base: DocumentWithAuthor; proposal: DocumentWithAuthor}>(url + "/revision-comparison", 200);
-  expectPublic(compared);
-  expect(compared.base.id).toBe(base.id);
-  expect(compared.proposal.author.display_name).toBe("Neon");
-  const approved = await api<{document: DocumentWithAuthor; base_document: {id: string}}>(
-    url + "/approve-revision", 200, "POST",
-    { expected_proposal_revision: 1, expected_base_revision: base.revision, approval_message_id: nextId() },
-  );
-  expectPublic(approved);
-  expect(approved.document.doc_status).toBe("canonical");
-  expect(approved.document.author.display_name).toBe("Neon");
-  expect(approved.base_document.id).toBe(base.id);
-}, testTimeout);
+  `)
+      .bind(id, base.id, base.revision, seedTimestamp, seedTimestamp)
+      .run();
+    const url = `/api/v1/documents/${id}`;
+    const compared = await api<{ base: DocumentWithAuthor; proposal: DocumentWithAuthor }>(
+      url + "/revision-comparison",
+      200,
+    );
+    expectPublic(compared);
+    expect(compared.base.id).toBe(base.id);
+    expect(compared.proposal.author.display_name).toBe("Neon");
+    const approved = await api<{ document: DocumentWithAuthor; base_document: { id: string } }>(
+      url + "/approve-revision",
+      200,
+      "POST",
+      {
+        expected_proposal_revision: 1,
+        expected_base_revision: base.revision,
+        approval_message_id: nextId(),
+      },
+    );
+    expectPublic(approved);
+    expect(approved.document.doc_status).toBe("canonical");
+    expect(approved.document.author.display_name).toBe("Neon");
+    expect(approved.base_document.id).toBe(base.id);
+  },
+  testTimeout,
+);

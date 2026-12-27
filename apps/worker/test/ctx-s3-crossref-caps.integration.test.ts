@@ -35,37 +35,62 @@ describe("cross-reference pack stage 1", () => {
       "INSERT INTO projects VALUES ('A','A','desc','active',1),('B','B','desc','active',2),('C','C','desc','active',3),('Z','Z','desc','archived',4)",
       "CREATE TABLE seq(n INTEGER PRIMARY KEY)",
       "WITH RECURSIVE seqn(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seqn WHERE n<201) INSERT INTO seq SELECT n FROM seqn",
-    ]) await db.prepare(sql).run();
+    ])
+      await db.prepare(sql).run();
 
     for (const [p, taskCount, docCount] of [
-      ["A", 201, 101], ["B", 200, 100], ["Z", 5, 5],
+      ["A", 201, 101],
+      ["B", 200, 100],
+      ["Z", 5, 5],
     ] as const) {
-      await db.prepare(`INSERT INTO tasks
+      await db
+        .prepare(`INSERT INTO tasks
         SELECT ? || printf('t%03d',n), ?, 't', CASE WHEN n % 2 = 0 THEN ? ELSE ? END,
                'member', CASE WHEN n = 1 THEN '2023' ELSE '2024' END
-        FROM seq WHERE n <= ?`).bind(p, p, known, other, taskCount).run();
-      await db.prepare(`INSERT INTO documents(id, project_id, title, content_md, updated_at, doc_status)
+        FROM seq WHERE n <= ?`)
+        .bind(p, p, known, other, taskCount)
+        .run();
+      await db
+        .prepare(`INSERT INTO documents(id, project_id, title, content_md, updated_at, doc_status)
         SELECT ? || printf('d%03d',n), ?, 'd', 'body', CASE WHEN n = 1 THEN '2023' ELSE '2024' END,
-               'canonical' FROM seq WHERE n <= ?`).bind(p, p, docCount).run();
+               'canonical' FROM seq WHERE n <= ?`)
+        .bind(p, p, docCount)
+        .run();
     }
-    await db.prepare("INSERT INTO documents(id, project_id, title, content_md, updated_at, doc_status) VALUES ('not-canonical','A','ignore','','2099','draft')").run();
+    await db
+      .prepare(
+        "INSERT INTO documents(id, project_id, title, content_md, updated_at, doc_status) VALUES ('not-canonical','A','ignore','','2099','draft')",
+      )
+      .run();
     for (const p of ["A", "Z"]) {
-      await db.prepare("INSERT INTO messages(id,structured_actions_json,conversation_id) VALUES (?,?,'thread')")
-        .bind(p, JSON.stringify({ cross_reference_project_id: p })).run();
+      await db
+        .prepare(
+          "INSERT INTO messages(id,structured_actions_json,conversation_id) VALUES (?,?,'thread')",
+        )
+        .bind(p, JSON.stringify({ cross_reference_project_id: p }))
+        .run();
     }
   });
-  afterAll(async () => { await mf?.dispose(); });
+  afterAll(async () => {
+    await mf?.dispose();
+  });
 
   async function mainPack(flag?: boolean) {
-    const result = await assembleAuxiliaryContext(db, job("main"), flag === undefined ? undefined : gates(flag));
-    if (result.kind !== "ok" || !result.context?.cross_reference_pack) throw new Error("missing pack");
+    const result = await assembleAuxiliaryContext(
+      db,
+      job("main"),
+      flag === undefined ? undefined : gates(flag),
+    );
+    if (result.kind !== "ok" || !result.context?.cross_reference_pack)
+      throw new Error("missing pack");
     return result.context.cross_reference_pack;
   }
 
   // A stand-alone legacy fixture expectation, not equality between two calls to the new helper.
   const expected = (p: string, nt: number, nd: number): AuxiliaryCrossReferenceProject => {
-    const ids = (n: number) => n === 0 ? [] : [...Array.from({ length: n - 1 }, (_, i) => i + 2), 1];
-    const counts: Record<string, number> = Object.fromEntries(TASK_STATUSES.map(s => [s, 0]));
+    const ids = (n: number) =>
+      n === 0 ? [] : [...Array.from({ length: n - 1 }, (_, i) => i + 2), 1];
+    const counts: Record<string, number> = Object.fromEntries(TASK_STATUSES.map((s) => [s, 0]));
     if (nt) {
       counts[known] = Math.floor(nt / 2);
       counts[other] = Math.ceil(nt / 2);
@@ -75,12 +100,17 @@ describe("cross-reference pack stage 1", () => {
       project: { id: p, name: p, description: "desc" },
       tasks: {
         counts_by_status: counts,
-        items: ids(nt).map(n => ({
-          id: p + "t" + String(n).padStart(3, "0"), title: "t", status: n % 2 ? other : known, owner_type: "member",
+        items: ids(nt).map((n) => ({
+          id: p + "t" + String(n).padStart(3, "0"),
+          title: "t",
+          status: n % 2 ? other : known,
+          owner_type: "member",
         })),
       },
-      documents: ids(nd).map(n => ({
-        id: p + "d" + String(n).padStart(3, "0"), title: "d", updated_at: n === 1 ? "2023" : "2024",
+      documents: ids(nd).map((n) => ({
+        id: p + "d" + String(n).padStart(3, "0"),
+        title: "d",
+        updated_at: n === 1 ? "2023" : "2024",
         ...(summary !== null ? { summary } : {}),
       })),
     };
@@ -94,9 +124,13 @@ describe("cross-reference pack stage 1", () => {
     const actual = await mainPack(true);
     expect(actual).toStrictEqual([
       {
-        ...subject, tasks: { ...subject.tasks, items: subject.tasks.items.slice(0, 200) },
+        ...subject,
+        tasks: { ...subject.tasks, items: subject.tasks.items.slice(0, 200) },
         documents: subject.documents.slice(0, 100),
-        tasks_total: 201, tasks_truncated: true, documents_total: 101, documents_truncated: true,
+        tasks_total: 201,
+        tasks_truncated: true,
+        documents_total: 101,
+        documents_truncated: true,
       },
       { ...expected("B", 200, 100), tasks_total: 200, documents_total: 100 },
       { ...expected("C", 0, 0), tasks_total: 0, documents_total: 0 },
@@ -109,13 +143,20 @@ describe("cross-reference pack stage 1", () => {
     const { deferredSummaryRepairs, ...wireCompatibleResult } = result;
     expect(deferredSummaryRepairs).toHaveLength(50);
     expect(wireCompatibleResult).toStrictEqual({
-      kind: "ok", context: {
-        root_message: { id: "root", sender_type: "user", sender_member_id: null, content_md: "root body" },
+      kind: "ok",
+      context: {
+        root_message: {
+          id: "root",
+          sender_type: "user",
+          sender_member_id: null,
+          content_md: "root body",
+        },
         cross_reference_pack: [a],
       },
     });
     expect(await assembleAuxiliaryContext(db, job("thread", "Z"), gates(true))).toStrictEqual({
-      kind: "missing_required", reason: "cross_reference_project_not_active",
+      kind: "missing_required",
+      reason: "cross_reference_project_not_active",
     });
   });
 });
