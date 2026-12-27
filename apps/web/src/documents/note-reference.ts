@@ -15,18 +15,22 @@ export function current(scope: NoteScope | undefined, conversation: string): sco
 // The supplied code creates UUIDv7s; other historical doc IDs are intentionally inactive.
 export const validNoteId = (v: string) =>
   v.length === 36 && /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v);
-export type NoteMeta = {id: string; title: string; pinned: boolean};
-type ListRow = {id: string; title: string; project_id: string | null; doc_status: string; is_pinned_context: 0 | 1};
+// "pinned" is the existing local name for AI-reference (is_pinned_context).
+// Keep it for existing callers; favorite is a separate user-list flag, optional for old metadata.
+export type NoteMeta = {id: string; title: string; pinned: boolean; favorite?: boolean};
+type ListRow = {id: string; title: string; project_id: string | null; doc_status: string; is_pinned_context: 0 | 1; is_favorite?: 0 | 1};
 export function safeMeta(rows: readonly ListRow[], project: string): NoteMeta[] {
   if (!project || rows.some(r => r.project_id !== project) || new Set(rows.map(r => r.id)).size !== rows.length) return [];
   return rows.filter(r => validNoteId(r.id) && r.doc_status !== "archived")
-    .map(r => ({id:r.id, title:r.title.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu," ").trim(), pinned:r.is_pinned_context === 1}))
+    .map(r => ({id:r.id, title:r.title.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu," ").trim(), pinned:r.is_pinned_context === 1, favorite:r.is_favorite === 1}))
     .filter(r => !!r.title);
 }
+// Either flag gives one priority class; no extra rank when both are set.
+const priority = (row: NoteMeta) => Number(row.pinned === true || row.favorite === true);
 export function hits(rows: readonly NoteMeta[], query: string) {
   const key = query.normalize("NFKC").toLowerCase();
   return rows.filter(r => r.title.normalize("NFKC").toLowerCase().includes(key))
-    .sort((a,b) => Number(b.pinned)-Number(a.pinned) || a.title.localeCompare(b.title,"ja") || a.id.localeCompare(b.id));
+    .sort((a,b) => priority(b)-priority(a) || a.title.localeCompare(b.title,"ja") || a.id.localeCompare(b.id));
 }
 export function trigger(text: string, start: number, end: number) {
   if (!Number.isSafeInteger(start) || start !== end || start < 1 || start > text.length) return null;
