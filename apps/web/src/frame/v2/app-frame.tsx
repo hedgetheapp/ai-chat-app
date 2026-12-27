@@ -12,6 +12,7 @@ import { MemberStack } from "../../conversation/member-stack";
 import { PROJECT_TABS } from "../../conversation/screens";
 import { conversationSessionStore } from "../../conversation/store";
 import { groupCards } from "../../conversation/thread-index-model";
+import { CompanionNotes } from "../../conversation/companion-notes";
 import { ThreadPanels } from "../../conversation/thread-panels";
 import { useThreadWorkspace } from "../../conversation/thread-workspace";
 import { cn } from "../../lib/utils";
@@ -285,6 +286,14 @@ function Workspace({ pathname }: { pathname: string }) {
       setSheet(false);
     }
   }, [pathname]);
+  // Keep only confirmed note IDs across switches; listing and document contents never enter this map.
+  const noteChoices = useRef(new Map<string, string>());
+  const [notesVisit, visitNotes] = useState<string | null>(null);
+  const requestKey = JSON.stringify([pathname, focusTarget?.generation ?? null, c?.boardOpenSeq ?? 0]);
+  const showingNotes = notesVisit === requestKey;
+  const noteScope = (isMainConversation || inProject) && c?.noteScope?.project === currentProjectKey
+    ? c.noteScope : null;
+  useLayoutEffect(() => { visitNotes(null); }, [requestKey]);
   const panelActive = chat || pathname === "/threads" || !!focusTarget;
   // 確認バー（U-13）の表示条件は「右パネルが閉じていること」。実状態を会話画面へ公開する。
   const companionOpen = view.right > 0 && panelActive;
@@ -706,12 +715,27 @@ function Workspace({ pathname }: { pathname: string }) {
           <aside id="c1-right" aria-label="コンパニオン" className="v2-side">
             <header className="v2-bar">
               <strong className="flex-1">コンパニオン</strong>
+              {panelActive && <button type="button" aria-pressed={showingNotes}
+                onClick={() => visitNotes(showingNotes ? null : requestKey)}>ノート</button>}
               {toggle("right")}
             </header>
             {/* G3 companion content. The operating-status exit lives in the left-nav
                 A-13 fold (statusFold), so the G3 provisional details copy is not kept. */}
             {panelActive ? (
-              <ThreadPanels project={currentProjectKey} />
+              <>
+                <div hidden={showingNotes} style={{ display: showingNotes ? "none" : "contents" }}>
+                  <ThreadPanels project={currentProjectKey} />
+                </div>
+                {showingNotes && <CompanionNotes scope={noteScope} choices={noteChoices.current}
+                  onOpenCreateArea={() => {
+                    if (!noteScope || noteScope.locked) return;
+                    if (noteScope.project !== null) {
+                      void navigate({ to: "/projects/$projectId", params: { projectId: noteScope.project }, search: { tab: "documents" } });
+                    } else {
+                      void navigate({ to: "/documents/unaffiliated" });
+                    }
+                  }} />}
+              </>
             ) : (
               <div data-frame-companion-slot="" />
             )}

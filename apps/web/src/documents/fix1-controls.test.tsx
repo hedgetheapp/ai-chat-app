@@ -31,6 +31,15 @@ vi.mock("./documents-api", () => ({
   kindNames: { standalone: "未所属ノート" },
   operationId: () => "operation",
   authorText: () => "本人",
+  noteAuthor: () => "本人",
+  formatNoteDateTime: (iso: string) => iso,
+  changes: () => ({}),
+  write: vi.fn(),
+  setFavorite: vi.fn(),
+  createDocumentListUpdates: () => ({
+    read: (load: () => unknown) => load(),
+    listen: () => () => {},
+  }),
   docPath: (id: string) => id,
   statusNames: { canonical: "正本", proposal: "提案", draft: "下書き", archived: "アーカイブ" },
 }));
@@ -84,6 +93,7 @@ const doc = (id: string, status: Doc["doc_status"] = "draft"): Doc => ({
   content_md: "same",
   doc_status: status,
   is_pinned_context: 0,
+  is_favorite: 0,
   revision: 1,
   created_at: "2025-11-01",
   updated_at: "2026-01-02",
@@ -404,18 +414,17 @@ it("E13/E24: count comes from task rows and modal close has an accessible name",
   ).toHaveTextContent("×");
 });
 
-it("E01–02: pinned canonical shows pin+author on second row, not a button on every row", async () => {
+it("E01–02: pinned canonical shows AI-reference icon and author on the row, not a button on every row", async () => {
   api.listing.mockResolvedValue([
     { ...doc("a", "canonical"), project_id: "p", is_pinned_context: 1 },
-    { ...doc("b", "draft"), project_id: "p", is_pinned_context: 1 },
+    { ...doc("b", "draft"), project_id: "p", is_pinned_context: 0 },
   ]);
   render(<DocumentList project="p" />);
-  const pin = await screen.findByText("📌 自動参照");
+  const pin = await screen.findByLabelText("AI参照");
   const row = pin.closest("li");
   expect(row).not.toBeNull();
   if (!row) throw new Error("missing row");
-  expect(within(row).getByText("正本")).toBeVisible();
-  expect(within(row).getByText("作成：本人")).toBeVisible();
-  expect(screen.getAllByText("📌 自動参照")).toHaveLength(1);
+  expect(within(row).getByText("本人")).toBeVisible();
+  expect(screen.getAllByLabelText("AI参照")).toHaveLength(1);
   expect(screen.queryByRole("button", { name: "ペインで開く" })).toBeNull();
 });

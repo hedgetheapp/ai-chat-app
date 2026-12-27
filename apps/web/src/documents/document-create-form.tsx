@@ -275,9 +275,14 @@ export function CreateForm({
       <button type="button" disabled={busy} onClick={() => leave.ask(cancel)}>
         キャンセル
       </button>
+      <button
+        type="button"
+        disabled={busy || locked || !!match || !title.trim()}
+        onClick={() => void save()}
+      >
+        保存
+      </button>
       <Editor
-        save={() => void save()}
-        saveDisabled={busy || locked || !!match || !title.trim()}
         title={title}
         body={body}
         disabled={busy}

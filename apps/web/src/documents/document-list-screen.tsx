@@ -1,28 +1,30 @@
 import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
+import { Pin, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CreateForm } from "./document-create-form";
 import {
-  authorText,
+  createDocumentListUpdates,
+  formatNoteDateTime,
+  noteAuthor,
   type Filters,
-  kindNames,
   listing,
-  statusNames,
   visible,
 } from "./documents-api";
 import { Feedback, useResource } from "./resource";
 import "./style.css";
 
 const memory = new Map<string, { filters: Filters; top: number; focus: string }>();
-const initial = (): Filters => ({ archived: false, status: "", kind: "", pinned: false });
-export function DocumentList({
+const initial = (): Filters => ({ archived: false, query: "" });
+type ListProps = { project?: string | null; name?: string; archivedProject?: boolean };
+export function DocumentList(props: ListProps) {
+  // Memory belongs to the list owner even if the router reuses the same component.
+  return <DocumentListContents key={props.project ?? ""} {...props} />;
+}
+function DocumentListContents({
   project = null,
   name = "未所属",
   archivedProject = false,
-}: {
-  project?: string | null;
-  name?: string;
-  archivedProject?: boolean;
-}) {
+}: ListProps) {
   const navigate = useNavigate();
   const hash = useLocation({ select: (l) => l.hash });
   const target = hash.startsWith("document-") ? hash.slice("document-".length) : null;
@@ -35,7 +37,6 @@ export function DocumentList({
   const [filters, F] = useState<Filters>(() => ({
     ...initial(),
     ...memory.get(key)?.filters,
-    ...(q.pinned === 1 && project ? { pinned: true, archived: false } : {}),
   }));
   const [create, C] = useState(false);
   const box = useRef<HTMLDivElement>(null),
@@ -45,11 +46,21 @@ export function DocumentList({
   function patch(x: Partial<Filters>) {
     F((v) => ({ ...v, ...x }));
   }
+  // One gate per mounted list owner, including its manual/initial/segment reads.
+  const [updates] = useState(createDocumentListUpdates);
   const load = useCallback(
-    (s: AbortSignal) => listing(project, filters.archived || target !== null, s),
-    [project, filters.archived, target],
+    (s: AbortSignal) => updates.read(() => listing(project, filters.archived || target !== null, s)),
+    [project, filters.archived, target, updates],
   );
   const data = useResource(load);
+  const currentRefresh = useRef(data.refresh);
+  useLayoutEffect(() => {
+    currentRefresh.current = data.refresh;
+  }, [data.refresh]);
+  useLayoutEffect(() => {
+    if (create) return;
+    return updates.listen(window, () => currentRefresh.current());
+  }, [create, updates]);
   const match =
     target !== null &&
     data.value?.find((d) => d.project_id === project && encodeURIComponent(d.id) === target);
@@ -122,6 +133,11 @@ export function DocumentList({
         </button>
       )}
       <div className="doc-filters">
+        <label className="doc-search">
+          <span>タイトル検索</span>
+          <input type="search" value={filters.query}
+            onChange={(e) => patch({ query: e.target.value })} />
+        </label>
         <fieldset className="doc-segments">
           <legend>表示対象</legend>
           {[false, true].map((a) => (
@@ -135,56 +151,6 @@ export function DocumentList({
             </button>
           ))}
         </fieldset>
-        <label className="doc-scope-select">
-          表示対象
-          <select
-            value={filters.archived ? "archived" : "active"}
-            onChange={(e) => patch({ archived: e.target.value === "archived" })}
-          >
-            <option value="active">有効な文書</option>
-            <option value="archived">アーカイブ済み</option>
-          </select>
-        </label>
-        {!filters.archived && (
-          <label>
-            状態
-            <select value={filters.status} onChange={(e) => patch({ status: e.target.value })}>
-              <option value="">すべて</option>
-              {Object.entries(statusNames)
-                .filter(([k]) => k !== "archived")
-                .map(([k, v]) => (
-                  <option key={k} value={k}>
-                    {v}
-                  </option>
-                ))}
-            </select>
-          </label>
-        )}
-        <label>
-          種別
-          <select value={filters.kind} onChange={(e) => patch({ kind: e.target.value })}>
-            <option value="">すべて</option>
-            {Object.entries(kindNames)
-              .filter(
-                ([k]) => k === "ai_artifact" || (project ? k !== "standalone" : k === "standalone"),
-              )
-              .map(([k, v]) => (
-                <option key={k} value={k}>
-                  {v}
-                </option>
-              ))}
-          </select>
-        </label>
-        {project && !filters.archived && (
-          <label>
-            <input
-              type="checkbox"
-              checked={filters.pinned}
-              onChange={(e) => patch({ pinned: e.target.checked })}
-            />
-            自動参照のみ
-          </label>
-        )}
       </div>
       <Feedback {...data} retry={() => void data.refresh()} />
       {data.value && !rows.length && (
@@ -192,7 +158,7 @@ export function DocumentList({
           {total ? (
             <>
               条件に一致するドキュメントはありません{" "}
-              <button type="button" onClick={() => F({ ...initial(), archived: filters.archived })}>
+              <button type="button" onClick={() => patch({ query: "" })}>
                 絞り込みを解除
               </button>
             </>
@@ -205,36 +171,40 @@ export function DocumentList({
           )}
         </p>
       )}
-      <ul>
+      <ul className="doc-list-rows">
         {rows.map((d) => {
+          const author = noteAuthor(d.author);
           return (
             <li key={d.id} className="doc-result-row">
-              <div className="doc-title-row">
-                <Link
-                  data-doc={d.id}
-                  to="/documents/$documentId"
-                  params={{ documentId: d.id }}
-                  search={project ? {} : { fromProject: q.fromProject, fromTasks: q.fromTasks }}
-                  onFocus={() => {
-                    focus.current = d.id;
-                  }}
-                >
-                  {d.title}
-                </Link>{" "}
-                <span className={`doc-badge ${d.doc_status}`}>{statusNames[d.doc_status]}</span>
-              </div>
-              <div className="doc-row-byline">
-                {d.project_id && d.doc_status === "canonical" && !!d.is_pinned_context && (
-                  <span className="doc-pin">📌 自動参照</span>
-                )}
-                <span>作成：{authorText(d.author)}</span>
-              </div>
-              {d.doc_status === "proposal" && d.base_document_id && (
-                <>
-                  改訂案{" "}
-                  <a href={`/documents/${encodeURIComponent(d.id)}/revision-review`}>比較・承認</a>
-                </>
-              )}{" "}
+              <Link
+                className="note-list-main"
+                data-doc={d.id}
+                to="/documents/$documentId"
+                params={{ documentId: d.id }}
+                search={project ? {} : { fromProject: q.fromProject, fromTasks: q.fromTasks }}
+                onFocus={() => { focus.current = d.id; }}
+              >
+                <span className="note-list-title">{d.title}</span>
+                <span className="note-list-byline">
+                  <span aria-hidden="true" className="note-list-avatar">{Array.from(author)[0]}</span>
+                  <span className="note-list-author">{author}</span>
+                  <span aria-hidden="true"> ・ </span>
+                  <span className="note-list-time">{formatNoteDateTime(d.updated_at)}</span>
+                </span>
+              </Link>
+              {d.doc_status === "proposal" && (
+                d.base_document_id ? (
+                  <a className="note-list-review" href={`/documents/${encodeURIComponent(d.id)}/revision-review`}>
+                    改訂案 比較・承認
+                  </a>
+                ) : <span className="note-list-review">提案</span>
+              )}
+              {(d.is_favorite === 1 || d.is_pinned_context === 1) && (
+                <span className="note-list-icons">
+                  {d.is_favorite === 1 && <span role="img" aria-label="ピン留め" title="ピン留め"><Pin size={14} aria-hidden="true" /></span>}
+                  {d.is_pinned_context === 1 && <span role="img" aria-label="AI参照" title="AI参照"><Sparkles size={14} aria-hidden="true" /></span>}
+                </span>
+              )}
             </li>
           );
         })}

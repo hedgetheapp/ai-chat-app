@@ -523,3 +523,166 @@
     animation: none;
   }
 }
+
+/* S17 only. Keep the whole two-line note link and the review link separate. */
+.doc-list .doc-segments { display: flex; flex-wrap: wrap; gap: 4px; }
+.doc-list .doc-segments [aria-pressed="true"] {
+  background: var(--color-accent); color: var(--color-accent-foreground);
+}
+.doc-list .doc-search { flex-wrap: wrap; max-width: 100%; }
+.doc-list .doc-search input { min-width: 0; max-width: 100%; }
+.doc-list .doc-list-rows { list-style: none; margin: 0; padding: 0; }
+.doc-list .doc-result-row {
+  display: flex; align-items: center; gap: 6px; min-height: 50px;
+  padding: 0; margin: 0; border: none; border-radius: 0;
+}
+.doc-list .doc-result-row + .doc-result-row { border-top: 1px solid #F0F2F5; }
+.doc-list .note-list-main {
+  display: flex; flex: 1 1 0; min-width: 0; flex-direction: column; align-items: stretch;
+  justify-content: center; gap: 3px; min-height: 46px; text-decoration: none;
+}
+.doc-list .note-list-title, .doc-list .note-list-author {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.doc-list .note-list-title { line-height: 1.25; }
+.doc-list .note-list-main:hover .note-list-title { text-decoration: underline; }
+.doc-list .note-list-byline {
+  display: flex; gap: 2px; align-items: center; color: #9AA0A6;
+  font-size: 10px; line-height: 14px; min-width: 0;
+}
+.doc-list .note-list-avatar {
+  display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px;
+  border-radius: 50%; background: var(--color-border); color: var(--color-foreground);
+}
+.doc-list .note-list-time {
+  flex: none; white-space: nowrap; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums;
+}
+.doc-list .note-list-icons { display: inline-flex; align-items: center; gap: 3px; flex: none; }
+.doc-list .note-list-icons > span { display: inline-flex; }
+.doc-list .note-list-review { max-width: 7em; font-size: 12px; }
+
+/* S18 ordinary note chrome only; no changes to editor, list or outer pane geometry. */
+.doc-detail > .s18-note-header {
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+  min-block-size: 40px;
+  gap: 0.5rem;
+  border-block-end: 1px solid var(--color-border);
+  box-sizing: border-box;
+}
+.doc-detail > .s18-note-header[data-chrome="panel"] {
+  min-block-size: 36px;
+}
+.doc-detail > .s18-note-header > .s18-note-nav-icon {
+  min-height: 0;
+  min-block-size: 34px;
+  min-inline-size: 36px;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  padding: 0 0.375rem;
+  text-decoration: none;
+}
+.doc-detail > .s18-note-header > h1 {
+  min-inline-size: 0;
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 1rem;
+}
+.doc-detail > .s18-note-footer {
+  display: flex;
+  gap: 0.375rem;
+  flex-wrap: wrap;
+  align-items: center;
+  min-block-size: 28px;
+  box-sizing: border-box;
+  margin-block-start: 0.5rem;
+  border-block-start: 1px solid var(--color-border);
+  font-size: 0.8125rem;
+}
+.s18-note-footer .s18-note-avatar {
+  inline-size: 14px;
+  block-size: 14px;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--color-state-idle-background);
+  color: var(--color-state-idle-foreground);
+  font-size: 10px;
+}
+.s18-note-footer .s18-note-author {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+}
+
+.s18-note-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; min-inline-size: 0; overflow-wrap: anywhere; }
+.s18-note-toggles p { margin: 0; }
+.s18-note-header { flex-wrap: wrap; }
+.s18-note-header > h1 { flex: 1 1 6rem; }
+.s18-note-favorite { min-block-size: 36px; min-inline-size: 36px; }
+.s18-note-save-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+
+/* Unit B2: only the note Editor subtree; other document reads keep their own typography. */
+.doc-note-editor {
+  --doc-editor-line-height: 18px;
+  --doc-editor-body-size: 13px;
+  --doc-editor-h1: 17px;
+  --doc-editor-h2: 14px;
+  --doc-editor-gutter: 2.6rem;
+}
+@media (min-width: 960px) {
+  .doc-note-editor {
+    --doc-editor-line-height: 19px;
+    --doc-editor-body-size: 14px;
+    --doc-editor-h1: 19px;
+    --doc-editor-h2: 15px;
+  }
+}
+.doc .doc-note-editor input.doc-editor-title:not([type="checkbox"]):not([type="radio"]) {
+  font-size: var(--doc-editor-h1);
+  font-weight: 700;
+  border: 0;
+}
+.doc-note-editor .doc-surface textarea,
+.doc-note-editor .doc-layer,
+.doc .doc-note-editor .doc-md,
+.doc .doc-note-editor .doc-md > div,
+.doc .doc-note-editor .doc-md :is(p, li, pre, blockquote) {
+  font-size: var(--doc-editor-body-size);
+  line-height: var(--doc-editor-line-height);
+}
+.doc .doc-note-editor .doc-md h1 { font-size: var(--doc-editor-h1); font-weight: 700; }
+.doc .doc-note-editor .doc-md h2 { font-size: var(--doc-editor-h2); }
+.doc-note-editor .doc-empty-line {
+  height: var(--doc-editor-line-height);
+  line-height: var(--doc-editor-line-height);
+}
+.doc-note-editor .doc-layer,
+.doc-note-editor .doc-surface textarea { padding-inline-start: calc(.75rem + var(--doc-editor-gutter)); }
+.doc-note-editor .doc-overlay { inset-inline-start: calc(.75rem + var(--doc-editor-gutter)); }
+.doc-editor-gutter {
+  position: absolute; inset-block-start: .75rem; inset-inline-start: .3rem;
+  inline-size: var(--doc-editor-gutter); pointer-events: none; user-select: none;
+  font: 11px / var(--doc-editor-line-height) ui-monospace, monospace;
+  color: #C5CBD4;
+}
+.doc-editor-gutter span { position: absolute; inset-inline-end: .15rem; white-space: nowrap; }
+.doc-editor-gutter [data-current="true"] { color: #80868B; }
+.doc-note-editor .doc-line-band { background: #F5F8FC; border-inline-start: 1.5px solid #A8C7FA; }
+.doc-editor-aux { display: none; }
+@media (width < 960px) {
+  .doc-editor-aux {
+    position: sticky; inset-block-end: 0; z-index: 2; display: flex; align-items: center;
+    block-size: 34px; gap: 2px; overflow-x: auto; background: var(--color-surface);
+  }
+  .doc .doc-editor-aux button {
+    flex: none; min-height: 0; block-size: 32px; min-inline-size: 32px; padding: 0 .25rem;
+  }
+  .doc .doc-editor-aux .doc-aux-dismiss { margin-inline-start: auto; border-inline-start: 1px solid var(--color-border); }
+}
