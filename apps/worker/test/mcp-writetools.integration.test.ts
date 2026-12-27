@@ -2927,12 +2927,7 @@ describe("claim 追い越し後の再 claim 拒否：後続の確保が確定し
     await h?.dispose();
   }, hookTimeout);
 
-  async function claimOkAs(
-    secret: string,
-    jobId: string,
-    executor: string,
-    requestId: string,
-  ) {
+  async function claimOkAs(secret: string, jobId: string, executor: string, requestId: string) {
     const r = await callTool(h, secret, "claim_job", {
       job_id: jobId,
       executor_instance_id: executor,
@@ -2956,9 +2951,7 @@ describe("claim 追い越し後の再 claim 拒否：後続の確保が確定し
   async function expectSuccessorReason(before: Set<string>): Promise<void> {
     const rows = await newWriteRowsFor(h.appDb, "conn-w", before);
     expect(rows.length).toBe(1);
-    expect(rows[0]?.summary_json ?? "").toMatch(
-      /"claim_fail_reason"\s*:\s*"successor_claimed"/,
-    );
+    expect(rows[0]?.summary_json ?? "").toMatch(/"claim_fail_reason"\s*:\s*"successor_claimed"/);
   }
 
   it(
