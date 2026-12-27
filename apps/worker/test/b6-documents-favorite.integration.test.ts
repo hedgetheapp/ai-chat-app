@@ -132,6 +132,33 @@ describe("一覧ピン留め（AI 参照とは独立）", () => {
   );
 
   test(
+    "同一IDの下書きを正本化しても、詳細と未所属一覧でお気に入りが保持される",
+    async () => {
+      const { document: draft } = await create();
+      expect(draft).toMatchObject({ doc_status: "draft", is_favorite: 0 });
+      const on = (await favorite(draft.id, draft.revision, true)).document;
+      expect(on).toMatchObject({ id: draft.id, doc_status: "draft", is_favorite: 1 });
+
+      const path = `/api/v1/documents/${draft.id}`;
+      const promoted = (
+        await api<Doc>(`${path}/promote`, 200, "POST", {
+          expected_revision: on.revision,
+        })
+      ).document;
+      const expected = { id: draft.id, doc_status: "canonical", is_favorite: 1 };
+      expect(promoted).toMatchObject(expected);
+      const detail = await api<Doc>(path, 200);
+      expect(detail.document).toMatchObject(expected);
+      const list = await api<{ documents: DocumentWithAuthor[] }>(
+        "/api/v1/documents/unaffiliated",
+        200,
+      );
+      expect(list.documents.find((doc) => doc.id === draft.id)).toMatchObject(expected);
+    },
+    testTimeout,
+  );
+
+  test(
     "プロジェクト正本でAI参照ONはfavoriteのON/OFFで不変。archive後は変更不可",
     async () => {
       const { document: orig } = await create(true);

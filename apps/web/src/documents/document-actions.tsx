@@ -1,3 +1,4 @@
+import { Pin, Sparkles } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Refusal } from "../tasks/api";
@@ -115,6 +116,7 @@ export function Actions({
     }
   }
   const disabled = busy || unknown;
+  const aiReferenceOn = doc.doc_status === "canonical" && doc.is_pinned_context === 1;
   const toggles = (
     <>
       {showFavorite && (
@@ -126,22 +128,24 @@ export function Actions({
           disabled={readonly || disabled || doc.doc_status === "archived"}
           onClick={() => void submit("favorite", doc)}
         >
-          <span aria-hidden="true">{doc.is_favorite ? "★" : "☆"}</span>
+          <Pin size={14} fill={doc.is_favorite ? "currentColor" : "none"} aria-hidden="true" />{" "}
+          お気に入り
         </button>
       )}
       {doc.project_id && (
         <p>
+          <Sparkles size={14} aria-hidden="true" />{" "}
           {doc.doc_status === "archived" ? (
             "アーカイブ済みのため自動参照は OFF です"
           ) : readonly ? (
-            `自動参照：${doc.is_pinned_context ? "ON" : "OFF"}`
+            `自動参照：${aiReferenceOn ? "ON" : "OFF"}`
           ) : (
             <label>
               <input
                 type="checkbox"
                 role="switch"
-                aria-checked={desired ?? !!doc.is_pinned_context}
-                checked={desired ?? !!doc.is_pinned_context}
+                aria-checked={desired ?? aiReferenceOn}
+                checked={desired ?? aiReferenceOn}
                 disabled={disabled || doc.doc_status !== "canonical"}
                 onChange={(e) => void submit("pinned", doc, e.target.checked)}
               />
@@ -150,7 +154,7 @@ export function Actions({
                 "：正本にするとプロジェクト AI の自動参照に指定できます"}
             </label>
           )}
-          {desired !== null && `（保存済み：${doc.is_pinned_context ? "ON" : "OFF"}）`}
+          {desired !== null && `（保存済み：${aiReferenceOn ? "ON" : "OFF"}）`}
         </p>
       )}
     </>

@@ -7,7 +7,6 @@ import {
   type Filters,
   formatNoteDateTime,
   listing,
-  noteAuthor,
   visible,
 } from "./documents-api";
 import { useNoteSource } from "./note-move";
@@ -180,7 +179,8 @@ function DocumentListContents({
       )}
       <ul className="doc-list-rows">
         {rows.map((d) => {
-          const author = noteAuthor(d.author);
+          const aiReferenceOn =
+            !!d.project_id && d.doc_status === "canonical" && d.is_pinned_context === 1;
           return (
             <li key={d.id} className="doc-result-row">
               <Link
@@ -211,9 +211,9 @@ function DocumentListContents({
                 <span className="note-list-title">{d.title}</span>
                 <span className="note-list-byline">
                   <span aria-hidden="true" className="note-list-avatar">
-                    {Array.from(author)[0]}
+                    ?
                   </span>
-                  <span className="note-list-author">{author}</span>
+                  <span className="note-list-author">更新者不明</span>
                   <span aria-hidden="true"> ・ </span>
                   <span className="note-list-time">{formatNoteDateTime(d.updated_at)}</span>
                 </span>
@@ -229,14 +229,14 @@ function DocumentListContents({
                 ) : (
                   <span className="note-list-review">提案</span>
                 ))}
-              {(d.is_favorite === 1 || d.is_pinned_context === 1) && (
+              {(d.is_favorite === 1 || aiReferenceOn) && (
                 <span className="note-list-icons">
                   {d.is_favorite === 1 && (
                     <span role="img" aria-label="ピン留め" title="ピン留め">
-                      <Pin size={14} aria-hidden="true" />
+                      <Pin size={14} fill="currentColor" aria-hidden="true" />
                     </span>
                   )}
-                  {d.is_pinned_context === 1 && (
+                  {aiReferenceOn && (
                     <span role="img" aria-label="AI参照" title="AI参照">
                       <Sparkles size={14} aria-hidden="true" />
                     </span>

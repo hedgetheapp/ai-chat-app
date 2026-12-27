@@ -29,7 +29,7 @@ function EditorHost({
 
 it("has only the draft-editing contract, without persistence controls", () => {
   expectTypeOf<keyof Props>().toEqualTypeOf<
-    "title" | "body" | "position" | "update" | "readOnly" | "disabled"
+    "title" | "body" | "position" | "update" | "readOnly" | "disabled" | "showTitle"
   >();
   const update = vi.fn();
   render(<Editor title="題" body="abc" update={update} position={initial()} />);

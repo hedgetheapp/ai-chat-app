@@ -670,7 +670,7 @@ export function registerDocumentRoutes(
     const updated = await db
       .prepare(
         `UPDATE documents
-         SET doc_status = 'canonical', is_favorite = 0, revision = revision + 1, updated_at = ?
+         SET doc_status = 'canonical', revision = revision + 1, updated_at = ?
          WHERE id = ?
            AND doc_status IN ('draft', 'proposal', 'minutes')
            AND base_document_id IS NULL

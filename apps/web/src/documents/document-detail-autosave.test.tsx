@@ -3,7 +3,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DocumentDetail } from "./document-detail-screen";
-import type { Detail } from "./documents-api";
+import { type Detail, formatNoteDateTime } from "./documents-api";
 
 // Exercise the detail screen, real note editor and document request decoder.
 // Fake only the boundary and host/navigation; never touch an actual note.
@@ -153,10 +153,52 @@ async function input(v: string) {
     el.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
+function heading() {
+  const el = host.querySelector<HTMLInputElement>('h1 input[aria-label="タイトル"]');
+  if (!el) throw new Error("heading input missing");
+  return el;
+}
+async function inputTitle(v: string) {
+  await act(async () => {
+    const el = heading();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, v);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+function footer() {
+  const el = host.querySelector<HTMLElement>(".s18-note-footer");
+  if (!el) throw new Error("footer missing");
+  return el;
+}
 function button(name: string) {
   return Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === name);
 }
 describe("ordinary note / detail editor autosave", () => {
+  it("edits only the heading; IME completion starts the existing debounce, without a second write", async () => {
+    await open();
+    expect(host.querySelector("fieldset .doc-editor-title")).toBeNull();
+    expect(heading().type).toBe("text");
+    expect(footer().textContent).toContain("更新者不明");
+    await act(async () => {
+      heading().dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    });
+    await inputTitle("新しい題");
+    await time(1200);
+    expect(patch).not.toHaveBeenCalled();
+    await act(async () => {
+      heading().dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    });
+    await time(899);
+    expect(patch).not.toHaveBeenCalled();
+    await time(1);
+    expect(patch.mock.calls).toEqual([[{ expected_revision: 1, title: "新しい題" }]]);
+    expect(footer().textContent).toContain("保存済み（2026/01/01 01:01）");
+  });
+  it("does not fabricate timestamps for incomplete, offset-free or invalid calendar input", () => {
+    for (const value of ["broken", "", "2026-01-01", "2026-02-30T12:00:00Z", "2026-01-01T12:00"])
+      expect(formatNoteDateTime(value)).toBe("日時不明");
+    expect(formatNoteDateTime("2024-02-29T09:01:00+09:00")).toBe("2024/02/29 00:01");
+  });
   it("waits 900ms after the last edit and commits each acknowledged revision exactly once", async () => {
     await open();
     await time(1500);
@@ -187,6 +229,7 @@ describe("ordinary note / detail editor autosave", () => {
     await open();
     await input("first");
     await time(900);
+    expect(footer().textContent).toContain("保存中");
     await input("元本文");
     await time(2000);
     expect(patch).toHaveBeenCalledTimes(1);
@@ -203,6 +246,7 @@ describe("ordinary note / detail editor autosave", () => {
     await open();
     await input("first");
     await time(900);
+    expect(footer().querySelector('[data-tone="failed"]')?.textContent).toContain("保存失敗");
     await input("corrected");
     await time(5000);
     expect(events).toEqual([]);
@@ -222,11 +266,18 @@ describe("ordinary note / detail editor autosave", () => {
     );
     await open();
     await input("keep this");
+    await inputTitle("編集中の題");
     await time(900);
     await time(5000);
     expect(patch).toHaveBeenCalledTimes(1);
     expect(events).toEqual([]);
     expect(field().value).toBe("keep this");
+    expect(heading().value).toBe("編集中の題");
+    const status = footer().querySelector('[role="status"]');
+    expect(status?.getAttribute("data-tone")).toBe(mode === "unknown" ? "unknown" : "failed");
+    expect(status?.textContent).toContain(
+      mode === "unknown" ? "保存結果未確認" : "保存失敗（競合）",
+    );
     expect(h.leave.current()).toBe(true);
     for (const name of ["最新の内容を確認する", "編集中の本文をコピー", "最新の内容で読み込み直す"])
       expect(button(name)).toBeDefined();

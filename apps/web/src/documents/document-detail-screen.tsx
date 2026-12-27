@@ -1,4 +1,5 @@
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import { Sparkles } from "lucide-react";
 import {
   type MouseEvent,
   type ReactNode,
@@ -24,6 +25,7 @@ import {
   type Detail,
   detail,
   docPath,
+  formatNoteDateTime,
   kindNames,
   statusNames,
   write,
@@ -108,36 +110,18 @@ function Back({
   );
 }
 // Display only. No timer, request, optimistic state or knowledge of the last editor.
-function localNoteMinute(value: string): string | null {
-  // Only accept a complete timestamp with an explicit offset; do not invent a time.
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value))
-    return null;
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return null;
-  const two = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}/${two(date.getMonth() + 1)}/${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
-}
-function NoteFooter({
-  author,
-  updatedAt,
-  children,
-}: {
-  author: string;
-  updatedAt: string;
-  children?: ReactNode;
-}) {
-  const name = author.trim() || "不明";
-  const minute = localNoteMinute(updatedAt);
+function NoteFooter({ updatedAt, children }: { updatedAt: string; children?: ReactNode }) {
+  const minute = formatNoteDateTime(updatedAt);
   return (
     <section className="s18-note-footer" aria-label="ノートの更新情報">
       <span className="s18-note-avatar" aria-hidden="true">
-        {Array.from(name)[0]}
+        ?
       </span>
-      <span className="s18-note-author" title={name}>
-        著者：{name}
+      <span className="s18-note-author" title="更新者不明">
+        更新者不明
       </span>
       <span className="s18-note-updated">
-        更新 {minute ? <time dateTime={updatedAt}>{minute}</time> : "日時不明"}
+        更新 {minute === "日時不明" ? minute : <time dateTime={updatedAt}>{minute}</time>}
       </span>
       {children}
     </section>
@@ -230,7 +214,7 @@ function ScopedPanelDetail({
     <section className="doc doc-detail" aria-label="ノート詳細">
       <h2>{state.title}</h2>
       {state.content_md ? <Markdown content={state.content_md} /> : <p>本文はまだありません</p>}
-      <NoteFooter author={authorText(state.author)} updatedAt={state.updated_at} />
+      <NoteFooter updatedAt={state.updated_at} />
       <button type="button" onClick={(event) => openNote(id, event.currentTarget)}>
         既存の編集画面で開く
       </button>
@@ -485,14 +469,15 @@ function DetailView({
     !!savedDraft.title.trim() &&
     savedDraft.base.revision === doc?.revision;
   useEffect(() => {
-    if (!eligible || !savedDraft?.editedAt) return;
+    const editedAt = savedDraft?.editedAt;
+    if (!eligible || !editedAt) return;
     const scheduled = savedDraft;
     const timer = window.setTimeout(
       () => {
         if (live.current && !transfer.current && session.draft === scheduled)
           void saveRef.current();
       },
-      Math.max(0, scheduled.editedAt! + 900 - Date.now()),
+      Math.max(0, editedAt + 900 - Date.now()),
     );
     return () => window.clearTimeout(timer);
   }, [eligible, savedDraft, session]);
@@ -570,6 +555,36 @@ function DetailView({
       <RelatedTasks doc={doc} openPicker={openRelated} consumePicker={consumeRelated} />
     </div>
   );
+  const headingOwnsTitle = ordinary || (ordinaryKind && !!savedDraft);
+  const startComposition = () => {
+    inComposition.current = true;
+    setComposing(true);
+  };
+  const endComposition = () => {
+    inComposition.current = false;
+    setComposing(false);
+    if (session.draft) change({ ...session.draft, editedAt: Date.now() });
+  };
+  const headingTitle =
+    headingOwnsTitle && draft ? (
+      <h1 aria-label={draft.title || "タイトル"}>
+        <input
+          type="text"
+          aria-label="タイトル"
+          className="s18-heading-title"
+          value={draft.title}
+          readOnly={!!readOnly || !!archived}
+          onCompositionStart={startComposition}
+          onCompositionEnd={endComposition}
+          onChange={(e) => {
+            const current = session.draft ?? draft;
+            change({ ...current, title: e.currentTarget.value, editedAt: Date.now() });
+          }}
+        />
+      </h1>
+    ) : (
+      <h1 title={doc.title}>{doc.title}</h1>
+    );
   const saveStatus =
     draft?.state === "unknown"
       ? "保存結果未確認"
@@ -586,11 +601,23 @@ function DetailView({
                   ? "保存待ち"
                   : "未保存：タイトルを入力してください"
                 : savedAt
-                  ? `保存済み（${localNoteMinute(savedAt) ?? "日時不明"}）`
+                  ? `保存済み（${formatNoteDateTime(savedAt)}）`
                   : "変更なし";
   const footerStatus = (
-    <span className="s18-note-save-status" role="status">
-      {saveStatus}
+    <span
+      className="s18-note-save-status"
+      data-tone={
+        draft?.state === "unknown"
+          ? "unknown"
+          : conflict || draft?.state === "failed"
+            ? "failed"
+            : "normal"
+      }
+      role="status"
+    >
+      <span className="s18-note-save-text" title={saveStatus}>
+        {saveStatus}
+      </span>
       {draft?.state === "failed" && !conflict && !archived && (
         <button
           type="button"
@@ -692,7 +719,7 @@ function DetailView({
             />
           )}
 
-          <h1 title={doc.title}>{doc.title}</h1>
+          {headingTitle}
           <div className="s18-note-toggles" ref={setActionSlot} />
         </header>
       )}
@@ -735,20 +762,24 @@ function DetailView({
         <div className="doc-meta-bar">
           <span className={`doc-badge ${doc.doc_status}`}>{statusNames[doc.doc_status]}</span>
           {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context && (
-            <span className="doc-pin">📌 自動参照中</span>
+            <span className="doc-pin">
+              <Sparkles size={14} aria-hidden="true" /> 自動参照中
+            </span>
           )}
         </div>
       ) : (
         <header>
           <div className="doc-meta-bar">
             <span className={`doc-badge ${doc.doc_status}`}>{statusNames[doc.doc_status]}</span>
-            <span>作成：{authorText(doc.author)}</span>
+            <span>作成者：{authorText(doc.author)}</span>
             {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context && (
-              <span className="doc-pin">📌 自動参照中</span>
+              <span className="doc-pin">
+                <Sparkles size={14} aria-hidden="true" /> 自動参照中
+              </span>
             )}
           </div>
           <div className="doc-title-row">
-            <h1>{doc.title}</h1>
+            {headingTitle}
             {proposals?.length === 1 && proposals[0] && (
               <Link
                 className="doc-proposal-pill"
@@ -908,19 +939,13 @@ function DetailView({
             </>
           )}
           <div
-            onCompositionStartCapture={() => {
-              inComposition.current = true;
-              setComposing(true);
-            }}
-            onCompositionEndCapture={() => {
-              inComposition.current = false;
-              setComposing(false);
-              if (session.draft) change({ ...session.draft, editedAt: Date.now() });
-            }}
+            onCompositionStartCapture={startComposition}
+            onCompositionEndCapture={endComposition}
           >
             <Editor
               disabled={!ordinary && busy}
               readOnly={!!readOnly || !!archived}
+              showTitle={!headingOwnsTitle}
               title={draft.title}
               body={draft.body}
               position={session.pos}
@@ -953,13 +978,7 @@ function DetailView({
       )}
       <p role="status">{message}</p>
       {companionTarget ? createPortal(companion, companionTarget) : companion}
-      {noteChrome ? (
-        <NoteFooter author={authorText(doc.author)} updatedAt={doc.updated_at}>
-          {footerStatus}
-        </NoteFooter>
-      ) : (
-        (ordinary || (ordinaryKind && savedDraft)) && footerStatus
-      )}
+      {headingOwnsTitle && <NoteFooter updatedAt={doc.updated_at}>{footerStatus}</NoteFooter>}
     </section>
   );
 }

@@ -414,17 +414,25 @@ it("E13/E24: count comes from task rows and modal close has an accessible name",
   ).toHaveTextContent("×");
 });
 
-it("E01–02: pinned canonical shows AI-reference icon and author on the row, not a button on every row", async () => {
+it("E01–02: the canonical project row alone shows the AI-reference mark; author is not the updater", async () => {
   api.listing.mockResolvedValue([
     { ...doc("a", "canonical"), project_id: "p", is_pinned_context: 1 },
-    { ...doc("b", "draft"), project_id: "p", is_pinned_context: 0 },
+    // Legacy/inconsistent stored bit: this draft is not an AI-reference target.
+    // Personal favorite is independent and must still be marked on this row.
+    { ...doc("b", "draft"), project_id: "p", is_pinned_context: 1, is_favorite: 1 },
   ]);
   render(<DocumentList project="p" />);
   const pin = await screen.findByLabelText("AI参照");
   const row = pin.closest("li");
   expect(row).not.toBeNull();
   if (!row) throw new Error("missing row");
-  expect(within(row).getByText("本人")).toBeVisible();
+  expect(within(row).getByText("更新者不明")).toBeVisible();
+  expect(within(row).queryByText("本人")).toBeNull();
+  expect(within(row).queryByLabelText("ピン留め")).toBeNull();
+  const draftRow = screen.getByText("b").closest("li");
+  if (!draftRow) throw new Error("missing draft row");
+  expect(within(draftRow).getByLabelText("ピン留め")).toBeVisible();
+  expect(within(draftRow).queryByLabelText("AI参照")).toBeNull();
   expect(screen.getAllByLabelText("AI参照")).toHaveLength(1);
   expect(screen.queryByRole("button", { name: "ペインで開く" })).toBeNull();
 });

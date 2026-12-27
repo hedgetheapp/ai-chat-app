@@ -165,6 +165,19 @@ const updatedTime = (x: string): number => {
 };
 
 export function formatNoteDateTime(iso: string): string {
+  // Stored timestamps identify instants. Do not invent an offset, or allow
+  // Date.parse to normalize an impossible date (e.g. February 30).
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(
+      iso,
+    );
+  if (!match) return "日時不明";
+  const year = Number(match[1]),
+    month = Number(match[2]),
+    day = Number(match[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const lastDay = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (lastDay === undefined || day < 1 || day > lastDay) return "日時不明";
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "日時不明";
   try {

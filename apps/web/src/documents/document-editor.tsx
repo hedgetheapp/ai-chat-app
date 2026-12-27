@@ -40,6 +40,7 @@ export function Editor({
   body,
   update,
   position,
+  showTitle = true,
   disabled = false,
   readOnly = false,
 }: {
@@ -47,6 +48,7 @@ export function Editor({
   body: string;
   update: (title: string, body: string) => void;
   position: Position;
+  showTitle?: boolean;
   disabled?: boolean;
   readOnly?: boolean;
 }) {
@@ -557,15 +559,17 @@ export function Editor({
   const [auxFocus, setAuxFocus] = useState(false);
   return (
     <fieldset disabled={disabled} className="doc-note-editor">
-      <label>
-        タイトル
-        <input
-          className="doc-editor-title"
-          readOnly={readOnly}
-          value={title}
-          onChange={(e) => update(e.target.value, body)}
-        />
-      </label>
+      {showTitle && (
+        <label>
+          タイトル
+          <input
+            className="doc-editor-title"
+            readOnly={readOnly}
+            value={title}
+            onChange={(e) => update(e.target.value, body)}
+          />
+        </label>
+      )}
       <div
         className={`doc-surface${customIndicator ? " doc-transformed-indicator" : ""}`}
         ref={surface}
