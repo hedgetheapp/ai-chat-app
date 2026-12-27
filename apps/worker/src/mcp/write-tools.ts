@@ -870,6 +870,11 @@ export function runClaimJob(
  * 束縛順はテキスト順：(started_at, started_attempt_generation, updated_at の now,
  *  job_id, lease_token, attempt_generation, 実行者の同一性, lease 比較の now,
  *  接続ガードの connection_id, member_id, now, 範囲条件の member_id, connection_id, connection_id)
+ *
+ * 後続ガード（CLAIM_UPDATE_SQL の successor と同じ条件）も確定条件に含める。
+ * 後続の確保が確定した後に届いた、先行の遅れた開始は記録しない
+ * （入口の所有・lease 判定は、失効直前に受け付けられて到着だけ境界をまたいだ
+ * 要求では素通りするため、文内の条件で止める）。
  */
 const REPORT_STARTED_SQL = `UPDATE ai_jobs AS j
   SET started_at = ?,
@@ -883,6 +888,12 @@ const REPORT_STARTED_SQL = `UPDATE ai_jobs AS j
     AND j.started_at IS NULL
     AND j.cancel_requested = 0
     AND j.lease_expires_at > ?
+    AND NOT EXISTS (
+      SELECT 1 FROM ai_jobs successor
+      WHERE successor.conversation_id = j.conversation_id
+        AND successor.turn_seq > j.turn_seq
+        AND successor.attempt_generation >= 1
+    )
     AND ${CONNECTION_GUARD_SQL}
     AND (${jobScopeSql("j")})`;
 
@@ -890,6 +901,9 @@ const REPORT_STARTED_SQL = `UPDATE ai_jobs AS j
  * 進捗の lease 延長。束縛順はテキスト順：
  * (延長後の失効時刻, updated_at の now, job_id, lease_token, attempt_generation,
  *  実行者の同一性, lease 比較の now, 接続ガード, 範囲条件)
+ *
+ * 後続ガード（CLAIM_UPDATE_SQL の successor と同じ条件）も確定条件に含める。
+ * 後続の確保が確定した後に届いた先行の遅れた進捗では、lease を蘇らせない。
  */
 const PROGRESS_LEASE_SQL = `UPDATE ai_jobs AS j
   SET lease_expires_at = max(j.lease_expires_at, ?),
@@ -901,12 +915,20 @@ const PROGRESS_LEASE_SQL = `UPDATE ai_jobs AS j
     AND j.claimed_by_runner_id = ?
     AND j.cancel_requested = 0
     AND j.lease_expires_at > ?
+    AND NOT EXISTS (
+      SELECT 1 FROM ai_jobs successor
+      WHERE successor.conversation_id = j.conversation_id
+        AND successor.turn_seq > j.turn_seq
+        AND successor.attempt_generation >= 1
+    )
     AND ${CONNECTION_GUARD_SQL}
     AND (${jobScopeSql("j")})`;
 
 /**
  * 進捗行の upsert。既存の進捗口と同じ形に、完全ガード（所有・取消・lease・接続・範囲）を
  * EXISTS として埋め込み、accepted_seq はサーバー側で「同世代の既存値＋1」に決める。
+ * EXISTS には後続ガード（CLAIM_UPDATE_SQL の successor と同じ条件）も含める
+ * （lease 延長側と受理の条件を揃え、片方だけが通る状態を作らない）。
  * 束縛順はテキスト順：(job_id, attempt_generation, 副問い合わせの job_id, 副問い合わせの世代,
  *  phase, live_text, updated_at の now, EXISTS の job_id, lease_token, attempt_generation,
  *  実行者の同一性, lease 比較の now, 接続ガード, 範囲条件)
@@ -926,6 +948,12 @@ const PROGRESS_UPSERT_SQL = `INSERT INTO job_live_progress (
       AND j.claimed_by_runner_id = ?
       AND j.cancel_requested = 0
       AND j.lease_expires_at > ?
+      AND NOT EXISTS (
+        SELECT 1 FROM ai_jobs successor
+        WHERE successor.conversation_id = j.conversation_id
+          AND successor.turn_seq > j.turn_seq
+          AND successor.attempt_generation >= 1
+      )
       AND ${CONNECTION_GUARD_SQL}
       AND (${jobScopeSql("j")})
   )
@@ -1575,7 +1603,11 @@ export function runCompleteJob(
 
       // 完全ガード。束縛順はテキスト順：
       // (job_id, lease_token, attempt_generation, 実行者の同一性, lease 比較の now, 接続ガード, 範囲条件)
-      const guardSql = `j.id = ? AND j.status = 'running' AND j.lease_token = ? AND j.attempt_generation = ? AND j.claimed_by_runner_id = ? AND j.cancel_requested = 0 AND j.lease_expires_at > ? AND ${CONNECTION_GUARD_SQL} AND (${jobScopeSql("j")})`;
+      // 末尾の後続ガード（CLAIM_UPDATE_SQL の successor と同じ条件、束縛なし）により、
+      // 後続の確保が確定した後に届いた先行の遅れた完了は、バッチの全段で確定しない
+      // （結果が後続→先行の逆順に載る経路を文内の条件で閉じる）。
+      // 既確定の同一再生はこのガードより前の分岐で返すので、ここでは壊れない。
+      const guardSql = `j.id = ? AND j.status = 'running' AND j.lease_token = ? AND j.attempt_generation = ? AND j.claimed_by_runner_id = ? AND j.cancel_requested = 0 AND j.lease_expires_at > ? AND ${CONNECTION_GUARD_SQL} AND (${jobScopeSql("j")}) AND NOT EXISTS (SELECT 1 FROM ai_jobs successor WHERE successor.conversation_id = j.conversation_id AND successor.turn_seq > j.turn_seq AND successor.attempt_generation >= 1)`;
       const guardValues: unknown[] = [
         jobId,
         leaseToken,
