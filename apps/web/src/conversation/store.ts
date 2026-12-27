@@ -55,6 +55,9 @@ const DEFAULT_PROJECT_WORKSPACE_STATE: ProjectWorkspaceState = {
  */
 class ConversationSessionStore {
   private readonly views = new Map<string, ConversationViewState>();
+  private readonly pendingThreadDrafts = new Map<string, ComposerDraftState>();
+  private readonly pendingThreadDraftListeners = new Map<string, Set<() => void>>();
+  private readonly pendingThreadSends = new Map<string, symbol>();
   private readonly threadPositions = new Map<string, ScrollPosition>();
   private readonly workspaces = new Map<string, ProjectWorkspaceState>();
   private readonly viewListeners = new Map<string, Set<() => void>>();
@@ -111,14 +114,20 @@ class ConversationSessionStore {
         const inner: Record<string, { threadConversationId: string; isArchived: boolean }> = {};
         for (const rootMsgId of keys) {
           const entry = state.expandedThreads[rootMsgId];
-          if (entry) {
+          if (
+            entry &&
+            typeof entry.threadConversationId === "string" &&
+            entry.threadConversationId.length > 0
+          ) {
             inner[rootMsgId] = {
               threadConversationId: entry.threadConversationId,
               isArchived: entry.isArchived,
             };
           }
         }
-        payload[parentId] = inner;
+        if (Object.keys(inner).length > 0) {
+          payload[parentId] = inner;
+        }
       }
       window.localStorage.setItem(STORAGE_KEY_EXPANDED_THREADS, JSON.stringify(payload));
     } catch {
@@ -167,6 +176,11 @@ class ConversationSessionStore {
           };
     this.views.set(conversationId, normalized);
     if (next.expandedThreads !== prev.expandedThreads) {
+      for (const [rootMsgId, prevEntry] of Object.entries(prev.expandedThreads)) {
+        if (prevEntry.threadConversationId === null && !(rootMsgId in next.expandedThreads)) {
+          this.clearPendingThreadDraft(conversationId, rootMsgId);
+        }
+      }
       this.persistExpandedThreads();
     }
     this.emitView(conversationId);
@@ -314,9 +328,105 @@ class ConversationSessionStore {
     };
   }
 
+  private pendingThreadKey(parentConversationId: string, rootMessageId: string): string {
+    return JSON.stringify([parentConversationId, rootMessageId]);
+  }
+
+  getPendingThreadDraft(parentConversationId: string, rootMessageId: string): ComposerDraftState {
+    return (
+      this.pendingThreadDrafts.get(this.pendingThreadKey(parentConversationId, rootMessageId)) ??
+      DEFAULT_COMPOSER_DRAFT
+    );
+  }
+
+  setPendingThreadDraft(
+    parentConversationId: string,
+    rootMessageId: string,
+    patch: Partial<ComposerDraftState> | ((prev: ComposerDraftState) => ComposerDraftState),
+  ): void {
+    const key = this.pendingThreadKey(parentConversationId, rootMessageId);
+    const oldDraft = this.pendingThreadDrafts.get(key) ?? DEFAULT_COMPOSER_DRAFT;
+    const nextDraft = typeof patch === "function" ? patch(oldDraft) : { ...oldDraft, ...patch };
+    const normalized = snapshotDraft(oldDraft, nextDraft);
+    this.pendingThreadDrafts.set(key, normalized);
+    this.emitPendingThreadDraft(key);
+  }
+
+  clearPendingThreadDraft(parentConversationId: string, rootMessageId: string): void {
+    const key = this.pendingThreadKey(parentConversationId, rootMessageId);
+    if (!this.pendingThreadDrafts.delete(key)) return;
+    this.emitPendingThreadDraft(key);
+  }
+
+  promotePendingThreadDraft(
+    parentConversationId: string,
+    rootMessageId: string,
+    threadConversationId: string,
+  ): void {
+    const key = this.pendingThreadKey(parentConversationId, rootMessageId);
+    const pending = this.pendingThreadDrafts.get(key);
+    this.pendingThreadDrafts.delete(key);
+    if (pending) {
+      this.setComposerDraft(threadConversationId, (prev) => ({
+        ...pending,
+        saveError: null,
+        saveOutcomeUnknown: prev.saveOutcomeUnknown === true || pending.saveOutcomeUnknown === true,
+      }));
+    }
+    this.emitPendingThreadDraft(key);
+  }
+
+  subscribePendingThreadDraft(
+    parentConversationId: string,
+    rootMessageId: string,
+    listener: () => void,
+  ): () => void {
+    const key = this.pendingThreadKey(parentConversationId, rootMessageId);
+    let set = this.pendingThreadDraftListeners.get(key);
+    if (!set) {
+      set = new Set();
+      this.pendingThreadDraftListeners.set(key, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) {
+        this.pendingThreadDraftListeners.delete(key);
+      }
+    };
+  }
+
+  private emitPendingThreadDraft(key: string): void {
+    const set = this.pendingThreadDraftListeners.get(key);
+    if (!set) return;
+    for (const listener of set) {
+      listener();
+    }
+  }
+
+  isPendingThreadSubmitting(parentConversationId: string, rootMessageId: string): boolean {
+    return this.pendingThreadSends.has(this.pendingThreadKey(parentConversationId, rootMessageId));
+  }
+
+  beginPendingThreadSend(parentConversationId: string, rootMessageId: string): (() => void) | null {
+    const key = this.pendingThreadKey(parentConversationId, rootMessageId);
+    if (this.pendingThreadSends.has(key)) return null;
+    const owner = Symbol(key);
+    this.pendingThreadSends.set(key, owner);
+    this.emitPendingThreadDraft(key);
+    return () => {
+      if (this.pendingThreadSends.get(key) !== owner) return;
+      this.pendingThreadSends.delete(key);
+      this.emitPendingThreadDraft(key);
+    };
+  }
+
   /** テスト用リセット */
   resetForTest(): void {
     this.sends.clear();
+    this.pendingThreadSends.clear();
+    this.pendingThreadDrafts.clear();
+    this.pendingThreadDraftListeners.clear();
     this.threadPositions.clear();
     this.views.clear();
     this.workspaces.clear();

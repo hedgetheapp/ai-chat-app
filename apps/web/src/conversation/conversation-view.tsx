@@ -20,7 +20,7 @@ import {
   fetchMembers,
   fetchProjectMembers,
 } from "./api";
-import { ConversationComposer, storageBlocked } from "./composer";
+import { ConversationComposer, type PendingThreadCreateResult, storageBlocked } from "./composer";
 import { ConfirmBar } from "./confirm-bar";
 import { ConversationStopBar } from "./conversation-stop";
 import "./stage-one.css";
@@ -740,20 +740,36 @@ export function ConversationView({
         return msg;
       }
 
+      // U-26③: 新規スレッドは送信前にはサーバへ作成せず、ローカルの起点・下書きのみを開く。
+      conversationSessionStore.expandThread(conversationId, {
+        threadConversationId: null,
+        rootMessageId,
+        title: "スレッド",
+        isArchived: false,
+      });
+      return null;
+    },
+    [conversationId, isArchived, projectId, session.threadReplyCounts],
+  );
+  const handleCreateThreadForRoot = useCallback(
+    async (rootMessageId: string): Promise<PendingThreadCreateResult> => {
+      if (isArchived) {
+        return { ok: false, message: "アーカイブ済みのためスレッドを作成できません" };
+      }
       try {
         const threadDetail = await createOrOpenThread(conversationId, rootMessageId);
         if (!matchesThread(threadDetail, conversationId, projectId, rootMessageId)) {
-          setThreadActionError("スレッドの分岐元を確認できません");
-          return "スレッドの分岐元を確認できません";
+          return { ok: false, message: "スレッドの分岐元を確認できません" };
         }
-        conversationSessionStore.expandThread(conversationId, {
-          verifiedParent: true,
+        return {
+          ok: true,
           threadConversationId: threadDetail.id,
-          rootMessageId,
           title: threadDetail.title,
-          isArchived: threadDetail.is_archived === 1,
-        });
-        return null;
+          isArchived:
+            threadDetail.is_archived === 1 ||
+            threadDetail.project_is_archived === true ||
+            threadDetail.project_status === "archived",
+        };
       } catch (err) {
         const msg =
           err instanceof ConversationApiError
@@ -763,11 +779,10 @@ export function ConversationView({
                 ? "アーカイブ済みのためスレッドを作成できません"
                 : err.message
             : "スレッドを開けませんでした";
-        setThreadActionError(msg);
-        return msg;
+        return { ok: false, message: msg };
       }
     },
-    [conversationId, isArchived, projectId, session.threadReplyCounts],
+    [conversationId, isArchived, projectId],
   );
   const handleContinueThread = async (rootId: string) => {
     if (continuing.current.has(rootId)) return null;
@@ -1053,7 +1068,7 @@ export function ConversationView({
                         session.threadReplyCounts[row.message_id],
                         row.message.conversation_id,
                         row.message_id,
-                        expandedThread?.threadConversationId,
+                        expandedThread?.threadConversationId ?? undefined,
                         session.hasCaughtUpToBoundary && session.syncError === null,
                       )
                     : null;
@@ -1100,6 +1115,7 @@ export function ConversationView({
                           surface={surface.current}
                           mini={isInWindow}
                           verified={
+                            expandedThread.threadConversationId !== null &&
                             isPublicThreadRoot(row.message, conversationId, projectId) &&
                             (threadInfo?.conversation_id === expandedThread.threadConversationId ||
                               expandedThread.verifiedParent === true)
@@ -1117,14 +1133,15 @@ export function ConversationView({
                         >
                           {(panelVisible) => (
                             <InlineThread
-                              key={expandedThread.threadConversationId}
+                              key={row.message_id}
                               stageOne={!isInWindow}
                               limitState={threadInfo?.baton_limit_state}
                               landingChild={landingChild}
                               verifiedParent={
-                                threadInfo?.conversation_id ===
+                                expandedThread.threadConversationId !== null &&
+                                (threadInfo?.conversation_id ===
                                   expandedThread.threadConversationId ||
-                                expandedThread.verifiedParent === true
+                                  expandedThread.verifiedParent === true)
                               }
                               visible={panelVisible}
                               threadConversationId={expandedThread.threadConversationId}
@@ -1148,6 +1165,11 @@ export function ConversationView({
                                     row.message_id,
                                   );
                               }}
+                              onCreateThread={
+                                expandedThread.threadConversationId === null
+                                  ? () => handleCreateThreadForRoot(row.message_id)
+                                  : undefined
+                              }
                               onReplyCountSync={refreshCount}
                               onKnownJobs={onKnownThreadJobs}
                               composerRequest={

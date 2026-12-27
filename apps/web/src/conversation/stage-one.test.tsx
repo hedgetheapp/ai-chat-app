@@ -1551,7 +1551,7 @@ it("R2: wire metadata is shared with count entries, replaced on missing/reset an
     isArchived: false,
   });
   const expanded = conversationSessionStore.getViewState("conv-main").expandedThreads[ROOT_ID];
-  if (!expanded) throw Error("expanded");
+  if (!expanded?.threadConversationId) throw Error("expanded");
   const scoped = scopedThreadInfo(received, "conv-main", ROOT_ID, expanded.threadConversationId);
   if (!scoped) throw Error("scope");
   const view = render(

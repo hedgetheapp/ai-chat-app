@@ -151,13 +151,23 @@ export interface SystemStatusNoticePayload {
   readonly error_message: string | null;
 }
 
-export interface ExpandedThreadEntry {
+export interface ConfirmedExpandedThreadEntry {
   readonly verifiedParent?: boolean;
   readonly threadConversationId: string;
   readonly rootMessageId: string;
   readonly title: string;
   readonly isArchived: boolean;
 }
+
+export interface PendingExpandedThreadEntry {
+  readonly verifiedParent?: false;
+  readonly threadConversationId: null;
+  readonly rootMessageId: string;
+  readonly title: string;
+  readonly isArchived: false;
+}
+
+export type ExpandedThreadEntry = ConfirmedExpandedThreadEntry | PendingExpandedThreadEntry;
 
 export interface ComposerDraftState {
   readonly content: string;
