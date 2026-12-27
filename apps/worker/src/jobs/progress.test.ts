@@ -52,6 +52,9 @@ function createFakeDb(initialJobs: JobRow[]) {
             const jobId = String(args[0]);
             const row = progress.get(jobId);
             if (!row) return null;
+            if (sql.includes("attempt_generation = ?") && row.attempt_generation !== args[1]) {
+              return null;
+            }
             return { ...row };
           }
           if (sql.includes("FROM ai_jobs")) {
@@ -474,6 +477,73 @@ describe("progress route live-progress mode branches", () => {
       snapshot_seq: null,
     });
     expect(s.liveCalls()).toHaveLength(0);
+  });
+
+  test("on：所有権確認の後に世代が進んだ場合、末尾の snapshot 読み取りは他世代の行を返さず両方 null", async () => {
+    const s = setup({ liveMode: "on", webSyncMode: "primary" });
+    s.db.progress.set("job-1", {
+      job_id: "job-1",
+      attempt_generation: 1,
+      accepted_seq: 3,
+      kind: "public_summary",
+      phase: null,
+      live_text: "step 3",
+      updated_at: "2026-12-27T00:00:00.000Z",
+    });
+
+    const originalPrepare = s.db.prepare.bind(s.db);
+    let intercepted = 0;
+    s.db.prepare = (sql: string) => {
+      const stmt = originalPrepare(sql);
+      const isSnapshotRead =
+        sql.includes("FROM job_live_progress") &&
+        sql.includes("attempt_generation") &&
+        sql.includes("accepted_seq") &&
+        !sql.includes("live_text");
+      if (!isSnapshotRead) {
+        return stmt;
+      }
+      const originalFirst = stmt.first.bind(stmt);
+      const wrapped = {
+        bind(...values: unknown[]) {
+          stmt.bind(...values);
+          return wrapped;
+        },
+        all: stmt.all.bind(stmt),
+        run: stmt.run.bind(stmt),
+        async first() {
+          intercepted += 1;
+          // 所有権確認の後、末尾の snapshot 読み取り前に世代が進んで回復行が置き換わった状態を再現する。
+          s.db.progress.set("job-1", {
+            job_id: "job-1",
+            attempt_generation: 2,
+            accepted_seq: 9,
+            kind: "public_summary",
+            phase: null,
+            live_text: "gen 2 step 9",
+            updated_at: "2026-12-27T00:00:01.000Z",
+          });
+          return originalFirst();
+        },
+      };
+      return wrapped;
+    };
+
+    const res = await s.post("job-1", {
+      lease_token: "lease-1",
+      attempt_generation: 1,
+      seq: 3,
+      kind: "public_summary",
+      text: "step 3",
+      resend: true,
+    });
+    expect(intercepted).toBe(1);
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual({
+      accepted: false,
+      snapshot_generation: null,
+      snapshot_seq: null,
+    });
   });
 
   test("LIVE_PROGRESS_MODE=on でも WEB_SYNC_MODE=shadow なら shadow 動作へ倒す", async () => {

@@ -355,11 +355,12 @@ export function registerProgressRoutes(
     let snapshotSeq: number | null = null;
     if (ownershipVerified) {
       try {
+        // 返す行は、この要求で確認した世代に属する行に限る。世代が進んでいれば行は無く、両方 null。
         const snapshot = await db
           .prepare(
-            "SELECT attempt_generation, accepted_seq FROM job_live_progress WHERE job_id = ?",
+            "SELECT attempt_generation, accepted_seq FROM job_live_progress WHERE job_id = ? AND attempt_generation = ?",
           )
-          .bind(id)
+          .bind(id, generation)
           .first<{ attempt_generation: number; accepted_seq: number }>();
         if (
           snapshot &&
