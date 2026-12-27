@@ -1483,7 +1483,7 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
         const verBBefore = await getTaskListVersion(db, "user", dateB);
 
         // タスク B の事前スナップショットでバッチを構築
-        const staleBatchB = buildCreateAndLinkWriteBatch(db, {
+        const staleBatchB = await buildCreateAndLinkWriteBatch(db, {
           taskId: taskB.id,
           documentId: sharedDocId,
           projectId: taskB.project_id,
@@ -1551,7 +1551,7 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
         const sharedDocId = nextId();
         const verBBefore = await getTaskListVersion(db, "user", dateB);
 
-        const staleBatchB = buildCreateAndLinkWriteBatch(db, {
+        const staleBatchB = await buildCreateAndLinkWriteBatch(db, {
           taskId: taskB.id,
           documentId: sharedDocId,
           projectId: taskB.project_id,
@@ -1608,7 +1608,7 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
         const sharedDocId = nextId();
         const verBefore = await getTaskListVersion(db, "user", dateT);
 
-        const staleBatch = buildCreateAndLinkWriteBatch(db, {
+        const staleBatch = await buildCreateAndLinkWriteBatch(db, {
           taskId: taskT.id,
           documentId: sharedDocId,
           projectId: taskT.project_id,
@@ -1660,7 +1660,7 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
         const verBefore = await getTaskListVersion(db, "user", dateS);
 
         // 2本目の同時リクエストが事前スナップショット（revision=1）でバッチを構築
-        const concurrentBatch = buildCreateAndLinkWriteBatch(db, {
+        const concurrentBatch = await buildCreateAndLinkWriteBatch(db, {
           taskId: taskS.id,
           documentId: sharedDocId,
           projectId: taskS.project_id,
@@ -2141,7 +2141,7 @@ describe("B6 ドキュメント領域・改訂案承認・双方向リンク・A
           base_document_id: base.document.id,
           base_document_revision: 1,
         };
-        const statements = buildCompleteBatch(
+        const statements = await buildCompleteBatch(
           db,
           jobRow,
           {

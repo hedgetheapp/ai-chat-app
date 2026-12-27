@@ -405,6 +405,187 @@ function invalidateAttemptSessions(
     );
 }
 
+type ClaimGates = { pinnedCaps: boolean; crossrefV2: boolean; contextFetch: boolean };
+
+function resolveClaimGates(raw: unknown, env: WorkerEnv): ClaimGates {
+  const caps =
+    raw &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    Object.values(raw).every((v) => typeof v === "boolean")
+      ? (raw as Record<string, unknown>)
+      : {};
+  return {
+    pinnedCaps: caps.pinned_caps_v1 === true && env.CONTEXT_PINNED_CAPS === "on",
+    crossrefV2: caps.crossref_v2 === true,
+    contextFetch: caps.context_fetch_v1 === true,
+  };
+}
+
+async function claimDisplayHistory(
+  db: D1Database,
+  job: JobRow,
+  history: HistoryMessage[],
+  organizeSnapshotActionsJson: string | null = null,
+) {
+  // C-04: バトン後継ジョブ（ai_handoff / user_approval）では、応答上の現在ターン（起点メッセージ）
+  // について successor_prompt 置換・approval_payload 付記を行う（DB 上の保存済みメッセージは変更しない）。
+  let originDisplayContentOverride: string | null = null;
+  if (job.baton_source_type === "ai_handoff" || job.baton_source_type === "user_approval") {
+    const originActionsRow = await db
+      .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
+      .bind(job.message_id)
+      .first<{ structured_actions_json: string | null }>();
+    const originHistoryMsg = history.find((m) => m.id === job.message_id);
+    // The existing task-organize first-claim statement may save the snapshot
+    // of actions in this same batch. On a successful claim, the old
+    // post-batch read would have seen that exact value.
+    const originActionsJson =
+      organizeSnapshotActionsJson ?? originActionsRow?.structured_actions_json;
+    if (originActionsJson && originHistoryMsg) {
+      try {
+        const parsed = JSON.parse(originActionsJson) as Record<string, unknown>;
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          let displayContent = originHistoryMsg.content_md;
+          let changed = false;
+          if (typeof parsed.successor_prompt === "string" && parsed.successor_prompt.length > 0) {
+            displayContent = parsed.successor_prompt;
+            changed = true;
+          }
+          if (parsed.approval_payload !== undefined) {
+            const payloadJson = JSON.stringify(parsed.approval_payload);
+            displayContent =
+              displayContent.length > 0
+                ? `${displayContent}\n\n[approval_payload]\n${payloadJson}`
+                : `[approval_payload]\n${payloadJson}`;
+            changed = true;
+          }
+          if (changed) {
+            originDisplayContentOverride = displayContent;
+          }
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    }
+  }
+
+  return history.map(({ id, turn_seq, server_seq, sender_type, sender_member_id, content_md }) => ({
+    id,
+    turn_seq,
+    server_seq,
+    sender_type,
+    sender_member_id,
+    content_md:
+      id === job.message_id && originDisplayContentOverride !== null
+        ? originDisplayContentOverride
+        : content_md,
+  }));
+}
+
+const utf8 = new TextEncoder();
+function jsonBytes(value: unknown) {
+  return value === undefined ? 0 : utf8.encode(JSON.stringify(value)).length;
+}
+type DisplayEntry = Awaited<ReturnType<typeof claimDisplayHistory>>[number];
+function cursorFor(row: Pick<DisplayEntry, "turn_seq" | "server_seq">): string {
+  return btoa(JSON.stringify([row.turn_seq, row.server_seq]))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+// Encode the whole JSON page, including its cursor and identity. Never split a message.
+export function pageClaimHistory(
+  history: readonly DisplayEntry[],
+  jobId: string,
+  generation: number,
+  cursor?: string,
+) {
+  let start = 0;
+  if (cursor !== undefined) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(cursor)) return null;
+    let pair: unknown;
+    try {
+      pair = JSON.parse(atob(cursor.replaceAll("-", "+").replaceAll("_", "/")));
+    } catch {
+      return null;
+    }
+    if (
+      !Array.isArray(pair) ||
+      pair.length !== 2 ||
+      !pair.every((n) => Number.isSafeInteger(n) && n >= 0)
+    )
+      return null;
+    const index = history.findIndex((m) => m.turn_seq === pair[0] && m.server_seq === pair[1]);
+    const matched = history[index];
+    if (!matched || cursorFor(matched) !== cursor) return null;
+    start = index + 1;
+  }
+  const entries: DisplayEntry[] = [];
+  let next_cursor: string | null = null;
+  const identity = { kind: "history_full" as const, job_id: jobId, attempt_generation: generation };
+  let entryBytes = 0;
+  for (let i = start; i < history.length && entries.length < 50; i++) {
+    const row = history[i];
+    if (!row) return null;
+    const next = i + 1 < history.length ? cursorFor(row) : null;
+    const add = jsonBytes(row) + (entries.length ? 1 : 0);
+    if (
+      entries.length &&
+      jsonBytes({ ...identity, entries: [], next_cursor: next }) + entryBytes + add > 65536
+    )
+      break;
+    entries.push(row);
+    entryBytes += add;
+    next_cursor = next;
+  }
+  return { ...identity, entries, next_cursor };
+}
+
+const contextOwner = `${ownedRunning} AND cancel_requested = 0 AND lease_expires_at > ?`;
+type QualifiedDoc = {
+  id: string | null;
+  title: string;
+  revision: number;
+  claim_revision: number;
+  content_bytes: number;
+  content_md: string | null;
+};
+async function readClaimDocument(
+  db: D1Database,
+  jobId: string,
+  owner: Ownership,
+  nowIso: string,
+  docId: string,
+): Promise<Response> {
+  // One snapshot for lease, claim-time grant and current membership. An owned job
+  // without a grant still returns the null side of the LEFT JOIN. Don't transfer oversized bodies from D1.
+  const row = await db
+    .prepare(`WITH owner AS (
+    SELECT target_member_id, auxiliary_document_snapshot FROM ai_jobs WHERE ${contextOwner}
+  ), granted AS (
+    SELECT d.id,d.title,d.revision,json_extract(s.value,'$.revision') AS claim_revision,
+      length(CAST(d.content_md AS BLOB)) AS content_bytes,
+      CASE WHEN length(CAST(d.content_md AS BLOB)) <= 1048576 THEN d.content_md END AS content_md
+    FROM owner o JOIN json_each(o.auxiliary_document_snapshot) s
+      JOIN documents d ON d.id=json_extract(s.value,'$.id')
+    WHERE d.id=? AND d.doc_status='canonical' AND d.is_pinned_context=1
+      AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id=d.project_id AND pm.member_id=o.target_member_id AND pm.is_active=1)
+  ) SELECT g.* FROM owner LEFT JOIN granted g ON 1=1`)
+    .bind(jobId, owner.leaseToken, owner.generation, nowIso, docId)
+    .first<QualifiedDoc>();
+  if (!row) return conflict("already_disposed");
+  const tag = { job_id: jobId, attempt_generation: owner.generation };
+  if (row.id === null) return Response.json({ error: "qualification_lost", ...tag });
+  const { content_md, ...meta } = row;
+  const document = { ...meta, revision_changed: row.revision !== row.claim_revision };
+  return Response.json(
+    content_md === null
+      ? { error: "document_too_large", document, ...tag }
+      : { kind: "document", document: { ...document, content_md }, ...tag },
+  );
+}
+
 async function claimCandidate(
   env: WorkerEnv,
   db: D1Database,
@@ -413,6 +594,7 @@ async function claimCandidate(
   runtimeEnvId: string | null,
   nowIso: string,
   expiresAt: string,
+  gates: ClaimGates,
 ): Promise<Response | "unresumable" | null> {
   const provider = await readProvider(db, job.provider_id);
   if (!provider) return null;
@@ -432,7 +614,7 @@ async function claimCandidate(
 
   // 補助コンテキストの組み立て：DB 例外は上位へ伝播し claim を確定させない（再試行対象に残す）。
   // 必須データの欠落は当該ジョブを unresumable へ遷移させ、次の候補の claim へ進む。
-  const auxResult = await assembleAuxiliaryContext(db, job);
+  const auxResult = await assembleAuxiliaryContext(db, job, gates);
   if (auxResult.kind === "missing_required") {
     const unresumableStmts: D1PreparedStatement[] = [
       ...(job.status === "running"
@@ -581,49 +763,12 @@ async function claimCandidate(
         : base.length > 0
           ? "fresh_with_history"
           : "fresh_initial";
-  // C-04: バトン後継ジョブ（ai_handoff / user_approval）では、応答上の現在ターン（起点メッセージ）
-  // について successor_prompt 置換・approval_payload 付記を行う（DB 上の保存済みメッセージは変更しない）。
-  let originDisplayContentOverride: string | null = null;
-  if (job.baton_source_type === "ai_handoff" || job.baton_source_type === "user_approval") {
-    const originActionsRow = await db
-      .prepare("SELECT structured_actions_json FROM messages WHERE id = ?")
-      .bind(job.message_id)
-      .first<{ structured_actions_json: string | null }>();
-    const originHistoryMsg = history.find((m) => m.id === job.message_id);
-    // The existing task-organize first-claim statement may save the snapshot
-    // of actions in this same batch. On a successful claim, the old
-    // post-batch read would have seen that exact value.
-    const originActionsJson =
-      organizeSnapshotActionsJson ?? originActionsRow?.structured_actions_json;
-    if (originActionsJson && originHistoryMsg) {
-      try {
-        const parsed = JSON.parse(originActionsJson) as Record<string, unknown>;
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          let displayContent = originHistoryMsg.content_md;
-          let changed = false;
-          if (typeof parsed.successor_prompt === "string" && parsed.successor_prompt.length > 0) {
-            displayContent = parsed.successor_prompt;
-            changed = true;
-          }
-          if (parsed.approval_payload !== undefined) {
-            const payloadJson = JSON.stringify(parsed.approval_payload);
-            displayContent =
-              displayContent.length > 0
-                ? `${displayContent}\n\n[approval_payload]\n${payloadJson}`
-                : `[approval_payload]\n${payloadJson}`;
-            changed = true;
-          }
-          if (changed) {
-            originDisplayContentOverride = displayContent;
-          }
-        }
-      } catch {
-        // ignore invalid JSON
-      }
-    }
-  }
+  const displayHistory = await claimDisplayHistory(db, job, history, organizeSnapshotActionsJson);
 
-  const leaseToken = crypto.randomUUID();
+  const nonce = crypto.randomUUID();
+  // Capability marker on this *opaque* random lease, persisted and compared in full.
+  // Legacy leases keep their original format; a caller cannot opt in after claim.
+  const leaseToken = gates.contextFetch ? `ctx1:${nonce}` : nonce;
   const generation = job.attempt_generation + 1;
   const statements: D1PreparedStatement[] = [];
 
@@ -708,7 +853,7 @@ async function claimCandidate(
       .prepare(
         `UPDATE ai_jobs AS j
      SET status = 'running', lease_token = ?, attempt_generation = ?, lease_expires_at = ?,
-         failure_diagnostic = NULL,
+         failure_diagnostic = NULL, auxiliary_document_snapshot = ?,
          claimed_by_runner_id = ?, session_recovery_mode = ?, execution_session_id = ?,
          history_cutoff_turn_seq = CASE WHEN history_cutoff_turn_seq IS NULL
            THEN ? ELSE history_cutoff_turn_seq END,
@@ -724,6 +869,7 @@ async function claimCandidate(
         leaseToken,
         generation,
         expiresAt,
+        auxResult.pinned_snapshot ? JSON.stringify(auxResult.pinned_snapshot) : null,
         runnerId,
         mode,
         session?.id ?? null,
@@ -807,8 +953,12 @@ async function claimCandidate(
     // 通知経路の失敗は確定済みの業務応答へ波及させない。
   }
 
-  const { failure_diagnostic: _privateDiagnostic, ...claimPayload } = claimedJob;
-  return Response.json({
+  const {
+    failure_diagnostic: _privateDiagnostic,
+    auxiliary_document_snapshot: _privateSnapshot,
+    ...claimPayload
+  } = claimedJob;
+  const payload = {
     job: { ...claimPayload, provider_key: provider.provider_key },
     lease_token: leaseToken,
     attempt_generation: generation,
@@ -818,22 +968,22 @@ async function claimCandidate(
       provider_session_id: session?.provider_session_id ?? null,
       execution_session_id: session?.id ?? null,
     },
-    confirmed_history: history.map(
-      ({ id, turn_seq, server_seq, sender_type, sender_member_id, content_md }) => ({
-        id,
-        turn_seq,
-        server_seq,
-        sender_type,
-        sender_member_id,
-        content_md:
-          id === job.message_id && originDisplayContentOverride !== null
-            ? originDisplayContentOverride
-            : content_md,
-      }),
-    ),
+    confirmed_history: displayHistory,
     ...(organizeContext ? { organize_context: organizeContext } : {}),
     ...(auxiliaryContext ? { auxiliary_context: auxiliaryContext } : {}),
-  });
+  };
+  console.log(
+    JSON.stringify({
+      event: "claim_response_bytes",
+      job_id: job.id,
+      total_bytes: jsonBytes(payload),
+      project_documents_bytes: jsonBytes(auxiliaryContext?.project_documents),
+      confirmed_history_bytes: jsonBytes(payload.confirmed_history),
+      cross_reference_pack_bytes: jsonBytes(auxiliaryContext?.cross_reference_pack),
+      gates,
+    }),
+  );
+  return Response.json(payload);
 }
 
 export function replyStatements(
@@ -1038,7 +1188,7 @@ type PreparedCompletion = {
   artifactDocumentId?: string | null;
 };
 
-export function buildCompleteBatch(
+export async function buildCompleteBatch(
   db: D1Database,
   job: JobRow,
   {
@@ -1061,7 +1211,7 @@ export function buildCompleteBatch(
     nowIso,
     artifactDocumentId,
   }: PreparedCompletion,
-): D1PreparedStatement[] {
+): Promise<D1PreparedStatement[]> {
   const reservedSessionId = job.execution_session_id;
   const sessionId =
     reservedSessionId === outcome.discard_session_id
@@ -1150,7 +1300,7 @@ export function buildCompleteBatch(
       structuredActionsJson,
     }),
     ...(artifact !== null && docId !== null
-      ? buildAiArtifactInsertStatements(db, {
+      ? await buildAiArtifactInsertStatements(db, {
           job,
           artifact,
           actualModel: outcome.actual_model ?? null,
@@ -1214,6 +1364,8 @@ async function completeAck(
   db: D1Database,
   resultId: string,
   messageId: string,
+  jobId: string,
+  fresh: { fingerprint: string; turnSeq: number } | null,
   budget?: BudgetTracker,
 ): Promise<Response> {
   // ACK 生成の SELECT も result_commit の実績に含める（budget がある場合は meta の取れる
@@ -1232,7 +1384,30 @@ async function completeAck(
       .first<number>("server_seq");
   }
   if (serverSeq === null) throw new Error("Committed result message is missing");
-  return Response.json({ result_id: resultId, server_seq: serverSeq, committed: true });
+  const ack = { result_id: resultId, server_seq: serverSeq, committed: true };
+  if (fresh)
+    return Response.json({
+      ...ack,
+      result_message_id: messageId,
+      synced_history_fingerprint: fresh.fingerprint,
+      synced_through_turn_seq: fresh.turnSeq,
+      synced_through_server_seq: serverSeq,
+    });
+  // result_message_id lives on the job, not the session; never use a later session head.
+  const [res] = await db.batch<{
+    synced_history_fingerprint: string;
+    synced_through_turn_seq: number;
+    synced_through_server_seq: number;
+  }>([
+    db
+      .prepare(
+        "SELECT synced_history_fingerprint, synced_through_turn_seq, synced_through_server_seq FROM ai_execution_sessions WHERE last_committed_job_id = ? LIMIT 1",
+      )
+      .bind(jobId),
+  ]);
+  budget?.recordD1("result_commit", res?.meta.rows_read ?? 0, res?.meta.rows_written ?? 0);
+  const saved = res?.results[0];
+  return Response.json(saved ? { ...ack, result_message_id: messageId, ...saved } : ack);
 }
 
 const permanentErrors = new Set([
@@ -1394,11 +1569,55 @@ export function registerRunnerJobRoutes(
         runtimeEnvId,
         nowIso,
         expiresAt,
+        resolveClaimGates(input.capabilities, c.env),
       );
       if (response instanceof Response) return response;
       if (response === null) hadConflict = true;
     }
     return hadConflict ? c.json({ error: "conflict" }, 409) : c.body(null, 204);
+  });
+
+  app.post(`${path}/:id/context`, async (c) => {
+    const input = await readInput(c.req.raw);
+    const owner = readOwnership(input);
+    const id = c.req.param("id");
+    if (!owner.leaseToken.startsWith("ctx1:")) return conflict("already_disposed");
+    const db = c.env.APP_DB;
+    const stamp = () => new Date(now()).toISOString();
+    if (input.kind === "document")
+      return readClaimDocument(db, id, owner, stamp(), requiredString(input, "document_id"));
+    if (input.kind !== "history_full") return invalid("kind", "invalid_kind");
+    const cursor = optionalString(input, "cursor");
+    const owned = () =>
+      db
+        .prepare(`SELECT * FROM ai_jobs WHERE ${contextOwner}`)
+        .bind(id, owner.leaseToken, owner.generation, stamp())
+        .first<JobRow>();
+    const job = await owned();
+    if (!job) return conflict("already_disposed");
+    if (job.history_cutoff_turn_seq === null || job.history_cutoff_server_seq === null)
+      throw new Error("Claimed job history cutoff is missing");
+    const selection = selectConfirmedHistoryMessages(
+      await readHistory(db, job),
+      job.history_cutoff_turn_seq,
+      job.history_cutoff_server_seq,
+      job.message_id,
+    );
+    const page = pageClaimHistory(
+      await claimDisplayHistory(db, job, selection),
+      id,
+      owner.generation,
+      cursor,
+    );
+    // A lease can be lost while reading/assembling a long history.
+    if (
+      !(await db
+        .prepare(`SELECT 1 FROM ai_jobs WHERE ${contextOwner}`)
+        .bind(id, owner.leaseToken, owner.generation, stamp())
+        .first())
+    )
+      return conflict("already_disposed");
+    return page ? Response.json(page) : invalid("cursor", "invalid_cursor");
   });
 
   app.post(`${path}/:id/started`, async (c) => {
@@ -1513,7 +1732,7 @@ export function registerRunnerJobRoutes(
           job.result_payload_hash === payloadHash &&
           job.result_message_id
         ) {
-          return completeAck(db, resultId, job.result_message_id, budget);
+          return completeAck(db, resultId, job.result_message_id, job.id, null, budget);
         }
         if (job.lease_token === ownership.leaseToken) return conflict("result_mismatch");
       }
@@ -1627,7 +1846,7 @@ export function registerRunnerJobRoutes(
         ? normalizePublicSteps(publicStepItems)
         : null;
     const publicStepsJson = publicStepsForm ? serializePublicSteps(publicStepsForm) : null;
-    const statements = buildCompleteBatch(
+    const statements = await buildCompleteBatch(
       db,
       job,
       {
@@ -1673,7 +1892,14 @@ export function registerRunnerJobRoutes(
           // 通知経路の失敗は確定済みの業務応答へ波及させない。
         }
       }
-      return completeAck(db, resultId, messageId, budget);
+      return completeAck(
+        db,
+        resultId,
+        messageId,
+        job.id,
+        { fingerprint, turnSeq: job.turn_seq },
+        budget,
+      );
     }
 
     const latestJob = await countedJob(db, id, budget);

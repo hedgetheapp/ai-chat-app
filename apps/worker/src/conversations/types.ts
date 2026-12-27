@@ -128,14 +128,33 @@ export type AuxiliaryRootMessage = {
   content_md: string;
 };
 
-export type AuxiliaryPinnedDocument = {
+export type LegacyAuxiliaryPinnedDocument = {
   id: string;
   title: string;
   content_md: string;
   updated_at: string;
 };
 
+type PinnedMetadata = {
+  id: string;
+  title: string;
+  revision: number;
+  content_bytes: number;
+};
+
+export type AuxiliaryPinnedDocument = PinnedMetadata & { updated_at: string } & (
+    | { content_mode: "full"; content_md: string }
+    | { content_mode: "summary"; summary: string | null }
+  );
+
+// The snapshot stays private to claim assembly, independent of the selected wire mode.
+export type PinnedDocumentSnapshot = Pick<AuxiliaryPinnedDocument, "id"> & { revision: number };
+
 export type AuxiliaryCrossReferenceProject = {
+  documents_total?: number;
+  documents_truncated?: true;
+  tasks_total?: number;
+  tasks_truncated?: true;
   project: {
     id: string;
     name: string;
@@ -160,8 +179,13 @@ export type AuxiliaryCrossReferenceProject = {
 
 export type AuxiliaryContext = {
   root_message?: AuxiliaryRootMessage;
-  project_documents?: AuxiliaryPinnedDocument[];
-  cross_reference_pack?: AuxiliaryCrossReferenceProject[];
+  project_documents?: LegacyAuxiliaryPinnedDocument[] | AuxiliaryPinnedDocument[];
+  project_documents_omitted?: PinnedMetadata[];
+  cross_reference_pack?: AuxiliaryCrossReferenceProject[] | {
+    projects: AuxiliaryCrossReferenceProject[];
+    documents_incomplete: true;
+    documents_excluded_count: number;
+  };
   lessons?: {
     index: Array<{
       id: string;
