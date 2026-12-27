@@ -13,6 +13,13 @@ import { editNotes, noteProjection, wholeNoteSelection } from "./note-reference.
 // ②リストが開始できる文脈でない所では、タブ区切りフェンスも開かない。
 // 閉鎖条件：①は表示・選択・原文削除が1文字だけ、②は参照全体だけ。
 // 既存対照（段落の継続行はコードにしない／割り込み可能なリストのフェンス）は維持する。
+//
+// R4-fix5 仕様（第5ラウンド限定再確認の必須1件・閉鎖条件）：
+// 番号付きリストの項の下に字下げした子の箇条書きを挟んでも、次の兄弟項の
+// タブ区切りフェンスは開く（リスト文脈は深さごとに保持し、子が終われば
+// 親の文脈へ戻して兄弟判定する）。この入力でコード中の参照は文字どおりで、
+// 1文字の削除は原文の1文字だけを消し、前後の本物の参照は全体単位のまま。
+// 逆方向の対照（段落途中の擬似フェンスは開かない）は fix4 の既存テストが担う。
 
 const id = "01234567-89ab-7123-8def-000000000001";
 const token = `[📄 Note1](note:${id})`;
@@ -126,4 +133,29 @@ test("a '1.' list with a tab-separated fence after a paragraph still opens the f
   const p = noteProjection(raw);
   assert.equal(p.runs.length, 0);
   assert.equal(p.text, raw);
+});
+
+// ---- R4-fix5：子の箇条書きを挟んでも兄弟項のフェンスは開く ----
+
+test("a numbered item after a nested bullet child still opens its tab-separated fence", () => {
+  const raw = `1. 手順\n   - 補足\n2.\t~~~md\n    ${token}\n    ~~~\n`;
+  const p = noteProjection(raw);
+  assert.equal(p.runs.length, 0);
+  assert.equal(p.text, raw);
+  // コード例の中では「N」1文字の削除が原文の1文字だけを消す
+  const i = raw.indexOf("Note1");
+  assert.equal(editNotes(p, i, i + 1, "").text, raw.slice(0, i) + raw.slice(i + 1));
+});
+
+test("real references around the nested-list fence stay atomic chips", () => {
+  const raw = `${token}\n\n1. 手順\n   - 補足\n2.\t~~~md\n    ${token}\n    ~~~\n\n${token}`;
+  const p = noteProjection(raw);
+  // チップになるのは前後の本物の参照だけ（コード例の中は文字どおり）
+  assert.equal(p.runs.length, 2);
+  const mid = raw.indexOf("Note1", raw.indexOf("~~~md"));
+  assert.equal(editNotes(p, mid, mid + 1, "").text, raw.slice(0, mid) + raw.slice(mid + 1));
+  const chipStart = p.text.lastIndexOf("📄 Note1");
+  const sel = wholeNoteSelection(p, chipStart + 2, chipStart + 3);
+  assert.equal(sel.a, chipStart);
+  assert.equal(p.text.slice(sel.a, sel.b), "📄 Note1");
 });
