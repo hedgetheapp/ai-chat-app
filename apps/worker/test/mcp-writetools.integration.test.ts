@@ -2894,3 +2894,289 @@ describe("claim 詰まり再現：lease 未記録（NULL）の running な先行
     testTimeout,
   );
 });
+
+describe("claim 追い越し後の再 claim 拒否：後続の確保が確定した先行は再び走らない（2026-12-27 レビュー必須1）", () => {
+  let h: Harness;
+  const X_SECRET = "actor-x-secret-fixture-overtake";
+  beforeAll(async () => {
+    h = await createHarness();
+    await seed(h.appDb);
+    // 別宛先メンバー m-x 用の actor 接続（seed の conn-w は m-w 専用）。
+    const ts = { created_at: T0, updated_at: T0 };
+    await insert(h.appDb, "mcp_connections", {
+      ...ts,
+      id: "conn-x",
+      display_name: "Actor X",
+      member_id: "m-x",
+      qualification: "actor",
+      status: "active",
+      include_main: 0,
+      secret_hash_current: sha(X_SECRET),
+      expires_at: FAR,
+    });
+    await insert(h.appDb, "mcp_connection_project_grants", {
+      ...ts,
+      id: "grant-x",
+      connection_id: "conn-x",
+      project_id: "p-w",
+      is_active: 1,
+      revoked_at: null,
+    });
+  }, hookTimeout);
+  afterAll(async () => {
+    await h?.dispose();
+  }, hookTimeout);
+
+  async function claimOkAs(
+    secret: string,
+    jobId: string,
+    executor: string,
+    requestId: string,
+  ) {
+    const r = await callTool(h, secret, "claim_job", {
+      job_id: jobId,
+      executor_instance_id: executor,
+      claim_request_id: requestId,
+    });
+    if (!r.ok) throw new Error("claim failed: " + r.code);
+    return r.data as {
+      attempt_generation: number;
+      lease_token: string;
+      lease_expires_at: string;
+    };
+  }
+
+  async function expireLease(jobId: string): Promise<void> {
+    await h.appDb
+      .prepare("UPDATE ai_jobs SET lease_expires_at = ? WHERE id = ?")
+      .bind(PAST, jobId)
+      .run();
+  }
+
+  async function expectSuccessorReason(before: Set<string>): Promise<void> {
+    const rows = await newWriteRowsFor(h.appDb, "conn-w", before);
+    expect(rows.length).toBe(1);
+    expect(rows[0]?.summary_json ?? "").toMatch(
+      /"claim_fail_reason"\s*:\s*"successor_claimed"/,
+    );
+  }
+
+  it(
+    "同一宛先：後続が完了した後は、失効した先行を再 claim できない",
+    async () => {
+      await expireLiveLeases(h.appDb);
+      const jobA = "job-ov1-a";
+      const jobB = "job-ov1-b";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobA, turn_seq: 11 }));
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobB, turn_seq: 12 }));
+
+      const claimA = await claimOk(h, jobA, "exec-ov1", "req-ov1-a1");
+      expect(
+        okData(
+          await callTool(h, ACTOR_SECRET, "report_started", {
+            job_id: jobA,
+            attempt_generation: claimA.attempt_generation,
+            lease_token: claimA.lease_token,
+            executor_instance_id: "exec-ov1",
+          }),
+        ).started,
+      ).toBe("recorded");
+      await expireLease(jobA);
+
+      // 後続 B が追い越して確保・完了する。
+      const claimB = await claimOk(h, jobB, "exec-ov1", "req-ov1-b1");
+      const doneB = okData(
+        await callTool(h, ACTOR_SECRET, "complete_job", {
+          job_id: jobB,
+          attempt_generation: claimB.attempt_generation,
+          lease_token: claimB.lease_token,
+          executor_instance_id: "exec-ov1",
+          outcome: "completed",
+          content_md: "reply B",
+        }),
+      );
+      expect(doneB.result_id).toBe(jobB + ":1");
+
+      // 本命の断言：後続の確保が確定した以上、A は新しい世代で再び走らない。
+      // 修正前はここが成功し、結果が B, A の逆順に載る（fail-before）。
+      const before = await auditIds(h.appDb);
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "claim_job", {
+          job_id: jobA,
+          executor_instance_id: "exec-ov1",
+          claim_request_id: "req-ov1-a2",
+        }),
+        "already_claimed",
+      );
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        attempt_generation: 1,
+        lease_expires_at: PAST,
+      });
+      expect(await countMessages(h.appDb, jobA)).toBe(0);
+      await expectSuccessorReason(before);
+    },
+    testTimeout,
+  );
+
+  it(
+    "別宛先：後続が実行中（lease 生存）でも、失効した先行を再 claim できない",
+    async () => {
+      await expireLiveLeases(h.appDb);
+      const jobA = "job-ov2-a";
+      const jobB = "job-ov2-b";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobA, turn_seq: 21 }));
+      await insert(
+        h.appDb,
+        "ai_jobs",
+        jobRow({
+          id: jobB,
+          turn_seq: 22,
+          target_member_id: "m-x",
+          provider_id: "prov-o",
+        }),
+      );
+
+      const claimA = await claimOk(h, jobA, "exec-ov2", "req-ov2-a1");
+      expect(claimA.attempt_generation).toBe(1);
+      await expireLease(jobA);
+
+      // 別宛先の後続 B が追い越して確保する（同一宛先ガードは効かない範囲）。
+      const claimB = await claimOkAs(X_SECRET, jobB, "exec-ov2x", "req-ov2-b1");
+      expect(claimB.attempt_generation).toBe(1);
+      expect(await readJob(h.appDb, jobB)).toMatchObject({ status: "running" });
+
+      const before = await auditIds(h.appDb);
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "claim_job", {
+          job_id: jobA,
+          executor_instance_id: "exec-ov2",
+          claim_request_id: "req-ov2-a2",
+        }),
+        "already_claimed",
+      );
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        attempt_generation: 1,
+        lease_expires_at: PAST,
+      });
+      await expectSuccessorReason(before);
+    },
+    testTimeout,
+  );
+
+  it(
+    "別宛先：後続が失敗終端した後も、失効した先行を再 claim できない",
+    async () => {
+      await expireLiveLeases(h.appDb);
+      const jobA = "job-ov3-a";
+      const jobB = "job-ov3-b";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobA, turn_seq: 31 }));
+      await insert(
+        h.appDb,
+        "ai_jobs",
+        jobRow({
+          id: jobB,
+          turn_seq: 32,
+          target_member_id: "m-x",
+          provider_id: "prov-o",
+        }),
+      );
+
+      const claimA = await claimOk(h, jobA, "exec-ov3", "req-ov3-a1");
+      expect(claimA.attempt_generation).toBe(1);
+      await expireLease(jobA);
+
+      const claimB = await claimOkAs(X_SECRET, jobB, "exec-ov3x", "req-ov3-b1");
+      const doneB = okData(
+        await callTool(h, X_SECRET, "complete_job", {
+          job_id: jobB,
+          attempt_generation: claimB.attempt_generation,
+          lease_token: claimB.lease_token,
+          executor_instance_id: "exec-ov3x",
+          outcome: "failed",
+          error_code: "FIXTURE_FAIL",
+        }),
+      );
+      expect(doneB.result_id).toBe(jobB + ":1");
+      expect(await readJob(h.appDb, jobB)).toMatchObject({ status: "failed" });
+
+      const before = await auditIds(h.appDb);
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "claim_job", {
+          job_id: jobA,
+          executor_instance_id: "exec-ov3",
+          claim_request_id: "req-ov3-a2",
+        }),
+        "already_claimed",
+      );
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        attempt_generation: 1,
+        lease_expires_at: PAST,
+      });
+      await expectSuccessorReason(before);
+    },
+    testTimeout,
+  );
+
+  it(
+    "後続の lease が失効していても、確保が確定した以上は先行を再 claim できない",
+    async () => {
+      await expireLiveLeases(h.appDb);
+      const jobA = "job-ov4-a";
+      const jobB = "job-ov4-b";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobA, turn_seq: 41 }));
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobB, turn_seq: 42 }));
+
+      const claimA = await claimOk(h, jobA, "exec-ov4", "req-ov4-a1");
+      expect(claimA.attempt_generation).toBe(1);
+      await expireLease(jobA);
+      const claimB = await claimOk(h, jobB, "exec-ov4", "req-ov4-b1");
+      expect(claimB.attempt_generation).toBe(1);
+      // 後続 B の lease も失効させる。確保の確定は lease の生存とは別である。
+      await expireLease(jobB);
+
+      const before = await auditIds(h.appDb);
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "claim_job", {
+          job_id: jobA,
+          executor_instance_id: "exec-ov4",
+          claim_request_id: "req-ov4-a2",
+        }),
+        "already_claimed",
+      );
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        attempt_generation: 1,
+        lease_expires_at: PAST,
+      });
+      await expectSuccessorReason(before);
+    },
+    testTimeout,
+  );
+
+  it(
+    "対照：後続がまだ確保されていなければ、失効した先行自身は再 claim できる",
+    async () => {
+      await expireLiveLeases(h.appDb);
+      const jobA = "job-ov5-a";
+      const jobB = "job-ov5-b";
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobA, turn_seq: 51 }));
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobB, turn_seq: 52 }));
+
+      const claimA = await claimOk(h, jobA, "exec-ov5", "req-ov5-a1");
+      expect(claimA.attempt_generation).toBe(1);
+      await expireLease(jobA);
+
+      // B は queued のまま（世代 0）＝確保は確定していない。
+      expect(await readJob(h.appDb, jobB)).toMatchObject({
+        status: "queued",
+        attempt_generation: 0,
+      });
+      const reclaimA = await claimOk(h, jobA, "exec-ov5", "req-ov5-a2");
+      expect(reclaimA.attempt_generation).toBe(2);
+    },
+    testTimeout,
+  );
+});
