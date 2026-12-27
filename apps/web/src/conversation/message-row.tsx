@@ -1,3 +1,4 @@
+import { Copy, MessageSquareText, TextSelect } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import {
   type CSSProperties,
@@ -75,6 +76,46 @@ const desktopSnapshot = () => false;
  */
 function insideInlineThread(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest("[data-cv-thread]") !== null;
+}
+
+// Selection-only view: show precisely the already displayed row's source as text, never as HTML.
+export function SelectionTextAction({ text }: { readonly text: string }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  return (
+    <>
+      <button
+        className="cv-selection-trigger"
+        type="button"
+        onClick={(event) => {
+          event.stopPropagation();
+          const dialog = dialogRef.current;
+          if (!dialog || typeof dialog.showModal !== "function") {
+            setUnavailable(true);
+            return;
+          }
+          if (!dialog.open) dialog.showModal();
+        }}
+      >
+        <TextSelect size={16} strokeWidth={1.75} aria-hidden="true" /> テキストを選択
+      </button>
+      {unavailable && <span role="status">このブラウザーでは選択画面を開けません。</span>}
+      <dialog
+        ref={dialogRef}
+        className="cv-selection-dialog"
+        aria-label="本文のテキストを選択"
+        onContextMenu={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          // Let native Escape dismiss the top dialog, not the underlying action menu.
+          if (event.key === "Escape") event.stopPropagation();
+        }}
+      >
+        <header><strong>テキストを選択</strong></header>
+        <p className="cv-selectable-source" dir="auto">{text}</p>
+        <button type="button" onClick={() => dialogRef.current?.close()}>閉じる</button>
+      </dialog>
+    </>
+  );
 }
 
 function MessageTimestamp({ value }: { readonly value: string | number }) {
@@ -825,7 +866,7 @@ export function MessageRow({
             />
           ) : null}
           {rowMenuEnabled && !isMobile ? (
-            <div className="cv-actions">
+            <div className="cv-actions cv-confirmed-actions">
               {canToggleThread && !hasThreadEntrance && onToggleThread ? (
                 <button
                   className="cv-branch"
@@ -842,7 +883,7 @@ export function MessageRow({
                     if (event.detail !== 0) event.currentTarget.blur();
                   }}
                 >
-                  {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
+                  <MessageSquareText size={16} strokeWidth={1.75} aria-hidden="true" /> {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
                 </button>
               ) : null}
               <button
@@ -856,7 +897,7 @@ export function MessageRow({
                   if (event.detail !== 0) event.currentTarget.blur();
                 }}
               >
-                コピー
+                <Copy size={16} strokeWidth={1.75} aria-hidden="true" /> 全文をコピー
               </button>
             </div>
           ) : null}
@@ -897,6 +938,7 @@ export function MessageRow({
         data-continuation={(stageOne && adjacent.continuation) || undefined}
         data-color={stageOne && isAi ? memberColor(senderMember ?? undefined) : undefined}
         data-menu={(rowMenuEnabled && menu) || undefined}
+        data-confirmed-actions={rowMenuEnabled || undefined}
         data-board-kind={isAi ? "result" : "message"}
         {...rowMenuHandlers}
         onFocus={
@@ -1024,7 +1066,7 @@ export function MessageRow({
                   if (event.detail !== 0) event.currentTarget.blur();
                 }}
               >
-                {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
+                <MessageSquareText size={16} strokeWidth={1.75} aria-hidden="true" /> {hasExistingThread ? "スレッドを開く" : "スレッドを作成"}
               </button>
             ) : null}
             <button
@@ -1038,8 +1080,9 @@ export function MessageRow({
                 if (event.detail !== 0) event.currentTarget.blur();
               }}
             >
-              コピー
+              <Copy size={16} strokeWidth={1.75} aria-hidden="true" /> 全文をコピー
             </button>
+            <SelectionTextAction text={row.message.content_md} />
           </>,
         )}
       </article>

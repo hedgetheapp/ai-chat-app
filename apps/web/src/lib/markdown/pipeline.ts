@@ -1,3 +1,4 @@
+import { CodeBlockWithCopy } from "./code-block-with-copy";
 import type { Root as HastRoot, Properties } from "hast";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import type {
@@ -305,6 +306,7 @@ export function renderMarkdownToReact(
     Fragment,
     jsx,
     jsxs,
+    components: { pre: CodeBlockWithCopy },
     tableCellAlignToStyle: false,
   });
 }

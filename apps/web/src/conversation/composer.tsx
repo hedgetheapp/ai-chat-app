@@ -1,3 +1,4 @@
+import { Mic, Paperclip, SendHorizontal } from "lucide-react";
 import { type FormEvent, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
@@ -58,7 +59,6 @@ export function ConversationComposer({
   hasZeroEnabledProviders,
   compact = false,
   stageOne = false,
-  thread = false,
   onEnqueued,
 }: ConversationComposerProps) {
   const engine = useOutboxEngine();
@@ -112,7 +112,7 @@ export function ConversationComposer({
     const resize = () => {
       if (node.value !== content) return;
       node.style.height = "auto";
-      node.style.height = `${Math.max(30, Math.min(node.scrollHeight, 120))}px`;
+      node.style.height = `${Math.max(28, Math.min(node.scrollHeight, 120))}px`;
     };
     resize();
     let previousWidth = node.clientWidth;
@@ -131,6 +131,12 @@ export function ConversationComposer({
   const ids = selectedRecipientIds(draft);
   const selectedMember =
     ids.length === 1 ? (activeCandidates.find((m) => m.id === ids[0]) ?? null) : null;
+  // Presentation only: a stale or empty selection is never labelled "all".
+  const allSelected =
+    stageOne && !membersLoading && !membersError &&
+    activeCandidates.length > 0 && ids.length === activeCandidates.length &&
+    activeCandidates.every((m) => ids.includes(m.id)) &&
+    ids.every((id) => activeCandidates.some((m) => m.id === id));
   const multiPicker = stageOne || ids.length > 1;
   const validIds = explicitRecipients(ids, activeCandidates);
   const changeIds = (next: readonly string[]) =>
@@ -261,7 +267,7 @@ export function ConversationComposer({
           : "shrink-0 space-y-2 border-t border-border bg-surface px-4 py-3"
       }
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+      <div className="cv-address-row flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <div
           className={
             stageOne
@@ -277,7 +283,29 @@ export function ConversationComposer({
           {multiPicker && (
             <details className="cv-picker">
               <summary aria-label="宛先の選択">
-                {ids.length === 0 ? (
+                {stageOne ? (
+                  allSelected || ids.length === 0 ? (
+                    <span className="cv-recipient">
+                      {allSelected ? "宛先：全員" : "宛先を選択"} <span className="cv-caret" aria-hidden="true">▾</span>
+                    </span>
+                  ) : (
+                    <>
+                      {ids.slice(0, 4).map((id, i) => {
+                        const member = activeCandidates.find((m) => m.id === id);
+                        const name = member?.name ?? "選択不可";
+                        return (
+                          <span className="cv-recipient cv-name-chip" data-wide={i >= 2 || undefined} key={id}>
+                            <span className="cv-initial" aria-hidden="true">{member ? Array.from(name)[0] : "?"}</span>
+                            <span className="cv-chip-text">{name}</span>
+                          </span>
+                        );
+                      })}
+                      {ids.length > 2 && <span className="cv-recipient cv-more-small">+{ids.length - 2}</span>}
+                      {ids.length > 4 && <span className="cv-recipient cv-more-wide">+{ids.length - 4}</span>}
+                      <span className="cv-caret" aria-hidden="true">▾</span>
+                    </>
+                  )
+                ) : ids.length === 0 ? (
                   <span className="cv-recipient">宛先：全員 ▾</span>
                 ) : (
                   ids.map((id) => (
@@ -351,24 +379,12 @@ export function ConversationComposer({
         ) : null}
         {stageOne ? (
           <div className="cv-tools">
-            {(["添付", "音声入力"] as const).map((label) => (
-              <button key={label} type="button" disabled aria-label={label}>
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                >
-                  <path
-                    d={
-                      label === "添付"
-                        ? "M8 13l7-7a3 3 0 014 4l-9 9a5 5 0 01-7-7l10-10"
-                        : "M9 6a3 3 0 016 0v5a3 3 0 01-6 0z M5 11a7 7 0 0014 0 M12 18v4"
-                    }
-                  />
-                </svg>
-              </button>
+            {([{ label: "添付", Icon: Paperclip }, { label: "音声入力", Icon: Mic }] as const).map(({ label, Icon }) => (
+              <span key={label} title={`${label}：今後対応予定`}>
+                <button type="button" disabled aria-label={`${label}：今後対応予定`}>
+                  <Icon aria-hidden="true" size={18} strokeWidth={1.75} />
+                </button>
+              </span>
             ))}
           </div>
         ) : null}
@@ -413,13 +429,7 @@ export function ConversationComposer({
               content: event.target.value,
             })
           }
-          placeholder={
-            thread
-              ? "スレッドに返信…"
-              : stageOne
-                ? "何でも相談・タスクを投げ込む…"
-                : "メッセージを入力"
-          }
+          placeholder="メッセージを入力"
           className="min-h-[44px] w-full flex-1 resize-y rounded-[var(--radius-md)] border border-input bg-surface px-3 py-2 text-sm leading-[var(--density-message-leading)] text-foreground placeholder:text-muted-foreground"
         />
         <Button
@@ -432,9 +442,7 @@ export function ConversationComposer({
           className="min-h-[var(--size-touch-target-min)] shrink-0"
         >
           {stageOne ? (
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M2 3l20 9-20 9 3-8 10-1-10-1z" />
-            </svg>
+            <SendHorizontal aria-hidden="true" size={18} strokeWidth={1.75} />
           ) : submitting ? (
             "保存中…"
           ) : (
