@@ -820,8 +820,9 @@
 }
 @media (width < 960px) {
   .doc-editor-aux {
-    position: sticky;
-    inset-block-end: 0;
+    position: fixed;
+    /* top/left/width are measured in layout-viewport CSS pixels by the editor. */
+    box-sizing: border-box;
     z-index: 2;
     display: flex;
     align-items: center;
@@ -829,15 +830,21 @@
     gap: 2px;
     overflow-x: auto;
     background: var(--color-surface);
+    color: var(--color-foreground);
   }
-  .doc .doc-editor-aux button {
+  .doc-editor-aux button {
     flex: none;
     min-height: 0;
     block-size: 32px;
     min-inline-size: 32px;
     padding: 0 0.25rem;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
   }
-  .doc .doc-editor-aux .doc-aux-dismiss {
+  .doc-editor-aux button:disabled {
+    opacity: 0.55;
+  }
+  .doc-editor-aux .doc-aux-dismiss {
     margin-inline-start: auto;
     border-inline-start: 1px solid var(--color-border);
   }

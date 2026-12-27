@@ -1,4 +1,5 @@
 import { type MouseEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { DocumentMarkdown as Markdown } from "./document-markdown";
 import { caretBox, hitSourcePoint, logicalGutter, selectionBoxes } from "./g7-editor-geometry";
 import {
@@ -24,6 +25,7 @@ import {
   type SourceSelection,
 } from "./g7-selection";
 import { cursorBand } from "./g7-view-state";
+import { type AccessoryPlacement, observeKeyboardAccessory } from "./keyboard-viewport";
 import { editUnits, insertMark, marks, selected, sourceLine } from "./live-preview";
 
 type HistoryItem = {
@@ -557,6 +559,32 @@ export function Editor({
     sync();
   }
   const [auxFocus, setAuxFocus] = useState(false);
+  const auxiliary = useRef<HTMLDivElement>(null);
+  const [accessory, setAccessory] = useState<AccessoryPlacement | null>(null);
+  const editing = (focused || auxFocus) && !disabled && !readOnly;
+  useLayoutEffect(() => {
+    if (!editing) {
+      setAccessory(null);
+      return;
+    }
+    return observeKeyboardAccessory((measuredPlacement) => {
+      const active = document.activeElement;
+      const next =
+        active === el.current || (active && auxiliary.current?.contains(active))
+          ? measuredPlacement
+          : null;
+      setAccessory((old) =>
+        old?.top === next?.top && old?.left === next?.left && old?.width === next?.width
+          ? old
+          : next,
+      );
+    });
+  }, [editing]);
+  useLayoutEffect(() => {
+    // A focused accessory can disappear on keyboard close without native blur.
+    // Drop only accessory ownership, not the textarea selection or IME state.
+    if ((!accessory || !editing) && auxFocus) setAuxFocus(false);
+  }, [accessory, editing, auxFocus]);
   return (
     <fieldset disabled={disabled} className="doc-note-editor">
       {showTitle && (
@@ -708,7 +736,7 @@ export function Editor({
           }}
           onBlur={(event) => {
             const next = event.relatedTarget;
-            setAuxFocus(next instanceof Element && !!next.closest(".doc-editor-aux"));
+            setAuxFocus(next instanceof Node && !!auxiliary.current?.contains(next));
             setFocused(false);
             dragStart.current = null;
             mappedSelection.current = null;
@@ -746,54 +774,59 @@ export function Editor({
           }}
         />
       </div>
-      {(focused || auxFocus) && (
-        // biome-ignore lint/a11y/useSemanticElements: Keep the named accessory group inside the editor fieldset without nesting fieldset sizing, borders and padding.
-        <div
-          className="doc-editor-aux"
-          role="group"
-          aria-label="モバイル書式補助"
-          onFocus={() => setAuxFocus(true)}
-          onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget as Node | null))
-              setAuxFocus(false);
-          }}
-        >
-          {(
-            [
-              [marks[0], "H2"],
-              [marks[1], "B"],
-              [["箇条書き", "- ", ""], "箇条書き"],
-              [marks[2], "チェック"],
-              [marks[3], "リンク"],
-            ] as const
-          ).map(([[name, l, r], label]) => (
-            <button
-              key={name}
-              type="button"
-              aria-label={`補助：${name}`}
-              disabled={readOnly || composing}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => format(l, r)}
-            >
-              {label}
-            </button>
-          ))}
-          <button
-            className="doc-aux-dismiss"
-            type="button"
-            aria-label="本文のフォーカスを外す"
-            disabled={composing}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={(event) => {
-              el.current?.blur();
-              event.currentTarget.blur();
-              setAuxFocus(false);
+      {editing &&
+        accessory &&
+        createPortal(
+          // biome-ignore lint/a11y/useSemanticElements: Preserve the named accessory group without adding a nested fieldset.
+          <div
+            ref={auxiliary}
+            className="doc-editor-aux"
+            style={accessory}
+            role="group"
+            aria-label="モバイル書式補助"
+            onFocus={() => setAuxFocus(true)}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+                setAuxFocus(false);
             }}
           >
-            ⌄
-          </button>
-        </div>
-      )}
+            {(
+              [
+                [marks[0], "H2"],
+                [marks[1], "B"],
+                [["箇条書き", "- ", ""], "箇条書き"],
+                [marks[2], "チェック"],
+                [marks[3], "リンク"],
+              ] as const
+            ).map(([[name, l, r], label]) => (
+              <button
+                key={name}
+                type="button"
+                aria-label={`補助：${name}`}
+                disabled={disabled || readOnly || composing}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => format(l, r)}
+              >
+                {label}
+              </button>
+            ))}
+            <button
+              className="doc-aux-dismiss"
+              type="button"
+              aria-label="本文のフォーカスを外す"
+              disabled={disabled || composing}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={(event) => {
+                el.current?.blur();
+                event.currentTarget.blur();
+                setAuxFocus(false);
+              }}
+            >
+              ⌄
+            </button>
+          </div>,
+          document.body,
+        )}
     </fieldset>
   );
 }
