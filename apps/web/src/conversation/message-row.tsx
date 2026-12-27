@@ -748,9 +748,7 @@ export function MessageRow({
                     }
                     thread={
                       canToggleThread && onToggleThread
-                        ? () => {
-                            if (!isThreadExpanded) onToggleThread(row.message_id, true);
-                          }
+                        ? () => onToggleThread(row.message_id, true)
                         : undefined
                     }
                   >

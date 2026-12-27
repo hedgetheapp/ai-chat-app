@@ -1,4 +1,12 @@
-import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { FetchErrorView } from "../components/anomaly";
 import { Markdown } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
@@ -80,6 +88,14 @@ export function InlineThread({
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [failed, setFailed] = useState(false);
   const { conversation_id: parentId, project_id: projectId, id: rootId } = rootMessage;
+  const isPendingSubmitting = useSyncExternalStore(
+    (notify) =>
+      isPending
+        ? conversationSessionStore.subscribePendingThreadDraft(parentId, rootId, notify)
+        : () => {},
+    () =>
+      isPending ? conversationSessionStore.isPendingThreadSubmitting(parentId, rootId) : false,
+  );
   useLayoutEffect(() => {
     void retry;
     setDetail(null);
@@ -222,11 +238,22 @@ export function InlineThread({
               スレッド情報を再取得
             </Button>
           ) : null}
+          {isPendingSubmitting ? (
+            <span role="status" className="text-xs text-muted-foreground">
+              スレッド作成中…
+            </span>
+          ) : null}
           {threadIsArchived ? (
             <span className="text-xs text-muted-foreground">アーカイブ済みスレッド</span>
           ) : null}
         </div>
-        <Button variant="ghost" size="sm" onClick={onClose}>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={isPendingSubmitting}
+          title={isPendingSubmitting ? "スレッド作成中は閉じられません" : undefined}
+          onClick={onClose}
+        >
           スレッドを閉じる
         </Button>
       </div>

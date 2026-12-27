@@ -165,6 +165,7 @@ export interface PendingExpandedThreadEntry {
   readonly rootMessageId: string;
   readonly title: string;
   readonly isArchived: false;
+  readonly pendingSessionId?: string;
 }
 
 export type ExpandedThreadEntry = ConfirmedExpandedThreadEntry | PendingExpandedThreadEntry;

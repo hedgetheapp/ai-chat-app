@@ -11,6 +11,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { fetchMembers } from "./api";
+import { conversationSessionStore } from "./store";
 import { ThreadCardDetail } from "./thread-card-detail";
 import { type IndexSnapshot, requestIndex, type ThreadRef } from "./thread-index-model";
 import type { ConversationMember, ProjectViewTab } from "./types";
@@ -270,6 +271,16 @@ export function ThreadWorkspace({
     return () => ac.abort();
   }, [needMembers, seq]);
   const allowed = useCallback(() => {
+    const current = targetRef.current;
+    if (
+      current?.kind === "origin" &&
+      current.ref.id === null &&
+      conversationSessionStore.isPendingThreadSubmitting(current.ref.parent_id, current.ref.root_id)
+    ) {
+      setNotice("スレッド作成中です。完了するまで閉じたり切り替えたりできません。");
+      setTab("thread");
+      return false;
+    }
     if (!(dirtyNowRef.current?.() ?? dirtyRef.current)) return true;
     setNotice(
       "未保存の入力があります。元のスレッドで保存するか既存の編集操作で取り消してから切り替えてください。",

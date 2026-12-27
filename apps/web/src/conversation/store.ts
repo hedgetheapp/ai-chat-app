@@ -24,6 +24,22 @@ function snapshotDraft(prev: ComposerDraftState, next: ComposerDraftState): Comp
   };
 }
 
+function isDraftEmptyAndClean(draft: ComposerDraftState): boolean {
+  return (
+    draft.content === "" &&
+    draft.recipientMemberIds.length === 0 &&
+    draft.saveError === null &&
+    draft.saveOutcomeUnknown !== true
+  );
+}
+
+export type PromotePendingResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: "locked" | "existing_draft" | "save_outcome_unknown" | "stale_session";
+    };
+
 const DEFAULT_COMPOSER_DRAFT: ComposerDraftState = {
   content: "",
   recipientMemberIds: [],
@@ -58,6 +74,7 @@ class ConversationSessionStore {
   private readonly pendingThreadDrafts = new Map<string, ComposerDraftState>();
   private readonly pendingThreadDraftListeners = new Map<string, Set<() => void>>();
   private readonly pendingThreadSends = new Map<string, symbol>();
+  private pendingSessionSeq = 0;
   private readonly threadPositions = new Map<string, ScrollPosition>();
   private readonly workspaces = new Map<string, ProjectWorkspaceState>();
   private readonly viewListeners = new Map<string, Set<() => void>>();
@@ -177,7 +194,13 @@ class ConversationSessionStore {
     this.views.set(conversationId, normalized);
     if (next.expandedThreads !== prev.expandedThreads) {
       for (const [rootMsgId, prevEntry] of Object.entries(prev.expandedThreads)) {
-        if (prevEntry.threadConversationId === null && !(rootMsgId in next.expandedThreads)) {
+        const nextEntry = next.expandedThreads[rootMsgId];
+        if (
+          prevEntry.threadConversationId === null &&
+          (!nextEntry ||
+            (nextEntry.threadConversationId === null &&
+              nextEntry.pendingSessionId !== prevEntry.pendingSessionId))
+        ) {
           this.clearPendingThreadDraft(conversationId, rootMsgId);
         }
       }
@@ -197,12 +220,23 @@ class ConversationSessionStore {
     });
   }
 
+  private nextPendingSessionId(): string {
+    return `pending-${++this.pendingSessionSeq}`;
+  }
+
   expandThread(parentConversationId: string, entry: ExpandedThreadEntry): void {
+    const normalized: ExpandedThreadEntry =
+      entry.threadConversationId === null
+        ? {
+            ...entry,
+            pendingSessionId: entry.pendingSessionId ?? this.nextPendingSessionId(),
+          }
+        : entry;
     this.updateViewState(parentConversationId, (prev) => ({
       ...prev,
       expandedThreads: {
         ...prev.expandedThreads,
-        [entry.rootMessageId]: entry,
+        [normalized.rootMessageId]: normalized,
       },
     }));
   }
@@ -362,7 +396,25 @@ class ConversationSessionStore {
     parentConversationId: string,
     rootMessageId: string,
     threadConversationId: string,
-  ): void {
+    expectedPendingSessionId?: string,
+  ): PromotePendingResult {
+    if (expectedPendingSessionId !== undefined) {
+      const currentEntry = this.getViewState(parentConversationId).expandedThreads[rootMessageId];
+      if (
+        !currentEntry ||
+        currentEntry.threadConversationId !== null ||
+        currentEntry.pendingSessionId !== expectedPendingSessionId
+      ) {
+        return { ok: false, reason: "stale_session" };
+      }
+    }
+    const targetDraft = this.getViewState(threadConversationId).composerDraft;
+    if (targetDraft.saveOutcomeUnknown === true) {
+      return { ok: false, reason: "save_outcome_unknown" };
+    }
+    if (!isDraftEmptyAndClean(targetDraft)) {
+      return { ok: false, reason: "existing_draft" };
+    }
     const key = this.pendingThreadKey(parentConversationId, rootMessageId);
     const pending = this.pendingThreadDrafts.get(key);
     this.pendingThreadDrafts.delete(key);
@@ -374,6 +426,28 @@ class ConversationSessionStore {
       }));
     }
     this.emitPendingThreadDraft(key);
+    return { ok: true };
+  }
+
+  /**
+   * 作成POST中に編集世代が変わった場合でも、実スレッドがロックされておらず
+   * 既存下書きが空であれば元本文・宛先・エラー理由を回復先へ退避する。
+   */
+  preservePendingDraftForRecovery(
+    threadConversationId: string,
+    content: string,
+    recipientMemberIds: readonly string[],
+    saveError: string,
+  ): boolean {
+    if (this.sends.has(threadConversationId)) return false;
+    const existing = this.getViewState(threadConversationId).composerDraft;
+    if (!isDraftEmptyAndClean(existing)) return false;
+    this.setComposerDraft(threadConversationId, {
+      content,
+      recipientMemberIds: [...recipientMemberIds],
+      saveError,
+    });
+    return true;
   }
 
   subscribePendingThreadDraft(
@@ -425,6 +499,7 @@ class ConversationSessionStore {
   resetForTest(): void {
     this.sends.clear();
     this.pendingThreadSends.clear();
+    this.pendingSessionSeq = 0;
     this.pendingThreadDrafts.clear();
     this.pendingThreadDraftListeners.clear();
     this.threadPositions.clear();

@@ -711,6 +711,14 @@ export function ConversationView({
           if (owns) w?.setTab("thread");
           return null;
         }
+        if (
+          existing?.threadConversationId === null &&
+          conversationSessionStore.isPendingThreadSubmitting(conversationId, rootMessageId)
+        ) {
+          const msg = "スレッド作成中です。完了するまで閉じられません";
+          setThreadActionError(msg);
+          return msg;
+        }
         if (owns && w?.close() === false) return "未保存の入力があります";
         threadComposerOwner.current++;
         setThreadComposerRequest(null);
@@ -1158,6 +1166,18 @@ export function ConversationView({
                               projects={projects}
                               hasZeroEnabledProviders={hasZeroEnabledProviders}
                               onClose={() => {
+                                if (
+                                  expandedThread.threadConversationId === null &&
+                                  conversationSessionStore.isPendingThreadSubmitting(
+                                    conversationId,
+                                    row.message_id,
+                                  )
+                                ) {
+                                  setThreadActionError(
+                                    "スレッド作成中です。完了するまで閉じられません",
+                                  );
+                                  return;
+                                }
                                 const w = activeWorkspace.current;
                                 if (w?.close() !== false)
                                   conversationSessionStore.collapseThread(
