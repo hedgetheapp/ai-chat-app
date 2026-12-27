@@ -110,8 +110,9 @@ describe("pending origin: presentation-only evidence and negative UI cases", () 
 	});
 	it("manual input is still a normal retained draft; hint cannot replace it", () => {
 		const { slot } = renderPending();
-		fireEvent.change(screen.getByLabelText("本文"), { target: {value:"first"} });
-		fireEvent.change(screen.getByLabelText("宛先"), { target: {value:"m"} });
+		fireEvent.change(screen.getByRole("textbox", { name: "スレッドへのメッセージ" }), { target: {value:"first"} });
+		fireEvent.click(screen.getByLabelText("宛先の選択"));
+		fireEvent.click(screen.getByRole("checkbox", { name: "既知の候補" }));
 		expect(slot.get()?.local.draft).toEqual({content:"first",recipientMemberIds:["m"]});
 		expect(screen.queryByText(/起点メンバー（選択候補・未選択）/)).toBeNull();
 		fireEvent.click(screen.getByText("閉じる"));

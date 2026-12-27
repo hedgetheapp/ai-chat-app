@@ -108,10 +108,11 @@ function setup() {
 	return slot;
 }
 function edit() {
-	fireEvent.change(screen.getByLabelText("本文"), {
+	fireEvent.change(screen.getByRole("textbox", { name: "スレッドへのメッセージ" }), {
 		target: { value: "first" },
 	});
-	fireEvent.change(screen.getByLabelText("宛先"), { target: { value: "m" } });
+	fireEvent.click(screen.getByLabelText("宛先の選択"));
+	fireEvent.click(screen.getByRole("checkbox", { name: "メンバー" }));
 }
 beforeEach(() => {
 	store.resetForTest();
@@ -147,13 +148,13 @@ describe("専用パネルの未確定→送信", () => {
 		io.enqueue
 			.mockResolvedValueOnce({ ok: false, message: "拒否" })
 			.mockResolvedValueOnce({ ok: true });
-		fireEvent.click(screen.getByText("送信"));
-		await screen.findByText("拒否");
+		fireEvent.click(screen.getByRole("button", { name: "送信" }));
+		await screen.findByText(/拒否/);
 		expect(
 			store.getViewState("p").expandedThreads.r?.threadConversationId,
 		).toBe("real-r");
 		expect(io.create).toHaveBeenCalledExactlyOnceWith("p", "r");
-		fireEvent.click(screen.getByText("送信"));
+		fireEvent.click(screen.getByRole("button", { name: "送信" }));
 		await waitFor(() => expect(slot.get()).toBeNull());
 		expect(io.enqueue.mock.calls.map((call) => call[0])).toEqual(
 			Array.from({ length: 2 }, () => ({

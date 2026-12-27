@@ -1,9 +1,10 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Markdown } from "../components/markdown";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
 import { ConversationApiError, createOrOpenThread } from "./api";
-import { explicitRecipients, storageBlocked } from "./composer";
+import { ComposerSurface, explicitRecipients, storageBlocked } from "./composer";
+import { localComposerController } from "./composer-controller-local";
 import { matchesThread } from "./landing";
 import { conversationSessionStore as store } from "./store";
 import {
@@ -20,6 +21,7 @@ type Props = {
 	eligibleRoot: () => boolean;
 	/** Presentation-only read, never a send prerequisite or source of recipients. */
 	readOrigin?: () => PendingOriginDisplay | null;
+	readInitialRecipient?: () => string | null;
 	members: readonly ConversationMember[];
 	blocked: boolean;
 	close: () => void;
@@ -38,6 +40,7 @@ function PendingOriginCard({ props }: { props: Props }) {
 	const engine = useOutboxEngine();
 	const snap = useOutboxSnapshot();
 	const activation = props.state.local.binding.activation;
+	const generationLive = useRef(false);
 	const [grant, setGrant] = useState<{
 		engine: typeof engine;
 		activation: symbol;
@@ -48,25 +51,40 @@ function PendingOriginCard({ props }: { props: Props }) {
 			try { return originGeneration(engine.getSnapshot()); } catch { return null; }
 		};
 		const generation = read();
+		generationLive.current = generation !== null;
 		setGrant({ engine, activation, generation });
 		// Once unknown or revoked, never restore the old origin card from cached text.
 		const unsub = engine.subscribeSnapshot(next => {
 			if (originGeneration(next) !== generation || read() !== generation) {
+				generationLive.current = false;
 				setGrant(old => old?.engine === engine && old.activation === activation
 					? { ...old, generation: null } : old);
 			}
 		});
-		if (read() !== generation) setGrant({ engine, activation, generation: null });
-		return unsub;
+		if (read() !== generation) {
+			generationLive.current = false;
+			setGrant({ engine, activation, generation: null });
+		}
+		return () => { generationLive.current = false; unsub(); };
 	}, [activation, engine]);
 
 	const fresh = () => {
 		try { return originGeneration(engine.getSnapshot()); } catch { return null; }
 	};
-	if (!props.visible || props.blocked || props.state.phase !== "edit" ||
-		props.slot.get() !== props.state || !grant || grant.engine !== engine || grant.activation !== activation ||
-		grant.generation === null || grant.generation !== originGeneration(snap) ||
-		grant.generation !== fresh() || !props.readOrigin) return null;
+	const grantValid = () => generationLive.current && props.visible && !props.blocked &&
+		props.state.phase === "edit" && props.slot.get() === props.state && grant !== null &&
+		grant.engine === engine && grant.activation === activation && grant.generation !== null &&
+		grant.generation === originGeneration(snap) && grant.generation === fresh();
+	// Resolve again after commit; a render-time candidate is not authority to
+	// write. Re-read the engine and slot, and let the slot reject user edits.
+	useLayoutEffect(() => {
+		if (!props.readInitialRecipient || !grantValid()) return;
+		let id: string | null;
+		try { id = props.eligibleRoot() ? props.readInitialRecipient() : null; }
+		catch { return; }
+		if (id && grantValid()) props.slot.applyInitialRecipient(props.state, id);
+	});
+	if (!grantValid() || !props.readOrigin) return null;
 	let origin: PendingOriginDisplay | null;
 	try {
 		origin = props.eligibleRoot() ? props.readOrigin() : null;
@@ -91,7 +109,7 @@ function PendingOriginCard({ props }: { props: Props }) {
 
 export function PendingThreadPanel(props: Props) {
 	const engine = useOutboxEngine(),
-		snap = useOutboxSnapshot(),
+		surfaceId = useId(),
 		live = useRef<Props | null>(null),
 		ime = useRef(false);
 	useLayoutEffect(() => {
@@ -157,75 +175,28 @@ export function PendingThreadPanel(props: Props) {
 				}),
 			complete: () => live.current?.onSent(),
 		});
-	const frozen = state.phase !== "edit",
-		busy = slot.busy(),
-		selected = draft.recipientMemberIds[0] ?? "";
+	const busy = slot.busy();
+	const controller = localComposerController(slot, state, send,
+		() => live.current?.slot === slot && live.current.state === state && live.current.visible);
 	return createPortal(
 		<section hidden={!visible} aria-label="スレッドの最初の投稿" className="min-w-0 rounded-[var(--radius-md)] border border-border-strong bg-background">
 			<h3 className="border-b border-border px-3 py-2 text-sm font-semibold">{state.real?.title || "スレッドで話す"}</h3>
-			{props.readOrigin && <PendingOriginCard props={props} />}
-			<form
-				className="shrink-0 space-y-2 border-t border-border bg-surface p-3"
-				onSubmit={(e) => {
-					e.preventDefault();
-					if (!ime.current) void send();
-				}}
-			>
-				<label className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
-					宛先
-					<select
-						className="min-h-8 min-w-0 flex-1 rounded-[var(--radius-md)] border border-input bg-surface px-2 py-1 text-xs text-foreground"
-						value={selected}
-						disabled={frozen || props.blocked}
-						onChange={(e) =>
-							slot.update(state, {
-								recipientMemberIds: e.target.value ? [e.target.value] : [],
-							})
-						}
-					>
-						<option value="">宛先を選択</option>
-						{members
-							.filter((m) => !m.is_archived)
-							.map((m) => (
-								<option key={m.id} value={m.id}>
-									{m.name}
-								</option>
-							))}
-					</select>
-				</label>
-				<label className="block min-w-0 text-xs text-muted-foreground">
-					本文
-					<textarea
-						className="min-h-[44px] w-full min-w-0 resize-y rounded-[var(--radius-md)] border border-input bg-surface px-3 py-2 text-sm text-foreground"
-						rows={2}
-						value={draft.content}
-						readOnly={frozen}
-						onCompositionStart={() => {
-							ime.current = true;
-						}}
-						onCompositionEnd={() => {
-							ime.current = false;
-						}}
-						onChange={(e) => slot.update(state, { content: e.target.value })}
-					/>
-				</label>
-				<button
-					className="min-h-[var(--size-touch-target-min)] rounded-[var(--radius-md)] border border-border px-3 py-1 text-sm"
-					type="submit"
-					disabled={
-						!visible ||
-						frozen ||
-						props.blocked ||
-						storageBlocked(snap) ||
-						!draft.content.trim() ||
-						!explicitRecipients(draft.recipientMemberIds, members) ||
-						state.real?.archived
-					}
-				>
-					送信
-				</button>
-			</form>
-			{state.error && <p role="alert">{state.error}</p>}
+			{(props.readOrigin || props.readInitialRecipient) && <PendingOriginCard props={props} />}
+			<ComposerSurface
+				controller={controller}
+				surfaceId={surfaceId}
+				compositionRef={ime}
+				targetLabel="スレッド"
+				candidateMembers={members}
+				membersLoading={props.blocked || !visible}
+				isArchived={!!state.real?.archived}
+				hasZeroEnabledProviders={false}
+				stageOne
+				compact
+			/>
+			{(state.phase === "unknown-create" || state.phase === "unknown-save") && state.error && (
+				<p role="alert" className="px-3 py-2 text-xs font-medium text-state-failed-foreground">{state.error}</p>
+			)}
 			<button type="button" disabled={busy} onClick={props.close}>
 				閉じる
 			</button>

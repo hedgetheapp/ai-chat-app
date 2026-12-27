@@ -20,7 +20,7 @@ const V = (b: PendingThreadBinding, patch: Partial<ConfirmedMessage> = {}): Conv
   message: {
     id: b.rootMessageId, conversation_id: b.parentId, project_id: b.projectId,
     server_seq: 1, turn_seq: 1, sender_type: "ai_member", sender_member_id: b.rootMemberId,
-    content_md: body, delivery_status: "accepted", job_id: null,
+    content_md: body, delivery_status: "completed", job_id: null,
     created_at: "2026-12-27T07:00:00Z", updated_at: "2026-12-27T07:00:00Z",
     ...patch,
   },
@@ -36,7 +36,7 @@ describe("verifiedPendingInitialRecipient (R3b)", () => {
 
   it("returns null for a user root (no origin member to auto-set)", () => {
     const b = binding({ rootMemberId: null });
-    const root = V(b, { sender_type: "user", sender_member_id: null });
+    const root = V(b, { sender_type: "user", sender_member_id: null, delivery_status: "accepted" });
     expect(verifiedPendingInitialRecipient(b, [root], [root], [member], [member])).toBeNull();
   });
 
