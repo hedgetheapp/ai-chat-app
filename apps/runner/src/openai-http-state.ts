@@ -76,8 +76,25 @@ export function transitionOpenAiHttpState(
     case "inference_succeeded":
       return { name: "active", observedAt };
     case "usage_observed":
-      if (event.quotaExhausted)
-        return { name: "suspended_quota", window: event.window ?? "unknown", observedAt };
+      if (event.quotaExhausted) {
+        const prior = state.name === "suspended_quota" ? state : undefined;
+        const window = event.window ?? prior?.window ?? "unknown";
+        // Retry-After is relative to the observation that set it, not this one.
+        if (prior && prior.retryAfterSec !== undefined) {
+          const expiresAt = Date.parse(prior.observedAt) + prior.retryAfterSec * 1000;
+          const now = Date.parse(observedAt);
+          // An unusable observation time cannot prove expiry. Keep the old anchor.
+          if (!Number.isFinite(now)) return { ...prior, window };
+          if (expiresAt > now)
+            return {
+              name: "suspended_quota",
+              window,
+              observedAt,
+              retryAfterSec: (expiresAt - now) / 1000,
+            };
+        }
+        return { name: "suspended_quota", window, observedAt };
+      }
       return state.name === "suspended_quota"
         ? { name: "connected_unverified", observedAt }
         : state;

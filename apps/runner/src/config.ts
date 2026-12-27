@@ -135,6 +135,10 @@ function positiveInteger(raw: string | undefined, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+function toolMaxRounds(raw: string | undefined): number {
+  return raw?.trim() === "0" ? 0 : positiveInteger(raw, OPENAI_HTTP_DEFAULTS.toolMaxRounds);
+}
+
 export const OPENAI_HTTP_DEFAULTS = {
   baseUrl: "https://cloud.stencil.so/v1",
   providerKey: "stencil_glimmer",
@@ -235,10 +239,7 @@ export function loadConfig(
       env.RUNNER_OPENAI_HTTP_OP_TOKEN_FILE,
       OPENAI_HTTP_DEFAULTS.tokenFile,
     ),
-    openAiHttpToolMaxRounds: positiveInteger(
-      env.RUNNER_OPENAI_HTTP_TOOL_MAX_ROUNDS,
-      OPENAI_HTTP_DEFAULTS.toolMaxRounds,
-    ),
+    openAiHttpToolMaxRounds: toolMaxRounds(env.RUNNER_OPENAI_HTTP_TOOL_MAX_ROUNDS),
     agyBin: env.AGY_BIN?.trim() || defaultAgyBin(),
     codexBin: env.CODEX_BIN?.trim() || defaultCodexBin(),
     chatgptPlanBin: env.CHATGPT_PLAN_BIN?.trim() || defaultChatgptPlanBin(),

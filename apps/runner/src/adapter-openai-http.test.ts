@@ -241,6 +241,7 @@ describe("OpenAiHttpAdapter.start", () => {
       jobId: i.jobId,
       leaseToken: "dummy-lease",
       generation: 3,
+      signal: expect.any(AbortSignal),
     });
     expect(impl.mock.calls.map((c) => c[0])).toEqual([
       { kind: "document", documentId: "private-doc" },

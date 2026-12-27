@@ -144,3 +144,117 @@ describe("fixed transition table", () => {
     });
   });
 });
+
+describe("usage observations preserve the 429 deadline", () => {
+  const start = Date.parse("2026-01-01T00:00:00.000Z");
+  const stamp = (ms: number) => new Date(start + ms).toISOString();
+  const limited = () =>
+    next(active, {
+      type: "inference_failed",
+      kind: "rate_limited",
+      retryAfterSec: 120,
+      at: stamp(0),
+    });
+  const exhausted = (ms: number): Event => ({
+    type: "usage_observed",
+    quotaExhausted: true,
+    at: stamp(ms),
+  });
+
+  it("keeps 00:02:00 as the deadline after an observation at +5s", () => {
+    expect(next(limited(), exhausted(5000))).toEqual({
+      name: "suspended_quota",
+      observedAt: stamp(5000),
+      window: "unknown",
+      retryAfterSec: 115,
+    });
+  });
+
+  it("does not move the absolute deadline across repeated subsecond observations", () => {
+    let state = limited();
+    for (const ms of [1, 5000, 5125, 5125, 119999]) {
+      state = next(state, exhausted(ms));
+      if (state.name !== "suspended_quota" || state.retryAfterSec === undefined)
+        throw new Error("waiting deadline lost");
+      expect(state.observedAt).toBe(stamp(ms));
+      expect(Date.parse(state.observedAt) + state.retryAfterSec * 1000).toBe(start + 120000);
+    }
+  });
+
+  it("omits the expired delay both at the boundary and afterwards", () => {
+    for (const ms of [120000, 120001]) {
+      const state = next(next(limited(), exhausted(5125)), exhausted(ms));
+      expect(state).toEqual({ name: "suspended_quota", window: "unknown", observedAt: stamp(ms) });
+      expect(state).not.toHaveProperty("retryAfterSec");
+    }
+  });
+
+  it("retains the last known window when omitted, and takes an explicit replacement", () => {
+    const seen = next(limited(), {
+      type: "usage_observed",
+      quotaExhausted: true,
+      window: "weekly",
+      at: stamp(5000),
+    });
+    expect(next(seen, exhausted(6000))).toEqual({
+      name: "suspended_quota",
+      observedAt: stamp(6000),
+      window: "weekly",
+      retryAfterSec: 114,
+    });
+    const changed = next(seen, {
+      type: "usage_observed",
+      quotaExhausted: true,
+      at: stamp(7000),
+      window: "rolling_5h",
+    });
+    expect(changed).toEqual({
+      name: "suspended_quota",
+      observedAt: stamp(7000),
+      window: "rolling_5h",
+      retryAfterSec: 113,
+    });
+    expect(next(changed, exhausted(120001))).toEqual({
+      name: "suspended_quota",
+      observedAt: stamp(120001),
+      window: "rolling_5h",
+    });
+  });
+
+  it("still replaces the delay on a new 429 and clears it on observed recovery", () => {
+    const seen = next(limited(), exhausted(5000));
+    const fresh = next(seen, {
+      type: "inference_failed",
+      kind: "rate_limited",
+      retryAfterSec: 10,
+      at: stamp(6000),
+    });
+    expect(fresh).toEqual({
+      name: "suspended_quota",
+      observedAt: stamp(6000),
+      window: "unknown",
+      retryAfterSec: 10,
+    });
+    expect(next(fresh, exhausted(16000))).not.toHaveProperty("retryAfterSec");
+    expect(next(seen, { type: "usage_observed", quotaExhausted: false, at: stamp(6000) })).toEqual({
+      name: "connected_unverified",
+      observedAt: stamp(6000),
+    });
+  });
+
+  it("does not discard a known deadline on an undated exhausted observation", () => {
+    expect(
+      next(limited(), {
+        type: "usage_observed",
+        quotaExhausted: true,
+        window: "weekly",
+        at: "not-a-date",
+      }),
+    ).toEqual({
+      name: "suspended_quota",
+      observedAt: stamp(0),
+      window: "weekly",
+      retryAfterSec: 120,
+    });
+  });
+});

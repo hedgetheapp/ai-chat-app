@@ -141,9 +141,9 @@ function buildAdapters(
       stateStore,
       timeoutMs: resolved.adapterTimeoutMs,
       maxToolRounds: config.openAiHttpToolMaxRounds ?? defaults.toolMaxRounds,
-      contextFetcherFactory: ({ jobId, leaseToken, generation }) => {
+      contextFetcherFactory: ({ jobId, leaseToken, generation, signal }) => {
         const ownership = { leaseToken, generation };
-        return (request) => contextApi.fetchContext(jobId, ownership, request);
+        return (request) => contextApi.fetchContext(jobId, ownership, request, signal);
       },
     });
     openAiHttpObservers.set(adapter, observer);

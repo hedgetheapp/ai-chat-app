@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { WorkerApi, WorkerApiError } from "./worker-api";
+import { executeOpenAiHttpTool } from "./openai-http-tools";
+import { WorkerApi, WorkerApiError, WorkerApiNetworkError } from "./worker-api";
 
 const ownership = { leaseToken: "fixture-lease", generation: 7 };
 const job = "sample/id";
@@ -61,11 +62,88 @@ describe("WorkerApi.fetchContext", () => {
       });
     }
   });
-  it("throws actual WorkerApiError(409), preserving status and reason", async () => {
-    const { api } = setup(409, { reason: "already_disposed" });
-    const result = api.fetchContext(job, ownership, { kind: "history_full" });
-    await expect(result).rejects.toBeInstanceOf(WorkerApiError);
-    await expect(result).rejects.toMatchObject({ status: 409, error: "already_disposed" });
+  it("returns a conflict value with reason, error, or unknown", async () => {
+    for (const [body, expected] of [
+      [{ reason: "disposed", error: "fallback" }, "disposed"],
+      [{ reason: null, error: "lost" }, "lost"],
+      [{ error: 7 }, "unknown"],
+      [null, "unknown"],
+    ] as const) {
+      const { api } = setup(409, body);
+      expect(await api.fetchContext(job, ownership, { kind: "history_full" })).toEqual({
+        kind: "conflict",
+        reason: expected,
+      });
+    }
+  });
+  it("renders both a Worker conflict value and a legacy thrown 409 as the fixed tool error", async () => {
+    const { api } = setup(409, { reason: "must not be displayed" });
+    const reply = { content: "処理の所有権が変更されました。", isError: true };
+    expect(
+      await executeOpenAiHttpTool("read_history", "{}", (req) =>
+        api.fetchContext(job, ownership, req),
+      ),
+    ).toEqual(reply);
+    expect(
+      await executeOpenAiHttpTool("read_history", "{}", async () => {
+        throw new WorkerApiError(409, "must not be displayed");
+      }),
+    ).toEqual(reply);
+  });
+  it("aborts the Worker fetch itself, including when already aborted before entry", async () => {
+    for (const alreadyAborted of [false, true]) {
+      const outer = new AbortController();
+      if (alreadyAborted) outer.abort();
+      let wire: AbortSignal | undefined;
+      let release!: () => void;
+      const api = new WorkerApi({
+        baseUrl: "https://worker.invalid",
+        authToken: "fixture-only",
+        fetchFn: (_url, init) =>
+          new Promise<Response>((resolve, reject) => {
+            release = () => resolve(new Response("{}", { status: 409 }));
+            wire = init?.signal ?? undefined;
+            if (!wire) throw new Error("signal missing");
+            const signal: AbortSignal = wire;
+            const abort = () => reject(signal.reason);
+            if (signal.aborted) abort();
+            else signal.addEventListener("abort", abort, { once: true });
+          }),
+      });
+      const p = api.fetchContext(job, ownership, { kind: "history_full" }, outer.signal);
+      try {
+        if (!alreadyAborted) outer.abort();
+        expect(wire?.aborted).toBe(true);
+        await expect(p).rejects.toBeInstanceOf(WorkerApiNetworkError);
+      } finally {
+        release();
+        await p.catch(() => undefined);
+      }
+    }
+  });
+  it("preserves the Worker timeout with a live external signal", async () => {
+    vi.useFakeTimers();
+    try {
+      const outer = new AbortController();
+      const api = new WorkerApi({
+        baseUrl: "https://worker.invalid",
+        authToken: "fixture-only",
+        timeoutMs: 10,
+        fetchFn: (_url, init) =>
+          new Promise<Response>((_, reject) => {
+            const signal = init?.signal;
+            if (!signal) throw new Error("signal missing");
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          }),
+      });
+      const pending = api.fetchContext(job, ownership, { kind: "history_full" }, outer.signal);
+      const rejected = expect(pending).rejects.toBeInstanceOf(WorkerApiNetworkError);
+      await vi.advanceTimersByTimeAsync(10);
+      await rejected;
+      expect(outer.signal.aborted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it("rejects a different generation or job, and non-200 statuses", async () => {
     for (const body of [

@@ -31,6 +31,7 @@ export type OpenAiHttpAdapterOptions = {
     jobId: string;
     leaseToken: string;
     generation: number;
+    signal: AbortSignal;
   }) => ContextFetcher;
   now?: () => Date;
 };
@@ -300,6 +301,7 @@ export class OpenAiHttpAdapter implements ProviderAdapter {
         jobId: input.jobId,
         leaseToken: claim.lease_token,
         generation: claim.attempt_generation,
+        signal: controller.signal,
       });
       const contextFetch: ContextFetcher = async (req) => {
         if (
