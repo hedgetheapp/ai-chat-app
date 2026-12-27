@@ -56,6 +56,16 @@ export type NoteRun = { rawStart:number; rawEnd:number; start:number; end:number
 type LiteralRange = { start:number; end:number };
 type Fence = { start:number; mark:string; count:number; quotes:number; indent:number };
 
+// Only the structural working copy uses visual columns. All published offsets
+// still index the untouched UTF-16 source (including tabs and CRLF).
+function expandBlockTabs(text:string, column=0) {
+  let extra=0;
+  return text.replace(/\t/g, (_tab, at:number)=>{
+    const width=4-(column+at+extra)%4;
+    extra+=width-1;
+    return " ".repeat(width);
+  });
+}
 function quotePrefix(line:string, limit=Number.MAX_SAFE_INTEGER) {
   let text=line, depth=0;
   while(depth<limit) {
@@ -63,22 +73,24 @@ function quotePrefix(line:string, limit=Number.MAX_SAFE_INTEGER) {
     if(!m)break;
     text=text.slice(m[0].length);depth++;
   }
+  if(text.includes("\t")) {
+    const prefix=line.slice(0,line.length-text.length);
+    text=expandBlockTabs(text,expandBlockTabs(prefix).length);
+  }
   return {text,depth};
 }
-function fenceOpen(line:string, start:number, inherited=0):Fence|null {
-  const q=quotePrefix(line);
-  // A fence can start after an explicit list marker or in that item's indented continuation.
-  const list=/^ {0,3}(?:[-+*]|\d{1,9}[.)]) +/.exec(q.text.slice(inherited));
-  const indent=inherited+(list?.[0].length ?? 0);
-  const m=/^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(q.text.slice(indent));
+function fenceOpen(text:string, start:number, quotes:number, indent:number):Fence|null {
+  const m=/^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(text.slice(indent));
   const fenceMark=m?.[1], fenceRest=m?.[2];
   if(!m || fenceMark===undefined || fenceRest===undefined || (fenceMark.startsWith("\x60") && fenceRest.includes("\x60")))return null;
-  return {start,mark:fenceMark.charAt(0),count:fenceMark.length,quotes:q.depth,indent};
+  return {start,mark:fenceMark.charAt(0),count:fenceMark.length,quotes,indent};
 }
-function fenceRanges(raw:string):LiteralRange[] {
+function blockCodeRanges(raw:string):LiteralRange[] {
   const spans:LiteralRange[]=[];
   let active:Fence|null=null, start=0;
   let listContext:{quotes:number;indent:number}|null=null;
+  let indented:{start:number;quotes:number;indent:number}|null=null;
+  let previousBlank=true; // the beginning of the document is also a block boundary
   while(start<raw.length) {
     let end=start;
     while(end<raw.length && raw[end]!=="\n" && raw[end]!=="\r")end++;
@@ -99,20 +111,38 @@ function fenceRanges(raw:string):LiteralRange[] {
         if(close && closeMark!==undefined && closeMark.charAt(0)===active.mark && closeMark.length>=active.count) {
           spans.push({start:active.start,end:next});active=null;
         }
+        previousBlank=/^ *$/.test(q.text);
         start=next;continue;
       }
     }
     const q=quotePrefix(line);
     const leading=q.text.match(/^ */)?.[0].length ?? 0;
+    const blank=leading===q.text.length;
+    const mayStartIndented=previousBlank;
+    previousBlank=blank;
+    if(indented) {
+      if(q.depth===indented.quotes && (blank || leading>=indented.indent)) {
+        start=next;continue;
+      }
+      spans.push({start:indented.start,end:start});
+      indented=null; // reconsider this same line outside the block
+    }
     if(listContext && (q.depth!==listContext.quotes ||
       (q.text.trim() && leading<listContext.indent)))listContext=null;
     const inherited: number = listContext?.indent ?? 0;
-    active=fenceOpen(line,start,inherited);
+    if(mayStartIndented && !blank && leading>=inherited+4) {
+      indented={start,quotes:q.depth,indent:inherited+4};
+      start=next;continue; // marker-like text here is code, not a new list or fence
+    }
+    // Match list padding on the column-expanded working copy, not raw string length.
     const list=/^ {0,3}(?:[-+*]|\d{1,9}[.)]) +/.exec(q.text.slice(inherited));
-    if(list)listContext={quotes:q.depth,indent:inherited+list[0].length};
+    const indent:number=inherited+(list?.[0].length ?? 0);
+    if(list)listContext={quotes:q.depth,indent};
+    active=fenceOpen(q.text,start,q.depth,indent);
     start=next;
   }
   if(active)spans.push({start:active.start,end:raw.length});
+  if(indented)spans.push({start:indented.start,end:raw.length});
   return spans;
 }
 function escapedAt(raw:string, at:number) {
@@ -151,11 +181,11 @@ function inlineRanges(raw:string,start:number,end:number):LiteralRange[] {
   return ranges;
 }
 function literalCodeRanges(raw:string) {
-  const fences=fenceRanges(raw);
+  const blocks=blockCodeRanges(raw);
   const spans:LiteralRange[]=[];let pos=0;
-  for(const f of fences) {
-    spans.push(...inlineRanges(raw,pos,f.start),f);
-    pos=f.end;
+  for(const block of blocks) {
+    spans.push(...inlineRanges(raw,pos,block.start),block);
+    pos=block.end;
   }
   spans.push(...inlineRanges(raw,pos,raw.length));
   return spans;
