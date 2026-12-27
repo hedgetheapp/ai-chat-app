@@ -160,6 +160,61 @@ function createValidatedLinkNode(
   };
 }
 
+/** Only direct note links form chips in the existing renderer. The source label and URL
+ * are never fallbacks. The external binding revalidates at each read (including clicks). */
+export const NOTE_PLACEHOLDER = "ノート参照";
+export type NoteTitleLookup = (id: string) => string | undefined;
+function resolvedNoteTitle(id: string, lookup?: NoteTitleLookup) {
+  return validNoteId(id) ? lookup?.(id) || undefined : undefined;
+}
+
+/** Compile text exits from the same parser used for rendering. Rewrite only source ranges
+ * belonging to note links: no HTML serialization or global replacement of labels/IDs.
+ * Returned reader retains range metadata, not a snapshot of an authorized title. */
+const sourceParser = unified().use(remarkParse).use(remarkGfm).freeze();
+export function prepareVisibleNoteText(source: string): (lookup?: NoteTitleLookup) => string {
+  if (!source.includes(":") && !source.includes("&")) return () => source;
+  const hidden = () => NOTE_PLACEHOLDER;
+  try {
+    const tree = sourceParser.parse(source);
+    const definitions = new Map<string, Definition>();
+    collectDefinitions(tree, definitions);
+    const spans: { start: number; end: number; id?: string; definition?: boolean }[] = [];
+    function collect(parent: MdastParent) {
+      for (const n of parent.children) {
+        const dest = n.type === "link" || n.type === "image" || n.type === "definition" ? n.url :
+          n.type === "linkReference" || n.type === "imageReference" ? definitions.get(n.identifier)?.url : undefined;
+        if (dest?.startsWith("note:")) {
+          const start = n.position?.start.offset, end = n.position?.end.offset;
+          if (start == null || end == null || start < 0 || start >= end ||
+              end > source.length || (spans.length && start < spans[spans.length - 1]!.end))
+            throw new Error("invalid note range");
+          // Definitions are invisible in the bubble. Reference-style/image forms do not
+          // acquire chip authority just by naming a note; remove old label and destination.
+          spans.push({ start, end, id: n.type === "link" ? dest.slice(5) : undefined,
+            definition: n.type === "definition" });
+        } else if (isParentNode(n)) collect(n);
+      }
+    }
+    collect(tree);
+    if (!spans.length) return () => source;
+    return lookup => {
+      const parts: string[] = [];
+      let from = 0;
+      for (const s of spans) {
+        parts.push(source.slice(from, s.start), s.definition ? "" :
+          (s.id ? resolvedNoteTitle(s.id, lookup) : undefined) ?? NOTE_PLACEHOLDER);
+        from = s.end;
+      }
+      parts.push(source.slice(from));
+      return parts.join("");
+    };
+  } catch {
+    // Do not expose the input if positions cannot be proven.
+    return hidden;
+  }
+}
+
 function sanitizeMdastTree(
   node: MdastParent,
   baseUrl: string,
@@ -201,13 +256,13 @@ function sanitizeMdastTree(
 
       if (child.type==="link" && child.url.startsWith("note:")) {
         const id=child.url.slice(5);
-        const title=validNoteId(id) ? noteTitle?.(id) : undefined;
+        const title=resolvedNoteTitle(id, noteTitle);
         if (title) nextChildren.push({
           type: "emphasis",
           data: { hName: "span", ...(registerNote ? { hProperties: { dataNoteSlot: registerNote(id) } } : {}) },
           children: [{ type: "text", value: title }],
         });
-        else nextChildren.push({type:"text",value:"ノート参照"});
+        else nextChildren.push({type:"text",value:NOTE_PLACEHOLDER});
         continue;
       }
 

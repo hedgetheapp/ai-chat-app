@@ -15,6 +15,8 @@ import { FetchErrorView, StatusBanner } from "../components/anomaly";
 import { memberThemePaintFor } from "../components/member/member-theme-color";
 import type { ConversationDisplayRow } from "../lib/outbox";
 import { Button } from "../components/ui/button";
+import { useBoundNoteTitle } from "../components/markdown";
+import { NOTE_PLACEHOLDER, prepareVisibleNoteText, type NoteTitleLookup } from "../lib/markdown/pipeline";
 import { useOutboxEngine, useProjects, useProvidersStatus } from "../frame";
 import { cn } from "../lib/utils";
 import {
@@ -57,7 +59,7 @@ function ordinaryQuoteRow(row: ConversationDisplayRow, conversation: string) {
 
 /** Only build from this surface's existing rendered-row input. Ambiguous IDs fail closed. */
 export function indexDisplayedQuotes(rows: readonly ConversationDisplayRow[], conversation: string,
-  members: ReadonlyMap<string, ConversationMember>): Map<string, LocalQuote> {
+  members: ReadonlyMap<string, ConversationMember>, noteTitle?: NoteTitleLookup): Map<string, LocalQuote> {
   const found = new Map<string, LocalQuote>();
   const seen = new Set<string>();
   for (const row of rows) {
@@ -71,7 +73,7 @@ export function indexDisplayedQuotes(rows: readonly ConversationDisplayRow[], co
     found.set(m.id, {
       messageId: m.id,
       authorName: ai ? (sender?.name ?? m.sender_member_id?.slice(0, 8) ?? "AI メンバー") : "清志",
-      excerpt: m.content_md.split(/\r\n|\r|\n/, 1)[0] ?? "",
+      excerpt: prepareVisibleNoteText(m.content_md)(noteTitle).split(/\r\n|\r|\n/, 1)[0] ?? "",
       memberColor: ai ? memberThemePaintFor(sender?.theme_color, m.sender_member_id ?? "").color : null,
     });
   }
@@ -222,6 +224,7 @@ export function ConversationView({
     !!currentProject && noteConversationKnown(session, conversationId),
     readLiveNoteConversation,
   );
+  const noteTitle = useBoundNoteTitle(noteView, conversationId);
 
   // メンバー一覧取得（名前解決用の全メンバー＋指名先候補）
   const [allMembers, setAllMembers] = useState<readonly ConversationMember[]>([]);
@@ -326,8 +329,22 @@ export function ConversationView({
     }
   }
   const quotes = useMemo(() => (!visible || isInWindow || session.syncError || !session.hasCaughtUpToBoundary)
-    ? new Map<string, LocalQuote>() : indexDisplayedQuotes(session.displayState.rows, conversationId, membersById),
-    [visible, isInWindow, session.syncError, session.hasCaughtUpToBoundary, session.displayState.rows, conversationId, membersById]);
+    ? new Map<string, LocalQuote>() : indexDisplayedQuotes(session.displayState.rows, conversationId, membersById, noteTitle),
+    [visible, isInWindow, session.syncError, session.hasCaughtUpToBoundary, session.displayState.rows, conversationId, membersById, noteTitle]);
+
+  // Only the local presentation string is refreshed: never change quote identity, body,
+  // recipients, permission state, or an outbound operation. Re-read before writing so a
+  // newer draft selection isn't replaced. If the original row cannot be proven, never
+  // replay the cached label; when the source is visible again, derive the excerpt anew.
+  const savedQuote = viewState.composerDraft.quote;
+  useLayoutEffect(() => {
+    if (!visible || isInWindow || !savedQuote) return;
+    const latest = conversationSessionStore.getViewState(conversationId).composerDraft.quote;
+    if (!latest || latest.messageId !== savedQuote.messageId || latest.excerpt !== savedQuote.excerpt) return;
+    const excerpt = quotes.get(latest.messageId)?.excerpt ?? NOTE_PLACEHOLDER;
+    if (latest.excerpt !== excerpt)
+      conversationSessionStore.setComposerDraft(conversationId, { quote: { ...latest, excerpt } });
+  }, [visible, isInWindow, conversationId, savedQuote, quotes]);
 
   // A quote never changes the draft's text, recipients, uncertainty, or any outbound action.
   const writeShownQuote = (id: string) => {
@@ -337,7 +354,7 @@ export function ConversationView({
     const fresh = conversationSession(engine, conversationId).snapshot();
     if (fresh.syncError || !fresh.hasCaughtUpToBoundary ||
         fresh.displayState.rows.some(r => r.kind === "local" && r.entry.conversation_id === conversationId && r.entry.state === "paused_auth")) return;
-    const q = indexDisplayedQuotes(fresh.displayState.rows, conversationId, membersById).get(id);
+    const q = indexDisplayedQuotes(fresh.displayState.rows, conversationId, membersById, noteTitle).get(id);
     const rendered = quotes.get(id);
     if (!q || !rendered || q.authorName !== rendered.authorName || q.excerpt !== rendered.excerpt ||
         q.memberColor !== rendered.memberColor) return;

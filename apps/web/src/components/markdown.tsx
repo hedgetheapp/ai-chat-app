@@ -18,27 +18,36 @@ export interface MarkdownProps {
   readonly className?: string;
 }
 
+/** One revocable lookup used by the chip and by plain-text consumers. No fetch. */
+export function boundNoteTitle(view: MarkdownProps["noteView"], conversation: string | undefined) {
+  if (!view || !conversation || conversation !== view.conversationId ||
+      view.scope !== view.index.scope || !current(view.scope, conversation)) return undefined;
+  const titles = new Map(view.index.notes.map(n => [n.id, n.title] as const));
+  return (id: string) => view.scope === view.index.scope && current(view.scope, conversation)
+    ? titles.get(id) : undefined;
+}
+export function useBoundNoteTitle(view: MarkdownProps["noteView"], conversation: string | undefined) {
+  const scope = view?.scope;
+  const live = useSyncExternalStore(scope?.subscribe ?? noSubscribe, scope?.isCurrent ?? none, none);
+  return useMemo(() => live ? boundNoteTitle(view, conversation) : undefined, [live, view, conversation]);
+}
+
 /**
  * B4s1 §1.6 準拠の安全な Markdown 表示コンポーネント。
  * 派生文字列（タイトル・抜粋・ラベル等）には使わず、明示指定した本文のみに使用する。
  */
 export function Markdown({ content, baseUrl, className, noteView, onNoteOpen }: MarkdownProps) {
-  const scope=noteView?.scope;
-  const live=useSyncExternalStore(scope?.subscribe ?? noSubscribe,scope?.isCurrent ?? none,none);
-  const ok=live && !!noteView && scope===noteView.index.scope && current(scope,noteView.conversationId);
-  const rendered=useMemo(()=> {
-    const titles = new Map(ok ? noteView?.index.notes.map(n=>[n.id,n.title] as const) : []);
+  const noteTitle = useBoundNoteTitle(noteView, noteView?.conversationId);
+  const rendered = useMemo(() => {
+    // Stale DOM handlers must not open a detail between revocation and the next commit:
     // isCurrent is checked again at activation, even before React commits the invalidation.
-    const noteTitle = (id: string) => ok && scope && noteView && scope === noteView.index.scope &&
-      scope.isCurrent() && current(scope, noteView.conversationId) ? titles.get(id) : undefined;
-    // Stale DOM handlers must not open a detail between revocation and the next commit.
-    const openCurrent: NoteOpenHandler | undefined = ok && onNoteOpen && scope && noteView
+    const openCurrent: NoteOpenHandler | undefined = noteTitle && onNoteOpen && noteView
       ? (...args) => {
-          if (scope === noteView.index.scope && current(scope, noteView.conversationId)) onNoteOpen(...args);
+          if (noteView.scope === noteView.index.scope && current(noteView.scope, noteView.conversationId)) onNoteOpen(...args);
         }
       : undefined;
     return renderMarkdownToReact(content, { baseUrl, noteTitle, onNoteOpen: openCurrent });
-  },[content,baseUrl,ok,noteView,scope,onNoteOpen]);
+  }, [content, baseUrl, noteTitle, noteView, onNoteOpen]);
 
   return (
     <div

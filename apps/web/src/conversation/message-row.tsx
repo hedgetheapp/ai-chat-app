@@ -6,13 +6,15 @@ import {
   type MouseEvent,
   type ReactNode,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 import { useOpenJobDetail } from "../board";
 import { bindRow } from "../board/pane";
-import { Markdown, type MarkdownProps } from "../components/markdown";
+import { prepareVisibleNoteText } from "../lib/markdown/pipeline";
+import { Markdown, type MarkdownProps, useBoundNoteTitle } from "../components/markdown";
 import type { NoteIndex } from "../documents/note-index";
 import type { NoteScope } from "../documents/note-reference";
 import { MemberIcon } from "../components/member/member-icon";
@@ -82,7 +84,11 @@ function insideInlineThread(target: EventTarget | null): boolean {
 }
 
 // Selection-only view: show precisely the already displayed row's source as text, never as HTML.
-export function SelectionTextAction({ text }: { readonly text: string }) {
+export function SelectionTextAction({ text }: { readonly text: string | (() => string) }) {
+  // Existing callers without a binding remain fail-closed; a bound row passes a live reader.
+  const read = useMemo(() => typeof text === "function" ? text : prepareVisibleNoteText(text), [text]);
+  const shown = read();
+  const [, refresh] = useState(0);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [unavailable, setUnavailable] = useState(false);
   return (
@@ -97,6 +103,7 @@ export function SelectionTextAction({ text }: { readonly text: string }) {
             setUnavailable(true);
             return;
           }
+          if (read() !== shown) { refresh(n => n + 1); return; }
           if (!dialog.open) dialog.showModal();
         }}
       >
@@ -107,6 +114,9 @@ export function SelectionTextAction({ text }: { readonly text: string }) {
         ref={dialogRef}
         className="cv-selection-dialog"
         aria-label="本文のテキストを選択"
+        onCopyCapture={event => {
+          if (read() !== shown) { event.preventDefault(); refresh(n => n + 1); }
+        }}
         onContextMenu={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
           // Let native Escape dismiss the top dialog, not the underlying action menu.
@@ -114,7 +124,7 @@ export function SelectionTextAction({ text }: { readonly text: string }) {
         }}
       >
         <header><strong>テキストを選択</strong></header>
-        <p className="cv-selectable-source" dir="auto">{text}</p>
+        <p className="cv-selectable-source" dir="auto">{shown}</p>
         <button type="button" onClick={() => dialogRef.current?.close()}>閉じる</button>
       </dialog>
     </>
@@ -126,7 +136,7 @@ type MenuPoint = { x: number; y: number };
 type BubbleGesture = { id: number; x: number; y: number; pressed: boolean; cancelled: boolean; timer: number };
 
 function ConfirmedBubble({ children, rowId, text, quote, jumpToQuote, reply, thread, threadLabel, threadTestId, copy }: {
-  children: ReactNode; rowId: string; text: string;
+  children: ReactNode; rowId: string; text: () => string;
   quote?: DraftQuote; jumpToQuote?: (id: string) => void; reply?: () => void;
   thread?: () => void; threadLabel: string; threadTestId?: string; copy: () => void;
 }) {
@@ -443,7 +453,12 @@ export function MessageRow({
 }: MessageRowProps) {
   const openJob = useOpenJobDetail();
   const rowConversation = row.kind === "confirmed" ? row.message.conversation_id : row.entry.conversation_id;
-  const openShownNote = rowConversation === noteView?.conversationId ? onNoteOpen : undefined;
+  const rowNoteView = rowConversation === noteView?.conversationId ? noteView : undefined;
+  const openShownNote = rowNoteView ? onNoteOpen : undefined;
+  const titleLookup = useBoundNoteTitle(rowNoteView, rowConversation);
+  const rawBody = row.kind === "confirmed" ? row.message.content_md : row.entry.request.content_md;
+  const compiled = useMemo(() => prepareVisibleNoteText(rawBody), [rawBody]);
+  const readVisible = useMemo(() => () => compiled(titleLookup), [compiled, titleLookup]);
   const [menu, setMenu] = useState(false);
   const isMobile = useSyncExternalStore(subscribeMobile, readMobile, desktopSnapshot);
   const readParent = stageOne && row.kind === "confirmed" ? row.message.conversation_id : null;
@@ -581,7 +596,7 @@ export function MessageRow({
     const isPausedAuth = row.entry.state === "paused_auth";
     const recipientId = row.entry.request.recipients[0]?.member_id ?? "";
     const recipientMember = recipientId ? membersById.get(recipientId) : undefined;
-    const copyLocal = () => copyText(row.entry.request.content_md);
+    const copyLocal = () => copyText(readVisible());
 
     const notices = (
       <>
@@ -643,7 +658,7 @@ export function MessageRow({
                     />
                     <div className="cv-bubble" data-cv-bubble="">
                       <div className="cv-body">
-                        <Markdown content={row.entry.request.content_md} noteView={noteView} onNoteOpen={openShownNote} />
+                        <Markdown content={row.entry.request.content_md} noteView={rowNoteView} onNoteOpen={openShownNote} />
                       </div>
                       {rowMenuEnabled && !isMobile ? (
                         <div className="cv-actions">
@@ -709,7 +724,7 @@ export function MessageRow({
               </div>
 
               <div className="mt-2">
-                <Markdown content={row.entry.request.content_md} noteView={noteView} onNoteOpen={openShownNote} />
+                <Markdown content={row.entry.request.content_md} noteView={rowNoteView} onNoteOpen={openShownNote} />
               </div>
 
               {notices}
@@ -754,7 +769,7 @@ export function MessageRow({
   }
 
   if (row.kind === "provisional") {
-    const copyProvisional = () => copyText(row.entry.request.content_md);
+    const copyProvisional = () => copyText(readVisible());
     // 見た目だけ確定発言に揃える。到達先種別は local とし、実確定の proof は付けない。
     return (
       <>
@@ -788,7 +803,7 @@ export function MessageRow({
                     />
                     <div className="cv-bubble" data-cv-bubble="">
                       <div className="cv-body">
-                        <Markdown content={row.entry.request.content_md} noteView={noteView} onNoteOpen={openShownNote} />
+                        <Markdown content={row.entry.request.content_md} noteView={rowNoteView} onNoteOpen={openShownNote} />
                       </div>
                       {rowMenuEnabled && !isMobile ? (
                         <div className="cv-actions">
@@ -820,7 +835,7 @@ export function MessageRow({
                   <MessageTimestamp value={row.entry.enqueued_at} />
                 </header>
                 <div className="mt-2">
-                  <Markdown content={row.entry.request.content_md} noteView={noteView} onNoteOpen={openShownNote} />
+                  <Markdown content={row.entry.request.content_md} noteView={rowNoteView} onNoteOpen={openShownNote} />
                 </div>
               </>
             )}
@@ -917,11 +932,11 @@ export function MessageRow({
   const body = completion ? (
     <CompletedCard
       origin={completion}
-      text={row.message.content_md}
-      full={<Markdown content={row.message.content_md} noteView={noteView} onNoteOpen={openShownNote} />}
+      text={readVisible()}
+      full={<Markdown content={row.message.content_md} noteView={rowNoteView} onNoteOpen={openShownNote} />}
     />
   ) : (
-    <Markdown content={row.message.content_md} noteView={noteView} onNoteOpen={openShownNote} />
+    <Markdown content={row.message.content_md} noteView={rowNoteView} onNoteOpen={openShownNote} />
   );
 
   // 会話の返信待ち行だけ考え中表示へ置き換える（スレッド／ボード側は従来のまま）。
@@ -971,7 +986,7 @@ export function MessageRow({
     <StageTime value={row.message.created_at} testId={`stage-time-${row.message_id}`} />
   );
 
-  const copyContent = () => copyText(row.message.content_md);
+  const copyContent = () => copyText(readVisible());
 
   const ordinaryActions = rowMenuEnabled && row.display_category === "normal" &&
     (row.message.sender_type === "user" || row.message.sender_type === "ai_member") &&
@@ -1041,7 +1056,7 @@ export function MessageRow({
               originJobs={originJobs}
               stale={staleThread}
               frozenNowMs={frozenNowMs}
-              title={row.message.content_md.split(/\r?\n/, 1)[0] || "スレッド"}
+              title={readVisible().split(/\r?\n/, 1)[0] || "スレッド"}
               testId={`thread-toggle-${row.message_id}`}
               toggle={() => onToggleThread(row.message_id)}
             />
@@ -1188,7 +1203,7 @@ export function MessageRow({
                 <div className="cv-bubble-line" data-cv-bubble-line="">
                   {!isAi ? stageTimestamp : null}
                   {ordinaryActions ? (
-                    <ConfirmedBubble rowId={row.message.id} text={row.message.content_md}
+                    <ConfirmedBubble rowId={row.message.id} text={readVisible}
                       quote={quotedSource} jumpToQuote={jumpToQuote}
                       reply={replyToDisplayed ? () => replyToDisplayed(row.message_id) : undefined}
                       thread={canToggleThread && onToggleThread ? () => onToggleThread(row.message_id) : undefined}
@@ -1272,7 +1287,7 @@ export function MessageRow({
             >
               <Copy size={16} strokeWidth={1.75} aria-hidden="true" /><span>全文をコピー</span>
             </button>
-            <SelectionTextAction text={row.message.content_md} />
+            <SelectionTextAction text={readVisible} />
           </>,
         )}
       </article>
