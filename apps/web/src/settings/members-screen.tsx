@@ -340,14 +340,61 @@ export function MembersScreen() {
   useLayoutEffect(() => {
     resetAfterDismiss.current = reset;
   });
+  // If a committed save is still refreshing, the native return target may be
+  // disabled (or the stale refresh may replace it). Restore only lost focus,
+  // never pull focus back from a control the operator has since chosen.
+  const returnTo = useRef<{ id?: string } | null>(null);
+  const currentEditor = useRef(editor);
+  useLayoutEffect(() => {
+    currentEditor.current = editor;
+    if (!returnTo.current || editor || !data || blocked) return;
+    const id = returnTo.current.id;
+    returnTo.current = null;
+    if (document.activeElement !== document.body) return;
+    const target =
+      (id &&
+        Array.from(
+          root.current?.querySelectorAll<HTMLButtonElement>("button[data-member-editor-opener]") ??
+            [],
+        ).find((button) => button.dataset.memberEditorOpener === id)) ||
+      document.getElementById("s5-new-member");
+    target?.focus({ preventScroll: true });
+  }, [editor, data, blocked]);
   const begin = (m?: Member) => {
+    returnTo.current = null;
     reset();
     setAvatarPending(false);
     edit({ saved: m, value: m ? toProfile(m) : emptyProfile });
   };
+  // Native modal ownership lasts until this particular surface's exit completes.
+  // A child dialog owns the top layer during a provider switch; don't animate
+  // the already suspended parent (or a non-editor restore dialog).
+  const closeEditor = (afterClose?: () => void) => {
+    const node = editorDialog.current;
+    const commit = () => {
+      if (currentEditor.current) returnTo.current = { id: currentEditor.current.saved?.id };
+      edit(null);
+      afterClose?.();
+    };
+    if (!node?.open) {
+      commit();
+      return;
+    }
+    if (node.dataset.editorClosing !== undefined) return;
+    node.dataset.editorClosing = "true";
+    const complete = () => {
+      if (editorDialog.current !== node || !node.open || node.dataset.editorClosing !== "true")
+        return;
+      node.dataset.editorClosing = "finished";
+      commit();
+    };
+    const leaving = editorMotion(node, true);
+    if (leaving) void leaving.finished.then(complete, complete);
+    else complete();
+  };
   const finish = async (note: string) => {
     setAvatarPending(false);
-    edit(null);
+    closeEditor();
     setSwitching(null);
     setRestore(null);
     tell(note);
@@ -355,9 +402,11 @@ export function MembersScreen() {
   };
   const stale = () => {
     setAvatarPending(false);
-    edit(null);
-    setRestore(null);
-    void refresh(true);
+    closeEditor(() => {
+      setRestore(null);
+      // Clearing the list unmounts the surface; do this only after its exit.
+      void refresh(true);
+    });
   };
   const save = () => {
     if (!editor || readonly || !editProvider || blocked || avatarPending) return;
@@ -378,7 +427,7 @@ export function MembersScreen() {
         const m = await saveMember(patch, s, selected);
         if (s.aborted) return;
         if (selected && ("default_model" in patch || "default_effort" in patch)) {
-          edit(null);
+          closeEditor();
           tell("メンバーを保存しました");
           const assignments = await allAssignments(s);
           if (!s.aborted) {
@@ -477,14 +526,18 @@ export function MembersScreen() {
           if (known.operation === "restore") {
             setRestore((old) => (old?.id === row.id && row.is_archived ? row : null));
           } else {
-            edit((old) =>
-              old?.saved?.id === row.id &&
-              !row.is_archived &&
-              row.provider_id === known.before.provider_id &&
-              !reached(known, row)
-                ? { saved: row, value: { ...toProfile(row), ...known.patch } }
-                : null,
-            );
+            const active = currentEditor.current;
+            if (active?.saved?.id === row.id) {
+              if (
+                !row.is_archived &&
+                row.provider_id === known.before.provider_id &&
+                !reached(known, row)
+              ) {
+                edit({ saved: row, value: { ...toProfile(row), ...known.patch } });
+              } else {
+                closeEditor();
+              }
+            }
           }
           tell(
             reached(known, row)
@@ -547,19 +600,7 @@ export function MembersScreen() {
     const node = editorDialog.current;
     if (!node?.open || write.busy || switching || node.dataset.editorClosing !== undefined) return;
     if (dirty && !discard()) return;
-    // Only an already-confirmed UI dismissal reaches this point. The native modal
-    // remains open and keeps its focus boundary until its own exit really finishes.
-    node.dataset.editorClosing = "true";
-    const finishDismiss = () => {
-      if (editorDialog.current !== node || !node.open || node.dataset.editorClosing !== "true")
-        return;
-      node.dataset.editorClosing = "finished";
-      edit(null);
-      resetAfterDismiss.current();
-    };
-    const leaving = editorMotion(node, true);
-    if (!leaving) finishDismiss();
-    else void leaving.finished.then(finishDismiss, finishDismiss);
+    closeEditor(() => resetAfterDismiss.current());
   };
   return (
     <SettingsShell
@@ -568,6 +609,7 @@ export function MembersScreen() {
         data ? (
           <button
             type="button"
+            id="s5-new-member"
             className={primary.replace("rounded-md", "rounded-full")}
             disabled={blocked || !!switching}
             onClick={(event) => {
@@ -806,6 +848,7 @@ export function MembersScreen() {
                         </div>
                         <button
                           type="button"
+                          data-member-editor-opener={m.id}
                           className={action + " shrink-0"}
                           disabled={blocked}
                           onClick={(event) => {

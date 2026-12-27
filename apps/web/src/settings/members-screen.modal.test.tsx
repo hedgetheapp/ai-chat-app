@@ -2,12 +2,19 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { emptyProfile, type Member } from "./members-api";
 import { MembersScreen } from "./members-screen";
+import type { ProviderItem } from "./types";
 
 // Use the real S5 screen and real MemberForm (including the hidden file input).
 // Freeze the surrounding service state; no writes, router or network are needed.
 const f = vi.hoisted(() => ({
   engine: {},
+  rows: [] as Member[],
+  providers: [] as ProviderItem[],
+  readMember: vi.fn(),
+  saveMember: vi.fn(),
+  assignments: vi.fn(),
   busy: false,
   error: undefined as { kind: string; message: string } | undefined,
   setError: vi.fn(),
@@ -36,14 +43,28 @@ vi.mock("./roles-api", async (original) => ({
 }));
 vi.mock("./members-api", async (original) => ({
   ...(await original<typeof import("./members-api")>()),
+  member: f.readMember,
+  saveMember: f.saveMember,
   useSnapshot: () => ({
-    data: { list: [], connections: [], assignments: [], q: "", archived: false },
+    data: { list: f.rows, connections: f.providers, assignments: [], q: "", archived: false },
     loading: false,
     at: 0,
     refresh: f.refresh,
   }),
   useSessionStop: () => ({ observe: f.observe }),
   useWrite: () => ({ busy: f.busy, error: f.error, setError: f.setError, run: f.run }),
+}));
+
+vi.mock("./switch-provider-dialog", () => ({
+  SwitchProviderDialog: ({ success }: { success: () => void }) => (
+    <button type="button" onClick={success}>
+      差し替え完了
+    </button>
+  ),
+}));
+vi.mock("./project-members-api", async (original) => ({
+  ...(await original<typeof import("./project-members-api")>()),
+  allAssignments: f.assignments,
 }));
 
 const proto = HTMLDialogElement.prototype;
@@ -67,6 +88,8 @@ async function open() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  f.rows = [];
+  f.providers = [];
   animations = [];
   desktop = true;
   reduced = false;
@@ -230,4 +253,127 @@ describe("S5 member editor", () => {
     expect(closeCalls.mock.calls).toEqual([[true]]);
     expect(document.activeElement).toBe(opener);
   });
+});
+
+describe("S5 close after a write", () => {
+  it.each(["create", "edit", "model", "stale", "reduced", "child"] as const)(
+    "finishes the %s path without discarding, then restores focus",
+    async (mode) => {
+      reduced = mode === "reduced";
+      const provider: ProviderItem = {
+        id: "p",
+        provider_key: "p",
+        display_name: "接続",
+        adapter_type: "test",
+        is_enabled: 1,
+        supports_model_selection: 1,
+        supports_effort_selection: 0,
+        supports_custom_prompt: 0,
+        supports_usage_reporting: 0,
+        supports_server_session: 0,
+        supports_file_injection: 0,
+        supports_streaming: 0,
+        observed_model_only: 0,
+        capabilities_meta_json: null,
+        updated_at: "2026-12-01",
+        member_count: 0,
+        models: [
+          {
+            model_slug: "m",
+            display_name: "M",
+            allowed_efforts_json: null,
+            is_enabled: 1,
+            is_default: 1,
+            sort_order: 0,
+          },
+        ],
+        jobs: { queued: 0, running: 0 },
+      };
+      const row: Member = {
+        ...emptyProfile,
+        id: "one",
+        name: "既存",
+        provider_id: "p",
+        provider_display_name: "接続",
+        updated_at: "2026-12-01",
+        is_archived: 0,
+        effective_settings: { model: null, effort: null, custom_prompt: null, adjustments: [] },
+        rpg_level: null,
+        rpg_exp: null,
+        rpg_frame_tier: null,
+        total_active_sec: null,
+        completed_tasks_count: null,
+        created_docs_count: null,
+      };
+      f.providers = [provider];
+      f.rows = mode === "create" ? [] : [row];
+      f.readMember.mockResolvedValue(mode === "stale" ? { ...row, updated_at: "later" } : row);
+      f.saveMember.mockResolvedValue(row);
+      f.assignments.mockResolvedValue([]);
+      f.run.mockImplementation(async (operation, onError) => {
+        try {
+          await operation(new AbortController().signal);
+        } catch (error) {
+          onError(error);
+        }
+      });
+      const discard = vi.spyOn(window, "confirm").mockReturnValue(false);
+      render(<MembersScreen />);
+      const opener = screen.getByRole("button", {
+        name: mode === "create" ? /新規メンバー/ : "編集 ›",
+      });
+      await act(async () => {
+        fireEvent.click(opener);
+      });
+      const dialog = screen.getByRole("dialog") as HTMLDialogElement;
+      if (mode === "child") {
+        fireEvent.click(within(dialog).getByRole("button", { name: "接続先を差し替える" }));
+        expect(dialog.open).toBe(false);
+        expect(animations.map((a) => a.options.duration)).toEqual([180]);
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "差し替え完了" }));
+        });
+        expect(dialog.isConnected).toBe(false);
+        expect(animations.map((a) => a.options.duration)).toEqual([180]);
+        expect(f.refresh).toHaveBeenCalledTimes(1);
+        expect(discard).not.toHaveBeenCalled();
+        return;
+      }
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "名前" }), {
+        target: { value: "変更" },
+      });
+      if (mode === "create")
+        fireEvent.change(within(dialog).getByRole("combobox", { name: "接続先" }), {
+          target: { value: "p" },
+        });
+      if (mode === "model")
+        fireEvent.change(within(dialog).getByRole("combobox", { name: "既定モデル" }), {
+          target: { value: "m" },
+        });
+      const submit = within(dialog).getByRole("button", {
+        name: mode === "create" ? "作成する" : "保存する",
+      });
+      expect(submit).toBeEnabled();
+      await act(async () => {
+        fireEvent.click(submit);
+      });
+      expect(f.saveMember).toHaveBeenCalledTimes(mode === "stale" ? 0 : 1);
+      if (mode === "stale") expect(f.refresh).not.toHaveBeenCalled();
+      else expect(f.refresh).toHaveBeenCalledTimes(1);
+      if (mode === "model") expect(f.assignments).toHaveBeenCalledTimes(1);
+      expect(discard).not.toHaveBeenCalled();
+      if (!reduced) {
+        expect(animations.map((a) => a.options.duration)).toEqual([180, 140]);
+        expect(dialog.open).toBe(true);
+        expect(closeCalls).not.toHaveBeenCalled();
+        await act(async () => {
+          animations[1]!.finish();
+        });
+      } else expect(animations).toHaveLength(0);
+      if (mode === "stale") expect(f.refresh.mock.calls).toEqual([[true]]);
+      expect(closeCalls.mock.calls).toEqual([[true]]);
+      expect(dialog.isConnected).toBe(false);
+      expect(document.activeElement).toBe(opener);
+    },
+  );
 });

@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { MembersScreen } from "./members-screen";
 
 // The actual MembersScreen/MemberForm, request parser, useWrite, useSnapshot,
@@ -97,6 +97,28 @@ function stubService(initial: "rose" | undefined, initialAvatar?: string | null)
     },
   };
 }
+
+// Local to this suite: jsdom does not implement the native top-layer methods.
+const dialogProto = HTMLDialogElement.prototype;
+const methods = ["showModal", "close"] as const;
+const descriptors = methods.map((key) => Object.getOwnPropertyDescriptor(dialogProto, key));
+beforeAll(() => {
+  for (const key of methods) {
+    Object.defineProperty(dialogProto, key, {
+      configurable: true,
+      value(this: HTMLDialogElement) {
+        this.toggleAttribute("open", key === "showModal");
+      },
+    });
+  }
+});
+afterAll(() => {
+  methods.forEach((key, i) => {
+    const old = descriptors[i];
+    if (old) Object.defineProperty(dialogProto, key, old);
+    else Reflect.deleteProperty(dialogProto, key);
+  });
+});
 
 afterEach(() => {
   cleanup();
