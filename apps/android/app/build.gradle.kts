@@ -29,6 +29,25 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // Release signing: active only when the keystore file and credentials are
+    // supplied (CI decodes them from repository secrets; see .github/workflows/android.yml).
+    // Without them the release build stays unsigned and is not produced by CI.
+    val keystoreFile = System.getenv("ANDROID_KEYSTORE_FILE")?.let { file(it) }
+    if (keystoreFile != null && keystoreFile.exists()) {
+        signingConfigs {
+            create("release") {
+                storeFile = keystoreFile
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            signingConfigs.findByName("release")?.let { signingConfig = it }
+        }
+    }
     buildFeatures {
         compose = true
         buildConfig = true
