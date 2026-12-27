@@ -1,7 +1,22 @@
 import type { WorkerEnv } from "./env";
 import { logFailure } from "./observability/diagnostics";
 
-const NOTIFY_URL = "https://web-sync-hub.internal/notify";
+const HUB_BASE_URL = "https://web-sync-hub.internal";
+const NOTIFY_URL = `${HUB_BASE_URL}/notify`;
+const LIVE_URL = `${HUB_BASE_URL}/live`;
+const LIVE_CLEAR_URL = `${HUB_BASE_URL}/live-clear`;
+
+export type LiveProgressNotifyPayload = {
+  conversation_id: string;
+  job_id: string;
+  attempt_generation: number;
+  seq: number;
+  kind: "phase" | "public_summary";
+  phase: string | null;
+  live_text: string | null;
+  updated_at: string;
+  deliver: boolean;
+};
 
 type WebSyncEnv = WorkerEnv & {
   WEB_SYNC_HUB?: DurableObjectNamespace;
@@ -47,6 +62,63 @@ async function resolveAppUserId(env: WorkerEnv, correlation: unknown): Promise<s
   }
 }
 
+type HubDestination = {
+  stub: DurableObjectStub;
+  appUserId: string;
+};
+
+async function resolveHubDestination(
+  env: WorkerEnv,
+  correlation: unknown,
+): Promise<HubDestination | null> {
+  const webEnv = env as WebSyncEnv;
+  const mode = webEnv.WEB_SYNC_MODE;
+  if (mode !== "shadow" && mode !== "primary") return null;
+
+  const hub = webEnv.WEB_SYNC_HUB;
+  if (!hub) return null;
+
+  const appUserId = await resolveAppUserId(env, correlation);
+  if (!appUserId) return null;
+
+  const stub = hub.get(hub.idFromName(`web-sync:${appUserId}`));
+  return { stub, appUserId };
+}
+
+async function confirmAndPostToHub(
+  env: WorkerEnv,
+  destination: HubDestination,
+  url: string,
+  body: unknown,
+  correlation: unknown,
+): Promise<boolean> {
+  let confirmedAppUserId: string | null;
+  try {
+    confirmedAppUserId = await readAppUserId(env);
+  } catch {
+    reportFailure(correlation, "web_sync_destination_unconfirmed");
+    return false;
+  }
+  if (confirmedAppUserId !== destination.appUserId) {
+    reportFailure(correlation, "web_sync_destination_unconfirmed");
+    return false;
+  }
+
+  try {
+    const response = await destination.stub.fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (response.status < 200 || response.status >= 300) {
+      reportFailure(correlation, "web_sync_hub_http_failed");
+    }
+  } catch {
+    reportFailure(correlation, "web_sync_hub_fetch_failed");
+  }
+  return true;
+}
+
 export async function notifyConversationChanged(
   env: WorkerEnv,
   conversationIds: string[],
@@ -61,44 +133,47 @@ export async function notifyConversationChanged(
   if (ids.length === 0) return;
 
   try {
-    const webEnv = env as WebSyncEnv;
-    const mode = webEnv.WEB_SYNC_MODE;
-    if (mode !== "shadow" && mode !== "primary") return;
+    const destination = await resolveHubDestination(env, ids[0]);
+    if (!destination) return;
 
-    const hub = webEnv.WEB_SYNC_HUB;
-    if (!hub) return;
-
-    const appUserId = await resolveAppUserId(env, ids[0]);
-    if (!appUserId) return;
-
-    const stub = hub.get(hub.idFromName(`web-sync:${appUserId}`));
     for (const conversationId of ids) {
-      let confirmedAppUserId: string | null;
-      try {
-        confirmedAppUserId = await readAppUserId(env);
-      } catch {
-        reportFailure(conversationId, "web_sync_destination_unconfirmed");
-        return;
-      }
-      if (confirmedAppUserId !== appUserId) {
-        reportFailure(conversationId, "web_sync_destination_unconfirmed");
-        return;
-      }
-
-      try {
-        const response = await stub.fetch(NOTIFY_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ conversation_id: conversationId }),
-        });
-        if (response.status < 200 || response.status >= 300) {
-          reportFailure(conversationId, "web_sync_hub_http_failed");
-        }
-      } catch {
-        reportFailure(conversationId, "web_sync_hub_fetch_failed");
-      }
+      const confirmed = await confirmAndPostToHub(
+        env,
+        destination,
+        NOTIFY_URL,
+        { conversation_id: conversationId },
+        conversationId,
+      );
+      if (!confirmed) return;
     }
   } catch {
     reportFailure(ids[0], "web_sync_notify_failed");
+  }
+}
+
+export async function notifyLiveProgress(
+  env: WorkerEnv,
+  payload: LiveProgressNotifyPayload,
+): Promise<void> {
+  try {
+    const destination = await resolveHubDestination(env, payload.conversation_id);
+    if (!destination) return;
+
+    await confirmAndPostToHub(env, destination, LIVE_URL, payload, payload.conversation_id);
+  } catch {
+    reportFailure(payload?.conversation_id, "web_sync_notify_failed");
+  }
+}
+
+export async function notifyLiveClear(env: WorkerEnv, jobId: string): Promise<void> {
+  if (typeof jobId !== "string" || jobId.length === 0) return;
+
+  try {
+    const destination = await resolveHubDestination(env, jobId);
+    if (!destination) return;
+
+    await confirmAndPostToHub(env, destination, LIVE_CLEAR_URL, { job_id: jobId }, jobId);
+  } catch {
+    reportFailure(jobId, "web_sync_notify_failed");
   }
 }

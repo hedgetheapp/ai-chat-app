@@ -1,25 +1,53 @@
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import { resolveLiveProgressMode } from "../live-progress";
+import { logFailure } from "../observability/diagnostics";
 import { asInput, invalid, requiredString } from "../settings/members";
-import { notifyConversationChanged } from "../web-sync-notify";
+import { notifyConversationChanged, notifyLiveProgress } from "../web-sync-notify";
 import type { RouteOptions } from "./acceptance";
 
 // 考え中表示の進捗専用口（impl-contract-20261224 §4）。
 // POST /api/v1/runner/jobs/:id/progress
 // 既存の runner-api.ts のハンドラは変更せず、ここに独立して置く。
 // 進捗の失敗がジョブの状態に影響してはならない：形の不正だけ 400、
-// それ以外は常に 200 で { accepted } を返す。
+// それ以外は常に 200 で { accepted }（mode="on" の時だけ snapshot 識別子も）を返す。
 
 const path = "/api/v1/runner/jobs";
 const MAX_BODY_BYTES = 1024;
 const MAX_TEXT_BYTES = 384;
 const MAX_PHASE_BYTES = 128;
 const MAX_UPSERT_ATTEMPTS = 3;
+const SNAPSHOT_MIN_INTERVAL_MS = 4_000;
 
 const textEncoder = new TextEncoder();
 
 function utf8Length(value: string): number {
   return textEncoder.encode(value).length;
+}
+
+type LiveProgressRow = {
+  attempt_generation: number;
+  accepted_seq: number;
+  kind: string;
+  phase: string | null;
+  live_text: string | null;
+  updated_at: string;
+};
+
+type ShadowProgressRow = {
+  attempt_generation: number;
+  accepted_seq: number;
+  kind: string;
+  phase: string | null;
+  live_text: string | null;
+};
+
+function reportShadowParity(jobId: string, message: string): void {
+  try {
+    logFailure("request", jobId, new Error(message));
+  } catch {
+    // 計測ログの失敗は進捗の受理応答へ波及させない。
+  }
 }
 
 export function registerProgressRoutes(
@@ -72,15 +100,20 @@ export function registerProgressRoutes(
       text = input.text;
     }
 
+    const mode = resolveLiveProgressMode(c.env);
+    const isResend = mode === "on" && input.resend === true;
     const db = c.env.APP_DB;
     const id = c.req.param("id");
-    const nowIso = new Date(now()).toISOString();
-    type LiveProgressRow = {
-      attempt_generation: number;
-      kind: string;
-      phase: string | null;
-      live_text: string | null;
-    };
+    const nowMs = now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const hasDisplayChange = (prev: LiveProgressRow | null): boolean =>
+      prev === null ||
+      prev.attempt_generation !== generation ||
+      prev.kind !== kind ||
+      prev.phase !== phase ||
+      prev.live_text !== text;
+
     // 通知の要否を「確定直前の公開表示内容との変化」に限定するため、楽観的並行制御つきで
     // 条件付き upsert を最大 3 回まで試みる。前行の取得に失敗した場合は未確認扱いで
     // 無条件 upsert を 1 回だけ行い通知しない。
@@ -101,16 +134,35 @@ export function registerProgressRoutes(
          updated_at = excluded.updated_at`;
     const baseValues = [id, generation, seq, kind, phase, text, nowIso, id, leaseToken, generation];
 
+    const verifyOwnership = async (): Promise<string | null> => {
+      try {
+        const job = await db
+          .prepare(
+            `SELECT conversation_id FROM ai_jobs
+             WHERE id = ? AND status = 'running' AND lease_token = ? AND attempt_generation = ?`,
+          )
+          .bind(id, leaseToken, generation)
+          .first<{ conversation_id: string }>();
+        return job ? job.conversation_id : null;
+      } catch {
+        return null;
+      }
+    };
+
     let previousKnown = false;
     let previous: LiveProgressRow | null = null;
     let accepted = false;
+    let wroteSnapshot = false;
+    let ownershipVerified = false;
+    let verifiedConversationId: string | null = null;
+
     for (let attempt = 0; attempt < MAX_UPSERT_ATTEMPTS; attempt += 1) {
       previousKnown = false;
       previous = null;
       try {
         previous = await db
           .prepare(
-            `SELECT attempt_generation, kind, phase, live_text
+            `SELECT attempt_generation, accepted_seq, kind, phase, live_text, updated_at
              FROM job_live_progress
              WHERE job_id = ?`,
           )
@@ -132,7 +184,52 @@ export function registerProgressRoutes(
           .bind(...baseValues)
           .run();
         accepted = result.meta.changes === 1;
+        wroteSnapshot = accepted;
+        if (accepted) {
+          ownershipVerified = true;
+        }
         break;
+      }
+
+      if (mode === "on") {
+        const isFirstForGeneration =
+          previous === null || previous.attempt_generation !== generation;
+        if (
+          previous !== null &&
+          previous.attempt_generation === generation &&
+          seq <= previous.accepted_seq
+        ) {
+          if ((await verifyOwnership()) !== null) {
+            ownershipVerified = true;
+          }
+          accepted = false;
+          wroteSnapshot = false;
+          break;
+        }
+
+        const prevUpdatedAtMs = previous === null ? NaN : Date.parse(previous.updated_at);
+        const elapsedEnough =
+          !Number.isFinite(prevUpdatedAtMs) || nowMs - prevUpdatedAtMs >= SNAPSHOT_MIN_INTERVAL_MS;
+        const isChangeAfterInterval = hasDisplayChange(previous) && elapsedEnough;
+        const isResendNewer =
+          isResend &&
+          previous !== null &&
+          previous.attempt_generation === generation &&
+          previous.accepted_seq < seq;
+        const shouldWrite = isFirstForGeneration || isChangeAfterInterval || isResendNewer;
+
+        if (!shouldWrite) {
+          const matchedConversationId = await verifyOwnership();
+          if (matchedConversationId !== null) {
+            accepted = true;
+            ownershipVerified = true;
+            verifiedConversationId = matchedConversationId;
+          } else {
+            accepted = false;
+          }
+          wroteSnapshot = false;
+          break;
+        }
       }
 
       // ジョブが running で所有権が一致し、かつ既存行が観測した前値と完全一致する場合だけ
@@ -168,29 +265,120 @@ export function registerProgressRoutes(
               .run();
       if (result.meta.changes === 1) {
         accepted = true;
+        wroteSnapshot = true;
+        ownershipVerified = true;
         break;
       }
     }
+
     // 進捗の反映が確定し、かつ公開表示内容（または世代）が実際に変わった時だけ通知する。
-    const shouldNotify =
-      accepted &&
-      previousKnown &&
-      (previous === null ||
-        previous.attempt_generation !== generation ||
-        previous.kind !== kind ||
-        previous.phase !== phase ||
-        previous.live_text !== text);
+    const shouldNotify = wroteSnapshot && previousKnown && hasDisplayChange(previous);
+    let conversationId = verifiedConversationId;
+    const ensureConversationId = async (): Promise<string | null> => {
+      if (conversationId !== null) return conversationId;
+      const job = await db
+        .prepare("SELECT conversation_id FROM ai_jobs WHERE id = ?")
+        .bind(id)
+        .first<{ conversation_id: string }>();
+      conversationId = job?.conversation_id ?? null;
+      return conversationId;
+    };
+
     if (shouldNotify) {
       try {
-        const job = await db
-          .prepare("SELECT conversation_id FROM ai_jobs WHERE id = ?")
-          .bind(id)
-          .first<{ conversation_id: string }>();
-        if (job) await notifyConversationChanged(c.env, [job.conversation_id]);
+        const targetConversationId = await ensureConversationId();
+        if (targetConversationId) {
+          await notifyConversationChanged(c.env, [targetConversationId]);
+        }
       } catch {
         // 通知経路の失敗は進捗の受理応答へ波及させない。
       }
     }
-    return c.json({ accepted });
+
+    if (accepted && (mode === "shadow" || mode === "on")) {
+      try {
+        const targetConversationId = await ensureConversationId();
+        if (targetConversationId) {
+          await notifyLiveProgress(c.env, {
+            conversation_id: targetConversationId,
+            job_id: id,
+            attempt_generation: generation,
+            seq,
+            kind,
+            phase,
+            live_text: text,
+            updated_at: nowIso,
+            deliver: mode === "on",
+          });
+        }
+      } catch {
+        // 直通し通知の失敗は進捗の受理応答へ波及させない。
+      }
+    }
+
+    if (accepted && mode === "shadow") {
+      try {
+        const row = await db
+          .prepare(
+            `SELECT attempt_generation, accepted_seq, kind, phase, live_text
+             FROM job_live_progress
+             WHERE job_id = ?`,
+          )
+          .bind(id)
+          .first<ShadowProgressRow>();
+        if (!row) {
+          reportShadowParity(id, "live_progress_shadow_mismatch:row_missing");
+        } else {
+          const mismatches: string[] = [];
+          if (row.attempt_generation !== generation) mismatches.push("attempt_generation");
+          if (row.accepted_seq !== seq) mismatches.push("seq");
+          if (row.kind !== kind) mismatches.push("kind");
+          if (row.phase !== phase) mismatches.push("phase");
+          if (row.live_text !== text) mismatches.push("live_text");
+          reportShadowParity(
+            id,
+            mismatches.length === 0
+              ? "live_progress_shadow_match"
+              : `live_progress_shadow_mismatch:${mismatches.join(",")}`,
+          );
+        }
+      } catch {
+        reportShadowParity(id, "live_progress_shadow_read_failed");
+      }
+    }
+
+    if (mode !== "on") {
+      return c.json({ accepted });
+    }
+
+    let snapshotGeneration: number | null = null;
+    let snapshotSeq: number | null = null;
+    if (ownershipVerified) {
+      try {
+        // 返す行は、この要求で確認した世代に属する行に限る。世代が進んでいれば行は無く、両方 null。
+        const snapshot = await db
+          .prepare(
+            "SELECT attempt_generation, accepted_seq FROM job_live_progress WHERE job_id = ? AND attempt_generation = ?",
+          )
+          .bind(id, generation)
+          .first<{ attempt_generation: number; accepted_seq: number }>();
+        if (
+          snapshot &&
+          typeof snapshot.attempt_generation === "number" &&
+          typeof snapshot.accepted_seq === "number"
+        ) {
+          snapshotGeneration = snapshot.attempt_generation;
+          snapshotSeq = snapshot.accepted_seq;
+        }
+      } catch {
+        // 回復行が読めない場合は両方 null（未確認扱い）を返す。
+      }
+    }
+
+    return c.json({
+      accepted,
+      snapshot_generation: snapshotGeneration,
+      snapshot_seq: snapshotSeq,
+    });
   });
 }

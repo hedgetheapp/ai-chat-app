@@ -92,6 +92,7 @@ export type ClaimResponse = {
   };
   confirmed_history: HistoryEntry[];
   auxiliary_context?: AuxiliaryContext;
+  live_progress_interval_ms?: number;
 };
 
 type ClaimWireResponse = Omit<ClaimResponse, "job"> & {
@@ -145,6 +146,13 @@ export type ProgressReportBody = {
   kind: "phase" | "public_summary";
   phase?: string;
   text?: string;
+  resend?: boolean;
+};
+
+export type ProgressReportResult = {
+  accepted: boolean;
+  snapshotGeneration: number | null;
+  snapshotSeq: number | null;
 };
 
 export type LimitBreakdown = {
@@ -260,6 +268,14 @@ function retryAfterSec({ headers, body }: ApiResponse): number {
   return 1;
 }
 
+function readPositiveSafeInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function readPositiveFiniteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
 const defaultTimeoutMs = 30_000;
 
 export class WorkerApi {
@@ -334,6 +350,9 @@ export class WorkerApi {
         confirmed_history: claim.confirmed_history,
         ...(claim.auxiliary_context !== undefined
           ? { auxiliary_context: claim.auxiliary_context }
+          : {}),
+        ...(readPositiveFiniteNumber(claim.live_progress_interval_ms) !== null
+          ? { live_progress_interval_ms: claim.live_progress_interval_ms }
           : {}),
       },
     };
@@ -448,16 +467,21 @@ export class WorkerApi {
     jobId: string,
     ownership: Ownership,
     body: ProgressReportBody,
-  ): Promise<{ accepted: boolean }> {
+  ): Promise<ProgressReportResult> {
     const response = await this.post(`${jobsPath}/${encodeURIComponent(jobId)}/progress`, {
       ...wireOwnership(ownership),
       seq: body.seq,
       kind: body.kind,
       ...(body.phase !== undefined ? { phase: body.phase } : {}),
       ...(body.text !== undefined ? { text: body.text } : {}),
+      ...(body.resend === true ? { resend: true } : {}),
     });
     if (response.status !== 200) unexpectedResponse(response);
-    return { accepted: response.body?.accepted === true };
+    return {
+      accepted: response.body?.accepted === true,
+      snapshotGeneration: readPositiveSafeInt(response.body?.snapshot_generation),
+      snapshotSeq: readPositiveSafeInt(response.body?.snapshot_seq),
+    };
   }
 
   async cancelled(
