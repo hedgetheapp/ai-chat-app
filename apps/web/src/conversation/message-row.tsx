@@ -240,7 +240,12 @@ function ConfirmedBubble({ children, rowId, text, quote, jumpToQuote, reply, thr
       cancelGesture();
       const g = { id: e.pointerId, x: e.clientX, y: e.clientY, pressed: false, cancelled: false, timer: 0 };
       gesture.current = g;
-      e.currentTarget.setPointerCapture?.(e.pointerId);
+      // ポインタ捕捉は移動追跡のための補助。捕捉できなくても長押し判定は続ける。
+      try {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      } catch {
+        // 捕捉失敗は無視する（未登録ポインタ等）。
+      }
       g.timer = window.setTimeout(() => {
         if (gesture.current !== g || g.cancelled) return;
         g.pressed = true;

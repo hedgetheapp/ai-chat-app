@@ -2,7 +2,7 @@
 import "fake-indexeddb/auto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { OutboxProvider, type ProjectSummary, UnsavedChangesProvider } from "../frame";
@@ -822,142 +822,212 @@ it.each([
   },
 );
 
-// §1.2：スレッド作成の常設行を置かない。返信の無い分岐可能行は ⋯ トリガを出さず、
-// スレッド操作ボタンだけを DOM に残す（開閉は行タップ／長押しが担う）。
-it("stage-1 branchable row without replies renders no permanent trigger, only the thread action", () => {
+// U-26: confirmed rows mount the action panel in a portal, and only while open.
+// An existing reply preview is a separate navigation control, not a menu trigger.
+function b2Bubble(id: string): HTMLElement {
+  const bubble = screen.getByTestId(`message-row-${id}`).querySelector<HTMLElement>("[data-cv-bubble]");
+  if (!bubble) throw Error(`missing confirmed bubble: ${id}`);
+  return bubble;
+}
+
+function b2Menu() {
+  return screen.getByRole("dialog", { name: "メッセージの操作" });
+}
+
+function openPcMenu(id: string, x = 40, y = 50) {
+  expect(fireEvent.contextMenu(b2Bubble(id), { clientX: x, clientY: y })).toBe(false);
+  expect(b2Bubble(id)).toHaveAttribute("aria-expanded", "true");
+  return b2Menu();
+}
+
+function b2ThreadFixture(root: string, replies: number): ThreadReplyCountEntry {
+  // Use the same wire parser/parent identity as a real confirmation; no gate override.
+  const entry = wireFor({ conversation_id: THREAD_ID, root_message_id: root, reply_count: replies }).thread_reply_counts[0];
+  if (!entry) throw Error("invalid confirmed thread fixture");
+  return entry;
+}
+
+function threadMenuAction(menu: HTMLElement, label: string) {
+  const action = within(menu).getByRole("button", { name: label });
+  expect(action).toHaveTextContent("スレッドで話す");
+  return action;
+}
+
+// A query that ignores inaccessible elements can mistake the 100ms inert close for removal.
+async function expectB2Closed(id: string, panel: HTMLElement) {
+  expect(b2Bubble(id)).toHaveAttribute("aria-expanded", "false");
+  await waitFor(() => expect(panel).not.toBeInTheDocument());
+}
+
+it("U-26: no button before reveal; a branchable row exposes the create action in the menu", () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-actions" })), { onToggleThread: () => {} });
+  const article = screen.getByTestId("message-row-msg-actions");
   expect(screen.queryByRole("button", { name: "発言の操作" })).toBeNull();
-  expect(document.querySelector(".cv-trigger")).toBeNull();
-  const action = screen.getByTestId("thread-toggle-msg-actions");
-  expect(action.getAttribute("aria-label")).toBe("スレッドを作成");
-  expect(action.textContent).toBe("スレッドを作成");
+  expect(article.querySelector(".cv-trigger")).toBeNull();
+  expect(screen.queryByTestId("thread-toggle-msg-actions")).toBeNull();
+  expect(screen.queryByTestId("message-copy-msg-actions")).toBeNull();
+  expect(b2Bubble("msg-actions")).toHaveAttribute("aria-expanded", "false");
+  fireEvent.mouseOver(b2Bubble("msg-actions"));
+  expect(screen.queryByTestId("thread-toggle-msg-actions")).toBeNull();
+  const menu = openPcMenu("msg-actions");
+  expect(threadMenuAction(menu, "スレッドを作成")).toBeEnabled();
 });
 
-// §1.2：既存スレッドがある行は、返信が 0 件でも従来どおり「スレッドを開く」を出す。
-it("stage-1 row with an existing empty thread keeps the open-thread label and no trigger", () => {
+it("U-26: an existing empty thread opens rather than creates and has no permanent menu trigger", () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-open" })), {
-    threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-open", reply_count: 0 },
+    threadInfo: b2ThreadFixture("msg-open", 0),
     onToggleThread: () => {},
   });
   expect(screen.queryByRole("button", { name: "発言の操作" })).toBeNull();
-  const action = screen.getByTestId("thread-toggle-msg-open");
-  expect(action.getAttribute("aria-label")).toBe("スレッドを開く");
-  expect(action.textContent).toBe("スレッドを開く");
+  expect(screen.queryByTestId("message-copy-msg-open")).toBeNull();
+  const menu = openPcMenu("msg-open");
+  expect(threadMenuAction(menu, "スレッドを開く")).toBeEnabled();
+  expect(within(menu).queryByRole("button", { name: "スレッドを作成" })).toBeNull();
 });
 
-// §1.2：長押し（contextmenu）で行の操作メニューを開く。既定動作（ネイティブの
-// コンテキストメニュー）は抑止する（fireEvent は preventDefault されると false を返す）。
-it("stage-1 row context menu opens the thread action menu", () => {
+it("U-26: PC context menu suppresses the native menu and opens at the cursor", () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-ctx" })), { onToggleThread: () => {} });
-  const article = screen.getByTestId("message-row-msg-ctx");
-  expect(article.getAttribute("data-menu")).toBeNull();
-  expect(fireEvent.contextMenu(article)).toBe(false);
-  expect(article.getAttribute("data-menu")).toBe("true");
+  expect(b2Bubble("msg-ctx")).toHaveAttribute("aria-expanded", "false");
+  const menu = openPcMenu("msg-ctx", 24, 32);
+  expect(menu).toHaveStyle({ left: "24px", top: "32px" });
+  expect(screen.getByTestId("message-row-msg-ctx")).not.toContainElement(menu);
+  expect(within(menu).getAllByRole("button").slice(0, 3).map(b => b.textContent))
+    .toEqual(["引用して返信", "スレッドで話す", "全文をコピー"]);
 });
 
-// §1.2：行タップで開閉するが、操作要素のクリックでは開閉しない。
-it("stage-1 row tap toggles the thread action menu except on interactive children", () => {
-  renderRow(confirmedRow(makeMessage({ id: "msg-tap" })), { onToggleThread: () => {} });
-  const article = screen.getByTestId("message-row-msg-tap");
-  const body = article.querySelector(".cv-body");
-  expect(body).toBeTruthy();
-  fireEvent.click(body as Element);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  fireEvent.click(body as Element);
-  expect(article.getAttribute("data-menu")).toBeNull();
-  // 時刻表示は静的 span になったため、タップは通常の行タップとしてメニューを開閉する。
-  fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
-  expect(article.getAttribute("data-menu")).toBe("true");
-  fireEvent.click(screen.getByTestId("stage-time-msg-tap"));
-  expect(article.getAttribute("data-menu")).toBeNull();
+it("U-26: Android tap and interactive children never open the menu; a 300ms body hold opens it", () => {
+  const originalMedia = Object.getOwnPropertyDescriptor(window, "matchMedia");
+  const originalUa = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+  const restore = (object: object, key: string, previous?: PropertyDescriptor) => {
+    if (previous) Object.defineProperty(object, key, previous);
+    else Reflect.deleteProperty(object, key);
+  };
+  const touch = (target: Element, type: "pointerdown" | "pointerup") => {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: 20, clientY: 30 });
+    Object.defineProperties(event, {
+      pointerId: { value: 7 }, pointerType: { value: "touch" }, isPrimary: { value: true },
+    });
+    fireEvent(target, event);
+  };
+  vi.useFakeTimers();
+  try {
+    Object.defineProperty(window, "matchMedia", { configurable: true,
+      value: (q: string) => ({ matches: q === "(max-width: 959px)", media: q,
+        addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {} }) });
+    Object.defineProperty(navigator, "userAgent", { configurable: true, value: "Mozilla/5.0 (Linux; Android 14)" });
+    renderRow(confirmedRow(makeMessage({ id: "msg-tap", content_md: "本文 [参照](https://example.org/)" })), {
+      onToggleThread: () => {},
+    });
+    const bubble = b2Bubble("msg-tap");
+    const body = bubble.querySelector(".cv-body");
+    if (!body) throw Error("missing message body");
+    const link = within(bubble).getByRole("link", { name: "参照" });
+    const expectClosed = () => {
+      expect(bubble).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("message-copy-msg-tap")).toBeNull();
+    };
+    for (const target of [body, screen.getByTestId("stage-time-msg-tap")]) {
+      touch(target, "pointerdown"); touch(target, "pointerup"); fireEvent.click(target);
+      expectClosed();
+    }
+    touch(link, "pointerdown");
+    act(() => { vi.advanceTimersByTime(300); });
+    expectClosed();
+    touch(link, "pointerup");
+    expect(fireEvent.contextMenu(link)).toBe(true);
+    expectClosed();
+    touch(body, "pointerdown");
+    act(() => { vi.advanceTimersByTime(299); });
+    expectClosed();
+    act(() => { vi.advanceTimersByTime(1); });
+    const panel = b2Menu();
+    expect(bubble).toHaveAttribute("aria-expanded", "true");
+    expect(within(panel).getAllByRole("button").slice(0, 4).map(b => b.textContent))
+      .toEqual(["引用して返信", "スレッドで話す", "全文をコピー", "テキストを選択"]);
+    touch(body, "pointerup");
+  } finally {
+    cleanup(); vi.useRealTimers();
+    restore(navigator, "userAgent", originalUa);
+    restore(window, "matchMedia", originalMedia);
+  }
 });
 
-// §1.2：スレッド操作ボタンは従来どおりハンドラを呼び、メニューを閉じる。
-it("stage-1 thread action button calls the toggle handler and closes the menu", () => {
+it("U-26: thread action calls the correct root handler once and closes the panel", async () => {
   const toggle = vi.fn();
   renderRow(confirmedRow(makeMessage({ id: "msg-act" })), { onToggleThread: toggle });
-  const article = screen.getByTestId("message-row-msg-act");
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  fireEvent.click(screen.getByTestId("thread-toggle-msg-act"));
+  const menu = openPcMenu("msg-act");
+  const action = threadMenuAction(menu, "スレッドを作成");
+  fireEvent.click(action, { detail: 1 });
+  fireEvent.click(action, { detail: 1 }); // a second event during the closing animation is inert
   expect(toggle).toHaveBeenCalledTimes(1);
   expect(toggle).toHaveBeenCalledWith("msg-act");
-  expect(article.getAttribute("data-menu")).toBeNull();
+  await expectB2Closed("msg-act", menu);
 });
 
-// §1.2／C2・C3：ポインタ起点のクリック（detail >= 1）では、メニューを閉じた後に
-// ボタンへ残る DOM フォーカスを解放する。残ったままだと :focus-within の開示ルールが
-// 効き続け、メニューが閉じても操作ボタンが見えたままになる。
-it("stage-1 thread action button releases focus after a pointer click", () => {
+it("U-26: pointer activation releases focus from the disappearing item", async () => {
   const toggle = vi.fn();
   renderRow(confirmedRow(makeMessage({ id: "msg-pointer" })), { onToggleThread: toggle });
-  const article = screen.getByTestId("message-row-msg-pointer");
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  const action = screen.getByTestId("thread-toggle-msg-pointer");
+  const menu = openPcMenu("msg-pointer");
+  const action = threadMenuAction(menu, "スレッドを作成");
   action.focus();
   expect(document.activeElement).toBe(action);
   fireEvent.click(action, { detail: 1 });
   expect(toggle).toHaveBeenCalledTimes(1);
   expect(toggle).toHaveBeenCalledWith("msg-pointer");
-  expect(article.getAttribute("data-menu")).toBeNull();
-  expect(document.activeElement).not.toBe(action);
+  await expectB2Closed("msg-pointer", menu);
+  expect(action).not.toHaveFocus();
 });
 
-// §1.2／C6：キーボード起動（Enter／Space は detail === 0 の click になる）では
-// フォーカスを保持し、focus-within による可視化＝到達性を損なわない。
-it("stage-1 thread action button keeps focus on keyboard activation", () => {
+it("U-26: keyboard activation closes the panel and preserves a reachable focus target", async () => {
   const toggle = vi.fn();
   renderRow(confirmedRow(makeMessage({ id: "msg-key" })), { onToggleThread: toggle });
-  const article = screen.getByTestId("message-row-msg-key");
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  const action = screen.getByTestId("thread-toggle-msg-key");
-  action.focus();
-  expect(document.activeElement).toBe(action);
-  fireEvent.click(action, { detail: 0 });
+  const bubble = b2Bubble("msg-key");
+  bubble.focus();
+  expect(bubble).toHaveFocus();
+  expect(fireEvent.keyDown(bubble, { key: "F10", shiftKey: true })).toBe(false);
+  const menu = b2Menu();
+  expect(bubble).toHaveAttribute("aria-expanded", "true");
+  const action = threadMenuAction(menu, "スレッドを作成");
+  expect(action).toHaveFocus(); // quote is unavailable for this fixture
+  fireEvent.click(action, { detail: 0 }); // native keyboard activation dispatches detail=0
   expect(toggle).toHaveBeenCalledTimes(1);
   expect(toggle).toHaveBeenCalledWith("msg-key");
-  expect(article.getAttribute("data-menu")).toBeNull();
-  expect(document.activeElement).toBe(action);
+  await expectB2Closed("msg-key", menu);
+  expect(bubble).toHaveFocus();
+  fireEvent.keyDown(bubble, { key: "ContextMenu" });
+  expect(threadMenuAction(b2Menu(), "スレッドを作成")).toHaveFocus();
 });
 
-// §1.2：開いたメニューは Escape と行外のポインタ押下でも閉じる。
-it("stage-1 row menu closes on Escape and on pointer-down outside the row", () => {
+it("U-26: Escape and outside pointer-down each dismiss an open panel", async () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-close" })), { onToggleThread: () => {} });
-  const article = screen.getByTestId("message-row-msg-close");
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
-  fireEvent.keyDown(document, { key: "Escape" });
-  expect(article.getAttribute("data-menu")).toBeNull();
-
-  fireEvent.contextMenu(article);
-  expect(article.getAttribute("data-menu")).toBe("true");
+  const first = openPcMenu("msg-close");
+  expect(fireEvent.keyDown(document, { key: "Escape" })).toBe(false);
+  await expectB2Closed("msg-close", first);
+  const second = openPcMenu("msg-close");
   fireEvent.pointerDown(document.body);
-  expect(article.getAttribute("data-menu")).toBeNull();
+  await expectB2Closed("msg-close", second);
 });
 
-// R8：コピーの可否はスレッド分岐条件から分離され、親会話の stageOne 行は分岐条件によらずメニューへ到達できる。
-it("stage-1 rows get the row tap menu with copy even without the thread action gate", () => {
+it("U-26: an existing reply entrance is permanent; copying never depends on thread eligibility", () => {
   mockThreadFetch(false);
   renderRow(confirmedRow(makeMessage({ id: "msg-replies" })), {
-    threadInfo: { conversation_id: THREAD_ID, root_message_id: "msg-replies", reply_count: 3 },
-    onToggleThread: () => {},
+    threadInfo: b2ThreadFixture("msg-replies", 3), onToggleThread: () => {},
   });
-  expect(screen.getByTestId("thread-toggle-msg-replies")).toBeInTheDocument();
-  const withReplies = screen.getByTestId("message-row-msg-replies");
-  fireEvent.click(withReplies.querySelector(".cv-body") as Element);
-  expect(withReplies.getAttribute("data-menu")).toBe("true");
-  expect(screen.getByTestId("message-copy-msg-replies")).toBeInTheDocument();
+  const entrance = screen.getByTestId("thread-toggle-msg-replies");
+  expect(entrance).toBeVisible();
+  expect(entrance).toHaveAccessibleName(/返信 3件/);
+  expect(screen.queryByTestId("message-copy-msg-replies")).toBeNull();
+  const menu = openPcMenu("msg-replies");
+  expect(menu).not.toContainElement(entrance);
+  expect(threadMenuAction(menu, "スレッドを開く")).toBeEnabled();
+  expect(within(menu).getByRole("button", { name: "全文をコピー" })).toBeEnabled();
   cleanup();
-
-  // onToggleThread が無い行もスレッド項目は持たないが、行タップでメニュー（コピー）へ到達できる。
-  renderRow(confirmedRow(makeMessage({ id: "msg-gated" })));
-  const gated = screen.getByTestId("message-row-msg-gated");
+  const row = "msg-gated";
+  renderRow(confirmedRow(makeMessage({ id: row })));
   expect(screen.queryByTestId("thread-toggle-msg-gated")).toBeNull();
-  fireEvent.click(gated.querySelector(".cv-body") as Element);
-  expect(gated.getAttribute("data-menu")).toBe("true");
-  expect(screen.getByTestId("message-copy-msg-gated")).toBeInTheDocument();
+  const gated = openPcMenu(row);
+  expect(threadMenuAction(gated, "スレッドを作成")).toBeDisabled();
+  expect(within(gated).getByRole("button", { name: "全文をコピー" })).toBeEnabled();
 });
 
 // §1.2：ProposalCard の <label> と <details><summary> は操作要素なので、そのクリックで
@@ -998,27 +1068,21 @@ it("stage-1 row tap ignores label and summary inside a proposal card", () => {
   expect(article.getAttribute("data-menu")).toBe("true");
 });
 
-// §1.2：インライン展開スレッドは親と同じ <article> の中に描画されるため、スレッド内の
-// タップ・右クリックを親行のメニュー開閉へ継承させない（スレッド自身の行が扱う）。
-it("stage-1 row tap and context menu ignore the inside of an inline thread", () => {
+// Inline thread events must remain its own; only the parent's bubble can open the parent portal.
+it("U-26: inline thread taps and context menus do not open or consume the parent menu", () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-inline" })), {
     onToggleThread: () => {},
-    threadSlot: (
-      <div data-cv-thread="">
-        <p data-testid="inline-thread-body">スレッドの返信</p>
-      </div>
-    ),
+    threadSlot: <div data-cv-thread=""><p data-testid="inline-thread-body">スレッドの返信</p></div>,
   });
-  const article = screen.getByTestId("message-row-msg-inline");
   const inside = screen.getByTestId("inline-thread-body");
+  const bubble = b2Bubble("msg-inline");
   fireEvent.click(inside);
-  expect(article.getAttribute("data-menu")).toBeNull();
-  // スレッド内ではネイティブのコンテキストメニューを抑止しない。
+  expect(bubble).toHaveAttribute("aria-expanded", "false");
   expect(fireEvent.contextMenu(inside)).toBe(true);
-  expect(article.getAttribute("data-menu")).toBeNull();
-  // 親行の本文タップは従来どおり開閉する。
-  fireEvent.click(article.querySelector(".cv-body") as Element);
-  expect(article.getAttribute("data-menu")).toBe("true");
+  expect(screen.queryByTestId("message-copy-msg-inline")).toBeNull();
+  fireEvent.click(bubble);
+  expect(bubble).toHaveAttribute("aria-expanded", "false");
+  expect(threadMenuAction(openPcMenu("msg-inline"), "スレッドを作成")).toBeEnabled();
 });
 
 /** 指定セレクタの最初の宣言ブロックを取り出す（整形の改行・字下げに依存しない）。 */
@@ -2046,27 +2110,24 @@ function mockClipboard() {
   };
 }
 
-it("R8: stage-1 confirmed row with existing replies exposes copy and writes content to clipboard", () => {
+it("R8/U-26: with replies the permanent entrance remains after copying the exact displayed source", async () => {
   mockThreadFetch(false);
   const clipboard = mockClipboard();
   try {
     renderRow(confirmedRow(makeMessage({ id: "msg-r8-replies", content_md: "返信つきの本文" })), {
-      threadInfo: {
-        conversation_id: THREAD_ID,
-        root_message_id: "msg-r8-replies",
-        reply_count: 3,
-      },
-      onToggleThread: () => {},
+      threadInfo: b2ThreadFixture("msg-r8-replies", 3), onToggleThread: () => {},
     });
-    expect(screen.getByTestId("thread-toggle-msg-r8-replies")).toBeInTheDocument();
-    const article = screen.getByTestId("message-row-msg-r8-replies");
-    expect(fireEvent.contextMenu(article)).toBe(false);
-    expect(article.getAttribute("data-menu")).toBe("true");
-    const copyButton = screen.getByTestId("message-copy-msg-r8-replies");
-    fireEvent.click(copyButton);
+    const entrance = screen.getByTestId("thread-toggle-msg-r8-replies");
+    expect(entrance).toBeVisible();
+    expect(screen.queryByTestId("message-copy-msg-r8-replies")).toBeNull();
+    const menu = openPcMenu("msg-r8-replies");
+    const copy = within(menu).getByRole("button", { name: "全文をコピー" });
+    expect(copy).toBe(screen.getByTestId("message-copy-msg-r8-replies"));
+    fireEvent.click(copy);
     expect(clipboard.writeText).toHaveBeenCalledTimes(1);
     expect(clipboard.writeText).toHaveBeenCalledWith("返信つきの本文");
-    expect(article.getAttribute("data-menu")).toBeNull();
+    await expectB2Closed("msg-r8-replies", menu);
+    expect(entrance).toBeVisible();
   } finally {
     clipboard.restore();
   }
