@@ -135,14 +135,23 @@ function BoardCard({ card, name, tone, state, store }: {
 
 function BucketMore({ col, group, state, store }: { col: Column; group: Group; state: BoardState; store: BoardStore }) {
   const phase = store.pageState(col.member_id, group);
-  if (!phase && !col.groups[group].omitted_count) return null;
+  const bucket = col.groups[group];
+  const hasUnshown = bucket.omitted_count > 0 || bucket.has_more;
+  if (!phase && !hasUnshown) return null;
+  const label = ({ awaiting_action: "要対応", failed: "失敗", working: "実行", waiting: "待機", completed: "完了" })[group];
+  // more() needs a positive omitted_count to append. If only the cursor signal
+  // remains, offer a head refresh rather than a pagination button that does nothing.
+  const recheckHead = !phase && bucket.has_more && bucket.omitted_count === 0;
   return (
     <div className="space-y-1 text-xs">
-      {(phase === "failed" || phase === "retry") && <p role="alert">{col.name}：続きを取得できませんでした。</p>}
+      {hasUnshown && <p>{col.name} · {label}：未表示のカードは状態別の内訳が不明です。</p>}
+      {(phase === "failed" || phase === "retry") && <p role="alert">
+        {col.name} · {label}：続きを取得できませんでした。表示済みのカードはそのまま保持しています。
+      </p>}
       <button type="button" className={pill} disabled={state.loading || phase === "busy"}
-        onClick={() => void store.more(col.member_id, group)}>
-        {col.name} · {({ awaiting_action: "要対応", failed: "失敗", working: "実行", waiting: "待機", completed: "完了" })[group]}：
-        {phase === "busy" ? "取得中…" : phase ? "続きを再取得" : "続きを取得"}
+        onClick={() => void (recheckHead ? store.refresh() : store.more(col.member_id, group))}>
+        {col.name} · {label}：
+        {phase === "busy" ? "取得中…" : phase ? "続きを再取得" : recheckHead ? "続きを確認（一覧を再取得）" : "続きを取得"}
       </button>
     </div>
   );
