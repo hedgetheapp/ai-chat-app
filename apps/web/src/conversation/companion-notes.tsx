@@ -1,3 +1,4 @@
+import { NoteGrip,useNoteSource } from "../documents/note-move";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
 import { DocumentDetail } from "../documents/document-detail-screen";
@@ -9,16 +10,18 @@ import "./companion-notes.css";
 type Summary = Pick<Doc, "id" | "title" | "updated_at">;
 type ListState = { seq: number; rows: readonly Summary[] } |
   { seq: number; reason: "reading" | "unknown" | "forbidden" };
-type Props = { scope: NoteScope | null; choices: Map<string, string>; onOpenCreateArea: () => void };
+type Incoming={id:string;project:string|null;t:string;adopted:boolean};
+type Props = {incoming?:Incoming|null;ready?:(t:string)=>void;refuse?:(t:string)=>void;consume?:()=>void; scope: NoteScope | null; choices: Map<string, string>; onOpenCreateArea: () => void };
 
-export function CompanionNotes({ scope, choices, onOpenCreateArea }: Props) {
+export function CompanionNotes({ scope, choices, onOpenCreateArea, ...move }: Props) {
   if (!scope) return <p role="status">現在の会話と所属を確認できません。ノートは取得していません。</p>;
   const scopeKey = JSON.stringify([scope.project, scope.conversation]);
   return <BoundNotes key={scopeKey} scopeKey={scopeKey} scope={scope}
-    choices={choices} onOpenCreateArea={onOpenCreateArea} />;
+    {...move} choices={choices} onOpenCreateArea={onOpenCreateArea} />;
 }
 
-function BoundNotes({ scopeKey, scope, choices, onOpenCreateArea }: Omit<Props, "scope"> & { scope: NoteScope; scopeKey: string }) {
+function BoundNotes({ scopeKey, scope, choices, onOpenCreateArea, incoming,ready,refuse,consume }: Omit<Props, "scope"> & { scope: NoteScope; scopeKey: string }) {
+  const source=useNoteSource();
   const [seq, reload] = useState(0);
   const [state, settle] = useState<ListState>({ seq: 0, reason: "reading" });
   const [wanted, want] = useState(() => choices.get(scopeKey));
@@ -64,8 +67,17 @@ function BoundNotes({ scopeKey, scope, choices, onOpenCreateArea }: Omit<Props, 
   }, [scope.project, seq]);
 
   const rows = state.seq === seq && "rows" in state ? state.rows : null;
-  const selected = rows?.find(row => row.id === wanted) ?? rows?.[0];
+  const requested=incoming && incoming.project===scope.project?incoming:null;
+  const selected = requested ? rows?.find(r=>r.id===requested.id) :
+    wanted===""?undefined:rows?.find(row => row.id === wanted) ?? rows?.[0];
+  useLayoutEffect(()=>{
+    if(!requested)return;
+    if(requested.adopted){choices.set(scopeKey,requested.id);want(requested.id);consume?.();return;}
+    if((rows && !selected) || (state.seq===seq && "reason" in state && state.reason!=="reading"))refuse?.(requested.t);
+  },[requested,choices,scopeKey,consume,rows,selected,state,seq,refuse]);
   const selectedId = selected?.id;
+  const detailStamp=JSON.stringify([seq,selectedId]);
+  const [verifiedStamp,verifyStamp]=useState<string|null>(null);
   // Keep listening to the last in-flight ID while refreshing; never use an event as read or save proof.
   const readOwner = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
@@ -80,6 +92,9 @@ function BoundNotes({ scopeKey, scope, choices, onOpenCreateArea }: Omit<Props, 
     return () => window.removeEventListener("notes:document-updated", changed);
   }, []);
 
+  const attrs=(id:string,fromDetail=false)=>source({id,project:scope.project,pane:"panel",valid:()=>!requested && !scope.locked &&
+    !!rows?.some(r=>r.id===id) && (!fromDetail || (selectedId===id && verifiedStamp===detailStamp)),
+    permit:fn=>fn(), release:()=>{choices.set(scopeKey,"");want("");if(drawer==="open")close();}});
   const reason = state.seq === seq && "reason" in state ? state.reason : "reading";
   const feedback = rows ? (rows.length === 0 ? "この所属に通常ノートはありません" : null) :
     reason === "reading" ? "ノート一覧を読み込み中…" :
@@ -88,11 +103,14 @@ function BoundNotes({ scopeKey, scope, choices, onOpenCreateArea }: Omit<Props, 
     <header className="u21-note-bar">
       <button type="button" ref={trigger} aria-expanded={drawer !== "closed"}
         aria-haspopup="dialog" aria-label="ノート一覧を開く" onClick={() => draw("open")}>≡</button>
+      {selected && <NoteGrip attrs={attrs(selected.id,true)}/>}
       <span>{selected?.title ?? "ノート"}</span>
     </header>
     {feedback && <p role="status">{feedback}</p>}
     {!rows && reason !== "reading" && <button type="button" onClick={() => reload(n => n+1)}>一覧を再確認</button>}
     {selected && <DocumentDetail key={selected.id} id={selected.id} chrome="panel"
+      panelProof={{ready:()=>{verifyStamp(detailStamp);if(requested && !requested.adopted)ready?.(requested.t);},
+        fail:()=>{verifyStamp(null);if(requested && !requested.adopted)refuse?.(requested.t);}}}
       readScope={{ project: scope.project, revision: seq }} />}
     {drawer !== "closed" && <div className="u21-scrim" data-closing={drawer === "closing"}
       onClick={e => { if (e.target === e.currentTarget) close(); }}>
@@ -102,7 +120,7 @@ function BoundNotes({ scopeKey, scope, choices, onOpenCreateArea }: Omit<Props, 
         <label>タイトルを検索<input value={query} onChange={e => search(e.target.value)} /></label>
         {feedback && <p role="status">{feedback}</p>}
         {rows?.filter(row => row.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
-          .map(row => <button type="button" className="u21-row" key={row.id} aria-pressed={row.id === selected?.id}
+          .map(row => <button type="button" className="u21-row" {...attrs(row.id)} key={row.id} aria-pressed={row.id === selected?.id}
             onClick={() => { choices.set(scopeKey, row.id); want(row.id); close(); }}>
             <span>{row.title}</span><small>更新者：不明 · {formatNoteDateTime(row.updated_at)}</small>
           </button>)}

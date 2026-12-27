@@ -1,3 +1,5 @@
+import { useNoteSource } from "./note-move";
+import { ordinary } from "./note-move-core";
 import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { Pin, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -25,6 +27,7 @@ function DocumentListContents({
   name = "未所属",
   archivedProject = false,
 }: ListProps) {
+  const source=useNoteSource();
   const navigate = useNavigate();
   const hash = useLocation({ select: (l) => l.hash });
   const target = hash.startsWith("document-") ? hash.slice("document-".length) : null;
@@ -177,6 +180,8 @@ function DocumentListContents({
           return (
             <li key={d.id} className="doc-result-row">
               <Link
+                {...source({id:d.id,project,pane:"center",valid:()=>!data.loading && !data.error && !archivedProject &&
+                  !filters.archived && ordinary(d,{id:d.id,project}),permit:fn=>fn(),release:()=>{/* list remains where it was */}})}
                 className="note-list-main"
                 data-doc={d.id}
                 to="/documents/$documentId"

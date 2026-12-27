@@ -9,3 +9,13 @@
 @keyframes u21-enter { from {transform:translateX(-100%)} to {transform:translateX(0)} }
 @keyframes u21-exit { from {transform:translateX(0)} to {transform:translateX(-100%)} }
 @media (prefers-reduced-motion: reduce) { .u21-drawer, .u21-scrim[data-closing="true"] .u21-drawer { animation-duration:1ms; } }
+
+.u21-zone {position:relative}
+.u21-drop-hint {position:absolute;inset:0;z-index:15;pointer-events:none;display:grid;place-items:center;background:rgba(168,199,250,.23);animation:u21-zone-in 140ms ease-out both}
+.u21-drop-hint span {border-radius:999px;padding:.35rem .8rem;background:#d3e3fd;color:#163663}
+.u21-note-grip {user-select:none;cursor:grab;display:inline-flex;align-items:center;padding-inline:.25rem}
+.u21-note-grip:active,.u21-row[draggable=true]:active,.note-list-main[draggable=true]:active {animation:u21-lift 140ms ease-out both}
+.u21-landing:not([hidden]),.u21-zone .u21-notes:has(.doc-detail) {animation:u21-zone-in 160ms ease-out both}
+@keyframes u21-zone-in {from{opacity:0}to{opacity:1}}
+@keyframes u21-lift {to{transform:translateY(-1px)}}
+@media(prefers-reduced-motion:reduce) {.u21-drop-hint,.u21-landing,.u21-note-grip:active,.u21-notes:has(.doc-detail),.u21-row[draggable=true]:active,.note-list-main[draggable=true]:active {animation:none}}

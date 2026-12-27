@@ -1,5 +1,7 @@
+import { NoteGrip, useNoteSource } from "./note-move";
+import { ordinary as isMovableNote } from "./note-move-core";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FullDateTime } from "../components/time";
 import { useProjects } from "../frame";
@@ -122,7 +124,11 @@ function NoteFooter({ author, updatedAt, children }: { author: string; updatedAt
   );
 }
 type ReadScope = { project: string | null; revision: number };
+export type MoveDraftSlot={session?: Session};
+export type MoveTarget = {draftSlot:MoveDraftSlot;project:string|null;t:string;adopted:boolean;ready:(t:string)=>void;refuse:(t:string)=>void;close:()=>void};
 type DetailProps = {
+  moveTarget?: MoveTarget;
+  panelProof?: { ready:()=>void; fail:()=>void };
   id: string;
   content?: WindowContentProps;
   companionTarget?: HTMLElement | null;
@@ -133,14 +139,14 @@ type DetailProps = {
 export function DocumentDetail(props: DetailProps) {
   if (props.chrome === "panel" && props.readScope) {
     return <ScopedPanelDetail key={JSON.stringify([props.id, props.readScope.project, props.readScope.revision])}
-      id={props.id} project={props.readScope.project} />;
+      id={props.id} project={props.readScope.project} proof={props.panelProof} />;
   }
   return <DetailView key={props.id} {...props} />;
 }
 
 // The read-only companion and the existing editable window have separate lifetimes.
 // No second editor/dirty key is registered; re-reading cannot discard an unsaved edit.
-function ScopedPanelDetail({ id, project }: { id: string; project: string | null }) {
+function ScopedPanelDetail({ id, project, proof }: { id: string; project: string | null; proof?: DetailProps["panelProof"] }) {
   const [state, setState] = useState<Detail | "loading" | "unknown" | "forbidden">("loading");
   const openNote = useOpenNote();
   useEffect(() => {
@@ -156,6 +162,7 @@ function ScopedPanelDetail({ id, project }: { id: string; project: string | null
     });
     return () => controller.abort();
   }, [id, project]);
+  useLayoutEffect(()=>{if(typeof state!=="string")proof?.ready();else if(state!=="loading")proof?.fail();},[state,proof]);
   if (typeof state === "string") return <p role="status">{state === "loading" ? "ノートを読み込み中…" :
     state === "forbidden" ? "このノートは閲覧できません" : "ノートの内容を確認できません"}</p>;
   return <section className="doc doc-detail" aria-label="ノート詳細">
@@ -165,12 +172,15 @@ function ScopedPanelDetail({ id, project }: { id: string; project: string | null
     <button type="button" onClick={event => openNote(id, event.currentTarget)}>既存の編集画面で開く</button>
   </section>;
 }
-function DetailView({ id, content, companionTarget, chrome = "full", onOpenNoteList }: DetailProps) {
+function DetailView({ id, content, companionTarget, chrome = "full", onOpenNoteList, moveTarget }: DetailProps) {
+  const noteSource=useNoteSource();
+  const bound=!!moveTarget, boundProject=moveTarget?.project;
   const confirmed = useRef<Detail | null>(null);
   const unverifiedPatch = useRef(false);
   const load = useCallback(
       async (s: AbortSignal) => {
         const next = await detail(id, s);
+        if(bound && (boundProject===undefined || !isMovableNote(next,{id,project:boundProject})))throw new Error("移動先でノートの所属を確認できません");
         const prior = confirmed.current;
         if (prior?.id === id && next.revision < prior.revision)
           throw new Error("確認済みの版より古い応答です");
@@ -180,7 +190,7 @@ function DetailView({ id, content, companionTarget, chrome = "full", onOpenNoteL
         }
         return next;
       },
-      [id],
+      [id,bound,boundProject],
     ),
     data = useResource(load),
     doc = data.value,
@@ -196,7 +206,7 @@ function DetailView({ id, content, companionTarget, chrome = "full", onOpenNoteL
     openNote = useOpenNote(),
     root = useRef<HTMLElement>(null);
   const [session] = useState<Session>(
-    () => handoffs.get(id) ?? { draft: null, pos: { a: 0, z: 0, top: 0 }, scroll: 0 },
+    () => (moveTarget ? moveTarget.draftSlot.session : handoffs.get(id)) ?? { draft: null, pos: { a: 0, z: 0, top: 0 }, scroll: 0 },
   );
   const [editOpen, setEditOpen] = useState(true);
   const metaHeld = useRef(false);
@@ -246,8 +256,8 @@ function DetailView({ id, content, companionTarget, chrome = "full", onOpenNoteL
   useEffect(() => {
     if (!loaded) return;
     if (root.current) root.current.scrollTop = session.scroll;
-    if (handoffs.get(id) === session) handoffs.delete(id);
-  }, [loaded, id, session]);
+    if (!bound && handoffs.get(id) === session) handoffs.delete(id);
+  }, [loaded, id, session,bound]);
   const copyPane = copyNew && draft && doc ? content : undefined;
   // Only the visible form owns the host key; the original draft still exists behind it.
   useRegisterUnsavedChanges((!copyPane && content?.dirtyId) || `s18:${id}`, needsGuard);
@@ -256,6 +266,18 @@ function DetailView({ id, content, companionTarget, chrome = "full", onOpenNoteL
     () => save(),
     !content && !copyNew,
   );
+  useLayoutEffect(()=>{
+    if(!moveTarget || moveTarget.adopted || data.loading)return;
+    if(data.error){moveTarget.refuse(moveTarget.t);return;}
+    if(doc && confirmed.current===doc && isMovableNote(doc,{id,project:moveTarget.project}))
+      moveTarget.ready(moveTarget.t);
+  },[moveTarget,doc,id,data.loading,data.error]);
+  // Keep the draft bound to this accepted move only, never to a global ID or another login.
+  const draftSlot=moveTarget?.draftSlot;
+  useLayoutEffect(()=>{
+    if(!draftSlot)return;draftSlot.session=session;
+    return ()=>{if(lock.current && session.draft)session.draft={...session.draft,state:"unknown"};};
+  },[draftSlot,session]);
   const register = copyPane ? undefined : content?.registerSaveHandler;
   useEffect(() => register?.(() => saveRef.current()), [register]);
   async function save(snapshot?: Detail, retry = false) {
@@ -460,7 +482,14 @@ function DetailView({ id, content, companionTarget, chrome = "full", onOpenNoteL
             <button type="button" className="s18-note-nav-icon" aria-label="ノート一覧を開く" onClick={() => { if (onOpenNoteList) leave.ask(onOpenNoteList); }}>
               <span aria-hidden="true">≡</span>
             </button>
-          ) : <Back project={doc.project_id} content={content} icon />}
+          ) : moveTarget ? <button type="button" className="s18-note-nav-icon" aria-label="前の中央表示に戻る"
+            onClick={()=>leave.ask(moveTarget.close)}>←</button> : <Back project={doc.project_id} content={content} icon />}
+          {moveTarget && <NoteGrip attrs={noteSource({id,project:doc.project_id,pane:"center",
+            valid:()=>!!moveTarget.adopted && live.current && !readOnly && !content && !data.loading && !data.error &&
+              !copyNew && !inComposition.current && !lock.current && !metaHeld.current && !transfer.current &&
+              !needsGuard && !session.draft && confirmed.current?.id===id && isMovableNote(doc,{id,project:moveTarget.project}),
+            permit:fn=>leave.ask(fn),release:moveTarget.close})}/>}
+
           <h1 title={doc.title}>{doc.title}</h1>
           <div className="s18-note-toggles" ref={setActionSlot} />
         </header>

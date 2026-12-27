@@ -1,3 +1,9 @@
+import { NoteMove, DropHint, noteMime, type Pane, type Source } from "../../documents/note-move";
+import { createMove, ordinary, receive } from "../../documents/note-move-core";
+import { detail, listing } from "../../documents/documents-api";
+import { DocumentDetail } from "../../documents/document-detail-screen";
+import { useUnsavedChanges } from "../unsaved-changes-context";
+import type { DragEvent } from "react";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import {
   useCallback,
@@ -295,6 +301,68 @@ function Workspace({ pathname }: { pathname: string }) {
     ? c.noteScope : null;
   useLayoutEffect(() => { visitNotes(null); }, [requestKey]);
   const panelActive = chat || pathname === "/threads" || !!focusTarget;
+  type Destination={id:string;project:string|null; t:string;key:string;owner:string;adopted:boolean;draftSlot:import("../../documents/document-detail-screen").MoveDraftSlot};
+  const [mc,moveCenter]=useState<Destination|null>(null),[mp,movePanel]=useState<Destination|null>(null);
+  const [opposite,highlight]=useState<Pane|null>(null),[moveError,notifyMove]=useState(false);
+  const {dirtyIds}=useUnsavedChanges();
+  const originKey=noteScope ? JSON.stringify([requestKey,noteScope.project,noteScope.conversation]) : null;
+  const ownerKey=noteScope ? JSON.stringify([pathname,noteScope.project,noteScope.conversation]) : null;
+  const moveKey=view.desktop && view.right>0 && !hasWindow && !overlay && !noteScope?.locked && panelActive ? originKey : null;
+  const moveLive=useRef({moveKey,originKey,ownerKey,mc,mp,dirtyIds});
+  useLayoutEffect(()=>{moveLive.current={moveKey,originKey,ownerKey,mc,mp,dirtyIds};});
+  const [moves]=useState(()=>createMove<Source>({
+    token:()=>crypto.randomUUID(),scope:()=>moveLive.current.moveKey,
+    changed:highlight,reject:()=>notifyMove(true),
+    check:async(s,signal)=>{
+      if(s.pane==="panel" && (moveLive.current.mc || moveLive.current.dirtyIds.size))return false;
+      const docs=await listing(s.project,false,signal);
+      if(signal.aborted || docs.some(d=>d.project_id!==s.project) || docs.filter(d=>ordinary(d,s)).length!==1)return false;
+      return ordinary(await detail(s.id,signal),s) && !signal.aborted;
+    },
+    stage:(pane,s,t)=>{const key=moveLive.current.moveKey;
+      const owner=moveLive.current.ownerKey;if(!key || !owner)return;
+      const d={id:s.id,project:s.project,key,owner,t,adopted:false,draftSlot:{}};
+      if(pane==="center")moveCenter(d);else movePanel(d);
+    },
+    cancel:t=>{
+      moveCenter(d=>d?.t===t && !d.adopted?null:d);
+      movePanel(d=>d?.t===t && !d.adopted?null:d);
+    },
+    commit:(p,_s,t)=>{
+      (p==="center"?moveCenter:movePanel)(d=>d?.t===t?{...d,adopted:true}:d);
+    },
+  }));
+  useLayoutEffect(()=>{moves.clear();notifyMove(false);return ()=>moves.clear();},[moves,moveKey]);
+  // A move, unlike a user edit, must not silently dispose a dirty editor when switching panes.
+  // On ownership loss the editor is removed; its normal draft is retained locally by DetailView.
+  useLayoutEffect(()=>{
+    moveCenter(d=>d && ((!d.adopted && d.key!==moveKey) ||
+      (d.adopted && d.owner!==ownerKey && !d.draftSlot.session?.draft)) ? null : d);
+    movePanel(d=>d && d.key!==moveKey?null:d);
+  },[ownerKey,moveKey]);
+  useLayoutEffect(()=>{if(!mc || mc.adopted)return;if(dirtyIds.size)moves.refused(mc.t);},[dirtyIds,mc,moves]);
+  const moveApi=moveKey && noteScope ? {
+    project:noteScope.project,opposite,
+    begin:(s:Source,e:DragEvent)=>{
+      if(!e.isTrusted || s.project!==noteScope.project || (s.pane==="panel" && (mc || dirtyIds.size))) {e.preventDefault();return;}
+      const t=moves.start(s);if(!t){e.preventDefault();return;}
+      notifyMove(false);try{e.dataTransfer.clearData();e.dataTransfer.setData(noteMime,t);e.dataTransfer.effectAllowed="move";}catch{moves.clear();e.preventDefault();}
+    },
+    end:()=>moves.end(),
+    over:(p:Pane,e:DragEvent)=>receive("over",p,e,e.target instanceof Element && !!e.target.closest("input,textarea,[contenteditable=true]"),moves),
+    drop:(p:Pane,e:DragEvent)=>receive("drop",p,e,e.target instanceof Element && !!e.target.closest("input,textarea,[contenteditable=true]"),moves),
+  } : null;
+  const centerMove=!mobile && noteScope && !noteScope.locked && mc && (mc.adopted ? mc.owner===ownerKey : mc.key===moveKey) ? mc : null;
+  const panelMove=mp && mp.key===moveKey ? mp : null;
+  const stagedToken=mc && !mc.adopted?mc.t:mp && !mp.adopted?mp.t:null;
+  useEffect(()=>{if(!stagedToken)return;const tid=window.setTimeout(()=>moves.refused(stagedToken),20000);
+    return ()=>window.clearTimeout(tid);},[stagedToken,moves]);
+  const notesVisible=!!panelMove || showingNotes;
+  const onMoveReady=(token:string)=>{
+    if(moveLive.current.mc?.t===token && moveLive.current.dirtyIds.size){moves.refused(token);return;}
+    moves.ready(token);
+  };
+
   // 確認バー（U-13）の表示条件は「右パネルが閉じていること」。実状態を会話画面へ公開する。
   const companionOpen = view.right > 0 && panelActive;
   const publishCompanionOpen = c?.publishCompanionOpen;
@@ -509,7 +577,7 @@ function Workspace({ pathname }: { pathname: string }) {
   );
 
   return (
-    <div
+    <NoteMove.Provider value={moveApi}><div
       ref={outer}
       className="v2-app"
       data-testid="ui-v2-app-frame"
@@ -529,7 +597,7 @@ function Workspace({ pathname }: { pathname: string }) {
           {seam("left")}
         </>
       )}
-      <div ref={center} className="v2-center" data-testid="c1-work-area">
+      <div ref={center} onDragOver={e=>moveApi?.over("center",e)} onDrop={e=>moveApi?.drop("center",e)} className={moveApi?"v2-center u21-zone":"v2-center"} data-testid="c1-work-area">
         <header className="v2-bar" data-testid="c1-topbar">
           {mobile ? (
             <button
@@ -704,22 +772,31 @@ function Workspace({ pathname }: { pathname: string }) {
         </header>
         {status.notices}
         <main className="min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)]">
-          <Outlet />
-        </main>
+          <div hidden={!!centerMove?.adopted} style={{display:centerMove?.adopted?"none":"contents"}}><Outlet /></div>
+          {centerMove && <div hidden={!centerMove.adopted} className="u21-landing">
+            {centerMove.adopted ?
+              <DocumentDetail key={centerMove.t} id={centerMove.id}
+                moveTarget={{...centerMove,ready:onMoveReady,refuse:t=>moves.refused(t),close:()=>moveCenter(null)}} /> :
+              <DocumentDetail key={centerMove.t+":check"} id={centerMove.id} chrome="panel"
+                readScope={{project:centerMove.project,revision:0}}
+                panelProof={{ready:()=>onMoveReady(centerMove.t),fail:()=>moves.refused(centerMove.t)}} />}
+          </div>}
+          {moveError && <p role="status">移動先を確認できません。元の表示は保持しています。</p>}
+        </main><DropHint pane="center"/>
         {hasWindow && <WindowHost canonicalDrawer />}
         {bottomVisible && bottomNav}
       </div>
       {view.right > 0 && (
         <>
           {seam("right")}
-          <aside id="c1-right" aria-label="コンパニオン" className="v2-side">
+          <aside id="c1-right" aria-label="コンパニオン" className={moveApi?"v2-side u21-zone":"v2-side"} onDragOver={e=>moveApi?.over("panel",e)} onDrop={e=>moveApi?.drop("panel",e)}><DropHint pane="panel"/>
             <header className="v2-bar">
               {panelActive ? (
                 <DesktopPanelTabs
                   project={currentProjectKey}
-                  notesSelected={showingNotes}
+                  notesSelected={notesVisible}
                   onNotes={() => visitNotes(requestKey)}
-                  onLeaveNotes={() => visitNotes(null)}
+                  onLeaveNotes={() => { moves.clear();movePanel(null);visitNotes(null); }}
                 />
               ) : (
                 <span aria-hidden="true" className="flex-1" />
@@ -730,10 +807,10 @@ function Workspace({ pathname }: { pathname: string }) {
                 A-13 fold (statusFold), so the G3 provisional details copy is not kept. */}
             {panelActive ? (
               <>
-                <div hidden={showingNotes} style={{ display: showingNotes ? "none" : "contents" }}>
+                <div hidden={notesVisible} style={{ display: notesVisible ? "none" : "contents" }}>
                   <ThreadPanels project={currentProjectKey} headerInFrame />
                 </div>
-                {showingNotes && <CompanionNotes scope={noteScope} choices={noteChoices.current}
+                {notesVisible && <CompanionNotes incoming={panelMove} ready={onMoveReady} refuse={t=>moves.refused(t)} consume={()=>{visitNotes(requestKey);movePanel(null);}} scope={noteScope} choices={noteChoices.current}
                   onOpenCreateArea={() => {
                     if (!noteScope || noteScope.locked) return;
                     if (noteScope.project !== null) {
@@ -787,6 +864,6 @@ function Workspace({ pathname }: { pathname: string }) {
           />
         </div>
       )}
-    </div>
+    </div></NoteMove.Provider>
   );
 }
