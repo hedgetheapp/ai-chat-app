@@ -71,6 +71,10 @@ function BoundNotes({
   const [seq, reload] = useState(0);
   const [updates] = useState(createDocumentListUpdates);
   const pendingDetailRevision = useRef(0);
+  // Invalidation is immediate, even while the shared list reader coalesces notifications.
+  // Only the already-mounted editor may use previous proof during a named refresh.
+  const noticeEpoch = useRef(0);
+  const [changedIds, setChangedIds] = useState<ReadonlySet<string> | null>(null);
   const readOwner = useRef<string | undefined>(undefined);
   const [state, settle] = useState<ListState>({ seq: 0, reason: "reading" });
   const [wanted, want] = useState(() => choices.get(scopeKey));
@@ -122,11 +126,13 @@ function BoundNotes({
   useEffect(() => {
     const ctl = new AbortController();
     const detailRevision = pendingDetailRevision.current;
+    const startedAt = noticeEpoch.current;
     void updates
       .read(() => listing(scope.project, false, ctl.signal))
       .then(
         (docs) => {
           if (ctl.signal.aborted) return;
+          if (startedAt === noticeEpoch.current) setChangedIds(null);
           if (docs.some((d) => d.project_id !== scope.project)) {
             settle({ seq, reason: "unknown" });
             return;
@@ -169,7 +175,7 @@ function BoundNotes({
     return () => ctl.abort();
   }, [scope.project, seq, updates]);
 
-  const rows = state.seq === seq && "rows" in state ? state.rows : null;
+  const rows = !changedIds && state.seq === seq && "rows" in state ? state.rows : null;
   const requested = incoming && incoming.project === scope.project ? incoming : null;
   const detailRevision = "rows" in state ? state.detailRevision : 0;
   const cachedRows = "rows" in state ? state.rows : null;
@@ -290,7 +296,10 @@ function BoundNotes({
   useEffect(() => {
     const changed = (event: Event) => {
       const id: unknown = (event as CustomEvent<{ id?: unknown }>).detail?.id;
-      if (typeof id === "string" && id === readOwner.current) pendingDetailRevision.current++;
+      if (typeof id !== "string") return;
+      noticeEpoch.current++;
+      setChangedIds((ids) => new Set(ids).add(id));
+      if (id === readOwner.current) pendingDetailRevision.current++;
     };
     // A note title or icon can change even when it is not selected. Reuse the
     // central list's invalidation coalescer; only the matching detail is re-read.
@@ -409,7 +418,16 @@ function BoundNotes({
                   conversation: scope.conversation,
                   revision: item.detailRevision,
                   minimumRevision: item.floor,
-                  displayAllowed: !!rows?.some((r) => r.id === item.id),
+                  displayAllowed:
+                    !!rows?.some((r) => r.id === item.id) ||
+                    (!!changedIds &&
+                      !changedIds.has("") &&
+                      !changedIds.has(item.id) &&
+                      !requested &&
+                      display &&
+                      held?.id === item.id &&
+                      readOwner.current === item.id &&
+                      !!cachedRows?.some((r) => r.id === item.id && r.revision >= item.floor)),
                   locked: scope.locked,
                   staged: isStaged,
                   generation: item.generation,

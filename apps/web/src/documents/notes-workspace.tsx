@@ -91,10 +91,15 @@ function BoundWorkspace({
 
   const registerCentralControl = useCallback(
     (id: string, control: CentralEditorControl | null) => {
-      if (control) {
-        controls.current.set(id, control);
-        if (pending.current?.previous === id && control.hasUnsavedInput?.()) forgetPending();
-      } else controls.current.delete(id);
+      if (control) controls.current.set(id, control);
+      else controls.current.delete(id);
+      // Cancel at the first observed input (or owner loss), not just at resume:
+      // a later autosave must never resurrect the previous choice.
+      if (
+        pending.current?.previous === id &&
+        (!control || (control.hasUnsavedInput ? control.hasUnsavedInput() : !control.canReplace()))
+      )
+        forgetPending();
     },
     [forgetPending],
   );
@@ -161,41 +166,30 @@ function BoundWorkspace({
     const selectionRequest = ++request.current;
     const previous = currentSelected.current;
     const conversation = currentScope.current.scope.conversation;
-    const validate = () => {
+    const ownsChoice = () => {
       const current = currentScope.current;
+      return (
+        alive.current &&
+        request.current === selectionRequest &&
+        currentSelected.current === previous &&
+        current.visible &&
+        !current.scope.locked &&
+        current.scope.project === intent.project &&
+        current.scope.conversation === conversation
+      );
+    };
+    const validate = () => {
+      if (!ownsChoice()) return null;
       const proof = currentSnapshot.current;
-      if (
-        !alive.current ||
-        request.current !== selectionRequest ||
-        currentSelected.current !== previous ||
-        !current.visible ||
-        current.scope.locked ||
-        current.scope.project !== intent.project ||
-        current.scope.conversation !== conversation
-      )
-        return null;
       if (!proof.rows) return "waiting" as const;
       const row = proof.rows.find((item) => item.id === intent.id);
       return row && row.revision >= Math.max(intent.revision, floors.current.get(intent.id) ?? 0)
         ? { row, generation: proof.generation }
         : null;
     };
-    const proceed = (mayWait = true): boolean => {
+    const proceed = (): boolean => {
       const valid = validate();
-      if (!valid) return false;
-      if (valid === "waiting") {
-        if (mayWait && previous !== null) {
-          const editor = controls.current.get(previous);
-          if (
-            editor &&
-            !(editor.hasUnsavedInput ? editor.hasUnsavedInput() : !editor.canReplace())
-          ) {
-            pending.current = { previous, intent, resume: () => proceed(false) };
-            setWaitingForRows(true);
-          }
-        }
-        return false;
-      }
+      if (!valid || valid === "waiting") return false;
       // Invalidate every retained copy of this continuation, including duplicate calls.
       request.current++;
       floors.current.set(intent.id, valid.row.revision);
@@ -234,7 +228,21 @@ function BoundWorkspace({
     // dialog decides. Cancelling or busy/unknown leaves the selection unchanged.
     setNarrow("editor");
     setBlocked(true);
-    control.requestLeave(proceed);
+    let decided = false;
+    control.requestLeave(() => {
+      if (decided || !ownsChoice()) return false;
+      decided = true;
+      // Accept the owner's decision, not a prediction that B can be opened.
+      // The editor releases only the confirmed draft in this same callback turn.
+      if (!currentSnapshot.current.rows) {
+        pending.current = { previous, intent, resume: proceed };
+        setWaitingForRows(true);
+      } else if (!proceed()) {
+        // B has disappeared or regressed. Stay on A but honor its discard.
+        setBlocked(false);
+      }
+      return true;
+    });
   }
   function canMove(id: string) {
     const current = currentScope.current;

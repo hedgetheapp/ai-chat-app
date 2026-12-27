@@ -513,7 +513,13 @@ function DetailView({
     return () => {
       live.current = false;
       panelCurrent.current = false;
-      if (lock.current && session.draft) session.draft = { ...session.draft, state: "unknown" };
+      if (lock.current && session.draft) {
+        session.draft = { ...session.draft, state: "unknown" };
+      } else if (inComposition.current && session.draft?.state === "normal") {
+        // A retired IME session must not schedule its unconfirmed text on remount.
+        // Keep the draft; a later user edit or composition end can schedule it again.
+        session.draft = { ...session.draft, editedAt: undefined };
+      }
     };
   }, [scopedEditor, session]);
   useEffect(() => {
@@ -641,10 +647,33 @@ function DetailView({
   };
   // Central selection is a user operation, never a raw key replacement.
   // Keep a dirty owner if the existing dialog cancels, or a newer draft appears.
-  const requestCentralLeave = (proceed: () => boolean, selectionOnly = false) => {
+  // A return releases an adopted landing, not permission to read or write it.
+  // Capture the committed token separately from the read proof withdrawn on 403/refresh.
+  const returnToken = central && moveTarget?.adopted ? moveTarget.t : undefined;
+  const committedReturn = useRef<string | undefined>(undefined);
+  const leaveRequest = useRef(0);
+  useLayoutEffect(() => {
+    committedReturn.current = returnToken;
+    return () => {
+      committedReturn.current = undefined;
+      leaveRequest.current++;
+    };
+  }, [returnToken]);
+  const requestCentralLeave = (
+    proceed: () => boolean,
+    selectionOnly = false,
+    landingToken?: string,
+  ) => {
     // Leaving the active central selection is not permission to read, move or
     // save it; BoundWorkspace independently validates the destination.
-    const ownerCanLeave = () => (selectionOnly ? activeOwner.current : centralCurrent.current);
+    const sameLanding = () =>
+      landingToken !== undefined && committedReturn.current === landingToken && activeOwner.current;
+    const ownerCanLeave = () =>
+      landingToken !== undefined
+        ? sameLanding()
+        : selectionOnly
+          ? activeOwner.current
+          : centralCurrent.current;
     const canDecide = () =>
       live.current &&
       !lock.current &&
@@ -652,7 +681,10 @@ function DetailView({
       !metaHeld.current &&
       !transfer.current &&
       !copyNew;
-    if (!central || !canDecide()) return false;
+    const returnAllowed = () =>
+      landingToken === undefined || (sameLanding() && session.draft?.state !== "unknown");
+    if (!central || !canDecide() || !returnAllowed()) return false;
+    const request = ++leaveRequest.current;
     if (canReplace()) return proceed();
     if (!ownerCanLeave() || !currentDraftNeedsGuard()) return false;
     const atRequest = session.draft;
@@ -660,23 +692,49 @@ function DetailView({
       const denied = refusedDraft.current;
       if (
         !canDecide() ||
+        !returnAllowed() ||
+        (landingToken !== undefined && leaveRequest.current !== request) ||
         !ownerCanLeave() ||
         (session.draft &&
           session.draft !== atRequest &&
           !(
-            selectionOnly &&
+            (selectionOnly || sameLanding()) &&
             denied &&
             denied.from === atRequest &&
             denied.failed === session.draft
           ))
       )
         return;
-      // Save may have cleared the draft; otherwise this callback is the
-      // existing dialog's explicit authorization to release the same draft.
-      if (proceed() && session.draft) change(null);
+      // Save success already cleared its draft. Otherwise a live selection
+      // accepts the explicit discard even if its destination is awaiting rows.
+      // change(null) also invalidates the scheduled autosave's identity check.
+      const departing = session.draft;
+      if (landingToken !== undefined) leaveRequest.current++;
+      if (proceed() && departing && session.draft === departing) change(null);
     });
     return true;
   };
+  const returnButton = moveTarget ? (
+    <button
+      type="button"
+      className="s18-note-nav-icon"
+      aria-label="前の中央表示に戻る"
+      onClick={() => {
+        if (!central) leave.ask(moveTarget.close);
+        else if (returnToken !== undefined)
+          requestCentralLeave(
+            () => {
+              moveTarget.close();
+              return true;
+            },
+            false,
+            returnToken,
+          );
+      }}
+    >
+      ←
+    </button>
+  ) : null;
   useLayoutEffect(() => {
     if (central)
       registerCentralControl?.(id, {
@@ -928,13 +986,22 @@ function DetailView({
   if (scopedEditor && !panelReadOK) {
     // Preserve this instance's private draft, but no stale title/body, controls,
     // cached related data, or edit events are exposed while confirmation is pending.
-    if (!readScope?.displayAllowed) return <>{leave.dialog}</>;
+    const returnOnly =
+      returnToken !== undefined && readScope?.active && !readScope.locked ? returnButton : null;
+    if (!readScope?.displayAllowed)
+      return (
+        <>
+          {leave.dialog}
+          {returnOnly}
+        </>
+      );
     const forbidden =
       (observedDenial && deniedAt?.reason === "forbidden") ||
       (data.error instanceof Refusal && (data.error.status === 401 || data.error.status === 403));
     return (
       <section aria-label="ノート確認">
         {leave.dialog}
+        {returnOnly}
         <p role="status">
           {forbidden
             ? "このノートは閲覧できません"
@@ -1142,21 +1209,7 @@ function DetailView({
               <span aria-hidden="true">≡</span>
             </button>
           ) : moveTarget ? (
-            <button
-              type="button"
-              className="s18-note-nav-icon"
-              aria-label="前の中央表示に戻る"
-              onClick={() => {
-                if (central) {
-                  requestCentralLeave(() => {
-                    moveTarget.close();
-                    return true;
-                  });
-                } else leave.ask(moveTarget.close);
-              }}
-            >
-              ←
-            </button>
+            returnButton
           ) : scopedEditor ? null : (
             <Back project={doc.project_id} content={content} icon />
           )}
