@@ -36,6 +36,29 @@ describe("SlotManager", () => {
     expect(slots.tryAcquire("a")).toBe(true);
   });
 
+  it("reports remaining total and per-provider capacity", () => {
+    const slots = new SlotManager({ maxTotal: 3, maxPerProvider: 2, now: () => 1_000 });
+
+    expect(slots.remainingTotal()).toBe(3);
+    expect(slots.remainingFor("a")).toBe(2);
+
+    expect(slots.tryAcquire("a")).toBe(true);
+    expect(slots.remainingTotal()).toBe(2);
+    expect(slots.remainingFor("a")).toBe(1);
+    expect(slots.remainingFor("b")).toBe(2);
+
+    expect(slots.tryAcquire("a")).toBe(true);
+    expect(slots.remainingFor("a")).toBe(0);
+    expect(slots.remainingTotal()).toBe(1);
+
+    expect(slots.tryAcquire("b")).toBe(true);
+    expect(slots.remainingTotal()).toBe(0);
+
+    slots.release("a");
+    expect(slots.remainingTotal()).toBe(1);
+    expect(slots.remainingFor("a")).toBe(1);
+  });
+
   it("filters available providers by cooldown, provider slots, and total slots", () => {
     const slots = new SlotManager({ maxTotal: 2, maxPerProvider: 1, now: () => 1_000 });
     const providerIds = ["a", "b", "c", "d"];

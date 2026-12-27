@@ -47,6 +47,16 @@ export class SlotManager {
     return this.activeByProvider.get(providerId) ?? 0;
   }
 
+  /** 追加で同時に取得できる総枠の残り。 */
+  remainingTotal(): number {
+    return Math.max(0, this.maxTotal - this.total);
+  }
+
+  /** provider ごとに追加で取得できる枠の残り（クールダウンは見ない）。 */
+  remainingFor(providerId: string): number {
+    return Math.max(0, this.maxPerProvider - this.activeFor(providerId));
+  }
+
   availableProviders(providerIds: string[]): string[] {
     if (!this.hasCapacity()) return [];
     const now = this.now();
