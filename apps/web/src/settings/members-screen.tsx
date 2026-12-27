@@ -119,9 +119,17 @@ function scrollNode(node: HTMLElement | null) {
   return document.scrollingElement ?? document.documentElement;
 }
 function EditorSurface({
-  children, title, suspended, busy, onDismiss,
+  children,
+  title,
+  suspended,
+  busy,
+  onDismiss,
 }: {
-  children: ReactNode; title: string; suspended: boolean; busy: boolean; onDismiss: () => void;
+  children: ReactNode;
+  title: string;
+  suspended: boolean;
+  busy: boolean;
+  onDismiss: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const pressedOutside = useRef(false);
@@ -130,11 +138,16 @@ function EditorSurface({
     if (!node || suspended) return;
     const previous = document.activeElement;
     node.showModal();
-    const first = node.querySelector<HTMLElement>("fieldset input:not([type=hidden]):enabled, fieldset select:enabled, fieldset textarea:enabled");
-    (first ?? node.querySelector<HTMLElement>("[data-editor-close]"))?.focus({ preventScroll: true });
+    const first = node.querySelector<HTMLElement>(
+      "fieldset input:not([type=hidden]):enabled, fieldset select:enabled, fieldset textarea:enabled",
+    );
+    (first ?? node.querySelector<HTMLElement>("[data-editor-close]"))?.focus({
+      preventScroll: true,
+    });
     return () => {
       node.close();
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+      if (previous instanceof HTMLElement && previous.isConnected)
+        previous.focus({ preventScroll: true });
     };
   }, [suspended]);
   const outside = (x: number, y: number) => {
@@ -142,19 +155,42 @@ function EditorSurface({
     return !!box && (x < box.left || x >= box.right || y < box.top || y >= box.bottom);
   };
   return (
-    <dialog ref={dialog} className="member-editor-surface" aria-label={title}
-      onCancel={(event) => { event.preventDefault(); if (!busy) onDismiss(); }}
-      onPointerDown={(event) => {
-        pressedOutside.current = event.target === event.currentTarget && outside(event.clientX, event.clientY);
+    <dialog
+      ref={dialog}
+      className="member-editor-surface"
+      aria-label={title}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onDismiss();
       }}
-      onPointerCancel={() => { pressedOutside.current = false; }}
+      onPointerDown={(event) => {
+        pressedOutside.current =
+          event.target === event.currentTarget && outside(event.clientX, event.clientY);
+      }}
+      onPointerCancel={() => {
+        pressedOutside.current = false;
+      }}
       onClick={(event) => {
-        if (!busy && pressedOutside.current && event.target === event.currentTarget && outside(event.clientX, event.clientY)) onDismiss();
+        if (
+          !busy &&
+          pressedOutside.current &&
+          event.target === event.currentTarget &&
+          outside(event.clientX, event.clientY)
+        )
+          onDismiss();
         pressedOutside.current = false;
       }}
     >
-      <button type="button" className="member-editor-close" data-editor-close=""
-        aria-label="閉じる" disabled={busy} onClick={onDismiss}>×</button>
+      <button
+        type="button"
+        className="member-editor-close"
+        data-editor-close=""
+        aria-label="閉じる"
+        disabled={busy}
+        onClick={onDismiss}
+      >
+        ×
+      </button>
       {children}
     </dialog>
   );
@@ -469,7 +505,10 @@ export function MembersScreen() {
             type="button"
             className={primary.replace("rounded-md", "rounded-full")}
             disabled={blocked || !!switching}
-            onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); begin(); }}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              begin();
+            }}
           >
             ＋ 新規メンバー
           </button>
@@ -494,272 +533,279 @@ export function MembersScreen() {
               <p>有効な接続がありません。接続設定で有効にしてください。</p>
             )}
             {editor && (
-              <EditorSurface title={readonly ? "詳細" : selected ? "メンバーの編集" : "新しいメンバーを作成"}
-                suspended={!!switching} busy={write.busy} onDismiss={dismissEditor}>
-              <div className="member-editor-feedback">{feedback}</div>
-              <form
-                className={panel}
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  save();
-                }}
+              <EditorSurface
+                title={readonly ? "詳細" : selected ? "メンバーの編集" : "新しいメンバーを作成"}
+                suspended={!!switching}
+                busy={write.busy}
+                onDismiss={dismissEditor}
               >
-                <h2 className="text-base font-semibold">
-                  {readonly ? "詳細" : selected ? "メンバーの編集" : "新しいメンバーを作成"}
-                </h2>
-                <fieldset
-                  className="space-y-4"
-                  disabled={
-                    readonly ||
-                    isUncertain(write.error) ||
-                    write.busy ||
-                    isAuth(authStop.error) ||
-                    isAuth(write.error) ||
-                    isAuth(error)
-                  }
+                <div className="member-editor-feedback">{feedback}</div>
+                <form
+                  className={panel}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    save();
+                  }}
                 >
-                  <MemberForm
-                    list={data.connections}
-                    value={editor.value}
-                    member={selected}
-                    onAvatarPendingChange={setAvatarPending}
-                    set={(next) =>
-                      edit((prev) =>
-                        prev
-                          ? {
-                              ...prev,
-                              value: typeof next === "function" ? next(prev.value) : next,
-                            }
-                          : prev,
-                      )
+                  <h2 className="text-base font-semibold">
+                    {readonly ? "詳細" : selected ? "メンバーの編集" : "新しいメンバーを作成"}
+                  </h2>
+                  <fieldset
+                    className="space-y-4"
+                    disabled={
+                      readonly ||
+                      isUncertain(write.error) ||
+                      write.busy ||
+                      isAuth(authStop.error) ||
+                      isAuth(write.error) ||
+                      isAuth(error)
                     }
-                    onSwitch={
-                      selected && !readonly
-                        ? () => {
-                            if (
-                              dirty &&
-                              !confirm(
-                                "保存してから進む場合はキャンセルしてください。未保存の変更を破棄して接続先を差し替えますか？",
-                              )
-                            )
-                              return;
-                            edit({ saved: selected, value: toProfile(selected) });
-                            setSwitching(selected);
-                          }
-                        : undefined
-                    }
-                  />
-                </fieldset>
-                <div className={rowClass + " member-editor-actions"}>
-                  {!readonly && (
-                    <button
-                      type="submit"
-                      className={primary}
-                      disabled={
-                        blocked ||
-                        avatarPending ||
-                        !editProvider ||
-                        !editor.value.name.trim() ||
-                        (!!selected && !dirty)
-                      }
-                    >
-                      {write.busy ? "保存中…" : selected ? "保存する" : "作成する"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className={action}
-                    disabled={write.busy}
-                    onClick={dismissEditor}
                   >
-                    {readonly ? "戻る" : "キャンセル"}
-                  </button>
-                </div>
-              </form>
+                    <MemberForm
+                      list={data.connections}
+                      value={editor.value}
+                      member={selected}
+                      onAvatarPendingChange={setAvatarPending}
+                      set={(next) =>
+                        edit((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                value: typeof next === "function" ? next(prev.value) : next,
+                              }
+                            : prev,
+                        )
+                      }
+                      onSwitch={
+                        selected && !readonly
+                          ? () => {
+                              if (
+                                dirty &&
+                                !confirm(
+                                  "保存してから進む場合はキャンセルしてください。未保存の変更を破棄して接続先を差し替えますか？",
+                                )
+                              )
+                                return;
+                              edit({ saved: selected, value: toProfile(selected) });
+                              setSwitching(selected);
+                            }
+                          : undefined
+                      }
+                    />
+                  </fieldset>
+                  <div className={rowClass + " member-editor-actions"}>
+                    {!readonly && (
+                      <button
+                        type="submit"
+                        className={primary}
+                        disabled={
+                          blocked ||
+                          avatarPending ||
+                          !editProvider ||
+                          !editor.value.name.trim() ||
+                          (!!selected && !dirty)
+                        }
+                      >
+                        {write.busy ? "保存中…" : selected ? "保存する" : "作成する"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={action}
+                      disabled={write.busy}
+                      onClick={dismissEditor}
+                    >
+                      {readonly ? "戻る" : "キャンセル"}
+                    </button>
+                  </div>
+                </form>
               </EditorSurface>
             )}
             <div inert={!!switching} className="space-y-4">
-                <div className={rowClass}>
-                  <label className="min-w-0 grow">
-                    表示名検索
-                    <input
-                      type="search"
-                      placeholder="メンバー名で検索"
-                      className={control}
-                      value={q}
-                      onChange={(e) => change({ ...filter, q: e.target.value })}
-                    />
-                  </label>
-                  <button
-                    className={action}
-                    type="button"
-                    onClick={() => change({ ...filter, q: "" })}
-                  >
-                    クリア
-                  </button>
-                </div>
-                <div className={rowClass}>
-                  {[false, true].map((a) => (
-                    <button
-                      type="button"
-                      key={String(a)}
-                      className={action + " aria-pressed:border-accent"}
-                      aria-pressed={archived === a}
-                      onClick={() => change({ ...filter, archived: a })}
-                    >
-                      {a ? "アーカイブ済み" : "未アーカイブのメンバー"}
-                    </button>
-                  ))}
-                </div>
-                <label className="block">
-                  接続先絞り込み
-                  <select
-                    aria-label="接続先絞り込み"
+              <div className={rowClass}>
+                <label className="min-w-0 grow">
+                  表示名検索
+                  <input
+                    type="search"
+                    placeholder="メンバー名で検索"
                     className={control}
-                    value={provider}
-                    onChange={(e) => change({ ...filter, provider: e.target.value })}
-                  >
-                    <option value="">すべての接続</option>
-                    {data.connections.map((p) => (
-                      <option value={p.id} key={p.id}>
-                        {p.display_name}
-                      </option>
-                    ))}
-                  </select>
+                    value={q}
+                    onChange={(e) => change({ ...filter, q: e.target.value })}
+                  />
                 </label>
-                <div className={rowClass}>
+                <button
+                  className={action}
+                  type="button"
+                  onClick={() => change({ ...filter, q: "" })}
+                >
+                  クリア
+                </button>
+              </div>
+              <div className={rowClass}>
+                {[false, true].map((a) => (
                   <button
                     type="button"
-                    className={action}
-                    disabled={loading || write.busy}
-                    onClick={() => void refresh()}
+                    key={String(a)}
+                    className={action + " aria-pressed:border-accent"}
+                    aria-pressed={archived === a}
+                    onClick={() => change({ ...filter, archived: a })}
                   >
-                    再取得
+                    {a ? "アーカイブ済み" : "未アーカイブのメンバー"}
                   </button>
-                </div>
-                {outdated ? (
-                  <p role="status">
-                    {loading ? "検索中…" : "前回の取得内容を表示中です。条件を再取得してください。"}
+                ))}
+              </div>
+              <label className="block">
+                接続先絞り込み
+                <select
+                  aria-label="接続先絞り込み"
+                  className={control}
+                  value={provider}
+                  onChange={(e) => change({ ...filter, provider: e.target.value })}
+                >
+                  <option value="">すべての接続</option>
+                  {data.connections.map((p) => (
+                    <option value={p.id} key={p.id}>
+                      {p.display_name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className={rowClass}>
+                <button
+                  type="button"
+                  className={action}
+                  disabled={loading || write.busy}
+                  onClick={() => void refresh()}
+                >
+                  再取得
+                </button>
+              </div>
+              {outdated ? (
+                <p role="status">
+                  {loading ? "検索中…" : "前回の取得内容を表示中です。条件を再取得してください。"}
+                </p>
+              ) : (
+                !list.length &&
+                (q || provider ? (
+                  <p>
+                    条件に一致するメンバーはありません{" "}
+                    <button type="button" className={action} onClick={() => change(blank)}>
+                      条件を解除
+                    </button>
                   </p>
                 ) : (
-                  !list.length &&
-                  (q || provider ? (
-                    <p>
-                      条件に一致するメンバーはありません{" "}
-                      <button type="button" className={action} onClick={() => change(blank)}>
-                        条件を解除
-                      </button>
-                    </p>
-                  ) : (
-                    <p>
-                      {archived
-                        ? "アーカイブ済みのメンバーはありません"
-                        : "登録されているメンバーはまだありません"}
-                    </p>
-                  ))
-                )}
-                <h2 className="text-base font-semibold">
-                  {archived ? "アーカイブ済みメンバー" : "登録メンバー"}（表示 {list.length}人）
-                </h2>
-                <p className="text-xs text-muted-foreground">
-                  中身の接続先を差し替えてもLv・EXP・戦歴を維持します。
-                </p>
-                <ul className="space-y-3">
-                  {list.map((m) => {
-                    const p = data.connections.find((v) => v.id === m.provider_id),
-                      links = activeFor(data.assignments, m.id);
-                    if (!p) return <li key={m.id}>{m.name}：接続情報を取得できません</li>;
-                    return (
-                      <li
-                        data-testid={"member-" + m.id}
-                        key={m.id}
-                        className="space-y-2 rounded-[12px] border border-border bg-surface p-4"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <MemberIcon name={m.name} iconPresetId={m.icon_preset_id} size="md" />
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <strong>{m.name}</strong>
-                                {m.rpg_level !== null && (
-                                  <span className="rounded-full bg-[var(--color-member-green-soft)] px-2 py-0.5 text-xs font-medium text-[var(--color-member-green)]">
-                                    Lv{m.rpg_level}
-                                  </span>
-                                )}
-                              </div>
-                              <p className="break-words text-xs text-muted-foreground">
-                                {m.role_title && m.role_title + "・"}
-                                {m.provider_display_name}
-                                {m.effective_settings.model &&
-                                  "（" + m.effective_settings.model + "）"}
-                              </p>
+                  <p>
+                    {archived
+                      ? "アーカイブ済みのメンバーはありません"
+                      : "登録されているメンバーはまだありません"}
+                  </p>
+                ))
+              )}
+              <h2 className="text-base font-semibold">
+                {archived ? "アーカイブ済みメンバー" : "登録メンバー"}（表示 {list.length}人）
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                中身の接続先を差し替えてもLv・EXP・戦歴を維持します。
+              </p>
+              <ul className="space-y-3">
+                {list.map((m) => {
+                  const p = data.connections.find((v) => v.id === m.provider_id),
+                    links = activeFor(data.assignments, m.id);
+                  if (!p) return <li key={m.id}>{m.name}：接続情報を取得できません</li>;
+                  return (
+                    <li
+                      data-testid={"member-" + m.id}
+                      key={m.id}
+                      className="space-y-2 rounded-[12px] border border-border bg-surface p-4"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <MemberIcon name={m.name} iconPresetId={m.icon_preset_id} size="md" />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <strong>{m.name}</strong>
+                              {m.rpg_level !== null && (
+                                <span className="rounded-full bg-[var(--color-member-green-soft)] px-2 py-0.5 text-xs font-medium text-[var(--color-member-green)]">
+                                  Lv{m.rpg_level}
+                                </span>
+                              )}
                             </div>
+                            <p className="break-words text-xs text-muted-foreground">
+                              {m.role_title && m.role_title + "・"}
+                              {m.provider_display_name}
+                              {m.effective_settings.model &&
+                                "（" + m.effective_settings.model + "）"}
+                            </p>
                           </div>
+                        </div>
+                        <button
+                          type="button"
+                          className={action + " shrink-0"}
+                          disabled={blocked}
+                          onClick={(event) => {
+                            event.currentTarget.focus({ preventScroll: true });
+                            begin(m);
+                          }}
+                        >
+                          {data.archived ? "詳細" : "編集"} ›
+                        </button>
+                      </div>
+                      {p.is_enabled === 0 && <p>接続無効（新規指名不可）</p>}
+                      {m.is_archived === 1 && <p>アーカイブ済み（新規指名不可）</p>}
+                      <Adjustments value={m.effective_settings} />
+                      {p.observed_model_only === 1 && m.observed_model && (
+                        <p>観測モデル（参考）：{m.observed_model}</p>
+                      )}
+                      <details>
+                        <summary className="min-h-11">戦歴・既定値</summary>
+                        <Growth member={m} />
+                        <p className="text-muted-foreground">
+                          {p.supports_model_selection === 1 &&
+                            "モデル：" + (m.default_model ?? "未指定") + " "}
+                          {p.supports_effort_selection === 1 &&
+                            "推論レベル：" + (m.default_effort ?? "未指定") + " "}
+                          {p.supports_custom_prompt === 1 &&
+                            "カスタムプロンプト：" +
+                              (m.default_custom_prompt === null ? "未設定" : "設定あり")}
+                        </p>
+                      </details>
+                      {links ? (
+                        <details>
+                          <summary className="min-h-11">配属先：{links.length}件</summary>
+                          <Links items={links} />
+                        </details>
+                      ) : (
+                        <p>配属先：取得できません</p>
+                      )}
+                      <div className={rowClass}>
+                        {data.archived ? (
                           <button
                             type="button"
-                            className={action + " shrink-0"}
+                            className={action}
                             disabled={blocked}
-                            onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); begin(m); }}
+                            onClick={() => {
+                              reset();
+                              setRestore(m);
+                            }}
                           >
-                            {data.archived ? "詳細" : "編集"} ›
+                            復帰
                           </button>
-                        </div>
-                        {p.is_enabled === 0 && <p>接続無効（新規指名不可）</p>}
-                        {m.is_archived === 1 && <p>アーカイブ済み（新規指名不可）</p>}
-                        <Adjustments value={m.effective_settings} />
-                        {p.observed_model_only === 1 && m.observed_model && (
-                          <p>観測モデル（参考）：{m.observed_model}</p>
-                        )}
-                        <details>
-                          <summary className="min-h-11">戦歴・既定値</summary>
-                          <Growth member={m} />
-                          <p className="text-muted-foreground">
-                            {p.supports_model_selection === 1 &&
-                              "モデル：" + (m.default_model ?? "未指定") + " "}
-                            {p.supports_effort_selection === 1 &&
-                              "推論レベル：" + (m.default_effort ?? "未指定") + " "}
-                            {p.supports_custom_prompt === 1 &&
-                              "カスタムプロンプト：" +
-                                (m.default_custom_prompt === null ? "未設定" : "設定あり")}
-                          </p>
-                        </details>
-                        {links ? (
-                          <details>
-                            <summary className="min-h-11">配属先：{links.length}件</summary>
-                            <Links items={links} />
-                          </details>
                         ) : (
-                          <p>配属先：取得できません</p>
+                          <Link
+                            disabled={blocked}
+                            className={action}
+                            to="/settings/members/$memberId/archive"
+                            params={{ memberId: m.id }}
+                            search={{ returnTo: "/settings/members" }}
+                          >
+                            アーカイブ
+                          </Link>
                         )}
-                        <div className={rowClass}>
-                          {data.archived ? (
-                            <button
-                              type="button"
-                              className={action}
-                              disabled={blocked}
-                              onClick={() => {
-                                reset();
-                                setRestore(m);
-                              }}
-                            >
-                              復帰
-                            </button>
-                          ) : (
-                            <Link
-                              disabled={blocked}
-                              className={action}
-                              to="/settings/members/$memberId/archive"
-                              params={{ memberId: m.id }}
-                              search={{ returnTo: "/settings/members" }}
-                            >
-                              アーカイブ
-                            </Link>
-                          )}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
             {restore && (
               <Modal

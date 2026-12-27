@@ -7,7 +7,6 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { MessageActionBubble } from "./message-action-bubble";
 import { useOpenJobDetail } from "../board";
 import { bindRow } from "../board/pane";
 import { Markdown } from "../components/markdown";
@@ -28,6 +27,7 @@ import {
   parseSystemStatusNotice,
   publicJobReason,
 } from "./labels";
+import { MessageActionBubble } from "./message-action-bubble";
 import { proposalFromResponse } from "./proposal";
 import { ProposalCard } from "./proposal-card";
 import {
@@ -42,7 +42,6 @@ import {
 } from "./stage-one";
 import { ThinkingBar } from "./thinking-bar";
 import type { ConversationMember, SyncJobSnapshot, ThreadReplyCountEntry } from "./types";
-
 
 const mobileQuery = "(max-width: 959px)";
 
@@ -64,7 +63,6 @@ function subscribeMobile(notify: () => void): () => void {
 }
 
 const desktopSnapshot = () => false;
-
 
 function MessageTimestamp({ value }: { readonly value: string | number }) {
   const [showFull, setShowFull] = useState(false);
@@ -261,7 +259,6 @@ export function MessageRow({
     }
   };
 
-
   const destination = (id: string | null) =>
     id ? (projects.find((p) => p.id === id)?.name ?? id) : "メイン会話";
 
@@ -333,9 +330,15 @@ export function MessageRow({
                       value={row.entry.enqueued_at}
                       testId={`stage-time-${row.message_id}`}
                     />
-                    <MessageActionBubble key={row.message_id} enabled={rowMenuEnabled} id={row.message_id} mobile={isMobile}
-                      text={row.entry.request.content_md} copy={copyLocal}
-                      retry={canResend && onResendLocal ? () => onResendLocal(row) : undefined}>
+                    <MessageActionBubble
+                      key={row.message_id}
+                      enabled={rowMenuEnabled}
+                      id={row.message_id}
+                      mobile={isMobile}
+                      text={row.entry.request.content_md}
+                      copy={copyLocal}
+                      retry={canResend && onResendLocal ? () => onResendLocal(row) : undefined}
+                    >
                       <div className="cv-body">
                         <Markdown content={row.entry.request.content_md} />
                       </div>
@@ -413,8 +416,14 @@ export function MessageRow({
                       value={row.entry.enqueued_at}
                       testId={`stage-time-${row.message_id}`}
                     />
-                    <MessageActionBubble key={row.message_id} enabled={rowMenuEnabled} id={row.message_id} mobile={isMobile}
-                      text={row.entry.request.content_md} copy={copyProvisional}>
+                    <MessageActionBubble
+                      key={row.message_id}
+                      enabled={rowMenuEnabled}
+                      id={row.message_id}
+                      mobile={isMobile}
+                      text={row.entry.request.content_md}
+                      copy={copyProvisional}
+                    >
                       <div className="cv-body">
                         <Markdown content={row.entry.request.content_md} />
                       </div>
@@ -625,20 +634,27 @@ export function MessageRow({
       {stageOne ? (
         <>
           {hasThreadEntrance && threadInfo && onToggleThread ? (
-            <div data-cv-unitb-preview="" data-selected={isThreadExpanded && !isMobile || undefined}>
+            <div
+              data-cv-unitb-preview=""
+              data-selected={(isThreadExpanded && !isMobile) || undefined}
+            >
               <ThreadEntrance
-              info={threadInfo}
-              selected={isThreadExpanded}
-              previews={previews}
-              members={membersById}
-              originJobs={originJobs}
-              stale={staleThread}
-              frozenNowMs={frozenNowMs}
-              title={row.message.content_md.split(/\r?\n/, 1)[0] || "スレッド"}
-              testId={`thread-toggle-${row.message_id}`}
-              toggle={() => onToggleThread(row.message_id)}
+                info={threadInfo}
+                selected={isThreadExpanded}
+                previews={previews}
+                members={membersById}
+                originJobs={originJobs}
+                stale={staleThread}
+                frozenNowMs={frozenNowMs}
+                title={row.message.content_md.split(/\r?\n/, 1)[0] || "スレッド"}
+                testId={`thread-toggle-${row.message_id}`}
+                toggle={() => onToggleThread(row.message_id)}
               />
-              <button type="button" className="cv-thread-reply-entry" onClick={() => onToggleThread(row.message_id)}>
+              <button
+                type="button"
+                className="cv-thread-reply-entry"
+                onClick={() => onToggleThread(row.message_id)}
+              >
                 スレッドで返信 ›
               </button>
             </div>
@@ -725,10 +741,24 @@ export function MessageRow({
                 ) : null}
                 <div className="cv-bubble-line" data-cv-bubble-line="">
                   {!isAi ? stageTimestamp : null}
-                  <MessageActionBubble key={row.message_id} enabled={rowMenuEnabled} id={row.message.id} mobile={isMobile}
-                    text={row.message.content_md} copy={copyContent}
-                    quote={!isArchived && onQuoteMessage ? () => onQuoteMessage(row.message.id) : undefined}
-                    thread={canToggleThread && onToggleThread ? () => onToggleThread(row.message_id) : undefined}>
+                  <MessageActionBubble
+                    key={row.message_id}
+                    enabled={rowMenuEnabled}
+                    id={row.message.id}
+                    mobile={isMobile}
+                    text={row.message.content_md}
+                    copy={copyContent}
+                    quote={
+                      !isArchived && onQuoteMessage
+                        ? () => onQuoteMessage(row.message.id)
+                        : undefined
+                    }
+                    thread={
+                      canToggleThread && onToggleThread
+                        ? () => onToggleThread(row.message_id)
+                        : undefined
+                    }
+                  >
                     {isPartialCancelled && <StateBadge state="idle" label="中断済み（途中まで）" />}
                     {row.message.project_id !== viewProjectId && (
                       <small className="cv-destination">
@@ -788,7 +818,6 @@ export function MessageRow({
 
         {/* インライン展開スレッド */}
         {threadSlot}
-
       </article>
     </>
   );

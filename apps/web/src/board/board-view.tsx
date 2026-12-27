@@ -383,10 +383,7 @@ function MemberColumn({
       <section key={key} data-group={key} className="space-y-[var(--board-group-heading-gap)]">
         {key === "awaiting_action" ? (
           <>
-            <section
-              aria-label="あなたの確認"
-              className="space-y-[var(--board-group-heading-gap)]"
-            >
+            <section aria-label="あなたの確認" className="space-y-[var(--board-group-heading-gap)]">
               <h4 className="text-xs font-semibold">
                 {titles[key]}　{countNote(approvalRows.length)}
               </h4>

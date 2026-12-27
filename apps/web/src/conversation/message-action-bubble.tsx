@@ -1,5 +1,11 @@
 import { Copy, MessageSquareText, Reply, TextSelect } from "lucide-react";
-import { type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type PointerEvent as ReactPointerEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 type Actions = {
   readonly text: string;
@@ -13,10 +19,21 @@ type Actions = {
   readonly children: ReactNode;
 };
 
-const controls = 'a,button,input,textarea,select,label,summary,[role="button"],[contenteditable="true"],[data-cv-thread],.cv-replies,[data-cv-unitb-preview]';
+const controls =
+  'a,button,input,textarea,select,label,summary,[role="button"],[contenteditable="true"],[data-cv-thread],.cv-replies,[data-cv-unitb-preview]';
 type Point = { x: number; y: number };
 
-export function MessageActionBubble({ text, copy, quote, thread, retry, id, mobile, enabled, children }: Actions) {
+export function MessageActionBubble({
+  text,
+  copy,
+  quote,
+  thread,
+  retry,
+  id,
+  mobile,
+  enabled,
+  children,
+}: Actions) {
   const [point, open] = useState<Point | null>(null);
   const [selecting, select] = useState(false);
   const [closing, closeAnim] = useState(false);
@@ -25,12 +42,20 @@ export function MessageActionBubble({ text, copy, quote, thread, retry, id, mobi
   const gesture = useRef<(Point & { pointer: number; fired: boolean }) | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const exitTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  function stopTimer() { clearTimeout(timer.current); timer.current = undefined; }
-  function resetGesture() { stopTimer(); gesture.current = null; }
+  function stopTimer() {
+    clearTimeout(timer.current);
+    timer.current = undefined;
+  }
+  function resetGesture() {
+    stopTimer();
+    gesture.current = null;
+  }
   function finish() {
     clearTimeout(exitTimer.current);
     dialog.current?.close();
-    open(null); select(false); closeAnim(false);
+    open(null);
+    select(false);
+    closeAnim(false);
   }
   function dismiss() {
     if (closing) return;
@@ -42,7 +67,9 @@ export function MessageActionBubble({ text, copy, quote, thread, retry, id, mobi
     if (!enabled || point) return;
     // Native dialog restores focus to the invoking bubble on close.
     bubble.current?.focus({ preventScroll: true });
-    closeAnim(false); select(false); open(p);
+    closeAnim(false);
+    select(false);
+    open(p);
   }
   useEffect(() => {
     if (!point || !enabled) return;
@@ -54,20 +81,35 @@ export function MessageActionBubble({ text, copy, quote, thread, retry, id, mobi
       node.style.left = Math.max(0, Math.min(point.x, window.innerWidth - rect.width)) + "px";
       node.style.top = Math.max(0, Math.min(point.y, window.innerHeight - rect.height)) + "px";
     }
-    return () => { if (node.open) node.close(); };
+    return () => {
+      if (node.open) node.close();
+    };
   }, [point, mobile, enabled]);
   useEffect(() => {
     if (selecting) dialog.current?.querySelector<HTMLElement>(".cv-select-text")?.focus();
   }, [selecting]);
   useEffect(() => {
     // Invalidate pending gestures/dialog when viewport mode or availability changes.
-    open(null); select(false); closeAnim(false);
-    return () => { clearTimeout(timer.current); clearTimeout(exitTimer.current); gesture.current = null; };
+    open(null);
+    select(false);
+    closeAnim(false);
+    return () => {
+      clearTimeout(timer.current);
+      clearTimeout(exitTimer.current);
+      gesture.current = null;
+    };
   }, [mobile, enabled, id]);
   function down(e: ReactPointerEvent<HTMLDivElement>) {
     resetGesture();
-    if (!mobile || !e.isPrimary || e.pointerType !== "touch" || e.button !== 0 ||
-        !(e.target instanceof Element) || e.target.closest(controls)) return;
+    if (
+      !mobile ||
+      !e.isPrimary ||
+      e.pointerType !== "touch" ||
+      e.button !== 0 ||
+      !(e.target instanceof Element) ||
+      e.target.closest(controls)
+    )
+      return;
     const g = { x: e.clientX, y: e.clientY, pointer: e.pointerId, fired: false };
     gesture.current = g;
     timer.current = setTimeout(() => {
@@ -86,47 +128,147 @@ export function MessageActionBubble({ text, copy, quote, thread, retry, id, mobi
   function up(e: ReactPointerEvent<HTMLDivElement>) {
     const g = gesture.current;
     resetGesture();
-    if (g && !g.fired && e.pointerId === g.pointer && e.clientX - g.x >= 48 && Math.abs(e.clientY - g.y) <= 12)
+    if (
+      g &&
+      !g.fired &&
+      e.pointerId === g.pointer &&
+      e.clientX - g.x >= 48 &&
+      Math.abs(e.clientY - g.y) <= 12
+    )
       quote?.();
   }
-  if (!enabled) return <div className="cv-bubble" data-cv-bubble="">{children}</div>;
+  if (!enabled)
+    return (
+      <div className="cv-bubble" data-cv-bubble="">
+        {children}
+      </div>
+    );
   const glyph = { size: 17, strokeWidth: 1.75, "aria-hidden": true } as const;
-  return <>
-    <div ref={bubble} className="cv-bubble" data-cv-bubble="" data-unitb-mobile={mobile || undefined}
-      tabIndex={0} aria-haspopup="dialog" aria-label="発言（操作は Shift+F10）"
-      onContextMenu={(e) => {
-        if (!(e.target instanceof Element) || e.target.closest(controls)) return;
-        e.preventDefault();
-        if (!mobile) show({ x: e.clientX, y: e.clientY });
-      }}
-      onKeyDown={(e) => {
-        if (e.target !== e.currentTarget || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return;
-        e.preventDefault();
-        const r = e.currentTarget.getBoundingClientRect();
-        show({ x: r.left, y: r.bottom });
-      }}
-      onPointerDown={down} onPointerMove={move} onPointerUp={up}
-      onPointerCancel={resetGesture} onPointerLeave={resetGesture}>
-      {children}
-    </div>
-    {point && <dialog ref={dialog} aria-label={selecting ? "テキストを選択" : "メッセージの操作"}
-      data-unitb-dialog="" data-mobile={mobile || undefined} data-closing={closing || undefined}
-      data-testid={mobile ? "message-menu-sheet-" + id : "message-context-" + id}
-      onCancel={(e) => { e.preventDefault(); dismiss(); }}
-      onClick={(e) => {
-        if (e.target !== e.currentTarget) return;
-        const b = e.currentTarget.getBoundingClientRect();
-        if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) dismiss();
-      }}>
-      {selecting ? <><div className="cv-select-text" tabIndex={0}>{text}</div>
-        <button type="button" onClick={dismiss}>閉じる</button></> :
-        <>
-          <button type="button" disabled={closing || !quote} onClick={() => { finish(); quote?.(); }}><Reply {...glyph} />引用して返信</button>
-          <button type="button" disabled={closing || !thread} onClick={() => { finish(); thread?.(); }}><MessageSquareText {...glyph} />スレッドで話す</button>
-          <button type="button" disabled={closing} data-testid={"message-copy-" + id} onClick={() => { copy(); dismiss(); }}><Copy {...glyph} />全文をコピー</button>
-          {mobile && <button type="button" disabled={closing} onClick={() => select(true)}><TextSelect {...glyph} />テキストを選択</button>}
-          {retry && <button type="button" disabled={closing} data-testid={"message-resend-" + id} onClick={() => { finish(); retry(); }}>再送</button>}
-        </>}
-    </dialog>}
-  </>;
+  return (
+    <>
+      <div
+        ref={bubble}
+        className="cv-bubble"
+        data-cv-bubble=""
+        data-unitb-mobile={mobile || undefined}
+        tabIndex={0}
+        aria-haspopup="dialog"
+        aria-label="発言（操作は Shift+F10）"
+        onContextMenu={(e) => {
+          if (!(e.target instanceof Element) || e.target.closest(controls)) return;
+          e.preventDefault();
+          if (!mobile) show({ x: e.clientX, y: e.clientY });
+        }}
+        onKeyDown={(e) => {
+          if (
+            e.target !== e.currentTarget ||
+            !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))
+          )
+            return;
+          e.preventDefault();
+          const r = e.currentTarget.getBoundingClientRect();
+          show({ x: r.left, y: r.bottom });
+        }}
+        onPointerDown={down}
+        onPointerMove={move}
+        onPointerUp={up}
+        onPointerCancel={resetGesture}
+        onPointerLeave={resetGesture}
+      >
+        {children}
+      </div>
+      {point && (
+        <dialog
+          ref={dialog}
+          aria-label={selecting ? "テキストを選択" : "メッセージの操作"}
+          data-unitb-dialog=""
+          data-mobile={mobile || undefined}
+          data-closing={closing || undefined}
+          data-testid={mobile ? "message-menu-sheet-" + id : "message-context-" + id}
+          onCancel={(e) => {
+            e.preventDefault();
+            dismiss();
+          }}
+          onClick={(e) => {
+            if (e.target !== e.currentTarget) return;
+            const b = e.currentTarget.getBoundingClientRect();
+            if (
+              e.clientX < b.left ||
+              e.clientX > b.right ||
+              e.clientY < b.top ||
+              e.clientY > b.bottom
+            )
+              dismiss();
+          }}
+        >
+          {selecting ? (
+            <>
+              <div className="cv-select-text" tabIndex={0}>
+                {text}
+              </div>
+              <button type="button" onClick={dismiss}>
+                閉じる
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={closing || !quote}
+                onClick={() => {
+                  finish();
+                  quote?.();
+                }}
+              >
+                <Reply {...glyph} />
+                引用して返信
+              </button>
+              <button
+                type="button"
+                disabled={closing || !thread}
+                onClick={() => {
+                  finish();
+                  thread?.();
+                }}
+              >
+                <MessageSquareText {...glyph} />
+                スレッドで話す
+              </button>
+              <button
+                type="button"
+                disabled={closing}
+                data-testid={"message-copy-" + id}
+                onClick={() => {
+                  copy();
+                  dismiss();
+                }}
+              >
+                <Copy {...glyph} />
+                全文をコピー
+              </button>
+              {mobile && (
+                <button type="button" disabled={closing} onClick={() => select(true)}>
+                  <TextSelect {...glyph} />
+                  テキストを選択
+                </button>
+              )}
+              {retry && (
+                <button
+                  type="button"
+                  disabled={closing}
+                  data-testid={"message-resend-" + id}
+                  onClick={() => {
+                    finish();
+                    retry();
+                  }}
+                >
+                  再送
+                </button>
+              )}
+            </>
+          )}
+        </dialog>
+      )}
+    </>
+  );
 }
