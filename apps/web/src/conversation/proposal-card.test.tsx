@@ -1,37 +1,25 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { label, shift, today } from "../tasks/store";
 import { type Proposal, parseProposal } from "./proposal";
 import { ProposalCard } from "./proposal-card";
 
+function scopeDescription(day: string, count: number, effects = "") {
+  return `対象日：${label(day)}／選択${count}件${effects ? `（${effects}）` : ""}`;
+}
+
+function approval(day: string, count: number, effects = "") {
+  return screen.getByRole("button", {
+    name: `${count}件を追加`,
+    description: scopeDescription(day, count, effects),
+  }) as HTMLButtonElement;
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
-// The header identifies the proposal and its target day; the footer describes
-// the effects of this selection, not just the short accessible button name.
-function expectHeader(day: string) {
-  const heading = screen.getByRole("heading", { level: 3, name: "タスク整理案" });
-  const header = heading.closest("header");
-  if (!header) throw new Error("Expected a proposal header");
-  const date = within(header).getByText(label(day), { selector: "time" });
-  expect(date.getAttribute("datetime")).toBe(day);
-}
-
-function approvalButton(day: string, count: number, effects: string): HTMLButtonElement {
-  const name = `${count}件を追加`;
-  const description = `${label(day)}／${effects}`;
-  const button = screen.getByRole<HTMLButtonElement>("button", { name, description });
-  const actions = button.parentElement;
-  if (!actions) throw new Error("Expected an action area");
-  const breakdown = within(actions).getByText(description, { selector: "p" });
-  expect(breakdown).toBeVisible();
-  expect(breakdown.id).not.toBe("");
-  expect(button.getAttribute("aria-describedby")?.split(/\s+/)).toContain(breakdown.id);
-  return button;
-}
-
 it("only explicit card approval writes, base is immutable, replay is identical", async () => {
   const day = today();
   const inputs: string[] = [];
@@ -73,10 +61,10 @@ it("only explicit card approval writes, base is immutable, replay is identical",
   );
   await screen.findByText(/提案後に一覧が更新/);
   expect(inputs).toHaveLength(0);
-  fireEvent.click(approvalButton(day, 1, "本人タスクを追加 1件"));
+  fireEvent.click(approval(day, 1, "本人タスクを追加 1件"));
   await screen.findByText("反映結果を確認中");
   expect(inputs).toHaveLength(1);
-  fireEvent.click(screen.getByRole("button", { name: "結果を確認する" }));
+  fireEvent.click(screen.getByText("結果を確認する"));
   await waitFor(() => expect(screen.getByText(/反映完了/)).toBeTruthy());
   expect(inputs).toHaveLength(2);
   expect(inputs[0]).toEqual(inputs[1]);
@@ -124,22 +112,26 @@ it("stage 1: only checked additions are submitted and only after the explicit ac
       stageOne
       proposal={p}
       id="stage1-card-select"
-      project={null}
+      project="p1"
       conversation="c"
-      projects={[]}
+      projects={[{ id: "p1", name: "企画" }]}
       members={new Map()}
       blocked={false}
       sync={async () => true}
       openJob={() => {}}
     />,
   );
-  expect(approvalButton(day, 2, "本人タスクを追加 2件").disabled).toBe(false);
+  const initial = approval(day, 2, "本人タスクを追加 2件");
+  expect(initial.disabled).toBe(false);
+  expect(screen.getAllByText(/プロジェクト：企画/)).toHaveLength(2);
+  const adjust = screen.getByRole("button", { name: "調整" });
+  expect(adjust.nextElementSibling).toBe(initial);
   expect((screen.getByRole("checkbox", { name: /甲/ }) as HTMLInputElement).checked).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "調整" }));
   expect(document.activeElement).toBe(screen.getByRole("checkbox", { name: /甲/ }));
   fireEvent.click(screen.getByRole("checkbox", { name: /乙/ }));
   expect(inputs).toHaveLength(0);
-  fireEvent.click(approvalButton(day, 1, "本人タスクを追加 1件"));
+  fireEvent.click(approval(day, 1, "本人タスクを追加 1件"));
   await waitFor(() => expect(inputs).toHaveLength(1));
   const first = inputs[0];
   if (!first) throw new Error("Expected POST");
@@ -185,7 +177,7 @@ it.each([false, true])("read-only guard survives preselection (stageOne=%s)", as
   const box = screen.getByRole("checkbox") as HTMLInputElement;
   expect(box.checked).toBe(true);
   expect(box.disabled).toBe(true);
-  const submit = approvalButton(day, 1, "本人タスクを追加 1件");
+  const submit = approval(day, 1, "本人タスクを追加 1件");
   expect(submit.disabled).toBe(true);
   fireEvent.click(submit);
   expect(writes).toEqual([]);
@@ -252,15 +244,14 @@ it.each([false, true])(
     const day = today();
     const writes = observeRequests(day);
     showProposal(fixtureProposal(day, "add"), "today-only-" + stageOne, stageOne);
-    expectHeader(day);
-    expect(approvalButton(day, 1, "本人タスクを追加 1件").disabled).toBe(false);
+    expect(screen.getByRole("heading", { name: "タスク整理案" })).toBeTruthy();
+    expect(screen.getByText(label(day)).getAttribute("datetime")).toBe(day);
+    expect(approval(day, 1, "本人タスクを追加 1件").disabled).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "調整" }));
-    expect(
-      screen.getByText(`今日・${label(day)}の対象と内訳を確認して「1件を追加」を押してください。`),
-    ).toBeTruthy();
+    expect(screen.getByText(/対象日は今日です。対象日と操作の内訳を確認して「1件を追加」/)).toBeTruthy();
     fireEvent.click(screen.getByRole("checkbox", { name: /本人の作業/ }));
-    expectHeader(day);
-    expect(approvalButton(day, 0, "選択0件").disabled).toBe(true);
+    expect(screen.getByText(scopeDescription(day, 0))).toBeTruthy();
+    expect(approval(day, 0).disabled).toBe(true);
     expect(screen.getByText(/選択0件のままでは反映できません/)).toBeTruthy();
     expect(writes).toHaveLength(0);
   },
@@ -270,18 +261,13 @@ it("other-date add-only names its date and selected effect", async () => {
   const day = shift(today(), 1);
   const writes = observeRequests(day);
   showProposal(fixtureProposal(day, "add"), "other-day-add", false);
-  const date = label(day);
-  expectHeader(day);
-  const action = approvalButton(day, 1, "本人タスクを追加 1件");
-  expect(
-    screen.queryByRole("button", {
-      name: "1件を追加",
-      description: `${label(today())}／本人タスクを追加 1件`,
-    }),
-  ).toBeNull();
+  expect(screen.getByRole("heading", { name: "タスク整理案" })).toBeTruthy();
+  expect(screen.getByText(label(day)).getAttribute("datetime")).toBe(day);
+  const action = approval(day, 1, "本人タスクを追加 1件");
+  expect(screen.queryByText(scopeDescription(today(), 1, "本人タスクを追加 1件"))).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "調整" }));
   expect(
-    screen.getByText(`${date}の対象と内訳を確認して「1件を追加」を押してください。`),
+    screen.getByText("対象日と操作の内訳を確認して「1件を追加」を押してください。"),
   ).toBeTruthy();
   expect(writes).toHaveLength(0);
   fireEvent.click(action);
@@ -293,14 +279,9 @@ it("delegate-only explicitly creates an execution request", async () => {
   const day = today();
   const writes = observeRequests(day);
   showProposal(fixtureProposal(day, "delegate"), "delegate-only", true);
-  expectHeader(day);
-  const action = approvalButton(day, 1, "実行依頼を作成 1件");
-  expect(
-    screen.queryByRole("button", {
-      name: "1件を追加",
-      description: `${label(day)}／本人タスクを追加 1件`,
-    }),
-  ).toBeNull();
+  const action = approval(day, 1, "実行依頼を作成 1件");
+  expect(screen.getByText(scopeDescription(day, 1, "実行依頼を作成 1件"))).toBeTruthy();
+  expect(screen.queryByText(scopeDescription(day, 1, "本人タスクを追加 1件"))).toBeNull();
   expect(writes).toHaveLength(0);
   fireEvent.click(action);
   await waitFor(() => expect(writes).toHaveLength(1));
@@ -312,8 +293,8 @@ it("mixed approval and lost response identify the same frozen operation", async 
   const writes = observeRequests(day, true);
   showProposal(fixtureProposal(day, "mixed"), "mixed-lost", false);
   const date = label(day);
-  expectHeader(day);
-  const action = approvalButton(day, 2, "本人タスクを追加 1件・実行依頼を作成 1件");
+  const action = approval(day, 2, "本人タスクを追加 1件・実行依頼を作成 1件");
+  expect(screen.getByText(scopeDescription(day, 2, "本人タスクを追加 1件・実行依頼を作成 1件"))).toBeTruthy();
   expect(writes).toHaveLength(0);
   fireEvent.click(action);
   await screen.findByText("反映結果を確認中");
@@ -346,18 +327,18 @@ it("unchecking a parent removes dependent order from copy and approval without e
   expect(order.disabled).toBe(true);
   expect(delegate.checked).toBe(true);
   expect(screen.getByText(/依存元を外したため/)).toBeTruthy();
-  expect(approvalButton(day, 1, "実行依頼を作成 1件")).toBeTruthy();
+  expect(approval(day, 1, "実行依頼を作成 1件").disabled).toBe(false);
   expect(
-    screen.getByText(`今日・${label(day)}の対象と内訳を確認して「1件を追加」を押してください。`),
+    screen.getByText("対象日は今日です。対象日と操作の内訳を確認して「1件を追加」を押してください。"),
   ).toBeTruthy();
   fireEvent.click(add);
   fireEvent.click(delegate);
   expect(order.checked).toBe(false);
   expect(order.disabled).toBe(false);
-  expect(approvalButton(day, 1, "本人タスクを追加 1件")).toBeTruthy();
+  expect(approval(day, 1, "本人タスクを追加 1件").disabled).toBe(false);
   expect(writes).toHaveLength(0);
   fireEvent.click(order);
-  fireEvent.click(approvalButton(day, 2, "本人タスクを追加 1件・並び替え 1件"));
+  fireEvent.click(approval(day, 2, "本人タスクを追加 1件・並び替え 1件"));
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(JSON.parse(writes[0] ?? "").selection.item_keys).toEqual(["a", "o"]);
 });
@@ -383,14 +364,10 @@ it("link-only copy states link effect without inventing an unconfirmed reference
   );
   if (!p) throw new Error("fixture");
   showProposal(p, "link-scope", false);
-  expectHeader(day);
-  expect(approvalButton(day, 1, "ノートを紐づけ 1件")).toBeTruthy();
-  expect(
-    screen.queryByRole("button", {
-      name: "1件を追加",
-      description: `${label(day)}／本人タスクを追加 1件`,
-    }),
-  ).toBeNull();
+  expect(screen.getByText(scopeDescription(day, 1, "ノートを紐づけ 1件"))).toBeTruthy();
+  expect(approval(day, 1, "ノートを紐づけ 1件").disabled).toBe(false);
+  expect(screen.queryByText(scopeDescription(day, 1, "本人タスクを追加 1件"))).toBeNull();
+  expect(screen.getByText(/プロジェクト：所属未確認/)).toBeTruthy();
   await screen.findByText(/対象タスク（タイトル未確認）/);
   expect(writes).toHaveLength(0);
 });

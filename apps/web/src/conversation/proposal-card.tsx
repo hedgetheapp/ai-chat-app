@@ -101,14 +101,12 @@ function approvalCopy(p: Proposal, picks: ReadonlySet<string>, clock: string) {
     .join("・");
   const date = label(p.target_date);
   const action = `${total}件を追加`;
+  const summary = `対象日：${date}／選択${total}件${effects ? `（${effects}）` : ""}`;
   return {
-    action,
+    action, date, effects, total, summary,
     hint: total
-      ? `${p.target_date === clock ? "今日・" : ""}${date}の対象と内訳を確認して「${action}」を押してください。`
+      ? `${p.target_date === clock ? "対象日は今日です。" : ""}対象日と操作の内訳を確認して「${action}」を押してください。`
       : "反映する項目を選択してください。選択0件のままでは反映できません。",
-    date,
-    effects,
-    total,
   };
 }
 export function ProposalCard(props: Props) {
@@ -128,8 +126,8 @@ function ProposalBody({
   sync,
   openJob,
 }: Props) {
-  const card = useRef<HTMLElement>(null);
   const scopeId = useId();
+  const card = useRef<HTMLElement>(null);
   const journal = useMemo(() => journalFor(id, p), [id, p]);
   const { history, busy, error, volatile, attempt, settledHere } = useSyncExternalStore(
     journal.subscribe,
@@ -250,24 +248,6 @@ function ProposalBody({
       </span>
     );
   }
-  function itemProject(item: Item) {
-    if ("title" in item) {
-      return projectName(projects, item.project_id === undefined ? project : item.project_id);
-    }
-    // A reorder can span projects. Do not attribute an unresolved task to the
-    // conversation's project, or conflate an unknown project with an explicit null.
-    const refs = item.kind === "link" ? [item.task] : item.ordered_tasks;
-    const ids = new Set<string | null>();
-    let unresolved = false;
-    for (const ref of refs) {
-      const target = resolveReference(ref, p, view.rows, project);
-      if (target) ids.add(target.project);
-      else unresolved = true;
-    }
-    const labels = Array.from(ids, (id) => projectName(projects, id));
-    if (unresolved) labels.push("プロジェクト未確認");
-    return labels.join("・");
-  }
   function details(item: Item) {
     if (item.kind === "order")
       return (
@@ -300,24 +280,40 @@ function ProposalBody({
       ref={card}
       data-cv-proposal={stageOne || undefined}
       aria-label="整理案"
-      className="t25-proposal mt-3"
+      className="t25-proposal"
       data-proposal-id={id}
     >
       <header className="t25-proposal-head">
-        <h3 className="font-semibold" data-proposal-heading={id} tabIndex={-1}>
-          タスク整理案
-        </h3>
-        <time className="t25-proposal-date" dateTime={p.target_date}>
-          {copy.date}
-        </time>
+        <div>
+          <h3 className="font-semibold" data-proposal-heading={id} tabIndex={-1}>タスク整理案</h3>
+          <time className="t25-proposal-date" dateTime={p.target_date}>{copy.date}</time>
+        </div>
+        <span className="t25-status-pill" data-wait={state === "承認待ち"}>
+          {busy ? "反映中" : pending ? "結果未確認" : state}
+        </span>
       </header>
-      <span className="t25-status-pill" data-wait={state === "承認待ち"}>
-        {busy ? "反映中" : pending ? "結果未確認" : state}
-      </span>
       {view.version !== undefined && p.base_list_version !== view.version && (
         <p role="status">{comparison(p.base_list_version, view.version)}</p>
       )}
-      <ul className="t25-proposal-items">
+      <details>
+        <summary>提案の詳細・操作履歴</summary>
+        <p className="text-sm">
+          基準版 {p.base_list_version}：
+          {view.version === undefined || p.base_list_version === view.version
+            ? comparison(p.base_list_version, view.version)
+            : "一覧の更新はカード上部に表示"}{" "}
+          <button type="button" className="underline" onClick={check}>
+            参照先を再確認
+          </button>
+        </p>
+        {last && (
+          <p role="status">
+            {settledHere ? "今回の操作結果" : "前回の確定結果"}：反映済み {ok}件・未反映{" "}
+            {last.results.length - ok}件
+          </p>
+        )}
+      </details>
+      <ul className="t25-proposal-list">
         {p.items.map((item) => {
           const k = item.item_key,
             r = current.get(k),
@@ -351,9 +347,24 @@ function ProposalBody({
                 ? (resolveReference(item.task, p, view.rows, project)?.title ??
                   "対象タスク（タイトル未確認）")
                 : "タスクの並び替え案";
+          // A missing reference is not evidence for the conversation's project.
+          const projectLine = "title" in item
+            ? projectName(projects, item.project_id === undefined ? project : item.project_id)
+            : item.kind === "link"
+              ? (() => {
+                  const row = resolveReference(item.task, p, view.rows, project);
+                  return row ? projectName(projects, row.project) : "所属未確認";
+                })()
+              : (() => {
+                  const labels = new Set(item.ordered_tasks.map((ref) => {
+                    const row = resolveReference(ref, p, view.rows, project);
+                    return row ? projectName(projects, row.project) : "所属未確認";
+                  }));
+                  return Array.from(labels).join("、") || "所属未確認";
+                })();
           const invalidOrder = item.kind === "order" && r?.status === "invalid_item";
           return (
-            <li key={k}>
+            <li key={k} className="t25-proposal-item">
               <label className="t25-proposal-choice">
                 <input
                   type="checkbox"
@@ -362,13 +373,9 @@ function ProposalBody({
                   onChange={(e) => toggle(k, e.target.checked)}
                   aria-label={`${name}：${"title" in item ? item.title : k}`}
                 />
-                <span>
-                  <span className="t25-proposal-title">{title}</span>
-                  <small className="t25-proposal-meta">
-                    {itemProject(item)} · {name}
-                  </small>
-                </span>
+                <span>{title}</span>
               </label>
+              <div className="t25-proposal-meta">{name} · プロジェクト：{projectLine}</div>
               {details(item)}
               {stageOne && doc && <RelatedNotePill title={doc.title} href={noteHref(doc)} />}
 
@@ -517,24 +524,6 @@ function ProposalBody({
           );
         })}
       </ul>
-      <details>
-        <summary>提案の詳細・操作履歴</summary>
-        <p className="text-sm">
-          基準版 {p.base_list_version}：
-          {view.version === undefined || p.base_list_version === view.version
-            ? comparison(p.base_list_version, view.version)
-            : "一覧の更新はカード上部に表示"}{" "}
-          <button type="button" className="underline" onClick={check}>
-            参照先を再確認
-          </button>
-        </p>
-        {last && (
-          <p role="status">
-            {settledHere ? "今回の操作結果" : "前回の確定結果"}：反映済み {ok}件・未反映{" "}
-            {last.results.length - ok}件
-          </p>
-        )}
-      </details>
       {draft && (
         <label>
           この会話に貼り付ける依頼文
@@ -571,13 +560,11 @@ function ProposalBody({
         </>
       ) : (
         <div className="t25-footer t25-proposal-actions">
+          <p className="t25-proposal-scope" id={scopeId}>{copy.summary}</p>
           {last && picks.size > 0 && <p>未反映項目を再度反映するには新しい承認が必要です</p>}
-          <p className="t25-proposal-effects" id={scopeId}>
-            {copy.date}／{copy.total ? copy.effects : "選択0件"}
-          </p>
           <button
             type="button"
-            className="t25-control t25-proposal-adjust"
+            className="t25-control"
             disabled={lock || !Array.from(states.values()).includes("承認可能")}
             onClick={() => {
               card.current
@@ -591,7 +578,7 @@ function ProposalBody({
           </button>
           <button
             type="button"
-            className="t25-control t25-proposal-add"
+            className="t25-control t25-primary"
             aria-describedby={scopeId}
             disabled={lock || !picks.size}
             onClick={() => void approve()}
