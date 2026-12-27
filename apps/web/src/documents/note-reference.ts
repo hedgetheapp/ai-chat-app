@@ -92,7 +92,7 @@ function blockCodeRanges(raw:string):LiteralRange[] {
   const spans:LiteralRange[]=[];
   let active:Fence|null=null, start=0;
   type ListContext={quotes:number;indent:number;base:number;delimiter:string};
-  let listContext:ListContext|null=null;
+  const lists:ListContext[]=[];
   let indented:{start:number;quotes:number;indent:number}|null=null;
   // Only an ordinary paragraph can prevent the next line from starting a block.
   let paragraphQuotes:number|null=null;
@@ -131,10 +131,14 @@ function blockCodeRanges(raw:string):LiteralRange[] {
       spans.push({start:indented.start,end:start});
       indented=null; // reconsider this same line outside the block
     }
-    const priorList:ListContext|null=listContext;
-    if(listContext && (q.depth!==listContext.quotes ||
-      (q.text.trim() && leading<listContext.indent)))listContext=null;
-    const inherited: number = listContext?.indent ?? 0;
+    // Keep the containing items on descent. On dedent, the last item removed
+    // is at the reopened level; deeper descendants cannot authorize a sibling.
+    let previousAtLevel:ListContext|undefined;
+    if(lists.length && lists[lists.length-1]!.quotes!==q.depth)lists.length=0;
+    while(!blank && lists.length && leading<lists[lists.length-1]!.indent) {
+      previousAtLevel=lists.pop();
+    }
+    const inherited:number=lists.length ? lists[lists.length-1]!.indent : 0;
     if(!inParagraph && !blank && leading>=inherited+4) {
       indented={start,quotes:q.depth,indent:inherited+4};
       start=next;continue; // marker-like text here is code, not a new list or fence
@@ -147,13 +151,13 @@ function blockCodeRanges(raw:string):LiteralRange[] {
     // continuing that list, not interrupting the item to start a new list.
     const marker=/^ {0,3}([-+*]|\d{1,9}[.)]) +/.exec(content);
     const tag=marker?.[1] ?? "", delimiter=tag.slice(-1);
-    const sibling=priorList!==null && listContext===null &&
-      priorList.quotes===q.depth && priorList.base===inherited && priorList.delimiter===delimiter;
+    const sibling=previousAtLevel!==undefined && previousAtLevel.base===inherited &&
+      previousAtLevel.delimiter===delimiter;
     const mayInterrupt=tag.length===1 || tag==="1." || tag==="1)";
     const list=marker && (!inParagraph || sibling || (mayInterrupt && content.length>marker[0].length))
       ? marker : null;
     const indent:number=inherited+(list?.[0].length ?? 0);
-    if(list)listContext={quotes:q.depth,indent,base:inherited,delimiter};
+    if(list)lists.push({quotes:q.depth,indent,base:inherited,delimiter});
     active=fenceOpen(q.text,start,q.depth,indent);
     const body=q.text.slice(indent);
     const atx=/^ {0,3}#{1,6}(?: |$)/.test(body);

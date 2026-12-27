@@ -152,8 +152,10 @@ test("real references around the nested-list fence stay atomic chips", () => {
   const p = noteProjection(raw);
   // チップになるのは前後の本物の参照だけ（コード例の中は文字どおり）
   assert.equal(p.runs.length, 2);
+  // editNotes へ渡す選択は表示座標。期待値（消える原文）は原文座標で固定する
   const mid = raw.indexOf("Note1", raw.indexOf("~~~md"));
-  assert.equal(editNotes(p, mid, mid + 1, "").text, raw.slice(0, mid) + raw.slice(mid + 1));
+  const midDisplay = p.text.indexOf("Note1", p.text.indexOf("~~~md"));
+  assert.equal(editNotes(p, midDisplay, midDisplay + 1, "").text, raw.slice(0, mid) + raw.slice(mid + 1));
   const chipStart = p.text.lastIndexOf("📄 Note1");
   const sel = wholeNoteSelection(p, chipStart + 2, chipStart + 3);
   assert.equal(sel.a, chipStart);
