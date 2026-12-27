@@ -606,7 +606,18 @@ export class JobExecutor {
     if (job.leaseUntil - this.now() < minimumStartBudgetMs && !(await this.heartbeat(job))) return;
     if (job.reason || job.leaseUntil - this.now() < minimumStartBudgetMs) return;
 
-    const progress = new ProgressPipeline(api, id, job.ownership);
+    const liveInterval = job.claim.live_progress_interval_ms;
+    const progress = new ProgressPipeline(
+      api,
+      id,
+      job.ownership,
+      liveInterval !== undefined
+        ? {
+            minIntervalMs: liveInterval,
+            ...(liveInterval === 900 ? { liveProgress: true } : {}),
+          }
+        : undefined,
+    );
     let handle: ExecutionHandle;
     try {
       handle = adapter.start({
