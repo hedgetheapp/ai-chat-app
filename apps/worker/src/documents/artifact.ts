@@ -1,6 +1,7 @@
 import { generateUuidV7 } from "@ai-chat-app/shared";
 import type { GenerationGuard, JobRow } from "../jobs/shared";
 import type { CompleteArtifact } from "./types";
+import { documentCacheBinds } from "./write-batches";
 
 export const COMPLETE_ARTIFACT_DOC_STATUSES = ["draft", "proposal", "minutes"] as const;
 
@@ -75,10 +76,11 @@ export type BuildAiArtifactInsertParams = {
  * B1 complete バッチ内に組み込む AI 成果物保存の INSERT...SELECT 文を構築する。
  * 世代ガード（および base_document_id がある場合は元正本条件）を満たす場合のみ1行挿入する。
  */
-export function buildAiArtifactInsertStatements(
+export async function buildAiArtifactInsertStatements(
   db: D1Database,
   { job, artifact, actualModel, nowIso, guard, documentId }: BuildAiArtifactInsertParams,
-): D1PreparedStatement[] {
+): Promise<D1PreparedStatement[]> {
+  const cache = await documentCacheBinds(artifact.content_md);
   const docId =
     documentId ??
     generateUuidV7({
@@ -93,12 +95,12 @@ export function buildAiArtifactInsertStatements(
       db
         .prepare(
           `INSERT INTO documents (
-             id, project_id, doc_kind, title, content_md,
+             id, project_id, doc_kind, title, content_md, content_sha256, summary_cache, summary_source_sha256, summary_algo_version,
              author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
              doc_status, base_document_id, base_document_revision,
              is_pinned_context, revision, created_at, updated_at
            )
-           SELECT ?, ?, 'ai_artifact', ?, ?,
+           SELECT ?, ?, 'ai_artifact', ?, ?, ?, ?, ?, ?,
                   'ai_member', ?, ?, ?,
                   ?, NULL, NULL,
                   0, 1, ?, ?
@@ -109,6 +111,7 @@ export function buildAiArtifactInsertStatements(
           job.project_id,
           artifact.title,
           artifact.content_md,
+          ...cache,
           job.target_member_id,
           modelSnapshot,
           effortSnapshot,
@@ -132,12 +135,12 @@ export function buildAiArtifactInsertStatements(
     db
       .prepare(
         `INSERT INTO documents (
-           id, project_id, doc_kind, title, content_md,
+           id, project_id, doc_kind, title, content_md, content_sha256, summary_cache, summary_source_sha256, summary_algo_version,
            author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
            doc_status, base_document_id, base_document_revision,
            is_pinned_context, revision, created_at, updated_at
          )
-         SELECT ?, ?, 'ai_artifact', ?, ?,
+         SELECT ?, ?, 'ai_artifact', ?, ?, ?, ?, ?, ?,
                 'ai_member', ?, ?, ?,
                 ?, ?, ?,
                 0, 1, ?, ?
@@ -148,6 +151,7 @@ export function buildAiArtifactInsertStatements(
         job.project_id,
         artifact.title,
         artifact.content_md,
+        ...cache,
         job.target_member_id,
         modelSnapshot,
         effortSnapshot,

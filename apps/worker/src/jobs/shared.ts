@@ -15,6 +15,10 @@ export type JobRow = {
   turn_seq: number;
   history_cutoff_turn_seq: number | null;
   history_cutoff_server_seq: number | null;
+  auxiliary_document_snapshot: string | null;
+  synced_history_fingerprint: string | null;
+  synced_through_turn_seq: number | null;
+  synced_through_server_seq: number | null;
   base_history_fingerprint: string | null;
   target_member_id: string;
   provider_id: string;

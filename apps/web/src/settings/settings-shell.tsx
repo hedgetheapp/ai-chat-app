@@ -95,7 +95,7 @@ export function SettingsShell({
       {!standalone && (
         <header className="mb-6 border-b border-border pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-lg font-semibold text-foreground">設定</h2>
+            <h2 className="hidden text-lg font-semibold text-foreground min-[960px]:block">設定</h2>
             {headerAction}
           </div>
         </header>

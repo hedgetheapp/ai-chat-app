@@ -1,6 +1,8 @@
 /**
  * B6 §6 概要の最大 Unicode コードポイント数（切り詰め時の末尾 `…` を含む）
  */
+export const SUMMARY_ALGO_VERSION = 1;
+
 export const DOCUMENT_SUMMARY_MAX_CODE_POINTS = 240 as const;
 
 const ELLIPSIS = "…";
