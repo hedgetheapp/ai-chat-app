@@ -40,10 +40,10 @@ const WORKING_STATUSES = new Set(["queued", "running", "handoff"]);
 type WebSyncMode = "off" | "shadow" | "primary";
 
 function resolveWebSyncMode(): WebSyncMode {
-  const meta = import.meta as ImportMeta & {
-    readonly env?: Record<string, string | undefined>;
-  };
-  const value = meta.env?.VITE_WEB_SYNC_MODE;
+  // ビルド時 env は `import.meta.env.VITE_WEB_SYNC_MODE` の直接参照で読む。
+  // 別名（const meta = import.meta）経由だと Vite の静的置換が効かず、
+  // 本番ビルドで常に undefined → off 固定になる（2026-12-27 実測で確認）。
+  const value = import.meta.env?.VITE_WEB_SYNC_MODE;
   return value === "shadow" || value === "primary" ? value : "off";
 }
 
