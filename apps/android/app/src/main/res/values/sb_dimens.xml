@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="sb_drawer_width">260dp</dimen>
+    <dimen name="sb_row_min_height">38dp</dimen>
+    <dimen name="sb_row_gap">2dp</dimen>
+    <dimen name="sb_drawer_inset">12dp</dimen>
+</resources>
