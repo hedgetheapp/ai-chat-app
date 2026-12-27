@@ -933,6 +933,18 @@ class ConversationSessionStore {
           resumedAt: Date.now(),
         });
         this.emitRecoveries(rec.parentConversationId);
+      } else if (rec.threadConversationId === null) {
+        const currentConfirmed =
+          currentEntry?.threadConversationId === confirmedThreadId ? currentEntry : null;
+        this.recoveryPendingDraftRefs.delete(rec.id);
+        this.recoveryResumedSessions.delete(rec.id);
+        this.pendingSendRecoveries.set(rec.id, {
+          ...rec,
+          threadConversationId: confirmedThreadId,
+          threadTitle: rec.threadTitle ?? currentConfirmed?.title ?? null,
+          threadIsArchived: currentConfirmed?.isArchived ?? rec.threadIsArchived,
+        });
+        this.emitRecoveries(rec.parentConversationId);
       }
 
       if (currentEntry?.threadConversationId === null) {
