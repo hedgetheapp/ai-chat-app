@@ -1,8 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type Doc, listing } from "../documents/documents-api";
+import { type Doc, listing, visible } from "../documents/documents-api";
 import { CompanionNotes } from "./companion-notes";
+import { VisitedSurface } from "./thread-panels";
 import type { NoteScope } from "./thread-workspace";
 
 vi.mock("../documents/documents-api", async (importOriginal) => ({
@@ -10,11 +11,28 @@ vi.mock("../documents/documents-api", async (importOriginal) => ({
   listing: vi.fn(),
 }));
 vi.mock("../documents/document-detail-screen", () => ({
-  DocumentDetail: ({ id, readScope }: { id: string; readScope: { revision: number } }) => (
-    <output data-testid="detail">
-      {id}:{readScope.revision}
-    </output>
-  ),
+  DocumentDetail: ({
+    id,
+    readScope,
+  }: {
+    id: string;
+    readScope: { revision: number; displayAllowed?: boolean };
+  }) => {
+    // Fixture only: a local input represents the mounting lifetime, not a real note editor.
+    const [typed, setTyped] = useState("");
+    return readScope.displayAllowed === false ? null : (
+      <>
+        <output data-testid="detail">
+          {id}:{readScope.revision}
+        </output>
+        <input
+          aria-label="隔離fixture入力"
+          value={typed}
+          onChange={(e) => setTyped(e.target.value)}
+        />
+      </>
+    );
+  },
 }));
 const list = vi.mocked(listing);
 const row = (id: string, title: string, day: string, project: string | null): Doc => ({
@@ -58,7 +76,9 @@ function NotesTabHost({ ids }: { ids: Map<string, string> }) {
       <button type="button" onClick={() => set(!active)}>
         ノート
       </button>
-      {active && options(A, ids)}
+      <VisitedSurface visible={active}>
+        <CompanionNotes scope={A} choices={ids} visible={active} onOpenCreateArea={noOp} />
+      </VisitedSurface>
     </>
   );
 }
@@ -98,19 +118,20 @@ describe("普通ノートのコンパニオン", () => {
     view.rerender(options(A, ids));
     expect((await screen.findByTestId("detail")).textContent).toBe("old-pa:0");
   });
-  it("現在のIDのイベントだけを再読し、アンマウント後は何も取得しない", async () => {
+  it("未選択の更新も一覧を再読し、選択中の詳細とアンマウントを分離", async () => {
     list.mockResolvedValue([row("n", "N", "2020-01-02T00:00:00Z", "pa")]);
     const v = render(options(A, new Map()));
     await screen.findByTestId("detail");
     const n = list.mock.calls.length;
     changed("another");
-    expect(list.mock.calls.length).toBe(n);
+    await waitFor(() => expect(list.mock.calls.length).toBe(n + 1));
+    await waitFor(() => expect(screen.getByTestId("detail").textContent).toBe("n:0"));
     changed("n");
     await waitFor(() => expect(screen.getByTestId("detail").textContent).toBe("n:1"));
-    expect(list.mock.calls.length).toBe(n + 1);
+    expect(list.mock.calls.length).toBe(n + 2);
     v.unmount();
     changed("n");
-    expect(list.mock.calls.length).toBe(n + 1);
+    expect(list.mock.calls.length).toBe(n + 2);
   });
   it("遅着した旧会話のデータは表示せず、取得失敗と空を別表示", async () => {
     let late!: (v: Doc[]) => void;
@@ -141,5 +162,74 @@ describe("普通ノートのコンパニオン", () => {
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(document.activeElement).toBe(button("ノート一覧を開く"));
+  });
+  it("中央と同じピン優先/更新日時/id順・独立印・タイトル検索", async () => {
+    const docs: Doc[] = [
+      row("c", "C", "2026-01-03T00:00:00Z", "pa"),
+      { ...row("b", "B", "2026-01-01T00:00:00Z", "pa"), is_favorite: 1 },
+      { ...row("a", "A", "2026-01-01T00:00:00Z", "pa"), is_favorite: 1, is_pinned_context: 1 },
+    ];
+    list.mockResolvedValue(docs);
+    render(options(A, new Map()));
+    await screen.findByTestId("detail");
+    fireEvent.click(button("ノート一覧を開く"));
+    const ordered = [...document.querySelectorAll(".u21-row-title > span")].map(
+      (e) => e.textContent,
+    );
+    expect(ordered).toEqual(visible(docs, { archived: false, query: "" }).map((r) => r.title));
+    expect(
+      within(screen.getByRole("button", { name: /^A/ })).getByLabelText("ピン留め"),
+    ).toBeTruthy();
+    expect(
+      within(screen.getByRole("button", { name: /^A/ })).getByLabelText("AI参照"),
+    ).toBeTruthy();
+    expect(
+      within(screen.getByRole("button", { name: /^B/ })).queryByLabelText("AI参照"),
+    ).toBeNull();
+  });
+  it("未選択題の更新は一覧検索へ届くが現在の詳細に再読番号を割り当てない", async () => {
+    let docs = [
+      row("n", "現在", "2026-01-02T00:00:00Z", "pa"),
+      row("m", "以前", "2026-01-01T00:00:00Z", "pa"),
+    ];
+    list.mockImplementation(async () => docs);
+    render(options(A, new Map()));
+    await screen.findByTestId("detail");
+    const [first, second] = docs;
+    if (!first || !second) throw new Error("fixture rows are required");
+    docs = [first, { ...second, title: "新しい題", revision: 2, is_favorite: 1 }];
+    changed("m");
+    fireEvent.click(button("ノート一覧を開く"));
+    await screen.findByRole("button", { name: /新しい題/ });
+    expect(screen.queryByRole("button", { name: /以前/ })).toBeNull();
+    expect(screen.getByTestId("detail").textContent).toBe("n:0");
+  });
+  it("タブ往復で訪問済みfixture DOMと入力を保持し、再一覧しない", async () => {
+    list.mockResolvedValue([row("n", "N", "2026-01-01T00:00:00Z", "pa")]);
+    render(<NotesTabHost ids={new Map()} />);
+    expect(list).not.toHaveBeenCalled();
+    fireEvent.click(button("ノート"));
+    const input = (await screen.findByRole("textbox", {
+      name: "隔離fixture入力",
+    })) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "途中" } });
+    const count = list.mock.calls.length;
+    fireEvent.click(button("ノート"));
+    expect(screen.queryByRole("textbox", { name: "隔離fixture入力" })).toBeNull();
+    fireEvent.click(button("ノート"));
+    expect(screen.getByRole("textbox", { name: "隔離fixture入力" })).toBe(input);
+    expect(input.value).toBe("途中");
+    expect(list.mock.calls.length).toBe(count);
+  });
+  it("更新再読の失敗時には古い選択詳細と一覧題を表示しない", async () => {
+    list
+      .mockResolvedValueOnce([row("n", "PRIVATE", "2026-01-01T00:00:00Z", "pa")])
+      .mockRejectedValueOnce(Error("offline"));
+    render(options(A, new Map()));
+    await screen.findByTestId("detail");
+    changed("n");
+    await screen.findByText("ノート一覧を確認できません");
+    expect(screen.queryByText("PRIVATE")).toBeNull();
+    expect(screen.queryByTestId("detail")).toBeNull();
   });
 });

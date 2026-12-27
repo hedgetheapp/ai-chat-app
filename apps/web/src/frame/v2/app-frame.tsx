@@ -14,7 +14,7 @@ import { MemberStack } from "../../conversation/member-stack";
 import { PROJECT_TABS } from "../../conversation/screens";
 import { conversationSessionStore } from "../../conversation/store";
 import { groupCards } from "../../conversation/thread-index-model";
-import { DesktopPanelTabs, ThreadPanels } from "../../conversation/thread-panels";
+import { DesktopPanelTabs, ThreadPanels, VisitedSurface } from "../../conversation/thread-panels";
 import { useThreadWorkspace } from "../../conversation/thread-workspace";
 import { DocumentDetail } from "../../documents/document-detail-screen";
 import { detail, listing } from "../../documents/documents-api";
@@ -317,6 +317,7 @@ function Workspace({ pathname }: { pathname: string }) {
     key: string;
     owner: string;
     adopted: boolean;
+    minimumRevision: number;
     draftSlot: import("../../documents/document-detail-screen").MoveDraftSlot;
   };
   const [mc, moveCenter] = useState<Destination | null>(null),
@@ -338,6 +339,7 @@ function Workspace({ pathname }: { pathname: string }) {
   useLayoutEffect(() => {
     moveLive.current = { moveKey, originKey, ownerKey, mc, mp, dirtyIds };
   });
+  const proofRevisions = useRef(new WeakMap<Source, number>());
   const [moves] = useState(() =>
     createMove<Source>({
       token: () => crypto.randomUUID(),
@@ -354,13 +356,35 @@ function Workspace({ pathname }: { pathname: string }) {
           docs.filter((d) => ordinary(d, s)).length !== 1
         )
           return false;
-        return ordinary(await detail(s.id, signal), s) && !signal.aborted;
+        const listed = docs.find((row) => ordinary(row, s));
+        const checked = await detail(s.id, signal);
+        if (
+          signal.aborted ||
+          !listed ||
+          !ordinary(checked, s) ||
+          checked.revision < listed.revision
+        )
+          return false;
+        proofRevisions.current.set(s, checked.revision);
+        return true;
       },
       stage: (pane, s, t) => {
         const key = moveLive.current.moveKey;
         const owner = moveLive.current.ownerKey;
         if (!key || !owner) return;
-        const d = { id: s.id, project: s.project, key, owner, t, adopted: false, draftSlot: {} };
+        const minimumRevision = proofRevisions.current.get(s);
+        proofRevisions.current.delete(s);
+        if (minimumRevision === undefined) return;
+        const d = {
+          id: s.id,
+          project: s.project,
+          key,
+          owner,
+          t,
+          adopted: false,
+          draftSlot: {},
+          minimumRevision,
+        };
         if (pane === "center") moveCenter(d);
         else movePanel(d);
       },
@@ -906,30 +930,17 @@ function Workspace({ pathname }: { pathname: string }) {
               <Outlet />
             </div>
             {centerMove && (
-              <div hidden={!centerMove.adopted} className="u21-landing">
-                {centerMove.adopted ? (
-                  <DocumentDetail
-                    key={centerMove.t}
-                    id={centerMove.id}
-                    moveTarget={{
-                      ...centerMove,
-                      ready: onMoveReady,
-                      refuse: (t) => moves.refused(t),
-                      close: () => moveCenter(null),
-                    }}
-                  />
-                ) : (
-                  <DocumentDetail
-                    key={centerMove.t + ":check"}
-                    id={centerMove.id}
-                    chrome="panel"
-                    readScope={{ project: centerMove.project, revision: 0 }}
-                    panelProof={{
-                      ready: () => onMoveReady(centerMove.t),
-                      fail: () => moves.refused(centerMove.t),
-                    }}
-                  />
-                )}
+              <div hidden={!centerMove.adopted} inert={!centerMove.adopted} className="u21-landing">
+                <DocumentDetail
+                  key={centerMove.t}
+                  id={centerMove.id}
+                  moveTarget={{
+                    ...centerMove,
+                    ready: onMoveReady,
+                    refuse: (t) => moves.refused(t),
+                    close: () => moveCenter(null),
+                  }}
+                />
               </div>
             )}
             {moveError && <p role="status">移動先を確認できません。元の表示は保持しています。</p>}
@@ -976,8 +987,9 @@ function Workspace({ pathname }: { pathname: string }) {
                   >
                     <ThreadPanels project={currentProjectKey} headerInFrame />
                   </div>
-                  {notesVisible && (
+                  <VisitedSurface key={ownerKey ?? "unbound"} visible={notesVisible}>
                     <CompanionNotes
+                      visible={notesVisible}
                       incoming={panelMove}
                       ready={onMoveReady}
                       refuse={(t) => moves.refused(t)}
@@ -1000,7 +1012,7 @@ function Workspace({ pathname }: { pathname: string }) {
                         }
                       }}
                     />
-                  )}
+                  </VisitedSurface>
                 </>
               ) : (
                 <div data-frame-companion-slot="" />

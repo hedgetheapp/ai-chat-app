@@ -198,7 +198,10 @@ export function formatNoteDateTime(iso: string): string {
     return "日時不明";
   }
 }
-export function visible(rows: Doc[], f: Filters): Doc[] {
+// The center and panel use the same sorting/search with only the row fields needed by each UI.
+export function visible<
+  T extends Pick<Doc, "id" | "title" | "doc_status" | "is_favorite" | "updated_at">,
+>(rows: readonly T[], f: Filters): T[] {
   const needle = f.query.trim().toLowerCase();
   return rows
     .filter(

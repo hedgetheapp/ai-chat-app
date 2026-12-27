@@ -127,13 +127,21 @@ function NoteFooter({ updatedAt, children }: { updatedAt: string; children?: Rea
     </section>
   );
 }
-type ReadScope = { project: string | null; revision: number };
+type ReadScope = {
+  project: string | null;
+  revision: number;
+  minimumRevision?: number;
+  // An independent list may be invalidated without disposing an already mounted view.
+  // While that confirmation is pending, do not expose detail or signal readiness.
+  displayAllowed?: boolean;
+};
 export type MoveDraftSlot = { session?: Session };
 export type MoveTarget = {
   draftSlot: MoveDraftSlot;
   project: string | null;
   t: string;
   adopted: boolean;
+  minimumRevision?: number;
   ready: (t: string) => void;
   refuse: (t: string) => void;
   close: () => void;
@@ -152,10 +160,17 @@ export function DocumentDetail(props: DetailProps) {
   if (props.chrome === "panel" && props.readScope) {
     return (
       <ScopedPanelDetail
-        key={JSON.stringify([props.id, props.readScope.project, props.readScope.revision])}
+        key={JSON.stringify([
+          props.id,
+          props.readScope.project,
+          props.readScope.revision,
+          props.readScope.minimumRevision,
+        ])}
         id={props.id}
         project={props.readScope.project}
         proof={props.panelProof}
+        minimumRevision={props.readScope.minimumRevision}
+        displayAllowed={props.readScope.displayAllowed !== false}
       />
     );
   }
@@ -168,10 +183,14 @@ function ScopedPanelDetail({
   id,
   project,
   proof,
+  minimumRevision,
+  displayAllowed,
 }: {
   id: string;
   project: string | null;
   proof?: DetailProps["panelProof"];
+  minimumRevision?: number;
+  displayAllowed: boolean;
 }) {
   const [state, setState] = useState<Detail | "loading" | "unknown" | "forbidden">("loading");
   const openNote = useOpenNote();
@@ -183,7 +202,14 @@ function ScopedPanelDetail({
         const ordinary =
           doc.doc_kind === (project === null ? "standalone" : "project_note") &&
           (doc.doc_status === "draft" || doc.doc_status === "canonical");
-        setState(doc.id === id && doc.project_id === project && ordinary ? doc : "unknown");
+        setState(
+          doc.id === id &&
+            doc.project_id === project &&
+            ordinary &&
+            (minimumRevision === undefined || doc.revision >= minimumRevision)
+            ? doc
+            : "unknown",
+        );
       },
       (failure) => {
         if (!controller.signal.aborted)
@@ -195,11 +221,13 @@ function ScopedPanelDetail({
       },
     );
     return () => controller.abort();
-  }, [id, project]);
+  }, [id, project, minimumRevision]);
   useLayoutEffect(() => {
+    if (!displayAllowed) return;
     if (typeof state !== "string") proof?.ready();
     else if (state !== "loading") proof?.fail();
-  }, [state, proof]);
+  }, [state, proof, displayAllowed]);
+  if (!displayAllowed) return null;
   if (typeof state === "string")
     return (
       <p role="status">
@@ -231,7 +259,8 @@ function DetailView({
 }: DetailProps) {
   const noteSource = useNoteSource();
   const bound = !!moveTarget,
-    boundProject = moveTarget?.project;
+    boundProject = moveTarget?.project,
+    minimumRevision = moveTarget?.minimumRevision;
   const confirmed = useRef<Detail | null>(null);
   const unverifiedPatch = useRef(false);
   const load = useCallback(
@@ -239,7 +268,9 @@ function DetailView({
         const next = await detail(id, s);
         if (
           bound &&
-          (boundProject === undefined || !isMovableNote(next, { id, project: boundProject }))
+          (boundProject === undefined ||
+            !isMovableNote(next, { id, project: boundProject }) ||
+            (minimumRevision !== undefined && next.revision < minimumRevision))
         )
           throw new Error("移動先でノートの所属を確認できません");
         const prior = confirmed.current;
@@ -251,16 +282,18 @@ function DetailView({
         }
         return next;
       },
-      [id, bound, boundProject],
+      [id, bound, boundProject, minimumRevision],
     ),
     data = useResource(load),
     doc = data.value,
     projects = useProjects(),
     project = projects.projects.find((p) => p.id === doc?.project_id);
-  const readOnly =
+  const accessBlocked =
     !doc ||
     doc.doc_status === "archived" ||
     (!!doc.project_id && (project?.status !== "active" || projects.isLoading || projects.error));
+  const staged = !!moveTarget && !moveTarget.adopted;
+  const readOnly = accessBlocked || staged;
   const dirtyIds = useUnsavedChanges().dirtyIds;
   const wm = useWindows(),
     nav = useNavigate(),
@@ -343,9 +376,18 @@ function DetailView({
       moveTarget.refuse(moveTarget.t);
       return;
     }
-    if (doc && confirmed.current === doc && isMovableNote(doc, { id, project: moveTarget.project }))
-      moveTarget.ready(moveTarget.t);
-  }, [moveTarget, doc, id, data.loading, data.error]);
+    if (projects.isLoading) return;
+    if (
+      accessBlocked ||
+      !doc ||
+      confirmed.current !== doc ||
+      !isMovableNote(doc, { id, project: moveTarget.project })
+    ) {
+      moveTarget.refuse(moveTarget.t);
+      return;
+    }
+    moveTarget.ready(moveTarget.t);
+  }, [moveTarget, doc, id, data.loading, data.error, accessBlocked, projects.isLoading]);
   // Keep the draft bound to this accepted move only, never to a global ID or another login.
   const draftSlot = moveTarget?.draftSlot;
   useLayoutEffect(() => {
@@ -481,6 +523,9 @@ function DetailView({
     );
     return () => window.clearTimeout(timer);
   }, [eligible, savedDraft, session]);
+  // This is the same DetailView that will remain mounted on adoption. Until then,
+  // no DOM editor, action controls, or route/window transfer can be activated.
+  if (staged) return null;
   const conflict =
     draft &&
     (draft.state === "conflict" ||

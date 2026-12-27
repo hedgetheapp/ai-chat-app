@@ -129,3 +129,18 @@
     animation: none;
   }
 }
+
+/* The list row uses the same independent Pin / Sparkles flags as the central list. */
+.u21-row-title {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  min-width: 0;
+}
+.u21-row-title > span {
+  flex: 1;
+  min-width: 0;
+}
+.u21-row-title > svg {
+  flex: 0 0 auto;
+}

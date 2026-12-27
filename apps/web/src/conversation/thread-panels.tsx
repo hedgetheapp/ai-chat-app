@@ -95,7 +95,7 @@ export function DesktopPanelTabs({
 
 // Do not start hidden surfaces on first paint. Once visited, do not lose their DOM,
 // local controls or scroll position on ordinary PC tab changes.
-function VisitedSurface({ visible, children }: { visible: boolean; children: ReactNode }) {
+export function VisitedSurface({ visible, children }: { visible: boolean; children: ReactNode }) {
   const [visited, setVisited] = useState(false);
   useLayoutEffect(() => {
     if (visible && !visited) setVisited(true);
