@@ -50,10 +50,121 @@ export function insert(text: string, start: number, end: number, row: NoteMeta) 
 // Offsets match the native textarea (UTF-16), not bytes or code points. Only the
 // canonical escape form produced by insert() is interpreted as an editable chip.
 export type NoteRun = { rawStart:number; rawEnd:number; start:number; end:number; label:string };
+// Find literal code spans in UTF-16 source coordinates. Fence recognition is
+// performed before inline backtick matching, so an unmatched inline run cannot
+// swallow a subsequent fenced block. Ordinary unmatched backticks stay literal.
+type LiteralRange = { start:number; end:number };
+type Fence = { start:number; mark:string; count:number; quotes:number; indent:number };
+
+function quotePrefix(line:string, limit=Number.MAX_SAFE_INTEGER) {
+  let text=line, depth=0;
+  while(depth<limit) {
+    const m=/^ {0,3}>[ \t]?/.exec(text);
+    if(!m)break;
+    text=text.slice(m[0].length);depth++;
+  }
+  return {text,depth};
+}
+function fenceOpen(line:string, start:number, inherited=0):Fence|null {
+  const q=quotePrefix(line);
+  // A fence can start after an explicit list marker or in that item's indented continuation.
+  const list=/^ {0,3}(?:[-+*]|\d{1,9}[.)]) +/.exec(q.text.slice(inherited));
+  const indent=inherited+(list?.[0].length ?? 0);
+  const m=/^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(q.text.slice(indent));
+  if(!m || (m[1][0]==="\x60" && m[2].includes("\x60")))return null;
+  return {start,mark:m[1][0],count:m[1].length,quotes:q.depth,indent};
+}
+function fenceRanges(raw:string):LiteralRange[] {
+  const spans:LiteralRange[]=[];
+  let active:Fence|null=null, start=0;
+  let listContext:{quotes:number;indent:number}|null=null;
+  while(start<raw.length) {
+    let end=start;
+    while(end<raw.length && raw[end]!=="\n" && raw[end]!=="\r")end++;
+    const line=raw.slice(start,end);
+    let next=end;
+    if(raw[next]==="\r")next++;
+    if(raw[next]==="\n")next++;
+    if(active) {
+      const q=quotePrefix(line,active.quotes);
+      const indentation=q.text.match(/^ */)?.[0].length ?? 0;
+      // A fence inside a quote/list cannot claim the following outside paragraph.
+      if(q.depth!==active.quotes || (q.text.trim() && indentation<active.indent)) {
+        spans.push({start:active.start,end:start});
+        active=null;
+      } else {
+        const close=/^ {0,3}(\x60{3,}|~{3,})[ \t]*$/.exec(q.text.slice(active.indent));
+        if(close && close[1][0]===active.mark && close[1].length>=active.count) {
+          spans.push({start:active.start,end:next});active=null;
+        }
+        start=next;continue;
+      }
+    }
+    const q=quotePrefix(line);
+    const leading=q.text.match(/^ */)?.[0].length ?? 0;
+    if(listContext && (q.depth!==listContext.quotes ||
+      (q.text.trim() && leading<listContext.indent)))listContext=null;
+    const inherited=listContext?.indent ?? 0;
+    active=fenceOpen(line,start,inherited);
+    const list=/^ {0,3}(?:[-+*]|\d{1,9}[.)]) +/.exec(q.text.slice(inherited));
+    if(list)listContext={quotes:q.depth,indent:inherited+list[0].length};
+    start=next;
+  }
+  if(active)spans.push({start:active.start,end:raw.length});
+  return spans;
+}
+function escapedAt(raw:string, at:number) {
+  let n=0;while(at>0 && raw[--at]==="\\")n++;
+  return n%2===1;
+}
+function inlineRanges(raw:string,start:number,end:number):LiteralRange[] {
+  const ranges:LiteralRange[]=[];
+  // Code spans may cross ordinary line endings, but not a blank paragraph.
+  const body=raw.slice(start,end);
+  const blank=/\r?\n[ \t>]*\r?\n|\r[ \t>]*\r/g;
+  let paragraphStart=0;
+  const scan=(a:number,b:number)=>{
+    const runs=Array.from(body.slice(a,b).matchAll(/\x60+/g),m=>({
+      at:start+a+m.index!,count:m[0].length,
+    }));
+    const nearest=new Map<number,number>(), closes:number[]=[];
+    for(let i=runs.length-1;i>=0;i--) {
+      const r=runs[i]!,length=r.count-(escapedAt(raw,r.at)?1:0);
+      closes[i]=nearest.get(length) ?? -1;
+      nearest.set(r.count,i); // backslashes inside a code span do not escape its closer
+    }
+    for(let i=0;i<runs.length;i++) {
+      const first=runs[i]!,escaped=escapedAt(raw,first.at)?1:0;
+      const close=closes[i]!;
+      if(close===-1)continue;
+      const last=runs[close]!;
+      ranges.push({start:first.at+escaped,end:last.at+last.count});
+      i=close;
+    }
+  };
+  for(const m of body.matchAll(blank)) {
+    scan(paragraphStart,m.index!);paragraphStart=m.index!+m[0].length;
+  }
+  scan(paragraphStart,body.length);
+  return ranges;
+}
+function literalCodeRanges(raw:string) {
+  const fences=fenceRanges(raw);
+  const spans:LiteralRange[]=[];let pos=0;
+  for(const f of fences) {
+    spans.push(...inlineRanges(raw,pos,f.start),f);
+    pos=f.end;
+  }
+  spans.push(...inlineRanges(raw,pos,raw.length));
+  return spans;
+}
 export function noteProjection(raw:string) {
   const runs:NoteRun[]=[]; let text="", pos=0;
+  const literals=literalCodeRanges(raw);let literal=0;
   for (const m of raw.matchAll(/\[📄 ((?:\\[!-/:-@\[-\x60{-~]|[^!-/:-@\[-\x60{-~\r\n])+)\]\(note:([0-9a-f-]{36})\)/gi)) {
     const startRaw=m.index!, label=m[1]!.replace(/\\([!-/:-@\[-\x60{-~])/g,"$1");
+    while(literal<literals.length && literals[literal]!.end<=startRaw)literal++;
+    if(literal<literals.length && literals[literal]!.start<startRaw+m[0].length)continue;
     if (!validNoteId(m[2]!) || label.replace(/[!-/:-@[-\x60{-~]/g,c=>"\\"+c)!==m[1]) continue;
     text+=raw.slice(pos,startRaw); const start=text.length;
     text+="📄 "+label; pos=startRaw+m[0].length;
@@ -62,6 +173,15 @@ export function noteProjection(raw:string) {
   return {raw,text:text+raw.slice(pos),runs};
 }
 export type NoteProjection = ReturnType<typeof noteProjection>;
+/** A nonempty displayed selection that touches a chip visibly selects all of it. */
+export function wholeNoteSelection(p:NoteProjection,a:number,b:number) {
+  if(a===b)return {a,b};
+  let start=a,end=b;
+  for(const t of p.runs)if(a<t.end && b>t.start) {
+    start=Math.min(start,t.start);end=Math.max(end,t.end);
+  }
+  return {a:start,b:end};
+}
 export function rawOffset(p:NoteProjection,i:number,edge:"left"|"right") {
   let delta=0;
   for(const t of p.runs) {

@@ -12,12 +12,13 @@ vi.mock("../documents/documents-api",()=>({listing:vi.fn()}));
 const id="01234567-89ab-7123-8def-000000000001";
 const g:NoteScope={projectId:"p",conversationId:"c",revision:"1",subscribe:()=>()=>{},isCurrent:()=>true};
 const submit=vi.fn();
-function Fixture({scope,initial=""}:{scope?:NoteScope;initial?:string}) {
+function Fixture({scope,initial="",reject=false,readOnly=false,disabled=false,ordinary}:{scope?:NoteScope;initial?:string;reject?:boolean;readOnly?:boolean;disabled?:boolean;ordinary?:(value:string)=>void}) {
   const r=useRef<HTMLTextAreaElement>(null);
   const [value,set]=useState(initial);
   return <form onSubmit={e=>{e.preventDefault();submit();}}>
     <ReferenceTextArea aria-label="本文" editor={r} conversation="c" scope={scope} value={value}
-      onChange={e=>set(e.target.value)} replaceDraft={(before,after)=>{if(value!==before)return false;set(after);return true;}}/>
+      readOnly={readOnly} disabled={disabled}
+      onChange={e=>{ordinary?.(e.target.value);set(e.target.value);}} replaceDraft={(before,after)=>{if(reject || value!==before)return false;set(after);return true;}}/>
     <output data-testid="saved">{value}</output>
     <button type="submit">送信</button>
   </form>;
@@ -97,4 +98,100 @@ it("IME owns keys/preedit and commits final text without damaging adjacent refer
   fireEvent.change(el,{target:{value:before.slice(0,pos)+"変換"+before.slice(pos)}});
   expect(saved()).toBe("x"+ref1+"y"+ref2);
   fireEvent.compositionEnd(el,{data:"変換"});expect(saved()).toBe("x"+ref1+"変換y"+ref2);
+});
+
+it("R4-a refused key deletion leaves native default unhandled but cannot fall through to a new draft write",()=>{
+  const ordinary=vi.fn();
+  render(<Fixture initial={"x"+ref1+"y"} scope={g} reject ordinary={ordinary}/>);
+  const el=box();el.focus();
+  const a=1,b="x📄 Note1".length;
+  el.setSelectionRange(3,6,"backward");fireEvent.select(el);
+  expect(fireEvent.keyDown(el,{key:"Backspace"})).toBe(true);
+  expect(screen.getByRole("alert").textContent).toContain("削除を確定できません");
+  expect(saved()).toBe("x"+ref1+"y");
+  expect([el.selectionStart,el.selectionEnd,el.selectionDirection]).toEqual([a,b,"backward"]);
+  const event=new InputEvent("beforeinput",{inputType:"deleteContentBackward",cancelable:true,bubbles:true});
+  expect(el.dispatchEvent(event)).toBe(true);
+  // Model the browser's follow-up input: the refused operation must not be replayed via onChange.
+  fireEvent.input(el,{target:{value:"xy",selectionStart:1,selectionEnd:1},inputType:"deleteContentBackward"});
+  expect(saved()).toBe("x"+ref1+"y");expect(el.value).toBe("x📄 Note1y");
+  expect([el.selectionStart,el.selectionEnd]).toEqual([a,b]);
+  expect(ordinary).not.toHaveBeenCalled();
+});
+it("R4-a beforeinput-only rejected Delete keeps the source; a separate, ordinary explicit edit still works",()=>{
+  const ordinary=vi.fn();render(<Fixture initial={"x"+ref1+"y"} reject ordinary={ordinary}/>);
+  const el=box();el.focus();el.setSelectionRange(1,1);
+  const event=new InputEvent("beforeinput",{inputType:"deleteContentForward",cancelable:true,bubbles:true});
+  expect(el.dispatchEvent(event)).toBe(true);
+  expect(screen.getByRole("alert").textContent).toContain("削除を確定できません");
+  // An emoji surrogate may be deleted in one browser-native input; type marks the same refusal.
+  fireEvent.input(el,{target:{value:"x Note1y"},inputType:"deleteContentForward"});
+  expect(ordinary).not.toHaveBeenCalled();expect(saved()).toBe("x"+ref1+"y");
+  el.setSelectionRange(el.value.length,el.value.length);
+  el.dispatchEvent(new InputEvent("beforeinput",{inputType:"insertText",bubbles:true,cancelable:true}));
+  fireEvent.change(el,{target:{value:el.value+"!",selectionStart:el.value.length+1,selectionEnd:el.value.length+1}});
+  expect(saved()).toBe("x"+ref1+"y!");expect(ordinary).toHaveBeenCalledTimes(1);
+});
+it("R4-a refused cut is explicitly copy-only and preserves raw draft and whole visible selection",()=>{
+  render(<Fixture initial={"x"+ref1+"y"} reject/>);
+  const el=box();el.focus();el.setSelectionRange(3,6);fireEvent.select(el);
+  const setData=vi.fn();fireEvent.cut(el,{clipboardData:{setData}});
+  expect(setData).toHaveBeenCalledWith("text/plain",ref1);
+  expect(saved()).toBe("x"+ref1+"y");
+  expect(screen.getByRole("alert").textContent).toContain("コピーのみ");
+  expect([el.selectionStart,el.selectionEnd]).toEqual([1,"x📄 Note1".length]);
+});
+it("R4-a rejected IME final text is retained as unapplied input, not silently written or lost",()=>{
+  const ordinary=vi.fn();render(<Fixture initial={"x"+ref1+"y"} reject ordinary={ordinary}/>);
+  const el=box();el.focus();const before=el.value,pos="x📄 Note1".length;
+  el.setSelectionRange(pos,pos);fireEvent.compositionStart(el);
+  const typed=before.slice(0,pos)+"変換"+before.slice(pos);
+  fireEvent.change(el,{target:{value:typed}});
+  fireEvent.compositionEnd(el,{data:"変換"});
+  expect(saved()).toBe("x"+ref1+"y");
+  expect(screen.getByRole("alert").textContent).toContain("未反映入力");
+  expect(screen.getByLabelText("未反映の入力").textContent).toBe("変換");
+  expect(el.value).toBe(before);
+  const continuation=new InputEvent("beforeinput",{inputType:"insertText",data:"変換",bubbles:true,cancelable:true});
+  expect(el.dispatchEvent(continuation)).toBe(true);
+  fireEvent.input(el,{target:{value:typed},inputType:"insertText",data:"変換"});
+  expect(saved()).toBe("x"+ref1+"y");expect(ordinary).not.toHaveBeenCalled();
+  expect(screen.getByLabelText("未反映の入力").textContent).toBe("変換");
+});
+it("R4-a fully read-only/disabled editing still cannot alter the stored content",()=>{
+  const ordinary=vi.fn(),v=render(<Fixture initial={ref1} readOnly ordinary={ordinary}/>);
+  let el=box();el.focus();el.setSelectionRange(0,el.value.length);
+  fireEvent.keyDown(el,{key:"Delete"});fireEvent.change(el,{target:{value:""}});
+  expect(saved()).toBe(ref1);
+  v.rerender(<Fixture initial={ref1} disabled ordinary={ordinary}/>);
+  el=box();fireEvent.change(el,{target:{value:"changed"}});
+  expect(saved()).toBe(ref1);expect(ordinary).not.toHaveBeenCalled();
+});
+it("R4-b actual DOM selection expands before a subsequent editing or copy action",()=>{
+  render(<Fixture initial={"x"+ref1+"y"+ref2+"z"}/>);
+  const el=box();el.focus();el.setSelectionRange(3,6,"backward");
+  fireEvent.select(el);
+  expect([el.selectionStart,el.selectionEnd,el.selectionDirection]).toEqual([1,"x📄 Note1".length,"backward"]);
+  expect(saved()).toBe("x"+ref1+"y"+ref2+"z");
+  const setData=vi.fn();fireEvent.copy(el,{clipboardData:{setData}});
+  expect(setData).toHaveBeenCalledWith("text/plain",ref1);
+});
+it("R4-c inline and fenced code are literal while a real out-of-code reference remains a chip",()=>{
+  const tick=String.fromCharCode(96);
+  const raw=tick+ref1+tick+"\n"+tick.repeat(3)+"\n"+ref2+"\n"+tick.repeat(3)+"\n"+ref1;
+  const v=render(<Fixture initial={raw}/>);
+  const el=box();el.focus();
+  expect(v.container.querySelectorAll("[data-note-chip]")).toHaveLength(1);
+  expect(el.value.startsWith(tick+ref1+tick)).toBe(true);
+  expect(el.value.includes(ref2)).toBe(true);
+  // Select one code-example character. It must stay one actual character.
+  const i=el.value.indexOf("Note1");
+  el.setSelectionRange(i,i+1);fireEvent.select(el);
+  expect([el.selectionStart,el.selectionEnd]).toEqual([i,i+1]);
+  const setData=vi.fn();expect(fireEvent.copy(el,{clipboardData:{setData}})).toBe(true);
+  expect(setData).not.toHaveBeenCalled();
+  el.dispatchEvent(new InputEvent("beforeinput",{inputType:"deleteContentForward",cancelable:true,bubbles:true}));
+  fireEvent.change(el,{target:{value:el.value.slice(0,i)+el.value.slice(i+1),selectionStart:i,selectionEnd:i}});
+  expect(saved()).toBe(raw.slice(0,i)+raw.slice(i+1));
+  expect(v.container.querySelectorAll("[data-note-chip]")).toHaveLength(1);
 });

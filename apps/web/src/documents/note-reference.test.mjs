@@ -82,3 +82,63 @@ test("unknown favorite values never raise priority or waive existing project/ID/
   assert.deepEqual(safeMeta([{...favorite,doc_status:"archived"}],"p"),[]);
   assert.deepEqual(safeMeta([{...favorite,id:"invalid"}],"p"),[]);
 });
+
+import * as projection from "./note-reference.ts";
+const ticks=(n)=>String.fromCharCode(96).repeat(n);
+const chip="[📄 Note1](note:"+id+")";
+const chip2="[📄 Two](note:"+id2+")";
+
+test("R4-b selection touching a displayed chip expands, while collapsed and adjacent carets stay unchanged",()=>{
+  const p=projection.noteProjection("x"+chip+"y"+chip2+"z");
+  const [one,two]=p.runs;
+  assert.equal(typeof projection.wholeNoteSelection,"function");
+  const [a,b]=[one.start+2,one.end-1];
+  assert.deepEqual(projection.wholeNoteSelection(p,a,b),{a:one.start,b:one.end});
+  assert.deepEqual(projection.wholeNoteSelection(p,one.end,two.start),{a:one.end,b:two.start});
+  assert.deepEqual(projection.wholeNoteSelection(p,a,a),{a,b:a});
+  assert.deepEqual(projection.wholeNoteSelection(p,one.start+1,two.start+2),{a:one.start,b:two.end});
+});
+test("R4-c inline single/multi-backtick and fenced code stay byte-for-byte literal and individually editable",()=>{
+  const examples=[
+    ticks(1)+chip+ticks(1),
+    ticks(2)+" "+ticks(1)+chip+" "+ticks(2),
+    ticks(2)+"\n"+chip+"\n"+ticks(2),
+    ticks(3)+"md\n"+chip+"\n"+ticks(3),
+    "~~~~lang\r\n"+chip+"\r\n~~~~",
+    ticks(4)+"\n"+ticks(3)+"\n"+chip+"\n"+ticks(4),
+    ticks(3)+"\n"+chip, // interrupted/unclosed fence remains literal
+    "> "+ticks(3)+"\n> "+chip+"\n> "+ticks(3),
+    "- "+ticks(3)+"\n  "+chip+"\n  "+ticks(3),
+  ];
+  for(const raw of examples) {
+    const p=projection.noteProjection(raw);
+    assert.equal(p.text,raw);
+    assert.deepEqual(p.runs,[]);
+    const i=raw.indexOf("Note1");
+    assert.equal(projection.editNotes(p,i,i+1,"").text,raw.slice(0,i)+raw.slice(i+1));
+    assert.equal(projection.rawOffset(p,i,"left"),i);
+    assert.equal(projection.rawOffset(p,i+1,"right"),i+1);
+  }
+});
+test("R4-c genuine references outside literal ranges retain atomic editing and canonical form",()=>{
+  const literal=ticks(1)+chip+ticks(1);
+  const raw=literal+"\n"+ticks(3)+"\n"+chip+"\n"+ticks(3)+"\n"+chip2+" tail";
+  const p=projection.noteProjection(raw);
+  assert.equal(p.runs.length,1);
+  assert.ok(p.text.startsWith(literal+"\n"+ticks(3)+"\n"+chip));
+  assert.equal(p.runs[0].rawStart,raw.lastIndexOf(chip2));
+  assert.equal(projection.editNotes(p,p.runs[0].start+1,p.runs[0].start+2,"").text,raw.replace(chip2,""));
+  assert.equal(projection.editNotes(p,p.runs[0].start+1,p.runs[0].start+1,"!").text,raw.replace(chip2,chip2+"!"));
+});
+test("R4-c unmatched/escaped openers and a finished quoted/list fence don't hide outside chips",()=>{
+  const raw1=ticks(1)+" unmatched "+chip;
+  const raw2="\\"+ticks(1)+chip;
+  const raw3="> "+ticks(3)+"\n> "+chip+"\n\n"+chip2;
+  const raw4="- "+ticks(3)+"\n  "+chip+"\n"+chip2;
+  const raw5="123. item\n     "+ticks(3)+"\n     "+chip+"\n     "+ticks(3)+"\n"+chip2;
+  for(const raw of [raw1,raw2,raw3,raw4,raw5]) {
+    const p=projection.noteProjection(raw);
+    assert.equal(p.runs.length,1);
+    assert.equal(raw.slice(p.runs[0].rawStart,p.runs[0].rawEnd),raw===raw1||raw===raw2?chip:chip2);
+  }
+});
