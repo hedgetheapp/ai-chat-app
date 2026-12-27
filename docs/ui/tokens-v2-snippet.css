@@ -428,6 +428,65 @@
   -webkit-user-select: text;
 }
 
+/* --------------------------------------------------------------------------
+   ボード（S14）・S13 Androidボトムシート・タスク行（2026-12-27 決定 U-27〜U-30）
+   -------------------------------------------------------------------------- */
+.board-member-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent 100%);
+}
+
+.board-member-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.android-bottom-sheet {
+  position: fixed;
+  inset-inline: 0;
+  bottom: 0;
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px 18px 0 0;
+  background: var(--color-surface);
+  box-shadow: 0 -8px 28px rgba(15, 23, 42, 0.16);
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+.android-bottom-sheet__handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 9999px;
+  background: #cfd7e3;
+  margin: 8px auto 4px;
+  flex-shrink: 0;
+}
+
+.task-row-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+}
+
+.task-row-card--running {
+  background: #f7fcf8;
+  border-color: #a8dab5;
+}
+
+.task-row-card--dragging {
+  border-color: transparent;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+}
+
 /* アクセシビリティ：視差・動き削減設定 */
 @media (prefers-reduced-motion: reduce) {
   .thinking-dots span {
@@ -440,7 +499,8 @@
   }
   .confirm-bar,
   .thinking-live-summary,
-  .composer-quote-bar {
+  .composer-quote-bar,
+  .android-bottom-sheet {
     transition: none;
   }
 }

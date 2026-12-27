@@ -294,6 +294,8 @@ export function PreviewFrame({
         : !child && tab === "チャット"
           ? "全プロジェクト サマリ"
           : "スレッド一覧";
+  // This preview keeps the full-hide / header-reopen contract rather than a mini rail.
+  const leftExpanded = view.left > 0 && !view.leftRail;
   const sample = (
     <section className="c1-card">
       <h2>全プロジェクト サマリ</h2>
@@ -312,7 +314,7 @@ export function PreviewFrame({
         view.desktop
           ? {
               gridTemplateColumns: [
-                ...(view.left ? [view.left + "px", "10px"] : []),
+                ...(leftExpanded ? [view.left + "px", "10px"] : []),
                 "minmax(0,1fr)",
                 ...(view.right ? ["10px", view.right + "px"] : []),
               ].join(" "),
@@ -320,7 +322,7 @@ export function PreviewFrame({
           : undefined
       }
     >
-      {view.left > 0 && (
+      {leftExpanded && (
         <>
           <aside id="c1-left" className="c1-panel c1-side">
             <header>
@@ -351,7 +353,7 @@ export function PreviewFrame({
               </button>
             )
           ) : (
-            !view.left && paneButton("left", true)
+            !leftExpanded && paneButton("left", true)
           )}
           {view.desktop && child && (
             <button type="button" aria-label="前の画面に戻る" onClick={back}>

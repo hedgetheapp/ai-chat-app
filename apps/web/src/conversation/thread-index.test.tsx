@@ -46,6 +46,16 @@ const response = (items: unknown = rows, as_of = "2026-01-01T01:00:00Z") => ({
   items,
 });
 const stamp = "2026-01-01T01:00:00Z";
+// D-09 でヘッダーの「最新を取得」が正本どおり除去されたため、再取得の発火は
+// ワークスペースの reload（同じ c.reload）をテストハーネスから行う。
+function ReloadHarness() {
+  const c = useThreadWorkspace();
+  return (
+    <button type="button" onClick={() => c?.reload()}>
+      test-reload
+    </button>
+  );
+}
 const main = rows.find((r) => r.id === "t0");
 if (!main) throw Error("fixture");
 beforeEach(() => {
@@ -229,12 +239,13 @@ it.each([401, 422, 503])(
     );
     render(
       <ThreadWorkspace>
+        <ReloadHarness />
         <ThreadIndex origin="nav" project={null} />
       </ThreadWorkspace>,
     );
     await screen.findByText("T0");
     phase = 1;
-    fireEvent.click(screen.getByRole("button", { name: "最新を取得" }));
+    fireEvent.click(screen.getByRole("button", { name: "test-reload" }));
     await screen.findByText(status === 422 ? /一覧上限/ : /一覧を取得できません/);
     expect(screen.getByText("T0")).toBeVisible();
     expect(screen.getByText(/最後の取得時刻：2026-01-01/)).toBeVisible();

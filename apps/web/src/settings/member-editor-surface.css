@@ -1,0 +1,62 @@
+/* Full-screen below 960px; only the desktop drawer exposes a backdrop. */
+dialog.member-editor-surface {
+  position: fixed;
+  inset: 0 0 0 auto;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--color-foreground, CanvasText);
+  background: var(--color-background, Canvas);
+}
+@supports (height: 100dvh) {
+  dialog.member-editor-surface {
+    height: 100dvh;
+  }
+}
+dialog.member-editor-surface[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+dialog.member-editor-surface::backdrop {
+  background: rgba(31, 31, 31, 0.2);
+}
+.member-editor-close {
+  align-self: flex-end;
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+}
+.member-editor-feedback {
+  flex: 0 1 auto;
+  max-height: 30%;
+  overflow: auto;
+}
+dialog.member-editor-surface > form {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+dialog.member-editor-surface > form > fieldset {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.member-editor-actions {
+  flex: none;
+  background: var(--color-background, Canvas);
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+@media (min-width: 960px) {
+  dialog.member-editor-surface {
+    width: 440px;
+  }
+}

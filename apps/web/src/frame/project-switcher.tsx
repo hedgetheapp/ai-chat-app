@@ -18,6 +18,7 @@ import { type ProjectSummary, useProjects } from "./projects-context";
 
 export interface ProjectListContentProps {
   readonly showAttention?: boolean;
+  readonly attentionByProject?: ReadonlyMap<string, number>;
   readonly onSelectProject: (project: ProjectSummary) => void;
   readonly isProjectRouteActive: boolean;
 }
@@ -26,6 +27,7 @@ export function ProjectListContent({
   onSelectProject,
   isProjectRouteActive,
   showAttention = false,
+  attentionByProject,
 }: ProjectListContentProps) {
   const {
     projects,
@@ -80,6 +82,7 @@ export function ProjectListContent({
             selectedId={currentProjectId}
             routeActive={isProjectRouteActive}
             showAttention={showAttention}
+            attentionByProject={attentionByProject}
             busy={settingsSaving}
             onSelect={onSelectProject}
             moveProject={moveProject}
@@ -179,6 +182,7 @@ type ActiveListProps = {
   readonly selectedId: string | null;
   readonly routeActive: boolean;
   readonly showAttention: boolean;
+  readonly attentionByProject?: ReadonlyMap<string, number>;
   readonly busy: boolean;
   readonly onSelect: (project: ProjectSummary) => void;
   readonly moveProject: (id: string, index: number) => Promise<boolean>;
@@ -190,6 +194,7 @@ function ActiveProjectList({
   selectedId,
   routeActive,
   showAttention,
+  attentionByProject,
   busy,
   onSelect,
   moveProject,
@@ -416,8 +421,24 @@ function ActiveProjectList({
                     icon_image_data: project.icon_image_data ?? null,
                   }}
                 />
-                <span className="min-w-0 flex-1 truncate">{project.name}</span>{" "}
-                {showAttention && <small className="shrink-0">要対応 未取得</small>}
+                <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                {showAttention &&
+                  (() => {
+                    const count = attentionByProject?.get(project.id);
+                    if (typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0) {
+                      return null;
+                    }
+                    return (
+                      <span
+                        role="img"
+                        aria-label={`要対応 ${count} 件`}
+                        data-testid={`project-attention-badge-${project.id}`}
+                        className="ml-1 shrink-0 rounded-full bg-[#FEF7E0] px-2 text-xs text-[#B06000] tabular-nums"
+                      >
+                        {count}
+                      </span>
+                    );
+                  })()}
               </button>
               <button
                 type="button"

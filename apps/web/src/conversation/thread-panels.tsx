@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { type ReactNode, useCallback, useRef } from "react";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
+import { BoardIcon, ChatBubbleIcon } from "../frame/nav-icons";
 import { ThreadIndex } from "./thread-index";
 import { useThreadWorkspace } from "./thread-workspace";
 
@@ -62,13 +63,13 @@ export function ThreadPanels({
           }}
         >
           <span aria-hidden="true" className="mr-1 inline-flex size-4 items-center justify-center">
-            💬
+            <ChatBubbleIcon className="size-4" />
           </span>
           スレッド
         </button>
         <button type="button" aria-pressed={c.tab === "board"} onClick={() => c.setTab("board")}>
           <span aria-hidden="true" className="mr-1 inline-flex size-4 items-center justify-center">
-            ▤
+            <BoardIcon className="size-4" />
           </span>
           ボード
           {showCount && (
