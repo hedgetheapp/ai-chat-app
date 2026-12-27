@@ -905,9 +905,7 @@ function DetailView({
     !doc.base_document &&
     !proposals?.length;
   const panelList = noteChrome && chrome === "panel" && !!onOpenNoteList;
-  const companion = (
-    <div className={companionTarget ? "doc doc-companion" : "doc-companion"} />
-  );
+  const companion = <div className={companionTarget ? "doc doc-companion" : "doc-companion"} />;
   const headingOwnsTitle = ordinary || (ordinaryKind && !!savedDraft);
   const startComposition = () => {
     inComposition.current = true;
