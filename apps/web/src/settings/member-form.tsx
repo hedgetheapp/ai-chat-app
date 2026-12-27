@@ -408,7 +408,7 @@ function centerSquare(width: number, height: number) {
   return { x: (width - size) / 2, y: (height - size) / 2, size };
 }
 
-// 選択した画像を中央で正方形に切り抜き、128×128 の PNG data URL にする。
+// 選択した画像を中央で正方形に切り抜き、128×128 の WebP data URL にする。
 async function avatarDataUrl(file: File): Promise<string> {
   if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
     throw new Error("PNG・JPEG・WebP のいずれかを選んでください");
@@ -427,8 +427,8 @@ async function avatarDataUrl(file: File): Promise<string> {
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("画像を変換できません");
     ctx.drawImage(img, x, y, size, size, 0, 0, 128, 128);
-    const result = canvas.toDataURL("image/png");
-    if (!result.startsWith("data:image/png;base64,")) throw new Error("画像を変換できません");
+    const result = canvas.toDataURL("image/webp", 0.8);
+    if (!result.startsWith("data:image/webp;base64,")) throw new Error("画像を変換できません");
     return result;
   } finally {
     URL.revokeObjectURL(url);

@@ -124,7 +124,8 @@ describe("T-06 認証と認可", () => {
       const { options } = createAuth(harness.env);
       expect(options.session?.expiresIn).toBe(7 * 24 * 60 * 60);
       expect(options.session?.updateAge).toBe(24 * 60 * 60);
-      expect(options.session?.cookieCache?.enabled).toBe(false);
+      expect(options.session?.cookieCache?.enabled).toBe(true);
+      expect(options.session?.cookieCache?.maxAge).toBe(300);
       expect(options.emailAndPassword?.disableSignUp).toBe(true);
     },
     testTimeout,
