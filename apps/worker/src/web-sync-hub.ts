@@ -835,10 +835,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     return true;
   }
 
-  private sendPrevalidated(
-    socket: WebSocket,
-    payload: unknown,
-  ): boolean {
+  private sendPrevalidated(socket: WebSocket, payload: unknown): boolean {
     if (socket.readyState !== WebSocket.OPEN) {
       this.discardPending(socket);
       closeSocket(socket, 1000);

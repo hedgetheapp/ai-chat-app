@@ -94,6 +94,16 @@ function lastSubscribeRequestId(ws: FakeWebSocket, conversationId: string): stri
   return last.request_id;
 }
 
+/** 指定インデックスの FakeWebSocket を取得する。 */
+function socketAt(index: number): FakeWebSocket {
+  const ws = FakeWebSocket.instances[index];
+  expect(ws).toBeDefined();
+  if (!ws) {
+    throw new Error(`missing FakeWebSocket instance at index ${index}`);
+  }
+  return ws;
+}
+
 function subscribedAck(requestId: string, conversationId: string, subscriptions: string[]): string {
   return JSON.stringify({
     v: 1,
@@ -149,7 +159,7 @@ describe("WebSyncClient (C1)", () => {
     const changed = vi.fn();
     client.onChanged(changed);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     expect(ws).toBeTruthy();
     ws.open();
     ws.serverMessage(changedFrame(convA));
@@ -164,7 +174,7 @@ describe("WebSyncClient (C1)", () => {
     client.onChanged(changed);
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convA), convA, [convA]));
     expect(health).toHaveBeenCalledWith(convA, "healthy");
@@ -178,7 +188,7 @@ describe("WebSyncClient (C1)", () => {
     const { client } = makeClient();
     client.subscribe(convA);
     client.subscribe(convB);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     const subscribesFor = (id: string) =>
       ws.frames().filter((f) => f.type === "subscribe" && f.conversation_id === id).length;
@@ -195,7 +205,7 @@ describe("WebSyncClient (C1)", () => {
     const health = vi.fn((_id: string, _h: WebSyncHealth) => {});
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     await vi.advanceTimersByTimeAsync(5_000);
     expect(health).toHaveBeenCalledWith(convA, "degraded");
@@ -205,7 +215,7 @@ describe("WebSyncClient (C1)", () => {
   it("切断後はバックオフを置いて再接続し、希望集合を再購読する", async () => {
     const { client, fetchImpl } = makeClient(200);
     client.subscribe(convA);
-    const ws1 = FakeWebSocket.instances[0]!;
+    const ws1 = socketAt(0);
     ws1.open();
     ws1.serverMessage(subscribedAck(lastSubscribeRequestId(ws1, convA), convA, [convA]));
     ws1.serverClose();
@@ -216,7 +226,7 @@ describe("WebSyncClient (C1)", () => {
     // 再接続の前にセッション確認が走り、通れば新しい接続が作られる。
     expect(fetchImpl).toHaveBeenCalled();
     expect(FakeWebSocket.instances.length).toBe(2);
-    const ws2 = FakeWebSocket.instances[1]!;
+    const ws2 = socketAt(1);
     ws2.open();
     const resub = ws2.frames().filter((f) => f.type === "subscribe" && f.conversation_id === convA);
     expect(resub.length).toBe(1);
@@ -226,7 +236,7 @@ describe("WebSyncClient (C1)", () => {
   it("セッション確認が 401 の場合は再接続しない", async () => {
     const { client } = makeClient(401);
     client.subscribe(convA);
-    const ws1 = FakeWebSocket.instances[0]!;
+    const ws1 = socketAt(0);
     ws1.open();
     ws1.serverMessage(subscribedAck(lastSubscribeRequestId(ws1, convA), convA, [convA]));
     ws1.serverClose();
@@ -238,7 +248,7 @@ describe("WebSyncClient (C1)", () => {
   it("明示的な切断の後は再接続しない", async () => {
     const { client } = makeClient(200);
     client.subscribe(convA);
-    const ws1 = FakeWebSocket.instances[0]!;
+    const ws1 = socketAt(0);
     ws1.open();
     ws1.serverMessage(subscribedAck(lastSubscribeRequestId(ws1, convA), convA, [convA]));
     client.disconnect();
@@ -253,7 +263,7 @@ describe("WebSyncClient (C1)", () => {
     client.onChanged(changed);
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     // 送信した覚えのない request_id の ack は、型が正しくても採用しない。
     ws.serverMessage(subscribedAck("11111111-1111-4111-8111-111111111111", convA, [convA]));
@@ -273,7 +283,7 @@ describe("WebSyncClient (C1)", () => {
     const health = vi.fn((_id: string, _h: WebSyncHealth) => {});
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     const firstRequestId = lastSubscribeRequestId(ws, convA);
     client.unsubscribe(convA);
@@ -296,7 +306,7 @@ describe("WebSyncClient (C1)", () => {
     client.onChanged(changed);
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     const subscribesFor = (id: string) =>
       ws.frames().filter((f) => f.type === "subscribe" && f.conversation_id === id).length;
@@ -322,7 +332,7 @@ describe("WebSyncClient (C1)", () => {
     client.onHealth(health);
     client.subscribe(convA);
     client.subscribe(convB);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     const requestIdA = lastSubscribeRequestId(ws, convA);
     // A の request_id を名乗りながら B の ack として返る応答は、B の証拠にならない。
@@ -341,7 +351,7 @@ describe("WebSyncClient (C1)", () => {
     const received: LiveProgressFrame[] = [];
     const unsubscribe = client.onLiveProgress?.((frame) => received.push(frame));
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convA), convA, [convA]));
 
@@ -381,7 +391,7 @@ describe("WebSyncClient (C1)", () => {
     const received: LiveProgressFrame[] = [];
     client.onLiveProgress?.((frame) => received.push(frame));
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convA), convA, [convA]));
 
@@ -430,7 +440,7 @@ describe("WebSyncClient (C1)", () => {
     const received: LiveProgressFrame[] = [];
     client.onLiveProgress?.((frame) => received.push(frame));
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convA), convA, [convA]));
 
@@ -493,7 +503,7 @@ describe("WebSyncClient (C1)", () => {
     const received: LiveProgressFrame[] = [];
     client.onLiveProgress?.((frame) => received.push(frame));
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
 
     // ack 前
@@ -523,7 +533,7 @@ describe("WebSyncClient (C1)", () => {
     const client401 = makeClient(401).client;
     client401.onInvalidated?.((reason) => reasons401.push(reason));
     client401.subscribe(convA);
-    const ws1 = FakeWebSocket.instances[0]!;
+    const ws1 = socketAt(0);
     ws1.open();
     ws1.serverMessage(subscribedAck(lastSubscribeRequestId(ws1, convA), convA, [convA]));
     ws1.serverClose();

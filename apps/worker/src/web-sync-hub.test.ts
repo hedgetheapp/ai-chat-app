@@ -120,6 +120,15 @@ function validPhase(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function sentJson(socket: FakeSocket, index: number) {
+  const raw = socket.sent[index];
+  expect(raw).toBeDefined();
+  if (raw === undefined) {
+    throw new Error(`missing sent frame at index ${index}`);
+  }
+  return JSON.parse(raw);
+}
+
 function validSummary(overrides: Record<string, unknown> = {}) {
   return {
     conversation_id: "conv-1",
@@ -313,9 +322,9 @@ describe("WebSyncHub /live and /live-clear", () => {
     }
 
     // 境界値（ちょうど上限）は受理される
-    expect((await hub.fetch(liveRequest(validPhase({ seq: 1, phase: "a".repeat(128) })))).status).toBe(
-      200,
-    );
+    expect(
+      (await hub.fetch(liveRequest(validPhase({ seq: 1, phase: "a".repeat(128) })))).status,
+    ).toBe(200);
     expect(
       (await hub.fetch(liveRequest(validSummary({ seq: 2, live_text: "a".repeat(384) })))).status,
     ).toBe(200);
@@ -328,9 +337,13 @@ describe("WebSyncHub /live and /live-clear", () => {
     const socket = createFakeSocket(["conv-1"], Date.now() + 60 * 60_000);
     const { hub } = createHub([socket]);
 
-    await hub.fetch(liveRequest(validSummary({ attempt_generation: 2, seq: 5, live_text: "g2s5" })));
+    await hub.fetch(
+      liveRequest(validSummary({ attempt_generation: 2, seq: 5, live_text: "g2s5" })),
+    );
     // 旧世代（gen 1, seq 99）は破棄
-    await hub.fetch(liveRequest(validSummary({ attempt_generation: 1, seq: 99, live_text: "g1s99" })));
+    await hub.fetch(
+      liveRequest(validSummary({ attempt_generation: 1, seq: 99, live_text: "g1s99" })),
+    );
     // 同世代の重複・逆行は破棄
     await hub.fetch(liveRequest(validSummary({ attempt_generation: 2, seq: 5, live_text: "dup" })));
     await hub.fetch(liveRequest(validSummary({ attempt_generation: 2, seq: 4, live_text: "old" })));
@@ -339,7 +352,7 @@ describe("WebSyncHub /live and /live-clear", () => {
     await hub.alarm();
 
     expect(socket.sent).toHaveLength(1);
-    const frame1 = JSON.parse(socket.sent[0]!);
+    const frame1 = sentJson(socket, 0);
     expect(frame1).toEqual({
       v: 1,
       type: "live_progress",
@@ -360,7 +373,7 @@ describe("WebSyncHub /live and /live-clear", () => {
     await hub.alarm();
 
     expect(socket.sent).toHaveLength(2);
-    const frame2 = JSON.parse(socket.sent[1]!);
+    const frame2 = sentJson(socket, 1);
     expect(frame2.attempt_generation).toBe(3);
     expect(frame2.seq).toBe(1);
     expect(frame2.phase).toBe("retry");
@@ -371,7 +384,9 @@ describe("WebSyncHub /live and /live-clear", () => {
     const { hub } = createHub([socket]);
 
     const res = await hub.fetch(
-      liveRequest(validSummary({ attempt_generation: 1, seq: 5, live_text: "shadow", deliver: false })),
+      liveRequest(
+        validSummary({ attempt_generation: 1, seq: 5, live_text: "shadow", deliver: false }),
+      ),
     );
     expect(res.status).toBe(200);
 
@@ -381,7 +396,9 @@ describe("WebSyncHub /live and /live-clear", () => {
 
     // 保持済みなので同世代 seq=4 は破棄されて配信されない
     await hub.fetch(
-      liveRequest(validSummary({ attempt_generation: 1, seq: 4, live_text: "older", deliver: true })),
+      liveRequest(
+        validSummary({ attempt_generation: 1, seq: 4, live_text: "older", deliver: true }),
+      ),
     );
     vi.advanceTimersByTime(500);
     await hub.alarm();
@@ -443,12 +460,14 @@ describe("WebSyncHub /live and /live-clear", () => {
 
     // 消えているので旧世代・小さい seq も新規として受理・配信される
     await hub.fetch(
-      liveRequest(validSummary({ job_id: "job-1", attempt_generation: 1, seq: 1, live_text: "fresh" })),
+      liveRequest(
+        validSummary({ job_id: "job-1", attempt_generation: 1, seq: 1, live_text: "fresh" }),
+      ),
     );
     vi.advanceTimersByTime(200);
     await hub.alarm();
     expect(socket.sent).toHaveLength(1);
-    expect(JSON.parse(socket.sent[0]!).live_text).toBe("fresh");
+    expect(sentJson(socket, 0).live_text).toBe("fresh");
   });
 
   test("TTL（120秒）超過後に alarm 掃除で保持状態が破棄される", async () => {
@@ -456,7 +475,9 @@ describe("WebSyncHub /live and /live-clear", () => {
     const { hub, getScheduledAlarm } = createHub([socket]);
 
     await hub.fetch(
-      liveRequest(validSummary({ attempt_generation: 5, seq: 10, live_text: "stale", deliver: false })),
+      liveRequest(
+        validSummary({ attempt_generation: 5, seq: 10, live_text: "stale", deliver: false }),
+      ),
     );
     const alarmAt = getScheduledAlarm();
     expect(alarmAt).toBe(Date.now() + 120_000);
@@ -481,7 +502,7 @@ describe("WebSyncHub /live and /live-clear", () => {
     vi.advanceTimersByTime(200);
     await hub.alarm();
     expect(socket.sent).toHaveLength(1);
-    expect(JSON.parse(socket.sent[0]!).live_text).toBe("after-ttl");
+    expect(sentJson(socket, 0).live_text).toBe("after-ttl");
   });
 
   test("保持件数上限64件を超えると updated_at が最も古いエントリから落ちる", async () => {
@@ -535,6 +556,6 @@ describe("WebSyncHub /live and /live-clear", () => {
     await hub.alarm();
 
     expect(socket.sent).toHaveLength(1);
-    expect(JSON.parse(socket.sent[0]!).live_text).toBe("job0-evicted");
+    expect(sentJson(socket, 0).live_text).toBe("job0-evicted");
   });
 });

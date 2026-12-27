@@ -75,8 +75,29 @@ function createFakeDb(initialJobs: JobRow[]) {
         },
         async run() {
           if (sql.includes("INSERT INTO job_live_progress")) {
-            const [jobId, gen, seq, kind, phase, liveText, updatedAt, checkId, leaseToken, checkGen] =
-              args as [string, number, number, string, string | null, string | null, string, string, string, number];
+            const [
+              jobId,
+              gen,
+              seq,
+              kind,
+              phase,
+              liveText,
+              updatedAt,
+              checkId,
+              leaseToken,
+              checkGen,
+            ] = args as [
+              string,
+              number,
+              number,
+              string,
+              string | null,
+              string | null,
+              string,
+              string,
+              string,
+              number,
+            ];
 
             const job = jobs.get(checkId);
             if (
@@ -107,8 +128,7 @@ function createFakeDb(initialJobs: JobRow[]) {
               return { meta: { changes: 0 } };
             }
 
-            const seqOk =
-              existing.attempt_generation !== gen || existing.accepted_seq < seq;
+            const seqOk = existing.attempt_generation !== gen || existing.accepted_seq < seq;
             if (!seqOk) {
               return { meta: { changes: 0 } };
             }
@@ -152,11 +172,7 @@ function createFakeDb(initialJobs: JobRow[]) {
   return db;
 }
 
-function setup(opts: {
-  liveMode?: string;
-  webSyncMode?: string;
-  initialJobs?: JobRow[];
-}) {
+function setup(opts: { liveMode?: string; webSyncMode?: string; initialJobs?: JobRow[] }) {
   let currentMs = Date.parse("2026-12-27T00:00:00.000Z");
   const db = createFakeDb(
     opts.initialJobs ?? [

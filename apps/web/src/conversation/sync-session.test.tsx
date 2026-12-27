@@ -2132,7 +2132,7 @@ describe("useConversationSyncSession (判断2・4)", () => {
       const parsed = parseConversationSyncResponse(body);
       expect(parsed).not.toBeNull();
       expect(parsed?.b9_revision).toBeUndefined();
-      expect(Object.prototype.hasOwnProperty.call(parsed, "b9_revision")).toBe(false);
+      expect(Object.hasOwn(parsed, "b9_revision")).toBe(false);
     }
     expect(parseConversationSyncResponse(rawSyncBody({ b9_revision: 0 }))?.b9_revision).toBe(0);
     expect(
@@ -2940,7 +2940,9 @@ describe("live_progress overlay and reconciliation (単位C)", () => {
         useConversationSyncSession(conversationId, props),
       {
         initialProps: options ?? { visible: true, enabled: true },
-        wrapper: ({ children }) => <OutboxTestWrapper engine={engine}>{children}</OutboxTestWrapper>,
+        wrapper: ({ children }) => (
+          <OutboxTestWrapper engine={engine}>{children}</OutboxTestWrapper>
+        ),
       },
     );
   }
@@ -3083,19 +3085,17 @@ describe("live_progress overlay and reconciliation (単位C)", () => {
   });
 
   it("欠番で最新フレームを表示しつつ reconcile を1回発火し、逆行・重複は捨てる", async () => {
-    const syncMock = vi
-      .spyOn(conversationApi, "syncConversationApi")
-      .mockImplementation(async () =>
-        makeLiveSyncResponse([
-          makeLiveJob({
-            job_generation: 2,
-            live_generation: 2,
-            live_seq: 1,
-            live_phase: "初期工程",
-            live_summary: null,
-          }),
-        ]),
-      );
+    const syncMock = vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () =>
+      makeLiveSyncResponse([
+        makeLiveJob({
+          job_generation: 2,
+          live_generation: 2,
+          live_seq: 1,
+          live_phase: "初期工程",
+          live_summary: null,
+        }),
+      ]),
+    );
 
     const engine = createTestEngine("live-overlay-gap");
     const { result } = mountLiveSession(engine);
@@ -3261,19 +3261,17 @@ describe("live_progress overlay and reconciliation (単位C)", () => {
   });
 
   it("degraded 中はオーバーレイを外しつつ回復行を表示継続し、再接続後に reconcile する", async () => {
-    const syncMock = vi
-      .spyOn(conversationApi, "syncConversationApi")
-      .mockImplementation(async () =>
-        makeLiveSyncResponse([
-          makeLiveJob({
-            job_generation: 2,
-            live_generation: 2,
-            live_seq: 1,
-            live_phase: "回復工程",
-            live_summary: null,
-          }),
-        ]),
-      );
+    const syncMock = vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () =>
+      makeLiveSyncResponse([
+        makeLiveJob({
+          job_generation: 2,
+          live_generation: 2,
+          live_seq: 1,
+          live_phase: "回復工程",
+          live_summary: null,
+        }),
+      ]),
+    );
 
     const engine = createTestEngine("live-overlay-degraded");
     const { result } = mountLiveSession(engine);

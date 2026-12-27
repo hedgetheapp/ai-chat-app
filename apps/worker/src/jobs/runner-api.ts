@@ -32,6 +32,7 @@ import {
   buildClaimLessonRecheckStatement,
   buildClaimLessonSelectionStatement,
 } from "../lessons/usage";
+import { LIVE_PROGRESS_INTERVAL_MS, resolveLiveProgressMode } from "../live-progress";
 import type { BudgetTracker } from "../observability/budget";
 import {
   explanation,
@@ -55,7 +56,6 @@ import {
   type TaskOrganizeContext,
   validateAndNormalizeProposal,
 } from "../tasks/organize-proposal";
-import { LIVE_PROGRESS_INTERVAL_MS, resolveLiveProgressMode } from "../live-progress";
 import { notifyConversationChanged, notifyLiveClear } from "../web-sync-notify";
 import type { RouteOptions } from "./acceptance";
 import { processPendingHandoffs } from "./baton";
