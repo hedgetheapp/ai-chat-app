@@ -647,7 +647,7 @@ export function registerConversationRoutes(
           .prepare(
             `SELECT p.job_id AS job_id, p.kind AS kind, p.phase AS phase, p.live_text AS live_text
            FROM job_live_progress p
-           JOIN ai_jobs j ON j.id = p.job_id
+           JOIN ai_jobs j ON j.id = p.job_id AND p.attempt_generation = j.attempt_generation
            WHERE j.conversation_id = ?`,
           )
           .bind(id),
