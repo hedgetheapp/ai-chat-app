@@ -429,6 +429,63 @@ function classifyClaimFailure(job: JobRow, nowIso: string): McpErrorCode {
 }
 
 /**
+ * claim の CAS が 0 件だった時に、監査の summary へ残す内部の理由。
+ *
+ * 外部へ返す結果コード（classifyClaimFailure）は変えず、どのガードで落ちたかを
+ * 運用が辿れるようにするためだけの値。秘密・本文・依頼 ID は載せない。
+ * 判定は上から順に、決まったものから確定させる。
+ * - 読み直した行が終端 → already_finalized
+ * - 取消要求が立っている → cancel_requested
+ * - 読み直した行に生きた lease がある → self_live_lease
+ * - 順序ガードの下でブロッカーになる先行が残っている → prior_blocking
+ * - 同じ会話・同じ宛先に生きた lease の実行中がある → member_active
+ * - どれでもない → cas_other
+ *
+ * 読み直しの追加 SELECT はこの関数の中だけで、CAS が 0 件だった時にしか呼ばない。
+ */
+async function claimFailureReason(
+  context: McpToolCallContext,
+  job: WriteJobRow,
+  nowIso: string,
+): Promise<string> {
+  if (isTerminalJobStatus(job.status)) return "already_finalized";
+  if (job.cancel_requested === 1) return "cancel_requested";
+  if (hasLiveLease(job, nowIso)) return "self_live_lease";
+  // 順序ガード（CLAIM_UPDATE_SQL の prior）と同じ条件で、ブロッカーになる先行が残っているか。
+  const prior = await context.db
+    .prepare(
+      `SELECT 1 AS blocked FROM ai_jobs prior
+       WHERE prior.conversation_id = ?
+         AND prior.turn_seq < ?
+         AND prior.status IN ('queued','running','handoff','waiting_approval','manual_review')
+         AND NOT (
+           prior.status = 'running'
+           AND prior.lease_expires_at IS NOT NULL
+           AND prior.lease_expires_at <= ?
+         )
+       LIMIT 1`,
+    )
+    .bind(job.conversation_id, job.turn_seq, nowIso)
+    .first<{ blocked: number }>();
+  if (prior !== null) return "prior_blocking";
+  // 同じ会話・同じ宛先の実行中ガード（CLAIM_UPDATE_SQL の active）と同じ条件。
+  const active = await context.db
+    .prepare(
+      `SELECT 1 AS blocked FROM ai_jobs active
+       WHERE active.conversation_id = ?
+         AND active.target_member_id = ?
+         AND active.id <> ?
+         AND active.status = 'running'
+         AND active.lease_expires_at > ?
+       LIMIT 1`,
+    )
+    .bind(job.conversation_id, job.target_member_id, job.id, nowIso)
+    .first<{ blocked: number }>();
+  if (active !== null) return "member_active";
+  return "cas_other";
+}
+
+/**
  * 文内認可ガード（接続・範囲）の束縛値。
  * テキスト順に (接続ガードの connection_id, member_id, now, 範囲条件の member_id, connection_id, connection_id)。
  */
@@ -496,11 +553,19 @@ function assertOwnership(
  * claim の単文 UPDATE。
  * started_at には触れない。束縛順はテキスト順：
  * (lease_token, lease_expires_at, claimed_by_runner_id, claim_request_hash, updated_at の now,
- *  job_id, target_member_id, 読み直した世代, lease_expires_at 比較の now, 実行中 lease 比較の now,
+ *  job_id, target_member_id, 読み直した世代, lease_expires_at 比較の now,
+ *  順序ガードの lease 比較の now, 実行中 lease 比較の now,
  *  接続ガードの connection_id, member_id, now, 範囲条件の member_id, connection_id, connection_id)
  *
  * 世代の CAS（attempt_generation = 読んだ時の世代）を条件に含める。
  * 読んだ後に世代が進んでいれば（別の保持者が先に確保していれば）、この文は0件になる。
+ *
+ * 順序ガード（同じ会話の先行ジョブ）は、status だけでなく lease も見る。
+ * 実行中の先行が lease 失効済み（prior.status = 'running' かつ prior.lease_expires_at <= now）なら
+ * ブロッカーとして数えない（失敗を報告しないまま放置された running が後続を永久に止めるのを防ぐ）。
+ * 免除するのは lease が記録されていて失効している running だけ。lease_expires_at が NULL の
+ * running は「失効済み」と判定できないので従来どおり止める（IS NOT NULL を明示して三値論理を避ける）。
+ * queued / handoff / waiting_approval / manual_review の先行は lease に関係なく従来どおり止める。
  */
 const CLAIM_UPDATE_SQL = `UPDATE ai_jobs AS j
   SET status = 'running',
@@ -529,6 +594,11 @@ const CLAIM_UPDATE_SQL = `UPDATE ai_jobs AS j
       WHERE prior.conversation_id = j.conversation_id
         AND prior.turn_seq < j.turn_seq
         AND prior.status IN ('queued','running','handoff','waiting_approval','manual_review')
+        AND NOT (
+          prior.status = 'running'
+          AND prior.lease_expires_at IS NOT NULL
+          AND prior.lease_expires_at <= ?
+        )
     )
     AND NOT EXISTS (
       SELECT 1 FROM ai_jobs active
@@ -694,6 +764,7 @@ export function runClaimJob(
               job.attempt_generation,
               nowIso,
               nowIso,
+              nowIso,
               connectionId,
               memberId,
               nowIso,
@@ -738,7 +809,16 @@ export function runClaimJob(
 
       if (casChanges !== 1) {
         // 分類は読み直した行（接続ガード・範囲・宛先の当たり判定を通した行）だけで決める（M6）。
-        reject(classifyClaimFailure(current, nowIso));
+        const code = classifyClaimFailure(current, nowIso);
+        // 監査には、外部の結果コードとは別に、どのガードで落ちたかの内部理由を1つだけ足す。
+        let reason = "cas_other";
+        try {
+          reason = await claimFailureReason(context, current, nowIso);
+        } catch {
+          // 監査用の追加読み取りの失敗は対外結果を変えない。
+        }
+        state.extra = { claim_fail_reason: reason };
+        reject(code);
       }
       // CAS は成立したが履歴を残せなかった（読んだ後に世代が進んだ等）。
       // 確保を成立させない。履歴を残せなかった確保は配った記録が無いので、同じ依頼を

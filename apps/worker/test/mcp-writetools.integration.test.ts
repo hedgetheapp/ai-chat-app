@@ -2831,3 +2831,66 @@ describe("claim 詰まり再現：lease 期限切れの running な先行ジョ�
     testTimeout,
   );
 });
+
+describe("claim 詰まり再現：lease 未記録（NULL）の running な先行ジョブ", () => {
+  let h: Harness;
+  beforeAll(async () => {
+    h = await createHarness();
+    await seed(h.appDb);
+  }, hookTimeout);
+  afterAll(async () => {
+    await h?.dispose();
+  }, hookTimeout);
+
+  it(
+    "先行が running で lease_expires_at が NULL のままなら、後続は従来どおり already_claimed で止まる",
+    async () => {
+      // lease を一度も記録しないまま running になっている先行（lease_expires_at は NULL）。
+      // 免除してよいのは「lease が記録されていて失効済み」の running だけなので、これは止め続ける。
+      const jobA = "job-nulllease-a";
+      const jobB = "job-nulllease-b";
+      await insert(
+        h.appDb,
+        "ai_jobs",
+        jobRow({
+          id: jobA,
+          turn_seq: 1,
+          status: "running",
+          attempt_generation: 1,
+          lease_token: "lease-null-a",
+          lease_expires_at: null,
+          claimed_by_runner_id: "exec-null",
+        }),
+      );
+      await insert(h.appDb, "ai_jobs", jobRow({ id: jobB, turn_seq: 2 }));
+      expect(await readJob(h.appDb, jobA)).toMatchObject({
+        status: "running",
+        lease_expires_at: null,
+      });
+
+      // 本命の断言：NULL の lease は「失効済み」と判定できないので、B は確保できない。
+      // 修正前は三値論理で先行がブロッカーから外れ、ここが成功してしまっていた（fail-before）。
+      const before = await auditIds(h.appDb);
+      expectRefusal(
+        await callTool(h, ACTOR_SECRET, "claim_job", {
+          job_id: jobB,
+          executor_instance_id: "exec-null",
+          claim_request_id: "req-null-b1",
+        }),
+        "already_claimed",
+      );
+      // B の行は確保されていない（世代も status も動かない）。
+      expect(await readJob(h.appDb, jobB)).toMatchObject({
+        status: "queued",
+        attempt_generation: 0,
+        lease_expires_at: null,
+      });
+
+      // 監査には、外部の結果コードとは別に、順序ガードで落ちたことが残る。
+      const rows = await newWriteRowsFor(h.appDb, "conn-w", before);
+      expect(rows.length).toBe(1);
+      expect(rows[0]?.summary_json ?? "").toMatch(/"claim_fail_reason"\s*:\s*"prior_blocking"/);
+    },
+    testTimeout,
+  );
+});
