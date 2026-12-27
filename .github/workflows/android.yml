@@ -39,11 +39,15 @@ jobs:
           gradle-version: "8.9"
 
       - name: Install SDK packages
-        # The GitHub image ships an Android SDK; install only what we need
-        # (the setup-android action's default "tools" package no longer exists).
+        # The GitHub image ships an Android SDK at /usr/local/lib/android/sdk;
+        # sdkmanager is not on PATH, so call it by full path.
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Unit tests
         run: gradle testDebugUnitTest --no-daemon -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8"
