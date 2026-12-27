@@ -2131,7 +2131,8 @@ describe("useConversationSyncSession (判断2・4)", () => {
       if (bad !== undefined) body.b9_revision = bad;
       const parsed = parseConversationSyncResponse(body);
       expect(parsed).not.toBeNull();
-      expect(parsed?.b9_revision).toBeUndefined();
+      if (!parsed) throw new Error("expected parsed sync response");
+      expect(parsed.b9_revision).toBeUndefined();
       expect(Object.hasOwn(parsed, "b9_revision")).toBe(false);
     }
     expect(parseConversationSyncResponse(rawSyncBody({ b9_revision: 0 }))?.b9_revision).toBe(0);
