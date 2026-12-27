@@ -13,6 +13,8 @@ import {
 import { useOpenJobDetail } from "../board";
 import { bindRow } from "../board/pane";
 import { Markdown } from "../components/markdown";
+import type { NoteIndex } from "../documents/note-index";
+import type { NoteScope } from "../documents/note-reference";
 import { MemberIcon } from "../components/member/member-icon";
 import { memberThemePaintFor } from "../components/member/member-theme-color";
 import { ContextualDateTime, FullDateTime } from "../components/time";
@@ -362,6 +364,12 @@ export interface MessageRowProps {
   readonly allRows: readonly ConversationDisplayRow[];
   readonly jobsForOrigin: readonly SyncJobSnapshot[];
   readonly membersById: ReadonlyMap<string, ConversationMember>;
+  /** ノート参照チップのタイトル解決用（U-24）。無い場合はチップを有効化しない。 */
+  readonly noteView?: {
+    readonly conversationId: string;
+    readonly scope: NoteScope;
+    readonly index: NoteIndex;
+  };
   readonly projects: readonly ProjectSummary[];
   readonly isMainConversation: boolean;
   /** 表示中の会話のプロジェクト（null はメイン会話を表示中）。 */
@@ -402,6 +410,7 @@ export function MessageRow({
   allRows,
   jobsForOrigin,
   membersById,
+  noteView,
   projects,
   isMainConversation,
   viewProjectId,
@@ -625,7 +634,7 @@ export function MessageRow({
                     />
                     <div className="cv-bubble" data-cv-bubble="">
                       <div className="cv-body">
-                        <Markdown content={row.entry.request.content_md} />
+                        <Markdown content={row.entry.request.content_md} noteView={noteView} />
                       </div>
                       {rowMenuEnabled && !isMobile ? (
                         <div className="cv-actions">
@@ -691,7 +700,7 @@ export function MessageRow({
               </div>
 
               <div className="mt-2">
-                <Markdown content={row.entry.request.content_md} />
+                <Markdown content={row.entry.request.content_md} noteView={noteView} />
               </div>
 
               {notices}
@@ -770,7 +779,7 @@ export function MessageRow({
                     />
                     <div className="cv-bubble" data-cv-bubble="">
                       <div className="cv-body">
-                        <Markdown content={row.entry.request.content_md} />
+                        <Markdown content={row.entry.request.content_md} noteView={noteView} />
                       </div>
                       {rowMenuEnabled && !isMobile ? (
                         <div className="cv-actions">
@@ -802,7 +811,7 @@ export function MessageRow({
                   <MessageTimestamp value={row.entry.enqueued_at} />
                 </header>
                 <div className="mt-2">
-                  <Markdown content={row.entry.request.content_md} />
+                  <Markdown content={row.entry.request.content_md} noteView={noteView} />
                 </div>
               </>
             )}
@@ -900,10 +909,10 @@ export function MessageRow({
     <CompletedCard
       origin={completion}
       text={row.message.content_md}
-      full={<Markdown content={row.message.content_md} />}
+      full={<Markdown content={row.message.content_md} noteView={noteView} />}
     />
   ) : (
-    <Markdown content={row.message.content_md} />
+    <Markdown content={row.message.content_md} noteView={noteView} />
   );
 
   // 会話の返信待ち行だけ考え中表示へ置き換える（スレッド／ボード側は従来のまま）。

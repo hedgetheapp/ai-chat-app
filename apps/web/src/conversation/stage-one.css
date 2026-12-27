@@ -1620,3 +1620,20 @@
   .cv-b2-panel[data-closing="true"] { animation: cvB2Exit 100ms ease-in both; pointer-events: none; }
   @keyframes cvB2Exit { from { opacity: 1; } to { opacity: 0; } }
 }
+
+/* User-selected note references; no changes to the send button or keyboard submit. */
+.cv-note-anchor {position:relative;}
+.cv-note-popup {position:absolute;bottom:calc(100% + 6px);left:0;right:0;z-index:3;
+  background:#fff;color:#172033;border:1px solid #d6deea;border-radius:14px;
+  box-shadow:0 6px 20px rgba(15,23,42,.10);opacity:0;visibility:hidden;pointer-events:none;
+  transform:translateY(6px);transition:opacity 100ms,transform 100ms,visibility 0s linear 100ms;}
+.cv-note-popup[data-open="true"] {opacity:1;visibility:visible;transform:none;pointer-events:auto;
+  transition:opacity 140ms,transform 140ms;}
+.cv-note-popup ul {margin:0;padding:4px;list-style:none;max-height:min(14rem,32vh);overflow:auto;}
+.cv-note-popup li {padding:6px 10px;cursor:pointer;overflow-wrap:anywhere;}
+.cv-note-popup li[aria-selected="true"] {background:#e8f0fe;border-radius:8px;}
+.cv-note-chip {display:inline-flex;align-items:baseline;max-width:100%;gap:.25em;overflow-wrap:anywhere;
+  vertical-align:baseline;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:7px;background:#e8f0fe;padding:0 .25em;}
+.cv-bubble .cv-note-chip {background:#fff;}
+.cv-note-chip svg {align-self:center;flex:none;}
+@media(prefers-reduced-motion:reduce){.cv-note-popup,.cv-note-popup[data-open="true"]{transition:none;transform:none;}}

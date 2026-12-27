@@ -3,6 +3,9 @@ import { type FormEvent, useLayoutEffect, useRef, useSyncExternalStore } from "r
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
 import { conversationSessionStore, selectedRecipientIds } from "./store";
+import type { NoteIndex } from "../documents/note-index";
+import { ReferenceTextArea } from "./reference-textarea";
+import type { NoteScope } from "../documents/note-reference";
 import type { ConversationMember } from "./types";
 
 /** The existing outbox supports exactly one explicit recipient, not a fan-out. */
@@ -29,6 +32,8 @@ export function storageBlocked(snapshot: ReturnType<typeof useOutboxSnapshot>) {
 export interface ConversationComposerProps {
   readonly conversationId: string;
   readonly targetLabel: string;
+  readonly noteScope?: NoteScope;
+  readonly onNoteIndex?: (value:NoteIndex)=>void;
   readonly candidateMembers: readonly ConversationMember[];
   readonly membersLoading?: boolean;
   readonly membersError?: string | null;
@@ -51,6 +56,8 @@ export interface ConversationComposerProps {
 export function ConversationComposer({
   conversationId,
   targetLabel,
+  noteScope,
+  onNoteIndex,
   candidateMembers,
   membersLoading = false,
   membersError = null,
@@ -411,11 +418,22 @@ export function ConversationComposer({
         </p>
       ) : null}
 
-      <div className="flex items-end gap-2">
-        <textarea
+      <div className="cv-note-anchor flex items-end gap-2">
+        <ReferenceTextArea
+          key={JSON.stringify([conversationId,noteScope?.projectId,noteScope?.revision])}
+          conversation={conversationId}
+          onIndex={onNoteIndex}
+          scope={authBlocked || submitting || draft.saveOutcomeUnknown ? undefined : noteScope}
+          replaceDraft={(before,after)=>{
+            if (engine.getSnapshot().meta?.auth_paused || conversationSessionStore.isSubmitting(conversationId)) return false;
+            const latest=conversationSessionStore.getViewState(conversationId).composerDraft;
+            if (latest.content!==before || latest.saveOutcomeUnknown || !gate.current || gate.current.conversationId!==conversationId) return false;
+            conversationSessionStore.setComposerDraft(conversationId,{content:after});
+            return true;
+          }}
           aria-label={`${targetLabel}へのメッセージ`}
           data-testid={`composer-input-${conversationId}`}
-          ref={editor}
+          editor={editor}
           rows={stageOne ? 1 : compact ? 2 : 3}
           onCompositionStart={() => {
             composing.current = true;

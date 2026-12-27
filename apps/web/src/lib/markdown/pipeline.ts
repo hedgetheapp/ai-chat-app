@@ -1,3 +1,6 @@
+import { FileText } from "lucide-react";
+import { createElement } from "react";
+import { validNoteId } from "../../documents/note-reference";
 import { CodeBlockWithCopy } from "./code-block-with-copy";
 import type { Root as HastRoot, Properties } from "hast";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
@@ -67,6 +70,7 @@ const STRICT_SANITIZE_SCHEMA: SanitizeSchema = {
     "h6",
     "p",
     "br",
+    "span", // generated text-only note chip, never a navigation target
     "hr",
     "blockquote",
     "ol",
@@ -159,6 +163,7 @@ function sanitizeMdastTree(
   node: MdastParent,
   baseUrl: string,
   definitions: ReadonlyMap<string, Definition>,
+  noteTitle?: (id:string)=>string | undefined,
 ): void {
   const nextChildren: MdastNode[] = [];
 
@@ -190,7 +195,15 @@ function sanitizeMdastTree(
 
     // 3. リンク・参照式リンクノードは共通ヘルパーで URL を検証・解決し、拒否時はラベルをテキスト（子要素）として残す
     if (child.type === "link" || child.type === "linkReference") {
-      sanitizeMdastTree(child, baseUrl, definitions);
+      sanitizeMdastTree(child, baseUrl, definitions, noteTitle);
+
+      if (child.type==="link" && child.url.startsWith("note:")) {
+        const id=child.url.slice(5);
+        const title=validNoteId(id) ? noteTitle?.(id) : undefined;
+        if (title) nextChildren.push({type:"emphasis",data:{hName:"span"},children:[{type:"text",value:title}]});
+        else nextChildren.push({type:"text",value:"ノート参照"});
+        continue;
+      }
 
       const validatedLink =
         child.type === "link"
@@ -240,7 +253,7 @@ function sanitizeMdastTree(
       } else {
         child.start = null;
       }
-      sanitizeMdastTree(child, baseUrl, definitions);
+      sanitizeMdastTree(child, baseUrl, definitions, noteTitle);
       nextChildren.push(child);
       continue;
     }
@@ -248,13 +261,13 @@ function sanitizeMdastTree(
     // 6. GFM タスクリストのチェックボックス（<input> フォーム要素）を抑止する
     if (child.type === "listItem") {
       child.checked = null;
-      sanitizeMdastTree(child, baseUrl, definitions);
+      sanitizeMdastTree(child, baseUrl, definitions, noteTitle);
       nextChildren.push(child);
       continue;
     }
 
     if (isParentNode(child)) {
-      sanitizeMdastTree(child, baseUrl, definitions);
+      sanitizeMdastTree(child, baseUrl, definitions, noteTitle);
     }
     nextChildren.push(child);
   }
@@ -262,15 +275,17 @@ function sanitizeMdastTree(
   node.children = nextChildren as MdastParent["children"];
 }
 
-function remarkEnforceMarkdownPolicy(options: { readonly baseUrl: string }) {
+function remarkEnforceMarkdownPolicy(options: { readonly baseUrl: string; readonly noteTitle?: (id:string)=>string | undefined }) {
   return (tree: MdastRoot) => {
     const definitions = new Map<string, Definition>();
     collectDefinitions(tree, definitions);
-    sanitizeMdastTree(tree, options.baseUrl, definitions);
+    sanitizeMdastTree(tree, options.baseUrl, definitions, options.noteTitle);
   };
 }
 
 export interface RenderMarkdownOptions {
+  /** Only metadata from an explicitly bound, CURRENT project listing. No IO. */
+  readonly noteTitle?: (id:string)=>string | undefined;
   /** 同一オリジン判定および相対 URL 解決に使う基準 URL（テストで注入可能） */
   readonly baseUrl?: string;
 }
@@ -286,7 +301,7 @@ export function renderMarkdownToHast(
   const processor = unified()
     .use(remarkParse)
     .use(remarkGfm)
-    .use(remarkEnforceMarkdownPolicy, { baseUrl })
+    .use(remarkEnforceMarkdownPolicy, { baseUrl, noteTitle: options.noteTitle })
     .use(remarkRehype, { allowDangerousHtml: false })
     .use(rehypeSanitize, STRICT_SANITIZE_SCHEMA);
 
@@ -306,7 +321,7 @@ export function renderMarkdownToReact(
     Fragment,
     jsx,
     jsxs,
-    components: { pre: CodeBlockWithCopy },
+    components: { pre: CodeBlockWithCopy, span: ({children}: {children?:ReactNode}) => createElement("span",{className:"cv-note-chip"},createElement(FileText,{"aria-hidden":true,size:14}),children) },
     tableCellAlignToStyle: false,
   });
 }
