@@ -405,33 +405,80 @@ export class JobExecutor {
       if (eligible.length === 0) return;
 
       const probing = this.authFailed;
+      // 認証探査は 1 往復に 1 件（探査の bookkeeping を従来どおりに保つ）。
+      const parallelism = probing ? 1 : this.claimParallelism(eligible);
+      if (parallelism <= 0) return;
       if (probing) this.authProbeAt = this.now() + authProbeMs;
       this.lastClaimAt = new Date(this.now()).toISOString();
-      let response: Awaited<ReturnType<WorkerApi["claim"]>>;
-      try {
-        response = await abortable(
-          api.claim({
-            runnerId: config.runnerId,
-            runtimeEnvId: config.runtimeEnvId,
-            eligibleProviderIds: eligible,
-          }),
-          this.shutdown.signal,
-        );
-      } catch (error) {
+
+      const settled = await Promise.allSettled(
+        Array.from({ length: parallelism }, () =>
+          abortable(
+            api.claim({
+              runnerId: config.runnerId,
+              runtimeEnvId: config.runtimeEnvId,
+              eligibleProviderIds: eligible,
+            }),
+            this.shutdown.signal,
+          ),
+        ),
+      );
+
+      let conflict = false;
+      let stopRound = false;
+      let backoffApplied = false;
+      let fatal: { error: unknown } | undefined;
+
+      for (const result of settled) {
+        // 停止中は claim を保持せず、起動もしない。
         if (this.shutdown.signal.aborted) return;
-        if (isAuthError(error)) {
-          this.noteAuthFailure();
-        } else if (isTransient(error)) {
-          this.claimUntil = this.now() + this.claimBackoff;
-          this.claimBackoff = Math.min(claimBackoffMaxMs, this.claimBackoff * 2);
-        } else {
-          throw error;
+        if (result.status === "rejected") {
+          const error = result.reason;
+          stopRound = true;
+          if (isAuthError(error)) {
+            this.noteAuthFailure();
+          } else if (isTransient(error)) {
+            // バックオフの更新は 1 ラウンドに 1 回だけ（従来の 1 往復時と同じ進み方）。
+            if (!backoffApplied) {
+              backoffApplied = true;
+              this.claimUntil = this.now() + this.claimBackoff;
+              this.claimBackoff = Math.min(claimBackoffMaxMs, this.claimBackoff * 2);
+            }
+          } else {
+            fatal ??= { error };
+          }
+          continue;
         }
-        return;
+
+        const response = result.value;
+        // conflict は成功ではないので、成功側の bookkeeping は行わない。
+        if (response.kind === "conflict") {
+          conflict = true;
+          continue;
+        }
+
+        this.claimBackoff = claimBackoffBaseMs;
+        this.claimUntil = 0;
+        if (this.authFailed) {
+          this.authFailed = false;
+          this.authProbeAt = 0;
+          clearTimeout(this.authProbeTimer);
+          this.authProbeTimer = undefined;
+          this.notify({ type: "auth_recovered" });
+        }
+        // 空応答はこのラウンドの追加 claim を止める（飛行中の応答は処理を続ける）。
+        if (response.kind === "none") {
+          stopRound = true;
+          continue;
+        }
+        if (!this.startClaim(response.claim, eligible)) stopRound = true;
       }
 
-      if (this.shutdown.signal.aborted) return;
-      if (response.kind === "conflict") {
+      if (fatal) throw fatal.error;
+      // ラウンドの終了が決まっているなら、conflict の再試行より終了を優先する
+      // （[conflict, none] や [conflict, 起動失敗] で余計な claim を投げない）。
+      if (stopRound) return;
+      if (conflict) {
         if (probing || retryingConflict) {
           this.claimRequested = false;
           return;
@@ -440,38 +487,67 @@ export class JobExecutor {
         await delay(claimConflictDelayMs, undefined, { signal: this.shutdown.signal });
         continue;
       }
-
-      this.claimBackoff = claimBackoffBaseMs;
-      this.claimUntil = 0;
-      if (this.authFailed) {
-        this.authFailed = false;
-        this.authProbeAt = 0;
-        clearTimeout(this.authProbeTimer);
-        this.authProbeTimer = undefined;
-        this.notify({ type: "auth_recovered" });
-      }
-      if (response.kind === "none") return;
-
       retryingConflict = false;
-      const claim = response.claim;
-      const { id, provider_key: providerKey } = claim.job;
-      const adapter = adapters.get(providerKey);
-      if (this.shutdown.signal.aborted) return;
-      if (!adapter || !eligible.includes(providerKey) || this.active.has(id)) return;
-      if (!slots.tryAcquire(providerKey)) return;
-
-      const job: ActiveJob = {
-        claim,
-        ownership: { leaseToken: claim.lease_token, generation: claim.attempt_generation },
-        leaseUntil: Date.parse(claim.lease_expires_at),
-        interrupted: new AbortController(),
-        revoked: new AbortController(),
-        exited: false,
-        heartbeatInFlight: false,
-      };
-      this.active.set(id, job);
-      job.done = this.runJob(job, adapter);
     }
+  }
+
+  /**
+   * 同時に投げてよい claim の件数 K。
+   * 総枠の残りと、対象 provider ごとの残り枠の最小値で抑える。これにより、K 件の
+   * 応答がすべて同じ provider の job を返しても、返った job は必ず枠の内側で起動できる
+   * （起動できない job を抱え込まない）。
+   */
+  private claimParallelism(eligible: readonly string[]): number {
+    const { slots } = this.deps;
+    let count = slots.remainingTotal();
+    for (const providerId of eligible) {
+      count = Math.min(count, slots.remainingFor(providerId));
+    }
+    return count;
+  }
+
+  /** claim した job を起動する。起動できない場合は false を返すだけで保持しない。 */
+  private startClaim(claim: ClaimResponse, eligible: readonly string[]): boolean {
+    const { adapters, slots } = this.deps;
+    const { id, provider_key: providerKey } = claim.job;
+    const adapter = adapters.get(providerKey);
+    if (!adapter || !eligible.includes(providerKey) || this.active.has(id)) return false;
+    if (!slots.tryAcquire(providerKey)) {
+      // 枠の受け入れだけが失敗した job はローカルで握り潰さず Worker に返す
+      // （飛行中に provider のクールダウンが入ると起こり得る）。非恒久的なコードなので
+      // Worker は再試行の処分を取り、lease を後続の claim へ明け渡す。
+      this.reportAdmissionFailure(claim);
+      return false;
+    }
+
+    const job: ActiveJob = {
+      claim,
+      ownership: { leaseToken: claim.lease_token, generation: claim.attempt_generation },
+      leaseUntil: Date.parse(claim.lease_expires_at),
+      interrupted: new AbortController(),
+      revoked: new AbortController(),
+      exited: false,
+      heartbeatInFlight: false,
+    };
+    this.active.set(id, job);
+    job.done = this.runJob(job, adapter);
+    return true;
+  }
+
+  /**
+   * 枠の受け入れに失敗した claim を Worker に返す。best-effort で、送信自体が失敗しても
+   * 握り潰す（lease の期限切れが従来どおりの保険）。claim 経路を止めないため待たない。
+   */
+  private reportAdmissionFailure(claim: ClaimResponse): void {
+    const body: FailBody = {
+      leaseToken: claim.lease_token,
+      generation: claim.attempt_generation,
+      error_code: "ADAPTER_START_FAILED",
+      error_message: "Runner could not admit the job into a slot",
+    };
+    void this.deps.api.fail(claim.job.id, body).catch((error: unknown) => {
+      console.error("Runner admission failure report failed", claim.job.id, error);
+    });
   }
 
   private interrupt(job: ActiveJob, reason: StopReason): void {
