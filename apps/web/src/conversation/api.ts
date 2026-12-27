@@ -183,6 +183,8 @@ function parseConfirmedMessage(raw: unknown): ConfirmedMessage | null {
       ? (raw.delivery_status as MessageDeliveryStatus)
       : null;
   const jobId = asNullableString(raw.job_id);
+  const quoteMessageId =
+    raw.quote_message_id === undefined ? null : asNullableString(raw.quote_message_id);
   const structuredActionsJson =
     raw.structured_actions_json === undefined
       ? null
@@ -201,6 +203,7 @@ function parseConfirmedMessage(raw: unknown): ConfirmedMessage | null {
     contentMd === null ||
     !deliveryStatus ||
     jobId === undefined ||
+    quoteMessageId === undefined ||
     structuredActionsJson === undefined ||
     !createdAt ||
     !updatedAt
@@ -219,6 +222,7 @@ function parseConfirmedMessage(raw: unknown): ConfirmedMessage | null {
     content_md: contentMd,
     delivery_status: deliveryStatus,
     job_id: jobId,
+    quote_message_id: quoteMessageId,
     structured_actions_json: structuredActionsJson,
     public_steps: raw.public_steps === undefined ? null : parsePublicSteps(raw.public_steps),
     created_at: createdAt,
