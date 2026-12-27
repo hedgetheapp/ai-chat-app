@@ -27,6 +27,7 @@ export type PendingThreadLocal = Readonly<{
   kind: "local_pending_thread";
   binding: PendingThreadBinding;
   draft: PendingThreadDraft;
+  baseline: PendingThreadDraft;
 }>;
 
 type State = PendingThreadLocal | null;
@@ -51,7 +52,29 @@ const equal = (a: PendingThreadBinding, b: PendingThreadBinding): boolean =>
 export function localInputRemaining(state: PendingThreadLocal): boolean {
   // Preserve whitespace and selections too. This is only a local editing
   // guard, not a substitute for the existing workspace's own dirty check.
-  return state.draft.content.length !== 0 || state.draft.recipientMemberIds.length !== 0;
+  const current = new Set(state.draft.recipientMemberIds);
+  const base = new Set(state.baseline.recipientMemberIds);
+  return state.draft.content !== state.baseline.content ||
+    current.size !== base.size || [...current].some(id => !base.has(id));
+}
+
+/** Seeding an untouched draft is not a user edit. Never clear an existing choice. */
+export function applyInitialRecipient(
+  current: State,
+  expected: PendingThreadLocal,
+  binding: PendingThreadBinding,
+  memberId: string,
+): Transition {
+  if (!current || current !== expected || !equal(current.binding, binding) ||
+      !memberId || memberId !== binding.rootMemberId)
+    return { ok: false, state: current, reason: "owner_or_generation_changed" };
+  if (localInputRemaining(current) || current.draft.recipientMemberIds.length !== 0)
+    return { ok: false, state: current, reason: "input_remaining" };
+  return { ok: true, state: {
+    ...current,
+    draft: { ...current.draft, recipientMemberIds: [memberId] },
+    baseline: { ...current.baseline, recipientMemberIds: [memberId] },
+  } };
 }
 
 /** Caller supplies an already verified displayed-root context. */
@@ -73,6 +96,7 @@ export function openLocalPending(
       kind: "local_pending_thread",
       binding: { ...binding },
       draft: { content: "", recipientMemberIds: [] },
+      baseline: { content: "", recipientMemberIds: [] },
     },
   };
 }

@@ -62,3 +62,13 @@ export function verifiedPendingOrigin(
     candidateHint: pendingOriginCandidate(root.sender_member_id, candidates),
   };
 }
+
+/** An ID is returned only when both evidence sets passed the display verifier.
+ * candidateHint is not used as an ID: the returned identity is the bound root's
+ * member ID; user and ambiguous/inactive/absent/nameless candidates have no hint. */
+export function verifiedPendingInitialRecipient(
+  ...args: Parameters<typeof verifiedPendingOrigin>
+): string | null {
+  const verified = verifiedPendingOrigin(...args);
+  return verified?.candidateHint ? args[0].rootMemberId : null;
+}

@@ -1,4 +1,5 @@
 import {
+	applyInitialRecipient,
 	closeLocalPending,
 	localInputRemaining,
 	openLocalPending,
@@ -88,6 +89,13 @@ export class PendingThreadSlot {
 		if (!t.ok || !t.state) return false;
 		if (!s)
 			this.set({ local: t.state, phase: "edit", real: null, error: null });
+		return true;
+	}
+	applyInitialRecipient(expected: Snapshot, memberId: string) {
+		if (this.state !== expected || expected.phase !== "edit") return false;
+		const t = applyInitialRecipient(expected.local, expected.local, expected.local.binding, memberId);
+		if (!t.ok || !t.state) return false;
+		this.set({ ...expected, local: t.state });
 		return true;
 	}
 	update(expected: Snapshot, patch: Partial<Local["draft"]>) {

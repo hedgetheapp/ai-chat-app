@@ -1,6 +1,6 @@
 import { openPendingFromMessage } from "./pending-thread-entry";
 import { PendingThreadPanel } from "./pending-thread-panel";
-import { verifiedPendingOrigin } from "./pending-thread-origin";
+import { verifiedPendingInitialRecipient, verifiedPendingOrigin } from "./pending-thread-origin";
 import { Link } from "@tanstack/react-router";
 import {
   useCallback,
@@ -1023,6 +1023,23 @@ export function ConversationView({
     [engine],
   );
 
+  // Both consumers require the same rendered and current evidence. Re-read
+  // inside each callback so a value from a prior paint is never reused.
+  function readPendingOriginEvidence(): Parameters<typeof verifiedPendingOrigin> | null {
+    const w=activeWorkspace.current, b=workspace?.pending?.local.binding;
+    if (!w || !b || !visible || b.parentId!==conversationId || b.projectId!==projectId ||
+      b.owner!==pendingOwner || b.surface!==surface.current || w.slot.get()?.local.binding!==b ||
+      w.tab!=="thread" || w.path!==b.path || w.portal?.parentNode!==w.host ||
+      !w.host?.isConnected || w.host.closest("[hidden]")) return null;
+    const snapshot=conversationSession(engine,conversationId).snapshot();
+    if (snapshot.syncError || !snapshot.hasCaughtUpToBoundary ||
+      snapshot.displayState.conversation_id!==conversationId ||
+      session.displayState.conversation_id!==conversationId ||
+      session.syncError || !session.hasCaughtUpToBoundary ||
+      snapshot.displayState.rows.some(r=>r.kind==="local" && r.entry.state==="paused_auth")) return null;
+    return [b,session.displayState.rows,snapshot.displayState.rows,allMembers,candidateMembers];
+  }
+
   return (
     <section
       ref={sectionRef}
@@ -1051,20 +1068,13 @@ export function ConversationView({
               r.message.id===b.rootMessageId && r.message.sender_member_id===b.rootMemberId &&
               isPublicThreadRoot(r.message,conversationId,projectId));
           }}
-          readOrigin={()=>{
-            // Presentation only. Do not change the existing eligibility/submit function above.
-            const w=activeWorkspace.current, b=workspace.pending?.local.binding;
-            if (!w || !b || !visible || b.parentId!==conversationId || b.projectId!==projectId ||
-              b.owner!==pendingOwner || b.surface!==surface.current || w.slot.get()?.local.binding!==b ||
-              w.tab!=="thread" || w.path!==b.path || w.portal?.parentNode!==w.host ||
-              !w.host?.isConnected || w.host.closest("[hidden]")) return null;
-            const snapshot=conversationSession(engine,conversationId).snapshot();
-            if (snapshot.syncError || !snapshot.hasCaughtUpToBoundary ||
-              snapshot.displayState.conversation_id!==conversationId ||
-              session.displayState.conversation_id!==conversationId ||
-              session.syncError || !session.hasCaughtUpToBoundary ||
-              snapshot.displayState.rows.some(r=>r.kind==="local" && r.entry.state==="paused_auth")) return null;
-            return verifiedPendingOrigin(b,session.displayState.rows,snapshot.displayState.rows,allMembers,candidateMembers);
+          readOrigin={() => {
+            const evidence = readPendingOriginEvidence();
+            return evidence && verifiedPendingOrigin(...evidence);
+          }}
+          readInitialRecipient={() => {
+            const evidence = readPendingOriginEvidence();
+            return evidence && verifiedPendingInitialRecipient(...evidence);
           }}
           close={()=>workspace.close()} onSent={()=>{refreshCount();}}/>
       )}
