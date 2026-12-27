@@ -103,6 +103,14 @@ export type Ownership = {
   generation: number;
 };
 
+export type RunnerContextRequest =
+  | { kind: "document"; documentId: string }
+  | { kind: "history_full"; cursor?: string };
+
+export type RunnerContextResult =
+  | { kind: "ok"; body: Record<string, unknown> }
+  | { kind: "conflict"; reason: string };
+
 export type SessionOutcome = {
   mode: string;
   provider_session_id: string | null;
@@ -329,6 +337,32 @@ export class WorkerApi {
           : {}),
       },
     };
+  }
+
+  async fetchContext(
+    jobId: string,
+    ownership: Ownership,
+    request: RunnerContextRequest,
+  ): Promise<RunnerContextResult> {
+    const response = await this.post(`${jobsPath}/${encodeURIComponent(jobId)}/context`, {
+      ...wireOwnership(ownership),
+      ...(request.kind === "document"
+        ? { kind: "document", document_id: request.documentId }
+        : { kind: "history_full", cursor: request.cursor }),
+    });
+    if (response.status === 409) {
+      const reason = response.body?.reason;
+      const error = response.body?.error;
+      throw new WorkerApiError(
+        409,
+        typeof reason === "string" ? reason : typeof error === "string" ? error : "unknown",
+      );
+    }
+    const body = successBody<Record<string, unknown>>(response);
+    if (body.job_id !== jobId || body.attempt_generation !== ownership.generation) {
+      throw new WorkerApiError(200, "context_identity_mismatch");
+    }
+    return { kind: "ok", body };
   }
 
   async started(
