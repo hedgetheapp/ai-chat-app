@@ -1,40 +1,14 @@
+import { MessageSquare, SquareKanban } from "lucide-react";
 import type { SVGProps } from "react";
 
 type IconProps = SVGProps<SVGSVGElement>;
 
 export function ChatBubbleIcon(props: IconProps) {
-  return (
-    <svg
-      viewBox="0 0 20 20"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      {...props}
-    >
-      <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5A2.5 2.5 0 0 1 13.5 13H8l-3.5 3v-3.5A2.5 2.5 0 0 1 4 10.5v-5Z" />
-    </svg>
-  );
+  return <MessageSquare aria-hidden="true" strokeWidth={1.75} {...props} />;
 }
 
 export function BoardIcon(props: IconProps) {
-  return (
-    <svg
-      viewBox="0 0 20 20"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      {...props}
-    >
-      <rect x="2.75" y="3" width="14.5" height="14" rx="2" />
-      <path d="M7.5 6.5v6.25m5-6.25v3.75" />
-    </svg>
-  );
+  return <SquareKanban aria-hidden="true" strokeWidth={1.75} {...props} />;
 }
 
 export function FolderIcon(props: IconProps) {

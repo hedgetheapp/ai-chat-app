@@ -168,7 +168,7 @@ export interface MessageRowProps {
   readonly focusStatusBar?: boolean;
   readonly threadInfo?: ThreadReplyCountEntry | null;
   readonly isThreadExpanded?: boolean;
-  readonly onToggleThread?: (rootMessageId: string) => void;
+  readonly onToggleThread?: (rootMessageId: string, openOnly?: boolean) => void;
   /** Optional adapter to the existing composer. */
   readonly onQuoteMessage?: (messageId: string) => void;
   readonly onResendLocal?: (row: LocalDisplayRow) => void;
@@ -650,13 +650,6 @@ export function MessageRow({
                 testId={`thread-toggle-${row.message_id}`}
                 toggle={() => onToggleThread(row.message_id)}
               />
-              <button
-                type="button"
-                className="cv-thread-reply-entry"
-                onClick={() => onToggleThread(row.message_id)}
-              >
-                スレッドで返信 ›
-              </button>
             </div>
           ) : null}
         </>
@@ -755,7 +748,9 @@ export function MessageRow({
                     }
                     thread={
                       canToggleThread && onToggleThread
-                        ? () => onToggleThread(row.message_id)
+                        ? () => {
+                            if (!isThreadExpanded) onToggleThread(row.message_id, true);
+                          }
                         : undefined
                     }
                   >

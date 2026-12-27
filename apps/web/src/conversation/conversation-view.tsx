@@ -1089,7 +1089,7 @@ export function ConversationView({
                     frozenNowMs={session.lastFetchedAtMs}
                     threadInfo={threadInfo}
                     isThreadExpanded={expandedThread !== null}
-                    onToggleThread={(rootId) => void handleToggleThread(rootId)}
+                    onToggleThread={(rootId, openOnly) => void handleToggleThread(rootId, openOnly)}
                     onResendLocal={handleResendLocal}
                     onSyncNow={session.syncNow}
                     onRerunWithProject={isMainConversation ? handleRerunWithProject : undefined}

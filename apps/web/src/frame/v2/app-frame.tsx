@@ -1,5 +1,5 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
-import { MessageSquareText, PanelLeft, PanelRight } from "lucide-react";
+import { Folder, MessageSquareText, PanelLeft, PanelRight } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -119,7 +119,8 @@ function usePanes() {
     />
   );
   const columns = [
-    ...(view.left ? [`${view.left}px`, view.leftRail ? "0px" : "10px"] : []),
+    ...(view.left ? [`${view.left}px`] : []),
+    ...(view.left && !view.leftRail ? ["10px"] : []),
     "minmax(0,1fr)",
     ...(view.right ? ["10px", `${view.right}px`] : []),
   ].join(" ");
@@ -447,7 +448,10 @@ function Workspace({ pathname }: { pathname: string }) {
         </span>
       </Link>
       <section aria-label="プロジェクト">
-        <h2 className="px-3 py-1 text-meta">📁 プロジェクト</h2>
+        <h2 className="flex items-center gap-1 px-3 py-1 text-meta">
+          <Folder size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+          プロジェクト
+        </h2>
         <ProjectListContent
           showAttention
           attentionByProject={attentionByProject}

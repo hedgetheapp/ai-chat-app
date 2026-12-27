@@ -1,5 +1,14 @@
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  type SyntheticEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { MemberIcon } from "../components/member/member-icon";
 import { isMemberThemeColor } from "../components/member/member-theme-color";
 import { conversationSessionStore } from "../conversation/store";
@@ -118,38 +127,72 @@ function scrollNode(node: HTMLElement | null) {
   }
   return document.scrollingElement ?? document.documentElement;
 }
+// Only our surface animates. No global listeners or changes to save/discard ownership.
+function editorMotion(node: HTMLDialogElement, leaving: boolean): Animation | undefined {
+  if (
+    typeof node.animate !== "function" ||
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+  )
+    return;
+  const desktop = window.matchMedia?.("(min-width: 960px)").matches === true;
+  const edge = {
+    transform: desktop ? "translateX(100%)" : "translateX(24px)",
+    opacity: desktop ? 1 : 0,
+  };
+  const rest = { transform: "translateX(0)", opacity: 1 };
+  const style = getComputedStyle(node);
+  // A close during entry starts from the actual visible position, without jumping to rest.
+  const from = { transform: style.transform || "none", opacity: style.opacity || "1" };
+  return node.animate(leaving ? [from, edge] : [edge, rest], {
+    duration: leaving ? 140 : 180,
+    easing: leaving ? "ease-in" : "ease-out",
+    fill: leaving ? "forwards" : "none",
+  });
+}
+
 function EditorSurface({
   children,
+  dialog,
   title,
   suspended,
   busy,
   onDismiss,
 }: {
   children: ReactNode;
+  dialog: RefObject<HTMLDialogElement | null>;
   title: string;
   suspended: boolean;
   busy: boolean;
   onDismiss: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+  const wasSuspended = useRef(false);
   const pressedOutside = useRef(false);
   useLayoutEffect(() => {
     const node = dialog.current;
+    if (suspended) wasSuspended.current = true;
     if (!node || suspended) return;
     const previous = document.activeElement;
     node.showModal();
+    const entering = wasSuspended.current ? undefined : editorMotion(node, false);
     const first = node.querySelector<HTMLElement>(
-      "fieldset input:not([type=hidden]):enabled, fieldset select:enabled, fieldset textarea:enabled",
+      'fieldset input[aria-label="名前"]:not([hidden]):not([type="hidden"]):not([type="file"]):enabled',
     );
     (first ?? node.querySelector<HTMLElement>("[data-editor-close]"))?.focus({
       preventScroll: true,
     });
     return () => {
+      entering?.cancel();
       node.close();
       if (previous instanceof HTMLElement && previous.isConnected)
         previous.focus({ preventScroll: true });
     };
-  }, [suspended]);
+  }, [dialog, suspended]);
+  const blockDuringExit = (event: SyntheticEvent) => {
+    if (dialog.current?.dataset.editorClosing !== undefined) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
   const outside = (x: number, y: number) => {
     const box = dialog.current?.getBoundingClientRect();
     return !!box && (x < box.left || x >= box.right || y < box.top || y >= box.bottom);
@@ -160,6 +203,10 @@ function EditorSurface({
       ref={dialog}
       className="member-editor-surface"
       aria-label={title}
+      onClickCapture={blockDuringExit}
+      onKeyDownCapture={blockDuringExit}
+      onBeforeInputCapture={blockDuringExit}
+      onSubmitCapture={blockDuringExit}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) onDismiss();
@@ -200,6 +247,7 @@ function EditorSurface({
 export function MembersScreen() {
   const engine = useOutboxEngine(),
     root = useRef<HTMLDivElement>(null);
+  const editorDialog = useRef<HTMLDialogElement>(null);
   const [filter, setFilter] = useState(() => positions.get(engine)?.filter ?? blank);
   const [editor, edit] = useState<Editor | null>(null),
     [avatarPending, setAvatarPending] = useState(false),
@@ -287,6 +335,11 @@ export function MembersScreen() {
     setImpact(undefined);
     if (!isUncertain(write.error)) write.setError(undefined);
   };
+  // A new error may arrive while the 140ms exit is in flight.
+  const resetAfterDismiss = useRef(reset);
+  useLayoutEffect(() => {
+    resetAfterDismiss.current = reset;
+  });
   const begin = (m?: Member) => {
     reset();
     setAvatarPending(false);
@@ -491,11 +544,22 @@ export function MembersScreen() {
     </>
   );
   const dismissEditor = () => {
-    if (write.busy || switching) return;
-    if (!dirty || discard()) {
+    const node = editorDialog.current;
+    if (!node?.open || write.busy || switching || node.dataset.editorClosing !== undefined) return;
+    if (dirty && !discard()) return;
+    // Only an already-confirmed UI dismissal reaches this point. The native modal
+    // remains open and keeps its focus boundary until its own exit really finishes.
+    node.dataset.editorClosing = "true";
+    const finishDismiss = () => {
+      if (editorDialog.current !== node || !node.open || node.dataset.editorClosing !== "true")
+        return;
+      node.dataset.editorClosing = "finished";
       edit(null);
-      reset();
-    }
+      resetAfterDismiss.current();
+    };
+    const leaving = editorMotion(node, true);
+    if (!leaving) finishDismiss();
+    else void leaving.finished.then(finishDismiss, finishDismiss);
   };
   return (
     <SettingsShell
@@ -535,6 +599,7 @@ export function MembersScreen() {
             )}
             {editor && (
               <EditorSurface
+                dialog={editorDialog}
                 title={readonly ? "詳細" : selected ? "メンバーの編集" : "新しいメンバーを作成"}
                 suspended={!!switching}
                 busy={write.busy}

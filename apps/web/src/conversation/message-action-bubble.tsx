@@ -20,7 +20,7 @@ type Actions = {
 };
 
 const controls =
-  'a,button,input,textarea,select,label,summary,[role="button"],[contenteditable="true"],[data-cv-thread],.cv-replies,[data-cv-unitb-preview]';
+  'a,button,input,textarea,select,label,summary,[role="button"],[contenteditable="true"],[data-proposal-id],[data-cv-proposal],[data-cv-thread],.cv-replies,[data-cv-unitb-preview]';
 type Point = { x: number; y: number };
 
 export function MessageActionBubble({

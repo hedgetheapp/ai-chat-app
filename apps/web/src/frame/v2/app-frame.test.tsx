@@ -127,7 +127,12 @@ describe("通常ルートのフレーム", () => {
     expect(nav.queryByRole("link", { name: "送信箱" })).toBeNull();
     expect(await nav.findByText("案件A")).toBeVisible();
     expect(within(sidebar).getByText("AIチャット")).toBeVisible();
-    expect(nav.getByRole("heading", { name: "📁 プロジェクト" })).toBeVisible();
+    const projectHeading = nav.getByRole("heading", { name: "プロジェクト" });
+    expect(projectHeading).toBeVisible();
+    const folder = projectHeading.querySelector("svg");
+    expect(folder).toHaveAttribute("aria-hidden", "true");
+    expect(folder).toHaveAttribute("width", "14");
+    expect(folder).toHaveAttribute("height", "14");
     expect(nav.getByRole("region", { name: "プロジェクト" })).toBeVisible();
     expect(nav.getByTestId("project-item-p1")).not.toHaveTextContent("要対応 未取得");
     expect(nav.getByTestId("project-item-p1")).toHaveAccessibleName("案件A");
@@ -150,13 +155,37 @@ describe("通常ルートのフレーム", () => {
     const frame = await screen.findByTestId("ui-v2-app-frame");
     expect(await within(screen.getByTestId("c1-sidebar")).findByText("案件A")).toBeVisible();
 
+    // 実DOMの直下の子を順に列と突き合わせる。中央に伸縮列がなければ失敗する。
+    function expectColumns(rail: boolean, right: boolean) {
+      const pane = within(frame);
+      const cells: [HTMLElement, string][] = [
+        [pane.getByTestId("c1-sidebar"), rail ? "56px" : "232px"],
+      ];
+      if (!rail) cells.push([pane.getByRole("separator", { name: "左ペインの幅" }), "10px"]);
+      cells.push([pane.getByTestId("c1-work-area"), "minmax(0,1fr)"]);
+      if (right) {
+        cells.push([pane.getByRole("separator", { name: "右ペインの幅" }), "10px"]);
+        cells.push([pane.getByRole("complementary", { name: "コンパニオン" }), "392px"]);
+      }
+      const tracks = frame.style.gridTemplateColumns
+        .replace(/minmax\(0(?:px)?,\s*1fr\)/g, "minmax(0,1fr)")
+        .trim()
+        .split(/\s+/);
+      expect(tracks).toEqual(cells.map(([, track]) => track));
+      expect(frame.children).toHaveLength(tracks.length);
+      cells.forEach(([child], i) => {
+        expect(frame.children.item(i)).toBe(child);
+      });
+    }
+
+    expectColumns(false, true);
     fireEvent.click(screen.getByRole("button", { name: "左ペインを閉じる" }));
     expect(loadPanes().left.open).toBe(false);
 
     const rail = screen.getByTestId("c1-sidebar");
     expect(rail).toHaveAttribute("data-rail", "true");
     expect(rail).toHaveClass("v2-side-rail");
-    expect(frame.style.gridTemplateColumns).toMatch(/^56px\s+0px\s+/);
+    expectColumns(true, true);
     expect(screen.queryByRole("separator", { name: "左ペインの幅" })).toBeNull();
     expect(
       within(screen.getByTestId("c1-topbar")).queryByRole("button", { name: /^左ペイン/ }),
@@ -195,9 +224,14 @@ describe("通常ルートのフレーム", () => {
     expect(screen.getByTestId("c1-sidebar")).not.toHaveAttribute("data-rail");
     expect(screen.getByRole("separator", { name: "左ペインの幅" })).toBeInTheDocument();
     expect(
-      within(screen.getByTestId("c1-sidebar")).getByRole("heading", { name: "📁 プロジェクト" }),
+      within(screen.getByTestId("c1-sidebar")).getByRole("heading", { name: "プロジェクト" }),
     ).toBeVisible();
     expect(within(screen.getByTestId("c1-sidebar")).getByText("VM 状態")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "右ペインを閉じる" }));
+    expectColumns(false, false);
+    fireEvent.click(screen.getByRole("button", { name: "左ペインを閉じる" }));
+    expectColumns(true, false);
   });
 
   it("メイン会話では上部バーに全プロジェクト横断参照ピルを表示する", async () => {

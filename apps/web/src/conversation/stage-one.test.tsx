@@ -210,7 +210,8 @@ function localRow(
 
 interface RowExtra {
   readonly threadInfo?: ThreadReplyCountEntry;
-  readonly onToggleThread?: (rootMessageId: string) => void;
+  readonly isThreadExpanded?: boolean;
+  readonly onToggleThread?: (rootMessageId: string, openOnly?: boolean) => void;
   readonly onResendLocal?: (row: LocalDisplayRow) => void;
   readonly viewProjectId?: string | null;
   readonly projects?: readonly ProjectSummary[];
@@ -237,6 +238,7 @@ function rowElement(row: ConversationDisplayRow, extra: RowExtra = {}) {
           hasSyncError={false}
           frozenNowMs={null}
           threadInfo={extra.threadInfo ?? null}
+          isThreadExpanded={extra.isThreadExpanded}
           onToggleThread={extra.onToggleThread}
           onResendLocal={extra.onResendLocal}
           threadSlot={extra.threadSlot}
@@ -988,7 +990,7 @@ it(
 
 // §1.2：スレッド操作ボタンは従来どおりハンドラを呼び、メニューを閉じる。
 it(
-  "stage-1 thread action button calls the toggle handler and closes the menu",
+  "stage-1 thread action button requests open-only and closes the menu",
   unitBCase(async () => {
     const toggle = vi.fn();
     renderRow(confirmedRow(makeMessage({ id: "msg-act" })), {
@@ -1002,7 +1004,7 @@ it(
     expect(document.activeElement).toBe(action);
     fireEvent.click(action, { detail: 1 });
     expect(toggle).toHaveBeenCalledTimes(1);
-    expect(toggle).toHaveBeenCalledWith("msg-act");
+    expect(toggle).toHaveBeenCalledWith("msg-act", true);
     expect(unitBDialog()).toBeNull();
   }),
 );
@@ -1023,7 +1025,7 @@ it(
     expect(document.activeElement).toBe(action);
     fireEvent.click(action, { detail: 1 });
     expect(toggle).toHaveBeenCalledTimes(1);
-    expect(toggle).toHaveBeenCalledWith("msg-pointer");
+    expect(toggle).toHaveBeenCalledWith("msg-pointer", true);
     expect(unitBDialog()).toBeNull();
     expect(document.activeElement).not.toBe(action);
   }),
@@ -1049,7 +1051,7 @@ it(
     expect(document.activeElement).toBe(action);
     fireEvent.click(action, { detail: 0 });
     expect(toggle).toHaveBeenCalledTimes(1);
-    expect(toggle).toHaveBeenCalledWith("msg-key");
+    expect(toggle).toHaveBeenCalledWith("msg-key", true);
     expect(unitBDialog()).toBeNull();
     expect(document.activeElement).toBe(bubble);
     expect(fireEvent.keyDown(bubble, { key: "ContextMenu" })).toBe(false);
@@ -2264,3 +2266,105 @@ it(
     expect(screen.queryByTestId("message-resend-local-r8-conflict")).toBeNull();
   }),
 );
+
+for (const mobile of [false, true]) {
+  it(
+    `proposal whitespace and heading do not open parent actions (mobile=${mobile})`,
+    unitBCase(() => {
+      const proposal = JSON.stringify({
+        target_date: "2026-12-16",
+        base_list_version: 1,
+        add_user_tasks: [{ item_key: "item-1", title: "原稿の推敲" }],
+        reorder_user_tasks: [{ item_key: "order-1", ordered_tasks: [{ item_key: "item-1" }] }],
+        delegate_ai_tasks: [],
+        link_documents: [],
+      });
+      renderRow(
+        confirmedRow(
+          makeMessage({
+            id: "msg-proposal",
+            sender_type: "ai_member",
+            sender_member_id: "mem-ai-1",
+            delivery_status: "completed",
+            content_md: "整理案を提案します",
+            structured_actions_json: proposal,
+          }),
+        ),
+        { onToggleThread: () => {} },
+      );
+      const article = screen.getByTestId("message-row-msg-proposal");
+      const card = article.querySelector<HTMLElement>('[data-proposal-id="msg-proposal"]');
+      const heading = card?.querySelector<HTMLElement>("[data-proposal-heading]");
+      const body = article.querySelector<HTMLElement>(".cv-body");
+      if (!card || !heading || !body) throw new Error("proposal card or ordinary body missing");
+      expect(card).toHaveAttribute("data-cv-proposal");
+      vi.useFakeTimers();
+      try {
+        for (const target of [card, heading]) {
+          if (mobile) {
+            unitBTouch(target, "pointerdown");
+            act(() => {
+              vi.advanceTimersByTime(310);
+            });
+            unitBTouch(target, "pointerup");
+          } else {
+            expect(fireEvent.contextMenu(target)).toBe(true);
+          }
+          expect(unitBDialog()).toBeNull();
+        }
+        if (mobile) {
+          unitBTouch(body, "pointerdown");
+          act(() => {
+            vi.advanceTimersByTime(300);
+          });
+          unitBTouch(body, "pointerup");
+        } else {
+          expect(fireEvent.contextMenu(body)).toBe(false);
+        }
+        expect(unitBDialog()).not.toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    }, mobile),
+  );
+}
+
+for (const state of ["closed", "open", "draft"] as const) {
+  it(
+    `keeps one known thread entrance and opens without toggling: ${state}`,
+    unitBCase(() => {
+      mockThreadFetch(false);
+      const selected = state !== "closed";
+      const toggle = vi.fn();
+      const id = "one-entrance";
+      const body = selected ? (
+        <textarea aria-label="試験下書き" defaultValue={state === "draft" ? "作業中" : ""} />
+      ) : null;
+      renderRow(confirmedRow(makeMessage({ id })), {
+        threadInfo: { conversation_id: THREAD_ID, root_message_id: id, reply_count: 3 },
+        isThreadExpanded: selected,
+        onToggleThread: toggle,
+        threadSlot: body,
+      });
+      const row = screen.getByTestId("message-row-one-entrance");
+      const entrance = screen.getByTestId("thread-toggle-one-entrance");
+      expect(row.querySelectorAll("[data-cv-unitb-preview] button")).toHaveLength(1);
+      expect(entrance).toHaveAttribute("aria-expanded", String(selected));
+      expect(row.querySelector(".cv-thread-reply-entry")).toBeNull();
+      unitBOpen(row);
+      fireEvent.click(screen.getByRole("button", { name: "スレッドで話す" }));
+      if (selected) {
+        expect(toggle).not.toHaveBeenCalled();
+        expect(screen.getByRole("textbox", { name: "試験下書き" })).toHaveValue(
+          state === "draft" ? "作業中" : "",
+        );
+      } else {
+        expect(toggle).toHaveBeenCalledWith(id, true);
+      }
+      toggle.mockClear();
+      fireEvent.click(entrance);
+      expect(toggle).toHaveBeenCalledTimes(1);
+      expect(toggle).toHaveBeenCalledWith(id);
+    }),
+  );
+}

@@ -24,7 +24,7 @@ dialog.member-editor-surface[open] {
   overflow: hidden;
 }
 dialog.member-editor-surface::backdrop {
-  background: rgb(0 0 0 / 20%);
+  background: rgba(31, 31, 31, 0.2);
 }
 .member-editor-close {
   align-self: flex-end;
