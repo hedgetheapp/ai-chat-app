@@ -44,8 +44,9 @@ class AppServices(context: Context) {
                 if (reply is ApiResult.Err && reply.kind != HttpKind.AUTH_REQUIRED)
                     throw IllegalStateException("Remote sign-out was not confirmed")
             },
-            onRelogin = {
-                outboxEngine.notifyReloginSuccess()
+            currentAuthGeneration = outboxEngine::currentAuthGeneration,
+            onRelogin = outboxEngine::notifyReloginSuccess,
+            afterOutboxRelogin = {
                 // FIX-B: after a successful sign-in, let WebSync re-verify the
                 // session through its typed check before reconnecting.
                 webSyncClient.resumeAfterAuthentication()

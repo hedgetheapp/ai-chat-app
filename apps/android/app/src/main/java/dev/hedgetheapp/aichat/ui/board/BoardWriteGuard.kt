@@ -39,10 +39,11 @@ internal class BoardWriteGuard {
         if (observed == null || !observed.awaitingEvidence ||
             state.value[observed.key] !== observed || fresh.id != observed.key.job ||
             fresh.project != observed.key.project || fresh.version.isBlank() || fresh.status.isBlank()) return
-        // A revision bump alone says nothing about acceptance. The original operation must
-        // no longer apply. This does not attribute another actor's state change to our POST.
-        if (fresh.status != observed.target.status ||
-            (observed.action == Write.Cancel && fresh.cancelRequested))
-            state.value = state.value - observed.key
+        // A status change can end the original rejection opportunity without proving a stop.
+        val settled = when (observed.action) {
+            Write.Cancel -> fresh.cancelRequested
+            Write.Reject -> fresh.status != observed.target.status
+        }
+        if (settled) state.value = state.value - observed.key
     }
 }

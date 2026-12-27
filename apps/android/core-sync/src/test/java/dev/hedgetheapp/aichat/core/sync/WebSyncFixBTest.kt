@@ -11,41 +11,70 @@ class WebSyncFixBTest {
     private data class Session(val user: String?)
     private class AuthHarness {
         val gate = WebSyncSessionGate()
-        var connects = 0
+        val dials = mutableListOf<Long>()
         var stops = 0
         var retries = 0
-        fun finish(response: ApiResult<Session?>) {
-            gate.finish(sessionDecision(response) { it.user != null },
-                connect = { connects++ }, stop = { stops++ }, retry = { retries++ })
+        var socketEvents = 0
+        private var socketEpoch: Long? = null
+
+        fun start(): Long = checkNotNull(gate.begin())
+
+        // One desired subscription in this fake. Use the same resume choreography
+        // as the client: release transport, then invoke the typed check (never dial).
+        fun reauthenticate(): Long {
+            var check: Long? = null
+            gate.resume(resetTransport = { socketEpoch = null }, recheck = { check = start() })
+            return checkNotNull(check)
+        }
+
+        fun finish(epoch: Long, response: ApiResult<Session?>) {
+            gate.finish(epoch, sessionDecision(response) { it.user != null },
+                connect = { socketEpoch = it; dials.add(it) },
+                stop = { stops++ }, retry = { retries++ })
+        }
+
+        fun callback(epoch: Long, failure: Int? = null, sameSocket: Boolean = socketEpoch == epoch) {
+            gate.socketEvent(epoch, sameSocket, failure) {
+                socketEvents++
+                if (failure != null) {
+                    socketEpoch = null
+                    if (gate.stopped) stops++ else retries++
+                }
+            }
         }
     }
 
+    private val valid: ApiResult<Session?> = ApiResult.Ok(Session("fixture"), 200)
+    private val denied = listOf<ApiResult<Session?>>(
+        ApiResult.Ok(null, 200), ApiResult.Ok(Session(null), 200),
+        ApiResult.Err(HttpKind.AUTH_REQUIRED, 401, null),
+        ApiResult.Err(HttpKind.FORBIDDEN, 403, null)
+    )
+
     @Test fun nullOrDeniedStopsUntilExplicitRecoveryWhichAlsoRequiresAValidSession() {
-        val denied = listOf<ApiResult<Session?>>(
-            ApiResult.Ok(null, 200), ApiResult.Ok(Session(null), 200),
-            ApiResult.Err(HttpKind.AUTH_REQUIRED, 401, null),
-            ApiResult.Err(HttpKind.FORBIDDEN, 403, null)
-        )
         for (response in denied) {
             val h = AuthHarness()
-            assertTrue(h.gate.begin())
-            assertFalse(h.gate.begin()) // a second subscriber cannot launch a parallel check
-            h.finish(response)
+            val first = h.start()
+            assertNull(h.gate.begin())
+            h.finish(first, response)
             assertTrue(h.gate.stopped)
-            assertFalse(h.gate.begin())
-            assertEquals(0, h.connects)
+            assertNull(h.gate.begin())
+            assertTrue(h.dials.isEmpty())
             assertEquals(0, h.retries)
             assertEquals(1, h.stops)
 
-            assertTrue(h.gate.resume())
-            assertTrue(h.gate.begin())
-            h.finish(ApiResult.Ok(null, 200))
-            assertFalse(h.gate.begin())
-            assertEquals(0, h.connects)
-            assertTrue(h.gate.resume())
-            assertTrue(h.gate.begin())
-            h.finish(ApiResult.Ok(Session("fixture"), 200))
-            assertEquals(1, h.connects)
+            val second = h.reauthenticate()
+            assertTrue(second > first)
+            assertFalse(h.gate.stopped)
+            assertTrue(h.dials.isEmpty())
+            h.finish(second, ApiResult.Ok(null, 200))
+            assertTrue(h.gate.stopped)
+            assertNull(h.gate.begin())
+            assertEquals(2, h.stops)
+            val third = h.reauthenticate()
+            assertTrue(third > second)
+            h.finish(third, valid)
+            assertEquals(listOf(third), h.dials)
             assertEquals(0, h.retries)
         }
     }
@@ -57,16 +86,72 @@ class WebSyncFixBTest {
             ApiResult.Err(HttpKind.UNKNOWN, 200, null), // TypedSessionApi conversion failure
             ApiResult.Err(HttpKind.SERVER_ERROR, 503, null)
         )) {
-            assertTrue(h.gate.begin())
-            h.finish(response)
+            h.finish(h.start(), response)
             assertFalse(h.gate.stopped)
         }
-        assertEquals(0, h.connects)
+        assertTrue(h.dials.isEmpty())
         assertEquals(0, h.stops)
         assertEquals(3, h.retries)
-        assertTrue(h.gate.begin())
-        h.finish(ApiResult.Ok(Session("fixture"), 200))
-        assertEquals(1, h.connects)
+        val current = h.start()
+        h.finish(current, valid)
+        assertEquals(listOf(current), h.dials)
+    }
+
+    @Test fun lateCheckCannotStopConnectRetryOrReleaseTheNewCheck() {
+        val retry: ApiResult<Session?> = ApiResult.Err(HttpKind.SERVER_ERROR, 503, null)
+        for (response in denied + listOf(valid, retry)) {
+            val h = AuthHarness()
+            val old = h.start()
+            val current = h.reauthenticate() // old HTTP request still in flight
+            assertTrue(current > old)
+            h.finish(old, response)
+            assertFalse(h.gate.stopped)
+            assertNull(h.gate.begin()) // current check is still pending
+            assertTrue(h.dials.isEmpty())
+            assertEquals(0, h.stops)
+            assertEquals(0, h.retries)
+            h.finish(current, valid)
+            assertEquals(listOf(current), h.dials)
+        }
+    }
+
+    @Test fun staleHandshakeCannotStopOrOpenNewTransportButCurrentRefusalStillStops() {
+        for (status in listOf(401, 403)) {
+            val h = AuthHarness()
+            val old = h.start()
+            h.finish(old, valid)
+            val current = h.reauthenticate() // old upgrade has not completed
+            assertTrue(current > old)
+            h.callback(old, status)
+            assertFalse(h.gate.stopped)
+            assertEquals(listOf(old), h.dials)
+            assertNull(h.gate.begin()) // a new check, not an unverified replacement socket
+            h.finish(current, valid)
+
+            // Isolate the epoch guard from the socket-identity guard on late open/refusal.
+            h.callback(old, sameSocket = true)
+            h.callback(old, status, sameSocket = true)
+            h.callback(current, status, sameSocket = false)
+            assertFalse(h.gate.stopped)
+            assertEquals(0, h.socketEvents)
+            assertEquals(0, h.stops)
+            assertEquals(0, h.retries)
+            assertEquals(listOf(old, current), h.dials)
+
+            h.callback(current, status)
+            assertTrue(h.gate.stopped)
+            assertNull(h.gate.begin())
+            assertEquals(1, h.socketEvents)
+            assertEquals(1, h.stops)
+            assertEquals(0, h.retries)
+            val recovered = h.reauthenticate()
+            assertEquals(listOf(old, current), h.dials)
+            h.finish(recovered, valid)
+            h.callback(recovered)
+            assertFalse(h.gate.stopped)
+            assertEquals(listOf(old, current, recovered), h.dials)
+            assertEquals(2, h.socketEvents)
+        }
     }
 
     private class SubHarness {

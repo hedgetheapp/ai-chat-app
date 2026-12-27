@@ -102,15 +102,19 @@ class ApiClient(baseUrl: String, private val cookieStore: CookieStore) {
                     method == "POST" || method == "PUT" -> ByteArray(0).toRequestBody(null)
                     else -> null
                 }
+                val bound = BoundExchange(exchange)
                 val request = Request.Builder().url(target).method(method, payload)
-                    .tag(BoundExchange::class.java, BoundExchange(exchange)).build()
+                    .tag(BoundExchange::class.java, bound).build()
                 okHttpClient.newCall(request).execute().use { response ->
                     val status = response.code
                     val kind = classifyHttpStatus(status)
                     if (kind != HttpKind.OK) {
                         // The response head is authoritative even if reading diagnostics fails.
                         val diagnostic = try { response.body?.string() } catch (_: IOException) { null }
-                        ApiResult.Err(kind, status, diagnostic)
+                        ApiResult.Err(kind, status, diagnostic, bound.cookiePersistenceFailed)
+                    } else if (bound.cookiePersistenceFailed) {
+                        // An HTTP 2xx does not commit a local session. Do not run any success decoder.
+                        ApiResult.Err(HttpKind.UNKNOWN, status, null, cookiePersistenceFailed = true)
                     } else try { success(response) } catch (_: IOException) {
                         ApiResult.Err(HttpKind.UNKNOWN, status, null)
                     }

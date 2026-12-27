@@ -6,9 +6,11 @@ import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.core.outbox.EntryState
 import dev.hedgetheapp.aichat.core.outbox.OutboxEntry
 import dev.hedgetheapp.aichat.core.outbox.SendOutcome
+import dev.hedgetheapp.aichat.ui.session.Send401Generation
 import dev.hedgetheapp.aichat.ui.session.SendAuthCheck
 import dev.hedgetheapp.aichat.ui.session.monitorSend401
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -126,7 +128,7 @@ class OutboxContractTest {
         assertNull(view.find("missing"))
     }
 
-    private fun pausedSend() = entry.copy(attemptCount = 1, attemptAuthGeneration = 0,
+    private fun pausedSend(generation: Long = 1L) = entry.copy(attemptCount = 1, attemptAuthGeneration = generation,
         state = EntryState.PAUSED_AUTH, lastError = HttpKind.AUTH_REQUIRED.name)
 
     @Test fun current401WhileInConversationExpiresOnceWithoutOpeningOutbox() = runBlocking {
@@ -140,7 +142,7 @@ class OutboxContractTest {
             emit(listOf(paused))
             emit(listOf(paused, entry.copy(messageId = "unrelated")))
         }
-        monitorSend401(rows, { current === signed }, {
+        monitorSend401(rows, { current === signed }, { 1L }, {
             checks++
             SendAuthCheck.EXPIRED
         }, { notices++; current = null })
@@ -149,35 +151,88 @@ class OutboxContractTest {
         assertNull(current)
     }
 
-    @Test fun newLoginSurvivesPausedRowBeforeAndAfterResumeFailure() = runBlocking {
+    @Test fun failedRotationNeverAdoptsOldGateEvenAfterScreenRecreation() = runBlocking {
         withTimeout(5_000) {
-            val signed = Any()
-            var current: Any? = signed // new login already published, same account
-            val paused = pausedSend()
-            val releaseResume = CompletableDeferred<Unit>()
-            var resumeFailed = false
+            val old = pausedSend(7L)
+            var reads = 0
+            val generation = Send401Generation({ reads++; 7L }, needsRotation = true)
+            val resumeStarted = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
             val resume = launch {
                 try {
-                    releaseResume.await()
-                    throw IllegalStateException("fake Room failure")
-                } catch (_: IllegalStateException) { resumeFailed = true }
+                    generation.rotate {
+                        resumeStarted.complete(Unit)
+                        release.await()
+                        throw IllegalStateException("fake Room rollback")
+                    }
+                    fail("resume should fail")
+                } catch (_: IllegalStateException) { /* the DB is still at 7 */ }
             }
             var checks = 0
+            var notices = 0
             suspend fun openRootAndOutbox() {
-                // Simulate a fresh collector too, not only repeated Compose rendering.
-                monitorSend401(flowOf(listOf(paused)), { current === signed }, {
-                    checks++
-                    SendAuthCheck.VALID
-                }, { current = null })
-                assertTrue(snapshot(listOf(paused)).hasPausedRows)
-                assertSame(signed, current)
+                monitorSend401(flowOf(listOf(old)), { true }, generation::current,
+                    { checks++; SendAuthCheck.EXPIRED }, { notices++ })
+                assertTrue(snapshot(listOf(old)).hasPausedRows)
             }
-            openRootAndOutbox()
-            releaseResume.complete(Unit)
+            resumeStarted.await()
+            val watching = launch(start = CoroutineStart.UNDISPATCHED) { openRootAndOutbox() }
+            kotlinx.coroutines.yield()
+            assertEquals(0, checks)
+            assertEquals(0, notices)
+            release.complete(Unit)
             resume.join()
-            assertTrue(resumeFailed)
-            openRootAndOutbox()
-            assertEquals(2, checks)
+            watching.join()
+            openRootAndOutbox() // new root collector, same authenticated identity
+            assertEquals(0, reads)
+            assertEquals(0, checks)
+            assertEquals(0, notices)
+        }
+    }
+
+    @Test fun replayOfOnlyOldPausesAfterSuccessfulRotationNeverChecks() = runBlocking {
+        var durable = 7L
+        val generation = Send401Generation({ durable }, needsRotation = true)
+        generation.rotate { durable = 8L }
+        var checks = 0
+        var notices = 0
+        repeat(2) {
+            monitorSend401(flowOf(listOf(pausedSend(7L))), { true }, generation::current,
+                { checks++; SendAuthCheck.EXPIRED }, { notices++ })
+        }
+        assertEquals(0, checks)
+        assertEquals(0, notices)
+    }
+
+    @Test fun mixedRowsOnlyCheckCurrentAndNotifyOnceAfterExpiredConfirmation() = runBlocking {
+        withTimeout(5_000) {
+            val old = pausedSend(7L)
+            val now = pausedSend(8L).copy(messageId = "current")
+            val generation = Send401Generation({ 8L }, needsRotation = false)
+            val started = CompletableDeferred<Unit>()
+            val answer = CompletableDeferred<SendAuthCheck>()
+            var checks = 0
+            var notices = 0
+            val observer = launch {
+                val rows = flow {
+                    emit(listOf(old))
+                    assertEquals(0, checks)
+                    emit(listOf(old, now))
+                    // Changing only old rows must not cancel or duplicate the GET.
+                    emit(listOf(old.copy(attemptCount = 2), now))
+                }
+                monitorSend401(rows, { true }, generation::current, {
+                    checks++
+                    started.complete(Unit)
+                    answer.await()
+                }, { notices++ })
+            }
+            started.await()
+            assertEquals(0, notices)
+            answer.complete(SendAuthCheck.EXPIRED)
+            observer.join()
+            assertEquals(1, checks)
+            assertEquals(1, notices)
         }
     }
 
@@ -189,7 +244,7 @@ class OutboxContractTest {
             val started = CompletableDeferred<Unit>()
             val response = CompletableDeferred<SendAuthCheck>()
             val observer = launch {
-                monitorSend401(flowOf(listOf(pausedSend())), { current === old }, {
+                monitorSend401(flowOf(listOf(pausedSend())), { current === old }, { 1L }, {
                     started.complete(Unit)
                     response.await()
                 }, { current = null })
@@ -202,12 +257,33 @@ class OutboxContractTest {
         }
     }
 
+    @Test fun rotatedGenerationDropsLateExpiredResult() = runBlocking {
+        withTimeout(5_000) {
+            var currentGeneration = 1L
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var notices = 0
+            val observer = launch {
+                monitorSend401(flowOf(listOf(pausedSend(1L))), { true }, { currentGeneration }, {
+                    started.complete(Unit)
+                    release.await()
+                    SendAuthCheck.EXPIRED
+                }, { notices++ })
+            }
+            started.await()
+            currentGeneration = 2L
+            release.complete(Unit)
+            observer.join()
+            assertEquals(0, notices)
+        }
+    }
+
     @Test fun requeuedOld401OrMissingClaimIsNotAnExpirationSignal() = runBlocking {
         val paused = pausedSend()
         monitorSend401(flowOf(listOf(
             paused.copy(state = EntryState.QUEUED),
             paused.copy(attemptAuthGeneration = null),
             paused.copy(lastError = HttpKind.FORBIDDEN.name),
-        )), { true }, { error("unexpected check") }, { fail("unexpected expiration") })
+        )), { true }, { 1L }, { fail("unexpected check"); SendAuthCheck.EXPIRED }, { fail("unexpected expiration") })
     }
 }

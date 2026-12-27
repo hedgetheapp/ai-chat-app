@@ -183,6 +183,38 @@ class BoardHolderTest {
         reply.complete(ApiResult.Ok(Unit, 200))
         assertEquals(op, f.guard.current(f.key)?.requestId)
     }
+    @Test fun unknownCancelSurvivesStatusChangeAndBlocksRejectFromReplacementHolder() {
+        val f = Fixture("running")
+        f.response = { ApiResult.Err(HttpKind.UNKNOWN, 0, null) }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val first = f.holder(scope)
+        first.perform(first.agreed(), Write.Cancel)
+        val pending = requireNotNull(f.guard.current(f.key))
+        assertEquals(Write.Cancel, pending.action)
+        assertTrue(pending.awaitingEvidence)
+        assertEquals(listOf(Write.Cancel), f.writes.map { it.first })
+        scope.cancel()
+
+        f.update { it.copy(status = "waiting_approval", updated_at = "v2") }
+        val next = f.holder() // open() reads canonical detail with the same process guard
+        val target = next.agreed()
+        assertEquals("waiting_approval", target.status)
+        assertFalse(target.cancelRequested)
+        assertTrue(choices(target.status, target.cancelRequested).reject)
+        val writesBefore = f.writes.size
+        next.perform(target, Write.Reject)
+        assertEquals(0, f.writes.size - writesBefore)
+        assertSame(pending, f.guard.current(f.key))
+
+        f.update { it.copy(cancel_requested = true) }
+        next.reread()
+        assertTrue(next.agreed().cancelRequested)
+        assertNull(f.guard.current(f.key))
+        assertEquals(0, f.writes.size - writesBefore) // confirmation itself never retries
+        f.response = { ApiResult.Ok(Unit, 200) }
+        next.perform(next.agreed(), Write.Reject) // only a new explicit confirmation writes
+        assertEquals(listOf(Write.Cancel, Write.Reject), f.writes.map { it.first })
+    }
     @Test fun conflictStaysLockedUntilConfirmedStopEvenWithSameRunningStatus() {
         val f = Fixture("running"); f.response = { ApiResult.Err(HttpKind.CONFLICT, 409, null) }
         val h = f.holder(); h.perform(h.agreed(), Write.Cancel)

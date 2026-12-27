@@ -38,33 +38,45 @@ internal fun <T : Any> sessionDecision(result: ApiResult<T?>, hasUser: (T) -> Bo
     }
 
 internal class WebSyncSessionGate {
+    var generation = 0L
+        private set
     private var checking = false
     var stopped = false
         private set
 
-    fun begin(): Boolean {
-        if (checking || stopped) return false
+    fun begin(): Long? {
+        if (checking || stopped) return null
         checking = true
-        return true
+        return generation
     }
 
-    fun finish(decision: SessionDecision, connect: () -> Unit, stop: () -> Unit, retry: () -> Unit) {
-        if (!checking) return
+    fun finish(epoch: Long, decision: SessionDecision,
+               connect: (Long) -> Unit, stop: () -> Unit, retry: () -> Unit) {
+        // A stale completion must not even release the new check's single-flight flag.
+        if (epoch != generation || !checking) return
         checking = false
         if (stopped) return
         when (decision) {
-            SessionDecision.CONNECT -> connect()
-            SessionDecision.STOP -> { refuse(); stop() }
+            SessionDecision.CONNECT -> connect(epoch)
+            SessionDecision.STOP -> { stopped = true; stop() }
             SessionDecision.RETRY -> retry()
         }
     }
 
-    fun refuse() { stopped = true }
+    // Both the login and the specific socket within that login must still match.
+    // Only an onFailure callback supplies a handshake status.
+    fun socketEvent(epoch: Long, sameSocket: Boolean, failureStatus: Int? = null, apply: () -> Unit) {
+        if (epoch != generation || !sameSocket || stopped) return
+        if (failureStatus == 401 || failureStatus == 403) stopped = true
+        apply()
+    }
 
-    fun resume(): Boolean {
-        if (!stopped) return false
+    fun resume(resetTransport: () -> Unit, recheck: () -> Unit) {
+        generation++
+        checking = false
         stopped = false
-        return true
+        resetTransport()
+        recheck()
     }
 }
 
@@ -187,10 +199,15 @@ class WebSyncClient(private val apiClient: ApiClient) {
 
     /** Call after sign-in/re-authentication; recovery never skips the typed check. */
     fun resumeAfterAuthentication() = post {
-        if (sessionGate.resume()) {
+        sessionGate.resume(resetTransport = {
+            retry?.cancel(false)
+            retry = null
+            val old = socket
+            clearConnection() // forget socket-scoped ACKs, not subscription intent
+            old?.cancel()
+            if (old != null) markDegraded()
             backoff.reset()
-            checkSession()
-        }
+        }, recheck = ::checkSession)
     }
 
     fun onChanged(listener: (conversationId: String) -> Unit): () -> Unit {
@@ -212,33 +229,43 @@ class WebSyncClient(private val apiClient: ApiClient) {
         }
     }
 
-    private fun connect() {
-        if (dead.get() || sessionGate.stopped || desired.isEmpty() || socket != null) return
+    private fun connect(epoch: Long) {
+        if (dead.get() || epoch != sessionGate.generation || sessionGate.stopped ||
+            desired.isEmpty() || socket != null) return
         try {
             socket = apiClient.okHttpClient.newWebSocket(upgrade, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) = post {
-                    if (socket !== webSocket || open) return@post
-                    open = true
-                    backoff.reset()
-                    startPing(webSocket)
-                    for (id in desired.toList()) sendSub(id)
+                    sessionGate.socketEvent(epoch, socket === webSocket) {
+                        if (!open) {
+                            open = true
+                            backoff.reset()
+                            startPing(webSocket)
+                            for (id in desired.toList()) sendSub(id)
+                        }
+                    }
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) = post {
-                    if (socket === webSocket && open) receive(FrameCodec.decode(text))
+                    sessionGate.socketEvent(epoch, socket === webSocket) {
+                        if (open) receive(FrameCodec.decode(text))
+                    }
                 }
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = post {
-                    if (socket === webSocket) {
+                    sessionGate.socketEvent(epoch, socket === webSocket) {
                         webSocket.close(1000, null)
                         lost(webSocket, cancel = false)
                     }
                 }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) =
-                    post { lost(webSocket, cancel = false) }
+                    post {
+                        sessionGate.socketEvent(epoch, socket === webSocket) {
+                            lost(webSocket, cancel = false)
+                        }
+                    }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
                     post {
-                        if (socket !== webSocket) return@post
-                        if (response?.code == 401 || response?.code == 403) sessionGate.refuse()
-                        lost(webSocket, cancel = true)
+                        sessionGate.socketEvent(epoch, socket === webSocket, response?.code) {
+                            lost(webSocket, cancel = true)
+                        }
                     }
             })
         } catch (_: Exception) {
@@ -263,9 +290,10 @@ class WebSyncClient(private val apiClient: ApiClient) {
         if (!sendText(FrameCodec.subscription(true, req, id))) return
         timers.remove(id)?.cancel(false)
         timers[id] = queue.schedule({
-            timers.remove(id)
-            if (!dead.get() && socket === ws && open && id in desired && subscriptions.isPending(id, req))
+            if (!dead.get() && socket === ws && open && id in desired && subscriptions.isPending(id, req)) {
+                timers.remove(id)
                 setHealth(id, WebSyncHealth.DEGRADED)
+            }
             // Timeout alone never resends. A matching late ACK may restore HEALTHY.
         }, 5_000L, MILLISECONDS)
     }
@@ -335,9 +363,12 @@ class WebSyncClient(private val apiClient: ApiClient) {
 
     private fun scheduleRetry() {
         if (dead.get() || sessionGate.stopped || desired.isEmpty() || retry != null) return
+        val epoch = sessionGate.generation
         retry = queue.schedule({
-            retry = null
-            checkSession()
+            if (!dead.get() && epoch == sessionGate.generation) {
+                retry = null
+                checkSession()
+            }
         }, backoff.nextDelayMs(), MILLISECONDS)
     }
 
@@ -346,7 +377,8 @@ class WebSyncClient(private val apiClient: ApiClient) {
     }
 
     private fun checkSession() {
-        if (dead.get() || desired.isEmpty() || socket != null || retry != null || !sessionGate.begin()) return
+        if (dead.get() || desired.isEmpty() || socket != null || retry != null) return
+        val epoch = sessionGate.begin() ?: return
         io.launch {
             val decision = try {
                 sessionDecision(sessionApi.session()) { session -> session.user != null }
@@ -354,7 +386,7 @@ class WebSyncClient(private val apiClient: ApiClient) {
                 if (!isActive) throw e else SessionDecision.RETRY
             } catch (_: Exception) { SessionDecision.RETRY }
             post {
-                sessionGate.finish(decision, connect = ::connect, stop = ::markDegraded,
+                sessionGate.finish(epoch, decision, connect = ::connect, stop = ::markDegraded,
                     retry = { markDegraded(); scheduleRetry() })
             }
         }

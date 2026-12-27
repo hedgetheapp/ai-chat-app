@@ -35,6 +35,7 @@ class OutboxEngine(
     suspend fun cancel(entryId: String) { dao.cancelUnsent(entryId); wake.trySend(Unit) }
     suspend fun discard(entryId: String) { dao.discardEligible(entryId); wake.trySend(Unit) }
     fun observeEntries(): Flow<List<OutboxEntry>> = dao.observe()
+    suspend fun currentAuthGeneration(): Long = dao.currentAuthGeneration()
     suspend fun notifyLogout() = dao.logout()
     suspend fun notifyReloginSuccess() { dao.relogin(); wake.trySend(Unit) }
     suspend fun resumeProlongedFailure() { dao.resumeProlonged(); wake.trySend(Unit) }

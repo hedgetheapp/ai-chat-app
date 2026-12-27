@@ -14,7 +14,13 @@ import okhttp3.Response
 internal fun HttpUrl.sameOrigin(other: HttpUrl): Boolean =
     scheme == other.scheme && host == other.host && port == other.port
 
-internal class BoundExchange(val value: CookieExchange)
+// Unique to a single synchronous ApiClient Call. Not an HTTP header or shared store state.
+internal class BoundExchange(val value: CookieExchange) {
+    var cookiePersistenceFailed: Boolean = false
+        private set
+
+    fun markCookiePersistenceFailed() { cookiePersistenceFailed = true }
+}
 
 internal fun cookieUse(method: String, url: HttpUrl): CookieUse = when {
     method != "POST" -> CookieUse.REQUEST
@@ -54,7 +60,15 @@ internal class HostCookieJar(
                     Cookie.parseAll(url, response.headers).filter { !it.secure || url.isHttps }.map {
                         StoredCookie(it.name, it.value, it.path, it.expiresAt, it.secure, it.httpOnly, it.persistent)
                     }
-                runBlocking { store.receive(exchange, response.code, updates, now()) }
+                val receivedAt = now()
+                try {
+                    runBlocking { store.receive(exchange, response.code, updates, receivedAt) }
+                } catch (failure: IOException) {
+                    // ApiClient consumes BOTH outcomes before parsing/returning a successful body.
+                    // Raw OkHttp/WebSocket users have no ApiResult: keep their fail-closed contract.
+                    if (bound == null) throw failure
+                    bound.markCookiePersistenceFailed()
+                }
                 return response
             } catch (t: Throwable) {
                 response.close()

@@ -6,7 +6,13 @@ enum class HttpKind {
 
 sealed interface ApiResult<out T> {
     data class Ok<T>(val value: T, val status: Int) : ApiResult<T>
-    data class Err(val kind: HttpKind, val status: Int, val rawBody: String?) : ApiResult<Nothing>
+    data class Err(
+        val kind: HttpKind,
+        val status: Int,
+        val rawBody: String?,
+        // Local post-header cookie I/O failed. Never store cookie data or exception text here.
+        val cookiePersistenceFailed: Boolean = false,
+    ) : ApiResult<Nothing>
 }
 
 fun classifyHttpStatus(status: Int): HttpKind = when (status) {

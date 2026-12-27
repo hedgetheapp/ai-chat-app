@@ -1,6 +1,7 @@
 package dev.hedgetheapp.aichat.core.network
 
 import dev.hedgetheapp.aichat.core.session.*
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -26,8 +27,11 @@ import org.junit.Test
 class ApiClientTest {
     private class MemoryStore : AtomicCookieStore() {
         private val rows = mutableMapOf<String, List<StoredCookie>>()
-        override suspend fun readRecords(host: String) = rows[host].orEmpty()
+        var rejectWrite: (List<StoredCookie>) -> Boolean = { false }
+        fun persisted(host: String) = rows[host].orEmpty()
+        override suspend fun readRecords(host: String) = persisted(host)
         override suspend fun writeRecords(host: String, cookies: List<StoredCookie>) {
+            if (rejectWrite(cookies)) throw IOException("synthetic store write rejected")
             rows[host] = cookies.toList()
         }
         suspend fun values(host: String) = begin(host).cookies.associate { it.name to it.value }
@@ -88,6 +92,78 @@ class ApiClientTest {
                 assertTrue(store.values(base.host).isEmpty())
                 assertEquals("separate", store.values("elsewhere.invalid")["sid"])
                 assertEquals(ApiResult.Ok(JsonNull, 200), client.getJson("/valid-null"))
+            }
+        }
+    }
+
+    @Test fun failed401DeletionKeepsAuthStopAndNeverResendsTheOldCookie() {
+        MockWebServer().use { server ->
+            server.start()
+            val base = server.url("/")
+            val store = MemoryStore()
+            val client = ApiClient(base.toString(), store)
+            server.enqueue(MockResponse().setResponseCode(401).setBody("not-json")
+                .addHeader("Set-Cookie", "sid=ignored; Path=/"))
+            server.enqueue(MockResponse().setBody("{}"))
+            runBlocking {
+                store.seed(base.host, "sid", "old")
+                try {
+                    store.rejectWrite = { it.isEmpty() }
+                    assertEquals(ApiResult.Err(HttpKind.AUTH_REQUIRED, 401, "not-json",
+                        cookiePersistenceFailed = true), client.getJson("/expired"))
+                    // Failure really left the old record on fake disk, but begin() cannot expose it.
+                    assertEquals("old", store.persisted(base.host).single().value)
+                    assertTrue(store.begin(base.host).cookies.isEmpty())
+                    assertTrue(client.getJson("/next") is ApiResult.Ok<*>)
+                    assertEquals("sid=old", checkNotNull(server.takeRequest(1, TimeUnit.SECONDS)).getHeader("Cookie"))
+                    assertNull(checkNotNull(server.takeRequest(1, TimeUnit.SECONDS)).getHeader("Cookie"))
+                } finally {
+                    store.rejectWrite = { false }
+                    store.clear(base.host)
+                }
+            }
+        }
+    }
+
+    @Test fun failedCookieWritePreserves429AndDoesNotCommitA2xxSignIn() {
+        MockWebServer().use { server ->
+            server.start()
+            val base = server.url("/")
+            val store = MemoryStore()
+            val client = ApiClient(base.toString(), store)
+            server.enqueue(MockResponse().setResponseCode(429).setBody("busy")
+                .addHeader("Set-Cookie", "limit=fixture; Path=/"))
+            server.enqueue(MockResponse().setBody("{}").addHeader("Set-Cookie", "sid=new; Path=/"))
+            runBlocking {
+                try {
+                    // Let sign-in begin() clear disk; fail the *response* write, not the request.
+                    store.rejectWrite = { it.isNotEmpty() }
+                    assertEquals(ApiResult.Err(HttpKind.RATE_LIMITED, 429, "busy",
+                        cookiePersistenceFailed = true), client.getJson("/limited"))
+                    assertEquals(ApiResult.Err(HttpKind.UNKNOWN, 200, null, cookiePersistenceFailed = true),
+                        client.postJson("/api/auth/sign-in/email", null))
+                    assertEquals(2, server.requestCount)
+                    assertTrue(store.begin(base.host).cookies.isEmpty())
+                } finally {
+                    store.rejectWrite = { false }
+                    store.clear(base.host)
+                }
+            }
+        }
+    }
+
+    @Test fun ordinary401And429NeedNeitherJsonNorABody() {
+        MockWebServer().use { server ->
+            server.start()
+            val client = ApiClient(server.url("/").toString(), MemoryStore())
+            runBlocking {
+                for ((status, kind) in listOf(401 to HttpKind.AUTH_REQUIRED, 429 to HttpKind.RATE_LIMITED)) {
+                    for (body in listOf("", "not-json")) {
+                        server.enqueue(MockResponse().setResponseCode(status).setBody(body))
+                        assertEquals(ApiResult.Err(kind, status, body, cookiePersistenceFailed = false),
+                            client.getJson("/status"))
+                    }
+                }
             }
         }
     }

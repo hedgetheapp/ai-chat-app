@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -40,6 +41,9 @@ class SessionHolder(
     private val signOutFn: suspend () -> Unit,
     private val onRelogin: suspend () -> Unit,
     private val onLogout: suspend () -> Unit,
+    // Unwired callers have no generation evidence; never guess one.
+    private val currentAuthGeneration: suspend () -> Long? = { null },
+    private val afterOutboxRelogin: suspend () -> Unit = {},
 ) {
     private val authenticate = signIn
     private val _state = MutableStateFlow<SessionState>(SessionState.Checking)
@@ -52,6 +56,7 @@ class SessionHolder(
     private var busy = false
     // Kept across CheckFailed -> retry, not across a terminal signed-out outcome.
     private var resumeOutbox = false
+    private var send401Generation: Send401Generation? = null
 
     /** Idempotent on composition/Activity re-entry. Failed checks require an explicit retry. */
     fun ensureStarted() {
@@ -120,6 +125,10 @@ class SessionHolder(
                     return
                 }
                 val signed = SessionState.SignedIn(user)
+                // Publish the new identity with its own gate, never the old login's
+                // generation while Room rotation is pending or has rolled back.
+                val generation = Send401Generation(currentAuthGeneration, resumeOutbox)
+                send401Generation = generation
                 _state.value = signed
                 _outboxNotice.value = null
                 if (resumeOutbox) {
@@ -127,7 +136,12 @@ class SessionHolder(
                     // Outbox health is not authentication. Order transitions even if
                     // sign-out follows immediately while the Room operation is suspended.
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                        try { outboxTransitions.withLock { onRelogin() } }
+                        try {
+                            outboxTransitions.withLock {
+                                generation.rotate(onRelogin)
+                                afterOutboxRelogin() // independent of Room commit
+                            }
+                        }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) {
                             if (state.value === signed) _outboxNotice.value =
@@ -173,7 +187,9 @@ class SessionHolder(
      * Checking failed/anonymous are distinct: a transport error does not sign anyone out.
      */
     internal suspend fun watchSend401(expected: SessionState.SignedIn, entries: Flow<List<OutboxEntry>>) {
-        monitorSend401(entries, { state.value === expected }, {
+        if (state.value !== expected) return
+        val generation = send401Generation ?: return
+        monitorSend401(entries, { state.value === expected }, generation::current, {
             when (val reply = fetchSession()) {
                 is ApiResult.Err -> if (reply.kind == HttpKind.AUTH_REQUIRED) SendAuthCheck.EXPIRED
                     else SendAuthCheck.UNKNOWN
@@ -202,36 +218,64 @@ class SessionHolder(
 
 internal enum class SendAuthCheck { VALID, EXPIRED, UNKNOWN }
 
-/**
- * Only a settled POST 401 is a wake-up to recheck, never proof about the live cookie.
- * claim/settle record the attempt generation; a late failed claim requeued by settle
- * cannot trigger this path. On relogin, an old PAUSED_AUTH row may still pass the
- * filter if resume is delayed/failed: the current-session GET decides, not the row.
- */
+/** One per SignedIn identity, shared by all collectors, including replacement screens. */
+internal class Send401Generation(
+    private val read: suspend () -> Long?,
+    needsRotation: Boolean,
+) {
+    private val ready = CompletableDeferred<Boolean>().apply { if (!needsRotation) complete(true) }
+
+    suspend fun rotate(advance: suspend () -> Unit) {
+        var committed = false
+        try {
+            advance()
+            committed = true
+        } finally {
+            // On rollback or cancellation the DB can still report the PREVIOUS
+            // login's generation. It must never authorize checks for this login.
+            ready.complete(committed)
+        }
+    }
+
+    suspend fun current(): Long? = if (ready.await()) read() else null
+}
+
+/** A settled POST 401 for this login can request a session check; only that check can expire it. */
 internal suspend fun monitorSend401(
     entries: Flow<List<OutboxEntry>>,
     stillCurrent: () -> Boolean,
+    currentGeneration: suspend () -> Long?,
     check: suspend () -> SendAuthCheck,
     expire: () -> Unit,
 ) {
     // This observer belongs to one SignedIn object, not to an account ID or screen.
     var notified = false
     entries.map { rows ->
-        rows.mapNotNull { row ->
-            if (row.state == EntryState.PAUSED_AUTH && row.lastError == HttpKind.AUTH_REQUIRED.name) {
-                row.attemptAuthGeneration?.let { Triple(row.messageId, row.attemptCount, it) }
-            } else null
+        val settled = rows.filter { it.state == EntryState.PAUSED_AUTH &&
+            it.lastError == HttpKind.AUTH_REQUIRED.name && it.attemptAuthGeneration != null }
+        val generation = if (settled.isNotEmpty() && stillCurrent()) currentGeneration() else null
+        settled.mapNotNull { row ->
+            if (generation != null && row.attemptAuthGeneration == generation)
+                Triple(row.messageId, row.attemptCount, generation) else null
         }.toSet()
     }.retryWhen { cause, _ ->
         if (cause !is Exception || cause is CancellationException) false
         else { delay(5_000); true }
     }.distinctUntilChanged().collectLatest { failures ->
         if (failures.isEmpty() || notified) return@collectLatest
+        val generation = failures.first().third // all keys passed the same generation filter
         var retryMs = 1_000L
         while (stillCurrent()) {
-            val result = try { check() }
-                catch (e: CancellationException) { throw e }
-                catch (_: Exception) { SendAuthCheck.UNKNOWN }
+            val result = try {
+                // A retry after UNKNOWN is a new GET, not permission carried by the old GET.
+                if (currentGeneration() != generation || !stillCurrent()) return@collectLatest
+                val checked = check()
+                if (!stillCurrent()) return@collectLatest
+                if (checked == SendAuthCheck.EXPIRED && currentGeneration() != generation)
+                    return@collectLatest
+                checked
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { SendAuthCheck.UNKNOWN }
             if (!stillCurrent()) return@collectLatest
             when (result) {
                 SendAuthCheck.VALID -> return@collectLatest
