@@ -26,7 +26,7 @@ vi.mock("../tasks/api", () => ({
   },
 }));
 vi.mock("@tanstack/react-router", () => ({
-  Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
+  Link: ({ children }: { children: ReactNode }) => <span>{children}</span>,
   useParams: () => ({ documentId: "note-1" }),
   useSearch: () => ({}),
   useNavigate: () => () => {},

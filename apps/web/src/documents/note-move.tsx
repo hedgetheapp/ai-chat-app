@@ -59,6 +59,7 @@ export function NoteGrip({ attrs }: { attrs: ReturnType<ReturnType<typeof useNot
     <span
       {...attrs}
       className="u21-note-grip"
+      role="img"
       aria-label="ノートを別ペインへドラッグ"
       title="ノートを別ペインへドラッグ"
     >

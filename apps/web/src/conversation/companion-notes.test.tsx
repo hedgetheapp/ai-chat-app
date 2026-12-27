@@ -51,6 +51,18 @@ const changed = (id: string) =>
     window.dispatchEvent(new CustomEvent("notes:document-updated", { detail: { id } }));
   });
 const button = (label: string) => screen.getByRole("button", { name: label });
+function NotesTabHost({ ids }: { ids: Map<string, string> }) {
+  const [active, set] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => set(!active)}>
+        ノート
+      </button>
+      {active && options(A, ids)}
+    </>
+  );
+}
+
 beforeEach(() => {
   list.mockReset();
 });
@@ -121,18 +133,7 @@ describe("普通ノートのコンパニオン", () => {
   it("タブが選ばれて初めて読み、Escapeでドロワーを閉じる", async () => {
     list.mockResolvedValue([]);
     const ids = new Map<string, string>();
-    function Host() {
-      const [active, set] = useState(false);
-      return (
-        <>
-          <button type="button" onClick={() => set(!active)}>
-            ノート
-          </button>
-          {active && options(A, ids)}
-        </>
-      );
-    }
-    render(<Host />);
+    render(<NotesTabHost ids={ids} />);
     expect(list).not.toHaveBeenCalled();
     fireEvent.click(button("ノート"));
     await screen.findByText("この所属に通常ノートはありません");

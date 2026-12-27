@@ -65,7 +65,12 @@ describe("一覧・契約", () => {
   };
   const ar: Doc = { ...doc, id: "d", doc_status: "archived" };
   it("お気に入りを先頭にし、更新日時・id順に並べる", () =>
-    expect(visible([pinned, doc, recent, fav, ar], all).map((d) => d.id)).toEqual(["e", "c", "a", "b"]));
+    expect(visible([pinned, doc, recent, fav, ar], all).map((d) => d.id)).toEqual([
+      "e",
+      "c",
+      "a",
+      "b",
+    ]));
   it.each([
     [{ ...all, query: "題名" }, ["e", "c", "a", "b"]],
     [{ ...all, query: "存在しない" }, []],

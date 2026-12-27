@@ -125,9 +125,20 @@ export function MainConversationScreen() {
 
   const attachNoteScope = useThreadWorkspace()?.attachNoteScope;
   useLayoutEffect(() => {
-    if (!attachNoteScope || loading || error || !detail?.id ||
-        detail.scope_type !== "main" || detail.project_id !== null) return;
-    return attachNoteScope({ conversation: detail.id, project: null, locked: detail.is_archived === 1 });
+    if (
+      !attachNoteScope ||
+      loading ||
+      error ||
+      !detail?.id ||
+      detail.scope_type !== "main" ||
+      detail.project_id !== null
+    )
+      return;
+    return attachNoteScope({
+      conversation: detail.id,
+      project: null,
+      locked: detail.is_archived === 1,
+    });
   }, [attachNoteScope, loading, error, detail]);
 
   if (error && !detail) {
@@ -236,11 +247,33 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
 
   const attachNoteScope = threadWorkspace?.attachNoteScope;
   useLayoutEffect(() => {
-    if (!attachNoteScope || loading || error || projectsLoading || projectLookupError || !project ||
-        !detail?.id || detail.scope_type !== "project_stream" || detail.project_id !== projectId) return;
-    return attachNoteScope({ conversation: detail.id, project: projectId,
-      locked: project.status !== "active" || detail.is_archived === 1 });
-  }, [attachNoteScope, loading, error, projectsLoading, projectLookupError, project, detail, projectId]);
+    if (
+      !attachNoteScope ||
+      loading ||
+      error ||
+      projectsLoading ||
+      projectLookupError ||
+      !project ||
+      !detail?.id ||
+      detail.scope_type !== "project_stream" ||
+      detail.project_id !== projectId
+    )
+      return;
+    return attachNoteScope({
+      conversation: detail.id,
+      project: projectId,
+      locked: project.status !== "active" || detail.is_archived === 1,
+    });
+  }, [
+    attachNoteScope,
+    loading,
+    error,
+    projectsLoading,
+    projectLookupError,
+    project,
+    detail,
+    projectId,
+  ]);
 
   // 作業領域の実効幅（ResizeObserver で計測・判断8）
   const workspaceRef = useRef<HTMLDivElement | null>(null);

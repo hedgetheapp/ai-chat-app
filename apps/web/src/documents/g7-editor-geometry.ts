@@ -201,18 +201,24 @@ export function hitSourceOffset(
 export function logicalGutter(raw: HTMLElement, value: string, layout: DisplayLayout, row: number) {
   try {
     const base = raw.getBoundingClientRect().top;
-    const slots = new Map(layout.units.map(u => [u.start, u]));
+    const slots = new Map(layout.units.map((u) => [u.start, u]));
     const rows: { start: number; top: number }[] = [];
     let next = 0;
     const accept = (top: number) => {
-      if (!Number.isFinite(top) || top < 0 || (rows.length > 0 && top <= rows[rows.length - 1]!.top)) return false;
+      if (
+        !Number.isFinite(top) ||
+        top < 0 ||
+        (rows.length > 0 && top <= rows[rows.length - 1]!.top)
+      )
+        return false;
       rows.push({ start: next, top });
       const lf = value.indexOf("\n", next);
       next = lf < 0 ? value.length + 1 : lf + 1;
       return true;
     };
     for (const span of Array.from(raw.querySelectorAll<HTMLElement>("[data-start]"))) {
-      const start = Number(span.dataset.start), end = Number(span.dataset.end);
+      const start = Number(span.dataset.start),
+        end = Number(span.dataset.end);
       if (next >= end) continue;
       const slot = slots.get(start);
       if (!slot || next < start) return null;
@@ -222,12 +228,18 @@ export function logicalGutter(raw: HTMLElement, value: string, layout: DisplayLa
         while (next >= at && next < z) {
           const offset = next - at;
           const cp = node.data.codePointAt(offset);
-          const range = textRange({ node, offset }, { node, offset: offset + ((cp ?? 0) > 0xffff ? 2 : 1) });
+          const range = textRange(
+            { node, offset },
+            { node, offset: offset + ((cp ?? 0) > 0xffff ? 2 : 1) },
+          );
           const box = rangeBoxes(range).find(finiteBox);
           if (!box) return null;
           const delta = Number(span.dataset.delta ?? 0);
           const gridY = Math.round((box.top - base - delta) / row) * row;
-          const ratio = slot.gridHeight > 0 ? Math.max(0, Math.min(1, (gridY - slot.gridTop) / slot.gridHeight)) : 0;
+          const ratio =
+            slot.gridHeight > 0
+              ? Math.max(0, Math.min(1, (gridY - slot.gridTop) / slot.gridHeight))
+              : 0;
           if (!accept(slot.displayTop + ratio * slot.displayHeight)) return null;
         }
         at = z;
@@ -236,7 +248,9 @@ export function logicalGutter(raw: HTMLElement, value: string, layout: DisplayLa
     }
     // Empty document or terminal LF: its standalone marker already has tailDelta.
     if (next === value.length) {
-      const marker = emptyMarkers(raw).find(n => !n.closest("[data-start]") && Number(n.dataset.emptyOffset) === next);
+      const marker = emptyMarkers(raw).find(
+        (n) => !n.closest("[data-start]") && Number(n.dataset.emptyOffset) === next,
+      );
       const box = marker?.getBoundingClientRect();
       if (!finiteBox(box) || !accept(box.top - base)) return null;
     }

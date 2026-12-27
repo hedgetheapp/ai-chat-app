@@ -129,7 +129,7 @@ function NoteFooter({
   const name = author.trim() || "不明";
   const minute = localNoteMinute(updatedAt);
   return (
-    <footer className="s18-note-footer" aria-label="ノートの更新情報">
+    <section className="s18-note-footer" aria-label="ノートの更新情報">
       <span className="s18-note-avatar" aria-hidden="true">
         {Array.from(name)[0]}
       </span>
@@ -140,7 +140,7 @@ function NoteFooter({
         更新 {minute ? <time dateTime={updatedAt}>{minute}</time> : "日時不明"}
       </span>
       {children}
-    </footer>
+    </section>
   );
 }
 type ReadScope = { project: string | null; revision: number };

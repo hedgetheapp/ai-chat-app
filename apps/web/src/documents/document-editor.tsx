@@ -743,6 +743,7 @@ export function Editor({
         />
       </div>
       {(focused || auxFocus) && (
+        // biome-ignore lint/a11y/useSemanticElements: Keep the named accessory group inside the editor fieldset without nesting fieldset sizing, borders and padding.
         <div
           className="doc-editor-aux"
           role="group"

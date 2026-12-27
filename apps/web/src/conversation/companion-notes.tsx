@@ -223,7 +223,9 @@ function BoundNotes({
         />
       )}
       {drawer !== "closed" && (
+        // biome-ignore lint/a11y/noStaticElementInteractions: 背景スクリム自体のクリックで閉じるのはモーダルの定型で、操作対象は内側の dialog とその閉じるボタン（キーボード経路は Escape／閉じるボタン）にあり、背景へ role を与えると支援技術へ誤って伝わるため
         <div
+          role="presentation"
           className="u21-scrim"
           data-closing={drawer === "closing"}
           onClick={(e) => {

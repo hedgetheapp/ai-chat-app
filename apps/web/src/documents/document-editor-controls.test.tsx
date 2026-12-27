@@ -8,6 +8,25 @@ afterEach(cleanup);
 type Props = Parameters<typeof Editor>[0];
 const initial = (): Position => ({ a: 1, z: 2, top: 0 });
 
+function EditorHost({
+  legacyCaller,
+  pos,
+}: {
+  legacyCaller: { save: () => void; saveDisabled: boolean };
+  pos: Position;
+}) {
+  const [body, setBody] = useState("abc");
+  return (
+    <Editor
+      {...legacyCaller}
+      title="題"
+      body={body}
+      position={pos}
+      update={(_title, next) => setBody(next)}
+    />
+  );
+}
+
 it("has only the draft-editing contract, without persistence controls", () => {
   expectTypeOf<keyof Props>().toEqualTypeOf<
     "title" | "body" | "position" | "update" | "readOnly" | "disabled"
@@ -80,19 +99,7 @@ it("auxiliary insertion uses the selected range; undo restores text and selectio
   const oldSave = vi.fn(),
     pos = initial();
   const legacyCaller = { save: oldSave, saveDisabled: false };
-  function Host() {
-    const [body, setBody] = useState("abc");
-    return (
-      <Editor
-        {...legacyCaller}
-        title="題"
-        body={body}
-        position={pos}
-        update={(_title, next) => setBody(next)}
-      />
-    );
-  }
-  render(<Host />);
+  render(<EditorHost legacyCaller={legacyCaller} pos={pos} />);
   const field = screen.getByRole("textbox", { name: "本文" }) as HTMLTextAreaElement;
   field.setSelectionRange(1, 2);
   fireEvent.focus(field);

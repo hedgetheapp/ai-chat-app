@@ -229,7 +229,7 @@ function Workspace({ pathname }: { pathname: string }) {
   const { projectId } = useParams({ strict: false });
   const { currentProject, currentProjectId, setCurrentProjectId } = useProjects();
   const [projectTab, setProjectTab] = useState<"board" | "documents" | undefined>();
-  const center = useRef<HTMLDivElement>(null);
+  const center = useRef<HTMLElement>(null);
   const { windows, pendingClose, setHostSize } = useWindows();
   const hasWindow = windows.length > 0 || pendingClose !== null;
   // Legacy windows may still be opened until G3/G5 finish migration. Keep the geometry
@@ -305,6 +305,7 @@ function Workspace({ pathname }: { pathname: string }) {
     (isMainConversation || inProject) && c?.noteScope?.project === currentProjectKey
       ? c.noteScope
       : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A change of requestKey itself resets the visit; dropping it would keep a stale selection.
   useLayoutEffect(() => {
     visitNotes(null);
   }, [requestKey]);
@@ -374,6 +375,7 @@ function Workspace({ pathname }: { pathname: string }) {
       },
     }),
   );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A changed moveKey must clean up the old move and clear the new scope even when moves stays the same.
   useLayoutEffect(() => {
     moves.clear();
     notifyMove(false);
@@ -709,8 +711,9 @@ function Workspace({ pathname }: { pathname: string }) {
             {seam("left")}
           </>
         )}
-        <div
+        <section
           ref={center}
+          aria-label="中央作業領域"
           onDragOver={(e) => moveApi?.over("center", e)}
           onDrop={(e) => moveApi?.drop("center", e)}
           className={moveApi ? "v2-center u21-zone" : "v2-center"}
@@ -934,7 +937,7 @@ function Workspace({ pathname }: { pathname: string }) {
           <DropHint pane="center" />
           {hasWindow && <WindowHost canonicalDrawer />}
           {bottomVisible && bottomNav}
-        </div>
+        </section>
         {view.right > 0 && (
           <>
             {seam("right")}

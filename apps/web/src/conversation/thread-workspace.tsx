@@ -135,7 +135,7 @@ export function ThreadWorkspace({
   const [noteScope, setNoteScope] = useState<NoteScope | null>(null);
   const attachNoteScope = useCallback((scope: NoteScope) => {
     setNoteScope(scope);
-    return () => setNoteScope(current => current === scope ? null : current);
+    return () => setNoteScope((current) => (current === scope ? null : current));
   }, []);
   const [notice, setNotice] = useState<string | null>(null);
   // The slot owns the attachment. Ref callbacks run before component layout effects.

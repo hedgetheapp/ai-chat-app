@@ -6,7 +6,11 @@ export type Slot = { top: number; height: number; width: number };
 export type NaturalSize = { height: number; width: number };
 
 // A collapsed marker may have zero width but a real physical line box.
-export function cursorBand(baseTop: number, rects: readonly ViewRect[], lineHeight = DEFAULT_EDITOR_ROW) {
+export function cursorBand(
+  baseTop: number,
+  rects: readonly ViewRect[],
+  lineHeight = DEFAULT_EDITOR_ROW,
+) {
   const rows = rects.filter(
     (r) =>
       Number.isFinite(r.top) &&
