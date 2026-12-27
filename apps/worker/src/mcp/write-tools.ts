@@ -438,6 +438,7 @@ function classifyClaimFailure(job: JobRow, nowIso: string): McpErrorCode {
  * - 取消要求が立っている → cancel_requested
  * - 読み直した行に生きた lease がある → self_live_lease
  * - 順序ガードの下でブロッカーになる先行が残っている → prior_blocking
+ * - 後続の確保が確定している（後続の世代が 1 以上） → successor_claimed
  * - 同じ会話・同じ宛先に生きた lease の実行中がある → member_active
  * - どれでもない → cas_other
  *
@@ -468,6 +469,18 @@ async function claimFailureReason(
     .bind(job.conversation_id, job.turn_seq, nowIso)
     .first<{ blocked: number }>();
   if (prior !== null) return "prior_blocking";
+  // 後続ガード（CLAIM_UPDATE_SQL の successor）と同じ条件。後続の確保が確定しているか。
+  const successor = await context.db
+    .prepare(
+      `SELECT 1 AS blocked FROM ai_jobs successor
+       WHERE successor.conversation_id = ?
+         AND successor.turn_seq > ?
+         AND successor.attempt_generation >= 1
+       LIMIT 1`,
+    )
+    .bind(job.conversation_id, job.turn_seq)
+    .first<{ blocked: number }>();
+  if (successor !== null) return "successor_claimed";
   // 同じ会話・同じ宛先の実行中ガード（CLAIM_UPDATE_SQL の active）と同じ条件。
   const active = await context.db
     .prepare(
@@ -566,6 +579,14 @@ function assertOwnership(
  * 免除するのは lease が記録されていて失効している running だけ。lease_expires_at が NULL の
  * running は「失効済み」と判定できないので従来どおり止める（IS NOT NULL を明示して三値論理を避ける）。
  * queued / handoff / waiting_approval / manual_review の先行は lease に関係なく従来どおり止める。
+ *
+ * 後続ガード（同じ会話の後続ジョブ）は、その確保が一度でも確定していれば
+ * （successor.attempt_generation >= 1）、追い越された側を新しい世代で確保させない。
+ * 後続の宛先が同じか別かにも、後続が実行中か終端かにも依らない（status を見ない）。
+ * 会話の中の結果が turn_seq の昇順に並ぶことを守るため、後続が確定した以上、
+ * 追い越された側が新しく実行されたり投稿されたりしてはならない。
+ * 一度も確保されていない後続（attempt_generation = 0）はブロッカーにしない
+ * （追い越された側自身の正当な再確保を残すため）。
  */
 const CLAIM_UPDATE_SQL = `UPDATE ai_jobs AS j
   SET status = 'running',
@@ -599,6 +620,12 @@ const CLAIM_UPDATE_SQL = `UPDATE ai_jobs AS j
           AND prior.lease_expires_at IS NOT NULL
           AND prior.lease_expires_at <= ?
         )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM ai_jobs successor
+      WHERE successor.conversation_id = j.conversation_id
+        AND successor.turn_seq > j.turn_seq
+        AND successor.attempt_generation >= 1
     )
     AND NOT EXISTS (
       SELECT 1 FROM ai_jobs active
