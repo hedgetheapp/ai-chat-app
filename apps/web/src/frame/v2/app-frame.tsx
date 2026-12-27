@@ -315,6 +315,11 @@ function Workspace({ pathname }: { pathname: string }) {
     boardConfirmationCount > 0;
   const searchTab = useRouterState({ select: (s) => (s.location.search as { tab?: unknown }).tab });
   const topTab = topTabFor(pathname, searchTab);
+  const flushMainOnMobile =
+    topTab === "notes" ||
+    (topTab === "chat" &&
+      (!inProject ||
+        (projectWorkspace?.activeTab !== "board" && projectWorkspace?.activeTab !== "replies")));
   const bottomVisible = showBottomNav(topTab, mobile, overlay !== null, hasWindow);
   const title = inProject
     ? (currentProject?.name ?? "プロジェクト")
@@ -694,7 +699,12 @@ function Workspace({ pathname }: { pathname: string }) {
           {view.desktop && !view.right && toggle("right")}
         </header>
         {status.notices}
-        <main className="min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)]">
+        <main
+          className={cn(
+            "min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)]",
+            flushMainOnMobile && "max-[959px]:px-0 max-[959px]:pb-0",
+          )}
+        >
           <Outlet />
         </main>
         {hasWindow && <WindowHost canonicalDrawer />}

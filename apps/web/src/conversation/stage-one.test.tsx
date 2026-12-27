@@ -1242,6 +1242,30 @@ it("B01 B05 B06 (U-07): bubble dimensions, compensated gap and mono times", () =
   expect(desktopRow).toMatch(/--cv-bubble-avatar-size:\s*30px;/);
 });
 
+it("stage-one stylesheet aligns conversation column and bottom stack padding at mobile and desktop", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");
+  const mobile = css.slice(0, css.indexOf("@media (min-width: 960px)"));
+  const desktop = css.slice(css.indexOf("@media (min-width: 960px)"));
+  expect(ruleBody(mobile, "[data-cv-pane] > [data-sync-viewport]")).toMatch(
+    /padding-inline:\s*12px;/,
+  );
+  expect(selectorListRuleBodies(mobile, "[data-cv-bottom]").join("\n")).toMatch(
+    /padding:\s*0 12px 12px;/,
+  );
+  expect(ruleBody(desktop, "[data-cv-pane] > [data-sync-viewport]")).toMatch(
+    /padding-inline:\s*0;/,
+  );
+  expect(selectorListRuleBodies(desktop, "[data-cv-bottom]").join("\n")).toMatch(
+    /padding:\s*0 0 8px;/,
+  );
+  expect(selectorListRuleBody(desktop, "[data-cv-column]")).toMatch(
+    /max-width:\s*var\(--container-chat-max\);/,
+  );
+  expect(selectorListRuleBody(desktop, "[data-cv-bottom]")).toMatch(
+    /max-width:\s*var\(--container-chat-max\);/,
+  );
+});
+
 // U-07 B2：自発言の塗り（#f1f3f4）は行ではなく本文バブル側が持ち、角丸は 16px 16px 4px 16px。
 it("stage-one stylesheet keeps the self filled bubble on the bubble, not the row", () => {
   const css = readFileSync(resolve(import.meta.dirname, "stage-one.css"), "utf-8");

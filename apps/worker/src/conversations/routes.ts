@@ -329,7 +329,7 @@ const SELECT_CONVERSATION_WITH_PROJECT = `
 const SELECT_MESSAGE_COLUMNS = `
   id, conversation_id, project_id, server_seq, turn_seq,
   sender_type, sender_member_id, content_md, delivery_status,
-  job_id, structured_actions_json, created_at, updated_at
+  job_id, structured_actions_json, quote_message_id, created_at, updated_at
 `;
 
 // message_public_steps と JOIN するクエリ用（created_at 等の曖昧さを避ける）。

@@ -19,10 +19,13 @@
   width: 100%;
   margin-inline: auto;
 }
+[data-cv-pane] > [data-sync-viewport] {
+  padding-inline: 12px;
+}
 [data-cv-bottom] {
   position: relative;
   flex-shrink: 0;
-  padding: 0 12px 8px;
+  padding: 0 12px 12px;
 }
 [data-cv-bottom] > div:has(> button[data-testid^="jump-to-latest-"]) {
   position: absolute;
@@ -576,6 +579,12 @@
   [data-cv-column],
   [data-cv-bottom] {
     max-width: var(--container-chat-max);
+  }
+  [data-cv-pane] > [data-sync-viewport] {
+    padding-inline: 0;
+  }
+  [data-cv-bottom] {
+    padding: 0 0 8px;
   }
   [data-cv-row] {
     --cv-bubble-max-width: 72%;

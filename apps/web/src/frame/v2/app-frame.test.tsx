@@ -187,6 +187,76 @@ describe("通常ルートのフレーム", () => {
     expect(top.queryByRole("button", { name: "検索" })).toBeNull();
   });
 
+  it.each([
+    ["/", true],
+    ["/projects/p1", true],
+    ["/projects/p1?tab=documents", true],
+    ["/documents/unaffiliated", true],
+    ["/documents/d1", true],
+    ["/tasks", false],
+    ["/projects/p1?tab=board", false],
+    ["/threads", false],
+    ["/settings", false],
+  ] as const)(
+    "モバイルの main 余白解除は会話・ノート画面のみ適用する (%s => %s)",
+    async (path, flush) => {
+      vi.stubGlobal("innerWidth", 390);
+      mount(path);
+      const frame = await screen.findByTestId("ui-v2-app-frame");
+      const main = within(frame).getByRole("main");
+      expect(main).toHaveClass("p-[var(--density-frame-padding)]");
+      if (flush) {
+        expect(main).toHaveClass("max-[959px]:px-0", "max-[959px]:pb-0");
+      } else {
+        expect(main).not.toHaveClass("max-[959px]:px-0");
+        expect(main).not.toHaveClass("max-[959px]:pb-0");
+      }
+    },
+  );
+
+  it("プロジェクト内の activeTab が replies/board のときは main のモバイル余白を保つ", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 959px)",
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    const pid = "p-tab-test";
+    conversationSessionStore.setLayoutMode(pid, "tabs");
+    conversationSessionStore.setActiveTab(pid, "replies");
+    try {
+      mount(`/projects/${pid}`);
+      const frame = await screen.findByTestId("ui-v2-app-frame");
+      const main = within(frame).getByRole("main");
+      expect(main).not.toHaveClass("max-[959px]:px-0");
+      expect(main).not.toHaveClass("max-[959px]:pb-0");
+
+      act(() => {
+        conversationSessionStore.setActiveTab(pid, "board");
+      });
+      expect(main).not.toHaveClass("max-[959px]:px-0");
+      expect(main).not.toHaveClass("max-[959px]:pb-0");
+
+      act(() => {
+        conversationSessionStore.setActiveTab(pid, "conversation");
+      });
+      expect(main).toHaveClass("max-[959px]:px-0", "max-[959px]:pb-0");
+
+      act(() => {
+        conversationSessionStore.setActiveTab(pid, "documents");
+      });
+      expect(main).toHaveClass("max-[959px]:px-0", "max-[959px]:pb-0");
+    } finally {
+      conversationSessionStore.setLayoutMode(pid, "auto");
+      conversationSessionStore.setActiveTab(pid, "conversation");
+    }
+  });
+
   it("v2 からログインに移ると外枠を外す", async () => {
     const router = mount();
     await screen.findByTestId("ui-v2-app-frame");
