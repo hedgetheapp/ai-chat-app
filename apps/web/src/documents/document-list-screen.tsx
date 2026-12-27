@@ -33,9 +33,13 @@ export type NoteSelectionIntent = {
   reason: "initial" | "row" | "hash";
 };
 
+type ListRow = { id: string; revision: number };
 export type CentralListSnapshot = {
   generation: number;
-  rows: readonly { id: string; revision: number }[] | null;
+  rows: readonly ListRow[] | null;
+  // Only for an already-open editor: a named change to another ID does not
+  // revoke this row. Never use these rows for a selection, creation or move.
+  unaffectedEditors?: readonly ListRow[];
 };
 type SelectionMode = {
   selectedId: string | null;
@@ -95,18 +99,30 @@ function DocumentListContents({
   const serial = useRef(0);
   const confirmedList = useRef<{ generation: number; key: string; docs: Doc[] } | null>(null);
   const readKey = JSON.stringify([project, filters.archived, target]);
-  const invalidate = useCallback(() => {
+  const retained = useRef<{ key: string; rows: readonly ListRow[] } | null>(null);
+  const namedReload = useRef(false);
+  const invalidate = useCallback((keepUnaffected = false) => {
+    if (!keepUnaffected) retained.current = null;
     confirmedList.current = null;
     const generation = ++serial.current;
-    selectionRef.current?.onSnapshot?.({ generation, rows: null });
+    selectionRef.current?.onSnapshot?.({
+      generation,
+      rows: null,
+      unaffectedEditors: retained.current?.rows,
+    });
     return generation;
   }, []);
   const load = useCallback(
     async (s: AbortSignal) => {
-      const generation = invalidate();
-      const docs = await updates.read(() =>
-        listing(project, filters.archived || target !== null, s),
-      );
+      const generation = invalidate(namedReload.current && retained.current?.key === readKey);
+      namedReload.current = false;
+      let docs: Doc[];
+      try {
+        docs = await updates.read(() => listing(project, filters.archived || target !== null, s));
+      } finally {
+        // No carry-forward on failure, malformed proof, or an unscoped refresh.
+        if (!s.aborted && serial.current === generation) retained.current = null;
+      }
       if (
         !s.aborted &&
         serial.current === generation &&
@@ -128,15 +144,33 @@ function DocumentListContents({
     if (create) return;
     const onChanged = (event: Event) => {
       const changed: unknown = (event as CustomEvent<{ id?: unknown }>).detail?.id;
-      if (selectionRef.current?.onSnapshot && typeof changed === "string") invalidate();
+      if (!selectionRef.current?.onSnapshot || typeof changed !== "string") return;
+      const last = confirmedList.current;
+      const rows =
+        last?.key === readKey
+          ? last.docs
+              .filter((d) => ordinary(d, { id: d.id, project }))
+              .map(({ id, revision }) => ({ id, revision }))
+          : retained.current?.key === readKey
+            ? retained.current.rows
+            : [];
+      retained.current = { key: readKey, rows: rows.filter((row) => row.id !== changed) };
+      invalidate(true);
     };
     window.addEventListener("notes:document-updated", onChanged);
-    const stop = updates.listen(window, () => currentRefresh.current());
+    const stop = updates.listen(window, () => {
+      namedReload.current = true;
+      try {
+        return currentRefresh.current();
+      } finally {
+        namedReload.current = false;
+      }
+    });
     return () => {
       stop();
       window.removeEventListener("notes:document-updated", onChanged);
     };
-  }, [create, updates, invalidate]);
+  }, [create, updates, invalidate, readKey, project]);
   const match =
     target !== null &&
     data.value?.find((d) => d.project_id === project && encodeURIComponent(d.id) === target);
@@ -163,11 +197,16 @@ function DocumentListContents({
     !data.error &&
     !create &&
     (!boundSelection || (proof?.key === readKey && proof.docs === data.value));
+  const unaffectedEditors =
+    !fresh && !create && !data.error && retained.current?.key === readKey
+      ? retained.current.rows
+      : undefined;
   const snapshotSink = selection?.onSnapshot;
   useLayoutEffect(() => {
     if (!snapshotSink) return;
     snapshotSink({
       generation: proof?.generation ?? serial.current,
+      unaffectedEditors,
       rows:
         fresh && proof
           ? proof.docs
@@ -175,7 +214,7 @@ function DocumentListContents({
               .map(({ id, revision }) => ({ id, revision }))
           : null,
     });
-  }, [snapshotSink, proof, fresh, project]);
+  }, [snapshotSink, proof, fresh, project, unaffectedEditors]);
   const displayRows = boundSelection && !fresh ? [] : rows;
   const selectable = (d: Doc) => !archivedProject && ordinary(d, { id: d.id, project });
   const intent = (d: Doc, reason: NoteSelectionIntent["reason"]): NoteSelectionIntent => ({

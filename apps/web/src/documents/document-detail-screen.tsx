@@ -148,6 +148,7 @@ export type PanelEditorControl = {
   movable: boolean;
 };
 export type CentralEditorControl = {
+  hasUnsavedInput?: () => boolean;
   canReplace: () => boolean;
   canMove: () => boolean;
   requestLeave: (proceed: () => boolean) => boolean;
@@ -440,6 +441,22 @@ function DetailView({
     [busy, B] = useState(false),
     [message, M] = useState(""),
     [copyNew, C] = useState(false);
+  // A DOM composition cannot survive the withdrawal of its verified editor.
+  // Keep the draft, but do not schedule a PATCH of interrupted IME input.
+  const lastSurface = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const nextSurface = panelReadOK ? readStamp : null;
+    if (scopedEditor && lastSurface.current !== nextSurface && inComposition.current) {
+      inComposition.current = false;
+      setComposing(false);
+      if (session.draft) {
+        const kept = { ...session.draft, editedAt: undefined };
+        session.draft = kept;
+        setDraft(kept);
+      }
+    }
+    lastSurface.current = nextSurface;
+  }, [scopedEditor, panelReadOK, readStamp, session]);
   // Virtual untouched draft follows the last confirmed read; no write or dirty flag on open.
   const draft: Draft | null =
     savedDraft ??
@@ -459,6 +476,14 @@ function DetailView({
   const panelCurrent = useRef(false);
   const panelCanWrite = scopedEditor && !readOnly && panelReadOK;
   const centralCurrent = useRef(false);
+  const activeOwner = useRef(false);
+  const refusedDraft = useRef<{ from: Draft; failed: Draft } | null>(null);
+  useLayoutEffect(() => {
+    activeOwner.current = central && readScope?.active === true && !staged && !readScope?.locked;
+    return () => {
+      activeOwner.current = false;
+    };
+  }, [central, readScope?.active, readScope?.locked, staged]);
   const centralCanDisplay = central && panelReadOK && readScope?.active === true;
   useLayoutEffect(() => {
     centralCurrent.current = centralCanDisplay;
@@ -525,8 +550,46 @@ function DetailView({
   );
   const leave = useDocumentLeave(
     () => (central ? currentDraftNeedsGuard() : needsGuard) && !transfer.current && !copyNew,
-    () => save(),
+    // Autosave can finish while this dialog is open. Only skip the write when
+    // the live owner has no draft or other input left to protect.
+    async () => {
+      if (
+        live.current &&
+        !session.draft &&
+        !transfer.current &&
+        !copyNew &&
+        !currentDraftNeedsGuard()
+      )
+        return true;
+      return save();
+    },
     !content && !copyNew,
+    false,
+    scopedEditor
+      ? () => {
+          const atRequest = session.draft;
+          return () => {
+            if (
+              !live.current ||
+              lock.current ||
+              transfer.current ||
+              inComposition.current ||
+              metaHeld.current
+            )
+              return false;
+            const now = session.draft;
+            const denied = refusedDraft.current;
+            if (
+              now &&
+              now !== atRequest &&
+              !(denied && denied.from === atRequest && denied.failed === now)
+            )
+              return false;
+            if (now) change(null);
+            return true;
+          };
+        }
+      : undefined,
   );
   useLayoutEffect(() => {
     if (!moveTarget || moveTarget.adopted || data.loading) return;
@@ -578,7 +641,10 @@ function DetailView({
   };
   // Central selection is a user operation, never a raw key replacement.
   // Keep a dirty owner if the existing dialog cancels, or a newer draft appears.
-  const requestCentralLeave = (proceed: () => boolean) => {
+  const requestCentralLeave = (proceed: () => boolean, selectionOnly = false) => {
+    // Leaving the active central selection is not permission to read, move or
+    // save it; BoundWorkspace independently validates the destination.
+    const ownerCanLeave = () => (selectionOnly ? activeOwner.current : centralCurrent.current);
     const canDecide = () =>
       live.current &&
       !lock.current &&
@@ -588,10 +654,22 @@ function DetailView({
       !copyNew;
     if (!central || !canDecide()) return false;
     if (canReplace()) return proceed();
-    if (!centralCurrent.current || !currentDraftNeedsGuard()) return false;
+    if (!ownerCanLeave() || !currentDraftNeedsGuard()) return false;
     const atRequest = session.draft;
     leave.ask(() => {
-      if (!canDecide() || !centralCurrent.current || (session.draft && session.draft !== atRequest))
+      const denied = refusedDraft.current;
+      if (
+        !canDecide() ||
+        !ownerCanLeave() ||
+        (session.draft &&
+          session.draft !== atRequest &&
+          !(
+            selectionOnly &&
+            denied &&
+            denied.from === atRequest &&
+            denied.failed === session.draft
+          ))
+      )
         return;
       // Save may have cleared the draft; otherwise this callback is the
       // existing dialog's explicit authorization to release the same draft.
@@ -611,7 +689,19 @@ function DetailView({
           confirmed.current === doc &&
           !unverifiedPatch.current &&
           !staged,
-        requestLeave: requestCentralLeave,
+        hasUnsavedInput: () => {
+          const d = session.draft;
+          return (
+            lock.current ||
+            inComposition.current ||
+            metaHeld.current ||
+            transfer.current ||
+            copyNew ||
+            (!!d &&
+              (d.state !== "normal" || Object.keys(changes(d.base, d.title, d.body)).length > 0))
+          );
+        },
+        requestLeave: (proceed) => requestCentralLeave(proceed, true),
       });
   });
   useLayoutEffect(
@@ -774,7 +864,9 @@ function DetailView({
       if (scopedEditor && e instanceof Refusal && (e.status === 401 || e.status === 403)) {
         panelCurrent.current = false;
         setDeniedAt({ serial: readsStarted.current, reason: "forbidden" });
-        change({ ...local, state: "failed" });
+        const failed: Draft = { ...local, state: "failed" };
+        refusedDraft.current = { from: local, failed };
+        change(failed);
         return false;
       }
       if (scopedEditor && !panelCurrent.current) {
@@ -836,12 +928,13 @@ function DetailView({
   if (scopedEditor && !panelReadOK) {
     // Preserve this instance's private draft, but no stale title/body, controls,
     // cached related data, or edit events are exposed while confirmation is pending.
-    if (!readScope?.displayAllowed) return null;
+    if (!readScope?.displayAllowed) return <>{leave.dialog}</>;
     const forbidden =
       (observedDenial && deniedAt?.reason === "forbidden") ||
       (data.error instanceof Refusal && (data.error.status === 401 || data.error.status === 403));
     return (
       <section aria-label="ノート確認">
+        {leave.dialog}
         <p role="status">
           {forbidden
             ? "このノートは閲覧できません"
