@@ -157,6 +157,26 @@ describe("WorkerApi", () => {
     });
   });
 
+  it("preserves live_progress_interval_ms in claim response when valid and omits when invalid", async () => {
+    const with900 = mockWorker(Response.json({ ...claim, live_progress_interval_ms: 900 }));
+    await expect(with900.api.claim(claimInput)).resolves.toEqual({
+      kind: "claimed",
+      claim: { ...claim, live_progress_interval_ms: 900 },
+    });
+
+    const withInvalid = mockWorker(Response.json({ ...claim, live_progress_interval_ms: 0 }));
+    await expect(withInvalid.api.claim(claimInput)).resolves.toEqual({
+      kind: "claimed",
+      claim,
+    });
+
+    const withString = mockWorker(Response.json({ ...claim, live_progress_interval_ms: "900" }));
+    await expect(withString.api.claim(claimInput)).resolves.toEqual({
+      kind: "claimed",
+      claim,
+    });
+  });
+
   it("posts progress to the dedicated endpoint with wire ownership fields", async () => {
     const { api, fetchFn } = mockWorker(Response.json({ accepted: true }));
 
@@ -166,7 +186,7 @@ describe("WorkerApi", () => {
         kind: "public_summary",
         text: "考え中",
       }),
-    ).resolves.toEqual({ accepted: true });
+    ).resolves.toEqual({ accepted: true, snapshotGeneration: null, snapshotSeq: null });
     expect(fetchFn).toHaveBeenCalledExactlyOnceWith(
       `${baseUrl}/api/v1/runner/jobs/job-1/progress`,
       expect.objectContaining({ method: "POST" }),
@@ -185,7 +205,65 @@ describe("WorkerApi", () => {
     const { api } = mockWorker(Response.json({ accepted: false }));
     await expect(
       api.reportProgress("job-1", ownership, { seq: 1, kind: "phase", phase: "作業中" }),
-    ).resolves.toEqual({ accepted: false });
+    ).resolves.toEqual({ accepted: false, snapshotGeneration: null, snapshotSeq: null });
+  });
+
+  it("parses snapshot_generation and snapshot_seq and treats invalid values as null", async () => {
+    const valid = mockWorker(
+      Response.json({ accepted: true, snapshot_generation: 3, snapshot_seq: 12 }),
+    );
+    await expect(
+      valid.api.reportProgress("job-1", ownership, { seq: 12, kind: "phase", phase: "作業中" }),
+    ).resolves.toEqual({ accepted: true, snapshotGeneration: 3, snapshotSeq: 12 });
+
+    const invalid = mockWorker(
+      Response.json({ accepted: true, snapshot_generation: 0, snapshot_seq: "12" }),
+    );
+    await expect(
+      invalid.api.reportProgress("job-1", ownership, { seq: 12, kind: "phase", phase: "作業中" }),
+    ).resolves.toEqual({ accepted: true, snapshotGeneration: null, snapshotSeq: null });
+
+    const partial = mockWorker(
+      Response.json({ accepted: true, snapshot_generation: 3, snapshot_seq: null }),
+    );
+    await expect(
+      partial.api.reportProgress("job-1", ownership, { seq: 12, kind: "phase", phase: "作業中" }),
+    ).resolves.toEqual({ accepted: true, snapshotGeneration: 3, snapshotSeq: null });
+  });
+
+  it("includes resend on the wire only when resend is true", async () => {
+    const withTrue = mockWorker(
+      Response.json({ accepted: true, snapshot_generation: 1, snapshot_seq: 2 }),
+    );
+    await withTrue.api.reportProgress("job-1", ownership, {
+      seq: 2,
+      kind: "public_summary",
+      text: "再送",
+      resend: true,
+    });
+    expect(JSON.parse(String(withTrue.fetchFn.mock.calls[0]?.[1]?.body))).toEqual({
+      lease_token: "lease-1",
+      attempt_generation: 1,
+      seq: 2,
+      kind: "public_summary",
+      text: "再送",
+      resend: true,
+    });
+
+    const withFalse = mockWorker(Response.json({ accepted: true }));
+    await withFalse.api.reportProgress("job-1", ownership, {
+      seq: 2,
+      kind: "public_summary",
+      text: "通常",
+      resend: false,
+    });
+    expect(JSON.parse(String(withFalse.fetchFn.mock.calls[0]?.[1]?.body))).toEqual({
+      lease_token: "lease-1",
+      attempt_generation: 1,
+      seq: 2,
+      kind: "public_summary",
+      text: "通常",
+    });
   });
 
   it("returns the report conflict reason", async () => {
