@@ -1,4 +1,5 @@
 import { type RefObject, type TextareaHTMLAttributes, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { flushSync } from "react-dom";
 import { readNoteIndex, type NoteIndex } from "../documents/note-index";
 import { current, hits, insert, trigger, noteProjection, rawOffset, editorOffset, editNotes, changedRange, wholeNoteSelection, type NoteProjection, type NoteMeta, type NoteScope } from "../documents/note-reference";
 
@@ -157,7 +158,12 @@ export function ReferenceTextArea({editor,conversation,scope,value,replaceDraft,
     refusedNative.current={...range,el,conversation,raw:value,
       expected:model.text.slice(0,a)+model.text.slice(b),
       type:back?"deleteContentBackward":"deleteContentForward",waitingBefore:fromKey};
-    reject("参照の削除を確定できませんでした。下書きと選択を保持します。",el,range,value);
+    const reportRefusal=()=>reject("参照の削除を確定できませんでした。下書きと選択を保持します。",el,range,value);
+    // Native beforeinput is registered directly, outside React's event handler.
+    // Commit only the refusal notice/selection restoration before native input
+    // may continue; never flush a successful draft write or change the refusal.
+    if(fromKey)reportRefusal();
+    else flushSync(reportRefusal);
     return false;
   };
   useLayoutEffect(()=>{
