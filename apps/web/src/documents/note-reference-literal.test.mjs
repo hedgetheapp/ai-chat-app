@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { noteProjection, wholeNoteSelection } from "./note-reference.ts";
+import { editNotes, noteProjection, wholeNoteSelection } from "./note-reference.ts";
 
 // R4-fix3 仕様（第3ラウンド再レビュー必須1件の閉鎖条件）：
 // コード例の中の参照表記は文字どおりに扱い、チップ化しない。
 // 対象は ①字下げコードブロック ②リストマーカー直後がタブ区切りのフェンス。
 // コード外の本物の参照は引き続き原子単位（チップ）として扱う。
+//
+// R4-fix4 仕様（第4ラウンド限定再レビュー必須1件の継続・閉鎖条件）：
+// ①段落を中断できない番号（2. など）はリスト開始として扱わない。見出し行・
+//   閉じたフェンスの直後（空行なし）でも字下げコードを開始できる。
+// ②リストが開始できる文脈でない所では、タブ区切りフェンスも開かない。
+// 閉鎖条件：①は表示・選択・原文削除が1文字だけ、②は参照全体だけ。
+// 既存対照（段落の継続行はコードにしない／割り込み可能なリストのフェンス）は維持する。
 
 const id = "01234567-89ab-7123-8def-000000000001";
 const token = `[📄 Note1](note:${id})`;
@@ -50,6 +57,72 @@ test("a real reference on its own is still an atomic chip (control)", () => {
 
 test("a reference inside a normal fenced block stays literal (control)", () => {
   const raw = "~~~md\n" + token + "\n~~~\n";
+  const p = noteProjection(raw);
+  assert.equal(p.runs.length, 0);
+  assert.equal(p.text, raw);
+});
+
+// ---- R4-fix4 ①：段落を中断できない番号はリスト開始ではない ----
+
+test("a '2.' paragraph line does not turn the following blank-separated 4-space line into list content", () => {
+  const raw = `注意事項：\n2. 先に出す例\n\n    ${token}\n`;
+  const p = noteProjection(raw);
+  assert.equal(p.runs.length, 0);
+  assert.equal(p.text, raw);
+  // コード例の中では「N」1文字の削除が原文の1文字だけを消す
+  const i = raw.indexOf("Note1");
+  assert.equal(editNotes(p, i, i + 1, "").text, raw.slice(0, i) + raw.slice(i + 1));
+});
+
+test("an indented line right after a heading (no blank line) starts indented code", () => {
+  const raw = `# 操作例\n    ${token}\n`;
+  const p = noteProjection(raw);
+  assert.equal(p.runs.length, 0);
+  assert.equal(p.text, raw);
+  const i = raw.indexOf("Note1");
+  assert.equal(editNotes(p, i, i + 1, "").text, raw.slice(0, i) + raw.slice(i + 1));
+});
+
+test("an indented line right after a closed fence (no blank line) starts indented code", () => {
+  const raw = `~~~md\ncode\n~~~\n    ${token}\n`;
+  const p = noteProjection(raw);
+  assert.equal(p.runs.length, 0);
+  assert.equal(p.text, raw);
+  const i = raw.indexOf("Note1");
+  assert.equal(editNotes(p, i, i + 1, "").text, raw.slice(0, i) + raw.slice(i + 1));
+});
+
+// ---- R4-fix4 ②：リストが開始できない文脈ではタブ区切りフェンスも開かない ----
+
+test("a '2.' line that cannot interrupt a paragraph does not open a tab-separated fence", () => {
+  const raw = `注意事項：\n2.\t~~~md\n    ${token}\n`;
+  const p = noteProjection(raw);
+  // 参照はコード外の本物なのでチップになり、選択・削除は参照全体だけになる
+  assert.equal(p.runs.length, 1);
+  const run = p.runs[0];
+  const sel = wholeNoteSelection(p, run.start + 2, run.start + 3);
+  assert.equal(sel.a, run.start);
+  assert.equal(sel.b, run.end);
+  assert.equal(editNotes(p, run.start + 1, run.start + 2, "").text, raw.replace(token, ""));
+});
+
+// ---- R4-fix4 の対照（直してはいけない側） ----
+
+test("a 4-space continuation line of an open paragraph stays a paragraph (control)", () => {
+  const raw = `段落の行\n    ${token}\n`;
+  const p = noteProjection(raw);
+  assert.equal(p.runs.length, 1);
+});
+
+test("a bullet list with a tab-separated fence after a paragraph still opens the fence (control)", () => {
+  const raw = `段落テキスト\n-\t~~~md\n    ${token}\n    ~~~\n`;
+  const p = noteProjection(raw);
+  assert.equal(p.runs.length, 0);
+  assert.equal(p.text, raw);
+});
+
+test("a '1.' list with a tab-separated fence after a paragraph still opens the fence (control)", () => {
+  const raw = `注意事項：\n1.\t~~~md\n    ${token}\n    ~~~\n`;
   const p = noteProjection(raw);
   assert.equal(p.runs.length, 0);
   assert.equal(p.text, raw);
