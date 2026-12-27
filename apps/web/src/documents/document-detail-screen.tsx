@@ -138,11 +138,18 @@ type ReadScope = {
   locked?: boolean;
   staged?: boolean;
   generation?: string;
+  /** Central only: selected owner can edit; hidden visited owners cannot write. */
+  active?: boolean;
 };
 export type PanelEditorControl = {
   canReplace: () => boolean;
   canMove: () => boolean;
   movable: boolean;
+};
+export type CentralEditorControl = {
+  canReplace: () => boolean;
+  canMove: () => boolean;
+  requestLeave: (proceed: () => boolean) => boolean;
 };
 export type MoveDraftSlot = { session?: Session };
 export type MoveTarget = {
@@ -158,7 +165,8 @@ export type MoveTarget = {
 type DetailProps = {
   moveTarget?: MoveTarget;
   panelProof?: { ready: () => void; fail: () => void };
-  surface?: "panel";
+  surface?: "panel" | "central";
+  registerCentralControl?: (id: string, control: CentralEditorControl | null) => void;
   registerPanelControl?: (id: string, control: PanelEditorControl | null) => void;
   id: string;
   content?: WindowContentProps;
@@ -170,6 +178,28 @@ type DetailProps = {
 export function DocumentDetail(props: DetailProps) {
   // A scoped editor is opt-in. Legacy panel readers and full/window callers
   // retain their old dispatch. Do not mount an unbound panel editor.
+  if (props.surface === "central") {
+    const scope = props.readScope;
+    if (
+      !scope ||
+      props.content ||
+      props.moveTarget ||
+      props.chrome === "panel" ||
+      (scope.project !== null && (!scope.project || !scope.conversation)) ||
+      typeof scope.minimumRevision !== "number" ||
+      !Number.isSafeInteger(scope.minimumRevision) ||
+      scope.minimumRevision < 0 ||
+      !Number.isSafeInteger(scope.revision) ||
+      !scope.generation
+    )
+      return <p role="status">ノートの所属を確認できません</p>;
+    return (
+      <DetailView
+        key={JSON.stringify(["central", scope.conversation ?? null, scope.project, props.id])}
+        {...props}
+      />
+    );
+  }
   if (props.surface === "panel") {
     if (props.chrome !== "panel" || !props.readScope?.conversation)
       return <p role="status">ノートの所属を確認できません</p>;
@@ -283,13 +313,16 @@ function DetailView({
   readScope,
   panelProof,
   registerPanelControl,
+  registerCentralControl,
 }: DetailProps) {
   const noteSource = useNoteSource();
   const panel = surface === "panel";
-  const bound = !!moveTarget || panel,
-    boundProject = panel ? readScope?.project : moveTarget?.project,
-    minimumRevision = panel ? readScope?.minimumRevision : moveTarget?.minimumRevision;
-  const readStamp = panel
+  const central = surface === "central";
+  const scopedEditor = panel || central;
+  const bound = !!moveTarget || scopedEditor,
+    boundProject = scopedEditor ? readScope?.project : moveTarget?.project,
+    minimumRevision = scopedEditor ? readScope?.minimumRevision : moveTarget?.minimumRevision;
+  const readStamp = scopedEditor
     ? JSON.stringify([
         id,
         readScope?.conversation,
@@ -299,6 +332,7 @@ function DetailView({
         readScope?.generation,
       ])
     : null;
+  const centralMayRead = !central || readScope?.displayAllowed === true;
   const verifiedRead = useRef<string | null>(null);
   const readsStarted = useRef(0),
     verifiedSerial = useRef(0);
@@ -311,6 +345,7 @@ function DetailView({
   const load = useCallback(
       async (s: AbortSignal) => {
         const serial = ++readsStarted.current;
+        if (!centralMayRead) throw new Error("中央一覧の所属を確認できません");
         const next = await detail(id, s);
         if (
           bound &&
@@ -330,7 +365,7 @@ function DetailView({
         }
         return next;
       },
-      [id, bound, boundProject, minimumRevision, readStamp],
+      [id, bound, boundProject, minimumRevision, readStamp, centralMayRead],
     ),
     data = useResource(load),
     doc = data.value,
@@ -340,10 +375,11 @@ function DetailView({
     !doc ||
     doc.doc_status === "archived" ||
     (!!doc.project_id && (project?.status !== "active" || projects.isLoading || projects.error));
-  const staged = (!!moveTarget && !moveTarget.adopted) || (panel && !!readScope?.staged);
-  const observedDenial = panel && deniedAt !== null && verifiedSerial.current <= deniedAt.serial;
+  const staged = (!!moveTarget && !moveTarget.adopted) || (scopedEditor && !!readScope?.staged);
+  const observedDenial =
+    scopedEditor && deniedAt !== null && verifiedSerial.current <= deniedAt.serial;
   const panelReadOK =
-    panel &&
+    scopedEditor &&
     !observedDenial &&
     !!readScope?.displayAllowed &&
     !!doc &&
@@ -358,7 +394,8 @@ function DetailView({
   const readOnly =
     accessBlocked ||
     staged ||
-    (panel && (!panelReadOK || !!readScope?.locked || unverifiedPatch.current));
+    (scopedEditor && (!panelReadOK || !!readScope?.locked || unverifiedPatch.current)) ||
+    (central && readScope?.active !== true);
   const dirtyIds = useUnsavedChanges().dirtyIds;
   const wm = useWindows(),
     nav = useNavigate(),
@@ -366,7 +403,7 @@ function DetailView({
     root = useRef<HTMLElement>(null);
   const [session] = useState<Session>(
     () =>
-      (panel ? undefined : moveTarget ? moveTarget.draftSlot.session : handoffs.get(id)) ?? {
+      (scopedEditor ? undefined : moveTarget ? moveTarget.draftSlot.session : handoffs.get(id)) ?? {
         draft: null,
         pos: { a: 0, z: 0, top: 0 },
         scroll: 0,
@@ -399,7 +436,7 @@ function DetailView({
     (doc && !readOnly && !data.error && editOpen
       ? { base: doc, title: doc.title, body: doc.content_md, state: "normal" }
       : null);
-  const [notice] = useState(() => (content || panel ? undefined : approvalNotices.get(id)));
+  const [notice] = useState(() => (content || scopedEditor ? undefined : approvalNotices.get(id)));
   const [openRelated, setOpenRelated] = useState(false);
   const consumeRelated = useCallback(() => setOpenRelated(false), []);
   useEffect(() => {
@@ -412,7 +449,15 @@ function DetailView({
   const dirty = !!draft && Object.keys(changes(draft.base, draft.title, draft.body)).length > 0;
   const needsGuard = dirty || busy || (!!savedDraft && savedDraft.state !== "normal");
   const panelCurrent = useRef(false);
-  const panelCanWrite = panel && !readOnly && panelReadOK;
+  const panelCanWrite = scopedEditor && !readOnly && panelReadOK;
+  const centralCurrent = useRef(false);
+  const centralCanDisplay = central && panelReadOK && readScope?.active === true;
+  useLayoutEffect(() => {
+    centralCurrent.current = centralCanDisplay;
+    return () => {
+      centralCurrent.current = false;
+    };
+  }, [centralCanDisplay]);
   useLayoutEffect(() => {
     panelCurrent.current = panelCanWrite;
     return () => {
@@ -430,17 +475,17 @@ function DetailView({
     };
   }, []);
   useLayoutEffect(() => {
-    if (!panel) return;
+    if (!scopedEditor) return;
     live.current = true;
     return () => {
       live.current = false;
       panelCurrent.current = false;
       if (lock.current && session.draft) session.draft = { ...session.draft, state: "unknown" };
     };
-  }, [panel, session]);
+  }, [scopedEditor, session]);
   useEffect(() => {
-    if (panel && !panelReadOK) peek(null);
-  }, [panel, panelReadOK]);
+    if (scopedEditor && !panelReadOK) peek(null);
+  }, [scopedEditor, panelReadOK]);
   const loaded = !!doc;
   useEffect(() => {
     if (!loaded) return;
@@ -449,15 +494,29 @@ function DetailView({
   }, [loaded, id, session, bound]);
   const copyPane = copyNew && draft && doc ? content : undefined;
   // Only the visible form owns the host key; the original draft still exists behind it.
-  const guardedPanel = panel && (composing || metadataHeld);
+  const guardedPanel = scopedEditor && (composing || metadataHeld);
+  const currentDraftNeedsGuard = () => {
+    const current = session.draft;
+    return (
+      needsGuard ||
+      lock.current ||
+      inComposition.current ||
+      metaHeld.current ||
+      (!!current &&
+        (current.state !== "normal" ||
+          Object.keys(changes(current.base, current.title, current.body)).length > 0))
+    );
+  };
   useRegisterUnsavedChanges(
-    panel
-      ? `panel:${JSON.stringify([readScope?.conversation, id])}`
-      : (!copyPane && content?.dirtyId) || `s18:${id}`,
+    central
+      ? `central:${JSON.stringify([readScope?.conversation ?? null, boundProject, id])}`
+      : panel
+        ? `panel:${JSON.stringify([readScope?.conversation, id])}`
+        : (!copyPane && content?.dirtyId) || `s18:${id}`,
     needsGuard || guardedPanel,
   );
   const leave = useDocumentLeave(
-    () => needsGuard && !transfer.current && !copyNew,
+    () => (central ? currentDraftNeedsGuard() : needsGuard) && !transfer.current && !copyNew,
     () => save(),
     !content && !copyNew,
   );
@@ -497,6 +556,50 @@ function DetailView({
             0))
     );
   };
+  // Central selection is a user operation, never a raw key replacement.
+  // Keep a dirty owner if the existing dialog cancels, or a newer draft appears.
+  const requestCentralLeave = (proceed: () => boolean) => {
+    const canDecide = () =>
+      live.current &&
+      !lock.current &&
+      !inComposition.current &&
+      !metaHeld.current &&
+      !transfer.current &&
+      !copyNew;
+    if (!central || !canDecide()) return false;
+    if (canReplace()) return proceed();
+    if (!centralCurrent.current || !currentDraftNeedsGuard()) return false;
+    const atRequest = session.draft;
+    leave.ask(() => {
+      if (!canDecide() || !centralCurrent.current || (session.draft && session.draft !== atRequest))
+        return;
+      // Save may have cleared the draft; otherwise this callback is the
+      // existing dialog's explicit authorization to release the same draft.
+      if (proceed() && session.draft) change(null);
+    });
+    return true;
+  };
+  useLayoutEffect(() => {
+    if (central)
+      registerCentralControl?.(id, {
+        canReplace,
+        canMove: () =>
+          panelReadOK &&
+          !readScope?.locked &&
+          canReplace() &&
+          !session.draft &&
+          confirmed.current === doc &&
+          !unverifiedPatch.current &&
+          !staged,
+        requestLeave: requestCentralLeave,
+      });
+  });
+  useLayoutEffect(
+    () => () => {
+      if (central) registerCentralControl?.(id, null);
+    },
+    [central, id, registerCentralControl],
+  );
   const canPanelMove = () =>
     panelCurrent.current &&
     canReplace() &&
@@ -516,7 +619,7 @@ function DetailView({
     [panel, id, registerPanelControl],
   );
   useLayoutEffect(() => {
-    if (!panel || !readScope?.displayAllowed) return;
+    if (!scopedEditor || !readScope?.displayAllowed) return;
     if (data.error || observedDenial) {
       panelProof?.fail();
       return;
@@ -533,7 +636,7 @@ function DetailView({
     }
     panelProof?.ready();
   }, [
-    panel,
+    scopedEditor,
     readScope?.displayAllowed,
     readScope?.locked,
     data.error,
@@ -549,7 +652,7 @@ function DetailView({
   ]);
 
   // Keep the draft bound to this accepted move only, never to a global ID or another login.
-  const draftSlot = panel ? undefined : moveTarget?.draftSlot;
+  const draftSlot = scopedEditor ? undefined : moveTarget?.draftSlot;
   useLayoutEffect(() => {
     if (!draftSlot) return;
     draftSlot.session = session;
@@ -563,7 +666,7 @@ function DetailView({
     const current = session.draft;
     if (
       !current ||
-      (panel && !panelCurrent.current) ||
+      (scopedEditor && !panelCurrent.current) ||
       metaHeld.current ||
       readOnly ||
       data.error ||
@@ -607,7 +710,7 @@ function DetailView({
       );
       if (!live.current) return false;
       if (
-        panel &&
+        scopedEditor &&
         (!panelCurrent.current ||
           boundProject === undefined ||
           !isMovableNote(saved, { id, project: boundProject }))
@@ -648,13 +751,13 @@ function DetailView({
     } catch (e) {
       if (!live.current) return false;
       const local = session.draft ?? current;
-      if (panel && e instanceof Refusal && (e.status === 401 || e.status === 403)) {
+      if (scopedEditor && e instanceof Refusal && (e.status === 401 || e.status === 403)) {
         panelCurrent.current = false;
         setDeniedAt({ serial: readsStarted.current, reason: "forbidden" });
         change({ ...local, state: "failed" });
         return false;
       }
-      if (panel && !panelCurrent.current) {
+      if (scopedEditor && !panelCurrent.current) {
         change({ ...local, state: "unknown" });
         return false;
       }
@@ -710,7 +813,7 @@ function DetailView({
   // This is the same DetailView that will remain mounted on adoption. Until then,
   // no DOM editor, action controls, or route/window transfer can be activated.
   if (staged) return null;
-  if (panel && !panelReadOK) {
+  if (scopedEditor && !panelReadOK) {
     // Preserve this instance's private draft, but no stale title/body, controls,
     // cached related data, or edit events are exposed while confirmation is pending.
     if (!readScope?.displayAllowed) return null;
@@ -770,7 +873,7 @@ function DetailView({
       />
     );
   function switchForm(button: HTMLElement) {
-    if (panel || !doc || busy || metadataHeld) return;
+    if (scopedEditor || !doc || busy || metadataHeld) return;
     if (
       !content &&
       wm.windows.some((w) => w.key === `note:${id}` || dirtyIds.has(`window:${w.key}`))
@@ -934,7 +1037,7 @@ function DetailView({
             >
               <span aria-hidden="true">≡</span>
             </button>
-          ) : panel ? null : moveTarget ? (
+          ) : scopedEditor ? null : moveTarget ? (
             <button
               type="button"
               className="s18-note-nav-icon"
@@ -979,7 +1082,7 @@ function DetailView({
         </header>
       )}
       {!noteChrome && <div className="s18-note-toggles" ref={setActionSlot} />}
-      {!panel && (
+      {!scopedEditor && (
         <nav>
           {(!noteChrome || panelList) && <Back project={doc.project_id} content={content} />}{" "}
           <button
@@ -1234,7 +1337,7 @@ function DetailView({
         </Dialog>
       )}
       <p role="status">{message}</p>
-      {!panel && (companionTarget ? createPortal(companion, companionTarget) : companion)}
+      {!scopedEditor && (companionTarget ? createPortal(companion, companionTarget) : companion)}
       {headingOwnsTitle && <NoteFooter updatedAt={doc.updated_at}>{footerStatus}</NoteFooter>}
     </section>
   );

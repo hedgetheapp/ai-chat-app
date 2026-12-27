@@ -14,7 +14,7 @@ import { BoardProject } from "../board/pane";
 import { operationsFor } from "../board/store";
 import { FetchErrorView } from "../components/anomaly";
 import { Button } from "../components/ui/button";
-import { DocumentList } from "../documents/document-list-screen";
+import { NotesWorkspace } from "../documents/notes-workspace";
 import { useOutboxEngine, useProjects } from "../frame";
 import { cn } from "../lib/utils";
 import { ProjectMembersScreen } from "../settings/project-members-screen";
@@ -22,6 +22,7 @@ import { ConversationApiError, fetchConversations, fetchMainConversation } from 
 import { ConversationView } from "./conversation-view";
 import { conversationSessionStore } from "./store";
 import { ThreadIndex } from "./thread-index";
+import { VisitedSurface } from "./thread-panels";
 import { useThreadWorkspace } from "./thread-workspace";
 import type {
   ConversationDetail,
@@ -636,16 +637,28 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
           </div>
         ) : null}
 
-        {/* S17 ドキュメント一覧 */}
-        {workspace.activeTab === "documents" ? (
+        {/* S17/S18: retain the visited surface across ordinary project tab switches.
+            The bound workspace is removed when the existing scope proof is lost. */}
+        <VisitedSurface visible={workspace.activeTab === "documents"}>
           <div className="min-h-0 w-full flex-1">
-            <DocumentList
-              project={projectId}
+            <NotesWorkspace
+              scope={
+                !loading &&
+                !error &&
+                !projectsLoading &&
+                !projectLookupError &&
+                project &&
+                detail?.id &&
+                detail.scope_type === "project_stream" &&
+                detail.project_id === projectId
+                  ? { project: projectId, conversation: detail.id, locked: isArchived }
+                  : null
+              }
               name={projectName}
-              archivedProject={isArchived || projectLookupError}
+              visible={workspace.activeTab === "documents"}
             />
           </div>
-        ) : null}
+        </VisitedSurface>
 
         {/* S6 メンバー編成 */}
         {workspace.activeTab === "members" ? (
@@ -667,5 +680,5 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
  * S17 未所属ノート一覧。
  */
 export function UnaffiliatedNotesPlaceholderScreen() {
-  return <DocumentList />;
+  return <NotesWorkspace scope={{ project: null, conversation: null, locked: false }} />;
 }

@@ -855,3 +855,86 @@
   outline: 1px solid var(--color-accent);
   outline-offset: -1px;
 }
+
+/* Fix-C3: central workspace only. No existing note rules are replaced. */
+.central-notes {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.central-notes-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  min-height: 40px;
+  border-bottom: 1px solid var(--color-border);
+}
+.central-notes-bar button {
+  min-width: 40px;
+  min-height: 36px;
+}
+.central-notes-panes {
+  display: grid;
+  grid-template-columns: minmax(0, 0.6fr) minmax(0, 1fr);
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  transition: grid-template-columns 180ms ease;
+}
+.central-notes-list,
+.central-notes-editor {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+.central-notes-list-inner {
+  min-height: 100%;
+  transform: translateX(0);
+  transition: transform 180ms ease;
+}
+.central-notes-narrow-toggle {
+  display: none;
+}
+@media (min-width: 960px) {
+  .central-notes[data-wide-list="closed"] .central-notes-panes {
+    grid-template-columns: minmax(0, 0fr) minmax(0, 1fr);
+  }
+  .central-notes[data-wide-list="closed"] .central-notes-list {
+    overflow: hidden;
+    visibility: hidden;
+  }
+  .central-notes[data-wide-list="closed"] .central-notes-list-inner {
+    transform: translateX(-100%);
+  }
+  .central-notes[data-has-editor="false"] .central-notes-panes {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 0fr);
+  }
+}
+@media (width < 960px) {
+  .central-notes-wide-toggle {
+    display: none;
+  }
+  .central-notes-narrow-toggle {
+    display: inline-flex;
+  }
+  .central-notes-panes {
+    display: flex;
+    transition: none;
+  }
+  .central-notes-list,
+  .central-notes-editor {
+    flex: 1 1 0;
+  }
+  .central-notes[data-narrow-pane="editor"] .central-notes-list,
+  .central-notes[data-narrow-pane="list"] .central-notes-editor {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .central-notes-panes,
+  .central-notes-list-inner {
+    transition: none;
+  }
+}

@@ -33,9 +33,19 @@ export type NoteSelectionIntent = {
   reason: "initial" | "row" | "hash";
 };
 
+export type CentralListSnapshot = {
+  generation: number;
+  rows: readonly { id: string; revision: number }[] | null;
+};
 type SelectionMode = {
   selectedId: string | null;
   onSelect: (intent: NoteSelectionIntent) => void;
+  onSnapshot?: (snapshot: CentralListSnapshot) => void;
+  enabled?: boolean;
+  deniedIds?: ReadonlySet<string>;
+  canCreate?: () => boolean;
+  canMove?: (id: string) => boolean;
+  onRelease?: (id: string) => void;
 };
 
 type ListProps = {
@@ -78,10 +88,36 @@ function DocumentListContents({
   }
   // One gate per mounted list owner, including its manual/initial/segment reads.
   const [updates] = useState(createDocumentListUpdates);
+  const selectionRef = useRef(selection);
+  useLayoutEffect(() => {
+    selectionRef.current = selection;
+  }, [selection]);
+  const serial = useRef(0);
+  const confirmedList = useRef<{ generation: number; key: string; docs: Doc[] } | null>(null);
+  const readKey = JSON.stringify([project, filters.archived, target]);
+  const invalidate = useCallback(() => {
+    confirmedList.current = null;
+    const generation = ++serial.current;
+    selectionRef.current?.onSnapshot?.({ generation, rows: null });
+    return generation;
+  }, []);
   const load = useCallback(
-    (s: AbortSignal) =>
-      updates.read(() => listing(project, filters.archived || target !== null, s)),
-    [project, filters.archived, target, updates],
+    async (s: AbortSignal) => {
+      const generation = invalidate();
+      const docs = await updates.read(() =>
+        listing(project, filters.archived || target !== null, s),
+      );
+      if (
+        !s.aborted &&
+        serial.current === generation &&
+        docs.every((d) => d.project_id === project) &&
+        new Set(docs.map((d) => d.id)).size === docs.length
+      ) {
+        confirmedList.current = { generation, key: readKey, docs };
+      }
+      return docs;
+    },
+    [project, filters.archived, target, updates, readKey, invalidate],
   );
   const data = useResource(load);
   const currentRefresh = useRef(data.refresh);
@@ -90,8 +126,17 @@ function DocumentListContents({
   }, [data.refresh]);
   useLayoutEffect(() => {
     if (create) return;
-    return updates.listen(window, () => currentRefresh.current());
-  }, [create, updates]);
+    const onChanged = (event: Event) => {
+      const changed: unknown = (event as CustomEvent<{ id?: unknown }>).detail?.id;
+      if (selectionRef.current?.onSnapshot && typeof changed === "string") invalidate();
+    };
+    window.addEventListener("notes:document-updated", onChanged);
+    const stop = updates.listen(window, () => currentRefresh.current());
+    return () => {
+      stop();
+      window.removeEventListener("notes:document-updated", onChanged);
+    };
+  }, [create, updates, invalidate]);
   const match =
     target !== null &&
     data.value?.find((d) => d.project_id === project && encodeURIComponent(d.id) === target);
@@ -110,7 +155,28 @@ function DocumentListContents({
   const initialOffered = useRef(false);
   const hashObserved = useRef<string | null>(null);
   const hashOffered = useRef<string | null>(null);
-  const fresh = !!data.value && !data.loading && !data.error && !create;
+  const boundSelection = !!selection?.onSnapshot;
+  const proof = confirmedList.current;
+  const fresh =
+    !!data.value &&
+    !data.loading &&
+    !data.error &&
+    !create &&
+    (!boundSelection || (proof?.key === readKey && proof.docs === data.value));
+  const snapshotSink = selection?.onSnapshot;
+  useLayoutEffect(() => {
+    if (!snapshotSink) return;
+    snapshotSink({
+      generation: proof?.generation ?? serial.current,
+      rows:
+        fresh && proof
+          ? proof.docs
+              .filter((d) => ordinary(d, { id: d.id, project }))
+              .map(({ id, revision }) => ({ id, revision }))
+          : null,
+    });
+  }, [snapshotSink, proof, fresh, project]);
+  const displayRows = boundSelection && !fresh ? [] : rows;
   const selectable = (d: Doc) => !archivedProject && ordinary(d, { id: d.id, project });
   const intent = (d: Doc, reason: NoteSelectionIntent["reason"]): NoteSelectionIntent => ({
     id: d.id,
@@ -123,7 +189,7 @@ function DocumentListContents({
       hashObserved.current = target;
       hashOffered.current = null;
     }
-    if (!selection || !fresh || archivedProject) return;
+    if (!selection || selection.enabled === false || !fresh || archivedProject) return;
     if (target !== null) {
       if (hashOffered.current === target || !match || !ordinary(match, { id: match.id, project }))
         return;
@@ -132,12 +198,12 @@ function DocumentListContents({
       selection.onSelect({ id: match.id, project, revision: match.revision, reason: "hash" });
     } else {
       if (initialOffered.current || selection.selectedId !== null) return;
-      const first = rows[0];
+      const first = boundSelection ? rows.find((d) => ordinary(d, { id: d.id, project })) : rows[0];
       if (!first || !ordinary(first, { id: first.id, project })) return;
       initialOffered.current = true;
       selection.onSelect({ id: first.id, project, revision: first.revision, reason: "initial" });
     }
-  }, [target, selection, fresh, archivedProject, match, project, rows]);
+  }, [target, selection, fresh, archivedProject, match, project, rows, boundSelection]);
   useEffect(() => {
     const remember = () => memory.set(key, { filters, top: top.current, focus: focus.current });
     remember();
@@ -155,7 +221,15 @@ function DocumentListContents({
   }, [data.value]);
   if (create)
     return (
-      <CreateForm locked={archivedProject} project={project} name={name} cancel={() => C(false)} />
+      <CreateForm
+        locked={archivedProject}
+        project={project}
+        name={name}
+        cancel={() => {
+          C(false);
+          if (boundSelection) void data.refresh();
+        }}
+      />
     );
   const total = (data.value ?? []).filter(
     (d) => (d.doc_status === "archived") === filters.archived,
@@ -192,7 +266,14 @@ function DocumentListContents({
         )}
       </nav>
       {!archivedProject && !filters.archived && (
-        <button type="button" onClick={() => C(true)}>
+        <button
+          type="button"
+          onClick={() => {
+            if (selection?.canCreate?.() === false) return;
+            if (boundSelection) invalidate();
+            C(true);
+          }}
+        >
           新規ノートを作成
         </button>
       )}
@@ -220,7 +301,12 @@ function DocumentListContents({
         </fieldset>
       </div>
       <Feedback {...data} retry={() => void data.refresh()} />
-      {data.value && !rows.length && (
+      {boundSelection && !fresh && !data.loading && !data.error && (
+        <button type="button" onClick={() => void data.refresh()}>
+          一覧を再確認
+        </button>
+      )}
+      {data.value && (!boundSelection || fresh) && !rows.length && (
         <p>
           {total ? (
             <>
@@ -239,7 +325,13 @@ function DocumentListContents({
         </p>
       )}
       <ul className="doc-list-rows">
-        {rows.map((d) => {
+        {displayRows.map((d) => {
+          if (selection?.deniedIds?.has(d.id))
+            return (
+              <li key={d.id} className="doc-result-row">
+                ノートの内容を確認できません
+              </li>
+            );
           const aiReferenceOn =
             !!d.project_id && d.doc_status === "canonical" && d.is_pinned_context === 1;
           const sourceAttrs = source({
@@ -251,10 +343,12 @@ function DocumentListContents({
               !data.error &&
               !archivedProject &&
               !filters.archived &&
-              ordinary(d, { id: d.id, project }),
-            permit: (fn) => fn(),
+              ordinary(d, { id: d.id, project }) &&
+              selection?.canMove?.(d.id) !== false,
+            permit: (fn) => (selection?.canMove?.(d.id) !== false ? fn() : undefined),
             release: () => {
-              /* list remains where it was */
+              /* Existing move core invokes release only after adoption. */
+              selection?.onRelease?.(d.id);
             },
           });
           const inPlace = !!selection && selectable(d);
@@ -276,7 +370,7 @@ function DocumentListContents({
             )
               return;
             event.preventDefault();
-            if (!fresh || !selection) return;
+            if (!fresh || !selection || selection.enabled === false) return;
             initialOffered.current = true;
             selection.onSelect(intent(d, "row"));
           };
