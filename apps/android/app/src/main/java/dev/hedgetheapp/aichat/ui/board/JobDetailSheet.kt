@@ -87,16 +87,16 @@ import java.util.Locale
                         }
                         // A blue pill does not grant approval: no approved user-message reference exists.
                         SheetPill("✓ 承認する", enabled = false, modifier = Modifier.weight(1f),
-                            kind = PillKind.Primary, onClick = {})
+                            kind = SheetPillKind.Primary, onClick = {})
                     }
                     SheetPill("差し戻し", writeReady && opts.reject, Modifier.fillMaxWidth()) { dialog = Write.Reject }
                 } else {
                     if (job?.cancel_requested == true) Text("停止を要求済み")
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (opts?.stop == true) SheetPill("手動停止", writeReady, Modifier.weight(1f),
-                            PillKind.Destructive) { dialog = Write.Cancel }
+                            SheetPillKind.Destructive) { dialog = Write.Cancel }
                         SheetPill("元の会話を開く", convId != null && !s.writing, Modifier.weight(1f),
-                            PillKind.Primary) { convId?.let(navigate) }
+                            SheetPillKind.Primary) { convId?.let(navigate) }
                     }
                 }
             }
@@ -118,25 +118,25 @@ import java.util.Locale
 
 private const val SheetHeightFraction = 0.82f
 
-private enum class PillKind { Neutral, Primary, Destructive }
+private enum class SheetPillKind { Neutral, Primary, Destructive }
 
 @Composable private fun SheetPill(label: String, enabled: Boolean, modifier: Modifier = Modifier,
-                                  kind: PillKind = PillKind.Neutral, onClick: () -> Unit) {
-    val fill = if (kind == PillKind.Primary) ChatColor.Accent else ChatColor.Surface
+                                  kind: SheetPillKind = SheetPillKind.Neutral, onClick: () -> Unit) {
+    val fill = if (kind == SheetPillKind.Primary) ChatColor.Accent else ChatColor.Surface
     val ink = when (kind) {
-        PillKind.Primary -> ChatColor.AccentForeground
-        PillKind.Neutral -> ChatColor.Foreground
-        PillKind.Destructive -> ChatColor.DestructiveForeground
+        SheetPillKind.Primary -> ChatColor.AccentForeground
+        SheetPillKind.Neutral -> ChatColor.Foreground
+        SheetPillKind.Destructive -> ChatColor.DestructiveForeground
     }
     val outline = when (kind) {
-        PillKind.Primary -> null
-        PillKind.Neutral -> BorderStroke(1.dp, ChatColor.BorderStrong)
-        PillKind.Destructive -> BorderStroke(1.dp, ChatColor.DestructiveBorder)
+        SheetPillKind.Primary -> null
+        SheetPillKind.Neutral -> BorderStroke(1.dp, ChatColor.BorderStrong)
+        SheetPillKind.Destructive -> BorderStroke(1.dp, ChatColor.DestructiveBorder)
     }
     Button(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 44.dp),
         shape = CircleShape, border = outline,
         colors = ButtonDefaults.buttonColors(containerColor = fill, contentColor = ink,
-            disabledContainerColor = fill, disabledContentColor = if (kind == PillKind.Primary) ink else ChatColor.SubtleForeground),
+            disabledContainerColor = fill, disabledContentColor = if (kind == SheetPillKind.Primary) ink else ChatColor.SubtleForeground),
         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) {
         Text(label, style = MaterialTheme.typography.labelLarge)
     }

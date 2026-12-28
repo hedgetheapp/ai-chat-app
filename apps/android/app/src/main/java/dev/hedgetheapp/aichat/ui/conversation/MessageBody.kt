@@ -49,7 +49,7 @@ internal fun MessageBody(text: String) {
                 Surface(shape = RoundedCornerShape(10.dp), color = ChatColor.Surface,
                     contentColor = ChatColor.Foreground, border = BorderStroke(1.dp, ChatColor.Border)) {
                     Text(block.text, modifier = Modifier.padding(10.dp).horizontalScroll(rememberScrollState()),
-                        style = ChatType.Mono, softWrap = false)
+                        style = ChatType.Body.copy(fontFamily = ChatType.Mono), softWrap = false)
                 }
             } else {
                 Text(block.text, style = ChatType.Body, color = ChatColor.Foreground)
