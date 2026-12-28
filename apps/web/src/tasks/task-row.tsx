@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { PROJECT_ICON_PRESETS } from "../frame/project-icon-presets";
 import { linked } from "./api";
 import { linkCountVersion, subscribeLinkCounts } from "./link-count";
 import { NoteChip } from "./note-chip";
 import { projectName } from "./presentation";
+import { tasks } from "./store";
 import { type DocumentInfo, type Option, statuses, type Task } from "./types";
 
-const symbols = { todo: "○", in_progress: "◉", done: "✓", deferred: "◷", cancelled: "⊘" } as const;
+const symbols = { todo: "○", in_progress: "◐", done: "✓", deferred: "◷", cancelled: "⊘" } as const;
 export function TaskRow({
   row,
   projects,
@@ -48,52 +50,86 @@ export function TaskRow({
     },
     [],
   );
+  const next =
+    row.status === "todo"
+      ? "in_progress"
+      : row.status === "in_progress"
+        ? "done"
+        : row.status === "done"
+          ? "todo"
+          : null;
+  const project = projects.find((p) => p.id === row.project_id);
+  const preset = project && "icon_preset_id" in project ? project.icon_preset_id : null;
+  const color = project
+    ? (PROJECT_ICON_PRESETS.find((p) => p.id === preset) ?? PROJECT_ICON_PRESETS[0])?.color
+    : undefined;
   return (
     <>
       <button
         type="button"
-        className="t25-edit-hit"
-        disabled={disabled}
-        aria-label={row.title + "を編集、" + statuses[row.status]}
-        onClick={() => open("edit")}
-        onPointerDown={(e) => {
-          cancel();
-          if (e.button !== 0 || !e.isPrimary) return;
-          press.current = {
-            x: e.clientX,
-            y: e.clientY,
-            timer: window.setTimeout(() => {
-              press.current = null;
-              open("edit");
-            }, 520),
-          };
+        className="t25-status-cycle"
+        disabled={disabled || !next}
+        aria-label={
+          row.title +
+          "：" +
+          statuses[row.status] +
+          (next ? " → " + statuses[next] : "（編集で変更）")
+        }
+        onClick={() => {
+          if (next) void tasks.status(row, next);
         }}
-        onPointerMove={(e) => {
-          if (
-            press.current &&
-            Math.hypot(e.clientX - press.current.x, e.clientY - press.current.y) > 8
-          )
-            cancel();
-        }}
-        onPointerUp={cancel}
-        onPointerCancel={cancel}
-        onPointerLeave={cancel}
-        onBlur={cancel}
       >
-        <span className="t25-symbol" aria-hidden="true">
-          {symbols[row.status]}
-        </span>
-        <span>
-          <strong>{row.title}</strong>
-          <small>
-            {projectName(projects, row.project_id)} · {statuses[row.status]}
-          </small>
-        </span>
+        {symbols[row.status]}
       </button>
-      {info?.docs?.map((doc) => (
-        <NoteChip key={doc.id} doc={doc} />
-      ))}
-      {info?.docs === null && <small>関連ノートを取得できません</small>}
+      <div className="t25-row-content">
+        <button
+          type="button"
+          className="t25-edit-hit"
+          disabled={disabled}
+          aria-label={row.title + "を編集、" + statuses[row.status]}
+          onClick={() => open("edit")}
+          onPointerDown={(e) => {
+            cancel();
+            if (e.button !== 0 || !e.isPrimary) return;
+            press.current = {
+              x: e.clientX,
+              y: e.clientY,
+              timer: window.setTimeout(() => {
+                press.current = null;
+                open("edit");
+              }, 520),
+            };
+          }}
+          onPointerMove={(e) => {
+            if (
+              press.current &&
+              Math.hypot(e.clientX - press.current.x, e.clientY - press.current.y) > 8
+            )
+              cancel();
+          }}
+          onPointerUp={cancel}
+          onPointerCancel={cancel}
+          onPointerLeave={cancel}
+          onBlur={cancel}
+        >
+          <span>
+            <strong>{row.title}</strong>
+            <small className="t25-row-meta">
+              <span
+                className="t25-project-dot"
+                aria-hidden="true"
+                style={{ backgroundColor: color }}
+              />
+              {projectName(projects, row.project_id)}{" "}
+              <span className="t25-status-pill">{statuses[row.status]}</span>
+            </small>
+          </span>
+        </button>
+        {info?.docs?.map((doc) => (
+          <NoteChip key={doc.id} doc={doc} />
+        ))}
+        {info?.docs === null && <small>関連ノートを取得できません</small>}
+      </div>
     </>
   );
 }

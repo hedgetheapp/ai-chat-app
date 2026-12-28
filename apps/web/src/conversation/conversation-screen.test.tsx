@@ -268,6 +268,12 @@ class MockResizeObserver {
     this.targets.clear();
   }
 
+  static forTarget(target: Element): MockResizeObserver {
+    const observer = MockResizeObserver.instances.find((instance) => instance.targets.has(target));
+    if (!observer) throw new Error("No ResizeObserver registered for the target");
+    return observer;
+  }
+
   triggerWidth(width: number): void {
     const entries: ResizeObserverEntry[] = [];
     for (const target of this.targets) {
@@ -1649,8 +1655,8 @@ describe("Conversation screen & component tests (T-23)", () => {
     });
   });
 
-  describe("A1 ProjectWorkspaceScreen (929px 境界・手動切替・退避＆復帰・ペイン境界・状態保持)", () => {
-    it("switches layout at 929px boundary, evacuates/restores manual panes mode, keeps board in the companion, and preserves conversation state across tabs", async () => {
+  describe("A1 ProjectWorkspaceScreen (929px 境界・幅による退避＆復帰・ペイン境界・状態保持)", () => {
+    it("switches layout at 929px boundary, automatically falls back and restores panes without a layout switcher, keeps board in the companion, and preserves conversation state across tabs", async () => {
       globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
       const engine = createTestEngine("a1-workspace");
       enginesToStop.push(engine);
@@ -1726,11 +1732,16 @@ describe("Conversation screen & component tests (T-23)", () => {
         toJSON: () => ({}),
       });
 
-      // 929px 以上 → 自動モードで左右ペイン表示（ただしボードは右コンパニオン専任のため区切りは無い）
-      const observer = MockResizeObserver.instances[0];
-      expect(observer).toBeDefined();
+      const observer = MockResizeObserver.forTarget(workspaceEl);
+      const conversationPane = screen.getByTestId("s9-conversation-pane");
+      const expectNoSwitcher = () => {
+        expect(screen.queryByTestId("a1-layout-switcher")).not.toBeInTheDocument();
+        expect(screen.queryByRole("group", { name: "表示方法" })).not.toBeInTheDocument();
+        expect(screen.queryAllByTestId(/^layout-mode-/)).toHaveLength(0);
+      };
+      // 広幅：会話の下限は340px。ボードは右コンパニオン専任のため区切りはない。
       act(() => {
-        observer?.triggerWidth(1100);
+        observer.triggerWidth(1100);
       });
       expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
       expect(screen.getByTestId("s9-board-pane")).toBeInTheDocument();
@@ -1738,12 +1749,13 @@ describe("Conversation screen & component tests (T-23)", () => {
       expect(screen.getByTestId("s9-conversation-pane")).not.toHaveClass("hidden");
       expect(screen.getByTestId("s9-conversation-pane")).toBeVisible();
 
-      // 手動「左右ペイン」を選んでも、中央にボードは無いためペイン区切りは表示されない
-      fireEvent.click(screen.getByTestId("layout-mode-panes"));
-      expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
+      expectNoSwitcher();
+      expect(conversationPane.style.minWidth).toBe("340px");
 
-      // 手動「ビュー切替」で単独表示に切替、コンポーザに入力して別タブ移動→復帰で状態保持を確認
-      fireEvent.click(screen.getByTestId("layout-mode-tabs"));
+      // 928px：単独表示で下書きを入力し、タブ移動から戻しても保持されること。
+      act(() => observer.triggerWidth(928));
+      expectNoSwitcher();
+      expect(conversationPane.style.minWidth).toBe("");
       expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
 
       const composerInput = screen.getByTestId(
@@ -1769,30 +1781,33 @@ describe("Conversation screen & component tests (T-23)", () => {
         (screen.getByTestId("composer-input-conv-proj-alpha") as HTMLTextAreaElement).value,
       ).toBe("タブ切替で消えない下書き");
 
-      // 手動「左右ペイン」に戻して幅を 928px へ縮小 → ビュー切替へ退避（左右ペインボタン無効化）
-      fireEvent.click(screen.getByTestId("layout-mode-panes"));
+      // ボタン操作なしで929pxに戻すだけでペインになり、928pxで退避。
+      act(() => observer.triggerWidth(929));
+      expect(conversationPane.style.minWidth).toBe("340px");
       expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
 
       act(() => {
-        observer?.triggerWidth(928);
+        observer.triggerWidth(928);
       });
       expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
-      expect(screen.getByTestId("layout-mode-panes")).toBeDisabled();
+      expect(conversationPane.style.minWidth).toBe("");
+      expectNoSwitcher();
 
       // 中央にボードペインは存在しないため、幅 1100 で会話タブを選んでから 928px へ縮小しても
       // 中央の会話ペインが表示され、中央のボードペインは表示されない。
-      act(() => observer?.triggerWidth(1100));
+      act(() => observer.triggerWidth(1100));
       fireEvent.click(screen.getByTestId("project-tab-conversation"));
-      act(() => observer?.triggerWidth(928));
+      act(() => observer.triggerWidth(928));
       expect(screen.getByTestId("s9-conversation-pane")).not.toHaveClass("hidden");
       expect(screen.getByTestId("s9-conversation-pane")).toBeVisible();
       expect(screen.getByTestId("s9-board-pane")).not.toBeVisible();
 
-      // 幅が 929px 以上に戻ると左右ペインボタンは有効に戻るが、ペイン区切りは出ない
+      // 境界値ちょうどで会話ペインの下限が復帰し、操作バー・中央区切りは出ない。
       act(() => {
-        observer?.triggerWidth(929);
+        observer.triggerWidth(929);
       });
-      expect(screen.getByTestId("layout-mode-panes")).not.toBeDisabled();
+      expect(conversationPane.style.minWidth).toBe("340px");
+      expectNoSwitcher();
       expect(screen.queryByTestId("a1-pane-divider")).not.toBeInTheDocument();
     });
 
@@ -1857,12 +1872,12 @@ describe("Conversation screen & component tests (T-23)", () => {
       });
 
       // 929px 以上の広幅で左右ペイン表示にする
-      const observer = MockResizeObserver.instances[0];
-      expect(observer).toBeDefined();
+      const observer = MockResizeObserver.forTarget(screen.getByTestId("a1-pane-area"));
       act(() => {
-        observer?.triggerWidth(1100);
+        observer.triggerWidth(1100);
       });
-      fireEvent.click(screen.getByTestId("layout-mode-panes"));
+      expect(screen.getByTestId("s9-conversation-pane").style.minWidth).toBe("340px");
+      expect(screen.queryByTestId("a1-layout-switcher")).not.toBeInTheDocument();
 
       // U-12: 左右ペイン表示中に activeTab が board になっても中央ボードは表示せず、
       // 右コンパニオンのボードを開いて会話タブへ戻す。
