@@ -34,5 +34,5 @@ private val ChatScheme = lightColorScheme(
 
 @Composable
 fun AiChatTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = ChatScheme, typography = ChatTypography, content = content)
+    MaterialTheme(colorScheme = ChatScheme, typography = ChatTypography, shapes = ChatShapes, content = content)
 }
