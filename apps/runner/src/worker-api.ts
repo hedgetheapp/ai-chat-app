@@ -570,6 +570,8 @@ export class WorkerApi {
       seen.add(next);
       req = { kind: "history_full", cursor: next };
     }
+  }
+
   async fetchContext(
     jobId: string,
     ownership: Ownership,
