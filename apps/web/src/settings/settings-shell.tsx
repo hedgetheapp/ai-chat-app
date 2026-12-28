@@ -38,9 +38,7 @@ const readDesktopServer = () => true;
 
 export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () => boolean } = {}) {
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, readDesktopServer);
-  const categories = SETTINGS_CATEGORIES.filter(
-    (category) => !("hash" in category) || !desktop,
-  );
+  const categories = SETTINGS_CATEGORIES.filter((category) => !("hash" in category) || !desktop);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const locationHash = useRouterState({ select: (s) => s.location.hash.replace(/^#/, "") });
   const pendingCount = useOutboxPendingCount();
@@ -59,10 +57,12 @@ export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () 
       {categories.map((category) => {
         const { to, label, Icon } = category;
         const hash = "hash" in category ? category.hash : undefined;
+        // 「稼働情報」行が表示対象に無い幅（PC）では、その hash の現在地は
+        // 同じ pathname の「アカウント」行が引き受ける（表示対象と現在地判定の対応）。
         const isCurrent =
           (pathname === to &&
             (to !== "/settings/account" ||
-              (hash ? locationHash === hash : locationHash !== "account-system"))) ||
+              (hash ? locationHash === hash : locationHash !== "account-system" || desktop))) ||
           (to === "/settings/providers" && pathname === SETTINGS_INDEX_PATH);
         return (
           <Link

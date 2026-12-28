@@ -104,6 +104,43 @@ describe("U-31 アカウントの稼働情報", () => {
     fireEvent.click(fold);
     expect(within(section).queryByRole("button", { name: "再試行" })).toBeNull();
   });
+  // アプリ側の明示の現在地は強調クラスで識別する（aria-current は Router が
+  // to 一致の行へ自動付与するため、アプリ側判定の識別には使えない）。
+  const emphasized = (links: HTMLElement[]) =>
+    links.filter(
+      (link) =>
+        link.classList.contains("bg-surface") &&
+        link.classList.contains("font-semibold") &&
+        link.classList.contains("text-accent"),
+    );
+  it("広幅では稼働情報の現在地をアカウント行が引き受ける", {
+    timeout: 60000,
+  }, async () => {
+    vi.stubGlobal("innerWidth", 1440);
+    mount("/settings/account#account-system");
+    const list = await screen.findByTestId("settings-category-list", undefined, {
+      timeout: 20000,
+    });
+    const nav = within(list).getByRole("navigation", { name: "設定ナビゲーション" });
+    const links = within(nav).getAllByRole("link");
+    expect(links).toHaveLength(5);
+    expect(within(nav).queryByRole("link", { name: "稼働情報" })).toBeNull();
+    const accountLink = within(nav).getByRole("link", { name: "アカウント" });
+    expect(emphasized(links)).toEqual([accountLink]);
+  });
+  it("狭幅では稼働情報の現在地は稼働情報行だけが担う", {
+    timeout: 60000,
+  }, async () => {
+    mount("/settings/account#account-system");
+    const list = await screen.findByTestId("settings-category-list", undefined, {
+      timeout: 20000,
+    });
+    const nav = within(list).getByRole("navigation", { name: "設定ナビゲーション" });
+    const links = within(nav).getAllByRole("link");
+    expect(links).toHaveLength(6);
+    const systemLink = within(nav).getByRole("link", { name: "稼働情報" });
+    expect(emphasized(links)).toEqual([systemLink]);
+  });
   it("初回失敗は未取得、再試行で取得した後の失敗は前回確認と区別する", {
     timeout: 60000,
   }, async () => {
