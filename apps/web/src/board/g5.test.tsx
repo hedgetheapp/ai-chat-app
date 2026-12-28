@@ -262,7 +262,9 @@ it("S13 replaces only its drawer; safe fields, one exit, footer outside scroll, 
     expect(current.textContent).not.toMatch(
       /前任ジョブ|後継ジョブ|遷移元へ戻る|フローティングで開く/,
     );
-    expect(current.outerHTML).not.toMatch(/private-test-value|internal-test-value/);
+    // 必須3：公開済みの execution_session.id は表示する。provider 側 ID は出さない。
+    expect(current.outerHTML).not.toMatch(/private-test-value/);
+    expect(current).toHaveTextContent("AI実行セッションID：internal-test-value");
     expect(current).toHaveTextContent("実使用モデル：approved-model");
     expect(current).toHaveTextContent("推論レベル：未確認");
     expect(current).toHaveTextContent("入力 0 トークン");
