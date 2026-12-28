@@ -296,6 +296,7 @@ function ConfirmedBubble({
         className={mobile ? "cv-b2-panel cv-b2-sheet" : "cv-b2-panel"}
         data-closing={closing || undefined}
         inert={closing || undefined}
+        aria-hidden={closing || undefined}
         style={
           mobile
             ? undefined
@@ -312,7 +313,7 @@ function ConfirmedBubble({
         <button
           type="button"
           disabled={!thread}
-          aria-label={threadLabel}
+          aria-description={threadLabel}
           data-testid={threadTestId}
           onClick={() => choose(thread)}
         >
@@ -354,7 +355,7 @@ function ConfirmedBubble({
         if (!plain(e.target)) return;
         e.preventDefault();
         if (android && gesture.current && !gesture.current.pressed) return;
-        if (!point) open(e.clientX, e.clientY);
+        if (!point || closeTimer.current !== null) open(e.clientX, e.clientY);
       }}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget) return;

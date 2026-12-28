@@ -1759,13 +1759,18 @@ export function ConversationView({
                             expandedThread.threadConversationId === null ? (
                               // Only the main recovery store can have a null expandedThreads entry.
                               // Newly opened pending slots have their own panel above.
-                              <div data-cv-thread="" className="flex min-h-0 flex-col gap-2">
+                              <div
+                                data-cv-thread=""
+                                data-testid={`inline-thread-pending-${row.message_id}`}
+                                className="flex min-h-0 flex-col gap-2"
+                              >
                                 <header className="flex items-center justify-between px-3 py-2">
                                   <strong>未完了のスレッドを回復</strong>
                                   <Button
                                     type="button"
                                     variant="ghost"
                                     size="sm"
+                                    aria-label="スレッドを閉じる"
                                     onClick={() => {
                                       if (
                                         conversationSessionStore.isPendingThreadSubmitting(
