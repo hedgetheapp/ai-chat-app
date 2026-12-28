@@ -13,7 +13,6 @@ import { BoardStore, BoardView, badge, useBoardLanding } from "../board";
 import { BoardProject } from "../board/pane";
 import { operationsFor } from "../board/store";
 import { FetchErrorView } from "../components/anomaly";
-import { Button } from "../components/ui/button";
 import { NotesWorkspace } from "../documents/notes-workspace";
 import { useOutboxEngine, useProjects } from "../frame";
 import { cn } from "../lib/utils";
@@ -24,12 +23,7 @@ import { conversationSessionStore } from "./store";
 import { ThreadIndex } from "./thread-index";
 import { VisitedSurface } from "./thread-panels";
 import { useThreadWorkspace } from "./thread-workspace";
-import type {
-  ConversationDetail,
-  LandingRequest,
-  ProjectLayoutMode,
-  ProjectViewTab,
-} from "./types";
+import type { ConversationDetail, LandingRequest, ProjectViewTab } from "./types";
 
 // message は既存のルート検索仕様のまま。追加の宛先と目的は hash に閉じ込める。
 function useRouteLanding() {
@@ -203,12 +197,6 @@ export const PROJECT_TABS: readonly { readonly id: ProjectViewTab; readonly labe
   { id: "documents", label: "ノート" },
 ];
 
-const LAYOUT_MODES: readonly { readonly id: ProjectLayoutMode; readonly label: string }[] = [
-  { id: "auto", label: "自動" },
-  { id: "panes", label: "左右ペイン" },
-  { id: "tabs", label: "ビュー切替" },
-];
-
 /**
  * S9 プロジェクト作業領域＋A1 外枠（ルート `/projects/$projectId`、判断8・9・10）。
  */
@@ -373,10 +361,8 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     return () => loadOwner.current?.abort();
   }, [loadProjectConversation]);
 
-  const canUsePanes = containerWidth >= LAYOUT_PANES_MIN_CONTENT_PX;
   const isPanesLayout =
-    canUsePanes &&
-    workspace.layoutMode !== "tabs" &&
+    containerWidth >= LAYOUT_PANES_MIN_CONTENT_PX &&
     (workspace.activeTab === "conversation" || workspace.activeTab === "board");
   const isMobile = useSyncExternalStore(subscribeMobile, readMobile, desktopSnapshot);
 
@@ -491,34 +477,6 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
       data-testid="screen-s9-project-workspace"
       className="flex h-full min-h-[420px] flex-col gap-3"
     >
-      {/* A1 レイアウト切替バー */}
-      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 rounded-[var(--radius-lg)] border border-border bg-surface px-3 py-2">
-        {/* A1 表示方法切替（自動／左右ペイン／ビュー切替） */}
-        <fieldset
-          aria-label="表示方法"
-          data-testid="a1-layout-switcher"
-          className="m-0 flex items-center gap-1 border-0 p-0"
-        >
-          {LAYOUT_MODES.map((mode) => {
-            const selected = workspace.layoutMode === mode.id;
-            const disabled = mode.id === "panes" && !canUsePanes;
-            return (
-              <Button
-                key={mode.id}
-                variant={selected ? "default" : "outline"}
-                size="sm"
-                disabled={disabled}
-                aria-pressed={selected}
-                data-testid={`layout-mode-${mode.id}`}
-                onClick={() => conversationSessionStore.setLayoutMode(projectId, mode.id)}
-              >
-                {mode.label}
-              </Button>
-            );
-          })}
-        </fieldset>
-      </div>
-
       {/* メイン作業領域（会話コンポーネントは他タブ切替時もアンマウントせず状態を保持する・判断8） */}
       <div
         ref={workspaceRef}
