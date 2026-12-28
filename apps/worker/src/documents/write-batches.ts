@@ -110,6 +110,7 @@ export function buildApproveRevisionWriteBatch(
         .prepare(
           `UPDATE documents
            SET doc_status = 'canonical',
+               is_favorite = 0,
                is_pinned_context = CASE
                  WHEN ? = 1 THEN (SELECT is_pinned_context FROM documents WHERE id = ?)
                  ELSE 0
@@ -147,6 +148,7 @@ export function buildApproveRevisionWriteBatch(
           `UPDATE documents
            SET doc_status = 'archived',
                is_pinned_context = 0,
+               is_favorite = 0,
                revision = revision + 1,
                updated_at = ?
            WHERE id = ?

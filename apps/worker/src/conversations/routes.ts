@@ -245,7 +245,25 @@ function computeSyncSummary(jobs: readonly SyncJobSnapshotRow[]): {
   return { needs_attention: needsAttention, auto_progressing: autoProgressing };
 }
 
-function toJobSnapshot(row: SyncJobSnapshotRow, progress?: JobLiveProgressRow): SyncJobSnapshot {
+type SyncJobSnapshotRowWithGeneration = SyncJobSnapshotRow & {
+  attempt_generation: number;
+};
+
+type SyncJobSnapshotWithLive = SyncJobSnapshot & {
+  live_generation: number | null;
+  live_seq: number | null;
+  job_generation: number;
+};
+
+type JobLiveProgressRowWithMeta = JobLiveProgressRow & {
+  attempt_generation: number;
+  accepted_seq: number;
+};
+
+function toJobSnapshot(
+  row: SyncJobSnapshotRowWithGeneration,
+  progress?: JobLiveProgressRowWithMeta,
+): SyncJobSnapshotWithLive {
   const error = displayError(row.error_code, row.error_message);
   const live = progress && !isTerminalJobStatus(row.status) ? progress : undefined;
   return {
@@ -266,6 +284,9 @@ function toJobSnapshot(row: SyncJobSnapshotRow, progress?: JobLiveProgressRow): 
     updated_at: row.updated_at,
     live_phase: live?.kind === "phase" ? live.phase : null,
     live_summary: live?.kind === "public_summary" ? live.live_text : null,
+    live_generation: live ? live.attempt_generation : null,
+    live_seq: live ? live.accepted_seq : null,
+    job_generation: row.attempt_generation,
   };
 }
 
@@ -279,7 +300,7 @@ function attachPublicSteps(row: MessageRowWithStepsJson): MessageWithPublicSteps
   return parsed ? { ...rest, public_steps: parsed } : rest;
 }
 
-type OrderedSyncJobRow = SyncJobSnapshotRow & { created_at: string | null };
+type OrderedSyncJobRow = SyncJobSnapshotRowWithGeneration & { created_at: string | null };
 
 const syncTextEncoder = new TextEncoder();
 
@@ -300,6 +321,7 @@ function compareSyncSqliteText(a: string | null, b: string | null): number {
 }
 
 const SELECT_SYNC_JOB_COLUMNS = `id, message_id, target_member_id, turn_seq, status, cancel_requested,
+       attempt_generation,
        baton_source_type, baton_source_member_id, baton_source_job_id,
        result_message_id, error_code, error_message,
        started_at, ended_at, updated_at, created_at`;
@@ -645,9 +667,9 @@ export function registerConversationRoutes(
         db.prepare(conversationSyncPlanSql.threadReplyCounts).bind(id),
         db
           .prepare(
-            `SELECT p.job_id AS job_id, p.kind AS kind, p.phase AS phase, p.live_text AS live_text
+            `SELECT p.job_id AS job_id, p.attempt_generation AS attempt_generation, p.accepted_seq AS accepted_seq, p.kind AS kind, p.phase AS phase, p.live_text AS live_text
            FROM job_live_progress p
-           JOIN ai_jobs j ON j.id = p.job_id
+           JOIN ai_jobs j ON j.id = p.job_id AND p.attempt_generation = j.attempt_generation
            WHERE j.conversation_id = ?`,
           )
           .bind(id),
@@ -677,8 +699,8 @@ export function registerConversationRoutes(
         compareSyncSqliteText(a.id, b.id),
     );
     const summary = computeSyncSummary(rawJobs);
-    const progressByJobId = new Map<string, JobLiveProgressRow>();
-    for (const row of (progressRes?.results ?? []) as JobLiveProgressRow[]) {
+    const progressByJobId = new Map<string, JobLiveProgressRowWithMeta>();
+    for (const row of (progressRes?.results ?? []) as JobLiveProgressRowWithMeta[]) {
       progressByJobId.set(row.job_id, row);
     }
     const jobSnapshot = rawJobs.map((row) => toJobSnapshot(row, progressByJobId.get(row.id)));

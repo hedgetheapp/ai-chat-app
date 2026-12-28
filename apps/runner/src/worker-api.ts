@@ -92,6 +92,7 @@ export type ClaimResponse = {
   };
   confirmed_history: HistoryEntry[];
   auxiliary_context?: AuxiliaryContext;
+  live_progress_interval_ms?: number;
 };
 
 type ClaimWireResponse = Omit<ClaimResponse, "job"> & {
@@ -102,6 +103,14 @@ export type Ownership = {
   leaseToken: string;
   generation: number;
 };
+
+export type RunnerContextRequest =
+  | { kind: "document"; documentId: string }
+  | { kind: "history_full"; cursor?: string };
+
+export type RunnerContextResult =
+  | { kind: "ok"; body: Record<string, unknown> }
+  | { kind: "conflict"; reason: string };
 
 export type SessionOutcome = {
   mode: string;
@@ -137,6 +146,13 @@ export type ProgressReportBody = {
   kind: "phase" | "public_summary";
   phase?: string;
   text?: string;
+  resend?: boolean;
+};
+
+export type ProgressReportResult = {
+  accepted: boolean;
+  snapshotGeneration: number | null;
+  snapshotSeq: number | null;
 };
 
 export type LimitBreakdown = {
@@ -252,6 +268,14 @@ function retryAfterSec({ headers, body }: ApiResponse): number {
   return 1;
 }
 
+function readPositiveSafeInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function readPositiveFiniteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
 const defaultTimeoutMs = 30_000;
 
 export class WorkerApi {
@@ -327,8 +351,42 @@ export class WorkerApi {
         ...(claim.auxiliary_context !== undefined
           ? { auxiliary_context: claim.auxiliary_context }
           : {}),
+        ...(readPositiveFiniteNumber(claim.live_progress_interval_ms) !== null
+          ? { live_progress_interval_ms: claim.live_progress_interval_ms }
+          : {}),
       },
     };
+  }
+
+  async fetchContext(
+    jobId: string,
+    ownership: Ownership,
+    request: RunnerContextRequest,
+    signal?: AbortSignal,
+  ): Promise<RunnerContextResult> {
+    const response = await this.post(
+      `${jobsPath}/${encodeURIComponent(jobId)}/context`,
+      {
+        ...wireOwnership(ownership),
+        ...(request.kind === "document"
+          ? { kind: "document", document_id: request.documentId }
+          : { kind: "history_full", cursor: request.cursor }),
+      },
+      signal,
+    );
+    if (response.status === 409) {
+      const reason = response.body?.reason;
+      const error = response.body?.error;
+      return {
+        kind: "conflict",
+        reason: typeof reason === "string" ? reason : typeof error === "string" ? error : "unknown",
+      };
+    }
+    const body = successBody<Record<string, unknown>>(response);
+    if (body.job_id !== jobId || body.attempt_generation !== ownership.generation) {
+      throw new WorkerApiError(200, "context_identity_mismatch");
+    }
+    return { kind: "ok", body };
   }
 
   async started(
@@ -409,16 +467,21 @@ export class WorkerApi {
     jobId: string,
     ownership: Ownership,
     body: ProgressReportBody,
-  ): Promise<{ accepted: boolean }> {
+  ): Promise<ProgressReportResult> {
     const response = await this.post(`${jobsPath}/${encodeURIComponent(jobId)}/progress`, {
       ...wireOwnership(ownership),
       seq: body.seq,
       kind: body.kind,
       ...(body.phase !== undefined ? { phase: body.phase } : {}),
       ...(body.text !== undefined ? { text: body.text } : {}),
+      ...(body.resend === true ? { resend: true } : {}),
     });
     if (response.status !== 200) unexpectedResponse(response);
-    return { accepted: response.body?.accepted === true };
+    return {
+      accepted: response.body?.accepted === true,
+      snapshotGeneration: readPositiveSafeInt(response.body?.snapshot_generation),
+      snapshotSeq: readPositiveSafeInt(response.body?.snapshot_seq),
+    };
   }
 
   async cancelled(
@@ -450,24 +513,31 @@ export class WorkerApi {
     return { kind: "ok", body: successBody<T>(response) };
   }
 
-  private async post(path: string, fields: Record<string, unknown>): Promise<ApiResponse> {
+  private async post(
+    path: string,
+    fields: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<ApiResponse> {
     // リクエスト単位の期限を設け、応答が開いたままの接続に呼び出し側が占有され続けないようにする。
     // タイムアウトは通信失敗として扱う（started では従来どおり「起動せず放棄」になる）。
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref?.();
-    const request: RequestInit = {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.authToken}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify(fields),
-      signal: controller.signal,
-    };
-
+    const onAbort = () => controller.abort(signal?.reason);
     try {
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+      const request: RequestInit = {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.authToken}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(fields),
+        signal: controller.signal,
+      };
+
       let response: Response;
       try {
         response = await this.fetchFn(`${this.baseUrl}${path}`, request);
@@ -507,6 +577,7 @@ export class WorkerApi {
       return { status, headers, body };
     } finally {
       // 401/403 の早期 throw を含め、すべての経路でタイマーを解除する。
+      signal?.removeEventListener("abort", onAbort);
       clearTimeout(timer);
     }
   }

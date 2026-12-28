@@ -32,6 +32,7 @@ import {
   buildClaimLessonRecheckStatement,
   buildClaimLessonSelectionStatement,
 } from "../lessons/usage";
+import { LIVE_PROGRESS_INTERVAL_MS, resolveLiveProgressMode } from "../live-progress";
 import type { BudgetTracker } from "../observability/budget";
 import {
   explanation,
@@ -55,7 +56,7 @@ import {
   type TaskOrganizeContext,
   validateAndNormalizeProposal,
 } from "../tasks/organize-proposal";
-import { notifyConversationChanged } from "../web-sync-notify";
+import { notifyConversationChanged, notifyLiveClear } from "../web-sync-notify";
 import type { RouteOptions } from "./acceptance";
 import { processPendingHandoffs } from "./baton";
 import { normalizePublicSteps, readPublicSteps, serializePublicSteps } from "./public-steps";
@@ -83,6 +84,7 @@ type Ownership = {
 
 type Provider = {
   provider_key: string;
+  adapter_type: string;
   supports_server_session: number;
 };
 
@@ -296,7 +298,9 @@ function readCompleteArtifact(raw: unknown): CompleteArtifact | null {
 
 function readProvider(db: D1Database, id: string): Promise<Provider | null> {
   return db
-    .prepare("SELECT provider_key, supports_server_session FROM ai_providers WHERE id = ?")
+    .prepare(
+      "SELECT provider_key, adapter_type, supports_server_session FROM ai_providers WHERE id = ?",
+    )
     .bind(id)
     .first<Provider>();
 }
@@ -341,7 +345,9 @@ async function countedProvider(
   if (!budget) return readProvider(db, id);
   const [result] = await db.batch<Provider>([
     db
-      .prepare("SELECT provider_key, supports_server_session FROM ai_providers WHERE id = ?")
+      .prepare(
+        "SELECT provider_key, adapter_type, supports_server_session FROM ai_providers WHERE id = ?",
+      )
       .bind(id),
   ]);
   budget.recordD1("result_commit", result?.meta.rows_read ?? 0, result?.meta.rows_written ?? 0);
@@ -403,6 +409,15 @@ function invalidateAttemptSessions(
       job.execution_session_id,
       ...guard.binds,
     );
+}
+
+async function clearLiveProgress(env: WorkerEnv, jobId: string): Promise<void> {
+  try {
+    if (resolveLiveProgressMode(env) === "off") return;
+    await notifyLiveClear(env, jobId);
+  } catch {
+    // 掃除経路の失敗は確定済みの業務応答へ波及させない。
+  }
 }
 
 type ClaimGates = { pinnedCaps: boolean; crossrefV2: boolean; contextFetch: boolean };
@@ -685,6 +700,7 @@ async function claimCandidate(
       } catch {
         // 通知経路の失敗は確定済みの状態遷移へ波及させない。
       }
+      await clearLiveProgress(env, job.id);
     }
     return "unresumable";
   }
@@ -761,7 +777,8 @@ async function claimCandidate(
   const fingerprint = firstClaim
     ? await computeHistoryFingerprint(base)
     : job.base_history_fingerprint;
-  const replay = provider.provider_key === "chatgpt_plan";
+  const replay =
+    provider.provider_key === "chatgpt_plan" || provider.adapter_type === "openai_http";
   const sessionBinds = [
     job.conversation_id,
     job.target_member_id,
@@ -982,6 +999,7 @@ async function claimCandidate(
     // 通知経路の失敗は確定済みの業務応答へ波及させない。
   }
 
+  const liveProgressMode = resolveLiveProgressMode(env);
   const {
     failure_diagnostic: _privateDiagnostic,
     auxiliary_document_snapshot: _privateSnapshot,
@@ -1001,6 +1019,7 @@ async function claimCandidate(
       execution_session_id: session?.id ?? null,
     },
     confirmed_history: displayHistory,
+    ...(liveProgressMode === "on" ? { live_progress_interval_ms: LIVE_PROGRESS_INTERVAL_MS } : {}),
     ...(organizeContext ? { organize_context: organizeContext } : {}),
     ...(auxiliaryContext ? { auxiliary_context: auxiliaryContext } : {}),
   };
@@ -1117,7 +1136,8 @@ function commitSession(
   nowIso: string,
   guard: GenerationGuard,
 ): D1PreparedStatement[] {
-  const replay = provider.provider_key === "chatgpt_plan";
+  const replay =
+    provider.provider_key === "chatgpt_plan" || provider.adapter_type === "openai_http";
   const values = {
     provider_session_id: replay ? null : (outcome.provider_session_id ?? null),
     session_mode: replay ? "client_history_replay" : "server_managed_aux",
@@ -1967,6 +1987,7 @@ export function registerRunnerJobRoutes(
           // 通知経路の失敗は確定済みの業務応答へ波及させない。
         }
       }
+      await clearLiveProgress(c.env, id);
       return completeAck(
         db,
         resultId,
@@ -2078,6 +2099,7 @@ export function registerRunnerJobRoutes(
           } catch {
             // 通知経路の失敗は確定済みの業務応答へ波及させない。
           }
+          await clearLiveProgress(c.env, id);
         }
         // B6: 再試行を続ける時（状態は running のまま）のエラー表示の変化を通知する。
         if (retry) {
@@ -2183,6 +2205,7 @@ export function registerRunnerJobRoutes(
             // 通知経路の失敗は確定済みの業務応答へ波及させない。
           }
         }
+        await clearLiveProgress(c.env, id);
         return c.json({ status });
       }
       job = await getJob(db, id);

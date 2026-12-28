@@ -514,6 +514,7 @@ const doc = (id: string, revision = 1, status: Doc["doc_status"] = "canonical"):
   title: id,
   content_md: id,
   is_pinned_context: 0,
+  is_favorite: 0,
   base_document_id: null,
   base_document_revision: null,
   created_at: "2026-12-24T00:00:00Z",
