@@ -1,5 +1,6 @@
 import { Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { Mail } from "lucide-react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { OfflineNotice, StatusBanner } from "../../components/anomaly";
 import { FullDateTime } from "../../components/time";
 import { Button } from "../../components/ui/button";
@@ -21,6 +22,108 @@ export function shortLocalTime(value: string | number) {
       }).format(date)
     : "不明";
 }
+// The mounted frame owns fetching, retry and last-known state. The account route
+// subscribes to its committed view; opening settings never starts a second poller.
+type SystemSnapshot = {
+  status: EvaluatedRunnerStatus;
+  vm: EvaluatedRunnerStatus;
+  stale: boolean;
+  paused: boolean;
+  online: boolean;
+  zeroProviders: boolean;
+  syncing: boolean;
+  retry: () => void;
+};
+let currentSystem: SystemSnapshot | null = null;
+const systemListeners = new Set<() => void>();
+function publishSystem(snapshot: SystemSnapshot | null) {
+  currentSystem = snapshot;
+  for (const notify of systemListeners) notify();
+}
+function subscribeSystem(notify: () => void) {
+  systemListeners.add(notify);
+  return () => {
+    systemListeners.delete(notify);
+  };
+}
+const readSystem = () => currentSystem;
+const noSystem = () => null;
+
+export function AccountSystemSection() {
+  const view = useSyncExternalStore(subscribeSystem, readSystem, noSystem);
+  const [open, setOpen] = useState(false);
+  const failed = !view || view.status.kind === "fetch_failed";
+  const stateLabel =
+    !view || (failed && !view.stale)
+      ? "未取得"
+      : view.stale
+        ? `前回確認：${view.vm.label}`
+        : view.vm.label;
+  const heartbeat = view?.vm.lastHeartbeatAt;
+  return (
+    <section
+      id="account-system"
+      aria-labelledby="account-system-heading"
+      className="min-w-0 space-y-2 border-t border-border pt-4"
+    >
+      <h2 id="account-system-heading" className="font-semibold">
+        システム
+      </h2>
+      <button
+        type="button"
+        className="flex w-full min-w-0 items-center gap-2 text-left text-sm"
+        aria-expanded={open}
+        aria-controls="account-system-details"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span aria-hidden="true">{open ? "⌄" : "›"}</span>
+        <span className="shrink-0">実行側 VM</span>
+        <span
+          aria-hidden="true"
+          className="inline-flex size-3 shrink-0 items-center overflow-hidden"
+        >
+          <PresenceDot
+            status={failed ? "unavailable" : (view?.vm.presenceStatus ?? "unavailable")}
+            label={stateLabel}
+            className="shrink-0"
+          />
+        </span>
+        <span className="min-w-0 truncate">
+          {stateLabel} ・ 最終応答 {heartbeat != null ? shortLocalTime(heartbeat) : "未取得"}
+        </span>
+      </button>
+      <div id="account-system-details" hidden={!open}>
+        {open && (
+          <div className="space-y-2 text-sm text-muted-foreground">
+            <p>{view?.status.description ?? "稼働情報は未取得です"}</p>
+            {view?.status.lastHeartbeatAt && (
+              <p>
+                最終応答 <FullDateTime value={view.status.lastHeartbeatAt} />
+              </p>
+            )}
+            {view?.status.lastFetchedAt && (
+              <p>
+                最終取得 <FullDateTime value={view.status.lastFetchedAt} />
+              </p>
+            )}
+            {view?.paused && <p>認証停止中</p>}
+            {view && !view.online && <p>端末がオフラインです</p>}
+            {view?.zeroProviders && <p>有効な AI 接続先がありません。</p>}
+            <button
+              type="button"
+              className="v2-status-retry"
+              disabled={!view || view.syncing}
+              onClick={() => view?.retry()}
+            >
+              {view?.syncing ? "再試行中…" : "再試行"}
+            </button>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function useFrameStatus(pathname: string) {
   const online = useOnlineStatus();
   const { status, isSyncing, refetch } = useRunnerStatus();
@@ -48,6 +151,24 @@ export function useFrameStatus(pathname: string) {
       : vm.presenceStatus === "stale"
         ? "オフライン"
         : null;
+  useLayoutEffect(() => {
+    const snapshot: SystemSnapshot = {
+      status,
+      vm,
+      stale: vmStale,
+      paused,
+      online,
+      zeroProviders: !!hasZeroEnabledProviders,
+      syncing: isSyncing,
+      retry: () => void refetch(),
+    };
+    publishSystem(snapshot);
+    // Do not retain a previous authenticated frame's status or retry closure.
+    return () => {
+      if (currentSystem === snapshot) publishSystem(null);
+    };
+  }, [status, vm, vmStale, paused, online, hasZeroEnabledProviders, isSyncing, refetch]);
+
   const retry = (
     <button
       type="button"
@@ -72,9 +193,7 @@ export function useFrameStatus(pathname: string) {
     badge:
       paused || (count !== null && count > 0) ? (
         <Link to="/outbox" className="v2-badge" aria-label={label} data-testid="outbox-status-link">
-          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path d="M2 4h16v12H2zM2 5l8 6 8-6" stroke="currentColor" strokeWidth="1.6" />
-          </svg>
+          <Mail size={18} strokeWidth={1.75} aria-hidden="true" />
           <span>{count ?? (pending.status === "loading" ? "確認中" : "取得不可")}</span>
         </Link>
       ) : null,

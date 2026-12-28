@@ -1,5 +1,5 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { CircleUserRound, ContactRound, PlugZap, Send, Users } from "lucide-react";
+import { Activity, CircleUserRound, ContactRound, PlugZap, Send, Users } from "lucide-react";
 import type { ReactNode } from "react";
 import { useOutboxPendingCount } from "../frame";
 import { cn } from "../lib/utils";
@@ -20,10 +20,12 @@ const SETTINGS_CATEGORIES = [
   { to: "/settings/providers", label: "AI接続", Icon: PlugZap },
   { to: "/outbox", label: "送信箱", Icon: Send },
   { to: "/settings/account", label: "アカウント", Icon: CircleUserRound },
+  { to: "/settings/account", label: "稼働情報", Icon: Activity, hash: "account-system" },
 ] as const;
 
 export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () => boolean } = {}) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const locationHash = useRouterState({ select: (s) => s.location.hash.replace(/^#/, "") });
   const pendingCount = useOutboxPendingCount();
   // 未達件数が確定していて 1 件以上のときだけバッジを出す（件数は捏造しない）
   const outboxCount =
@@ -37,13 +39,19 @@ export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () 
       data-testid="settings-tabs"
       className="grid overflow-hidden rounded-[12px] border border-border bg-background min-[960px]:mt-0"
     >
-      {SETTINGS_CATEGORIES.map(({ to, label, Icon }) => {
+      {SETTINGS_CATEGORIES.map((category) => {
+        const { to, label, Icon } = category;
+        const hash = "hash" in category ? category.hash : undefined;
         const isCurrent =
-          pathname === to || (to === "/settings/providers" && pathname === SETTINGS_INDEX_PATH);
+          (pathname === to &&
+            (to !== "/settings/account" ||
+              (hash ? locationHash === hash : locationHash !== "account-system"))) ||
+          (to === "/settings/providers" && pathname === SETTINGS_INDEX_PATH);
         return (
           <Link
-            key={to}
+            key={label}
             to={to}
+            hash={hash}
             onClick={(event) => {
               if (to !== pathname && beforeNavigate && !beforeNavigate()) event.preventDefault();
             }}
