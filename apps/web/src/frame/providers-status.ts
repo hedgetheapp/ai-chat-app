@@ -122,3 +122,37 @@ export function useProvidersStatus(
     refetch: fetchProviders,
   };
 }
+export type OpenAiHttpStateName =
+  | "unobserved"
+  | "connected_unverified"
+  | "active"
+  | "suspended_quota"
+  | "stopped_intervention";
+
+const stateLabels = {
+  unobserved: "未観測（状態・残枠未確認）",
+  connected_unverified: "未観測（接続確認済み・推論未確認）",
+  active: "稼働中（無料枠上限：未確認）",
+  suspended_quota: "一時停止（枠切れ・回復待ち）",
+  stopped_intervention: "停止（要確認）",
+} as const satisfies Record<OpenAiHttpStateName, string>;
+
+function isStateName(state: unknown): state is OpenAiHttpStateName {
+  return typeof state === "string" && Object.hasOwn(stateLabels, state);
+}
+
+export function openAiHttpStateLabel(
+  health: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!health || !isStateName(health.state)) return null;
+  const label = stateLabels[health.state];
+  const details: string[] = [];
+  if (health.window === "rolling_5h" || health.window === "weekly") {
+    details.push(`window=${health.window}`);
+  }
+  const retry = health.retry_after_sec;
+  if (typeof retry === "number" && Number.isFinite(retry) && retry >= 0) {
+    details.push(`retry_after_sec=${retry}`);
+  }
+  return details.length === 0 ? label : `${label} [${details.join(", ")}]`;
+}

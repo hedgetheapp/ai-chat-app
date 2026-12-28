@@ -13,8 +13,7 @@ import { BoardStore, BoardView, badge, useBoardLanding } from "../board";
 import { BoardProject } from "../board/pane";
 import { operationsFor } from "../board/store";
 import { FetchErrorView } from "../components/anomaly";
-import { Button } from "../components/ui/button";
-import { DocumentList } from "../documents/document-list-screen";
+import { NotesWorkspace } from "../documents/notes-workspace";
 import { useOutboxEngine, useProjects } from "../frame";
 import { cn } from "../lib/utils";
 import { ProjectMembersScreen } from "../settings/project-members-screen";
@@ -22,13 +21,9 @@ import { ConversationApiError, fetchConversations, fetchMainConversation } from 
 import { ConversationView } from "./conversation-view";
 import { conversationSessionStore } from "./store";
 import { ThreadIndex } from "./thread-index";
+import { VisitedSurface } from "./thread-panels";
 import { useThreadWorkspace } from "./thread-workspace";
-import type {
-  ConversationDetail,
-  LandingRequest,
-  ProjectLayoutMode,
-  ProjectViewTab,
-} from "./types";
+import type { ConversationDetail, LandingRequest, ProjectViewTab } from "./types";
 
 // message は既存のルート検索仕様のまま。追加の宛先と目的は hash に閉じ込める。
 function useRouteLanding() {
@@ -123,6 +118,24 @@ export function MainConversationScreen() {
     return () => controller.abort();
   }, [loadMain]);
 
+  const attachNoteScope = useThreadWorkspace()?.attachNoteScope;
+  useLayoutEffect(() => {
+    if (
+      !attachNoteScope ||
+      loading ||
+      error ||
+      !detail?.id ||
+      detail.scope_type !== "main" ||
+      detail.project_id !== null
+    )
+      return;
+    return attachNoteScope({
+      conversation: detail.id,
+      project: null,
+      locked: detail.is_archived === 1,
+    });
+  }, [attachNoteScope, loading, error, detail]);
+
   if (error && !detail) {
     return (
       <div
@@ -184,12 +197,6 @@ export const PROJECT_TABS: readonly { readonly id: ProjectViewTab; readonly labe
   { id: "documents", label: "ノート" },
 ];
 
-const LAYOUT_MODES: readonly { readonly id: ProjectLayoutMode; readonly label: string }[] = [
-  { id: "auto", label: "自動" },
-  { id: "panes", label: "左右ペイン" },
-  { id: "tabs", label: "ビュー切替" },
-];
-
 /**
  * S9 プロジェクト作業領域＋A1 外枠（ルート `/projects/$projectId`、判断8・9・10）。
  */
@@ -200,7 +207,7 @@ export function ProjectWorkspaceScreen() {
 
 function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   const route = useRouteLanding();
-  const { projects, error: projectLookupError } = useProjects();
+  const { projects, error: projectLookupError, isLoading: projectsLoading } = useProjects();
   const threadWorkspace = useThreadWorkspace();
   const search = useSearch({ strict: false }) as { tab?: string; pinned?: number };
   const taskLandingHash = useLocation({ select: (loc) => loc.hash });
@@ -226,6 +233,36 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [landingRequest, setLandingRequest] = useState<LandingRequest | null>(route);
+
+  const attachNoteScope = threadWorkspace?.attachNoteScope;
+  useLayoutEffect(() => {
+    if (
+      !attachNoteScope ||
+      loading ||
+      error ||
+      projectsLoading ||
+      projectLookupError ||
+      !project ||
+      !detail?.id ||
+      detail.scope_type !== "project_stream" ||
+      detail.project_id !== projectId
+    )
+      return;
+    return attachNoteScope({
+      conversation: detail.id,
+      project: projectId,
+      locked: project.status !== "active" || detail.is_archived === 1,
+    });
+  }, [
+    attachNoteScope,
+    loading,
+    error,
+    projectsLoading,
+    projectLookupError,
+    project,
+    detail,
+    projectId,
+  ]);
 
   // 作業領域の実効幅（ResizeObserver で計測・判断8）
   const workspaceRef = useRef<HTMLDivElement | null>(null);
@@ -324,10 +361,8 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
     return () => loadOwner.current?.abort();
   }, [loadProjectConversation]);
 
-  const canUsePanes = containerWidth >= LAYOUT_PANES_MIN_CONTENT_PX;
   const isPanesLayout =
-    canUsePanes &&
-    workspace.layoutMode !== "tabs" &&
+    containerWidth >= LAYOUT_PANES_MIN_CONTENT_PX &&
     (workspace.activeTab === "conversation" || workspace.activeTab === "board");
   const isMobile = useSyncExternalStore(subscribeMobile, readMobile, desktopSnapshot);
 
@@ -442,34 +477,6 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
       data-testid="screen-s9-project-workspace"
       className="flex h-full min-h-[420px] flex-col gap-3"
     >
-      {/* A1 レイアウト切替バー */}
-      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 rounded-[var(--radius-lg)] border border-border bg-surface px-3 py-2">
-        {/* A1 表示方法切替（自動／左右ペイン／ビュー切替） */}
-        <fieldset
-          aria-label="表示方法"
-          data-testid="a1-layout-switcher"
-          className="m-0 flex items-center gap-1 border-0 p-0"
-        >
-          {LAYOUT_MODES.map((mode) => {
-            const selected = workspace.layoutMode === mode.id;
-            const disabled = mode.id === "panes" && !canUsePanes;
-            return (
-              <Button
-                key={mode.id}
-                variant={selected ? "default" : "outline"}
-                size="sm"
-                disabled={disabled}
-                aria-pressed={selected}
-                data-testid={`layout-mode-${mode.id}`}
-                onClick={() => conversationSessionStore.setLayoutMode(projectId, mode.id)}
-              >
-                {mode.label}
-              </Button>
-            );
-          })}
-        </fieldset>
-      </div>
-
       {/* メイン作業領域（会話コンポーネントは他タブ切替時もアンマウントせず状態を保持する・判断8） */}
       <div
         ref={workspaceRef}
@@ -588,16 +595,28 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
           </div>
         ) : null}
 
-        {/* S17 ドキュメント一覧 */}
-        {workspace.activeTab === "documents" ? (
+        {/* S17/S18: retain the visited surface across ordinary project tab switches.
+            The bound workspace is removed when the existing scope proof is lost. */}
+        <VisitedSurface visible={workspace.activeTab === "documents"}>
           <div className="min-h-0 w-full flex-1">
-            <DocumentList
-              project={projectId}
+            <NotesWorkspace
+              scope={
+                !loading &&
+                !error &&
+                !projectsLoading &&
+                !projectLookupError &&
+                project &&
+                detail?.id &&
+                detail.scope_type === "project_stream" &&
+                detail.project_id === projectId
+                  ? { project: projectId, conversation: detail.id, locked: isArchived }
+                  : null
+              }
               name={projectName}
-              archivedProject={isArchived || projectLookupError}
+              visible={workspace.activeTab === "documents"}
             />
           </div>
-        ) : null}
+        </VisitedSurface>
 
         {/* S6 メンバー編成 */}
         {workspace.activeTab === "members" ? (
@@ -619,5 +638,5 @@ function ProjectWorkspace({ projectId }: { readonly projectId: string }) {
  * S17 未所属ノート一覧。
  */
 export function UnaffiliatedNotesPlaceholderScreen() {
-  return <DocumentList />;
+  return <NotesWorkspace scope={{ project: null, conversation: null, locked: false }} />;
 }

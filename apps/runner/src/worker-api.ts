@@ -163,6 +163,13 @@ type CommittedSync = {
 };
 type Committed = { kind: "committed"; serverSeq: number } &
   (CommittedSync | { [K in keyof CommittedSync]?: never });
+export type RunnerContextRequest =
+  | { kind: "document"; documentId: string }
+  | { kind: "history_full"; cursor?: string };
+
+export type RunnerContextResult =
+  | { kind: "ok"; body: Record<string, unknown> }
+  | { kind: "conflict"; reason: string };
 
 export type SessionOutcome = {
   mode: string;
@@ -563,6 +570,35 @@ export class WorkerApi {
       seen.add(next);
       req = { kind: "history_full", cursor: next };
     }
+  async fetchContext(
+    jobId: string,
+    ownership: Ownership,
+    request: RunnerContextRequest,
+    signal?: AbortSignal,
+  ): Promise<RunnerContextResult> {
+    const response = await this.post(
+      `${jobsPath}/${encodeURIComponent(jobId)}/context`,
+      {
+        ...wireOwnership(ownership),
+        ...(request.kind === "document"
+          ? { kind: "document", document_id: request.documentId }
+          : { kind: "history_full", cursor: request.cursor }),
+      },
+      signal,
+    );
+    if (response.status === 409) {
+      const reason = response.body?.reason;
+      const error = response.body?.error;
+      return {
+        kind: "conflict",
+        reason: typeof reason === "string" ? reason : typeof error === "string" ? error : "unknown",
+      };
+    }
+    const body = successBody<Record<string, unknown>>(response);
+    if (body.job_id !== jobId || body.attempt_generation !== ownership.generation) {
+      throw new WorkerApiError(200, "context_identity_mismatch");
+    }
+    return { kind: "ok", body };
   }
 
   async started(
@@ -696,24 +732,31 @@ export class WorkerApi {
     return { kind: "ok", body: successBody<T>(response) };
   }
 
-  private async post(path: string, fields: Record<string, unknown>): Promise<ApiResponse> {
+  private async post(
+    path: string,
+    fields: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<ApiResponse> {
     // リクエスト単位の期限を設け、応答が開いたままの接続に呼び出し側が占有され続けないようにする。
     // タイムアウトは通信失敗として扱う（started では従来どおり「起動せず放棄」になる）。
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref?.();
-    const request: RequestInit = {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.authToken}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify(fields),
-      signal: controller.signal,
-    };
-
+    const onAbort = () => controller.abort(signal?.reason);
     try {
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+      const request: RequestInit = {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.authToken}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(fields),
+        signal: controller.signal,
+      };
+
       let response: Response;
       try {
         response = await this.fetchFn(`${this.baseUrl}${path}`, request);
@@ -753,6 +796,7 @@ export class WorkerApi {
       return { status, headers, body };
     } finally {
       // 401/403 の早期 throw を含め、すべての経路でタイマーを解除する。
+      signal?.removeEventListener("abort", onAbort);
       clearTimeout(timer);
     }
   }

@@ -34,6 +34,15 @@ export type RunnerConfig = {
   reportRetryMaxMs: number;
   geminiAcpEnabled?: boolean;
   codexAppServerEnabled?: boolean;
+  openAiHttpEnabled?: boolean;
+  openAiHttpBaseUrl?: string;
+  openAiHttpProviderKey?: string;
+  openAiHttpKeyVault?: string;
+  openAiHttpKeyItem?: string;
+  openAiHttpKeyField?: string;
+  openAiHttpOpBin?: string;
+  openAiHttpOpTokenFile?: string;
+  openAiHttpToolMaxRounds?: number;
   providerHomesRoot?: string;
   agyBin?: string;
   codexBin?: string;
@@ -126,6 +135,35 @@ function positiveInteger(raw: string | undefined, fallback: number): number {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+function toolMaxRounds(raw: string | undefined): number {
+  return raw?.trim() === "0" ? 0 : positiveInteger(raw, OPENAI_HTTP_DEFAULTS.toolMaxRounds);
+}
+
+export const OPENAI_HTTP_DEFAULTS = {
+  baseUrl: "https://cloud.stencil.so/v1",
+  providerKey: "stencil_glimmer",
+  vault: "Muse",
+  item: "Stencil",
+  field: "api_key",
+  opBin: join(homedir(), "workspace", "tools", "1password-cli", "op"),
+  tokenFile: join(homedir(), ".config", "muse", "op-service-account-token"),
+  toolMaxRounds: 8,
+} as const;
+
+function configuredPath(value: string | undefined, fallback: string): string {
+  const path = value?.trim() || fallback;
+  return path.startsWith("~/") ? join(homedir(), path.slice(2)) : resolve(path);
+}
+
+function isOpenAiHttpEnabled(env: NodeJS.ProcessEnv, root: string): boolean {
+  if (env.RUNNER_OPENAI_HTTP === "1" || env.RUNNER_OPENAI_HTTP === "true") return true;
+  try {
+    return existsSync(join(resolve(root), "openai_http", "enabled.flag"));
+  } catch {
+    return false;
+  }
+}
+
 function isGeminiAcpEnabled(env: NodeJS.ProcessEnv, root: string): boolean {
   if (env.RUNNER_GEMINI_ACP === "1" || env.RUNNER_GEMINI_ACP === "true") return true;
   try {
@@ -189,6 +227,19 @@ export function loadConfig(
     providerHomesRoot,
     geminiAcpEnabled: isGeminiAcpEnabled(env, providerHomesRoot),
     codexAppServerEnabled: isCodexAppServerEnabled(env, providerHomesRoot),
+    openAiHttpEnabled: isOpenAiHttpEnabled(env, providerHomesRoot),
+    openAiHttpBaseUrl: env.RUNNER_OPENAI_HTTP_BASE_URL?.trim() || OPENAI_HTTP_DEFAULTS.baseUrl,
+    openAiHttpProviderKey:
+      env.RUNNER_OPENAI_HTTP_PROVIDER_KEY?.trim() || OPENAI_HTTP_DEFAULTS.providerKey,
+    openAiHttpKeyVault: env.RUNNER_OPENAI_HTTP_KEY_VAULT?.trim() || OPENAI_HTTP_DEFAULTS.vault,
+    openAiHttpKeyItem: env.RUNNER_OPENAI_HTTP_KEY_ITEM?.trim() || OPENAI_HTTP_DEFAULTS.item,
+    openAiHttpKeyField: env.RUNNER_OPENAI_HTTP_KEY_FIELD?.trim() || OPENAI_HTTP_DEFAULTS.field,
+    openAiHttpOpBin: configuredPath(env.RUNNER_OPENAI_HTTP_OP_BIN, OPENAI_HTTP_DEFAULTS.opBin),
+    openAiHttpOpTokenFile: configuredPath(
+      env.RUNNER_OPENAI_HTTP_OP_TOKEN_FILE,
+      OPENAI_HTTP_DEFAULTS.tokenFile,
+    ),
+    openAiHttpToolMaxRounds: toolMaxRounds(env.RUNNER_OPENAI_HTTP_TOOL_MAX_ROUNDS),
     agyBin: env.AGY_BIN?.trim() || defaultAgyBin(),
     codexBin: env.CODEX_BIN?.trim() || defaultCodexBin(),
     chatgptPlanBin: env.CHATGPT_PLAN_BIN?.trim() || defaultChatgptPlanBin(),

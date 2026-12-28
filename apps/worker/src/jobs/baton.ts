@@ -14,6 +14,7 @@ import { notifyJobQueued } from "../runner-hub";
 import { newId as generateId, invalid, readInput, requiredString } from "../settings/members";
 import { notifyConversationChanged } from "../web-sync-notify";
 import { acceptanceGuard, checkMemberAcceptance, type RouteOptions } from "./acceptance";
+import { currentTarget, requestedTarget, revisionExists } from "./approval-target";
 import { replyMessageCommitted, replyStatements } from "./runner-api";
 import {
   actualSecExprSql,
@@ -579,11 +580,21 @@ export function registerBatonRoutes(
       return reportConflict(job, ownership);
     }
 
-    const guard = generationGuardNoCancel(id, ownership.leaseToken, ownership.generation);
+    const target = requestedTarget(approvalPayload);
+    if (target === false || (target && !(await currentTarget(db, target, job.project_id)))) {
+      return invalid("approval_target", "invalid_reference");
+    }
+    const owner = generationGuardNoCancel(id, ownership.leaseToken, ownership.generation);
+    const targetBinds =
+      target && job.project_id ? [target.document_id, target.revision, job.project_id] : [];
+    const guard = target
+      ? { sql: `(${owner.sql}) AND ${revisionExists}`, binds: [...owner.binds, ...targetBinds] }
+      : owner;
     const messageId = newId(timestampMs);
     const structuredActionsJson = JSON.stringify({
       kind: "approval_request",
       approval_payload: approvalPayload,
+      ...(target ? { verified_approval_target_v1: target } : {}),
     });
 
     const results = await db.batch<JobRow>([
@@ -627,7 +638,7 @@ export function registerBatonRoutes(
                error_code = NULL,
                error_message = NULL,
                updated_at = ${nextUpdatedAtSql}
-           WHERE ${ownedRunning} AND cancel_requested = 0
+           WHERE ${ownedRunning} AND cancel_requested = 0${target ? ` AND ${revisionExists}` : ""}
            RETURNING *`,
         )
         .bind(messageId, nowIso, nowIso, nowIso, ...guard.binds),
@@ -651,7 +662,11 @@ export function registerBatonRoutes(
       });
     }
 
-    return reportConflict(await getJob(db, id), ownership);
+    const latest = await getJob(db, id);
+    if (target && ownsRunning(latest, ownership) && latest.cancel_requested === 0) {
+      return invalid("approval_target", "invalid_reference");
+    }
+    return reportConflict(latest, ownership);
   });
 
   // 3. 利用者：引き継ぎ確定（handoff -> completed + 後継 queued、上限超過時は failed(BATON_HOP_LIMIT)）

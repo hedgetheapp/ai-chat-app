@@ -28,6 +28,37 @@ export function cardsOf(board: Board) {
   return board.columns.flatMap((col) => groups.flatMap((key) => col.groups[key].cards));
 }
 
+// Same key order as the Worker's completed cursor (updated_at DESC, card_key ASC).
+function compareCompleted(a: Card, b: Card) {
+  if (a.updated_at !== b.updated_at) return a.updated_at > b.updated_at ? -1 : 1;
+  return a.card_key < b.card_key ? -1 : a.card_key > b.card_key ? 1 : 0;
+}
+
+// Merge the *known prefix* only: a slow member page must not let an older card
+// jump ahead of still-unknown newer cards. No cursor is shared across members.
+// After raising limit, call store.more(member, "completed") for needMoreFrom,
+// then recompute. If more cards are already loaded no request is necessary.
+export function completedPrefix(board: Board, member: string | null = null, limit = 20) {
+  const columns = board.columns.filter((col) => member === null || col.member_id === member);
+  const groups = columns.map((col) => col.groups.completed);
+  const loaded = groups.flatMap((g) => g.cards).sort(compareCompleted);
+  const total = groups.reduce((sum, g) => sum + g.total_count, 0);
+  const target = Math.min(total, Math.max(0, Math.floor(limit)));
+  const boundary = target > 0 ? loaded[target - 1] : undefined;
+  let safeLength = Math.min(target, loaded.length);
+  const needMoreFrom: string[] = [];
+  for (const col of columns) {
+    const group = col.groups.completed;
+    if (!target || !group.has_more) continue;
+    const last = group.cards.at(-1);
+    if (boundary && last && compareCompleted(last, boundary) >= 0) continue;
+    needMoreFrom.push(col.member_id);
+    safeLength = Math.min(safeLength, last ? loaded.indexOf(last) + 1 : 0);
+  }
+  const cards = loaded.slice(0, safeLength);
+  return { cards, total, hasMore: cards.length < total, needMoreFrom };
+}
+
 // 件数未確認の範囲があれば、先頭ページだけで閉塞とは判定しない。
 export function shouldPoll(board: Board, visible: boolean, blocked = new Set<string>()) {
   if (!visible) return false;
@@ -52,12 +83,10 @@ export function elapsed(base: number, received: number, now: number, held: boole
 }
 
 export function omitted(col: Column, key: Group) {
-  return Math.max(
-    0,
-    col.groups[key].omitted_count - (key === "completed" ? col.groups.completed.older_count : 0),
-  );
+  return col.groups[key].omitted_count;
 }
 
+// Only the separate legacy history screen uses an age boundary.
 export function cutoff(board: Board, member: string) {
   const col = board.columns.find((c) => c.member_id === member);
   const days = (col ?? board.columns[0])?.groups.completed.window_days ?? 7;
@@ -79,12 +108,7 @@ function pageKey(member: string, group: Group) {
 export function appendPage(board: Board, page: Page): Board {
   const { group, member_id: member } = page;
   const seen = new Set(cardsOf(board).map((card) => card.card_key));
-  const extra = distinct(
-    page.cards.filter(
-      (card) => group !== "completed" || Date.parse(card.updated_at) >= cutoff(board, member),
-    ),
-    seen,
-  );
+  const extra = distinct(page.cards, seen);
   return {
     ...board,
     columns: board.columns.map((column) => {
@@ -703,7 +727,7 @@ export class BoardStore {
     const part = column.groups[group];
     return (
       part.cards.length + part.omitted_count === part.total_count &&
-      (group !== "completed" || part.omitted_count >= column.groups.completed.older_count) &&
+      (group !== "completed" || part.total_count >= column.groups.completed.older_count) &&
       (!omitted(column, group) || (part.has_more && !!part.next_cursor))
     );
   }
@@ -760,10 +784,7 @@ export class BoardStore {
           const before = old.groups[group];
           const kept = before.cards.filter((card) => {
             const next = known.get(card.card_key);
-            return (
-              (!next || (next.member_id === member && next.group === group)) &&
-              (group !== "completed" || Date.parse(card.updated_at) >= cutoff(head, member))
-            );
+            return !next || (next.member_id === member && next.group === group);
           });
           data = this.place(
             data,
@@ -904,9 +925,6 @@ export class BoardStore {
         const received = Date.now();
         const next = appendPage(data, page);
         const part = next.columns.find((c) => c.member_id === member);
-        const recent = page.cards.filter(
-          (row) => group !== "completed" || Date.parse(row.updated_at) >= cutoff(data, member),
-        );
         const added = part?.groups[group].cards.slice(col.groups[group].cards.length);
         const remainingAll = col.groups[group].omitted_count - page.cards.length;
         if (
@@ -914,9 +932,8 @@ export class BoardStore {
           page.has_more !== remainingAll > 0 ||
           !part ||
           !added?.length ||
-          added.length !== recent.length ||
+          added.length !== page.cards.length ||
           !this.valid(part, group) ||
-          (omitted(part, group) && page.cards.length !== recent.length) ||
           (!part.groups[group].omitted_count && page.has_more)
         )
           throw new PageConflict();
@@ -934,11 +951,6 @@ export class BoardStore {
       if (chain.base !== basis(current, group)) throw new PageConflict();
       const prefix = current.groups[group].cards;
       const extra = column.groups[group].cards.slice(prefix.length);
-      if (
-        group === "completed" &&
-        extra.some((row) => Date.parse(row.updated_at) < cutoff(head, member))
-      )
-        throw new PageConflict();
       const ids = new Set(
         cardsOf(latest)
           .filter((row) => row.member_id !== member || row.group !== group)

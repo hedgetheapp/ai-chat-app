@@ -8,9 +8,11 @@ import { CodexAppServerAdapter } from "./adapter-codex-appserver";
 import { GeminiAgyAdapter, type GeminiAgyAdapterOptions } from "./adapter-gemini";
 import { GeminiAcpAdapter } from "./adapter-gemini-acp";
 import { MuseGadgetAdapter } from "./adapter-muse";
+import { OpenAiHttpAdapter } from "./adapter-openai-http";
 import type { EnvExtraSpec } from "./adapter-runtime";
 import { type ChildRecord, ChildrenRegistry, isRecordGone, reapOrphans } from "./children";
 import {
+  OPENAI_HTTP_DEFAULTS,
   PROXY_ENV_KEYS,
   type ProxyEnvConfig,
   pollPhaseMs,
@@ -18,10 +20,19 @@ import {
   resolveAdapterConfig,
 } from "./config";
 import { JobExecutor, type OpsEvent } from "./executor";
+import { OpenAiHttpObserver } from "./openai-http-observe";
+import { OpenAiHttpStateStore } from "./openai-http-state";
+import { createOpCliSecretSource } from "./secret-source";
 import { SlotManager } from "./slots";
 import { writeHeartbeatFile, writeIdentity } from "./state-files";
 import { WorkerApi } from "./worker-api";
 import { RunnerWsClient, type WebSocketFactory } from "./ws-client";
+
+// Associate the observer with the actual adapter instance, not a process-global provider name.
+const openAiHttpObservers = new WeakMap<ProviderAdapter, OpenAiHttpObserver>();
+export function getOpenAiHttpObserver(adapter: ProviderAdapter): OpenAiHttpObserver | undefined {
+  return openAiHttpObservers.get(adapter);
+}
 
 function buildProxyEnvExtras(proxyEnv: ProxyEnvConfig): EnvExtraSpec[] {
   const extras: EnvExtraSpec[] = [];
@@ -104,6 +115,40 @@ function buildAdapters(
   adapters.set(codex.providerId, codex);
   adapters.set(chatgpt.providerId, chatgpt);
   adapters.set(muse.providerId, muse);
+  if (config.openAiHttpEnabled) {
+    const defaults = OPENAI_HTTP_DEFAULTS;
+    const providerId = config.openAiHttpProviderKey ?? defaults.providerKey;
+    if (adapters.has(providerId)) throw new Error("duplicate_openai_http_provider_key");
+    const baseUrl = config.openAiHttpBaseUrl ?? defaults.baseUrl;
+    // The initial model slug is the fixed deployment value from the contract.
+    const modelId = "meta/muse-glimmer-1.5";
+    const secret = createOpCliSecretSource({
+      opBin: config.openAiHttpOpBin ?? defaults.opBin,
+      tokenFile: config.openAiHttpOpTokenFile ?? defaults.tokenFile,
+      vault: config.openAiHttpKeyVault ?? defaults.vault,
+      item: config.openAiHttpKeyItem ?? defaults.item,
+      field: config.openAiHttpKeyField ?? defaults.field,
+    });
+    const apiKeySource = () => secret.get();
+    const stateStore = new OpenAiHttpStateStore();
+    const observer = new OpenAiHttpObserver({ baseUrl, modelId, apiKeySource });
+    const contextApi = new WorkerApi({ baseUrl: config.workerUrl, authToken: config.authToken });
+    const adapter = new OpenAiHttpAdapter({
+      providerId,
+      baseUrl,
+      modelId,
+      apiKeySource,
+      stateStore,
+      timeoutMs: resolved.adapterTimeoutMs,
+      maxToolRounds: config.openAiHttpToolMaxRounds ?? defaults.toolMaxRounds,
+      contextFetcherFactory: ({ jobId, leaseToken, generation, signal }) => {
+        const ownership = { leaseToken, generation };
+        return (request) => contextApi.fetchContext(jobId, ownership, request, signal);
+      },
+    });
+    openAiHttpObservers.set(adapter, observer);
+    adapters.set(providerId, adapter);
+  }
   return adapters;
 }
 
@@ -234,12 +279,21 @@ export function startRunner(config: RunnerConfig, deps: RunnerDeps = {}): Runner
       if (stopping || statusReportInFlight) return;
       statusReportInFlight = true;
       try {
+        const healthEntries: [string, unknown][] = [];
+        for (const adapter of adapters.values()) {
+          if ("healthSnapshot" in adapter && typeof adapter.healthSnapshot === "function") {
+            healthEntries.push([adapter.providerId, adapter.healthSnapshot()]);
+          }
+        }
         await api.reportStatus({
           runnerId: config.runnerId,
           hostLabel: hostname(),
           bootId: identity.boot_id,
           wsConnected: ws?.connected ?? false,
           activeJobsCount: executor?.activeCount() ?? 0,
+          ...(healthEntries.length > 0
+            ? { providerHealth: Object.fromEntries(healthEntries) }
+            : {}),
         });
       } catch (error) {
         console.error("Runner status report failed", error);

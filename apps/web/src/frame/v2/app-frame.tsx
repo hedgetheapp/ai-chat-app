@@ -1,5 +1,6 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { Folder, MessageSquareText, PanelLeft, PanelRight } from "lucide-react";
+import type { DragEvent } from "react";
 import {
   useCallback,
   useEffect,
@@ -9,12 +10,17 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useModalDialog } from "../../components/ui/use-modal-dialog";
+import { CompanionNotes } from "../../conversation/companion-notes";
 import { MemberStack } from "../../conversation/member-stack";
 import { PROJECT_TABS } from "../../conversation/screens";
 import { conversationSessionStore } from "../../conversation/store";
 import { groupCards } from "../../conversation/thread-index-model";
-import { ThreadPanels } from "../../conversation/thread-panels";
+import { DesktopPanelTabs, ThreadPanels, VisitedSurface } from "../../conversation/thread-panels";
 import { useThreadWorkspace } from "../../conversation/thread-workspace";
+import { DocumentDetail } from "../../documents/document-detail-screen";
+import { detail, listing } from "../../documents/documents-api";
+import { DropHint, NoteMove, noteMime, type Pane, type Source } from "../../documents/note-move";
+import { createMove, ordinary, receive } from "../../documents/note-move-core";
 import { cn } from "../../lib/utils";
 import { useWindows, WindowHost } from "../../windows";
 import { APP_DISPLAY_NAME } from "../display-name";
@@ -29,6 +35,7 @@ import {
 import { ProjectIcon } from "../project-icon-presets";
 import { ProjectListContent, ProjectSwitcherSheet } from "../project-switcher";
 import { useProjects } from "../projects-context";
+import { useUnsavedChanges } from "../unsaved-changes-context";
 import { useFrameStatus } from "./app-status";
 import { showBottomNav, topTabFor } from "./frame-screen";
 import { clamp, layout, loadPanes, type Side, savePanes } from "./panes";
@@ -245,7 +252,7 @@ function Workspace({ pathname }: { pathname: string }) {
   const { projectId } = useParams({ strict: false });
   const { activeProjects, currentProject, currentProjectId, setCurrentProjectId } = useProjects();
   const [projectTab, setProjectTab] = useState<"board" | "documents" | undefined>();
-  const center = useRef<HTMLDivElement>(null);
+  const center = useRef<HTMLElement>(null);
   const { windows, pendingClose, setHostSize } = useWindows();
   const hasWindow = windows.length > 0 || pendingClose !== null;
   // Legacy windows may still be opened until G3/G5 finish migration. Keep the geometry
@@ -317,7 +324,209 @@ function Workspace({ pathname }: { pathname: string }) {
       setSheet(false);
     }
   }, [pathname]);
+  // Keep only confirmed note IDs across switches; listing and document contents never enter this map.
+  const noteChoices = useRef(new Map<string, string>());
+  const [notesVisit, visitNotes] = useState<string | null>(null);
+  const requestKey = JSON.stringify([
+    pathname,
+    focusTarget?.generation ?? null,
+    c?.boardOpenSeq ?? 0,
+  ]);
+  const showingNotes = notesVisit === requestKey;
+  const noteScope =
+    (isMainConversation || inProject) && c?.noteScope?.project === currentProjectKey
+      ? c.noteScope
+      : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A change of requestKey itself resets the visit; dropping it would keep a stale selection.
+  useLayoutEffect(() => {
+    visitNotes(null);
+  }, [requestKey]);
   const panelActive = chat || pathname === "/threads" || !!focusTarget;
+  type Destination = {
+    id: string;
+    project: string | null;
+    t: string;
+    key: string;
+    owner: string;
+    adopted: boolean;
+    minimumRevision: number;
+    draftSlot: import("../../documents/document-detail-screen").MoveDraftSlot;
+  };
+  const [mc, moveCenter] = useState<Destination | null>(null),
+    [mp, movePanel] = useState<Destination | null>(null);
+  const [opposite, highlight] = useState<Pane | null>(null),
+    [moveError, notifyMove] = useState(false);
+  const { dirtyIds } = useUnsavedChanges();
+  const originKey = noteScope
+    ? JSON.stringify([requestKey, noteScope.project, noteScope.conversation])
+    : null;
+  const ownerKey = noteScope
+    ? JSON.stringify([pathname, noteScope.project, noteScope.conversation])
+    : null;
+  const moveKey =
+    view.desktop && view.right > 0 && !hasWindow && !overlay && !noteScope?.locked && panelActive
+      ? originKey
+      : null;
+  const moveLive = useRef({ moveKey, originKey, ownerKey, mc, mp, dirtyIds });
+  useLayoutEffect(() => {
+    moveLive.current = { moveKey, originKey, ownerKey, mc, mp, dirtyIds };
+  });
+  const proofRevisions = useRef(new WeakMap<Source, number>());
+  const [moves] = useState(() =>
+    createMove<Source>({
+      token: () => crypto.randomUUID(),
+      scope: () => moveLive.current.moveKey,
+      changed: highlight,
+      reject: () => notifyMove(true),
+      check: async (s, signal) => {
+        if (s.pane === "panel" && (moveLive.current.mc || moveLive.current.dirtyIds.size))
+          return false;
+        const docs = await listing(s.project, false, signal);
+        if (
+          signal.aborted ||
+          docs.some((d) => d.project_id !== s.project) ||
+          docs.filter((d) => ordinary(d, s)).length !== 1
+        )
+          return false;
+        const listed = docs.find((row) => ordinary(row, s));
+        const checked = await detail(s.id, signal);
+        if (
+          signal.aborted ||
+          !listed ||
+          !ordinary(checked, s) ||
+          checked.revision < listed.revision
+        )
+          return false;
+        proofRevisions.current.set(s, checked.revision);
+        return true;
+      },
+      stage: (pane, s, t) => {
+        const key = moveLive.current.moveKey;
+        const owner = moveLive.current.ownerKey;
+        if (!key || !owner) return;
+        const minimumRevision = proofRevisions.current.get(s);
+        proofRevisions.current.delete(s);
+        if (minimumRevision === undefined) return;
+        const d = {
+          id: s.id,
+          project: s.project,
+          key,
+          owner,
+          t,
+          adopted: false,
+          draftSlot: {},
+          minimumRevision,
+        };
+        if (pane === "center") moveCenter(d);
+        else movePanel(d);
+      },
+      cancel: (t) => {
+        moveCenter((d) => (d?.t === t && !d.adopted ? null : d));
+        movePanel((d) => (d?.t === t && !d.adopted ? null : d));
+      },
+      commit: (p, _s, t) => {
+        (p === "center" ? moveCenter : movePanel)((d) =>
+          d?.t === t ? { ...d, adopted: true } : d,
+        );
+      },
+    }),
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A changed moveKey must clean up the old move and clear the new scope even when moves stays the same.
+  useLayoutEffect(() => {
+    moves.clear();
+    notifyMove(false);
+    return () => moves.clear();
+  }, [moves, moveKey]);
+  // A move, unlike a user edit, must not silently dispose a dirty editor when switching panes.
+  // On ownership loss the editor is removed; its normal draft is retained locally by DetailView.
+  useLayoutEffect(() => {
+    moveCenter((d) =>
+      d &&
+      ((!d.adopted && d.key !== moveKey) ||
+        (d.adopted && d.owner !== ownerKey && !d.draftSlot.session?.draft))
+        ? null
+        : d,
+    );
+    movePanel((d) => (d && d.key !== moveKey ? null : d));
+  }, [ownerKey, moveKey]);
+  useLayoutEffect(() => {
+    if (!mc || mc.adopted) return;
+    if (dirtyIds.size) moves.refused(mc.t);
+  }, [dirtyIds, mc, moves]);
+  const moveApi =
+    moveKey && noteScope
+      ? {
+          project: noteScope.project,
+          opposite,
+          begin: (s: Source, e: DragEvent) => {
+            if (
+              !e.isTrusted ||
+              s.project !== noteScope.project ||
+              (s.pane === "panel" && (mc || dirtyIds.size))
+            ) {
+              e.preventDefault();
+              return;
+            }
+            const t = moves.start(s);
+            if (!t) {
+              e.preventDefault();
+              return;
+            }
+            notifyMove(false);
+            try {
+              e.dataTransfer.clearData();
+              e.dataTransfer.setData(noteMime, t);
+              e.dataTransfer.effectAllowed = "move";
+            } catch {
+              moves.clear();
+              e.preventDefault();
+            }
+          },
+          end: () => moves.end(),
+          over: (p: Pane, e: DragEvent) =>
+            receive(
+              "over",
+              p,
+              e,
+              e.target instanceof Element &&
+                !!e.target.closest("input,textarea,[contenteditable=true]"),
+              moves,
+            ),
+          drop: (p: Pane, e: DragEvent) =>
+            receive(
+              "drop",
+              p,
+              e,
+              e.target instanceof Element &&
+                !!e.target.closest("input,textarea,[contenteditable=true]"),
+              moves,
+            ),
+        }
+      : null;
+  const centerMove =
+    !mobile &&
+    noteScope &&
+    !noteScope.locked &&
+    mc &&
+    (mc.adopted ? mc.owner === ownerKey : mc.key === moveKey)
+      ? mc
+      : null;
+  const panelMove = mp && mp.key === moveKey ? mp : null;
+  const stagedToken = mc && !mc.adopted ? mc.t : mp && !mp.adopted ? mp.t : null;
+  useEffect(() => {
+    if (!stagedToken) return;
+    const tid = window.setTimeout(() => moves.refused(stagedToken), 20000);
+    return () => window.clearTimeout(tid);
+  }, [stagedToken, moves]);
+  const notesVisible = !!panelMove || showingNotes;
+  const onMoveReady = (token: string) => {
+    if (moveLive.current.mc?.t === token && moveLive.current.dirtyIds.size) {
+      moves.refused(token);
+      return;
+    }
+    moves.ready(token);
+  };
+
   // 確認バー（U-13）の表示条件は「右パネルが閉じていること」。実状態を会話画面へ公開する。
   const companionOpen = view.right > 0 && panelActive;
   const publishCompanionOpen = c?.publishCompanionOpen;
@@ -620,274 +829,363 @@ function Workspace({ pathname }: { pathname: string }) {
   );
 
   return (
-    <div
-      ref={outer}
-      className="v2-app"
-      data-testid="ui-v2-app-frame"
-      data-desktop={view.desktop}
-      data-dragging={dragging ? "true" : undefined}
-      style={{ gridTemplateColumns: columns }}
-    >
-      {view.left > 0 && (
-        <>
-          <aside
-            id="c1-left"
-            aria-label="サイドバー"
-            data-testid="c1-sidebar"
-            data-rail={view.leftRail ? "true" : undefined}
-            className={cn("v2-side", view.leftRail && "v2-side-rail")}
-          >
-            {view.leftRail ? (
-              railNavigation
-            ) : (
-              <>
-                <header className="v2-bar">
-                  <strong className="flex-1">{APP_DISPLAY_NAME}</strong>
-                  {toggle("left")}
-                </header>
-                {navigation(false)}
-                {statusFold}
-              </>
-            )}
-          </aside>
-          {!view.leftRail && seam("left")}
-        </>
-      )}
-      <div ref={center} className="v2-center" data-testid="c1-work-area">
-        <header className="v2-bar" data-testid="c1-topbar">
-          {mobile ? (
-            <button
-              type="button"
-              className="v2-icon"
-              aria-label="メニューを開く"
-              onClick={() => setOverlay("menu")}
+    <NoteMove.Provider value={moveApi}>
+      <div
+        ref={outer}
+        className="v2-app"
+        data-testid="ui-v2-app-frame"
+        data-desktop={view.desktop}
+        data-dragging={dragging ? "true" : undefined}
+        style={{ gridTemplateColumns: columns }}
+      >
+        {view.left > 0 && (
+          <>
+            <aside
+              id="c1-left"
+              aria-label="サイドバー"
+              data-testid="c1-sidebar"
+              data-rail={view.leftRail ? "true" : undefined}
+              className={cn("v2-side", view.leftRail && "v2-side-rail")}
             >
-              ☰
-            </button>
-          ) : (
-            !view.left && toggle("left")
-          )}
-          {mobile && pathname === "/" ? (
-            <div className="v2-mobile-main-title">
-              {/* VMドット（role=img）のラベルが見出し名に混ざらないよう、名前はタイトルだけに固定する */}
-              <h1 className="min-w-0 text-screen-title" aria-label={title}>
-                <FrameChatTitle
-                  title={title}
-                  presence={status.vmState}
-                  stale={status.vmStale}
-                  showVm
-                />
-              </h1>
-              <div className="v2-mobile-main-subtitle" data-testid="frame-main-cross-ref-pill">
-                <span aria-hidden="true" className="v2-mobile-main-subtitle-dot" />
-                <span className="truncate">全プロジェクト横断参照</span>
+              {view.leftRail ? (
+                railNavigation
+              ) : (
+                <>
+                  <header className="v2-bar">
+                    <strong className="flex-1">{APP_DISPLAY_NAME}</strong>
+                    {toggle("left")}
+                  </header>
+                  {navigation(false)}
+                  {statusFold}
+                </>
+              )}
+            </aside>
+            {!view.leftRail && seam("left")}
+          </>
+        )}
+        <section
+          ref={center}
+          aria-label="中央作業領域"
+          onDragOver={(e) => moveApi?.over("center", e)}
+          onDrop={(e) => moveApi?.drop("center", e)}
+          className={moveApi ? "v2-center u21-zone" : "v2-center"}
+          data-testid="c1-work-area"
+        >
+          <header className="v2-bar" data-testid="c1-topbar">
+            {mobile ? (
+              <button
+                type="button"
+                className="v2-icon"
+                aria-label="メニューを開く"
+                onClick={() => setOverlay("menu")}
+              >
+                ☰
+              </button>
+            ) : (
+              !view.left && toggle("left")
+            )}
+            {mobile && pathname === "/" ? (
+              <div className="v2-mobile-main-title">
+                {/* VMドット（role=img）のラベルが見出し名に混ざらないよう、名前はタイトルだけに固定する */}
+                <h1 className="min-w-0 text-screen-title" aria-label={title}>
+                  <FrameChatTitle
+                    title={title}
+                    presence={status.vmState}
+                    stale={status.vmStale}
+                    showVm
+                  />
+                </h1>
               </div>
-            </div>
-          ) : mobile && inProject && topTab === "chat" ? (
-            <div className="v2-mobile-main-title min-w-0">
-              <h1 className="min-w-0 truncate text-screen-title" aria-label={title}>
-                <button
-                  type="button"
-                  data-testid="android-project-title-button"
-                  aria-label={title}
-                  className="flex min-h-11 w-full min-w-0 max-w-full items-center gap-1 text-left"
-                  onClick={() => projectPicker()}
-                >
-                  <span className="flex min-w-0 flex-1 flex-col">
+            ) : mobile && inProject && topTab === "chat" ? (
+              <div className="v2-mobile-main-title min-w-0">
+                <h1 className="min-w-0 truncate text-screen-title" aria-label={title}>
+                  <button
+                    type="button"
+                    data-testid="android-project-title-button"
+                    aria-label={title}
+                    className="flex min-h-11 w-full min-w-0 max-w-full items-center gap-1 text-left"
+                    onClick={() => projectPicker()}
+                  >
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <FrameChatTitle
+                        title={title}
+                        presence={status.vmState}
+                        stale={status.vmStale}
+                        showVm
+                      />
+                    </span>
+                    <ChevronDownIcon className="size-4 shrink-0" />
+                  </button>
+                </h1>
+              </div>
+            ) : (
+              <h1 className="min-w-0 flex-1 truncate text-screen-title" aria-label={title}>
+                {mobile && inProject ? (
+                  <button
+                    type="button"
+                    data-testid="android-project-title-button"
+                    aria-label={title}
+                    className="flex min-h-11 max-w-full items-center gap-1"
+                    onClick={() => projectPicker()}
+                  >
                     <FrameChatTitle
                       title={title}
                       presence={status.vmState}
                       stale={status.vmStale}
-                      showVm
+                      showVm={chat}
                     />
-                    <span className="v2-mobile-main-subtitle min-w-0">
-                      <span aria-hidden="true" className="v2-mobile-main-subtitle-dot shrink-0" />
-                      <span className="truncate">プロジェクト会話</span>
-                    </span>
-                  </span>
-                  <ChevronDownIcon className="size-4 shrink-0" />
-                </button>
-              </h1>
-            </div>
-          ) : (
-            <h1 className="min-w-0 flex-1 truncate text-screen-title" aria-label={title}>
-              {mobile && inProject ? (
-                <button
-                  type="button"
-                  data-testid="android-project-title-button"
-                  aria-label={title}
-                  className="flex min-h-11 max-w-full items-center gap-1"
-                  onClick={() => projectPicker()}
-                >
+                    <ChevronDownIcon className="size-4 shrink-0" />
+                  </button>
+                ) : (
                   <FrameChatTitle
                     title={title}
                     presence={status.vmState}
                     stale={status.vmStale}
                     showVm={chat}
                   />
-                  <ChevronDownIcon className="size-4 shrink-0" />
-                </button>
-              ) : (
-                <FrameChatTitle
-                  title={title}
-                  presence={status.vmState}
-                  stale={status.vmStale}
-                  showVm={chat}
-                />
-              )}
-            </h1>
-          )}
-          {!mobile && pathname === "/" && (
-            <span className="v2-topbar-pill" data-testid="frame-main-cross-ref-pill">
-              全プロジェクト横断参照
-            </span>
-          )}
-          {inProject && currentProject?.status === "archived" && (
-            <span className="text-xs">アーカイブ済み</span>
-          )}
-          {(isProjectStack || isMainConversation) && (
-            <MemberStack
-              members={stackMembers}
-              onCompose={() => {
-                if (projectId) {
-                  conversationSessionStore.setActiveTab(projectId, "members");
-                } else {
-                  void navigate({ to: "/settings/members" });
-                }
-              }}
-            />
-          )}
-          {!mobile && isProjectStack && (
-            <div
-              role="tablist"
-              aria-label="プロジェクトビュー切替"
-              className="flex shrink-0 items-center gap-1"
-            >
-              {PROJECT_TABS.map((tab) => {
-                const active = projectWorkspace?.activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    data-testid={`project-tab-${tab.id}`}
-                    onClick={() => {
-                      if (c?.tabSelect) c.tabSelect(tab.id);
-                      else if (projectId) conversationSessionStore.setActiveTab(projectId, tab.id);
-                    }}
-                    className={cn(
-                      "inline-flex min-h-9 shrink-0 items-center whitespace-nowrap rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
-                      active
-                        ? "bg-accent text-accent-foreground"
-                        : "text-foreground hover:bg-background",
-                    )}
-                  >
-                    {tab.id === "conversation" ? (
-                      <ChatBubbleIcon className="mr-1 size-4 shrink-0" />
-                    ) : (
-                      <FolderIcon className="mr-1 size-4 shrink-0" />
-                    )}
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-          {status.badge}
-          {mobile && chat && (
-            <>
-              <MobileThreadShortcut
-                ready={c?.indexState === "ready"}
-                activeCount={groups.active.length}
-                asOf={c?.snapshot?.as_of}
-                onOpen={() => {
-                  c?.setTab("list");
-                  setSheet(true);
+                )}
+              </h1>
+            )}
+            {inProject && currentProject?.status === "archived" && (
+              <span className="text-xs">アーカイブ済み</span>
+            )}
+            {(isProjectStack || isMainConversation) && (
+              <MemberStack
+                members={stackMembers}
+                onCompose={() => {
+                  if (projectId) {
+                    conversationSessionStore.setActiveTab(projectId, "members");
+                  } else {
+                    void navigate({ to: "/settings/members" });
+                  }
                 }}
               />
-              <button type="button" className="v2-mobile-header-action" aria-label="検索" disabled>
-                <svg
-                  aria-hidden="true"
-                  width="20"
-                  height="20"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                >
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="m16 16 4 4" />
-                </svg>
-              </button>
-            </>
-          )}
-          {view.desktop && !view.right && toggle("right")}
-        </header>
-        {status.notices}
-        <main className="min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)]">
-          <Outlet />
-        </main>
-        {hasWindow && <WindowHost canonicalDrawer />}
-        {bottomVisible && bottomNav}
-      </div>
-      {view.right > 0 && (
-        <>
-          {seam("right")}
-          <aside id="c1-right" aria-label="コンパニオン" className="v2-side">
-            <header className="v2-bar">
-              <strong className="flex-1">コンパニオン</strong>
-              {toggle("right")}
-            </header>
-            {/* G3 companion content. The operating-status exit lives in the left-nav
-                A-13 fold (statusFold), so the G3 provisional details copy is not kept. */}
-            {panelActive ? (
-              <ThreadPanels project={currentProjectKey} />
-            ) : (
-              <div data-frame-companion-slot="" />
             )}
-          </aside>
-        </>
-      )}
-      {((mobile && (sheet || !!focusTarget)) || (!mobile && !view.right && !!focusTarget)) && (
-        <ThreadPanels mobile project={currentProjectKey} onExit={() => setSheet(false)} />
-      )}
-      {mobile && overlay === "menu" && (
-        <div className="fixed inset-0 z-50 bg-foreground/40">
-          <div
-            ref={menu}
-            role="dialog"
-            aria-modal="true"
-            aria-label="メニュー"
-            className="h-full w-[260px] max-w-[74vw] overflow-auto bg-chrome"
-          >
-            <header className="v2-bar">
-              <strong className="flex-1">{APP_DISPLAY_NAME}</strong>
-              <button
-                type="button"
-                className="v2-icon"
-                aria-label="メニューを閉じる"
-                onClick={close}
+            {!mobile && isProjectStack && (
+              <div
+                role="tablist"
+                aria-label="プロジェクトビュー切替"
+                className="flex shrink-0 items-center gap-1"
               >
-                ×
-              </button>
-            </header>
-            {navigation(true)}
-            {statusFold}
+                {PROJECT_TABS.map((tab) => {
+                  const active = projectWorkspace?.activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-testid={`project-tab-${tab.id}`}
+                      onClick={() => {
+                        if (c?.tabSelect) c.tabSelect(tab.id);
+                        else if (projectId)
+                          conversationSessionStore.setActiveTab(projectId, tab.id);
+                      }}
+                      className={cn(
+                        "inline-flex min-h-9 shrink-0 items-center whitespace-nowrap rounded-[var(--radius-md)] px-3 py-1.5 text-sm font-medium transition-colors duration-[var(--duration-short)] ease-[var(--ease-ui)]",
+                        active
+                          ? "bg-accent text-accent-foreground"
+                          : "text-foreground hover:bg-background",
+                      )}
+                    >
+                      {tab.id === "conversation" ? (
+                        <ChatBubbleIcon className="mr-1 size-4 shrink-0" />
+                      ) : (
+                        <FolderIcon className="mr-1 size-4 shrink-0" />
+                      )}
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {!view.left && status.presence}
+            {status.badge}
+            {mobile && chat && (
+              <>
+                <MobileThreadShortcut
+                  ready={c?.indexState === "ready"}
+                  activeCount={groups.active.length}
+                  asOf={c?.snapshot?.as_of}
+                  onOpen={() => {
+                    c?.setTab("list");
+                    setSheet(true);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="v2-mobile-header-action"
+                  aria-label="検索"
+                  disabled
+                >
+                  <svg
+                    aria-hidden="true"
+                    width="20"
+                    height="20"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  >
+                    <circle cx="11" cy="11" r="7" />
+                    <path d="m16 16 4 4" />
+                  </svg>
+                </button>
+              </>
+            )}
+            {view.desktop && !view.right && toggle("right")}
+          </header>
+          {status.notices}
+          <main className="min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)]">
+            <div
+              hidden={!!centerMove?.adopted}
+              style={{ display: centerMove?.adopted ? "none" : "contents" }}
+            >
+              <Outlet />
+            </div>
+            {centerMove && noteScope && (
+              <div hidden={!centerMove.adopted} inert={!centerMove.adopted} className="u21-landing">
+                <DocumentDetail
+                  key={centerMove.t}
+                  id={centerMove.id}
+                  surface="central"
+                  readScope={{
+                    project: centerMove.project,
+                    conversation: noteScope.conversation,
+                    minimumRevision: centerMove.minimumRevision,
+                    revision: centerMove.minimumRevision,
+                    generation: centerMove.t,
+                    displayAllowed: true,
+                    locked: false,
+                    staged: !centerMove.adopted,
+                    active: centerMove.adopted,
+                  }}
+                  moveTarget={{
+                    ...centerMove,
+                    ready: onMoveReady,
+                    refuse: (t) => moves.refused(t),
+                    close: () => moveCenter(null),
+                  }}
+                />
+              </div>
+            )}
+            {moveError && <p role="status">移動先を確認できません。元の表示は保持しています。</p>}
+          </main>
+          <DropHint pane="center" />
+          {hasWindow && <WindowHost canonicalDrawer />}
+          {bottomVisible && bottomNav}
+        </section>
+        {view.right > 0 && (
+          <>
+            {seam("right")}
+            <aside
+              id="c1-right"
+              aria-label="コンパニオン"
+              className={moveApi ? "v2-side u21-zone" : "v2-side"}
+              onDragOver={(e) => moveApi?.over("panel", e)}
+              onDrop={(e) => moveApi?.drop("panel", e)}
+            >
+              <DropHint pane="panel" />
+              <header className="v2-bar">
+                {panelActive ? (
+                  <DesktopPanelTabs
+                    project={currentProjectKey}
+                    notesSelected={notesVisible}
+                    onNotes={() => visitNotes(requestKey)}
+                    onLeaveNotes={() => {
+                      moves.clear();
+                      movePanel(null);
+                      visitNotes(null);
+                    }}
+                  />
+                ) : (
+                  <span aria-hidden="true" className="flex-1" />
+                )}
+                {toggle("right")}
+              </header>
+              {/* G3 companion content. The operating-status exit lives in the left-nav
+                A-13 fold (statusFold), so the G3 provisional details copy is not kept. */}
+              {panelActive ? (
+                <>
+                  <div
+                    hidden={notesVisible}
+                    style={{ display: notesVisible ? "none" : "contents" }}
+                  >
+                    <ThreadPanels project={currentProjectKey} headerInFrame />
+                  </div>
+                  <VisitedSurface key={ownerKey ?? "unbound"} visible={notesVisible}>
+                    <CompanionNotes
+                      visible={notesVisible}
+                      incoming={panelMove}
+                      ready={onMoveReady}
+                      refuse={(t) => moves.refused(t)}
+                      consume={() => {
+                        visitNotes(requestKey);
+                        movePanel(null);
+                      }}
+                      scope={noteScope}
+                      choices={noteChoices.current}
+                      onOpenCreateArea={() => {
+                        if (!noteScope || noteScope.locked) return;
+                        if (noteScope.project !== null) {
+                          void navigate({
+                            to: "/projects/$projectId",
+                            params: { projectId: noteScope.project },
+                            search: { tab: "documents" },
+                          });
+                        } else {
+                          void navigate({ to: "/documents/unaffiliated" });
+                        }
+                      }}
+                    />
+                  </VisitedSurface>
+                </>
+              ) : (
+                <div data-frame-companion-slot="" />
+              )}
+            </aside>
+          </>
+        )}
+        {((mobile && (sheet || !!focusTarget)) || (!mobile && !view.right && !!focusTarget)) && (
+          <ThreadPanels mobile project={currentProjectKey} onExit={() => setSheet(false)} />
+        )}
+        {mobile && overlay === "menu" && (
+          <div className="fixed inset-0 z-50 bg-foreground/40">
+            <div
+              ref={menu}
+              role="dialog"
+              aria-modal="true"
+              aria-label="メニュー"
+              className="h-full w-[260px] max-w-[74vw] overflow-auto bg-chrome"
+            >
+              <header className="v2-bar">
+                <strong className="flex-1">{APP_DISPLAY_NAME}</strong>
+                <button
+                  type="button"
+                  className="v2-icon"
+                  aria-label="メニューを閉じる"
+                  onClick={close}
+                >
+                  ×
+                </button>
+              </header>
+              {navigation(true)}
+              {statusFold}
+            </div>
           </div>
-        </div>
-      )}
-      {mobile && overlay === "projects" && (
-        <div className="v2-sheet">
-          <ProjectSwitcherSheet
-            open
-            targetTab={projectTab}
-            onClose={close}
-            isProjectRouteActive={inProject}
-          />
-        </div>
-      )}
-    </div>
+        )}
+        {mobile && overlay === "projects" && (
+          <div className="v2-sheet">
+            <ProjectSwitcherSheet
+              open
+              targetTab={projectTab}
+              onClose={close}
+              isProjectRouteActive={inProject}
+            />
+          </div>
+        )}
+      </div>
+    </NoteMove.Provider>
   );
 }

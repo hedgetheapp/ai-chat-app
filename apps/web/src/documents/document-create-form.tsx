@@ -12,18 +12,23 @@ export function useDocumentLeave(
   save: () => Promise<boolean>,
   routeEnabled = true,
   waitForSave = false,
+  captureRouteDiscard?: () => () => boolean,
 ) {
   const [local, setLocal] = useState<(() => void) | null>(null);
   const [routePending, setRoutePending] = useState(false);
   const resolveRoute = useRef<((blocked: boolean) => void) | null>(null);
   const dirtyNow = useRef(dirty);
   dirtyNow.current = dirty;
+  const captureNow = useRef(captureRouteDiscard);
+  captureNow.current = captureRouteDiscard;
+  const routeDiscard = useRef<(() => boolean) | undefined>(undefined);
   const beforeUnload = useCallback(() => dirtyNow.current(), []);
   const shouldBlock = useCallback(() => {
     // Keep the first destination while the user decides or while a POST is in flight.
     if (resolveRoute.current) return true;
     if (!dirtyNow.current()) return false;
     return new Promise<boolean>((resolve) => {
+      routeDiscard.current = captureNow.current?.();
       resolveRoute.current = resolve;
       setRoutePending(true);
     });
@@ -37,6 +42,7 @@ export function useDocumentLeave(
     () => () => {
       resolveRoute.current?.(true);
       resolveRoute.current = null;
+      routeDiscard.current = undefined;
     },
     [],
   );
@@ -44,6 +50,7 @@ export function useDocumentLeave(
     const resolve = resolveRoute.current;
     if (!resolve) return false;
     resolveRoute.current = null;
+    routeDiscard.current = undefined;
     setRoutePending(false);
     resolve(!leave);
     return true;
@@ -71,7 +78,11 @@ export function useDocumentLeave(
             : null
         }
         onCancel={() => finish(false)}
-        onDiscard={() => finish(true)}
+        onDiscard={() => {
+          // Local selection owns its own discard callback. A route must discard
+          // the same scoped draft, not a newer edit or an unresolved write.
+          finish(local || !routeDiscard.current ? true : routeDiscard.current());
+        }}
         onSaveAndClose={async () => {
           if (!(await save())) return false;
           finish(true);
@@ -275,9 +286,14 @@ export function CreateForm({
       <button type="button" disabled={busy} onClick={() => leave.ask(cancel)}>
         キャンセル
       </button>
+      <button
+        type="button"
+        disabled={busy || locked || !!match || !title.trim()}
+        onClick={() => void save()}
+      >
+        保存
+      </button>
       <Editor
-        save={() => void save()}
-        saveDisabled={busy || locked || !!match || !title.trim()}
         title={title}
         body={body}
         disabled={busy}

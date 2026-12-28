@@ -55,7 +55,7 @@ const LazySetupScreen = lazy(async () => ({
   default: (await import("./settings/setup-screen")).SetupScreen,
 }));
 const LazyTaskListScreen = lazy(async () => ({
-  default: (await import("./tasks/task-list-screen")).TaskListScreen,
+  default: (await import("./tasks/task-list-screen")).RoutedTaskListScreen,
 }));
 
 function RouteContent({ children }: { children: ReactNode }) {

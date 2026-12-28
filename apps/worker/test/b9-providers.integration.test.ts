@@ -279,6 +279,41 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
             jobs: { queued: 0, running: 0 },
             models: [],
           },
+          {
+            // migration 0032 の登録形（is_enabled=0）。有効化は段4の別判断
+            id: "prov-stencil-glimmer",
+            provider_key: "stencil_glimmer",
+            display_name: "Stencil Cloud (Glimmer)",
+            adapter_type: "openai_http",
+            is_enabled: 0,
+            supports_model_selection: 1,
+            supports_effort_selection: 1,
+            supports_custom_prompt: 1,
+            supports_usage_reporting: 1,
+            supports_server_session: 0,
+            supports_file_injection: 0,
+            supports_streaming: 0,
+            observed_model_only: 0,
+            capabilities_meta_json: {
+              connection_type: "openai_http",
+              wake: "on_assignment",
+              progress_reporting: "tool_steps",
+              result_fixation: "app_persistence",
+            },
+            updated_at: "2026-12-27T00:00:00.000Z",
+            member_count: 0,
+            jobs: { queued: 0, running: 0 },
+            models: [
+              {
+                model_slug: "meta/muse-glimmer-1.5",
+                display_name: "Muse Glimmer 1.5",
+                allowed_efforts_json: ["low", "medium", "high", "xhigh"],
+                is_default: 1,
+                is_enabled: 1,
+                sort_order: 0,
+              },
+            ],
+          },
         ],
       });
     },
@@ -474,6 +509,7 @@ describe("T-08 B9 接続設定とジョブ集計", () => {
         providers: [
           { id: providerId, jobs: providerCounts },
           { id: otherProviderId, jobs: { queued: 0, running: 0 } },
+          { id: "prov-stencil-glimmer", jobs: { queued: 0, running: 0 } },
         ],
       });
 

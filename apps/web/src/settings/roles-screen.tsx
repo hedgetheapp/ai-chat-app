@@ -214,16 +214,18 @@ export function RolesScreen() {
     >
       <div className="space-y-4 break-words text-sm text-foreground">
         <h1 className="text-lg font-semibold">役割マスタ</h1>
-        <div className={rowClass}>
-          <button
-            type="button"
-            className={action}
-            disabled={loading || write.busy}
-            onClick={() => void reload()}
-          >
-            {loading ? "取得中…" : "最新の一覧を取得"}
-          </button>
-        </div>
+        {(!!error || hold) && (
+          <div className={rowClass}>
+            <button
+              type="button"
+              className={action}
+              disabled={loading || write.busy}
+              onClick={() => void reload()}
+            >
+              {loading ? "取得中…" : "最新の一覧を取得"}
+            </button>
+          </div>
+        )}
         {error && (
           <p role="alert">
             {error.message}

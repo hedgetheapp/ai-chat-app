@@ -2,6 +2,7 @@ import { extractDocumentSummary, generateUuidV7 } from "@ai-chat-app/shared";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
+import { detectUserTimeZone } from "../components/time";
 import { invalid, request } from "../tasks/api";
 import { isDay, type Status, statuses } from "../tasks/types";
 
@@ -26,6 +27,7 @@ export type Doc = {
   content_md: string;
   doc_status: keyof typeof statusNames;
   is_pinned_context: 0 | 1;
+  is_favorite: 0 | 1;
   revision: number;
   created_at: string;
   updated_at: string;
@@ -61,6 +63,7 @@ function row(x: unknown): x is Doc {
     typeof x.doc_kind === "string" &&
     Object.hasOwn(kindNames, x.doc_kind) &&
     Number.isSafeInteger(x.revision) &&
+    (x.is_favorite === 1 || x.is_favorite === 0) &&
     (x.is_pinned_context === 1 || x.is_pinned_context === 0) &&
     (x.base_document_revision === null || Number.isSafeInteger(x.base_document_revision)) &&
     nullable(x.base_document_id) &&
@@ -130,6 +133,17 @@ export async function write(path: string, method: "PATCH" | "POST", body: object
   if (!row(d) || (key && d.id !== key)) return invalid();
   return d;
 }
+// Use the same authenticated request and response decoder as other document writes.
+export async function setFavorite(doc: Doc, isFavorite: boolean) {
+  const saved = await write(
+    `${docPath(doc.id)}/favorite`,
+    "POST",
+    { expected_revision: doc.revision, is_favorite: isFavorite },
+    doc.id,
+  );
+  if (saved.is_favorite !== Number(isFavorite) || saved.revision < doc.revision) return invalid();
+  return saved;
+}
 export const authorText = (a: Doc["author"]) =>
   a.type === "user"
     ? "清志"
@@ -141,20 +155,62 @@ export const authorText = (a: Doc["author"]) =>
       "）";
 export const parser = unified().use(remarkParse).use(remarkGfm);
 export const excerpt = (md: string) => extractDocumentSummary(md) ?? "";
-export type Filters = { archived: boolean; status: string; kind: string; pinned: boolean };
-export function visible(rows: Doc[], f: Filters) {
+export type Filters = { archived: boolean; query: string };
+export const noteAuthor = (a: Doc["author"]): string =>
+  a.type === "user" ? "清志" : a.display_name?.trim() || `AI メンバー（ID：${a.member_id ?? ""}）`;
+
+const updatedTime = (x: string): number => {
+  const ms = Date.parse(x);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+};
+
+export function formatNoteDateTime(iso: string): string {
+  // Stored timestamps identify instants. Do not invent an offset, or allow
+  // Date.parse to normalize an impossible date (e.g. February 30).
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(
+      iso,
+    );
+  if (!match) return "日時不明";
+  const year = Number(match[1]),
+    month = Number(match[2]),
+    day = Number(match[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const lastDay = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (lastDay === undefined || day < 1 || day > lastDay) return "日時不明";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "日時不明";
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: detectUserTimeZone(),
+      calendar: "gregory",
+      numberingSystem: "latn",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(ms);
+    const field = (key: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === key)?.value;
+    return `${field("year")}/${field("month")}/${field("day")} ${field("hour")}:${field("minute")}`;
+  } catch {
+    return "日時不明";
+  }
+}
+// The center and panel use the same sorting/search with only the row fields needed by each UI.
+export function visible<
+  T extends Pick<Doc, "id" | "title" | "doc_status" | "is_favorite" | "updated_at">,
+>(rows: readonly T[], f: Filters): T[] {
+  const needle = f.query.trim().toLowerCase();
   return rows
     .filter(
-      (d) =>
-        (d.doc_status === "archived") === f.archived &&
-        (!f.kind || d.doc_kind === f.kind) &&
-        (f.archived ||
-          ((!f.status || f.status === d.doc_status) &&
-            (!f.pinned || (d.doc_status === "canonical" && d.is_pinned_context === 1)))),
+      (d) => (d.doc_status === "archived") === f.archived && d.title.toLowerCase().includes(needle),
     )
     .sort(
       (a, b) =>
-        Date.parse(b.updated_at) - Date.parse(a.updated_at) ||
+        b.is_favorite - a.is_favorite ||
+        updatedTime(b.updated_at) - updatedTime(a.updated_at) ||
         (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
 }
@@ -336,4 +392,74 @@ export async function approve(pair: Comparison, inherit: boolean, operation: str
   )
     return invalid();
   return x.document;
+}
+
+/** Local list invalidation only: no row payload, identity lookup, write or request of its own. */
+export function createDocumentListUpdates() {
+  let reads = 0;
+  let starts = 0;
+  let notifyIdle: (() => void) | undefined;
+  return {
+    async read<T>(load: () => Promise<T>): Promise<T> {
+      reads++;
+      starts++;
+      try {
+        return await load();
+      } finally {
+        reads--;
+        if (reads === 0) notifyIdle?.();
+      }
+    },
+    listen(target: EventTarget, refresh: () => unknown) {
+      let attached = true;
+      let dirty = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let waitingAt: number | undefined;
+      function schedule() {
+        if (!attached || !dirty || reads !== 0 || timer !== undefined || waitingAt === starts)
+          return;
+        // Yield until the resource's completion handlers have unwound; do not cancel an old read.
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (!attached || !dirty || reads !== 0 || waitingAt === starts) return;
+          dirty = false;
+          const epoch = starts;
+          waitingAt = epoch; // several signals before a deferred loader begins share this request
+          const release = () => {
+            if (waitingAt === epoch) waitingAt = undefined;
+          };
+          try {
+            const result = refresh();
+            if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+              // Some resources return a completion promise, others schedule a load and return void.
+              void Promise.resolve(result).then(release, release);
+            }
+          } catch {
+            release(); // resource owns error/retry UI; a signal never asserts a successful read
+          }
+        }, 0);
+      }
+      function receive(event: Event) {
+        const detail: unknown = (event as CustomEvent<unknown>).detail;
+        if (
+          !detail ||
+          typeof detail !== "object" ||
+          typeof (detail as { id?: unknown }).id !== "string"
+        )
+          return;
+        if (waitingAt === starts) return;
+        dirty = true;
+        schedule();
+      }
+      notifyIdle = schedule;
+      target.addEventListener("notes:document-updated", receive);
+      return () => {
+        attached = false;
+        dirty = false;
+        if (timer !== undefined) clearTimeout(timer);
+        target.removeEventListener("notes:document-updated", receive);
+        if (notifyIdle === schedule) notifyIdle = undefined;
+      };
+    },
+  };
 }

@@ -1,6 +1,8 @@
+import { Pin, Sparkles } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Refusal } from "../tasks/api";
-import { type Detail, docPath, write } from "./documents-api";
+import { type Detail, docPath, setFavorite, write } from "./documents-api";
 export function Dialog({
   title,
   children,
@@ -37,10 +39,16 @@ export function Actions({
   doc,
   readonly,
   refresh,
+  headerSlot,
+  showFavorite = false,
+  onHold,
 }: {
   doc: Detail;
   readonly: boolean;
   refresh: () => Promise<Detail | undefined>;
+  headerSlot?: HTMLElement | null;
+  showFavorite?: boolean;
+  onHold?: (held: boolean) => void;
 }) {
   const [dialog, D] = useState<{ action: "promote" | "archive"; snapshot: Detail } | null>(null),
     [busy, B] = useState(false),
@@ -52,24 +60,37 @@ export function Actions({
     const latest = await refresh();
     if (latest) {
       U(false);
+      onHold?.(false);
       P(null);
       M("最新の状態を取得しました");
     }
   }
-  async function submit(action: "promote" | "archive" | "pinned", snap: Detail, pin?: boolean) {
+  async function submit(
+    action: "promote" | "archive" | "pinned" | "favorite",
+    snap: Detail,
+    pin?: boolean,
+  ) {
     if (readonly || lock.current || unknown) return;
     lock.current = true;
     B(true);
     D(null);
-    P(pin ?? null);
+    onHold?.(true);
+    let needsCheck = false;
+    P(action === "pinned" ? (pin ?? null) : null);
     M("送信中");
     try {
-      await write(
-        `${docPath(snap.id)}/${action}`,
-        "POST",
-        { expected_revision: snap.revision, ...(pin !== undefined && { is_pinned_context: pin }) },
-        snap.id,
-      );
+      if (action === "favorite") {
+        await setFavorite(snap, !snap.is_favorite);
+      } else
+        await write(
+          `${docPath(snap.id)}/${action}`,
+          "POST",
+          {
+            expected_revision: snap.revision,
+            ...(pin !== undefined && { is_pinned_context: pin }),
+          },
+          snap.id,
+        );
       if (!(await refresh())) throw new Error("reload");
       P(null);
       M("保存しました");
@@ -78,18 +99,66 @@ export function Actions({
         M(`変更できませんでした：${e.code}`);
         P(null);
         if (e.status === 409) {
-          if (!(await refresh())) U(true);
+          if (!(await refresh())) {
+            needsCheck = true;
+            U(true);
+          }
         }
       } else {
+        needsCheck = true;
         U(true);
         M("変更できたか確認できません");
       }
     } finally {
+      if (!needsCheck) onHold?.(false);
       lock.current = false;
       B(false);
     }
   }
   const disabled = busy || unknown;
+  const aiReferenceOn = doc.doc_status === "canonical" && doc.is_pinned_context === 1;
+  const toggles = (
+    <>
+      {showFavorite && (
+        <button
+          type="button"
+          className="s18-note-favorite"
+          aria-label="お気に入り"
+          aria-pressed={!!doc.is_favorite}
+          disabled={readonly || disabled || doc.doc_status === "archived"}
+          onClick={() => void submit("favorite", doc)}
+        >
+          <Pin size={14} fill={doc.is_favorite ? "currentColor" : "none"} aria-hidden="true" />{" "}
+          お気に入り
+        </button>
+      )}
+      {doc.project_id && (
+        <p>
+          <Sparkles size={14} aria-hidden="true" />{" "}
+          {doc.doc_status === "archived" ? (
+            "アーカイブ済みのため自動参照は OFF です"
+          ) : readonly ? (
+            `自動参照：${aiReferenceOn ? "ON" : "OFF"}`
+          ) : (
+            <label>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-checked={desired ?? aiReferenceOn}
+                checked={desired ?? aiReferenceOn}
+                disabled={disabled || doc.doc_status !== "canonical"}
+                onChange={(e) => void submit("pinned", doc, e.target.checked)}
+              />
+              自動参照
+              {doc.doc_status !== "canonical" &&
+                "：正本にするとプロジェクト AI の自動参照に指定できます"}
+            </label>
+          )}
+          {desired !== null && `（保存済み：${aiReferenceOn ? "ON" : "OFF"}）`}
+        </p>
+      )}
+    </>
+  );
   return (
     <div>
       {!readonly && doc.doc_status !== "archived" && (
@@ -114,30 +183,7 @@ export function Actions({
           </button>
         </>
       )}
-      {doc.project_id && (
-        <p>
-          {doc.doc_status === "archived" ? (
-            "アーカイブ済みのため自動参照は OFF です"
-          ) : readonly ? (
-            `自動参照：${doc.is_pinned_context ? "ON" : "OFF"}`
-          ) : (
-            <label>
-              <input
-                type="checkbox"
-                role="switch"
-                aria-checked={desired ?? !!doc.is_pinned_context}
-                checked={desired ?? !!doc.is_pinned_context}
-                disabled={disabled || doc.doc_status !== "canonical"}
-                onChange={(e) => void submit("pinned", doc, e.target.checked)}
-              />
-              自動参照
-              {doc.doc_status !== "canonical" &&
-                "：正本にするとプロジェクト AI の自動参照に指定できます"}
-            </label>
-          )}
-          {desired !== null && `（保存済み：${doc.is_pinned_context ? "ON" : "OFF"}）`}
-        </p>
-      )}
+      {headerSlot ? createPortal(toggles, headerSlot) : headerSlot === undefined ? toggles : null}
       <p role="status">
         {message}{" "}
         {unknown && (

@@ -49,7 +49,10 @@ export type IndexState = "idle" | "loading" | "ready" | "error";
 const sameOrigin = (a: OriginThreadRef, b: OriginThreadRef) =>
   a.parent_id === b.parent_id && a.root_id === b.root_id && a.project_id === b.project_id;
 const equal = (a: OriginThreadRef, b: OriginThreadRef) => a.id === b.id && sameOrigin(a, b);
+export type NoteScope = Readonly<{ conversation: string; project: string | null; locked: boolean }>;
 type Workspace = {
+  noteScope: NoteScope | null;
+  attachNoteScope: (scope: NoteScope) => () => void;
   tab: PanelTab;
   setTab: (t: PanelTab) => void;
   target: Target | null;
@@ -135,6 +138,11 @@ export function ThreadWorkspace({
     e.style.cssText = "display:flex;flex:1;min-width:0;min-height:0;flex-direction:column";
     return e;
   });
+  const [noteScope, setNoteScope] = useState<NoteScope | null>(null);
+  const attachNoteScope = useCallback((scope: NoteScope) => {
+    setNoteScope(scope);
+    return () => setNoteScope((current) => (current === scope ? null : current));
+  }, []);
   const [notice, setNotice] = useState<string | null>(null);
   // The slot owns the attachment. Ref callbacks run before component layout effects.
   // The former delayed parent effect could leave a mounted child in a detached portal
@@ -438,8 +446,11 @@ export function ThreadWorkspace({
     },
     [portal],
   );
+  const effectiveNoteScope = authPaused ? null : noteScope;
   const v = useMemo(
     () => ({
+      noteScope: effectiveNoteScope,
+      attachNoteScope,
       tab,
       setTab,
       target,
@@ -475,6 +486,8 @@ export function ThreadWorkspace({
       notice,
     }),
     [
+      effectiveNoteScope,
+      attachNoteScope,
       tab,
       target,
       canOpenOrigin,

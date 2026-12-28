@@ -18,6 +18,13 @@ const nonnegative = (n: number) =>
   Number.isFinite(n) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, n)) : 0;
 const plus = (a: number, b: number) => Math.min(Number.MAX_SAFE_INTEGER, a + b);
 
+export const DEFAULT_EDITOR_ROW = 20;
+export function editorRowHeight(cssValue: string | null | undefined) {
+  const match = /^([0-9]+(?:\.[0-9]+)?)px$/.exec(cssValue?.trim() ?? "");
+  const n = match ? Number(match[1]) : 0;
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_EDITOR_ROW;
+}
+
 export function recoverGridTop(rectTop: number, baseTop: number, appliedDelta: number) {
   const n = rectTop - baseTop - appliedDelta;
   return Number.isFinite(n) ? n : 0;
@@ -100,7 +107,7 @@ export function gridSlots(
   observations: readonly GridObservation[],
   rawHeight: number,
   rawWidth: number,
-  lineHeight = 20,
+  lineHeight = DEFAULT_EDITOR_ROW,
 ): { units: GridUnit[]; gridTotal: number } | null {
   if (
     !Number.isFinite(rawHeight) ||
