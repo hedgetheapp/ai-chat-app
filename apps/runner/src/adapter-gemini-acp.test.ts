@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { extendHistoryFingerprint } from "@ai-chat-app/shared";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -8,10 +7,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { extendHistoryFingerprint } from "@ai-chat-app/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecutionHandle, ExecutionInput, ProgressEvent } from "./adapter";
 import { GeminiAgyAdapter, type GeminiAgyAdapterOptions } from "./adapter-gemini";
 import { AcpHost, GeminiAcpAdapter, reapAcpHost } from "./adapter-gemini-acp";
+import * as acpRuntime from "./adapter-runtime";
 import {
   serializeAuxiliaryContext,
   serializeCurrentTurn,
@@ -19,7 +20,6 @@ import {
   serializeStructuredHistory,
   utf8ByteLength,
 } from "./adapter-runtime";
-import * as acpRuntime from "./adapter-runtime";
 import { ChildrenRegistry } from "./children";
 import { loadConfig } from "./config";
 import { JobExecutor, trackExecutionChild } from "./executor";
@@ -1960,12 +1960,16 @@ describe("Gemini ACP verified history transfer", () => {
   });
 
   it("serializes the recovered union in base order but records only newly sent IDs", async () => {
-    const a = adapter(), id = await seed(a);
-    const x = ext("x", 0), prior = entry("prior", 1);
+    const a = adapter(),
+      id = await seed(a);
+    const x = ext("x", 0),
+      prior = entry("prior", 1);
     // Reverse wire order and a noncanonical body must not leak into the recovered prompt.
     const { job, fetchFullHistory } = attempt(id, [x, { ...prior, content_md: "wire-only" }], [x]);
     job.claim.session_plan.history_transfer!.synced_fingerprint = "stale";
-    expect(await a.start(job).completion).toMatchObject({ sessionOutcome: { adapter_start_form: "continued" } });
+    expect(await a.start(job).completion).toMatchObject({
+      sessionOutcome: { adapter_start_form: "continued" },
+    });
     expect(fetchFullHistory).toHaveBeenCalledTimes(1);
     expect(calls("session/prompt").at(-1)?.params?.prompt?.[0]).toMatchObject({
       resource: { text: serializeStructuredHistory([prior, x]) },
@@ -1973,75 +1977,90 @@ describe("Gemini ACP verified history transfer", () => {
     expect(stored().appendedIds).toEqual(["x"]);
   });
 
-  it.each(["ok", "offline", "absent"])("requires the omitted prefix after complete then busy empty delta: %s", async (mode) => {
-    const first = adapter("normal", { limits: { historyBytes: 450 } });
-    const initial = input(), h = entry("H", 0, "prefix".repeat(180));
-    initial.claim.confirmed_history.unshift(h);
-    const id = await seed(first, initial);
-    expect(stored()).toMatchObject({ creationPriorIds: ["prior"], syncedFingerprint: fp });
-    await first.shutdown();
-    const conversations = join(home, ".gemini", "antigravity-cli", "conversations");
-    await mkdir(conversations, { recursive: true });
-    await writeFile(join(conversations, id + ".db"), "");
-    const busy = adapter("hold"), other = input();
-    other.claim.job.conversation_id = "unrelated";
-    const active = busy.start(other);
-    const { job, full, fetchFullHistory } = attempt(id, []);
-    full.unshift(h);
-    job.claim.session_plan.history_transfer!.base_entry_ids.unshift("H");
-    job.claim.session_plan.history_transfer!.full_entry_count++;
-    if (mode === "offline") fetchFullHistory.mockResolvedValue({ kind: "failed", reason: "offline" });
-    const candidate = mode === "absent" ? { ...job, contextFetch: undefined } : job;
-    const original = JSON.stringify(candidate.claim);
-    const spy = vi.spyOn(GeminiAgyAdapter.prototype, "start");
-    try {
-      await vi.waitFor(() => expect(calls("session/prompt")).toHaveLength(2));
-      const before = table();
-      const outcome = await busy.start(candidate).completion;
-      if (mode === "ok") {
-        expect(outcome).toMatchObject({ kind: "completed", contentMd: "printed" });
-        expect(spy).toHaveBeenCalledTimes(1);
-        const forwarded = spy.mock.calls[0]![0];
-        expect(forwarded.claim.confirmed_history).toEqual(full);
-        expect(forwarded.claim.session_plan).toEqual({
-          mode: "fresh_with_history", provider_session_id: null, execution_session_id: "execution",
-        });
-        expect(calls("print")).toHaveLength(1);
-        expect(calls("print")[0]).not.toMatchObject({ argv: expect.arrayContaining(["--conversation", id]) });
-      } else {
-        expectPrepare(outcome, "history_full_failed");
-        expect(spy).not.toHaveBeenCalled();
-        expect(calls("print")).toHaveLength(0);
+  it.each(["ok", "offline", "absent"])(
+    "requires the omitted prefix after complete then busy empty delta: %s",
+    async (mode) => {
+      const first = adapter("normal", { limits: { historyBytes: 450 } });
+      const initial = input(),
+        h = entry("H", 0, "prefix".repeat(180));
+      initial.claim.confirmed_history.unshift(h);
+      const id = await seed(first, initial);
+      expect(stored()).toMatchObject({ creationPriorIds: ["prior"], syncedFingerprint: fp });
+      await first.shutdown();
+      const conversations = join(home, ".gemini", "antigravity-cli", "conversations");
+      await mkdir(conversations, { recursive: true });
+      await writeFile(join(conversations, id + ".db"), "");
+      const busy = adapter("hold"),
+        other = input();
+      other.claim.job.conversation_id = "unrelated";
+      const active = busy.start(other);
+      const { job, full, fetchFullHistory } = attempt(id, []);
+      full.unshift(h);
+      job.claim.session_plan.history_transfer!.base_entry_ids.unshift("H");
+      job.claim.session_plan.history_transfer!.full_entry_count++;
+      if (mode === "offline")
+        fetchFullHistory.mockResolvedValue({ kind: "failed", reason: "offline" });
+      const candidate = mode === "absent" ? { ...job, contextFetch: undefined } : job;
+      const original = JSON.stringify(candidate.claim);
+      const spy = vi.spyOn(GeminiAgyAdapter.prototype, "start");
+      try {
+        await vi.waitFor(() => expect(calls("session/prompt")).toHaveLength(2));
+        const before = table();
+        const outcome = await busy.start(candidate).completion;
+        if (mode === "ok") {
+          expect(outcome).toMatchObject({ kind: "completed", contentMd: "printed" });
+          expect(spy).toHaveBeenCalledTimes(1);
+          const forwarded = spy.mock.calls[0]![0];
+          expect(forwarded.claim.confirmed_history).toEqual(full);
+          expect(forwarded.claim.session_plan).toEqual({
+            mode: "fresh_with_history",
+            provider_session_id: null,
+            execution_session_id: "execution",
+          });
+          expect(calls("print")).toHaveLength(1);
+          expect(calls("print")[0]).not.toMatchObject({
+            argv: expect.arrayContaining(["--conversation", id]),
+          });
+        } else {
+          expectPrepare(outcome, "history_full_failed");
+          expect(spy).not.toHaveBeenCalled();
+          expect(calls("print")).toHaveLength(0);
+        }
+        expect(fetchFullHistory).toHaveBeenCalledTimes(mode === "absent" ? 0 : 1);
+        expect(table()).toBe(before);
+        expect(JSON.stringify(candidate.claim)).toBe(original);
+      } finally {
+        spy.mockRestore();
+        await active.stop(1000, 1000);
+        await active.completion;
       }
-      expect(fetchFullHistory).toHaveBeenCalledTimes(mode === "absent" ? 0 : 1);
-      expect(table()).toBe(before);
-      expect(JSON.stringify(candidate.claim)).toBe(original);
-    } finally {
-      spy.mockRestore();
-      await active.stop(1000, 1000);
-      await active.completion;
-    }
-  });
+    },
+  );
 
   it("does not treat a provider DB alone as an ACP proof", async () => {
     const conversations = join(home, ".gemini", "antigravity-cli", "conversations");
     await mkdir(conversations, { recursive: true });
     await writeFile(join(conversations, "provider.db"), "");
-    const a = adapter(), { job, full, fetchFullHistory } = attempt("provider", []);
+    const a = adapter(),
+      { job, full, fetchFullHistory } = attempt("provider", []);
     job.claim.job.job_type = "organize";
     const spy = vi.spyOn(GeminiAgyAdapter.prototype, "start");
     try {
       expect(await a.start(job).completion).toMatchObject({ contentMd: "printed" });
       expect(fetchFullHistory).toHaveBeenCalledTimes(1);
       expect(spy.mock.calls[0]![0].claim).toMatchObject({
-        confirmed_history: full, session_plan: { mode: "fresh_with_history", provider_session_id: null },
+        confirmed_history: full,
+        session_plan: { mode: "fresh_with_history", provider_session_id: null },
       });
       expect(existsSync(join(home, "acp-sessions.json"))).toBe(false);
-    } finally { spy.mockRestore(); }
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("rejects true recovered union overflow at the default history budget without changing the record", async () => {
-    const a = adapter(), id = await seed(a);
+    const a = adapter(),
+      id = await seed(a);
     const big = [ext("big-old", 0, "a".repeat(40960)), ext("big-new", 1, "b".repeat(40960))];
     const { job, fetchFullHistory } = attempt(id, big);
     job.claim.session_plan.history_transfer!.synced_fingerprint = "stale";
@@ -2055,7 +2074,8 @@ describe("Gemini ACP verified history transfer", () => {
   });
 
   it("keeps the recovered empty claim through a later dispatch refusal", async () => {
-    const first = adapter(), id = await seed(first);
+    const first = adapter(),
+      id = await seed(first);
     await first.shutdown();
     const a = adapter("missing_method");
     const { job, full, fetchFullHistory } = attempt(id, []);
@@ -2066,43 +2086,66 @@ describe("Gemini ACP verified history transfer", () => {
       expect(fetchFullHistory).toHaveBeenCalledTimes(1);
       expect(spy).toHaveBeenCalledTimes(1);
       expect(spy.mock.calls[0]![0].claim).toMatchObject({
-        confirmed_history: full, session_plan: { mode: "fresh_with_history", provider_session_id: null },
+        confirmed_history: full,
+        session_plan: { mode: "fresh_with_history", provider_session_id: null },
       });
-    } finally { spy.mockRestore(); }
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("does not bind foreign generation, conflicting result, or unproven legacy pairs", async () => {
-    const a = adapter(), id = await seed(a);
+    const a = adapter(),
+      id = await seed(a);
     const before = table();
-    for (const change of [{ jobId: "other" }, { executionSessionId: "other" },
-      { executionSessionId: undefined }, { resultMessageId: "different" }]) {
+    for (const change of [
+      { jobId: "other" },
+      { executionSessionId: "other" },
+      { executionSessionId: undefined },
+      { resultMessageId: "different" },
+    ]) {
       a.confirmCommitted({ ...info, syncedThroughTurnSeq: 9, ...change });
       expect(table()).toBe(before);
     }
     await a.shutdown();
-    const old = JSON.parse(table()), pair = old.sessions["c\nmember"].absorbed[0];
+    const old = JSON.parse(table()),
+      pair = old.sessions["c\nmember"].absorbed[0];
     delete pair.jobId;
     delete pair.executionSessionId;
     delete pair.resultMessageId;
     await writeFile(join(home, "acp-sessions.json"), JSON.stringify(old));
-    const legacy = table(), restored = adapter();
+    const legacy = table(),
+      restored = adapter();
     restored.confirmCommitted({ ...info, providerSessionId: id, syncedThroughTurnSeq: 9 });
     expect(table()).toBe(legacy);
     // Legacy row is still loadable: ID proof lacks reply; full-body reconciliation can resume.
     const { job, fetchFullHistory } = attempt(id, []);
-    expect(await restored.start(job).completion).toMatchObject({ sessionOutcome: { adapter_start_form: "resumed" } });
+    expect(await restored.start(job).completion).toMatchObject({
+      sessionOutcome: { adapter_start_form: "resumed" },
+    });
     expect(fetchFullHistory).toHaveBeenCalledTimes(1);
   });
 
   it("fills a late bound pair without regressing the head and rejects equal-position conflicts atomically", async () => {
-    const a = adapter(), first = input();
+    const a = adapter(),
+      first = input();
     first.claim.session_plan.execution_session_id = info.executionSessionId;
     expect(await a.start(first).completion).toMatchObject({ kind: "completed" });
     const second = input(true);
     second.claim.session_plan.execution_session_id = "g2";
-    expect(await a.start(second).completion).toMatchObject({ sessionOutcome: { adapter_start_form: "continued" } });
-    const newest = { ...info, jobId: "j2", executionSessionId: "g2", requestMessageId: "m2",
-      resultMessageId: "a2", syncedThroughTurnSeq: 4, syncedThroughServerSeq: 1, syncedHistoryFingerprint: "2".repeat(64) };
+    expect(await a.start(second).completion).toMatchObject({
+      sessionOutcome: { adapter_start_form: "continued" },
+    });
+    const newest = {
+      ...info,
+      jobId: "j2",
+      executionSessionId: "g2",
+      requestMessageId: "m2",
+      resultMessageId: "a2",
+      syncedThroughTurnSeq: 4,
+      syncedThroughServerSeq: 1,
+      syncedHistoryFingerprint: "2".repeat(64),
+    };
     a.confirmCommitted(newest);
     const before = table();
     a.confirmCommitted({ ...info, syncedThroughTurnSeq: 4, syncedThroughServerSeq: 1 });
@@ -2110,14 +2153,24 @@ describe("Gemini ACP verified history transfer", () => {
     a.confirmCommitted(info);
     expect(stored()).toMatchObject({
       absorbed: [{ resultMessageId: "a1" }, { resultMessageId: "a2" }],
-      syncedThroughTurnSeq: 4, syncedThroughServerSeq: 1, syncedFingerprint: newest.syncedHistoryFingerprint,
+      syncedThroughTurnSeq: 4,
+      syncedThroughServerSeq: 1,
+      syncedFingerprint: newest.syncedHistoryFingerprint,
     });
     const filled = table();
     a.confirmCommitted(info);
     a.confirmCommitted(newest);
     expect(table()).toBe(filled);
-    a.confirmCommitted({ ...newest, syncedThroughServerSeq: 2, syncedHistoryFingerprint: "3".repeat(64) });
-    expect(stored()).toMatchObject({ syncedThroughTurnSeq: 4, syncedThroughServerSeq: 2, syncedFingerprint: "3".repeat(64) });
+    a.confirmCommitted({
+      ...newest,
+      syncedThroughServerSeq: 2,
+      syncedHistoryFingerprint: "3".repeat(64),
+    });
+    expect(stored()).toMatchObject({
+      syncedThroughTurnSeq: 4,
+      syncedThroughServerSeq: 2,
+      syncedFingerprint: "3".repeat(64),
+    });
     const advanced = table();
     a.confirmCommitted(newest);
     expect(table()).toBe(advanced);
@@ -2159,46 +2212,96 @@ describe("Gemini ACP verified history transfer", () => {
 });
 
 describe("NA: generation proof and callback windows", () => {
-  const row = () => JSON.parse(readFileSync(join(home, "acp-sessions.json"), "utf8")).sessions["c\nmember"];
+  const row = () =>
+    JSON.parse(readFileSync(join(home, "acp-sessions.json"), "utf8")).sessions["c\nmember"];
   async function receipt(first: ExecutionInput, resultId: string, body: string) {
     const { job, confirmed_history: history } = first.claim;
     const tail = history.at(-1)!;
     const fingerprint = await extendHistoryFingerprint("", [
-      ...history.map(e => ({ ...e, delivery_status: e.sender_type === "user" ? "accepted" as const : "completed" as const })),
-      { id: resultId, turn_seq: tail.turn_seq, sender_type: "ai_member", sender_member_id: job.target_member_id,
-        delivery_status: "completed", content_md: body },
+      ...history.map((e) => ({
+        ...e,
+        delivery_status: e.sender_type === "user" ? ("accepted" as const) : ("completed" as const),
+      })),
+      {
+        id: resultId,
+        turn_seq: tail.turn_seq,
+        sender_type: "ai_member",
+        sender_member_id: job.target_member_id,
+        delivery_status: "completed",
+        content_md: body,
+      },
     ]);
-    return { jobId: first.jobId, requestMessageId: job.message_id, resultMessageId: resultId,
-      ...(first.claim.session_plan.execution_session_id ? { executionSessionId: first.claim.session_plan.execution_session_id } : {}),
-      syncedHistoryFingerprint: fingerprint, syncedThroughTurnSeq: tail.turn_seq, syncedThroughServerSeq: tail.server_seq + 1 };
+    return {
+      jobId: first.jobId,
+      requestMessageId: job.message_id,
+      resultMessageId: resultId,
+      ...(first.claim.session_plan.execution_session_id
+        ? { executionSessionId: first.claim.session_plan.execution_session_id }
+        : {}),
+      syncedHistoryFingerprint: fingerprint,
+      syncedThroughTurnSeq: tail.turn_seq,
+      syncedThroughServerSeq: tail.server_seq + 1,
+    };
   }
-  async function compact(a: GeminiAcpAdapter, last: Awaited<ReturnType<typeof receipt>>, ids: string[], effort = "high") {
-    const current = input(true), x = entry("x3", 8, "new base", "other"), m = entry("m3", 9);
+  async function compact(
+    a: GeminiAcpAdapter,
+    last: Awaited<ReturnType<typeof receipt>>,
+    ids: string[],
+    effort = "high",
+  ) {
+    const current = input(true),
+      x = entry("x3", 8, "new base", "other"),
+      m = entry("m3", 9);
     current.jobId = current.claim.job.id = "j3";
-    current.claim.job.message_id = m.id; current.claim.job.turn_seq = m.turn_seq;
+    current.claim.job.message_id = m.id;
+    current.claim.job.turn_seq = m.turn_seq;
     current.claim.job.effective_effort = effort;
     current.claim.confirmed_history = [x, m];
-    current.claim.session_plan = { mode: "reuse_provider_session", provider_session_id: row().sessionId,
-      execution_session_id: "e3", history_transfer: { mode: "delta_verified",
-        synced_fingerprint: last.syncedHistoryFingerprint, synced_through_turn_seq: last.syncedThroughTurnSeq,
+    current.claim.session_plan = {
+      mode: "reuse_provider_session",
+      provider_session_id: row().sessionId,
+      execution_session_id: "e3",
+      history_transfer: {
+        mode: "delta_verified",
+        synced_fingerprint: last.syncedHistoryFingerprint,
+        synced_through_turn_seq: last.syncedThroughTurnSeq,
         synced_through_server_seq: last.syncedThroughServerSeq,
-        base_fingerprint: await extendHistoryFingerprint(last.syncedHistoryFingerprint, [{ ...x, delivery_status: "completed" }]),
-        delta_entry_count: 1, full_entry_count: ids.length + 1, base_entry_ids: [...ids, x.id] } };
+        base_fingerprint: await extendHistoryFingerprint(last.syncedHistoryFingerprint, [
+          { ...x, delivery_status: "completed" },
+        ]),
+        delta_entry_count: 1,
+        full_entry_count: ids.length + 1,
+        base_entry_ids: [...ids, x.id],
+      },
+    };
     let fetches = 0;
-    const job = { ...current, contextFetch: { fetchFullHistory: async () => { fetches++; throw Error("unexpected full fetch"); } } };
+    const job = {
+      ...current,
+      contextFetch: {
+        fetchFullHistory: async () => {
+          fetches++;
+          throw Error("unexpected full fetch");
+        },
+      },
+    };
     const out = await a.start(job).completion;
-    assert.equal(fetches, 0); assert.equal(out.kind, "completed");
+    assert.equal(fetches, 0);
+    assert.equal(out.kind, "completed");
     if (out.kind === "completed") assert.equal(out.sessionOutcome?.adapter_start_form, "continued");
   }
 
   it("accepts the normal null-ID fresh proof but not a divergent hash, position or one-sided ID", async () => {
-    const a = adapter(), first = input();
+    const a = adapter(),
+      first = input();
     assert.equal(first.claim.session_plan.execution_session_id, null);
     const out = await a.start(first).completion;
     if (out.kind !== "completed") throw Error("fresh generation failed");
     const info = await receipt(first, "a1", out.contentMd);
-    for (const wrong of [{ ...info, syncedHistoryFingerprint: "f".repeat(64) },
-      { ...info, syncedThroughTurnSeq: 123 }, { ...info, executionSessionId: "invented" }]) {
+    for (const wrong of [
+      { ...info, syncedHistoryFingerprint: "f".repeat(64) },
+      { ...info, syncedThroughTurnSeq: 123 },
+      { ...info, executionSessionId: "invented" },
+    ]) {
       await a.confirmCommitted(wrong);
       assert.equal(row().absorbed[0].resultMessageId, undefined);
       assert.equal(row().syncedFingerprint, undefined);
@@ -2209,44 +2312,58 @@ describe("NA: generation proof and callback windows", () => {
     await compact(a, info, ["prior", "m1", "a1"]);
   });
 
-  for (const phase of ["prepare", "generate"] as const) for (const identified of [false, true]) {
-    it(`preserves A during B ${phase} (explicit generation: ${identified}) and accepts C without fetching`, async () => {
-      const a = adapter(), first = input();
-      first.claim.session_plan.execution_session_id = identified ? "e1" : null;
-      const out = await a.start(first).completion;
-      if (out.kind !== "completed") throw Error("A failed");
-      const old = await receipt(first, "a1", out.contentMd);
-      const b = input(true);
-      b.claim.session_plan = { mode: "reuse_provider_session", provider_session_id: row().sessionId, execution_session_id: "e2" };
-      // The reply shares the originating turn, but has its own increasing server sequence.
-      b.claim.confirmed_history[2] = { ...entry("a1", 2, out.contentMd, "member"), server_seq: 3 };
-      b.claim.job.effective_effort = "low"; // causes real configure await in B
-      const target = phase === "prepare" ? "session/set_config_option" : "session/prompt";
-      const send = AcpHost.prototype.send;
-      let intercepted = false;
-      AcpHost.prototype.send = async function(this: AcpHost, frame, timeout) {
-        if (!intercepted && JSON.parse(frame.json).method === target) {
-          intercepted = true;
-          await a.confirmCommitted(old);
+  for (const phase of ["prepare", "generate"] as const)
+    for (const identified of [false, true]) {
+      it(`preserves A during B ${phase} (explicit generation: ${identified}) and accepts C without fetching`, async () => {
+        const a = adapter(),
+          first = input();
+        first.claim.session_plan.execution_session_id = identified ? "e1" : null;
+        const out = await a.start(first).completion;
+        if (out.kind !== "completed") throw Error("A failed");
+        const old = await receipt(first, "a1", out.contentMd);
+        const b = input(true);
+        b.claim.session_plan = {
+          mode: "reuse_provider_session",
+          provider_session_id: row().sessionId,
+          execution_session_id: "e2",
+        };
+        // The reply shares the originating turn, but has its own increasing server sequence.
+        b.claim.confirmed_history[2] = {
+          ...entry("a1", 2, out.contentMd, "member"),
+          server_seq: 3,
+        };
+        b.claim.job.effective_effort = "low"; // causes real configure await in B
+        const target = phase === "prepare" ? "session/set_config_option" : "session/prompt";
+        const send = AcpHost.prototype.send;
+        let intercepted = false;
+        AcpHost.prototype.send = async function (this: AcpHost, frame, timeout) {
+          if (!intercepted && JSON.parse(frame.json).method === target) {
+            intercepted = true;
+            await a.confirmCommitted(old);
+          }
+          return send.call(this, frame, timeout);
+        };
+        try {
+          const second = await a.start(b).completion;
+          assert.equal(intercepted, true);
+          if (second.kind !== "completed") throw Error("B failed");
+          assert.equal(row().absorbed[0].resultMessageId, "a1");
+          assert.equal(row().syncedFingerprint, old.syncedHistoryFingerprint);
+          const latest = await receipt(b, "a2", second.contentMd);
+          await a.confirmCommitted({ ...latest, executionSessionId: undefined });
+          assert.equal(row().absorbed[1].resultMessageId, undefined);
+          await a.confirmCommitted(latest);
+          assert.deepEqual(
+            row().absorbed.map((p: { resultMessageId?: string }) => p.resultMessageId),
+            ["a1", "a2"],
+          );
+          assert.equal(row().syncedFingerprint, latest.syncedHistoryFingerprint);
+          await compact(a, latest, ["prior", "m1", "a1", "m2", "a2"], "low");
+        } finally {
+          AcpHost.prototype.send = send;
         }
-        return send.call(this, frame, timeout);
-      };
-      try {
-        const second = await a.start(b).completion;
-        assert.equal(intercepted, true);
-        if (second.kind !== "completed") throw Error("B failed");
-        assert.equal(row().absorbed[0].resultMessageId, "a1");
-        assert.equal(row().syncedFingerprint, old.syncedHistoryFingerprint);
-        const latest = await receipt(b, "a2", second.contentMd);
-        await a.confirmCommitted({ ...latest, executionSessionId: undefined });
-        assert.equal(row().absorbed[1].resultMessageId, undefined);
-        await a.confirmCommitted(latest);
-        assert.deepEqual(row().absorbed.map((p: { resultMessageId?: string }) => p.resultMessageId), ["a1", "a2"]);
-        assert.equal(row().syncedFingerprint, latest.syncedHistoryFingerprint);
-        await compact(a, latest, ["prior", "m1", "a1", "m2", "a2"], "low");
-      } finally { AcpHost.prototype.send = send; }
-    });
-  }
+      });
+    }
 
   describe("N2A: detached notification persistence", () => {
     for (const [failAt, title] of [
@@ -2255,34 +2372,55 @@ describe("NA: generation proof and callback windows", () => {
       [2, "keeps B completed and processes the next notice if A's save fails"],
     ] as const) {
       it(title, async () => {
-        const a = adapter(), first = input();
+        const a = adapter(),
+          first = input();
         const one = await a.start(first).completion;
         assert.equal(one.kind, "completed");
         const noticeA = await receipt(first, "a1", one.contentMd);
         // Two earlier jobs on the same session, both still awaiting their completion receipts.
         const other = input(true);
-        other.claim.session_plan = { mode: "reuse_provider_session", provider_session_id: row().sessionId,
-          execution_session_id: "e2" };
-        other.claim.confirmed_history[2] = { ...entry("a1", 2, one.contentMd, "member"), server_seq: 3 };
+        other.claim.session_plan = {
+          mode: "reuse_provider_session",
+          provider_session_id: row().sessionId,
+          execution_session_id: "e2",
+        };
+        other.claim.confirmed_history[2] = {
+          ...entry("a1", 2, one.contentMd, "member"),
+          server_seq: 3,
+        };
         const two = await a.start(other).completion;
         assert.equal(two.kind, "completed");
         const noticeOther = await receipt(other, "a2", two.contentMd);
         const b = input(true);
         b.jobId = b.claim.job.id = "j3";
-        b.claim.job.message_id = "m3"; b.claim.job.turn_seq = 6;
-        b.claim.confirmed_history = [...other.claim.confirmed_history,
-          { ...entry("a2", 4, two.contentMd, "member"), server_seq: 5 }, entry("m3", 6)];
+        b.claim.job.message_id = "m3";
+        b.claim.job.turn_seq = 6;
+        b.claim.confirmed_history = [
+          ...other.claim.confirmed_history,
+          { ...entry("a2", 4, two.contentMd, "member"), server_seq: 5 },
+          entry("m3", 6),
+        ];
         b.claim.session_plan = { ...other.claim.session_plan, execution_session_id: "e3" };
 
-        let armed = false, writes = 0, prompts = 0;
-        const send = AcpHost.prototype.send, write = acpRuntime.writeJsonRecordSync;
+        let armed = false,
+          writes = 0,
+          prompts = 0;
+        const send = AcpHost.prototype.send,
+          write = acpRuntime.writeJsonRecordSync;
         const table = join(home, "acp-sessions.json");
-        const disk = vi.spyOn(acpRuntime, "writeJsonRecordSync").mockImplementation((path, value) => {
-          // Count only session-table writes after detach: B, A, then the other receipt.
-          if (armed && path === table && ++writes === failAt) throw Error("injected table write failure");
-          return write(path, value);
-        });
-        const dispatch = vi.spyOn(AcpHost.prototype, "send").mockImplementation(async function(this: AcpHost, frame, timeout) {
+        const disk = vi
+          .spyOn(acpRuntime, "writeJsonRecordSync")
+          .mockImplementation((path, value) => {
+            // Count only session-table writes after detach: B, A, then the other receipt.
+            if (armed && path === table && ++writes === failAt)
+              throw Error("injected table write failure");
+            return write(path, value);
+          });
+        const dispatch = vi.spyOn(AcpHost.prototype, "send").mockImplementation(async function (
+          this: AcpHost,
+          frame,
+          timeout,
+        ) {
           if (JSON.parse(frame.json).method === "session/prompt") {
             prompts++;
             await a.confirmCommitted(noticeA);
@@ -2293,8 +2431,12 @@ describe("NA: generation proof and callback windows", () => {
         });
         try {
           const result = await a.start(b).completion;
-          expect(result).toMatchObject({ kind: "completed", contentMd: "答え\n", partialContentMd: "答え\n",
-            sessionOutcome: { adapter_start_form: "continued" } });
+          expect(result).toMatchObject({
+            kind: "completed",
+            contentMd: "答え\n",
+            partialContentMd: "答え\n",
+            sessionOutcome: { adapter_start_form: "continued" },
+          });
           expect(prompts).toBe(1);
           expect(calls("session/prompt")).toHaveLength(3);
           expect(calls("print")).toHaveLength(0);
@@ -2303,9 +2445,14 @@ describe("NA: generation proof and callback windows", () => {
             expect(row()).toBeUndefined();
           } else {
             const saved = row();
-            expect(saved.absorbed.map((p: { resultMessageId?: string }) => p.resultMessageId))
-              .toEqual([failAt === 2 ? undefined : "a1", "a2", undefined]);
-            expect(saved.absorbed[2]).toMatchObject({ jobId: "j3", messageId: "m3", responseMd: "答え\n" });
+            expect(
+              saved.absorbed.map((p: { resultMessageId?: string }) => p.resultMessageId),
+            ).toEqual([failAt === 2 ? undefined : "a1", "a2", undefined]);
+            expect(saved.absorbed[2]).toMatchObject({
+              jobId: "j3",
+              messageId: "m3",
+              responseMd: "答え\n",
+            });
             expect(saved.syncedFingerprint).toBe(noticeOther.syncedHistoryFingerprint);
           }
         } finally {
@@ -2315,13 +2462,25 @@ describe("NA: generation proof and callback windows", () => {
         if (failAt === 1) {
           const next = input(true);
           next.jobId = next.claim.job.id = "j4";
-          next.claim.job.message_id = "m4"; next.claim.job.turn_seq = 8;
+          next.claim.job.message_id = "m4";
+          next.claim.job.turn_seq = 8;
           next.claim.session_plan = { ...b.claim.session_plan, execution_session_id: "e4" };
-          next.claim.confirmed_history = [...b.claim.confirmed_history,
-            { ...entry("a3", 6, "答え\n", "member"), server_seq: 7 }, entry("m4", 8)];
-          expect(await a.start(next).completion).toMatchObject({ kind: "completed",
-            sessionOutcome: { adapter_start_form: "fresh", adapter_start_reason: "no_record", mode: "fresh_with_history" } });
-          expect(row().creationPriorIds).toEqual(next.claim.confirmed_history.slice(0, -1).map(e => e.id));
+          next.claim.confirmed_history = [
+            ...b.claim.confirmed_history,
+            { ...entry("a3", 6, "答え\n", "member"), server_seq: 7 },
+            entry("m4", 8),
+          ];
+          expect(await a.start(next).completion).toMatchObject({
+            kind: "completed",
+            sessionOutcome: {
+              adapter_start_form: "fresh",
+              adapter_start_reason: "no_record",
+              mode: "fresh_with_history",
+            },
+          });
+          expect(row().creationPriorIds).toEqual(
+            next.claim.confirmed_history.slice(0, -1).map((e) => e.id),
+          );
         }
       });
     }

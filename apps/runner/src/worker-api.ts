@@ -116,7 +116,9 @@ export type ClaimResponse = {
 };
 
 type ClaimWireResponse = Omit<ClaimResponse, "job" | "session_plan" | "history_transfer_mode"> & {
-  session_plan: Omit<ClaimResponse["session_plan"], "history_transfer"> & { history_transfer?: unknown };
+  session_plan: Omit<ClaimResponse["session_plan"], "history_transfer"> & {
+    history_transfer?: unknown;
+  };
   history_transfer_mode?: unknown;
   job: Omit<RunnerJob, "provider_key"> & { provider_key?: string };
 };
@@ -146,8 +148,17 @@ type ContextFailure = { kind: "failed"; reason: string };
 export type JobContextPage =
   | (ContextIdentity & { kind: "document"; document: ContextDocument; error?: never })
   | (ContextIdentity & { kind: "document"; error: "qualification_lost" | "document_too_large" })
-  | (ContextIdentity & { kind: "history_full"; entries: HistoryEntry[]; next_cursor: string | null; error?: never })
-  | (ContextIdentity & { kind: "history_full"; error: "history_entry_too_large"; entry: EntryIdentity })
+  | (ContextIdentity & {
+      kind: "history_full";
+      entries: HistoryEntry[];
+      next_cursor: string | null;
+      error?: never;
+    })
+  | (ContextIdentity & {
+      kind: "history_full";
+      error: "history_entry_too_large";
+      entry: EntryIdentity;
+    })
   | ContextFailure;
 
 export type FullHistoryResult =
@@ -161,8 +172,10 @@ type CommittedSync = {
   syncedThroughTurnSeq: number;
   syncedThroughServerSeq: number;
 };
-type Committed = { kind: "committed"; serverSeq: number } &
-  (CommittedSync | { [K in keyof CommittedSync]?: never });
+type Committed = { kind: "committed"; serverSeq: number } & (
+  | CommittedSync
+  | { [K in keyof CommittedSync]?: never }
+);
 export type RunnerContextRequest =
   | { kind: "document"; documentId: string }
   | { kind: "history_full"; cursor?: string };
@@ -352,13 +365,22 @@ function isSeq(value: unknown): value is number {
 }
 
 function isHistoryTransfer(t: unknown): t is HistoryTransfer {
-  return isRecord(t) && t.mode === "delta_verified" &&
-    typeof t.synced_fingerprint === "string" && t.synced_fingerprint.length > 0 &&
-    typeof t.base_fingerprint === "string" && t.base_fingerprint.length > 0 &&
-    isSeq(t.synced_through_turn_seq) && isSeq(t.synced_through_server_seq) &&
-    Array.isArray(t.base_entry_ids) && t.base_entry_ids.every(id => typeof id === "string" && id.length > 0) &&
-    isSeq(t.delta_entry_count) && isSeq(t.full_entry_count) &&
-    t.full_entry_count === t.base_entry_ids.length && t.delta_entry_count <= t.full_entry_count;
+  return (
+    isRecord(t) &&
+    t.mode === "delta_verified" &&
+    typeof t.synced_fingerprint === "string" &&
+    t.synced_fingerprint.length > 0 &&
+    typeof t.base_fingerprint === "string" &&
+    t.base_fingerprint.length > 0 &&
+    isSeq(t.synced_through_turn_seq) &&
+    isSeq(t.synced_through_server_seq) &&
+    Array.isArray(t.base_entry_ids) &&
+    t.base_entry_ids.every((id) => typeof id === "string" && id.length > 0) &&
+    isSeq(t.delta_entry_count) &&
+    isSeq(t.full_entry_count) &&
+    t.full_entry_count === t.base_entry_ids.length &&
+    t.delta_entry_count <= t.full_entry_count
+  );
 }
 
 // A delta payload is all-or-nothing: the prior bodies must be the ordered
@@ -369,27 +391,42 @@ function claimHistoryTransfer(claim: ClaimWireResponse): HistoryTransfer | undef
   const block = plan?.history_transfer;
   if ((mode === undefined || mode === "full") && block === undefined) return undefined;
 
-  if (mode !== "delta_verified" || !isHistoryTransfer(block) ||
-      plan?.mode !== "reuse_provider_session" ||
-      typeof plan.provider_session_id !== "string" || !plan.provider_session_id ||
-      typeof plan.execution_session_id !== "string" || !plan.execution_session_id) {
+  if (
+    mode !== "delta_verified" ||
+    !isHistoryTransfer(block) ||
+    plan?.mode !== "reuse_provider_session" ||
+    typeof plan.provider_session_id !== "string" ||
+    !plan.provider_session_id ||
+    typeof plan.execution_session_id !== "string" ||
+    !plan.execution_session_id
+  ) {
     throw new WorkerApiInvalidClaimError();
   }
   const history = claim.confirmed_history;
   const current = claim.job?.message_id;
   const ids = block.base_entry_ids;
   const n = block.delta_entry_count;
-  if (typeof current !== "string" || !current || !Array.isArray(history) ||
-      history.length !== n + 1 || !history.every(isHistoryEntry) ||
-      history[n]?.id !== current || ids.includes(current) || new Set(ids).size !== ids.length) {
+  if (
+    typeof current !== "string" ||
+    !current ||
+    !Array.isArray(history) ||
+    history.length !== n + 1 ||
+    !history.every(isHistoryEntry) ||
+    history[n]?.id !== current ||
+    ids.includes(current) ||
+    new Set(ids).size !== ids.length
+  ) {
     throw new WorkerApiInvalidClaimError();
   }
   let turn = block.synced_through_turn_seq;
   let seq = block.synced_through_server_seq;
   for (let i = 0; i < n; i++) {
     const entry = history[i]!;
-    if (entry.id !== ids[ids.length - n + i] || entry.turn_seq < turn ||
-        (entry.turn_seq === turn && entry.server_seq <= seq)) {
+    if (
+      entry.id !== ids[ids.length - n + i] ||
+      entry.turn_seq < turn ||
+      (entry.turn_seq === turn && entry.server_seq <= seq)
+    ) {
       throw new WorkerApiInvalidClaimError();
     }
     turn = entry.turn_seq;
@@ -403,15 +440,26 @@ function isEntryIdentity(v: unknown): v is EntryIdentity {
 }
 
 function isHistoryEntry(v: unknown): v is HistoryEntry {
-  return isRecord(v) && typeof v.sender_type === "string" &&
+  return (
+    isRecord(v) &&
+    typeof v.sender_type === "string" &&
     (v.sender_member_id === null || typeof v.sender_member_id === "string") &&
-    typeof v.content_md === "string" && isEntryIdentity(v);
+    typeof v.content_md === "string" &&
+    isEntryIdentity(v)
+  );
 }
 
 function isContextDocument(v: unknown, documentId: string): v is ContextDocument {
-  return isRecord(v) && v.id === documentId && typeof v.title === "string" &&
-    isSeq(v.revision) && isSeq(v.claim_revision) && typeof v.revision_changed === "boolean" &&
-    typeof v.content_md === "string" && isSeq(v.content_bytes);
+  return (
+    isRecord(v) &&
+    v.id === documentId &&
+    typeof v.title === "string" &&
+    isSeq(v.revision) &&
+    isSeq(v.claim_revision) &&
+    typeof v.revision_changed === "boolean" &&
+    typeof v.content_md === "string" &&
+    isSeq(v.content_bytes)
+  );
 }
 
 function invalidPage(): ContextFailure {
@@ -419,7 +467,10 @@ function invalidPage(): ContextFailure {
 }
 
 function parseContextPage(
-  b: ApiResponse["body"], jobId: string, generation: number, req: JobContextRequest,
+  b: ApiResponse["body"],
+  jobId: string,
+  generation: number,
+  req: JobContextRequest,
 ): JobContextPage {
   if (!b || b.kind !== req.kind || b.job_id !== jobId || b.attempt_generation !== generation) {
     return invalidPage();
@@ -429,15 +480,19 @@ function parseContextPage(
     if (b.error === "qualification_lost" || b.error === "document_too_large") {
       return { ...identity, kind: "document", error: b.error };
     }
-    if (b.error !== undefined || !isContextDocument(b.document, req.documentId)) return invalidPage();
+    if (b.error !== undefined || !isContextDocument(b.document, req.documentId))
+      return invalidPage();
     return { ...identity, kind: "document", document: b.document };
   }
   if (b.error === "history_entry_too_large") {
     // Only return the three identifying fields; never propagate a partial entry.
     const e = b.entry === undefined ? b : b.entry;
-    if (!isEntryIdentity(e) || b.entries !== undefined || b.next_cursor != null) return invalidPage();
+    if (!isEntryIdentity(e) || b.entries !== undefined || b.next_cursor != null)
+      return invalidPage();
     return {
-      ...identity, kind: "history_full", error: b.error,
+      ...identity,
+      kind: "history_full",
+      error: b.error,
       entry: { id: e.id, turn_seq: e.turn_seq, server_seq: e.server_seq },
     };
   }
@@ -540,7 +595,11 @@ export class WorkerApi {
     };
   }
 
-  async fetchJobContext(jobId: string, ownership: Ownership, req: JobContextRequest): Promise<JobContextPage> {
+  async fetchJobContext(
+    jobId: string,
+    ownership: Ownership,
+    req: JobContextRequest,
+  ): Promise<JobContextPage> {
     try {
       const response = await this.post(jobPath(jobId, "context"), {
         ...wireOwnership(ownership),
@@ -550,7 +609,10 @@ export class WorkerApi {
       if (response.status !== 200) return { kind: "failed", reason: `http_${response.status}` };
       return parseContextPage(response.body, jobId, ownership.generation, req);
     } catch (err) {
-      return { kind: "failed", reason: err instanceof WorkerApiError ? `http_${err.status}` : "request_failed" };
+      return {
+        kind: "failed",
+        reason: err instanceof WorkerApiError ? `http_${err.status}` : "request_failed",
+      };
     }
   }
 
@@ -634,11 +696,7 @@ export class WorkerApi {
   async complete(
     jobId: string,
     body: CompleteBody,
-  ): Promise<
-    | Committed
-    | Conflict
-    | { kind: "budget_exhausted"; retryAfterSec: number }
-  > {
+  ): Promise<Committed | Conflict | { kind: "budget_exhausted"; retryAfterSec: number }> {
     const { leaseToken, generation, ...fields } = body;
     const response = await this.post(jobPath(jobId, "complete"), {
       ...fields,
@@ -650,8 +708,13 @@ export class WorkerApi {
     }
     const b = successBody<Record<string, unknown> & { server_seq: number }>(response);
     const committed = { kind: "committed" as const, serverSeq: b.server_seq };
-    if (typeof b.result_message_id !== "string" || typeof b.synced_history_fingerprint !== "string" ||
-        !isSeq(b.synced_through_turn_seq) || !isSeq(b.synced_through_server_seq)) return committed;
+    if (
+      typeof b.result_message_id !== "string" ||
+      typeof b.synced_history_fingerprint !== "string" ||
+      !isSeq(b.synced_through_turn_seq) ||
+      !isSeq(b.synced_through_server_seq)
+    )
+      return committed;
     return {
       ...committed,
       resultMessageId: b.result_message_id,

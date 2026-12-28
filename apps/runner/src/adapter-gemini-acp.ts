@@ -9,9 +9,9 @@ import { GeminiAgyAdapter, type GeminiAgyAdapterOptions } from "./adapter-gemini
 import {
   analyzeDeltaHistory,
   analyzeSessionHistory,
-  checkRequiredIncluded,
   buildChildEnv,
   buildPreparationFailure,
+  checkRequiredIncluded,
   DEFAULT_ARG_TRANSPORT_LIMIT_BYTES,
   DEFAULT_CURRENT_TURN_LIMIT_BYTES,
   DEFAULT_HISTORY_LIMIT_BYTES,
@@ -63,7 +63,10 @@ const GEMINI_THOUGHT_JAPANESE_INSTRUCTION =
 function collapseThoughtText(text: string): string {
   return text.replace(/\s*\r?\n\s*/g, " ");
 }
-type ProofEntry = Pick<HistoryEntry, "id" | "turn_seq" | "sender_type" | "sender_member_id" | "content_md">;
+type ProofEntry = Pick<
+  HistoryEntry,
+  "id" | "turn_seq" | "sender_type" | "sender_member_id" | "content_md"
+>;
 type GenerationProof = { base: string; interval: ProofEntry[] };
 
 type Session = {
@@ -479,18 +482,25 @@ function makeProof(s: Session, input: ExecutionInput): GenerationProof | undefin
   const empty = t === undefined && v === undefined && fp === undefined;
   if (!empty && (typeof t !== "number" || typeof v !== "number" || !fp)) return;
   const interval = input.claim.confirmed_history
-    .filter(e => empty || e.turn_seq > t! || (e.turn_seq === t && e.server_seq > v!))
-    .map(({ id, turn_seq, sender_type, sender_member_id, content_md }) =>
-      ({ id, turn_seq, sender_type, sender_member_id, content_md }));
+    .filter((e) => empty || e.turn_seq > t! || (e.turn_seq === t && e.server_seq > v!))
+    .map(({ id, turn_seq, sender_type, sender_member_id, content_md }) => ({
+      id,
+      turn_seq,
+      sender_type,
+      sender_member_id,
+      content_md,
+    }));
   if (interval.at(-1)?.id !== input.claim.job.message_id) return;
   return { base: fp ?? "", interval };
 }
 
 function withinCommitScope(s: Session, info: CommitInfo) {
-  return (info.providerSessionId === undefined || s.sessionId === info.providerSessionId) &&
+  return (
+    (info.providerSessionId === undefined || s.sessionId === info.providerSessionId) &&
     (info.conversationId === undefined || s.conversationId === info.conversationId) &&
     (info.memberId === undefined || s.memberId === info.memberId) &&
-    (info.targetMemberId === undefined || s.memberId === info.targetMemberId);
+    (info.targetMemberId === undefined || s.memberId === info.targetMemberId)
+  );
 }
 
 class HistoryPreparationError extends Error {
@@ -537,11 +547,16 @@ class AttemptHistory {
   }
 
   full(): Promise<ExecutionInput> {
-    return (this.fetched ??= this.fetch());
+    let fetched = this.fetched;
+    if (fetched === undefined) {
+      fetched = this.fetch();
+      this.fetched = fetched;
+    }
+    return fetched;
   }
 
   private async fetch(): Promise<ExecutionInput> {
-    let result;
+    let result: FullHistoryResult | undefined;
     try {
       result = await this.original.contextFetch?.fetchFullHistory();
     } catch {
@@ -771,7 +786,9 @@ export class GeminiAcpAdapter implements ProviderAdapter {
   private readonly sessions = new Map<string, Session>();
   // One ACP generation at a time. Never persist an unfinished session as reusable.
   private detached?: {
-    s: Session; keys: Set<string>; notices: Map<string, CommitInfo[]>;
+    s: Session;
+    keys: Set<string>;
+    notices: Map<string, CommitInfo[]>;
   };
   private readonly table: string;
   private readonly pidfile: string;
@@ -950,7 +967,8 @@ export class GeminiAcpAdapter implements ProviderAdapter {
         if (transfer) {
           await useFull();
           const latest = this.sessions.get(key);
-          if (!latest || latest.sessionId !== s.sessionId) throw new HistoryPreparationError("session_changed");
+          if (!latest || latest.sessionId !== s.sessionId)
+            throw new HistoryPreparationError("session_changed");
           s = latest;
         }
         analysis = analyzeSessionHistory(s, turn.priorHistory);
@@ -975,7 +993,8 @@ export class GeminiAcpAdapter implements ProviderAdapter {
     const unsent = analysis?.ok ? analysis.delta : [];
     // On full reconciliation required is the union of unsent and claim delta.
     // Use canonical *bodies and order* from the fetched base, not the compact claim.
-    const requiredSet = transfer && required && attempt.fullRequested ? new Set(required) : undefined;
+    const requiredSet =
+      transfer && required && attempt.fullRequested ? new Set(required) : undefined;
     const delta = requiredSet ? turn.priorHistory.filter((e) => requiredSet.has(e.id)) : unsent;
     let parts: ReturnType<typeof promptParts> | undefined;
     const resume = s && s.hostGeneration !== host.generation;
@@ -1078,7 +1097,12 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       // the await of session() itself). Commits replace the row, never mutate it.
       const latest = this.sessions.get(key);
       if (!latest || latest.sessionId !== s.sessionId) return failure(run, "session_changed");
-      s = { ...latest, model: s.model, thoughtLevel: s.thoughtLevel, hostGeneration: s.hostGeneration };
+      s = {
+        ...latest,
+        model: s.model,
+        thoughtLevel: s.thoughtLevel,
+        hostGeneration: s.hostGeneration,
+      };
     }
     ({ input, turn } = session);
     const { sessionId } = s;
@@ -1100,7 +1124,9 @@ export class GeminiAcpAdapter implements ProviderAdapter {
 
       // 送信中に Runner が落ちても、未照合の応答を含むセッションは再開しない。
       const proof = makeProof(s, input);
-      const keys = new Set(s.absorbed.flatMap(p => p.jobId ? [pairKey(p.jobId, p.messageId)] : []));
+      const keys = new Set(
+        s.absorbed.flatMap((p) => (p.jobId ? [pairKey(p.jobId, p.messageId)] : [])),
+      );
       keys.add(pairKey(input.jobId, input.claim.job.message_id));
       this.detached = { s, keys, notices: new Map() };
       if (this.sessions.delete(key)) this.save();
@@ -1194,8 +1220,14 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       s.absorbed.push({
         messageId: job.message_id,
         responseMd: final,
-        ...(job.id && job.id === input.jobId && (executionSessionId == null || executionSessionId.trim())
-          ? { jobId: job.id, ...(executionSessionId ? { executionSessionId } : {}), ...(proof ? { proof } : {}) }
+        ...(job.id &&
+        job.id === input.jobId &&
+        (executionSessionId == null || executionSessionId.trim())
+          ? {
+              jobId: job.id,
+              ...(executionSessionId ? { executionSessionId } : {}),
+              ...(proof ? { proof } : {}),
+            }
           : {}),
       });
       // 実際に直列化して送信した entry のみを記録する。上限で落とされた entry は
@@ -1293,20 +1325,28 @@ export class GeminiAcpAdapter implements ProviderAdapter {
 
   async confirmCommitted(info: CommitInfo): Promise<void> {
     if (
-      typeof info.jobId !== "string" || !info.jobId.trim() ||
+      typeof info.jobId !== "string" ||
+      !info.jobId.trim() ||
       (info.executionSessionId !== undefined &&
         (typeof info.executionSessionId !== "string" || !info.executionSessionId.trim())) ||
-      typeof info.requestMessageId !== "string" || !info.requestMessageId.trim() ||
-      typeof info.resultMessageId !== "string" || !info.resultMessageId.trim() ||
-      typeof info.syncedHistoryFingerprint !== "string" || !info.syncedHistoryFingerprint.trim() ||
+      typeof info.requestMessageId !== "string" ||
+      !info.requestMessageId.trim() ||
+      typeof info.resultMessageId !== "string" ||
+      !info.resultMessageId.trim() ||
+      typeof info.syncedHistoryFingerprint !== "string" ||
+      !info.syncedHistoryFingerprint.trim() ||
       toNonNegativeInt(info.syncedThroughTurnSeq) === undefined ||
       toNonNegativeInt(info.syncedThroughServerSeq) === undefined ||
       info.providerSessionId === null
-    ) return;
+    )
+      return;
     if (!this.generation) this.load();
-    const find = () => [...this.sessions].flatMap(([key, s]) => s.absorbed
-      .filter(p => p.jobId === info.jobId && p.messageId === info.requestMessageId)
-      .map(pair => ({ key, s, pair })));
+    const find = () =>
+      [...this.sessions].flatMap(([key, s]) =>
+        s.absorbed
+          .filter((p) => p.jobId === info.jobId && p.messageId === info.requestMessageId)
+          .map((pair) => ({ key, s, pair })),
+      );
     const k = pairKey(info.jobId, info.requestMessageId);
     const bufferIfDetached = () => {
       const w = this.detached;
@@ -1315,9 +1355,16 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       // At most 51 candidate keys (50-turn session cap + current), four
       // alternatives per key; bounded FIFO to avoid one bad notice poisoning a key.
       const batch = w.notices.get(k) ?? [];
-      if (!batch.some(n => n.executionSessionId === info.executionSessionId &&
-        n.resultMessageId === info.resultMessageId && n.syncedHistoryFingerprint === info.syncedHistoryFingerprint &&
-        n.syncedThroughTurnSeq === info.syncedThroughTurnSeq && n.syncedThroughServerSeq === info.syncedThroughServerSeq)) {
+      if (
+        !batch.some(
+          (n) =>
+            n.executionSessionId === info.executionSessionId &&
+            n.resultMessageId === info.resultMessageId &&
+            n.syncedHistoryFingerprint === info.syncedHistoryFingerprint &&
+            n.syncedThroughTurnSeq === info.syncedThroughTurnSeq &&
+            n.syncedThroughServerSeq === info.syncedThroughServerSeq,
+        )
+      ) {
         if (batch.length >= 4) batch.shift();
         batch.push({ ...info });
         w.notices.set(k, batch);
@@ -1331,50 +1378,89 @@ export class GeminiAcpAdapter implements ProviderAdapter {
     if (initial.pair.executionSessionId !== info.executionSessionId) return;
     if (info.executionSessionId === undefined) {
       const proof = initial.pair.proof;
-      if (!proof || typeof proof.base !== "string" || !Array.isArray(proof.interval) ||
-        proof.interval.length === 0) return;
+      if (
+        !proof ||
+        typeof proof.base !== "string" ||
+        !Array.isArray(proof.interval) ||
+        proof.interval.length === 0
+      )
+        return;
       const current = proof.interval.at(-1);
-      if (!current || current.id !== info.requestMessageId || current.turn_seq !== info.syncedThroughTurnSeq ||
-        proof.interval.some(e => !e || (e.sender_type !== "user" && e.sender_type !== "ai_member") ||
-          typeof e.content_md !== "string" || typeof e.id !== "string" || !e.id ||
-          !Number.isSafeInteger(e.turn_seq) || e.turn_seq < 0 ||
-          (e.sender_member_id !== null && typeof e.sender_member_id !== "string"))) return;
+      if (
+        !current ||
+        current.id !== info.requestMessageId ||
+        current.turn_seq !== info.syncedThroughTurnSeq ||
+        proof.interval.some(
+          (e) =>
+            !e ||
+            (e.sender_type !== "user" && e.sender_type !== "ai_member") ||
+            typeof e.content_md !== "string" ||
+            typeof e.id !== "string" ||
+            !e.id ||
+            !Number.isSafeInteger(e.turn_seq) ||
+            e.turn_seq < 0 ||
+            (e.sender_member_id !== null && typeof e.sender_member_id !== "string"),
+        )
+      )
+        return;
       const candidate = await extendHistoryFingerprint(proof.base, [
-        ...proof.interval.map(e => ({ ...e, delivery_status:
-          e.sender_type === "user" ? "accepted" as const : "completed" as const })),
-        { id: info.resultMessageId, turn_seq: current.turn_seq, sender_type: "ai_member",
-          sender_member_id: initial.s.memberId, delivery_status: "completed", content_md: initial.pair.responseMd },
+        ...proof.interval.map((e) => ({
+          ...e,
+          delivery_status:
+            e.sender_type === "user" ? ("accepted" as const) : ("completed" as const),
+        })),
+        {
+          id: info.resultMessageId,
+          turn_seq: current.turn_seq,
+          sender_type: "ai_member",
+          sender_member_id: initial.s.memberId,
+          delivery_status: "completed",
+          content_md: initial.pair.responseMd,
+        },
       ]);
       if (candidate !== info.syncedHistoryFingerprint) return;
       // Hashing suspends. Recheck identity, uniqueness, same immutable material,
       // and the current head rather than overwriting a later commit.
       if (bufferIfDetached()) return;
       matches = find();
-      if (matches.length !== 1 || !withinCommitScope(matches[0]!.s, info) ||
-        matches[0]!.s.sessionId !== initial.s.sessionId || matches[0]!.pair.proof !== proof ||
+      if (
+        matches.length !== 1 ||
+        !withinCommitScope(matches[0]!.s, info) ||
+        matches[0]!.s.sessionId !== initial.s.sessionId ||
+        matches[0]!.pair.proof !== proof ||
         matches[0]!.pair.executionSessionId !== undefined ||
-        matches[0]!.pair.responseMd !== initial.pair.responseMd) return;
+        matches[0]!.pair.responseMd !== initial.pair.responseMd
+      )
+        return;
     }
     const { key, s, pair } = matches[0]!;
     if (pair.resultMessageId !== undefined && pair.resultMessageId !== info.resultMessageId) return;
-    const t = s.syncedThroughTurnSeq, v = s.syncedThroughServerSeq;
+    const t = s.syncedThroughTurnSeq,
+      v = s.syncedThroughServerSeq;
     const noHead = t === undefined && v === undefined && s.syncedFingerprint === undefined;
     if (!noHead && (t === undefined || v === undefined || !s.syncedFingerprint)) return;
     const same = t === info.syncedThroughTurnSeq && v === info.syncedThroughServerSeq;
     if (same && s.syncedFingerprint !== info.syncedHistoryFingerprint) return;
-    const advances = noHead || (t !== undefined && v !== undefined &&
-      (t < info.syncedThroughTurnSeq ||
-       (t === info.syncedThroughTurnSeq && v < info.syncedThroughServerSeq)));
+    const advances =
+      noHead ||
+      (t !== undefined &&
+        v !== undefined &&
+        (t < info.syncedThroughTurnSeq ||
+          (t === info.syncedThroughTurnSeq && v < info.syncedThroughServerSeq)));
     // An older, genuinely bound receipt may fill its own missing pair but never the head.
     if (!advances && pair.resultMessageId === info.resultMessageId) return;
     const updated: Session = {
       ...s,
-      absorbed: s.absorbed.map((p) => p === pair ? { ...p, resultMessageId: info.resultMessageId } : p),
-      ...(advances ? {
-        syncedFingerprint: info.syncedHistoryFingerprint,
-        syncedThroughTurnSeq: info.syncedThroughTurnSeq,
-        syncedThroughServerSeq: info.syncedThroughServerSeq,
-      } : {}),
+      absorbed: s.absorbed.map((p) =>
+        p === pair ? { ...p, resultMessageId: info.resultMessageId } : p,
+      ),
+      ...(advances
+        ? {
+            syncedFingerprint: info.syncedHistoryFingerprint,
+            syncedThroughTurnSeq: info.syncedThroughTurnSeq,
+            syncedThroughServerSeq: info.syncedThroughServerSeq,
+          }
+        : {}),
     };
     this.sessions.set(key, updated);
     try {
@@ -1397,7 +1483,9 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       const s = this.sessions.get(`${job.conversation_id}\n${job.target_member_id}`);
       const turn = extractTurnInput(input.claim);
       if (
-        s && turn.ok && turn.priorHistory.length === 0 &&
+        s &&
+        turn.ok &&
+        turn.priorHistory.length === 0 &&
         matchesSession(s, input, job.effective_model?.trim() ?? "", true) &&
         verifiedDelta(s, attempt, turn)?.delta.length === 0
       ) {

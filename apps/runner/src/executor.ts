@@ -178,21 +178,45 @@ async function notifyCommitted(
   executionSessionId: string | undefined,
   reply: CompleteReply,
 ): Promise<void> {
-  if (!adapter || typeof requestMessageId !== "string" || !requestMessageId ||
-      reply.kind !== "committed") return;
+  if (
+    !adapter ||
+    typeof requestMessageId !== "string" ||
+    !requestMessageId ||
+    reply.kind !== "committed"
+  )
+    return;
   // A fresh claim has no session ID yet. Leave binding to the adapter; never invent one.
-  if (executionSessionId != null && (typeof executionSessionId !== "string" || !executionSessionId)) return;
-  const { resultMessageId, syncedHistoryFingerprint, syncedThroughTurnSeq, syncedThroughServerSeq } = reply;
+  if (executionSessionId != null && (typeof executionSessionId !== "string" || !executionSessionId))
+    return;
+  const {
+    resultMessageId,
+    syncedHistoryFingerprint,
+    syncedThroughTurnSeq,
+    syncedThroughServerSeq,
+  } = reply;
   // WorkerApi normally returns the four fields together. Never derive a missing one.
-  if (typeof resultMessageId !== "string" || !resultMessageId ||
-      typeof syncedHistoryFingerprint !== "string" || !syncedHistoryFingerprint ||
-      typeof syncedThroughTurnSeq !== "number" || !Number.isSafeInteger(syncedThroughTurnSeq) || syncedThroughTurnSeq < 0 ||
-      typeof syncedThroughServerSeq !== "number" || !Number.isSafeInteger(syncedThroughServerSeq) || syncedThroughServerSeq < 0) return;
+  if (
+    typeof resultMessageId !== "string" ||
+    !resultMessageId ||
+    typeof syncedHistoryFingerprint !== "string" ||
+    !syncedHistoryFingerprint ||
+    typeof syncedThroughTurnSeq !== "number" ||
+    !Number.isSafeInteger(syncedThroughTurnSeq) ||
+    syncedThroughTurnSeq < 0 ||
+    typeof syncedThroughServerSeq !== "number" ||
+    !Number.isSafeInteger(syncedThroughServerSeq) ||
+    syncedThroughServerSeq < 0
+  )
+    return;
   try {
     await adapter.confirmCommitted?.({
-      jobId, requestMessageId, ...(executionSessionId ? { executionSessionId } : {}),
-      resultMessageId, syncedHistoryFingerprint,
-      syncedThroughTurnSeq, syncedThroughServerSeq,
+      jobId,
+      requestMessageId,
+      ...(executionSessionId ? { executionSessionId } : {}),
+      resultMessageId,
+      syncedHistoryFingerprint,
+      syncedThroughTurnSeq,
+      syncedThroughServerSeq,
     });
   } catch {
     // Reporting has already committed. A broken local cache must not replay/fail the job.
@@ -818,7 +842,8 @@ export class JobExecutor {
     if (reply?.kind === "conflict" && reply.reason === "cancel_requested") {
       this.interrupt(job, "cancel");
     }
-    if (reply?.kind === "committed") await notifyCommitted(adapter, id, requestMessageId, executionSessionId, reply);
+    if (reply?.kind === "committed")
+      await notifyCommitted(adapter, id, requestMessageId, executionSessionId, reply);
     if (reply?.kind === "budget_exhausted") {
       const report: PendingReport = {
         jobId: id,
@@ -1078,8 +1103,11 @@ export class JobExecutor {
       } else {
         if (reply.kind === "committed" && typeof report.providerKey === "string") {
           await notifyCommitted(
-            this.deps.adapters.get(report.providerKey), report.jobId, report.requestMessageId,
-            report.executionSessionId, reply,
+            this.deps.adapters.get(report.providerKey),
+            report.jobId,
+            report.requestMessageId,
+            report.executionSessionId,
+            reply,
           );
         }
         await this.updatePending(key);

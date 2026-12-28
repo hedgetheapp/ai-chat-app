@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { closeSync, type Dirent, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 import type { ExecutionHandle, ExecutionOutcome, ProviderAdapter } from "./adapter";
+import { guardSpawnHistory, type SpawnHistoryInput } from "./adapter-gemini";
 import {
   buildChildEnv,
   buildPreparationFailure,
@@ -27,7 +28,6 @@ import {
   utf8ByteLength,
   writeReadOnlyFileSync,
 } from "./adapter-runtime";
-import { guardSpawnHistory, type SpawnHistoryInput } from "./adapter-gemini";
 import type { SessionOutcome } from "./worker-api";
 
 export type CodexExecAdapterOptions = {

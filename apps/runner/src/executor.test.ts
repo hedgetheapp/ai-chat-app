@@ -1284,10 +1284,13 @@ describe("context transfer wiring", () => {
     synced_through_server_seq: 73,
   };
   const expected = {
-    jobId: "job", requestMessageId: "original-message", executionSessionId: "claim-session-42",
+    jobId: "job",
+    requestMessageId: "original-message",
+    executionSessionId: "claim-session-42",
     resultMessageId: sync.result_message_id,
     syncedHistoryFingerprint: sync.synced_history_fingerprint,
-    syncedThroughTurnSeq: 0, syncedThroughServerSeq: 73,
+    syncedThroughTurnSeq: 0,
+    syncedThroughServerSeq: 73,
   };
   const { executionSessionId: _knownSession, ...withoutSession } = expected;
   function original(now: number, session: string | null = "claim-session-42") {
@@ -1310,15 +1313,20 @@ describe("context transfer wiring", () => {
   ] as const)("negotiates concrete adapter modes (%s / %s)", async (G, C, g, c) => {
     const { api, adapters, executor } = await setup();
     adapters.clear();
-    const options = (providerId: string) => ({ providerId, behavior: () => ({ outcome: completed }) });
+    const options = (providerId: string) => ({
+      providerId,
+      behavior: () => ({ outcome: completed }),
+    });
     adapters.set("gemini_agy", new G(options("gemini_agy")));
     adapters.set("codex_exec", new C(options("codex_exec")));
     for (const key of ["chatgpt_plan", "muse_gadget"]) adapters.set(key, new G(options(key)));
     executor.requestClaim();
     await vi.waitFor(() => expect(api.callsFor("claim").length).toBeGreaterThan(0));
-    for (const { body } of api.callsFor("claim")) expect(body.capabilities).toEqual({
-      context_fetch_v1: true, history_delta_v1: { gemini_agy: g, codex_exec: c },
-    });
+    for (const { body } of api.callsFor("claim"))
+      expect(body.capabilities).toEqual({
+        context_fetch_v1: true,
+        history_delta_v1: { gemini_agy: g, codex_exec: c },
+      });
   });
 
   it("does not infer capabilities from provider keys, unknown or absent implementations", async () => {
@@ -1326,16 +1334,20 @@ describe("context transfer wiring", () => {
     adapters.clear();
     adapters.set("codex_exec", adapter);
     executor.requestClaim();
-    await vi.waitFor(() => expect(api.callsFor("claim")[0]?.body.capabilities).toEqual({
-      context_fetch_v1: true, history_delta_v1: {},
-    }));
+    await vi.waitFor(() =>
+      expect(api.callsFor("claim")[0]?.body.capabilities).toEqual({
+        context_fetch_v1: true,
+        history_delta_v1: {},
+      }),
+    );
   });
 
   it("binds each context fetch to its own claim and returns the API result", async () => {
     const { api, adapter, executor, now } = await setup({ maxPerProvider: 2 });
     const failed = { kind: "failed", reason: "lease_lost" } as const;
     const get = vi.spyOn(api, "fetchFullHistory").mockResolvedValue(failed);
-    const a = claim("first", now()), b = claim("second", now());
+    const a = claim("first", now()),
+      b = claim("second", now());
     b.attempt_generation = 7;
     for (const c of [a, b]) api.enqueue(c);
     executor.requestClaim();
@@ -1349,25 +1361,28 @@ describe("context transfer wiring", () => {
     expect(get).toHaveBeenCalledWith("second", { leaseToken: "lease-second", generation: 7 });
   });
 
-  it.each(["ok", "throw", "reject"] as const)("isolates immediate committed callback: %s", async (mode) => {
-    const { api, adapter, executor, now } = await setup();
-    const hook = vi.fn(() => {
-      if (mode === "throw") throw Error("local sync failed");
-      if (mode === "reject") return Promise.reject(Error("local sync failed"));
-      return undefined;
-    });
-    Object.assign(adapter, { confirmCommitted: hook });
-    api.next("complete", () => Response.json({ server_seq: 1234, ...sync }));
-    api.enqueue(original(now()));
-    executor.requestClaim();
-    await vi.waitFor(() => {
-      expect(hook).toHaveBeenCalledExactlyOnceWith(expected);
-      expect(executor.activeCount()).toBe(0);
-    });
-    expect(api.callsFor("complete")).toHaveLength(1);
-    expect(api.callsFor("fail")).toEqual([]);
-    expect(api.callsFor("cancelled")).toEqual([]);
-  });
+  it.each(["ok", "throw", "reject"] as const)(
+    "isolates immediate committed callback: %s",
+    async (mode) => {
+      const { api, adapter, executor, now } = await setup();
+      const hook = vi.fn(() => {
+        if (mode === "throw") throw Error("local sync failed");
+        if (mode === "reject") return Promise.reject(Error("local sync failed"));
+        return undefined;
+      });
+      Object.assign(adapter, { confirmCommitted: hook });
+      api.next("complete", () => Response.json({ server_seq: 1234, ...sync }));
+      api.enqueue(original(now()));
+      executor.requestClaim();
+      await vi.waitFor(() => {
+        expect(hook).toHaveBeenCalledExactlyOnceWith(expected);
+        expect(executor.activeCount()).toBe(0);
+      });
+      expect(api.callsFor("complete")).toHaveLength(1);
+      expect(api.callsFor("fail")).toEqual([]);
+      expect(api.callsFor("cancelled")).toEqual([]);
+    },
+  );
 
   it("passes a fresh null-session commit without inventing an execution ID", async () => {
     const { api, adapter, executor, now } = await setup();
@@ -1385,37 +1400,49 @@ describe("context transfer wiring", () => {
     expect(api.callsFor("fail")).toEqual([]);
   });
 
-  it.each(Object.keys(sync) as (keyof typeof sync)[])("skips partial committed snapshots without %s", async (field) => {
-    const { api, adapter, executor, now } = await setup();
-    const hook = vi.fn();
-    Object.assign(adapter, { confirmCommitted: hook });
-    const partial: Partial<typeof sync> = { ...sync };
-    delete partial[field];
-    api.next("complete", () => Response.json({ server_seq: 1234, ...partial }));
-    api.enqueue(original(now()));
-    executor.requestClaim();
-    await vi.waitFor(() => {
-      expect(api.callsFor("complete")).toHaveLength(1);
-      expect(executor.activeCount()).toBe(0);
-    });
-    expect(hook).not.toHaveBeenCalled();
-  });
+  it.each(Object.keys(sync) as (keyof typeof sync)[])(
+    "skips partial committed snapshots without %s",
+    async (field) => {
+      const { api, adapter, executor, now } = await setup();
+      const hook = vi.fn();
+      Object.assign(adapter, { confirmCommitted: hook });
+      const partial: Partial<typeof sync> = { ...sync };
+      delete partial[field];
+      api.next("complete", () => Response.json({ server_seq: 1234, ...partial }));
+      api.enqueue(original(now()));
+      executor.requestClaim();
+      await vi.waitFor(() => {
+        expect(api.callsFor("complete")).toHaveLength(1);
+        expect(executor.activeCount()).toBe(0);
+      });
+      expect(hook).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["replay", "fresh", "legacy", "legacy-no-session", "partial", "conflict"] as const)(
-    "replays the identical complete body; only confirmed and attributable replay notifies: %s", async (mode) => {
-      const { api, adapter, executor, createExecutor, advance, events, stateDir, now } = await setup();
+    "replays the identical complete body; only confirmed and attributable replay notifies: %s",
+    async (mode) => {
+      const { api, adapter, executor, createExecutor, advance, events, stateDir, now } =
+        await setup();
       const path = join(stateDir, "runner.pending-reports.json");
       const read = async () => JSON.parse(await readFile(path, "utf8"));
       const hook = vi.fn().mockRejectedValue(Error("local sync failed"));
       Object.assign(adapter, { confirmCommitted: hook });
-      api.next("complete", () => Response.json({ error: "budget_exhausted", retry_after_sec: 40 }, { status: 503 }));
+      api.next("complete", () =>
+        Response.json({ error: "budget_exhausted", retry_after_sec: 40 }, { status: 503 }),
+      );
       api.enqueue(original(now(), mode === "fresh" ? null : "claim-session-42"));
       executor.requestClaim();
-      await vi.waitFor(() => expect(events).toContainEqual({ type: "report_deferred", jobId: "job" }));
+      await vi.waitFor(() =>
+        expect(events).toContainEqual({ type: "report_deferred", jobId: "job" }),
+      );
       await executor.stopAll();
       expect(hook).not.toHaveBeenCalled();
       const file = await read();
-      expect(file.reports[0]).toMatchObject({ providerKey: "provider", requestMessageId: "original-message" });
+      expect(file.reports[0]).toMatchObject({
+        providerKey: "provider",
+        requestMessageId: "original-message",
+      });
       if (mode === "replay") expect(file.reports[0].executionSessionId).toBe("claim-session-42");
       if (mode === "fresh") expect(file.reports[0]).not.toHaveProperty("executionSessionId");
       if (mode === "legacy-no-session") {
@@ -1428,9 +1455,13 @@ describe("context transfer wiring", () => {
         delete file.reports[0].requestMessageId;
         await writeFile(path, JSON.stringify(file));
       }
-      api.next("complete", () => mode === "conflict"
-        ? Response.json({ reason: "stale_attempt" }, { status: 409 })
-        : Response.json(mode === "partial" ? { server_seq: 1234 } : { server_seq: 1234, ...sync }));
+      api.next("complete", () =>
+        mode === "conflict"
+          ? Response.json({ reason: "stale_attempt" }, { status: 409 })
+          : Response.json(
+              mode === "partial" ? { server_seq: 1234 } : { server_seq: 1234, ...sync },
+            ),
+      );
       advance(41_000);
       await createExecutor().start();
       await vi.waitFor(async () => expect((await read()).reports).toEqual([]));

@@ -665,7 +665,10 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
           if (c.bytes >= 1_048_576) large.content_md = "猫".repeat(250_000);
           large.content_md += "x".repeat(c.bytes - s4JsonBytes(large));
         }
-        const bodies = [{ key: id(), body: "before" }, { key: large.id, body: large.content_md }];
+        const bodies = [
+          { key: id(), body: "before" },
+          { key: large.id, body: large.content_md },
+        ];
         if ("long" in c) bodies.push({ key: id(), body: "y".repeat(110_000) });
         await db.batch(
           bodies.map(({ key, body }, i) =>
@@ -683,7 +686,10 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
         const accepted = await accept(f),
           r = await take(f, accepted.jobId),
           rows = r.confirmed_history;
-        expect(rows.map((row) => row.id)).toEqual([...bodies.map(({ key }) => key), accepted.messageId]);
+        expect(rows.map((row) => row.id)).toEqual([
+          ...bodies.map(({ key }) => key),
+          accepted.messageId,
+        ]);
         expect(rows[1]).toEqual(large);
         if (c.bytes === "escaped") expect(s4JsonBytes(rows[1])).toBeGreaterThan(65_536);
         else expect(s4JsonBytes(rows[1])).toBe(c.bytes);

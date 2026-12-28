@@ -1,10 +1,10 @@
-import { extendHistoryFingerprint, type HistoryFingerprintEntry } from "@ai-chat-app/shared";
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { extendHistoryFingerprint, type HistoryFingerprintEntry } from "@ai-chat-app/shared";
 import type { ExecutionHandle, ExecutionInput, ExecutionOutcome, ProviderAdapter } from "./adapter";
 import {
   CODEX_SANDBOX_MODE,
@@ -14,9 +14,9 @@ import {
 import {
   analyzeDeltaHistory,
   analyzeSessionHistory,
-  checkRequiredIncluded,
   buildChildEnv,
   buildPreparationFailure,
+  checkRequiredIncluded,
   DEFAULT_CURRENT_TURN_LIMIT_BYTES,
   DEFAULT_HISTORY_LIMIT_BYTES,
   DEFAULT_STDIN_TRANSPORT_LIMIT_BYTES,
@@ -451,11 +451,19 @@ class HistoryGate extends Error {
     // Preserve the diagnostic discriminant and total count even for large sets.
     const base = JSON.parse(this.outcome.errorMessage!);
     const shown: string[] = [];
-    const format = () => JSON.stringify({ ...base, dropped_count: dropped.length,
-      dropped_ids: shown, omitted_count: dropped.length - shown.length });
+    const format = () =>
+      JSON.stringify({
+        ...base,
+        dropped_count: dropped.length,
+        dropped_ids: shown,
+        omitted_count: dropped.length - shown.length,
+      });
     for (const id of dropped) {
       shown.push(id);
-      if (format().length > 500) { shown.pop(); break; }
+      if (format().length > 500) {
+        shown.pop();
+        break;
+      }
     }
     this.outcome.errorMessage = format();
   }
@@ -464,7 +472,8 @@ class HistoryGate extends Error {
 function transferFor(input: ExecutionInput) {
   const plan = input.claim.session_plan;
   return plan.mode === "reuse_provider_session" && plan.history_transfer?.mode === "delta_verified"
-    ? plan.history_transfer : undefined;
+    ? plan.history_transfer
+    : undefined;
 }
 type SummarySignal =
   | { op: "start" | "end"; turn: string; id: string; parts: string[] }
@@ -839,10 +848,12 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     pending: Map<string, CommittedInfo[]>;
   };
   private scoped(s: Session, i: CommittedInfo) {
-    return (i.conversationId === undefined || i.conversationId === s.conversationId) &&
+    return (
+      (i.conversationId === undefined || i.conversationId === s.conversationId) &&
       (i.memberId === undefined || i.memberId === s.memberId) &&
       (i.targetMemberId === undefined || i.targetMemberId === s.memberId) &&
-      (i.providerSessionId == null || i.providerSessionId === s.threadId);
+      (i.providerSessionId == null || i.providerSessionId === s.threadId)
+    );
   }
   private lookup(info: CommittedInfo) {
     const matches: { key: string; prev: Session; index: number }[] = [];
@@ -857,81 +868,146 @@ export class CodexAppServerAdapter implements ProviderAdapter {
   }
   private windowTarget(info: CommittedInfo) {
     const w = this.window;
-    return w && this.scoped(w.session, info) &&
+    return w &&
+      this.scoped(w.session, info) &&
       ((info.jobId === w.job && info.requestMessageId === w.request) ||
-        w.session.absorbed.some(p => p.generationJobId === info.jobId && p.messageId === info.requestMessageId))
-      ? w : undefined;
+        w.session.absorbed.some(
+          (p) => p.generationJobId === info.jobId && p.messageId === info.requestMessageId,
+        ))
+      ? w
+      : undefined;
   }
   private queue(info: CommittedInfo) {
     const w = this.windowTarget(info);
     if (!w) return;
     const k = JSON.stringify([info.jobId, info.requestMessageId]);
     const bucket = w.pending.get(k) ?? [];
-    if (bucket.some(i => i.executionSessionId === info.executionSessionId &&
-        i.resultMessageId === info.resultMessageId && i.syncedThroughTurnSeq === info.syncedThroughTurnSeq &&
-        i.syncedThroughServerSeq === info.syncedThroughServerSeq &&
-        ("syncedHistoryFingerprint" in i ? i.syncedHistoryFingerprint : i.syncedFingerprint) ===
-          ("syncedHistoryFingerprint" in info ? info.syncedHistoryFingerprint : info.syncedFingerprint))) return;
+    if (
+      bucket.some(
+        (i) =>
+          i.executionSessionId === info.executionSessionId &&
+          i.resultMessageId === info.resultMessageId &&
+          i.syncedThroughTurnSeq === info.syncedThroughTurnSeq &&
+          i.syncedThroughServerSeq === info.syncedThroughServerSeq &&
+          ("syncedHistoryFingerprint" in i ? i.syncedHistoryFingerprint : i.syncedFingerprint) ===
+            ("syncedHistoryFingerprint" in info
+              ? info.syncedHistoryFingerprint
+              : info.syncedFingerprint),
+      )
+    )
+      return;
     if (bucket.length >= 8 || (!w.pending.has(k) && w.pending.size >= 64)) return;
-    bucket.push({...info});
+    bucket.push({ ...info });
     w.pending.set(k, bucket);
   }
   async confirmCommitted(info: CommittedInfo): Promise<void> {
-    const fp = "syncedHistoryFingerprint" in info ? info.syncedHistoryFingerprint : info.syncedFingerprint;
-    const turn = info.syncedThroughTurnSeq, server = info.syncedThroughServerSeq;
-    if (typeof info.jobId !== "string" || !info.jobId.trim() ||
-        (info.executionSessionId !== undefined &&
-          (typeof info.executionSessionId !== "string" || !info.executionSessionId.trim())) ||
-        typeof info.requestMessageId !== "string" || !info.requestMessageId.trim() ||
-        typeof info.resultMessageId !== "string" || !info.resultMessageId.trim() ||
-        typeof fp !== "string" || !fp.trim() ||
-        !Number.isSafeInteger(turn) || turn < 0 || !Number.isSafeInteger(server) || server < 0) return;
+    const fp =
+      "syncedHistoryFingerprint" in info ? info.syncedHistoryFingerprint : info.syncedFingerprint;
+    const turn = info.syncedThroughTurnSeq,
+      server = info.syncedThroughServerSeq;
+    if (
+      typeof info.jobId !== "string" ||
+      !info.jobId.trim() ||
+      (info.executionSessionId !== undefined &&
+        (typeof info.executionSessionId !== "string" || !info.executionSessionId.trim())) ||
+      typeof info.requestMessageId !== "string" ||
+      !info.requestMessageId.trim() ||
+      typeof info.resultMessageId !== "string" ||
+      !info.resultMessageId.trim() ||
+      typeof fp !== "string" ||
+      !fp.trim() ||
+      !Number.isSafeInteger(turn) ||
+      turn < 0 ||
+      !Number.isSafeInteger(server) ||
+      server < 0
+    )
+      return;
     this.load();
     const matches = this.lookup(info);
-    if (!matches.length) { this.queue(info); return; }
+    if (!matches.length) {
+      this.queue(info);
+      return;
+    }
     if (matches.length !== 1 || this.windowTarget(info)) return;
-    let {key, prev, index} = matches[0]!;
+    let { key, prev, index } = matches[0]!;
     let pair = prev.absorbed[index]!;
     if (pair.generationExecutionSessionId !== info.executionSessionId) return;
     if (info.executionSessionId === undefined) {
       const proof = pair.proof;
-      if (!proof || typeof proof.base !== "string" || !Array.isArray(proof.entries) ||
-          !proof.entries.length || !proof.entries.every(e => e && typeof e.id === "string" &&
-            Number.isSafeInteger(e.turn_seq) && (e.sender_type === "user" || e.sender_type === "ai_member") &&
+      if (
+        !proof ||
+        typeof proof.base !== "string" ||
+        !Array.isArray(proof.entries) ||
+        !proof.entries.length ||
+        !proof.entries.every(
+          (e) =>
+            e &&
+            typeof e.id === "string" &&
+            Number.isSafeInteger(e.turn_seq) &&
+            (e.sender_type === "user" || e.sender_type === "ai_member") &&
             (e.sender_member_id === null || typeof e.sender_member_id === "string") &&
-            typeof e.content_md === "string")) return;
+            typeof e.content_md === "string",
+        )
+      )
+        return;
       const last = proof.entries.at(-1)!;
       if (last.id !== info.requestMessageId || last.turn_seq !== turn) return;
-      const entries: HistoryFingerprintEntry[] = proof.entries.map(e => ({...e,
-        delivery_status: e.sender_type === "user" ? "accepted" : "completed"}));
-      entries.push({id: info.resultMessageId, turn_seq: turn, sender_type: "ai_member",
-        sender_member_id: prev.memberId, delivery_status: "completed", content_md: pair.responseMd});
-      if (await extendHistoryFingerprint(proof.base, entries) !== fp) return;
+      const entries: HistoryFingerprintEntry[] = proof.entries.map((e) => ({
+        ...e,
+        delivery_status: e.sender_type === "user" ? "accepted" : "completed",
+      }));
+      entries.push({
+        id: info.resultMessageId,
+        turn_seq: turn,
+        sender_type: "ai_member",
+        sender_member_id: prev.memberId,
+        delivery_status: "completed",
+        content_md: pair.responseMd,
+      });
+      if ((await extendHistoryFingerprint(proof.base, entries)) !== fp) return;
       // Hashing yields: resolve the exact same generation again, never publish
       // the pre-hash snapshot over a later head or resurrect a detached table.
       const current = this.lookup(info);
-      if (!current.length) { this.queue(info); return; }
+      if (!current.length) {
+        this.queue(info);
+        return;
+      }
       if (current.length !== 1 || this.windowTarget(info)) return;
-      ({key, prev, index} = current[0]!);
+      ({ key, prev, index } = current[0]!);
       pair = prev.absorbed[index]!;
       if (pair.proof !== proof || pair.generationExecutionSessionId !== undefined) return;
     }
     if (pair.resultMessageId !== undefined && pair.resultMessageId !== info.resultMessageId) return;
-    const pt = prev.syncedThroughTurnSeq, ps = prev.syncedThroughServerSeq;
+    const pt = prev.syncedThroughTurnSeq,
+      ps = prev.syncedThroughServerSeq;
     const empty = pt === undefined && ps === undefined && prev.syncedFingerprint === undefined;
     // A partial head has no comparable point. Do not infer missing coordinates.
-    if (!empty && (pt === undefined || ps === undefined || prev.syncedFingerprint === undefined)) return;
+    if (!empty && (pt === undefined || ps === undefined || prev.syncedFingerprint === undefined))
+      return;
     if (!empty && turn === pt && server === ps && fp !== prev.syncedFingerprint) return;
-    const advance = empty || (pt !== undefined && ps !== undefined &&
-      (turn > pt || (turn === pt && server > ps)));
+    const advance =
+      empty ||
+      (pt !== undefined && ps !== undefined && (turn > pt || (turn === pt && server > ps)));
     if (!advance && pair.resultMessageId !== undefined) return; // No disk write on replay.
-    const next: Session = { ...prev,
-      absorbed: pair.resultMessageId !== undefined ? prev.absorbed : prev.absorbed.map((p, i) =>
-        i === index ? { ...p, resultMessageId: info.resultMessageId } : p),
-      ...(advance ? { syncedFingerprint: fp, syncedThroughTurnSeq: turn, syncedThroughServerSeq: server } : {}),
+    const next: Session = {
+      ...prev,
+      absorbed:
+        pair.resultMessageId !== undefined
+          ? prev.absorbed
+          : prev.absorbed.map((p, i) =>
+              i === index ? { ...p, resultMessageId: info.resultMessageId } : p,
+            ),
+      ...(advance
+        ? { syncedFingerprint: fp, syncedThroughTurnSeq: turn, syncedThroughServerSeq: server }
+        : {}),
     };
     this.sessions.set(key, next);
-    try { this.save(); } catch (e) { this.sessions.set(key, prev); throw e; }
+    try {
+      this.save();
+    } catch (e) {
+      this.sessions.set(key, prev);
+      throw e;
+    }
   }
   shutdown(): Promise<void> {
     this.closed = true;
@@ -1058,9 +1134,13 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       if (fetched.kind !== "ok") throw new HistoryGate("history_full_" + fetched.kind);
       const ids = transfer.base_entry_ids;
       const entries = fetched.entries;
-      if (entries.length !== ids.length + 1 || entries[ids.length]?.id !== j.message_id ||
-          ids.some((id, i) => entries[i]?.id !== id || id === j.message_id) ||
-          new Set(ids).size !== ids.length) throw new HistoryGate("history_full_identity_mismatch");
+      if (
+        entries.length !== ids.length + 1 ||
+        entries[ids.length]?.id !== j.message_id ||
+        ids.some((id, i) => entries[i]?.id !== id || id === j.message_id) ||
+        new Set(ids).size !== ids.length
+      )
+        throw new HistoryGate("history_full_identity_mismatch");
       const fullInput = { ...input, claim: { ...input.claim, confirmed_history: entries } };
       const turn = extractTurnInput(fullInput.claim);
       if (!turn.ok) throw new HistoryGate("history_full_current_turn_missing");
@@ -1078,16 +1158,28 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     let required: string[] | undefined;
     let appendableIds: Set<string> | undefined;
     let baseOrder: string[] | undefined;
-    if (s && s.model === model && reusable(s, ph) &&
-        (!transfer || s.threadId === input.claim.session_plan.provider_session_id)) {
-      const state = { creationPriorIds: s.creationPriorIds, absorbed: s.absorbed,
-        appendedIds: s.appendedIds, memberId: mid };
-      if (transfer && s.syncedFingerprint !== undefined && s.syncedFingerprint === transfer.synced_fingerprint) {
+    if (
+      s &&
+      s.model === model &&
+      reusable(s, ph) &&
+      (!transfer || s.threadId === input.claim.session_plan.provider_session_id)
+    ) {
+      const state = {
+        creationPriorIds: s.creationPriorIds,
+        absorbed: s.absorbed,
+        appendedIds: s.appendedIds,
+        memberId: mid,
+      };
+      if (
+        transfer &&
+        s.syncedFingerprint !== undefined &&
+        s.syncedFingerprint === transfer.synced_fingerprint
+      ) {
         const walk = analyzeDeltaHistory({ ...state, baseEntryIds: transfer.base_entry_ids });
-        const entries = new Map(initialTurn.priorHistory.map(e => [e.id, e] as const));
-        if (walk.ok && walk.unsentIds.every(id => entries.has(id))) {
+        const entries = new Map(initialTurn.priorHistory.map((e) => [e.id, e] as const));
+        if (walk.ok && walk.unsentIds.every((id) => entries.has(id))) {
           required = walk.unsentIds;
-          delta = required.map(id => entries.get(id)!);
+          delta = required.map((id) => entries.get(id)!);
           baseOrder = transfer.base_entry_ids;
         }
       }
@@ -1098,16 +1190,23 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         else {
           delta = full.delta;
           if (transfer) {
-            appendableIds = new Set(delta.map(e => e.id));
-            required = [...new Set([...appendableIds, ...initialTurn.priorHistory.map(e => e.id)])];
+            appendableIds = new Set(delta.map((e) => e.id));
+            required = [
+              ...new Set([...appendableIds, ...initialTurn.priorHistory.map((e) => e.id)]),
+            ];
             const wanted = new Set(required);
-            delta = t.priorHistory.filter(e => wanted.has(e.id));
+            delta = t.priorHistory.filter((e) => wanted.has(e.id));
           }
         }
       }
     } else if (s) abandonReuse("not_reusable");
-    if (s && auxiliaryHash === EMPTY_AUXILIARY_HASH && s.auxiliaryHash !== undefined &&
-        s.auxiliaryHash !== EMPTY_AUXILIARY_HASH) abandonReuse("not_reusable");
+    if (
+      s &&
+      auxiliaryHash === EMPTY_AUXILIARY_HASH &&
+      s.auxiliaryHash !== undefined &&
+      s.auxiliaryHash !== EMPTY_AUXILIARY_HASH
+    )
+      abandonReuse("not_reusable");
 
     // Gate the actual serialization, not a separate approximation. In fresh mode
     // do this before thread/start. The exact same sections are framed in run().
@@ -1118,12 +1217,14 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       const aux = sendAux ? normalize(serializedAux) : "";
       const auxiliaryBytes = utf8ByteLength(aux);
       const historySerialization = serializeStructuredHistoryWithInclusion(
-        fresh ? t.priorHistory : delta, Math.max(0, historyLimitBytes - auxiliaryBytes));
+        fresh ? t.priorHistory : delta,
+        Math.max(0, historyLimitBytes - auxiliaryBytes),
+      );
       const current = normalize(serializeCurrentTurn(t.currentTurn));
       if (transfer) {
-        const must = fresh ? fullEntries?.map(e => e.id) : required;
+        const must = fresh ? fullEntries?.map((e) => e.id) : required;
         if (!must) throw new HistoryGate("history_full_unavailable");
-        const included = historySerialization.included.map(e => e.id);
+        const included = historySerialization.included.map((e) => e.id);
         if (fresh && current) included.push(t.currentTurn.id);
         const check = checkRequiredIncluded(must, included);
         if (!check.ok) throw new HistoryGate("required_history_dropped", check.droppedIds);
@@ -1164,8 +1265,18 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       }
     }
     this.check(r);
-    if (s) return { s, k, h, delta, t, baseOrder, appendableIds, sections: project(false),
-      start: { adapter_start_form: reuseForm } };
+    if (s)
+      return {
+        s,
+        k,
+        h,
+        delta,
+        t,
+        baseOrder,
+        appendableIds,
+        sections: project(false),
+        start: { adapter_start_form: reuseForm },
+      };
     await needFull();
     this.check(r);
     const sections = project(true);
@@ -1202,7 +1313,11 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         s: session,
         k,
         h,
-        delta: [], t, baseOrder: undefined, appendableIds: undefined, sections,
+        delta: [],
+        t,
+        baseOrder: undefined,
+        appendableIds: undefined,
+        sections,
         start: { adapter_start_form: "fresh" as const, adapter_start_reason: freshReason },
       };
     } catch (e) {
@@ -1227,7 +1342,8 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       const fresh = start.adapter_start_form === "fresh";
       this.check(r);
       const l = this.options.limits;
-      const { historyLimitBytes, historySerialization, history, current, auxiliaryBytes, prompt } = sections;
+      const { historyLimitBytes, historySerialization, history, current, auxiliaryBytes, prompt } =
+        sections;
       const effort = input.claim.job.effective_effort?.trim();
       const f = h.frame("turn/start", {
         threadId: s.threadId,
@@ -1264,13 +1380,32 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         s.syncedThroughTurnSeq = latest.syncedThroughTurnSeq;
         s.syncedThroughServerSeq = latest.syncedThroughServerSeq;
       }
-      const cutTurn = s.syncedThroughTurnSeq, cutServer = s.syncedThroughServerSeq;
-      const proof = { base: s.syncedFingerprint ?? "", entries: input.claim.confirmed_history
-        .filter(e => cutTurn === undefined || cutServer === undefined ||
-          e.turn_seq > cutTurn || (e.turn_seq === cutTurn && e.server_seq > cutServer))
-        .map(({id, turn_seq, sender_type, sender_member_id, content_md}) =>
-          ({id, turn_seq, sender_type, sender_member_id, content_md})) };
-      this.window = {session: s, job: input.jobId, request: input.claim.job.message_id, pending: new Map()};
+      const cutTurn = s.syncedThroughTurnSeq,
+        cutServer = s.syncedThroughServerSeq;
+      const proof = {
+        base: s.syncedFingerprint ?? "",
+        entries: input.claim.confirmed_history
+          .filter(
+            (e) =>
+              cutTurn === undefined ||
+              cutServer === undefined ||
+              e.turn_seq > cutTurn ||
+              (e.turn_seq === cutTurn && e.server_seq > cutServer),
+          )
+          .map(({ id, turn_seq, sender_type, sender_member_id, content_md }) => ({
+            id,
+            turn_seq,
+            sender_type,
+            sender_member_id,
+            content_md,
+          })),
+      };
+      this.window = {
+        session: s,
+        job: input.jobId,
+        request: input.claim.job.message_id,
+        pending: new Map(),
+      };
       if (this.sessions.delete(k)) this.save();
       const active = new ActiveTurn(s.threadId, h, input.onProgress);
       r.active = active;
@@ -1306,11 +1441,22 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         return failed(r, terminal === "interrupted" && r.stop ? "cancelled" : terminal);
       const final = active.final;
       if (!final.trim()) return failed(r, "empty_response");
-      const { jobId } = input, executionSessionId = input.claim.session_plan.execution_session_id;
-      s.absorbed.push({ messageId: input.claim.job.message_id, responseMd: final,
-        ...(typeof jobId === "string" && jobId.trim() && jobId === input.claim.job.id &&
-            (executionSessionId == null || (typeof executionSessionId === "string" && executionSessionId.trim()))
-          ? { generationJobId: jobId, proof, ...(executionSessionId ? {generationExecutionSessionId: executionSessionId} : {}) } : {}),
+      const { jobId } = input,
+        executionSessionId = input.claim.session_plan.execution_session_id;
+      s.absorbed.push({
+        messageId: input.claim.job.message_id,
+        responseMd: final,
+        ...(typeof jobId === "string" &&
+        jobId.trim() &&
+        jobId === input.claim.job.id &&
+        (executionSessionId == null ||
+          (typeof executionSessionId === "string" && executionSessionId.trim()))
+          ? {
+              generationJobId: jobId,
+              proof,
+              ...(executionSessionId ? { generationExecutionSessionId: executionSessionId } : {}),
+            }
+          : {}),
       });
       // 実際に直列化して送信した entry のみを記録する。上限で落とされた entry は
       // 未送信なので、作成時履歴にも追記済みにも入れず次ターンで差分として再送する。
@@ -1320,12 +1466,12 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         // 追記済み id は送信順ではなく正本の履歴順で記録する（順序の食い違いで
         // 次ターンの再利用が不要に落ちるのを防ぐ）。
         const added = appendableIds
-          ? historySerialization.included.filter(e => appendableIds.has(e.id))
+          ? historySerialization.included.filter((e) => appendableIds.has(e.id))
           : historySerialization.included;
         if (baseOrder) {
           // A compact claim can omit old appended IDs. Order by the entire base.
-          const wanted = new Set([...s.appendedIds, ...added.map(e => e.id)]);
-          s.appendedIds = baseOrder.filter(id => wanted.has(id));
+          const wanted = new Set([...s.appendedIds, ...added.map((e) => e.id)]);
+          s.appendedIds = baseOrder.filter((id) => wanted.has(id));
         } else {
           s.appendedIds = mergeAppendedIds(s.appendedIds, added, t.priorHistory);
         }
@@ -1343,9 +1489,14 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         this.sessions.delete(k);
       }
       if (keep) {
-        for (const bucket of pending.values()) for (const info of bucket) {
-          try { await this.confirmCommitted(info); } catch { /* commit observation is isolated */ }
-        }
+        for (const bucket of pending.values())
+          for (const info of bucket) {
+            try {
+              await this.confirmCommitted(info);
+            } catch {
+              /* commit observation is isolated */
+            }
+          }
       }
       return {
         kind: "completed",
