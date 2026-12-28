@@ -1,5 +1,6 @@
 import { Link, useBlocker, useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRegisterUnsavedChanges } from "../frame/unsaved-changes-context";
 import { Refusal } from "../tasks/api";
 import { CloseConfirmDialog } from "../windows/close-confirm-dialog";
@@ -101,9 +102,11 @@ export function CreateForm({
   pane,
   transferred,
   onOpenCreated,
+  placement,
   ordinaryOnly = false,
 }: {
   locked?: boolean;
+  placement?: { target: HTMLElement | null; retain: (keep: boolean) => void };
   onOpenCreated?: (id: string) => void;
   ordinaryOnly?: boolean;
   transferred?: () => void;
@@ -139,23 +142,42 @@ export function CreateForm({
     status !== "draft" ||
     kind !== (project ? "project_note" : "standalone")
   );
-  useRegisterUnsavedChanges(pane?.dirtyId ?? (onOpenCreated ? `doc-new:${project ?? ""}:${formId}` : `doc-new:${project ?? ""}`), dirty && !done.current);
+  useRegisterUnsavedChanges(
+    pane?.dirtyId ??
+      (onOpenCreated ? `doc-new:${project ?? ""}:${formId}` : `doc-new:${project ?? ""}`),
+    dirty && !done.current,
+  );
+  const edits = useRef(0);
+  useLayoutEffect(() => {
+    placement?.retain(!done.current && (dirty || busy || unknown));
+  });
   const leave = useDocumentLeave(
     () => !done.current && dirty,
     () => save(false),
     true,
     directSavePending,
+    placement
+      ? () => {
+          const version = edits.current;
+          return () => {
+            if (version !== edits.current || lock.current) return false;
+            cancel();
+            return true;
+          };
+        }
+      : undefined,
   );
   paneSave.current = () => (done.current ? Promise.resolve(true) : save(false));
   const register = pane?.registerSaveHandler;
   useEffect(() => register?.(() => paneSave.current()), [register]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     live.current = true;
     return () => {
       live.current = false;
     };
   }, []);
   const edit = () => {
+    edits.current++;
     id.current = "";
     done.current = false;
     found(null);
@@ -180,9 +202,14 @@ export function CreateForm({
         doc_status: status,
       });
       // The write is confirmed even if its original surface has since unmounted.
+      if (placement && !live.current) return false;
       notice(d.id);
       if (!live.current) return false;
       done.current = true;
+      if (placement) {
+        T("");
+        B("");
+      }
       transferred?.();
       if (open) {
         found(d.id);
@@ -232,6 +259,10 @@ export function CreateForm({
         notice(result.id);
         found(result.id);
         done.current = true;
+        if (placement) {
+          T("");
+          B("");
+        }
         transferred?.();
         E("同じ内容の作成済み文書を確認しました。");
       } else E("一覧ではまだ確認できません。同じ入力で再試行できます。");
@@ -242,9 +273,9 @@ export function CreateForm({
       L(false);
     }
   }
-  return (
+  const surface = (
     <section className="doc">
-      {leave.dialog}
+      {!placement && leave.dialog}
       <h2>新規ノート</h2>
       {locked && <p>このプロジェクトは閲覧専用です。入力内容は保持しています。</p>}
       <p>所属：{name}</p>
@@ -292,15 +323,22 @@ export function CreateForm({
           一覧で確認する
         </button>
       )}
-      {match && (onOpenCreated ? (
-        <button type="button" disabled={locked} onClick={() => {
-          if (!leave.finishRoute(true)) onOpenCreated(match);
-        }}>作成済みの文書を開く</button>
-      ) : (
-        <Link to="/documents/$documentId" params={{ documentId: match }}>
-          作成済みの文書を開く
-        </Link>
-      ))}
+      {match &&
+        (onOpenCreated ? (
+          <button
+            type="button"
+            disabled={locked}
+            onClick={() => {
+              if (!leave.finishRoute(true)) onOpenCreated(match);
+            }}
+          >
+            作成済みの文書を開く
+          </button>
+        ) : (
+          <Link to="/documents/$documentId" params={{ documentId: match }}>
+            作成済みの文書を開く
+          </Link>
+        ))}
       <button type="button" disabled={busy} onClick={() => leave.ask(cancel)}>
         キャンセル
       </button>
@@ -324,5 +362,13 @@ export function CreateForm({
         }}
       />
     </section>
+  );
+  return placement ? (
+    <>
+      {leave.dialog}
+      {placement.target && createPortal(surface, placement.target)}
+    </>
+  ) : (
+    surface
   );
 }
