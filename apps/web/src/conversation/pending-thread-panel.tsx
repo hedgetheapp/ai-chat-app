@@ -273,11 +273,12 @@ export function PendingThreadPanel(props: Props) {
             });
         },
         lock: (id) => store.beginSend(id),
-        enqueue: (id, content, member) =>
+        enqueue: (id, content, member, quoteMessageId) =>
           engine.enqueue({
             conversation_id: id,
             content_md: content,
             recipients: [{ member_id: member }],
+            ...(quoteMessageId === undefined ? {} : { quote_message_id: quoteMessageId }),
           }),
         markUnknown: (id) =>
           store.setComposerDraft(id, {
@@ -332,6 +333,11 @@ export function PendingThreadPanel(props: Props) {
       <ComposerSurface
         controller={controller}
         preferExplicitSingleRecipient
+        recipientIntentScope={state.sessionId}
+        pendingQuoteProjection={{
+          quote: state.quote,
+          clear: () => { slot.clearQuote(state); },
+        }}
         knownPendingThread={
           state.real
             ? {

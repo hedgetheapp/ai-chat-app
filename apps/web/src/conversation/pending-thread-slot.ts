@@ -14,6 +14,8 @@ type Snapshot = Readonly<{
   /** The store-issued pending session, not a UI-generated epoch. */
   sessionId: string;
   local: Local;
+  /** Read-only projection of the canonical quote, if there is one. */
+  quote?: NonNullable<ComposerDraftState["quote"]>;
   phase: Phase;
   real: BoundThread | null;
   error: string | null;
@@ -28,6 +30,7 @@ type Ports = {
     id: string,
     text: string,
     member: string,
+    quoteMessageId?: string,
   ) => Promise<{ ok: true } | { ok: false; message: string }>;
   markUnknown: (id: string) => void;
   complete: (t: BoundThread) => void;
@@ -195,6 +198,7 @@ export class PendingThreadSlot {
     this.draftRef = draft;
     this.snapshot = {
       sessionId: this.session,
+      ...(draft.quote == null ? {} : { quote: draft.quote }),
       local: {
         kind: "local_pending_thread",
         binding: b,
@@ -220,6 +224,7 @@ export class PendingThreadSlot {
     return (
       !!s &&
       (localInputRemaining(s.local) ||
+        s.quote != null ||
         this.busy() ||
         s.phase === "unknown-create" ||
         s.phase === "unknown-save" ||
@@ -300,6 +305,18 @@ export class PendingThreadSlot {
         saveError: null,
       });
     }
+    return true;
+  }
+
+  clearQuote(expected: Snapshot): boolean {
+    const s = this.get();
+    if (s !== expected || !s.quote || s.phase !== "edit" || this.busy()) return false;
+    const b = s.local.binding;
+    const entry = this.ownerStore.getViewState(b.parentId).expandedThreads[b.rootMessageId];
+    if (!entry) return false;
+    if (entry.threadConversationId !== null)
+      this.ownerStore.setComposerDraft(entry.threadConversationId, { quote: null });
+    else this.ownerStore.setPendingThreadDraft(b.parentId, b.rootMessageId, { quote: null });
     return true;
   }
 

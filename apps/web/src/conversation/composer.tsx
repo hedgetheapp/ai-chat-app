@@ -19,6 +19,11 @@ import {
   storageBlocked,
   useConversationComposerController,
 } from "./composer-controller";
+import {
+  displaysAllRecipients,
+  isExplicitEveryone,
+  type EveryoneSelection,
+} from "./recipient-selection-display";
 import { ReferenceTextArea } from "./reference-textarea";
 import { conversationSessionStore, selectedRecipientIds } from "./store";
 import type { ComposerDraftState, ConversationMember } from "./types";
@@ -119,6 +124,13 @@ export type ComposerSurfaceProps = Omit<
   } | null;
   readonly compositionRef?: { current: boolean };
   readonly preferExplicitSingleRecipient?: boolean;
+  /** Display intent must not leak across store-issued pending sessions. */
+  readonly recipientIntentScope?: string;
+  /** A pending slot projects its canonical quote without owning a new draft. */
+  readonly pendingQuoteProjection?: {
+    readonly quote: ComposerDraftState["quote"];
+    readonly clear: () => void;
+  };
 };
 
 export function ComposerSurface({
@@ -127,6 +139,8 @@ export function ComposerSurface({
   compositionRef,
   knownPendingThread,
   preferExplicitSingleRecipient = false,
+  recipientIntentScope = surfaceId,
+  pendingQuoteProjection,
   targetLabel,
   noteScope,
   onNoteIndex,
@@ -171,24 +185,33 @@ export function ComposerSurface({
   // 保存失敗後の再試行用に直近の失敗ペイロードを会話単位で保持しないよう、draft を直接使う
   const activeCandidates = candidateMembers.filter((m) => !m.is_archived);
   const ids = draft.recipientMemberIds;
+  const [everyone, setEveryone] = useState<EveryoneSelection | null>(null);
+  useLayoutEffect(() => {
+    if (everyone && !isExplicitEveryone(everyone, recipientIntentScope, ids))
+      setEveryone(null);
+  }, [everyone, recipientIntentScope, ids]);
   const selectedMember =
     ids.length === 1 ? (activeCandidates.find((m) => m.id === ids[0]) ?? null) : null;
   // Empty is the default display, not a send target. Keep the pending explicit-one exception.
-  const allSelected =
-    stageOne &&
-    !(preferExplicitSingleRecipient && ids.length === 1) &&
-    !membersLoading &&
-    !membersError &&
-    activeCandidates.length > 0 &&
-    ids.length === activeCandidates.length &&
-    activeCandidates.every((m) => ids.includes(m.id)) &&
-    ids.every((id) => activeCandidates.some((m) => m.id === id));
+  const allSelected = displaysAllRecipients({
+    stageOne,
+    preferExplicitSingleRecipient,
+    membersReady: !membersLoading && !membersError,
+    activeIds: activeCandidates.map((m) => m.id),
+    selectedIds: ids,
+    everyone,
+    scope: recipientIntentScope,
+  });
   const multiPicker = stageOne || ids.length > 1;
   const validIds = explicitRecipients(ids, activeCandidates);
-  const changeIds = (next: readonly string[]) =>
-    controller.setDraft({
-      recipientMemberIds: next,
-    });
+  const changeIds = (next: readonly string[], explicitlyAll = false) => {
+    setEveryone(
+      preferExplicitSingleRecipient && explicitlyAll
+        ? { scope: recipientIntentScope, ids: [...next] }
+        : null,
+    );
+    controller.setDraft({ recipientMemberIds: next });
+  };
 
   if (isArchived) {
     return (
@@ -204,10 +227,12 @@ export function ComposerSurface({
   const isStorageBlocked = storageBlocked(outboxSnapshot);
   const authBlocked = outboxSnapshot.meta?.auth_paused === true;
 
+  const quote = pendingQuoteProjection ? pendingQuoteProjection.quote : draft.quote;
   const quoteLocked = readOnly || submitting || authBlocked || !!draft.saveOutcomeUnknown;
   const clearQuote = () => {
-    if (!quoteLocked && draft.quote && controller.getDraft() === draft) {
-      controller.setDraft((prev) => clearCapturedQuote(prev, draft));
+    if (!quoteLocked && quote && controller.getDraft() === draft) {
+      if (pendingQuoteProjection) pendingQuoteProjection.clear();
+      else controller.setDraft((prev) => clearCapturedQuote(prev, draft));
     }
   };
 
@@ -245,7 +270,7 @@ export function ComposerSurface({
           composing.current ||
           event.nativeEvent.isComposing ||
           quoteLocked ||
-          !draft.quote
+          !quote
         )
           return;
         event.preventDefault();
@@ -258,7 +283,7 @@ export function ComposerSurface({
           : "shrink-0 space-y-2 border-t border-border bg-surface px-4 py-3"
       }
     >
-      <QuotePreview key={surfaceId} quote={draft.quote} clear={clearQuote} locked={quoteLocked} />
+      <QuotePreview key={surfaceId} quote={quote} clear={clearQuote} locked={quoteLocked} />
       <div className="cv-address-row flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <div
           className={
@@ -515,7 +540,7 @@ function RecipientPicker({
   allSelected: boolean;
   preferExplicitSingleRecipient: boolean;
   disabled: boolean;
-  change: (next: readonly string[]) => void;
+  change: (next: readonly string[], explicitlyAll?: boolean) => void;
 }) {
   const root = useRef<HTMLDetailsElement>(null);
   const trigger = useRef<HTMLElement>(null);
@@ -690,7 +715,7 @@ function RecipientPicker({
             aria-label="宛先：全員 ▾"
             aria-describedby={description}
             onClick={() => {
-              change(active.map((m) => m.id));
+              change(active.map((m) => m.id), true);
               close(true);
             }}
           >
@@ -932,21 +957,15 @@ function LegacyPendingComposer({
             return error.message;
           return null;
         },
-        enqueue: (id, content, member) =>
+        enqueue: (id, content, member, quoteMessageId) =>
           engine.enqueue({
             conversation_id: id,
             content_md: content,
             recipients: [{ member_id: member }],
-            ...(latest.quote ? { quote_message_id: latest.quote.messageId } : {}),
+            ...(quoteMessageId === undefined ? {} : { quote_message_id: quoteMessageId }),
           }),
-        complete: (real) => {
-          // The store owns promotion and the send lifecycle. Only remove the quote
-          // acknowledged by the successful enqueue, from the real conversation.
-          if (latest.quote) {
-            conversationSessionStore.setComposerDraft(real.threadConversationId, (prev) =>
-              clearCapturedQuote(prev, latest),
-            );
-          }
+        complete: () => {
+          // submitPending clears only the acknowledged quote at the store.
           if (current()) onEnqueued?.();
         },
       },
@@ -970,6 +989,7 @@ function LegacyPendingComposer({
     replaceDraftText: () => false,
     submit: submitDraft,
   };
+  const pendingEntry = conversationSessionStore.getViewState(pendingParentId).expandedThreads[pendingRootId];
   return (
     <ComposerSurface
       controller={controller}
@@ -977,6 +997,11 @@ function LegacyPendingComposer({
       surfaceId={domId}
       knownPendingThread={knownPendingThread}
       preferExplicitSingleRecipient
+      recipientIntentScope={JSON.stringify([
+        pendingParentId,
+        pendingRootId,
+        pendingEntry?.threadConversationId === null ? pendingEntry.pendingSessionId : null,
+      ])}
       targetLabel={targetLabel}
       candidateMembers={candidateMembers}
       membersLoading={membersLoading}

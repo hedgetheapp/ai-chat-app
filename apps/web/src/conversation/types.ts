@@ -194,6 +194,7 @@ export interface PendingSendRecoveryRecord {
   readonly threadIsArchived: boolean;
   readonly content: string;
   readonly recipientMemberIds: readonly string[];
+  readonly quote?: NonNullable<ComposerDraftState["quote"]>;
   readonly reason: string;
   readonly createdAt: number;
   readonly resumedAt: number | null;

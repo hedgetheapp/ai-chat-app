@@ -40,13 +40,31 @@ function sameRecipients(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((id, i) => id === b[i]);
 }
 
+type DraftQuote = NonNullable<ComposerDraftState["quote"]>;
+
+function sameQuote(a: ComposerDraftState["quote"], b: ComposerDraftState["quote"]): boolean {
+  if (a == null || b == null) return a == null && b == null;
+  return (
+    a.messageId === b.messageId &&
+    a.authorName === b.authorName &&
+    a.excerpt === b.excerpt &&
+    a.memberColor === b.memberColor
+  );
+}
+
+/** Recovery data is an operation snapshot, not a live draft/presentation object. */
+function recoveryQuote(quote: ComposerDraftState["quote"]): { quote?: DraftQuote } {
+  return quote == null ? {} : { quote: { ...quote } };
+}
+
 function isSameDraftContent(
   draft: ComposerDraftState,
-  target: { readonly content: string; readonly recipientMemberIds: readonly string[] },
+  target: Pick<ComposerDraftState, "content" | "recipientMemberIds" | "quote">,
 ): boolean {
   return (
     draft.content === target.content &&
-    sameRecipients(draft.recipientMemberIds, target.recipientMemberIds)
+    sameRecipients(draft.recipientMemberIds, target.recipientMemberIds) &&
+    sameQuote(draft.quote, target.quote)
   );
 }
 
@@ -71,6 +89,7 @@ export interface PendingSendPorts {
     id: string,
     content: string,
     member: string,
+    quoteMessageId?: string,
   ) => Promise<{ ok: true } | { ok: false; message: string }>;
   complete?: (real: KnownPendingThread) => void;
   markUnknown?: (id: string) => void;
@@ -559,6 +578,7 @@ export class ConversationSessionStore {
           threadIsArchived: info?.isArchived ?? false,
           content: latest.content,
           recipientMemberIds: [member],
+          ...recoveryQuote(latest.quote),
           reason,
         },
         preserved ? { preservedThreadDraft: true } : undefined,
@@ -574,6 +594,7 @@ export class ConversationSessionStore {
             latest.content,
             [member],
             reason,
+            latest.quote,
           );
         record(real, reason, preserved);
       } else {
@@ -664,7 +685,9 @@ export class ConversationSessionStore {
         return;
       }
       try {
-        const result = await ports.enqueue(id, latest.content, member);
+        const result = await (latest.quote
+          ? ports.enqueue(id, latest.content, member, latest.quote.messageId)
+          : ports.enqueue(id, latest.content, member));
         if (!result.ok) {
           this.setComposerDraft(id, {
             saveError: result.message || "送信箱への保存に失敗しました。",
@@ -672,9 +695,13 @@ export class ConversationSessionStore {
           return;
         }
         this.setComposerDraft(id, (prev) => {
-          if (!sameRecipients(prev.recipientMemberIds, [member])) return prev;
+          // Remove only the exact acknowledged quote object. A later edit
+          // (even another selection of the same message) is a different input.
+          const clearQuote = latest.quote != null && prev.quote === latest.quote;
+          const next = clearQuote ? { ...prev, quote: null } : prev;
+          if (!sameRecipients(prev.recipientMemberIds, [member])) return next;
           return {
-            ...prev,
+            ...next,
             content:
               prev.content === latest.content
                 ? ""
@@ -915,6 +942,7 @@ export class ConversationSessionStore {
     content: string,
     recipientMemberIds: readonly string[],
     saveError: string,
+    quote?: ComposerDraftState["quote"],
   ): boolean {
     if (this.sends.has(threadConversationId)) return false;
     const existing = this.getViewState(threadConversationId).composerDraft;
@@ -922,6 +950,7 @@ export class ConversationSessionStore {
     this.setComposerDraft(threadConversationId, {
       content,
       recipientMemberIds: [...recipientMemberIds],
+      ...recoveryQuote(quote),
       saveError,
     });
     return true;
@@ -1006,7 +1035,8 @@ export class ConversationSessionStore {
         existing.generation === input.generation &&
         existing.threadConversationId === input.threadConversationId &&
         existing.content === input.content &&
-        sameRecipients(existing.recipientMemberIds, input.recipientMemberIds)
+        sameRecipients(existing.recipientMemberIds, input.recipientMemberIds) &&
+        sameQuote(existing.quote, input.quote)
       ) {
         const updated: PendingSendRecoveryRecord = {
           ...existing,
@@ -1031,6 +1061,7 @@ export class ConversationSessionStore {
       threadIsArchived: input.threadIsArchived,
       content: input.content,
       recipientMemberIds: [...input.recipientMemberIds],
+      ...recoveryQuote(input.quote),
       reason: input.reason,
       createdAt: Date.now(),
       resumedAt: null,
@@ -1264,6 +1295,7 @@ export class ConversationSessionStore {
           this.setComposerDraft(confirmedThreadId, {
             content: rec.content,
             recipientMemberIds: [...rec.recipientMemberIds],
+            ...recoveryQuote(rec.quote),
             saveError: null,
           });
         }
@@ -1383,6 +1415,7 @@ export class ConversationSessionStore {
       this.setPendingThreadDraft(rec.parentConversationId, rec.rootMessageId, {
         content: rec.content,
         recipientMemberIds: [...rec.recipientMemberIds],
+        ...recoveryQuote(rec.quote),
         saveError: null,
       });
       this.recoveryPendingDraftRefs.delete(rec.id);
