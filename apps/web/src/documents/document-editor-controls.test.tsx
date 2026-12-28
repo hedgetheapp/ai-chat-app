@@ -3,6 +3,9 @@ import { useState } from "react";
 import { afterEach, expect, expectTypeOf, it, vi } from "vitest";
 import { Editor, type Position } from "./document-editor";
 
+// JSDOM には scrollIntoView がない（Editor の resize ハンドラが呼ぶため、未処理エラーで CI が落ちる）
+Element.prototype.scrollIntoView = vi.fn();
+
 let restoreViewport: (() => void) | null = null;
 afterEach(() => {
   cleanup();
