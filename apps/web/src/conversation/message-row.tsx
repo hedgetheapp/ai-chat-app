@@ -212,7 +212,7 @@ function ConfirmedBubble({
     if (closeTimer.current !== null) return;
     setClosing(true);
     if (restore && panel.current?.contains(document.activeElement))
-      (returnFocus.current?.isConnected ? returnFocus.current : trigger.current)?.focus({
+      (returnFocus.current?.isConnected ? returnFocus.current : bubble.current)?.focus({
         preventScroll: true,
       });
     closeTimer.current = window.setTimeout(() => {
@@ -229,7 +229,9 @@ function ConfirmedBubble({
       document.activeElement instanceof HTMLElement &&
       bubble.current?.contains(document.activeElement)
         ? document.activeElement
-        : trigger.current;
+        : bubble.current;
+    // A keyboard-origin trigger is saved when focused; pointer/context-menu
+    // openings outside the group fall back to the group, not the hidden button.
     setPoint({ x, y });
   };
   useEffect(() => {

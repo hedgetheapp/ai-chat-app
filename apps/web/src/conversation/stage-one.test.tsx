@@ -839,13 +839,26 @@ function b2Bubble(id: string): HTMLElement {
   return bubble;
 }
 
+// The native button owns the popup state; the bubble remains a separately
+// programmatically focusable group and the target of body gestures.
+function b2Trigger(bubble: HTMLElement) {
+  const trigger = within(bubble).getByRole("button", { name: "メッセージの操作を開く" });
+  expect(trigger).toBeInstanceOf(HTMLButtonElement);
+  expect(trigger).toHaveAttribute("aria-haspopup", "dialog");
+  expect(trigger).toHaveClass("sr-only", "focus:not-sr-only");
+  expect(bubble).toHaveAttribute("tabindex", "-1");
+  expect(bubble).not.toHaveAttribute("aria-expanded");
+  expect(bubble).not.toHaveAttribute("aria-haspopup");
+  return trigger;
+}
+
 function b2Menu() {
   return screen.getByRole("dialog", { name: "メッセージの操作" });
 }
 
 function openPcMenu(id: string, x = 40, y = 50) {
   expect(fireEvent.contextMenu(b2Bubble(id), { clientX: x, clientY: y })).toBe(false);
-  expect(b2Bubble(id)).toHaveAttribute("aria-expanded", "true");
+  expect(b2Trigger(b2Bubble(id))).toHaveAttribute("aria-expanded", "true");
   return b2Menu();
 }
 
@@ -865,7 +878,7 @@ function threadMenuAction(menu: HTMLElement, label: string) {
 
 // A query that ignores inaccessible elements can mistake the 100ms inert close for removal.
 async function expectB2Closed(id: string, panel: HTMLElement) {
-  expect(b2Bubble(id)).toHaveAttribute("aria-expanded", "false");
+  expect(b2Trigger(b2Bubble(id))).toHaveAttribute("aria-expanded", "false");
   await waitFor(() => expect(panel).not.toBeInTheDocument());
 }
 
@@ -876,7 +889,7 @@ it("U-26: no button before reveal; a branchable row exposes the create action in
   expect(article.querySelector(".cv-trigger")).toBeNull();
   expect(screen.queryByTestId("thread-toggle-msg-actions")).toBeNull();
   expect(screen.queryByTestId("message-copy-msg-actions")).toBeNull();
-  expect(b2Bubble("msg-actions")).toHaveAttribute("aria-expanded", "false");
+  expect(b2Trigger(b2Bubble("msg-actions"))).toHaveAttribute("aria-expanded", "false");
   fireEvent.mouseOver(b2Bubble("msg-actions"));
   expect(screen.queryByTestId("thread-toggle-msg-actions")).toBeNull();
   const menu = openPcMenu("msg-actions");
@@ -897,7 +910,7 @@ it("U-26: an existing empty thread opens rather than creates and has no permanen
 
 it("U-26: PC context menu suppresses the native menu and opens at the cursor", () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-ctx" })), { onToggleThread: () => {} });
-  expect(b2Bubble("msg-ctx")).toHaveAttribute("aria-expanded", "false");
+  expect(b2Trigger(b2Bubble("msg-ctx"))).toHaveAttribute("aria-expanded", "false");
   const menu = openPcMenu("msg-ctx", 24, 32);
   expect(menu).toHaveStyle({ left: "24px", top: "32px" });
   expect(screen.getByTestId("message-row-msg-ctx")).not.toContainElement(menu);
@@ -958,7 +971,7 @@ it("U-26: Android tap and interactive children never open the menu; a 300ms body
     if (!body) throw Error("missing message body");
     const link = within(bubble).getByRole("link", { name: "参照" });
     const expectClosed = () => {
-      expect(bubble).toHaveAttribute("aria-expanded", "false");
+      expect(b2Trigger(bubble)).toHaveAttribute("aria-expanded", "false");
       expect(screen.queryByTestId("message-copy-msg-tap")).toBeNull();
     };
     for (const target of [body, screen.getByTestId("stage-time-msg-tap")]) {
@@ -984,7 +997,7 @@ it("U-26: Android tap and interactive children never open the menu; a 300ms body
       vi.advanceTimersByTime(1);
     });
     const panel = b2Menu();
-    expect(bubble).toHaveAttribute("aria-expanded", "true");
+    expect(b2Trigger(bubble)).toHaveAttribute("aria-expanded", "true");
     expect(
       within(panel)
         .getAllByRole("button")
@@ -1015,6 +1028,8 @@ it("U-26: thread action calls the correct root handler once and closes the panel
 it("U-26: pointer activation releases focus from the disappearing item", async () => {
   const toggle = vi.fn();
   renderRow(confirmedRow(makeMessage({ id: "msg-pointer" })), { onToggleThread: toggle });
+  const bubble = b2Bubble("msg-pointer");
+  expect(bubble.contains(document.activeElement)).toBe(false);
   const menu = openPcMenu("msg-pointer");
   const action = threadMenuAction(menu, "スレッドを作成");
   action.focus();
@@ -1024,6 +1039,8 @@ it("U-26: pointer activation releases focus from the disappearing item", async (
   expect(toggle).toHaveBeenCalledWith("msg-pointer", true);
   await expectB2Closed("msg-pointer", menu);
   expect(action).not.toHaveFocus();
+  expect(bubble).toHaveFocus();
+  expect(b2Trigger(bubble)).not.toHaveFocus();
 });
 
 it("U-26: keyboard activation closes the panel and preserves a reachable focus target", async () => {
@@ -1034,7 +1051,7 @@ it("U-26: keyboard activation closes the panel and preserves a reachable focus t
   expect(bubble).toHaveFocus();
   expect(fireEvent.keyDown(bubble, { key: "F10", shiftKey: true })).toBe(false);
   const menu = b2Menu();
-  expect(bubble).toHaveAttribute("aria-expanded", "true");
+  expect(b2Trigger(bubble)).toHaveAttribute("aria-expanded", "true");
   const action = threadMenuAction(menu, "スレッドを作成");
   expect(action).toHaveFocus(); // quote is unavailable for this fixture
   fireEvent.click(action, { detail: 0 }); // native keyboard activation dispatches detail=0
@@ -1044,6 +1061,36 @@ it("U-26: keyboard activation closes the panel and preserves a reachable focus t
   expect(bubble).toHaveFocus();
   fireEvent.keyDown(bubble, { key: "ContextMenu" });
   expect(threadMenuAction(b2Menu(), "スレッドを作成")).toHaveFocus();
+});
+
+it("U-26: the dedicated keyboard trigger opens, closes and receives focus again", async () => {
+  const toggle = vi.fn();
+  const id = "msg-key-trigger";
+  renderRow(confirmedRow(makeMessage({ id })), { onToggleThread: toggle });
+  const trigger = b2Trigger(b2Bubble(id));
+  expect(trigger).toHaveAttribute("aria-expanded", "false");
+  trigger.focus();
+  expect(trigger).toHaveFocus();
+
+  expect(fireEvent.keyDown(trigger, { key: "F10", shiftKey: true })).toBe(false);
+  const menu = b2Menu();
+  expect(trigger).toHaveAttribute("aria-expanded", "true");
+  const action = threadMenuAction(menu, "スレッドを作成");
+  expect(action).toHaveFocus();
+  fireEvent.click(action, { detail: 0 });
+  expect(toggle).toHaveBeenCalledTimes(1);
+  expect(toggle).toHaveBeenCalledWith(id, true);
+  await expectB2Closed(id, menu);
+  expect(trigger).toHaveFocus();
+
+  // Enter/Space on a native button produce a click; exercise that dispatch.
+  fireEvent.click(trigger, { detail: 0 });
+  const reopened = b2Menu();
+  expect(trigger).toHaveAttribute("aria-expanded", "true");
+  expect(fireEvent.keyDown(document, { key: "Escape" })).toBe(false);
+  await expectB2Closed(id, reopened);
+  expect(trigger).toHaveFocus();
+  expect(toggle).toHaveBeenCalledTimes(1);
 });
 
 it("U-26: Escape and outside pointer-down each dismiss an open panel", async () => {
@@ -1154,7 +1201,7 @@ function unitBOpen(article: HTMLElement) {
   expect(fireEvent.contextMenu(unitBBubble(article))).toBe(false);
   const dialog = screen.getByRole("dialog", { name: "メッセージの操作" });
   if (unitBBubble(article).classList.contains("cv-b2-bubble")) {
-    expect(unitBBubble(article)).toHaveAttribute("aria-expanded", "true");
+    expect(b2Trigger(unitBBubble(article))).toHaveAttribute("aria-expanded", "true");
     expect(article).not.toContainElement(dialog);
   } else {
     expect(dialog).toBeInstanceOf(HTMLDialogElement);
@@ -1316,6 +1363,7 @@ it(
     expect(toggle).toHaveBeenCalledWith("msg-pointer", true);
     await waitFor(() => expect(unitBDialog()).toBeNull());
     expect(document.activeElement).not.toBe(action);
+    expect(unitBBubble(article)).toHaveFocus();
   }),
 );
 
@@ -1456,11 +1504,11 @@ it("U-26: inline thread taps and context menus do not open or consume the parent
   const inside = screen.getByTestId("inline-thread-body");
   const bubble = b2Bubble("msg-inline");
   fireEvent.click(inside);
-  expect(bubble).toHaveAttribute("aria-expanded", "false");
+  expect(b2Trigger(bubble)).toHaveAttribute("aria-expanded", "false");
   expect(fireEvent.contextMenu(inside)).toBe(true);
   expect(screen.queryByTestId("message-copy-msg-inline")).toBeNull();
   fireEvent.click(bubble);
-  expect(bubble).toHaveAttribute("aria-expanded", "false");
+  expect(b2Trigger(bubble)).toHaveAttribute("aria-expanded", "false");
   expect(threadMenuAction(openPcMenu("msg-inline"), "スレッドを作成")).toBeEnabled();
 });
 
