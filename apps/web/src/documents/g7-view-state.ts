@@ -1,10 +1,16 @@
+import { DEFAULT_EDITOR_ROW } from "./g7-layout";
+
 /** Local view decisions only. No write, server query or identifier synthesis. */
 export type ViewRect = { top: number; bottom: number; height: number; width: number };
 export type Slot = { top: number; height: number; width: number };
 export type NaturalSize = { height: number; width: number };
 
 // A collapsed marker may have zero width but a real physical line box.
-export function cursorBand(baseTop: number, rects: readonly ViewRect[]) {
+export function cursorBand(
+  baseTop: number,
+  rects: readonly ViewRect[],
+  lineHeight = DEFAULT_EDITOR_ROW,
+) {
   const rows = rects.filter(
     (r) =>
       Number.isFinite(r.top) &&
@@ -16,7 +22,7 @@ export function cursorBand(baseTop: number, rects: readonly ViewRect[]) {
   if (!rows.length || !Number.isFinite(baseTop)) return null;
   const top = Math.min(...rows.map((r) => r.top));
   const bottom = Math.max(...rows.map((r) => r.bottom));
-  return { top: top - baseTop, height: Math.max(20, bottom - top) };
+  return { top: top - baseTop, height: Math.max(lineHeight, bottom - top) };
 }
 
 // The native textarea geometry is not variable-height. Only substitute a

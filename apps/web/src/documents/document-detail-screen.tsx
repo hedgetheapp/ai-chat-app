@@ -1,5 +1,14 @@
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { Sparkles } from "lucide-react";
+import {
+  type MouseEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { FullDateTime } from "../components/time";
 import { useProjects } from "../frame";
@@ -16,12 +25,14 @@ import {
   type Detail,
   detail,
   docPath,
+  formatNoteDateTime,
   kindNames,
   statusNames,
   write,
 } from "./documents-api";
+import { NoteGrip, useNoteSource } from "./note-move";
+import { ordinary as isMovableNote } from "./note-move-core";
 import { Feedback, useResource } from "./resource";
-import { RevisionPeek } from "./revision-review-screen";
 import { approvalNotices } from "./revision-state";
 import { useOpenNote } from "./use-open-note";
 import "./style.css";
@@ -30,10 +41,13 @@ type Draft = {
   base: Detail;
   title: string;
   body: string;
-  state: "normal" | "conflict" | "archived" | "unknown";
+  state: "normal" | "failed" | "conflict" | "archived" | "unknown";
+  editedAt?: number;
 };
 type Session = { draft: Draft | null; pos: Position; scroll: number };
 const handoffs = new Map<string, Session>();
+// In-memory only. The validated view's React key is also its draft owner.
+const scopedSessions = new Map<string, Session>();
 export function DetailRoute() {
   const { documentId } = useParams({ from: "/documents/$documentId" });
   return <DocumentDetail key={documentId} id={documentId} />;
@@ -58,7 +72,15 @@ function Related({ id, inside, children }: { id: string; inside: boolean; childr
     </Link>
   );
 }
-function Back({ project, content }: { project?: string | null; content?: WindowContentProps }) {
+function Back({
+  project,
+  content,
+  icon = false,
+}: {
+  project?: string | null;
+  content?: WindowContentProps;
+  icon?: boolean;
+}) {
   const origin = useSearch({ strict: false }) as { fromProject?: string; fromTasks?: boolean };
   const wm = useWindows(),
     nav = useNavigate();
@@ -75,6 +97,8 @@ function Back({ project, content }: { project?: string | null; content?: WindowC
   return (
     <Link
       {...route}
+      className={icon ? "s18-note-nav-icon" : undefined}
+      aria-label={icon ? "一覧に戻る" : undefined}
       onClick={(e) => {
         if (content && primary(e)) {
           e.preventDefault();
@@ -82,65 +106,364 @@ function Back({ project, content }: { project?: string | null; content?: WindowC
         }
       }}
     >
-      一覧に戻る
+      {icon ? <span aria-hidden="true">←</span> : "一覧に戻る"}
     </Link>
   );
 }
-export function DocumentDetail({
-  id,
-  content,
-  companionTarget,
-}: {
+// Display only. No timer, request, optimistic state or knowledge of the last editor.
+function NoteFooter({ updatedAt, children }: { updatedAt: string; children?: ReactNode }) {
+  const minute = formatNoteDateTime(updatedAt);
+  return (
+    <section className="s18-note-footer" aria-label="ノートの更新情報">
+      <span className="s18-note-avatar" aria-hidden="true">
+        ?
+      </span>
+      <span className="s18-note-author" title="更新者不明">
+        更新者不明
+      </span>
+      <span className="s18-note-updated">
+        更新 {minute === "日時不明" ? minute : <time dateTime={updatedAt}>{minute}</time>}
+      </span>
+      {children}
+    </section>
+  );
+}
+type ReadScope = {
+  project: string | null;
+  revision: number;
+  minimumRevision?: number;
+  // An independent list may be invalidated without disposing an already mounted view.
+  // While that confirmation is pending, do not expose detail or signal readiness.
+  displayAllowed?: boolean;
+  conversation?: string;
+  locked?: boolean;
+  staged?: boolean;
+  generation?: string;
+  /** Central only: selected owner can edit; hidden visited owners cannot write. */
+  active?: boolean;
+};
+export type PanelEditorControl = {
+  canReplace: () => boolean;
+  canMove: () => boolean;
+  movable: boolean;
+};
+export type CentralEditorControl = {
+  hasUnsavedInput?: () => boolean;
+  canReplace: () => boolean;
+  canMove: () => boolean;
+  requestLeave: (proceed: () => boolean) => boolean;
+};
+export type MoveDraftSlot = { session?: Session };
+export type MoveTarget = {
+  draftSlot: MoveDraftSlot;
+  project: string | null;
+  t: string;
+  adopted: boolean;
+  minimumRevision?: number;
+  ready: (t: string) => void;
+  refuse: (t: string) => void;
+  close: () => void;
+};
+type DetailProps = {
+  moveTarget?: MoveTarget;
+  panelProof?: { ready: () => void; fail: () => void };
+  surface?: "panel" | "central";
+  registerCentralControl?: (id: string, control: CentralEditorControl | null) => void;
+  registerPanelControl?: (id: string, control: PanelEditorControl | null) => void;
   id: string;
   content?: WindowContentProps;
   companionTarget?: HTMLElement | null;
+  chrome?: "full" | "panel";
+  onOpenNoteList?: () => void;
+  readScope?: ReadScope;
+};
+export function DocumentDetail(props: DetailProps) {
+  // A scoped editor is opt-in. Legacy panel readers and full/window callers
+  // retain their old dispatch. Do not mount an unbound panel editor.
+  if (props.surface === "central") {
+    const scope = props.readScope;
+    if (
+      !scope ||
+      props.content ||
+      (props.moveTarget &&
+        (props.moveTarget.project !== scope.project ||
+          props.moveTarget.t !== scope.generation ||
+          (props.moveTarget.minimumRevision !== undefined &&
+            props.moveTarget.minimumRevision !== scope.minimumRevision))) ||
+      props.chrome === "panel" ||
+      (scope.project !== null && (!scope.project || !scope.conversation)) ||
+      typeof scope.minimumRevision !== "number" ||
+      !Number.isSafeInteger(scope.minimumRevision) ||
+      scope.minimumRevision < 0 ||
+      !Number.isSafeInteger(scope.revision) ||
+      !scope.generation
+    )
+      return <p role="status">ノートの所属を確認できません</p>;
+    const sessionKey = JSON.stringify([
+      "central",
+      scope.conversation ?? null,
+      scope.project,
+      props.id,
+    ]);
+    return <DetailView key={sessionKey} {...props} sessionKey={sessionKey} />;
+  }
+  if (props.surface === "panel") {
+    if (props.chrome !== "panel" || !props.readScope?.conversation)
+      return <p role="status">ノートの所属を確認できません</p>;
+    const sessionKey = JSON.stringify([
+      props.readScope.conversation,
+      props.readScope.project,
+      props.id,
+    ]);
+    return <DetailView key={sessionKey} {...props} sessionKey={sessionKey} />;
+  }
+  if (props.chrome === "panel" && props.readScope) {
+    return (
+      <ScopedPanelDetail
+        key={JSON.stringify([
+          props.id,
+          props.readScope.project,
+          props.readScope.revision,
+          props.readScope.minimumRevision,
+        ])}
+        id={props.id}
+        project={props.readScope.project}
+        proof={props.panelProof}
+        minimumRevision={props.readScope.minimumRevision}
+        displayAllowed={props.readScope.displayAllowed !== false}
+      />
+    );
+  }
+  return <DetailView key={props.id} {...props} />;
+}
+
+// The read-only companion and the existing editable window have separate lifetimes.
+// No second editor/dirty key is registered; re-reading cannot discard an unsaved edit.
+function ScopedPanelDetail({
+  id,
+  project,
+  proof,
+  minimumRevision,
+  displayAllowed,
+}: {
+  id: string;
+  project: string | null;
+  proof?: DetailProps["panelProof"];
+  minimumRevision?: number;
+  displayAllowed: boolean;
 }) {
+  const [state, setState] = useState<Detail | "loading" | "unknown" | "forbidden">("loading");
+  const openNote = useOpenNote();
+  useEffect(() => {
+    const controller = new AbortController();
+    void detail(id, controller.signal).then(
+      (doc) => {
+        if (controller.signal.aborted) return;
+        const ordinary =
+          doc.doc_kind === (project === null ? "standalone" : "project_note") &&
+          (doc.doc_status === "draft" || doc.doc_status === "canonical");
+        setState(
+          doc.id === id &&
+            doc.project_id === project &&
+            ordinary &&
+            (minimumRevision === undefined || doc.revision >= minimumRevision)
+            ? doc
+            : "unknown",
+        );
+      },
+      (failure) => {
+        if (!controller.signal.aborted)
+          setState(
+            failure instanceof Refusal && (failure.status === 403 || failure.status === 401)
+              ? "forbidden"
+              : "unknown",
+          );
+      },
+    );
+    return () => controller.abort();
+  }, [id, project, minimumRevision]);
+  useLayoutEffect(() => {
+    if (!displayAllowed) return;
+    if (typeof state !== "string") proof?.ready();
+    else if (state !== "loading") proof?.fail();
+  }, [state, proof, displayAllowed]);
+  if (!displayAllowed) return null;
+  if (typeof state === "string")
+    return (
+      <p role="status">
+        {state === "loading"
+          ? "ノートを読み込み中…"
+          : state === "forbidden"
+            ? "このノートは閲覧できません"
+            : "ノートの内容を確認できません"}
+      </p>
+    );
+  return (
+    <section className="doc doc-detail" aria-label="ノート詳細">
+      <h2>{state.title}</h2>
+      {state.content_md ? <Markdown content={state.content_md} /> : <p>本文はまだありません</p>}
+      <NoteFooter updatedAt={state.updated_at} />
+      <button type="button" onClick={(event) => openNote(id, event.currentTarget)}>
+        既存の編集画面で開く
+      </button>
+    </section>
+  );
+}
+function DetailView({
+  id,
+  content,
+  companionTarget,
+  chrome = "full",
+  onOpenNoteList,
+  moveTarget,
+  surface,
+  readScope,
+  panelProof,
+  registerPanelControl,
+  registerCentralControl,
+  sessionKey,
+}: DetailProps & { sessionKey?: string }) {
+  const noteSource = useNoteSource();
+  const panel = surface === "panel";
+  const central = surface === "central";
+  const scopedEditor = panel || central;
+  const bound = !!moveTarget || scopedEditor,
+    boundProject = scopedEditor ? readScope?.project : moveTarget?.project,
+    minimumRevision = scopedEditor ? readScope?.minimumRevision : moveTarget?.minimumRevision;
+  const readStamp = scopedEditor
+    ? JSON.stringify([
+        id,
+        readScope?.conversation,
+        boundProject,
+        readScope?.revision,
+        minimumRevision,
+        readScope?.generation,
+      ])
+    : null;
+  const centralMayRead = !central || readScope?.displayAllowed === true;
+  const verifiedRead = useRef<string | null>(null);
+  const readsStarted = useRef(0),
+    verifiedSerial = useRef(0);
+  const [deniedAt, setDeniedAt] = useState<{
+    serial: number;
+    reason: "forbidden" | "unknown";
+  } | null>(null);
   const confirmed = useRef<Detail | null>(null);
   const unverifiedPatch = useRef(false);
   const load = useCallback(
       async (s: AbortSignal) => {
+        const serial = ++readsStarted.current;
+        if (!centralMayRead) throw new Error("中央一覧の所属を確認できません");
         const next = await detail(id, s);
+        if (
+          bound &&
+          (boundProject === undefined ||
+            !isMovableNote(next, { id, project: boundProject }) ||
+            (minimumRevision !== undefined && next.revision < minimumRevision))
+        )
+          throw new Error("移動先でノートの所属を確認できません");
         const prior = confirmed.current;
         if (prior?.id === id && next.revision < prior.revision)
           throw new Error("確認済みの版より古い応答です");
         if (!s.aborted) {
           confirmed.current = next;
+          verifiedRead.current = readStamp;
+          verifiedSerial.current = serial;
           unverifiedPatch.current = false;
         }
         return next;
       },
-      [id],
+      [id, bound, boundProject, minimumRevision, readStamp, centralMayRead],
     ),
     data = useResource(load),
     doc = data.value,
     projects = useProjects(),
     project = projects.projects.find((p) => p.id === doc?.project_id);
-  const readOnly =
+  const accessBlocked =
     !doc ||
     doc.doc_status === "archived" ||
     (!!doc.project_id && (project?.status !== "active" || projects.isLoading || projects.error));
+  const staged = (!!moveTarget && !moveTarget.adopted) || (scopedEditor && !!readScope?.staged);
+  const observedDenial =
+    scopedEditor && deniedAt !== null && verifiedSerial.current <= deniedAt.serial;
+  const panelReadOK =
+    scopedEditor &&
+    !observedDenial &&
+    !!readScope?.displayAllowed &&
+    !!doc &&
+    !data.loading &&
+    !data.error &&
+    verifiedRead.current === readStamp &&
+    confirmed.current === doc &&
+    boundProject !== undefined &&
+    isMovableNote(doc, { id, project: boundProject }) &&
+    (minimumRevision === undefined || doc.revision >= minimumRevision) &&
+    (!doc.project_id || (!projects.isLoading && !projects.error && !!project));
+  const readOnly =
+    accessBlocked ||
+    staged ||
+    (scopedEditor && (!panelReadOK || !!readScope?.locked || unverifiedPatch.current)) ||
+    (central && readScope?.active !== true);
   const dirtyIds = useUnsavedChanges().dirtyIds;
   const wm = useWindows(),
     nav = useNavigate(),
     openNote = useOpenNote(),
     root = useRef<HTMLElement>(null);
-  const [session] = useState<Session>(
-    () => handoffs.get(id) ?? { draft: null, pos: { a: 0, z: 0, top: 0 }, scroll: 0 },
-  );
+  const [session] = useState<Session>(() => {
+    const retained =
+      sessionKey !== undefined
+        ? (scopedSessions.get(sessionKey) ?? moveTarget?.draftSlot.session)
+        : moveTarget
+          ? moveTarget.draftSlot.session
+          : handoffs.get(id);
+    const next = retained ?? { draft: null, pos: { a: 0, z: 0, top: 0 }, scroll: 0 };
+    if (sessionKey !== undefined) scopedSessions.set(sessionKey, next);
+    return next;
+  });
   const [editOpen, setEditOpen] = useState(true);
-  const [panelChoice, pickPanel] = useState("");
+  const metaHeld = useRef(false);
+  const [metadataHeld, setMetadataHeld] = useState(false);
+  const holdMeta = useCallback((held: boolean) => {
+    metaHeld.current = held;
+    setMetadataHeld(held);
+  }, []);
+  const [actionSlot, setActionSlot] = useState<HTMLDivElement | null>(null);
+  const [savedAt, setSavedAt] = useState<string | null>(null);
+  const [composing, setComposing] = useState(false);
+  const inComposition = useRef(false);
+  const ordinary =
+    !!doc &&
+    (doc.doc_kind === "standalone" || doc.doc_kind === "project_note") &&
+    (doc.doc_status === "canonical" || doc.doc_status === "draft");
+  const ordinaryKind = !!doc && (doc.doc_kind === "standalone" || doc.doc_kind === "project_note");
   const [savedDraft, setDraft] = useState<Draft | null>(session.draft),
     [latest, peek] = useState<Detail | null>(null),
     [busy, B] = useState(false),
     [message, M] = useState(""),
     [copyNew, C] = useState(false);
+  // A DOM composition cannot survive the withdrawal of its verified editor.
+  // Keep the draft, but do not schedule a PATCH of interrupted IME input.
+  const lastSurface = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const nextSurface = panelReadOK ? readStamp : null;
+    if (scopedEditor && lastSurface.current !== nextSurface && inComposition.current) {
+      inComposition.current = false;
+      setComposing(false);
+      if (session.draft) {
+        const kept = { ...session.draft, editedAt: undefined };
+        session.draft = kept;
+        setDraft(kept);
+      }
+    }
+    lastSurface.current = nextSurface;
+  }, [scopedEditor, panelReadOK, readStamp, session]);
   // Virtual untouched draft follows the last confirmed read; no write or dirty flag on open.
   const draft: Draft | null =
     savedDraft ??
     (doc && !readOnly && !data.error && editOpen
       ? { base: doc, title: doc.title, body: doc.content_md, state: "normal" }
       : null);
-  const [notice] = useState(() => (content ? undefined : approvalNotices.get(id)));
+  const [notice] = useState(() => (content || scopedEditor ? undefined : approvalNotices.get(id)));
   useEffect(() => {
     if (notice) approvalNotices.delete(id);
   }, [id, notice]);
@@ -149,6 +472,31 @@ export function DocumentDetail({
     live = useRef(true),
     saveRef = useRef<() => Promise<boolean>>(async () => false);
   const dirty = !!draft && Object.keys(changes(draft.base, draft.title, draft.body)).length > 0;
+  const needsGuard = dirty || busy || (!!savedDraft && savedDraft.state !== "normal");
+  const panelCurrent = useRef(false);
+  const panelCanWrite = scopedEditor && !readOnly && panelReadOK;
+  const centralCurrent = useRef(false);
+  const activeOwner = useRef(false);
+  const refusedDraft = useRef<{ from: Draft; failed: Draft } | null>(null);
+  useLayoutEffect(() => {
+    activeOwner.current = central && readScope?.active === true && !staged && !readScope?.locked;
+    return () => {
+      activeOwner.current = false;
+    };
+  }, [central, readScope?.active, readScope?.locked, staged]);
+  const centralCanDisplay = central && panelReadOK && readScope?.active === true;
+  useLayoutEffect(() => {
+    centralCurrent.current = centralCanDisplay;
+    return () => {
+      centralCurrent.current = false;
+    };
+  }, [centralCanDisplay]);
+  useLayoutEffect(() => {
+    panelCurrent.current = panelCanWrite;
+    return () => {
+      panelCurrent.current = false;
+    };
+  }, [panelCanWrite]);
   function change(d: Draft | null) {
     session.draft = d;
     setDraft(d);
@@ -159,36 +507,359 @@ export function DocumentDetail({
       live.current = false;
     };
   }, []);
+  useLayoutEffect(() => {
+    if (!scopedEditor) return;
+    live.current = true;
+    return () => {
+      live.current = false;
+      panelCurrent.current = false;
+      if (lock.current && session.draft) {
+        session.draft = { ...session.draft, state: "unknown" };
+      } else if (inComposition.current && session.draft?.state === "normal") {
+        // A retired IME session must not schedule its unconfirmed text on remount.
+        // Keep the draft; a later user edit or composition end can schedule it again.
+        session.draft = { ...session.draft, editedAt: undefined };
+      }
+    };
+  }, [scopedEditor, session]);
+  useEffect(() => {
+    if (scopedEditor && !panelReadOK) peek(null);
+  }, [scopedEditor, panelReadOK]);
   const loaded = !!doc;
   useEffect(() => {
     if (!loaded) return;
     if (root.current) root.current.scrollTop = session.scroll;
-    if (handoffs.get(id) === session) handoffs.delete(id);
-  }, [loaded, id, session]);
+    if (!bound && handoffs.get(id) === session) handoffs.delete(id);
+  }, [loaded, id, session, bound]);
   const copyPane = copyNew && draft && doc ? content : undefined;
   // Only the visible form owns the host key; the original draft still exists behind it.
-  useRegisterUnsavedChanges((!copyPane && content?.dirtyId) || `s18:${id}`, dirty);
-  const leave = useDocumentLeave(
-    () => dirty && !transfer.current && !copyNew,
-    () => save(),
-    !content && !copyNew,
+  const guardedPanel = scopedEditor && (composing || metadataHeld);
+  const currentDraftNeedsGuard = () => {
+    const current = session.draft;
+    return (
+      needsGuard ||
+      lock.current ||
+      inComposition.current ||
+      metaHeld.current ||
+      (!!current &&
+        (current.state !== "normal" ||
+          Object.keys(changes(current.base, current.title, current.body)).length > 0))
+    );
+  };
+  useRegisterUnsavedChanges(
+    central
+      ? `central:${JSON.stringify([readScope?.conversation ?? null, boundProject, id])}`
+      : panel
+        ? `panel:${JSON.stringify([readScope?.conversation, id])}`
+        : (!copyPane && content?.dirtyId) || `s18:${id}`,
+    needsGuard || guardedPanel,
   );
+  const leave = useDocumentLeave(
+    () => (central ? currentDraftNeedsGuard() : needsGuard) && !transfer.current && !copyNew,
+    // Autosave can finish while this dialog is open. Only skip the write when
+    // the live owner has no draft or other input left to protect.
+    async () => {
+      if (
+        live.current &&
+        !session.draft &&
+        !transfer.current &&
+        !copyNew &&
+        !currentDraftNeedsGuard()
+      )
+        return true;
+      return save();
+    },
+    !content && !copyNew,
+    false,
+    scopedEditor
+      ? () => {
+          const atRequest = session.draft;
+          return () => {
+            if (
+              !live.current ||
+              lock.current ||
+              transfer.current ||
+              inComposition.current ||
+              metaHeld.current
+            )
+              return false;
+            const now = session.draft;
+            const denied = refusedDraft.current;
+            if (
+              now &&
+              now !== atRequest &&
+              !(denied && denied.from === atRequest && denied.failed === now)
+            )
+              return false;
+            if (now) change(null);
+            return true;
+          };
+        }
+      : undefined,
+  );
+  useLayoutEffect(() => {
+    if (!moveTarget || moveTarget.adopted || data.loading) return;
+    if (data.error) {
+      moveTarget.refuse(moveTarget.t);
+      return;
+    }
+    if (projects.isLoading) return;
+    if (
+      accessBlocked ||
+      (central && (!panelReadOK || readScope?.locked || unverifiedPatch.current)) ||
+      !doc ||
+      confirmed.current !== doc ||
+      !isMovableNote(doc, { id, project: moveTarget.project })
+    ) {
+      moveTarget.refuse(moveTarget.t);
+      return;
+    }
+    moveTarget.ready(moveTarget.t);
+  }, [
+    moveTarget,
+    doc,
+    id,
+    data.loading,
+    data.error,
+    accessBlocked,
+    projects.isLoading,
+    central,
+    panelReadOK,
+    readScope?.locked,
+  ]);
+  // Keep the existing editor mounted across list invalidation. Readiness is from
+  // this instance's actual load, never a read-only predecessor or a PATCH.
+  const canReplace = () => {
+    const currentDraft = session.draft;
+    return (
+      live.current &&
+      !inComposition.current &&
+      !lock.current &&
+      !metaHeld.current &&
+      !transfer.current &&
+      !copyNew &&
+      !needsGuard &&
+      (!currentDraft ||
+        (currentDraft.state === "normal" &&
+          Object.keys(changes(currentDraft.base, currentDraft.title, currentDraft.body)).length ===
+            0))
+    );
+  };
+  // Central selection is a user operation, never a raw key replacement.
+  // Keep a dirty owner if the existing dialog cancels, or a newer draft appears.
+  // A return releases an adopted landing, not permission to read or write it.
+  // Capture the committed token separately from the read proof withdrawn on 403/refresh.
+  const returnToken = central && moveTarget?.adopted ? moveTarget.t : undefined;
+  const committedReturn = useRef<string | undefined>(undefined);
+  const leaveRequest = useRef(0);
+  useLayoutEffect(() => {
+    committedReturn.current = returnToken;
+    return () => {
+      committedReturn.current = undefined;
+      leaveRequest.current++;
+    };
+  }, [returnToken]);
+  const requestCentralLeave = (
+    proceed: () => boolean,
+    selectionOnly = false,
+    landingToken?: string,
+  ) => {
+    // Leaving the active central selection is not permission to read, move or
+    // save it; BoundWorkspace independently validates the destination.
+    const sameLanding = () =>
+      landingToken !== undefined && committedReturn.current === landingToken && activeOwner.current;
+    const ownerCanLeave = () =>
+      landingToken !== undefined
+        ? sameLanding()
+        : selectionOnly
+          ? activeOwner.current
+          : centralCurrent.current;
+    const canDecide = () =>
+      live.current &&
+      !lock.current &&
+      !inComposition.current &&
+      !metaHeld.current &&
+      !transfer.current &&
+      !copyNew;
+    const returnAllowed = () =>
+      landingToken === undefined || (sameLanding() && session.draft?.state !== "unknown");
+    if (!central || !canDecide() || !returnAllowed()) return false;
+    const request = ++leaveRequest.current;
+    if (canReplace()) return proceed();
+    if (!ownerCanLeave() || !currentDraftNeedsGuard()) return false;
+    const atRequest = session.draft;
+    leave.ask(() => {
+      const denied = refusedDraft.current;
+      if (
+        !canDecide() ||
+        !returnAllowed() ||
+        (landingToken !== undefined && leaveRequest.current !== request) ||
+        !ownerCanLeave() ||
+        (session.draft &&
+          session.draft !== atRequest &&
+          !(
+            (selectionOnly || sameLanding()) &&
+            denied &&
+            denied.from === atRequest &&
+            denied.failed === session.draft
+          ))
+      )
+        return;
+      // Save success already cleared its draft. Otherwise a live selection
+      // accepts the explicit discard even if its destination is awaiting rows.
+      // change(null) also invalidates the scheduled autosave's identity check.
+      const departing = session.draft;
+      if (landingToken !== undefined) leaveRequest.current++;
+      if (proceed() && departing && session.draft === departing) change(null);
+    });
+    return true;
+  };
+  const returnButton = moveTarget ? (
+    <button
+      type="button"
+      className="s18-note-nav-icon"
+      aria-label="前の中央表示に戻る"
+      onClick={() => {
+        if (!central) leave.ask(moveTarget.close);
+        else if (returnToken !== undefined)
+          requestCentralLeave(
+            () => {
+              moveTarget.close();
+              return true;
+            },
+            false,
+            returnToken,
+          );
+      }}
+    >
+      ←
+    </button>
+  ) : null;
+  useLayoutEffect(() => {
+    if (central)
+      registerCentralControl?.(id, {
+        canReplace,
+        canMove: () =>
+          panelReadOK &&
+          !readScope?.locked &&
+          canReplace() &&
+          !session.draft &&
+          confirmed.current === doc &&
+          !unverifiedPatch.current &&
+          !staged,
+        hasUnsavedInput: () => {
+          const d = session.draft;
+          return (
+            lock.current ||
+            inComposition.current ||
+            metaHeld.current ||
+            transfer.current ||
+            copyNew ||
+            (!!d &&
+              (d.state !== "normal" || Object.keys(changes(d.base, d.title, d.body)).length > 0))
+          );
+        },
+        requestLeave: (proceed) => requestCentralLeave(proceed, true),
+      });
+  });
+  useLayoutEffect(
+    () => () => {
+      if (central) registerCentralControl?.(id, null);
+    },
+    [central, id, registerCentralControl],
+  );
+  const canPanelMove = () =>
+    panelCurrent.current &&
+    canReplace() &&
+    !session.draft &&
+    panelReadOK &&
+    confirmed.current === doc &&
+    !unverifiedPatch.current &&
+    !staged;
+  useLayoutEffect(() => {
+    if (!panel) return;
+    registerPanelControl?.(id, { canReplace, canMove: canPanelMove, movable: canPanelMove() });
+  });
+  useLayoutEffect(
+    () => () => {
+      if (panel) registerPanelControl?.(id, null);
+    },
+    [panel, id, registerPanelControl],
+  );
+  useLayoutEffect(() => {
+    if (!scopedEditor || !readScope?.displayAllowed) return;
+    if (data.error || observedDenial) {
+      panelProof?.fail();
+      return;
+    }
+    if (data.loading || projects.isLoading || verifiedRead.current !== readStamp) return;
+    if (
+      !panelReadOK ||
+      confirmed.current !== doc ||
+      unverifiedPatch.current ||
+      (staged && (accessBlocked || readScope.locked))
+    ) {
+      if (staged || !panelReadOK) panelProof?.fail();
+      return;
+    }
+    panelProof?.ready();
+  }, [
+    scopedEditor,
+    readScope?.displayAllowed,
+    readScope?.locked,
+    data.error,
+    data.loading,
+    projects.isLoading,
+    panelReadOK,
+    readStamp,
+    doc,
+    staged,
+    accessBlocked,
+    panelProof,
+    observedDenial,
+  ]);
+
+  // The move owner inspects this same session when the landing is temporarily hidden.
+  const draftSlot = moveTarget?.draftSlot;
+  useLayoutEffect(() => {
+    if (!draftSlot) return;
+    draftSlot.session = session;
+    return () => {
+      if (lock.current && session.draft) session.draft = { ...session.draft, state: "unknown" };
+    };
+  }, [draftSlot, session]);
   const register = copyPane ? undefined : content?.registerSaveHandler;
   useEffect(() => register?.(() => saveRef.current()), [register]);
-  async function save(snapshot?: Detail) {
+  async function save(snapshot?: Detail, retry = false) {
+    const current = session.draft;
     if (
-      !draft ||
+      !current ||
+      (scopedEditor && !panelCurrent.current) ||
+      metaHeld.current ||
       readOnly ||
       data.error ||
       lock.current ||
-      !draft.title.trim() ||
-      draft.state === "archived"
+      transfer.current ||
+      copyNew ||
+      inComposition.current ||
+      !current.title.trim() ||
+      current.state === "archived"
     )
       return false;
-    if (!snapshot && (draft.state !== "normal" || doc?.revision !== draft.base.revision))
+    if (
+      !snapshot &&
+      ((current.state !== "normal" && !(retry && current.state === "failed")) ||
+        doc?.revision !== current.base.revision ||
+        confirmed.current?.revision !== current.base.revision)
+    )
       return false;
-    const base = snapshot ?? draft.base,
-      payload = changes(base, draft.title, draft.body);
+    const base = snapshot ?? current.base;
+    if (
+      snapshot &&
+      (confirmed.current?.revision !== snapshot.revision || snapshot.doc_status === "archived")
+    )
+      return false;
+    const payload = changes(base, current.title, current.body);
     if (!Object.keys(payload).length) {
       change(null);
       return true;
@@ -197,6 +868,7 @@ export function DocumentDetail({
     B(true);
     M("");
     peek(null);
+    let clean = false;
     try {
       const saved = await write(
         docPath(id),
@@ -205,28 +877,71 @@ export function DocumentDetail({
         id,
       );
       if (!live.current) return false;
-      const latestKnown = confirmed.current ?? base;
-      const next =
-        latestKnown.revision > saved.revision ? latestKnown : { ...latestKnown, ...saved };
+      if (
+        scopedEditor &&
+        (!panelCurrent.current ||
+          boundProject === undefined ||
+          !isMovableNote(saved, { id, project: boundProject }))
+      ) {
+        if (boundProject === undefined || !isMovableNote(saved, { id, project: boundProject })) {
+          panelCurrent.current = false;
+          setDeniedAt({ serial: readsStarted.current, reason: "unknown" });
+        }
+        change({ ...(session.draft ?? current), state: "unknown" });
+        return false;
+      }
+      // A response for a different revision or content is not proof of this save.
+      if (
+        saved.revision <= base.revision ||
+        saved.title !== current.title ||
+        saved.content_md !== current.body
+      )
+        throw new Error("保存した内容または版を照合できません");
+      const observed = confirmed.current ?? base;
+      const next = observed.revision > saved.revision ? observed : { ...observed, ...saved };
       confirmed.current = next;
       unverifiedPatch.current = true;
       data.adopt(next);
-      change(null);
+      const local = session.draft ?? current;
+      if (observed.revision > saved.revision) {
+        change({ ...local, state: "conflict" });
+      } else if (local.title !== current.title || local.body !== current.body) {
+        // Rebase only edits typed locally after dispatch, never clear or replay a remote change.
+        change({ ...local, base: next, state: "normal" });
+      } else {
+        change(null);
+        clean = true;
+      }
+      setSavedAt(saved.updated_at);
+      if (ordinary)
+        window.dispatchEvent(new CustomEvent("notes:document-updated", { detail: { id } }));
       M("保存しました");
-      await data.refresh();
-      return true;
     } catch (e) {
       if (!live.current) return false;
-      if (e instanceof Refusal) {
-        if (e.code === "revision_conflict") {
-          change({ ...draft, state: "conflict" });
-          void data.refresh();
-        } else if (e.code === "document_archived") {
-          change({ ...draft, state: "archived" });
-          void data.refresh();
-        } else M(`保存できませんでした：${e.code}`);
+      const local = session.draft ?? current;
+      if (scopedEditor && e instanceof Refusal && (e.status === 401 || e.status === 403)) {
+        panelCurrent.current = false;
+        setDeniedAt({ serial: readsStarted.current, reason: "forbidden" });
+        const failed: Draft = { ...local, state: "failed" };
+        refusedDraft.current = { from: local, failed };
+        change(failed);
+        return false;
+      }
+      if (scopedEditor && !panelCurrent.current) {
+        change({ ...local, state: "unknown" });
+        return false;
+      }
+      if (e instanceof Refusal && e.code === "revision_conflict") {
+        change({ ...local, state: "conflict" });
+        void data.refresh();
+      } else if (e instanceof Refusal && e.code === "document_archived") {
+        change({ ...local, state: "archived" });
+        void data.refresh();
+      } else if (e instanceof Refusal && e.status >= 400 && e.status < 500 && e.status !== 408) {
+        change({ ...local, state: "failed" });
+        M(`保存できませんでした：${e.code}`);
       } else {
-        change({ ...draft, state: "unknown" });
+        change({ ...local, state: "unknown" });
         M("保存できたか確認できません。最新の内容を確認してください");
       }
       return false;
@@ -234,8 +949,76 @@ export function DocumentDetail({
       lock.current = false;
       if (live.current) B(false);
     }
+    // GET only. A failed read must never turn a confirmed PATCH into a second PATCH.
+    void data.refresh();
+    return clean && !session.draft;
   }
   saveRef.current = () => save();
+  const eligible =
+    ordinary &&
+    !metadataHeld &&
+    dirty &&
+    !readOnly &&
+    !busy &&
+    !composing &&
+    !copyNew &&
+    !data.error &&
+    !data.loading &&
+    savedDraft?.state === "normal" &&
+    !!savedDraft.title.trim() &&
+    savedDraft.base.revision === doc?.revision;
+  useEffect(() => {
+    const editedAt = savedDraft?.editedAt;
+    if (!eligible || !editedAt) return;
+    const scheduled = savedDraft;
+    const timer = window.setTimeout(
+      () => {
+        if (live.current && !transfer.current && session.draft === scheduled)
+          void saveRef.current();
+      },
+      Math.max(0, editedAt + 900 - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [eligible, savedDraft, session]);
+  // This is the same DetailView that will remain mounted on adoption. Until then,
+  // no DOM editor, action controls, or route/window transfer can be activated.
+  if (staged) return null;
+  if (scopedEditor && !panelReadOK) {
+    // Preserve this instance's private draft, but no stale title/body, controls,
+    // cached related data, or edit events are exposed while confirmation is pending.
+    const returnOnly =
+      returnToken !== undefined && readScope?.active && !readScope.locked ? returnButton : null;
+    if (!readScope?.displayAllowed)
+      return (
+        <>
+          {leave.dialog}
+          {returnOnly}
+        </>
+      );
+    const forbidden =
+      (observedDenial && deniedAt?.reason === "forbidden") ||
+      (data.error instanceof Refusal && (data.error.status === 401 || data.error.status === 403));
+    return (
+      <section aria-label="ノート確認">
+        {leave.dialog}
+        {returnOnly}
+        <p role="status">
+          {forbidden
+            ? "このノートは閲覧できません"
+            : observedDenial ||
+                data.error ||
+                (!data.loading && verifiedRead.current === readStamp && !projects.isLoading)
+              ? "ノートの内容を確認できません"
+              : "ノートを読み込み中…"}
+        </p>
+        {!data.loading && (
+          <button type="button" onClick={() => void data.refresh()}>
+            ノートを再確認
+          </button>
+        )}
+      </section>
+    );
+  }
   const conflict =
     draft &&
     (draft.state === "conflict" ||
@@ -270,7 +1053,7 @@ export function DocumentDetail({
       />
     );
   function switchForm(button: HTMLElement) {
-    if (!doc || busy) return;
+    if (scopedEditor || !doc || busy || metadataHeld) return;
     if (
       !content &&
       wm.windows.some((w) => w.key === `note:${id}` || dirtyIds.has(`window:${w.key}`))
@@ -295,44 +1078,90 @@ export function DocumentDetail({
     }
   }
   const proposals = doc.doc_status === "canonical" ? doc.pending_revisions : undefined;
-  const selectedProposal =
-    proposals?.find((x) => x.id === panelChoice) ??
-    (proposals?.length === 1 ? proposals[0] : undefined);
-  const companion = (
-    <div className={companionTarget ? "doc doc-companion" : "doc-companion"}>
-      {companionTarget && proposals && proposals.length > 1 && (
-        <label>
-          比較する改訂案
-          <select value={selectedProposal?.id ?? ""} onChange={(e) => pickPanel(e.target.value)}>
-            <option value="">選択してください</option>
-            {proposals.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.title}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      {companionTarget && selectedProposal && (
-        <RevisionPeek
-          key={selectedProposal.id}
-          proposalId={selectedProposal.id}
-          baseId={doc.id}
-          baseRevision={doc.revision}
-          projectId={doc.project_id}
-          baseWitness={doc}
-          enabled={
-            !busy &&
-            !data.loading &&
-            !data.error &&
-            !unverifiedPatch.current &&
-            !conflict &&
-            !archived &&
-            doc.doc_status === "canonical"
-          }
+  const noteChrome =
+    (doc.doc_kind === "standalone" || doc.doc_kind === "project_note") &&
+    (doc.doc_status === "draft" || doc.doc_status === "canonical") &&
+    !notice &&
+    !data.error &&
+    !conflict &&
+    !archived &&
+    !doc.base_document &&
+    !proposals?.length;
+  const panelList = noteChrome && chrome === "panel" && !!onOpenNoteList;
+  const companion = <div className={companionTarget ? "doc doc-companion" : "doc-companion"} />;
+  const headingOwnsTitle = ordinary || (ordinaryKind && !!savedDraft);
+  const startComposition = () => {
+    inComposition.current = true;
+    setComposing(true);
+  };
+  const endComposition = () => {
+    inComposition.current = false;
+    setComposing(false);
+    if (session.draft) change({ ...session.draft, editedAt: Date.now() });
+  };
+  const headingTitle =
+    headingOwnsTitle && draft ? (
+      <h1 aria-label={draft.title || "タイトル"}>
+        <input
+          type="text"
+          aria-label="タイトル"
+          className="s18-heading-title"
+          value={draft.title}
+          readOnly={!!readOnly || !!archived}
+          onCompositionStart={startComposition}
+          onCompositionEnd={endComposition}
+          onChange={(e) => {
+            const current = session.draft ?? draft;
+            change({ ...current, title: e.currentTarget.value, editedAt: Date.now() });
+          }}
         />
+      </h1>
+    ) : (
+      <h1 title={doc.title}>{doc.title}</h1>
+    );
+  const saveStatus =
+    draft?.state === "unknown"
+      ? "保存結果未確認"
+      : archived && savedDraft
+        ? "未保存（アーカイブ済み）"
+        : conflict
+          ? "保存失敗（競合）"
+          : draft?.state === "failed"
+            ? "保存失敗"
+            : busy
+              ? "保存中"
+              : dirty
+                ? draft?.title.trim()
+                  ? "保存待ち"
+                  : "未保存：タイトルを入力してください"
+                : savedAt
+                  ? `保存済み（${formatNoteDateTime(savedAt)}）`
+                  : "変更なし";
+  const footerStatus = (
+    <span
+      className="s18-note-save-status"
+      data-tone={
+        draft?.state === "unknown"
+          ? "unknown"
+          : conflict || draft?.state === "failed"
+            ? "failed"
+            : "normal"
+      }
+      role="status"
+    >
+      <span className="s18-note-save-text" title={saveStatus}>
+        {saveStatus}
+      </span>
+      {draft?.state === "failed" && !conflict && !archived && (
+        <button
+          type="button"
+          disabled={!!readOnly || busy || !!data.error || !draft.title.trim()}
+          onClick={() => void save(undefined, true)}
+        >
+          再試行
+        </button>
       )}
-    </div>
+    </span>
   );
   return (
     <section
@@ -366,12 +1195,69 @@ export function DocumentDetail({
           )}
         </aside>
       )}
-      <nav>
-        <Back project={doc.project_id} content={content} />{" "}
-        <button type="button" disabled={busy} onClick={(e) => switchForm(e.currentTarget)}>
-          {content ? "専用画面で開く" : "ペインで開く"}
-        </button>
-      </nav>
+      {noteChrome && (
+        <header className="s18-note-header" data-chrome={chrome}>
+          {panelList ? (
+            <button
+              type="button"
+              className="s18-note-nav-icon"
+              aria-label="ノート一覧を開く"
+              onClick={() => {
+                if (onOpenNoteList) leave.ask(onOpenNoteList);
+              }}
+            >
+              <span aria-hidden="true">≡</span>
+            </button>
+          ) : moveTarget ? (
+            returnButton
+          ) : scopedEditor ? null : (
+            <Back project={doc.project_id} content={content} icon />
+          )}
+          {moveTarget && (
+            <NoteGrip
+              attrs={noteSource({
+                id,
+                project: doc.project_id,
+                pane: "center",
+                valid: () =>
+                  !!moveTarget.adopted &&
+                  live.current &&
+                  !readOnly &&
+                  !content &&
+                  !data.loading &&
+                  !data.error &&
+                  !copyNew &&
+                  !inComposition.current &&
+                  !lock.current &&
+                  !metaHeld.current &&
+                  !transfer.current &&
+                  !needsGuard &&
+                  !session.draft &&
+                  confirmed.current?.id === id &&
+                  isMovableNote(doc, { id, project: moveTarget.project }),
+                permit: (fn) => leave.ask(fn),
+                release: moveTarget.close,
+              })}
+            />
+          )}
+
+          {headingTitle}
+          <div className="s18-note-toggles" ref={setActionSlot} />
+        </header>
+      )}
+      {!noteChrome && <div className="s18-note-toggles" ref={setActionSlot} />}
+      {!scopedEditor && (
+        <nav>
+          {(!noteChrome || panelList) && <Back project={doc.project_id} content={content} />}{" "}
+          <button
+            type="button"
+            disabled={busy || metadataHeld}
+            onClick={(e) => switchForm(e.currentTarget)}
+          >
+            {content ? "専用画面で開く" : "ペインで開く"}
+          </button>
+        </nav>
+      )}
       <Feedback {...data} retry={() => void data.refresh()} />
       {doc.doc_status === "archived" && (
         <aside>
@@ -396,46 +1282,68 @@ export function DocumentDetail({
           </a>
         </aside>
       )}
-      <header>
+      {noteChrome ? (
         <div className="doc-meta-bar">
           <span className={`doc-badge ${doc.doc_status}`}>{statusNames[doc.doc_status]}</span>
-          <span>作成：{authorText(doc.author)}</span>
           {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context && (
-            <span className="doc-pin">📌 自動参照中</span>
+            <span className="doc-pin">
+              <Sparkles size={14} aria-hidden="true" /> 自動参照中
+            </span>
           )}
         </div>
-        <div className="doc-title-row">
-          <h1>{doc.title}</h1>
-          {proposals?.length === 1 && proposals[0] && (
-            <Link
-              className="doc-proposal-pill"
-              to="/documents/$documentId/revision-review"
-              params={{ documentId: proposals[0].id }}
-            >
-              改訂案 1件 ›
-            </Link>
-          )}
-          {proposals && proposals.length > 1 && (
-            <details>
-              <summary className="doc-proposal-pill">改訂案 {proposals.length}件 ›</summary>
-              <ul>
-                {proposals.map((p) => (
-                  <li key={p.id}>
-                    <Link to="/documents/$documentId/revision-review" params={{ documentId: p.id }}>
-                      {p.title}
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-        </div>
-      </header>
+      ) : (
+        <header>
+          <div className="doc-meta-bar">
+            <span className={`doc-badge ${doc.doc_status}`}>{statusNames[doc.doc_status]}</span>
+            <span>作成者：{authorText(doc.author)}</span>
+            {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context && (
+              <span className="doc-pin">
+                <Sparkles size={14} aria-hidden="true" /> 自動参照中
+              </span>
+            )}
+          </div>
+          <div className="doc-title-row">
+            {headingTitle}
+            {proposals?.length === 1 && proposals[0] && (
+              <Link
+                className="doc-proposal-pill"
+                to="/documents/$documentId/revision-review"
+                params={{ documentId: proposals[0].id }}
+              >
+                改訂案 1件 ›
+              </Link>
+            )}
+            {proposals && proposals.length > 1 && (
+              <details>
+                <summary className="doc-proposal-pill">改訂案 {proposals.length}件 ›</summary>
+                <ul>
+                  {proposals.map((p) => (
+                    <li key={p.id}>
+                      <Link
+                        to="/documents/$documentId/revision-review"
+                        params={{ documentId: p.id }}
+                      >
+                        {p.title}
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        </header>
+      )}
       <small>
         {kindNames[doc.doc_kind]} · {project?.name ?? doc.project_id ?? "未所属"}
       </small>
       <p>
-        作成 <FullDateTime value={doc.created_at} /> · 更新 <FullDateTime value={doc.updated_at} />
+        作成 <FullDateTime value={doc.created_at} />
+        {!noteChrome && (
+          <>
+            {" "}
+            · 更新 <FullDateTime value={doc.updated_at} />
+          </>
+        )}
       </p>
       {doc.doc_status === "canonical" && doc.base_document && (
         <Related inside={!!content} id={doc.base_document.id}>
@@ -444,8 +1352,13 @@ export function DocumentDetail({
       )}
       <Actions
         doc={doc}
-        readonly={!!readOnly || dirty || !!archived || !!conflict || !!missing || !!data.error}
+        readonly={
+          !!readOnly || busy || dirty || !!archived || !!conflict || !!missing || !!data.error
+        }
         refresh={data.refresh}
+        headerSlot={actionSlot}
+        onHold={holdMeta}
+        showFavorite={ordinary || (ordinaryKind && doc.doc_status === "archived")}
       />
       {!draft ? (
         <>
@@ -477,9 +1390,11 @@ export function DocumentDetail({
           ) : readOnly ? (
             <p>プロジェクトは閲覧専用です。</p>
           ) : null}
-          {conflict && !archived && (
+          {(conflict || draft.state === "failed") && !archived && (
             <aside>
-              この文書は編集中に別の操作で更新されたか、保存結果が未確認です。
+              {draft.state === "failed" && !conflict
+                ? "保存に失敗しました。入力は保持されています。"
+                : "この文書は編集中に別の操作で更新されたか、保存結果が未確認です。"}
               <button
                 type="button"
                 onClick={async () => {
@@ -515,38 +1430,55 @@ export function DocumentDetail({
               </button>
             </aside>
           )}
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              leave.ask(() => {
-                setEditOpen(false);
-                change(null);
-                M("");
-              })
-            }
+          {!ordinary && !archived && (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  leave.ask(() => {
+                    setEditOpen(false);
+                    change(null);
+                    M("");
+                  })
+                }
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                disabled={
+                  busy ||
+                  !dirty ||
+                  !draft.title.trim() ||
+                  !!readOnly ||
+                  !!conflict ||
+                  missing ||
+                  !!data.error
+                }
+                onClick={() => void save(undefined, draft.state === "failed")}
+              >
+                保存
+              </button>
+            </>
+          )}
+          <div
+            onCompositionStartCapture={startComposition}
+            onCompositionEndCapture={endComposition}
           >
-            キャンセル
-          </button>
-          <Editor
-            save={() => void save()}
-            saveDisabled={
-              busy ||
-              !dirty ||
-              !draft.title.trim() ||
-              !!readOnly ||
-              !!conflict ||
-              !!archived ||
-              missing ||
-              !!data.error
-            }
-            disabled={busy}
-            readOnly={!!readOnly || !!archived}
-            title={draft.title}
-            body={draft.body}
-            position={session.pos}
-            update={(title, body) => change({ ...draft, title, body })}
-          />
+            <Editor
+              disabled={!ordinary && busy}
+              readOnly={!!readOnly || !!archived}
+              showTitle={!headingOwnsTitle}
+              title={draft.title}
+              body={draft.body}
+              position={session.pos}
+              update={(title, body) => {
+                const current = session.draft ?? draft;
+                change({ ...current, title, body, editedAt: Date.now() });
+              }}
+            />
+          </div>
         </>
       )}
       {latest && draft && (
@@ -569,7 +1501,8 @@ export function DocumentDetail({
         </Dialog>
       )}
       <p role="status">{message}</p>
-      {companionTarget ? createPortal(companion, companionTarget) : companion}
+      {!scopedEditor && (companionTarget ? createPortal(companion, companionTarget) : companion)}
+      {headingOwnsTitle && <NoteFooter updatedAt={doc.updated_at}>{footerStatus}</NoteFooter>}
     </section>
   );
 }
