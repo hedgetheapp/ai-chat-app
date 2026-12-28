@@ -5,7 +5,7 @@ import type { AppEnv } from "../env";
 import { checkMemberAcceptance } from "../jobs/acceptance";
 import { getJobCommitHandler } from "../jobs/registry";
 import { resolveNotifyConversationIds } from "../jobs/shared";
-import { notifyJobQueued } from "../runner-hub";
+import { notifyJobQueued, notifySeatJobQueued } from "../runner-hub";
 import { newId } from "../settings/members";
 import { notifyConversationChanged } from "../web-sync-notify";
 import { selectTaskListVersionStatement, type TaskOwnerType } from "./list-versions";
@@ -985,6 +985,12 @@ export function registerTaskOrganizeRoutes(
     for (const notif of batch.delegatedNotifications) {
       if (batchResults[notif.appliedItemStatementIndex]?.meta.changes === 1) {
         await notifyJobQueued(c.env, {
+          job_id: notif.jobId,
+          provider_id: notif.providerId,
+          queued_at: nowIso,
+        });
+        // U1: 席宛て（muse_gadget）の委任ジョブ作成を席へも知らせる。
+        await notifySeatJobQueued(c.env, {
           job_id: notif.jobId,
           provider_id: notif.providerId,
           queued_at: nowIso,
