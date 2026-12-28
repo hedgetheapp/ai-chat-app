@@ -1,6 +1,7 @@
 import { Pin, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
+import { CreateForm } from "../documents/document-create-form";
 import { DocumentDetail, type PanelEditorControl } from "../documents/document-detail-screen";
 import {
   createDocumentListUpdates,
@@ -45,10 +46,9 @@ type Props = {
   consume?: () => void;
   scope: NoteScope | null;
   choices: Map<string, string>;
-  onOpenCreateArea: () => void;
 };
 
-export function CompanionNotes({ scope, choices, onOpenCreateArea, ...move }: Props) {
+export function CompanionNotes({ scope, choices, ...move }: Props) {
   if (!scope)
     return <p role="status">現在の会話と所属を確認できません。ノートは取得していません。</p>;
   const scopeKey = JSON.stringify([scope.project, scope.conversation]);
@@ -59,7 +59,6 @@ export function CompanionNotes({ scope, choices, onOpenCreateArea, ...move }: Pr
       scope={scope}
       {...move}
       choices={choices}
-      onOpenCreateArea={onOpenCreateArea}
     />
   );
 }
@@ -68,7 +67,6 @@ function BoundNotes({
   scopeKey,
   scope,
   choices,
-  onOpenCreateArea,
   visible = true,
   incoming,
   ready,
@@ -113,6 +111,10 @@ function BoundNotes({
     });
   const [floors, setFloors] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [drawer, draw] = useState<"closed" | "open" | "closing">("closed");
+  const [creating, setCreating] = useState(false);
+  const [createdId, setCreatedId] = useState<string | null>(null);
+  const [openNotice, setOpenNotice] = useState("");
+  const focusCreated = useRef<string | null>(null);
   const [query, search] = useState("");
   const trigger = useRef<HTMLButtonElement>(null),
     dialog = useRef<HTMLDivElement>(null);
@@ -229,7 +231,7 @@ function BoundNotes({
       ? heldTarget
       : null;
   const replaceable = () => !base || controls.current.get(base.id)?.canReplace() === true;
-  const replacementAllowed = !base || controls.current.get(base.id)?.canReplace() === true;
+  const replacementAllowed = !creating && !createdId && replaceable();
   // Stage a different final editor alongside the existing one. Do not dispose
   // the latter before adoption. Same-ID target uses its existing instance.
   const staged = requested && !requested.adopted;
@@ -237,10 +239,51 @@ function BoundNotes({
   const selected = requested?.adopted && target ? target : base;
   const selectedId = selected?.id;
 
+  useEffect(() => {
+    if (!focusCreated.current) return;
+    if (!visible || scope.locked || requested || drawer !== "closed") {
+      focusCreated.current = null;
+      return;
+    }
+    if (!selected || selected.id !== focusCreated.current || !rows) return;
+    const panel = visiblePanel.current;
+    if (!panel) return;
+    const tryFocus = () => {
+      if (focusCreated.current !== selected.id || renderEpoch !== noticeEpoch.current ||
+          !sameEditor(verifiedDisplay.current, selected) || !panel.isConnected || panel.hidden) return;
+      const input = panel.querySelector<HTMLInputElement>("input.s18-heading-title:not([disabled]):not([readonly])");
+      if (input) { focusCreated.current = null; input.focus(); }
+    };
+    tryFocus();
+    if (!focusCreated.current) return;
+    const observer = new MutationObserver(tryFocus);
+    observer.observe(panel, {childList:true, subtree:true, attributes:true, attributeFilter:["readonly","disabled"]});
+    return () => observer.disconnect();
+  }, [selected, rows, visible, scope.locked, requested, drawer, renderEpoch]);
+  useLayoutEffect(() => {
+    if (!createdId) return;
+    if (!visible || scope.locked || requested ||
+        (state.seq === seq && "reason" in state && state.reason !== "reading")) {
+      setCreatedId(null);
+      setOpenNotice("保存済みです。表示できる状態を確認して一覧から開いてください。");
+      return;
+    }
+    if (!rows) return;
+    setCreatedId(null);
+    if (!rows.some((row) => row.id === createdId) || failedDetails.has(createdId) || !replaceable()) {
+      setOpenNotice("保存済みですが、所属または編集状態を確認できず、選択を変更していません。");
+      return;
+    }
+    verifiedDisplay.current = null;
+    focusCreated.current = createdId;
+    choices.set(scopeKey, createdId);
+    retain(null);
+    want(createdId);
+  }, [createdId, rows, visible, scope.locked, requested, choices, scopeKey, state, seq, failedDetails, replacementAllowed]);
   useLayoutEffect(() => {
     if (!requested) {
       if (heldTarget) retainTarget(null);
-      if (rows && baseRow && wanted !== baseRow.id) {
+      if (rows && !createdId && baseRow && wanted !== baseRow.id) {
         choices.set(scopeKey, baseRow.id);
         want(baseRow.id);
       }
@@ -301,6 +344,7 @@ function BoundNotes({
     replacementAllowed,
     nextRow,
     heldTarget,
+    createdId,
   ]);
   useLayoutEffect(() => {
     if (rows || (state.seq === seq && "reason" in state && state.reason !== "reading"))
@@ -351,7 +395,7 @@ function BoundNotes({
       valid: () =>
         visible &&
         !requested &&
-        !scope.locked &&
+        !scope.locked && !createdId && !creating &&
         !failedDetails.has(id) &&
         replaceable() &&
         !!rows?.some((r) => r.id === id) &&
@@ -397,7 +441,8 @@ function BoundNotes({
           aria-expanded={drawer !== "closed"}
           aria-haspopup="dialog"
           aria-label="ノート一覧を開く"
-          onClick={() => draw("open")}
+          disabled={creating || !!createdId}
+          onClick={() => { focusCreated.current = null; draw("open"); }}
         >
           ≡
         </button>
@@ -405,6 +450,21 @@ function BoundNotes({
         <span>ノート</span>
       </header>
       {feedback && <p role="status">{feedback}</p>}
+      {openNotice && <p role="status">{openNotice}</p>}
+      {creating && (
+        <CreateForm
+          ordinaryOnly
+          project={scope.project}
+          name={scope.project === null ? "未所属" : "このプロジェクト"}
+          locked={!visible || scope.locked || !rows || !!requested}
+          cancel={() => { setCreating(false); }}
+          onOpenCreated={(id) => {
+            setCreating(false);
+            setCreatedId(id);
+            reload((n) => n + 1);
+          }}
+        />
+      )}
       {!rows && reason !== "reading" && (
         <button type="button" onClick={() => reload((n) => n + 1)}>
           一覧を再確認
@@ -418,7 +478,7 @@ function BoundNotes({
         .map((item) => {
           const isTarget = showTarget && item.id === target?.id;
           const isStaged = !!(isTarget && staged);
-          const display = selectedId === item.id && !isStaged;
+          const display = !creating && selectedId === item.id && !isStaged;
           return (
             <div
               key={item.id}
@@ -445,7 +505,13 @@ function BoundNotes({
                       rows?.some((r) => r.id === item.id) &&
                       renderEpoch === noticeEpoch.current
                     )
+                    {
                       verifiedDisplay.current = item;
+                      if (drawer === "closed" && focusCreated.current === item.id) {
+                        const input = visiblePanel.current?.querySelector<HTMLInputElement>("input.s18-heading-title:not([disabled]):not([readonly])");
+                        if (input) { focusCreated.current = null; input.focus(); }
+                      }
+                    }
                     if (isTarget && requested && !requested.adopted) {
                       if (
                         visible &&
@@ -559,16 +625,19 @@ function BoundNotes({
               <button
                 type="button"
                 onClick={() => {
-                  if (!replaceable()) {
+                  if (!visible || requested || !rows || scope.locked || !replaceable()) {
                     blockReplace(true);
                     return;
                   }
                   blockReplace(false);
-                  close();
-                  onOpenCreateArea();
+                  focusOnClose.current = false;
+                  draw("closed");
+                  search("");
+                  setOpenNotice("");
+                  setCreating(true);
                 }}
               >
-                ＋ 新規（既存のノート一覧で作成）
+                ＋ 新規ノート
               </button>
             )}
           </div>

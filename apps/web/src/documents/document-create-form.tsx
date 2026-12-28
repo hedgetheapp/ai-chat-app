@@ -1,5 +1,5 @@
 import { Link, useBlocker, useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useRegisterUnsavedChanges } from "../frame/unsaved-changes-context";
 import { Refusal } from "../tasks/api";
 import { CloseConfirmDialog } from "../windows/close-confirm-dialog";
@@ -100,8 +100,12 @@ export function CreateForm({
   seed,
   pane,
   transferred,
+  onOpenCreated,
+  ordinaryOnly = false,
 }: {
   locked?: boolean;
+  onOpenCreated?: (id: string) => void;
+  ordinaryOnly?: boolean;
   transferred?: () => void;
   project: string | null;
   name: string;
@@ -125,13 +129,17 @@ export function CreateForm({
     paneSave = useRef<() => Promise<boolean>>(async () => false),
     pos = useRef({ a: 0, z: 0, top: 0 }),
     navigate = useNavigate();
+  const formId = useId();
+  const notice = (noteId: string) => {
+    window.dispatchEvent(new CustomEvent("notes:document-updated", { detail: { id: noteId } }));
+  };
   const dirty = !!(
     title ||
     body ||
     status !== "draft" ||
     kind !== (project ? "project_note" : "standalone")
   );
-  useRegisterUnsavedChanges(pane?.dirtyId ?? `doc-new:${project ?? ""}`, dirty && !done.current);
+  useRegisterUnsavedChanges(pane?.dirtyId ?? (onOpenCreated ? `doc-new:${project ?? ""}:${formId}` : `doc-new:${project ?? ""}`), dirty && !done.current);
   const leave = useDocumentLeave(
     () => !done.current && dirty,
     () => save(false),
@@ -171,6 +179,8 @@ export function CreateForm({
         doc_kind: kind,
         doc_status: status,
       });
+      // The write is confirmed even if its original surface has since unmounted.
+      notice(d.id);
       if (!live.current) return false;
       done.current = true;
       transferred?.();
@@ -178,8 +188,10 @@ export function CreateForm({
         found(d.id);
         try {
           // A held shell navigation takes precedence over opening the newly created note.
-          if (!leave.finishRoute(true))
-            await navigate({ to: "/documents/$documentId", params: { documentId: d.id } });
+          if (!leave.finishRoute(true)) {
+            if (onOpenCreated) onOpenCreated(d.id);
+            else await navigate({ to: "/documents/$documentId", params: { documentId: d.id } });
+          }
         } catch {
           E("保存は確認済みです。作成済みの文書を開いてください。");
         }
@@ -208,6 +220,7 @@ export function CreateForm({
     L(true);
     try {
       const rows = await listing(project, false, new AbortController().signal);
+      if (!live.current) return;
       const result = rows.find(
         (d) =>
           d.title === title &&
@@ -216,6 +229,7 @@ export function CreateForm({
           d.doc_status === status,
       );
       if (result) {
+        notice(result.id);
         found(result.id);
         done.current = true;
         transferred?.();
@@ -237,7 +251,7 @@ export function CreateForm({
       <fieldset disabled={busy || locked}>
         <legend>種別</legend>
         {project
-          ? ["project_note", "project_primary"].map((v, i) => (
+          ? (ordinaryOnly ? ["project_note"] : ["project_note", "project_primary"]).map((v, i) => (
               <label key={v}>
                 <input
                   type="radio"
@@ -278,11 +292,15 @@ export function CreateForm({
           一覧で確認する
         </button>
       )}
-      {match && (
+      {match && (onOpenCreated ? (
+        <button type="button" disabled={locked} onClick={() => {
+          if (!leave.finishRoute(true)) onOpenCreated(match);
+        }}>作成済みの文書を開く</button>
+      ) : (
         <Link to="/documents/$documentId" params={{ documentId: match }}>
           作成済みの文書を開く
         </Link>
-      )}
+      ))}
       <button type="button" disabled={busy} onClick={() => leave.ask(cancel)}>
         キャンセル
       </button>
