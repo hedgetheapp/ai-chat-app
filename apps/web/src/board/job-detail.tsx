@@ -19,7 +19,7 @@ import {
   subscribeTitles,
   titleFor,
 } from "./store";
-import type { Detail, Job } from "./types";
+import { type Detail, type Job, parseVerifiedApprovalTarget, type VerifiedApprovalTarget } from "./types";
 
 /** Display only the approved public labels. Never interpolate an unknown reason. */
 function publicSessionReason(value: string | null | undefined): string | null {
@@ -474,22 +474,18 @@ function SessionId({ id }: { id: string | null }) {
   );
 }
 
-type PublicTarget = { kind: "document_revision"; document_id: string; revision: number };
+type PublicTarget = VerifiedApprovalTarget;
 function record(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 export function publicTarget(v: unknown): PublicTarget | null {
-  if (!record(v) || v.kind !== "document_revision" || typeof v.document_id !== "string" ||
-      !/^[A-Za-z0-9_-]{1,128}$/.test(v.document_id) || typeof v.revision !== "number" ||
-      !Number.isSafeInteger(v.revision) || v.revision < 1) return null;
-  return { kind: v.kind, document_id: v.document_id, revision: v.revision };
+  return parseVerifiedApprovalTarget(v);
 }
 
 // Read a single response from the existing comparison GET. Do not navigate to
 // an unpinned URL after checking: that second request might return a later edit.
 type Snapshot = { base: string; proposal: string };
 function body(row: Record<string, unknown>): string | null {
-  if (typeof row.body_md === "string") return row.body_md;
   return typeof row.content_md === "string" ? row.content_md : null;
 }
 export function checkedComparison(raw: unknown, target: PublicTarget, project: string): Snapshot | null {
@@ -539,7 +535,7 @@ function RevisionRead({ target, project }: { target: PublicTarget; project: stri
 // successor for the same target member. This proves the job-level transition,
 // not the domain action, document, or revision inside the opaque request.
 type ApprovalSummaryJob = Pick<Job, "id" | "status_label" | "error"> & Partial<Pick<Job,
-  "status" | "project_id" | "conversation_id" | "message_id" | "result_message_id" | "target_member_name">>;
+  "status" | "project_id" | "conversation_id" | "message_id" | "result_message_id" | "target_member_name" | "verified_approval_target">>;
 
 export function ApprovalSummary({ job, boardTitle, conversation = null, openResult }: {
   job: ApprovalSummaryJob;
@@ -555,7 +551,7 @@ export function ApprovalSummary({ job, boardTitle, conversation = null, openResu
     typeof requestId === "string" && requestId.trim() !== "" && requestId !== job.message_id &&
     !!job.conversation_id && conversation !== null && conversation.id === job.conversation_id &&
     conversation.project_id === job.project_id;
-  const target = matched && job.project_id && "verified_approval_target" in job ? publicTarget(job.verified_approval_target) : null;
+  const target = matched && job.project_id ? publicTarget(job.verified_approval_target) : null;
   return (
     <section aria-label="確認してほしい内容" className="space-y-1 rounded-2xl border border-border p-3">
       <h4 className="font-semibold">確認してほしい内容</h4>

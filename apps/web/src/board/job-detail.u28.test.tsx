@@ -70,11 +70,74 @@ afterEach(() => {
 });
 
 describe("S13: JobDetail entry", () => {
+  const mark = { kind: "document_revision", document_id: "rev-1", revision: 3 };
+
+  it("parseDetail keeps only the exact server-owned target, in the same job response", () => {
+    const { job } = fixture("waiting_approval", true, {
+      job: {
+        verified_approval_target: mark,
+        approval_payload: {
+          verified_approval_target: { ...mark, document_id: "unverified" },
+          private_body: "NOT_DISPLAYED",
+        },
+      },
+    });
+    expect(job.verified_approval_target).toEqual(mark);
+    expect(job).not.toHaveProperty("approval_payload");
+  });
+
+  it.each([
+    undefined,
+    null,
+    [],
+    "document_revision",
+    {},
+    { kind: "document_revision", document_id: "rev-1" },
+    { ...mark, kind: "document" },
+    { ...mark, document_id: 42 },
+    { ...mark, document_id: "" },
+    { ...mark, document_id: "../other" },
+    { ...mark, revision: "3" },
+    { ...mark, revision: 0 },
+    { ...mark, revision: -1 },
+    { ...mark, revision: 1.25 },
+    { ...mark, revision: Number.MAX_SAFE_INTEGER + 1 },
+    { ...mark, added: "private" },
+  ].map((value) => ({ value })))("parseDetail retains the job but nulls a missing/malformed target ($value)", ({ value }) => {
+    const { job } = fixture("waiting_approval", true, {
+      job: {
+        verified_approval_target: value,
+        approval_payload: { approval_target: mark, verified_approval_target: mark },
+      },
+    });
+    expect(job.id).toBe("job-test");
+    expect(job.verified_approval_target).toBeNull();
+    expect(job).not.toHaveProperty("approval_payload");
+  });
+
+  it("does not open a comparison from a malformed public projection or a nested payload marker", async () => {
+    const get = vi.fn();
+    vi.stubGlobal("fetch", get);
+    try {
+      mount("waiting_approval", "drawer", true, {
+        job: {
+          result_message_id: "r",
+          verified_approval_target: { ...mark, extra: "private" },
+          approval_payload: { verified_approval_target: mark },
+        },
+      });
+      const summary = within(await screen.findByRole("region", { name: "確認してほしい内容" }));
+      expect(summary.getByText(/承認する操作・変更対象：未確認/)).toBeTruthy();
+      expect(summary.queryByRole("button", { name: "この改訂の差分を見る" })).toBeNull();
+      expect(summary.getByRole("button", { name: "会話の承認依頼を読む" })).toBeTruthy();
+      expect(get).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
   it("reads only the stored revision and never displays a newer comparison", async () => {
     const get = vi.fn().mockResolvedValue({ ok: true, json: async () => ({
       proposal: { id: "rev-1", revision: 4, doc_status: "proposal", project_id: "p",
-        base_document_id: "base-1", base_document_revision: 2, body_md: "LATER-EDIT" },
-      base: { id: "base-1", revision: 2, doc_status: "canonical", project_id: "p", body_md: "Before" }
+        base_document_id: "base-1", base_document_revision: 2, content_md: "LATER-EDIT" },
+      base: { id: "base-1", revision: 2, doc_status: "canonical", project_id: "p", content_md: "Before" }
     }) });
     vi.stubGlobal("fetch", get);
     try {
@@ -88,11 +151,34 @@ describe("S13: JobDetail entry", () => {
       expect(screen.queryByText("LATER-EDIT")).toBeNull();
       expect(get).toHaveBeenCalledWith("/api/v1/documents/rev-1/revision-comparison",expect.objectContaining({method:"GET"}));
       get.mockResolvedValue({ ok: true, json: async () => ({
-        proposal: { id:"rev-1",revision:3,doc_status:"proposal",project_id:"p",base_document_id:"base-1",base_document_revision:2,body_md:"After" },
-        base: { id:"base-1",revision:2,doc_status:"canonical",project_id:"p",body_md:"Before" }
+        proposal: { id:"rev-1",revision:3,doc_status:"proposal",project_id:"p",base_document_id:"base-1",base_document_revision:2,content_md:"After",body_md:"NOT_THE_WIRE_BODY" },
+        base: { id:"base-1",revision:2,doc_status:"canonical",project_id:"p",content_md:"Before" }
       }) });
       fireEvent.click(open);
       await screen.findByText("After"); expect(screen.getByText("Before")).toBeTruthy();
+      expect(screen.queryByText("NOT_THE_WIRE_BODY")).toBeNull();
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(get).toHaveBeenNthCalledWith(2, "/api/v1/documents/rev-1/revision-comparison", expect.objectContaining({ method: "GET" }));
+    } finally { vi.unstubAllGlobals(); }
+  });
+  it("does not display a body_md-only comparison even when the declared revision matches", async () => {
+    const get = vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      proposal: {
+        id: "rev-1", revision: 3, doc_status: "proposal", project_id: "p",
+        base_document_id: "base-1", base_document_revision: 2, body_md: "UNKNOWN_BODY",
+      },
+      base: { id: "base-1", revision: 2, doc_status: "canonical", project_id: "p", content_md: "Before" },
+    }) });
+    vi.stubGlobal("fetch", get);
+    try {
+      mount("waiting_approval", "drawer", true, {
+        job: { result_message_id: "r", verified_approval_target: mark },
+      });
+      fireEvent.click(await screen.findByRole("button", { name: "この改訂の差分を見る" }));
+      await screen.findByText("指定された版の差分を確認できません。");
+      expect(screen.queryByText("UNKNOWN_BODY")).toBeNull();
+      expect(screen.queryByText("Before")).toBeNull();
+      expect(screen.queryByRole("region", { name: "指定版の比較" })).toBeNull();
     } finally { vi.unstubAllGlobals(); }
   });
   it("wait: separates a job reference from a write target; only the conversation button acts", async () => {
