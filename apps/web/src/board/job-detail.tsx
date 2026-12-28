@@ -61,7 +61,7 @@ export function DetailFrame({
         <div
           aria-hidden="true"
           data-testid="s13-drag-handle"
-          className="flex h-8 shrink-0 touch-none select-none items-center justify-center"
+          className="s13-grip flex h-8 shrink-0 touch-none select-none items-center justify-center"
           onPointerDown={(e) => {
             if (!e.isPrimary || e.button !== 0) return;
             e.currentTarget.setPointerCapture(e.pointerId);
