@@ -244,7 +244,10 @@ function DocumentListContents({
       const created = proof?.docs.find((doc) => doc.id === id);
       if (created && !selection.deniedIds?.has(id) && ordinary(created, { id, project })) {
         selection.onSelect({ id, project, revision: created.revision, reason: "created" });
-      } else setCreateNotice("保存済みですが、この所属の通常ノートとして確認できないため開いていません。");
+      } else
+        setCreateNotice(
+          "保存済みですが、この所属の通常ノートとして確認できないため開いていません。",
+        );
       return;
     }
     if (target !== null) {
@@ -260,7 +263,18 @@ function DocumentListContents({
       initialOffered.current = true;
       selection.onSelect({ id: first.id, project, revision: first.revision, reason: "initial" });
     }
-  }, [target, selection, fresh, archivedProject, match, project, rows, boundSelection, proof, data.error]);
+  }, [
+    target,
+    selection,
+    fresh,
+    archivedProject,
+    match,
+    project,
+    rows,
+    boundSelection,
+    proof,
+    data.error,
+  ]);
   useEffect(() => {
     const remember = () => memory.set(key, { filters, top: top.current, focus: focus.current });
     remember();
@@ -280,12 +294,16 @@ function DocumentListContents({
     return (
       <CreateForm
         locked={archivedProject || selection?.enabled === false}
-        onOpenCreated={selection?.createdInPlace ? (id) => {
-          opening.current = id;
-          invalidate();
-          C(false);
-          void data.refresh();
-        } : undefined}
+        onOpenCreated={
+          selection?.createdInPlace
+            ? (id) => {
+                opening.current = id;
+                invalidate();
+                C(false);
+                void data.refresh();
+              }
+            : undefined
+        }
         project={project}
         name={name}
         cancel={() => {
