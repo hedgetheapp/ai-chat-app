@@ -1132,18 +1132,6 @@ function Workspace({ pathname }: { pathname: string }) {
                         }}
                         scope={noteScope}
                         choices={noteChoices.current}
-                        onOpenCreateArea={() => {
-                          if (!noteScope || noteScope.locked) return;
-                          if (noteScope.project !== null) {
-                            void navigate({
-                              to: "/projects/$projectId",
-                              params: { projectId: noteScope.project },
-                              search: { tab: "documents" },
-                            });
-                          } else {
-                            void navigate({ to: "/documents/unaffiliated" });
-                          }
-                        }}
                       />
                     </VisitedSurface>
                   </>
