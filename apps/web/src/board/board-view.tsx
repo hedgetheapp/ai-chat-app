@@ -1,5 +1,6 @@
 import { expRequiredForLevel, getJobStatusMeta } from "@ai-chat-app/shared";
 import { Link } from "@tanstack/react-router";
+import { ChevronRight } from "lucide-react";
 import { Fragment, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { MemberIcon } from "../components/member/member-icon";
 import { ActualDuration, StandardDateTime } from "../components/time";
@@ -7,6 +8,7 @@ import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { useOutboxSnapshot } from "../frame/outbox-context";
 import type { OutboxEntry } from "../lib/outbox/types";
+import { BoardHistory } from "./board-history";
 import { activity, columnsFor, hasRows, type Lane, lanes, linkedTask, pageSize, showLane } from "./board-layout";
 import { useGoToConversation } from "./landing";
 import { useOpenJobDetail } from "./open-job-detail";
@@ -181,9 +183,9 @@ function LaneSection({ lane, columns, locals, state, store }: {
 }
 
 
-function CompletedSection({ data, member, state, store, open, toggle, limit, advance, visible }: {
+function CompletedSection({ data, member, state, store, open, toggle, limit, advance, visible, openHistory }: {
   data: Board; member: string | null; state: BoardState; store: BoardStore; open: boolean; toggle: () => void;
-  limit: number; advance: () => void; visible: boolean;
+  limit: number; advance: () => void; visible: boolean; openHistory: (initial: string) => void;
 }) {
   const panel = useId();
   const [keepOnExit, setKeepOnExit] = useState(open);
@@ -194,6 +196,10 @@ function CompletedSection({ data, member, state, store, open, toggle, limit, adv
   }, [open]);
   const prefix = completedPrefix(data, member, open || keepOnExit ? limit : 0);
   const names = new Map(data.columns.map((c) => [c.member_id, c.name]));
+  const scoped = columnsFor(data, member);
+  const historyMember = member ?? scoped[0]?.member_id;
+  const hasOlder = scoped.some((col) => (col.groups.completed.older_count ?? 0) > 0);
+  const besideMore = prefix.hasMore && prefix.needMoreFrom.length === 0;
   const need = JSON.stringify(prefix.needMoreFrom);
   // Ask precisely the owners of unsafe boundaries. Recompute after each page;
   // never present an older loaded card in front of an unknown newer one.
@@ -225,12 +231,23 @@ function CompletedSection({ data, member, state, store, open, toggle, limit, adv
             {prefix.cards.map((row) => <BoardCard key={row.card_key} card={row} name={names.get(row.member_id) ?? row.member_id}
               tone="done" state={state} store={store} />)}
             {retry.length > 0 && <p role="alert">完了カードの続きを取得できませんでした。表示済みの範囲を保持しています。</p>}
-            {prefix.hasMore && (prefix.needMoreFrom.length ? (
+            {prefix.hasMore && prefix.needMoreFrom.length > 0 && (
               <button type="button" className={pill} disabled={!retry.length || busy || state.loading}
                 onClick={() => { for (const id of retry) void store.more(id, "completed"); }}>
                 {retry.length ? "続きを再取得" : state.error ? "取得を保留中" : "取得中…"}
               </button>
-            ) : <button type="button" className={pill} onClick={advance}>もっと見る</button>)}
+            )}
+            {(besideMore || (open && hasOlder && historyMember !== undefined)) && (
+              <div className="bt-h-actions">
+                {besideMore && <button type="button" className={pill} onClick={advance}>もっと見る</button>}
+                {open && hasOlder && historyMember !== undefined && (
+                  <button type="button" className={besideMore ? "bt-h-link" : "bt-h-pill"}
+                    onClick={() => openHistory(historyMember)}>
+                    過去の履歴を見る<ChevronRight size={14} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            )}
           </div>}
         </div>
       </div>
@@ -249,6 +266,7 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
   const previousEntries = useRef(entries);
   const previousVisible = useRef(visible);
   const data = state.data;
+  const [history, setHistory] = useState<string | null>(null);
   const [chosen, setChosen] = useState<string | null>(null);
   const [limit, setLimit] = useState(pageSize);
   const [override, setOverride] = useState<boolean | null>(null);
@@ -256,6 +274,11 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
   const lastLanding = useRef("");
   const selected = data?.columns.find((c) => c.member_id === chosen);
   const memberId = selected?.member_id ?? null;
+  const openHistory = (id: string) => {
+    // Explicit navigation supersedes an unresolved landing for the same hash.
+    lastLanding.current = taskLandingHash ?? "";
+    setHistory(id);
+  };
   const choose = (id: string | null) => {
     lastLanding.current = taskLandingHash ?? "";
     setChosen(id);
@@ -279,6 +302,7 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
   useEffect(() => {
     if (!taskLandingHash || !targetKey) { lastLanding.current = ""; return; }
     if (!visible || !data || !targetColumn || !landingPending) return;
+    if (history !== null) { setHistory(null); return; }
     if (memberId !== targetColumn.member_id) {
       setChosen(targetColumn.member_id); setLimit(pageSize); setOverride(null); return;
     }
@@ -297,7 +321,7 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
     node.scrollIntoView({ block: "nearest", inline: "nearest" });
     node.focus({ preventScroll: true });
     lastLanding.current = taskLandingHash;
-  }, [taskLandingHash, targetKey, visible, data, targetColumn, targetCard, landingPending, memberId, limit, override]);
+  }, [taskLandingHash, targetKey, visible, data, targetColumn, targetCard, landingPending, memberId, limit, override, history]);
 
   useEffect(() => {
     if (entries === previousEntries.current) return;
@@ -343,7 +367,8 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
   const done = columns.some((col) => hasRows(col, "completed"));
   const expanded = override ?? !active;
   return (
-    <section ref={root} data-testid="s14-board"
+    <>
+    <section ref={root} hidden={history !== null} data-testid="s14-board"
       className="box-border h-full min-h-0 w-full min-w-0 space-y-3 overflow-y-auto overscroll-contain px-[12px] py-3 text-sm">
       {state.error && <FetchFailure received={state.received} retry={store.refresh} />}
       {target && landingPending && !targetCard && <p role="status">
@@ -391,8 +416,14 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
       {!data.columns.length ? <p>表示できるメンバーはいません</p> : !active && !done && !state.missingDirectory &&
         <p data-testid="board-empty">{selected ? "このメンバーに表示できるカードはありません" : "このプロジェクトに表示できるカードはありません"}</p>}
       {lanes.map((lane) => <LaneSection key={lane.title} lane={lane} columns={columns} locals={locals} state={state} store={store} />)}
-      <CompletedSection key={JSON.stringify(memberId)} data={data} member={memberId} store={store} state={state} visible={visible}
+      <CompletedSection key={JSON.stringify(memberId)} data={data} member={memberId} store={store} state={state} visible={visible && history === null} openHistory={openHistory}
         open={expanded} toggle={() => setOverride(!expanded)} limit={limit} advance={() => setLimit((n) => n + pageSize)} />
     </section>
+    {history !== null && <BoardHistory board={data} state={state} initial={history}
+      back={() => setHistory(null)} remember={store.position.seen}
+      render={(card) => <BoardCard key={card.card_key} card={card} tone="done" state={state}
+        store={store} name={data.columns.find((col) => col.member_id === card.member_id)?.name
+          ?? state.members.get(card.member_id)?.name ?? card.member_id} />} />}
+    </>
   );
 }

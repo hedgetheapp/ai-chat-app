@@ -1634,3 +1634,83 @@ it("U-27 failed pagination holds the prefix; retry uses the same cursor without 
     expect(reads).toBe(2);
   } finally { ui.close(); }
 });
+
+// BT-H: only the legacy history view reads the seven-day boundary.
+const historyLabel = "過去の履歴を見る";
+const findHistoryEntry = (el: HTMLElement) => Array.from(el.querySelectorAll("button"))
+  .find((b) => b.textContent?.trim() === historyLabel);
+
+it("BT-H shows history last only in the open completed section; returns to the same board", async () => {
+  const alice = s14Column("alice", "アリス", [
+    s14Card("working", "running", "active"), s14Card("completed", "completed", "recent"),
+  ]);
+  const bob = s14Column("bob", "ボブ", [s14Card("completed", "completed", "b", "bob")]);
+  bob.groups.completed.older_count = 1; // All-members sum positive, first column alone has none.
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", async (path: string) => {
+    const q = new URL(path, "https://example.invalid").searchParams;
+    reads.push(q.get("member_id") ?? "");
+    return Response.json({ member_id: q.get("member_id"), group: "completed",
+      cards: [], has_more: false, next_cursor: null });
+  });
+  const ui = mountBoard(fixtureStore(s14Board([alice, bob])));
+  try {
+    expect(findHistoryEntry(ui.el)).toBeUndefined();
+    ui.click(ui.button("完了"));
+    const entry = ui.button(historyLabel);
+    const panel = ui.el.querySelector('section[aria-label="完了"]')!;
+    expect(panel.contains(entry)).toBe(true);
+    expect([...panel.querySelectorAll("button")].at(-1)).toBe(entry);
+    expect(entry.classList.contains("bt-h-pill")).toBe(true);
+    ui.click(entry);
+    expect(ui.el.querySelector('[data-testid="s14-board"]')?.hasAttribute("hidden")).toBe(true);
+    const back = ui.button("ボードに戻る");
+    expect(back.closest("section")?.querySelector("h3")?.textContent).toBe("完了履歴（直近7日より前）");
+    await vi.waitFor(() => expect(reads).toEqual(["alice"]));
+    ui.click(back);
+    expect(ui.el.querySelector('[data-testid="s14-board"]')?.hasAttribute("hidden")).toBe(false);
+    expect(ui.button("完了").getAttribute("aria-expanded")).toBe("true");
+    ui.click(ui.button("完了"));
+    expect(findHistoryEntry(ui.el)).toBeUndefined(); // even during collapse animation
+    ui.click(ui.button("アリス"));
+    ui.click(ui.button("完了"));
+    expect(ui.cards("完了")).toContain("recent");
+    expect(findHistoryEntry(ui.el)).toBeUndefined();
+    ui.click(ui.button("ボブ"));
+    ui.click(ui.button(historyLabel));
+    await vi.waitFor(() => expect(reads).toEqual(["alice", "bob"]));
+    ui.click(ui.button("ボードに戻る"));
+    expect(ui.button("ボブ").getAttribute("aria-pressed")).toBe("true");
+  } finally { ui.close(); }
+});
+
+it("BT-H appends the borderless history action beside more, never replacing pagination", () => {
+  const rows = Array.from({ length: 21 }, (_, i) => s14Card("completed", "completed", "done-" + i));
+  const col = s14Column("alice", "アリス", rows);
+  col.groups.completed.older_count = 1;
+  const ui = mountBoard(fixtureStore(s14Board([col])));
+  try {
+    const more = ui.button("もっと見る");
+    const entry = ui.button(historyLabel);
+    expect(more.nextElementSibling).toBe(entry);
+    expect(entry.classList.contains("bt-h-link")).toBe(true);
+    ui.click(more);
+    expect(ui.cards("完了")).toHaveLength(21);
+    expect(ui.button(historyLabel).classList.contains("bt-h-pill")).toBe(true);
+  } finally { ui.close(); }
+});
+
+it("BT-H exposes no history entry without a completed section", () => {
+  const alice = s14Column("alice", "アリス", []);
+  const bob = s14Column("bob", "ボブ", [s14Card("completed", "completed", "older", "bob")]);
+  bob.groups.completed.older_count = 1;
+  const ui = mountBoard(fixtureStore(s14Board([alice, bob])));
+  try {
+    expect(findHistoryEntry(ui.el)).toBeDefined();
+    ui.click(ui.button("アリス"));
+    expect(ui.el.querySelector('section[aria-label="完了"]')).toBeNull();
+    expect(findHistoryEntry(ui.el)).toBeUndefined();
+    ui.click(ui.button("全員"));
+    expect(findHistoryEntry(ui.el)).toBeDefined();
+  } finally { ui.close(); }
+});

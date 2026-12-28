@@ -26,3 +26,16 @@
 @media (prefers-reduced-motion: reduce) {
   .bt4-chevron, .bt4-fold { transition: none; }
 }
+
+.bt-h-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }
+.bt-h-pill, .bt-h-link {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 32px; border-radius: 9999px; padding-inline: 12px; font-size: 12px;
+}
+.bt-h-pill { background: #FFFFFF; border: 1px solid #DADCE0; color: #444746; }
+.bt-h-pill:hover { background: #F0F4F9; }
+.bt-h-pill:active { background: #E3E7ED; }
+.bt-h-pill:disabled { background: #F6F8FC; color: #9AA0A6; }
+.bt-h-link { border: 0; background: transparent; color: #5F6368; padding-inline: 4px; }
+.bt-h-link:hover { text-decoration: underline; }
+.bt-h-pill:focus-visible, .bt-h-link:focus-visible { outline: 2px solid #0B57D0; outline-offset: 2px; }
