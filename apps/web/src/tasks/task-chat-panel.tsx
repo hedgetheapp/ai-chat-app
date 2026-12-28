@@ -15,7 +15,7 @@ export function ApprovalPanel({
   chat,
   projects,
 }: {
-  chat?: TaskChatNavigation | undefined;
+  chat?: Pick<TaskChatNavigation, "approvals"> | undefined;
   projects: readonly Option[];
 }) {
   const n = pendingCount(chat?.approvals);

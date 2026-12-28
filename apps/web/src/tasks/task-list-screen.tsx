@@ -1,5 +1,6 @@
 import { useSearch } from "@tanstack/react-router";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { fetchBoard } from "../board/api";
 import { projects as getProjects } from "./api";
 import { DatePicker, useTokyo } from "./date-picker";
 import { groupedMove, taskGroups } from "./grouping";
@@ -13,7 +14,102 @@ import { TaskEditDialog } from "./task-edit-dialog";
 import { TaskRow } from "./task-row";
 import { type Day, isDay, type Option, type Task } from "./types";
 import "./style.css";
+
+// Read only the initial board per project. Paging across requests has no snapshot token.
+async function readApprovals(projects: readonly Option[], signal: AbortSignal) {
+  const boards = await Promise.all(projects.map(({ id }) => fetchBoard(id, signal)));
+  const ids = new Set<string>();
+  for (const board of boards) {
+    for (const column of board.columns) {
+      const group = column.groups.awaiting_action;
+      if (
+        group.has_more ||
+        group.omitted_count !== 0 ||
+        group.next_cursor !== null ||
+        group.cards.length !== group.total_count
+      )
+        return null;
+      for (const { card_key } of group.cards) {
+        if (!card_key.trim() || ids.has(card_key)) return null;
+        ids.add(card_key);
+      }
+    }
+  }
+  return { complete: true as const, ids: [...ids] };
+}
+
+function useProjectScope(withBoards: boolean) {
+  const [projects, setProjects] = useState<Option[]>([]);
+  const [noProjects, setNoProjects] = useState(false);
+  const [attempt, retry] = useState(0);
+  const [snapshot, setSnapshot] = useState<{
+    attempt: number;
+    approvals: TaskChatNavigation["approvals"];
+  }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void getProjects(signal).then(
+      async (values) => {
+        if (signal.aborted) return;
+        setProjects(values);
+        setNoProjects(false);
+        if (!withBoards) return;
+        const approvals = await readApprovals(values, signal).catch(() => null);
+        if (!signal.aborted) setSnapshot({ attempt, approvals });
+      },
+      () => {
+        if (!signal.aborted) {
+          setNoProjects(true);
+          if (withBoards) setProjects([]);
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [attempt, withBoards]);
+  useEffect(() => {
+    if (!withBoards) return;
+    const invalidate = () => {
+      if (!document.hidden) retry((n) => n + 1);
+    };
+    window.addEventListener("focus", invalidate);
+    window.addEventListener("online", invalidate);
+    window.addEventListener("offline", invalidate);
+    document.addEventListener("visibilitychange", invalidate);
+    return () => {
+      window.removeEventListener("focus", invalidate);
+      window.removeEventListener("online", invalidate);
+      window.removeEventListener("offline", invalidate);
+      document.removeEventListener("visibilitychange", invalidate);
+    };
+  }, [withBoards]);
+  return {
+    projects,
+    noProjects,
+    retry,
+    approvals: snapshot?.attempt === attempt ? snapshot.approvals : null,
+  };
+}
+
+export function RoutedTaskListScreen() {
+  const scope = useProjectScope(true);
+  return <TaskListView scope={scope} chat={{ approvals: scope.approvals }} />;
+}
+
 export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
+  const scope = useProjectScope(false);
+  return <TaskListView scope={scope} chat={chat} />;
+}
+
+function TaskListView({
+  chat,
+  scope: { projects, noProjects, retry },
+}: {
+  chat?:
+    | (Pick<TaskChatNavigation, "approvals"> & Partial<Pick<TaskChatNavigation, "openChat">>)
+    | undefined;
+  scope: ReturnType<typeof useProjectScope>;
+}) {
   const accordion = useId();
   const [expandedDay, setExpandedDay] = useState<Day | undefined>(undefined);
   const [showReorderDraft, setShowReorderDraft] = useState(false);
@@ -52,9 +148,6 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
   const [row, setRow] = useState<Task | null>(null);
   const [proposalArrived, setProposalArrived] = useState(false);
   const [online, setOnline] = useState(() => navigator.onLine);
-  const [projects, setProjects] = useState<Option[]>([]),
-    [noProjects, setNoProjects] = useState(false);
-  const [attempt, retry] = useState(0);
   const box = useRef<HTMLDivElement>(null),
     restored = useRef(false);
   const clock = useTokyo();
@@ -88,21 +181,6 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
       window.removeEventListener("offline", connectivity);
     };
   }, []);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: 再取得カウンタの増加で所属一覧を取り直す起動条件として attempt を依存に意図的に含める
-  useEffect(() => {
-    const controller = new AbortController();
-    void getProjects(controller.signal)
-      .then((values) => {
-        if (!controller.signal.aborted) {
-          setProjects(values);
-          setNoProjects(false);
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setNoProjects(true);
-      });
-    return () => controller.abort();
-  }, [attempt]);
   useLayoutEffect(() => {
     if (!box.current || !data) return;
     if (!restored.current) {
@@ -370,7 +448,7 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
               type="button"
               onClick={() => {
                 setShowReorderDraft(false);
-                chat.openChat();
+                chat.openChat?.();
               }}
             >
               チャットを開く
