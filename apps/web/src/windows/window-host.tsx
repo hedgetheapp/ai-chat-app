@@ -5,8 +5,11 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
+import "./job-detail-shell.css";
 import { useModalDialog } from "../components/ui/use-modal-dialog";
 import { cn } from "../lib/utils";
 import { CloseConfirmDialog } from "./close-confirm-dialog";
@@ -105,6 +108,23 @@ function WindowShell({
   const isMinimized = isFloating && win.displayState === "minimized";
   const isContentHidden = isHidden || isMinimized;
 
+  const isS13 = win.presentation === "single-job-detail";
+  const isS13Modal = isS13 && isModal;
+  // zIndex is the provider's activation generation, including re-opening the same key.
+  const [closingAt, setClosingAt] = useState<number | null>(null);
+  const closing = isS13Modal && !isConfirmOpen && closingAt === win.zIndex;
+  useLayoutEffect(() => {
+    if (!closing) {
+      setClosingAt(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setClosingAt(null);
+      onRequestClose(win.key);
+    }, 140);
+    return () => clearTimeout(timer);
+  }, [closing, onRequestClose, win.key]);
+
   const setPanelElement = useCallback(
     (el: HTMLDivElement | null) => {
       panelRef.current = el;
@@ -128,22 +148,31 @@ function WindowShell({
     }
   }, [isContentHidden]);
 
+  const handleRequestClose = useCallback(() => {
+    if (!isS13Modal) {
+      onRequestClose(win.key);
+      return;
+    }
+    if (isConfirmOpen || closing) return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      onRequestClose(win.key);
+      return;
+    }
+    setClosingAt(win.zIndex);
+  }, [isS13Modal, isConfirmOpen, closing, onRequestClose, win.key, win.zIndex]);
+
   const handleModalClose = useCallback(() => {
     if (isConfirmOpen || isEscapeBlockedByIme()) {
       return;
     }
-    onRequestClose(win.key);
-  }, [isConfirmOpen, isEscapeBlockedByIme, onRequestClose, win.key]);
+    handleRequestClose();
+  }, [isConfirmOpen, isEscapeBlockedByIme, handleRequestClose]);
 
   useModalDialog({
     open: isModal && !isConfirmOpen,
     containerRef: panelRef,
     onClose: handleModalClose,
   });
-
-  const handleRequestClose = useCallback(() => {
-    onRequestClose(win.key);
-  }, [onRequestClose, win.key]);
 
   const handleRegisterSaveHandler = useCallback(
     (handler: WindowSaveHandler | null) => onRegisterSaveHandler(win.key, handler),
@@ -171,6 +200,12 @@ function WindowShell({
   if (shellForm === "hidden") {
     panelClassName = "hidden";
     panelStyle = undefined;
+  } else if (isS13Modal) {
+    panelClassName = cn(
+      "s13-window-panel flex flex-col overflow-hidden bg-surface text-foreground",
+      shellForm === "drawer" &&
+        "w-[min(100%,var(--job-detail-width,440px))] border-l border-border-strong",
+    );
   } else if (shellForm === "drawer") {
     panelClassName = DRAWER_PANEL_CLASS;
     panelStyle = canonicalDrawer
@@ -194,9 +229,22 @@ function WindowShell({
       data-window-form={shellForm}
       data-window-display-state={win.displayState}
       aria-hidden={isHidden ? "true" : undefined}
-      className={isHidden ? "hidden" : "contents"}
+      data-s13-closing={isS13Modal ? closing : undefined}
+      className={isHidden ? "hidden" : isS13Modal ? "s13-window-layer" : "contents"}
     >
-      {shellForm === "drawer" ? <WindowDrawerBackdrop key="backdrop" /> : null}
+      {isS13Modal ? (
+        // Pointer alternative to the focusable close button; not a second tab stop.
+        <div
+          key="backdrop"
+          aria-hidden="true"
+          className="s13-window-screen"
+          data-testid="s13-window-screen"
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={handleRequestClose}
+        />
+      ) : shellForm === "drawer" ? (
+        <WindowDrawerBackdrop key="backdrop" />
+      ) : null}
       <div
         key="panel"
         ref={setPanelElement}
@@ -257,6 +305,7 @@ function WindowShell({
 
         <div
           key="content"
+          inert={closing || undefined}
           ref={contentScrollRef}
           onScroll={handleContentScroll}
           data-testid={`window-content-${win.key}`}
@@ -309,6 +358,11 @@ export function WindowHost({
 
   const s13Narrow = useSyncExternalStore(watchS13Width, getS13Narrow, () => false);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const [overlayRoot, setOverlayRoot] = useState<HTMLElement | null>(null);
+  const setHost = useCallback((node: HTMLDivElement | null) => {
+    hostRef.current = node;
+    if (node) setOverlayRoot(node.closest<HTMLElement>(".v2-app") ?? node.ownerDocument.body);
+  }, []);
   const panelRefsMap = useRef<Map<WindowKey, HTMLDivElement>>(new Map());
   const isComposingRef = useRef(false);
   const lastEscapeWasComposingRef = useRef(false);
@@ -423,10 +477,20 @@ export function WindowHost({
     ? (findFrontmostWindow(windows.filter((w) => w.form === "drawer"))?.key ?? null)
     : null;
 
+  const confirm = (
+    <CloseConfirmDialog
+      request={pendingClose}
+      onCancel={cancelPendingClose}
+      onDiscard={discardAndClosePending}
+      onSaveAndClose={saveAndClosePending}
+    />
+  );
+  const hasS13 = windows.some((win) => win.presentation === "single-job-detail");
+
   return (
     <>
       <div
-        ref={hostRef}
+        ref={setHost}
         data-testid="window-host"
         className="pointer-events-none absolute inset-0 z-40 overflow-hidden"
       >
@@ -440,7 +504,7 @@ export function WindowHost({
                 ? "hidden"
                 : win.form;
 
-          return (
+          const shell = (
             <WindowShell
               key={win.key}
               win={win}
@@ -461,15 +525,14 @@ export function WindowHost({
               onRegisterSaveHandler={registerSaveHandler}
             />
           );
+          // Escape only the center host's clipping/stacking; never move generic shells.
+          return win.presentation === "single-job-detail"
+            ? overlayRoot && createPortal(shell, overlayRoot, win.key)
+            : shell;
         })}
       </div>
 
-      <CloseConfirmDialog
-        request={pendingClose}
-        onCancel={cancelPendingClose}
-        onDiscard={discardAndClosePending}
-        onSaveAndClose={saveAndClosePending}
-      />
+      {hasS13 && pendingClose && overlayRoot ? createPortal(confirm, overlayRoot) : confirm}
     </>
   );
 }

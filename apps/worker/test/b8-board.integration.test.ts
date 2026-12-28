@@ -987,7 +987,7 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
       expect(board.action_required_total).toBe(2);
       expect(board.columns[0]?.action_required_count).toBe(2);
 
-      // 完了グループ：直近7日かつ20件、省略5件（直近超過2件＋7日より前3件）
+      // 完了グループ：全期間から先頭20件、省略5件（直近超過2件＋7日より前3件）
       const completedGroup = board.columns[0]?.groups.completed;
       expect(completedGroup?.cards).toHaveLength(20);
       expect(completedGroup?.total_count).toBe(25);
@@ -1783,7 +1783,7 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
   );
 
   test(
-    "C-06 / I-03 / M-01 / M-02: セッション queued 絞り込み・優先順位・未取得項目省略と0保持・期間外完了のみボードの next_cursor",
+    "C-06 / I-03 / M-01 / M-02: セッション queued 絞り込み・優先順位・未取得項目省略と0保持・古い完了のみのボード",
     async () => {
       const fixture = await seedFixture();
       const [memberA] = fixture.members;
@@ -1886,7 +1886,7 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
       expect(i03Detail.execution_session.session_state).toBe("waiting");
       expect(i03Detail.execution_session.session_state_label).toBe("待機中");
 
-      // M-02: ボードの完了グループで表示分が0件でも期間外の完了がある場合は has_more=true と有効な next_cursor を返す
+      // M-02: 7日より前のみでも初期ページに収まり、旧履歴の先頭 /cards も同じ全期間を取得する
       const fixtureM02 = await seedFixture();
       const [memberM02] = fixtureM02.members;
       const oldIso1 = new Date(clock - 10 * 24 * 60 * 60 * 1000).toISOString();
@@ -1926,16 +1926,19 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
         }>;
       };
       const col = m02Board.columns.find((c) => c.member_id === memberM02);
-      expect(col?.groups.completed.cards).toHaveLength(0);
+      expect(col?.groups.completed.cards.map((c) => c.card_key)).toEqual([
+        "old-task-1",
+        "old-task-2",
+      ]);
       expect(col?.groups.completed.total_count).toBe(2);
-      expect(col?.groups.completed.omitted_count).toBe(2);
+      expect(col?.groups.completed.omitted_count).toBe(0);
       expect(col?.groups.completed.older_count).toBe(2);
-      expect(col?.groups.completed.has_more).toBe(true);
+      expect(col?.groups.completed.has_more).toBe(false);
       const nextCursor = col?.groups.completed.next_cursor;
-      expect(nextCursor).toBeTruthy();
+      expect(nextCursor).toBeNull();
 
       const olderCardsRes = await userReq(
-        `/api/v1/projects/${fixtureM02.projectId}/board/cards?member_id=${memberM02}&group=completed&cursor=${encodeURIComponent(nextCursor ?? "")}`,
+        `/api/v1/projects/${fixtureM02.projectId}/board/cards?member_id=${memberM02}&group=completed`,
         "GET",
       );
       expect(olderCardsRes.status).toBe(200);
@@ -2443,45 +2446,21 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
 
       const sameOldIso1 = new Date(clock - 10 * 24 * 60 * 60 * 1000).toISOString();
       const sameOldIso2 = new Date(clock - 12 * 24 * 60 * 60 * 1000).toISOString();
-      const expectedKeys = ["t5-card-1", "t5-card-2", "t5-card-3", "t5-card-4", "t5-card-5"];
-
-      await db.batch([
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-1', 'ai_member', ?, ?, '同一時刻A-1', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso1, sameOldIso1),
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-2', 'ai_member', ?, ?, '同一時刻A-2', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso1, sameOldIso1),
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-3', 'ai_member', ?, ?, '同一時刻A-3', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso1, sameOldIso1),
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-4', 'ai_member', ?, ?, '同一時刻B-1', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso2, sameOldIso2),
-        db
-          .prepare(
-            `INSERT INTO tasks (
-               id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at
-             ) VALUES ('t5-card-5', 'ai_member', ?, ?, '同一時刻B-2', 'done', ?, ?)`,
-          )
-          .bind(memberA, fixture.projectId, sameOldIso2, sameOldIso2),
-      ]);
+      const expectedKeys = Array.from(
+        { length: 25 },
+        (_, index) => `t5-card-${String(index + 1).padStart(2, "0")}`,
+      );
+      await db.batch(
+        expectedKeys.map((key, index) => {
+          const stamp = index < 22 ? sameOldIso1 : sameOldIso2;
+          return db
+            .prepare(
+              `INSERT INTO tasks (id, owner_type, owner_member_id, project_id, title, status, created_at, updated_at)
+             VALUES (?, 'ai_member', ?, ?, ?, 'done', ?, ?)`,
+            )
+            .bind(key, memberA, fixture.projectId, key, stamp, stamp);
+        }),
+      );
 
       const boardRes = await userReq(`/api/v1/projects/${fixture.projectId}/board`, "GET");
       expect(boardRes.status).toBe(200);
@@ -2500,13 +2479,13 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
         }>;
       };
       const completed = board.columns.find((c) => c.member_id === memberA)?.groups.completed;
-      expect(completed?.cards).toHaveLength(0);
-      expect(completed?.total_count).toBe(5);
-      expect(completed?.older_count).toBe(5);
+      expect(completed?.cards.map((card) => card.card_key)).toEqual(expectedKeys.slice(0, 20));
+      expect(completed?.total_count).toBe(25);
+      expect(completed?.older_count).toBe(25);
       expect(completed?.has_more).toBe(true);
       expect(completed?.next_cursor).toBeTruthy();
 
-      const collected: string[] = [];
+      const collected = completed?.cards.map((card) => card.card_key) ?? [];
       let cursor: string | null = completed?.next_cursor ?? null;
       let pages = 0;
       while (cursor !== null) {
@@ -2535,6 +2514,82 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
       expect(pages).toBe(3);
       expect(collected).toEqual(expectedKeys);
       expect(new Set(collected).size).toBe(expectedKeys.length);
+    },
+    testTimeout,
+  );
+
+  test(
+    "BT-R4: connection belongs to its member; only a matching current public phase reaches board and page",
+    async () => {
+      const f = await seedFixture();
+      const second = await seedFixture();
+      const db = harness.appDb;
+      const [a, b] = f.members;
+      const { jobId } = await acceptJob(f, a);
+      await db.batch([
+        db
+          .prepare("UPDATE ai_providers SET display_name = '表示専用A' WHERE id = ?")
+          .bind(f.providerId),
+        db
+          .prepare("UPDATE ai_providers SET display_name = '  ' WHERE id = ?")
+          .bind(second.providerId),
+        db.prepare("UPDATE ai_members SET provider_id = ? WHERE id = ?").bind(second.providerId, b),
+        db
+          .prepare("UPDATE ai_jobs SET status = 'running', attempt_generation = 2 WHERE id = ?")
+          .bind(jobId),
+        db
+          .prepare(
+            "INSERT INTO job_live_progress (job_id, attempt_generation, accepted_seq, kind, phase, live_text, updated_at) VALUES (?, 2, 1, 'phase', 'checks_started', 'private-summary-sentinel', ?)",
+          )
+          .bind(jobId, iso()),
+      ]);
+      const url = `/api/v1/projects/${f.projectId}/board`;
+      type Row = { card_key: string; current_stage: string | null };
+      type Col = {
+        member_id: string;
+        connection_label: string | null;
+        groups: { working: { cards: Row[] } };
+      };
+      const head = await userReq(url, "GET");
+      expect(head.status).toBe(200);
+      const body = (await head.json()) as { columns: Col[] };
+      expect(body.columns.find((c) => c.member_id === a)?.connection_label).toBe("表示専用A");
+      expect(body.columns.find((c) => c.member_id === b)?.connection_label).toBeNull();
+      expect(
+        body.columns
+          .find((c) => c.member_id === a)
+          ?.groups.working.cards.find((c) => c.card_key === jobId)?.current_stage,
+      ).toBe("試験を開始");
+      expect(JSON.stringify(body)).not.toContain(f.providerKey);
+      expect(JSON.stringify(body)).not.toContain(f.providerId);
+      expect(JSON.stringify(body)).not.toContain("private-summary-sentinel");
+      async function pageStage() {
+        const res = await userReq(url + "/cards?group=working&member_id=" + a, "GET");
+        expect(res.status).toBe(200);
+        const page = (await res.json()) as { cards: Row[] };
+        expect(JSON.stringify(page)).not.toMatch(/private-summary-sentinel|private-phase-sentinel/);
+        return page.cards.find((c) => c.card_key === jobId)?.current_stage;
+      }
+      expect(await pageStage()).toBe("試験を開始");
+      await db
+        .prepare("UPDATE job_live_progress SET attempt_generation = 1 WHERE job_id = ?")
+        .bind(jobId)
+        .run();
+      expect(await pageStage()).toBeNull();
+      await db
+        .prepare(
+          "UPDATE job_live_progress SET attempt_generation = 2, kind = 'public_summary' WHERE job_id = ?",
+        )
+        .bind(jobId)
+        .run();
+      expect(await pageStage()).toBeNull();
+      await db
+        .prepare(
+          "UPDATE job_live_progress SET kind = 'phase', phase = 'private-phase-sentinel' WHERE job_id = ?",
+        )
+        .bind(jobId)
+        .run();
+      expect(await pageStage()).toBeNull();
     },
     testTimeout,
   );

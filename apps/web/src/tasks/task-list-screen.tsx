@@ -1,5 +1,6 @@
 import { useSearch } from "@tanstack/react-router";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { fetchBoard } from "../board/api";
 import { projects as getProjects } from "./api";
 import { DatePicker, useTokyo } from "./date-picker";
 import { groupedMove, taskGroups } from "./grouping";
@@ -13,7 +14,104 @@ import { TaskEditDialog } from "./task-edit-dialog";
 import { TaskRow } from "./task-row";
 import { type Day, isDay, type Option, type Task } from "./types";
 import "./style.css";
+
+// Read only the initial board per project. Paging across requests has no snapshot token.
+async function readApprovals(projects: readonly Option[], signal: AbortSignal) {
+  const boards = await Promise.all(projects.map(({ id }) => fetchBoard(id, signal)));
+  const ids = new Set<string>();
+  for (const board of boards) {
+    for (const column of board.columns) {
+      const group = column.groups.awaiting_action;
+      if (
+        group.has_more ||
+        group.omitted_count !== 0 ||
+        group.next_cursor !== null ||
+        group.cards.length !== group.total_count
+      )
+        return null;
+      for (const { card_key } of group.cards) {
+        if (!card_key.trim() || ids.has(card_key)) return null;
+        ids.add(card_key);
+      }
+    }
+  }
+  return { complete: true as const, ids: [...ids] };
+}
+
+function useProjectScope(withBoards: boolean) {
+  const [projects, setProjects] = useState<Option[]>([]);
+  const [noProjects, setNoProjects] = useState(false);
+  const [attempt, retry] = useState(0);
+  const [snapshot, setSnapshot] = useState<{
+    attempt: number;
+    approvals: TaskChatNavigation["approvals"];
+  }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void getProjects(signal).then(
+      async (values) => {
+        if (signal.aborted) return;
+        setProjects(values);
+        setNoProjects(false);
+        if (!withBoards) return;
+        const approvals = await readApprovals(values, signal).catch(() => null);
+        if (!signal.aborted) setSnapshot({ attempt, approvals });
+      },
+      () => {
+        if (!signal.aborted) {
+          setNoProjects(true);
+          if (withBoards) setProjects([]);
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [attempt, withBoards]);
+  useEffect(() => {
+    if (!withBoards) return;
+    const invalidate = () => {
+      if (!document.hidden) retry((n) => n + 1);
+    };
+    window.addEventListener("focus", invalidate);
+    window.addEventListener("online", invalidate);
+    window.addEventListener("offline", invalidate);
+    document.addEventListener("visibilitychange", invalidate);
+    return () => {
+      window.removeEventListener("focus", invalidate);
+      window.removeEventListener("online", invalidate);
+      window.removeEventListener("offline", invalidate);
+      document.removeEventListener("visibilitychange", invalidate);
+    };
+  }, [withBoards]);
+  return {
+    projects,
+    noProjects,
+    retry,
+    approvals: snapshot?.attempt === attempt ? snapshot.approvals : null,
+  };
+}
+
+export function RoutedTaskListScreen() {
+  const scope = useProjectScope(true);
+  return <TaskListView scope={scope} chat={{ approvals: scope.approvals }} />;
+}
+
 export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
+  const scope = useProjectScope(false);
+  return <TaskListView scope={scope} chat={chat} />;
+}
+
+function TaskListView({
+  chat,
+  scope: { projects, noProjects, retry },
+}: {
+  chat?:
+    | (Pick<TaskChatNavigation, "approvals"> & Partial<Pick<TaskChatNavigation, "openChat">>)
+    | undefined;
+  scope: ReturnType<typeof useProjectScope>;
+}) {
+  const accordion = useId();
+  const [expandedDay, setExpandedDay] = useState<Day | undefined>(undefined);
   const [showReorderDraft, setShowReorderDraft] = useState(false);
   const state = useSyncExternalStore(tasks.subscribe, tasks.snapshot);
   const {
@@ -50,9 +148,6 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
   const [row, setRow] = useState<Task | null>(null);
   const [proposalArrived, setProposalArrived] = useState(false);
   const [online, setOnline] = useState(() => navigator.onLine);
-  const [projects, setProjects] = useState<Option[]>([]),
-    [noProjects, setNoProjects] = useState(false);
-  const [attempt, retry] = useState(0);
   const box = useRef<HTMLDivElement>(null),
     restored = useRef(false);
   const clock = useTokyo();
@@ -86,21 +181,6 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
       window.removeEventListener("offline", connectivity);
     };
   }, []);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: 再取得カウンタの増加で所属一覧を取り直す起動条件として attempt を依存に意図的に含める
-  useEffect(() => {
-    const controller = new AbortController();
-    void getProjects(controller.signal)
-      .then((values) => {
-        if (!controller.signal.aborted) {
-          setProjects(values);
-          setNoProjects(false);
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setNoProjects(true);
-      });
-    return () => controller.abort();
-  }, [attempt]);
   useLayoutEffect(() => {
     if (!box.current || !data) return;
     if (!restored.current) {
@@ -108,6 +188,13 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
       restored.current = true;
     }
     if (state.focusId && !loading && !failed && !belowFloor) {
+      if (
+        expandedDay !== day &&
+        data.rows.some((r) => r.id === state.focusId && r.status === "done")
+      ) {
+        setExpandedDay(day);
+        return;
+      }
       const target = Array.from(box.current.querySelectorAll<HTMLElement>("[data-task-id]")).find(
         (el) => el.dataset.taskId === state.focusId,
       );
@@ -118,11 +205,12 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
         tasks.consumeFocus();
       }
     }
-  }, [data, loading, failed, belowFloor, state.focusId]);
+  }, [data, loading, failed, belowFloor, state.focusId, expandedDay, day]);
   const select = (d: Day) => {
     if (saving) return;
     tasks.remember(box.current?.scrollTop ?? 0);
     restored.current = false;
+    setExpandedDay(undefined);
     setRow(null);
     setProposalArrived(false);
     tasks.select(d);
@@ -143,20 +231,8 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
   return (
     <section
       aria-label="日付別タスク"
-      className="t25-page mx-auto max-w-[var(--container-conversation)] bg-surface text-foreground rounded-[var(--radius-lg)] p-3 border border-border"
+      className="t25-page mx-auto max-w-[var(--container-conversation)] bg-surface text-foreground"
     >
-      <header className="t25-header">
-        <h1 className="text-xl font-semibold">今日のタスク</h1>
-        <button
-          type="button"
-          className="t25-control t25-primary"
-          aria-label="タスクを追加"
-          disabled={!data || busy || !!failed}
-          onClick={() => open("edit", null)}
-        >
-          ＋ <span className="t25-wide">タスクを</span>追加
-        </button>
-      </header>
       <nav aria-label="表示日" className="t25-datebar">
         <span className="t25-datepill">
           <button
@@ -188,7 +264,25 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
         >
           日付未指定
         </button>
+        {day !== clock && (
+          <button
+            type="button"
+            className="t25-control t25-pill"
+            disabled={saving}
+            onClick={() => select(clock)}
+          >
+            今日
+          </button>
+        )}
       </nav>
+      <button
+        type="button"
+        className="t25-quick"
+        disabled={!data || busy || !!failed}
+        onClick={() => open("edit", null)}
+      >
+        + タスクを追加…
+      </button>
       {needsZone() && <p className="text-sm">日本時間（Asia/Tokyo）の日付で表示しています</p>}
       {noProjects && (
         <p>
@@ -251,11 +345,7 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
         >
           {data && !rows.length && !belowFloor && (
             <>
-              <p className="py-6">
-                {day === null
-                  ? empty(data)
-                  : "この日のタスクはありません。右上の「＋ 追加」またはチャットからAI整理で追加できます。"}
-              </p>
+              <p className="py-6">{day === null ? empty(data) : "この日のタスクはありません。"}</p>
               {day !== null && (!data.any || data.undated > 0) && <p>{empty(data)}</p>}
               {day !== null && data.undated > 0 && (
                 <button type="button" className="t25-control" onClick={() => select(null)}>
@@ -268,9 +358,20 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
             taskGroups(rows).map((group) => (
               <section key={group.key} aria-label={group.title}>
                 <header className="t25-header">
-                  <h2>
-                    {group.title}（{group.rows.length}）
-                  </h2>
+                  {group.key === "done" && (
+                    <h2>
+                      <button
+                        type="button"
+                        className="t25-accordion-toggle"
+                        aria-controls={accordion}
+                        aria-expanded={expandedDay === day}
+                        disabled={locked === "drag"}
+                        onClick={() => setExpandedDay(expandedDay === day ? undefined : day)}
+                      >
+                        <span aria-hidden="true">›</span> 完了（{group.rows.length}件）
+                      </button>
+                    </h2>
+                  )}
                   {group.key === "active" && day !== null && (
                     <button
                       type="button"
@@ -282,34 +383,45 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
                     </button>
                   )}
                 </header>
-                <SortableList
-                  rows={group.rows}
-                  resolveMove={(key, to) => groupedMove(rows, key, to)}
-                  disabled={!canSort(state) || group.rows.length < 2}
-                  settling={saving || loading || (!failed && syncing)}
-                  onGrab={(owner) => {
-                    if (!tasks.lock("drag", owner)) return false;
-                    setProposalArrived(false);
-                    return true;
-                  }}
-                  onCancel={(owner) => {
-                    if (tasks.unlock(owner)) setProposalArrived(false);
-                  }}
-                  onCommit={(move, owner) => void tasks.sort(move, owner)}
+                <div
+                  className={group.key === "done" ? "t25-collapse" : undefined}
+                  id={group.key === "done" ? accordion : undefined}
+                  data-expanded={expandedDay === day}
+                  inert={group.key === "done" && expandedDay !== day}
+                  aria-hidden={group.key === "done" && expandedDay !== day ? true : undefined}
                 >
-                  {(r) => (
-                    <TaskRow
-                      row={r}
-                      projects={projects}
-                      disabled={busy || failed}
-                      open={(mode) => open(mode, r)}
-                    />
-                  )}
-                </SortableList>
+                  <div className={group.key === "done" ? "t25-collapse-inner" : undefined}>
+                    <SortableList
+                      taskCards
+                      rows={group.rows}
+                      resolveMove={(key, to) => groupedMove(rows, key, to)}
+                      disabled={!canSort(state) || group.rows.length < 2}
+                      settling={saving || loading || (!failed && syncing)}
+                      onGrab={(owner) => {
+                        if (!tasks.lock("drag", owner)) return false;
+                        setProposalArrived(false);
+                        return true;
+                      }}
+                      onCancel={(owner) => {
+                        if (tasks.unlock(owner)) setProposalArrived(false);
+                      }}
+                      onCommit={(move, owner) => void tasks.sort(move, owner)}
+                    >
+                      {(r) => (
+                        <TaskRow
+                          row={r}
+                          projects={projects}
+                          disabled={busy || failed}
+                          open={(mode) => open(mode, r)}
+                        />
+                      )}
+                    </SortableList>
+                  </div>
+                </div>
               </section>
             ))}
         </div>
-        <ApprovalPanel chat={chat} />
+        <ApprovalPanel chat={chat} projects={projects} />
       </div>
       {showReorderDraft && (
         <Modal
@@ -336,7 +448,7 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
               type="button"
               onClick={() => {
                 setShowReorderDraft(false);
-                chat.openChat();
+                chat.openChat?.();
               }}
             >
               チャットを開く
@@ -349,6 +461,7 @@ export function TaskListScreen({ chat }: { chat?: TaskChatNavigation } = {}) {
       {locked === "notes" && row && <NoteLinks initial={row} close={close} />}
       {data && locked === "edit" && (
         <Modal
+          editSheet
           title={row ? "タスクを編集" : "タスクを追加"}
           onClose={close}
           locked={saving}
