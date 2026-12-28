@@ -1,11 +1,20 @@
-import { Mic, Paperclip, SendHorizontal } from "lucide-react";
-import { type FormEvent, useCallback, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { Mic, Paperclip, SendHorizontal, Users } from "lucide-react";
+import {
+  type FormEvent,
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Button } from "../components/ui/button";
 import type { NoteIndex } from "../documents/note-index";
 import type { NoteScope } from "../documents/note-reference";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
 import {
   type ComposerController,
+  clearCapturedQuote,
   explicitRecipients,
   storageBlocked,
   useConversationComposerController,
@@ -164,7 +173,7 @@ export function ComposerSurface({
   const ids = draft.recipientMemberIds;
   const selectedMember =
     ids.length === 1 ? (activeCandidates.find((m) => m.id === ids[0]) ?? null) : null;
-  // Presentation only: a stale or empty selection is never labelled "all".
+  // Empty is the default display, not a send target. Keep the pending explicit-one exception.
   const allSelected =
     stageOne &&
     !(preferExplicitSingleRecipient && ids.length === 1) &&
@@ -195,6 +204,13 @@ export function ComposerSurface({
   const isStorageBlocked = storageBlocked(outboxSnapshot);
   const authBlocked = outboxSnapshot.meta?.auth_paused === true;
 
+  const quoteLocked = readOnly || submitting || authBlocked || !!draft.saveOutcomeUnknown;
+  const clearQuote = () => {
+    if (!quoteLocked && draft.quote && controller.getDraft() === draft) {
+      controller.setDraft((prev) => clearCapturedQuote(prev, draft));
+    }
+  };
+
   const canSubmit =
     !readOnly &&
     !submitting &&
@@ -222,6 +238,19 @@ export function ComposerSurface({
     <form
       data-cv-composer={stageOne || undefined}
       onSubmit={handleSubmit}
+      onKeyDown={(event) => {
+        if (
+          event.key !== "Escape" ||
+          event.defaultPrevented ||
+          composing.current ||
+          event.nativeEvent.isComposing ||
+          quoteLocked ||
+          !draft.quote
+        )
+          return;
+        event.preventDefault();
+        clearQuote();
+      }}
       data-testid={`conversation-composer-${surfaceId}`}
       className={
         compact
@@ -229,6 +258,7 @@ export function ComposerSurface({
           : "shrink-0 space-y-2 border-t border-border bg-surface px-4 py-3"
       }
     >
+      <QuotePreview key={surfaceId} quote={draft.quote} clear={clearQuote} locked={quoteLocked} />
       <div className="cv-address-row flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <div
           className={
@@ -243,79 +273,15 @@ export function ComposerSurface({
             </span>
           )}
           {multiPicker && (
-            <details className="cv-picker">
-              <summary aria-label="宛先の選択">
-                {stageOne ? (
-                  allSelected || ids.length === 0 ? (
-                    <span className="cv-recipient">
-                      {allSelected ? "宛先：全員" : "宛先を選択"}{" "}
-                      <span className="cv-caret" aria-hidden="true">
-                        ▾
-                      </span>
-                    </span>
-                  ) : (
-                    <>
-                      {ids.slice(0, 4).map((id, i) => {
-                        const member = activeCandidates.find((m) => m.id === id);
-                        const name = member?.name ?? "選択不可";
-                        return (
-                          <span
-                            className="cv-recipient cv-name-chip"
-                            data-wide={i >= 2 || undefined}
-                            key={id}
-                          >
-                            <span className="cv-initial" aria-hidden="true">
-                              {member ? Array.from(name)[0] : "?"}
-                            </span>
-                            <span className="cv-chip-text">{name}</span>
-                          </span>
-                        );
-                      })}
-                      {ids.length > 2 && (
-                        <span className="cv-recipient cv-more-small">+{ids.length - 2}</span>
-                      )}
-                      {ids.length > 4 && (
-                        <span className="cv-recipient cv-more-wide">+{ids.length - 4}</span>
-                      )}
-                      <span className="cv-caret" aria-hidden="true">
-                        ▾
-                      </span>
-                    </>
-                  )
-                ) : ids.length === 0 ? (
-                  <span className="cv-recipient">宛先：全員 ▾</span>
-                ) : (
-                  ids.map((id) => (
-                    <span key={id} className="cv-recipient">
-                      宛先：{activeCandidates.find((m) => m.id === id)?.name ?? "選択不可"} ▾
-                    </span>
-                  ))
-                )}
-              </summary>
-              <fieldset disabled={readOnly || membersLoading || submitting || !!membersError}>
-                <legend>送信する相手を選択</legend>
-                <button type="button" onClick={() => changeIds(activeCandidates.map((m) => m.id))}>
-                  宛先：全員 ▾
-                </button>
-                <button type="button" onClick={() => changeIds([])}>
-                  選択解除
-                </button>
-                {activeCandidates.map((m) => (
-                  <label key={m.id}>
-                    <input
-                      type="checkbox"
-                      checked={ids.includes(m.id)}
-                      onChange={(event) =>
-                        changeIds(
-                          event.target.checked ? [...ids, m.id] : ids.filter((id) => id !== m.id),
-                        )
-                      }
-                    />
-                    {m.name}
-                  </label>
-                ))}
-              </fieldset>
-            </details>
+            <RecipientPicker
+              key={surfaceId}
+              stageOne={stageOne}
+              active={activeCandidates}
+              ids={ids}
+              allSelected={allSelected}
+              disabled={readOnly || membersLoading || submitting || !!membersError}
+              change={changeIds}
+            />
           )}
           {/* 通常面は上のピッカーだけで選択する。旧形の指名先セレクトは維持する。 */}
           {!stageOne && (
@@ -475,6 +441,251 @@ export function ComposerSurface({
         </div>
       ) : null}
     </form>
+  );
+}
+
+type DraftQuote = NonNullable<ComposerDraftState["quote"]>;
+
+/** Keep only this surface's former preview for the 100ms exit. It is never send input. */
+function QuotePreview({
+  quote,
+  clear,
+  locked,
+}: {
+  quote: ComposerDraftState["quote"] | undefined;
+  clear: () => void;
+  locked: boolean;
+}) {
+  const [previous, setPrevious] = useState<DraftQuote | null>(quote ?? null);
+  useLayoutEffect(() => {
+    if (quote) {
+      setPrevious(quote);
+      return;
+    }
+    if (!previous) return;
+    const timer = window.setTimeout(() => setPrevious(null), 100);
+    return () => window.clearTimeout(timer);
+  }, [quote, previous]);
+  const visible = quote ?? previous;
+  if (!visible) return null;
+  return (
+    <div
+      className="cv-quote-motion"
+      data-closing={!quote || undefined}
+      aria-hidden={!quote || undefined}
+    >
+      <div className="cv-quote-clip">
+        <div className="cv-quote-preview">
+          <span
+            className="cv-quote-line"
+            style={{ backgroundColor: visible.memberColor ?? "#80868b" }}
+          />
+          <div className="cv-quote-copy">
+            <strong>↩ {visible.authorName} の発言を引用</strong>
+            <span>{visible.excerpt}</span>
+          </div>
+          <button type="button" aria-label="引用を解除" disabled={locked || !quote} onClick={clear}>
+            ×
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RecipientPicker({
+  stageOne,
+  active,
+  ids,
+  allSelected,
+  disabled,
+  change,
+}: {
+  stageOne: boolean;
+  active: readonly ConversationMember[];
+  ids: readonly string[];
+  allSelected: boolean;
+  disabled: boolean;
+  change: (next: readonly string[]) => void;
+}) {
+  const root = useRef<HTMLDetailsElement>(null);
+  const trigger = useRef<HTMLElement>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const description = useId();
+  useLayoutEffect(() => () => window.clearTimeout(timer.current), []);
+  const cancelClose = () => {
+    window.clearTimeout(timer.current);
+    if (root.current) delete root.current.dataset.closing;
+  };
+  const open = () => {
+    if (!root.current) return;
+    cancelClose();
+    root.current.open = true;
+  };
+  const close = (restoreFocus: boolean) => {
+    const d = root.current;
+    if (!d?.open) return;
+    cancelClose();
+    d.dataset.closing = "true";
+    if (restoreFocus) trigger.current?.focus();
+    timer.current = window.setTimeout(() => {
+      d.open = false;
+      delete d.dataset.closing;
+    }, 100);
+  };
+  const partial = stageOne && ids.length > 0 && !allSelected;
+  return (
+    <div className="cv-recipient-picker">
+      {partial && (
+        <div className="cv-recipient-chips">
+          {ids.slice(0, 4).map((id, i) => {
+            const member = active.find((m) => m.id === id);
+            const name = member?.name ?? "選択不可";
+            return (
+              <span className="cv-recipient cv-name-chip" data-wide={i >= 2 || undefined} key={id}>
+                <button
+                  type="button"
+                  aria-label={`${name}の宛先選択を開く`}
+                  onClick={() => {
+                    open();
+                    trigger.current?.focus();
+                  }}
+                >
+                  <span className="cv-initial" aria-hidden="true">
+                    {member ? Array.from(name)[0] : "?"}
+                  </span>
+                  <span className="cv-chip-text">{name}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`${name}を宛先から外す`}
+                  disabled={disabled}
+                  onClick={() => {
+                    trigger.current?.focus();
+                    change(ids.filter((v) => v !== id));
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+      <details
+        ref={root}
+        className="cv-picker"
+        onBlur={(event) => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget))
+            close(false);
+        }}
+        onKeyDown={(event) => {
+          if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+          const d = event.currentTarget;
+          if (event.key === "Tab" && d.dataset.closing) {
+            // Skip controls disappearing during the exit; retain native tab order.
+            cancelClose();
+            d.open = false;
+            return;
+          }
+          if (event.key === "Escape" && d.open) {
+            event.preventDefault();
+            event.stopPropagation();
+            close(true);
+            return;
+          }
+          if (
+            event.key === "Enter" &&
+            event.target instanceof HTMLInputElement &&
+            event.target.type === "checkbox"
+          ) {
+            event.preventDefault();
+            event.target.click();
+            return;
+          }
+          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+          event.preventDefault();
+          open();
+          const options = Array.from(
+            d.querySelectorAll<HTMLElement>("fieldset button:enabled, fieldset input:enabled"),
+          );
+          if (!options.length) return;
+          const at = options.indexOf(document.activeElement as HTMLElement);
+          const next = event.key === "ArrowDown" ? at + 1 : at < 0 ? options.length - 1 : at - 1;
+          options[(next + options.length) % options.length]?.focus();
+        }}
+      >
+        <summary
+          ref={trigger}
+          aria-label="宛先の選択"
+          onClick={(event) => {
+            event.preventDefault();
+            if (root.current?.open && !root.current.dataset.closing) close(true);
+            else open();
+          }}
+        >
+          {stageOne && partial ? (
+            <>
+              {ids.length > 2 && (
+                <span className="cv-recipient cv-more-small">+{ids.length - 2}</span>
+              )}
+              {ids.length > 4 && (
+                <span className="cv-recipient cv-more-wide">+{ids.length - 4}</span>
+              )}
+              <span className="cv-caret" aria-hidden="true">
+                ▾
+              </span>
+            </>
+          ) : stageOne || ids.length === 0 ? (
+            <span className="cv-recipient">
+              宛先：全員{" "}
+              <span className="cv-caret" aria-hidden="true">
+                ▾
+              </span>
+            </span>
+          ) : (
+            ids.map((id) => (
+              <span key={id} className="cv-recipient">
+                宛先：{active.find((m) => m.id === id)?.name ?? "選択不可"} ▾
+              </span>
+            ))
+          )}
+        </summary>
+        <fieldset disabled={disabled}>
+          <legend>送信する相手を選択</legend>
+          <button
+            type="button"
+            className="cv-everyone"
+            aria-label="宛先：全員 ▾"
+            aria-describedby={description}
+            onClick={() => {
+              change(active.map((m) => m.id));
+              close(true);
+            }}
+          >
+            <Users size={16} aria-hidden="true" />
+            <span>
+              全員<small id={description}>メンバー全員へ送信</small>
+            </span>
+          </button>
+          <button type="button" onClick={() => change([])}>
+            選択解除
+          </button>
+          {active.map((m) => (
+            <label key={m.id}>
+              <input
+                type="checkbox"
+                checked={ids.includes(m.id)}
+                onChange={(event) =>
+                  change(event.target.checked ? [...ids, m.id] : ids.filter((id) => id !== m.id))
+                }
+              />
+              {m.name}
+            </label>
+          ))}
+        </fieldset>
+      </details>
+    </div>
   );
 }
 
@@ -678,8 +889,16 @@ function LegacyPendingComposer({
             conversation_id: id,
             content_md: content,
             recipients: [{ member_id: member }],
+            ...(latest.quote ? { quote_message_id: latest.quote.messageId } : {}),
           }),
-        complete: () => {
+        complete: (real) => {
+          // The store owns promotion and the send lifecycle. Only remove the quote
+          // acknowledged by the successful enqueue, from the real conversation.
+          if (latest.quote) {
+            conversationSessionStore.setComposerDraft(real.threadConversationId, (prev) =>
+              clearCapturedQuote(prev, latest),
+            );
+          }
           if (current()) onEnqueued?.();
         },
       },

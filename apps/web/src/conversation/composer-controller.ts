@@ -16,6 +16,15 @@ export interface ComposerController {
   submit(): Promise<void>;
 }
 
+/** On success, omit the captured quote key rather than leaving a null/undefined key. */
+export function clearCapturedQuote(
+  current: ComposerDraftState,
+  captured: ComposerDraftState,
+): ComposerDraftState {
+  const { quote, ...withoutQuote } = current;
+  return captured.quote && quote?.messageId === captured.quote.messageId ? withoutQuote : current;
+}
+
 /** The existing outbox supports exactly one explicit recipient, not a fan-out. */
 export function explicitRecipients(
   ids: readonly string[],
@@ -98,12 +107,9 @@ export function useConversationComposerController(
       kind: "conversation",
       subscribe: (notify) => conversationSessionStore.subscribeView(conversationId, notify),
       getDraft,
-      setDraft: (patch) => {
-        if (!getDraft().saveOutcomeUnknown)
-          conversationSessionStore.setComposerDraft(conversationId, patch);
-      },
+      setDraft: (patch) => conversationSessionStore.setComposerDraft(conversationId, patch),
       isSubmitting,
-      isReadOnly: () => getDraft().saveOutcomeUnknown === true,
+      isReadOnly: () => false,
       replaceDraftText(before, after) {
         if (engine.getSnapshot().meta?.auth_paused || isSubmitting()) return false;
         const latest = getDraft();
@@ -167,13 +173,15 @@ export function useConversationComposerController(
             conversation_id: capturedConversationId,
             content_md: capturedContent,
             recipients: capturedRecipients,
+            ...(latest.quote ? { quote_message_id: latest.quote.messageId } : {}),
           });
 
           if (result.ok) {
             // 保存した入力だけをクリアし、保存後に書き足された入力は消さない（判断5）
             conversationSessionStore.setComposerDraft(capturedConversationId, (prev) => {
               const previousIds = selectedRecipientIds(prev);
-              if (previousIds.length !== 1 || previousIds[0] !== memberId) return prev;
+              const cleared = clearCapturedQuote(prev, latest);
+              if (previousIds.length !== 1 || previousIds[0] !== memberId) return cleared;
               let remaining = "";
               if (prev.content === capturedContent) {
                 remaining = "";
@@ -183,7 +191,7 @@ export function useConversationComposerController(
                 remaining = prev.content;
               }
               return {
-                ...prev,
+                ...cleared,
                 content: remaining,
                 saveError: null,
               };

@@ -7,6 +7,11 @@ import { ComposerSurface, explicitRecipients, storageBlocked } from "./composer"
 import { localComposerController } from "./composer-controller-local";
 import { matchesThread } from "./landing";
 import type { PendingOriginDisplay } from "./pending-thread-origin";
+import {
+  connectedPendingHost,
+  type PendingOriginGrant,
+  pendingEditorReady,
+} from "./pending-thread-presentation";
 import type { BoundThread, PendingThreadSlot } from "./pending-thread-slot";
 import { conversationSessionStore as store } from "./store";
 import type { ConversationMember } from "./types";
@@ -15,6 +20,10 @@ type Props = {
   slot: PendingThreadSlot;
   state: NonNullable<ReturnType<PendingThreadSlot["get"]>>;
   portal: HTMLElement;
+  /** A dedicated workspace attaches its portal after selecting the target.
+   * A caller supplying its own connected portal need not supply this host. */
+  host?: HTMLElement | null;
+  preparing?: boolean;
   visible: boolean;
   eligibleRoot: () => boolean;
   revalidateOrigin?: () => boolean;
@@ -41,71 +50,27 @@ function originGeneration(snapshot: ReturnType<typeof useOutboxSnapshot>): numbe
   return meta.auth_generation;
 }
 
-function PendingOriginCard({ props }: { props: Props }) {
-  const engine = useOutboxEngine();
-  const snap = useOutboxSnapshot();
-  const activation = props.state.local.binding.activation;
-  const generationLive = useRef(false);
-  const [grant, setGrant] = useState<{
-    engine: typeof engine;
-    activation: symbol;
-    generation: number | null;
-  } | null>(null);
-  useLayoutEffect(() => {
-    const read = () => {
-      try {
-        return originGeneration(engine.getSnapshot());
-      } catch {
-        return null;
-      }
-    };
-    const generation = read();
-    generationLive.current = generation !== null;
-    setGrant({ engine, activation, generation });
-    // Once unknown or revoked, never restore the old origin card from cached text.
-    const unsub = engine.subscribeSnapshot((next) => {
-      if (originGeneration(next) !== generation || read() !== generation) {
-        generationLive.current = false;
-        setGrant((old) =>
-          old?.engine === engine && old.activation === activation
-            ? { ...old, generation: null }
-            : old,
-        );
-      }
-    });
-    if (read() !== generation) {
-      generationLive.current = false;
-      setGrant({ engine, activation, generation: null });
-    }
-    return () => {
-      generationLive.current = false;
-      unsub();
-    };
-  }, [activation, engine]);
+function readOrigin(props: Props): PendingOriginDisplay | null {
+  try {
+    return props.eligibleRoot() ? (props.readOrigin?.() ?? null) : null;
+  } catch {
+    return null;
+  }
+}
 
-  const fresh = () => {
-    try {
-      return originGeneration(engine.getSnapshot());
-    } catch {
-      return null;
-    }
-  };
+function PendingOriginCard({ props, authorized }: { props: Props; authorized: () => boolean }) {
   const grantValid = () =>
-    generationLive.current &&
+    authorized() &&
     props.visible &&
     !props.blocked &&
-    props.state.phase === "edit" &&
-    props.slot.get() === props.state &&
-    grant !== null &&
-    grant.engine === engine &&
-    grant.activation === activation &&
-    grant.generation !== null &&
-    grant.generation === originGeneration(snap) &&
-    grant.generation === fresh();
-  // Resolve again after commit; a render-time candidate is not authority to
-  // write. Re-read the engine and slot, and let the slot reject user edits.
+    props.state.phase !== "unknown-create" &&
+    props.state.phase !== "unknown-save" &&
+    props.slot.get() === props.state;
+
+  // Seed only an untouched edit. Display itself remains available during a
+  // guarded create; no draft content is ever used as the source.
   useLayoutEffect(() => {
-    if (!props.readInitialRecipient || !grantValid()) return;
+    if (!props.readInitialRecipient || props.state.phase !== "edit" || !grantValid()) return;
     let id: string | null;
     try {
       id = props.eligibleRoot() ? props.readInitialRecipient() : null;
@@ -114,13 +79,8 @@ function PendingOriginCard({ props }: { props: Props }) {
     }
     if (id && grantValid()) props.slot.applyInitialRecipient(props.state, id);
   });
-  if (!grantValid() || !props.readOrigin) return null;
-  let origin: PendingOriginDisplay | null;
-  try {
-    origin = props.eligibleRoot() ? props.readOrigin() : null;
-  } catch {
-    return null;
-  }
+  if (!grantValid()) return null;
+  const origin = readOrigin(props);
   if (!origin) return null;
   return (
     <section
@@ -147,6 +107,7 @@ function PendingOriginCard({ props }: { props: Props }) {
 
 export function PendingThreadPanel(props: Props) {
   const engine = useOutboxEngine(),
+    snap = useOutboxSnapshot(),
     live = useRef<Props | null>(null),
     ime = useRef(false);
   useLayoutEffect(() => {
@@ -159,35 +120,66 @@ export function PendingThreadPanel(props: Props) {
   const { binding: b, draft } = state.local;
   const surfaceId = `pending-${b.rootMessageId}`;
   const requiresOriginGrant = props.readOrigin !== undefined;
-  const activationGrant = useRef<{ generation: number | undefined; valid: boolean } | null>(null);
+  const [, publishGrant] = useState<PendingOriginGrant | null>(null);
   useLayoutEffect(() => {
-    void b.activation;
-    const first = engine.getSnapshot();
-    const grant = {
-      generation: first.meta?.auth_generation,
-      valid: requiresOriginGrant
-        ? originGeneration(first) !== null
-        : !storageBlocked(first) && first.meta?.logged_out !== true,
+    const activation = b.activation;
+    let active = true;
+    const observe = (next: ReturnType<typeof useOutboxSnapshot>) => {
+      if (!active) return;
+      const generation = originGeneration(next);
+      const stopped = next.meta?.auth_paused === true || next.meta?.logged_out === true;
+      // Keep this presentation lease across temporary React unmounts of the
+      // same store session/activation. Unmount must not undo a revocation.
+      const previous = slot.getOriginGrant(activation, engine);
+      const grant = slot.observeOriginGrant(activation, engine, generation, stopped);
+      if (grant !== previous) publishGrant(grant);
     };
-    activationGrant.current = grant;
-    const unsub = engine.subscribeSnapshot?.((next) => {
-      if (
-        storageBlocked(next) ||
-        next.meta?.logged_out === true ||
-        next.meta?.auth_generation !== grant.generation
-      )
-        grant.valid = false;
-    });
+    const unsub = engine.subscribeSnapshot?.(observe);
+    observe(engine.getSnapshot());
     return () => {
+      active = false;
       unsub?.();
-      activationGrant.current = null;
     };
-  }, [b.activation, engine, requiresOriginGrant]);
+  }, [b.activation, engine, slot]);
+
+  // Only a grant for this activation and this exact generation authorizes
+  // source display. Observe both the render snapshot and the live snapshot.
+  const authorized = () => {
+    const grant = slot.getOriginGrant(b.activation, engine);
+    return (
+      grant?.kind === "granted" &&
+      grant.generation === originGeneration(snap) &&
+      grant.generation === originGeneration(engine.getSnapshot())
+    );
+  };
+
+  // ThreadPanels may connect this portal after the pending target is selected.
+  // Mount the actual editor only after its first connected, verified paint,
+  // not into the detached portal. Subsequent host/tab handoff retains the
+  // same mounted controller and the authorization state of this activation.
+  const [presented, setPresented] = useState<symbol | null>(null);
+  const dedicatedHost = props.host !== undefined;
+  const connected = dedicatedHost ? connectedPendingHost(portal, props.host) : portal.isConnected;
+  useLayoutEffect(() => {
+    if (!dedicatedHost || presented === b.activation) return;
+    if (
+      pendingEditorReady({
+        connected,
+        visible,
+        preparing: props.preparing === true,
+        authorized: authorized(),
+        originVerified: readOrigin(props) !== null,
+      })
+    )
+      setPresented(b.activation);
+  });
+  const showEditor = !dedicatedHost || presented === b.activation;
   const isEligible = (real: BoundThread | null) => {
     const v = live.current;
     if (
       !v ||
       !v.visible ||
+      !showEditor ||
       v.blocked ||
       v.slot !== slot ||
       slot.get()?.local.binding !== b ||
@@ -217,8 +209,9 @@ export function PendingThreadPanel(props: Props) {
     // Never convert a revoked authentication context into permission to retry.
     // Standalone adapters with no origin evidence cannot infer access from a
     // generation value; their supplied eligibility guard remains authoritative.
-    const grant = activationGrant.current;
-    let valid = !!grant?.valid && grant.generation === generation;
+    let valid = requiresOriginGrant
+      ? authorized()
+      : !storageBlocked(first) && first.meta?.logged_out !== true;
     const check = () => {
       const snap = engine.getSnapshot();
       return (
@@ -304,9 +297,24 @@ export function PendingThreadPanel(props: Props) {
     send,
     () => live.current?.slot === slot && live.current.state === state && live.current.visible,
   );
+  if (!showEditor) {
+    if (!connected || !visible) return null;
+    return createPortal(
+      <section aria-label="スレッドの準備" className="g3-detail min-w-0 px-3 py-2">
+        <p role="status">分岐元と投稿先を確認しています。入力は保持されます。</p>
+        <button type="button" disabled={busy} onClick={props.close}>
+          閉じる
+        </button>
+        <button type="button" disabled={busy} onClick={() => slot.discard(state)}>
+          スレッドを閉じる
+        </button>
+      </section>,
+      portal,
+    );
+  }
   return createPortal(
     <section
-      hidden={!visible}
+      hidden={!visible || (dedicatedHost && !connected)}
       data-testid={`inline-thread-pending-${b.rootMessageId}`}
       data-cv-thread=""
       data-g3-parent={b.parentId}
@@ -318,7 +326,9 @@ export function PendingThreadPanel(props: Props) {
       <h3 className="border-b border-border px-3 py-2 text-sm font-semibold">
         {state.real?.title || "未確定のスレッド"}
       </h3>
-      {(props.readOrigin || props.readInitialRecipient) && <PendingOriginCard props={props} />}
+      {(props.readOrigin || props.readInitialRecipient) && (
+        <PendingOriginCard props={props} authorized={authorized} />
+      )}
       <ComposerSurface
         controller={controller}
         preferExplicitSingleRecipient

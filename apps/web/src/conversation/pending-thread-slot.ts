@@ -4,12 +4,15 @@ import {
   localInputRemaining,
   openLocalPending,
 } from "./pending-thread-local";
+import { observePendingOriginGrant, type PendingOriginGrant } from "./pending-thread-presentation";
 import { ConversationSessionStore, type KnownPendingThread } from "./store";
 import type { ComposerDraftState } from "./types";
 
 export type BoundThread = Readonly<{ id: string; title: string; archived: boolean }>;
 type Phase = "edit" | "creating" | "saving" | "unknown-create" | "unknown-save";
 type Snapshot = Readonly<{
+  /** The store-issued pending session, not a UI-generated epoch. */
+  sessionId: string;
   local: Local;
   phase: Phase;
   real: BoundThread | null;
@@ -60,6 +63,11 @@ export class PendingThreadSlot {
   private readonly listeners = new Set<() => void>();
   private readonly mounted = new Set<symbol>();
   private unsubscribe: (() => void) | null = null;
+  private originGrant: {
+    activation: symbol;
+    authority: object;
+    grant: PendingOriginGrant;
+  } | null = null;
 
   private readonly ownerStore: ConversationSessionStore;
   readonly handoffConfirmed: boolean;
@@ -71,6 +79,31 @@ export class PendingThreadSlot {
 
   usesStore(store: ConversationSessionStore) {
     return this.ownerStore === store;
+  }
+
+  observeOriginGrant(
+    activation: symbol,
+    authority: object,
+    generation: number | null,
+    stopped: boolean,
+  ): PendingOriginGrant {
+    if (this.binding?.activation !== activation) return { kind: "revoked" };
+    const previous = this.originGrant;
+    const grant =
+      previous?.activation === activation
+        ? previous.authority === authority
+          ? observePendingOriginGrant(previous.grant, generation, stopped)
+          : ({ kind: "revoked" } as const)
+        : observePendingOriginGrant({ kind: "awaiting" }, generation, stopped);
+    this.originGrant = { activation, authority, grant };
+    return grant;
+  }
+
+  getOriginGrant(activation: symbol, authority: object): PendingOriginGrant | null {
+    const current = this.originGrant;
+    return current?.activation === activation && current.authority === authority
+      ? current.grant
+      : null;
   }
 
   attach(owner: symbol) {
@@ -111,6 +144,7 @@ export class PendingThreadSlot {
     this.session = "";
     this.snapshot = null;
     this.draftRef = null;
+    this.originGrant = null;
     this.unsubscribe?.();
     this.unsubscribe = null;
   }
@@ -160,6 +194,7 @@ export class PendingThreadSlot {
       return prev;
     this.draftRef = draft;
     this.snapshot = {
+      sessionId: this.session,
       local: {
         kind: "local_pending_thread",
         binding: b,

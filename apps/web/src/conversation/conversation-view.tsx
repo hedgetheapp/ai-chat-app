@@ -28,8 +28,10 @@ import { ConversationComposer, storageBlocked } from "./composer";
 import { ConfirmBar } from "./confirm-bar";
 import { ConversationStopBar } from "./conversation-stop";
 import { openPendingFromMessage } from "./pending-thread-entry";
+import type { PendingThreadBinding } from "./pending-thread-local";
 import { verifiedPendingInitialRecipient, verifiedPendingOrigin } from "./pending-thread-origin";
 import { PendingThreadPanel } from "./pending-thread-panel";
+import { matchesConfirmedPendingHandoff, samePendingSource } from "./pending-thread-presentation";
 import "./stage-one.css";
 import { InlineThread } from "./inline-thread";
 import { originalRecipient } from "./job-status-bar";
@@ -1344,27 +1346,44 @@ export function ConversationView({
     [engine],
   );
 
-  // Both consumers require the same rendered and current evidence. Re-read
-  // inside each callback so a value from a prior paint is never reused.
-  function readPendingOriginEvidence(): Parameters<typeof verifiedPendingOrigin> | null {
-    const w = activeWorkspace.current,
-      b = workspace?.pending?.local.binding;
+  // Read the same ordinary public root for display, create and enqueue.
+  // A pending surface requires its connected host and its exact binding.
+  // After atomic promotion that pending portal can disappear before the
+  // confirmed ThreadHandoff mounts. Do not mistake that owned transition for
+  // a user selecting a different root, but still re-read the parent evidence.
+  function readPendingRootEvidence(
+    b: PendingThreadBinding,
+    allowConfirmed = false,
+  ): Parameters<typeof verifiedPendingOrigin> | null {
+    const w = activeWorkspace.current;
     if (
       !w ||
-      !b ||
       !visible ||
       b.parentId !== conversationId ||
       b.projectId !== projectId ||
       b.owner !== pendingOwner ||
       b.surface !== surface.current ||
-      w.slot.get()?.local.binding !== b ||
-      w.tab !== "thread" ||
-      w.path !== b.path ||
-      w.portal?.parentNode !== w.host ||
-      !w.host?.isConnected ||
-      w.host.closest("[hidden]")
+      w.path !== b.path
     )
       return null;
+
+    const entry =
+      conversationSessionStore.getViewState(conversationId).expandedThreads[b.rootMessageId];
+    if (!entry || entry.rootMessageId !== b.rootMessageId) return null;
+    if (entry.threadConversationId === null) {
+      if (
+        w.slot.get()?.local.binding !== b ||
+        w.tab !== "thread" ||
+        w.portal?.parentNode !== w.host ||
+        !w.host?.isConnected ||
+        w.host.closest("[hidden]")
+      )
+        return null;
+    } else {
+      if (!allowConfirmed || entry.verifiedParent !== true) return null;
+      if (!matchesConfirmedPendingHandoff(b, entry.threadConversationId, w.target)) return null;
+    }
+
     const snapshot = conversationSession(engine, conversationId).snapshot();
     if (
       snapshot.syncError ||
@@ -1376,6 +1395,26 @@ export function ConversationView({
       snapshot.displayState.rows.some((r) => r.kind === "local" && r.entry.state === "paused_auth")
     )
       return null;
+
+    // Scope, public root and body have to agree in both evidence sets. The
+    // existing verifiedPendingOrigin also compares exact source text and
+    // timestamps when producing the display or initial-recipient identity.
+    const rootFrom = (rows: readonly ConversationDisplayRow[]) => {
+      const roots = rows.filter((r) => r.message_id === b.rootMessageId);
+      const root = roots[0];
+      return roots.length === 1 &&
+        root?.kind === "confirmed" &&
+        root.display_category === "normal" &&
+        root.has_body &&
+        root.message.id === b.rootMessageId &&
+        root.message.sender_member_id === b.rootMemberId &&
+        isPublicThreadRoot(root.message, conversationId, projectId)
+        ? root.message
+        : null;
+    };
+    const shown = rootFrom(session.displayState.rows);
+    const fresh = rootFrom(snapshot.displayState.rows);
+    if (!samePendingSource(shown, fresh)) return null;
     return [b, session.displayState.rows, snapshot.displayState.rows, allMembers, candidateMembers];
   }
 
@@ -1396,9 +1435,12 @@ export function ConversationView({
         workspace.pending.local.binding.owner === pendingOwner &&
         workspace.pending.local.binding.path === workspace.path && (
           <PendingThreadPanel
+            key={`${workspace.pending.local.binding.parentId}:${workspace.pending.local.binding.rootMessageId}:${workspace.pending.sessionId}`}
             slot={workspace.slot}
             state={workspace.pending}
             portal={workspace.portal}
+            host={workspace.host}
+            preparing={membersLoading}
             visible={visible && workspace.tab === "thread" && !!workspace.host?.isConnected}
             members={candidateMembers}
             blocked={
@@ -1409,93 +1451,22 @@ export function ConversationView({
               !!membersError
             }
             eligibleRoot={() => {
-              const w = activeWorkspace.current,
-                b = workspace.pending?.local.binding;
-              if (
-                !w ||
-                !b ||
-                !visible ||
-                w.slot.get()?.local.binding !== b ||
-                w.tab !== "thread" ||
-                w.path !== b.path ||
-                w.portal?.parentNode !== w.host ||
-                !w.host?.isConnected ||
-                w.host.closest("[hidden]")
-              )
-                return false;
-              const snapshot = conversationSession(engine, conversationId).snapshot();
-              if (
-                snapshot.syncError ||
-                !snapshot.hasCaughtUpToBoundary ||
-                snapshot.displayState.rows.some(
-                  (r) => r.kind === "local" && r.entry.state === "paused_auth",
-                )
-              )
-                return false;
-              const roots = snapshot.displayState.rows.filter(
-                (r) => r.message_id === b.rootMessageId,
-              );
-              const root = roots[0];
-              return (
-                roots.length === 1 &&
-                !!root &&
-                root.kind === "confirmed" &&
-                root.display_category === "normal" &&
-                root.has_body &&
-                root.message.id === b.rootMessageId &&
-                root.message.sender_member_id === b.rootMemberId &&
-                isPublicThreadRoot(root.message, conversationId, projectId)
-              );
+              const b = workspace.pending?.local.binding;
+              return !!b && readPendingRootEvidence(b) !== null;
             }}
             revalidateOrigin={() => {
-              const w = activeWorkspace.current;
               const b = workspace.pending?.local.binding;
-              if (
-                !w ||
-                !b ||
-                !visible ||
-                w.path !== b.path ||
-                w.tab !== "thread" ||
-                b.owner !== pendingOwner ||
-                b.parentId !== conversationId ||
-                b.projectId !== projectId
-              )
-                return false;
-              const entry =
-                conversationSessionStore.getViewState(conversationId).expandedThreads[
-                  b.rootMessageId
-                ];
-              if (!entry || entry.rootMessageId !== b.rootMessageId) return false;
-              const fresh = conversationSession(engine, conversationId).snapshot();
-              if (
-                fresh.syncError ||
-                !fresh.hasCaughtUpToBoundary ||
-                fresh.displayState.conversation_id !== conversationId ||
-                fresh.displayState.rows.some(
-                  (r) => r.kind === "local" && r.entry.state === "paused_auth",
-                )
-              )
-                return false;
-              const roots = fresh.displayState.rows.filter((r) => r.message_id === b.rootMessageId);
-              const root = roots[0];
-              return (
-                roots.length === 1 &&
-                !!root &&
-                root.kind === "confirmed" &&
-                root.display_category === "normal" &&
-                root.has_body &&
-                root.message.id === b.rootMessageId &&
-                root.message.sender_member_id === b.rootMemberId &&
-                isPublicThreadRoot(root.message, conversationId, projectId)
-              );
+              return !!b && readPendingRootEvidence(b, true) !== null;
             }}
             readOrigin={() => {
-              const evidence = readPendingOriginEvidence();
-              return evidence && verifiedPendingOrigin(...evidence);
+              const b = workspace.pending?.local.binding;
+              const evidence = b && readPendingRootEvidence(b);
+              return evidence ? verifiedPendingOrigin(...evidence) : null;
             }}
             readInitialRecipient={() => {
-              const evidence = readPendingOriginEvidence();
-              return evidence && verifiedPendingInitialRecipient(...evidence);
+              const b = workspace.pending?.local.binding;
+              const evidence = b && readPendingRootEvidence(b);
+              return evidence ? verifiedPendingInitialRecipient(...evidence) : null;
             }}
             close={() => workspace.close()}
             onSent={() => {
