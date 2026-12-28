@@ -1714,3 +1714,26 @@ it("BT-H exposes no history entry without a completed section", () => {
     expect(findHistoryEntry(ui.el)).toBeDefined();
   } finally { ui.close(); }
 });
+
+it("BT-R4 projects only the selected member's display name and actual phase (old wire stays unknown)", () => {
+  const data = parseBoard({ ...board, columns: [
+    { ...column, connection_label: "公開先Ａ", provider_key: "not-public",
+      groups: { ...column.groups, working: { ...empty, total_count: 1, cards: [
+        { ...card, group: "working", status: "running", status_label: "実行中", current_stage: "試験を開始" },
+      ] } } },
+    { ...column, member_id: "bob", name: "ボブ", groups: { ...column.groups,
+      working: { ...empty, total_count: 1, cards: [
+        { ...card, member_id: "bob", card_key: "bob-run", group: "working", status: "running", status_label: "実行中" },
+      ] } } },
+  ] });
+  const ui = mountBoard(fixtureStore(data));
+  try {
+    ui.click(ui.button("アリス"));
+    expect(ui.el.querySelector('[aria-label="メンバー状態"]')?.textContent).toContain("接続先：公開先Ａ");
+    expect(ui.el.querySelector('[data-tone="work"]')?.textContent).toContain("現在工程：試験を開始");
+    ui.click(ui.button("ボブ"));
+    expect(ui.el.querySelector('[aria-label="メンバー状態"]')?.textContent).toContain("接続先：未確認");
+    expect(ui.el.querySelector('[data-tone="work"]')?.textContent).toContain("現在工程：工程未確認");
+    expect(ui.el.innerHTML).not.toMatch(/公開先Ａ|not-public|現在工程：実行中/);
+  } finally { ui.close(); }
+});

@@ -17,6 +17,10 @@ import { type BoardState, type BoardStore, cardTime, completedPrefix, mergeWaiti
 import { type Board, type Card, type Column, type Group, groups } from "./types";
 import "./board-view.css";
 
+// The central frame already contributes its density padding. Outside that
+// frame (including the right companion) the board uses only its own 12px.
+const boardInset = "px-[12px] [.v2-center>main_&]:-mx-[var(--density-frame-padding)] [.v2-center>main_&]:w-[calc(100%+2*var(--density-frame-padding))]";
+
 const pill = "inline-flex min-h-7 items-center justify-center rounded-full border border-[#E3E7ED] bg-white px-3 text-xs text-slate-800 focus-visible:outline disabled:opacity-50";
 const bluePill = "inline-flex min-h-7 items-center justify-center rounded-full bg-blue-700 px-3 text-xs text-white focus-visible:outline disabled:opacity-50";
 const cardBase = "relative isolate min-w-0 text-slate-900 space-y-2 rounded-[12px] border p-3 text-xs [overflow-wrap:anywhere]";
@@ -62,7 +66,7 @@ export function ColumnHead({ col, icon, held = false }: { col: Column; icon: str
         <span className="ml-auto">{activity(col, held)}</span>
       </div>
       <p>役割：{col.role_title || "未確認"}</p>
-      <p>接続先：未確認 ／ モデル：{col.effective_settings.model || "未確認"}</p>
+      <p>接続先：{col.connection_label || "未確認"} ／ モデル：{col.effective_settings.model || "未確認"}</p>
     </aside>
   );
 }
@@ -114,7 +118,7 @@ function BoardCard({ card, name, tone, state, store }: {
           <span className="rounded-full border border-amber-300 bg-amber-50 px-2 text-amber-900">確認</span>}
         <Status item={card} operations={store.operations} compact />
       </div>
-      {tone === "work" && <p className="truncate" title={card.status_label}>現在工程：{card.status_label}</p>}
+      {tone === "work" && <p className="truncate" title={card.current_stage ?? undefined}>現在工程：{card.current_stage || "工程未確認"}</p>}
       <div className="flex flex-wrap gap-x-3 gap-y-1">
         {moving && <span style={{ fontFamily: "var(--font-mono, monospace)" }}>経過 {card.elapsed_sec === null ? "未確認" :
           <CompactClock base={card.elapsed_sec} received={cardTime(card, state.received)}
@@ -355,7 +359,7 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
 
 
   if (!data) return (
-    <div data-testid="s14-board" className="px-[12px] py-3 text-sm">
+    <div data-testid="s14-board" className={`${boardInset} box-border py-3 text-sm`}>
       {state.error ? <div role="alert">ボードを取得できませんでした
         <Button size="sm" onClick={() => void store.refresh()}>再取得</Button></div> : "ボードを取得中"}
     </div>
@@ -369,7 +373,7 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
   return (
     <>
     <section ref={root} hidden={history !== null} data-testid="s14-board"
-      className="box-border h-full min-h-0 w-full min-w-0 space-y-3 overflow-y-auto overscroll-contain px-[12px] py-3 text-sm">
+      className={`${boardInset} box-border h-full min-h-0 w-full min-w-0 space-y-3 overflow-y-auto overscroll-contain py-3 text-sm`}>
       {state.error && <FetchFailure received={state.received} retry={store.refresh} />}
       {target && landingPending && !targetCard && <p role="status">
         対象タスクは表示範囲にありません。該当メンバーの一覧の続きを取得してください。

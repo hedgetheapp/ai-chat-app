@@ -94,6 +94,7 @@ const status = {
 const card = shape({
   ...status,
   ...timing,
+  current_stage: text,
   card_type: kind,
   card_key: id,
   member_id: id,
@@ -120,6 +121,7 @@ const column = shape({
   member_id: id,
   name: string,
   role_title: text,
+  connection_label: text,
   is_history_column: flag,
   is_active_assignment: flag,
   is_archived: flag,

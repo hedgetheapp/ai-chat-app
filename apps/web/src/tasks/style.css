@@ -354,6 +354,21 @@
   padding: 12px;
   border: 0;
 }
+/* Cancel the actual central host inset on S15 only. Keep the unpadded
+   companion/standalone layout and every other route's frame untouched. */
+.v2-center > main .t25-page {
+  box-sizing: border-box;
+  width: calc(100% + 2 * var(--density-frame-padding));
+  max-width: none;
+  margin-inline: calc(-1 * var(--density-frame-padding));
+}
+.t25-page .t25-columns {
+  column-gap: 12px;
+}
+/* No reserved empty approval column if this host has no desktop panel. */
+.t25-page .t25-columns:not(:has(> .t25-pending)) {
+  grid-template-columns: minmax(0, 1fr);
+}
 .t25-datebar {
   flex-wrap: nowrap;
   gap: 4px;
