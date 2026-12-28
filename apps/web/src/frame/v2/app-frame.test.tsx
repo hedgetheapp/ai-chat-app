@@ -404,7 +404,7 @@ describe("通常ルートのフレーム", () => {
       dispatchEvent: () => false,
     }));
     const pid = "p-tab-test";
-    conversationSessionStore.setLayoutMode(pid, "tabs");
+    conversationSessionStore.updateWorkspaceState(pid, (prev) => ({ ...prev, layoutMode: "tabs" }));
     conversationSessionStore.setActiveTab(pid, "replies");
     try {
       mount(`/projects/${pid}`);
@@ -429,7 +429,7 @@ describe("通常ルートのフレーム", () => {
       });
       expect(main).toHaveClass("max-[959px]:px-0", "max-[959px]:pb-0");
     } finally {
-      conversationSessionStore.setLayoutMode(pid, "auto");
+      conversationSessionStore.updateWorkspaceState(pid, (prev) => ({ ...prev, layoutMode: "auto" }));
       conversationSessionStore.setActiveTab(pid, "conversation");
     }
   });
