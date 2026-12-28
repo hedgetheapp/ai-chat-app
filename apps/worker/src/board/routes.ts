@@ -27,7 +27,7 @@ const BOARD_GROUPS: readonly BoardGroupKey[] = [
 ];
 
 const INITIAL_GROUP_LIMIT = 20;
-const COMPLETED_WINDOW_DAYS = 7;
+const HISTORY_WINDOW_DAYS = 7;
 const MAX_CARDS_LIMIT = 100;
 
 type BoardRouteOptions = {
@@ -35,7 +35,7 @@ type BoardRouteOptions = {
 };
 
 type ProviderRow = SettingsProvider & {
-  provider_key: string;
+  display_name: string;
 };
 
 type ModelRow = SettingsModel & {
@@ -110,6 +110,7 @@ type BoardCard = {
   status: string;
   canonical_status: string;
   status_label: string;
+  current_stage: string | null;
   estimated_sec: number | null;
   started_at: string | null;
   ended_at: string | null;
@@ -188,6 +189,19 @@ function parseArtifactDocId(raw: string | null | undefined): string | null {
   }
   return null;
 }
+
+// This surface admits only public stage labels, not arbitrary provider text.
+const publicBoardStages = new Map<string, string>([
+  ["received", "依頼を受領"],
+  ["assigned", "担当を割り当て"],
+  ["work_started", "作業を開始"],
+  ["candidate_saved", "候補を保存"],
+  ["checks_started", "試験を開始"],
+  ["checks_finished", "チェック完了"],
+  ["result_published", "結果を公開"],
+  ["考え中", "考え中"],
+  ["作業中", "作業中"],
+]);
 
 function jobGroupForStatus(status: JobStatus): BoardGroupKey {
   switch (status) {
@@ -290,11 +304,16 @@ async function buildProjectCards(
   nowMs: number,
   memberIdFilter?: string,
 ): Promise<BoardCard[]> {
+  // Only this job's current attempt can describe its current stage. A public
+  // summary is not a phase; never project its free text or a previous attempt.
+  const jobRows = `SELECT j.*, p.phase AS board_phase FROM ai_jobs j
+    LEFT JOIN job_live_progress p ON p.job_id = j.id
+      AND p.attempt_generation = j.attempt_generation AND p.kind = 'phase'
+      AND j.status IN ('running', 'handoff')
+    WHERE j.project_id = ?`;
   const jobsQuery = memberIdFilter
-    ? db
-        .prepare("SELECT * FROM ai_jobs WHERE project_id = ? AND target_member_id = ?")
-        .bind(projectId, memberIdFilter)
-    : db.prepare("SELECT * FROM ai_jobs WHERE project_id = ?").bind(projectId);
+    ? db.prepare(`${jobRows} AND j.target_member_id = ?`).bind(projectId, memberIdFilter)
+    : db.prepare(jobRows).bind(projectId);
 
   const tasksQuery = memberIdFilter
     ? db
@@ -317,7 +336,7 @@ async function buildProjectCards(
         .bind(projectId);
 
   const [jobsRes, tasksRes] = await db.batch([jobsQuery, tasksQuery]);
-  const jobs = (jobsRes?.results ?? []) as JobRow[];
+  const jobs = (jobsRes?.results ?? []) as (JobRow & { board_phase: string | null })[];
   const tasks = (tasksRes?.results ?? []) as TaskBoardRow[];
 
   const linkedTasksByJob = new Map<string, TaskBoardRow[]>();
@@ -476,6 +495,7 @@ async function buildProjectCards(
       status: job.status,
       canonical_status: meta.canonicalStatus,
       status_label: statusLabel,
+      current_stage: publicBoardStages.get(job.board_phase ?? "") ?? null,
       estimated_sec: job.estimated_sec,
       started_at: job.started_at,
       ended_at: job.ended_at,
@@ -520,6 +540,7 @@ async function buildProjectCards(
       status: task.status,
       canonical_status: group,
       status_label: taskStatusLabel(task.status),
+      current_stage: null,
       estimated_sec: task.estimated_sec,
       started_at: task.started_at,
       ended_at: task.ended_at,
@@ -556,8 +577,8 @@ export function registerBoardRoutes(
 
     const nowMs = now();
     const nowIso = new Date(nowMs).toISOString();
-    const completedCutoffIso = new Date(
-      nowMs - COMPLETED_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+    const historyCutoffIso = new Date(
+      nowMs - HISTORY_WINDOW_DAYS * 24 * 60 * 60 * 1000,
     ).toISOString();
 
     const [assignmentsRes, commanderRes, heartbeatRes, allCards] = await Promise.all([
@@ -617,7 +638,7 @@ export function registerBoardRoutes(
         const [provRes, modelRes] = await db.batch([
           db
             .prepare(
-              `SELECT id, provider_key, supports_model_selection,
+              `SELECT id, display_name, supports_model_selection,
                       supports_effort_selection, supports_custom_prompt
                FROM ai_providers WHERE id IN (SELECT value FROM json_each(?))`,
             )
@@ -736,49 +757,35 @@ export function registerBoardRoutes(
           const allInGroup = grouped[groupKey];
           allInGroup.sort((a, b) => compareCards(groupKey, a, b));
 
-          if (groupKey === "completed") {
-            const recent = allInGroup.filter((card) => card.updated_at >= completedCutoffIso);
-            const olderCount = allInGroup.length - recent.length;
-            const visible = recent.slice(0, INITIAL_GROUP_LIMIT);
-            const omittedCount = allInGroup.length - visible.length;
-            const hasMore = omittedCount > 0;
-            const lastVisible = visible.at(-1);
-            const nextCursor = hasMore
-              ? lastVisible
+          const visible = allInGroup.slice(0, INITIAL_GROUP_LIMIT);
+          const omittedCount = allInGroup.length - visible.length;
+          const hasMore = omittedCount > 0;
+          const lastVisible = visible.at(-1);
+          groupsResponse[groupKey] = {
+            cards: visible.map(stripSortKey),
+            total_count: allInGroup.length,
+            omitted_count: omittedCount,
+            has_more: hasMore,
+            next_cursor:
+              hasMore && lastVisible
                 ? encodeCursor({ sort_key: lastVisible._sort_key, card_id: lastVisible.card_key })
-                : encodeCursor({ sort_key: completedCutoffIso, card_id: "" })
-              : null;
-            groupsResponse[groupKey] = {
-              cards: visible.map(stripSortKey),
-              total_count: allInGroup.length,
-              omitted_count: omittedCount,
-              has_more: hasMore,
-              next_cursor: nextCursor,
-              window_days: COMPLETED_WINDOW_DAYS,
-              older_count: olderCount,
-            };
-          } else {
-            const visible = allInGroup.slice(0, INITIAL_GROUP_LIMIT);
-            const omittedCount = allInGroup.length - visible.length;
-            const hasMore = omittedCount > 0;
-            const lastVisible = visible.at(-1);
-            groupsResponse[groupKey] = {
-              cards: visible.map(stripSortKey),
-              total_count: allInGroup.length,
-              omitted_count: omittedCount,
-              has_more: hasMore,
-              next_cursor:
-                hasMore && lastVisible
-                  ? encodeCursor({ sort_key: lastVisible._sort_key, card_id: lastVisible.card_key })
-                  : null,
-            };
-          }
+                : null,
+            // Metadata for the separate legacy history view, never a page predicate.
+            ...(groupKey === "completed" && {
+              window_days: HISTORY_WINDOW_DAYS,
+              older_count: allInGroup.reduce(
+                (n, card) => n + Number(card.updated_at < historyCutoffIso),
+                0,
+              ),
+            }),
+          };
         }
 
         return {
           member_id: member.id,
           name: member.name,
           role_title: member.role_title,
+          connection_label: provider?.display_name?.trim() || null,
           is_history_column: isHistory,
           is_active_assignment: assignment?.is_active === 1,
           is_archived: member.is_archived === 1,

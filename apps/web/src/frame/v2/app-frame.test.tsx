@@ -44,6 +44,16 @@ it("U-31: 縦スクロールと8pxの境界影はプロジェクト一覧領域�
   expect(css).toMatch(/\.v2-project-scroll-frame::after\s*\{[^}]*bottom:\s*0;/);
 });
 
+function expectNoConversationScopeLabel(header: HTMLElement) {
+  const top = within(header);
+  expect(top.queryByTestId("frame-main-cross-ref-pill")).toBeNull();
+  expect(header).not.toHaveTextContent("全プロジェクト横断参照");
+  expect(header).not.toHaveTextContent("プロジェクト会話");
+  expect(
+    header.querySelector(".v2-topbar-pill, .v2-mobile-main-subtitle, .v2-mobile-main-subtitle-dot"),
+  ).toBeNull();
+}
+
 describe("通常ルートのフレーム", () => {
   let engine: OutboxEngine;
   let age: number;
@@ -307,47 +317,42 @@ describe("通常ルートのフレーム", () => {
     expectColumns(true, false);
   });
 
-  it("メイン会話では上部バーに全プロジェクト横断参照ピルを表示する", async () => {
+  it("PCのメイン会話ではタイトルを残し横断参照ピルを表示しない", async () => {
     mount();
-    await screen.findByTestId("ui-v2-app-frame");
-    const pill = await screen.findByTestId("frame-main-cross-ref-pill");
-    expect(pill).toHaveTextContent("全プロジェクト横断参照");
-    expect(pill).toHaveClass("v2-topbar-pill");
-    const top = within(screen.getByTestId("c1-topbar"));
+    const header = await screen.findByTestId("c1-topbar");
+    const top = within(header);
+    expect(top.getByRole("heading", { name: "メイン会話", level: 1 })).toBeVisible();
+    expectNoConversationScopeLabel(header);
     expect(top.queryByRole("button", { name: /^スレッド一覧 進行中/ })).toBeNull();
     expect(top.queryByRole("button", { name: "検索" })).toBeNull();
   });
 
-  it.each([390, 959])("モバイルのメイン会話ではタイトルと副題を上下に置く (%spx)", async (px) => {
-    vi.stubGlobal("innerWidth", px);
-    const router = mount();
-    const top = within(await screen.findByTestId("c1-topbar"));
-    const title = top.getByRole("heading", { name: "メイン会話", level: 1 });
-    // U-11: VMドットは見出し名に混ざらず、独立した img としてラベルを持つ
-    const vmDot = top.getByTestId("frame-vm-status-dot");
-    expect(vmDot).toHaveAttribute("role", "img");
-    expect(vmDot.getAttribute("aria-label")).toMatch(/^VM/);
-    const subtitle = top.getByTestId("frame-main-cross-ref-pill");
-    expect(title.nextElementSibling).toBe(subtitle);
-    expect(title.parentElement).toHaveClass("v2-mobile-main-title");
-    expect(subtitle).toHaveClass("v2-mobile-main-subtitle");
-    expect(subtitle).not.toHaveClass("v2-topbar-pill");
-    expect(subtitle).toHaveTextContent("全プロジェクト横断参照");
-    expect(subtitle.querySelector(".v2-mobile-main-subtitle-dot")).toHaveAttribute(
-      "aria-hidden",
-      "true",
-    );
+  it.each([390, 959])(
+    "モバイルのメイン会話は副題を出さずタイトルとVM状態を保つ (%spx)",
+    async (px) => {
+      vi.stubGlobal("innerWidth", px);
+      const router = mount();
+      const header = await screen.findByTestId("c1-topbar");
+      const top = within(header);
+      const title = top.getByRole("heading", { name: "メイン会話", level: 1 });
+      // U-11: VMドットは見出し名に混ざらず、独立した img としてラベルを持つ
+      const vmDot = top.getByTestId("frame-vm-status-dot");
+      expect(vmDot).toHaveAttribute("role", "img");
+      expect(vmDot.getAttribute("aria-label")).toMatch(/^VM/);
+      expect(title.parentElement).toHaveClass("v2-mobile-main-title");
+      expectNoConversationScopeLabel(header);
 
-    const thread = top.getByRole("button", { name: "スレッド一覧 進行中 未確認" });
-    expect(within(thread).queryByTestId("frame-thread-count-badge")).toBeNull();
-    const search = top.getByRole("button", { name: "検索" });
-    expect(search).toBeDisabled();
-    fireEvent.click(search);
-    expect(router.state.location.pathname).toBe("/");
-    expect(thread.nextElementSibling).toBe(search);
-    fireEvent.click(thread);
-    expect(await screen.findByLabelText("スレッドパネル")).toBeInTheDocument();
-  });
+      const thread = top.getByRole("button", { name: "スレッド一覧 進行中 未確認" });
+      expect(within(thread).queryByTestId("frame-thread-count-badge")).toBeNull();
+      const search = top.getByRole("button", { name: "検索" });
+      expect(search).toBeDisabled();
+      fireEvent.click(search);
+      expect(router.state.location.pathname).toBe("/");
+      expect(thread.nextElementSibling).toBe(search);
+      fireEvent.click(thread);
+      expect(await screen.findByLabelText("スレッドパネル")).toBeInTheDocument();
+    },
+  );
 
   it.each([390, 1440])("メイン会話以外では横断参照を表示しない (%spx)", async (px) => {
     vi.stubGlobal("innerWidth", px);
@@ -393,8 +398,9 @@ describe("通常ルートのフレーム", () => {
     expect(project).toHaveAccessibleName("案件A");
     fireEvent.click(project);
     expect(await screen.findByTestId("android-project-title-button")).toHaveTextContent("案件A");
-    const top = within(screen.getByTestId("c1-topbar"));
-    expect(top.queryByTestId("frame-main-cross-ref-pill")).toBeNull();
+    const header = screen.getByTestId("c1-topbar");
+    const top = within(header);
+    expectNoConversationScopeLabel(header);
     expect(top.getByRole("button", { name: /^スレッド一覧 進行中/ })).toBeEnabled();
     expect(top.getByRole("button", { name: "検索" })).toBeDisabled();
     vi.stubGlobal("innerWidth", 960);
@@ -767,14 +773,19 @@ describe("mobile-only thread shortcut", () => {
   });
 });
 
-it("mobile subtitle reserves a separate row and the thread badge consumes no column", () => {
+it("mobile title keeps its available width and the thread badge consumes no column", () => {
   const css = readFileSync(resolve(import.meta.dirname, "app-frame.css"), "utf-8");
   const rule = (selector: string) => css.slice(css.indexOf(selector + " {")).split("}")[0];
   expect(rule(".v2-mobile-main-title")).toContain("flex-direction: column");
   expect(rule(".v2-mobile-main-title")).toContain("min-width: 0");
   expect(rule(".v2-mobile-main-title")).toContain("flex: 1 1 0%");
-  expect(rule(".v2-mobile-main-subtitle")).toContain("font-size: 11.5px");
-  expect(rule(".v2-mobile-main-subtitle-dot")).toContain("#1e8e3e");
+  for (const selector of [
+    ".v2-topbar-pill",
+    ".v2-mobile-main-subtitle",
+    ".v2-mobile-main-subtitle-dot",
+  ]) {
+    expect(css).not.toContain(selector + " {");
+  }
   expect(rule(".v2-mobile-header-action")).toContain("position: relative");
   const badge = rule(".v2-mobile-thread-badge");
   expect(badge).toContain("position: absolute");

@@ -94,6 +94,7 @@ const status = {
 const card = shape({
   ...status,
   ...timing,
+  current_stage: text,
   card_type: kind,
   card_key: id,
   member_id: id,
@@ -120,6 +121,7 @@ const column = shape({
   member_id: id,
   name: string,
   role_title: text,
+  connection_label: text,
   is_history_column: flag,
   is_active_assignment: flag,
   is_archived: flag,
@@ -172,6 +174,34 @@ const usage = nullable(
   }),
 );
 const related = shape({ id, status: id });
+
+export type VerifiedApprovalTarget = {
+  kind: "document_revision";
+  document_id: string;
+  revision: number;
+};
+
+// Match the server-owned projection, never the opaque approval_payload.
+// A malformed optional projection must not invalidate the rest of the job.
+export function parseVerifiedApprovalTarget(raw: unknown): VerifiedApprovalTarget | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Row;
+  const keys = Object.keys(value);
+  if (
+    keys.length !== 3 ||
+    !keys.includes("kind") ||
+    !keys.includes("document_id") ||
+    !keys.includes("revision") ||
+    value.kind !== "document_revision" ||
+    typeof value.document_id !== "string" ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(value.document_id) ||
+    typeof value.revision !== "number" ||
+    !Number.isSafeInteger(value.revision) ||
+    value.revision < 1
+  )
+    return null;
+  return { kind: "document_revision", document_id: value.document_id, revision: value.revision };
+}
 export const parseDetail = shape({
   job: shape({
     ...status,
@@ -187,6 +217,7 @@ export const parseDetail = shape({
     cancel_requested: flag,
     usage,
     result_message_id: text,
+    verified_approval_target: parseVerifiedApprovalTarget,
   }),
   conversation: nullable(
     shape({

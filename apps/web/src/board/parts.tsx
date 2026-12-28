@@ -137,9 +137,11 @@ export function CancelControl({
   operations = standalone,
   label,
   confirmStop = false,
+  className,
 }: {
   label?: string;
   confirmStop?: boolean;
+  className?: string;
   project: string | null;
   item: Job | Card;
   operations?: Operations;
@@ -179,6 +181,7 @@ export function CancelControl({
     <Button
       variant="outline"
       size="sm"
+      className={className}
       onClick={() => {
         if (confirmStop && !window.confirm("このジョブの手動停止を要求しますか？")) return;
         void cancel(project, id, item.status, item);

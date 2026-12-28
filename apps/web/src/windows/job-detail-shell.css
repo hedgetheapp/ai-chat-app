@@ -1,0 +1,83 @@
+/* Only single-job-detail gets a viewport layer. Non-S13 windows retain the center host. */
+.s13-window-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 45; /* above the window host (40), below confirmation (60) */
+  pointer-events: none;
+}
+.s13-window-screen {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+  background: rgba(31, 31, 31, 0.2);
+  animation: s13-screen-in 180ms ease-out both;
+}
+.s13-window-panel {
+  position: absolute;
+  pointer-events: auto;
+  inset: 0 0 0 auto;
+  --s13-slide: translateX(100%);
+  animation: s13-panel-in 180ms ease-out both;
+}
+.s13-window-layer[data-window-form="sheet"] .s13-window-screen {
+  background: rgba(31, 31, 31, 0.32);
+}
+.s13-window-layer[data-window-form="sheet"] .s13-window-panel {
+  inset: auto 0 0;
+  height: 82vh;
+  max-height: 82vh;
+  border-radius: 18px 18px 0 0;
+  --s13-slide: translateY(100%);
+}
+/* Align the existing pointer-capture handle with the top of the sheet, clear of ×. */
+.s13-window-layer[data-window-form="sheet"] .s13-grip {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 76px;
+  transform: translateX(-50%);
+}
+.s13-window-layer[data-s13-closing="true"] .s13-window-panel {
+  animation: s13-panel-out 140ms ease-in both;
+}
+.s13-window-layer[data-s13-closing="true"] .s13-window-screen {
+  animation: s13-screen-out 140ms ease-in both;
+}
+@keyframes s13-panel-in {
+  from {
+    transform: var(--s13-slide);
+  }
+  to {
+    transform: none;
+  }
+}
+@keyframes s13-panel-out {
+  from {
+    transform: none;
+  }
+  to {
+    transform: var(--s13-slide);
+  }
+}
+@keyframes s13-screen-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes s13-screen-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .s13-window-layer .s13-window-panel,
+  .s13-window-layer .s13-window-screen {
+    animation: none;
+  }
+}

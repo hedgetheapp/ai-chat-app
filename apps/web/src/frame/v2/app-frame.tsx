@@ -898,10 +898,6 @@ function Workspace({ pathname }: { pathname: string }) {
                     showVm
                   />
                 </h1>
-                <div className="v2-mobile-main-subtitle" data-testid="frame-main-cross-ref-pill">
-                  <span aria-hidden="true" className="v2-mobile-main-subtitle-dot" />
-                  <span className="truncate">全プロジェクト横断参照</span>
-                </div>
               </div>
             ) : mobile && inProject && topTab === "chat" ? (
               <div className="v2-mobile-main-title min-w-0">
@@ -920,10 +916,6 @@ function Workspace({ pathname }: { pathname: string }) {
                         stale={status.vmStale}
                         showVm
                       />
-                      <span className="v2-mobile-main-subtitle min-w-0">
-                        <span aria-hidden="true" className="v2-mobile-main-subtitle-dot shrink-0" />
-                        <span className="truncate">プロジェクト会話</span>
-                      </span>
                     </span>
                     <ChevronDownIcon className="size-4 shrink-0" />
                   </button>
@@ -956,11 +948,6 @@ function Workspace({ pathname }: { pathname: string }) {
                   />
                 )}
               </h1>
-            )}
-            {!mobile && pathname === "/" && (
-              <span className="v2-topbar-pill" data-testid="frame-main-cross-ref-pill">
-                全プロジェクト横断参照
-              </span>
             )}
             {inProject && currentProject?.status === "archived" && (
               <span className="text-xs">アーカイブ済み</span>
