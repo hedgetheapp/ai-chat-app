@@ -22,16 +22,14 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.hedgetheapp.aichat.core.model.Card as BoardCard
+import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import java.time.Instant
@@ -66,8 +64,8 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
                 Text("ボード", modifier = Modifier.weight(1f).semantics { heading() },
                     style = MaterialTheme.typography.titleLarge, color = ChatColor.Foreground)
                 IconButton(onClick = holder::refresh, enabled = mayRefresh) {
-                    Text("↻", modifier = Modifier.clearAndSetSemantics { contentDescription = "ボードを再取得" },
-                        fontSize = 22.sp)
+                    Icon(imageVector = LucideIcons.RefreshCw, contentDescription = "ボードを再取得",
+                        modifier = Modifier.size(22.dp))
                 }
             }
             val filters = rememberScrollState()
@@ -236,8 +234,8 @@ private fun CompletedHeading(expanded: Boolean, toggle: () -> Unit) {
         .semantics { heading(); stateDescription = if (expanded) "展開中" else "折りたたみ" },
         verticalAlignment = Alignment.CenterVertically) {
         Text("完了", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-        Text("›", modifier = Modifier.padding(horizontal = 12.dp).rotate(angle).clearAndSetSemantics { },
-            fontSize = 22.sp)
+        Icon(imageVector = LucideIcons.ChevronRight, contentDescription = null,
+            modifier = Modifier.padding(horizontal = 12.dp).size(22.dp).rotate(angle))
     }
 }
 

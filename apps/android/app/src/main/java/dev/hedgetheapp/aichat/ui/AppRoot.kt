@@ -122,7 +122,7 @@ private fun SignedInFrame(services: AppServices, session: SessionState.SignedIn,
                         destination = AppDestination.Conversation(d.parentConversationId)
                     })
                 }
-                AppDestination.Outbox -> OutboxScreen(services)
+                AppDestination.Outbox -> OutboxScreen(services, onRelogin = expire)
                 null -> Centered { Text("ドロワーから会話を選んでください", style = MaterialTheme.typography.bodyMedium) }
             }
         },

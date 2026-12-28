@@ -13,6 +13,8 @@ object ChatColor {
     val Foreground = Color(0xFF1F1F1F)
     val MutedForeground = Color(0xFF444746)
     val SubtleForeground = Color(0xFF5F6368)
+    val ButtonPrimaryDisabledForeground = Color(0xFF85858F)
+    val ButtonDisabledForeground = Color(0xFF9AA0A6)
     val Accent = Color(0xFF0B57D0)
     val AccentHover = Color(0xFF0842A0)
     val AccentForeground = Color(0xFFFFFFFF)

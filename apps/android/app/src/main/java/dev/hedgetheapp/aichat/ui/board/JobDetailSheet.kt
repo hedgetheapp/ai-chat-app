@@ -17,6 +17,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import dev.hedgetheapp.aichat.core.model.JobDetail
 import dev.hedgetheapp.aichat.core.model.Usage
+import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import java.time.DateTimeException
 import java.time.ZonedDateTime
@@ -54,7 +55,7 @@ import java.util.Locale
                 Text("ジョブ詳細", style = MaterialTheme.typography.titleMedium)
                 IconButton(onClick = close, enabled = !s.writing,
                     modifier = Modifier.size(48.dp).semantics { contentDescription = "閉じる" }) {
-                    Text("×", style = MaterialTheme.typography.titleLarge)
+                    Icon(imageVector = LucideIcons.X, contentDescription = null, modifier = Modifier.size(24.dp))
                 }
             }
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
@@ -136,7 +137,9 @@ private enum class SheetPillKind { Neutral, Primary, Destructive }
     Button(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 44.dp),
         shape = CircleShape, border = outline,
         colors = ButtonDefaults.buttonColors(containerColor = fill, contentColor = ink,
-            disabledContainerColor = fill, disabledContentColor = if (kind == SheetPillKind.Primary) ink else ChatColor.SubtleForeground),
+            disabledContainerColor = if (kind == SheetPillKind.Primary) ChatColor.Border else ChatColor.Chrome,
+            disabledContentColor = if (kind == SheetPillKind.Primary) ChatColor.ButtonPrimaryDisabledForeground
+                else ChatColor.ButtonDisabledForeground),
         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) {
         Text(label, style = MaterialTheme.typography.labelLarge)
     }

@@ -57,7 +57,7 @@ private val RowAction.label: String get() = when (this) {
 private data class Confirmation(val id: String, val action: RowAction)
 
 @Composable
-fun OutboxScreen(services: AppServices) {
+fun OutboxScreen(services: AppServices, onRelogin: () -> Unit) {
     key(services.outboxEngine) {
         val scope = rememberCoroutineScope()
         val state = remember { OutboxScreenState(services.outboxEngine, scope) }
@@ -96,7 +96,7 @@ fun OutboxScreen(services: AppServices) {
                 else -> {
                     if (hasPausedRows) {
                         // Count all entries in this snapshot, not only the paused group.
-                        AuthPausedBanner(ready.groups.values.sumOf { it.size })
+                        AuthPausedBanner(ready.groups.values.sumOf { it.size }, onRelogin)
                     }
                     LazyColumn(
                         modifier = Modifier.fillMaxWidth().weight(1f),
@@ -152,7 +152,7 @@ fun OutboxScreen(services: AppServices) {
 }
 
 @Composable
-private fun AuthPausedBanner(undeliveredCount: Int) {
+private fun AuthPausedBanner(undeliveredCount: Int, onRelogin: () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),
@@ -160,11 +160,25 @@ private fun AuthPausedBanner(undeliveredCount: Int) {
         contentColor = ChatColor.StateAwaitingForeground,
         border = BorderStroke(1.dp, ChatColor.StateAwaitingBorder)
     ) {
-        Text(
-            text = "認証が期限切れのため送信を停止しています（未達 ${undeliveredCount}件）",
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            style = MaterialTheme.typography.bodyMedium
-        )
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "認証が期限切れのため送信を停止しています（未達 ${undeliveredCount}件）",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            OutlinedButton(
+                onClick = onRelogin,
+                modifier = Modifier.align(Alignment.End),
+                shape = CircleShape,
+                border = BorderStroke(1.dp, ChatColor.BorderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = ChatColor.Surface,
+                    contentColor = ChatColor.Foreground
+                )
+            ) { Text("再ログイン") }
+        }
     }
 }
 
@@ -242,7 +256,7 @@ private fun OutboxRow(row: OutboxEntry, onAction: (RowAction) -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     for (action in actions) {
-                        val destructive = action == RowAction.DISCARD
+                        val destructive = action == RowAction.CANCEL || action == RowAction.DISCARD
                         OutlinedButton(
                             onClick = { onAction(action) },
                             shape = CircleShape,
