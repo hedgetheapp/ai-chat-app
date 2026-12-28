@@ -1,3 +1,4 @@
+import { extendHistoryFingerprint, type HistoryFingerprintEntry } from "@ai-chat-app/shared";
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -11,7 +12,9 @@ import {
   type CodexExecAdapterOptions,
 } from "./adapter-codex";
 import {
+  analyzeDeltaHistory,
   analyzeSessionHistory,
+  checkRequiredIncluded,
   buildChildEnv,
   buildPreparationFailure,
   DEFAULT_CURRENT_TURN_LIMIT_BYTES,
@@ -39,7 +42,7 @@ import {
   writeReadOnlyFileSync,
 } from "./adapter-runtime";
 import { readProcStartTicks } from "./state-files";
-import type { SessionOutcome } from "./worker-api";
+import type { FullHistoryResult, HistoryEntry, SessionOutcome } from "./worker-api";
 
 type Obj = Record<string, unknown>;
 type Turn = Extract<TurnExtraction, { ok: true }>;
@@ -52,7 +55,18 @@ type Session = {
   customPromptHash: string;
   auxiliaryHash?: string;
   creationPriorIds: string[];
-  absorbed: { messageId: string; responseMd: string }[];
+  absorbed: {
+    messageId: string;
+    responseMd: string;
+    resultMessageId?: string;
+    // Optional only for old records or turns without a bound execution session.
+    proof?: { base: string; entries: Omit<HistoryFingerprintEntry, "delivery_status">[] };
+    generationJobId?: string;
+    generationExecutionSessionId?: string;
+  }[];
+  syncedFingerprint?: string;
+  syncedThroughTurnSeq?: number;
+  syncedThroughServerSeq?: number;
   appendedIds: string[];
   createdAtMs: number;
   lastUsedAtMs: number;
@@ -408,7 +422,50 @@ function readTurnError(value: unknown): TurnError | undefined {
 // Narrow local view of the optional U4 input contract. This adapter only emits
 // provider-published summaries; it cannot create other progress/step kinds.
 type PublicProgress = (e: { kind: "public_summary"; text: string; stepKind?: "summary" }) => void;
-type SummaryInput = ExecutionInput & { onProgress?: PublicProgress };
+type SummaryInput = ExecutionInput & {
+  onProgress?: PublicProgress;
+  contextFetch?: { fetchFullHistory(): Promise<FullHistoryResult> };
+};
+
+// U-R3 supplies the committed notification. Message IDs are globally unique;
+// limit the lookup to the supplied identity fields and never guess between hits.
+type CommittedInfo = {
+  jobId: string;
+  executionSessionId?: string;
+  conversationId?: string;
+  memberId?: string;
+  targetMemberId?: string;
+  providerSessionId?: string | null;
+  requestMessageId: string;
+  resultMessageId: string;
+  syncedThroughTurnSeq: number;
+  syncedThroughServerSeq: number;
+} & ({ syncedHistoryFingerprint: string } | { syncedFingerprint: string });
+
+class HistoryGate extends Error {
+  readonly outcome: Extract<ExecutionOutcome, { kind: "failed" }>;
+  constructor(reason: string, dropped?: readonly string[]) {
+    super(reason);
+    this.outcome = buildPreparationFailure(reason, "SESSION_UNRESUMABLE");
+    if (!dropped) return;
+    // Preserve the diagnostic discriminant and total count even for large sets.
+    const base = JSON.parse(this.outcome.errorMessage!);
+    const shown: string[] = [];
+    const format = () => JSON.stringify({ ...base, dropped_count: dropped.length,
+      dropped_ids: shown, omitted_count: dropped.length - shown.length });
+    for (const id of dropped) {
+      shown.push(id);
+      if (format().length > 500) { shown.pop(); break; }
+    }
+    this.outcome.errorMessage = format();
+  }
+}
+
+function transferFor(input: ExecutionInput) {
+  const plan = input.claim.session_plan;
+  return plan.mode === "reuse_provider_session" && plan.history_transfer?.mode === "delta_verified"
+    ? plan.history_transfer : undefined;
+}
 type SummarySignal =
   | { op: "start" | "end"; turn: string; id: string; parts: string[] }
   | { op: "delta"; turn: string; id: string; index: number; text: string };
@@ -774,6 +831,108 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     if (this.sessions.delete(k)) this.save();
     rmSync(this.workPath(s.conversationId, s.memberId), { recursive: true, force: true });
   }
+  // One provider slot; pending evidence lives only as long as its detached turn.
+  private window?: {
+    session: Session;
+    job: string;
+    request: string;
+    pending: Map<string, CommittedInfo[]>;
+  };
+  private scoped(s: Session, i: CommittedInfo) {
+    return (i.conversationId === undefined || i.conversationId === s.conversationId) &&
+      (i.memberId === undefined || i.memberId === s.memberId) &&
+      (i.targetMemberId === undefined || i.targetMemberId === s.memberId) &&
+      (i.providerSessionId == null || i.providerSessionId === s.threadId);
+  }
+  private lookup(info: CommittedInfo) {
+    const matches: { key: string; prev: Session; index: number }[] = [];
+    for (const [key, prev] of this.sessions) {
+      if (!this.scoped(prev, info)) continue;
+      for (const [index, p] of prev.absorbed.entries()) {
+        if (p.messageId === info.requestMessageId && p.generationJobId === info.jobId)
+          matches.push({ key, prev, index });
+      }
+    }
+    return matches;
+  }
+  private windowTarget(info: CommittedInfo) {
+    const w = this.window;
+    return w && this.scoped(w.session, info) &&
+      ((info.jobId === w.job && info.requestMessageId === w.request) ||
+        w.session.absorbed.some(p => p.generationJobId === info.jobId && p.messageId === info.requestMessageId))
+      ? w : undefined;
+  }
+  private queue(info: CommittedInfo) {
+    const w = this.windowTarget(info);
+    if (!w) return;
+    const k = JSON.stringify([info.jobId, info.requestMessageId]);
+    const bucket = w.pending.get(k) ?? [];
+    if (bucket.some(i => i.executionSessionId === info.executionSessionId &&
+        i.resultMessageId === info.resultMessageId && i.syncedThroughTurnSeq === info.syncedThroughTurnSeq &&
+        i.syncedThroughServerSeq === info.syncedThroughServerSeq &&
+        ("syncedHistoryFingerprint" in i ? i.syncedHistoryFingerprint : i.syncedFingerprint) ===
+          ("syncedHistoryFingerprint" in info ? info.syncedHistoryFingerprint : info.syncedFingerprint))) return;
+    if (bucket.length >= 8 || (!w.pending.has(k) && w.pending.size >= 64)) return;
+    bucket.push({...info});
+    w.pending.set(k, bucket);
+  }
+  async confirmCommitted(info: CommittedInfo): Promise<void> {
+    const fp = "syncedHistoryFingerprint" in info ? info.syncedHistoryFingerprint : info.syncedFingerprint;
+    const turn = info.syncedThroughTurnSeq, server = info.syncedThroughServerSeq;
+    if (typeof info.jobId !== "string" || !info.jobId.trim() ||
+        (info.executionSessionId !== undefined &&
+          (typeof info.executionSessionId !== "string" || !info.executionSessionId.trim())) ||
+        typeof info.requestMessageId !== "string" || !info.requestMessageId.trim() ||
+        typeof info.resultMessageId !== "string" || !info.resultMessageId.trim() ||
+        typeof fp !== "string" || !fp.trim() ||
+        !Number.isSafeInteger(turn) || turn < 0 || !Number.isSafeInteger(server) || server < 0) return;
+    this.load();
+    const matches = this.lookup(info);
+    if (!matches.length) { this.queue(info); return; }
+    if (matches.length !== 1 || this.windowTarget(info)) return;
+    let {key, prev, index} = matches[0]!;
+    let pair = prev.absorbed[index]!;
+    if (pair.generationExecutionSessionId !== info.executionSessionId) return;
+    if (info.executionSessionId === undefined) {
+      const proof = pair.proof;
+      if (!proof || typeof proof.base !== "string" || !Array.isArray(proof.entries) ||
+          !proof.entries.length || !proof.entries.every(e => e && typeof e.id === "string" &&
+            Number.isSafeInteger(e.turn_seq) && (e.sender_type === "user" || e.sender_type === "ai_member") &&
+            (e.sender_member_id === null || typeof e.sender_member_id === "string") &&
+            typeof e.content_md === "string")) return;
+      const last = proof.entries.at(-1)!;
+      if (last.id !== info.requestMessageId || last.turn_seq !== turn) return;
+      const entries: HistoryFingerprintEntry[] = proof.entries.map(e => ({...e,
+        delivery_status: e.sender_type === "user" ? "accepted" : "completed"}));
+      entries.push({id: info.resultMessageId, turn_seq: turn, sender_type: "ai_member",
+        sender_member_id: prev.memberId, delivery_status: "completed", content_md: pair.responseMd});
+      if (await extendHistoryFingerprint(proof.base, entries) !== fp) return;
+      // Hashing yields: resolve the exact same generation again, never publish
+      // the pre-hash snapshot over a later head or resurrect a detached table.
+      const current = this.lookup(info);
+      if (!current.length) { this.queue(info); return; }
+      if (current.length !== 1 || this.windowTarget(info)) return;
+      ({key, prev, index} = current[0]!);
+      pair = prev.absorbed[index]!;
+      if (pair.proof !== proof || pair.generationExecutionSessionId !== undefined) return;
+    }
+    if (pair.resultMessageId !== undefined && pair.resultMessageId !== info.resultMessageId) return;
+    const pt = prev.syncedThroughTurnSeq, ps = prev.syncedThroughServerSeq;
+    const empty = pt === undefined && ps === undefined && prev.syncedFingerprint === undefined;
+    // A partial head has no comparable point. Do not infer missing coordinates.
+    if (!empty && (pt === undefined || ps === undefined || prev.syncedFingerprint === undefined)) return;
+    if (!empty && turn === pt && server === ps && fp !== prev.syncedFingerprint) return;
+    const advance = empty || (pt !== undefined && ps !== undefined &&
+      (turn > pt || (turn === pt && server > ps)));
+    if (!advance && pair.resultMessageId !== undefined) return; // No disk write on replay.
+    const next: Session = { ...prev,
+      absorbed: pair.resultMessageId !== undefined ? prev.absorbed : prev.absorbed.map((p, i) =>
+        i === index ? { ...p, resultMessageId: info.resultMessageId } : p),
+      ...(advance ? { syncedFingerprint: fp, syncedThroughTurnSeq: turn, syncedThroughServerSeq: server } : {}),
+    };
+    this.sessions.set(key, next);
+    try { this.save(); } catch (e) { this.sessions.set(key, prev); throw e; }
+  }
   shutdown(): Promise<void> {
     this.closed = true;
     this.shutdownPromise ??= (async () => {
@@ -861,11 +1020,12 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     }
   }
   private async prepare(
-    input: ExecutionInput,
-    t: Turn,
+    input: SummaryInput,
+    initialTurn: Turn,
     model: string,
     r: Run,
     auxiliaryHash: string | undefined,
+    serializedAux: string,
   ) {
     let h = await this.ensure(r);
     this.check(r);
@@ -880,36 +1040,99 @@ export class CodexAppServerAdapter implements ProviderAdapter {
     let s = this.sessions.get(k);
     let freshReason: NonNullable<SessionOutcome["adapter_start_reason"]> = "no_record";
     let reuseForm: "continued" | "resumed" = "continued";
-    const analysis =
-      s && s.model === model && reusable(s, ph)
-        ? analyzeSessionHistory(
-            {
-              creationPriorIds: s.creationPriorIds,
-              absorbed: s.absorbed,
-              memberId: mid,
-              appendedIds: s.appendedIds,
-            },
-            t.priorHistory,
-          )
-        : undefined;
-    if (s && !analysis?.ok) {
-      freshReason = analysis === undefined ? "not_reusable" : "history_mismatch";
-      this.forget(k, s);
+    const transfer = transferFor(input);
+    let t = initialTurn;
+    let fullEntries: HistoryEntry[] | undefined;
+    const needFull = async () => {
+      if (!transfer || fullEntries !== undefined) return;
+      if (!input.contextFetch) throw new HistoryGate("history_full_unavailable");
+      let fetched: FullHistoryResult;
+      try {
+        const ms = this.check(r);
+        fetched = await bounded(input.contextFetch.fetchFullHistory(), ms);
+      } catch {
+        this.check(r);
+        throw new HistoryGate("history_full_failed");
+      }
+      this.check(r);
+      if (fetched.kind !== "ok") throw new HistoryGate("history_full_" + fetched.kind);
+      const ids = transfer.base_entry_ids;
+      const entries = fetched.entries;
+      if (entries.length !== ids.length + 1 || entries[ids.length]?.id !== j.message_id ||
+          ids.some((id, i) => entries[i]?.id !== id || id === j.message_id) ||
+          new Set(ids).size !== ids.length) throw new HistoryGate("history_full_identity_mismatch");
+      const fullInput = { ...input, claim: { ...input.claim, confirmed_history: entries } };
+      const turn = extractTurnInput(fullInput.claim);
+      if (!turn.ok) throw new HistoryGate("history_full_current_turn_missing");
+      fullEntries = entries; // Only this attempt's successful, complete response.
+      t = turn;
+    };
+    // In delta trials a failed recovery/gate is not evidence that the old
+    // session is dirty. Keep its disk and in-memory records until dispatch.
+    const abandonReuse = (reason: NonNullable<SessionOutcome["adapter_start_reason"]>) => {
+      freshReason = reason;
+      if (s && !transfer) this.forget(k, s);
       s = undefined;
-    }
-    // An explicitly empty snapshot cannot erase context already present in a thread.
-    // Omission (undefined) and legacy records with no known snapshot are not deletions.
-    if (
-      s &&
-      auxiliaryHash === EMPTY_AUXILIARY_HASH &&
-      s.auxiliaryHash !== undefined &&
-      s.auxiliaryHash !== EMPTY_AUXILIARY_HASH
-    ) {
-      freshReason = "not_reusable";
-      this.forget(k, s);
-      s = undefined;
-    }
-    const delta = analysis?.ok ? analysis.delta : [];
+    };
+    let delta: HistoryEntry[] = [];
+    let required: string[] | undefined;
+    let appendableIds: Set<string> | undefined;
+    let baseOrder: string[] | undefined;
+    if (s && s.model === model && reusable(s, ph) &&
+        (!transfer || s.threadId === input.claim.session_plan.provider_session_id)) {
+      const state = { creationPriorIds: s.creationPriorIds, absorbed: s.absorbed,
+        appendedIds: s.appendedIds, memberId: mid };
+      if (transfer && s.syncedFingerprint !== undefined && s.syncedFingerprint === transfer.synced_fingerprint) {
+        const walk = analyzeDeltaHistory({ ...state, baseEntryIds: transfer.base_entry_ids });
+        const entries = new Map(initialTurn.priorHistory.map(e => [e.id, e] as const));
+        if (walk.ok && walk.unsentIds.every(id => entries.has(id))) {
+          required = walk.unsentIds;
+          delta = required.map(id => entries.get(id)!);
+          baseOrder = transfer.base_entry_ids;
+        }
+      }
+      if (required === undefined) {
+        await needFull();
+        const full = analyzeSessionHistory(state, t.priorHistory);
+        if (!full.ok) abandonReuse("history_mismatch");
+        else {
+          delta = full.delta;
+          if (transfer) {
+            appendableIds = new Set(delta.map(e => e.id));
+            required = [...new Set([...appendableIds, ...initialTurn.priorHistory.map(e => e.id)])];
+            const wanted = new Set(required);
+            delta = t.priorHistory.filter(e => wanted.has(e.id));
+          }
+        }
+      }
+    } else if (s) abandonReuse("not_reusable");
+    if (s && auxiliaryHash === EMPTY_AUXILIARY_HASH && s.auxiliaryHash !== undefined &&
+        s.auxiliaryHash !== EMPTY_AUXILIARY_HASH) abandonReuse("not_reusable");
+
+    // Gate the actual serialization, not a separate approximation. In fresh mode
+    // do this before thread/start. The exact same sections are framed in run().
+    const project = (fresh: boolean) => {
+      const historyLimitBytes = this.options.limits?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES;
+      const normalize = (v: string) => v.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+      const sendAux = fresh || (auxiliaryHash !== undefined && auxiliaryHash !== s?.auxiliaryHash);
+      const aux = sendAux ? normalize(serializedAux) : "";
+      const auxiliaryBytes = utf8ByteLength(aux);
+      const historySerialization = serializeStructuredHistoryWithInclusion(
+        fresh ? t.priorHistory : delta, Math.max(0, historyLimitBytes - auxiliaryBytes));
+      const current = normalize(serializeCurrentTurn(t.currentTurn));
+      if (transfer) {
+        const must = fresh ? fullEntries?.map(e => e.id) : required;
+        if (!must) throw new HistoryGate("history_full_unavailable");
+        const included = historySerialization.included.map(e => e.id);
+        if (fresh && current) included.push(t.currentTurn.id);
+        const check = checkRequiredIncluded(must, included);
+        if (!check.ok) throw new HistoryGate("required_history_dropped", check.droppedIds);
+      }
+      const history = normalize(historySerialization.text);
+      const docs = fresh ? normalize(serializeSelectedDocuments(this.options.documents ?? [])) : "";
+      const prompt = [history, aux, docs, current].filter(Boolean).join("\n\n");
+      return { historyLimitBytes, historySerialization, history, current, auxiliaryBytes, prompt };
+    };
     if (s && s.hostGeneration !== h.generation) {
       let resumed: Obj | undefined;
       const resumeDeadline = Date.now() + Math.max(1, Math.floor(this.check(r) / 2));
@@ -920,9 +1143,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
           resumeDeadline,
         );
       } catch {
-        freshReason = "resume_failed";
-        this.forget(k, s);
-        s = undefined;
+        abandonReuse("resume_failed");
         // A resume contains no user turn. A dead host can be replaced before
         // fresh start; no new turn is ever sent as recovery for turn/start.
         this.check(r);
@@ -930,15 +1151,24 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       }
       if (s && resumed) {
         if (resumed.model !== model || object(resumed.thread)?.id !== s.threadId) {
-          this.forget(k, s);
-          throw new Error("resume_identity_mismatch");
+          if (!transfer) {
+            this.forget(k, s);
+            throw new Error("resume_identity_mismatch");
+          }
+          abandonReuse("resume_failed");
+        } else {
+          // Resume does not publish metadata before the generation passes its gates.
+          s = { ...s, hostGeneration: h.generation };
+          reuseForm = "resumed";
         }
-        s.hostGeneration = h.generation;
-        reuseForm = "resumed";
       }
     }
     this.check(r);
-    if (s) return { s, k, h, delta, start: { adapter_start_form: reuseForm } };
+    if (s) return { s, k, h, delta, t, baseOrder, appendableIds, sections: project(false),
+      start: { adapter_start_form: reuseForm } };
+    await needFull();
+    this.check(r);
+    const sections = project(true);
     // No surviving table entry grants reuse. Clean only this key's private cwd.
     rmSync(cwd, { recursive: true, force: true });
     directory(cwd);
@@ -972,7 +1202,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         s: session,
         k,
         h,
-        delta: [],
+        delta: [], t, baseOrder: undefined, appendableIds: undefined, sections,
         start: { adapter_start_form: "fresh" as const, adapter_start_reason: freshReason },
       };
     } catch (e) {
@@ -982,7 +1212,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
   }
   private async run(
     input: SummaryInput,
-    t: Turn,
+    initialTurn: Turn,
     model: string,
     r: Run,
   ): Promise<ExecutionOutcome> {
@@ -992,31 +1222,12 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       const auxField = input.claim.auxiliary_context;
       const serializedAux = serializeAuxiliaryContext(auxField);
       const auxiliaryHash = auxField === undefined ? undefined : hash(serializedAux);
-      prep = await this.prepare(input, t, model, r, auxiliaryHash);
-      const { s, h, k, delta, start } = prep;
+      prep = await this.prepare(input, initialTurn, model, r, auxiliaryHash, serializedAux);
+      const { s, h, k, delta, t, start, sections, baseOrder, appendableIds } = prep;
       const fresh = start.adapter_start_form === "fresh";
       this.check(r);
       const l = this.options.limits;
-      const historyLimitBytes = l?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES;
-      // Normalize all serialized text sections once, before both accounting and framing.
-      // In Unicode mode a valid pair is one supplementary code point, outside this range.
-      const normalize = (text: string) => text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
-      // 補助コンテキストは履歴と同じ上限に合算で計測される。履歴の直列化上限は
-      // 補助コンテキストの実バイト数を差し引いた残りにする（0 未満にはしない）。
-      const sendAux = fresh || (auxiliaryHash !== undefined && auxiliaryHash !== s.auxiliaryHash);
-      const aux = sendAux ? normalize(serializedAux) : "";
-      const auxiliaryBytes = utf8ByteLength(aux);
-      const historyCapBytes = Math.max(0, historyLimitBytes - auxiliaryBytes);
-      // 新規セッションでは作成時履歴、再利用では差分を直列化する。どちらも上限で
-      // 古い側から落ちるため、実際に出力へ含まれた entry を併せて受け取る。
-      const historySerialization = serializeStructuredHistoryWithInclusion(
-        fresh ? t.priorHistory : delta,
-        historyCapBytes,
-      );
-      const history = normalize(historySerialization.text);
-      const docs = fresh ? normalize(serializeSelectedDocuments(this.options.documents ?? [])) : "";
-      const current = normalize(serializeCurrentTurn(t.currentTurn));
-      const prompt = [history, aux, docs, current].filter(Boolean).join("\n\n");
+      const { historyLimitBytes, historySerialization, history, current, auxiliaryBytes, prompt } = sections;
       const effort = input.claim.job.effective_effort?.trim();
       const f = h.frame("turn/start", {
         threadId: s.threadId,
@@ -1037,14 +1248,30 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         transportLimitBytes: l?.transportBytes ?? DEFAULT_STDIN_TRANSPORT_LIMIT_BYTES,
       });
       if (!measured.ok) {
-        keep = !fresh;
+        keep = !!transferFor(input) || !fresh;
         return measured.outcome;
       }
       // Invalidate on disk BEFORE sending; never resume a thread containing an
       // unconfirmed turn, including after a hard runner restart.
-      if (this.sessions.delete(k)) this.save();
       const ms = this.check(r);
       if (!h.alive) throw new Error("host_lost");
+      // Preparation can await a full-history fetch or thread/resume. Preserve any
+      // commit delivered during those waits, before removing the reuse record.
+      const latest = this.sessions.get(k);
+      if (!fresh && latest && latest !== s && latest.threadId === s.threadId) {
+        s.absorbed = latest.absorbed;
+        s.syncedFingerprint = latest.syncedFingerprint;
+        s.syncedThroughTurnSeq = latest.syncedThroughTurnSeq;
+        s.syncedThroughServerSeq = latest.syncedThroughServerSeq;
+      }
+      const cutTurn = s.syncedThroughTurnSeq, cutServer = s.syncedThroughServerSeq;
+      const proof = { base: s.syncedFingerprint ?? "", entries: input.claim.confirmed_history
+        .filter(e => cutTurn === undefined || cutServer === undefined ||
+          e.turn_seq > cutTurn || (e.turn_seq === cutTurn && e.server_seq > cutServer))
+        .map(({id, turn_seq, sender_type, sender_member_id, content_md}) =>
+          ({id, turn_seq, sender_type, sender_member_id, content_md})) };
+      this.window = {session: s, job: input.jobId, request: input.claim.job.message_id, pending: new Map()};
+      if (this.sessions.delete(k)) this.save();
       const active = new ActiveTurn(s.threadId, h, input.onProgress);
       r.active = active;
       h.listener = active;
@@ -1079,7 +1306,12 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         return failed(r, terminal === "interrupted" && r.stop ? "cancelled" : terminal);
       const final = active.final;
       if (!final.trim()) return failed(r, "empty_response");
-      s.absorbed.push({ messageId: input.claim.job.message_id, responseMd: final });
+      const { jobId } = input, executionSessionId = input.claim.session_plan.execution_session_id;
+      s.absorbed.push({ messageId: input.claim.job.message_id, responseMd: final,
+        ...(typeof jobId === "string" && jobId.trim() && jobId === input.claim.job.id &&
+            (executionSessionId == null || (typeof executionSessionId === "string" && executionSessionId.trim()))
+          ? { generationJobId: jobId, proof, ...(executionSessionId ? {generationExecutionSessionId: executionSessionId} : {}) } : {}),
+      });
       // 実際に直列化して送信した entry のみを記録する。上限で落とされた entry は
       // 未送信なので、作成時履歴にも追記済みにも入れず次ターンで差分として再送する。
       if (fresh) {
@@ -1087,21 +1319,33 @@ export class CodexAppServerAdapter implements ProviderAdapter {
       } else {
         // 追記済み id は送信順ではなく正本の履歴順で記録する（順序の食い違いで
         // 次ターンの再利用が不要に落ちるのを防ぐ）。
-        s.appendedIds = mergeAppendedIds(
-          s.appendedIds,
-          historySerialization.included,
-          t.priorHistory,
-        );
+        const added = appendableIds
+          ? historySerialization.included.filter(e => appendableIds.has(e.id))
+          : historySerialization.included;
+        if (baseOrder) {
+          // A compact claim can omit old appended IDs. Order by the entire base.
+          const wanted = new Set([...s.appendedIds, ...added.map(e => e.id)]);
+          s.appendedIds = baseOrder.filter(id => wanted.has(id));
+        } else {
+          s.appendedIds = mergeAppendedIds(s.appendedIds, added, t.priorHistory);
+        }
       }
       if (auxiliaryHash !== undefined) s.auxiliaryHash = auxiliaryHash;
       s.turnCount++;
       s.lastUsedAtMs = Date.now();
+      const pending = this.window.pending;
+      this.window = undefined;
       this.sessions.set(k, s);
       try {
         this.save();
         keep = true;
       } catch {
         this.sessions.delete(k);
+      }
+      if (keep) {
+        for (const bucket of pending.values()) for (const info of bucket) {
+          try { await this.confirmCommitted(info); } catch { /* commit observation is isolated */ }
+        }
       }
       return {
         kind: "completed",
@@ -1120,6 +1364,7 @@ export class CodexAppServerAdapter implements ProviderAdapter {
         },
       };
     } catch (e) {
+      if (e instanceof HistoryGate && !r.stop) return e.outcome;
       const reason =
         e instanceof Error &&
         /^(?:budget_expired|binary_version_mismatch|model_mismatch|resume_identity_mismatch|prior_host_identity_unknown|prior_host_exit_unconfirmed|host_exit_unconfirmed|cancelled|rpc_error|host_lost|turn_identity_unknown|invalid_rpc|thread_missing|host_unidentified)$/.test(
@@ -1129,11 +1374,12 @@ export class CodexAppServerAdapter implements ProviderAdapter {
           : "adapter_failure";
       return failed(r, r.stop ? "cancelled" : reason);
     } finally {
+      this.window = undefined;
       if (prep) {
         const { h, k, s } = prep;
         h.listener = undefined;
         if (r.sent && !r.refused && !r.active?.terminal) await h.terminate().catch(() => undefined);
-        if (!keep) {
+        if (!keep && (r.sent || !transferFor(input))) {
           try {
             this.forget(k, s);
           } catch {

@@ -4,6 +4,7 @@ import {
   computeHistoryFingerprint,
   defaultWebCryptoSha256Hex,
   EXP_REWARDS,
+  extendHistoryFingerprint,
   type HistoryMessage,
   isHistoryEligible,
   isTerminalJobStatus,
@@ -90,6 +91,26 @@ type Provider = {
 type ReusableSession = {
   id: string;
   provider_session_id: string;
+  synced_history_fingerprint: string | null;
+  synced_through_turn_seq: number | null;
+  synced_through_server_seq: number | null;
+};
+
+type DeltaCapability = "append" | "empty_only";
+type HistoryTransfer = {
+  mode: "delta_verified";
+  synced_fingerprint: string;
+  synced_through_turn_seq: number;
+  synced_through_server_seq: number;
+  base_fingerprint: string;
+  base_entry_ids: string[];
+  delta_entry_count: number;
+  full_entry_count: number;
+};
+type ClaimAudit = {
+  history_transfer_mode: string | null;
+  history_delta_entry_count: number | null;
+  history_full_entry_count: number | null;
 };
 
 const path = "/api/v1/runner/jobs";
@@ -377,7 +398,7 @@ const reusableSession = `
   id = (${latestSession})
   AND continuity_state = 'clean' AND in_flight_job_id IS NULL
   AND provider_session_id IS NOT NULL
-  AND synced_history_fingerprint = ? AND effective_config_hash = ? AND runtime_env_id = ?`;
+  AND effective_config_hash = ? AND runtime_env_id = ?`;
 
 function invalidateAttemptSessions(
   db: D1Database,
@@ -415,7 +436,12 @@ async function clearLiveProgress(env: WorkerEnv, jobId: string): Promise<void> {
   }
 }
 
-type ClaimGates = { pinnedCaps: boolean; crossrefV2: boolean; contextFetch: boolean };
+type ClaimGates = {
+  pinnedCaps: boolean;
+  crossrefV2: boolean;
+  contextFetch: boolean;
+  historyDelta: ReadonlyMap<string, DeltaCapability>;
+};
 
 function resolveClaimGates(raw: unknown, env: WorkerEnv): ClaimGates {
   const caps =
@@ -423,7 +449,21 @@ function resolveClaimGates(raw: unknown, env: WorkerEnv): ClaimGates {
       ? (raw as Record<string, unknown>)
       : {};
   const contextFetch = caps.context_fetch_v1 === true;
+  const historyDelta = new Map<string, DeltaCapability>();
+  const entries = caps.history_delta_v1;
+  if (
+    env.CONTEXT_HISTORY_DELTA === "on" &&
+    contextFetch &&
+    entries !== null &&
+    typeof entries === "object" &&
+    !Array.isArray(entries)
+  ) {
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === "append" || value === "empty_only") historyDelta.set(key, value);
+    }
+  }
   return {
+    historyDelta,
     pinnedCaps: caps.pinned_caps_v1 === true && contextFetch && env.CONTEXT_PINNED_CAPS === "on",
     crossrefV2: caps.crossref_v2 === true,
     contextFetch,
@@ -493,6 +533,7 @@ async function claimDisplayHistory(
 
 const utf8 = new TextEncoder();
 const HISTORY_PAGE_BYTES = 64 * 1024;
+const HISTORY_ENTRY_DEDICATED_MAX_BYTES = 1048576;
 function jsonBytes(value: unknown) {
   return value === undefined ? 0 : utf8.encode(JSON.stringify(value)).length;
 }
@@ -538,13 +579,23 @@ export function pageClaimHistory(
     const row = history[i];
     if (!row) return null;
     const next = i + 1 < history.length ? cursorFor(row) : null;
-    const add = jsonBytes(row) + (entries.length ? 1 : 0);
+    const rowBytes = jsonBytes(row);
+    const add = rowBytes + (entries.length ? 1 : 0);
     const candidateBytes =
       jsonBytes({ ...identity, entries: [], next_cursor: next }) + entryBytes + add;
     if (candidateBytes > HISTORY_PAGE_BYTES) {
       if (entries.length > 0) break; // Leave this row for the next page.
-      // Only exception to the 64 KiB wire budget: an indivisible first row.
-      // Emit it alone so the cursor advances and concatenation reproduces claim history exactly.
+      // Dedicated-page eligibility counts the serialized entry, not the envelope.
+      // Stop at this row: expose only its identity, never a fragment or a continuation.
+      if (rowBytes > HISTORY_ENTRY_DEDICATED_MAX_BYTES) {
+        const { id, turn_seq, server_seq } = row;
+        return {
+          ...identity,
+          error: "history_entry_too_large" as const,
+          entry: { id, turn_seq, server_seq },
+        };
+      }
+      // An intact singleton may exceed the normal wire budget by its content or envelope.
       return { ...identity, entries: [row], next_cursor: next };
     }
     entries.push(row);
@@ -623,6 +674,57 @@ export async function runCommittedSummaryRepairs(
   }
 }
 
+// Same display object and byte accounting as full-history retrieval; do not count raw body characters.
+// The constant itself is declared once at the paging section above and shared with §5.3.
+async function verifyDelta(
+  session: ReusableSession,
+  capability: DeltaCapability,
+  base: HistoryMessage[],
+  baseFingerprint: string,
+  display: readonly DisplayEntry[],
+  currentId: string,
+): Promise<{ transfer: HistoryTransfer; entries: DisplayEntry[] } | null> {
+  const {
+    synced_history_fingerprint: hash,
+    synced_through_turn_seq: turn,
+    synced_through_server_seq: server,
+  } = session;
+  if (
+    hash === null ||
+    (hash !== "" && !/^[0-9a-f]{64}$/.test(hash)) ||
+    turn === null ||
+    !Number.isSafeInteger(turn) ||
+    turn < 0 ||
+    server === null ||
+    !Number.isSafeInteger(server) ||
+    server < 0 ||
+    !display.some((entry) => entry.id === currentId) ||
+    display.some((entry) => jsonBytes(entry) > HISTORY_ENTRY_DEDICATED_MAX_BYTES)
+  )
+    return null;
+  const afterSync = (entry: Pick<HistoryMessage, "turn_seq" | "server_seq">) =>
+    entry.turn_seq > turn || (entry.turn_seq === turn && entry.server_seq > server);
+  const delta = base.filter(afterSync);
+  if (
+    (capability === "empty_only" && delta.length !== 0) ||
+    (await extendHistoryFingerprint(hash, delta)) !== baseFingerprint
+  )
+    return null;
+  return {
+    transfer: {
+      mode: "delta_verified",
+      synced_fingerprint: hash,
+      synced_through_turn_seq: turn,
+      synced_through_server_seq: server,
+      base_fingerprint: baseFingerprint,
+      base_entry_ids: base.map((entry) => entry.id),
+      delta_entry_count: delta.length,
+      full_entry_count: base.length,
+    },
+    entries: display.filter((entry) => entry.id === currentId || afterSync(entry)),
+  };
+}
+
 async function claimCandidate(
   env: WorkerEnv,
   db: D1Database,
@@ -649,7 +751,10 @@ async function claimCandidate(
     nowIso,
     nowIso,
   ];
-  const guard = { sql: `EXISTS (SELECT 1 FROM ai_jobs j WHERE ${predicate})`, binds };
+  const guard = {
+    sql: `EXISTS (SELECT 1 FROM ai_jobs j WHERE ${predicate})`,
+    binds,
+  };
 
   // 補助コンテキストの組み立て：DB 例外は上位へ伝播し claim を確定させない（再試行対象に残す）。
   // 必須データの欠落は当該ジョブを unresumable へ遷移させ、次の候補の claim へ進む。
@@ -773,25 +878,47 @@ async function claimCandidate(
     ? await computeHistoryFingerprint(base)
     : job.base_history_fingerprint;
   const replay = provider.provider_key === "chatgpt_plan";
+  const displayHistory = await claimDisplayHistory(db, job, history, organizeSnapshotActionsJson);
+  const capability =
+    job.job_type === "chat_reply" ? gates.historyDelta.get(provider.provider_key) : undefined;
   const sessionBinds = [
     job.conversation_id,
     job.target_member_id,
-    fingerprint,
     job.effective_config_hash,
     runtimeEnvId,
   ];
-  const session =
+  const eligible =
     !replay &&
     !hasAuxiliaryContext &&
     job.attempt_generation === 0 &&
     provider.supports_server_session === 1 &&
-    runtimeEnvId !== null
-      ? await db
-          .prepare(
-            `SELECT id, provider_session_id FROM ai_execution_sessions WHERE ${reusableSession}`,
-          )
-          .bind(...sessionBinds)
-          .first<ReusableSession>()
+    runtimeEnvId !== null;
+  // Legacy requests retain the exact-base predicate. Never search past the latest row.
+  const selection = capability
+    ? reusableSession
+    : `${reusableSession} AND synced_history_fingerprint = ?`;
+  const candidate = eligible
+    ? await db
+        .prepare(
+          `SELECT id, provider_session_id, synced_history_fingerprint, synced_through_turn_seq,
+            synced_through_server_seq FROM ai_execution_sessions WHERE ${selection}`,
+        )
+        .bind(...sessionBinds, ...(capability ? [] : [fingerprint]))
+        .first<ReusableSession>()
+    : null;
+
+  // Recompute from all canonical base rows even if a cutoff was already frozen.
+  const actualBase =
+    candidate && capability && !firstClaim ? await computeHistoryFingerprint(base) : fingerprint;
+  const verified =
+    candidate && capability && actualBase !== null && actualBase === fingerprint
+      ? await verifyDelta(candidate, capability, base, actualBase, displayHistory, job.message_id)
+      : null;
+  // A full response may still use the original exact-match session path (legacy behaviour).
+  const session =
+    candidate &&
+    (verified || (fingerprint !== null && candidate.synced_history_fingerprint === fingerprint))
+      ? candidate
       : null;
 
   const mode = replay
@@ -803,8 +930,6 @@ async function claimCandidate(
         : base.length > 0
           ? "fresh_with_history"
           : "fresh_initial";
-  const displayHistory = await claimDisplayHistory(db, job, history, organizeSnapshotActionsJson);
-
   const nonce = crypto.randomUUID();
   // Capability marker on this *opaque* random lease, persisted and compared in full.
   // Legacy leases keep their original format; a caller cannot opt in after claim.
@@ -812,17 +937,34 @@ async function claimCandidate(
   const generation = job.attempt_generation + 1;
   const statements: D1PreparedStatement[] = [];
 
-  if (session) {
-    statements.push(
-      db
+  const reservation = session
+    ? db
         .prepare(
           `UPDATE ai_execution_sessions
-       SET in_flight_job_id = ?, in_flight_generation = ?, updated_at = ${nextUpdatedAtSql}
-       WHERE id = ? AND ${reusableSession} AND ${guard.sql}`,
+         SET in_flight_job_id = ?, in_flight_generation = ?, updated_at = ${nextUpdatedAtSql}
+         WHERE id = ? AND ${reusableSession} AND synced_history_fingerprint = ?
+           AND provider_session_id = ?
+           ${verified ? "AND synced_through_turn_seq = ? AND synced_through_server_seq = ?" : ""}
+           AND ${guard.sql}`,
         )
-        .bind(job.id, generation, nowIso, session.id, ...sessionBinds, ...guard.binds),
-    );
-  }
+        .bind(
+          job.id,
+          generation,
+          nowIso,
+          session.id,
+          ...sessionBinds,
+          session.synced_history_fingerprint,
+          session.provider_session_id,
+          ...(verified
+            ? [
+                verified.transfer.synced_through_turn_seq,
+                verified.transfer.synced_through_server_seq,
+              ]
+            : []),
+          ...guard.binds,
+        )
+    : null;
+  if (reservation && !verified) statements.push(reservation);
 
   const reserved = session
     ? {
@@ -876,16 +1018,25 @@ async function claimCandidate(
     );
   }
 
-  statements.push(
+  const taskUpdate = (condition: GenerationGuard) =>
     db
       .prepare(
-        `UPDATE tasks
-         SET status = 'in_progress', revision = revision + 1, updated_at = ${nextUpdatedAtSql}
-         WHERE linked_job_id = ? AND owner_type = 'ai_member' AND status = 'todo'
-           AND (${guard.sql}) AND (${reserved.sql})`,
+        `UPDATE tasks SET status = 'in_progress', revision = revision + 1, updated_at = ${nextUpdatedAtSql}
+     WHERE linked_job_id = ? AND owner_type = 'ai_member' AND status = 'todo' AND (${condition.sql})`,
       )
-      .bind(nowIso, job.id, ...guard.binds, ...reserved.binds),
-  );
+      .bind(nowIso, job.id, ...condition.binds);
+  if (!verified) {
+    statements.push(
+      taskUpdate({
+        sql: `(${guard.sql}) AND (${reserved.sql})`,
+        binds: [...guard.binds, ...reserved.binds],
+      }),
+    );
+  } else if (reservation) {
+    // Keep immediately adjacent to the claim UPDATE: changes() witnesses THIS reservation,
+    // not merely an old row already marked with the same job/generation.
+    statements.push(reservation);
+  }
 
   const jobUpdateIndex = statements.length;
   statements.push(
@@ -895,6 +1046,7 @@ async function claimCandidate(
      SET status = 'running', lease_token = ?, attempt_generation = ?, lease_expires_at = ?,
          failure_diagnostic = NULL, auxiliary_document_snapshot = ?,
          claimed_by_runner_id = ?, session_recovery_mode = ?, execution_session_id = ?,
+         history_transfer_mode = ?, history_delta_entry_count = ?, history_full_entry_count = ?,
          history_cutoff_turn_seq = CASE WHEN history_cutoff_turn_seq IS NULL
            THEN ? ELSE history_cutoff_turn_seq END,
          history_cutoff_server_seq = CASE WHEN history_cutoff_turn_seq IS NULL
@@ -902,7 +1054,7 @@ async function claimCandidate(
          base_history_fingerprint = CASE WHEN history_cutoff_turn_seq IS NULL
            THEN ? ELSE base_history_fingerprint END,
          updated_at = ${nextUpdatedAtSql}
-     WHERE ${predicate} AND ${reserved.sql}
+     WHERE ${predicate} AND ${reserved.sql} ${verified ? "AND changes() = 1" : ""}
      RETURNING *`,
       )
       .bind(
@@ -913,6 +1065,9 @@ async function claimCandidate(
         runnerId,
         mode,
         session?.id ?? null,
+        verified?.transfer.mode ?? "full",
+        verified?.transfer.delta_entry_count ?? 0,
+        base.length,
         cutoffTurn,
         cutoffServer,
         fingerprint,
@@ -921,6 +1076,8 @@ async function claimCandidate(
         ...reserved.binds,
       ),
   );
+
+  if (verified) statements.push(taskUpdate(generationGuard(job.id, leaseToken, generation)));
 
   // Claim-specific records only, after the existing job UPDATE. The builder
   // uses the identity already minted by that claim, never a second one.
@@ -942,13 +1099,19 @@ async function claimCandidate(
     });
     for (const entry of lessonAudit.auto) {
       statements.push(
-        buildClaimLessonSelectionStatement(db, { ...inputFor(entry), decision: "selected" }),
+        buildClaimLessonSelectionStatement(db, {
+          ...inputFor(entry),
+          decision: "selected",
+        }),
         buildClaimLessonPresentationStatement(db, inputFor(entry)),
       );
     }
     for (const entry of lessonAudit.auto_overflow) {
       statements.push(
-        buildClaimLessonSelectionStatement(db, { ...inputFor(entry), decision: "excluded" }),
+        buildClaimLessonSelectionStatement(db, {
+          ...inputFor(entry),
+          decision: "excluded",
+        }),
       );
     }
     if (lessonAudit.auto.length === 0 && lessonAudit.auto_overflow.length === 0) {
@@ -965,7 +1128,7 @@ async function claimCandidate(
     }
   }
 
-  const results = await db.batch<JobRow>(statements);
+  const results = await db.batch<JobRow & ClaimAudit>(statements);
   const updated = results[jobUpdateIndex];
   const claimedJob = updated?.results[0];
   if (auditStartIndex < statements.length) {
@@ -995,6 +1158,9 @@ async function claimCandidate(
 
   const liveProgressMode = resolveLiveProgressMode(env);
   const {
+    history_transfer_mode: _transferMode,
+    history_delta_entry_count: _deltaCount,
+    history_full_entry_count: _fullCount,
     failure_diagnostic: _privateDiagnostic,
     auxiliary_document_snapshot: _privateSnapshot,
     synced_history_fingerprint: _privateFingerprint,
@@ -1007,12 +1173,14 @@ async function claimCandidate(
     lease_token: leaseToken,
     attempt_generation: generation,
     lease_expires_at: expiresAt,
+    ...(verified ? { history_transfer_mode: verified.transfer.mode } : {}),
     session_plan: {
+      ...(verified ? { history_transfer: verified.transfer } : {}),
       mode,
       provider_session_id: session?.provider_session_id ?? null,
       execution_session_id: session?.id ?? null,
     },
-    confirmed_history: displayHistory,
+    confirmed_history: verified?.entries ?? displayHistory,
     ...(liveProgressMode === "on" ? { live_progress_interval_ms: LIVE_PROGRESS_INTERVAL_MS } : {}),
     ...(organizeContext ? { organize_context: organizeContext } : {}),
     ...(auxiliaryContext ? { auxiliary_context: auxiliaryContext } : {}),
@@ -1025,7 +1193,11 @@ async function claimCandidate(
       project_documents_bytes: jsonBytes(auxiliaryContext?.project_documents),
       confirmed_history_bytes: jsonBytes(payload.confirmed_history),
       cross_reference_pack_bytes: jsonBytes(auxiliaryContext?.cross_reference_pack),
-      gates,
+      gates: {
+        pinnedCaps: gates.pinnedCaps,
+        crossrefV2: gates.crossrefV2,
+        contextFetch: gates.contextFetch,
+      },
     }),
   );
   const response = Response.json(payload);

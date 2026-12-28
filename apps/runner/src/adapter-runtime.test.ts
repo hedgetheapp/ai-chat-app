@@ -5,9 +5,11 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  analyzeDeltaHistory,
   analyzeSessionHistory,
   buildChildEnv,
   buildPreparationFailure,
+  checkRequiredIncluded,
   createTrialWorkspace,
   DEFAULT_CHILD_PATH,
   ensurePrivateDirectory,
@@ -135,6 +137,31 @@ describe("session state records", () => {
     }
   });
 
+  it("accepts optional sync metadata and rejects malformed values for either provider", () => {
+    for (const fields of [codex, gemini] as const) {
+      const record = { ...legacy, [fields.idField]: "id", [fields.levelField]: null };
+      expect(isValidSessionRecord(record, fields)).toBe(true);
+      const current = {
+        ...record,
+        syncedFingerprint: "fingerprint",
+        syncedThroughTurnSeq: 0,
+        syncedThroughServerSeq: 12,
+        absorbed: [{ messageId: "second", responseMd: "reply", resultMessageId: "reply-id" }],
+      };
+      expect(isValidSessionRecord(current, fields)).toBe(true);
+      for (const invalid of [
+        { syncedFingerprint: 7 },
+        { syncedThroughTurnSeq: "1" },
+        { syncedThroughServerSeq: null },
+        { syncedThroughTurnSeq: -1 },
+        { syncedThroughServerSeq: 2.5 },
+        { absorbed: [{ messageId: "second", responseMd: "reply", resultMessageId: 7 }] },
+      ]) {
+        expect(isValidSessionRecord({ ...current, ...invalid }, fields)).toBe(false);
+      }
+    }
+  });
+
   it("preserves JSON read errors and private file modes", async () => {
     const root = await mkdtemp(join(tmpdir(), "runner-session-record-"));
     try {
@@ -179,6 +206,126 @@ describe("session state records", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("delta history evidence", () => {
+  const empty = { creationPriorIds: [], absorbed: [], appendedIds: [] };
+  const pair = { messageId: "q", resultMessageId: "r" };
+  const pair2 = { messageId: "q2", resultMessageId: "r2" };
+
+  it("consumes interleaved sent evidence without emitting any IDs", () => {
+    expect(
+      analyzeDeltaHistory({
+        baseEntryIds: ["a", "c", "q", "r", "d", "b", "q2", "r2"],
+        creationPriorIds: ["c", "d"],
+        absorbed: [pair, pair2],
+        appendedIds: ["a", "b"],
+      }),
+    ).toEqual({ ok: true, unsentIds: [] });
+  });
+
+  it("uses only the next creation ID, not unordered set membership", () => {
+    expect(
+      analyzeDeltaHistory({
+        ...empty,
+        baseEntryIds: ["c2", "c1", "other"],
+        creationPriorIds: ["c1", "c2"],
+      }),
+    ).toEqual({ ok: true, unsentIds: ["c2", "other"] });
+    expect(
+      analyzeDeltaHistory({
+        ...empty,
+        baseEntryIds: ["c1", "c2"],
+        creationPriorIds: ["c1", "c2"],
+      }),
+    ).toEqual({ ok: true, unsentIds: [] });
+  });
+
+  it("consumes the immediate committed reply together with its origin", () => {
+    expect(analyzeDeltaHistory({ ...empty, baseEntryIds: ["q", "r"], absorbed: [pair] })).toEqual({
+      ok: true,
+      unsentIds: [],
+    });
+  });
+
+  it("rejects a legacy pair with no stored reply ID even if a reply follows", () => {
+    expect(
+      analyzeDeltaHistory({ ...empty, baseEntryIds: ["q", "r"], absorbed: [{ messageId: "q" }] }),
+    ).toEqual({ ok: false });
+  });
+
+  it("rejects a mismatched, nonadjacent or missing reply", () => {
+    for (const baseEntryIds of [["q", "other"], ["q", "other", "r"], ["q"]]) {
+      expect(analyzeDeltaHistory({ ...empty, baseEntryIds, absorbed: [pair] })).toEqual({
+        ok: false,
+      });
+    }
+  });
+
+  it("rejects out-of-order or already consumed origins", () => {
+    for (const baseEntryIds of [
+      ["q2", "r2", "q", "r"],
+      ["q", "r", "q", "r", "q2", "r2"],
+    ]) {
+      expect(analyzeDeltaHistory({ ...empty, baseEntryIds, absorbed: [pair, pair2] })).toEqual({
+        ok: false,
+      });
+    }
+  });
+
+  it("rejects reversed, repeated or absent appended IDs", () => {
+    for (const baseEntryIds of [["b", "a"], ["a", "a", "b"], ["a"]]) {
+      expect(analyzeDeltaHistory({ ...empty, baseEntryIds, appendedIds: ["a", "b"] })).toEqual({
+        ok: false,
+      });
+    }
+  });
+
+  it("returns the unsent leading ID even if every later entry was sent", () => {
+    expect(
+      analyzeDeltaHistory({
+        baseEntryIds: ["old", "c", "q", "r", "a"],
+        creationPriorIds: ["c"],
+        absorbed: [pair],
+        appendedIds: ["a"],
+      }),
+    ).toEqual({ ok: true, unsentIds: ["old"] });
+  });
+
+  it("treats an isolated reply ID as unsent, including before and after the recorded pair", () => {
+    expect(
+      analyzeDeltaHistory({
+        ...empty,
+        baseEntryIds: ["r", "x", "q", "r", "y", "r"],
+        absorbed: [pair],
+      }),
+    ).toEqual({ ok: true, unsentIds: ["r", "x", "y", "r"] });
+  });
+
+  it("rejects an unconsumed absorbed pair rather than returning a partial unsent list", () => {
+    expect(
+      analyzeDeltaHistory({
+        ...empty,
+        baseEntryIds: ["unknown", "q", "r"],
+        absorbed: [pair, pair2],
+      }),
+    ).toEqual({ ok: false });
+  });
+});
+
+describe("required history inclusion", () => {
+  it("accepts full coverage, extra included IDs and an empty required list", () => {
+    expect(checkRequiredIncluded(["a", "b"], ["b", "other", "a"])).toEqual({ ok: true });
+    expect(checkRequiredIncluded([], [])).toEqual({ ok: true });
+  });
+
+  it("returns only omitted required IDs in their required order", () => {
+    expect(checkRequiredIncluded(["c", "a", "b"], ["b", "other"])).toEqual({
+      ok: false,
+      droppedIds: ["c", "a"],
+    });
+    expect(checkRequiredIncluded(["b", "a"], [])).toEqual({ ok: false, droppedIds: ["b", "a"] });
   });
 });
 

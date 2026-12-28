@@ -27,7 +27,7 @@ import {
   utf8ByteLength,
   writeReadOnlyFileSync,
 } from "./adapter-runtime";
-import type { SessionOutcome } from "./worker-api";
+import type { FullHistoryResult, SessionOutcome } from "./worker-api";
 
 export type GeminiAgyAdapterOptions = {
   /** agy 実行ファイルの絶対パス（Runner 管理の接続定義から解決）。 */
@@ -215,12 +215,131 @@ export function verifyGeminiSessionDb(providerHome: string, providerSessionId: s
   return isReadableRegularFile(dbPath);
 }
 
+// Both spawn providers use the same fail-closed transition. The legacy ExecutionInput
+// predates U-R3; only its optional history-fetch capability is needed here.
+export type SpawnHistoryInput = Omit<Parameters<ProviderAdapter["start"]>[0], "contextFetch"> & {
+  contextFetch?: { fetchFullHistory(): Promise<FullHistoryResult> };
+};
+
+export function guardSpawnHistory(
+  input: SpawnHistoryInput,
+  verifyLocal: (id: string) => boolean,
+  startPrepared: (
+    input: SpawnHistoryInput,
+    verifiedId?: string | null,
+    fetched?: boolean,
+  ) => ExecutionHandle,
+): ExecutionHandle {
+  const { claim, contextFetch } = input;
+  const { history_transfer: transfer, ...plan } = claim.session_plan;
+  if (transfer?.mode !== "delta_verified") return startPrepared(input);
+  if (!contextFetch || typeof contextFetch.fetchFullHistory !== "function")
+    return immediateFailureHandle(buildPreparationFailure("history_fetch_unavailable"));
+
+  const id = plan.provider_session_id;
+  if (
+    transfer.delta_entry_count === 0 &&
+    plan.mode === "reuse_provider_session" &&
+    typeof id === "string" &&
+    id.length > 0 &&
+    verifyLocal(id)
+  ) {
+    // Pass the actual verification result through; never re-decide reuse as unguarded fresh.
+    return startPrepared(input, id);
+  }
+
+  // A fetch can outlive a cancellation or lease. A stopped handle must never start a late child.
+  let child: ExecutionHandle | undefined;
+  let stopped = false;
+  let cancelPending!: (outcome: ExecutionOutcome) => void;
+  const cancelled = new Promise<ExecutionOutcome>((resolve) => {
+    cancelPending = resolve;
+  });
+  const pendingStop = () => buildPreparationFailure("history_preparation_stopped");
+  const listeners = new Set<(pid: number, pgid?: number) => void>();
+  const launch = async (): Promise<ExecutionOutcome> => {
+    let result: FullHistoryResult;
+    try {
+      result = await contextFetch.fetchFullHistory();
+    } catch {
+      return buildPreparationFailure("history_fetch_failed");
+    }
+    if (stopped) return pendingStop();
+    if (result.kind !== "ok") {
+      return buildPreparationFailure(
+        result.kind === "too_large" ? "history_entry_too_large" : "history_fetch_failed",
+      );
+    }
+    const base = transfer.base_entry_ids;
+    const entries = result.entries;
+    if (
+      entries.length !== base.length + 1 ||
+      base.includes(claim.job.message_id) ||
+      !base.every((key, index) => entries[index]?.id === key) ||
+      entries.at(-1)?.id !== claim.job.message_id
+    ) {
+      return buildPreparationFailure("history_identity_mismatch");
+    }
+    child = startPrepared(
+      {
+        ...input,
+        claim: {
+          ...claim,
+          confirmed_history: entries,
+          session_plan: { ...plan, mode: "fresh_with_history", provider_session_id: null },
+        },
+      },
+      null,
+      true,
+    );
+    if (child.pid !== undefined) {
+      for (const listener of listeners) listener(child.pid, child.pgid);
+    }
+    listeners.clear();
+    return child.completion;
+  };
+  return {
+    get pid() {
+      return child?.pid;
+    },
+    get pgid() {
+      return child?.pgid;
+    },
+    onChildStarted(listener) {
+      if (child?.pid !== undefined) listener(child.pid, child.pgid);
+      else if (!stopped && !child) listeners.add(listener);
+    },
+    completion: Promise.race([launch(), cancelled]),
+    partialContent: () => child?.partialContent() ?? null,
+    cancellationOutcomeUnknown: () => (child ? child.cancellationOutcomeUnknown?.() : false),
+    stop(graceMs, confirmMs) {
+      if (child) return child.stop(graceMs, confirmMs);
+      stopped = true;
+      listeners.clear();
+      cancelPending(pendingStop());
+      return Promise.resolve("exited");
+    },
+  };
+}
+
 export class GeminiAgyAdapter implements ProviderAdapter {
   readonly providerId = "gemini_agy";
 
   constructor(private readonly options: GeminiAgyAdapterOptions) {}
 
-  start(input: Parameters<ProviderAdapter["start"]>[0]): ExecutionHandle {
+  start(input: SpawnHistoryInput): ExecutionHandle {
+    return guardSpawnHistory(
+      input,
+      (id) => verifyGeminiSessionDb(this.options.providerHome, id),
+      (ready, verifiedId, fetched) => this.startPrepared(ready, verifiedId, fetched),
+    );
+  }
+
+  private startPrepared(
+    input: SpawnHistoryInput,
+    verifiedId?: string | null,
+    fetched = false,
+  ): ExecutionHandle {
     const { claim } = input;
     const { job } = claim;
 
@@ -247,15 +366,17 @@ export class GeminiAgyAdapter implements ProviderAdapter {
       typeof claim.session_plan.provider_session_id === "string" &&
       claim.session_plan.provider_session_id.length > 0;
     const verifiedSessionId =
-      requestedReuse &&
-      claim.session_plan.provider_session_id !== null &&
-      verifyGeminiSessionDb(this.options.providerHome, claim.session_plan.provider_session_id)
-        ? claim.session_plan.provider_session_id
-        : null;
+      verifiedId !== undefined
+        ? verifiedId
+        : requestedReuse &&
+            claim.session_plan.provider_session_id !== null &&
+            verifyGeminiSessionDb(this.options.providerHome, claim.session_plan.provider_session_id)
+          ? claim.session_plan.provider_session_id
+          : null;
 
     const effectiveMode = verifiedSessionId
       ? "reuse_provider_session"
-      : requestedReuse || extracted.priorHistory.length > 0
+      : fetched || requestedReuse || extracted.priorHistory.length > 0
         ? "fresh_with_history"
         : "fresh_initial";
 

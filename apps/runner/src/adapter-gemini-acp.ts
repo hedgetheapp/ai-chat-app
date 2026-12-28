@@ -3,10 +3,13 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+import { extendHistoryFingerprint } from "@ai-chat-app/shared";
 import type { ExecutionHandle, ExecutionInput, ExecutionOutcome, ProviderAdapter } from "./adapter";
 import { GeminiAgyAdapter, type GeminiAgyAdapterOptions } from "./adapter-gemini";
 import {
+  analyzeDeltaHistory,
   analyzeSessionHistory,
+  checkRequiredIncluded,
   buildChildEnv,
   buildPreparationFailure,
   DEFAULT_ARG_TRANSPORT_LIMIT_BYTES,
@@ -35,7 +38,7 @@ import {
   writeReadOnlyFileSync,
 } from "./adapter-runtime";
 import { readProcStartTicks } from "./state-files";
-import type { HistoryEntry, SessionOutcome } from "./worker-api";
+import type { FullHistoryResult, HistoryEntry, SessionOutcome } from "./worker-api";
 
 type Obj = Record<string, unknown>;
 type Turn = Extract<TurnExtraction, { ok: true }>;
@@ -60,6 +63,9 @@ const GEMINI_THOUGHT_JAPANESE_INSTRUCTION =
 function collapseThoughtText(text: string): string {
   return text.replace(/\s*\r?\n\s*/g, " ");
 }
+type ProofEntry = Pick<HistoryEntry, "id" | "turn_seq" | "sender_type" | "sender_member_id" | "content_md">;
+type GenerationProof = { base: string; interval: ProofEntry[] };
+
 type Session = {
   sessionId: string;
   conversationId: string;
@@ -68,7 +74,18 @@ type Session = {
   thoughtLevel: string | null;
   customPromptHash: string;
   creationPriorIds: string[];
-  absorbed: { messageId: string; responseMd: string }[];
+  absorbed: {
+    messageId: string;
+    responseMd: string;
+    resultMessageId?: string;
+    // Absent on legacy rows and on claims without a durable generation identity.
+    jobId?: string;
+    executionSessionId?: string;
+    proof?: GenerationProof;
+  }[];
+  syncedFingerprint?: string;
+  syncedThroughTurnSeq?: number;
+  syncedThroughServerSeq?: number;
   appendedIds: string[];
   // プロバイダーセッションに最後に送った補助コンテキストの直列化テキストの sha256。
   // 空文字列のハッシュは「補助コンテキストなし」を表す。旧形式のレコードには
@@ -90,6 +107,20 @@ function reusable(s: Session, promptHash: string): boolean {
     s.turnCount === s.absorbed.length &&
     Date.now() - s.createdAtMs < 86_400_000 &&
     s.customPromptHash === promptHash
+  );
+}
+
+/** Use the same target and configuration checks before ACP reuse and spawn delegation. */
+function matchesSession(s: Session, input: ExecutionInput, model: string, deltaClaim: boolean) {
+  const { job, session_plan: plan } = input.claim;
+  return (
+    s.conversationId === job.conversation_id &&
+    s.memberId === job.target_member_id &&
+    reusable(s, hash(job.effective_custom_prompt ?? "")) &&
+    (!deltaClaim ||
+      (s.sessionId === plan.provider_session_id &&
+        s.model === model &&
+        s.thoughtLevel === (job.effective_effort?.trim() || null)))
   );
 }
 
@@ -423,14 +454,140 @@ async function configure(host: AcpHost, s: Session, model: string, effort: strin
   s.thoughtLevel = effort;
 }
 
-function preparePrompt(
-  host: AcpHost,
-  s: Session,
+/** Structural subset of the parallel executor contract; old/full inputs need no fetcher. */
+type HistoryInput = ExecutionInput & {
+  contextFetch?: { fetchFullHistory(): Promise<FullHistoryResult> };
+};
+type CommitInfo = {
+  jobId: string;
+  executionSessionId?: string;
+  requestMessageId: string;
+  resultMessageId: string;
+  syncedHistoryFingerprint: string;
+  syncedThroughTurnSeq: number;
+  syncedThroughServerSeq: number;
+  providerSessionId?: string | null;
+  conversationId?: string;
+  memberId?: string;
+  targetMemberId?: string;
+};
+
+const pairKey = (job: string, message: string) => JSON.stringify([job, message]);
+
+function makeProof(s: Session, input: ExecutionInput): GenerationProof | undefined {
+  const { syncedThroughTurnSeq: t, syncedThroughServerSeq: v, syncedFingerprint: fp } = s;
+  const empty = t === undefined && v === undefined && fp === undefined;
+  if (!empty && (typeof t !== "number" || typeof v !== "number" || !fp)) return;
+  const interval = input.claim.confirmed_history
+    .filter(e => empty || e.turn_seq > t! || (e.turn_seq === t && e.server_seq > v!))
+    .map(({ id, turn_seq, sender_type, sender_member_id, content_md }) =>
+      ({ id, turn_seq, sender_type, sender_member_id, content_md }));
+  if (interval.at(-1)?.id !== input.claim.job.message_id) return;
+  return { base: fp ?? "", interval };
+}
+
+function withinCommitScope(s: Session, info: CommitInfo) {
+  return (info.providerSessionId === undefined || s.sessionId === info.providerSessionId) &&
+    (info.conversationId === undefined || s.conversationId === info.conversationId) &&
+    (info.memberId === undefined || s.memberId === info.memberId) &&
+    (info.targetMemberId === undefined || s.memberId === info.targetMemberId);
+}
+
+class HistoryPreparationError extends Error {
+  readonly outcome;
+  constructor(reason: string, dropped?: readonly string[]) {
+    super(reason);
+    this.outcome = buildPreparationFailure(reason, "SESSION_UNRESUMABLE");
+    if (dropped) {
+      const diagnostic = JSON.parse(this.outcome.errorMessage!);
+      // Keep a parseable, bounded sample even when many IDs were dropped.
+      const details = {
+        ...diagnostic,
+        dropped_count: dropped.length,
+        omitted_count: dropped.length,
+        dropped_ids: [] as string[],
+      };
+      for (const id of dropped) {
+        details.dropped_ids.push(id);
+        if (JSON.stringify(details).length > 500) {
+          details.dropped_ids.pop();
+          break;
+        }
+        details.omitted_count--;
+      }
+      this.outcome.errorMessage = JSON.stringify(details);
+    }
+  }
+}
+
+/** One immutable claim and at most one end-to-end fetch per attempt, even across delegation. */
+class AttemptHistory {
+  readonly transfer;
+  private fetched?: Promise<ExecutionInput>;
+  constructor(readonly original: HistoryInput) {
+    const plan = original.claim.session_plan;
+    this.transfer =
+      plan.mode === "reuse_provider_session" && plan.history_transfer?.mode === "delta_verified"
+        ? plan.history_transfer
+        : undefined;
+  }
+
+  get fullRequested(): boolean {
+    return this.fetched !== undefined;
+  }
+
+  full(): Promise<ExecutionInput> {
+    return (this.fetched ??= this.fetch());
+  }
+
+  private async fetch(): Promise<ExecutionInput> {
+    let result;
+    try {
+      result = await this.original.contextFetch?.fetchFullHistory();
+    } catch {
+      throw new HistoryPreparationError("history_full_failed");
+    }
+    if (result?.kind !== "ok")
+      throw new HistoryPreparationError(
+        result?.kind === "too_large" ? "history_full_too_large" : "history_full_failed",
+      );
+    const claim = this.original.claim;
+    const expected = [...(this.transfer?.base_entry_ids ?? []), claim.job.message_id];
+    if (
+      new Set(expected).size !== expected.length ||
+      result.entries.length !== expected.length ||
+      result.entries.some((e, i) => e.id !== expected[i])
+    ) {
+      throw new HistoryPreparationError("history_full_id_mismatch");
+    }
+    return { ...this.original, claim: { ...claim, confirmed_history: result.entries } };
+  }
+}
+
+function verifiedDelta(s: Session, attempt: AttemptHistory, turn: Turn) {
+  const transfer = attempt.transfer;
+  if (!transfer || !s.syncedFingerprint || s.syncedFingerprint !== transfer.synced_fingerprint)
+    return;
+  const result = analyzeDeltaHistory({ ...s, baseEntryIds: transfer.base_entry_ids });
+  if (!result.ok) return;
+  const byId = new Map(turn.priorHistory.map((e) => [e.id, e]));
+  const delta: HistoryEntry[] = [];
+  for (const id of result.unsentIds) {
+    const entry = byId.get(id);
+    if (!entry) return;
+    delta.push(entry);
+  }
+  return { ok: true as const, delta };
+}
+
+function promptParts(
+  s: Session | undefined,
   input: ExecutionInput,
   turn: Turn,
   fresh: boolean,
   delta: readonly HistoryEntry[],
   options: GeminiAgyAdapterOptions,
+  required?: readonly string[],
 ) {
   const limits = options.limits;
   const historyLimitBytes = limits?.historyBytes ?? DEFAULT_HISTORY_LIMIT_BYTES;
@@ -443,7 +600,7 @@ function preparePrompt(
   const auxiliaryHash = auxField === undefined ? undefined : hash(serializedAux);
   const auxiliary = fresh
     ? serializedAux
-    : auxiliaryHash !== undefined && serializedAux !== "" && s.auxiliaryHash !== auxiliaryHash
+    : auxiliaryHash !== undefined && serializedAux !== "" && s?.auxiliaryHash !== auxiliaryHash
       ? serializedAux
       : "";
   const auxiliaryBytes = utf8ByteLength(auxiliary);
@@ -460,6 +617,48 @@ function preparePrompt(
   // 進捗の受け口がある時だけ、ターンの新規入力の先頭に日本語思考の指示を付ける。
   // これは送信ペイロード専用で、履歴リソース等の他の機構には混ぜない。
   const turnText = serializeCurrentTurn(turn.currentTurn);
+  if (required) {
+    const included = (fresh ? historySerialization : deltaSerialization).included.map((e) => e.id);
+    if (fresh && turnText.length > 0) included.push(turn.currentTurn.id);
+    const check = checkRequiredIncluded(required, included);
+    if (!check.ok) throw new HistoryPreparationError("required_history_dropped", check.droppedIds);
+  }
+  return {
+    historyLimitBytes,
+    historySerialization,
+    deltaSerialization,
+    auxiliaryHash,
+    auxiliary,
+    auxiliaryBytes,
+    history,
+    historyDelta,
+    documents,
+    turnText,
+  };
+}
+
+function preparePrompt(
+  host: AcpHost,
+  s: Session,
+  input: ExecutionInput,
+  turn: Turn,
+  fresh: boolean,
+  parts: ReturnType<typeof promptParts>,
+  options: GeminiAgyAdapterOptions,
+) {
+  const limits = options.limits;
+  const {
+    historyLimitBytes,
+    historySerialization,
+    deltaSerialization,
+    auxiliaryHash,
+    auxiliary,
+    auxiliaryBytes,
+    history,
+    historyDelta,
+    documents,
+    turnText,
+  } = parts;
   const text = input.onProgress
     ? `${GEMINI_THOUGHT_JAPANESE_INSTRUCTION}\n\n${turnText}`
     : turnText;
@@ -570,6 +769,10 @@ export class GeminiAcpAdapter implements ProviderAdapter {
   readonly providerId = "gemini_agy";
   private readonly fallback: GeminiAgyAdapter;
   private readonly sessions = new Map<string, Session>();
+  // One ACP generation at a time. Never persist an unfinished session as reusable.
+  private detached?: {
+    s: Session; keys: Set<string>; notices: Map<string, CommitInfo[]>;
+  };
   private readonly table: string;
   private readonly pidfile: string;
   private readonly root: string;
@@ -704,7 +907,14 @@ export class GeminiAcpAdapter implements ProviderAdapter {
     }
   }
 
-  private async session(host: AcpHost, input: ExecutionInput, turn: Turn, model: string) {
+  private async session(
+    host: AcpHost,
+    input: ExecutionInput,
+    turn: Turn,
+    model: string,
+    attempt: AttemptHistory,
+    run: Run,
+  ) {
     const { job } = input.claim;
     const conversationId = job.conversation_id;
     const memberId = job.target_member_id;
@@ -721,31 +931,37 @@ export class GeminiAcpAdapter implements ProviderAdapter {
     };
     let s = this.sessions.get(key);
     let freshReason: NonNullable<SessionOutcome["adapter_start_reason"]> = "no_record";
-    const analysis =
-      s &&
-      s.conversationId === conversationId &&
-      s.memberId === memberId &&
-      reusable(s, customPromptHash)
-        ? analyzeSessionHistory(
-            {
-              creationPriorIds: s.creationPriorIds,
-              absorbed: s.absorbed,
-              memberId,
-              appendedIds: s.appendedIds,
-            },
-            turn.priorHistory,
-          )
-        : undefined;
+    const original = s;
+    const transfer = attempt.transfer;
+    const claimDeltaIds = turn.priorHistory.map((e) => e.id);
+    const useFull = async () => {
+      input = await attempt.full();
+      const next = extractTurnInput(input.claim);
+      if (!next.ok) throw new HistoryPreparationError("history_full_id_mismatch");
+      turn = next;
+    };
+    const eligible = s && matchesSession(s, input, model, !!transfer);
+    let analysis: ReturnType<typeof analyzeSessionHistory> | undefined;
+    let required: string[] | undefined;
+    if (s && eligible) {
+      if (transfer) analysis = verifiedDelta(s, attempt, turn);
+      if (analysis?.ok) required = analysis.delta.map((e) => e.id);
+      else {
+        if (transfer) {
+          await useFull();
+          const latest = this.sessions.get(key);
+          if (!latest || latest.sessionId !== s.sessionId) throw new HistoryPreparationError("session_changed");
+          s = latest;
+        }
+        analysis = analyzeSessionHistory(s, turn.priorHistory);
+        if (transfer && analysis.ok)
+          required = [...new Set([...analysis.delta.map((e) => e.id), ...claimDeltaIds])];
+      }
+    }
     if (s && !analysis?.ok) {
       freshReason = analysis === undefined ? "not_reusable" : "history_mismatch";
-      this.sessions.delete(key);
-      host.close(s.sessionId);
-      this.save();
       s = undefined;
     }
-    // 補助コンテキストが空になったターンは、同梱した資源では既存セッションに残る
-    // 旧補助コンテキストを消せないため、セッションを破棄して新規に作り直す。
-    // フィールドの欠落は「指定なし」であって削除ではないので、この判定の対象にしない。
     if (
       s &&
       input.claim.auxiliary_context !== undefined &&
@@ -754,28 +970,46 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       s.auxiliaryHash !== EMPTY_AUXILIARY_HASH
     ) {
       freshReason = "not_reusable";
-      this.sessions.delete(key);
-      host.close(s.sessionId);
-      this.save();
       s = undefined;
     }
+    const unsent = analysis?.ok ? analysis.delta : [];
+    // On full reconciliation required is the union of unsent and claim delta.
+    // Use canonical *bodies and order* from the fetched base, not the compact claim.
+    const requiredSet = transfer && required && attempt.fullRequested ? new Set(required) : undefined;
+    const delta = requiredSet ? turn.priorHistory.filter((e) => requiredSet.has(e.id)) : unsent;
+    let parts: ReturnType<typeof promptParts> | undefined;
     const resume = s && s.hostGeneration !== host.generation;
-    if (s && resume) {
-      try {
-        await host.request("session/resume", { sessionId: s.sessionId, ...workspace() });
-        s.hostGeneration = host.generation;
-      } catch {
-        freshReason = "resume_failed";
-        this.sessions.delete(key);
-        host.close(s.sessionId);
-        this.save();
-        s = undefined;
+    if (s) {
+      // Prove completeness before mutating configuration, generation, or the durable record.
+      parts = promptParts(s, input, turn, false, delta, this.options, required);
+      if (resume) {
+        try {
+          await host.request("session/resume", { sessionId: s.sessionId, ...workspace() });
+          s = { ...s, hostGeneration: host.generation };
+        } catch {
+          freshReason = "resume_failed";
+          s = undefined;
+        }
       }
     }
     const fresh = !s;
-    // 再利用しない（新規セッション）場合、差分は破棄済みセッションのものなので送らない。
-    const delta = fresh || !analysis?.ok ? [] : analysis.delta;
     if (!s) {
+      if (transfer) await useFull();
+      if (run.stopped || this.closed) throw new HistoryPreparationError("runner_stopped");
+      parts = promptParts(
+        undefined,
+        input,
+        turn,
+        true,
+        [],
+        this.options,
+        transfer ? input.claim.confirmed_history.map((e) => e.id) : undefined,
+      );
+      if (original) {
+        this.sessions.delete(key);
+        host.close(original.sessionId);
+        this.save();
+      }
       const { sessionId } = await host.request("session/new", workspace());
       if (typeof sessionId !== "string" || !sessionId.trim()) throw new Error("no_session");
       const now = Date.now();
@@ -802,7 +1036,7 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       const observation = fresh
         ? ({ adapter_start_form: "fresh", adapter_start_reason: freshReason } as const)
         : ({ adapter_start_form: resume ? "resumed" : "continued" } as const);
-      return { key, s, fresh, delta, observation };
+      return { key, s, fresh, turn, input, parts: parts!, observation, unsent };
     } catch (error) {
       host.close(s.sessionId);
       if (this.sessions.delete(key)) this.save();
@@ -815,11 +1049,14 @@ export class GeminiAcpAdapter implements ProviderAdapter {
     turn: Turn,
     model: string,
     run: Run,
+    attempt: AttemptHistory,
   ): Promise<ExecutionOutcome> {
     const fallback = () => {
       if (run.stopped || this.closed) return failure(run, "cancelled");
-      run.delegate = this.fallback.start(input);
-      if (run.delegate.pid !== undefined) run.publishChild?.(run.delegate.pid, run.delegate.pgid);
+      run.delegate = this.delegate(attempt);
+      run.delegate.onChildStarted?.((pid, pgid) => run.publishChild?.(pid, pgid));
+      if (!run.delegate.onChildStarted && run.delegate.pid !== undefined)
+        run.publishChild?.(run.delegate.pid, run.delegate.pgid);
       return run.delegate.completion;
     };
 
@@ -828,12 +1065,22 @@ export class GeminiAcpAdapter implements ProviderAdapter {
     try {
       host = await this.ensureHost();
       if (run.stopped || this.closed) return failure(run, "cancelled");
-      session = await this.session(host, input, turn, model);
-    } catch {
+      session = await this.session(host, input, turn, model, attempt, run);
+    } catch (error) {
+      if (error instanceof HistoryPreparationError) return error.outcome;
       return fallback();
     }
 
-    const { key, s, fresh, delta } = session;
+    const { key, fresh, parts } = session;
+    let s = session.s;
+    if (!fresh) {
+      // Last suspension before prepare/delete/send (including configure/resume and
+      // the await of session() itself). Commits replace the row, never mutate it.
+      const latest = this.sessions.get(key);
+      if (!latest || latest.sessionId !== s.sessionId) return failure(run, "session_changed");
+      s = { ...latest, model: s.model, thoughtLevel: s.thoughtLevel, hostGeneration: s.hostGeneration };
+    }
+    ({ input, turn } = session);
     const { sessionId } = s;
     let sent = false;
     let keep = false;
@@ -845,13 +1092,17 @@ export class GeminiAcpAdapter implements ProviderAdapter {
         input,
         turn,
         fresh,
-        delta,
+        parts,
         this.options,
       );
       if (!measurement.ok) return measurement.outcome;
       if (!host.alive) throw new Error("host_exited");
 
       // 送信中に Runner が落ちても、未照合の応答を含むセッションは再開しない。
+      const proof = makeProof(s, input);
+      const keys = new Set(s.absorbed.flatMap(p => p.jobId ? [pairKey(p.jobId, p.messageId)] : []));
+      keys.add(pairKey(input.jobId, input.claim.job.message_id));
+      this.detached = { s, keys, notices: new Map() };
       if (this.sessions.delete(key)) this.save();
       run.active = { host, sessionId };
       host.stream = {
@@ -938,7 +1189,15 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       );
       if (!final) return failure(run, "empty_response", host);
       run.text = final;
-      s.absorbed.push({ messageId: input.claim.job.message_id, responseMd: final });
+      const { job, session_plan: plan } = input.claim;
+      const executionSessionId = plan.execution_session_id;
+      s.absorbed.push({
+        messageId: job.message_id,
+        responseMd: final,
+        ...(job.id && job.id === input.jobId && (executionSessionId == null || executionSessionId.trim())
+          ? { jobId: job.id, ...(executionSessionId ? { executionSessionId } : {}), ...(proof ? { proof } : {}) }
+          : {}),
+      });
       // 実際に直列化して送信した entry のみを記録する。上限で落とされた entry は
       // 未送信なので、作成時履歴にも追記済みにも入れず次ターンで差分として再送する。
       if (fresh) {
@@ -946,7 +1205,14 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       } else {
         // 追記済み id は送信順ではなく正本の履歴順で記録する（順序の食い違いで
         // 次ターンの再利用が不要に落ちるのを防ぐ）。
-        s.appendedIds = mergeAppendedIds(s.appendedIds, includedDelta, turn.priorHistory);
+        if (attempt.transfer) {
+          const unsentIds = new Set(session.unsent.map((e) => e.id));
+          const kept = new Set(s.appendedIds);
+          for (const { id } of includedDelta) if (unsentIds.has(id)) kept.add(id);
+          s.appendedIds = attempt.transfer.base_entry_ids.filter((id) => kept.has(id));
+        } else {
+          s.appendedIds = mergeAppendedIds(s.appendedIds, includedDelta, turn.priorHistory);
+        }
       }
       s.turnCount++;
       s.lastUsedAtMs = Date.now();
@@ -961,6 +1227,19 @@ export class GeminiAcpAdapter implements ProviderAdapter {
         } catch {
           // 応答確定後は再送せず、次回は履歴から再構成する。
           this.sessions.delete(key);
+        }
+      }
+      const notices = this.detached?.notices ?? new Map<string, CommitInfo[]>();
+      this.detached = undefined;
+      if (keep) {
+        for (const batch of notices.values()) {
+          for (const info of batch) {
+            try {
+              await this.confirmCommitted(info);
+            } catch {
+              // The failed receipt remains unconfirmed; keep this reply and process the rest.
+            }
+          }
         }
       }
       return {
@@ -1005,10 +1284,176 @@ export class GeminiAcpAdapter implements ProviderAdapter {
       }
       return failure(run, reason, host);
     } finally {
+      this.detached = undefined;
       host.stream = undefined;
       run.active = undefined;
       if (!keep && (fresh || !this.sessions.has(key))) host.close(sessionId);
     }
+  }
+
+  async confirmCommitted(info: CommitInfo): Promise<void> {
+    if (
+      typeof info.jobId !== "string" || !info.jobId.trim() ||
+      (info.executionSessionId !== undefined &&
+        (typeof info.executionSessionId !== "string" || !info.executionSessionId.trim())) ||
+      typeof info.requestMessageId !== "string" || !info.requestMessageId.trim() ||
+      typeof info.resultMessageId !== "string" || !info.resultMessageId.trim() ||
+      typeof info.syncedHistoryFingerprint !== "string" || !info.syncedHistoryFingerprint.trim() ||
+      toNonNegativeInt(info.syncedThroughTurnSeq) === undefined ||
+      toNonNegativeInt(info.syncedThroughServerSeq) === undefined ||
+      info.providerSessionId === null
+    ) return;
+    if (!this.generation) this.load();
+    const find = () => [...this.sessions].flatMap(([key, s]) => s.absorbed
+      .filter(p => p.jobId === info.jobId && p.messageId === info.requestMessageId)
+      .map(pair => ({ key, s, pair })));
+    const k = pairKey(info.jobId, info.requestMessageId);
+    const bufferIfDetached = () => {
+      const w = this.detached;
+      if (!w?.keys.has(k)) return false;
+      if (!withinCommitScope(w.s, info) || find().length !== 0) return true;
+      // At most 51 candidate keys (50-turn session cap + current), four
+      // alternatives per key; bounded FIFO to avoid one bad notice poisoning a key.
+      const batch = w.notices.get(k) ?? [];
+      if (!batch.some(n => n.executionSessionId === info.executionSessionId &&
+        n.resultMessageId === info.resultMessageId && n.syncedHistoryFingerprint === info.syncedHistoryFingerprint &&
+        n.syncedThroughTurnSeq === info.syncedThroughTurnSeq && n.syncedThroughServerSeq === info.syncedThroughServerSeq)) {
+        if (batch.length >= 4) batch.shift();
+        batch.push({ ...info });
+        w.notices.set(k, batch);
+      }
+      return true;
+    };
+    if (bufferIfDetached()) return;
+    let matches = find();
+    if (matches.length !== 1 || !withinCommitScope(matches[0]!.s, info)) return;
+    const initial = matches[0]!;
+    if (initial.pair.executionSessionId !== info.executionSessionId) return;
+    if (info.executionSessionId === undefined) {
+      const proof = initial.pair.proof;
+      if (!proof || typeof proof.base !== "string" || !Array.isArray(proof.interval) ||
+        proof.interval.length === 0) return;
+      const current = proof.interval.at(-1);
+      if (!current || current.id !== info.requestMessageId || current.turn_seq !== info.syncedThroughTurnSeq ||
+        proof.interval.some(e => !e || (e.sender_type !== "user" && e.sender_type !== "ai_member") ||
+          typeof e.content_md !== "string" || typeof e.id !== "string" || !e.id ||
+          !Number.isSafeInteger(e.turn_seq) || e.turn_seq < 0 ||
+          (e.sender_member_id !== null && typeof e.sender_member_id !== "string"))) return;
+      const candidate = await extendHistoryFingerprint(proof.base, [
+        ...proof.interval.map(e => ({ ...e, delivery_status:
+          e.sender_type === "user" ? "accepted" as const : "completed" as const })),
+        { id: info.resultMessageId, turn_seq: current.turn_seq, sender_type: "ai_member",
+          sender_member_id: initial.s.memberId, delivery_status: "completed", content_md: initial.pair.responseMd },
+      ]);
+      if (candidate !== info.syncedHistoryFingerprint) return;
+      // Hashing suspends. Recheck identity, uniqueness, same immutable material,
+      // and the current head rather than overwriting a later commit.
+      if (bufferIfDetached()) return;
+      matches = find();
+      if (matches.length !== 1 || !withinCommitScope(matches[0]!.s, info) ||
+        matches[0]!.s.sessionId !== initial.s.sessionId || matches[0]!.pair.proof !== proof ||
+        matches[0]!.pair.executionSessionId !== undefined ||
+        matches[0]!.pair.responseMd !== initial.pair.responseMd) return;
+    }
+    const { key, s, pair } = matches[0]!;
+    if (pair.resultMessageId !== undefined && pair.resultMessageId !== info.resultMessageId) return;
+    const t = s.syncedThroughTurnSeq, v = s.syncedThroughServerSeq;
+    const noHead = t === undefined && v === undefined && s.syncedFingerprint === undefined;
+    if (!noHead && (t === undefined || v === undefined || !s.syncedFingerprint)) return;
+    const same = t === info.syncedThroughTurnSeq && v === info.syncedThroughServerSeq;
+    if (same && s.syncedFingerprint !== info.syncedHistoryFingerprint) return;
+    const advances = noHead || (t !== undefined && v !== undefined &&
+      (t < info.syncedThroughTurnSeq ||
+       (t === info.syncedThroughTurnSeq && v < info.syncedThroughServerSeq)));
+    // An older, genuinely bound receipt may fill its own missing pair but never the head.
+    if (!advances && pair.resultMessageId === info.resultMessageId) return;
+    const updated: Session = {
+      ...s,
+      absorbed: s.absorbed.map((p) => p === pair ? { ...p, resultMessageId: info.resultMessageId } : p),
+      ...(advances ? {
+        syncedFingerprint: info.syncedHistoryFingerprint,
+        syncedThroughTurnSeq: info.syncedThroughTurnSeq,
+        syncedThroughServerSeq: info.syncedThroughServerSeq,
+      } : {}),
+    };
+    this.sessions.set(key, updated);
+    try {
+      this.save();
+    } catch (error) {
+      this.sessions.set(key, s);
+      throw error;
+    }
+  }
+
+  private delegate(attempt: AttemptHistory): ExecutionHandle {
+    const start = (input: ExecutionInput) => this.fallback.start(input);
+    const input = attempt.original;
+    if (!attempt.transfer) return start(input);
+    // Busy/type/prepare fallback can precede ACP acceptance. A provider DB and a
+    // zero wire count alone say nothing about omitted history in this ACP session.
+    if (!attempt.fullRequested && attempt.transfer.delta_entry_count === 0) {
+      const { job } = input.claim;
+      if (!this.generation) this.load();
+      const s = this.sessions.get(`${job.conversation_id}\n${job.target_member_id}`);
+      const turn = extractTurnInput(input.claim);
+      if (
+        s && turn.ok && turn.priorHistory.length === 0 &&
+        matchesSession(s, input, job.effective_model?.trim() ?? "", true) &&
+        verifiedDelta(s, attempt, turn)?.delta.length === 0
+      ) {
+        return start(input);
+      }
+    }
+    let stopped = false;
+    let child: ExecutionHandle | undefined;
+    let listener: ((pid: number, pgid?: number) => void) | undefined;
+    const onStarted = () => {
+      if (!child || !listener) return;
+      if (child.onChildStarted) child.onChildStarted(listener);
+      else if (child.pid !== undefined) listener(child.pid, child.pgid);
+    };
+    const completion = attempt.full().then(
+      (input) => {
+        if (stopped || this.closed)
+          return buildPreparationFailure("cancelled", "EXECUTION_STOPPED");
+        const { history_transfer: _transfer, ...plan } = input.claim.session_plan;
+        child = start({
+          ...input,
+          claim: {
+            ...input.claim,
+            session_plan: {
+              ...plan,
+              mode: "fresh_with_history",
+              provider_session_id: null,
+            },
+          },
+        });
+        onStarted();
+        return child.completion;
+      },
+      (e: unknown) =>
+        e instanceof HistoryPreparationError ? e.outcome : buildPreparationFailure(),
+    );
+    return {
+      get pid() {
+        return child?.pid;
+      },
+      get pgid() {
+        return child?.pgid;
+      },
+      completion,
+      onChildStarted(fn) {
+        listener = fn;
+        onStarted();
+      },
+      partialContent: () => child?.partialContent() ?? null,
+      cancellationOutcomeUnknown: () => (child ? child.cancellationOutcomeUnknown?.() : false),
+      isStopConfirmed: () => (child ? (child.isStopConfirmed?.() ?? true) : true),
+      async stop(grace, confirm) {
+        stopped = true;
+        return child ? child.stop(grace, confirm) : "exited";
+      },
+    };
   }
 
   start(input: ExecutionInput): ExecutionHandle {
@@ -1022,11 +1467,12 @@ export class GeminiAcpAdapter implements ProviderAdapter {
         return immediateFailureHandle(buildPreparationFailure("binary_not_found"));
       }
       if (this.closed) return immediateFailureHandle(buildPreparationFailure("runner_stopped"));
-      if (job.job_type !== "chat_reply" || this.busy) return this.fallback.start(input);
+      const attempt = new AttemptHistory(input);
+      if (job.job_type !== "chat_reply" || this.busy) return this.delegate(attempt);
 
       this.busy = true;
       const run: Run = { stopped: false, sawChunk: false, text: "" };
-      const completion = this.run(input, turn, model, run)
+      const completion = this.run(input, turn, model, run, attempt)
         .catch(() => buildPreparationFailure("isolation_prepare_failed"))
         .finally(() => {
           this.busy = false;
