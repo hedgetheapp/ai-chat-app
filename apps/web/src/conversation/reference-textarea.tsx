@@ -100,10 +100,11 @@ export function ReferenceTextArea({
     (SelectionRange & { raw: string; el: HTMLTextAreaElement; conversation: string }) | null
   >(null);
   // Unsaved explicit input only, never a fetched title or proposed replacement document.
+  const nextInputId = useRef(0);
   const [failure, setFailure] = useState<{
     conversation: string;
     message: string;
-    inputs: readonly string[];
+    inputs: readonly { id: number; text: string }[];
   } | null>(null);
   const mirror = useRef<HTMLDivElement>(null);
   const clip = useRef<HTMLDivElement>(null);
@@ -111,9 +112,14 @@ export function ReferenceTextArea({
   const [request, setRequest] = useState<Request | null>(null);
   const [index, setIndex] = useState(0);
   const choosing = useRef<AbortController | null>(null);
-  const choiceAt = useRef<{ el: HTMLTextAreaElement; text: string; a: number; b: number } | null>(
-    null,
-  );
+  const choiceAt = useRef<{
+    el: HTMLTextAreaElement;
+    text: string;
+    a: number;
+    b: number;
+    scope: NoteScope | undefined;
+    conversation: string;
+  } | null>(null);
   const composing = useRef(false);
   const pendingCaret = useRef<{ text: string; caret: number } | null>(null);
   const listId = useId();
@@ -172,12 +178,14 @@ export function ReferenceTextArea({
     pendingCaret.current = null;
     pendingRestore.current = { ...range, raw, el, conversation };
     close();
+    // Allocate once per rejected input, not inside a replayable state updater.
+    const retained = input?.length ? { id: ++nextInputId.current, text: input } : null;
     setFailure((old) => ({
       conversation,
       message,
       inputs: [
         ...(old?.conversation === conversation ? old.inputs : []),
-        ...(input !== undefined && input.length ? [input] : []),
+        ...(retained ? [retained] : []),
       ],
     }));
   };
@@ -205,7 +213,7 @@ export function ReferenceTextArea({
       el === el.ownerDocument.activeElement
     )
       el.setSelectionRange(restore.a, restore.b, restore.direction);
-  }, [editor, value, model, ime, failure, conversation]);
+  }); // A refusal schedules a commit; consume its one-shot selection before paint.
   useEffect(() => {
     setRequest(null);
     if (start < 0 || !valid || !scope || !current(scope, conversation)) return;
@@ -223,7 +231,8 @@ export function ReferenceTextArea({
   }, [scope, conversation, start, valid]);
   useLayoutEffect(
     () => () => {
-      choosing.current?.abort();
+      const at = choiceAt.current;
+      if (at && at.scope === scope && at.conversation === conversation) choosing.current?.abort();
     },
     [scope, conversation],
   );
@@ -260,7 +269,14 @@ export function ReferenceTextArea({
       b = selection.b;
     const ac = new AbortController();
     choosing.current = ac;
-    choiceAt.current = { el, text: el.value, a: el.selectionStart, b: el.selectionEnd };
+    choiceAt.current = {
+      el,
+      text: el.value,
+      a: el.selectionStart,
+      b: el.selectionEnd,
+      scope,
+      conversation,
+    };
     try {
       const index = await readNoteIndex(scope, conversation, ac.signal);
       if (
@@ -376,6 +392,7 @@ export function ReferenceTextArea({
     const el = editor.current,
       m = mirror.current,
       k = clip.current;
+    if (k) k.style.visibility = ime !== null ? "hidden" : "";
     if (!el || !m || !k) return;
     const sync = () => {
       const s = getComputedStyle(el);
@@ -443,20 +460,26 @@ export function ReferenceTextArea({
     <>
       <div className="cv-note-popup" data-open={rows.length > 0} aria-hidden={!rows.length}>
         {rows.length > 0 && (
-          <ul id={listId} role="listbox" aria-label="ノート参照候補">
-            {rows.map((r, i) => (
-              <li
-                id={listId + "-" + i}
-                key={r.id}
-                role="option"
-                aria-selected={i === active}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => void pick(r.id)}
-              >
-                {r.title}
-              </li>
-            ))}
-          </ul>
+          <div id={listId} role="listbox" aria-label="ノート参照候補" tabIndex={-1}>
+            <ul role="presentation">
+              {rows.map((r, i) => (
+                <li role="presentation" key={r.id} className="relative">
+                  <button
+                    type="button"
+                    role="option"
+                    id={listId + "-" + i}
+                    tabIndex={-1}
+                    aria-selected={i === active}
+                    className="block w-full text-start after:absolute after:inset-0 aria-selected:bg-accent"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void pick(r.id)}
+                  >
+                    {r.title}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
       </div>
       <div className="relative min-w-0 flex-1" style={{ position: "relative", minWidth: 0 }}>
@@ -750,7 +773,6 @@ export function ReferenceTextArea({
             overflow: "hidden",
             pointerEvents: "none",
             userSelect: "none",
-            visibility: ime !== null ? "hidden" : undefined,
           }}
         >
           <div ref={mirror} style={{ boxSizing: "border-box", color: "transparent" }}>
@@ -761,13 +783,13 @@ export function ReferenceTextArea({
           <div role="alert" className="text-xs text-muted-foreground">
             <p>{failure.message}</p>
             {failure.inputs.length > 0 && (
-              <div aria-label="未反映の入力">
-                {failure.inputs.map((input, i) => (
-                  <p key={i} className="whitespace-pre-wrap break-words">
-                    {input}
+              <section aria-label="未反映の入力">
+                {failure.inputs.map((input) => (
+                  <p key={input.id} className="whitespace-pre-wrap break-words">
+                    {input.text}
                   </p>
                 ))}
-              </div>
+              </section>
             )}
             <button type="button" onClick={() => setFailure(null)}>
               未反映の通知を閉じる

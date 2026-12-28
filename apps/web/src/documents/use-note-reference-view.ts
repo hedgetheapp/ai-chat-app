@@ -140,7 +140,7 @@ export function useNoteReferenceView(
   const [state, setState] = useState<SurfaceState | null>(null);
   const [index, setIndex] = useState<NoteIndex | null>(null);
   const committedView = useRef(false);
-  const refreshRef = useRef<(() => void) | null>(null);
+  const refreshRef = useRef<((known: boolean) => void) | null>(null);
   const rejectRef = useRef<((owner: NoteScope) => void) | null>(null);
   useLayoutEffect(() => {
     committedView.current = viewKnown;
@@ -179,7 +179,10 @@ export function useNoteReferenceView(
       );
     };
     const refresh = () => observe(readGeneration());
-    refreshRef.current = refresh;
+    refreshRef.current = (known) => {
+      // Observe the supplied committed view, not a stale notification.
+      if (committedView.current === known) refresh();
+    };
     rejectRef.current = (owner) => {
       if (disposed || bound !== owner) return;
       binding.revoke();
@@ -199,7 +202,7 @@ export function useNoteReferenceView(
 
   // React observes project-list/sync changes through the ordinary conversation surface.
   useLayoutEffect(() => {
-    refreshRef.current?.();
+    refreshRef.current?.(viewKnown);
   }, [viewKnown]);
   const noteScope =
     viewKnown &&

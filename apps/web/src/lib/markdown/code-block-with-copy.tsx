@@ -5,9 +5,11 @@ import { copyVisible } from "./copy-visible";
 export function CodeBlockWithCopy({ children, ...preProps }: ComponentPropsWithoutRef<"pre">) {
   const pre = useRef<HTMLPreElement>(null);
   const revision = useRef(0);
+  const committedChildren = useRef(children);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
+    committedChildren.current = children;
     setStatus("idle");
     return () => {
       revision.current++;
@@ -25,7 +27,7 @@ export function CodeBlockWithCopy({ children, ...preProps }: ComponentPropsWitho
     } catch {
       /* denied */
     }
-    if (seq !== revision.current) return;
+    if (seq !== revision.current || !Object.is(committedChildren.current, children)) return;
     setStatus(ok ? "copied" : "failed");
     timer.current = setTimeout(() => {
       if (seq === revision.current) setStatus("idle");

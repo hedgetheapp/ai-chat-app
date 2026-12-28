@@ -49,6 +49,7 @@ function Consumer() {
   return (
     <>
       <button
+        type="button"
         onClick={() =>
           openPendingFromMessage(
             {

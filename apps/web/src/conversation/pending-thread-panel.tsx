@@ -122,7 +122,7 @@ function PendingOriginCard({ props }: { props: Props }) {
   }
   if (!origin) return null;
   return (
-    <div
+    <section
       aria-label="分岐元"
       className="min-w-0 border-b border-border bg-surface px-3 py-2.5 text-xs"
     >
@@ -139,7 +139,7 @@ function PendingOriginCard({ props }: { props: Props }) {
           起点メンバー（選択候補・未選択）：{origin.candidateHint}
         </p>
       )}
-    </div>
+    </section>
   );
 }
 

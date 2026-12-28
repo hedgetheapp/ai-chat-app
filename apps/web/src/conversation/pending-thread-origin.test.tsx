@@ -100,35 +100,48 @@ afterEach(() => {
   host.remove();
 });
 
+type OriginDisplayProps = { visible?: boolean; blocked?: boolean };
+function OriginView({
+  slot,
+  eligibleRoot,
+  readOrigin,
+  visible = true,
+  blocked = false,
+}: OriginDisplayProps & {
+  slot: PendingThreadSlot;
+  eligibleRoot: () => boolean;
+  readOrigin: () => { content: string; speaker: string; candidateHint: string };
+}) {
+  const state = useSyncExternalStore(slot.subscribe, slot.get, slot.get);
+  return state ? (
+    <PendingThreadPanel
+      slot={slot}
+      state={state}
+      portal={host}
+      visible={visible}
+      blocked={blocked}
+      eligibleRoot={eligibleRoot}
+      members={[member]}
+      readOrigin={readOrigin}
+      close={() => {
+        slot.close(true);
+      }}
+      onSent={vi.fn()}
+    />
+  ) : null;
+}
+
 function renderPending() {
   const slot = new PendingThreadSlot();
   slot.open(binding(), true);
   let allowed = true;
   const readOrigin = vi.fn(() => ({ content: body, speaker: "清志", candidateHint: member.name }));
-  function View({ visible = true, blocked = false }) {
-    const state = useSyncExternalStore(slot.subscribe, slot.get, slot.get);
-    return state ? (
-      <PendingThreadPanel
-        slot={slot}
-        state={state}
-        portal={host}
-        visible={visible}
-        blocked={blocked}
-        eligibleRoot={() => allowed}
-        members={[member]}
-        readOrigin={readOrigin}
-        close={() => {
-          slot.close(true);
-        }}
-        onSent={vi.fn()}
-      />
-    ) : null;
-  }
-  const r = render(<View />);
+  const fixture = { slot, eligibleRoot: () => allowed, readOrigin };
+  const r = render(<OriginView {...fixture} />);
   return {
     ...r,
     slot,
-    View,
+    show: (props: OriginDisplayProps = {}) => r.rerender(<OriginView {...fixture} {...props} />),
     readOrigin,
     setAllowed: (v: boolean) => {
       allowed = v;
@@ -204,21 +217,21 @@ describe("pending origin: presentation-only evidence and negative UI cases", () 
     expect(io.enqueue).not.toHaveBeenCalled();
   });
   it("hides origin content and hint when visibility, root eligibility or block becomes unknown", () => {
-    const { rerender, View, setAllowed } = renderPending();
+    const { show, setAllowed } = renderPending();
     setAllowed(false);
-    rerender(<View />);
+    show();
     expect(screen.queryByText(body)).toBeNull();
     expect(screen.queryByText(/起点メンバー（選択候補・未選択）/)).toBeNull();
     setAllowed(true);
-    rerender(<View blocked />);
+    show({ blocked: true });
     expect(screen.queryByText(body)).toBeNull();
-    rerender(<View visible={false} />);
+    show({ visible: false });
     expect(screen.queryByText(body)).toBeNull();
     expect(io.create).not.toHaveBeenCalled();
     expect(io.enqueue).not.toHaveBeenCalled();
   });
   it("does not restore cached origin after observed auth generation change", () => {
-    const { rerender, View } = renderPending();
+    const { show } = renderPending();
     expect(screen.getByText(body)).toBeTruthy();
     act(() => {
       io.snapshot = { ...io.snapshot, meta: { ...io.snapshot.meta, auth_generation: 2 } };
@@ -229,7 +242,7 @@ describe("pending origin: presentation-only evidence and negative UI cases", () 
       io.snapshot = { ...io.snapshot, meta: { ...io.snapshot.meta, auth_generation: 1 } };
       for (const f of io.listeners) f(io.snapshot);
     });
-    rerender(<View />);
+    show();
     expect(screen.queryByText(body)).toBeNull();
     expect(io.create).not.toHaveBeenCalled();
     expect(io.enqueue).not.toHaveBeenCalled();

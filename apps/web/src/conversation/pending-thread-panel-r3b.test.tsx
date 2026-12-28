@@ -110,36 +110,46 @@ afterEach(() => {
 });
 
 const members = [member, { ...member, id: "b", name: "別の候補" }];
+function PanelView({
+  slot,
+  b,
+  row,
+  verified,
+}: {
+  slot: PendingThreadSlot;
+  b: PendingThreadBinding;
+  row: ConversationDisplayRow;
+  verified: boolean;
+}) {
+  const state = useSyncExternalStore(slot.subscribe, slot.get, slot.get);
+  const live = verified ? [row] : [];
+  return state ? (
+    <PendingThreadPanel
+      slot={slot}
+      state={state}
+      portal={host}
+      visible
+      eligibleRoot={() => true}
+      members={members}
+      blocked={false}
+      readOrigin={() => verifiedPendingOrigin(b, [row], live, members, members)}
+      readInitialRecipient={() => verifiedPendingInitialRecipient(b, [row], live, members, members)}
+      close={() => {
+        slot.close(true);
+      }}
+      onSent={() => {}}
+    />
+  ) : null;
+}
+
 function setup(initiallyVerified = true) {
   const slot = new PendingThreadSlot(),
     b = binding(),
     row = V(b);
   slot.open(b, true);
-  function View({ verified }: { verified: boolean }) {
-    const state = useSyncExternalStore(slot.subscribe, slot.get, slot.get);
-    const live = verified ? [row] : [];
-    return state ? (
-      <PendingThreadPanel
-        slot={slot}
-        state={state}
-        portal={host}
-        visible
-        eligibleRoot={() => true}
-        members={members}
-        blocked={false}
-        readOrigin={() => verifiedPendingOrigin(b, [row], live, members, members)}
-        readInitialRecipient={() =>
-          verifiedPendingInitialRecipient(b, [row], live, members, members)
-        }
-        close={() => {
-          slot.close(true);
-        }}
-        onSent={() => {}}
-      />
-    ) : null;
-  }
-  const result = render(<View verified={initiallyVerified} />);
-  return { slot, verify: () => result.rerender(<View verified />) };
+  const fixture = { slot, b, row };
+  const result = render(<PanelView {...fixture} verified={initiallyVerified} />);
+  return { slot, verify: () => result.rerender(<PanelView {...fixture} verified />) };
 }
 const bodyInput = () =>
   screen.getByRole("textbox", { name: "スレッドへのメッセージ" }) as HTMLTextAreaElement;

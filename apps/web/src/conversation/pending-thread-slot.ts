@@ -171,7 +171,7 @@ export class PendingThreadSlot {
         change("edit", "送信条件を再確認してください。");
         return;
       }
-      let result;
+      let result: Awaited<ReturnType<Ports["enqueue"]>>;
       try {
         result = await p.enqueue(real.id, draft.content, member);
       } catch {

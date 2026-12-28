@@ -191,7 +191,10 @@ export function ConversationView({
   const publishMembers = useThreadMemberSource();
   const publishDisplayMembers = workspace?.publishDisplayMembers;
   const surface = useRef(Symbol("conversation-surface"));
-  const pendingOwner = useMemo(() => Symbol("pending-owner"), [conversationId, projectId]);
+  const pendingOwner = useMemo(
+    () => Symbol(JSON.stringify(["pending-owner", conversationId, projectId])),
+    [conversationId, projectId],
+  );
   const slot = workspace?.slot;
   useLayoutEffect(() => {
     slot?.attach(pendingOwner);
@@ -434,12 +437,18 @@ export function ConversationView({
       return;
     conversationSessionStore.setComposerDraft(conversationId, { quote: q });
   };
-  const quoteFlash = useRef<{ node: HTMLElement; timer: number } | null>(null);
+  const quoteFlash = useRef<{
+    conversationId: string;
+    visible: boolean;
+    node: HTMLElement;
+    timer: number;
+  } | null>(null);
   useLayoutEffect(
     () => () => {
-      if (quoteFlash.current) {
-        window.clearTimeout(quoteFlash.current.timer);
-        delete quoteFlash.current.node.dataset.quoteFlash;
+      const flash = quoteFlash.current;
+      if (flash && flash.conversationId === conversationId && flash.visible === visible) {
+        window.clearTimeout(flash.timer);
+        delete flash.node.dataset.quoteFlash;
         quoteFlash.current = null;
       }
     },
@@ -471,6 +480,8 @@ export function ConversationView({
     });
     node.dataset.quoteFlash = "true";
     quoteFlash.current = {
+      conversationId,
+      visible,
       node,
       timer: window.setTimeout(() => {
         delete node.dataset.quoteFlash;

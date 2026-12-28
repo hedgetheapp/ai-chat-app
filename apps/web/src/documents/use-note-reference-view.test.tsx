@@ -46,20 +46,17 @@ function setup(s = source(), initialKnown = true) {
   let liveKnown = initialKnown;
   let last: NoteScope | undefined;
   const open = vi.fn();
-  const readLive = () => liveKnown;
-  function Harness({ conversation = "c1", project = "p1", known = initialKnown }) {
-    const { noteScope, noteView } = useNoteReferenceView(
-      s.engine,
-      conversation,
-      project,
-      known,
-      readLive,
-    );
-    last = noteScope;
-    return <Markdown content={md} noteView={noteView} onNoteOpen={open} />;
-  }
+  const fixture = {
+    engine: s.engine,
+    initialKnown,
+    open,
+    readLive: () => liveKnown,
+    observe: (scope: NoteScope | undefined) => {
+      last = scope;
+    },
+  };
   return {
-    Harness,
+    fixture,
     s,
     open,
     last: () => last,
@@ -67,6 +64,28 @@ function setup(s = source(), initialKnown = true) {
       liveKnown = next;
     },
   };
+}
+
+function Harness({
+  fixture,
+  conversation = "c1",
+  project = "p1",
+  known = fixture.initialKnown,
+}: {
+  fixture: ReturnType<typeof setup>["fixture"];
+  conversation?: string;
+  project?: string;
+  known?: boolean;
+}) {
+  const { noteScope, noteView } = useNoteReferenceView(
+    fixture.engine,
+    conversation,
+    project,
+    known,
+    fixture.readLive,
+  );
+  fixture.observe(noteScope);
+  return <Markdown content={md} noteView={noteView} onNoteOpen={fixture.open} />;
 }
 const hidden = () => {
   expect(screen.queryByText(title)).toBeNull();
@@ -108,8 +127,8 @@ describe("U-24: observable auth/view invalidation only", () => {
   ] as const)(
     "revokes same IDs, title/activation and additional reads: %s",
     async (_name, next) => {
-      const { Harness, s, open, last } = setup();
-      render(<Harness />);
+      const { fixture, s, open, last } = setup();
+      render(<Harness fixture={fixture} />);
       const button = await screen.findByRole("button", { name: new RegExp(title) });
       const old = last()!;
       const listener = vi.fn();
@@ -143,8 +162,8 @@ describe("U-24: observable auth/view invalidation only", () => {
           resolve = r;
         }),
     );
-    const { Harness, s, last } = setup();
-    render(<Harness />);
+    const { fixture, s, last } = setup();
+    render(<Harness fixture={fixture} />);
     await waitFor(() => expect(listing).toHaveBeenCalledTimes(1));
     const old = last()!;
     act(() => s.emit(snapshot(2)));
@@ -158,12 +177,12 @@ describe("U-24: observable auth/view invalidation only", () => {
   });
 
   it("preserves ordinary conversation/project-switch invalidation", async () => {
-    const { Harness, last } = setup();
-    const { rerender } = render(<Harness />);
+    const { fixture, last } = setup();
+    const { rerender } = render(<Harness fixture={fixture} />);
     await screen.findByRole("button", { name: new RegExp(title) });
     const old = last()!;
     listing.mockResolvedValueOnce(rows("p2"));
-    rerender(<Harness conversation="c2" project="p2" />);
+    rerender(<Harness fixture={fixture} conversation="c2" project="p2" />);
     expect(old.isCurrent()).toBe(false);
     expect(await readNoteIndex(old, "c1", new AbortController().signal)).toBeNull();
     await waitFor(() => expect(last()?.projectId).toBe("p2"));
@@ -173,12 +192,12 @@ describe("U-24: observable auth/view invalidation only", () => {
   });
 
   it("starts no read under unknown view and revokes on an observed unknown view", async () => {
-    const { Harness, last, setLiveKnown, open } = setup(undefined, false);
-    const { rerender } = render(<Harness known={false} />);
+    const { fixture, last, setLiveKnown, open } = setup(undefined, false);
+    const { rerender } = render(<Harness fixture={fixture} known={false} />);
     hidden();
     expect(listing).not.toHaveBeenCalled();
     setLiveKnown(true);
-    rerender(<Harness known />);
+    rerender(<Harness fixture={fixture} known />);
     const button = await screen.findByRole("button", { name: new RegExp(title) });
     const old = last()!;
     act(() => {
@@ -186,7 +205,7 @@ describe("U-24: observable auth/view invalidation only", () => {
       fireEvent.click(button);
       expect(old.isCurrent()).toBe(false);
     });
-    rerender(<Harness known={false} />);
+    rerender(<Harness fixture={fixture} known={false} />);
     hidden();
     expect(open).not.toHaveBeenCalled();
     expect(last()).toBeUndefined();
@@ -195,8 +214,8 @@ describe("U-24: observable auth/view invalidation only", () => {
 
   it("handles a rejected initial read as no title; no retry", async () => {
     listing.mockRejectedValueOnce(new Error("read failed"));
-    const { Harness, s, last } = setup();
-    render(<Harness />);
+    const { fixture, s, last } = setup();
+    render(<Harness fixture={fixture} />);
     await waitFor(() => expect(listing).toHaveBeenCalledTimes(1));
     await act(async () => {
       await Promise.resolve();

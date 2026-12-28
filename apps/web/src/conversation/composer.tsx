@@ -492,7 +492,6 @@ function LegacyPendingComposer({
 }: LegacyPendingComposerProps & { pendingThread: PendingThreadTarget }) {
   const engine = useOutboxEngine();
   const outboxSnapshot = useOutboxSnapshot();
-  const conversationId = null;
   const pendingParentId = pendingThread.parentConversationId;
   const pendingRootId = pendingThread.rootMessageId;
   const pendingKey = JSON.stringify([pendingParentId, pendingRootId]);
@@ -513,14 +512,17 @@ function LegacyPendingComposer({
     conversationSessionStore.isPendingThreadSubmitting(pendingParentId, pendingRootId),
   );
   const generation = useRef(0);
+  const boundKey = useRef<string | null>(null);
   useLayoutEffect(() => {
-    void conversationId;
-    void pendingKey;
+    boundKey.current = pendingKey;
     generation.current++;
     return () => {
-      generation.current++;
+      if (boundKey.current === pendingKey) {
+        boundKey.current = null;
+        generation.current++;
+      }
     };
-  }, [conversationId, pendingKey]);
+  }, [pendingKey]);
 
   const draft = useSyncExternalStore(subscribeDraft, () =>
     conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId),
@@ -542,7 +544,7 @@ function LegacyPendingComposer({
           })()
         : () => {},
     () => {
-      if (conversationId !== null || pendingParentId === null || pendingRootId === null) {
+      if (pendingParentId === null || pendingRootId === null) {
         return null;
       }
       const entry =
@@ -568,7 +570,7 @@ function LegacyPendingComposer({
   } | null>(null);
   useLayoutEffect(() => {
     gate.current = {
-      conversationId,
+      conversationId: null,
       pendingKey,
       candidateMembers,
       blocked: isArchived || membersLoading || !!membersError || hasZeroEnabledProviders,
@@ -577,7 +579,6 @@ function LegacyPendingComposer({
       gate.current = null;
     };
   }, [
-    conversationId,
     pendingKey,
     candidateMembers,
     isArchived,
@@ -617,7 +618,7 @@ function LegacyPendingComposer({
       !latest ||
       latest !== draft ||
       !current ||
-      current.conversationId !== conversationId ||
+      current.conversationId !== null ||
       current.pendingKey !== pendingKey ||
       current.blocked ||
       latest.saveOutcomeUnknown ||

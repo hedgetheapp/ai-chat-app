@@ -3,6 +3,7 @@ import { Copy, MessageSquareText, Reply, TextSelect } from "lucide-react";
 import {
   type CSSProperties,
   type ReactNode,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -190,25 +191,26 @@ function ConfirmedBubble({
   const [closing, setClosing] = useState(false);
   const bubble = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const gesture = useRef<BubbleGesture | null>(null);
   const closeTimer = useRef<number | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
-  const cancelGesture = () => {
+  const cancelGesture = useCallback(() => {
     if (gesture.current) window.clearTimeout(gesture.current.timer);
     gesture.current = null;
-  };
+  }, []);
   useEffect(
     () => () => {
       cancelGesture();
       if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
     },
-    [],
+    [cancelGesture],
   );
-  const close = (restore = true) => {
+  const close = useCallback((restore = true) => {
     if (closeTimer.current !== null) return;
     setClosing(true);
     if (restore && panel.current?.contains(document.activeElement))
-      (returnFocus.current?.isConnected ? returnFocus.current : bubble.current)?.focus({
+      (returnFocus.current?.isConnected ? returnFocus.current : trigger.current)?.focus({
         preventScroll: true,
       });
     closeTimer.current = window.setTimeout(() => {
@@ -216,7 +218,7 @@ function ConfirmedBubble({
       setClosing(false);
       closeTimer.current = null;
     }, 100);
-  };
+  }, []);
   const open = (x: number, y: number) => {
     if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
     closeTimer.current = null;
@@ -225,7 +227,7 @@ function ConfirmedBubble({
       document.activeElement instanceof HTMLElement &&
       bubble.current?.contains(document.activeElement)
         ? document.activeElement
-        : bubble.current;
+        : trigger.current;
     setPoint({ x, y });
   };
   useEffect(() => {
@@ -261,7 +263,7 @@ function ConfirmedBubble({
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("keydown", key);
     };
-  }, [point]);
+  }, [point, close]);
   const plain = (target: EventTarget | null) =>
     target instanceof Element &&
     bubble.current?.contains(target) &&
@@ -277,6 +279,7 @@ function ConfirmedBubble({
     mobile && typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
   const menu = point && (
     <div
+      role="presentation"
       className={mobile ? "cv-b2-backdrop" : "cv-b2-portal"}
       onClick={(e) => e.stopPropagation()}
     >
@@ -330,9 +333,9 @@ function ConfirmedBubble({
       className={cn("cv-bubble cv-b2-bubble", android && "cv-b2-android-select")}
       data-cv-bubble=""
       ref={bubble}
-      tabIndex={0}
-      aria-haspopup="dialog"
-      aria-expanded={Boolean(point && !closing)}
+      role="group"
+      aria-label="メッセージ"
+      tabIndex={-1}
       onContextMenu={(e) => {
         if (!plain(e.target)) return;
         e.preventDefault();
@@ -397,6 +400,27 @@ function ConfirmedBubble({
       onPointerCancel={cancelGesture}
       onLostPointerCapture={cancelGesture}
     >
+      <button
+        ref={trigger}
+        type="button"
+        className="sr-only focus:not-sr-only focus:absolute focus:z-10 focus:rounded focus:bg-background"
+        aria-label="メッセージの操作を開く"
+        aria-haspopup="dialog"
+        aria-expanded={Boolean(point && !closing)}
+        onClick={(event) => {
+          event.stopPropagation();
+          const box = bubble.current?.getBoundingClientRect();
+          if (box) open(box.left + 6, box.top + 6);
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+          event.preventDefault();
+          const box = bubble.current?.getBoundingClientRect();
+          if (box) open(box.left + 6, box.top + 6);
+        }}
+      >
+        メッセージの操作
+      </button>
       {quote && jumpToQuote && (
         <button
           type="button"
