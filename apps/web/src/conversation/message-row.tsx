@@ -5,6 +5,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -189,7 +190,8 @@ function ConfirmedBubble({
   const mobile = useSyncExternalStore(subscribeMobile, readMobile, desktopSnapshot);
   const [point, setPoint] = useState<MenuPoint | null>(null);
   const [closing, setClosing] = useState(false);
-  const bubble = useRef<HTMLDivElement>(null);
+  const bubble = useRef<HTMLFieldSetElement>(null);
+  const menuOwner = useId();
   const panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const gesture = useRef<BubbleGesture | null>(null);
@@ -280,8 +282,8 @@ function ConfirmedBubble({
   const menu = point && (
     <div
       role="presentation"
+      data-cv-b2-menu-owner={menuOwner}
       className={mobile ? "cv-b2-backdrop" : "cv-b2-portal"}
-      onClick={(e) => e.stopPropagation()}
     >
       <div
         ref={panel}
@@ -329,13 +331,23 @@ function ConfirmedBubble({
     </div>
   );
   return (
-    <div
+    <fieldset
       className={cn("cv-bubble cv-b2-bubble", android && "cv-b2-android-select")}
       data-cv-bubble=""
       ref={bubble}
-      role="group"
       aria-label="メッセージ"
       tabIndex={-1}
+      onClick={(event) => {
+        // Portal clicks bubble through the React tree after the menu action.
+        // Stop only clicks whose original DOM path traversed this instance's
+        // menu frame, even if the action synchronously removed that frame.
+        if (
+          event.nativeEvent
+            .composedPath()
+            .some((node) => node instanceof HTMLElement && node.dataset.cvB2MenuOwner === menuOwner)
+        )
+          event.stopPropagation();
+      }}
       onContextMenu={(e) => {
         if (!plain(e.target)) return;
         e.preventDefault();
@@ -434,7 +446,7 @@ function ConfirmedBubble({
       )}
       {children}
       {menu && createPortal(menu, document.body)}
-    </div>
+    </fieldset>
   );
 }
 

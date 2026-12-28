@@ -1674,6 +1674,11 @@
 
 /* B2: only an explicitly opened ordinary-confirmed bubble has a menu. */
 .cv-b2-bubble {
+  /* Reset fieldset defaults; the existing bubble-line rule owns the padding. */
+  margin: 0;
+  border: 0;
+  padding: 0;
+  min-inline-size: 0;
   touch-action: pan-y pinch-zoom;
 }
 /* B2 ordinary message body: selectable unless the existing Android touch menu is available.
