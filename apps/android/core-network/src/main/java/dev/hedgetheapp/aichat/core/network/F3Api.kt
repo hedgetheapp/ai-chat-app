@@ -51,9 +51,13 @@ class ConversationApi(private val client: ApiClient) {
         }
     suspend fun postMessage(id: String, request: PostMessageRequest): ApiResult<PostMessageReceipt> =
         client.postJson(path(id) + "/messages", request.fields).convert { PostMessageReceipt(it) }
-    suspend fun threads(id: String): ApiResult<Threads> = client.getJson(path(id) + "/threads").convert { raw ->
-        val page = F3Wire.json.decodeFromJsonElement<Threads>(raw)
-        page.copy(threads = page.threads.map { it.publicView() })
+    suspend fun threads(id: String): ApiResult<Threads> {
+        // list() omits an empty filter. Preserve the former path(id) input contract.
+        require(id.isNotBlank() && id != "." && id != "..") { "Expected a nonempty ID segment" }
+        return when (val page = list(parentConversationId = id)) {
+            is ApiResult.Err -> page
+            is ApiResult.Ok -> ApiResult.Ok(Threads(threads = page.value.conversations), page.status)
+        }
     }
     suspend fun sync(id: String, afterSeq: Long, visibleTurnSeqs: List<Long> = emptyList()): ApiResult<Sync> {
         val params = buildMap {
