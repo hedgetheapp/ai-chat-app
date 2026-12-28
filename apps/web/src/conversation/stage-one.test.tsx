@@ -832,7 +832,9 @@ it.each([
 // U-26: confirmed rows mount the action panel in a portal, and only while open.
 // An existing reply preview is a separate navigation control, not a menu trigger.
 function b2Bubble(id: string): HTMLElement {
-  const bubble = screen.getByTestId(`message-row-${id}`).querySelector<HTMLElement>("[data-cv-bubble]");
+  const bubble = screen
+    .getByTestId(`message-row-${id}`)
+    .querySelector<HTMLElement>("[data-cv-bubble]");
   if (!bubble) throw Error(`missing confirmed bubble: ${id}`);
   return bubble;
 }
@@ -849,7 +851,8 @@ function openPcMenu(id: string, x = 40, y = 50) {
 
 function b2ThreadFixture(root: string, replies: number): ThreadReplyCountEntry {
   // Use the same wire parser/parent identity as a real confirmation; no gate override.
-  const entry = wireFor({ conversation_id: THREAD_ID, root_message_id: root, reply_count: replies }).thread_reply_counts[0];
+  const entry = wireFor({ conversation_id: THREAD_ID, root_message_id: root, reply_count: replies })
+    .thread_reply_counts[0];
   if (!entry) throw Error("invalid confirmed thread fixture");
   return entry;
 }
@@ -898,8 +901,12 @@ it("U-26: PC context menu suppresses the native menu and opens at the cursor", (
   const menu = openPcMenu("msg-ctx", 24, 32);
   expect(menu).toHaveStyle({ left: "24px", top: "32px" });
   expect(screen.getByTestId("message-row-msg-ctx")).not.toContainElement(menu);
-  expect(within(menu).getAllByRole("button").slice(0, 3).map(b => b.textContent))
-    .toEqual(["引用して返信", "スレッドで話す", "全文をコピー"]);
+  expect(
+    within(menu)
+      .getAllByRole("button")
+      .slice(0, 3)
+      .map((b) => b.textContent),
+  ).toEqual(["引用して返信", "スレッドで話す", "全文をコピー"]);
 });
 
 it("U-26: Android tap and interactive children never open the menu; a 300ms body hold opens it", () => {
@@ -910,21 +917,42 @@ it("U-26: Android tap and interactive children never open the menu; a 300ms body
     else Reflect.deleteProperty(object, key);
   };
   const touch = (target: Element, type: "pointerdown" | "pointerup") => {
-    const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: 20, clientY: 30 });
+    const event = new MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      clientX: 20,
+      clientY: 30,
+    });
     Object.defineProperties(event, {
-      pointerId: { value: 7 }, pointerType: { value: "touch" }, isPrimary: { value: true },
+      pointerId: { value: 7 },
+      pointerType: { value: "touch" },
+      isPrimary: { value: true },
     });
     fireEvent(target, event);
   };
   vi.useFakeTimers();
   try {
-    Object.defineProperty(window, "matchMedia", { configurable: true,
-      value: (q: string) => ({ matches: q === "(max-width: 959px)", media: q,
-        addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {} }) });
-    Object.defineProperty(navigator, "userAgent", { configurable: true, value: "Mozilla/5.0 (Linux; Android 14)" });
-    renderRow(confirmedRow(makeMessage({ id: "msg-tap", content_md: "本文 [参照](https://example.org/)" })), {
-      onToggleThread: () => {},
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (q: string) => ({
+        matches: q === "(max-width: 959px)",
+        media: q,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+      }),
     });
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value: "Mozilla/5.0 (Linux; Android 14)",
+    });
+    renderRow(
+      confirmedRow(makeMessage({ id: "msg-tap", content_md: "本文 [参照](https://example.org/)" })),
+      {
+        onToggleThread: () => {},
+      },
+    );
     const bubble = b2Bubble("msg-tap");
     const body = bubble.querySelector(".cv-body");
     if (!body) throw Error("missing message body");
@@ -934,26 +962,39 @@ it("U-26: Android tap and interactive children never open the menu; a 300ms body
       expect(screen.queryByTestId("message-copy-msg-tap")).toBeNull();
     };
     for (const target of [body, screen.getByTestId("stage-time-msg-tap")]) {
-      touch(target, "pointerdown"); touch(target, "pointerup"); fireEvent.click(target);
+      touch(target, "pointerdown");
+      touch(target, "pointerup");
+      fireEvent.click(target);
       expectClosed();
     }
     touch(link, "pointerdown");
-    act(() => { vi.advanceTimersByTime(300); });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
     expectClosed();
     touch(link, "pointerup");
     expect(fireEvent.contextMenu(link)).toBe(true);
     expectClosed();
     touch(body, "pointerdown");
-    act(() => { vi.advanceTimersByTime(299); });
+    act(() => {
+      vi.advanceTimersByTime(299);
+    });
     expectClosed();
-    act(() => { vi.advanceTimersByTime(1); });
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
     const panel = b2Menu();
     expect(bubble).toHaveAttribute("aria-expanded", "true");
-    expect(within(panel).getAllByRole("button").slice(0, 4).map(b => b.textContent))
-      .toEqual(["引用して返信", "スレッドで話す", "全文をコピー", "テキストを選択"]);
+    expect(
+      within(panel)
+        .getAllByRole("button")
+        .slice(0, 4)
+        .map((b) => b.textContent),
+    ).toEqual(["引用して返信", "スレッドで話す", "全文をコピー", "テキストを選択"]);
     touch(body, "pointerup");
   } finally {
-    cleanup(); vi.useRealTimers();
+    cleanup();
+    vi.useRealTimers();
     restore(navigator, "userAgent", originalUa);
     restore(window, "matchMedia", originalMedia);
   }
@@ -1018,7 +1059,8 @@ it("U-26: Escape and outside pointer-down each dismiss an open panel", async () 
 it("U-26: an existing reply entrance is permanent; copying never depends on thread eligibility", () => {
   mockThreadFetch(false);
   renderRow(confirmedRow(makeMessage({ id: "msg-replies" })), {
-    threadInfo: b2ThreadFixture("msg-replies", 3), onToggleThread: () => {},
+    threadInfo: b2ThreadFixture("msg-replies", 3),
+    onToggleThread: () => {},
   });
   const entrance = screen.getByTestId("thread-toggle-msg-replies");
   expect(entrance).toBeVisible();
@@ -1048,7 +1090,11 @@ function unitBCase(run: () => void | Promise<void>, mobile = false) {
     const fallback = typeof proto.showModal !== "function" || typeof proto.close !== "function";
     const previous = new WeakMap<HTMLDialogElement, HTMLElement>();
     try {
-      if (mobile) Object.defineProperty(navigator, "userAgent", { configurable: true, value: "Mozilla/5.0 (Linux; Android 14)" });
+      if (mobile)
+        Object.defineProperty(navigator, "userAgent", {
+          configurable: true,
+          value: "Mozilla/5.0 (Linux; Android 14)",
+        });
       Object.defineProperty(window, "matchMedia", {
         configurable: true,
         value: (query: string) => ({
@@ -1139,7 +1185,11 @@ it(
       }),
     ).toBeNull();
     unitBOpen(article);
-    expect(within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", { name: /^スレッド(?:で話す|を開く|を作成)$/ })).toBeEnabled();
+    expect(
+      within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", {
+        name: /^スレッド(?:で話す|を開く|を作成)$/,
+      }),
+    ).toBeEnabled();
   }),
 );
 
@@ -1161,7 +1211,11 @@ it(
       }),
     ).toBeNull();
     unitBOpen(article);
-    expect(within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", { name: /^スレッド(?:で話す|を開く|を作成)$/ })).toBeEnabled();
+    expect(
+      within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", {
+        name: /^スレッド(?:で話す|を開く|を作成)$/,
+      }),
+    ).toBeEnabled();
   }),
 );
 
@@ -1173,7 +1227,11 @@ it(
     const article = screen.getByTestId("message-row-msg-ctx");
     unitBOpen(article);
     expect(screen.getByTestId("message-context-msg-ctx")).toBe(unitBDialog());
-    expect(within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", { name: /^スレッド(?:で話す|を開く|を作成)$/ })).toBeEnabled();
+    expect(
+      within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", {
+        name: /^スレッド(?:で話す|を開く|を作成)$/,
+      }),
+    ).toBeEnabled();
   }),
 );
 
@@ -1223,7 +1281,10 @@ it(
     });
     const article = screen.getByTestId("message-row-msg-act");
     unitBOpen(article);
-    const action = within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", { name: /^スレッド(?:で話す|を開く|を作成)$/ });
+    const action = within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole(
+      "button",
+      { name: /^スレッド(?:で話す|を開く|を作成)$/ },
+    );
     action.focus();
     expect(document.activeElement).toBe(action);
     fireEvent.click(action, { detail: 1 });
@@ -1244,7 +1305,10 @@ it(
     });
     const article = screen.getByTestId("message-row-msg-pointer");
     unitBOpen(article);
-    const action = within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", { name: /^スレッド(?:で話す|を開く|を作成)$/ });
+    const action = within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole(
+      "button",
+      { name: /^スレッド(?:で話す|を開く|を作成)$/ },
+    );
     action.focus();
     expect(document.activeElement).toBe(action);
     fireEvent.click(action, { detail: 1 });
@@ -1270,7 +1334,10 @@ it(
     expect(document.activeElement).toBe(bubble);
     expect(fireEvent.keyDown(bubble, { key: "F10", shiftKey: true })).toBe(false);
     expect(unitBDialog()).not.toBeNull();
-    const action = within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", { name: /^スレッド(?:で話す|を開く|を作成)$/ });
+    const action = within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole(
+      "button",
+      { name: /^スレッド(?:で話す|を開く|を作成)$/ },
+    );
     action.focus();
     expect(document.activeElement).toBe(action);
     fireEvent.click(action, { detail: 0 });
@@ -1324,7 +1391,11 @@ it(
     const gated = screen.getByTestId("message-row-msg-gated");
     expect(screen.queryByTestId("thread-toggle-msg-gated")).toBeNull();
     unitBOpen(gated);
-    expect(within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", { name: /^スレッド(?:で話す|を開く|を作成)$/ })).toBeDisabled();
+    expect(
+      within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", {
+        name: /^スレッド(?:で話す|を開く|を作成)$/,
+      }),
+    ).toBeDisabled();
     expect(screen.getByTestId("message-copy-msg-gated")).toBeInTheDocument();
   }),
 );
@@ -1376,7 +1447,11 @@ it(
 it("U-26: inline thread taps and context menus do not open or consume the parent menu", () => {
   renderRow(confirmedRow(makeMessage({ id: "msg-inline" })), {
     onToggleThread: () => {},
-    threadSlot: <div data-cv-thread=""><p data-testid="inline-thread-body">スレッドの返信</p></div>,
+    threadSlot: (
+      <div data-cv-thread="">
+        <p data-testid="inline-thread-body">スレッドの返信</p>
+      </div>
+    ),
   });
   const inside = screen.getByTestId("inline-thread-body");
   const bubble = b2Bubble("msg-inline");
@@ -2443,7 +2518,8 @@ it("R8/U-26: with replies the permanent entrance remains after copying the exact
   const clipboard = mockClipboard();
   try {
     renderRow(confirmedRow(makeMessage({ id: "msg-r8-replies", content_md: "返信つきの本文" })), {
-      threadInfo: b2ThreadFixture("msg-r8-replies", 3), onToggleThread: () => {},
+      threadInfo: b2ThreadFixture("msg-r8-replies", 3),
+      onToggleThread: () => {},
     });
     const entrance = screen.getByTestId("thread-toggle-msg-r8-replies");
     expect(entrance).toBeVisible();
@@ -2638,7 +2714,11 @@ for (const state of ["closed", "open", "draft"] as const) {
       expect(entrance).toHaveAttribute("aria-expanded", String(selected));
       expect(row.querySelector(".cv-thread-reply-entry")).toBeNull();
       unitBOpen(row);
-      fireEvent.click(within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", { name: /^スレッド(?:で話す|を開く|を作成)$/ }));
+      fireEvent.click(
+        within(screen.getByRole("dialog", { name: "メッセージの操作" })).getByRole("button", {
+          name: /^スレッド(?:で話す|を開く|を作成)$/,
+        }),
+      );
       if (selected) {
         expect(toggle).toHaveBeenCalledTimes(1);
         expect(toggle).toHaveBeenCalledWith(id, true);
@@ -2659,7 +2739,8 @@ for (const state of ["closed", "open", "draft"] as const) {
 it("integration: one quote targets the displayed row; the main adapter is a fallback, not a second delivery", () => {
   const id = "both-quote-adapters";
   const row = confirmedRow(makeMessage({ id }));
-  const canonical = vi.fn(), fallback = vi.fn();
+  const canonical = vi.fn(),
+    fallback = vi.fn();
   renderRow(row, { replyToDisplayed: canonical, onQuoteMessage: fallback });
   fireEvent.click(within(openPcMenu(id)).getByRole("button", { name: "引用して返信" }));
   expect(canonical).toHaveBeenCalledTimes(1);
@@ -2674,9 +2755,12 @@ it("integration: one quote targets the displayed row; the main adapter is a fall
 
 it("integration: an archived ordinary row allows copy but neither quote adapter", () => {
   const id = "archived-quote";
-  const canonical = vi.fn(), fallback = vi.fn();
+  const canonical = vi.fn(),
+    fallback = vi.fn();
   renderRow(confirmedRow(makeMessage({ id })), {
-    isArchived: true, replyToDisplayed: canonical, onQuoteMessage: fallback,
+    isArchived: true,
+    replyToDisplayed: canonical,
+    onQuoteMessage: fallback,
   });
   const menu = openPcMenu(id);
   const reply = within(menu).getByRole("button", { name: "引用して返信" });

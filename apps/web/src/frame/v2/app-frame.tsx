@@ -48,10 +48,17 @@ type PublishedNoteScope = {
   readonly locked: boolean;
 };
 function isPublishedNoteScope(value: unknown): value is PublishedNoteScope {
-  return typeof value === "object" && value !== null &&
-    "project" in value && (value.project === null || typeof value.project === "string") &&
-    "conversation" in value && typeof value.conversation === "string" && value.conversation.length > 0 &&
-    "locked" in value && typeof value.locked === "boolean";
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "project" in value &&
+    (value.project === null || typeof value.project === "string") &&
+    "conversation" in value &&
+    typeof value.conversation === "string" &&
+    value.conversation.length > 0 &&
+    "locked" in value &&
+    typeof value.locked === "boolean"
+  );
 }
 
 function usePanes() {
@@ -342,8 +349,14 @@ function Workspace({ pathname }: { pathname: string }) {
   const requestKey = JSON.stringify([
     pathname,
     focusTarget?.kind === "pending"
-      ? ["pending", focusTarget.path, focusTarget.ref.parent_id, focusTarget.ref.root_id, focusTarget.ref.project_id]
-      : focusTarget?.generation ?? null,
+      ? [
+          "pending",
+          focusTarget.path,
+          focusTarget.ref.parent_id,
+          focusTarget.ref.root_id,
+          focusTarget.ref.project_id,
+        ]
+      : (focusTarget?.generation ?? null),
     c?.boardOpenSeq ?? 0,
   ]);
   const pendingPresentation = focusTarget?.kind === "pending" ? focusTarget : null;
@@ -352,8 +365,11 @@ function Workspace({ pathname }: { pathname: string }) {
   // published, structurally bound scope; older/missing publishers fail closed.
   const suppliedScope = c && "noteScope" in c ? c.noteScope : null;
   const noteScope =
-    (isMainConversation || inProject) && isPublishedNoteScope(suppliedScope) &&
-    suppliedScope.project === currentProjectKey ? suppliedScope : null;
+    (isMainConversation || inProject) &&
+    isPublishedNoteScope(suppliedScope) &&
+    suppliedScope.project === currentProjectKey
+      ? suppliedScope
+      : null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: A change of requestKey itself resets the visit; dropping it would keep a stale selection.
   useLayoutEffect(() => {
     visitNotes(null);

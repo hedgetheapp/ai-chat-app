@@ -3,9 +3,9 @@ import {
   closeLocalPending,
   localInputRemaining,
   openLocalPending,
-  updateLocalPending,
   type PendingThreadBinding,
   type PendingThreadLocal,
+  updateLocalPending,
 } from "./pending-thread-local";
 
 const binding = (): PendingThreadBinding => ({
@@ -50,7 +50,9 @@ describe("local pending thread candidate (not a live thread or a send path)", ()
 
   it("fails closed when the existing guard denies an open", () => {
     expect(openLocalPending(null, binding(), false)).toEqual({
-      ok: false, state: null, reason: "existing_workspace_denied",
+      ok: false,
+      state: null,
+      reason: "existing_workspace_denied",
     });
   });
 
@@ -64,16 +66,24 @@ describe("local pending thread candidate (not a live thread or a send path)", ()
     const b = binding();
     const s = edited(opened(b), b, "残す");
     for (const other of [
-      { ...b, owner: Symbol() }, { ...b, surface: Symbol() },
-      { ...b, rootMessageId: "other" }, { ...b, rootMemberId: "other" },
-      { ...b, parentId: "other" }, { ...b, projectId: null },
-      { ...b, path: "/other" }, { ...b, activation: Symbol() },
+      { ...b, owner: Symbol() },
+      { ...b, surface: Symbol() },
+      { ...b, rootMessageId: "other" },
+      { ...b, rootMemberId: "other" },
+      { ...b, parentId: "other" },
+      { ...b, projectId: null },
+      { ...b, path: "/other" },
+      { ...b, activation: Symbol() },
     ]) {
       expect(openLocalPending(s, other, true)).toEqual({
-        ok: false, state: s, reason: "owner_or_generation_changed",
+        ok: false,
+        state: s,
+        reason: "owner_or_generation_changed",
       });
       expect(closeLocalPending(s, s, other, true)).toEqual({
-        ok: false, state: s, reason: "owner_or_generation_changed",
+        ok: false,
+        state: s,
+        reason: "owner_or_generation_changed",
       });
     }
   });
@@ -83,10 +93,14 @@ describe("local pending thread candidate (not a live thread or a send path)", ()
     const previous = opened(b);
     const current = edited(previous, b, "新しい入力");
     expect(updateLocalPending(current, previous, b, { content: "" })).toEqual({
-      ok: false, state: current, reason: "owner_or_generation_changed",
+      ok: false,
+      state: current,
+      reason: "owner_or_generation_changed",
     });
     expect(closeLocalPending(current, previous, b, true)).toEqual({
-      ok: false, state: current, reason: "owner_or_generation_changed",
+      ok: false,
+      state: current,
+      reason: "owner_or_generation_changed",
     });
   });
 
@@ -116,7 +130,9 @@ describe("local pending thread candidate (not a live thread or a send path)", ()
     const b = binding();
     const s = opened(b);
     expect(closeLocalPending(s, s, b, false)).toEqual({
-      ok: false, state: s, reason: "existing_workspace_denied",
+      ok: false,
+      state: s,
+      reason: "existing_workspace_denied",
     });
   });
 

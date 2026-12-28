@@ -16,8 +16,7 @@ function fixture() {
     outbox: { put: vi.fn((_entry: OutboxEntry) => undefined) },
   };
   const transaction = vi.fn(
-    (_names: unknown, _mode: unknown, body: (s: typeof stores) => Promise<unknown>) =>
-      body(stores),
+    (_names: unknown, _mode: unknown, body: (s: typeof stores) => Promise<unknown>) => body(stores),
   );
   const recorder = new OutboxRecorder({
     db: { getStatus: () => "ready", runTransaction: transaction } as unknown as OutboxDb,
@@ -50,7 +49,9 @@ describe("recorder: fixed quote field on ordinary drafts", () => {
       const res = await recorder.enqueue(Object.assign({ ...base }, fields));
       if (!res.ok) throw new Error(res.message);
       const expectedPayload = {
-        message_id: res.entry.message_id, recipients: base.recipients, content_md: base.content_md,
+        message_id: res.entry.message_id,
+        recipients: base.recipients,
+        content_md: base.content_md,
         ...expected,
       };
       expect(res.entry.request).toStrictEqual(expectedPayload);
@@ -60,8 +61,9 @@ describe("recorder: fixed quote field on ordinary drafts", () => {
   }
   it("does not allow a quote to replace required message content", async () => {
     const { recorder, transaction } = fixture();
-    expect(await recorder.enqueue({ ...base, content_md: " ", quote_message_id: "m-1" }))
-      .toMatchObject({ ok: false, error: "invalid_input" });
+    expect(
+      await recorder.enqueue({ ...base, content_md: " ", quote_message_id: "m-1" }),
+    ).toMatchObject({ ok: false, error: "invalid_input" });
     expect(transaction).not.toHaveBeenCalled();
   });
 });

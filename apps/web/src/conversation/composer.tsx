@@ -1,13 +1,17 @@
 import { Mic, Paperclip, SendHorizontal } from "lucide-react";
 import { type FormEvent, useCallback, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { Button } from "../components/ui/button";
-import { useOutboxEngine, useOutboxSnapshot } from "../frame";
-import { conversationSessionStore, selectedRecipientIds } from "./store";
-import { type ComposerController, explicitRecipients, storageBlocked, useConversationComposerController } from "./composer-controller";
-
 import type { NoteIndex } from "../documents/note-index";
-import { ReferenceTextArea } from "./reference-textarea";
 import type { NoteScope } from "../documents/note-reference";
+import { useOutboxEngine, useOutboxSnapshot } from "../frame";
+import {
+  type ComposerController,
+  explicitRecipients,
+  storageBlocked,
+  useConversationComposerController,
+} from "./composer-controller";
+import { ReferenceTextArea } from "./reference-textarea";
+import { conversationSessionStore, selectedRecipientIds } from "./store";
 import type { ComposerDraftState, ConversationMember } from "./types";
 
 export { explicitRecipients, storageBlocked } from "./composer-controller";
@@ -31,7 +35,7 @@ export interface ConversationComposerProps {
   readonly conversationId: string;
   readonly targetLabel: string;
   readonly noteScope?: NoteScope;
-  readonly onNoteIndex?: (value:NoteIndex)=>void;
+  readonly onNoteIndex?: (value: NoteIndex) => void;
   readonly candidateMembers: readonly ConversationMember[];
   readonly membersLoading?: boolean;
   readonly membersError?: string | null;
@@ -57,12 +61,16 @@ type LegacyPendingComposerProps = Omit<ConversationComposerProps, "conversationI
   readonly pendingThread?: PendingThreadTarget;
 };
 
-export function ConversationComposer(props: ConversationComposerProps | LegacyPendingComposerProps) {
+export function ConversationComposer(
+  props: ConversationComposerProps | LegacyPendingComposerProps,
+) {
   if (props.conversationId === null) {
     const pendingThread = props.pendingThread;
-    return pendingThread?.parentConversationId && pendingThread.rootMessageId
-      ? <LegacyPendingComposer {...props} pendingThread={pendingThread} />
-      : <p role="status">スレッドの回復先を確認できません。</p>;
+    return pendingThread?.parentConversationId && pendingThread.rootMessageId ? (
+      <LegacyPendingComposer {...props} pendingThread={pendingThread} />
+    ) : (
+      <p role="status">スレッドの回復先を確認できません。</p>
+    );
   }
   return <BoundConversationComposer {...props} />;
 }
@@ -70,21 +78,36 @@ export function ConversationComposer(props: ConversationComposerProps | LegacyPe
 function BoundConversationComposer(props: ConversationComposerProps) {
   const composing = useRef(false);
   const controller = useConversationComposerController(props, composing);
-  return <ComposerSurface {...props} surfaceId={props.conversationId} controller={controller} compositionRef={composing} />;
+  return (
+    <ComposerSurface
+      {...props}
+      surfaceId={props.conversationId}
+      controller={controller}
+      compositionRef={composing}
+    />
+  );
 }
 
 // The presentation consumes only these controller operations. The pending-slot and
 // confirmed controllers retain their own authoritative submit implementations.
-type SurfaceController = Pick<ComposerController,
-  "subscribe" | "getDraft" | "isSubmitting" | "isReadOnly" | "setDraft" | "replaceDraftText"> & {
+type SurfaceController = Pick<
+  ComposerController,
+  "subscribe" | "getDraft" | "isSubmitting" | "isReadOnly" | "setDraft" | "replaceDraftText"
+> & {
   submit: () => unknown;
 };
 
-export type ComposerSurfaceProps = Omit<ConversationComposerProps, "conversationId" | "onEnqueued"> & {
+export type ComposerSurfaceProps = Omit<
+  ConversationComposerProps,
+  "conversationId" | "onEnqueued"
+> & {
   /** DOM/editor identity only. Never used as a store or outbox address. */
   readonly surfaceId: string;
   readonly controller: SurfaceController;
-  readonly knownPendingThread?: { readonly title: string; readonly threadConversationId: string } | null;
+  readonly knownPendingThread?: {
+    readonly title: string;
+    readonly threadConversationId: string;
+  } | null;
   readonly compositionRef?: { current: boolean };
 };
 
@@ -141,8 +164,11 @@ export function ComposerSurface({
     ids.length === 1 ? (activeCandidates.find((m) => m.id === ids[0]) ?? null) : null;
   // Presentation only: a stale or empty selection is never labelled "all".
   const allSelected =
-    stageOne && !membersLoading && !membersError &&
-    activeCandidates.length > 0 && ids.length === activeCandidates.length &&
+    stageOne &&
+    !membersLoading &&
+    !membersError &&
+    activeCandidates.length > 0 &&
+    ids.length === activeCandidates.length &&
     activeCandidates.every((m) => ids.includes(m.id)) &&
     ids.every((id) => activeCandidates.some((m) => m.id === id));
   const multiPicker = stageOne || ids.length > 1;
@@ -219,7 +245,10 @@ export function ComposerSurface({
                 {stageOne ? (
                   allSelected || ids.length === 0 ? (
                     <span className="cv-recipient">
-                      {allSelected ? "宛先：全員" : "宛先を選択"} <span className="cv-caret" aria-hidden="true">▾</span>
+                      {allSelected ? "宛先：全員" : "宛先を選択"}{" "}
+                      <span className="cv-caret" aria-hidden="true">
+                        ▾
+                      </span>
                     </span>
                   ) : (
                     <>
@@ -227,15 +256,27 @@ export function ComposerSurface({
                         const member = activeCandidates.find((m) => m.id === id);
                         const name = member?.name ?? "選択不可";
                         return (
-                          <span className="cv-recipient cv-name-chip" data-wide={i >= 2 || undefined} key={id}>
-                            <span className="cv-initial" aria-hidden="true">{member ? Array.from(name)[0] : "?"}</span>
+                          <span
+                            className="cv-recipient cv-name-chip"
+                            data-wide={i >= 2 || undefined}
+                            key={id}
+                          >
+                            <span className="cv-initial" aria-hidden="true">
+                              {member ? Array.from(name)[0] : "?"}
+                            </span>
                             <span className="cv-chip-text">{name}</span>
                           </span>
                         );
                       })}
-                      {ids.length > 2 && <span className="cv-recipient cv-more-small">+{ids.length - 2}</span>}
-                      {ids.length > 4 && <span className="cv-recipient cv-more-wide">+{ids.length - 4}</span>}
-                      <span className="cv-caret" aria-hidden="true">▾</span>
+                      {ids.length > 2 && (
+                        <span className="cv-recipient cv-more-small">+{ids.length - 2}</span>
+                      )}
+                      {ids.length > 4 && (
+                        <span className="cv-recipient cv-more-wide">+{ids.length - 4}</span>
+                      )}
+                      <span className="cv-caret" aria-hidden="true">
+                        ▾
+                      </span>
                     </>
                   )
                 ) : ids.length === 0 ? (
@@ -312,7 +353,12 @@ export function ComposerSurface({
         ) : null}
         {stageOne ? (
           <div className="cv-tools">
-            {([{ label: "添付", Icon: Paperclip }, { label: "音声入力", Icon: Mic }] as const).map(({ label, Icon }) => (
+            {(
+              [
+                { label: "添付", Icon: Paperclip },
+                { label: "音声入力", Icon: Mic },
+              ] as const
+            ).map(({ label, Icon }) => (
               <span key={label} title={`${label}：今後対応予定`}>
                 <button type="button" disabled aria-label={`${label}：今後対応予定`}>
                   <Icon aria-hidden="true" size={18} strokeWidth={1.75} />
@@ -339,8 +385,14 @@ export function ComposerSurface({
         </p>
       )}
       {knownPendingThread ? (
-        <p role="status" data-testid={`composer-known-thread-${surfaceId}`} className="text-xs text-muted-foreground">
-          確定済みスレッド（{knownPendingThread.title.trim() || knownPendingThread.threadConversationId}）へ回復・投稿します（新規作成は行いません）。
+        <p
+          role="status"
+          data-testid={`composer-known-thread-${surfaceId}`}
+          className="text-xs text-muted-foreground"
+        >
+          確定済みスレッド（
+          {knownPendingThread.title.trim() || knownPendingThread.threadConversationId}
+          ）へ回復・投稿します（新規作成は行いません）。
         </p>
       ) : null}
       {isStorageBlocked && !authBlocked ? (
@@ -351,11 +403,15 @@ export function ComposerSurface({
 
       <div className="cv-note-anchor flex items-end gap-2">
         <ReferenceTextArea
-          key={JSON.stringify([surfaceId,noteScope?.projectId,noteScope?.revision])}
+          key={JSON.stringify([surfaceId, noteScope?.projectId, noteScope?.revision])}
           conversation={surfaceId}
           onIndex={onNoteIndex}
           readOnly={readOnly}
-          scope={readOnly || authBlocked || submitting || draft.saveOutcomeUnknown ? undefined : noteScope}
+          scope={
+            readOnly || authBlocked || submitting || draft.saveOutcomeUnknown
+              ? undefined
+              : noteScope
+          }
           replaceDraft={(before, after) => controller.replaceDraftText(before, after)}
           aria-label={`${targetLabel}へのメッセージ`}
           data-testid={`composer-input-${surfaceId}`}
@@ -442,9 +498,16 @@ function LegacyPendingComposer({
   const pendingKey = JSON.stringify([pendingParentId, pendingRootId]);
   const domId = `pending-${pendingRootId}`;
   const subscribeDraft = (notify: () => void) => {
-    const draft = conversationSessionStore.subscribePendingThreadDraft(pendingParentId, pendingRootId, notify);
+    const draft = conversationSessionStore.subscribePendingThreadDraft(
+      pendingParentId,
+      pendingRootId,
+      notify,
+    );
     const view = conversationSessionStore.subscribeView(pendingParentId, notify);
-    return () => { draft(); view(); };
+    return () => {
+      draft();
+      view();
+    };
   };
   const submitting = useSyncExternalStore(subscribeDraft, () =>
     conversationSessionStore.isPendingThreadSubmitting(pendingParentId, pendingRootId),
@@ -528,10 +591,15 @@ function LegacyPendingComposer({
   const ids = selectedRecipientIds(draft);
   const validIds = explicitRecipients(ids, activeCandidates);
   const isStorageBlocked = storageBlocked(outboxSnapshot);
-  const hasPendingSession = () => pendingParentId !== null && pendingRootId !== null &&
-    conversationSessionStore.getViewState(pendingParentId).expandedThreads[pendingRootId]?.threadConversationId === null;
+  const hasPendingSession = () =>
+    pendingParentId !== null &&
+    pendingRootId !== null &&
+    conversationSessionStore.getViewState(pendingParentId).expandedThreads[pendingRootId]
+      ?.threadConversationId === null;
   const canSubmit =
-    hasPendingSession() && !isArchived && !submitting &&
+    hasPendingSession() &&
+    !isArchived &&
+    !submitting &&
     !membersLoading &&
     !membersError &&
     !hasZeroEnabledProviders &&
@@ -610,9 +678,7 @@ function LegacyPendingComposer({
         recordRecovery(
           null,
           "送信前に編集状態が変わったため内容を保持しました。",
-          initialEntry?.threadConversationId === null
-            ? (initialEntry.pendingSessionId ?? "")
-            : "",
+          initialEntry?.threadConversationId === null ? (initialEntry.pendingSessionId ?? "") : "",
         );
         return;
       }
@@ -632,8 +698,7 @@ function LegacyPendingComposer({
         acquired.conversationId !== null ||
         acquired.pendingKey !== pendingKey ||
         composing.current ||
-        conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId) !==
-          latest ||
+        conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId) !== latest ||
         storageBlocked(engine.getSnapshot()) ||
         explicitRecipients(selectedRecipientIds(latest), acquired.candidateMembers)?.[0] !==
           memberId
@@ -819,7 +884,6 @@ function LegacyPendingComposer({
         return;
       }
 
-
       try {
         const result = await engine.enqueue({
           conversation_id: targetConversationId,
@@ -870,27 +934,30 @@ function LegacyPendingComposer({
   const controller: SurfaceController = {
     subscribe: subscribeDraft,
     getDraft: () => conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId),
-    isSubmitting: () => conversationSessionStore.isPendingThreadSubmitting(pendingParentId, pendingRootId),
+    isSubmitting: () =>
+      conversationSessionStore.isPendingThreadSubmitting(pendingParentId, pendingRootId),
     isReadOnly: () => !hasPendingSession(),
     setDraft: updateDraft,
     // The recovery record does not by itself grant a new note scope.
     replaceDraftText: () => false,
     submit: submitDraft,
   };
-  return <ComposerSurface
-    controller={controller}
-    compositionRef={composing}
-    surfaceId={domId}
-    knownPendingThread={knownPendingThread}
-    targetLabel={targetLabel}
-    candidateMembers={candidateMembers}
-    membersLoading={membersLoading}
-    membersError={membersError}
-    onRetryMembers={onRetryMembers}
-    isArchived={isArchived}
-    hasZeroEnabledProviders={hasZeroEnabledProviders}
-    compact={compact}
-    stageOne={stageOne}
-    thread={thread}
-  />;
+  return (
+    <ComposerSurface
+      controller={controller}
+      compositionRef={composing}
+      surfaceId={domId}
+      knownPendingThread={knownPendingThread}
+      targetLabel={targetLabel}
+      candidateMembers={candidateMembers}
+      membersLoading={membersLoading}
+      membersError={membersError}
+      onRetryMembers={onRetryMembers}
+      isArchived={isArchived}
+      hasZeroEnabledProviders={hasZeroEnabledProviders}
+      compact={compact}
+      stageOne={stageOne}
+      thread={thread}
+    />
+  );
 }

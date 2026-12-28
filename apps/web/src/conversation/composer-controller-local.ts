@@ -4,7 +4,10 @@ import type { ComposerDraftState } from "./types";
 
 type Snapshot = NonNullable<ReturnType<PendingThreadSlot["get"]>>;
 const inactive: ComposerDraftState = {
-  content: "", recipientMemberIds: [], quote: null, saveError: null,
+  content: "",
+  recipientMemberIds: [],
+  quote: null,
+  saveError: null,
 };
 
 /** One rendered immutable slot snapshot. Never read a replacement owner's draft
@@ -27,7 +30,7 @@ export function localComposerController(
   return {
     kind: "local",
     subscribe: slot.subscribe,
-    getDraft: () => current() ? mapped : inactive,
+    getDraft: () => (current() ? mapped : inactive),
     isSubmitting: () => current() && slot.busy(),
     isReadOnly: () => !current() || state.phase !== "edit",
     setDraft(patch) {

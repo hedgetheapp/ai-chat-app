@@ -56,7 +56,12 @@ export function DesktopPanelTabs({
         onClick={() => {
           if (!c) return;
           onLeaveNotes();
-          if (c.tab === "board") c.setTab((c.target?.path === c.path || c.pending?.local.binding.path === c.path) ? "thread" : "list");
+          if (c.tab === "board")
+            c.setTab(
+              c.target?.path === c.path || c.pending?.local.binding.path === c.path
+                ? "thread"
+                : "list",
+            );
         }}
       >
         <PanelIcon name="thread" />
@@ -141,7 +146,8 @@ export function ThreadPanels({
     project !== null && suppliedBoard?.projectId === project ? suppliedBoard : undefined;
   const count = matchingBoard?.confirmationCount;
   const showCount = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
-  const targetInPath = (!!c.target && c.target.path === c.path) || c.pending?.local.binding.path === c.path;
+  const targetInPath =
+    (!!c.target && c.target.path === c.path) || c.pending?.local.binding.path === c.path;
   const listVisible = c.tab === "list" || (c.tab === "thread" && !c.target && !c.pending);
   const contentsInFrame = headerInFrame && !mobile;
   const list = <ThreadIndex key={project ?? ""} origin="chat" project={project} />;
@@ -220,7 +226,11 @@ export function ThreadPanels({
           ← 一覧へ
         </button>
       )}
-      {c.tab !== "thread" && targetInPath && <button type="button" onClick={()=>c.setTab("thread")}>開いているスレッドに戻る</button>}
+      {c.tab !== "thread" && targetInPath && (
+        <button type="button" onClick={() => c.setTab("thread")}>
+          開いているスレッドに戻る
+        </button>
+      )}
       {contentsInFrame ? (
         <>
           <VisitedSurface key={`list:${surfaceKey}`} visible={listVisible}>

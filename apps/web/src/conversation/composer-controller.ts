@@ -7,7 +7,9 @@ export interface ComposerController {
   readonly kind: "conversation" | "local";
   subscribe(notify: () => void): () => void;
   getDraft(): ComposerDraftState;
-  setDraft(patch: Partial<ComposerDraftState> | ((prev: ComposerDraftState) => ComposerDraftState)): void;
+  setDraft(
+    patch: Partial<ComposerDraftState> | ((prev: ComposerDraftState) => ComposerDraftState),
+  ): void;
   isSubmitting(): boolean;
   isReadOnly(): boolean;
   replaceDraftText(before: string, after: string): boolean;
@@ -46,8 +48,15 @@ interface ConversationControllerOptions {
 }
 
 export function useConversationComposerController(
-  { conversationId, candidateMembers, membersLoading = false, membersError = null,
-    isArchived, hasZeroEnabledProviders, onEnqueued }: ConversationControllerOptions,
+  {
+    conversationId,
+    candidateMembers,
+    membersLoading = false,
+    membersError = null,
+    isArchived,
+    hasZeroEnabledProviders,
+    onEnqueued,
+  }: ConversationControllerOptions,
   composing: Readonly<{ current: boolean }>,
 ): ComposerController {
   const engine = useOutboxEngine();
@@ -95,8 +104,13 @@ export function useConversationComposerController(
       replaceDraftText(before, after) {
         if (engine.getSnapshot().meta?.auth_paused || isSubmitting()) return false;
         const latest = getDraft();
-        if (latest.content !== before || latest.saveOutcomeUnknown ||
-            !gate.current || gate.current.conversationId !== conversationId) return false;
+        if (
+          latest.content !== before ||
+          latest.saveOutcomeUnknown ||
+          !gate.current ||
+          gate.current.conversationId !== conversationId
+        )
+          return false;
         conversationSessionStore.setComposerDraft(conversationId, { content: after });
         return true;
       },
@@ -115,10 +129,15 @@ export function useConversationComposerController(
           !latest.content.trim()
         )
           return;
-        const selection = explicitRecipients(selectedRecipientIds(latest), current.candidateMembers);
+        const selection = explicitRecipients(
+          selectedRecipientIds(latest),
+          current.candidateMembers,
+        );
         if (selection === null) return;
         const [memberId] = selection;
-        const capturedRecipients: readonly [{ readonly member_id: string }] = [{ member_id: memberId }];
+        const capturedRecipients: readonly [{ readonly member_id: string }] = [
+          { member_id: memberId },
+        ];
         const submittingGeneration = generation.current;
         const capturedConversationId = conversationId;
         const capturedContent = latest.content;
@@ -134,7 +153,8 @@ export function useConversationComposerController(
             acquired.blocked ||
             acquired.conversationId !== capturedConversationId ||
             composing.current ||
-            conversationSessionStore.getViewState(capturedConversationId).composerDraft !== latest ||
+            conversationSessionStore.getViewState(capturedConversationId).composerDraft !==
+              latest ||
             storageBlocked(engine.getSnapshot()) ||
             explicitRecipients(selectedRecipientIds(latest), acquired.candidateMembers)?.[0] !==
               memberId
@@ -174,7 +194,8 @@ export function useConversationComposerController(
           }
         } catch {
           conversationSessionStore.setComposerDraft(capturedConversationId, {
-            saveError: "送信箱への保存結果が未確認です。既存の送信箱記録を確認するまで再送しません。",
+            saveError:
+              "送信箱への保存結果が未確認です。既存の送信箱記録を確認するまで再送しません。",
             saveOutcomeUnknown: true,
           });
         } finally {

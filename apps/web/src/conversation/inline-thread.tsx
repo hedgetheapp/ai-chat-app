@@ -285,8 +285,14 @@ export function InlineThread({
         <div className="mt-1.5">
           <Markdown
             content={rootMessage.content_md}
-            noteView={rootNoteView && rootNoteView.conversationId === parentId &&
-              rootNoteView.scope.projectId === projectId && projectId === viewProjectId ? rootNoteView : undefined}
+            noteView={
+              rootNoteView &&
+              rootNoteView.conversationId === parentId &&
+              rootNoteView.scope.projectId === projectId &&
+              projectId === viewProjectId
+                ? rootNoteView
+                : undefined
+            }
             onNoteOpen={onNoteOpen}
           />
         </div>

@@ -3,16 +3,30 @@ import { parseConversationSyncResponse } from "./api";
 
 // Candidate to place beside api.ts. Use the existing public pure parser; no HTTP.
 const row = {
-  id: "m-2", conversation_id: "conv-fixture", project_id: null, server_seq: 2, turn_seq: 1,
-  sender_type: "user", sender_member_id: null, content_md: "fixture only",
-  delivery_status: "accepted", job_id: null,
-  created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+  id: "m-2",
+  conversation_id: "conv-fixture",
+  project_id: null,
+  server_seq: 2,
+  turn_seq: 1,
+  sender_type: "user",
+  sender_member_id: null,
+  content_md: "fixture only",
+  delivery_status: "accepted",
+  job_id: null,
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
 };
 function parse(fields: Record<string, unknown>) {
   return parseConversationSyncResponse({
-    conversation_id: row.conversation_id, boundary_seq: 2, applied_last_seq: 2,
-    has_more: false, reset_required: false, messages: [{ ...row, ...fields }], job_snapshot: [],
-    summary: { needs_attention: false, auto_progressing: false }, thread_reply_counts: [],
+    conversation_id: row.conversation_id,
+    boundary_seq: 2,
+    applied_last_seq: 2,
+    has_more: false,
+    reset_required: false,
+    messages: [{ ...row, ...fields }],
+    job_snapshot: [],
+    summary: { needs_attention: false, auto_progressing: false },
+    thread_reply_counts: [],
   });
 }
 
@@ -29,7 +43,9 @@ describe("confirmed ordinary message: quote_message_id", () => {
       const result = parse(fields);
       expect(result?.messages).toHaveLength(1);
       expect(result?.messages[0]).toMatchObject({
-        id: row.id, content_md: row.content_md, quote_message_id: expected,
+        id: row.id,
+        content_md: row.content_md,
+        quote_message_id: expected,
       });
     });
   }

@@ -1,9 +1,6 @@
-import { FileText } from "lucide-react";
-import { createElement } from "react";
-import { validNoteId } from "../../documents/note-reference";
-import { CodeBlockWithCopy } from "./code-block-with-copy";
 import type { Root as HastRoot, Properties } from "hast";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
+import { FileText } from "lucide-react";
 import type {
   Definition,
   Link,
@@ -12,12 +9,15 @@ import type {
   Root as MdastRoot,
 } from "mdast";
 import type { MouseEvent, ReactNode } from "react";
+import { createElement } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import rehypeSanitize, { type Options as SanitizeSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import { unified } from "unified";
+import { validNoteId } from "../../documents/note-reference";
+import { CodeBlockWithCopy } from "./code-block-with-copy";
 import { resolveDefaultBaseUrl, validateAndResolveLinkUrl } from "./url";
 
 /**
@@ -182,28 +182,47 @@ export function prepareVisibleNoteText(source: string): (lookup?: NoteTitleLooku
     const spans: { start: number; end: number; id?: string; definition?: boolean }[] = [];
     function collect(parent: MdastParent) {
       for (const n of parent.children) {
-        const dest = n.type === "link" || n.type === "image" || n.type === "definition" ? n.url :
-          n.type === "linkReference" || n.type === "imageReference" ? definitions.get(n.identifier)?.url : undefined;
+        const dest =
+          n.type === "link" || n.type === "image" || n.type === "definition"
+            ? n.url
+            : n.type === "linkReference" || n.type === "imageReference"
+              ? definitions.get(n.identifier)?.url
+              : undefined;
         if (dest?.startsWith("note:")) {
-          const start = n.position?.start.offset, end = n.position?.end.offset;
-          if (start == null || end == null || start < 0 || start >= end ||
-              end > source.length || (spans.length && start < spans[spans.length - 1]!.end))
+          const start = n.position?.start.offset,
+            end = n.position?.end.offset;
+          if (
+            start == null ||
+            end == null ||
+            start < 0 ||
+            start >= end ||
+            end > source.length ||
+            (spans.length && start < spans[spans.length - 1]!.end)
+          )
             throw new Error("invalid note range");
           // Definitions are invisible in the bubble. Reference-style/image forms do not
           // acquire chip authority just by naming a note; remove old label and destination.
-          spans.push({ start, end, id: n.type === "link" ? dest.slice(5) : undefined,
-            definition: n.type === "definition" });
+          spans.push({
+            start,
+            end,
+            id: n.type === "link" ? dest.slice(5) : undefined,
+            definition: n.type === "definition",
+          });
         } else if (isParentNode(n)) collect(n);
       }
     }
     collect(tree);
     if (!spans.length) return () => source;
-    return lookup => {
+    return (lookup) => {
       const parts: string[] = [];
       let from = 0;
       for (const s of spans) {
-        parts.push(source.slice(from, s.start), s.definition ? "" :
-          (s.id ? resolvedNoteTitle(s.id, lookup) : undefined) ?? NOTE_PLACEHOLDER);
+        parts.push(
+          source.slice(from, s.start),
+          s.definition
+            ? ""
+            : ((s.id ? resolvedNoteTitle(s.id, lookup) : undefined) ?? NOTE_PLACEHOLDER),
+        );
         from = s.end;
       }
       parts.push(source.slice(from));
@@ -219,7 +238,7 @@ function sanitizeMdastTree(
   node: MdastParent,
   baseUrl: string,
   definitions: ReadonlyMap<string, Definition>,
-  noteTitle?: (id:string)=>string | undefined,
+  noteTitle?: (id: string) => string | undefined,
   registerNote?: (id: string) => string,
 ): void {
   const nextChildren: MdastNode[] = [];
@@ -254,15 +273,19 @@ function sanitizeMdastTree(
     if (child.type === "link" || child.type === "linkReference") {
       sanitizeMdastTree(child, baseUrl, definitions, noteTitle, registerNote);
 
-      if (child.type==="link" && child.url.startsWith("note:")) {
-        const id=child.url.slice(5);
-        const title=resolvedNoteTitle(id, noteTitle);
-        if (title) nextChildren.push({
-          type: "emphasis",
-          data: { hName: "span", ...(registerNote ? { hProperties: { dataNoteSlot: registerNote(id) } } : {}) },
-          children: [{ type: "text", value: title }],
-        });
-        else nextChildren.push({type:"text",value:NOTE_PLACEHOLDER});
+      if (child.type === "link" && child.url.startsWith("note:")) {
+        const id = child.url.slice(5);
+        const title = resolvedNoteTitle(id, noteTitle);
+        if (title)
+          nextChildren.push({
+            type: "emphasis",
+            data: {
+              hName: "span",
+              ...(registerNote ? { hProperties: { dataNoteSlot: registerNote(id) } } : {}),
+            },
+            children: [{ type: "text", value: title }],
+          });
+        else nextChildren.push({ type: "text", value: NOTE_PLACEHOLDER });
         continue;
       }
 
@@ -336,7 +359,11 @@ function sanitizeMdastTree(
   node.children = nextChildren as MdastParent["children"];
 }
 
-function remarkEnforceMarkdownPolicy(options: { readonly baseUrl: string; readonly noteTitle?: (id:string)=>string | undefined; readonly registerNote?: (id: string) => string }) {
+function remarkEnforceMarkdownPolicy(options: {
+  readonly baseUrl: string;
+  readonly noteTitle?: (id: string) => string | undefined;
+  readonly registerNote?: (id: string) => string;
+}) {
   return (tree: MdastRoot) => {
     const definitions = new Map<string, Definition>();
     collectDefinitions(tree, definitions);
@@ -349,7 +376,7 @@ export type NoteOpenHandler = (id: string, triggerElement: HTMLElement) => void;
 export interface RenderMarkdownOptions {
   readonly onNoteOpen?: NoteOpenHandler;
   /** Only metadata from an explicitly bound, CURRENT project listing. No IO. */
-  readonly noteTitle?: (id:string)=>string | undefined;
+  readonly noteTitle?: (id: string) => string | undefined;
   /** 同一オリジン判定および相対 URL 解決に使う基準 URL（テストで注入可能） */
   readonly baseUrl?: string;
 }
@@ -391,11 +418,17 @@ export function renderMarkdownToReact(
   // No document ID in the HTML/DOM. Only the actual note: transformer can allocate a slot.
   const resolved = new Map<string, string>();
   const open = options.onNoteOpen;
-  const hast = buildMarkdownHast(source, options, open ? (id) => {
-    const slot = String(resolved.size);
-    resolved.set(slot, id);
-    return slot;
-  } : undefined);
+  const hast = buildMarkdownHast(
+    source,
+    options,
+    open
+      ? (id) => {
+          const slot = String(resolved.size);
+          resolved.set(slot, id);
+          return slot;
+        }
+      : undefined,
+  );
   return toJsxRuntime(hast, {
     Fragment,
     jsx,
@@ -406,15 +439,21 @@ export function renderMarkdownToReact(
         const slot = props["data-note-slot"];
         const id = typeof slot === "string" ? resolved.get(slot) : undefined;
         const icon = createElement(FileText, { "aria-hidden": true, size: 14 });
-        if (!open || !id) return createElement("span", { className: "cv-note-chip" }, icon, props.children);
-        return createElement("button", {
-          className: "cv-note-chip",
-          type: "button",
-          onClick: (event: MouseEvent<HTMLButtonElement>) => {
-            event.stopPropagation();
-            if (validNoteId(id) && options.noteTitle?.(id)) open(id, event.currentTarget);
+        if (!open || !id)
+          return createElement("span", { className: "cv-note-chip" }, icon, props.children);
+        return createElement(
+          "button",
+          {
+            className: "cv-note-chip",
+            type: "button",
+            onClick: (event: MouseEvent<HTMLButtonElement>) => {
+              event.stopPropagation();
+              if (validNoteId(id) && options.noteTitle?.(id)) open(id, event.currentTarget);
+            },
           },
-        }, icon, props.children);
+          icon,
+          props.children,
+        );
       },
     },
     tableCellAlignToStyle: false,

@@ -4,9 +4,9 @@ import {
   closeLocalPending,
   localInputRemaining,
   openLocalPending,
-  updateLocalPending,
   type PendingThreadBinding,
   type PendingThreadLocal,
+  updateLocalPending,
 } from "./pending-thread-local";
 
 // R3b 仕様（r3-separation-design.md §3.2）：起点メンバーの自動セットは
@@ -57,7 +57,10 @@ describe("pending thread baseline and initial recipient (R3b)", () => {
     expect(result.state.baseline.recipientMemberIds).toEqual(["fixture-member"]);
     expect(localInputRemaining(result.state)).toBe(false);
     // 何も入力せず閉じたら、作成も破棄確認も発生しない前提として素直に閉じられる
-    expect(closeLocalPending(result.state, result.state, b, true)).toEqual({ ok: true, state: null });
+    expect(closeLocalPending(result.state, result.state, b, true)).toEqual({
+      ok: true,
+      state: null,
+    });
   });
 
   it("refuses auto-set after the user typed content", () => {
@@ -82,7 +85,9 @@ describe("pending thread baseline and initial recipient (R3b)", () => {
     const current = edited(previous, b, { content: "" });
     expect(applyInitialRecipient(current, previous, b, "fixture-member").ok).toBe(false);
     const s = opened(b);
-    expect(applyInitialRecipient(s, s, { ...b, rootMessageId: "other" }, "fixture-member").ok).toBe(false);
+    expect(applyInitialRecipient(s, s, { ...b, rootMessageId: "other" }, "fixture-member").ok).toBe(
+      false,
+    );
   });
 
   it("treats a user change away from the auto-set recipient as a normal retained draft", () => {
@@ -93,7 +98,9 @@ describe("pending thread baseline and initial recipient (R3b)", () => {
     const changed = edited(applied.state, b, { recipientMemberIds: ["someone-else"] });
     expect(localInputRemaining(changed)).toBe(true);
     expect(closeLocalPending(changed, changed, b, true)).toEqual({
-      ok: false, state: changed, reason: "input_remaining",
+      ok: false,
+      state: changed,
+      reason: "input_remaining",
     });
     const cleared = edited(applied.state, b, { recipientMemberIds: [] });
     expect(localInputRemaining(cleared)).toBe(true);

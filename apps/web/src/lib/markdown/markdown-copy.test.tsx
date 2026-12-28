@@ -11,9 +11,13 @@ afterEach(() => {
 });
 it("copies only the clicked fenced block via the public Markdown component", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
-  Object.defineProperty(navigator, "clipboard", {configurable:true,value:{writeText}});
-  render(<Markdown content={["`inline`", "", "```", "first", "```", "", "```", "  second", "```"].join("\n")} />);
-  const buttons=screen.getAllByRole("button",{name:"コードをコピー"});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  render(
+    <Markdown
+      content={["`inline`", "", "```", "first", "```", "", "```", "  second", "```"].join("\n")}
+    />,
+  );
+  const buttons = screen.getAllByRole("button", { name: "コードをコピー" });
   expect(buttons).toHaveLength(2);
   expect(writeText).not.toHaveBeenCalled();
   const secondButton = buttons[1];
@@ -23,9 +27,16 @@ it("copies only the clicked fenced block via the public Markdown component", asy
   expect(writeText.mock.calls).toEqual([["  second\n"]]);
 });
 it("shows a failure rather than a check when clipboard denies", async () => {
-  Object.defineProperty(navigator, "clipboard", {configurable:true,value:{writeText:async()=>{throw Error("denied");}}});
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async () => {
+        throw Error("denied");
+      },
+    },
+  });
   render(<Markdown content={"    code"} />);
-  fireEvent.click(screen.getByRole("button",{name:"コードをコピー"}));
+  fireEvent.click(screen.getByRole("button", { name: "コードをコピー" }));
   await waitFor(() => expect(screen.getByText("コピーできませんでした")).toBeTruthy());
   expect(screen.queryByText("コピーしました")).toBeNull();
 });

@@ -1,5 +1,3 @@
-import { PendingThreadSlot } from "./pending-thread-slot";
-import type { PendingThreadBinding } from "./pending-thread-local";
 import {
   createContext,
   type ReactNode,
@@ -14,6 +12,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { fetchMembers } from "./api";
+import type { PendingThreadBinding } from "./pending-thread-local";
+import { PendingThreadSlot } from "./pending-thread-slot";
 import { conversationSessionStore } from "./store";
 import { ThreadCardDetail } from "./thread-card-detail";
 import { type IndexSnapshot, requestIndex, type ThreadRef } from "./thread-index-model";
@@ -52,15 +52,20 @@ export type IndexState = "idle" | "loading" | "ready" | "error";
 const sameOrigin = (a: OriginThreadRef, b: OriginThreadRef) =>
   a.parent_id === b.parent_id && a.root_id === b.root_id && a.project_id === b.project_id;
 const equal = (a: OriginThreadRef, b: OriginThreadRef) => a.id === b.id && sameOrigin(a, b);
-type PendingPresentation = {kind:"pending";path:string;owner:symbol;surface:symbol;
-  ref:{id:null;parent_id:string;project_id:string|null;root_id:string}};
+type PendingPresentation = {
+  kind: "pending";
+  path: string;
+  owner: symbol;
+  surface: symbol;
+  ref: { id: null; parent_id: string; project_id: string | null; root_id: string };
+};
 export type NoteScope = Readonly<{ conversation: string; project: string | null; locked: boolean }>;
 type Workspace = {
   noteScope: NoteScope | null;
   attachNoteScope: (scope: NoteScope) => () => void;
   slot: PendingThreadSlot;
   pending: ReturnType<PendingThreadSlot["get"]>;
-  openPending: (b:PendingThreadBinding)=>boolean;
+  openPending: (b: PendingThreadBinding) => boolean;
   tab: PanelTab;
   setTab: (t: PanelTab) => void;
   target: Target | PendingPresentation | null;
@@ -129,9 +134,9 @@ export function ThreadWorkspace({
   authPaused?: boolean;
   pendingSlot?: PendingThreadSlot;
 }) {
-  const [privateSlot] = useState(()=>new PendingThreadSlot());
+  const [privateSlot] = useState(() => new PendingThreadSlot());
   const slot = pendingSlot ?? privateSlot;
-  const pending = useSyncExternalStore(slot.subscribe,slot.get);
+  const pending = useSyncExternalStore(slot.subscribe, slot.get);
   const [tab, setTab] = useState<PanelTab>("list"),
     [target, setTarget] = useState<Target | null>(null);
   const targetRef = useRef<Target | null>(null),
@@ -296,9 +301,14 @@ export function ThreadWorkspace({
     const current = targetRef.current;
     const binding = slot.get()?.local.binding;
     if (
-      (current?.kind === "origin" && current.ref.id === null &&
-        conversationSessionStore.isPendingThreadSubmitting(current.ref.parent_id, current.ref.root_id)) ||
-      (binding && conversationSessionStore.isPendingThreadSubmitting(binding.parentId, binding.rootMessageId))
+      (current?.kind === "origin" &&
+        current.ref.id === null &&
+        conversationSessionStore.isPendingThreadSubmitting(
+          current.ref.parent_id,
+          current.ref.root_id,
+        )) ||
+      (binding &&
+        conversationSessionStore.isPendingThreadSubmitting(binding.parentId, binding.rootMessageId))
     ) {
       setNotice("スレッド作成中です。完了するまで閉じたり切り替えたりできません。");
       setTab("thread");
@@ -322,7 +332,9 @@ export function ThreadWorkspace({
     const old = targetRef.current;
     if (slot.get()) {
       if (!allowed() || !slot.close(true)) return false;
-      setTab("list"); setNotice(null); return true;
+      setTab("list");
+      setNotice(null);
+      return true;
     }
     if (!old) return true;
     if (!allowed()) return false;
@@ -414,16 +426,25 @@ export function ThreadWorkspace({
     },
     [allowed, slot],
   );
-  const openPending = useCallback((b:PendingThreadBinding)=>{
-    if (b.path !== pathRef.current) return false;
-    const curr=slot.get();
-    if (curr && curr.local.binding === b) {setTab("thread");return true;}
-    if (!allowed()) return false;
-    if (curr && !slot.close(true)) return false;
-    if (!slot.open(b,true)) return false;
-    const old=targetRef.current;if(old) clear(old);
-    setTab("thread");setNotice(null);return true;
-  },[allowed,clear,slot]);
+  const openPending = useCallback(
+    (b: PendingThreadBinding) => {
+      if (b.path !== pathRef.current) return false;
+      const curr = slot.get();
+      if (curr && curr.local.binding === b) {
+        setTab("thread");
+        return true;
+      }
+      if (!allowed()) return false;
+      if (curr && !slot.close(true)) return false;
+      if (!slot.open(b, true)) return false;
+      const old = targetRef.current;
+      if (old) clear(old);
+      setTab("thread");
+      setNotice(null);
+      return true;
+    },
+    [allowed, clear, slot],
+  );
   const release = useCallback((id: symbol) => {
     const old = targetRef.current;
     if (old?.kind === "origin" && old.owner === id) {
@@ -480,19 +501,35 @@ export function ThreadWorkspace({
     },
     [portal],
   );
-  const pb=pending?.local.binding;
+  const pb = pending?.local.binding;
   // The existing frame opens its actual desktop/mobile host on a truthy
   // target. This presentation is NOT a ThreadRef: it has no server id.
-  const presented=useMemo<PendingPresentation|null>(()=>pb?{
-    kind:"pending",path:pb.path,owner:pb.owner,surface:pb.surface,
-    ref:{id:null,parent_id:pb.parentId,project_id:pb.projectId,root_id:pb.rootMessageId}
-  }:null,[pb]);
+  const presented = useMemo<PendingPresentation | null>(
+    () =>
+      pb
+        ? {
+            kind: "pending",
+            path: pb.path,
+            owner: pb.owner,
+            surface: pb.surface,
+            ref: {
+              id: null,
+              parent_id: pb.parentId,
+              project_id: pb.projectId,
+              root_id: pb.rootMessageId,
+            },
+          }
+        : null,
+    [pb],
+  );
   const effectiveNoteScope = authPaused ? null : noteScope;
   const v = useMemo(
     () => ({
       noteScope: effectiveNoteScope,
       attachNoteScope,
-      slot, pending, openPending,
+      slot,
+      pending,
+      openPending,
       tab,
       setTab,
       target: presented ?? target,
@@ -530,7 +567,10 @@ export function ThreadWorkspace({
     [
       effectiveNoteScope,
       attachNoteScope,
-      presented, slot, pending, openPending,
+      presented,
+      slot,
+      pending,
+      openPending,
       tab,
       target,
       canOpenOrigin,

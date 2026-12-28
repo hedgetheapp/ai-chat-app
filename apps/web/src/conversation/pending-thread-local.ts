@@ -54,8 +54,11 @@ export function localInputRemaining(state: PendingThreadLocal): boolean {
   // guard, not a substitute for the existing workspace's own dirty check.
   const current = new Set(state.draft.recipientMemberIds);
   const base = new Set(state.baseline.recipientMemberIds);
-  return state.draft.content !== state.baseline.content ||
-    current.size !== base.size || [...current].some(id => !base.has(id));
+  return (
+    state.draft.content !== state.baseline.content ||
+    current.size !== base.size ||
+    [...current].some((id) => !base.has(id))
+  );
 }
 
 /** Seeding an untouched draft is not a user edit. Never clear an existing choice. */
@@ -65,16 +68,24 @@ export function applyInitialRecipient(
   binding: PendingThreadBinding,
   memberId: string,
 ): Transition {
-  if (!current || current !== expected || !equal(current.binding, binding) ||
-      !memberId || memberId !== binding.rootMemberId)
+  if (
+    !current ||
+    current !== expected ||
+    !equal(current.binding, binding) ||
+    !memberId ||
+    memberId !== binding.rootMemberId
+  )
     return { ok: false, state: current, reason: "owner_or_generation_changed" };
   if (localInputRemaining(current) || current.draft.recipientMemberIds.length !== 0)
     return { ok: false, state: current, reason: "input_remaining" };
-  return { ok: true, state: {
-    ...current,
-    draft: { ...current.draft, recipientMemberIds: [memberId] },
-    baseline: { ...current.baseline, recipientMemberIds: [memberId] },
-  } };
+  return {
+    ok: true,
+    state: {
+      ...current,
+      draft: { ...current.draft, recipientMemberIds: [memberId] },
+      baseline: { ...current.baseline, recipientMemberIds: [memberId] },
+    },
+  };
 }
 
 /** Caller supplies an already verified displayed-root context. */
@@ -138,7 +149,6 @@ export function closeLocalPending(
     return { ok: false, state: current, reason: "owner_or_generation_changed" };
   if (!existingWorkspaceAllowed)
     return { ok: false, state: current, reason: "existing_workspace_denied" };
-  if (localInputRemaining(current))
-    return { ok: false, state: current, reason: "input_remaining" };
+  if (localInputRemaining(current)) return { ok: false, state: current, reason: "input_remaining" };
   return { ok: true, state: null };
 }

@@ -15,15 +15,25 @@ function fixture() {
   const conversationId = "12345678-1234-4123-8123-123456789001";
   const projectId = "12345678-1234-4123-8123-123456789002";
   const scope: View["scope"] = {
-    conversationId, projectId, revision: conversationId + ":" + projectId,
+    conversationId,
+    projectId,
+    revision: conversationId + ":" + projectId,
     isCurrent: () => live,
-    subscribe: (notify) => { listeners.add(notify); return () => { listeners.delete(notify); }; },
+    subscribe: (notify) => {
+      listeners.add(notify);
+      return () => {
+        listeners.delete(notify);
+      };
+    },
   };
   // The title listing is an already-authorized fixture, not a mock of the detail-read decision.
   const index = { scope, notes: [{ id, title: "確認済みノート" }] } as unknown as View["index"];
   return {
     noteView: { conversationId, scope, index },
-    invalidate() { live = false; for (const notify of listeners) notify(); },
+    invalidate() {
+      live = false;
+      for (const notify of listeners) notify();
+    },
   };
 }
 
@@ -31,9 +41,14 @@ describe("U-24 explicit note open from the current title index", () => {
   let host: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
   beforeEach(() => {
-    host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
   });
-  afterEach(() => { act(() => root.unmount()); host.remove(); });
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+  });
   const show = (props: MarkdownProps) => act(() => root.render(<Markdown {...props} />));
 
   it("passes the resolved ID and exact native button, only after activation", () => {
@@ -60,8 +75,12 @@ describe("U-24 explicit note open from the current title index", () => {
 
   it("unresolved or invalid references stay inert, and author HTML cannot create a slot", () => {
     const open = vi.fn();
-    show({ content: "[unknown](note:" + missing + ") [invalid](note:) <span data-note-slot=\"0\">spoof</span>",
-      noteView: fixture().noteView, onNoteOpen: open });
+    show({
+      content:
+        "[unknown](note:" + missing + ') [invalid](note:) <span data-note-slot="0">spoof</span>',
+      noteView: fixture().noteView,
+      onNoteOpen: open,
+    });
     expect(host.textContent).toContain("ノート参照");
     expect(host.textContent).not.toContain("unknown");
     expect(host.querySelector("a, button, .cv-note-chip, [data-note-slot]")).toBeNull();
@@ -74,7 +93,10 @@ describe("U-24 explicit note open from the current title index", () => {
     show({ content, noteView, onNoteOpen: open });
     const old = host.querySelector<HTMLButtonElement>("button.cv-note-chip");
     expect(old).not.toBeNull();
-    act(() => { invalidate(); old!.click(); });
+    act(() => {
+      invalidate();
+      old!.click();
+    });
     expect(open).not.toHaveBeenCalled();
     expect(host.textContent).toBe("ノート参照");
     expect(host.querySelector("a, button, .cv-note-chip, [data-note-slot]")).toBeNull();
