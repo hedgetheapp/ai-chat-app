@@ -7,19 +7,20 @@ plugins {
 }
 
 val stagingOrigin = "https://ai-chat-app-worker-staging.taskfulness-sync.workers.dev"
+val productionOrigin = "https://ai-chat-app-worker-prod.taskfulness-sync.workers.dev"
+val approvedReleaseEndpoints = setOf(stagingOrigin, "$stagingOrigin/", productionOrigin, "$productionOrigin/")
 val apiEndpoint = providers.gradleProperty("apiBaseUrl").orElse(stagingOrigin).get()
 val endpointUri = URI(apiEndpoint)
 require(endpointUri.host != null && endpointUri.scheme in setOf("https", "http")) {
     "apiBaseUrl must be an absolute HTTP(S) URL with a host"
 }
 
-// Validate the requested input, not just the fallback. The release constant itself
-// is fixed below. Wiring the gate into the release graph also covers aggregate builds.
+// Validate the exact requested value used by the release constant below. Wiring the gate into the release graph also covers aggregate builds.
 val verifyReleaseApiBaseUrl = tasks.register("verifyReleaseApiBaseUrl") {
     inputs.property("apiBaseUrl", apiEndpoint)
     doLast {
-        require(apiEndpoint == stagingOrigin || apiEndpoint == "$stagingOrigin/") {
-            "Release apiBaseUrl must be the approved HTTPS staging origin"
+        require(apiEndpoint in approvedReleaseEndpoints) {
+            "Release apiBaseUrl must be an approved HTTPS origin (staging or production)"
         }
     }
 }
@@ -67,7 +68,7 @@ android {
             buildConfigField("String", "API_BASE_URL", "\"" + endpointUri.toASCIIString() + "\"")
         }
         getByName("release") {
-            buildConfigField("String", "API_BASE_URL", "\"" + stagingOrigin + "\"")
+            buildConfigField("String", "API_BASE_URL", "\"" + apiEndpoint + "\"")
             signingConfig = releaseKey
         }
     }

@@ -5,6 +5,8 @@ import dev.hedgetheapp.aichat.BuildConfig
 import dev.hedgetheapp.aichat.core.network.*
 import dev.hedgetheapp.aichat.core.outbox.OutboxDatabase
 import dev.hedgetheapp.aichat.core.outbox.OutboxEngine
+import dev.hedgetheapp.aichat.core.session.CfAccessStore
+import dev.hedgetheapp.aichat.core.session.EncryptedCfAccessStore
 import dev.hedgetheapp.aichat.core.session.CookieStore
 import dev.hedgetheapp.aichat.core.session.EncryptedCookieStore
 import dev.hedgetheapp.aichat.core.sync.WebSyncClient
@@ -16,7 +18,8 @@ class AppServices(context: Context) {
     private val appContext = context.applicationContext
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val cookieStore: CookieStore = EncryptedCookieStore(appContext)
-    val apiClient: ApiClient = ApiClient(BuildConfig.API_BASE_URL, cookieStore)
+    val cfAccessStore: CfAccessStore = EncryptedCfAccessStore(appContext)
+    val apiClient: ApiClient = ApiClient(BuildConfig.API_BASE_URL, cookieStore, cfAccessStore)
     val authApi: AuthApi = AuthApi(apiClient)
     val sessionApi: TypedSessionApi = TypedSessionApi(apiClient)
     val conversationApi: ConversationApi = ConversationApi(apiClient)

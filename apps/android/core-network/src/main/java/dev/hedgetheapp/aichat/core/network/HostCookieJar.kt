@@ -1,5 +1,6 @@
 package dev.hedgetheapp.aichat.core.network
 
+import dev.hedgetheapp.aichat.core.session.CfAccessStore
 import dev.hedgetheapp.aichat.core.session.CookieExchange
 import dev.hedgetheapp.aichat.core.session.CookieStore
 import dev.hedgetheapp.aichat.core.session.CookieUse
@@ -10,6 +11,8 @@ import okhttp3.Cookie
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.Response
+
+private const val ACCESS_COOKIE = "CF_Authorization"
 
 internal fun HttpUrl.sameOrigin(other: HttpUrl): Boolean =
     scheme == other.scheme && host == other.host && port == other.port
@@ -36,7 +39,11 @@ internal class HostCookieJar(
     private val base: HttpUrl,
     private val store: CookieStore,
     private val now: () -> Long = System::currentTimeMillis,
+    private val cfAccessStore: CfAccessStore?,
 ) : Interceptor {
+    constructor(base: HttpUrl, store: CookieStore, now: () -> Long = System::currentTimeMillis) :
+        this(base, store, now, null)
+
     private val origin = base.newBuilder().encodedPath("/").build().toString().removeSuffix("/")
 
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -51,13 +58,25 @@ internal class HostCookieJar(
         try {
             val builder = request.newBuilder().removeHeader("Cookie").header("Accept", "application/json")
             if (request.method in setOf("POST", "PUT", "PATCH", "DELETE")) builder.header("Origin", origin)
-            val header = cookieHeader(exchange, url, now())
+            val credentials = cfAccessStore?.let { runBlocking { it.load(base.host) } }
+            if (credentials != null) {
+                // Never propagate OkHttp's invalid-header exception: it can echo the value.
+                try {
+                    builder.header("CF-Access-Client-Id", credentials.clientId)
+                    builder.header("CF-Access-Client-Secret", credentials.clientSecret)
+                } catch (_: IllegalArgumentException) {
+                    throw IOException("Invalid Access credential header")
+                }
+            }
+            val header = cookieHeader(exchange, url, now(), omitAccessCookie = credentials != null)
             if (header.isNotEmpty()) builder.header("Cookie", header)
             val response = chain.proceed(builder.build())
             try {
                 // A 401 wins over every Set-Cookie in the very same response.
                 val updates = if (response.code == 401 || use == CookieUse.SIGN_OUT) emptyList() else
-                    Cookie.parseAll(url, response.headers).filter { !it.secure || url.isHttps }.map {
+                    Cookie.parseAll(url, response.headers).filter {
+                        (!it.secure || url.isHttps) && (credentials == null || it.name != ACCESS_COOKIE)
+                    }.map {
                         StoredCookie(it.name, it.value, it.path, it.expiresAt, it.secure, it.httpOnly, it.persistent)
                     }
                 val receivedAt = now()
@@ -88,10 +107,10 @@ internal class HostCookieJar(
         }
     }
 
-    internal fun cookieHeader(exchange: CookieExchange, url: HttpUrl, at: Long): String {
+    internal fun cookieHeader(exchange: CookieExchange, url: HttpUrl, at: Long, omitAccessCookie: Boolean = false): String {
         if (exchange.host != base.host || !url.sameOrigin(base)) return ""
         return exchange.cookies.asSequence().filter { c ->
-            c.expiresAt > at && (!c.secure || url.isHttps) &&
+            (!omitAccessCookie || c.name != ACCESS_COOKIE) && c.expiresAt > at && (!c.secure || url.isHttps) &&
                 (url.encodedPath == c.path || (url.encodedPath.startsWith(c.path) &&
                     (c.path.endsWith("/") || url.encodedPath.getOrNull(c.path.length) == '/')))
         }.sortedByDescending { it.path.length }.joinToString("; ") { "${it.name}=${it.value}" }

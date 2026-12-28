@@ -1,5 +1,6 @@
 package dev.hedgetheapp.aichat.core.network
 
+import dev.hedgetheapp.aichat.core.session.CfAccessStore
 import dev.hedgetheapp.aichat.core.session.CookieStore
 import dev.hedgetheapp.aichat.core.session.CookieUse
 import java.io.IOException
@@ -45,7 +46,7 @@ private fun String.hasValidControls(): Boolean {
     return !quoted && !escaped
 }
 
-class ApiClient(baseUrl: String, private val cookieStore: CookieStore) {
+class ApiClient(baseUrl: String, private val cookieStore: CookieStore, cfAccessStore: CfAccessStore? = null) {
     private val base = baseUrl.toHttpUrl().also {
         require(it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null)
     }
@@ -53,7 +54,7 @@ class ApiClient(baseUrl: String, private val cookieStore: CookieStore) {
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .followRedirects(false)
         .followSslRedirects(false)
-        .addInterceptor(HostCookieJar(base, cookieStore))
+        .addInterceptor(HostCookieJar(base, cookieStore, cfAccessStore = cfAccessStore))
         .build()
 
     suspend fun getJson(path: String) = json("GET", path, null)
