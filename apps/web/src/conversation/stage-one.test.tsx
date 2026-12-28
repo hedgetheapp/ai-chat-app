@@ -871,7 +871,8 @@ function b2ThreadFixture(root: string, replies: number): ThreadReplyCountEntry {
 }
 
 function threadMenuAction(menu: HTMLElement, label: string) {
-  const action = within(menu).getByRole("button", { name: label });
+  const action = within(menu).getByRole("button", { name: "スレッドで話す" });
+  expect(action.getAttribute("aria-description")).toBe(label);
   expect(action).toHaveTextContent("スレッドで話す");
   return action;
 }
@@ -905,7 +906,9 @@ it("U-26: an existing empty thread opens rather than creates and has no permanen
   expect(screen.queryByTestId("message-copy-msg-open")).toBeNull();
   const menu = openPcMenu("msg-open");
   expect(threadMenuAction(menu, "スレッドを開く")).toBeEnabled();
-  expect(within(menu).queryByRole("button", { name: "スレッドを作成" })).toBeNull();
+  const actions = within(menu).getAllByRole("button", { name: "スレッドで話す" });
+  expect(actions).toHaveLength(1);
+  expect(actions[0]?.getAttribute("aria-description")).toBe("スレッドを開く");
 });
 
 it("U-26: PC context menu suppresses the native menu and opens at the cursor", () => {

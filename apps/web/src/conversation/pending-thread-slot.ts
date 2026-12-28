@@ -1,18 +1,13 @@
 import {
-  applyInitialRecipient,
   type PendingThreadBinding as Binding,
-  closeLocalPending,
   type PendingThreadLocal as Local,
   localInputRemaining,
   openLocalPending,
-  updateLocalPending,
 } from "./pending-thread-local";
+import { ConversationSessionStore, type KnownPendingThread } from "./store";
+import type { ComposerDraftState } from "./types";
 
-export type BoundThread = Readonly<{
-  id: string;
-  title: string;
-  archived: boolean;
-}>;
+export type BoundThread = Readonly<{ id: string; title: string; archived: boolean }>;
 type Phase = "edit" | "creating" | "saving" | "unknown-create" | "unknown-save";
 type Snapshot = Readonly<{
   local: Local;
@@ -23,7 +18,7 @@ type Snapshot = Readonly<{
 type Ports = {
   eligible: (real: BoundThread | null) => boolean;
   create: () => Promise<BoundThread>;
-  refused: (err: unknown) => boolean;
+  refused: (err: unknown) => boolean | string;
   remember: (t: BoundThread) => void;
   lock: (id: string) => (() => void) | null;
   enqueue: (
@@ -33,27 +28,64 @@ type Ports = {
   ) => Promise<{ ok: true } | { ok: false; message: string }>;
   markUnknown: (id: string) => void;
   complete: (t: BoundThread) => void;
+  canSave?: () => boolean;
+  preflight?: (real: BoundThread | null) => boolean;
 };
 const key = (b: Binding) => JSON.stringify([b.projectId, b.parentId, b.rootMessageId]);
-/** One live draft per workspace. No synthetic conversation identity or storage key. */
+const asBound = (t: KnownPendingThread): BoundThread => ({
+  id: t.threadConversationId,
+  title: t.title,
+  archived: t.isArchived,
+});
+const asKnown = (t: BoundThread): KnownPendingThread => ({
+  threadConversationId: t.id,
+  title: t.title,
+  isArchived: t.archived,
+});
+const fromDraft = (d: ComposerDraftState): Local["draft"] => ({
+  content: d.content,
+  recipientMemberIds: d.recipientMemberIds,
+});
+
+/** Binding and cached projection only. No local draft, attempt generation,
+ * create/queue operation, or recovery ownership. An isolated workspace may
+ * supply its own store; the application workspace supplies the shared store. */
 export class PendingThreadSlot {
-  private state: Snapshot | null = null;
+  private readonly token = Symbol("pending-surface");
+  private binding: Binding | null = null;
+  private session = "";
+  private baseline: Local["baseline"] = { content: "", recipientMemberIds: [] };
+  private snapshot: Snapshot | null = null;
+  private draftRef: ComposerDraftState | null = null;
   private readonly listeners = new Set<() => void>();
-  private readonly ambiguous = new Set<string>();
   private readonly mounted = new Set<symbol>();
+  private unsubscribe: (() => void) | null = null;
+
+  private readonly ownerStore: ConversationSessionStore;
+  readonly handoffConfirmed: boolean;
+
+  constructor(ownerStore = new ConversationSessionStore(false), handoffConfirmed = false) {
+    this.ownerStore = ownerStore;
+    this.handoffConfirmed = handoffConfirmed;
+  }
+
+  usesStore(store: ConversationSessionStore) {
+    return this.ownerStore === store;
+  }
+
   attach(owner: symbol) {
     this.mounted.add(owner);
   }
+
   detach(owner: symbol) {
     this.mounted.delete(owner);
-    if (this.state?.local.binding.owner === owner && !this.dirty()) this.close(true);
+    if (this.binding?.owner === owner && !this.dirty()) this.close(true);
   }
-  // A forcibly unmounted editor never transfers an in-flight operation. A
-  // dirty draft can be reclaimed only at the same verified root/path.
+
   adopt(s: Snapshot, b: Binding) {
     const old = s.local.binding;
     if (
-      s !== this.state ||
+      s !== this.get() ||
       this.busy() ||
       this.mounted.has(old.owner) ||
       !this.mounted.has(b.owner) ||
@@ -62,136 +94,236 @@ export class PendingThreadSlot {
       old.rootMemberId !== b.rootMemberId
     )
       return false;
-    this.set({ ...s, local: { ...s.local, binding: b } });
+    this.binding = { ...b };
+    this.refresh();
     return true;
   }
-  get = () => this.state;
+
+  private clear() {
+    if (this.binding)
+      this.ownerStore.releasePendingSurface(
+        this.binding.parentId,
+        this.binding.rootMessageId,
+        this.session,
+        this.token,
+      );
+    this.binding = null;
+    this.session = "";
+    this.snapshot = null;
+    this.draftRef = null;
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+  }
+
+  private refresh = () => {
+    const before = this.snapshot;
+    this.get();
+    if (before !== this.snapshot) for (const listener of [...this.listeners]) listener();
+  };
+
+  get = (): Snapshot | null => {
+    const b = this.binding;
+    if (!b) return null;
+    const entry = this.ownerStore.getViewState(b.parentId).expandedThreads[b.rootMessageId];
+    if (
+      !entry ||
+      (entry.threadConversationId === null && entry.pendingSessionId !== this.session) ||
+      (entry.threadConversationId !== null && this.handoffConfirmed)
+    ) {
+      this.clear();
+      return null;
+    }
+    const confirmed = entry.threadConversationId !== null;
+    const known = confirmed
+      ? entry
+      : this.ownerStore.getKnownThreadForPendingSession(b.parentId, b.rootMessageId, this.session);
+    const real = known ? asBound(known) : null;
+    const draft = confirmed
+      ? this.ownerStore.getViewState(entry.threadConversationId).composerDraft
+      : this.ownerStore.getPendingThreadDraft(b.parentId, b.rootMessageId);
+    const phase = draft.saveOutcomeUnknown
+      ? "unknown-save"
+      : this.ownerStore.pendingPhase(b.parentId, b.rootMessageId);
+    const prev = this.snapshot;
+    const sameReal =
+      prev?.real?.id === real?.id &&
+      prev?.real?.title === real?.title &&
+      prev?.real?.archived === real?.archived;
+    if (
+      prev &&
+      this.draftRef === draft &&
+      prev.local.binding === b &&
+      prev.local.baseline === this.baseline &&
+      sameReal &&
+      prev.phase === phase
+    )
+      return prev;
+    this.draftRef = draft;
+    this.snapshot = {
+      local: {
+        kind: "local_pending_thread",
+        binding: b,
+        draft: fromDraft(draft),
+        baseline: this.baseline,
+      },
+      phase,
+      real,
+      error: draft.saveError,
+    };
+    return this.snapshot;
+  };
+
   subscribe = (fn: () => void) => {
     this.listeners.add(fn);
     return () => {
       this.listeners.delete(fn);
     };
   };
-  private set(s: Snapshot | null) {
-    this.state = s;
-    for (const f of this.listeners) f();
-  }
-  dirty = () => !!this.state && (localInputRemaining(this.state.local) || this.busy());
-  busy = () => this.state?.phase === "creating" || this.state?.phase === "saving";
-  open(b: Binding, allowed: boolean) {
-    if (this.ambiguous.has(key(b))) return false;
-    const s = this.state,
-      t = openLocalPending(s?.local ?? null, b, allowed);
-    if (!t.ok || !t.state) return false;
-    if (!s) this.set({ local: t.state, phase: "edit", real: null, error: null });
-    return true;
-  }
-  applyInitialRecipient(expected: Snapshot, memberId: string) {
-    if (this.state !== expected || expected.phase !== "edit") return false;
-    const t = applyInitialRecipient(
-      expected.local,
-      expected.local,
-      expected.local.binding,
-      memberId,
+
+  dirty = () => {
+    const s = this.get();
+    return (
+      !!s &&
+      (localInputRemaining(s.local) ||
+        this.busy() ||
+        s.phase === "unknown-create" ||
+        s.phase === "unknown-save" ||
+        !!s.error)
     );
+  };
+
+  busy = () => {
+    const b = this.binding;
+    return !!b && this.ownerStore.isPendingThreadSubmitting(b.parentId, b.rootMessageId);
+  };
+
+  open(b: Binding, allowed: boolean) {
+    if (this.ownerStore.pendingCreateUnknown(b.parentId, b.rootMessageId)) return false;
+    const s = this.get();
+    const t = openLocalPending(s?.local ?? null, b, allowed);
     if (!t.ok || !t.state) return false;
-    this.set({ ...expected, local: t.state });
-    return true;
-  }
-  update(expected: Snapshot, patch: Partial<Local["draft"]>) {
-    if (this.state !== expected || this.busy() || expected.phase !== "edit") return false;
-    const t = updateLocalPending(expected.local, expected.local, expected.local.binding, patch);
-    if (!t.ok || !t.state) return false;
-    this.set({ ...expected, local: t.state, error: null });
-    return true;
-  }
-  close(allowed: boolean) {
-    const s = this.state;
-    if (!s) return true;
-    if (this.busy() || !closeLocalPending(s.local, s.local, s.local.binding, allowed).ok)
-      return false;
-    this.set(null);
-    return true;
-  }
-  // Explicit abandonment is distinct from an ordinary close. Do not unlock an
-  // ambiguous create, even when the UI stops displaying that draft.
-  discard(s: Snapshot) {
-    if (s !== this.state || this.busy()) return false;
-    this.set(null);
-    return true;
-  }
-  async send(s: Snapshot, p: Ports) {
-    const { draft, binding } = s.local,
-      ids = draft.recipientMemberIds;
+    if (s) return true;
+    const existing = this.ownerStore.getViewState(b.parentId).expandedThreads[b.rootMessageId];
+    if (existing?.threadConversationId != null) return false;
+    if (!existing)
+      this.ownerStore.expandThread(b.parentId, {
+        threadConversationId: null,
+        rootMessageId: b.rootMessageId,
+        title: "スレッド",
+        isArchived: false,
+      });
+    const entry = this.ownerStore.getViewState(b.parentId).expandedThreads[b.rootMessageId];
+    if (entry?.threadConversationId !== null || !entry.pendingSessionId) return false;
     if (
-      s !== this.state ||
-      s.phase !== "edit" ||
-      !draft.content.trim() ||
-      ids.length !== 1 ||
-      !ids[0] ||
-      !p.eligible(s.real)
+      !this.ownerStore.claimPendingSurface(
+        b.parentId,
+        b.rootMessageId,
+        entry.pendingSessionId,
+        this.token,
+      )
     )
-      return;
-    const member = ids[0];
-    let real = s.real;
-    const owns = () => this.state?.local === s.local;
-    const change = (phase: Phase, error: string | null) => {
-      if (owns()) this.set({ ...s, real, phase, error });
-    };
-    if (!real) {
-      change("creating", null);
-      try {
-        real = await p.create();
-      } catch (err) {
-        if (p.refused(err)) change("edit", "スレッド作成は拒否されました。入力を保持しました。");
-        else {
-          this.ambiguous.add(key(binding));
-          change(
-            "unknown-create",
-            "作成結果が未確認です。再作成せず、スレッド一覧で確認してください。",
-          );
-        }
-        return;
-      }
-      // A verified create is durable, even if eligibility changed in flight.
-      change("saving", null);
-      p.remember(real);
-    } else change("saving", null);
-    if (!owns() || !p.eligible(real)) {
-      change("edit", "送信条件が変わりました。作成済みの同じスレッドと入力を保持しています。");
-      return;
+      return false;
+    this.binding = t.state.binding;
+    this.session = entry.pendingSessionId;
+    this.baseline = { content: "", recipientMemberIds: [] };
+    this.unsubscribe = this.ownerStore.subscribePendingSurface(this.refresh);
+    this.refresh();
+    return true;
+  }
+
+  applyInitialRecipient(expected: Snapshot, memberId: string) {
+    if (
+      this.get() !== expected ||
+      expected.phase !== "edit" ||
+      expected.local.binding.rootMemberId !== memberId
+    )
+      return false;
+    const b = expected.local.binding;
+    const previous = this.baseline;
+    this.baseline = { content: "", recipientMemberIds: [memberId] };
+    if (
+      !this.ownerStore.seedPendingRecipient(b.parentId, b.rootMessageId, this.session, memberId)
+    ) {
+      this.baseline = previous;
+      this.refresh();
+      return false;
     }
-    const release = p.lock(real.id);
-    if (!release) {
-      change("edit", "同じスレッドで送信中です。入力を保持しました。");
-      return;
+    return true;
+  }
+
+  update(expected: Snapshot, patch: Partial<Local["draft"]>) {
+    const s = this.get();
+    if (s !== expected || s.phase === "unknown-create" || s.phase === "unknown-save") return false;
+    const b = s.local.binding;
+    const entry = this.ownerStore.getViewState(b.parentId).expandedThreads[b.rootMessageId];
+    if (entry?.threadConversationId !== null) {
+      if (!entry || this.busy()) return false;
+      this.ownerStore.setComposerDraft(entry.threadConversationId, { ...patch, saveError: null });
+    } else {
+      this.ownerStore.setPendingThreadDraft(b.parentId, b.rootMessageId, {
+        ...patch,
+        saveError: null,
+      });
     }
-    try {
-      if (!owns() || !p.eligible(real)) {
-        change("edit", "送信条件を再確認してください。");
-        return;
-      }
-      let result: Awaited<ReturnType<Ports["enqueue"]>>;
-      try {
-        result = await p.enqueue(real.id, draft.content, member);
-      } catch {
-        p.markUnknown(real.id);
-        change(
-          "unknown-save",
-          "送信箱への保存結果が未確認です。送信箱を確認するまで再送しません。",
-        );
-        return;
-      }
-      if (!result.ok) {
-        change("edit", result.message || "送信箱への保存に失敗しました。");
-        return;
-      }
-      if (owns()) {
-        this.set(null);
-        p.complete(real);
-      }
-    } finally {
-      release();
-    }
+    return true;
+  }
+
+  close(allowed: boolean) {
+    const s = this.get();
+    if (!s) return true;
+    if (!allowed || this.dirty()) return false;
+    return this.discard(s);
+  }
+
+  discard(s: Snapshot) {
+    if (s !== this.get() || this.busy()) return false;
+    const b = s.local.binding;
+    const entry = this.ownerStore.getViewState(b.parentId).expandedThreads[b.rootMessageId];
+    this.clear();
+    if (entry?.threadConversationId === null)
+      this.ownerStore.collapseThread(b.parentId, b.rootMessageId);
+    for (const listener of [...this.listeners]) listener();
+    return true;
+  }
+
+  send(s: Snapshot, p: Ports) {
+    if (s !== this.get() || s.phase !== "edit") return Promise.resolve();
+    const b = s.local.binding;
+    const session = this.session;
+    const entry = this.ownerStore.getViewState(b.parentId).expandedThreads[b.rootMessageId];
+    const confirmed = entry && entry.threadConversationId !== null ? entry : undefined;
+    const sameBinding = () => this.binding === b && this.session === session;
+    return this.ownerStore.submitPending(
+      b.parentId,
+      b.rootMessageId,
+      session,
+      {
+        current: sameBinding,
+        eligible: (t) => p.eligible(t ? asBound(t) : null),
+        preflight: p.preflight ? (t) => !!p.preflight?.(t ? asBound(t) : null) : undefined,
+        canSave: p.canSave ?? (() => true),
+        create: async () => asKnown(await p.create()),
+        refused: (error) => {
+          const refused = p.refused(error);
+          return typeof refused === "string"
+            ? refused
+            : refused
+              ? "スレッド作成は拒否されました。入力を保持しました。"
+              : null;
+        },
+        remember: (t) => p.remember(asBound(t)),
+        lock: p.lock,
+        enqueue: p.enqueue,
+        markUnknown: p.markUnknown,
+        complete: (t) => {
+          if (sameBinding()) {
+            this.clear();
+            for (const listener of [...this.listeners]) listener();
+          }
+          p.complete(asBound(t));
+        },
+      },
+      confirmed,
+    );
   }
 }

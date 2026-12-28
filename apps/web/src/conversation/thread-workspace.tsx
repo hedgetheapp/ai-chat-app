@@ -134,7 +134,7 @@ export function ThreadWorkspace({
   authPaused?: boolean;
   pendingSlot?: PendingThreadSlot;
 }) {
-  const [privateSlot] = useState(() => new PendingThreadSlot());
+  const [privateSlot] = useState(() => new PendingThreadSlot(conversationSessionStore, true));
   const slot = pendingSlot ?? privateSlot;
   const pending = useSyncExternalStore(slot.subscribe, slot.get);
   const [tab, setTab] = useState<PanelTab>("list"),
@@ -501,6 +501,27 @@ export function ThreadWorkspace({
     },
     [portal],
   );
+  const selectTab = useCallback(
+    (next: PanelTab) => {
+      const pendingState = slot.get();
+      if (
+        next !== "thread" &&
+        pendingState &&
+        (slot.busy() ||
+          pendingState.phase === "unknown-create" ||
+          pendingState.phase === "unknown-save")
+      ) {
+        setNotice(
+          slot.busy()
+            ? "スレッド作成中です。完了するまで切り替えられません。"
+            : "結果未確認のため、スレッドの状態を保持しています。",
+        );
+        return;
+      }
+      setTab(next);
+    },
+    [slot],
+  );
   const pb = pending?.local.binding;
   // The existing frame opens its actual desktop/mobile host on a truthy
   // target. This presentation is NOT a ThreadRef: it has no server id.
@@ -531,7 +552,7 @@ export function ThreadWorkspace({
       pending,
       openPending,
       tab,
-      setTab,
+      setTab: selectTab,
       target: presented ?? target,
       canOpenOrigin,
       open,
@@ -572,6 +593,7 @@ export function ThreadWorkspace({
       pending,
       openPending,
       tab,
+      selectTab,
       target,
       canOpenOrigin,
       open,

@@ -171,7 +171,7 @@ export interface PendingExpandedThreadEntry {
 export type ExpandedThreadEntry = ConfirmedExpandedThreadEntry | PendingExpandedThreadEntry;
 
 export interface ComposerDraftState {
-  readonly quote: {
+  readonly quote?: {
     readonly messageId: string;
     readonly authorName: string;
     readonly excerpt: string;

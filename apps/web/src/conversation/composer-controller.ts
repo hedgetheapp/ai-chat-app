@@ -98,9 +98,12 @@ export function useConversationComposerController(
       kind: "conversation",
       subscribe: (notify) => conversationSessionStore.subscribeView(conversationId, notify),
       getDraft,
-      setDraft: (patch) => conversationSessionStore.setComposerDraft(conversationId, patch),
+      setDraft: (patch) => {
+        if (!getDraft().saveOutcomeUnknown)
+          conversationSessionStore.setComposerDraft(conversationId, patch);
+      },
       isSubmitting,
-      isReadOnly: () => false,
+      isReadOnly: () => getDraft().saveOutcomeUnknown === true,
       replaceDraftText(before, after) {
         if (engine.getSnapshot().meta?.auth_paused || isSubmitting()) return false;
         const latest = getDraft();

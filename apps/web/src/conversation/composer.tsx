@@ -23,7 +23,7 @@ export type PendingThreadCreateResult =
       readonly title: string;
       readonly isArchived: boolean;
     }
-  | { readonly ok: false; readonly message: string };
+  | { readonly ok: false; readonly message: string; readonly outcome?: "refused" | "unknown" };
 
 export interface PendingThreadTarget {
   readonly parentConversationId: string;
@@ -109,6 +109,7 @@ export type ComposerSurfaceProps = Omit<
     readonly threadConversationId: string;
   } | null;
   readonly compositionRef?: { current: boolean };
+  readonly preferExplicitSingleRecipient?: boolean;
 };
 
 export function ComposerSurface({
@@ -116,6 +117,7 @@ export function ComposerSurface({
   surfaceId,
   compositionRef,
   knownPendingThread,
+  preferExplicitSingleRecipient = false,
   targetLabel,
   noteScope,
   onNoteIndex,
@@ -165,6 +167,7 @@ export function ComposerSurface({
   // Presentation only: a stale or empty selection is never labelled "all".
   const allSelected =
     stageOne &&
+    !(preferExplicitSingleRecipient && ids.length === 1) &&
     !membersLoading &&
     !membersError &&
     activeCandidates.length > 0 &&
@@ -606,328 +609,81 @@ function LegacyPendingComposer({
     !hasZeroEnabledProviders &&
     !isStorageBlocked &&
     !draft.saveOutcomeUnknown &&
+    !conversationSessionStore.pendingCreateUnknown(pendingParentId, pendingRootId) &&
     draft.content.trim().length > 0 &&
     validIds !== null;
 
   const submitDraft = async () => {
-    // Re-check the committed current view and latest engine state, not a cached button.
-    const current = gate.current;
     const latest = conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId);
+    const entry =
+      conversationSessionStore.getViewState(pendingParentId).expandedThreads[pendingRootId];
     if (
       !canSubmit ||
-      !latest ||
       latest !== draft ||
-      !current ||
-      current.conversationId !== null ||
-      current.pendingKey !== pendingKey ||
-      current.blocked ||
-      latest.saveOutcomeUnknown ||
-      storageBlocked(engine.getSnapshot()) ||
-      composing.current ||
-      !latest.content.trim()
+      entry?.threadConversationId !== null ||
+      !entry.pendingSessionId
     )
       return;
-    const selection = explicitRecipients(selectedRecipientIds(latest), current.candidateMembers);
-    if (selection === null) return;
-    const [memberId] = selection;
-    const capturedRecipients: readonly [{ readonly member_id: string }] = [{ member_id: memberId }];
-    const submittingGeneration = generation.current;
-    const capturedContent = latest.content;
-
-    let releasePending: (() => void) | null = null;
-    let releaseReal: (() => void) | null = null;
-    let targetConversationId: string;
-    try {
-      releasePending = conversationSessionStore.beginPendingThreadSend(
-        pendingParentId,
-        pendingRootId,
+    const g = generation.current;
+    const auth = engine.getSnapshot().meta?.auth_generation;
+    const canSave = () => {
+      const snap = engine.getSnapshot();
+      return (
+        !composing.current &&
+        !storageBlocked(snap) &&
+        snap.meta?.logged_out !== true &&
+        snap.meta?.auth_generation === auth
       );
-      if (!releasePending) return;
-      // beginPendingThreadSend can synchronously notify a writer. Check the current gate again.
-      const initialEntry =
-        conversationSessionStore.getViewState(pendingParentId).expandedThreads[pendingRootId];
-      const acquired = gate.current;
-      const recordRecovery = (
-        threadInfo: {
-          readonly threadConversationId: string;
-          readonly title: string;
-          readonly isArchived: boolean;
-        } | null,
-        reason: string,
-        sessionId: string,
-        preservedThreadDraft = false,
-      ) =>
-        conversationSessionStore.recordPendingSendRecovery(
-          {
-            generation: submittingGeneration,
-            parentConversationId: pendingParentId,
-            rootMessageId: pendingRootId,
-            pendingSessionId: sessionId,
-            threadConversationId: threadInfo?.threadConversationId ?? null,
-            threadTitle: threadInfo?.title ?? null,
-            threadIsArchived: threadInfo?.isArchived ?? false,
-            content: capturedContent,
-            recipientMemberIds: [memberId],
-            reason,
-          },
-          preservedThreadDraft ? { preservedThreadDraft: true } : undefined,
-        );
-      if (
-        generation.current !== submittingGeneration ||
-        initialEntry?.threadConversationId !== null
-      ) {
-        recordRecovery(
-          null,
-          "送信前に編集状態が変わったため内容を保持しました。",
-          initialEntry?.threadConversationId === null ? (initialEntry.pendingSessionId ?? "") : "",
-        );
-        return;
-      }
-      const submittingPendingSessionId = initialEntry.pendingSessionId ?? "";
-      const stillPending = () => {
-        const entry =
-          conversationSessionStore.getViewState(pendingParentId).expandedThreads[pendingRootId];
-        return (
-          generation.current === submittingGeneration &&
-          entry?.threadConversationId === null &&
-          entry.pendingSessionId === submittingPendingSessionId
-        );
-      };
-      if (
-        !acquired ||
-        acquired.blocked ||
-        acquired.conversationId !== null ||
-        acquired.pendingKey !== pendingKey ||
-        composing.current ||
-        conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId) !== latest ||
-        storageBlocked(engine.getSnapshot()) ||
-        explicitRecipients(selectedRecipientIds(latest), acquired.candidateMembers)?.[0] !==
-          memberId
-      ) {
-        if (!stillPending()) {
-          recordRecovery(
-            null,
-            "送信前に編集状態が変わったため内容を保持しました。",
-            submittingPendingSessionId,
+    };
+    const current = () => generation.current === g && boundKey.current === pendingKey;
+    await conversationSessionStore.submitPending(
+      pendingParentId,
+      pendingRootId,
+      entry.pendingSessionId,
+      {
+        current,
+        eligible: (real) => {
+          const active = gate.current;
+          return (
+            current() &&
+            !!active &&
+            !active.blocked &&
+            active.pendingKey === pendingKey &&
+            canSave() &&
+            !real?.isArchived &&
+            explicitRecipients(selectedRecipientIds(latest), active.candidateMembers) !== null
           );
-        }
-        return;
-      }
-      const knownThread = conversationSessionStore.getKnownThreadForPendingSession(
-        pendingParentId,
-        pendingRootId,
-        submittingPendingSessionId,
-      );
-      let created: PendingThreadCreateResult;
-      if (knownThread) {
-        created = {
-          ok: true,
-          threadConversationId: knownThread.threadConversationId,
-          title: knownThread.title,
-          isArchived: knownThread.isArchived,
-        };
-      } else {
-        try {
-          created = await pendingThread.onCreateThread();
-        } catch {
-          if (stillPending()) {
-            conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
-              saveError: "スレッドを開けませんでした",
-            });
-          } else {
-            recordRecovery(
-              null,
-              "スレッド作成に失敗し、編集状態も変わったため内容を保持しました。",
-              submittingPendingSessionId,
-            );
-          }
-          return;
-        }
-      }
-      if (!created.ok) {
-        const msg = created.message || "スレッドを開けませんでした";
-        if (stillPending()) {
-          conversationSessionStore.setPendingThreadDraft(pendingParentId, pendingRootId, {
-            saveError: msg,
-          });
-        } else {
-          recordRecovery(
-            null,
-            `${msg}（編集状態が変わったため内容を保持しました）`,
-            submittingPendingSessionId,
-          );
-        }
-        return;
-      }
-      targetConversationId = created.threadConversationId;
-      conversationSessionStore.bindConfirmedThreadToPendingSession(
-        pendingParentId,
-        pendingRootId,
-        submittingPendingSessionId,
-        {
-          threadConversationId: created.threadConversationId,
-          title: created.title,
-          isArchived: created.isArchived,
         },
-      );
-      if (!stillPending()) {
-        // 作成待ち中に編集面が閉じられた／開き直された場合、新しい編集面は昇格させない。
-        // 実スレッドが空・未ロックなら従来どおり退避しつつ、操作単位の回復レコードへ必ず保持する。
-        const staleMsg =
-          "送信前に編集状態が変わったため自動送信を停止しました。内容を確認して再送してください。";
-        const preserved = conversationSessionStore.preservePendingDraftForRecovery(
-          targetConversationId,
-          capturedContent,
-          [memberId],
-          staleMsg,
-        );
-        recordRecovery(created, staleMsg, submittingPendingSessionId, preserved);
-        return;
-      }
-      const latestPendingDraft = conversationSessionStore.getPendingThreadDraft(
-        pendingParentId,
-        pendingRootId,
-      );
-      const prePromoteGate = gate.current;
-      if (
-        !prePromoteGate ||
-        prePromoteGate.blocked ||
-        prePromoteGate.conversationId !== null ||
-        prePromoteGate.pendingKey !== pendingKey ||
-        composing.current ||
-        latestPendingDraft !== latest ||
-        latestPendingDraft.saveOutcomeUnknown ||
-        storageBlocked(engine.getSnapshot()) ||
-        explicitRecipients(
-          selectedRecipientIds(latestPendingDraft),
-          prePromoteGate.candidateMembers,
-        )?.[0] !== memberId
-      ) {
-        const msg = "送信条件を満たさないため送信を停止しています";
-        const rec = recordRecovery(created, msg, submittingPendingSessionId);
-        if (stillPending() && !latestPendingDraft.saveOutcomeUnknown) {
-          conversationSessionStore.bindRecoveryPendingDraft(rec.id, latest);
-        }
-        return;
-      }
-      releaseReal = conversationSessionStore.beginSend(targetConversationId);
-      if (!releaseReal) {
-        const msg = "このスレッドは別の表示で送信中です。完了後に確認して再送してください。";
-        const rec = recordRecovery(created, msg, submittingPendingSessionId);
-        if (stillPending()) {
-          conversationSessionStore.bindRecoveryPendingDraft(rec.id, latest);
-        }
-        return;
-      }
-      const promoteResult = conversationSessionStore.promotePendingThreadDraft(
-        pendingParentId,
-        pendingRootId,
-        targetConversationId,
-        submittingPendingSessionId,
-      );
-      if (!promoteResult.ok) {
-        if (promoteResult.reason === "stale_session") {
-          releaseReal();
-          releaseReal = null;
-          const staleMsg =
-            "送信前に編集状態が変わったため自動送信を停止しました。内容を確認して再送してください。";
-          const preserved = conversationSessionStore.preservePendingDraftForRecovery(
-            targetConversationId,
-            capturedContent,
-            [memberId],
-            staleMsg,
-          );
-          recordRecovery(created, staleMsg, submittingPendingSessionId, preserved);
-          return;
-        }
-        const msg =
-          promoteResult.reason === "save_outcome_unknown"
-            ? "既存スレッドの送信結果が未確認のため自動統合を停止しました。既存スレッドを確認してください。"
-            : "既存スレッドに未送信の下書きがあるため自動統合を停止しました。既存スレッドを確認して再送してください。";
-        const rec = recordRecovery(created, msg, submittingPendingSessionId);
-        if (stillPending()) {
-          conversationSessionStore.bindRecoveryPendingDraft(rec.id, latest);
-        }
-        return;
-      }
-      conversationSessionStore.expandThread(pendingParentId, {
-        verifiedParent: true,
-        threadConversationId: targetConversationId,
-        rootMessageId: pendingRootId,
-        title: created.title,
-        isArchived: created.isArchived,
-      });
-      if (created.isArchived) {
-        conversationSessionStore.setComposerDraft(targetConversationId, {
-          saveError: "アーカイブ済みのため送信できません",
-        });
-        return;
-      }
-      const postCreateGate = gate.current;
-      const promotedDraft =
-        conversationSessionStore.getViewState(targetConversationId).composerDraft;
-      if (
-        composing.current ||
-        promotedDraft.saveOutcomeUnknown ||
-        storageBlocked(engine.getSnapshot()) ||
-        (postCreateGate &&
-          (postCreateGate.blocked ||
-            explicitRecipients(
-              selectedRecipientIds(promotedDraft),
-              postCreateGate.candidateMembers,
-            )?.[0] !== memberId))
-      ) {
-        if (!promotedDraft.saveOutcomeUnknown) {
-          conversationSessionStore.setComposerDraft(targetConversationId, {
-            saveError: "送信条件を満たさないため送信を停止しています",
-          });
-        }
-        return;
-      }
-
-      try {
-        const result = await engine.enqueue({
-          conversation_id: targetConversationId,
-          content_md: capturedContent,
-          recipients: capturedRecipients,
-        });
-
-        if (result.ok) {
-          // 保存した入力だけをクリアし、保存後に書き足された入力は消さない（判断5）
-          conversationSessionStore.setComposerDraft(targetConversationId, (prev) => {
-            const previousIds = selectedRecipientIds(prev);
-            if (previousIds.length !== 1 || previousIds[0] !== memberId) return prev;
-            let remaining = "";
-            if (prev.content === capturedContent) {
-              remaining = "";
-            } else if (prev.content.startsWith(capturedContent)) {
-              remaining = prev.content.slice(capturedContent.length);
-            } else {
-              remaining = prev.content;
-            }
-            return {
-              ...prev,
-              content: remaining,
-              saveError: null,
-            };
-          });
-          if (submittingGeneration === generation.current) onEnqueued?.();
-        } else {
-          // 保存失敗：元の会話のコンポーザに本文・宛先を残し直下に理由を表示（判断5）
-          conversationSessionStore.setComposerDraft(targetConversationId, {
-            saveError: result.message || "送信箱への保存に失敗しました",
-          });
-        }
-      } catch {
-        conversationSessionStore.setComposerDraft(targetConversationId, {
-          saveError: "送信箱への保存結果が未確認です。既存の送信箱記録を確認するまで再送しません。",
-          saveOutcomeUnknown: true,
-        });
-      }
-    } finally {
-      releaseReal?.();
-      releasePending?.();
-    }
+        canSave,
+        create: async () => {
+          const result = await pendingThread.onCreateThread();
+          if (!result.ok)
+            throw Object.assign(new Error(result.message), { outcome: result.outcome });
+          return result;
+        },
+        refused: (error) => {
+          if (
+            typeof error === "object" &&
+            error !== null &&
+            "outcome" in error &&
+            error.outcome === "refused" &&
+            "message" in error &&
+            typeof error.message === "string"
+          )
+            return error.message;
+          return null;
+        },
+        enqueue: (id, content, member) =>
+          engine.enqueue({
+            conversation_id: id,
+            content_md: content,
+            recipients: [{ member_id: member }],
+          }),
+        complete: () => {
+          if (current()) onEnqueued?.();
+        },
+      },
+    );
   };
 
   // This is a compatibility surface for already-recorded main-side recovery sessions,
@@ -937,7 +693,11 @@ function LegacyPendingComposer({
     getDraft: () => conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId),
     isSubmitting: () =>
       conversationSessionStore.isPendingThreadSubmitting(pendingParentId, pendingRootId),
-    isReadOnly: () => !hasPendingSession(),
+    isReadOnly: () =>
+      !hasPendingSession() ||
+      conversationSessionStore.pendingCreateUnknown(pendingParentId, pendingRootId) ||
+      conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId)
+        .saveOutcomeUnknown === true,
     setDraft: updateDraft,
     // The recovery record does not by itself grant a new note scope.
     replaceDraftText: () => false,
@@ -949,6 +709,7 @@ function LegacyPendingComposer({
       compositionRef={composing}
       surfaceId={domId}
       knownPendingThread={knownPendingThread}
+      preferExplicitSingleRecipient
       targetLabel={targetLabel}
       candidateMembers={candidateMembers}
       membersLoading={membersLoading}

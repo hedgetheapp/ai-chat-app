@@ -23,14 +23,8 @@ import {
 } from "../lib/markdown/pipeline";
 import type { ConversationDisplayRow } from "../lib/outbox";
 import { cn } from "../lib/utils";
-import {
-  ConversationApiError,
-  createOrOpenThread,
-  fetchConversations,
-  fetchMembers,
-  fetchProjectMembers,
-} from "./api";
-import { ConversationComposer, type PendingThreadCreateResult, storageBlocked } from "./composer";
+import { ConversationApiError, fetchConversations, fetchMembers, fetchProjectMembers } from "./api";
+import { ConversationComposer, storageBlocked } from "./composer";
 import { ConfirmBar } from "./confirm-bar";
 import { ConversationStopBar } from "./conversation-stop";
 import { openPendingFromMessage } from "./pending-thread-entry";
@@ -614,14 +608,13 @@ export function ConversationView({
         return false;
       // This only expands an existing, read-verified child under its public root.
       // Workspace still owns selection; its dirty/owner checks cannot be bypassed.
-      conversationSessionStore.expandThread(conversationId, {
+      return conversationSessionStore.expandThread(conversationId, {
         threadConversationId: verified.id,
         rootMessageId: verified.root_message_id,
         title: verified.title,
         isArchived: verified.is_archived === 1,
         verifiedParent: true,
       });
-      return true;
     };
     const run = async () => {
       let failure: ApprovalLandingFailure = "not_found";
@@ -956,6 +949,35 @@ export function ConversationView({
         conversationSessionStore.getViewState(conversationId).expandedThreads[rootMessageId];
       if (existing) {
         const w = activeWorkspace.current;
+        if (existing.threadConversationId === null && openOnly && w && !w.slot.get()) {
+          const root = session.displayState.rows.find(
+            (r) => r.kind === "confirmed" && r.message_id === rootMessageId,
+          );
+          if (
+            !root ||
+            root.kind !== "confirmed" ||
+            !w.canOpenOrigin({
+              id: null,
+              parent_id: conversationId,
+              project_id: projectId,
+              root_id: rootMessageId,
+            }) ||
+            !openPendingFromMessage(
+              root.message,
+              {
+                parentId: conversationId,
+                projectId,
+                rootMessageId,
+                path: w.path,
+                owner: pendingOwner,
+                surface: surface.current,
+              },
+              w.openPending,
+            )
+          )
+            return "既存の未確定入力を開けません";
+          return null;
+        }
         const active = w?.target?.ref;
         const owns =
           w?.target?.kind === "origin" &&
@@ -1078,68 +1100,6 @@ export function ConversationView({
       pendingOwner,
     ],
   );
-  const handleCreateThreadForRoot = useCallback(
-    async (rootMessageId: string): Promise<PendingThreadCreateResult> => {
-      // Explicit main recovery only. The normal U-26 entry is PendingThreadPanel.
-      const w = activeWorkspace.current;
-      const latest = conversationSession(engine, conversationId).snapshot();
-      const target = w?.target;
-      const existing =
-        conversationSessionStore.getViewState(conversationId).expandedThreads[rootMessageId];
-      if (
-        !visible ||
-        !w ||
-        w.slot.get() ||
-        target?.kind !== "origin" ||
-        target.ref.id !== null ||
-        target.ref.parent_id !== conversationId ||
-        target.ref.root_id !== rootMessageId ||
-        target.ref.project_id !== projectId ||
-        target.path !== w.path ||
-        w.tab !== "thread" ||
-        existing?.threadConversationId !== null ||
-        latest.syncError ||
-        !latest.hasCaughtUpToBoundary ||
-        !latest.displayState.rows.some(
-          (r) =>
-            r.kind === "confirmed" &&
-            r.message_id === rootMessageId &&
-            isPublicThreadRoot(r.message, conversationId, projectId),
-        )
-      ) {
-        return { ok: false, message: "回復先または分岐元を確認できません" };
-      }
-      if (isArchived) {
-        return { ok: false, message: "アーカイブ済みのためスレッドを作成できません" };
-      }
-      try {
-        const threadDetail = await createOrOpenThread(conversationId, rootMessageId);
-        if (!matchesThread(threadDetail, conversationId, projectId, rootMessageId)) {
-          return { ok: false, message: "スレッドの分岐元を確認できません" };
-        }
-        return {
-          ok: true,
-          threadConversationId: threadDetail.id,
-          title: threadDetail.title,
-          isArchived:
-            threadDetail.is_archived === 1 ||
-            threadDetail.project_is_archived === true ||
-            threadDetail.project_status === "archived",
-        };
-      } catch (err) {
-        const msg =
-          err instanceof ConversationApiError
-            ? err.code === "root_not_branchable"
-              ? "この発言からはスレッドを作成できません"
-              : err.code === "conversation_archived"
-                ? "アーカイブ済みのためスレッドを作成できません"
-                : err.message
-            : "スレッドを開けませんでした";
-        return { ok: false, message: msg };
-      }
-    },
-    [conversationId, isArchived, projectId, engine, visible],
-  );
   const handleResumeRecovery = useCallback(
     (rec: PendingSendRecoveryRecord) => {
       // Never apply an old recovery to another displayed conversation or overwrite a local slot.
@@ -1175,7 +1135,14 @@ export function ConversationView({
         setRecoveryNotice("スレッドパネルを確認できないため、記録を保持したままです。");
         return;
       }
-      if (!sameTarget) {
+      const bound = w.slot.get()?.local.binding;
+      const samePending =
+        bound?.parentId === conversationId &&
+        bound.rootMessageId === rec.rootMessageId &&
+        bound.projectId === projectId &&
+        bound.owner === pendingOwner &&
+        bound.path === w.path;
+      if (!sameTarget && !samePending) {
         const nextRef = {
           id: rec.threadConversationId,
           parent_id: rec.parentConversationId,
@@ -1189,7 +1156,7 @@ export function ConversationView({
           return;
         }
       }
-      if (w.slot.get() && !w.close()) {
+      if (w.slot.get() && !samePending && !w.close()) {
         setRecoveryNotice("既存の下書きまたは未確認の作成結果を保持しています。");
         return;
       }
@@ -1198,6 +1165,30 @@ export function ConversationView({
         setRecoveryNotice(result.message);
         return;
       }
+      if (result.threadConversationId === null && !w.slot.get()) {
+        const root = latest.displayState.rows.find(
+          (r) => r.kind === "confirmed" && r.message_id === rec.rootMessageId,
+        );
+        if (
+          !root ||
+          root.kind !== "confirmed" ||
+          !openPendingFromMessage(
+            root.message,
+            {
+              parentId: conversationId,
+              projectId,
+              rootMessageId: rec.rootMessageId,
+              owner: pendingOwner,
+              surface: surface.current,
+              path: w.path,
+            },
+            w.openPending,
+          )
+        ) {
+          setRecoveryNotice("回復先の入力は保持されました。起点のメニューから開いてください。");
+          return;
+        }
+      }
       setRecoveryNotice(null);
       setThreadClaimSeq((prev) => ({
         ...prev,
@@ -1205,7 +1196,7 @@ export function ConversationView({
       }));
       w?.setTab("thread");
     },
-    [projectId, conversationId, engine, visible],
+    [projectId, conversationId, engine, visible, pendingOwner],
   );
   const handleDismissRecovery = useCallback((id: string) => {
     conversationSessionStore.dismissPendingSendRecovery(id);
@@ -1441,13 +1432,61 @@ export function ConversationView({
                 )
               )
                 return false;
-              return snapshot.displayState.rows.some(
-                (r) =>
-                  r.kind === "confirmed" &&
-                  r.message_id === b.rootMessageId &&
-                  r.message.id === b.rootMessageId &&
-                  r.message.sender_member_id === b.rootMemberId &&
-                  isPublicThreadRoot(r.message, conversationId, projectId),
+              const roots = snapshot.displayState.rows.filter(
+                (r) => r.message_id === b.rootMessageId,
+              );
+              const root = roots[0];
+              return (
+                roots.length === 1 &&
+                !!root &&
+                root.kind === "confirmed" &&
+                root.display_category === "normal" &&
+                root.has_body &&
+                root.message.id === b.rootMessageId &&
+                root.message.sender_member_id === b.rootMemberId &&
+                isPublicThreadRoot(root.message, conversationId, projectId)
+              );
+            }}
+            revalidateOrigin={() => {
+              const w = activeWorkspace.current;
+              const b = workspace.pending?.local.binding;
+              if (
+                !w ||
+                !b ||
+                !visible ||
+                w.path !== b.path ||
+                w.tab !== "thread" ||
+                b.owner !== pendingOwner ||
+                b.parentId !== conversationId ||
+                b.projectId !== projectId
+              )
+                return false;
+              const entry =
+                conversationSessionStore.getViewState(conversationId).expandedThreads[
+                  b.rootMessageId
+                ];
+              if (!entry || entry.rootMessageId !== b.rootMessageId) return false;
+              const fresh = conversationSession(engine, conversationId).snapshot();
+              if (
+                fresh.syncError ||
+                !fresh.hasCaughtUpToBoundary ||
+                fresh.displayState.conversation_id !== conversationId ||
+                fresh.displayState.rows.some(
+                  (r) => r.kind === "local" && r.entry.state === "paused_auth",
+                )
+              )
+                return false;
+              const roots = fresh.displayState.rows.filter((r) => r.message_id === b.rootMessageId);
+              const root = roots[0];
+              return (
+                roots.length === 1 &&
+                !!root &&
+                root.kind === "confirmed" &&
+                root.display_category === "normal" &&
+                root.has_body &&
+                root.message.id === b.rootMessageId &&
+                root.message.sender_member_id === b.rootMemberId &&
+                isPublicThreadRoot(root.message, conversationId, projectId)
               );
             }}
             readOrigin={() => {
@@ -1730,6 +1769,7 @@ export function ConversationView({
                     threadSlot={
                       row.kind === "confirmed" &&
                       expandedThread &&
+                      expandedThread.threadConversationId !== null &&
                       !(
                         workspace?.pending?.local.binding.rootMessageId === row.message_id &&
                         workspace.pending.local.binding.parentId === conversationId
@@ -1755,126 +1795,56 @@ export function ConversationView({
                             conversationSessionStore.collapseThread(conversationId, row.message_id)
                           }
                         >
-                          {(panelVisible) =>
-                            expandedThread.threadConversationId === null ? (
-                              // Only the main recovery store can have a null expandedThreads entry.
-                              // Newly opened pending slots have their own panel above.
-                              <div
-                                data-cv-thread=""
-                                data-testid={`inline-thread-pending-${row.message_id}`}
-                                className="flex min-h-0 flex-col gap-2"
-                              >
-                                <header className="flex items-center justify-between px-3 py-2">
-                                  <strong>未完了のスレッドを回復</strong>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    aria-label="スレッドを閉じる"
-                                    onClick={() => {
-                                      if (
-                                        conversationSessionStore.isPendingThreadSubmitting(
-                                          conversationId,
-                                          row.message_id,
-                                        )
-                                      ) {
-                                        setThreadActionError(
-                                          "スレッド作成中です。完了するまで閉じられません",
-                                        );
-                                        return;
-                                      }
-                                      const w = activeWorkspace.current;
-                                      if (w?.close() !== false)
-                                        conversationSessionStore.collapseThread(
-                                          conversationId,
-                                          row.message_id,
-                                        );
-                                    }}
-                                  >
-                                    閉じる
-                                  </Button>
-                                </header>
-                                <p className="cv-body whitespace-pre-wrap px-3">
-                                  {prepareVisibleNoteText(row.message.content_md)(noteTitle)}
-                                </p>
-                                <ConversationComposer
-                                  conversationId={null}
-                                  pendingThread={{
-                                    parentConversationId: conversationId,
-                                    rootMessageId: row.message_id,
-                                    onCreateThread: () => handleCreateThreadForRoot(row.message_id),
-                                  }}
-                                  targetLabel={expandedThread.title}
-                                  candidateMembers={candidateMembers}
-                                  membersLoading={membersLoading}
-                                  membersError={membersError}
-                                  onRetryMembers={() => void loadMembers()}
-                                  isArchived={isArchived || expandedThread.isArchived}
-                                  hasZeroEnabledProviders={
-                                    hasZeroEnabledProviders ||
-                                    !panelVisible ||
-                                    !!paused ||
-                                    !!session.syncError ||
-                                    !session.hasCaughtUpToBoundary ||
-                                    !isPublicThreadRoot(row.message, conversationId, projectId)
-                                  }
-                                  stageOne={!isInWindow}
-                                  thread
-                                  compact
-                                  onEnqueued={refreshCount}
-                                />
-                              </div>
-                            ) : (
-                              <InlineThread
-                                key={expandedThread.threadConversationId}
-                                stageOne={!isInWindow}
-                                limitState={threadInfo?.baton_limit_state}
-                                landingChild={landingChild}
-                                verifiedParent={
-                                  expandedThread.threadConversationId !== null &&
-                                  (threadInfo?.conversation_id ===
-                                    expandedThread.threadConversationId ||
-                                    expandedThread.verifiedParent === true)
-                                }
-                                visible={panelVisible}
-                                threadConversationId={expandedThread.threadConversationId}
-                                title={expandedThread.title}
-                                threadIsArchived={expandedThread.isArchived}
-                                parentIsArchived={isArchived}
-                                isMainConversation={isMainConversation}
-                                viewProjectId={projectId}
-                                rootMessage={row.message}
-                                rootNoteView={noteView}
-                                onNoteOpen={openNote}
-                                membersById={membersById}
-                                candidateMembers={candidateMembers}
-                                membersLoading={membersLoading}
-                                membersError={membersError}
-                                projects={projects}
-                                hasZeroEnabledProviders={hasZeroEnabledProviders}
-                                onClose={() => {
-                                  const w = activeWorkspace.current;
-                                  if (w?.close() !== false)
-                                    conversationSessionStore.collapseThread(
-                                      conversationId,
-                                      row.message_id,
-                                    );
-                                }}
-                                onReplyCountSync={refreshCount}
-                                onKnownJobs={onKnownThreadJobs}
-                                composerRequest={
-                                  threadComposerRequest?.rootId === row.message_id
-                                    ? threadComposerRequest
-                                    : null
-                                }
-                                onComposerRequestHandled={(request) =>
-                                  setThreadComposerRequest((pending) =>
-                                    pending === request ? null : pending,
-                                  )
-                                }
-                              />
-                            )
-                          }
+                          {(panelVisible) => (
+                            <InlineThread
+                              key={expandedThread.threadConversationId}
+                              stageOne={!isInWindow}
+                              limitState={threadInfo?.baton_limit_state}
+                              landingChild={landingChild}
+                              verifiedParent={
+                                expandedThread.threadConversationId !== null &&
+                                (threadInfo?.conversation_id ===
+                                  expandedThread.threadConversationId ||
+                                  expandedThread.verifiedParent === true)
+                              }
+                              visible={panelVisible}
+                              threadConversationId={expandedThread.threadConversationId}
+                              title={expandedThread.title}
+                              threadIsArchived={expandedThread.isArchived}
+                              parentIsArchived={isArchived}
+                              isMainConversation={isMainConversation}
+                              viewProjectId={projectId}
+                              rootMessage={row.message}
+                              rootNoteView={noteView}
+                              onNoteOpen={openNote}
+                              membersById={membersById}
+                              candidateMembers={candidateMembers}
+                              membersLoading={membersLoading}
+                              membersError={membersError}
+                              projects={projects}
+                              hasZeroEnabledProviders={hasZeroEnabledProviders}
+                              onClose={() => {
+                                const w = activeWorkspace.current;
+                                if (w?.close() !== false)
+                                  conversationSessionStore.collapseThread(
+                                    conversationId,
+                                    row.message_id,
+                                  );
+                              }}
+                              onReplyCountSync={refreshCount}
+                              onKnownJobs={onKnownThreadJobs}
+                              composerRequest={
+                                threadComposerRequest?.rootId === row.message_id
+                                  ? threadComposerRequest
+                                  : null
+                              }
+                              onComposerRequestHandled={(request) =>
+                                setThreadComposerRequest((pending) =>
+                                  pending === request ? null : pending,
+                                )
+                              }
+                            />
+                          )}
                         </ThreadHandoff>
                       ) : null
                     }
