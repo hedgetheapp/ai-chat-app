@@ -17,6 +17,7 @@ export type DocumentRow = {
   base_document_id: string | null;
   base_document_revision: number | null;
   is_pinned_context: 0 | 1;
+  is_favorite: 0 | 1;
   revision: number;
   created_at: string;
   updated_at: string;
@@ -61,6 +62,7 @@ export type TaskDocumentLinkRow = {
 
 export type LinkedDocumentItem = {
   id: string;
+  is_favorite: 0 | 1;
   title: string;
   doc_status: DocumentStatus;
   doc_kind: DocumentKind;

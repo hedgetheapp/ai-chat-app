@@ -25,6 +25,7 @@ const doc: Doc = {
   content_md: "文",
   doc_status: "draft",
   is_pinned_context: 0,
+  is_favorite: 0,
   revision: 2,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
@@ -38,7 +39,7 @@ const doc: Doc = {
     effort_snapshot: null,
   },
 };
-const all = { archived: false, status: "", kind: "", pinned: false };
+const all = { archived: false, query: "" };
 afterEach(() => vi.unstubAllGlobals());
 describe("B6 §6 / N-01", () => {
   it.each([
@@ -55,6 +56,7 @@ describe("B6 §6 / N-01", () => {
 });
 describe("一覧・契約", () => {
   const pinned: Doc = { ...doc, id: "b", doc_status: "canonical", is_pinned_context: 1 };
+  const fav: Doc = { ...doc, id: "e", is_favorite: 1 };
   const recent: Doc = {
     ...doc,
     id: "c",
@@ -62,14 +64,19 @@ describe("一覧・契約", () => {
     doc_kind: "ai_artifact",
   };
   const ar: Doc = { ...doc, id: "d", doc_status: "archived" };
-  it("server pin順を更新日時・id順に直す", () =>
-    expect(visible([pinned, doc, recent, ar], all).map((d) => d.id)).toEqual(["c", "a", "b"]));
+  it("お気に入りを先頭にし、更新日時・id順に並べる", () =>
+    expect(visible([pinned, doc, recent, fav, ar], all).map((d) => d.id)).toEqual([
+      "e",
+      "c",
+      "a",
+      "b",
+    ]));
   it.each([
-    [{ ...all, pinned: true }, ["b"]],
-    [{ ...all, status: "draft", kind: "ai_artifact" }, ["c"]],
-    [{ ...all, archived: true, pinned: true, status: "canonical" }, ["d"]],
+    [{ ...all, query: "題名" }, ["e", "c", "a", "b"]],
+    [{ ...all, query: "存在しない" }, []],
+    [{ ...all, archived: true }, ["d"]],
   ] as const)("filter %#", (f, ids) =>
-    expect(visible([pinned, doc, recent, ar], f).map((d) => d.id)).toEqual(ids),
+    expect(visible([pinned, doc, recent, fav, ar], f).map((d) => d.id)).toEqual(ids),
   );
   it("表示名とモデル・推論不明・退会した作成者を区別", () => {
     expect(authorText(doc.author)).toBe("清志");

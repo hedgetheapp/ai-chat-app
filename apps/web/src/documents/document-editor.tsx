@@ -1,12 +1,14 @@
 import { type MouseEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { DocumentMarkdown as Markdown } from "./document-markdown";
-import { caretBox, hitSourcePoint, selectionBoxes } from "./g7-editor-geometry";
+import { caretBox, hitSourcePoint, logicalGutter, selectionBoxes } from "./g7-editor-geometry";
 import {
   type Box,
   computeDisplayLayout,
   type DisplayLayout,
   type DisplayUnit,
   displayScroll,
+  editorRowHeight,
   type GridObservation,
   gridSlots,
   lineRects,
@@ -23,6 +25,7 @@ import {
   type SourceSelection,
 } from "./g7-selection";
 import { cursorBand } from "./g7-view-state";
+import { type AccessoryPlacement, observeKeyboardAccessory } from "./keyboard-viewport";
 import { editUnits, insertMark, marks, selected, sourceLine } from "./live-preview";
 
 type HistoryItem = {
@@ -39,19 +42,17 @@ export function Editor({
   body,
   update,
   position,
+  showTitle = true,
   disabled = false,
   readOnly = false,
-  save,
-  saveDisabled = true,
 }: {
   title: string;
   body: string;
   update: (title: string, body: string) => void;
   position: Position;
+  showTitle?: boolean;
   disabled?: boolean;
   readOnly?: boolean;
-  save?: () => void;
-  saveDisabled?: boolean;
 }) {
   const el = useRef<HTMLTextAreaElement>(null),
     layer = useRef<HTMLDivElement>(null),
@@ -69,12 +70,17 @@ export function Editor({
     selectionKey: string;
     display: DisplayLayout;
     viewport: number;
+    rowHeight: number;
   } | null>(null);
   const measured = layout?.units === units && layout.selectionKey === selectionKey ? layout : null;
   const layoutRef = useRef<typeof measured>(null);
   layoutRef.current = measured;
   const line = sourceLine(body, sel[1] ?? 0);
   const [band, setBand] = useState<{ top: number; height: number } | null>(null);
+  const [gutter, setGutter] = useState<{
+    layout: NonNullable<typeof measured>;
+    rows: { start: number; top: number }[];
+  } | null>(null);
   const [focused, setFocused] = useState(false);
   const [overlay, setOverlay] = useState<{
     layout: NonNullable<typeof measured>;
@@ -103,6 +109,9 @@ export function Editor({
     if (!r || !p || !frame) return;
     const measure = () => {
       const base = r.getBoundingClientRect();
+      const rowHeight = editorRowHeight(
+        getComputedStyle(r).getPropertyValue("--doc-editor-line-height"),
+      );
       const rawNodes = new Map(
         Array.from(r.querySelectorAll<HTMLElement>("[data-start]")).map(
           (n) => [Number(n.dataset.start), n] as const,
@@ -125,7 +134,7 @@ export function Editor({
           return;
         }
         const box = n.getBoundingClientRect();
-        // Inline glyph boxes can be smaller/larger than a native 20px row.
+        // Inline glyph boxes can be smaller/larger than a native grid row.
         // Measure physical row tops instead of summing overlapping separator
         // bounding boxes. The latter would double-count a newline.
         const rowTops = Array.from(n.getClientRects())
@@ -133,7 +142,10 @@ export function Editor({
           .map((row) => row.top);
         const firstTop = rowTops.length ? Math.min(...rowTops) : box.top;
         const physicalHeight = rowTops.length
-          ? Math.max(20, 20 + 20 * Math.round((Math.max(...rowTops) - firstTop) / 20))
+          ? Math.max(
+              rowHeight,
+              rowHeight * (1 + Math.round((Math.max(...rowTops) - firstTop) / rowHeight)),
+            )
           : box.height;
         const rendered = !unit.blank && !selected(unit, sel[0] ?? 0, sel[1] ?? 0);
         const natural = naturalNodes.get(unit.start);
@@ -152,7 +164,7 @@ export function Editor({
           naturalWidth: Math.max(size?.width ?? 0, natural?.scrollWidth ?? 0),
         });
       }
-      const grid = gridSlots(observations, base.height, base.width);
+      const grid = gridSlots(observations, base.height, base.width, rowHeight);
       if (!grid) {
         setLayout(null);
         return;
@@ -170,10 +182,11 @@ export function Editor({
           old?.units === units &&
           old.selectionKey === selectionKey &&
           old.viewport === viewport &&
+          old.rowHeight === rowHeight &&
           JSON.stringify(old.display) === JSON.stringify(display)
         )
           return old;
-        return { units, selectionKey, display, viewport };
+        return { units, selectionKey, display, viewport, rowHeight };
       });
     };
     measure();
@@ -199,7 +212,14 @@ export function Editor({
       const chosen = Array.from(r.querySelectorAll<HTMLElement>(".doc-current-line")).map((n) =>
         n.getBoundingClientRect(),
       );
-      setBand(cursorBand(base.top, chosen));
+      setBand(
+        cursorBand(
+          base.top,
+          chosen,
+          measured?.rowHeight ??
+            editorRowHeight(getComputedStyle(r).getPropertyValue("--doc-editor-line-height")),
+        ),
+      );
     }
     measure();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
@@ -261,6 +281,16 @@ export function Editor({
     ro?.observe(r);
     return () => ro?.disconnect();
   }, [measured, focused, composing, selectionKey]);
+
+  // Wait for the measured layout's deltas to be painted onto raw spans.
+  useLayoutEffect(() => {
+    if (!measured || !raw.current) {
+      setGutter(null);
+      return;
+    }
+    const rows = logicalGutter(raw.current, body, measured.display, measured.rowHeight);
+    setGutter(rows ? { layout: measured, rows } : null);
+  }, [measured, body]);
 
   const indicators = focused && !composing && overlay?.layout === measured ? overlay : null;
   // If a browser cannot supply usable Range geometry, leave the native
@@ -509,54 +539,65 @@ export function Editor({
     n.addEventListener("beforeinput", before);
     return () => n.removeEventListener("beforeinput", before);
   }, []);
+  function format(l: string, r: string) {
+    const n = el.current;
+    if (!n || disabled || readOnly || composing) return;
+    const before = n.value,
+      a = n.selectionStart,
+      z = n.selectionEnd;
+    insertMark(n, l, r);
+    redo.current = [];
+    undo.current.push({
+      before,
+      after: n.value,
+      a,
+      z,
+      nextA: n.selectionStart,
+      nextZ: n.selectionEnd,
+    });
+    update(title, n.value);
+    sync();
+  }
+  const [auxFocus, setAuxFocus] = useState(false);
+  const auxiliary = useRef<HTMLDivElement>(null);
+  const [accessory, setAccessory] = useState<AccessoryPlacement | null>(null);
+  const editing = (focused || auxFocus) && !disabled && !readOnly;
+  useLayoutEffect(() => {
+    if (!editing) {
+      setAccessory(null);
+      return;
+    }
+    return observeKeyboardAccessory((measuredPlacement) => {
+      const active = document.activeElement;
+      const next =
+        active === el.current || (active && auxiliary.current?.contains(active))
+          ? measuredPlacement
+          : null;
+      setAccessory((old) =>
+        old?.top === next?.top && old?.left === next?.left && old?.width === next?.width
+          ? old
+          : next,
+      );
+    });
+  }, [editing]);
+  useLayoutEffect(() => {
+    // A focused accessory can disappear on keyboard close without native blur.
+    // Drop only accessory ownership, not the textarea selection or IME state.
+    if ((!accessory || !editing) && auxFocus) setAuxFocus(false);
+  }, [accessory, editing, auxFocus]);
   return (
-    <fieldset disabled={disabled}>
-      <label>
-        タイトル
-        <input readOnly={readOnly} value={title} onChange={(e) => update(e.target.value, body)} />
-      </label>
-      <header>
-        <div className="doc-tools" role="toolbar" aria-label="Markdown 記法">
-          {marks.map(([name, l, r]) => (
-            <button
-              key={name}
-              type="button"
-              disabled={readOnly || composing}
-              aria-label={name}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                const n = el.current;
-                if (!n || disabled || readOnly || composing) return;
-                const before = n.value,
-                  a = n.selectionStart,
-                  z = n.selectionEnd;
-                insertMark(n, l, r);
-                redo.current = [];
-                undo.current.push({
-                  before,
-                  after: n.value,
-                  a,
-                  z,
-                  nextA: n.selectionStart,
-                  nextZ: n.selectionEnd,
-                });
-                update(title, n.value);
-                sync();
-              }}
-            >
-              {{ 見出し2: "H2", 太字: "B", チェックリスト: "☑", 内部リンク: "[[ ]]" }[name]}
-            </button>
-          ))}
-          <button
-            type="button"
-            className="doc-primary"
-            disabled={saveDisabled || !save || readOnly || composing}
-            onClick={save}
-          >
-            保存
-          </button>
-        </div>
-      </header>
+    <fieldset disabled={disabled} className="doc-note-editor">
+      {showTitle && (
+        <label>
+          タイトル
+          <input
+            className="doc-editor-title"
+            readOnly={readOnly}
+            value={title}
+            onChange={(e) => update(e.target.value, body)}
+          />
+        </label>
+      )}
       <div
         className={`doc-surface${customIndicator ? " doc-transformed-indicator" : ""}`}
         ref={surface}
@@ -572,6 +613,19 @@ export function Editor({
               />
             ))}
           </div>
+          {measured && gutter?.layout === measured && (
+            <div className="doc-editor-gutter" aria-hidden="true">
+              {gutter.rows.map((row, index) => (
+                <span
+                  key={row.start}
+                  data-current={row.start === line.start || undefined}
+                  style={{ top: row.top }}
+                >
+                  {index + 1}
+                </span>
+              ))}
+            </div>
+          )}
           <div className="doc-raw" ref={raw}>
             {!body && (
               <span data-empty-offset={0} className="doc-current-line doc-empty-line">
@@ -680,7 +734,9 @@ export function Editor({
             setFocused(true);
             sync();
           }}
-          onBlur={() => {
+          onBlur={(event) => {
+            const next = event.relatedTarget;
+            setAuxFocus(next instanceof Node && !!auxiliary.current?.contains(next));
             setFocused(false);
             dragStart.current = null;
             mappedSelection.current = null;
@@ -718,6 +774,59 @@ export function Editor({
           }}
         />
       </div>
+      {editing &&
+        accessory &&
+        createPortal(
+          // biome-ignore lint/a11y/useSemanticElements: Preserve the named accessory group without adding a nested fieldset.
+          <div
+            ref={auxiliary}
+            className="doc-editor-aux"
+            style={accessory}
+            role="group"
+            aria-label="モバイル書式補助"
+            onFocus={() => setAuxFocus(true)}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+                setAuxFocus(false);
+            }}
+          >
+            {(
+              [
+                [marks[0], "H2"],
+                [marks[1], "B"],
+                [["箇条書き", "- ", ""], "箇条書き"],
+                [marks[2], "チェック"],
+                [marks[3], "リンク"],
+              ] as const
+            ).map(([[name, l, r], label]) => (
+              <button
+                key={name}
+                type="button"
+                aria-label={`補助：${name}`}
+                disabled={disabled || readOnly || composing}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => format(l, r)}
+              >
+                {label}
+              </button>
+            ))}
+            <button
+              className="doc-aux-dismiss"
+              type="button"
+              aria-label="本文のフォーカスを外す"
+              disabled={disabled || composing}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={(event) => {
+                el.current?.blur();
+                event.currentTarget.blur();
+                setAuxFocus(false);
+              }}
+            >
+              ⌄
+            </button>
+          </div>,
+          document.body,
+        )}
     </fieldset>
   );
 }
