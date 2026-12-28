@@ -103,7 +103,11 @@ function approvalCopy(p: Proposal, picks: ReadonlySet<string>, clock: string) {
   const action = `${total}件を追加`;
   const summary = `対象日：${date}／選択${total}件${effects ? `（${effects}）` : ""}`;
   return {
-    action, date, effects, total, summary,
+    action,
+    date,
+    effects,
+    total,
+    summary,
     hint: total
       ? `${p.target_date === clock ? "対象日は今日です。" : ""}対象日と操作の内訳を確認して「${action}」を押してください。`
       : "反映する項目を選択してください。選択0件のままでは反映できません。",
@@ -285,8 +289,12 @@ function ProposalBody({
     >
       <header className="t25-proposal-head">
         <div>
-          <h3 className="font-semibold" data-proposal-heading={id} tabIndex={-1}>タスク整理案</h3>
-          <time className="t25-proposal-date" dateTime={p.target_date}>{copy.date}</time>
+          <h3 className="font-semibold" data-proposal-heading={id} tabIndex={-1}>
+            タスク整理案
+          </h3>
+          <time className="t25-proposal-date" dateTime={p.target_date}>
+            {copy.date}
+          </time>
         </div>
         <span className="t25-status-pill" data-wait={state === "承認待ち"}>
           {busy ? "反映中" : pending ? "結果未確認" : state}
@@ -348,20 +356,23 @@ function ProposalBody({
                   "対象タスク（タイトル未確認）")
                 : "タスクの並び替え案";
           // A missing reference is not evidence for the conversation's project.
-          const projectLine = "title" in item
-            ? projectName(projects, item.project_id === undefined ? project : item.project_id)
-            : item.kind === "link"
-              ? (() => {
-                  const row = resolveReference(item.task, p, view.rows, project);
-                  return row ? projectName(projects, row.project) : "所属未確認";
-                })()
-              : (() => {
-                  const labels = new Set(item.ordered_tasks.map((ref) => {
-                    const row = resolveReference(ref, p, view.rows, project);
+          const projectLine =
+            "title" in item
+              ? projectName(projects, item.project_id === undefined ? project : item.project_id)
+              : item.kind === "link"
+                ? (() => {
+                    const row = resolveReference(item.task, p, view.rows, project);
                     return row ? projectName(projects, row.project) : "所属未確認";
-                  }));
-                  return Array.from(labels).join("、") || "所属未確認";
-                })();
+                  })()
+                : (() => {
+                    const labels = new Set(
+                      item.ordered_tasks.map((ref) => {
+                        const row = resolveReference(ref, p, view.rows, project);
+                        return row ? projectName(projects, row.project) : "所属未確認";
+                      }),
+                    );
+                    return Array.from(labels).join("、") || "所属未確認";
+                  })();
           const invalidOrder = item.kind === "order" && r?.status === "invalid_item";
           return (
             <li key={k} className="t25-proposal-item">
@@ -375,7 +386,9 @@ function ProposalBody({
                 />
                 <span>{title}</span>
               </label>
-              <div className="t25-proposal-meta">{name} · プロジェクト：{projectLine}</div>
+              <div className="t25-proposal-meta">
+                {name} · プロジェクト：{projectLine}
+              </div>
               {details(item)}
               {stageOne && doc && <RelatedNotePill title={doc.title} href={noteHref(doc)} />}
 
@@ -560,7 +573,9 @@ function ProposalBody({
         </>
       ) : (
         <div className="t25-footer t25-proposal-actions">
-          <p className="t25-proposal-scope" id={scopeId}>{copy.summary}</p>
+          <p className="t25-proposal-scope" id={scopeId}>
+            {copy.summary}
+          </p>
           {last && picks.size > 0 && <p>未反映項目を再度反映するには新しい承認が必要です</p>}
           <button
             type="button"

@@ -192,11 +192,15 @@ function parseArtifactDocId(raw: string | null | undefined): string | null {
 
 // This surface admits only public stage labels, not arbitrary provider text.
 const publicBoardStages = new Map<string, string>([
-  ["received", "依頼を受領"], ["assigned", "担当を割り当て"],
-  ["work_started", "作業を開始"], ["candidate_saved", "候補を保存"],
-  ["checks_started", "試験を開始"], ["checks_finished", "チェック完了"],
+  ["received", "依頼を受領"],
+  ["assigned", "担当を割り当て"],
+  ["work_started", "作業を開始"],
+  ["candidate_saved", "候補を保存"],
+  ["checks_started", "試験を開始"],
+  ["checks_finished", "チェック完了"],
   ["result_published", "結果を公開"],
-  ["考え中", "考え中"], ["作業中", "作業中"],
+  ["考え中", "考え中"],
+  ["作業中", "作業中"],
 ]);
 
 function jobGroupForStatus(status: JobStatus): BoardGroupKey {

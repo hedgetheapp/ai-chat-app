@@ -1,7 +1,7 @@
-import { currentTarget, revisionTarget } from "../jobs/approval-target";
 import { type ContinuityState, getJobStatusMeta, type JobStatus } from "@ai-chat-app/shared";
 import type { Hono } from "hono";
 import type { AppEnv } from "../env";
+import { currentTarget, revisionTarget } from "../jobs/approval-target";
 import { getJob, type JobRow } from "../jobs/shared";
 import { AUDIT_EVENT_TYPES } from "../observability/audit";
 import { displayError, publicId, publicTime, safeArrival } from "../observability/diagnostics";
@@ -396,11 +396,15 @@ export function registerJobDetailRoutes(
 
     // 関連ノート（成果物文書＋関連タスクに紐づく文書）
     const resultActions = parseJsonObject(resultMsgRow?.structured_actions_json ?? null);
-    const saved = job.status === "waiting_approval" && resultMsgRow?.delivery_status === "completed" &&
-      resultActions?.kind === "approval_request" && conversationRow?.id === job.conversation_id &&
+    const saved =
+      job.status === "waiting_approval" &&
+      resultMsgRow?.delivery_status === "completed" &&
+      resultActions?.kind === "approval_request" &&
+      conversationRow?.id === job.conversation_id &&
       conversationRow.project_id === job.project_id
-      ? revisionTarget(resultActions.verified_approval_target_v1) : null;
-    const verifiedTarget = saved && await currentTarget(db, saved, job.project_id) ? saved : null;
+        ? revisionTarget(resultActions.verified_approval_target_v1)
+        : null;
+    const verifiedTarget = saved && (await currentTarget(db, saved, job.project_id)) ? saved : null;
     const noteMap = new Map<string, RelatedDocRow>();
     if (resultActions?.kind === "ai_artifact" && typeof resultActions.document_id === "string") {
       const doc = await db

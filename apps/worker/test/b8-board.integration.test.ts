@@ -2518,44 +2518,79 @@ describe("T-36 B8 EXP・バトン・ボード・ジョブ詳細", () => {
     testTimeout,
   );
 
-  test("BT-R4: connection belongs to its member; only a matching current public phase reaches board and page", async () => {
-    const f = await seedFixture();
-    const second = await seedFixture();
-    const db = harness.appDb;
-    const [a, b] = f.members;
-    const { jobId } = await acceptJob(f, a);
-    await db.batch([
-      db.prepare("UPDATE ai_providers SET display_name = '表示専用A' WHERE id = ?").bind(f.providerId),
-      db.prepare("UPDATE ai_providers SET display_name = '  ' WHERE id = ?").bind(second.providerId),
-      db.prepare("UPDATE ai_members SET provider_id = ? WHERE id = ?").bind(second.providerId, b),
-      db.prepare("UPDATE ai_jobs SET status = 'running', attempt_generation = 2 WHERE id = ?").bind(jobId),
-      db.prepare("INSERT INTO job_live_progress (job_id, attempt_generation, accepted_seq, kind, phase, live_text, updated_at) VALUES (?, 2, 1, 'phase', 'checks_started', 'private-summary-sentinel', ?)").bind(jobId, iso()),
-    ]);
-    const url = `/api/v1/projects/${f.projectId}/board`;
-    type Row = { card_key: string; current_stage: string | null };
-    type Col = { member_id: string; connection_label: string | null; groups: { working: { cards: Row[] } } };
-    const head = await userReq(url, "GET");
-    expect(head.status).toBe(200);
-    const body = await head.json() as { columns: Col[] };
-    expect(body.columns.find((c) => c.member_id === a)?.connection_label).toBe("表示専用A");
-    expect(body.columns.find((c) => c.member_id === b)?.connection_label).toBeNull();
-    expect(body.columns.find((c) => c.member_id === a)?.groups.working.cards.find(c => c.card_key === jobId)?.current_stage).toBe("試験を開始");
-    expect(JSON.stringify(body)).not.toContain(f.providerKey);
-    expect(JSON.stringify(body)).not.toContain(f.providerId);
-    expect(JSON.stringify(body)).not.toContain("private-summary-sentinel");
-    async function pageStage() {
-      const res = await userReq(url + "/cards?group=working&member_id=" + a, "GET");
-      expect(res.status).toBe(200);
-      const page = await res.json() as { cards: Row[] };
-      expect(JSON.stringify(page)).not.toMatch(/private-summary-sentinel|private-phase-sentinel/);
-      return page.cards.find(c => c.card_key === jobId)?.current_stage;
-    }
-    expect(await pageStage()).toBe("試験を開始");
-    await db.prepare("UPDATE job_live_progress SET attempt_generation = 1 WHERE job_id = ?").bind(jobId).run();
-    expect(await pageStage()).toBeNull();
-    await db.prepare("UPDATE job_live_progress SET attempt_generation = 2, kind = 'public_summary' WHERE job_id = ?").bind(jobId).run();
-    expect(await pageStage()).toBeNull();
-    await db.prepare("UPDATE job_live_progress SET kind = 'phase', phase = 'private-phase-sentinel' WHERE job_id = ?").bind(jobId).run();
-    expect(await pageStage()).toBeNull();
-  }, testTimeout);
+  test(
+    "BT-R4: connection belongs to its member; only a matching current public phase reaches board and page",
+    async () => {
+      const f = await seedFixture();
+      const second = await seedFixture();
+      const db = harness.appDb;
+      const [a, b] = f.members;
+      const { jobId } = await acceptJob(f, a);
+      await db.batch([
+        db
+          .prepare("UPDATE ai_providers SET display_name = '表示専用A' WHERE id = ?")
+          .bind(f.providerId),
+        db
+          .prepare("UPDATE ai_providers SET display_name = '  ' WHERE id = ?")
+          .bind(second.providerId),
+        db.prepare("UPDATE ai_members SET provider_id = ? WHERE id = ?").bind(second.providerId, b),
+        db
+          .prepare("UPDATE ai_jobs SET status = 'running', attempt_generation = 2 WHERE id = ?")
+          .bind(jobId),
+        db
+          .prepare(
+            "INSERT INTO job_live_progress (job_id, attempt_generation, accepted_seq, kind, phase, live_text, updated_at) VALUES (?, 2, 1, 'phase', 'checks_started', 'private-summary-sentinel', ?)",
+          )
+          .bind(jobId, iso()),
+      ]);
+      const url = `/api/v1/projects/${f.projectId}/board`;
+      type Row = { card_key: string; current_stage: string | null };
+      type Col = {
+        member_id: string;
+        connection_label: string | null;
+        groups: { working: { cards: Row[] } };
+      };
+      const head = await userReq(url, "GET");
+      expect(head.status).toBe(200);
+      const body = (await head.json()) as { columns: Col[] };
+      expect(body.columns.find((c) => c.member_id === a)?.connection_label).toBe("表示専用A");
+      expect(body.columns.find((c) => c.member_id === b)?.connection_label).toBeNull();
+      expect(
+        body.columns
+          .find((c) => c.member_id === a)
+          ?.groups.working.cards.find((c) => c.card_key === jobId)?.current_stage,
+      ).toBe("試験を開始");
+      expect(JSON.stringify(body)).not.toContain(f.providerKey);
+      expect(JSON.stringify(body)).not.toContain(f.providerId);
+      expect(JSON.stringify(body)).not.toContain("private-summary-sentinel");
+      async function pageStage() {
+        const res = await userReq(url + "/cards?group=working&member_id=" + a, "GET");
+        expect(res.status).toBe(200);
+        const page = (await res.json()) as { cards: Row[] };
+        expect(JSON.stringify(page)).not.toMatch(/private-summary-sentinel|private-phase-sentinel/);
+        return page.cards.find((c) => c.card_key === jobId)?.current_stage;
+      }
+      expect(await pageStage()).toBe("試験を開始");
+      await db
+        .prepare("UPDATE job_live_progress SET attempt_generation = 1 WHERE job_id = ?")
+        .bind(jobId)
+        .run();
+      expect(await pageStage()).toBeNull();
+      await db
+        .prepare(
+          "UPDATE job_live_progress SET attempt_generation = 2, kind = 'public_summary' WHERE job_id = ?",
+        )
+        .bind(jobId)
+        .run();
+      expect(await pageStage()).toBeNull();
+      await db
+        .prepare(
+          "UPDATE job_live_progress SET kind = 'phase', phase = 'private-phase-sentinel' WHERE job_id = ?",
+        )
+        .bind(jobId)
+        .run();
+      expect(await pageStage()).toBeNull();
+    },
+    testTimeout,
+  );
 });

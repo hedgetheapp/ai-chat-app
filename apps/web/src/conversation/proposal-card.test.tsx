@@ -248,7 +248,9 @@ it.each([false, true])(
     expect(screen.getByText(label(day)).getAttribute("datetime")).toBe(day);
     expect(approval(day, 1, "本人タスクを追加 1件").disabled).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "調整" }));
-    expect(screen.getByText(/対象日は今日です。対象日と操作の内訳を確認して「1件を追加」/)).toBeTruthy();
+    expect(
+      screen.getByText(/対象日は今日です。対象日と操作の内訳を確認して「1件を追加」/),
+    ).toBeTruthy();
     fireEvent.click(screen.getByRole("checkbox", { name: /本人の作業/ }));
     expect(screen.getByText(scopeDescription(day, 0))).toBeTruthy();
     expect(approval(day, 0).disabled).toBe(true);
@@ -294,7 +296,9 @@ it("mixed approval and lost response identify the same frozen operation", async 
   showProposal(fixtureProposal(day, "mixed"), "mixed-lost", false);
   const date = label(day);
   const action = approval(day, 2, "本人タスクを追加 1件・実行依頼を作成 1件");
-  expect(screen.getByText(scopeDescription(day, 2, "本人タスクを追加 1件・実行依頼を作成 1件"))).toBeTruthy();
+  expect(
+    screen.getByText(scopeDescription(day, 2, "本人タスクを追加 1件・実行依頼を作成 1件")),
+  ).toBeTruthy();
   expect(writes).toHaveLength(0);
   fireEvent.click(action);
   await screen.findByText("反映結果を確認中");
@@ -329,7 +333,9 @@ it("unchecking a parent removes dependent order from copy and approval without e
   expect(screen.getByText(/依存元を外したため/)).toBeTruthy();
   expect(approval(day, 1, "実行依頼を作成 1件").disabled).toBe(false);
   expect(
-    screen.getByText("対象日は今日です。対象日と操作の内訳を確認して「1件を追加」を押してください。"),
+    screen.getByText(
+      "対象日は今日です。対象日と操作の内訳を確認して「1件を追加」を押してください。",
+    ),
   ).toBeTruthy();
   fireEvent.click(add);
   fireEvent.click(delegate);

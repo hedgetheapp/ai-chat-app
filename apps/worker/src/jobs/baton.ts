@@ -1,4 +1,3 @@
-import { currentTarget, requestedTarget, revisionExists } from "./approval-target";
 import {
   calculateJobCompletedExp,
   defaultWebCryptoSha256Hex,
@@ -15,6 +14,7 @@ import { notifyJobQueued } from "../runner-hub";
 import { newId as generateId, invalid, readInput, requiredString } from "../settings/members";
 import { notifyConversationChanged } from "../web-sync-notify";
 import { acceptanceGuard, checkMemberAcceptance, type RouteOptions } from "./acceptance";
+import { currentTarget, requestedTarget, revisionExists } from "./approval-target";
 import { replyMessageCommitted, replyStatements } from "./runner-api";
 import {
   actualSecExprSql,
@@ -585,7 +585,8 @@ export function registerBatonRoutes(
       return invalid("approval_target", "invalid_reference");
     }
     const owner = generationGuardNoCancel(id, ownership.leaseToken, ownership.generation);
-    const targetBinds = target && job.project_id ? [target.document_id, target.revision, job.project_id] : [];
+    const targetBinds =
+      target && job.project_id ? [target.document_id, target.revision, job.project_id] : [];
     const guard = target
       ? { sql: `(${owner.sql}) AND ${revisionExists}`, binds: [...owner.binds, ...targetBinds] }
       : owner;

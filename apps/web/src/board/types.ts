@@ -198,7 +198,8 @@ export function parseVerifiedApprovalTarget(raw: unknown): VerifiedApprovalTarge
     typeof value.revision !== "number" ||
     !Number.isSafeInteger(value.revision) ||
     value.revision < 1
-  ) return null;
+  )
+    return null;
   return { kind: "document_revision", document_id: value.document_id, revision: value.revision };
 }
 export const parseDetail = shape({

@@ -188,14 +188,15 @@ describe("BT-A2: approval target through the real runner and board routes", () =
     return (await res.json()) as ClaimResponse;
   }
 
-
   type Target = { kind: "document_revision"; document_id: string; revision: number };
-  type DetailResponse = { job: {
-    status: string;
-    result_message_id: string | null;
-    approval_payload: unknown;
-    verified_approval_target: Target | null;
-  } };
+  type DetailResponse = {
+    job: {
+      status: string;
+      result_message_id: string | null;
+      approval_payload: unknown;
+      verified_approval_target: Target | null;
+    };
+  };
 
   // Same schema as B8's real base document seed, plus the proposal's
   // explicit base_document_id/base_document_revision columns.
@@ -204,18 +205,22 @@ describe("BT-A2: approval target through the real runner and board routes", () =
     const baseId = id();
     const proposalId = id();
     await db.batch([
-      db.prepare(
-        `INSERT INTO documents (
+      db
+        .prepare(
+          `INSERT INTO documents (
           id, project_id, doc_kind, title, content_md, author_type, doc_status,
           revision, is_pinned_context, created_at, updated_at
         ) VALUES (?, ?, 'note', 'Base', '# Before', 'user', 'canonical', 2, 0, ?, ?)`,
-      ).bind(baseId, projectId, iso(), iso()),
-      db.prepare(
-        `INSERT INTO documents (
+        )
+        .bind(baseId, projectId, iso(), iso()),
+      db
+        .prepare(
+          `INSERT INTO documents (
           id, project_id, doc_kind, title, content_md, author_type, doc_status,
           base_document_id, base_document_revision, revision, is_pinned_context, created_at, updated_at
         ) VALUES (?, ?, 'note', 'Proposal', '# After', 'user', 'proposal', ?, 2, 3, 0, ?, ?)`,
-      ).bind(proposalId, projectId, baseId, iso(), iso()),
+        )
+        .bind(proposalId, projectId, baseId, iso(), iso()),
     ]);
     const target: Target = { kind: "document_revision", document_id: proposalId, revision: 3 };
     return { baseId, proposalId, target };
@@ -228,10 +233,12 @@ describe("BT-A2: approval target through the real runner and board routes", () =
     const claim = await claimJob(fixture);
     expect(claim.job.id).toBe(jobId);
     expect(
-      (await runnerPost(`/api/v1/runner/jobs/${jobId}/started`, {
-        lease_token: claim.lease_token,
-        attempt_generation: claim.attempt_generation,
-      })).status,
+      (
+        await runnerPost(`/api/v1/runner/jobs/${jobId}/started`, {
+          lease_token: claim.lease_token,
+          attempt_generation: claim.attempt_generation,
+        })
+      ).status,
     ).toBe(200);
     // A rejected request must not account for an elapsed interval either.
     clock += 5_000;
@@ -240,12 +247,16 @@ describe("BT-A2: approval target through the real runner and board routes", () =
 
   type Setup = Awaited<ReturnType<typeof setup>>;
   function requestApproval(setup: Setup, payload: unknown, db = harness.appDb) {
-    return runnerPost(`/api/v1/runner/jobs/${setup.jobId}/request-approval`, {
-      lease_token: setup.claim.lease_token,
-      attempt_generation: setup.claim.attempt_generation,
-      content_md: "この内容を確認してください",
-      approval_payload: payload,
-    }, db);
+    return runnerPost(
+      `/api/v1/runner/jobs/${setup.jobId}/request-approval`,
+      {
+        lease_token: setup.claim.lease_token,
+        attempt_generation: setup.claim.attempt_generation,
+        content_md: "この内容を確認してください",
+        approval_payload: payload,
+      },
+      db,
+    );
   }
 
   async function readDetail(jobId: string): Promise<DetailResponse> {
@@ -262,7 +273,9 @@ describe("BT-A2: approval target through the real runner and board routes", () =
     expect(row?.result_message_id).toEqual(expect.any(String));
 
     const message = await db
-      .prepare("SELECT structured_actions_json, delivery_status FROM messages WHERE id = ? AND conversation_id = ?")
+      .prepare(
+        "SELECT structured_actions_json, delivery_status FROM messages WHERE id = ? AND conversation_id = ?",
+      )
       .bind(row!.result_message_id, setup.fixture.conversationId)
       .first<{ structured_actions_json: string; delivery_status: string }>();
     expect(message?.delivery_status).toBe("completed");
@@ -292,16 +305,26 @@ describe("BT-A2: approval target through the real runner and board routes", () =
     const conversationId = setup.fixture.conversationId;
     return {
       job: await getJob(db, setup.jobId),
-      messages: (await db.prepare(
-        "SELECT * FROM messages WHERE conversation_id = ? ORDER BY server_seq, id",
-      ).bind(conversationId).all()).results,
-      conversation: await db.prepare("SELECT * FROM conversations WHERE id = ?")
-        .bind(conversationId).first(),
-      sessions: (await db.prepare(
-        "SELECT * FROM ai_execution_sessions WHERE conversation_id = ? ORDER BY id",
-      ).bind(conversationId).all()).results,
-      member: await db.prepare("SELECT total_active_sec FROM ai_members WHERE id = ?")
-        .bind(setup.fixture.members[0]).first(),
+      messages: (
+        await db
+          .prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY server_seq, id")
+          .bind(conversationId)
+          .all()
+      ).results,
+      conversation: await db
+        .prepare("SELECT * FROM conversations WHERE id = ?")
+        .bind(conversationId)
+        .first(),
+      sessions: (
+        await db
+          .prepare("SELECT * FROM ai_execution_sessions WHERE conversation_id = ? ORDER BY id")
+          .bind(conversationId)
+          .all()
+      ).results,
+      member: await db
+        .prepare("SELECT total_active_sec FROM ai_members WHERE id = ?")
+        .bind(setup.fixture.members[0])
+        .first(),
     };
   }
 
@@ -318,146 +341,207 @@ describe("BT-A2: approval target through the real runner and board routes", () =
     expect(detail.job.verified_approval_target).toBeNull();
   }
 
-  test("01: valid target is server-marked at save and publicly projected from the waiting job", async () => {
-    const f = await setup();
-    const payload = {
-      approval_target: f.target,
-      verified_approval_target_v1: { ...f.target, revision: 999 },
-      opaque: "unchanged",
-    };
-    expect((await requestApproval(f, payload)).status).toBe(200);
-    await assertSaved(f, payload, f.target);
+  test(
+    "01: valid target is server-marked at save and publicly projected from the waiting job",
+    async () => {
+      const f = await setup();
+      const payload = {
+        approval_target: f.target,
+        verified_approval_target_v1: { ...f.target, revision: 999 },
+        opaque: "unchanged",
+      };
+      expect((await requestApproval(f, payload)).status).toBe(200);
+      await assertSaved(f, payload, f.target);
 
-    const comparison = await userReq(`/api/v1/documents/${f.proposalId}/revision-comparison`, "GET");
-    expect(comparison.status).toBe(200);
-    expect(await comparison.json()).toMatchObject({
-      proposal: {
-        id: f.proposalId, revision: 3, project_id: f.fixture.projectId,
-        base_document_id: f.baseId, base_document_revision: 2, doc_status: "proposal",
-        content_md: "# After",
-      },
-      base: {
-        id: f.baseId, revision: 2, project_id: f.fixture.projectId,
-        doc_status: "canonical", content_md: "# Before",
-      },
-    });
-  }, testTimeout);
+      const comparison = await userReq(
+        `/api/v1/documents/${f.proposalId}/revision-comparison`,
+        "GET",
+      );
+      expect(comparison.status).toBe(200);
+      expect(await comparison.json()).toMatchObject({
+        proposal: {
+          id: f.proposalId,
+          revision: 3,
+          project_id: f.fixture.projectId,
+          base_document_id: f.baseId,
+          base_document_revision: 2,
+          doc_status: "proposal",
+          content_md: "# After",
+        },
+        base: {
+          id: f.baseId,
+          revision: 2,
+          project_id: f.fixture.projectId,
+          doc_status: "canonical",
+          content_md: "# Before",
+        },
+      });
+    },
+    testTimeout,
+  );
 
-  test("02: target-less opaque JSON is accepted, with a null public target", async () => {
-    const f = await setup();
-    const payload = { ordinary: 1, document_id: f.proposalId };
-    expect((await requestApproval(f, payload)).status).toBe(200);
-    await assertSaved(f, payload, null);
-  }, testTimeout);
+  test(
+    "02: target-less opaque JSON is accepted, with a null public target",
+    async () => {
+      const f = await setup();
+      const payload = { ordinary: 1, document_id: f.proposalId };
+      expect((await requestApproval(f, payload)).status).toBe(200);
+      await assertSaved(f, payload, null);
+    },
+    testTimeout,
+  );
 
-  test("03: the same marker name in payload cannot manufacture a validated target", async () => {
-    const f = await setup();
-    const payload = {
-      verified_approval_target_v1: f.target,
-      verified_approval_target: f.target,
-    };
-    expect((await requestApproval(f, payload)).status).toBe(200);
-    await assertSaved(f, payload, null);
-  }, testTimeout);
+  test(
+    "03: the same marker name in payload cannot manufacture a validated target",
+    async () => {
+      const f = await setup();
+      const payload = {
+        verified_approval_target_v1: f.target,
+        verified_approval_target: f.target,
+      };
+      expect((await requestApproval(f, payload)).status).toBe(200);
+      await assertSaved(f, payload, null);
+    },
+    testTimeout,
+  );
 
   test.each([
     { label: "null", make: (_target: Target) => null },
     { label: "extra key", make: (target: Target) => ({ ...target, extra: true }) },
     { label: "wrong kind", make: (target: Target) => ({ ...target, kind: "other" }) },
     { label: "non-integer", make: (target: Target) => ({ ...target, revision: 1.5 }) },
-  ])("04: malformed target ($label) is rejected without side effects", async ({ make }) => {
-    const f = await setup();
-    await assertRejected(f, { approval_target: make(f.target) });
-  }, testTimeout);
+  ])(
+    "04: malformed target ($label) is rejected without side effects",
+    async ({ make }) => {
+      const f = await setup();
+      await assertRejected(f, { approval_target: make(f.target) });
+    },
+    testTimeout,
+  );
 
-  test("05: unknown document id is rejected", async () => {
-    const f = await setup();
-    await assertRejected(f, { approval_target: { ...f.target, document_id: id() } });
-  }, testTimeout);
+  test(
+    "05: unknown document id is rejected",
+    async () => {
+      const f = await setup();
+      await assertRejected(f, { approval_target: { ...f.target, document_id: id() } });
+    },
+    testTimeout,
+  );
 
-  test("06: mismatched proposal revision is rejected", async () => {
-    const f = await setup();
-    await assertRejected(f, { approval_target: { ...f.target, revision: 2 } });
-  }, testTimeout);
+  test(
+    "06: mismatched proposal revision is rejected",
+    async () => {
+      const f = await setup();
+      await assertRejected(f, { approval_target: { ...f.target, revision: 2 } });
+    },
+    testTimeout,
+  );
 
-  test("07: valid proposal/base in another real project cannot be bound", async () => {
-    const other = await seedFixture();
-    const f = await setup(other.projectId);
-    expect(f.fixture.projectId).not.toBe(other.projectId);
-    await assertRejected(f, { approval_target: f.target });
-  }, testTimeout);
+  test(
+    "07: valid proposal/base in another real project cannot be bound",
+    async () => {
+      const other = await seedFixture();
+      const f = await setup(other.projectId);
+      expect(f.fixture.projectId).not.toBe(other.projectId);
+      await assertRejected(f, { approval_target: f.target });
+    },
+    testTimeout,
+  );
 
-  test("08: the base revision changed since the proposal was created", async () => {
-    const f = await setup();
-    await harness.appDb.prepare("UPDATE documents SET revision = 10 WHERE id = ?")
-      .bind(f.baseId).run();
-    await assertRejected(f, { approval_target: f.target });
-  }, testTimeout);
+  test(
+    "08: the base revision changed since the proposal was created",
+    async () => {
+      const f = await setup();
+      await harness.appDb
+        .prepare("UPDATE documents SET revision = 10 WHERE id = ?")
+        .bind(f.baseId)
+        .run();
+      await assertRejected(f, { approval_target: f.target });
+    },
+    testTimeout,
+  );
 
-  test("09: a real D1 revision update after successful preflight must block the entire batch", async () => {
-    const f = await setup();
-    const db = harness.appDb;
-    let injected = 0;
+  test(
+    "09: a real D1 revision update after successful preflight must block the entire batch",
+    async () => {
+      const f = await setup();
+      const db = harness.appDb;
+      let injected = 0;
 
-    // Proxy ONLY the specific read result, as a deterministic scheduling hook.
-    // Both the read and the competing write still execute on the real harness DB.
-    // All production batch statements are passed through unmodified.
-    type Stmt = ReturnType<typeof db.prepare>;
-    const wrap = (statement: Stmt): Stmt => new Proxy(statement, {
-      get(target, prop, receiver) {
-        if (prop === "bind") {
-          return (...values: unknown[]) => wrap(target.bind(...values));
-        }
-        if (prop === "first") {
-          return async (...args: unknown[]) => {
-            const result: unknown = await Reflect.apply(target.first, target, args);
-            if (result && typeof result === "object" && "ok" in result && result.ok === 1) {
-              injected++;
-              expect(injected).toBe(1);
-              const changed = await db.prepare(
-                "UPDATE documents SET revision = revision + 1 WHERE id = ? AND revision = ?",
-              ).bind(f.proposalId, f.target.revision).run();
-              expect(changed.meta.changes).toBe(1);
+      // Proxy ONLY the specific read result, as a deterministic scheduling hook.
+      // Both the read and the competing write still execute on the real harness DB.
+      // All production batch statements are passed through unmodified.
+      type Stmt = ReturnType<typeof db.prepare>;
+      const wrap = (statement: Stmt): Stmt =>
+        new Proxy(statement, {
+          get(target, prop, receiver) {
+            if (prop === "bind") {
+              return (...values: unknown[]) => wrap(target.bind(...values));
             }
-            return result;
-          };
-        }
-        const value = Reflect.get(target, prop, receiver);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    const wrappedDb = new Proxy(db, {
-      get(target, prop, receiver) {
-        if (prop === "prepare") {
-          return (sql: string) => {
-            const stmt = target.prepare(sql);
-            return /^\s*SELECT 1 AS ok WHERE\s+EXISTS\s*\(/i.test(sql) && sql.includes("FROM documents p")
-              ? wrap(stmt)
-              : stmt;
-          };
-        }
-        const value = Reflect.get(target, prop, receiver);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    await assertRejected(f, { approval_target: f.target }, wrappedDb);
-    expect(injected).toBe(1);
-    expect(await db.prepare("SELECT revision FROM documents WHERE id = ?")
-      .bind(f.proposalId).first<{ revision: number }>()).toEqual({ revision: 4 });
-  }, testTimeout);
+            if (prop === "first") {
+              return async (...args: unknown[]) => {
+                const result: unknown = await Reflect.apply(target.first, target, args);
+                if (result && typeof result === "object" && "ok" in result && result.ok === 1) {
+                  injected++;
+                  expect(injected).toBe(1);
+                  const changed = await db
+                    .prepare(
+                      "UPDATE documents SET revision = revision + 1 WHERE id = ? AND revision = ?",
+                    )
+                    .bind(f.proposalId, f.target.revision)
+                    .run();
+                  expect(changed.meta.changes).toBe(1);
+                }
+                return result;
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      const wrappedDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === "prepare") {
+            return (sql: string) => {
+              const stmt = target.prepare(sql);
+              return /^\s*SELECT 1 AS ok WHERE\s+EXISTS\s*\(/i.test(sql) &&
+                sql.includes("FROM documents p")
+                ? wrap(stmt)
+                : stmt;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      await assertRejected(f, { approval_target: f.target }, wrappedDb);
+      expect(injected).toBe(1);
+      expect(
+        await db
+          .prepare("SELECT revision FROM documents WHERE id = ?")
+          .bind(f.proposalId)
+          .first<{ revision: number }>(),
+      ).toEqual({ revision: 4 });
+    },
+    testTimeout,
+  );
 
-  test("10: saved marker remains, but a changed proposal cannot be served as verified", async () => {
-    const f = await setup();
-    const payload = { approval_target: f.target };
-    expect((await requestApproval(f, payload)).status).toBe(200);
-    await assertSaved(f, payload, f.target);
-    const db = harness.appDb;
-    const before = await snapshot(f);
-    await db.prepare("UPDATE documents SET revision = 4 WHERE id = ?").bind(f.proposalId).run();
-    const detail = await readDetail(f.jobId);
-    expect(detail.job.status).toBe("waiting_approval");
-    expect(detail.job.approval_payload).toEqual(payload);
-    expect(detail.job.verified_approval_target).toBeNull();
-    expect(await snapshot(f)).toEqual(before);
-  }, testTimeout);
+  test(
+    "10: saved marker remains, but a changed proposal cannot be served as verified",
+    async () => {
+      const f = await setup();
+      const payload = { approval_target: f.target };
+      expect((await requestApproval(f, payload)).status).toBe(200);
+      await assertSaved(f, payload, f.target);
+      const db = harness.appDb;
+      const before = await snapshot(f);
+      await db.prepare("UPDATE documents SET revision = 4 WHERE id = ?").bind(f.proposalId).run();
+      const detail = await readDetail(f.jobId);
+      expect(detail.job.status).toBe("waiting_approval");
+      expect(detail.job.approval_payload).toEqual(payload);
+      expect(detail.job.verified_approval_target).toBeNull();
+      expect(await snapshot(f)).toEqual(before);
+    },
+    testTimeout,
+  );
 });

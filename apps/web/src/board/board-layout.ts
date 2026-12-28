@@ -18,8 +18,9 @@ export function hasRows(col: Column, group: Group) {
 }
 
 export function showLane(lane: Lane, columns: Column[], local: ReadonlyMap<string, OutboxEntry[]>) {
-  return columns.some((c) => lane.groups.some((g) =>
-    hasRows(c, g) || (g === "waiting" && !!local.get(c.member_id)?.length)));
+  return columns.some((c) =>
+    lane.groups.some((g) => hasRows(c, g) || (g === "waiting" && !!local.get(c.member_id)?.length)),
+  );
 }
 
 export function activity(col: Column, held: boolean) {
