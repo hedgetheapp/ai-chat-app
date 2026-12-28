@@ -279,6 +279,7 @@ export function ComposerSurface({
               active={activeCandidates}
               ids={ids}
               allSelected={allSelected}
+              preferExplicitSingleRecipient={preferExplicitSingleRecipient}
               disabled={readOnly || membersLoading || submitting || !!membersError}
               change={changeIds}
             />
@@ -481,10 +482,16 @@ function QuotePreview({
             style={{ backgroundColor: visible.memberColor ?? "#80868b" }}
           />
           <div className="cv-quote-copy">
-            <strong>↩ {visible.authorName} の発言を引用</strong>
-            <span>{visible.excerpt}</span>
+            <strong className="cv-quote-heading">↩ {visible.authorName} の発言を引用</strong>
+            <span className="cv-quote-excerpt">{visible.excerpt}</span>
           </div>
-          <button type="button" aria-label="引用を解除" disabled={locked || !quote} onClick={clear}>
+          <button
+            className="cv-quote-clear"
+            type="button"
+            aria-label="引用を解除"
+            disabled={locked || !quote}
+            onClick={clear}
+          >
             ×
           </button>
         </div>
@@ -498,6 +505,7 @@ function RecipientPicker({
   active,
   ids,
   allSelected,
+  preferExplicitSingleRecipient,
   disabled,
   change,
 }: {
@@ -505,6 +513,7 @@ function RecipientPicker({
   active: readonly ConversationMember[];
   ids: readonly string[];
   allSelected: boolean;
+  preferExplicitSingleRecipient: boolean;
   disabled: boolean;
   change: (next: readonly string[]) => void;
 }) {
@@ -534,16 +543,27 @@ function RecipientPicker({
     }, 100);
   };
   const partial = stageOne && ids.length > 0 && !allSelected;
+  // The seeded pending recipient is the visible summary, not a separate trigger.
+  // Keep its remove button outside summary to avoid nested interactive controls.
+  const inlineSingle = preferExplicitSingleRecipient && partial && ids.length === 1;
+  const singleMember = active.find((m) => m.id === ids[0]);
+  const singleName = singleMember?.name ?? "選択不可";
   return (
     <div className="cv-recipient-picker">
-      {partial && (
+      {partial && !inlineSingle && (
         <div className="cv-recipient-chips">
           {ids.slice(0, 4).map((id, i) => {
             const member = active.find((m) => m.id === id);
             const name = member?.name ?? "選択不可";
             return (
-              <span className="cv-recipient cv-name-chip" data-wide={i >= 2 || undefined} key={id}>
+              <span
+                className="cv-recipient cv-name-chip cv-chip-item"
+                data-wide={i >= 2 || undefined}
+                data-cv-chip-wide={i >= 2 || undefined}
+                key={id}
+              >
                 <button
+                  className="cv-chip-action"
                   type="button"
                   aria-label={`${name}の宛先選択を開く`}
                   onClick={() => {
@@ -557,6 +577,7 @@ function RecipientPicker({
                   <span className="cv-chip-text">{name}</span>
                 </button>
                 <button
+                  className="cv-chip-action"
                   type="button"
                   aria-label={`${name}を宛先から外す`}
                   disabled={disabled}
@@ -624,7 +645,17 @@ function RecipientPicker({
             else open();
           }}
         >
-          {stageOne && partial ? (
+          {inlineSingle ? (
+            <span className="cv-recipient cv-name-chip">
+              <span className="cv-initial" aria-hidden="true">
+                {singleMember ? Array.from(singleName)[0] : "?"}
+              </span>
+              <span className="cv-chip-text">{singleName}</span>
+              <span className="cv-caret" aria-hidden="true">
+                ▾
+              </span>
+            </span>
+          ) : partial ? (
             <>
               {ids.length > 2 && (
                 <span className="cv-recipient cv-more-small">+{ids.length - 2}</span>
@@ -651,7 +682,7 @@ function RecipientPicker({
             ))
           )}
         </summary>
-        <fieldset disabled={disabled}>
+        <fieldset className="cv-picker-panel" disabled={disabled}>
           <legend>送信する相手を選択</legend>
           <button
             type="button"
@@ -665,7 +696,10 @@ function RecipientPicker({
           >
             <Users size={16} aria-hidden="true" />
             <span>
-              全員<small id={description}>メンバー全員へ送信</small>
+              全員
+              <small className="cv-everyone-description" id={description}>
+                メンバー全員へ送信
+              </small>
             </span>
           </button>
           <button type="button" onClick={() => change([])}>
@@ -685,6 +719,20 @@ function RecipientPicker({
           ))}
         </fieldset>
       </details>
+      {inlineSingle && (
+        <button
+          className="cv-chip-action cv-single-chip-remove"
+          type="button"
+          aria-label={`${singleName}を宛先から外す`}
+          disabled={disabled}
+          onClick={() => {
+            trigger.current?.focus();
+            change(ids.filter((v) => v !== ids[0]));
+          }}
+        >
+          ×
+        </button>
+      )}
     </div>
   );
 }

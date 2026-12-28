@@ -2036,44 +2036,49 @@ dialog[data-unitb-dialog][data-closing] {
   flex: 1;
   min-width: 0;
 }
-.cv-quote-copy strong,
-.cv-quote-copy > span {
+strong.cv-quote-heading,
+span.cv-quote-excerpt {
   display: block;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.cv-quote-copy strong {
+strong.cv-quote-heading {
   font-size: 10.5px;
   font-weight: 600;
 }
-.cv-quote-copy > span {
+span.cv-quote-excerpt {
   font-size: 11px;
   color: #5f6368;
 }
-.cv-quote-preview button,
-.cv-recipient-chips button {
+button.cv-quote-clear,
+button.cv-chip-action {
   min-width: 20px;
   min-height: 24px;
 }
+button.cv-single-chip-remove {
+  border-radius: 9999px;
+  background: #fff;
+  color: #202124;
+}
 .cv-recipient-picker,
 .cv-recipient-chips,
-.cv-recipient-chips button:first-child {
+button.cv-chip-action:first-child {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
   max-width: 100%;
 }
-.cv-recipient-chips .cv-name-chip {
+.cv-recipient-chips .cv-chip-item {
   min-width: 0;
   padding-inline: 8px 3px;
 }
-.cv-recipient-chips [data-wide] {
+.cv-recipient-chips [data-cv-chip-wide] {
   display: none;
 }
 @media (min-width: 960px) {
-  .cv-recipient-chips [data-wide] {
+  .cv-recipient-chips [data-cv-chip-wide] {
     display: inline-flex;
   }
 }
@@ -2084,12 +2089,12 @@ dialog[data-unitb-dialog][data-closing] {
   text-align: start;
   border-bottom: 1px solid #e3e6eb;
 }
-.cv-everyone small {
+small.cv-everyone-description {
   display: block;
   font-weight: normal;
   color: #5f6368;
 }
-.cv-picker[data-closing] fieldset {
+details[data-closing] .cv-picker-panel {
   pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -2099,8 +2104,8 @@ dialog[data-unitb-dialog][data-closing] {
   .cv-quote-motion[data-closing] {
     animation: cv-quote-close 100ms ease-in both;
   }
-  [data-cv-composer] .cv-picker[open][data-closing] fieldset,
-  .cv-picker[open][data-closing] fieldset {
+  details[open][data-closing] .cv-picker-panel,
+  [data-cv-composer] details[open][data-closing] .cv-picker-panel {
     animation: cv-address-out 100ms ease-in both;
   }
   @keyframes cv-quote-open {
