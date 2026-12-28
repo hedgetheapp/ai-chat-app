@@ -1,5 +1,5 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
-import { Folder, MessageSquareText, PanelLeft, PanelRight } from "lucide-react";
+import { Folder, Menu, MessageSquareText, PanelLeft, PanelRight, Search, X } from "lucide-react";
 import type { DragEvent } from "react";
 import {
   useCallback,
@@ -646,85 +646,91 @@ function Workspace({ pathname }: { pathname: string }) {
       void navigate({ to: "/documents/unaffiliated" });
     }
   }
-  const statusFold = (
-    <div className="v2-nav-status">
-      <p className="text-xs">指揮官 Lv. 未取得</p>
-      <details>
-        <summary>VM 状態</summary>
-        {status.details}
-      </details>
-    </div>
-  );
-  // A-12: the project-creation entry position is reserved (route not supplied).
-  // The S11 entry navigates to the /threads route supplied by G3.
+  // Shared by the expanded desktop sidebar and mobile drawer; the mini rail is separate.
   const navigation = (drawer: boolean) => (
-    <nav className="v2-list" aria-label={drawer ? "ドロワーメニュー" : "主ナビゲーション"}>
-      <Link className="v2-item" to="/" activeOptions={{ exact: true }} onClick={close}>
-        <span>
-          <ChatBubbleIcon className="size-5" />
-        </span>
-        メイン会話
-      </Link>
-      <Link
-        className="v2-item"
-        to="/threads"
-        search={currentProjectKey ? { chat: currentProjectKey } : {}}
-        data-testid="frame-s11-entry"
-        onClick={(e) => {
-          if (c?.close() === false) e.preventDefault();
-          else close();
-        }}
+    <>
+      <nav
+        className="v2-list v2-nav-fixed"
+        aria-label={drawer ? "ドロワーメニュー" : "主ナビゲーション"}
       >
-        全スレッド{" "}
-        <span
-          role="img"
-          aria-label={
-            "要対応件数 " +
-            (attention === undefined
+        <Link className="v2-item" to="/" activeOptions={{ exact: true }} onClick={close}>
+          <span>
+            <ChatBubbleIcon className="size-5" />
+          </span>
+          メイン会話
+        </Link>
+        <Link
+          className="v2-item"
+          to="/threads"
+          search={currentProjectKey ? { chat: currentProjectKey } : {}}
+          data-testid="frame-s11-entry"
+          onClick={(e) => {
+            if (c?.close() === false) e.preventDefault();
+            else close();
+          }}
+        >
+          全スレッド{" "}
+          <span
+            role="img"
+            aria-label={
+              "要対応件数 " +
+              (attention === undefined
+                ? "—"
+                : c?.indexState === "ready"
+                  ? String(attention)
+                  : "—（前回 " + attention + "）")
+            }
+            title={c?.snapshot?.as_of}
+          >
+            {attention === undefined
               ? "—"
               : c?.indexState === "ready"
-                ? String(attention)
-                : "—（前回 " + attention + "）")
-          }
-          title={c?.snapshot?.as_of}
-        >
-          {attention === undefined
-            ? "—"
-            : c?.indexState === "ready"
-              ? attention
-              : "—（前回 " + attention + "）"}
-        </span>
-      </Link>
-      <section aria-label="プロジェクト">
-        <h2 className="flex items-center gap-1 px-3 py-1 text-meta">
-          <Folder size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
-          プロジェクト
-        </h2>
-        <ProjectListContent
-          showAttention
-          attentionByProject={attentionByProject}
-          isProjectRouteActive={inProject}
-          onSelectProject={(p) => selectProject(p)}
-        />
-        <button className="v2-item" type="button" disabled data-testid="frame-s12-create">
-          ＋ プロジェクトを作成（接続待ち）
-        </button>
-      </section>
-      {!drawer && (
-        <Link className="v2-item" to="/tasks" onClick={close}>
-          <span>
-            <ChecklistIcon className="size-5" />
+                ? attention
+                : "—（前回 " + attention + "）"}
           </span>
-          今日のタスク
         </Link>
-      )}
-      <Link className="v2-item" to="/settings" onClick={close}>
-        <span>
+        {!drawer && (
+          <Link className="v2-item" to="/tasks" onClick={close}>
+            <span>
+              <ChecklistIcon className="size-5" />
+            </span>
+            今日のタスク
+          </Link>
+        )}
+      </nav>
+      <section className="v2-nav-projects" aria-label="プロジェクト">
+        <div className="v2-nav-project-heading v2-list">
+          <h2 className="flex items-center gap-1 px-3 py-1 text-meta">
+            <Folder size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+            プロジェクト
+          </h2>
+          <button className="v2-item" type="button" disabled data-testid="frame-s12-create">
+            ＋ プロジェクトを作成（接続待ち）
+          </button>
+        </div>
+        <div className="v2-project-scroll-frame">
+          <div className="v2-project-scroll" data-testid="frame-project-scroll">
+            <ProjectListContent
+              showAttention
+              attentionByProject={attentionByProject}
+              isProjectRouteActive={inProject}
+              onSelectProject={(p) => selectProject(p)}
+            />
+          </div>
+        </div>
+      </section>
+      <footer className="v2-nav-footer v2-list">
+        <Link className="v2-item" to="/settings" onClick={close}>
           <SettingsIcon className="size-5" />
-        </span>
-        設定
-      </Link>
-    </nav>
+          設定
+          {status.badge ? (
+            <span className="v2-settings-badge" data-testid="frame-settings-badge">
+              要確認
+            </span>
+          ) : null}
+        </Link>
+      </footer>
+    </>
   );
 
   const bottomNav = (
@@ -895,7 +901,6 @@ function Workspace({ pathname }: { pathname: string }) {
                     {toggle("left")}
                   </header>
                   {navigation(false)}
-                  {statusFold}
                 </>
               )}
             </aside>
@@ -911,17 +916,15 @@ function Workspace({ pathname }: { pathname: string }) {
           data-testid="c1-work-area"
         >
           <header className="v2-bar" data-testid="c1-topbar">
-            {mobile ? (
+            {mobile && (
               <button
                 type="button"
                 className="v2-icon"
                 aria-label="メニューを開く"
                 onClick={() => setOverlay("menu")}
               >
-                ☰
+                <Menu size={16} strokeWidth={1.75} aria-hidden="true" />
               </button>
-            ) : (
-              !view.left && toggle("left")
             )}
             {mobile && pathname === "/" ? (
               <div className="v2-mobile-main-title">
@@ -934,10 +937,6 @@ function Workspace({ pathname }: { pathname: string }) {
                     showVm
                   />
                 </h1>
-                <div className="v2-mobile-main-subtitle" data-testid="frame-main-cross-ref-pill">
-                  <span aria-hidden="true" className="v2-mobile-main-subtitle-dot" />
-                  <span className="truncate">全プロジェクト横断参照</span>
-                </div>
               </div>
             ) : mobile && inProject && topTab === "chat" ? (
               <div className="v2-mobile-main-title min-w-0">
@@ -956,10 +955,6 @@ function Workspace({ pathname }: { pathname: string }) {
                         stale={status.vmStale}
                         showVm
                       />
-                      <span className="v2-mobile-main-subtitle min-w-0">
-                        <span aria-hidden="true" className="v2-mobile-main-subtitle-dot shrink-0" />
-                        <span className="truncate">プロジェクト会話</span>
-                      </span>
                     </span>
                     <ChevronDownIcon className="size-4 shrink-0" />
                   </button>
@@ -992,11 +987,6 @@ function Workspace({ pathname }: { pathname: string }) {
                   />
                 )}
               </h1>
-            )}
-            {!mobile && pathname === "/" && (
-              <span className="v2-topbar-pill" data-testid="frame-main-cross-ref-pill">
-                全プロジェクト横断参照
-              </span>
             )}
             {inProject && currentProject?.status === "archived" && (
               <span className="text-xs">アーカイブ済み</span>
@@ -1070,19 +1060,7 @@ function Workspace({ pathname }: { pathname: string }) {
                   aria-label="検索"
                   disabled
                 >
-                  <svg
-                    aria-hidden="true"
-                    width="20"
-                    height="20"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                  >
-                    <circle cx="11" cy="11" r="7" />
-                    <path d="m16 16 4 4" />
-                  </svg>
+                  <Search size={20} strokeWidth={1.75} aria-hidden="true" />
                 </button>
               </>
             )}
@@ -1161,8 +1139,6 @@ function Workspace({ pathname }: { pathname: string }) {
                 )}
                 {toggle("right")}
               </header>
-              {/* G3 companion content. The operating-status exit lives in the left-nav
-                A-13 fold (statusFold), so the G3 provisional details copy is not kept. */}
               {panelActive ? (
                 <>
                   <div
@@ -1214,7 +1190,7 @@ function Workspace({ pathname }: { pathname: string }) {
               role="dialog"
               aria-modal="true"
               aria-label="メニュー"
-              className="h-full w-[260px] max-w-[74vw] overflow-auto bg-chrome"
+              className="v2-drawer h-full w-[260px] max-w-[74vw] bg-chrome"
             >
               <header className="v2-bar">
                 <strong className="flex-1">{APP_DISPLAY_NAME}</strong>
@@ -1224,11 +1200,10 @@ function Workspace({ pathname }: { pathname: string }) {
                   aria-label="メニューを閉じる"
                   onClick={close}
                 >
-                  ×
+                  <X size={16} strokeWidth={1.75} aria-hidden="true" />
                 </button>
               </header>
               {navigation(true)}
-              {statusFold}
             </div>
           </div>
         )}

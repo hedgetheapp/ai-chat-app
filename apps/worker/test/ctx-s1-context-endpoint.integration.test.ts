@@ -628,6 +628,129 @@ describe("Unit S1: runner context (local fixture, Unit M schema)", () => {
     },
     testTimeout,
   );
+  // S4: use the actual claim as the reconstruction oracle. Size fixtures from the
+  // displayed entry shape, then independently check the size of the returned claim row.
+  const s4Cases = [
+    { name: "65535 bytes plus its envelope crosses the wire limit", bytes: 65_535 },
+    { name: "65536 bytes is indivisible", bytes: 65_536 },
+    { name: "65537 bytes is indivisible", bytes: 65_537 },
+    { name: "escaping a short body creates a dedicated page", bytes: "escaped" },
+    { name: "a middle 90 KiB row advances exactly one cursor", bytes: 90 * 1024 },
+    { name: "two middle rows reconstruct over 200000 characters", bytes: 120_000, long: true },
+    { name: "exactly 1 MiB is returned with its envelope", bytes: 1_048_576 },
+    { name: "1 MiB + 1 stops before the row on every retry", bytes: 1_048_577 },
+  ] as const;
+  const s4Encoder = new TextEncoder();
+  const s4JsonBytes = (v: unknown) => s4Encoder.encode(JSON.stringify(v)).byteLength;
+  for (const c of s4Cases) {
+    test(
+      `S4: ${c.name}`,
+      async () => {
+        const f = await seed(),
+          db = harness.appDb;
+        const large = {
+          id: id(),
+          turn_seq: 2,
+          server_seq: 2,
+          sender_type: "user",
+          sender_member_id: null,
+          content_md: "",
+        };
+        // Include multibyte text at the 1 MiB thresholds; UTF-16 lengths would
+        // wrongly admit the +1 case. Only the ASCII padding is adjusted for size.
+        if (c.bytes === "escaped") {
+          large.content_md = '"'.repeat(33_000);
+          expect(s4Encoder.encode(large.content_md).byteLength).toBeLessThan(65_536);
+        } else {
+          if (c.bytes >= 1_048_576) large.content_md = "猫".repeat(250_000);
+          large.content_md += "x".repeat(c.bytes - s4JsonBytes(large));
+        }
+        const bodies = [
+          { key: id(), body: "before" },
+          { key: large.id, body: large.content_md },
+        ];
+        if ("long" in c) bodies.push({ key: id(), body: "y".repeat(110_000) });
+        await db.batch(
+          bodies.map(({ key, body }, i) =>
+            db
+              .prepare(
+                "INSERT INTO messages (id,conversation_id,server_seq,turn_seq,sender_type,content_md,created_at,updated_at) VALUES (?,?,?,?,'user',?,?,?)",
+              )
+              .bind(key, f.conversation, i + 1, i + 1, body, iso(), iso()),
+          ),
+        );
+        await db
+          .prepare("UPDATE conversations SET last_server_seq=?,last_turn_seq=? WHERE id=?")
+          .bind(bodies.length, bodies.length, f.conversation)
+          .run();
+        const accepted = await accept(f),
+          r = await take(f, accepted.jobId),
+          rows = r.confirmed_history;
+        expect(rows.map((row) => row.id)).toEqual([
+          ...bodies.map(({ key }) => key),
+          accepted.messageId,
+        ]);
+        expect(rows[1]).toEqual(large);
+        if (c.bytes === "escaped") expect(s4JsonBytes(rows[1])).toBeGreaterThan(65_536);
+        else expect(s4JsonBytes(rows[1])).toBe(c.bytes);
+        if ("long" in c) {
+          expect(rows.reduce((n, row) => n + row.content_md.length, 0)).toBeGreaterThan(200_000);
+        }
+        const identity = {
+          kind: "history_full",
+          job_id: r.job.id,
+          attempt_generation: r.attempt_generation,
+        };
+        async function read(cursor: string | null) {
+          const response = await report(r, "context", {
+            kind: "history_full",
+            ...(cursor === null ? {} : { cursor }),
+          });
+          expect(response.status).toBe(200);
+          const raw = await response.text();
+          return { wireBytes: s4Encoder.encode(raw).byteLength, body: JSON.parse(raw) };
+        }
+        const seen: Claim["confirmed_history"] = [];
+        let cursor: string | null = null;
+        // Bounded loop; every fixture consists of an ordinary prefix, singleton
+        // dedicated page(s), then an ordinary suffix (the accepted message).
+        for (const [i, row] of rows.entries()) {
+          const { wireBytes, body } = await read(cursor);
+          if (i === 1 && c.bytes === 1_048_577) {
+            const stopped = {
+              ...identity,
+              error: "history_entry_too_large",
+              entry: { id: row.id, turn_seq: row.turn_seq, server_seq: row.server_seq },
+            };
+            expect(cursor).not.toBeNull();
+            expect(seen).toEqual(rows.slice(0, 1));
+            expect(body).toEqual(stopped); // No body, fragment, entries, cursor, or later rows.
+            expect((await read(cursor)).body).toEqual(stopped);
+            return;
+          }
+          const next: unknown = body.next_cursor;
+          expect(body).toEqual({ ...identity, entries: [row], next_cursor: next });
+          if (i > 0 && i < rows.length - 1) {
+            expect(wireBytes).toBeGreaterThan(65_536);
+            if (c.bytes === 1_048_576) expect(wireBytes).toBeGreaterThan(1_048_576);
+          } else {
+            expect(wireBytes).toBeLessThanOrEqual(65_536);
+          }
+          seen.push(...body.entries);
+          if (i === rows.length - 1) {
+            expect(next).toBeNull();
+          } else {
+            if (typeof next !== "string") throw new Error("Missing continuation");
+            const pair = JSON.parse(atob(next.replaceAll("-", "+").replaceAll("_", "/")));
+            expect(pair).toEqual([row.turn_seq, row.server_seq]);
+            cursor = next;
+          }
+        }
+        expect(seen).toEqual(rows);
+      },
+      testTimeout,
+    );
+  }
   test(
     "7. replay keeps the original job's complete ACK after a successor commits to the same session",
     async () => {

@@ -207,12 +207,9 @@ export interface ConversationViewState {
   readonly composerDraft: ComposerDraftState;
 }
 
-export type ProjectLayoutMode = "auto" | "panes" | "tabs";
-
 export type ProjectViewTab = "conversation" | "board" | "replies" | "documents" | "members";
 
 export interface ProjectWorkspaceState {
-  readonly layoutMode: ProjectLayoutMode;
   readonly activeTab: ProjectViewTab;
   readonly lastOperatedPane: "conversation" | "board";
   readonly conversationPaneWidthPx: number | null;

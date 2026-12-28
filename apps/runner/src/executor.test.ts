@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -216,7 +216,7 @@ async function setup(
     slots,
     config,
     children,
-    adapters: new Map([[adapter.providerId, adapter]]),
+    adapters: new Map<string, ProviderAdapter>([[adapter.providerId, adapter]]),
     notify: (event: OpsEvent) => events.push(event),
     now,
   };
@@ -237,6 +237,7 @@ async function setup(
     events,
     executor,
     createExecutor,
+    adapters: deps.adapters,
     stateDir,
     slots,
     now,
@@ -1273,4 +1274,207 @@ describe("JobExecutor", () => {
     expect(startSpy.mock.calls.map(([input]) => input.jobId)).toEqual(["first"]);
     expect(api.callsFor("started").map(({ jobId }) => jobId)).toEqual(["first"]);
   });
+});
+
+describe("context transfer wiring", () => {
+  const sync = {
+    result_message_id: "reply-from-worker",
+    synced_history_fingerprint: "worker-fingerprint",
+    synced_through_turn_seq: 0,
+    synced_through_server_seq: 73,
+  };
+  const expected = {
+    jobId: "job",
+    requestMessageId: "original-message",
+    executionSessionId: "claim-session-42",
+    resultMessageId: sync.result_message_id,
+    syncedHistoryFingerprint: sync.synced_history_fingerprint,
+    syncedThroughTurnSeq: 0,
+    syncedThroughServerSeq: 73,
+  };
+  const { executionSessionId: _knownSession, ...withoutSession } = expected;
+  function original(now: number, session: string | null = "claim-session-42") {
+    const c = claim("job", now);
+    c.session_plan = { mode: "fresh", provider_session_id: null, execution_session_id: session };
+    c.job.message_id = "original-message";
+    c.job.provider_id = "worker-provider-row-id"; // not the local registration key
+    return c;
+  }
+
+  // Offline stand-ins at the registry boundary; no provider binaries are launched.
+  class GeminiAcpAdapter extends MockAdapter {}
+  class GeminiAgyAdapter extends MockAdapter {}
+  class CodexAppServerAdapter extends MockAdapter {}
+  class CodexExecAdapter extends MockAdapter {}
+  it.each([
+    [GeminiAcpAdapter, CodexAppServerAdapter, "append", "append"],
+    [GeminiAgyAdapter, CodexExecAdapter, "empty_only", "empty_only"],
+    [GeminiAcpAdapter, CodexExecAdapter, "append", "empty_only"],
+  ] as const)("negotiates concrete adapter modes (%s / %s)", async (G, C, g, c) => {
+    const { api, adapters, executor } = await setup();
+    adapters.clear();
+    const options = (providerId: string) => ({
+      providerId,
+      behavior: () => ({ outcome: completed }),
+    });
+    adapters.set("gemini_agy", new G(options("gemini_agy")));
+    adapters.set("codex_exec", new C(options("codex_exec")));
+    for (const key of ["chatgpt_plan", "muse_gadget"]) adapters.set(key, new G(options(key)));
+    executor.requestClaim();
+    await vi.waitFor(() => expect(api.callsFor("claim").length).toBeGreaterThan(0));
+    for (const { body } of api.callsFor("claim"))
+      expect(body.capabilities).toEqual({
+        context_fetch_v1: true,
+        history_delta_v1: { gemini_agy: g, codex_exec: c },
+      });
+  });
+
+  it("does not infer capabilities from provider keys, unknown or absent implementations", async () => {
+    const { api, adapters, adapter, executor } = await setup();
+    adapters.clear();
+    adapters.set("codex_exec", adapter);
+    executor.requestClaim();
+    await vi.waitFor(() =>
+      expect(api.callsFor("claim")[0]?.body.capabilities).toEqual({
+        context_fetch_v1: true,
+        history_delta_v1: {},
+      }),
+    );
+  });
+
+  it("binds each context fetch to its own claim and returns the API result", async () => {
+    const { api, adapter, executor, now } = await setup({ maxPerProvider: 2 });
+    const failed = { kind: "failed", reason: "lease_lost" } as const;
+    const get = vi.spyOn(api, "fetchFullHistory").mockResolvedValue(failed);
+    const a = claim("first", now()),
+      b = claim("second", now());
+    b.attempt_generation = 7;
+    for (const c of [a, b]) api.enqueue(c);
+    executor.requestClaim();
+    await vi.waitFor(() => expect(adapter.starts).toHaveLength(2));
+    for (const input of adapter.starts) {
+      expect(input.contextFetch).toBeDefined();
+      await expect(input.contextFetch!.fetchFullHistory()).resolves.toBe(failed);
+    }
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledWith("first", { leaseToken: "lease-first", generation: 2 });
+    expect(get).toHaveBeenCalledWith("second", { leaseToken: "lease-second", generation: 7 });
+  });
+
+  it.each(["ok", "throw", "reject"] as const)(
+    "isolates immediate committed callback: %s",
+    async (mode) => {
+      const { api, adapter, executor, now } = await setup();
+      const hook = vi.fn(() => {
+        if (mode === "throw") throw Error("local sync failed");
+        if (mode === "reject") return Promise.reject(Error("local sync failed"));
+        return undefined;
+      });
+      Object.assign(adapter, { confirmCommitted: hook });
+      api.next("complete", () => Response.json({ server_seq: 1234, ...sync }));
+      api.enqueue(original(now()));
+      executor.requestClaim();
+      await vi.waitFor(() => {
+        expect(hook).toHaveBeenCalledExactlyOnceWith(expected);
+        expect(executor.activeCount()).toBe(0);
+      });
+      expect(api.callsFor("complete")).toHaveLength(1);
+      expect(api.callsFor("fail")).toEqual([]);
+      expect(api.callsFor("cancelled")).toEqual([]);
+    },
+  );
+
+  it("passes a fresh null-session commit without inventing an execution ID", async () => {
+    const { api, adapter, executor, now } = await setup();
+    const hook = vi.fn();
+    Object.assign(adapter, { confirmCommitted: hook });
+    api.next("complete", () => Response.json({ server_seq: 1234, ...sync }));
+    api.enqueue(original(now(), null));
+    executor.requestClaim();
+    await vi.waitFor(() => {
+      expect(hook).toHaveBeenCalledExactlyOnceWith(withoutSession);
+      expect(executor.activeCount()).toBe(0);
+    });
+    expect(hook.mock.calls[0]?.[0]).not.toHaveProperty("executionSessionId");
+    expect(api.callsFor("complete")).toHaveLength(1);
+    expect(api.callsFor("fail")).toEqual([]);
+  });
+
+  it.each(Object.keys(sync) as (keyof typeof sync)[])(
+    "skips partial committed snapshots without %s",
+    async (field) => {
+      const { api, adapter, executor, now } = await setup();
+      const hook = vi.fn();
+      Object.assign(adapter, { confirmCommitted: hook });
+      const partial: Partial<typeof sync> = { ...sync };
+      delete partial[field];
+      api.next("complete", () => Response.json({ server_seq: 1234, ...partial }));
+      api.enqueue(original(now()));
+      executor.requestClaim();
+      await vi.waitFor(() => {
+        expect(api.callsFor("complete")).toHaveLength(1);
+        expect(executor.activeCount()).toBe(0);
+      });
+      expect(hook).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["replay", "fresh", "legacy", "legacy-no-session", "partial", "conflict"] as const)(
+    "replays the identical complete body; only confirmed and attributable replay notifies: %s",
+    async (mode) => {
+      const { api, adapter, executor, createExecutor, advance, events, stateDir, now } =
+        await setup();
+      const path = join(stateDir, "runner.pending-reports.json");
+      const read = async () => JSON.parse(await readFile(path, "utf8"));
+      const hook = vi.fn().mockRejectedValue(Error("local sync failed"));
+      Object.assign(adapter, { confirmCommitted: hook });
+      api.next("complete", () =>
+        Response.json({ error: "budget_exhausted", retry_after_sec: 40 }, { status: 503 }),
+      );
+      api.enqueue(original(now(), mode === "fresh" ? null : "claim-session-42"));
+      executor.requestClaim();
+      await vi.waitFor(() =>
+        expect(events).toContainEqual({ type: "report_deferred", jobId: "job" }),
+      );
+      await executor.stopAll();
+      expect(hook).not.toHaveBeenCalled();
+      const file = await read();
+      expect(file.reports[0]).toMatchObject({
+        providerKey: "provider",
+        requestMessageId: "original-message",
+      });
+      if (mode === "replay") expect(file.reports[0].executionSessionId).toBe("claim-session-42");
+      if (mode === "fresh") expect(file.reports[0]).not.toHaveProperty("executionSessionId");
+      if (mode === "legacy-no-session") {
+        // Intermediate v1 format: both other source fields exist; only the session is missing.
+        delete file.reports[0].executionSessionId;
+        await writeFile(path, JSON.stringify(file));
+      }
+      if (mode === "legacy") {
+        delete file.reports[0].providerKey;
+        delete file.reports[0].requestMessageId;
+        await writeFile(path, JSON.stringify(file));
+      }
+      api.next("complete", () =>
+        mode === "conflict"
+          ? Response.json({ reason: "stale_attempt" }, { status: 409 })
+          : Response.json(
+              mode === "partial" ? { server_seq: 1234 } : { server_seq: 1234, ...sync },
+            ),
+      );
+      advance(41_000);
+      await createExecutor().start();
+      await vi.waitFor(async () => expect((await read()).reports).toEqual([]));
+      if (mode === "replay") expect(hook).toHaveBeenCalledExactlyOnceWith(expected);
+      else if (mode === "fresh" || mode === "legacy-no-session") {
+        expect(hook).toHaveBeenCalledExactlyOnceWith(withoutSession);
+        expect(hook.mock.calls[0]?.[0]).not.toHaveProperty("executionSessionId");
+      } else expect(hook).not.toHaveBeenCalled();
+      const calls = api.callsFor("complete");
+      expect(calls).toHaveLength(2);
+      expect(calls[1]?.body).toEqual(calls[0]?.body);
+      expect(JSON.stringify(calls[0]?.body)).not.toContain("claim-session-42");
+      expect(api.callsFor("fail")).toEqual([]);
+    },
+  );
 });

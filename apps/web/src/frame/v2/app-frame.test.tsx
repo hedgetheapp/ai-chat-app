@@ -33,6 +33,27 @@ it("モバイルではキーボードに合わせて表示領域を縮め、会�
   );
 });
 
+it("U-31: 縦スクロールと8pxの境界影はプロジェクト一覧領域に限定する", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "app-frame.css"), "utf-8");
+  expect(css).toMatch(/#c1-left:not\(\.v2-side-rail\),\s*\.v2-drawer\s*\{[^}]*overflow:\s*hidden;/);
+  expect(css).toMatch(/\.v2-project-scroll\s*\{[^}]*overflow-y:\s*auto;/);
+  expect(css).toMatch(
+    /\.v2-project-scroll-frame::before,\s*\.v2-project-scroll-frame::after\s*\{[^}]*height:\s*8px;/,
+  );
+  expect(css).toMatch(/\.v2-project-scroll-frame::before\s*\{[^}]*top:\s*0;/);
+  expect(css).toMatch(/\.v2-project-scroll-frame::after\s*\{[^}]*bottom:\s*0;/);
+});
+
+function expectNoConversationScopeLabel(header: HTMLElement) {
+  const top = within(header);
+  expect(top.queryByTestId("frame-main-cross-ref-pill")).toBeNull();
+  expect(header).not.toHaveTextContent("全プロジェクト横断参照");
+  expect(header).not.toHaveTextContent("プロジェクト会話");
+  expect(
+    header.querySelector(".v2-topbar-pill, .v2-mobile-main-subtitle, .v2-mobile-main-subtitle-dot"),
+  ).toBeNull();
+}
+
 describe("通常ルートのフレーム", () => {
   let engine: OutboxEngine;
   let age: number;
@@ -106,9 +127,9 @@ describe("通常ルートのフレーム", () => {
     expect(within(frame).queryByTestId("window-host")).toBeNull();
     const right = within(frame).getByRole("complementary", { name: "コンパニオン" });
     const sidebar = screen.getByTestId("c1-sidebar");
-    // A-13: the operating-status exit is the left-nav fold, not the right pane.
+    // U-31: VM details have left the frame; the title dot and failure banner remain.
     // D-04: VM state is expressed via the dot tooltip, not duplicated text in topbar/summary.
-    expect(within(sidebar).getByText("VM 状態")).toBeVisible();
+    expect(within(frame).queryByText("VM 状態")).toBeNull();
     await waitFor(() => {
       expect(within(frame).getByTestId("frame-vm-status-dot")).toHaveAttribute(
         "aria-label",
@@ -116,7 +137,7 @@ describe("通常ルートのフレーム", () => {
       );
     });
     expect(within(sidebar).queryByText("オンライン")).toBeNull();
-    expect(within(sidebar).getByText("指揮官 Lv. 未取得")).toBeVisible();
+    expect(within(frame).queryByText("指揮官 Lv. 未取得")).toBeNull();
     expect(within(right).queryByText("オンライン")).toBeNull();
     // G3 companion content occupies the companion slot on conversation routes.
     expect(right.querySelector("[data-frame-companion-slot]")).toBeNull();
@@ -148,6 +169,68 @@ describe("通常ルートのフレーム", () => {
     expect(open).toHaveFocus();
     fireEvent.click(open);
     expect(screen.getAllByRole("separator")).toHaveLength(2);
+  });
+
+  it.each([390, 1440])("U-31: 固定ナビ・独立した一覧・設定フッター (%ipx)", async (px) => {
+    vi.stubGlobal("innerWidth", px);
+    mount();
+    await screen.findByTestId("ui-v2-app-frame");
+    if (px === 390) {
+      const menu = screen.getByRole("button", { name: "メニューを開く" });
+      expect(menu.querySelector("svg")).toHaveAttribute("stroke-width", "1.75");
+      const search = screen.getByRole("button", { name: "検索" });
+      expect(search).toBeDisabled();
+      expect(search.querySelector("svg")).toHaveAttribute("stroke-width", "1.75");
+      fireEvent.click(menu);
+      expect(
+        screen.getByRole("button", { name: "メニューを閉じる" }).querySelector("svg"),
+      ).toHaveAttribute("stroke-width", "1.75");
+    }
+    const side =
+      px === 390
+        ? screen.getByRole("dialog", { name: "メニュー" })
+        : screen.getByTestId("c1-sidebar");
+    const scroll = within(side).getByTestId("frame-project-scroll");
+    expect(await within(scroll).findByTestId("project-item-p1")).toBeVisible();
+    // 「今日のタスク」は PC の主ナビだけ（ドロワーには増やさない。統合レビュー必須2）
+    const fixedNames =
+      px === 390 ? ["メイン会話", /^全スレッド/] : ["メイン会話", /^全スレッド/, "今日のタスク"];
+    for (const name of fixedNames) {
+      const navLink = within(side).getByRole("link", { name });
+      expect(navLink.closest(".v2-nav-fixed")).not.toBeNull();
+      expect(scroll).not.toContainElement(navLink);
+    }
+    if (px === 390) {
+      expect(within(side).queryByRole("link", { name: "今日のタスク" })).toBeNull();
+    }
+    expect(scroll).not.toContainElement(within(side).getByTestId("frame-s12-create"));
+    expect(scroll).not.toContainElement(
+      within(side).getByRole("heading", { name: "プロジェクト" }),
+    );
+    const footer = side.lastElementChild;
+    expect(footer?.tagName).toBe("FOOTER");
+    expect(footer).toContainElement(within(side).getByRole("link", { name: "設定" }));
+    expect(within(side).queryByTestId("frame-settings-badge")).toBeNull();
+    expect(within(side).queryByText("VM 状態")).toBeNull();
+    expect(within(side).queryByText("指揮官 Lv. 未取得")).toBeNull();
+  });
+
+  it("U-31: 圧縮したホストで左操作は中央ではなくレールに残る", async () => {
+    mount();
+    const frame = await screen.findByTestId("ui-v2-app-frame");
+    Object.defineProperty(frame, "clientWidth", { configurable: true, value: 400 });
+    fireEvent(window, new Event("resize"));
+    const rail = within(frame).getByTestId("c1-sidebar");
+    expect(rail).toHaveAttribute("data-rail", "true");
+    expect(within(rail).getByRole("button", { name: "左ペインを再表示" })).toBeVisible();
+    const bar = within(within(frame).getByTestId("c1-topbar"));
+    expect(bar.queryByRole("button", { name: /^左ペイン/ })).toBeNull();
+    expect(bar.getByRole("button", { name: "右ペインを再表示" })).toBeVisible();
+    fireEvent.click(within(rail).getByRole("button", { name: "左ペインを再表示" }));
+    expect(loadPanes().left.open).toBe(true);
+    Object.defineProperty(frame, "clientWidth", { configurable: true, value: 1440 });
+    fireEvent(window, new Event("resize"));
+    expect(within(frame).getByTestId("c1-sidebar")).not.toHaveAttribute("data-rail");
   });
 
   it("D-01: PC左ペインを閉じると56pxミニレールになり、◧で展開状態に戻る", async () => {
@@ -226,7 +309,7 @@ describe("通常ルートのフレーム", () => {
     expect(
       within(screen.getByTestId("c1-sidebar")).getByRole("heading", { name: "プロジェクト" }),
     ).toBeVisible();
-    expect(within(screen.getByTestId("c1-sidebar")).getByText("VM 状態")).toBeVisible();
+    expect(within(screen.getByTestId("c1-sidebar")).queryByText("VM 状態")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "右ペインを閉じる" }));
     expectColumns(false, false);
@@ -234,47 +317,42 @@ describe("通常ルートのフレーム", () => {
     expectColumns(true, false);
   });
 
-  it("メイン会話では上部バーに全プロジェクト横断参照ピルを表示する", async () => {
+  it("PCのメイン会話ではタイトルを残し横断参照ピルを表示しない", async () => {
     mount();
-    await screen.findByTestId("ui-v2-app-frame");
-    const pill = await screen.findByTestId("frame-main-cross-ref-pill");
-    expect(pill).toHaveTextContent("全プロジェクト横断参照");
-    expect(pill).toHaveClass("v2-topbar-pill");
-    const top = within(screen.getByTestId("c1-topbar"));
+    const header = await screen.findByTestId("c1-topbar");
+    const top = within(header);
+    expect(top.getByRole("heading", { name: "メイン会話", level: 1 })).toBeVisible();
+    expectNoConversationScopeLabel(header);
     expect(top.queryByRole("button", { name: /^スレッド一覧 進行中/ })).toBeNull();
     expect(top.queryByRole("button", { name: "検索" })).toBeNull();
   });
 
-  it.each([390, 959])("モバイルのメイン会話ではタイトルと副題を上下に置く (%spx)", async (px) => {
-    vi.stubGlobal("innerWidth", px);
-    const router = mount();
-    const top = within(await screen.findByTestId("c1-topbar"));
-    const title = top.getByRole("heading", { name: "メイン会話", level: 1 });
-    // U-11: VMドットは見出し名に混ざらず、独立した img としてラベルを持つ
-    const vmDot = top.getByTestId("frame-vm-status-dot");
-    expect(vmDot).toHaveAttribute("role", "img");
-    expect(vmDot.getAttribute("aria-label")).toMatch(/^VM/);
-    const subtitle = top.getByTestId("frame-main-cross-ref-pill");
-    expect(title.nextElementSibling).toBe(subtitle);
-    expect(title.parentElement).toHaveClass("v2-mobile-main-title");
-    expect(subtitle).toHaveClass("v2-mobile-main-subtitle");
-    expect(subtitle).not.toHaveClass("v2-topbar-pill");
-    expect(subtitle).toHaveTextContent("全プロジェクト横断参照");
-    expect(subtitle.querySelector(".v2-mobile-main-subtitle-dot")).toHaveAttribute(
-      "aria-hidden",
-      "true",
-    );
+  it.each([390, 959])(
+    "モバイルのメイン会話は副題を出さずタイトルとVM状態を保つ (%spx)",
+    async (px) => {
+      vi.stubGlobal("innerWidth", px);
+      const router = mount();
+      const header = await screen.findByTestId("c1-topbar");
+      const top = within(header);
+      const title = top.getByRole("heading", { name: "メイン会話", level: 1 });
+      // U-11: VMドットは見出し名に混ざらず、独立した img としてラベルを持つ
+      const vmDot = top.getByTestId("frame-vm-status-dot");
+      expect(vmDot).toHaveAttribute("role", "img");
+      expect(vmDot.getAttribute("aria-label")).toMatch(/^VM/);
+      expect(title.parentElement).toHaveClass("v2-mobile-main-title");
+      expectNoConversationScopeLabel(header);
 
-    const thread = top.getByRole("button", { name: "スレッド一覧 進行中 未確認" });
-    expect(within(thread).queryByTestId("frame-thread-count-badge")).toBeNull();
-    const search = top.getByRole("button", { name: "検索" });
-    expect(search).toBeDisabled();
-    fireEvent.click(search);
-    expect(router.state.location.pathname).toBe("/");
-    expect(thread.nextElementSibling).toBe(search);
-    fireEvent.click(thread);
-    expect(await screen.findByLabelText("スレッドパネル")).toBeInTheDocument();
-  });
+      const thread = top.getByRole("button", { name: "スレッド一覧 進行中 未確認" });
+      expect(within(thread).queryByTestId("frame-thread-count-badge")).toBeNull();
+      const search = top.getByRole("button", { name: "検索" });
+      expect(search).toBeDisabled();
+      fireEvent.click(search);
+      expect(router.state.location.pathname).toBe("/");
+      expect(thread.nextElementSibling).toBe(search);
+      fireEvent.click(thread);
+      expect(await screen.findByLabelText("スレッドパネル")).toBeInTheDocument();
+    },
+  );
 
   it.each([390, 1440])("メイン会話以外では横断参照を表示しない (%spx)", async (px) => {
     vi.stubGlobal("innerWidth", px);
@@ -390,8 +468,9 @@ describe("通常ルートのフレーム", () => {
     expect(project).toHaveAccessibleName("案件A");
     fireEvent.click(project);
     expect(await screen.findByTestId("android-project-title-button")).toHaveTextContent("案件A");
-    const top = within(screen.getByTestId("c1-topbar"));
-    expect(top.queryByTestId("frame-main-cross-ref-pill")).toBeNull();
+    const header = screen.getByTestId("c1-topbar");
+    const top = within(header);
+    expectNoConversationScopeLabel(header);
     expect(top.getByRole("button", { name: /^スレッド一覧 進行中/ })).toBeEnabled();
     expect(top.getByRole("button", { name: "検索" })).toBeDisabled();
     vi.stubGlobal("innerWidth", 960);
@@ -413,6 +492,8 @@ describe("通常ルートのフレーム", () => {
     mount();
     expect(await screen.findByTestId("auth-paused-banner")).toBeVisible();
     expect(screen.getByTestId("outbox-status-link")).toHaveAccessibleName("送信箱 未達 0件");
+    const settings = within(screen.getByTestId("c1-sidebar")).getByRole("link", { name: /^設定/ });
+    expect(within(settings).getByTestId("frame-settings-badge")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "再ログイン" }));
     expect(await screen.findByTestId("screen-s1")).toBeVisible();
     expect(screen.queryByTestId("ui-v2-app-frame")).toBeNull();
@@ -426,6 +507,8 @@ describe("通常ルートのフレーム", () => {
     });
     mount();
     expect(await screen.findByTestId("outbox-status-link")).toHaveAccessibleName("送信箱 未達 1件");
+    const settings = within(screen.getByTestId("c1-sidebar")).getByRole("link", { name: /^設定/ });
+    expect(within(settings).getByTestId("frame-settings-badge")).toBeVisible();
     expect(screen.queryByTestId("auth-paused-banner")).toBeNull();
   });
 
@@ -444,19 +527,16 @@ describe("通常ルートのフレーム", () => {
 
     const frame = screen.getByTestId("ui-v2-app-frame");
     const banners = screen.getByTestId("c1-banners");
-    const sidebar = screen.getByTestId("c1-sidebar");
-    const details = within(sidebar).getByText("稼働情報の詳細").closest("details");
-    const outerDetails = details?.parentElement?.closest("details");
-    if (!details || !outerDetails) throw new Error("VM details are missing");
-    // Expand both existing details so the test cannot pass merely because the duplicate is hidden.
-    outerDetails.open = true;
-    details.open = true;
+    expect(within(frame).queryByText("稼働情報の詳細")).toBeNull();
+    expect(within(frame).queryByText("VM 状態")).toBeNull();
 
     const retry = await screen.findByRole("button", { name: "再試行" });
     expect(retry).toBeEnabled();
     expect(banners).toContainElement(retry);
     expect(frame.querySelectorAll("button.v2-status-retry")).toHaveLength(1);
-    expect(within(details).queryByRole("button", { name: "再試行" })).not.toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("c1-sidebar")).queryByRole("button", { name: "再試行" }),
+    ).toBeNull();
 
     const beforeRetry = runnerRequestCount;
     fail = false;
@@ -469,14 +549,11 @@ describe("通常ルートのフレーム", () => {
         "aria-label",
         "VM オンライン",
       );
-      expect(within(details).getByRole("button", { name: "再試行" })).toBeEnabled();
+      expect(within(frame).queryByText("稼働情報の詳細")).toBeNull();
     });
     expect(runnerRequestCount - beforeRetry).toBe(1);
-    expect(frame.querySelectorAll("button.v2-status-retry")).toHaveLength(1);
+    expect(frame.querySelectorAll("button.v2-status-retry")).toHaveLength(0);
     expect(within(banners).queryByRole("button", { name: "再試行" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "再試行" })).toBe(
-      within(details).getByRole("button", { name: "再試行" }),
-    );
   });
 
   it("ルートがプロジェクトBのとき、AのdisplayMembersは出ずBの公開後にBの参加者が出る", async () => {
@@ -766,14 +843,19 @@ describe("mobile-only thread shortcut", () => {
   });
 });
 
-it("mobile subtitle reserves a separate row and the thread badge consumes no column", () => {
+it("mobile title keeps its available width and the thread badge consumes no column", () => {
   const css = readFileSync(resolve(import.meta.dirname, "app-frame.css"), "utf-8");
   const rule = (selector: string) => css.slice(css.indexOf(selector + " {")).split("}")[0];
   expect(rule(".v2-mobile-main-title")).toContain("flex-direction: column");
   expect(rule(".v2-mobile-main-title")).toContain("min-width: 0");
   expect(rule(".v2-mobile-main-title")).toContain("flex: 1 1 0%");
-  expect(rule(".v2-mobile-main-subtitle")).toContain("font-size: 11.5px");
-  expect(rule(".v2-mobile-main-subtitle-dot")).toContain("#1e8e3e");
+  for (const selector of [
+    ".v2-topbar-pill",
+    ".v2-mobile-main-subtitle",
+    ".v2-mobile-main-subtitle-dot",
+  ]) {
+    expect(css).not.toContain(selector + " {");
+  }
   expect(rule(".v2-mobile-header-action")).toContain("position: relative");
   const badge = rule(".v2-mobile-thread-badge");
   expect(badge).toContain("position: absolute");

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { AccountSystemSection } from "../frame/v2/app-status";
 import { LogoutSection } from "./logout-dialog";
 import { action, panel, rowClass } from "./member-form";
 import { SettingsShell } from "./settings-shell";
@@ -132,6 +133,7 @@ export function AccountScreen() {
           </p>
         )}
         <LogoutSection />
+        <AccountSystemSection />
       </section>
     </SettingsShell>
   );

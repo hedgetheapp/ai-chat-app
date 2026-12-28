@@ -4,7 +4,6 @@ import type {
   ConversationViewState,
   ExpandedThreadEntry,
   PendingSendRecoveryRecord,
-  ProjectLayoutMode,
   ProjectViewTab,
   ProjectWorkspaceState,
 } from "./types";
@@ -123,7 +122,6 @@ const DEFAULT_VIEW_STATE: ConversationViewState = {
 };
 
 const DEFAULT_PROJECT_WORKSPACE_STATE: ProjectWorkspaceState = {
-  layoutMode: "auto",
   activeTab: "conversation",
   lastOperatedPane: "conversation",
   conversationPaneWidthPx: null,
@@ -435,10 +433,6 @@ export class ConversationSessionStore {
     if (next === prev) return;
     this.workspaces.set(projectId, next);
     this.emitWorkspace(projectId);
-  }
-
-  setLayoutMode(projectId: string, layoutMode: ProjectLayoutMode): void {
-    this.updateWorkspaceState(projectId, (prev) => ({ ...prev, layoutMode }));
   }
 
   setActiveTab(projectId: string, activeTab: ProjectViewTab): void {
