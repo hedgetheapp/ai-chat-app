@@ -29,7 +29,7 @@ describe("C1 pane preferences", () => {
     expect(s.setItem.mock.calls.map(([k]) => k)).toEqual([PANE_KEY]);
     expect(layout(980, p)).toMatchObject({ left: 56, leftRail: true, right: 423, center: 491 });
   });
-  it("collapses desktop left pane to a 56px mini rail and falls back to 0 when narrow", () => {
+  it("collapses desktop left pane to a 56px mini rail including a compressed desktop host", () => {
     const p = defaults();
     expect(layout(1440, p)).toMatchObject({ desktop: true, left: 232, leftRail: false });
     p.left.open = false;
@@ -50,10 +50,10 @@ describe("C1 pane preferences", () => {
     });
     expect(layout(960, p, 415)).toMatchObject({
       desktop: true,
-      left: 0,
-      leftRail: false,
+      left: 56,
+      leftRail: true,
       right: 0,
-      center: 415,
+      center: 359,
     });
     expect(layout(959, p)).toMatchObject({
       desktop: false,
@@ -62,6 +62,26 @@ describe("C1 pane preferences", () => {
       right: 0,
       center: 959,
     });
+  });
+  it("keeps the rail for a compressed expanded preference and restores it when space returns", () => {
+    const p = defaults();
+    p.left.open = true;
+    p.right.open = true;
+    for (const available of [549, 416, 415, 56, 40]) {
+      expect(layout(1440, p, available)).toMatchObject({
+        left: 56,
+        leftRail: true,
+        right: 0,
+        center: Math.max(0, available - 56),
+      });
+    }
+    expect(layout(1440, p, 550)).toMatchObject({
+      left: 180,
+      leftRail: false,
+      right: 0,
+      center: 360,
+    });
+    expect(layout(1440, p)).toMatchObject({ left: 232, leftRail: false, right: 392 });
   });
   it("rejects broken shape as a whole, clamps finite widths", () => {
     const s = memory();

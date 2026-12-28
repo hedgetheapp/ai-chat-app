@@ -51,13 +51,13 @@ export function layout(viewport: number, p: Prefs, available = viewport) {
   const leftExpanded = desktop && (p.left.open ?? true);
   let left = desktop ? (leftExpanded ? clamp(p.left.width, "left") : LEFT_RAIL_WIDTH) : 0;
   let right = desktop && (p.right.open ?? viewport >= 1200) ? clamp(p.right.width, "right") : 0;
-  const leftRail = () => !leftExpanded && left === LEFT_RAIL_WIDTH;
+  const leftRail = () => desktop && left === LEFT_RAIL_WIDTH;
   const handles = () => (left && !leftRail() ? 10 : 0) + (right ? 10 : 0);
   const short = () => Math.max(0, left + right + handles() + 360 - available);
   if (right) right -= Math.min(short(), right - bounds.right[0]);
   if (left && !leftRail()) left -= Math.min(short(), left - bounds.left[0]);
   if (right && short()) right = 0;
-  if (left && short()) left = 0; // a narrow host container, not a preference
+  if (left && short()) left = LEFT_RAIL_WIDTH; // compressed host; keep the rail, not a new preference
   return {
     desktop,
     left,
