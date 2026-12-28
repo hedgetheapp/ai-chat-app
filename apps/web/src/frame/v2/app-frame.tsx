@@ -650,12 +650,14 @@ function Workspace({ pathname }: { pathname: string }) {
                 : "—（前回 " + attention + "）"}
           </span>
         </Link>
-        <Link className="v2-item" to="/tasks" onClick={close}>
-          <span>
-            <ChecklistIcon className="size-5" />
-          </span>
-          今日のタスク
-        </Link>
+        {!drawer && (
+          <Link className="v2-item" to="/tasks" onClick={close}>
+            <span>
+              <ChecklistIcon className="size-5" />
+            </span>
+            今日のタスク
+          </Link>
+        )}
       </nav>
       <section className="v2-nav-projects" aria-label="プロジェクト">
         <div className="v2-nav-project-heading v2-list">

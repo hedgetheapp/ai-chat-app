@@ -182,10 +182,16 @@ describe("通常ルートのフレーム", () => {
         : screen.getByTestId("c1-sidebar");
     const scroll = within(side).getByTestId("frame-project-scroll");
     expect(await within(scroll).findByTestId("project-item-p1")).toBeVisible();
-    for (const name of ["メイン会話", /^全スレッド/, "今日のタスク"]) {
+    // 「今日のタスク」は PC の主ナビだけ（ドロワーには増やさない。統合レビュー必須2）
+    const fixedNames =
+      px === 390 ? ["メイン会話", /^全スレッド/] : ["メイン会話", /^全スレッド/, "今日のタスク"];
+    for (const name of fixedNames) {
       const navLink = within(side).getByRole("link", { name });
       expect(navLink.closest(".v2-nav-fixed")).not.toBeNull();
       expect(scroll).not.toContainElement(navLink);
+    }
+    if (px === 390) {
+      expect(within(side).queryByRole("link", { name: "今日のタスク" })).toBeNull();
     }
     expect(scroll).not.toContainElement(within(side).getByTestId("frame-s12-create"));
     expect(scroll).not.toContainElement(

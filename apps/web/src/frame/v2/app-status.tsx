@@ -109,14 +109,17 @@ export function AccountSystemSection() {
             {view?.paused && <p>認証停止中</p>}
             {view && !view.online && <p>端末がオフラインです</p>}
             {view?.zeroProviders && <p>有効な AI 接続先がありません。</p>}
-            <button
-              type="button"
-              className="v2-status-retry"
-              disabled={!view || view.syncing}
-              onClick={() => view?.retry()}
-            >
-              {view?.syncing ? "再試行中…" : "再試行"}
-            </button>
+            {/* 取得失敗中は警告帯が再試行を担う。詳細側と二重に出さない（同時に一つ）。 */}
+            {view?.status.kind !== "fetch_failed" && (
+              <button
+                type="button"
+                className="v2-status-retry"
+                disabled={!view || view.syncing}
+                onClick={() => view?.retry()}
+              >
+                {view?.syncing ? "再試行中…" : "再試行"}
+              </button>
+            )}
           </div>
         )}
       </div>

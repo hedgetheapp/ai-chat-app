@@ -1,6 +1,6 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import { Activity, CircleUserRound, ContactRound, PlugZap, Send, Users } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useSyncExternalStore } from "react";
 import { useOutboxPendingCount } from "../frame";
 import { cn } from "../lib/utils";
 
@@ -23,7 +23,24 @@ const SETTINGS_CATEGORIES = [
   { to: "/settings/account", label: "稼働情報", Icon: Activity, hash: "account-system" },
 ] as const;
 
+// 「稼働情報」行は Android の設定トップ（狭幅の一覧）だけの補助入口（U-31 案1）。
+// PC の設定ナビ（左カラム）には足さない。幅の判定は board-view と同じ matchMedia 形。
+function desktopQuery() {
+  return typeof window !== "undefined" ? window.matchMedia?.("(min-width: 960px)") : undefined;
+}
+function subscribeDesktop(listener: () => void) {
+  const query = desktopQuery();
+  query?.addEventListener("change", listener);
+  return () => query?.removeEventListener("change", listener);
+}
+const readDesktop = () => desktopQuery()?.matches ?? true;
+const readDesktopServer = () => true;
+
 export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () => boolean } = {}) {
+  const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, readDesktopServer);
+  const categories = SETTINGS_CATEGORIES.filter(
+    (category) => !("hash" in category) || !desktop,
+  );
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const locationHash = useRouterState({ select: (s) => s.location.hash.replace(/^#/, "") });
   const pendingCount = useOutboxPendingCount();
@@ -39,7 +56,7 @@ export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () 
       data-testid="settings-tabs"
       className="grid overflow-hidden rounded-[12px] border border-border bg-background min-[960px]:mt-0"
     >
-      {SETTINGS_CATEGORIES.map((category) => {
+      {categories.map((category) => {
         const { to, label, Icon } = category;
         const hash = "hash" in category ? category.hash : undefined;
         const isCurrent =

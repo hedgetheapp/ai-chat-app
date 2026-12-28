@@ -59,6 +59,20 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+// 設定一覧の「稼働情報」行は狭幅（設定トップ）だけに出る（U-31 案1）。幅は matchMedia で与える。
+function stubViewportWidth(px: number) {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query.includes("min-width: 960px") ? px >= 960 : false,
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  }));
+}
+
 function makeProvider(overrides: Partial<ProviderItem> = {}): ProviderItem {
   return {
     id: "prov-codex",
@@ -157,9 +171,11 @@ describe("S3 ProvidersScreen key branches", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("defaults provider details to closed and offers six settings destinations", async () => {
+    stubViewportWidth(390);
     mockSettingsApis({
       getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
     });
@@ -191,7 +207,26 @@ describe("S3 ProvidersScreen key branches", () => {
     );
   });
 
+  it("offers five settings destinations on a wide viewport (no 稼働情報 row in PC nav)", async () => {
+    stubViewportWidth(1440);
+    mockSettingsApis({
+      getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
+    });
+    renderSettings();
+    await screen.findByTestId("settings-tabs");
+    const nav = within(screen.getByTestId("settings-tabs"));
+    expect(nav.getAllByRole("link").map((link) => link.textContent?.trim())).toEqual([
+      "メンバー›",
+      "役割›",
+      "AI接続›",
+      "送信箱›",
+      "アカウント›",
+    ]);
+    expect(nav.queryByRole("link", { name: "稼働情報" })).toBeNull();
+  });
+
   it("separates all six category routes from /settings so narrow view shows AI接続 detail", async () => {
+    stubViewportWidth(390);
     mockSettingsApis({
       getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
     });

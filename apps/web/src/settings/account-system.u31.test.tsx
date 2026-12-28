@@ -14,6 +14,16 @@ describe("U-31 アカウントの稼働情報", () => {
 
   beforeEach(async () => {
     vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("min-width: 960px") ? window.innerWidth >= 960 : false,
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }));
     heartbeat = new Date(Date.now() - 1000).toISOString();
     fail = false;
     attempts = 0;
@@ -101,23 +111,35 @@ describe("U-31 アカウントの稼働情報", () => {
     mount("/settings/account");
     const section = await screen.findByRole("region", { name: "システム" }, { timeout: 20000 });
     const fold = within(section).getByRole("button", { name: /実行側 VM/ });
-    await within(await screen.findByTestId("c1-banners")).findByText(/最新状態の取得に失敗/);
+    const banners = await screen.findByTestId("c1-banners");
+    await within(banners).findByText(/最新状態の取得に失敗/);
     expect(fold).toHaveTextContent("未取得 ・ 最終応答 未取得");
+    // 取得失敗中は再試行を警告帯だけが担う。節を開いても画面全体で1つだけ
     fireEvent.click(fold);
+    expect(within(section).queryByRole("button", { name: "再試行" })).toBeNull();
+    const bannerRetry = within(banners).getByRole("button", { name: "再試行" });
+    expect(screen.getAllByRole("button", { name: "再試行" })).toEqual([bannerRetry]);
+    // 警告帯の再試行で回復すると、再試行は節の詳細側の1つだけになる
     fail = false;
-    fireEvent.click(within(section).getByRole("button", { name: "再試行" }));
+    fireEvent.click(bannerRetry);
     await waitFor(() =>
       expect(fold).toHaveTextContent(`オンライン ・ 最終応答 ${shortLocalTime(heartbeat)}`),
     );
+    await waitFor(() => expect(within(banners).queryByText(/最新状態の取得に失敗/)).toBeNull());
+    const sectionRetry = within(section).getByRole("button", { name: "再試行" });
+    expect(screen.getAllByRole("button", { name: "再試行" })).toEqual([sectionRetry]);
+    // 節側の再試行で再び失敗すると前回確認になり、再試行は警告帯へ戻る
     fail = true;
-    fireEvent.click(within(section).getByRole("button", { name: "再試行" }));
+    fireEvent.click(sectionRetry);
     await waitFor(() =>
       expect(fold).toHaveTextContent(
         `前回確認：オンライン ・ 最終応答 ${shortLocalTime(heartbeat)}`,
       ),
     );
-    expect(
-      await within(screen.getByTestId("c1-banners")).findByText(/最新状態の取得に失敗/),
-    ).toBeVisible();
+    expect(await within(banners).findByText(/最新状態の取得に失敗/)).toBeVisible();
+    expect(within(section).queryByRole("button", { name: "再試行" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "再試行" })).toEqual([
+      within(banners).getByRole("button", { name: "再試行" }),
+    ]);
   });
 });
