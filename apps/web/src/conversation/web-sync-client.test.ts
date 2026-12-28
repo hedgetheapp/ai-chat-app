@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createWebSyncClient,
   getSharedWebSyncClient,
+  type LiveProgressFrame,
   subscribeSharedWebSyncClient,
   type WebSyncHealth,
 } from "./web-sync-client";
@@ -93,6 +94,16 @@ function lastSubscribeRequestId(ws: FakeWebSocket, conversationId: string): stri
   return last.request_id;
 }
 
+/** 指定インデックスの FakeWebSocket を取得する。 */
+function socketAt(index: number): FakeWebSocket {
+  const ws = FakeWebSocket.instances[index];
+  expect(ws).toBeDefined();
+  if (!ws) {
+    throw new Error(`missing FakeWebSocket instance at index ${index}`);
+  }
+  return ws;
+}
+
 function subscribedAck(requestId: string, conversationId: string, subscriptions: string[]): string {
   return JSON.stringify({
     v: 1,
@@ -105,6 +116,22 @@ function subscribedAck(requestId: string, conversationId: string, subscriptions:
 }
 function changedFrame(conversationId: string): string {
   return JSON.stringify({ v: 1, type: "changed", conversation_id: conversationId });
+}
+
+function liveProgressFrame(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    v: 1,
+    type: "live_progress",
+    conversation_id: convA,
+    job_id: "job-1",
+    attempt_generation: 2,
+    seq: 1,
+    kind: "public_summary",
+    phase: null,
+    live_text: "調査を進めています",
+    updated_at: "2026-12-27T00:00:00.000Z",
+    ...overrides,
+  };
 }
 
 function makeClient(fetchStatus = 200) {
@@ -132,7 +159,7 @@ describe("WebSyncClient (C1)", () => {
     const changed = vi.fn();
     client.onChanged(changed);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     expect(ws).toBeTruthy();
     ws.open();
     ws.serverMessage(changedFrame(convA));
@@ -147,7 +174,7 @@ describe("WebSyncClient (C1)", () => {
     client.onChanged(changed);
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convA), convA, [convA]));
     expect(health).toHaveBeenCalledWith(convA, "healthy");
@@ -161,7 +188,7 @@ describe("WebSyncClient (C1)", () => {
     const { client } = makeClient();
     client.subscribe(convA);
     client.subscribe(convB);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     const subscribesFor = (id: string) =>
       ws.frames().filter((f) => f.type === "subscribe" && f.conversation_id === id).length;
@@ -178,7 +205,7 @@ describe("WebSyncClient (C1)", () => {
     const health = vi.fn((_id: string, _h: WebSyncHealth) => {});
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     await vi.advanceTimersByTimeAsync(5_000);
     expect(health).toHaveBeenCalledWith(convA, "degraded");
@@ -188,7 +215,7 @@ describe("WebSyncClient (C1)", () => {
   it("切断後はバックオフを置いて再接続し、希望集合を再購読する", async () => {
     const { client, fetchImpl } = makeClient(200);
     client.subscribe(convA);
-    const ws1 = FakeWebSocket.instances[0]!;
+    const ws1 = socketAt(0);
     ws1.open();
     ws1.serverMessage(subscribedAck(lastSubscribeRequestId(ws1, convA), convA, [convA]));
     ws1.serverClose();
@@ -199,7 +226,7 @@ describe("WebSyncClient (C1)", () => {
     // 再接続の前にセッション確認が走り、通れば新しい接続が作られる。
     expect(fetchImpl).toHaveBeenCalled();
     expect(FakeWebSocket.instances.length).toBe(2);
-    const ws2 = FakeWebSocket.instances[1]!;
+    const ws2 = socketAt(1);
     ws2.open();
     const resub = ws2.frames().filter((f) => f.type === "subscribe" && f.conversation_id === convA);
     expect(resub.length).toBe(1);
@@ -209,7 +236,7 @@ describe("WebSyncClient (C1)", () => {
   it("セッション確認が 401 の場合は再接続しない", async () => {
     const { client } = makeClient(401);
     client.subscribe(convA);
-    const ws1 = FakeWebSocket.instances[0]!;
+    const ws1 = socketAt(0);
     ws1.open();
     ws1.serverMessage(subscribedAck(lastSubscribeRequestId(ws1, convA), convA, [convA]));
     ws1.serverClose();
@@ -221,7 +248,7 @@ describe("WebSyncClient (C1)", () => {
   it("明示的な切断の後は再接続しない", async () => {
     const { client } = makeClient(200);
     client.subscribe(convA);
-    const ws1 = FakeWebSocket.instances[0]!;
+    const ws1 = socketAt(0);
     ws1.open();
     ws1.serverMessage(subscribedAck(lastSubscribeRequestId(ws1, convA), convA, [convA]));
     client.disconnect();
@@ -236,7 +263,7 @@ describe("WebSyncClient (C1)", () => {
     client.onChanged(changed);
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     // 送信した覚えのない request_id の ack は、型が正しくても採用しない。
     ws.serverMessage(subscribedAck("11111111-1111-4111-8111-111111111111", convA, [convA]));
@@ -256,7 +283,7 @@ describe("WebSyncClient (C1)", () => {
     const health = vi.fn((_id: string, _h: WebSyncHealth) => {});
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     const firstRequestId = lastSubscribeRequestId(ws, convA);
     client.unsubscribe(convA);
@@ -279,7 +306,7 @@ describe("WebSyncClient (C1)", () => {
     client.onChanged(changed);
     client.onHealth(health);
     client.subscribe(convA);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     const subscribesFor = (id: string) =>
       ws.frames().filter((f) => f.type === "subscribe" && f.conversation_id === id).length;
@@ -305,7 +332,7 @@ describe("WebSyncClient (C1)", () => {
     client.onHealth(health);
     client.subscribe(convA);
     client.subscribe(convB);
-    const ws = FakeWebSocket.instances[0]!;
+    const ws = socketAt(0);
     ws.open();
     const requestIdA = lastSubscribeRequestId(ws, convA);
     // A の request_id を名乗りながら B の ack として返る応答は、B の証拠にならない。
@@ -317,6 +344,209 @@ describe("WebSyncClient (C1)", () => {
     ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convB), convB, [convA, convB]));
     expect(health).toHaveBeenCalledWith(convB, "healthy");
     client.disconnect();
+  });
+
+  it("live_progress：購読確定済みの正しい phase / public_summary フレームだけ通り、解除後は通知されない", () => {
+    const { client } = makeClient();
+    const received: LiveProgressFrame[] = [];
+    const unsubscribe = client.onLiveProgress?.((frame) => received.push(frame));
+    client.subscribe(convA);
+    const ws = socketAt(0);
+    ws.open();
+    ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convA), convA, [convA]));
+
+    const phase = liveProgressFrame({
+      seq: 1,
+      kind: "phase",
+      phase: "コードを確認中",
+      live_text: null,
+    });
+    const summary = liveProgressFrame({
+      seq: 2,
+      kind: "public_summary",
+      phase: null,
+      live_text: "差分を確認しています",
+    });
+    const emptySummary = liveProgressFrame({
+      seq: 3,
+      kind: "public_summary",
+      phase: null,
+      live_text: "",
+    });
+    ws.serverMessage(JSON.stringify(phase));
+    ws.serverMessage(JSON.stringify(summary));
+    ws.serverMessage(JSON.stringify(emptySummary));
+
+    expect(received).toEqual([phase, summary, emptySummary]);
+    expect(ws.readyState).toBe(1);
+
+    unsubscribe?.();
+    ws.serverMessage(JSON.stringify(liveProgressFrame({ seq: 4 })));
+    expect(received).toHaveLength(3);
+    client.disconnect();
+  });
+
+  it("live_progress：キー過不足・v 不正・seq/世代不正・kind/フィールド対応違反は黙って捨てられ切断されない", () => {
+    const { client } = makeClient();
+    const received: LiveProgressFrame[] = [];
+    client.onLiveProgress?.((frame) => received.push(frame));
+    client.subscribe(convA);
+    const ws = socketAt(0);
+    ws.open();
+    ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convA), convA, [convA]));
+
+    const missingKey = liveProgressFrame();
+    delete missingKey.updated_at;
+
+    const invalidFrames: Record<string, unknown>[] = [
+      missingKey,
+      liveProgressFrame({ extra: true }),
+      liveProgressFrame({ v: 2 }),
+      liveProgressFrame({ seq: 0 }),
+      liveProgressFrame({ seq: -1 }),
+      liveProgressFrame({ seq: 1.5 }),
+      liveProgressFrame({ seq: Number.MAX_SAFE_INTEGER + 1 }),
+      liveProgressFrame({ seq: "1" }),
+      liveProgressFrame({ attempt_generation: 0 }),
+      liveProgressFrame({ attempt_generation: -2 }),
+      liveProgressFrame({ attempt_generation: 2.1 }),
+      liveProgressFrame({ attempt_generation: Number.MAX_SAFE_INTEGER + 1 }),
+      liveProgressFrame({ kind: "unknown" }),
+      liveProgressFrame({ kind: "phase", phase: "確認中", live_text: "余計な本文" }),
+      liveProgressFrame({ kind: "phase", phase: "", live_text: null }),
+      liveProgressFrame({ kind: "phase", phase: null, live_text: null }),
+      liveProgressFrame({ kind: "public_summary", phase: "余計な工程", live_text: "要約" }),
+      liveProgressFrame({ kind: "public_summary", phase: null, live_text: null }),
+      liveProgressFrame({ job_id: "" }),
+      liveProgressFrame({ updated_at: "" }),
+    ];
+
+    for (const frame of invalidFrames) {
+      ws.serverMessage(JSON.stringify(frame));
+    }
+
+    expect(received).toHaveLength(0);
+    expect(ws.readyState).toBe(1);
+
+    // 不正フレーム後も正常フレームは継続して受信できる。
+    const valid = liveProgressFrame({ seq: 10 });
+    ws.serverMessage(JSON.stringify(valid));
+    expect(received).toEqual([valid]);
+    client.disconnect();
+  });
+
+  it("live_progress：UTF-8 バイト上限（phase 128B / live_text 384B）超過は捨てられ、上限ちょうどは通る", () => {
+    const { client } = makeClient();
+    const received: LiveProgressFrame[] = [];
+    client.onLiveProgress?.((frame) => received.push(frame));
+    client.subscribe(convA);
+    const ws = socketAt(0);
+    ws.open();
+    ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convA), convA, [convA]));
+
+    // 3B 日本語文字（"あ"）で境界を検証する。
+    const phaseOkAscii = liveProgressFrame({
+      seq: 1,
+      kind: "phase",
+      phase: "a".repeat(128),
+      live_text: null,
+    });
+    const phaseTooLongAscii = liveProgressFrame({
+      seq: 2,
+      kind: "phase",
+      phase: "a".repeat(129),
+      live_text: null,
+    });
+    const phaseTooLongUtf8 = liveProgressFrame({
+      seq: 3,
+      kind: "phase",
+      phase: "あ".repeat(43), // 129B
+      live_text: null,
+    });
+    const textOkUtf8 = liveProgressFrame({
+      seq: 4,
+      kind: "public_summary",
+      phase: null,
+      live_text: "あ".repeat(128), // 384B
+    });
+    const textTooLongUtf8 = liveProgressFrame({
+      seq: 5,
+      kind: "public_summary",
+      phase: null,
+      live_text: "あ".repeat(129), // 387B
+    });
+    const textTooLongAscii = liveProgressFrame({
+      seq: 6,
+      kind: "public_summary",
+      phase: null,
+      live_text: "b".repeat(385),
+    });
+
+    for (const frame of [
+      phaseOkAscii,
+      phaseTooLongAscii,
+      phaseTooLongUtf8,
+      textOkUtf8,
+      textTooLongUtf8,
+      textTooLongAscii,
+    ]) {
+      ws.serverMessage(JSON.stringify(frame));
+    }
+
+    expect(received).toEqual([phaseOkAscii, textOkUtf8]);
+    expect(ws.readyState).toBe(1);
+    client.disconnect();
+  });
+
+  it("live_progress：未購読・ack 前・購読解除後の会話のフレームは黙って捨てられ切断されない", () => {
+    const { client } = makeClient();
+    const received: LiveProgressFrame[] = [];
+    client.onLiveProgress?.((frame) => received.push(frame));
+    client.subscribe(convA);
+    const ws = socketAt(0);
+    ws.open();
+
+    // ack 前
+    ws.serverMessage(JSON.stringify(liveProgressFrame({ conversation_id: convA, seq: 1 })));
+    // 未購読の会話
+    ws.serverMessage(JSON.stringify(liveProgressFrame({ conversation_id: convB, seq: 1 })));
+    expect(received).toHaveLength(0);
+
+    // ack 後は A のみ通る
+    ws.serverMessage(subscribedAck(lastSubscribeRequestId(ws, convA), convA, [convA]));
+    ws.serverMessage(JSON.stringify(liveProgressFrame({ conversation_id: convB, seq: 2 })));
+    expect(received).toHaveLength(0);
+    const valid = liveProgressFrame({ conversation_id: convA, seq: 2 });
+    ws.serverMessage(JSON.stringify(valid));
+    expect(received).toEqual([valid]);
+
+    // 購読解除後は A も捨てる
+    client.unsubscribe(convA);
+    ws.serverMessage(JSON.stringify(liveProgressFrame({ conversation_id: convA, seq: 3 })));
+    expect(received).toHaveLength(1);
+    expect(ws.readyState).toBe(1);
+    client.disconnect();
+  });
+
+  it("onInvalidated：再接続時の 401/403 と disconnect() で通知される", async () => {
+    const reasons401: string[] = [];
+    const client401 = makeClient(401).client;
+    client401.onInvalidated?.((reason) => reasons401.push(reason));
+    client401.subscribe(convA);
+    const ws1 = socketAt(0);
+    ws1.open();
+    ws1.serverMessage(subscribedAck(lastSubscribeRequestId(ws1, convA), convA, [convA]));
+    ws1.serverClose();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(reasons401).toEqual(["session_invalid"]);
+    client401.disconnect();
+    expect(reasons401).toEqual(["session_invalid", "disconnected"]);
+
+    const reasonsDisconnect: string[] = [];
+    const clientOk = makeClient(200).client;
+    clientOk.onInvalidated?.((reason) => reasonsDisconnect.push(reason));
+    clientOk.disconnect();
+    expect(reasonsDisconnect).toEqual(["disconnected"]);
   });
 });
 

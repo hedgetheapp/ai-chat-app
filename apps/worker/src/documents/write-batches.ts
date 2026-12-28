@@ -1,4 +1,9 @@
-import type { DocumentKind } from "@ai-chat-app/shared";
+import {
+  type DocumentKind,
+  defaultWebCryptoSha256Hex,
+  extractDocumentSummary,
+  SUMMARY_ALGO_VERSION,
+} from "@ai-chat-app/shared";
 import { AUDIT_EVENT_TYPES, auditInsertStatementGuarded } from "../observability/audit";
 import {
   incrementTaskListVersionStatement,
@@ -105,6 +110,7 @@ export function buildApproveRevisionWriteBatch(
         .prepare(
           `UPDATE documents
            SET doc_status = 'canonical',
+               is_favorite = 0,
                is_pinned_context = CASE
                  WHEN ? = 1 THEN (SELECT is_pinned_context FROM documents WHERE id = ?)
                  ELSE 0
@@ -142,6 +148,7 @@ export function buildApproveRevisionWriteBatch(
           `UPDATE documents
            SET doc_status = 'archived',
                is_pinned_context = 0,
+               is_favorite = 0,
                revision = revision + 1,
                updated_at = ?
            WHERE id = ?
@@ -201,10 +208,10 @@ export type CreateAndLinkWriteBatch = {
  * タスク側の revision / scheduled_date / owner_type 不一致時は、
  * すべての更新系 statement が changes = 0 となる（末尾の一覧版取得 SELECT は除く）。
  */
-export function buildCreateAndLinkWriteBatch(
+export async function buildCreateAndLinkWriteBatch(
   db: D1Database,
   params: CreateAndLinkWriteBatchParams,
-): CreateAndLinkWriteBatch {
+): Promise<CreateAndLinkWriteBatch> {
   const {
     taskId,
     documentId,
@@ -231,23 +238,34 @@ export function buildCreateAndLinkWriteBatch(
     statements.push(incrementTaskListVersionStatement(db, ownerType, scheduledDate, taskGuard));
   }
 
+  const cache = await documentCacheBinds(contentMd);
   const docInsertIndex = statements.length;
   statements.push(
     db
       .prepare(
         `INSERT INTO documents (
-           id, project_id, doc_kind, title, content_md,
+           id, project_id, doc_kind, title, content_md, content_sha256, summary_cache, summary_source_sha256, summary_algo_version,
            author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
            doc_status, base_document_id, base_document_revision,
            is_pinned_context, revision, created_at, updated_at
          )
-         SELECT ?, ?, ?, ?, ?,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 'user', NULL, NULL, NULL,
                 'draft', NULL, NULL,
                 0, 1, ?, ?
          WHERE ${taskGuard.sql}`,
       )
-      .bind(documentId, projectId, docKind, title, contentMd, nowIso, nowIso, ...taskGuard.binds),
+      .bind(
+        documentId,
+        projectId,
+        docKind,
+        title,
+        contentMd,
+        ...cache,
+        nowIso,
+        nowIso,
+        ...taskGuard.binds,
+      ),
   );
 
   const linkInsertIndex = statements.length;
@@ -308,4 +326,12 @@ export function buildCreateAndLinkWriteBatch(
     taskUpdateIndex,
     versionSelectIndex,
   };
+}
+
+/** Values are bound into the same statement as the exact contentMd used here. */
+export async function documentCacheBinds(
+  contentMd: string,
+): Promise<[string, string | null, string, number]> {
+  const hash = await defaultWebCryptoSha256Hex(contentMd);
+  return [hash, extractDocumentSummary(contentMd), hash, SUMMARY_ALGO_VERSION];
 }

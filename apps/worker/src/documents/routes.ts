@@ -27,7 +27,11 @@ import {
   type LinkedTaskItem,
   type TaskDocumentLinkRow,
 } from "./types";
-import { buildApproveRevisionWriteBatch, buildCreateAndLinkWriteBatch } from "./write-batches";
+import {
+  buildApproveRevisionWriteBatch,
+  buildCreateAndLinkWriteBatch,
+  documentCacheBinds,
+} from "./write-batches";
 
 export type DocumentRouteOptions = {
   now?: () => number;
@@ -155,7 +159,14 @@ function getOperation(
 ): Promise<SavedOperation | null> {
   return db
     .prepare(
-      `SELECT request_fingerprint, response_json FROM operations
+      `SELECT request_fingerprint,
+              CASE WHEN command_type = 'create_document' AND json_valid(response_json)
+                   THEN CASE WHEN json_type(response_json, '$.document') = 'object'
+                                  AND json_type(response_json, '$.document.is_favorite') IS NULL
+                             THEN json_set(response_json, '$.document.is_favorite', 0)
+                             ELSE response_json END
+                   ELSE response_json END AS response_json
+       FROM operations
        WHERE app_user_id = ? AND operation_id = ?`,
     )
     .bind(appUserId, operationId)
@@ -484,26 +495,28 @@ export function registerDocumentRoutes(
       base_document_id: null,
       base_document_revision: null,
       is_pinned_context: 0,
+      is_favorite: 0,
       revision: 1,
       created_at: nowIso,
       updated_at: nowIso,
       author_member_name: null,
     });
     const responseJson = JSON.stringify({ document: createdDoc });
+    const cache = await documentCacheBinds(contentMd);
 
     try {
       await db.batch([
         db
           .prepare(
             `INSERT INTO documents (
-               id, project_id, doc_kind, title, content_md,
+               id, project_id, doc_kind, title, content_md, content_sha256, summary_cache, summary_source_sha256, summary_algo_version,
                author_type, author_member_id, author_model_snapshot, author_effort_snapshot,
                doc_status, base_document_id, base_document_revision,
                is_pinned_context, revision, created_at, updated_at
              )
-             VALUES (?, ?, ?, ?, ?, 'user', NULL, NULL, NULL, ?, NULL, NULL, 0, 1, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'user', NULL, NULL, NULL, ?, NULL, NULL, 0, 1, ?, ?)`,
           )
-          .bind(docId, projectId, docKind, title, contentMd, docStatus, nowIso, nowIso),
+          .bind(docId, projectId, docKind, title, contentMd, ...cache, docStatus, nowIso, nowIso),
         db
           .prepare(
             `INSERT INTO operations (
@@ -577,7 +590,19 @@ export function registerDocumentRoutes(
       return invalid("body", "at_least_one_field_required");
     }
 
-    const updates: Array<readonly ["title" | "content_md", string]> = [];
+    const updates: Array<
+      readonly [
+        (
+          | "title"
+          | "content_md"
+          | "content_sha256"
+          | "summary_cache"
+          | "summary_source_sha256"
+          | "summary_algo_version"
+        ),
+        string | number | null,
+      ]
+    > = [];
     if (hasTitle) {
       updates.push(["title", requiredString(input, "title")]);
     }
@@ -586,7 +611,14 @@ export function registerDocumentRoutes(
       if (contentMd === undefined) {
         return invalid("content_md", "expected_string");
       }
-      updates.push(["content_md", contentMd]);
+      const [hash, summary, source, version] = await documentCacheBinds(contentMd);
+      updates.push(
+        ["content_md", contentMd],
+        ["content_sha256", hash],
+        ["summary_cache", summary],
+        ["summary_source_sha256", source],
+        ["summary_algo_version", version],
+      );
     }
 
     const db = c.env.APP_DB;
@@ -747,6 +779,59 @@ export function registerDocumentRoutes(
     return c.json({ document });
   });
 
+  // 一覧ピン留め（AI 参照とは独立）: POST /api/v1/documents/:id/favorite
+  app.post("/api/v1/documents/:id/favorite", async (c) => {
+    const id = c.req.param("id");
+    const input = await readInput(c.req.raw);
+    const expectedRevision = requiredPositiveInt(input, "expected_revision");
+    const isFavorite = requiredBoolean(input, "is_favorite");
+    const targetFlag: 0 | 1 = isFavorite ? 1 : 0;
+    const db = c.env.APP_DB;
+
+    const current = await getDocumentWithAuthor(db, id);
+    if (!current) {
+      return c.json({ error: "document_not_found" }, 404);
+    }
+    if (current.doc_status === "archived") {
+      return c.json({ error: "favorite_not_allowed" }, 409);
+    }
+    if (current.revision !== expectedRevision) {
+      return c.json({ error: "revision_conflict", current_revision: current.revision }, 409);
+    }
+
+    // 現在値と同じ場合は revision を進めず現行を返す。
+    if (current.is_favorite === targetFlag) {
+      return c.json({ document: attachAuthor(current) });
+    }
+
+    const nowIso = toUtcIsoString(now());
+    const updated = await db
+      .prepare(
+        `UPDATE documents
+         SET is_favorite = ?, revision = revision + 1, updated_at = ?
+         WHERE id = ?
+           AND doc_status != 'archived'
+           AND revision = ?
+         RETURNING *`,
+      )
+      .bind(targetFlag, nowIso, id, expectedRevision)
+      .first<DocumentRow>();
+
+    if (!updated) {
+      const latest = await getDocumentWithAuthor(db, id);
+      if (!latest) {
+        return c.json({ error: "document_not_found" }, 404);
+      }
+      if (latest.doc_status === "archived") {
+        return c.json({ error: "favorite_not_allowed" }, 409);
+      }
+      return c.json({ error: "revision_conflict", current_revision: latest.revision }, 409);
+    }
+
+    const document = await resolveAuthorFromRow(db, updated);
+    return c.json({ document });
+  });
+
   // 8. POST /api/v1/documents/:id/archive
   app.post("/api/v1/documents/:id/archive", async (c) => {
     const id = c.req.param("id");
@@ -769,7 +854,7 @@ export function registerDocumentRoutes(
     const updated = await db
       .prepare(
         `UPDATE documents
-         SET doc_status = 'archived', is_pinned_context = 0, revision = revision + 1, updated_at = ?
+         SET doc_status = 'archived', is_pinned_context = 0, is_favorite = 0, revision = revision + 1, updated_at = ?
          WHERE id = ? AND doc_status != 'archived' AND revision = ?
          RETURNING *`,
       )
@@ -935,7 +1020,7 @@ export function registerDocumentRoutes(
 
     const result = await db
       .prepare(
-        `SELECT d.id, d.title, d.doc_status, d.doc_kind, d.project_id,
+        `SELECT d.id, d.title, d.doc_status, d.doc_kind, d.project_id, d.is_favorite,
                 l.link_type, l.created_by_type, l.created_at AS linked_at
          FROM task_document_links l
          JOIN documents d ON d.id = l.document_id
@@ -1319,7 +1404,7 @@ export function registerDocumentRoutes(
     const docKind: DocumentKind = projectId !== null ? "project_note" : "standalone";
     const nowIso = toUtcIsoString(now());
 
-    const batch = buildCreateAndLinkWriteBatch(db, {
+    const batch = await buildCreateAndLinkWriteBatch(db, {
       taskId,
       documentId,
       projectId,
@@ -1399,6 +1484,7 @@ export function registerDocumentRoutes(
       base_document_id: null,
       base_document_revision: null,
       is_pinned_context: 0,
+      is_favorite: 0,
       revision: 1,
       created_at: nowIso,
       updated_at: nowIso,

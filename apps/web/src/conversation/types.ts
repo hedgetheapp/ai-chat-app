@@ -151,7 +151,7 @@ export interface SystemStatusNoticePayload {
   readonly error_message: string | null;
 }
 
-export interface ExpandedThreadEntry {
+export interface ConfirmedExpandedThreadEntry {
   readonly verifiedParent?: boolean;
   readonly threadConversationId: string;
   readonly rootMessageId: string;
@@ -159,12 +159,39 @@ export interface ExpandedThreadEntry {
   readonly isArchived: boolean;
 }
 
+export interface PendingExpandedThreadEntry {
+  readonly verifiedParent?: false;
+  readonly threadConversationId: null;
+  readonly rootMessageId: string;
+  readonly title: string;
+  readonly isArchived: false;
+  readonly pendingSessionId?: string;
+}
+
+export type ExpandedThreadEntry = ConfirmedExpandedThreadEntry | PendingExpandedThreadEntry;
+
 export interface ComposerDraftState {
   readonly quote: { readonly messageId: string; readonly authorName: string; readonly excerpt: string; readonly memberColor: string | null } | null;
   readonly content: string;
   readonly recipientMemberIds: readonly string[]; // explicit snapshot; never dynamic fan-out
   readonly saveError: string | null;
   readonly saveOutcomeUnknown?: boolean;
+}
+
+export interface PendingSendRecoveryRecord {
+  readonly id: string;
+  readonly generation: number;
+  readonly parentConversationId: string;
+  readonly rootMessageId: string;
+  readonly pendingSessionId: string;
+  readonly threadConversationId: string | null;
+  readonly threadTitle: string | null;
+  readonly threadIsArchived: boolean;
+  readonly content: string;
+  readonly recipientMemberIds: readonly string[];
+  readonly reason: string;
+  readonly createdAt: number;
+  readonly resumedAt: number | null;
 }
 
 export interface ConversationViewState {

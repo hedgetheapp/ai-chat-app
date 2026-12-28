@@ -1,4 +1,12 @@
-import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { FetchErrorView } from "../components/anomaly";
 import { Markdown, type MarkdownProps } from "../components/markdown";
 import { MemberIcon } from "../components/member/member-icon";
@@ -6,7 +14,7 @@ import { Button } from "../components/ui/button";
 import type { ProjectSummary } from "../frame";
 import type { ConfirmedMessage } from "../lib/outbox";
 import { fetchConversationDetail } from "./api";
-import { ConversationComposer } from "./composer";
+import { ConversationComposer, type PendingThreadCreateResult } from "./composer";
 import { matchesThread } from "./landing";
 import { MessageRow } from "./message-row";
 import { captureScrollPosition, restoreScrollPosition } from "./scroll-position";
@@ -17,7 +25,7 @@ import { SyncTools, useNoticeJump } from "./sync-tools";
 import type { ConversationDetail, ConversationMember, SyncJobSnapshot } from "./types";
 
 export interface InlineThreadProps {
-  readonly threadConversationId: string;
+  readonly threadConversationId: string | null;
   readonly title: string;
   readonly threadIsArchived: boolean;
   readonly parentIsArchived: boolean;
@@ -39,6 +47,7 @@ export interface InlineThreadProps {
   readonly verifiedParent?: boolean;
   readonly landingChild?: RefObject<string | null>;
   readonly onClose: () => void;
+  readonly onCreateThread?: () => Promise<PendingThreadCreateResult>;
   readonly onReplyCountSync?: () => void;
   readonly onKnownJobs?: (threadId: string, jobs: readonly SyncJobSnapshot[] | null) => void;
   readonly composerRequest?: object | null;
@@ -72,20 +81,31 @@ export function InlineThread({
   verifiedParent = false,
   landingChild,
   onClose,
+  onCreateThread,
   onReplyCountSync,
   onKnownJobs,
   composerRequest,
   onComposerRequestHandled,
 }: InlineThreadProps) {
+  const isPending = threadConversationId === null;
   const [retry, setRetry] = useState(0);
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [failed, setFailed] = useState(false);
   const { conversation_id: parentId, project_id: projectId, id: rootId } = rootMessage;
+  const isPendingSubmitting = useSyncExternalStore(
+    (notify) =>
+      isPending
+        ? conversationSessionStore.subscribePendingThreadDraft(parentId, rootId, notify)
+        : () => {},
+    () =>
+      isPending ? conversationSessionStore.isPendingThreadSubmitting(parentId, rootId) : false,
+  );
   useLayoutEffect(() => {
-    const owner = new AbortController();
     void retry;
     setDetail(null);
     setFailed(false);
+    if (threadConversationId === null) return;
+    const owner = new AbortController();
     void fetchConversationDetail(threadConversationId, owner.signal).then(
       (next) => {
         if (owner.signal.aborted) return;
@@ -103,15 +123,16 @@ export function InlineThread({
   }, [threadConversationId, parentId, projectId, rootId, retry]);
   const title = detail?.title.trim() || savedTitle;
   const threadIsArchived =
-    archivedHint ||
-    detail?.is_archived === 1 ||
-    detail?.project_is_archived === true ||
-    detail?.project_status === "archived";
-  const isArchived = !detail || threadIsArchived || parentIsArchived;
+    !isPending &&
+    (archivedHint ||
+      detail?.is_archived === 1 ||
+      detail?.project_is_archived === true ||
+      detail?.project_status === "archived");
+  const isArchived = isPending ? parentIsArchived : !detail || threadIsArchived || parentIsArchived;
   const listRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const sectionRef = useRef<HTMLElement | null>(null);
-  const resolved = verifiedParent || !!detail;
+  const resolved = !isPending && (verifiedParent || !!detail);
   const session = useConversationSyncSession(resolved ? threadConversationId : null, {
     visible,
     list: listRef,
@@ -119,20 +140,20 @@ export function InlineThread({
   const jump = useNoticeJump(session, listRef);
 
   useLayoutEffect(() => {
-    if (!detail || !session.hasLoadedOnce || !onKnownJobs) return;
+    if (!threadConversationId || !detail || !session.hasLoadedOnce || !onKnownJobs) return;
     onKnownJobs(threadConversationId, session.jobSnapshots);
   }, [detail, onKnownJobs, session.hasLoadedOnce, session.jobSnapshots, threadConversationId]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: 詳細の切替時にも cleanup で既知ジョブを解除する必要があるため、依存に意図的に含める
-  useLayoutEffect(
-    () => () => onKnownJobs?.(threadConversationId, null),
-    [detail, onKnownJobs, threadConversationId],
-  );
+  useLayoutEffect(() => {
+    if (!threadConversationId) return;
+    return () => onKnownJobs?.(threadConversationId, null);
+  }, [detail, onKnownJobs, threadConversationId]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: 行・同期状態の変化でも位置復元を再実行する起動条件として依存に意図的に含める
   useLayoutEffect(() => {
     const viewport = listRef.current;
     const content = contentRef.current;
-    if (!visible || !viewport || !content) return;
+    if (!threadConversationId || !visible || !viewport || !content) return;
     const restore = () => {
       if (landingChild?.current === threadConversationId) return;
       const saved = conversationSessionStore.getThreadPosition(threadConversationId);
@@ -148,7 +169,7 @@ export function InlineThread({
   }, [session.displayState.rows, session.syncError, threadConversationId, visible, landingChild]);
 
   useLayoutEffect(() => {
-    if (!composerRequest || !visible || (!detail && !failed)) return;
+    if (!composerRequest || !visible || (!isPending && !detail && !failed)) return;
     const section = sectionRef.current;
     if (!section) return;
     const input = section.querySelector<HTMLTextAreaElement>("form textarea");
@@ -156,7 +177,7 @@ export function InlineThread({
     target.scrollIntoView({ block: "nearest" });
     target.focus({ preventScroll: true });
     if (document.activeElement === target) onComposerRequestHandled?.(composerRequest);
-  }, [composerRequest, detail, failed, onComposerRequestHandled, visible]);
+  }, [composerRequest, detail, failed, isPending, onComposerRequestHandled, visible]);
   const count = session.displayState.rows.filter((r) => r.kind === "confirmed").length;
   const previous = useRef<number | null>(null);
   const notify = useRef(onReplyCountSync);
@@ -197,10 +218,14 @@ export function InlineThread({
       ref={sectionRef}
       tabIndex={-1}
       data-cv-thread={stageOne || undefined}
-      data-thread-ready={(detail?.id === threadConversationId && !failed) || undefined}
+      data-thread-ready={
+        (!isPending && detail?.id === threadConversationId && !failed) || undefined
+      }
       data-thread-scroll-anchor={rootId}
       aria-label={`スレッド：${title || "スレッド"}`}
-      data-testid={`inline-thread-${threadConversationId}`}
+      data-testid={
+        isPending ? `inline-thread-pending-${rootId}` : `inline-thread-${threadConversationId}`
+      }
       className="mt-3 rounded-[var(--radius-md)] border border-border-strong bg-background"
     >
       {/* スレッドヘッダ */}
@@ -209,19 +234,30 @@ export function InlineThread({
           <h4 className="truncate text-sm font-semibold text-foreground">
             {title.trim() || "スレッド"}
           </h4>
-          {!detail ? (
+          {!isPending && !detail ? (
             <span>{failed ? "スレッド情報を確認できません" : "スレッドを確認中"}</span>
           ) : null}
-          {failed ? (
+          {!isPending && failed ? (
             <Button variant="outline" size="sm" onClick={() => setRetry((n) => n + 1)}>
               スレッド情報を再取得
             </Button>
+          ) : null}
+          {isPendingSubmitting ? (
+            <span role="status" className="text-xs text-muted-foreground">
+              スレッド作成中…
+            </span>
           ) : null}
           {threadIsArchived ? (
             <span className="text-xs text-muted-foreground">アーカイブ済みスレッド</span>
           ) : null}
         </div>
-        <Button variant="ghost" size="sm" onClick={onClose}>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={isPendingSubmitting}
+          title={isPendingSubmitting ? "スレッド作成中は閉じられません" : undefined}
+          onClick={onClose}
+        >
           スレッドを閉じる
         </Button>
       </div>
@@ -256,79 +292,93 @@ export function InlineThread({
         </div>
       </div>
 
-      <LimitNotice
-        state={
-          detail && !session.syncError && session.hasCaughtUpToBoundary ? limitState : undefined
-        }
-      />
-      <SyncTools session={session} />
-      <div
-        ref={listRef}
-        data-sync-viewport=""
-        data-testid={`thread-message-list-${threadConversationId}`}
-        className="max-h-[min(20rem,45dvh)] overflow-y-auto [overflow-anchor:none]"
-        onScroll={(event) => {
-          session.onViewportScroll();
-          const position = captureScrollPosition(event.currentTarget);
-          if (position) conversationSessionStore.setThreadPosition(threadConversationId, position);
-        }}
-      >
-        <div ref={contentRef} className="space-y-3 p-3">
-          {session.syncError ? (
-            <FetchErrorView
-              variant={session.hasLoadedOnce ? "update" : "initial"}
-              target="スレッド"
-              lastFetchedAt={session.lastFetchedAt}
-              detail={session.syncError}
-              retrying={session.isSyncing}
-              onRetry={() => void session.syncNow()}
-            />
-          ) : null}
-          {!session.syncError && session.displayState.rows.length === 0 ? (
-            <p className="py-2 text-xs text-muted-foreground">
-              {session.hasLoadedOnce ? "返信はまだありません。" : "読み込み中…"}
-            </p>
-          ) : (
-            <div className="flex flex-col gap-3">
-              {session.displayState.rows.map((row) => (
-                <MessageRow
-                  key={`${row.kind}:${row.message_id}`}
-                  stageOne={stageOne}
-                  row={row}
-                  allRows={session.displayState.rows}
-                  jobsForOrigin={
-                    row.kind === "confirmed" ? (jobsByOrigin.get(row.message_id) ?? []) : []
-                  }
-                  membersById={membersById}
-                  projects={projects}
-                  isMainConversation={isMainConversation}
-                  viewProjectId={viewProjectId}
-                  isThread={true}
-                  isArchived={isArchived}
-                  hasZeroEnabledProviders={hasZeroEnabledProviders}
-                  hasCaughtUpToBoundary={session.hasCaughtUpToBoundary}
-                  hasSyncError={session.syncError !== null}
-                  frozenNowMs={session.lastFetchedAtMs}
-                  onSyncNow={session.syncNow}
+      {!isPending && threadConversationId !== null ? (
+        <>
+          <LimitNotice
+            state={
+              detail && !session.syncError && session.hasCaughtUpToBoundary ? limitState : undefined
+            }
+          />
+          <SyncTools session={session} />
+          <div
+            ref={listRef}
+            data-sync-viewport=""
+            data-testid={`thread-message-list-${threadConversationId}`}
+            className="max-h-[min(20rem,45dvh)] overflow-y-auto [overflow-anchor:none]"
+            onScroll={(event) => {
+              session.onViewportScroll();
+              const position = captureScrollPosition(event.currentTarget);
+              if (position)
+                conversationSessionStore.setThreadPosition(threadConversationId, position);
+            }}
+          >
+            <div ref={contentRef} className="space-y-3 p-3">
+              {session.syncError ? (
+                <FetchErrorView
+                  variant={session.hasLoadedOnce ? "update" : "initial"}
+                  target="スレッド"
+                  lastFetchedAt={session.lastFetchedAt}
+                  detail={session.syncError}
+                  retrying={session.isSyncing}
+                  onRetry={() => void session.syncNow()}
                 />
-              ))}
+              ) : null}
+              {!session.syncError && session.displayState.rows.length === 0 ? (
+                <p className="py-2 text-xs text-muted-foreground">
+                  {session.hasLoadedOnce ? "返信はまだありません。" : "読み込み中…"}
+                </p>
+              ) : (
+                <div className="flex flex-col gap-3">
+                  {session.displayState.rows.map((row) => (
+                    <MessageRow
+                      key={`${row.kind}:${row.message_id}`}
+                      stageOne={stageOne}
+                      row={row}
+                      allRows={session.displayState.rows}
+                      jobsForOrigin={
+                        row.kind === "confirmed" ? (jobsByOrigin.get(row.message_id) ?? []) : []
+                      }
+                      membersById={membersById}
+                      projects={projects}
+                      isMainConversation={isMainConversation}
+                      viewProjectId={viewProjectId}
+                      isThread={true}
+                      isArchived={isArchived}
+                      hasZeroEnabledProviders={hasZeroEnabledProviders}
+                      hasCaughtUpToBoundary={session.hasCaughtUpToBoundary}
+                      hasSyncError={session.syncError !== null}
+                      frozenNowMs={session.lastFetchedAtMs}
+                      onSyncNow={session.syncNow}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      </div>
+          </div>
 
-      <CompletionPills
-        notices={session.completedNotices}
-        ownerConversationId={threadConversationId}
-        jobs={session.jobSnapshots}
-        members={membersById}
-        jump={(notice) => void jump(notice)}
-        dismiss={(id) => session.dismissCompletedNotice(id)}
-      />
+          <CompletionPills
+            notices={session.completedNotices}
+            ownerConversationId={threadConversationId}
+            jobs={session.jobSnapshots}
+            members={membersById}
+            jump={(notice) => void jump(notice)}
+            dismiss={(id) => session.dismissCompletedNotice(id)}
+          />
+        </>
+      ) : null}
       {/* スレッド用コンポーザ */}
       <ConversationComposer
         stageOne={stageOne}
         conversationId={threadConversationId}
+        pendingThread={
+          isPending && onCreateThread
+            ? {
+                parentConversationId: parentId,
+                rootMessageId: rootId,
+                onCreateThread,
+              }
+            : undefined
+        }
         targetLabel={title.trim() || "スレッド"}
         candidateMembers={candidateMembers}
         membersLoading={membersLoading}

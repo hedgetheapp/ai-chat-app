@@ -207,7 +207,7 @@ export function RolesScreen() {
             disabled={blocked}
             onClick={() => begin()}
           >
-            ＋新規追加
+            + 新規追加
           </button>
         ) : undefined
       }

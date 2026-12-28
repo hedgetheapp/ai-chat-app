@@ -8,9 +8,61 @@ const MAX_SUBSCRIPTIONS = 64;
 const RATE_LIMIT_PER_MINUTE = 60;
 const RATE_WINDOW_MS = 60_000;
 const AGGREGATION_WINDOW_MS = 250;
+const LIVE_FLUSH_MS = 200;
+const LIVE_TTL_MS = 120_000;
+const MAX_LIVE_JOBS = 64;
+const MAX_LIVE_PHASE_BYTES = 128;
+const MAX_LIVE_TEXT_BYTES = 384;
+
+const LIVE_KEYS = [
+  "conversation_id",
+  "job_id",
+  "attempt_generation",
+  "seq",
+  "kind",
+  "phase",
+  "live_text",
+  "updated_at",
+  "deliver",
+] as const;
+const LIVE_CLEAR_KEYS = ["job_id"] as const;
 
 const UTF8_ENCODER = new TextEncoder();
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+
+type LiveProgressKind = "phase" | "public_summary";
+
+type LiveProgressState = {
+  job_id: string;
+  conversation_id: string;
+  attempt_generation: number;
+  seq: number;
+  kind: LiveProgressKind;
+  phase: string | null;
+  live_text: string | null;
+  updated_at: string;
+};
+
+type LiveProgressEntry = {
+  state: LiveProgressState;
+  updatedAtMs: number;
+  receivedAtMs: number;
+};
+
+type LiveProgressFrame = LiveProgressState & {
+  v: 1;
+  type: "live_progress";
+};
+
+type LivePayload = LiveProgressState & {
+  deliver: boolean;
+};
+
+type PendingLiveBucket = {
+  flushAtMs: number;
+  jobs: Map<string, LiveProgressFrame>;
+};
 
 type PendingChanged = {
   windowEndMs: number;
@@ -54,9 +106,103 @@ function isUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_PATTERN.test(value);
 }
 
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isIsoTimestamp(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    ISO_TIMESTAMP_PATTERN.test(value) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
+function utf8Length(value: string): number {
+  return UTF8_ENCODER.encode(value).byteLength;
+}
+
 function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
   const allowedSet = new Set(allowed);
   return Object.keys(value).every((key) => allowedSet.has(key));
+}
+
+function hasExactKeys(value: Record<string, unknown>, required: readonly string[]): boolean {
+  const keys = Object.keys(value);
+  if (keys.length !== required.length) return false;
+  const requiredSet = new Set(required);
+  return keys.every((key) => requiredSet.has(key));
+}
+
+function parseLivePayload(value: unknown): LivePayload | null {
+  if (!isRecord(value) || !hasExactKeys(value, LIVE_KEYS)) return null;
+
+  const {
+    conversation_id,
+    job_id,
+    attempt_generation,
+    seq,
+    kind,
+    phase,
+    live_text,
+    updated_at,
+    deliver,
+  } = value;
+
+  if (
+    !isNonEmptyString(conversation_id) ||
+    !isNonEmptyString(job_id) ||
+    !isPositiveSafeInteger(attempt_generation) ||
+    !isPositiveSafeInteger(seq) ||
+    !isIsoTimestamp(updated_at) ||
+    typeof deliver !== "boolean"
+  ) {
+    return null;
+  }
+
+  if (kind === "phase") {
+    if (
+      !isNonEmptyString(phase) ||
+      utf8Length(phase) > MAX_LIVE_PHASE_BYTES ||
+      live_text !== null
+    ) {
+      return null;
+    }
+    return {
+      conversation_id,
+      job_id,
+      attempt_generation,
+      seq,
+      kind,
+      phase,
+      live_text: null,
+      updated_at,
+      deliver,
+    };
+  }
+
+  if (kind === "public_summary") {
+    if (
+      typeof live_text !== "string" ||
+      utf8Length(live_text) > MAX_LIVE_TEXT_BYTES ||
+      phase !== null
+    ) {
+      return null;
+    }
+    return {
+      conversation_id,
+      job_id,
+      attempt_generation,
+      seq,
+      kind,
+      phase: null,
+      live_text,
+      updated_at,
+      deliver,
+    };
+  }
+
+  return null;
 }
 
 function extractRequestId(value: unknown): string | undefined {
@@ -140,6 +286,8 @@ function consumeRate(connection: WebSyncConnection, now: number, exempt: boolean
 
 export class WebSyncHub extends DurableObject<WorkerEnv> {
   private queue: Promise<void> = Promise.resolve();
+  private liveByJob = new Map<string, LiveProgressEntry>();
+  private pendingLive = new Map<WebSocket, PendingLiveBucket>();
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -164,6 +312,12 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
       }
       if (pathname === "/notify" && request.method === "POST") {
         return await this.runExclusive(() => this.handleNotify(request));
+      }
+      if (pathname === "/live" && request.method === "POST") {
+        return await this.runExclusive(() => this.handleLive(request));
+      }
+      if (pathname === "/live-clear" && request.method === "POST") {
+        return await this.runExclusive(() => this.handleLiveClear(request));
       }
       return new Response(null, { status: 404 });
     } catch {
@@ -281,6 +435,163 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
       }
     }
 
+    await this.schedule();
+    return new Response(null, { status: 200 });
+  }
+
+  private removePendingLiveJob(jobId: string): void {
+    for (const [socket, bucket] of this.pendingLive) {
+      if (!bucket.jobs.delete(jobId)) continue;
+      if (bucket.jobs.size === 0) {
+        this.pendingLive.delete(socket);
+      }
+    }
+  }
+
+  private removePendingLiveConversation(socket: WebSocket, conversationId: string): void {
+    const bucket = this.pendingLive.get(socket);
+    if (!bucket) return;
+    for (const [jobId, frame] of bucket.jobs) {
+      if (frame.conversation_id === conversationId) {
+        bucket.jobs.delete(jobId);
+      }
+    }
+    if (bucket.jobs.size === 0) {
+      this.pendingLive.delete(socket);
+    }
+  }
+
+  private evictOldestLiveIfNeeded(): string | null {
+    if (this.liveByJob.size <= MAX_LIVE_JOBS) return null;
+
+    let oldestJobId: string | null = null;
+    let oldestUpdatedAtMs = Infinity;
+    for (const [jobId, entry] of this.liveByJob) {
+      if (entry.updatedAtMs < oldestUpdatedAtMs) {
+        oldestUpdatedAtMs = entry.updatedAtMs;
+        oldestJobId = jobId;
+      }
+    }
+
+    if (oldestJobId !== null) {
+      this.liveByJob.delete(oldestJobId);
+      this.removePendingLiveJob(oldestJobId);
+    }
+    return oldestJobId;
+  }
+
+  private async handleLive(request: Request): Promise<Response> {
+    let raw: unknown;
+    try {
+      raw = await request.json();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+
+    const parsed = parseLivePayload(raw);
+    if (!parsed) {
+      return new Response(null, { status: 400 });
+    }
+
+    const existing = this.liveByJob.get(parsed.job_id);
+    if (existing) {
+      if (parsed.attempt_generation < existing.state.attempt_generation) {
+        return new Response(null, { status: 200 });
+      }
+      if (
+        parsed.attempt_generation === existing.state.attempt_generation &&
+        parsed.seq <= existing.state.seq
+      ) {
+        return new Response(null, { status: 200 });
+      }
+    }
+
+    const now = Date.now();
+    const state: LiveProgressState = {
+      job_id: parsed.job_id,
+      conversation_id: parsed.conversation_id,
+      attempt_generation: parsed.attempt_generation,
+      seq: parsed.seq,
+      kind: parsed.kind,
+      phase: parsed.phase,
+      live_text: parsed.live_text,
+      updated_at: parsed.updated_at,
+    };
+
+    this.liveByJob.set(parsed.job_id, {
+      state,
+      updatedAtMs: Date.parse(parsed.updated_at),
+      receivedAtMs: now,
+    });
+
+    const evictedJobId = this.evictOldestLiveIfNeeded();
+    if (evictedJobId === parsed.job_id) {
+      await this.schedule();
+      return new Response(null, { status: 200 });
+    }
+
+    if (!parsed.deliver) {
+      this.removePendingLiveJob(parsed.job_id);
+      await this.schedule();
+      return new Response(null, { status: 200 });
+    }
+
+    const frame: LiveProgressFrame = {
+      v: 1,
+      type: "live_progress",
+      ...state,
+    };
+
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket.readyState !== WebSocket.OPEN) {
+        this.pendingLive.delete(socket);
+        continue;
+      }
+
+      const connection = readConnection(socket);
+      if (!connection) {
+        this.pendingLive.delete(socket);
+        closeSocket(socket, 1000);
+        continue;
+      }
+
+      if (now >= connection.expiresAtMs) {
+        this.closeAndDiscard(socket);
+        continue;
+      }
+
+      if (!connection.subscriptions.includes(parsed.conversation_id)) continue;
+
+      let bucket = this.pendingLive.get(socket);
+      if (!bucket) {
+        bucket = { flushAtMs: now + LIVE_FLUSH_MS, jobs: new Map() };
+        this.pendingLive.set(socket, bucket);
+      }
+      bucket.jobs.set(parsed.job_id, frame);
+    }
+
+    await this.schedule();
+    return new Response(null, { status: 200 });
+  }
+
+  private async handleLiveClear(request: Request): Promise<Response> {
+    let payload: unknown;
+    try {
+      payload = await request.json();
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+
+    if (
+      !isRecord(payload) ||
+      !hasExactKeys(payload, LIVE_CLEAR_KEYS) ||
+      !isNonEmptyString(payload.job_id)
+    ) {
+      return new Response(null, { status: 400 });
+    }
+
+    this.liveByJob.delete(payload.job_id);
+    this.removePendingLiveJob(payload.job_id);
     await this.schedule();
     return new Response(null, { status: 200 });
   }
@@ -405,6 +716,7 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     const subscriptions = rateConnection.subscriptions.filter((id) => id !== conversationId);
     const pending = { ...rateConnection.pending };
     delete pending[conversationId];
+    this.removePendingLiveConversation(socket, conversationId);
 
     const updated: WebSyncConnection = {
       ...rateConnection,
@@ -494,10 +806,9 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     }
   }
 
-  private async sendValidated(
+  private async validateSocketSession(
     socket: WebSocket,
     connection: WebSyncConnection,
-    payload: unknown,
     invalidCloseCode = 1000,
   ): Promise<boolean> {
     if (socket.readyState !== WebSocket.OPEN) return false;
@@ -521,6 +832,16 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
       return false;
     }
 
+    return true;
+  }
+
+  private sendPrevalidated(socket: WebSocket, payload: unknown): boolean {
+    if (socket.readyState !== WebSocket.OPEN) {
+      this.discardPending(socket);
+      closeSocket(socket, 1000);
+      return false;
+    }
+
     try {
       socket.send(JSON.stringify(payload));
       return true;
@@ -531,17 +852,30 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     }
   }
 
+  private async sendValidated(
+    socket: WebSocket,
+    connection: WebSyncConnection,
+    payload: unknown,
+    invalidCloseCode = 1000,
+  ): Promise<boolean> {
+    const valid = await this.validateSocketSession(socket, connection, invalidCloseCode);
+    if (!valid) return false;
+    return this.sendPrevalidated(socket, payload);
+  }
+
   private persist(socket: WebSocket, connection: WebSyncConnection): boolean {
     try {
       socket.serializeAttachment(connection);
       return true;
     } catch {
+      this.pendingLive.delete(socket);
       closeSocket(socket, 1000);
       return false;
     }
   }
 
   private discardPending(socket: WebSocket): void {
+    this.pendingLive.delete(socket);
     const connection = readConnection(socket);
     if (!connection) return;
     if (Object.keys(connection.pending).length === 0) return;
@@ -588,17 +922,29 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     closeSocket(socket, 1008);
   }
 
+  private pruneClosedPendingLive(openSockets: Set<WebSocket>): void {
+    for (const socket of this.pendingLive.keys()) {
+      if (!openSockets.has(socket)) {
+        this.pendingLive.delete(socket);
+      }
+    }
+  }
+
   private async schedule(): Promise<void> {
     let next = Infinity;
+    const openSockets = new Set<WebSocket>();
 
     for (const socket of this.ctx.getWebSockets()) {
       if (socket.readyState !== WebSocket.OPEN) continue;
 
       const connection = readConnection(socket);
       if (!connection) {
+        this.pendingLive.delete(socket);
         closeSocket(socket, 1000);
         continue;
       }
+
+      openSockets.add(socket);
 
       if (connection.expiresAtMs < next) {
         next = connection.expiresAtMs;
@@ -608,6 +954,21 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
         if (entry.windowEndMs < next) {
           next = entry.windowEndMs;
         }
+      }
+    }
+
+    this.pruneClosedPendingLive(openSockets);
+
+    for (const bucket of this.pendingLive.values()) {
+      if (bucket.flushAtMs < next) {
+        next = bucket.flushAtMs;
+      }
+    }
+
+    for (const entry of this.liveByJob.values()) {
+      const expiresAtMs = entry.receivedAtMs + LIVE_TTL_MS;
+      if (expiresAtMs < next) {
+        next = expiresAtMs;
       }
     }
 
@@ -622,11 +983,27 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
   private async handleAlarm(): Promise<void> {
     const now = Date.now();
 
+    for (const [jobId, entry] of this.liveByJob) {
+      if (now - entry.receivedAtMs >= LIVE_TTL_MS) {
+        this.liveByJob.delete(jobId);
+        this.removePendingLiveJob(jobId);
+      }
+    }
+
+    const openSockets = new Set<WebSocket>();
     for (const socket of this.ctx.getWebSockets()) {
+      if (socket.readyState === WebSocket.OPEN) {
+        openSockets.add(socket);
+      }
+    }
+    this.pruneClosedPendingLive(openSockets);
+
+    for (const socket of openSockets) {
       if (socket.readyState !== WebSocket.OPEN) continue;
 
       const connection = readConnection(socket);
       if (!connection) {
+        this.pendingLive.delete(socket);
         closeSocket(socket, 1000);
         continue;
       }
@@ -650,20 +1027,45 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
         }
       }
 
-      if (!hasDue) continue;
+      let updated: WebSyncConnection = connection;
+      if (hasDue) {
+        updated = { ...connection, pending };
+        if (!this.persist(socket, updated)) continue;
+      }
 
-      const updated: WebSyncConnection = { ...connection, pending };
-      if (!this.persist(socket, updated)) continue;
+      const liveFrames: LiveProgressFrame[] = [];
+      const bucket = this.pendingLive.get(socket);
+      if (bucket && bucket.flushAtMs <= now) {
+        this.pendingLive.delete(socket);
+        for (const frame of bucket.jobs.values()) {
+          if (updated.subscriptions.includes(frame.conversation_id)) {
+            liveFrames.push(frame);
+          }
+        }
+      }
 
-      if (trailingConversations.length === 0) continue;
+      if (trailingConversations.length === 0 && liveFrames.length === 0) continue;
 
+      const valid = await this.validateSocketSession(socket, updated);
+      if (!valid) continue;
+
+      let ok = true;
       for (const conversationId of trailingConversations) {
-        const sent = await this.sendValidated(socket, updated, {
-          v: 1,
-          type: "changed",
-          conversation_id: conversationId,
-        });
-        if (!sent) break;
+        if (
+          !this.sendPrevalidated(socket, {
+            v: 1,
+            type: "changed",
+            conversation_id: conversationId,
+          })
+        ) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+
+      for (const frame of liveFrames) {
+        if (!this.sendPrevalidated(socket, frame)) break;
       }
     }
 
@@ -676,9 +1078,13 @@ export class WebSyncHub extends DurableObject<WorkerEnv> {
     });
   }
 
-  override webSocketClose(): void {}
+  override webSocketClose(socket?: WebSocket): void {
+    if (socket) this.pendingLive.delete(socket);
+  }
 
-  override webSocketError(): void {}
+  override webSocketError(socket?: WebSocket): void {
+    if (socket) this.pendingLive.delete(socket);
+  }
 
   override async alarm(): Promise<void> {
     await this.runExclusive(() => this.handleAlarm());

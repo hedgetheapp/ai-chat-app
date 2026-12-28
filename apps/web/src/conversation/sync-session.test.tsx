@@ -21,6 +21,7 @@ import {
   OutboxEngine,
 } from "../lib/outbox";
 import { buildConversationDisplayRows } from "../lib/outbox/display";
+import * as conversationApi from "./api";
 import { parseConversationSyncResponse } from "./api";
 import { LimitNotice, scopedThreadInfo, ThreadEntrance } from "./stage-one";
 import { conversationSessionStore } from "./store";
@@ -33,7 +34,11 @@ import {
   useConversationSyncSession,
 } from "./sync-session";
 import type { ConversationSyncResponse, SyncJobSnapshot } from "./types";
-import { getSharedWebSyncClient, type WebSyncClient } from "./web-sync-client";
+import {
+  getSharedWebSyncClient,
+  type LiveProgressFrame,
+  type WebSyncClient,
+} from "./web-sync-client";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -2126,8 +2131,9 @@ describe("useConversationSyncSession (判断2・4)", () => {
       if (bad !== undefined) body.b9_revision = bad;
       const parsed = parseConversationSyncResponse(body);
       expect(parsed).not.toBeNull();
-      expect(parsed?.b9_revision).toBeUndefined();
-      expect(Object.prototype.hasOwnProperty.call(parsed, "b9_revision")).toBe(false);
+      if (!parsed) throw new Error("expected parsed sync response");
+      expect(parsed.b9_revision).toBeUndefined();
+      expect(Object.hasOwn(parsed, "b9_revision")).toBe(false);
     }
     expect(parseConversationSyncResponse(rawSyncBody({ b9_revision: 0 }))?.b9_revision).toBe(0);
     expect(
@@ -2791,5 +2797,701 @@ describe("WebSyncClient single instance between OutboxProvider and Session (R1)"
       vi.runAllTimers();
     });
     engine.stop();
+  });
+});
+
+describe("live_progress overlay and reconciliation (単位C)", () => {
+  type LiveAwareJob = SyncJobSnapshot & {
+    readonly live_generation?: number | null;
+    readonly live_seq?: number | null;
+    readonly job_generation?: number | null;
+  };
+  type FakeSocketHandler = (ev: { data?: string }) => void;
+
+  class LiveFakeWebSocket {
+    static instances: LiveFakeWebSocket[] = [];
+    readyState = 0;
+    sent: string[] = [];
+    private handlers = new Map<string, Set<FakeSocketHandler>>();
+
+    constructor(_url: string) {
+      LiveFakeWebSocket.instances.push(this);
+    }
+    addEventListener(type: string, fn: FakeSocketHandler): void {
+      if (!this.handlers.has(type)) this.handlers.set(type, new Set());
+      this.handlers.get(type)?.add(fn);
+    }
+    removeEventListener(type: string, fn: FakeSocketHandler): void {
+      this.handlers.get(type)?.delete(fn);
+    }
+    send(data: string): void {
+      this.sent.push(data);
+    }
+    close(): void {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.dispatch("close", {});
+    }
+    open(): void {
+      this.readyState = 1;
+      this.dispatch("open", {});
+    }
+    serverMessage(data: string): void {
+      this.dispatch("message", { data });
+    }
+    serverClose(): void {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.dispatch("close", {});
+    }
+    ackSubscribe(conversationId: string): void {
+      const req = this.sent
+        .filter((s) => s.startsWith("{"))
+        .map((s) => JSON.parse(s) as Record<string, unknown>)
+        .filter((f) => f.type === "subscribe" && f.conversation_id === conversationId)
+        .at(-1);
+      if (!req || typeof req.request_id !== "string") {
+        throw new Error(`no subscribe frame for ${conversationId}`);
+      }
+      this.serverMessage(
+        JSON.stringify({
+          v: 1,
+          type: "subscribed",
+          request_id: req.request_id,
+          conversation_id: conversationId,
+          subscription_epoch: 1,
+          subscriptions: [conversationId],
+        }),
+      );
+    }
+    sendLive(overrides: Partial<LiveProgressFrame> & Record<string, unknown> = {}): void {
+      this.serverMessage(
+        JSON.stringify({
+          v: 1,
+          type: "live_progress",
+          conversation_id: "conv-live",
+          job_id: "job-1",
+          attempt_generation: 2,
+          seq: 1,
+          kind: "public_summary",
+          phase: null,
+          live_text: "調査中",
+          updated_at: "2026-12-27T00:00:00.000Z",
+          ...overrides,
+        }),
+      );
+    }
+    private dispatch(type: string, ev: { data?: string }): void {
+      for (const fn of [...(this.handlers.get(type) ?? [])]) fn(ev);
+    }
+  }
+
+  function makeLiveJob(overrides: Partial<LiveAwareJob> = {}): LiveAwareJob {
+    return {
+      ...makeJob({ job_id: "job-1", message_id: "msg-1", status: "running" }),
+      job_generation: 2,
+      live_generation: 2,
+      live_seq: 1,
+      live_phase: "確認中",
+      live_summary: null,
+      ...overrides,
+    };
+  }
+
+  function makeLiveSyncResponse(
+    jobs: readonly LiveAwareJob[],
+    conversationId = "conv-live",
+  ): ConversationSyncResponse {
+    return makeSyncResponse({
+      conversation_id: conversationId,
+      job_snapshot: jobs as readonly SyncJobSnapshot[],
+    });
+  }
+
+  const enginesToStop: OutboxEngine[] = [];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubEnv("VITE_WEB_SYNC_MODE", "primary");
+    LiveFakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", LiveFakeWebSocket);
+    getSharedWebSyncClient().disconnect();
+  });
+
+  afterEach(() => {
+    cleanup();
+    for (const engine of enginesToStop.splice(0)) {
+      engine.stop();
+    }
+    getSharedWebSyncClient().disconnect();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function mountLiveSession(
+    engine: OutboxEngine,
+    conversationId = "conv-live",
+    options?: { readonly visible?: boolean; readonly enabled?: boolean },
+  ) {
+    enginesToStop.push(engine);
+    return renderHook(
+      (props: { visible?: boolean; enabled?: boolean }) =>
+        useConversationSyncSession(conversationId, props),
+      {
+        initialProps: options ?? { visible: true, enabled: true },
+        wrapper: ({ children }) => (
+          <OutboxTestWrapper engine={engine}>{children}</OutboxTestWrapper>
+        ),
+      },
+    );
+  }
+
+  it("適用条件3点を満たす時だけオーバーレイが重なり、kind ごとに置換される（回復行なしでも表示可）", async () => {
+    let responseJobs: LiveAwareJob[] = [
+      makeLiveJob({
+        job_generation: 2,
+        live_generation: null,
+        live_seq: null,
+        live_phase: null,
+        live_summary: null,
+      }),
+    ];
+    vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () =>
+      makeLiveSyncResponse(responseJobs),
+    );
+
+    const engine = createTestEngine("live-overlay-apply");
+    const { result } = mountLiveSession(engine);
+
+    const ws = LiveFakeWebSocket.instances[0]!;
+    ws.open();
+    // ack 前に届くフレームは無視される
+    ws.sendLive({ seq: 1, kind: "phase", phase: "早着", live_text: null });
+
+    await act(async () => {
+      ws.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_phase).toBeNull();
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+
+    // 回復行が無くても job_generation が一致する有効オーバーレイなら表示される
+    await act(async () => {
+      ws.sendLive({ seq: 1, kind: "phase", phase: "調査開始", live_text: null });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_phase).toBe("調査開始");
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+
+    // public_summary はスナップショット置換で phase を null に戻して要約を表示する
+    await act(async () => {
+      ws.sendLive({ seq: 2, kind: "public_summary", phase: null, live_text: "ログを確認中" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_phase).toBeNull();
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("ログを確認中");
+
+    // 終端がスナップショットに現れたらオーバーレイを捨てて進捗を出さない
+    responseJobs = [
+      makeLiveJob({
+        status: "completed",
+        job_generation: 2,
+        live_generation: 2,
+        live_seq: 5,
+        live_phase: "残り工程",
+        live_summary: "残り要約",
+      }),
+    ];
+    await act(async () => {
+      await result.current.syncNow();
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.status).toBe("completed");
+    expect(result.current.jobSnapshots[0]?.live_phase).toBeNull();
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+
+    // 終端後の遅着フレームでも復活しない
+    await act(async () => {
+      ws.sendLive({ seq: 6, kind: "public_summary", phase: null, live_text: "遅着要約" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+  });
+
+  it("job_generation 不明または回復行・オーバーレイの世代不一致では進捗を表示しない", async () => {
+    let responseJobs: LiveAwareJob[] = [
+      makeLiveJob({
+        job_generation: undefined,
+        live_generation: 2,
+        live_seq: 1,
+        live_phase: "不明世代工程",
+        live_summary: "不明世代要約",
+      }),
+    ];
+    vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () =>
+      makeLiveSyncResponse(responseJobs),
+    );
+
+    const engine = createTestEngine("live-overlay-generation");
+    const { result } = mountLiveSession(engine);
+
+    const ws = LiveFakeWebSocket.instances[0]!;
+    ws.open();
+    await act(async () => {
+      ws.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_phase).toBeNull();
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+
+    // 現在世代不明の間はオーバーレイも出さない
+    await act(async () => {
+      ws.sendLive({ attempt_generation: 2, seq: 1, live_text: "世代不明中" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+
+    // 現在世代が 3 になり、回復行が旧世代 2 のまま → どちらも表示しない
+    responseJobs = [
+      makeLiveJob({
+        job_generation: 3,
+        live_generation: 2,
+        live_seq: 9,
+        live_phase: "旧世代回復行",
+        live_summary: "旧世代回復要約",
+      }),
+    ];
+    await act(async () => {
+      await result.current.syncNow();
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_phase).toBeNull();
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+
+    // 旧世代のオーバーレイは無視される
+    await act(async () => {
+      ws.sendLive({ attempt_generation: 2, seq: 10, live_text: "旧世代オーバーレイ" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+
+    // 新世代（3）のオーバーレイは seq 期待値がリセットされ、そのまま表示される
+    await act(async () => {
+      ws.sendLive({ attempt_generation: 3, seq: 1, live_text: "新世代進捗" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("新世代進捗");
+  });
+
+  it("欠番で最新フレームを表示しつつ reconcile を1回発火し、逆行・重複は捨てる", async () => {
+    const syncMock = vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () =>
+      makeLiveSyncResponse([
+        makeLiveJob({
+          job_generation: 2,
+          live_generation: 2,
+          live_seq: 1,
+          live_phase: "初期工程",
+          live_summary: null,
+        }),
+      ]),
+    );
+
+    const engine = createTestEngine("live-overlay-gap");
+    const { result } = mountLiveSession(engine);
+
+    const ws = LiveFakeWebSocket.instances[0]!;
+    ws.open();
+    await act(async () => {
+      ws.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+    expect(syncMock).toHaveBeenCalledTimes(1);
+
+    // seq: 1 → 2（連番）：reconcile は発火しない
+    await act(async () => {
+      ws.sendLive({ seq: 1, kind: "public_summary", phase: null, live_text: "s1" });
+      ws.sendLive({ seq: 2, kind: "public_summary", phase: null, live_text: "s2" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("s2");
+    expect(syncMock).toHaveBeenCalledTimes(1);
+
+    // 重複・逆行（seq: 2 / seq: 1）は捨てられる
+    await act(async () => {
+      ws.sendLive({ seq: 2, kind: "public_summary", phase: null, live_text: "dup" });
+      ws.sendLive({ seq: 1, kind: "public_summary", phase: null, live_text: "old" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("s2");
+    expect(syncMock).toHaveBeenCalledTimes(1);
+
+    // 欠番（seq: 2 → 4）：表示は最新フレーム s4 へ更新しつつ reconcile を1回発火
+    await act(async () => {
+      ws.sendLive({ seq: 4, kind: "public_summary", phase: null, live_text: "s4" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("s4");
+    expect(syncMock).toHaveBeenCalledTimes(2);
+
+    // 次の連番（seq: 5）では追加 reconcile は発火しない
+    await act(async () => {
+      ws.sendLive({ seq: 5, kind: "public_summary", phase: null, live_text: "s5" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("s5");
+    expect(syncMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reconcile で進捗文が逆行せず、失敗時は現状維持し、追いつけば収束する", async () => {
+    let mode: "stale" | "error" | "caught_up" = "stale";
+    vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () => {
+      if (mode === "error") {
+        throw new conversationApi.ConversationApiError("server error", 500);
+      }
+      if (mode === "stale") {
+        return makeLiveSyncResponse([
+          makeLiveJob({
+            job_generation: 2,
+            live_generation: 2,
+            live_seq: 3,
+            live_phase: null,
+            live_summary: "古い回復行",
+          }),
+        ]);
+      }
+      return makeLiveSyncResponse([
+        makeLiveJob({
+          job_generation: 2,
+          live_generation: 2,
+          live_seq: 6,
+          live_phase: null,
+          live_summary: "正本の最新文",
+        }),
+      ]);
+    });
+
+    const engine = createTestEngine("live-overlay-reconcile");
+    const { result } = mountLiveSession(engine);
+
+    const ws = LiveFakeWebSocket.instances[0]!;
+    ws.open();
+    await act(async () => {
+      ws.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+
+    // seq: 5 のオーバーレイを適用
+    await act(async () => {
+      ws.sendLive({ seq: 5, kind: "public_summary", phase: null, live_text: "新しいライブ文" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("新しいライブ文");
+
+    // reconcile が古い回復行（live_seq: 3）を返しても逆行させない
+    await act(async () => {
+      await result.current.syncNow();
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("新しいライブ文");
+
+    // reconcile が失敗しても表示は現状維持
+    mode = "error";
+    await act(async () => {
+      await result.current.syncNow();
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("新しいライブ文");
+
+    // スナップショットの live_seq（6）が追いついたら正本へ収束する
+    mode = "caught_up";
+    await act(async () => {
+      await result.current.syncNow();
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("正本の最新文");
+  });
+
+  it("購読解除後はオーバーレイを撤去し、遅着フレームでも復活しない", async () => {
+    vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () =>
+      makeLiveSyncResponse([
+        makeLiveJob({
+          job_generation: 2,
+          live_generation: 2,
+          live_seq: 1,
+          live_phase: "回復工程",
+          live_summary: null,
+        }),
+      ]),
+    );
+
+    const engine = createTestEngine("live-overlay-unsubscribe");
+    const { result, rerender } = mountLiveSession(engine, "conv-live", {
+      visible: true,
+      enabled: true,
+    });
+
+    const ws = LiveFakeWebSocket.instances[0]!;
+    ws.open();
+    await act(async () => {
+      ws.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      ws.sendLive({ seq: 2, kind: "public_summary", phase: null, live_text: "購読中の進捗" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("購読中の進捗");
+
+    // 非表示化で購読解除 → オーバーレイ即撤去（回復行に戻る）
+    await act(async () => {
+      rerender({ visible: false, enabled: true });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+    expect(result.current.jobSnapshots[0]?.live_phase).toBe("回復工程");
+
+    // 遅着フレームでも復活しない
+    await act(async () => {
+      ws.sendLive({ seq: 3, kind: "public_summary", phase: null, live_text: "遅着進捗" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+  });
+
+  it("degraded 中はオーバーレイを外しつつ回復行を表示継続し、再接続後に reconcile する", async () => {
+    const syncMock = vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () =>
+      makeLiveSyncResponse([
+        makeLiveJob({
+          job_generation: 2,
+          live_generation: 2,
+          live_seq: 1,
+          live_phase: "回復工程",
+          live_summary: null,
+        }),
+      ]),
+    );
+
+    const engine = createTestEngine("live-overlay-degraded");
+    const { result } = mountLiveSession(engine);
+
+    const ws1 = LiveFakeWebSocket.instances[0]!;
+    ws1.open();
+    await act(async () => {
+      ws1.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      ws1.sendLive({ seq: 2, kind: "public_summary", phase: null, live_text: "ライブ要約" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("ライブ要約");
+
+    // 一時切断（degraded）：オーバーレイは撤去、回復行は継続
+    await act(async () => {
+      ws1.serverClose();
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+    expect(result.current.jobSnapshots[0]?.live_phase).toBe("回復工程");
+
+    // 再接続＋ack で reconcile が再実行される
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ ok: true }, 200));
+    const callsBeforeReconnect = syncMock.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+      await flushMicrotasks();
+    });
+    const ws2 = LiveFakeWebSocket.instances[1]!;
+    expect(ws2).toBeTruthy();
+    ws2.open();
+    await act(async () => {
+      ws2.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+    expect(syncMock.mock.calls.length).toBeGreaterThan(callsBeforeReconnect);
+  });
+
+  it("セッション失効（disconnect）でオーバーレイも回復行も撤去し、遅着フレームでも復活しない", async () => {
+    vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () =>
+      makeLiveSyncResponse([
+        makeLiveJob({
+          job_generation: 2,
+          live_generation: 2,
+          live_seq: 1,
+          live_phase: "回復工程",
+          live_summary: "回復要約",
+        }),
+      ]),
+    );
+
+    const engine = createTestEngine("live-overlay-invalidated");
+    const { result } = mountLiveSession(engine);
+
+    const ws = LiveFakeWebSocket.instances[0]!;
+    ws.open();
+    await act(async () => {
+      ws.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      ws.sendLive({ seq: 2, kind: "public_summary", phase: null, live_text: "失効前ライブ" });
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_summary).toBe("失効前ライブ");
+
+    await act(async () => {
+      getSharedWebSyncClient().disconnect();
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_phase).toBeNull();
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+
+    // 遅着フレーム・再同期しても同一セッション上では復活しない
+    await act(async () => {
+      ws.sendLive({ seq: 3, kind: "public_summary", phase: null, live_text: "失効後遅着" });
+      await result.current.syncNow();
+      await flushMicrotasks();
+    });
+    expect(result.current.jobSnapshots[0]?.live_phase).toBeNull();
+    expect(result.current.jobSnapshots[0]?.live_summary).toBeNull();
+  });
+
+  it("失効後のクライアント交代と再投影だけでは失効前の回復値が復活せず、新しい /sync でのみ表示を再開する", async () => {
+    let phase: "initial" | "fail" | "recovered" = "initial";
+    vi.spyOn(conversationApi, "syncConversationApi").mockImplementation(async () => {
+      if (phase === "fail") {
+        throw new conversationApi.ConversationApiError("temporary error", 503);
+      }
+      if (phase === "recovered") {
+        return makeLiveSyncResponse([
+          makeLiveJob({
+            job_id: "job-1",
+            message_id: "msg-1",
+            job_generation: 2,
+            live_generation: 2,
+            live_seq: 5,
+            live_phase: "再確認工程",
+            live_summary: "再確認要約",
+          }),
+          makeLiveJob({
+            job_id: "job-2",
+            message_id: "msg-2",
+            job_generation: 2,
+            live_generation: null,
+            live_seq: null,
+            live_phase: null,
+            live_summary: null,
+          }),
+        ]);
+      }
+      return makeLiveSyncResponse([
+        makeLiveJob({
+          job_id: "job-1",
+          message_id: "msg-1",
+          job_generation: 2,
+          live_generation: 2,
+          live_seq: 1,
+          live_phase: "回復工程",
+          live_summary: "回復要約",
+        }),
+        makeLiveJob({
+          job_id: "job-2",
+          message_id: "msg-2",
+          job_generation: 2,
+          live_generation: null,
+          live_seq: null,
+          live_phase: null,
+          live_summary: null,
+        }),
+      ]);
+    });
+
+    const engine = createTestEngine("live-overlay-client-handover-no-revive");
+    const { result, rerender } = mountLiveSession(engine, "conv-live", {
+      visible: true,
+      enabled: true,
+    });
+
+    const firstClient = getSharedWebSyncClient();
+    const ws1 = LiveFakeWebSocket.instances[0]!;
+    ws1.open();
+    await act(async () => {
+      ws1.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      ws1.sendLive({
+        job_id: "job-1",
+        attempt_generation: 2,
+        seq: 2,
+        kind: "public_summary",
+        phase: null,
+        live_text: "失効前ライブ",
+      });
+      await flushMicrotasks();
+    });
+    const job1Before = result.current.jobSnapshots.find((j) => j.job_id === "job-1");
+    expect(job1Before?.live_phase).toBeNull();
+    expect(job1Before?.live_summary).toBe("失効前ライブ");
+
+    // 失効：オーバーレイも回復値も撤去される
+    await act(async () => {
+      firstClient.disconnect();
+      await flushMicrotasks();
+    });
+    const job1Invalidated = result.current.jobSnapshots.find((j) => j.job_id === "job-1");
+    expect(job1Invalidated?.live_phase).toBeNull();
+    expect(job1Invalidated?.live_summary).toBeNull();
+
+    // クライアント世代交代・再購読（/sync 再確認はまだ失敗しており正本を取得できていない）
+    phase = "fail";
+    await act(async () => {
+      rerender({ visible: false, enabled: true });
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      rerender({ visible: true, enabled: true });
+      await flushMicrotasks();
+    });
+    const secondClient = getSharedWebSyncClient();
+    expect(secondClient).not.toBe(firstClient);
+    const ws2 = LiveFakeWebSocket.instances[1]!;
+    expect(ws2).toBeTruthy();
+    ws2.open();
+    await act(async () => {
+      ws2.ackSubscribe("conv-live");
+      await flushMicrotasks();
+    });
+
+    // job-2 宛の live フレームで /sync を介さない再投影が走っても、job-1 の失効前回復値は復活しない
+    await act(async () => {
+      ws2.sendLive({
+        job_id: "job-2",
+        attempt_generation: 2,
+        seq: 1,
+        kind: "public_summary",
+        phase: null,
+        live_text: "ジョブ2進捗",
+      });
+      await flushMicrotasks();
+    });
+    const job2After = result.current.jobSnapshots.find((j) => j.job_id === "job-2");
+    expect(job2After?.live_summary).toBe("ジョブ2進捗");
+    const job1AfterReproject = result.current.jobSnapshots.find((j) => j.job_id === "job-1");
+    expect(job1AfterReproject?.live_phase).toBeNull();
+    expect(job1AfterReproject?.live_summary).toBeNull();
+
+    // 新しい /sync 応答で job-1 の現在値が確認できたら表示を再開する
+    phase = "recovered";
+    await act(async () => {
+      await result.current.syncNow();
+      await flushMicrotasks();
+    });
+    const job1Recovered = result.current.jobSnapshots.find((j) => j.job_id === "job-1");
+    expect(job1Recovered?.live_phase).toBe("再確認工程");
+    expect(job1Recovered?.live_summary).toBe("再確認要約");
   });
 });
