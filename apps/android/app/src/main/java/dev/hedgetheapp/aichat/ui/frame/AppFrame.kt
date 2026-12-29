@@ -34,7 +34,10 @@ import dev.hedgetheapp.aichat.ui.SettingsCategory
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.settings.AccountScreen
+import dev.hedgetheapp.aichat.ui.settings.MembersSettingsScreen
 import dev.hedgetheapp.aichat.ui.settings.PreparingScreen
+import dev.hedgetheapp.aichat.ui.settings.ProvidersSettingsScreen
+import dev.hedgetheapp.aichat.ui.settings.RolesSettingsScreen
 import dev.hedgetheapp.aichat.ui.settings.SettingsScreen
 import dev.hedgetheapp.aichat.ui.tasks.TasksScreen
 import dev.hedgetheapp.aichat.ui.thread.ThreadScreen
@@ -255,7 +258,9 @@ internal fun NavigationFrame(
                                 AppDestination.Settings -> SettingsScreen(state.badge, onVisit)
                                 is AppDestination.SettingsDetail -> when (dest.category) {
                                     SettingsCategory.Account -> AccountScreen(user.email, { confirmLogout = true }, onAccessSettings)
-                                    else -> PreparingScreen()
+                                    SettingsCategory.Members -> MembersSettingsScreen(services, onAuthExpired)
+                                    SettingsCategory.Roles -> RolesSettingsScreen(services, onAuthExpired)
+                                    SettingsCategory.AiConnections -> ProvidersSettingsScreen(services, onAuthExpired)
                                 }
                                 AppDestination.Notes -> dev.hedgetheapp.aichat.ui.notes.NotesScreen(services, onAuthExpired)
                                 AppDestination.Tasks -> TasksScreen(services, onAuthExpired)
