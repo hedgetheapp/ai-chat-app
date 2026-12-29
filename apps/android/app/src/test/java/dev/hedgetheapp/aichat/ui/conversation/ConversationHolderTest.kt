@@ -102,6 +102,31 @@ class ConversationHolderTest {
         h.retry(Operation.SYNC) // the retry the user taps after reconnecting
         assertEquals(listOf(listOf("job1")), calls)
     }
+    @Test fun syncAccumulatesJobSnapshotsAcrossPagesForRecovery() = runBlocking {
+        // Mandatory 4-2 regression: job_snapshot is per sync PAGE. A
+        // completed target job that appears only on an early page must
+        // still be in the accumulated set handed to approval recovery when
+        // the final page's snapshot no longer contains it.
+        fun job(id: String, status: String) = JobSnapshot(job_id = id, message_id = "m-$id",
+            turn_seq = 1, status = status, cancel_requested = false,
+            baton_source_type = "member", baton_source_member_id = null,
+            baton_source_job_id = null, result_message_id = null,
+            error_code = null, error_message = null, started_at = null,
+            ended_at = null, updated_at = "t")
+        val page1 = Sync("c", 20, 3, true, false, listOf(message("x", 3)),
+            listOf(job("target", "completed")), SyncSummary(false, false), emptyList())
+        val page2 = Sync("c", 20, 6, false, false, listOf(message("y", 6)),
+            listOf(job("later", "running")), SyncSummary(false, false), emptyList())
+        val p = Fake()
+        p.queue.add(ok(page1)); p.queue.add(ok(page2))
+        val calls = mutableListOf<List<String>>()
+        val h = ConversationHolder("c", p, onSyncSuccess = { jobs ->
+            calls += jobs.map { it.job_id }
+        }) {}
+        h.refresh()
+        assertEquals(listOf(listOf("target", "later")), calls)
+        assertEquals(listOf("target", "later"), h.state.value.timeline.jobs.map { it.job_id })
+    }
     @Test fun threadEntryForMissingZeroAndExistingCountHandsOffOnlyTheTouchedRoot() {
         val counts = mapOf("zero" to 0L, "existing" to 4L)
         for ((root, label) in listOf("missing" to "返信する", "zero" to "返信する", "existing" to "返信 4件")) {

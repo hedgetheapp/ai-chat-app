@@ -253,10 +253,19 @@ class BoardHolderTest {
             related_tasks = emptyList(), related_notes = emptyList(), arrival_history = emptyList(),
             successor_jobs = emptyList(),
         )
+        /** Snapshot of the detail the fixture would serve right now. */
+        fun detailNow(): JobDetail = detail()
+        // Per-call detail handlers (mandatory 7): each detail GET consumes
+        // the next queued handler, so individual GETs can be delayed and
+        // completed out of order. Empty queue = the default detail.
+        val detailQueue = ArrayDeque<suspend () -> ApiResult<JobDetail>>()
         private val io = BoardIo(
             board = { ApiResult.Ok(Board(BoardProject("project", "p", "active"), "now", 0, columns = emptyList()), 200) },
             cards = { _, _, _, _ -> error("unexpected pagination") },
-            detail = { detailError ?: ApiResult.Ok(detail(), 200) },
+            detail = {
+                if (detailQueue.isNotEmpty()) detailQueue.removeFirst().invoke()
+                else detailError ?: ApiResult.Ok(detail(), 200)
+            },
             reject = { _, op -> rejectCalls.add(op); ApiResult.Ok(Unit, 200) },
             cancel = { ApiResult.Ok(Unit, 200) },
             approve = { _, op ->
@@ -839,19 +848,268 @@ class BoardHolderTest {
     @Test fun recoveryDriverRetriesBindingAfterFailureAndResumesOnSyncSuccess() {
         val f = ApproveFixture()
         assertTrue(f.store.save(PendingApproval("j", "op-driver", "doc1", 3)))
-        var binding: String? = null // first binding GET fails
+        var binding: ProjectBinding = ProjectBinding.Unknown // first binding GET fails
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val driver = ApprovalRecoveryDriver(scope,
             fetchProjectId = { binding },
             holderFor = { f.bareHolder(scope) })
         driver.onSyncSuccess(listOf("j"))
         assertTrue(f.approveCalls.isEmpty()) // binding failed: nothing sent, request stays armed
-        binding = "project" // connectivity is back; the next sync success retries
+        binding = ProjectBinding.Known("project") // connectivity is back; the next sync success retries
         driver.onSyncSuccess(listOf("j"))
         assertEquals(listOf("op-driver"), f.approveCalls)
         assertEquals(PendingApprovalLoad.None, f.store.load("j"))
         driver.onSyncSuccess(listOf("j")) // settled: nothing more
         assertEquals(1, f.approveCalls.size)
+    }
+
+    // ---- Review follow-up 3: driver in-flight sync (mandatory 4-1) ----
+
+    @Test fun syncSuccessDuringFailedBindingFetchIsRetriedWithoutAnotherSync() {
+        // Mandatory 4-1 regression: a sync success arrives WHILE the
+        // project-binding GET is in flight; that GET then fails (the
+        // earlier conversation GET timing out after connectivity came
+        // back). The driver must retry the fetch from the remembered sync
+        // success — no further sync event exists in a quiet conversation.
+        val f = ApproveFixture()
+        assertTrue(f.store.save(PendingApproval("j", "op-driver2", "doc1", 3)))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val firstFetch = CompletableDeferred<ProjectBinding>()
+        var fetches = 0
+        lateinit var driver: ApprovalRecoveryDriver
+        driver = ApprovalRecoveryDriver(scope,
+            fetchProjectId = {
+                fetches++
+                if (fetches == 1) firstFetch.await()
+                else ProjectBinding.Known("project")
+            },
+            holderFor = { f.bareHolder(scope) })
+        driver.onSyncSuccess(listOf("j")) // starts fetch #1 (suspended)
+        driver.onSyncSuccess(listOf("j")) // sync success DURING the fetch
+        assertTrue(f.approveCalls.isEmpty())
+        firstFetch.complete(ProjectBinding.Unknown) // the in-flight GET fails late
+        // The during-fetch sync success alone drives the retry and resume.
+        assertEquals(2, fetches)
+        assertEquals(listOf("op-driver2"), f.approveCalls)
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+    }
+
+    @Test fun jobIdsAccumulateAcrossSyncsWhileBindingIsPending() {
+        // Mandatory 4-2 (driver side): a target seen on an early sync must
+        // not be dropped when a later sync's snapshot no longer contains
+        // it (per-page job_snapshot replacement).
+        val f = ApproveFixture()
+        assertTrue(f.store.save(PendingApproval("j", "op-driver3", "doc1", 3)))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val gate = CompletableDeferred<ProjectBinding>()
+        var fetches = 0
+        val driver = ApprovalRecoveryDriver(scope,
+            fetchProjectId = { fetches++; if (fetches == 1) gate.await() else ProjectBinding.Known("project") },
+            holderFor = { f.bareHolder(scope) })
+        driver.onSyncSuccess(listOf("j")) // target present on this sync
+        driver.onSyncSuccess(listOf("other")) // later sync no longer lists it
+        gate.complete(ProjectBinding.Known("project"))
+        assertEquals(listOf("op-driver3"), f.approveCalls)
+    }
+
+    @Test fun verifiedProjectlessBindingIsNotRefetchedOnEverySync() {
+        // Optional 1: project_id: null verified from the server is a final
+        // answer, not a fetch failure — no repeated recovery GETs.
+        var fetches = 0
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val driver = ApprovalRecoveryDriver(scope,
+            fetchProjectId = { fetches++; ProjectBinding.Known(null) },
+            holderFor = { error("no holder for a project-less conversation") })
+        driver.onSyncSuccess(listOf("j"))
+        driver.onSyncSuccess(listOf("j"))
+        driver.onSyncSuccess(emptyList())
+        assertEquals(1, fetches)
+    }
+
+    // ---- Review follow-up 3: stale detail GETs (mandatory 7) ----
+
+    @Test fun staleGetStartedBeforeApprovalSuccessCannotRewindDetail() {
+        // Mandatory 7 regression, GET-vs-GET reverse order:
+        // ① a refetch GET starts while the POST is in flight and is delayed
+        //    (it carries the pre-approval waiting_approval detail),
+        // ② the POST succeeds and its own refetch GET returns completed,
+        // ③ the delayed GET① arrives last — it must NOT rewind the sheet.
+        val f = ApproveFixture()
+        val h = f.holder()
+        val post = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveResponse = { post.await() }
+        h.approve()
+        assertTrue(h.flow.value.approving)
+        val waitingDetail = f.detailNow() // GET①'s payload: pre-approval state
+        val get1 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get1.await() } // GET① (from reread)
+        f.detailQueue.add { ApiResult.Ok(f.detailNow(), 200) } // GET② (post-success refetch)
+        h.reread() // starts GET①, which stays in flight
+        f.status = "completed" // the server state GET② will observe
+        post.complete(ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200))
+        // Success settled and GET② applied the completed detail.
+        assertTrue(h.flow.value.approved)
+        assertEquals("completed", h.flow.value.detail!!.job.status)
+        get1.complete(ApiResult.Ok(waitingDetail, 200)) // GET① arrives last
+        assertEquals("completed", h.flow.value.detail!!.job.status)
+        assertTrue(h.flow.value.approved)
+        assertFalse(h.flow.value.approvalPending)
+    }
+
+    @Test fun staleGetAfterTargetChangedCannotResurrectExpiredTarget() {
+        // Mandatory 7 regression: a GET started before the
+        // approval_target_changed 409, arriving after the post-409 refetch
+        // proved the target expired, must not bring the expired target (or
+        // an enabled approve) back.
+        val f = ApproveFixture()
+        val h = f.holder()
+        val post = CompletableDeferred<ApiResult<ApproveReceipt>>()
+        f.approveResponse = { post.await() }
+        h.approve()
+        val staleDetail = f.detailNow() // old, still-valid target
+        val get1 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get1.await() } // GET① (from reread)
+        f.detailQueue.add { ApiResult.Ok(f.detailNow(), 200) } // post-409 refetch
+        h.reread() // GET① in flight
+        f.targetField = ApprovalTargetField.ExplicitNull // target expired server-side
+        post.complete(conflict("approval_target_changed"))
+        // The 409 handler's refetch proved expiry and ended the record.
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertEquals(ApprovalTargetField.ExplicitNull,
+            h.flow.value.detail!!.job.verified_approval_target)
+        get1.complete(ApiResult.Ok(staleDetail, 200)) // GET① arrives last
+        assertEquals(ApprovalTargetField.ExplicitNull,
+            h.flow.value.detail!!.job.verified_approval_target)
+        assertNull(verifiedTarget(h.flow.value.detail!!, "project"))
+        assertFalse(h.flow.value.approvalPending)
+    }
+
+    // ---- Review follow-up 3: restriction across holders (mandatory 6) ----
+
+    @Test fun fingerprintRestrictionSurvivesHolderRecreationWhenRestrictedSaveFails() {
+        // Mandatory 6 regression: the restricted SAVE fails, but the
+        // store's independent restriction channel persists it. A NEW
+        // holder (board re-entry) and the conversation route must both
+        // reconcile-only, never resend — and the record must not vanish.
+        val backing = MemoryApprovalPendingStore()
+        val failingRestrictedSave = object : ApprovalPendingStore {
+            override fun load(jobId: String) = backing.load(jobId)
+            override fun save(record: PendingApproval) =
+                if (record.stateCheckOnly) false else backing.save(record)
+            override fun clear(jobId: String, operationId: String) = backing.clear(jobId, operationId)
+            override fun markRestricted(record: PendingApproval) = backing.markRestricted(record)
+        }
+        val f = ApproveFixture(failingRestrictedSave)
+        f.approveResponse = { conflict("fingerprint_mismatch") }
+        val s = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val first = f.holder(s); first.approve()
+        assertEquals(1, f.approveCalls.size)
+        val stored = (backing.load("j") as PendingApprovalLoad.Present).record
+        assertTrue(stored.stateCheckOnly) // restriction persisted via the side channel
+        s.cancel()
+        // A brand-new holder over the same store (holder recreation).
+        val next = f.holder()
+        assertEquals(1, f.approveCalls.size) // reopening did NOT resend
+        assertTrue(next.flow.value.approvalPending)
+        next.recheckApproval()
+        assertEquals(1, f.approveCalls.size)
+        // The conversation route on yet another holder: reconcile only.
+        val headless = f.bareHolder()
+        headless.resumePendingForJobs(listOf("j"))
+        assertEquals(1, f.approveCalls.size)
+        assertTrue(backing.load("j") is PendingApprovalLoad.Present)
+    }
+
+    @Test fun restrictedRecordSurvivesMainFileLossAndReopenOnSameHolder() {
+        // Mandatory 6, None sub-case: during the restriction update the
+        // main file was deleted (mandatory-5 mismatch branch). The
+        // restriction sidecar revives the record as state-check-only, so a
+        // reopen on the SAME holder keeps suppression instead of the
+        // open()-time reset silently lifting it.
+        val dir = java.nio.file.Files.createTempDirectory("u28-restricted").toFile()
+        try {
+            val fileStore = FileApprovalPendingStore(dir, "scope")
+            val f = ApproveFixture(fileStore)
+            f.approveResponse = { conflict("fingerprint_mismatch") }
+            val h = f.holder(); h.approve()
+            assertEquals(1, f.approveCalls.size)
+            // Simulate the main file having been lost in the failed update.
+            assertTrue(fileStore.fileFor("j").delete())
+            assertTrue(fileStore.load("j") is PendingApprovalLoad.Present)
+            h.open("j") // reopen: must reconcile only, never resend
+            assertEquals(1, f.approveCalls.size)
+            assertTrue(h.flow.value.approvalPending)
+            val loaded = (fileStore.load("j") as PendingApprovalLoad.Present).record
+            assertTrue(loaded.stateCheckOnly)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // ---- Review follow-up 3: settled clear lag (mandatory 9) ----
+
+    private fun faultyReadStore(dir: java.io.File, fault: () -> Boolean) =
+        FileApprovalPendingStore(dir, "scope", readOp = { file ->
+            // Only the main record file faults; temp/sidecar/marker reads
+            // keep working so save-verification stages stay meaningful.
+            if (fault() && file.name.startsWith("pending-approval-v1-") &&
+                !file.path.endsWith(".new") && !file.path.endsWith(".restricted") &&
+                !file.path.endsWith(".cleared")) throw java.io.IOException("read fault")
+            file.readBytes()
+        })
+
+    @Test fun settledSuccessDoesNotResurfaceAsUnconfirmedWhileReadFaultLasts() {
+        // Mandatory 9 regression (success): the read fault starts before
+        // the save's read-back (save still commits at the rename), lasts
+        // through the success settlement's clear(), then recovers. The
+        // settled operation must never come back as unconfirmed.
+        val dir = java.nio.file.Files.createTempDirectory("u28-settled-ok").toFile()
+        try {
+            var fault = false
+            val f = ApproveFixture(faultyReadStore(dir) { fault })
+            val h = f.holder()
+            fault = true // fault active from save read-back through clear()
+            h.approve()
+            assertEquals(1, f.approveCalls.size)
+            assertTrue(h.flow.value.approved)
+            assertFalse(h.flow.value.approvalPending) // not resurrected by the post-success refetch
+            fault = false // reads recover
+            h.reread()
+            assertFalse(h.flow.value.approvalPending)
+            assertTrue(h.flow.value.approved)
+            assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun settledDefinitiveRejectionDoesNotResurfaceAsUnconfirmedWhileReadFaultLasts() {
+        // Mandatory 9 regression (definitive rejection): same fault
+        // window; after recovery the suppression must stay lifted and a
+        // genuinely new approval must be possible.
+        val dir = java.nio.file.Files.createTempDirectory("u28-settled-ng").toFile()
+        try {
+            var fault = false
+            val f = ApproveFixture(faultyReadStore(dir) { fault })
+            f.approveResponse = { conflict("member_not_nominatable") }
+            val h = f.holder()
+            fault = true
+            h.approve()
+            assertEquals(1, f.approveCalls.size)
+            assertFalse(h.flow.value.approvalPending)
+            fault = false
+            h.reread()
+            assertFalse(h.flow.value.approvalPending) // suppression stays lifted
+            assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+            // A new approval (new operation_id) is sendable again.
+            f.approveResponse = { ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200) }
+            h.approve()
+            assertEquals(2, f.approveCalls.size)
+            assertNotEquals(f.approveCalls[0], f.approveCalls[1])
+            assertTrue(h.flow.value.approved)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     // ---- Review follow-up: file-store restored record end to end ----

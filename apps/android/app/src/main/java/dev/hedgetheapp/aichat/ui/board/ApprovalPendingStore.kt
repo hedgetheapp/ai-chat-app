@@ -46,8 +46,21 @@ internal interface ApprovalPendingStore {
     fun load(jobId: String): PendingApprovalLoad
     /** Returns true only after the record is durably stored. */
     fun save(record: PendingApproval): Boolean
-    /** Removes the record only when it still carries [operationId]. */
-    fun clear(jobId: String, operationId: String)
+    /**
+     * Removes the record only when it still carries [operationId]. Returns
+     * true when the caller may treat the operation as erased: the record is
+     * gone, or a durable tombstone now guarantees that a later load of the
+     * same operation_id reads as settled even if the deletion itself could
+     * not be completed right now (mandatory 9).
+     */
+    fun clear(jobId: String, operationId: String): Boolean
+    /**
+     * Persists the state-check-only restriction for [record] through a
+     * channel independent of the main record write, so the restriction
+     * survives even when saving the restricted record itself fails
+     * (mandatory 6). Returns true when the restriction is durable.
+     */
+    fun markRestricted(record: PendingApproval): Boolean = false
 }
 
 internal class MemoryApprovalPendingStore : ApprovalPendingStore {
@@ -59,8 +72,19 @@ internal class MemoryApprovalPendingStore : ApprovalPendingStore {
         records[record.jobId] = record
         return true
     }
-    @Synchronized override fun clear(jobId: String, operationId: String) {
-        if (records[jobId]?.operationId == operationId) records.remove(jobId)
+    @Synchronized override fun clear(jobId: String, operationId: String): Boolean {
+        if (records[jobId]?.operationId != operationId) return records[jobId] == null
+        records.remove(jobId)
+        return true
+    }
+    @Synchronized override fun markRestricted(record: PendingApproval): Boolean {
+        if (record.jobId.isBlank() || record.operationId.isBlank()) return false
+        val current = records[record.jobId]
+        if (current != null && current.operationId != record.operationId) return false
+        // Even when the main record is (temporarily) absent, the restricted
+        // record itself is what must survive — never a resendable original.
+        records[record.jobId] = record.copy(stateCheckOnly = true)
+        return true
     }
 }
 
@@ -128,9 +152,33 @@ internal class FileApprovalPendingStore(
     private val readOp: (File) -> ByteArray = { it.readBytes() },
     private val deleteOp: (File) -> Boolean = { it.delete() },
 ) : ApprovalPendingStore {
+    private fun restrictedFile(jobId: String) = File(fileFor(jobId).path + ".restricted")
+    private fun clearedFile(jobId: String) = File(fileFor(jobId).path + ".cleared")
+
+    private fun readRestricted(jobId: String): PendingApproval? = try {
+        val f = restrictedFile(jobId)
+        if (!f.exists()) null
+        else PendingApprovalRecord.decode(readOp(f), jobId).copy(stateCheckOnly = true)
+    } catch (_: Exception) { null }
+
+    private fun readClearedOperation(jobId: String): String? = try {
+        val f = clearedFile(jobId)
+        if (!f.exists()) null else readOp(f).decodeToString().takeIf { it.isNotBlank() }
+    } catch (_: Exception) { null }
+
+    private fun writeClearedMarker(jobId: String, operationId: String): Boolean = try {
+        clearedFile(jobId).writeBytes(operationId.toByteArray(Charsets.UTF_8))
+        clearedFile(jobId).exists()
+    } catch (_: Exception) { false }
+
     override fun load(jobId: String): PendingApprovalLoad {
         val path = fileFor(jobId)
         if (!path.exists()) {
+            // A restriction sidecar is a full copy of the restricted record:
+            // the sent record is not lost when the main file is gone
+            // (mandatory 6), and it can only ever come back restricted.
+            readRestricted(jobId)?.let { return PendingApprovalLoad.Present(it) }
+            if (restrictedFile(jobId).exists()) return PendingApprovalLoad.Unreadable
             // A leftover temp file means a write was interrupted mid-save:
             // a record may exist that we cannot read, so suppression stays.
             return if (File(path.path + ".new").exists()) PendingApprovalLoad.Unreadable
@@ -141,15 +189,44 @@ internal class FileApprovalPendingStore(
         } catch (_: Exception) {
             return PendingApprovalLoad.Unreadable
         }
-        return try {
-            PendingApprovalLoad.Present(PendingApprovalRecord.decode(bytes, jobId))
+        val record = try {
+            PendingApprovalRecord.decode(bytes, jobId)
         } catch (_: Exception) {
-            PendingApprovalLoad.Unreadable
+            return PendingApprovalLoad.Unreadable
         }
+        // Mandatory 9: a tombstone for THIS operation_id means the outcome
+        // was already settled and the deletion merely lagged behind. The
+        // record must never resurface as unconfirmed.
+        if (readClearedOperation(jobId) == record.operationId) {
+            deleteOp(path); deleteOp(clearedFile(jobId)); deleteOp(restrictedFile(jobId))
+            return PendingApprovalLoad.None
+        }
+        // Mandatory 6: a durable restriction sidecar for this operation
+        // upgrades the loaded record to state-check-only, whatever the main
+        // file still says.
+        readRestricted(jobId)?.takeIf { it.operationId == record.operationId }
+            ?.let { return PendingApprovalLoad.Present(it) }
+        return PendingApprovalLoad.Present(record)
+    }
+
+    override fun markRestricted(record: PendingApproval): Boolean {
+        if (record.jobId.isBlank() || record.operationId.isBlank()) return false
+        return try {
+            // The sidecar carries the full restricted record, written with a
+            // plain direct write (not the temp+rename path whose failure is
+            // being compensated for).
+            restrictedFile(record.jobId).writeBytes(
+                PendingApprovalRecord.encode(record.copy(stateCheckOnly = true)))
+            readRestricted(record.jobId)?.operationId == record.operationId
+        } catch (_: Exception) { false }
     }
 
     override fun save(record: PendingApproval): Boolean {
         if (record.jobId.isBlank() || record.operationId.isBlank()) return false
+        // Mandatory 6: for a restriction update, persist the sidecar FIRST.
+        // If the main write below then fails, load() still returns the
+        // record as state-check-only in every future holder/process.
+        if (record.stateCheckOnly) markRestricted(record)
         return try {
             val bytes = PendingApprovalRecord.encode(record)
             val path = fileFor(record.jobId)
@@ -180,21 +257,73 @@ internal class FileApprovalPendingStore(
             // removed (best effort) instead of being treated as committed.
             val stored = try { readOp(path) } catch (_: Exception) { null }
             if (stored != null && !stored.contentEquals(bytes)) {
+                // Mandatory 5: the save is reported FAILED, so the bytes now
+                // on disk must never become sendable later. Deleting is the
+                // first attempt; when the delete itself fails, neutralize
+                // the file in place (a direct overwrite the delete failure
+                // cannot block) so a later load reads Unreadable —
+                // suppression without a sendable record — never Present.
                 deleteOp(path)
+                if (path.exists()) {
+                    try { path.writeBytes(byteArrayOf(0)) } catch (_: Exception) {}
+                    if (path.exists() && try { readOp(path).contentEquals(bytes) }
+                        catch (_: Exception) { false }) {
+                        // Last resort: replace via a verified tombstone temp.
+                        try {
+                            val tomb = File(path.path + ".new")
+                            tomb.writeBytes(byteArrayOf(0))
+                            renameOp(tomb, path)
+                        } catch (_: Exception) {}
+                    }
+                }
                 return false
             }
+            // A successful save supersedes any earlier tombstone/sidecar for
+            // a different operation of this job.
+            if (!record.stateCheckOnly) deleteOp(restrictedFile(record.jobId))
+            deleteOp(clearedFile(record.jobId))
             true
         } catch (_: Exception) {
             false
         }
     }
 
-    override fun clear(jobId: String, operationId: String) {
+    override fun clear(jobId: String, operationId: String): Boolean {
         // Only the exact operation that was recorded may end the record; a
         // stale screen must never clear a newer attempt's suppression.
-        val current = load(jobId) as? PendingApprovalLoad.Present ?: return
-        if (current.record.operationId != operationId) return
-        deleteOp(fileFor(jobId))
+        val path = fileFor(jobId)
+        return when (val current = load(jobId)) {
+            is PendingApprovalLoad.Present -> {
+                if (current.record.operationId != operationId) return false
+                deleteOp(path); deleteOp(restrictedFile(jobId))
+                if (!path.exists()) {
+                    deleteOp(clearedFile(jobId))
+                    true
+                } else {
+                    // Mandatory 9: the delete failed — leave a durable
+                    // tombstone so the settled operation reads as settled
+                    // once reads recover, instead of resurfacing as
+                    // unconfirmed on the next refetch.
+                    writeClearedMarker(jobId, operationId)
+                }
+            }
+            PendingApprovalLoad.Unreadable -> {
+                // The record cannot be read right now (the mandatory-9
+                // scenario: the read fault that began at save time is still
+                // active at settle time). We cannot verify the operation
+                // from the file, so leave a tombstone keyed by operation_id:
+                // load() only honors it when the recovered record carries
+                // exactly this operation_id, so a different operation's
+                // record is never erased by it.
+                writeClearedMarker(jobId, operationId)
+            }
+            PendingApprovalLoad.None -> {
+                // Nothing sendable remains; also drop a matching sidecar.
+                readRestricted(jobId)?.takeIf { it.operationId == operationId }
+                    ?.let { deleteOp(restrictedFile(jobId)) }
+                true
+            }
+        }
     }
 
     internal fun fileFor(jobId: String): File {

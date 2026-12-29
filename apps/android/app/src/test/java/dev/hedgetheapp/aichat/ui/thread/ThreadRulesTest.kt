@@ -230,6 +230,32 @@ class ThreadRulesTest {
         assertTrue(shouldFollowThreadTail(null, own.id, true, false))
     }
 
+    @Test fun syncAccumulatesJobSnapshotsAcrossDeltasForRecovery() = runBlocking {
+        // Mandatory 4-2 regression (thread route): each delta's
+        // job_snapshot is per-page. A completed target job delivered only
+        // by the first delta must remain in the accumulated jobs when the
+        // final delta's snapshot no longer contains it.
+        fun job(id: String, status: String) = dev.hedgetheapp.aichat.core.model.JobSnapshot(
+            job_id = id, message_id = "m-$id", turn_seq = 1, status = status,
+            cancel_requested = false, baton_source_type = "member",
+            baton_source_member_id = null, baton_source_job_id = null,
+            result_message_id = null, error_code = null, error_message = null,
+            started_at = null, ended_at = null, updated_at = "t")
+        val state = MutableStateFlow(ThreadState(threadId = "thread"))
+        var calls = 0
+        syncThreadHistory(state, "thread",
+            after = { cursor ->
+                calls++
+                if (cursor == 0L) ThreadDelta(false, listOf(m("one", 1)), 1L, true,
+                    jobs = listOf(job("target", "completed")))
+                else ThreadDelta(false, listOf(m("two", 2)), 2L, false,
+                    jobs = listOf(job("later", "running")))
+            },
+            latest = { error("no reset") })
+        assertEquals(2, calls)
+        assertEquals(listOf("target", "later"), state.value.jobs.map { it.job_id })
+    }
+
     @Test fun wireQuoteRelationIsThreeValued() {
         fun relation(raw: String) = replyRelation(Json.parseToJsonElement(raw))
         assertEquals(ReplyRelation.NONE, relation("""{"quote_message_id":null}"""))

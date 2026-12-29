@@ -67,7 +67,8 @@ internal data class ThreadState(
 ) {
     // A retry may re-open the same thread. Its reset obligation survives lifecycle restarts.
     fun emptyHistory(reset: String?) = copy(replies = emptyList(), replyRelations = emptyMap(), syncCursor = 0L,
-        more = false, paging = false, ready = false, historyEpoch = historyEpoch + 1, resetFor = reset)
+        more = false, paging = false, ready = false, historyEpoch = historyEpoch + 1, resetFor = reset,
+        jobs = emptyList())
 
     fun ownsOlder(id: String, epoch: Long) =
         threadId == id && historyEpoch == epoch && resetFor == null && ready && paging && more
@@ -147,6 +148,11 @@ internal suspend fun syncThreadHistory(
     var relations = state.value.replyRelations
     var cursor = state.value.syncCursor
     var more = state.value.more
+    // Mandatory 4: job_snapshot arrives per delta and is NOT cumulative on
+    // the wire. Union every delta's snapshot (latest per job wins) and keep
+    // the accumulated set across syncs, so a target job seen only on an
+    // early page stays a recovery target. A reset clears it with the rest.
+    var jobsAcc = state.value.jobs
     var needsPage = state.value.resetFor == id
     var rebuilding = needsPage
     while (true) {
@@ -167,11 +173,14 @@ internal suspend fun syncThreadHistory(
             relations = emptyMap()
             cursor = 0L
             more = false
+            jobsAcc = emptyList()
             check(!rebuilding) { "Repeated thread history reset" }
             rebuilding = true
             needsPage = true
             continue
         }
+        jobsAcc = (jobsAcc.associateBy { it.job_id } +
+            delta.jobs.associateBy { it.job_id }).values.toList()
         val firstBatch = rows.isEmpty()
         rows = ThreadRules.merge(id, rows, delta.rows)
         relations = ThreadRules.mergeRelations(rows, relations, delta.rows, delta.relations)
@@ -181,12 +190,12 @@ internal suspend fun syncThreadHistory(
         if (firstBatch && !rebuilding) more = (rows.firstOrNull()?.server_seq ?: 0L) > 1
         if (!delta.hasMore) {
             state.value = state.value.copy(replies = rows, replyRelations = relations, syncCursor = cursor, more = more,
-                resetFor = null, ready = true, busy = false, jobs = delta.jobs)
+                resetFor = null, ready = true, busy = false, jobs = jobsAcc)
             return
         }
         // Preserve the existing incremental display for ordinary (non-reset) sync.
         if (!rebuilding) state.value = state.value.copy(replies = rows, replyRelations = relations, syncCursor = cursor, more = more,
-            jobs = delta.jobs)
+            jobs = jobsAcc)
     }
 }
 

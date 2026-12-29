@@ -129,8 +129,12 @@ internal fun ConversationScreenActions(
             fetchProjectId = {
                 val segment = java.net.URLEncoder.encode(conversationId, "UTF-8").replace("+", "%20")
                 when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
-                    is ApiResult.Ok -> confirmationBinding(conversationId, r.value)?.projectId
-                    is ApiResult.Err -> null
+                    // Known(null) is a verified project-less conversation:
+                    // the driver caches it and stops refetching (optional 1).
+                    is ApiResult.Ok -> confirmationBinding(conversationId, r.value)
+                        ?.let { dev.hedgetheapp.aichat.ui.board.ProjectBinding.Known(it.projectId) }
+                        ?: dev.hedgetheapp.aichat.ui.board.ProjectBinding.Unknown
+                    is ApiResult.Err -> dev.hedgetheapp.aichat.ui.board.ProjectBinding.Unknown
                 }
             },
             holderFor = { pid ->

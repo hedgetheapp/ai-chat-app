@@ -524,9 +524,18 @@ internal class ConversationHolder(
                 }
                 mutable.update { state ->
                     val old = state.timeline
+                    // Mandatory 4: job_snapshot is per sync PAGE (the union
+                    // of in-flight jobs and that page's turns), not the whole
+                    // conversation. Accumulate across pages — and across
+                    // syncs — so a target job that only appeared on an early
+                    // page stays a recovery target; the latest snapshot of
+                    // the same job wins. A reset clears the timeline (and
+                    // with it this accumulation) before refilling.
+                    val jobs = (old.jobs.associateBy { it.job_id } +
+                        s.job_snapshot.associateBy { it.job_id }).values.toList()
                     state.copy(initialReady = !s.has_more, agents = agents,
                         timeline = old.copy(messages = merge(old.messages, s.messages), applied = next,
-                            boundary = s.boundary_seq, jobs = s.job_snapshot, replies = counts))
+                            boundary = s.boundary_seq, jobs = jobs, replies = counts))
                 }
                 if (!s.has_more) { reachedEnd = true; break }
             }

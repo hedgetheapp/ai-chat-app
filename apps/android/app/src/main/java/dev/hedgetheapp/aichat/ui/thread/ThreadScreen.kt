@@ -32,6 +32,7 @@ import dev.hedgetheapp.aichat.core.model.Message
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.ui.board.ApprovalRecoveryDriver
 import dev.hedgetheapp.aichat.ui.board.BoardHolder
+import dev.hedgetheapp.aichat.ui.board.ProjectBinding
 import dev.hedgetheapp.aichat.ui.board.BoardIo
 import dev.hedgetheapp.aichat.ui.board.DeviceApprovals
 import dev.hedgetheapp.aichat.ui.composer.Composer
@@ -86,8 +87,9 @@ fun ThreadScreen(
                     val segment = java.net.URLEncoder.encode(parentConversationId, "UTF-8")
                         .replace("+", "%20")
                     when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
-                        is ApiResult.Ok -> confirmationBinding(parentConversationId, r.value)?.projectId
-                        is ApiResult.Err -> null
+                        is ApiResult.Ok -> confirmationBinding(parentConversationId, r.value)
+                            ?.let { ProjectBinding.Known(it.projectId) } ?: ProjectBinding.Unknown
+                        is ApiResult.Err -> ProjectBinding.Unknown
                     }
                 },
                 holderFor = { pid ->
