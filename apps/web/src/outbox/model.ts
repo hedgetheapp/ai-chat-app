@@ -62,11 +62,22 @@ export interface OutboxEditDraft {
   readonly conversationId: string;
   readonly enqueueSeq: number;
   readonly originalContent: string;
-  readonly originalRecipientId: string;
+  readonly originalRecipientIds: readonly string[];
   readonly draftContent: string;
-  readonly draftRecipientId: string;
+  readonly draftRecipientIds: readonly string[];
   readonly feedback: string | null;
   readonly generation: number;
+}
+
+/**
+ * 行の宛先 ID を順序付きで取り出す（U-23：全経路で宛先配列を維持する）。
+ */
+export function entryRecipientIds(entry: OutboxEntry): readonly string[] {
+  return entry.request.recipients.map((recipient) => recipient.member_id);
+}
+
+export function sameRecipientIds(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
 }
 
 const UNREADABLE_STORAGE_STATUSES: ReadonlySet<OutboxStorageStatus> = new Set([
@@ -162,13 +173,12 @@ export function canReplaceOutboxEntry(entry: OutboxEntry, canMutate: boolean): b
  * 退避した編集下書きが現在の行と同一の編集対象であるか判定する（I-7）。
  */
 export function isEditDraftMatchingEntry(draft: OutboxEditDraft, entry: OutboxEntry): boolean {
-  const currentRecipientId = entry.request.recipients[0]?.member_id ?? "";
   return (
     draft.messageId === entry.message_id &&
     draft.conversationId === entry.conversation_id &&
     draft.enqueueSeq === entry.enqueue_seq &&
     draft.originalContent === entry.request.content_md &&
-    draft.originalRecipientId === currentRecipientId &&
+    sameRecipientIds(draft.originalRecipientIds, entryRecipientIds(entry)) &&
     isEntryReplaceable(entry)
   );
 }

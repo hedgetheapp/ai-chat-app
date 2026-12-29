@@ -1,6 +1,7 @@
 import { type FormEvent, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { Button } from "../components/ui/button";
 import { useOutboxEngine, useOutboxSnapshot } from "../frame";
+import { MAX_RECIPIENTS } from "../lib/outbox/recipients";
 import { conversationSessionStore, selectedRecipientIds } from "./store";
 import type { ComposerDraftState, ConversationMember } from "./types";
 
@@ -10,8 +11,11 @@ export function explicitRecipients(
   members: readonly ConversationMember[],
 ): readonly string[] | null {
   const active = members.filter((member) => !member.is_archived);
-  const selection = ids.length === 0 ? active.map((member) => member.id) : [...new Set(ids)];
+  const selection =
+    ids.length === 0 ? [...new Set(active.map((member) => member.id))] : [...new Set(ids)];
   if (selection.length === 0) return null;
+  // U-23: 重複除去後の宛先は 1〜32 件まで。上限超過は送信不可（本文・選択状態は保持される）
+  if (selection.length > MAX_RECIPIENTS) return null;
   if (
     ids.length > 0 &&
     selection.some((id) => active.filter((member) => member.id === id).length !== 1)
@@ -225,6 +229,8 @@ export function ConversationComposer({
     ids.length === 1 ? (activeCandidates.find((m) => m.id === ids[0]) ?? null) : null;
   const multiPicker = stageOne || ids.length > 1;
   const validIds = explicitRecipients(ids, activeCandidates);
+  const expandedCount = ids.length === 0 ? activeCandidates.length : new Set(ids).size;
+  const tooManyRecipients = expandedCount > MAX_RECIPIENTS;
   const changeIds = (next: readonly string[]) =>
     updateDraft({
       recipientMemberIds: next,
@@ -286,7 +292,9 @@ export function ConversationComposer({
       members: readonly ConversationMember[],
     ) => {
       const validated = explicitRecipients(draftIds, members);
-      return validated?.length === selection.length && selection.every((id, i) => id === validated[i]);
+      return (
+        validated?.length === selection.length && selection.every((id, i) => id === validated[i])
+      );
     };
     const submittingGeneration = generation.current;
     const capturedContent = latest.content;
@@ -648,16 +656,31 @@ export function ConversationComposer({
                 {ids.length === 0 ? (
                   <span className="cv-recipient">宛先：全員 ▾</span>
                 ) : (
-                  ids.map((id) => (
-                    <span key={id} className="cv-recipient">
-                      宛先：{activeCandidates.find((m) => m.id === id)?.name ?? "選択不可"} ▾
-                    </span>
-                  ))
+                  <>
+                    {/* U-23: 宛先行は 1 行固定。先頭 5 人まで表示し、残りは +N に集約する */}
+                    {ids.slice(0, 5).map((id, index) => (
+                      <span key={id} className="cv-recipient">
+                        {index === 0 ? "宛先：" : ""}
+                        {activeCandidates.find((m) => m.id === id)?.name ?? "選択不可"}
+                        {index === Math.min(ids.length, 5) - 1 ? " ▾" : ""}
+                      </span>
+                    ))}
+                    {ids.length > 5 ? (
+                      <span className="cv-recipient">+{ids.length - 5}</span>
+                    ) : null}
+                  </>
                 )}
               </summary>
               <fieldset disabled={membersLoading || submitting || !!membersError}>
                 <legend>送信する相手を選択</legend>
-                <button type="button" onClick={() => changeIds(activeCandidates.map((m) => m.id))}>
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    // U-23: 全員は選択時点のメンバーを固定せず、送信時展開の状態（空配列）へ戻す
+                    changeIds([]);
+                    event.currentTarget.closest("details")?.removeAttribute("open");
+                  }}
+                >
                   宛先：全員 ▾
                 </button>
                 <button type="button" onClick={() => changeIds([])}>
@@ -703,7 +726,7 @@ export function ConversationComposer({
           )}
         </div>
 
-        {!stageOne && validIds === null && (
+        {!stageOne && validIds === null && !tooManyRecipients && (
           <p className="text-xs text-muted-foreground">
             宛先が現在の許可された一覧にありません。選択し直してください。
           </p>
@@ -738,9 +761,15 @@ export function ConversationComposer({
         ) : null}
       </div>
 
-      {stageOne && validIds === null && (
+      {stageOne && validIds === null && !tooManyRecipients && (
         <p className="text-xs text-muted-foreground">
           宛先が現在の許可された一覧にありません。選択し直してください。
+        </p>
+      )}
+
+      {tooManyRecipients && (
+        <p className="text-xs text-muted-foreground">
+          宛先は{MAX_RECIPIENTS}人までです。宛先を減らしてください（入力内容は保持されます）。
         </p>
       )}
 

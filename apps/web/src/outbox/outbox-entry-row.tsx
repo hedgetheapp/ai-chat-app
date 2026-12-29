@@ -10,6 +10,7 @@ import type {
   ReplaceResult,
 } from "../lib/outbox";
 import { isFingerprintConflict } from "../lib/outbox/fingerprint-conflict";
+import { MAX_RECIPIENTS } from "../lib/outbox/recipients";
 import { cn } from "../lib/utils";
 import { APP_NAME } from "../settings/app-name";
 import type { OutboxMemberSummary } from "./api";
@@ -19,6 +20,7 @@ import {
   canMutateOutbox,
   canReplaceOutboxEntry,
   type EntryStateTone,
+  entryRecipientIds,
   formatAttemptCountText,
   getEntryStatusDisplay,
   isEntryCancelable,
@@ -109,7 +111,7 @@ function getReplaceInvalidReason(params: {
   readonly isCancellingNow: boolean;
   readonly membersStatus: OutboxLookupStatus;
   readonly activeMembers: readonly OutboxMemberSummary[];
-  readonly draftRecipientId: string;
+  readonly draftRecipientIds: readonly string[];
   readonly draftContent: string;
   readonly requireAcceptanceUnknown: boolean;
 }): string | null {
@@ -120,7 +122,7 @@ function getReplaceInvalidReason(params: {
     isCancellingNow,
     membersStatus,
     activeMembers,
-    draftRecipientId,
+    draftRecipientIds,
     draftContent,
     requireAcceptanceUnknown,
   } = params;
@@ -146,10 +148,13 @@ function getReplaceInvalidReason(params: {
   if (membersStatus === "error") {
     return "メンバー一覧を取得できないため、送信先を確認できません";
   }
-  const recipientValid =
-    draftRecipientId.length > 0 &&
-    activeMembers.some((member) => member.id === draftRecipientId && !member.is_archived);
-  if (!recipientValid) {
+  if (draftRecipientIds.length === 0 || draftRecipientIds.length > MAX_RECIPIENTS) {
+    return "宛先は1人以上32人以下で選択してください";
+  }
+  const recipientsValid = draftRecipientIds.every((id) =>
+    activeMembers.some((member) => member.id === id && !member.is_archived),
+  );
+  if (!recipientsValid) {
     return "選択中の指名先メンバーは現在選択できません。有効なメンバーを選択してください";
   }
   if (!draftContent.trim()) {
@@ -161,7 +166,7 @@ function getReplaceInvalidReason(params: {
 export interface OutboxEntryRowProps {
   readonly entry: OutboxEntry;
   readonly conversationInfo: ResolvedConversationInfo;
-  readonly memberInfo: ResolvedMemberInfo;
+  readonly memberInfos: readonly ResolvedMemberInfo[];
   readonly activeMembers: readonly OutboxMemberSummary[];
   readonly membersStatus: OutboxLookupStatus;
   readonly conversationsStatus: OutboxLookupStatus;
@@ -181,12 +186,12 @@ export interface OutboxEntryRowProps {
     draftGeneration: number | null,
   ) => number | null;
   readonly onEndEntryOperation: (messageId: string, token: number) => void;
-  readonly onOpenEditDraft: (entry: OutboxEntry, initialRecipientId: string) => void;
+  readonly onOpenEditDraft: (entry: OutboxEntry, initialRecipientIds: readonly string[]) => void;
   readonly onUpdateEditDraft: (
     messageId: string,
     patch: {
       readonly draftContent?: string;
-      readonly draftRecipientId?: string;
+      readonly draftRecipientIds?: readonly string[];
       readonly feedback?: string | null;
     },
     expectedGeneration?: number,
@@ -227,7 +232,7 @@ function ConversationLink({
 export function OutboxEntryRow({
   entry,
   conversationInfo,
-  memberInfo,
+  memberInfos,
   activeMembers,
   membersStatus,
   conversationsStatus,
@@ -255,7 +260,7 @@ export function OutboxEntryRow({
   onResumeProlongedFailure,
 }: OutboxEntryRowProps) {
   const statusDisplay = getEntryStatusDisplay(entry, globalPause);
-  const originalMemberId = entry.request.recipients[0]?.member_id ?? "";
+  const originalRecipientIds = entryRecipientIds(entry);
   const isConflict409 = isFingerprintConflict(entry);
   const isForbidden403 =
     entry.state === "failed_permanent" && entry.last_error_class === "http_403";
@@ -283,18 +288,19 @@ export function OutboxEntryRow({
 
   const editOpen = editDraft !== null && (isEditableFailed || isConflict409);
   const draftContent = editDraft?.draftContent ?? entry.request.content_md;
-  const draftRecipientId = editDraft?.draftRecipientId ?? "";
+  const draftRecipientIds = editDraft?.draftRecipientIds ?? [];
 
-  // 指名先セレクトの選択肢はメンバー取得成功時の非アーカイブメンバーのみ（判断変更1・I-2）
-  const recipientOptions: readonly { readonly id: string; readonly label: string }[] =
-    membersStatus === "success"
-      ? activeMembers.map((member) => ({ id: member.id, label: member.name }))
-      : [];
-
-  const isSelectedRecipientValid =
+  // 宛先の選択肢はメンバー取得成功時の非アーカイブメンバーのみ（判断変更1・I-2）
+  const areSelectedRecipientsValid =
     membersStatus === "success" &&
-    draftRecipientId.length > 0 &&
-    activeMembers.some((member) => member.id === draftRecipientId && !member.is_archived);
+    draftRecipientIds.length > 0 &&
+    draftRecipientIds.length <= MAX_RECIPIENTS &&
+    draftRecipientIds.every((id) =>
+      activeMembers.some((member) => member.id === id && !member.is_archived),
+    );
+
+  const archivedOriginal = memberInfos.find((info) => info.isArchived);
+  const notFoundOriginal = memberInfos.find((info) => !info.found);
 
   const cancelInvalidReason = cancelDialog
     ? getCancelInvalidReason(cancelDialog, entry, canMutate, isReplacing)
@@ -308,7 +314,7 @@ export function OutboxEntryRow({
         isCancellingNow: isCancelling,
         membersStatus,
         activeMembers,
-        draftRecipientId,
+        draftRecipientIds,
         draftContent,
         requireAcceptanceUnknown: true,
       })
@@ -382,9 +388,14 @@ export function OutboxEntryRow({
       return;
     }
     setActionFeedback(null);
-    const initialRecipientId =
-      membersStatus === "success" && memberInfo.isArchived ? "" : originalMemberId;
-    onOpenEditDraft(entry, initialRecipientId);
+    // U-23: 元の宛先配列をそのまま初期値にする。取得済み一覧で無効な宛先だけを落とす
+    const initialRecipientIds =
+      membersStatus === "success"
+        ? originalRecipientIds.filter((id) =>
+            activeMembers.some((member) => member.id === id && !member.is_archived),
+          )
+        : originalRecipientIds;
+    onOpenEditDraft(entry, initialRecipientIds);
   };
 
   const handleConfirmCancel = async () => {
@@ -435,7 +446,7 @@ export function OutboxEntryRow({
     } = latestLookupRef.current;
 
     const currentContent = latestDraft?.draftContent ?? "";
-    const currentRecipientId = latestDraft?.draftRecipientId ?? "";
+    const currentRecipientIds = latestDraft?.draftRecipientIds ?? [];
     const capturedGeneration = latestDraft?.generation ?? null;
 
     const invalidReason = getReplaceInvalidReason({
@@ -445,7 +456,7 @@ export function OutboxEntryRow({
       isCancellingNow: getEntryOperation(entry.message_id)?.kind === "cancel",
       membersStatus: latestMembersStatus,
       activeMembers: latestActiveMembers,
-      draftRecipientId: currentRecipientId,
+      draftRecipientIds: currentRecipientIds,
       draftContent: currentContent,
       requireAcceptanceUnknown,
     });
@@ -476,7 +487,8 @@ export function OutboxEntryRow({
     try {
       const result = await onReplaceEntry(latestEntry.message_id, {
         content_md: currentContent,
-        recipients: [{ member_id: currentRecipientId }],
+        // U-23: 順序付き宛先配列をそのまま置換要求へ渡す（先頭1人へ切り捨てない）
+        recipients: currentRecipientIds.map((id) => ({ member_id: id })),
         ...(latestEntry.request.job_type !== undefined
           ? { job_type: latestEntry.request.job_type }
           : {}),
@@ -521,7 +533,7 @@ export function OutboxEntryRow({
       isCancellingNow: getEntryOperation(entry.message_id)?.kind === "cancel",
       membersStatus,
       activeMembers,
-      draftRecipientId,
+      draftRecipientIds,
       draftContent,
       requireAcceptanceUnknown: false,
     });
@@ -587,8 +599,9 @@ export function OutboxEntryRow({
           <span>
             宛先：
             <span className="text-foreground">
-              {memberInfo.label}
-              {memberInfo.isArchived ? "（アーカイブ済み）" : ""}
+              {memberInfos
+                .map((info) => `${info.label}${info.isArchived ? "（アーカイブ済み）" : ""}`)
+                .join("、")}
             </span>
           </span>
         </div>
@@ -916,13 +929,8 @@ export function OutboxEntryRow({
             投稿先の会話（固定）：<span className="text-foreground">{conversationInfo.label}</span>
           </div>
 
-          <div className="flex flex-col gap-1">
-            <label
-              htmlFor={`outbox-recipient-${entry.message_id}`}
-              className="text-xs font-medium text-foreground"
-            >
-              指名先メンバー
-            </label>
+          <fieldset className="flex flex-col gap-1">
+            <legend className="text-xs font-medium text-foreground">指名先メンバー</legend>
 
             {membersStatus === "loading" ? (
               <p
@@ -953,58 +961,91 @@ export function OutboxEntryRow({
               </div>
             ) : null}
 
-            {membersStatus === "success" && memberInfo.isArchived && !isSelectedRecipientValid ? (
+            {membersStatus === "success" && archivedOriginal && !areSelectedRecipientsValid ? (
               <p className="text-xs text-state-failed-foreground" role="alert">
-                元の指名先「{memberInfo.label}
+                元の指名先「{archivedOriginal.label}
                 」はアーカイブ済みのため選択できません。別のメンバーを選択してください。
               </p>
             ) : null}
 
-            {membersStatus === "success" && !memberInfo.found && !isSelectedRecipientValid ? (
+            {membersStatus === "success" && notFoundOriginal && !areSelectedRecipientsValid ? (
               <p
                 data-testid={`outbox-recipient-not-found-${entry.message_id}`}
                 className="text-xs text-state-failed-foreground"
                 role="alert"
               >
-                元の指名先（{memberInfo.label}
+                元の指名先（{notFoundOriginal.label}
                 ）がメンバー一覧に見つかりません。別の有効なメンバーを選択してください。
               </p>
             ) : null}
 
-            <select
-              id={`outbox-recipient-${entry.message_id}`}
-              value={isSelectedRecipientValid ? draftRecipientId : ""}
-              onChange={(event) =>
-                onUpdateEditDraft(entry.message_id, {
-                  draftRecipientId: event.target.value,
-                  feedback: null,
-                })
-              }
-              disabled={
-                !canReplace ||
-                isReplacing ||
-                isCancelling ||
-                membersStatus !== "success" ||
-                recipientOptions.length === 0
-              }
-              className="min-h-[var(--size-touch-target-min)] rounded-[var(--radius-md)] border border-input bg-surface px-3 py-2 text-sm text-foreground"
-            >
-              {!isSelectedRecipientValid ? (
-                <option value="">メンバーを選択してください</option>
-              ) : null}
-              {recipientOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+            {/* U-23: 宛先は複数選択可。元の順序を保ち、チェックした順に末尾へ追加する */}
+            <div id={`outbox-recipient-${entry.message_id}`} className="flex flex-col gap-1">
+              {membersStatus === "success"
+                ? activeMembers.map((member) => (
+                    <label
+                      key={member.id}
+                      className="flex min-h-[var(--size-touch-target-min)] items-center gap-2 text-sm text-foreground"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={draftRecipientIds.includes(member.id)}
+                        disabled={!canReplace || isReplacing || isCancelling}
+                        onChange={(event) =>
+                          onUpdateEditDraft(entry.message_id, {
+                            draftRecipientIds: event.target.checked
+                              ? [...draftRecipientIds, member.id]
+                              : draftRecipientIds.filter((id) => id !== member.id),
+                            feedback: null,
+                          })
+                        }
+                      />
+                      {member.name}
+                    </label>
+                  ))
+                : null}
+              {/* 現在の有効一覧にない宛先（アーカイブ済み等）は外すためだけに表示する */}
+              {membersStatus === "success"
+                ? draftRecipientIds
+                    .filter(
+                      (id) =>
+                        !activeMembers.some((member) => member.id === id && !member.is_archived),
+                    )
+                    .map((id) => {
+                      const originalIndex = originalRecipientIds.indexOf(id);
+                      const label =
+                        originalIndex >= 0 ? (memberInfos[originalIndex]?.label ?? id) : id;
+                      return (
+                        <label
+                          key={id}
+                          className="flex min-h-[var(--size-touch-target-min)] items-center gap-2 text-sm text-muted-foreground"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={true}
+                            disabled={!canReplace || isReplacing || isCancelling}
+                            onChange={() =>
+                              onUpdateEditDraft(entry.message_id, {
+                                draftRecipientIds: draftRecipientIds.filter(
+                                  (draftId) => draftId !== id,
+                                ),
+                                feedback: null,
+                              })
+                            }
+                          />
+                          {label}（現在は選択できません）
+                        </label>
+                      );
+                    })
+                : null}
+            </div>
 
             {membersStatus === "success" && activeMembers.length === 0 ? (
               <p className="text-xs text-state-failed-foreground">
                 選択可能な有効メンバーがありません。
               </p>
             ) : null}
-          </div>
+          </fieldset>
 
           <div className="flex flex-col gap-1">
             <label
@@ -1053,7 +1094,7 @@ export function OutboxEntryRow({
                 isReplacing ||
                 isCancelling ||
                 draftContent.trim().length === 0 ||
-                !isSelectedRecipientValid
+                !areSelectedRecipientsValid
               }
             >
               {isConflict409 ? "新しいメッセージとして送信" : "修正して再送を確定"}

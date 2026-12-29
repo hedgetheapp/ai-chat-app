@@ -1195,9 +1195,9 @@ describe("outbox/model pure functions", () => {
       conversationId: "conv-main",
       enqueueSeq: 5,
       originalContent: "元の本文",
-      originalRecipientId: "mem-1",
+      originalRecipientIds: ["mem-1"],
       draftContent: "編集中の本文",
-      draftRecipientId: "mem-2",
+      draftRecipientIds: ["mem-2"],
       feedback: null,
       generation: 1,
     };

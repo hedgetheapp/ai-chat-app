@@ -899,14 +899,20 @@
 .cv-picker {
   color: #1f1f1f;
 }
-.cv-picker summary,
 .cv-picker fieldset {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
+/* U-23: 宛先行は 1 行固定（折り返してコンポーザを拡大しない） */
 .cv-picker summary {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
   cursor: pointer;
   list-style: none;
   min-height: 32px;

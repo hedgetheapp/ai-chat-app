@@ -18,6 +18,7 @@ import {
   canNavigateBackInApp,
   canOtherConversationsContinue,
   computePendingSummary,
+  entryRecipientIds,
   formatPendingSummaryText,
   getAckedEntries,
   getGlobalPauseState,
@@ -317,37 +318,40 @@ export function OutboxScreen() {
     });
   }, []);
 
-  const handleOpenEditDraft = useCallback((entry: OutboxEntry, initialRecipientId: string) => {
-    setEditDraftsById((prev) => {
-      const existing = prev[entry.message_id];
-      if (existing && isEditDraftMatchingEntry(existing, entry)) {
-        return prev;
-      }
-      const nextGeneration = (draftGenerationByIdRef.current.get(entry.message_id) ?? 0) + 1;
-      draftGenerationByIdRef.current.set(entry.message_id, nextGeneration);
-      return {
-        ...prev,
-        [entry.message_id]: {
-          messageId: entry.message_id,
-          conversationId: entry.conversation_id,
-          enqueueSeq: entry.enqueue_seq,
-          originalContent: entry.request.content_md,
-          originalRecipientId: entry.request.recipients[0]?.member_id ?? "",
-          draftContent: entry.request.content_md,
-          draftRecipientId: initialRecipientId,
-          feedback: null,
-          generation: nextGeneration,
-        },
-      };
-    });
-  }, []);
+  const handleOpenEditDraft = useCallback(
+    (entry: OutboxEntry, initialRecipientIds: readonly string[]) => {
+      setEditDraftsById((prev) => {
+        const existing = prev[entry.message_id];
+        if (existing && isEditDraftMatchingEntry(existing, entry)) {
+          return prev;
+        }
+        const nextGeneration = (draftGenerationByIdRef.current.get(entry.message_id) ?? 0) + 1;
+        draftGenerationByIdRef.current.set(entry.message_id, nextGeneration);
+        return {
+          ...prev,
+          [entry.message_id]: {
+            messageId: entry.message_id,
+            conversationId: entry.conversation_id,
+            enqueueSeq: entry.enqueue_seq,
+            originalContent: entry.request.content_md,
+            originalRecipientIds: entryRecipientIds(entry),
+            draftContent: entry.request.content_md,
+            draftRecipientIds: [...initialRecipientIds],
+            feedback: null,
+            generation: nextGeneration,
+          },
+        };
+      });
+    },
+    [],
+  );
 
   const handleUpdateEditDraft = useCallback(
     (
       messageId: string,
       patch: {
         readonly draftContent?: string;
-        readonly draftRecipientId?: string;
+        readonly draftRecipientIds?: readonly string[];
         readonly feedback?: string | null;
       },
       expectedGeneration?: number,
@@ -363,8 +367,8 @@ export function OutboxScreen() {
           [messageId]: {
             ...current,
             ...(patch.draftContent !== undefined ? { draftContent: patch.draftContent } : {}),
-            ...(patch.draftRecipientId !== undefined
-              ? { draftRecipientId: patch.draftRecipientId }
+            ...(patch.draftRecipientIds !== undefined
+              ? { draftRecipientIds: [...patch.draftRecipientIds] }
               : {}),
             ...(patch.feedback !== undefined ? { feedback: patch.feedback } : {}),
           },
@@ -825,7 +829,9 @@ export function OutboxScreen() {
                 {/* 同一会話内エントリ（enqueue_seq 昇順） */}
                 <ul className="space-y-3">
                   {group.entries.map((entry, index) => {
-                    const memberInfo = resolveMember(entry.request.recipients[0]?.member_id ?? "");
+                    const memberInfos = entryRecipientIds(entry).map((memberId) =>
+                      resolveMember(memberId),
+                    );
                     let precedingHint: string | null = null;
                     if (index > 0) {
                       precedingHint = group.headFailedPermanent
@@ -841,7 +847,7 @@ export function OutboxScreen() {
                         key={entry.message_id}
                         entry={entry}
                         conversationInfo={convInfo}
-                        memberInfo={memberInfo}
+                        memberInfos={memberInfos}
                         activeMembers={lookups.activeMembers}
                         membersStatus={lookups.membersStatus}
                         conversationsStatus={lookups.conversationsStatus}

@@ -126,7 +126,9 @@ export function OutboxAckedSection({
         <ul className="space-y-2">
           {ackedEntries.map((entry) => {
             const convInfo = resolveConversation(entry.conversation_id);
-            const memberInfo = resolveMember(entry.request.recipients[0]?.member_id ?? "");
+            const memberInfos = entry.request.recipients.map((recipient) =>
+              resolveMember(recipient.member_id),
+            );
             const rowResyncState = resyncStateById[entry.message_id];
 
             return (
@@ -142,7 +144,10 @@ export function OutboxAckedSection({
                   </span>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                     <span>
-                      宛先：<span className="text-foreground">{memberInfo.label}</span>
+                      宛先：
+                      <span className="text-foreground">
+                        {memberInfos.map((info) => info.label).join("、")}
+                      </span>
                     </span>
                   </div>
                 </div>

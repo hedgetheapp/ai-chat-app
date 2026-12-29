@@ -1839,34 +1839,75 @@ it("R1: mutating the caller's ID array cannot change the stored or enqueued reci
   });
 });
 
-it("R1: selecting all with one candidate does not include a later arrival in the send", async () => {
+it("R1: selecting all returns to send-time expansion and includes a later arrival in the send", async () => {
   const engine = createTestEngine("all-snapshot");
   await engine.start();
   const spy = vi.spyOn(engine, "enqueue");
   const id = "r1-all-snapshot";
   const selected = () =>
     selectedRecipientIds(conversationSessionStore.getViewState(id).composerDraft);
-  conversationSessionStore.setComposerDraft(id, { content: "選択時の全員" });
+  conversationSessionStore.setComposerDraft(id, { content: "送信時の全員" });
   const view = render(r1Composer(engine, id, MEMBERS));
   const summary = screen.getByLabelText("宛先の選択");
   fireEvent.click(summary);
   const details = summary.closest("details");
   if (details) details.open = true;
   fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
-  expect(selected()).toEqual(["mem-ai-1"]);
+  // U-23: 全員ボタンは選択時点のメンバーを固定せず、送信時展開の状態（空配列）へ戻す
+  expect(selected()).toEqual([]);
+  // 全員選択時はポップオーバーが自動で閉じる
+  expect(details?.open).toBe(false);
   view.rerender(r1Composer(engine, id, R1_CANDIDATES));
-  expect(selected()).toEqual(["mem-ai-1"]);
-  expect(screen.getByRole("checkbox", { name: "ボブ" })).not.toBeChecked();
+  expect(selected()).toEqual([]);
   await act(async () => {
     fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
     await spy.mock.results[0]?.value;
   });
   expect(spy).toHaveBeenCalledTimes(1);
+  // 選択後に追加されたボブも送信時展開に含まれる
   expect(spy).toHaveBeenCalledWith({
     conversation_id: id,
-    content_md: "選択時の全員",
-    recipients: [{ member_id: "mem-ai-1" }],
+    content_md: "送信時の全員",
+    recipients: [{ member_id: "mem-ai-1" }, { member_id: "mem-ai-2" }],
   });
+});
+
+it("U-23: explicitRecipients rejects more than 32 deduped recipients and dedupes in order", () => {
+  const members = Array.from({ length: 40 }, (_, i) => ({
+    id: `mem-${i}`,
+    name: `メンバー${i}`,
+    is_archived: false,
+  })) as unknown as readonly ConversationMember[];
+  const ids33 = members.slice(0, 33).map((m) => m.id);
+  expect(explicitRecipients(ids33, members)).toBeNull();
+  // 全員（空配列）でも有効メンバーが 33 人以上なら送信不可
+  expect(explicitRecipients([], members)).toBeNull();
+  const ids32 = members.slice(0, 32).map((m) => m.id);
+  expect(explicitRecipients(ids32, members.slice(0, 32))).toHaveLength(32);
+  // 重複は順序を保って除去される
+  expect(explicitRecipients(["mem-2", "mem-1", "mem-2"], members)).toEqual(["mem-2", "mem-1"]);
+});
+
+it("U-23: composer aggregates many explicit recipients into the first five plus +N", async () => {
+  const engine = createTestEngine("all-aggregate");
+  await engine.start();
+  const id = "r1-aggregate";
+  const members = Array.from({ length: 8 }, (_, i) => ({
+    id: `agg-${i}`,
+    name: `集約${i}`,
+    is_archived: false,
+  })) as unknown as readonly ConversationMember[];
+  conversationSessionStore.setComposerDraft(id, {
+    content: "集約表示",
+    recipientMemberIds: members.map((m) => m.id),
+  });
+  render(r1Composer(engine, id, members));
+  const summary = screen.getByLabelText("宛先の選択");
+  expect(summary).toHaveTextContent("+3");
+  expect(summary).toHaveTextContent("集約0");
+  expect(summary).toHaveTextContent("集約4");
+  expect(summary).not.toHaveTextContent("集約5");
+  expect(summary).not.toHaveTextContent("集約7");
 });
 
 it("R1: all select, explicit ID updates, fan-out enqueue and live gates", async () => {
@@ -1899,23 +1940,30 @@ it("R1: all select, explicit ID updates, fan-out enqueue and live gates", async 
   const details = summary.closest("details");
   if (details) details.open = true;
   fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
-  expect(selectedRecipientIds(draft())).toHaveLength(2);
+  // U-23: 全員は送信時展開の状態（空配列）。選択時点のメンバーを固定しない
+  expect(selectedRecipientIds(draft())).toEqual([]);
   expect(screen.getByRole("button", { name: "送信" })).toBeEnabled();
+  if (details) details.open = true;
   fireEvent.click(screen.getByRole("button", { name: "選択解除" }));
   expect(selectedRecipientIds(draft())).toEqual([]);
   expect(screen.getByRole("button", { name: "送信" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
-  expect(selectedRecipientIds(draft())).toHaveLength(2);
+  expect(selectedRecipientIds(draft())).toEqual([]);
+  if (details) details.open = true;
   expect(spy).not.toHaveBeenCalled();
   // U-23: 複数宛先は送信可能になり、未対応の文言は表示しない。
   expect(screen.queryByText(/複数宛先への送信は未対応/)).toBeNull();
   const bob = screen.getByRole("checkbox", { name: "ボブ" });
-  expect(bob).toBeChecked();
+  expect(bob).not.toBeChecked();
+  fireEvent.click(bob);
+  expect(selectedRecipientIds(draft())).toEqual(["mem-ai-2"]);
+  fireEvent.click(screen.getByRole("checkbox", { name: "アリス" }));
+  expect(selectedRecipientIds(draft())).toEqual(["mem-ai-2", "mem-ai-1"]);
   fireEvent.click(bob);
   expect(selectedRecipientIds(draft())).toEqual(["mem-ai-1"]);
   expect(spy).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
-  expect(selectedRecipientIds(draft())).toHaveLength(2);
+  expect(selectedRecipientIds(draft())).toEqual([]);
   act(() =>
     conversationSessionStore.setComposerDraft(id, (prev) => ({
       ...prev,

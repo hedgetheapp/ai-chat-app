@@ -443,3 +443,60 @@ describe("OutboxEngine core: state machine, ordering, replace, cancel (O-01)", (
     engine.stop();
   });
 });
+
+describe("OutboxEngine recipients contract (U-23)", () => {
+  function createEngine(idb: IDBFactory, server: ReturnType<typeof createFakeServer>) {
+    return new OutboxEngine({
+      indexedDB: idb,
+      dbName: "test-recipients",
+      lockManager: new InMemoryLockManager(),
+      broadcastChannel: new InMemoryBroadcastBus().createChannel(),
+      transport: server.transport,
+      syncClient: server.syncClient,
+      requestPersistentStorage: async () => true,
+      pollIntervalMs: 50,
+    });
+  }
+
+  it("dedupes recipients preserving order before saving and sending", async () => {
+    const server = createFakeServer();
+    const engine = createEngine(new IDBFactory(), server);
+    await engine.start();
+    const res = await engine.enqueue({
+      conversation_id: "conv-dup",
+      content_md: "重複宛先",
+      recipients: [
+        { member_id: "m-2" },
+        { member_id: "m-1" },
+        { member_id: "m-2" },
+        { member_id: "m-1" },
+      ],
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.entry.request.recipients).toEqual([{ member_id: "m-2" }, { member_id: "m-1" }]);
+    await waitFor(() => server.sentPayloads.length === 1);
+    expect(server.sentPayloads[0]?.payload.recipients).toEqual([
+      { member_id: "m-2" },
+      { member_id: "m-1" },
+    ]);
+    engine.stop();
+  });
+
+  it("rejects more than 32 deduped recipients before saving anything", async () => {
+    const server = createFakeServer();
+    const engine = createEngine(new IDBFactory(), server);
+    await engine.start();
+    const recipients = Array.from({ length: 33 }, (_, i) => ({ member_id: `m-${i}` }));
+    const res = await engine.enqueue({
+      conversation_id: "conv-too-many",
+      content_md: "宛先過多",
+      recipients,
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toBe("invalid_input");
+    expect(engine.getSnapshot().entries).toHaveLength(0);
+    expect(server.sentPayloads).toHaveLength(0);
+    engine.stop();
+  });
+});
