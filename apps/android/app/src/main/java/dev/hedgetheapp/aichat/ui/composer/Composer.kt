@@ -1,0 +1,184 @@
+package dev.hedgetheapp.aichat.ui.composer
+
+import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
+import dev.hedgetheapp.aichat.ui.icons.LucideIcons
+import kotlin.math.roundToInt
+
+internal data class ComposerRecipient(val id: String, val menuLabel: String)
+private val ink = Color(0xFF1F1F1F)
+private val subtle = Color(0xFF5F6368)
+private val blue = Color(0xFF2563EB)
+private val hintTint = Color(0xFFBDC1C6)
+private const val future = "今後対応予定"
+
+/** Presentation only: text, recipient and all operation gates belong to the screen/holder. */
+@Composable
+internal fun Composer(
+    value: String, onValueChange: (String) -> Unit, editable: Boolean,
+    recipients: List<ComposerRecipient>, recipientId: String?, selectedLabel: String,
+    canPick: Boolean, onPick: (String) -> Unit,
+    sendEnabled: Boolean, sending: Boolean, onSend: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val visible = expanded && canPick
+    LaunchedEffect(canPick) { if (!canPick) expanded = false }
+    val rotation by animateFloatAsState(if (visible) 180f else 0f, tween(if (visible) 140 else 100))
+    val density = LocalDensity.current
+    val gap = with(density) { 6.dp.roundToPx() }
+    val exitOffset = with(density) { 4.dp.roundToPx() }
+    var top by remember { mutableIntStateOf(0) }
+    var width by remember { mutableIntStateOf(0) }
+    val transition = remember { MutableTransitionState(false) }
+    transition.targetState = visible
+    // The anchor is the decorated frame, not the screen or the 26dp button.
+    Box(modifier.fillMaxWidth()) {
+        Box(Modifier.fillMaxWidth().onGloballyPositioned {
+            top = it.positionInWindow().y.roundToInt()
+            width = it.size.width
+        }) {
+            Column(Modifier.fillMaxWidth().background(Color(0xFFF1F3F6), RoundedCornerShape(18.dp))
+                .padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.fillMaxWidth().height(26.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        Row(Modifier.height(26.dp).clip(CircleShape).background(Color.White)
+                            .clickable(enabled = canPick, role = Role.Button) { expanded = !expanded }
+                            .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("宛先：" + selectedLabel, Modifier.weight(1f, fill = false), color = ink,
+                                fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1,
+                                softWrap = false, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.width(4.dp))
+                            Icon(LucideIcons.ChevronDown, null, Modifier.size(14.dp).rotate(rotation), tint = subtle)
+                        }
+                    }
+                    FutureAction("ファイル添付", LucideIcons.Paperclip)
+                    Spacer(Modifier.width(2.dp))
+                    FutureAction("音声入力", LucideIcons.Mic)
+                }
+                val style = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, color = ink)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                    BasicTextField(value = value, onValueChange = onValueChange,
+                        modifier = Modifier.weight(1f).heightIn(min = 28.dp),
+                        enabled = editable, singleLine = false, maxLines = 5, textStyle = style,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                        cursorBrush = SolidColor(blue),
+                        decorationBox = { inner ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (value.isEmpty()) Text("メッセージを入力", color = subtle, style = style)
+                                inner()
+                            }
+                        })
+                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.size(32.dp).clip(CircleShape)
+                        .clickable(enabled = sendEnabled, role = Role.Button, onClick = onSend)
+                        .semantics { if (sending) stateDescription = "送信中" },
+                        contentAlignment = Alignment.Center) {
+                        Icon(LucideIcons.SendHorizontal, "送信", Modifier.size(20.dp),
+                            tint = if (sendEnabled) blue else Color(0xFF9AA0A6))
+                    }
+                }
+            }
+            if ((visible || transition.currentState || !transition.isIdle) && top > gap && width > 0) {
+                Popup(popupPositionProvider = remember(gap) { AboveComposer(gap) },
+                    onDismissRequest = { expanded = false }, properties = PopupProperties(focusable = true)) {
+                    AnimatedVisibility(visibleState = transition,
+                        enter = fadeIn(tween(140)) + slideInVertically(tween(140)) { gap },
+                        exit = fadeOut(tween(100)) + slideOutVertically(tween(100)) { exitOffset }) {
+                        val shape = RoundedCornerShape(14.dp)
+                        Column(Modifier.width(minOf(272.dp, with(density) { width.toDp() }))
+                            .heightIn(max = minOf(320.dp, with(density) { (top - gap).toDp() }))
+                            .shadow(6.dp, shape).background(Color.White, shape)
+                            .border(1.dp, Color(0xFFD6DEEA), shape).clip(shape)
+                            .selectableGroup().verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
+                            recipients.forEach { item ->
+                                val selected = item.id == recipientId
+                                Row(Modifier.fillMaxWidth().selectable(selected = selected,
+                                    enabled = visible, role = Role.RadioButton, onClick = {
+                                        expanded = false
+                                        onPick(item.id)
+                                    }).padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Text(item.menuLabel, Modifier.weight(1f), color = ink, maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                    if (selected) Text("✓", color = blue)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private class AboveComposer(private val gap: Int) : PopupPositionProvider {
+    override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize,
+        layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
+        val start = if (layoutDirection == LayoutDirection.Ltr) anchorBounds.left
+            else anchorBounds.right - popupContentSize.width
+        return IntOffset(start.coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)),
+            (anchorBounds.top - gap - popupContentSize.height).coerceAtLeast(0))
+    }
+}
+
+/** No attach/record action or permission. Touch reveals help, accessibility exposes it as text. */
+@Composable
+private fun FutureAction(label: String, image: ImageVector) {
+    val context = LocalContext.current
+    val hint = remember(context) { Toast.makeText(context, future, Toast.LENGTH_SHORT) }
+    DisposableEffect(hint) { onDispose { hint.cancel() } }
+    Box(Modifier.width(36.dp).requiredHeight(36.dp)
+        .pointerInput(hint) { detectTapGestures(onTap = { hint.show() }, onLongPress = { hint.show() }) }
+        .semantics { role = Role.Button; contentDescription = "$label。$future"; disabled() },
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+            Icon(image, null, Modifier.size(18.dp), tint = hintTint)
+        }
+    }
+}

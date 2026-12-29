@@ -11,10 +11,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import dev.hedgetheapp.aichat.core.model.Message
+import dev.hedgetheapp.aichat.ui.composer.Composer
+import dev.hedgetheapp.aichat.ui.composer.ComposerRecipient
 import dev.hedgetheapp.aichat.ui.session.AppServices
 
 @Composable
@@ -45,7 +48,6 @@ fun ThreadScreen(
             onDispose { owner.lifecycle.removeObserver(observer); holder.stop() }
         }
         val state by holder.state.collectAsState()
-        var menu by remember { mutableStateOf(false) }
         val active = state.members.filterNot { it.archived }
         Column(Modifier.fillMaxSize().imePadding()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -85,24 +87,15 @@ fun ThreadScreen(
             state.sendNotice?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
             if (state.archived) Text("アーカイブ済みのため送信できません")
             if (state.ready && active.isEmpty()) Text("送信できる宛先がありません")
-            Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceVariant) {
-                Column(Modifier.fillMaxWidth()) {
-                    Box {
-                        TextButton(onClick = { menu = true }, enabled = state.ready && !state.archived && active.isNotEmpty()) {
-                            Text("宛先：" + (active.firstOrNull { it.id == state.recipient }?.name ?: "なし") + " ▾")
-                        }
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            active.forEach { member -> DropdownMenuItem(text = { Text(member.name.ifBlank { member.id }) },
-                                onClick = { holder.choose(member.id); menu = false }) }
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextField(value = state.draft, onValueChange = holder::edit, modifier = Modifier.weight(1f),
-                            maxLines = 5, placeholder = { Text("メッセージを入力") })
-                        TextButton(onClick = holder::send, enabled = state.canSend) { Text("送信") }
-                    }
-                }
-            }
+            Composer(
+                value = state.draft, onValueChange = holder::edit, editable = true,
+                recipients = active.map { ComposerRecipient(it.id, it.name.ifBlank { it.id }) },
+                recipientId = state.recipient,
+                selectedLabel = active.firstOrNull { it.id == state.recipient }?.name ?: "なし",
+                canPick = state.ready && !state.archived && active.isNotEmpty(), onPick = holder::choose,
+                sendEnabled = state.canSend, sending = state.sending, onSend = holder::send,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
         }
     }
 }

@@ -24,6 +24,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.hedgetheapp.aichat.core.model.Message
+import dev.hedgetheapp.aichat.ui.composer.Composer
+import dev.hedgetheapp.aichat.ui.composer.ComposerRecipient
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import java.text.BreakIterator
@@ -77,7 +79,6 @@ fun ConversationScreen(
             }
         }
     }
-    var picker by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().imePadding()) {
         if (s.syncing || s.paging) LinearProgressIndicator(Modifier.fillMaxWidth())
         for ((op, error) in s.failures) {
@@ -114,24 +115,16 @@ fun ConversationScreen(
                 }
             }
         }
-        Box {
-            val name = s.recipients.firstOrNull { it.id == s.recipientId }?.name
-            TextButton(onClick = { picker = true }, enabled = s.recipients.isNotEmpty() && !s.sending) {
-                Text("宛先：" + (name ?: "選択できるメンバーなし"), maxLines = 1)
-            }
-            DropdownMenu(expanded = picker, onDismissRequest = { picker = false }) {
-                s.recipients.forEach { member ->
-                    DropdownMenuItem(text = { Text(member.name) },
-                        onClick = { holder.select(member.id); picker = false })
-                }
-            }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(value = s.text, onValueChange = holder::edit, modifier = Modifier.weight(1f),
-                enabled = !s.sending, maxLines = 5, placeholder = { Text("メッセージを入力") })
-            Button(onClick = { scope.launch { holder.send() } },
-                enabled = !s.sending && s.text.isNotBlank() && s.recipientId != null) { Text("送信") }
-        }
+        Composer(
+            value = s.text, onValueChange = holder::edit, editable = !s.sending,
+            recipients = s.recipients.map { ComposerRecipient(it.id, it.name) },
+            recipientId = s.recipientId,
+            selectedLabel = s.recipients.firstOrNull { it.id == s.recipientId }?.name ?: "選択できるメンバーなし",
+            canPick = s.recipients.isNotEmpty() && !s.sending, onPick = holder::select,
+            sendEnabled = !s.sending && s.text.isNotBlank() && s.recipientId != null,
+            sending = s.sending, onSend = { scope.launch { holder.send() } },
+            modifier = Modifier.padding(horizontal = 12.dp),
+        )
     }
 }
 
