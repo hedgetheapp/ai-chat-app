@@ -118,6 +118,9 @@ internal data class RolesState(
     // 成否を確認できなかった書き込みはサーバー側で確定済みの可能性がある。
     // 最新の一覧の取得が成功するまで、再送（作成・更新・削除・並び替え）を保留する。
     val writeUncertain: Boolean = false,
+    // 保留が発生した時点のイベント番号。保留の発生後に開始した取得の成功でだけ
+    // 「一覧を確認できた」と記録する（必須5）。
+    val writeUncertainAt: Long = 0L,
     // 保留中に最新の一覧を取得・確認できたか。一覧確認と入力破棄は分離し、
     // 入力の破棄は本人が明示的に選んだ時だけ行う（必須21）。
     val holdObserved: Boolean = false,
@@ -127,9 +130,9 @@ internal data class RolesState(
  * 書き込み結果を受けた状態遷移。結果不明（[isUncertainWriteError]）なら保留に入り、
  * それ以外（成功・確定した拒否）では状態を変えない。
  */
-internal fun RolesState.withWriteResult(result: ApiResult<*>): RolesState =
+internal fun RolesState.withWriteResult(result: ApiResult<*>, occurredAt: Long = 0L): RolesState =
     if (result is ApiResult.Err && isUncertainWriteError(result)) {
-        copy(writeUncertain = true, holdObserved = false)
+        copy(writeUncertain = true, holdObserved = false, writeUncertainAt = occurredAt)
     } else {
         this
     }
@@ -142,13 +145,23 @@ internal fun RolesState.withWriteResult(result: ApiResult<*>): RolesState =
  * 直接再送の禁止は維持する：保留が解けるまで save/delete/move は従来どおり
  * writeUncertain で抑止される。
  */
-internal fun RolesState.withRefreshedRoles(fresh: List<RoleDto>): RolesState =
+internal fun RolesState.withRefreshedRoles(
+    fresh: List<RoleDto>,
+    fetchStartedAt: Long = Long.MAX_VALUE,
+): RolesState =
     copy(
         roles = fresh.sortedBy { role -> role.sortOrder },
         loading = false,
         loaded = true,
         loadError = null,
-        holdObserved = if (writeUncertain) true else holdObserved,
+        // 「一覧を確認できた」と記録できるのは、保留の発生後に開始した取得だけ。
+        // 書き込み前に開始した取得の成功では、保留の対象はまだ確認できていない
+        // （必須5）。
+        holdObserved = if (writeUncertain && fetchStartedAt > writeUncertainAt) {
+            true
+        } else {
+            holdObserved
+        },
     )
 
 /**
@@ -172,6 +185,8 @@ internal class RolesSettingsHolder(
     val flow = state.asStateFlow()
     private val now get() = state.value
     private var generation = 0L
+    // 保留の発生と取得の開始の前後関係を区別するための単調増加カウンタ（必須5）。
+    private var eventSeq = 0L
 
     private fun change(f: (RolesState) -> RolesState) { state.value = f(now) }
 
@@ -203,11 +218,12 @@ internal class RolesSettingsHolder(
 
     private suspend fun load() {
         val token = ++generation
+        val fetchStartedAt = ++eventSeq
         change { it.copy(loading = true, loadError = null) }
         val r = call { api.roles() }
         if (auth(r) || token != generation) return
         when (r) {
-            is ApiResult.Ok -> change { it.withRefreshedRoles(r.value) }
+            is ApiResult.Ok -> change { it.withRefreshedRoles(r.value, fetchStartedAt) }
             is ApiResult.Err -> change { it.copy(loading = false, loadError = settingsErrorMessage(r)) }
         }
     }
@@ -238,7 +254,10 @@ internal class RolesSettingsHolder(
     }
 
     fun closeEditor() {
-        if (now.busy) return
+        // 保留中の通常の閉じる操作は抑止する（Web roles-screen と同じ）。
+        // 入力を破棄して閉じられるのは、一覧確認後に本人が破棄を選んだ
+        // releaseHold だけ（必須21）。
+        if (now.busy || now.writeUncertain) return
         change { it.copy(editor = null, editorError = null) }
     }
 
@@ -288,8 +307,12 @@ internal class RolesSettingsHolder(
                         change { it.copy(editor = null, editorError = null) }
                         load()
                     }
-                    is ApiResult.Err -> change {
-                        it.copy(editorError = settingsErrorMessage(r)).withWriteResult(r)
+                    is ApiResult.Err -> {
+                        val occurredAt = ++eventSeq
+                        change {
+                            it.copy(editorError = settingsErrorMessage(r))
+                                .withWriteResult(r, occurredAt)
+                        }
                     }
                 }
             } finally {
@@ -317,7 +340,11 @@ internal class RolesSettingsHolder(
                         // 途中失敗時は再取得する。同順位が残っても次の移動で付け直し計画が
                         // 立つため、復旧不能にはならない。再取得が成功すれば保留は解け、
                         // 失敗したままなら結果不明の間は保留が残る。
-                        change { it.copy(listError = settingsErrorMessage(r)).withWriteResult(r) }
+                        val occurredAt = ++eventSeq
+                        change {
+                            it.copy(listError = settingsErrorMessage(r))
+                                .withWriteResult(r, occurredAt)
+                        }
                         load()
                         return@launch
                     }
@@ -583,7 +610,10 @@ private fun RoleEditorView(state: RolesState, editor: RoleEdit, holder: RolesSet
                 style = MaterialTheme.typography.titleMedium,
                 color = ChatColor.Foreground,
             )
-            TextButton(onClick = holder::closeEditor, enabled = !state.busy) { Text("一覧へ戻る") }
+            TextButton(
+                onClick = holder::closeEditor,
+                enabled = !state.busy && !state.writeUncertain,
+            ) { Text("一覧へ戻る") }
         }
         val editorError = state.editorError
         if (editorError != null) {
@@ -596,6 +626,33 @@ private fun RoleEditorView(state: RolesState, editor: RoleEdit, holder: RolesSet
         }
         if (state.writeUncertain) {
             WriteUncertainNotice(observed = state.holdObserved, onConfirm = holder::refresh, onRelease = holder::releaseHold, enabled = !state.busy)
+        }
+        if (state.writeUncertain && state.holdObserved) {
+            // 入力を保持したまま、最新の一覧と見比べられるようにする（必須21）。
+            // Web roles-screen は編集画面と一覧を同時に表示する形。
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "最新の一覧（入力は上の欄に保持しています）",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = ChatColor.Foreground,
+                )
+                if (state.roles.isEmpty()) {
+                    Text(
+                        "登録済みの役割はありません",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ChatColor.MutedForeground,
+                    )
+                } else {
+                    state.roles.forEach { role ->
+                        Text(
+                            text = "・${role.name}" +
+                                if (role.description.isBlank()) "" else "（${role.description}）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatColor.Foreground,
+                        )
+                    }
+                }
+            }
         }
         Column(
             Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),

@@ -139,6 +139,28 @@ internal fun ProvidersUiState.onProtectionProviderListFailed(message: String): P
         protection = ProviderProtectionUi(loading = false, data = null, error = message),
     )
 
+/**
+ * 通常の一覧取得が失敗した時の状態遷移（必須23）。無効化確認の表示中に一覧取得が
+ * 失効・失敗すると、後続の保護ジョブ取得が走らないまま確認画面が取得中に
+ * 固まるため、確認も失敗として終了させ、再取得導線を出す。
+ */
+internal fun ProvidersUiState.onListLoadFailed(result: ApiResult.Err): ProvidersUiState {
+    val message = if (loaded) {
+        "最新の情報を取得できません。${settingsErrorMessage(result)}"
+    } else {
+        "接続設定を取得できませんでした"
+    }
+    val withError = copy(loading = false, error = message)
+    return if (disableTarget != null) {
+        withError.onProtectionProviderListFailed(
+            "接続の最新状態を取得できなかったため、確認を続けられません。" +
+                "再取得して最新の状態を確認してください。${settingsErrorMessage(result)}",
+        )
+    } else {
+        withError
+    }
+}
+
 internal class ProvidersSettingsHolder(
     private val api: SettingsApi,
     private val scope: CoroutineScope,
@@ -203,14 +225,7 @@ internal class ProvidersSettingsHolder(
                     // S4 表示中は保護ジョブ側も最新の一覧に追随させる。
                     if (state.value.disableTarget != null) reloadProtection()
                 }
-                is ApiResult.Err -> state.update {
-                    val message = if (it.loaded) {
-                        "最新の情報を取得できません。${settingsErrorMessage(r)}"
-                    } else {
-                        "接続設定を取得できませんでした"
-                    }
-                    it.copy(loading = false, error = message)
-                }
+                is ApiResult.Err -> state.update { it.onListLoadFailed(r) }
             }
         }
     }
@@ -296,6 +311,9 @@ internal class ProvidersSettingsHolder(
         listGeneration++
         state.update {
             it.copy(
+                // 世代を進めたことで失効した一覧取得は loading を戻せないため、
+                // ここで読み込み状態も終了させる（必須23）。
+                loading = false,
                 notice = null,
                 noticeFailed = false,
                 jobNotices = emptyList(),
@@ -314,6 +332,8 @@ internal class ProvidersSettingsHolder(
         listGeneration++
         state.update {
             it.copy(
+                // 失効した一覧取得の読み込み状態もここで終了させる（必須23）。
+                loading = false,
                 disableTarget = null,
                 protection = null,
                 disableSubmitting = false,
@@ -492,9 +512,11 @@ internal class ProvidersSettingsHolder(
                     } else {
                         // 成否不明（競合以外の失敗）では、古いジョブ確認結果のまま再確定させない。
                         // 確認結果を無効化し、再取得（再確認）を経由させる。
+                        // 世代を進めたので、失効した取得の読み込み状態も終了させる（必須23）。
                         listGeneration++
                         state.update {
                             it.copy(
+                                loading = false,
                                 disableSubmitting = false,
                                 disableError = null,
                                 protection = ProviderProtectionUi(

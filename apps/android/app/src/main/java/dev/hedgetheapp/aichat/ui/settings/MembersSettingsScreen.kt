@@ -84,9 +84,13 @@ internal data class MembersSettingsState(
     // 保留は対象（メンバー／役割）ごとに持ち、対象外の再取得では解除しない
     // （役割ダイアログの再取得でメンバー作成の保留まで解けると、メンバー一覧を
     // 確認していないまま同じ内容を再送して重複登録できるため。必須5）。
-    val writeUncertainTargets: Set<WriteHoldTarget> = emptySet(),
+    // 値は保留が発生した時点のイベント番号。取得は開始時点の番号を控え、
+    // 保留の発生後に開始した取得の成功でだけその保留を解除する。書き込み前に
+    // 開始した取得が成功しても、後から発生した保留は解除しない（必須5）。
+    val writeHolds: Map<WriteHoldTarget, Long> = emptyMap(),
 ) {
-    val writeUncertain: Boolean get() = writeUncertainTargets.isNotEmpty()
+    val writeUncertainTargets: Set<WriteHoldTarget> get() = writeHolds.keys
+    val writeUncertain: Boolean get() = writeHolds.isNotEmpty()
 }
 
 /** 結果不明の書き込み保留の対象。対象ごとに確認・解除する。 */
@@ -94,12 +98,18 @@ internal enum class WriteHoldTarget { MEMBER, ROLE }
 
 /**
  * 再取得で最新状態を確認できた対象の保留だけを解除する。
- * 確認していない対象の保留は残る。
+ * 確認していない対象の保留は残る。さらに、保留の発生（[Map] の値）より前に
+ * 開始した取得（[fetchStartedAt]）では、その保留はまだ確認できていないため
+ * 解除しない（必須5：書き込み前に開始した一覧取得の成功で新しい保留が
+ * 解除されると、古い一覧を根拠に再送して重複登録できる）。
  */
 internal fun clearVerifiedWriteHolds(
-    current: Set<WriteHoldTarget>,
+    current: Map<WriteHoldTarget, Long>,
     verified: Set<WriteHoldTarget>,
-): Set<WriteHoldTarget> = current - verified
+    fetchStartedAt: Long,
+): Map<WriteHoldTarget, Long> = current.filter { (target, occurredAt) ->
+    target !in verified || occurredAt >= fetchStartedAt
+}
 
 /**
  * 取得の世代管理。ダイアログを閉じても Holder 側の取得は継続するため、
@@ -114,6 +124,9 @@ internal class GenerationGate {
     fun invalidate() {
         current++
     }
+
+    /** 新しい世代を始めずに現在の世代を控える（個別取得の反映順管理用）。 */
+    fun snapshot(): Long = current
 
     fun isCurrent(token: Long): Boolean = token == current
 }
@@ -137,7 +150,9 @@ internal class MembersSettingsHolder(
 ) {
     private val state = MutableStateFlow(MembersSettingsState())
     val flow = state.asStateFlow()
-    private var generation = 0L
+    private val gate = GenerationGate()
+    // 保留の発生と取得の開始の前後関係を区別するための単調増加カウンタ（必須5）。
+    private var eventSeq = 0L
 
     private fun change(transform: (MembersSettingsState) -> MembersSettingsState) {
         state.value = transform(state.value)
@@ -157,7 +172,7 @@ internal class MembersSettingsHolder(
         // plain error: the session may still be valid and re-login cannot fix it.
         if (result is ApiResult.Err && result.kind == HttpKind.AUTH_REQUIRED) {
             if (!state.value.expired) {
-                generation++
+                gate.invalidate()
                 change {
                     it.copy(
                         loading = false,
@@ -179,7 +194,8 @@ internal class MembersSettingsHolder(
         writeStarted: Boolean = true,
     ) {
         if (writeHoldApplies(result, writeStarted)) {
-            change { it.copy(writeUncertainTargets = it.writeUncertainTargets + target) }
+            val occurredAt = ++eventSeq
+            change { it.copy(writeHolds = it.writeHolds + (target to occurredAt)) }
         }
     }
 
@@ -200,14 +216,17 @@ internal class MembersSettingsHolder(
         verifiedHolds: Set<WriteHoldTarget>,
         onLoaded: (() -> Unit)?,
     ) {
-        val token = ++generation
+        val token = gate.begin()
+        // 取得の開始時点を控える。この取得で解除できるのは、開始より前に
+        // 発生していた保留だけ（必須5）。
+        val fetchStartedAt = ++eventSeq
         change { it.copy(loading = true, error = null) }
         val members = call { api.members() }
-        if (auth(members) || token != generation) return
+        if (auth(members) || !gate.isCurrent(token)) return
         val providers = call { api.providers() }
-        if (auth(providers) || token != generation) return
+        if (auth(providers) || !gate.isCurrent(token)) return
         val roles = call { api.roles() }
-        if (auth(roles) || token != generation) return
+        if (auth(roles) || !gate.isCurrent(token)) return
         val failure = (members as? ApiResult.Err)
             ?: (providers as? ApiResult.Err)
             ?: (roles as? ApiResult.Err)
@@ -225,9 +244,12 @@ internal class MembersSettingsHolder(
                     loaded = true,
                     error = null,
                     // 確認できた対象の保留だけ解除する（対象外は残る）。
-                    writeUncertainTargets = clearVerifiedWriteHolds(
-                        it.writeUncertainTargets,
+                    // 取得開始後に発生した保留は、この取得では確認できて
+                    // いないため解除しない（必須5）。
+                    writeHolds = clearVerifiedWriteHolds(
+                        it.writeHolds,
                         verifiedHolds,
+                        fetchStartedAt,
                     ),
                 )
             }
@@ -247,6 +269,9 @@ internal class MembersSettingsHolder(
                 val result = call { api.createMember(body) }
                 change { it.copy(saving = false) }
                 noteWriteResult(result, WriteHoldTarget.MEMBER)
+                // 成功した書き込みより前に開始した個別取得は古い状態なので、
+                // その結果で一覧を巻き戻さない（必須26）。
+                if (result is ApiResult.Ok) gate.invalidate()
                 auth(result)
                 onResult(MemberSaveOutcome.Completed(result))
                 return@launch
@@ -271,6 +296,7 @@ internal class MembersSettingsHolder(
                     }
                     change { it.copy(saving = false) }
                     noteWriteResult(result, WriteHoldTarget.MEMBER, writeStarted = writeStarted)
+                    if (result is ApiResult.Ok) gate.invalidate()
                     auth(result)
                     onResult(MemberSaveOutcome.Completed(result))
                 }
@@ -289,21 +315,27 @@ internal class MembersSettingsHolder(
             val result = call { api.setMemberArchived(member, archived) }
             change { it.copy(saving = false) }
             noteWriteResult(result, WriteHoldTarget.MEMBER)
+            if (result is ApiResult.Ok) gate.invalidate()
             auth(result)
             onResult(result)
         }
     }
 
-    /** メンバー本体だけを再取得する（個別停止の完了後に版が進むため、必須20）。 */
+    /**
+     * メンバー本体だけを再取得する（個別停止の完了後に版が進むため、必須20）。
+     * 全件取得と同じ世代管理に参加する：開始後に全件取得や書き込みが進んでいたら、
+     * 古い個別取得の結果で一覧の対象行を巻き戻さない（必須26）。結果自体は
+     * 呼び出し元（非表示の版照合など）へ常に返す。
+     */
     fun loadMember(
         memberId: String,
         onResult: (ApiResult<MemberDto>) -> Unit,
     ) {
         if (state.value.expired) return
+        val token = gate.snapshot()
         scope.launch {
             val result = call { api.member(memberId) }
-            auth(result)
-            if (result is ApiResult.Ok) {
+            if (!auth(result) && result is ApiResult.Ok && gate.isCurrent(token)) {
                 val fresh = result.value
                 change {
                     it.copy(
@@ -322,7 +354,7 @@ internal class MembersSettingsHolder(
      * 一覧の確認（refresh）とは分離する（必須21）。
      */
     fun clearWriteHold(target: WriteHoldTarget) {
-        change { it.copy(writeUncertainTargets = it.writeUncertainTargets - target) }
+        change { it.copy(writeHolds = it.writeHolds - target) }
     }
 
     fun loadMemberProtection(
@@ -793,11 +825,16 @@ private fun MemberEditor(
     // 非表示の版照合に使うメンバー本体。個別停止の完了で updated_at が進むため、
     // 停止後は本体を再取得して差し替える（編集開始時の版のままだと 409 になる。必須20）。
     var archiveTarget by remember { mutableStateOf(openedMember) }
+    // archiveTarget が最新の本体確認で得た版かどうか。本体確認が未完了・失敗の
+    // 間は古い版で非表示を確定させない（必須20）。
+    var archiveTargetVerified by remember { mutableStateOf(false) }
+    var archiveMemberError by remember { mutableStateOf<String?>(null) }
     // 状態変化で取消を送信しなかった案内。対象行が再取得後の一覧から消えても
-    // 表示先を失わないよう、行に紐づけない形で保持する（必須19）。
-    var archiveNotice by remember { mutableStateOf<String?>(null) }
+    // 表示先を失わないよう、行に紐づけない形で保持する。複数ジョブ分を
+    // ジョブごとに積み、後発の確認処理が先の案内を上書きしない（必須19）。
+    var archiveNotices by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    fun loadArchiveProtection() {
+    fun loadArchiveProtection(onDone: ((Boolean) -> Unit)? = null) {
         val target = member ?: return
         val token = archiveProtectionGate.begin()
         archiveProtection = null
@@ -808,12 +845,39 @@ private fun MemberEditor(
             if (!archiveProtectionGate.isCurrent(token)) return@cb
             archiveProtectionLoading = false
             when (result) {
-                is ApiResult.Ok -> archiveProtection = result.value
+                is ApiResult.Ok -> {
+                    archiveProtection = result.value
+                    onDone?.invoke(true)
+                }
                 is ApiResult.Err -> {
                     // 失敗時は成功結果を持たない（確定は archiveProtection の
                     // 非 null が条件なので、古い成功が残ると確定できてしまう）。
                     archiveProtection = null
                     archiveProtectionError = settingsErrorMessage(result)
+                    onDone?.invoke(false)
+                }
+            }
+        }
+    }
+
+    // メンバー本体を取り直し、版照合に使う対象を最新化する。失敗は握りつぶさず、
+    // 未確認のまま確定できない状態にする（必須20）。
+    fun refreshArchiveTarget() {
+        val target = member ?: return
+        archiveTargetVerified = false
+        archiveMemberError = null
+        holder.loadMember(target.id) { result ->
+            when (result) {
+                is ApiResult.Ok -> {
+                    archiveTarget = result.value
+                    archiveTargetVerified = true
+                    archiveMemberError = null
+                }
+                is ApiResult.Err -> {
+                    archiveTargetVerified = false
+                    archiveMemberError = "メンバー本体の最新状態を確認できませんでした。" +
+                        "古い版では確定できないため、再取得してください。" +
+                        settingsErrorMessage(result)
                 }
             }
         }
@@ -827,21 +891,25 @@ private fun MemberEditor(
             archiveCancellingJobs = archiveCancellingJobs - job.id
             when (outcome) {
                 is JobCancelOutcome.Sent -> {
-                    loadArchiveProtection()
-                    // 停止完了でメンバー本体の版も進む。再確認して非表示の
-                    // 版照合に使う対象を最新化する（必須20）。
-                    val target = member
-                    if (target != null) {
-                        holder.loadMember(target.id) { result ->
-                            if (result is ApiResult.Ok) archiveTarget = result.value
-                        }
+                    // 停止要求の受付と停止完了は別。受付直後の本体GETは停止完了前の
+                    // 版を返し得るため、先に保護ジョブ確認（停止完了後の状態）を
+                    // 取り直し、その完了後にメンバー本体を取り直す順序にする。
+                    // 本体確認が終わるまでは未確認として確定させない（必須20）。
+                    archiveTargetVerified = false
+                    archiveMemberError = null
+                    loadArchiveProtection { protectionOk ->
+                        if (protectionOk) refreshArchiveTarget()
                     }
                 }
                 is JobCancelOutcome.StatusChanged -> {
                     archiveJobErrors = archiveJobErrors + (job.id to
                         "ジョブの状態が変わりました。送信していません")
-                    // 行が一覧から消えても消えない案内にも残す（必須19）。
-                    archiveNotice = cancelNotSentMessage(job.title, outcome.freshStatus)
+                    // 行が一覧から消えても消えない案内にも残す。ジョブごとに
+                    // 積み、後発の案内で上書きしない（必須19）。
+                    archiveNotices = appendArchiveNotice(
+                        archiveNotices,
+                        cancelNotSentMessage(job.title, outcome.freshStatus),
+                    )
                     loadArchiveProtection()
                 }
                 is JobCancelOutcome.PreflightFailed -> {
@@ -866,6 +934,8 @@ private fun MemberEditor(
             archiveProtectionGate.invalidate()
         } else if (member != null && !member.isArchived) {
             loadArchiveProtection()
+            // 開いた時点の版のまま確定しないよう、本体も取り直す（必須20）。
+            refreshArchiveTarget()
         }
     }
 
@@ -1138,6 +1208,35 @@ private fun MemberEditor(
                 )
             }
 
+            if (WriteHoldTarget.ROLE in state.writeUncertainTargets) {
+                // 役割追加の保留でもメンバー操作は writeUncertain で抑止される。
+                // ダイアログを閉じた後も、保留理由と復旧導線をメンバー画面に
+                // 残す（必須25）。
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = ChatColor.StateAwaitingBackground,
+                    border = BorderStroke(1.dp, ChatColor.StateAwaitingBorder),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "役割の追加結果が確認できていないため、メンバーの保存・非表示・復帰も保留しています。" +
+                                "役割の追加ダイアログで最新の一覧を確認し、入力を破棄するか判断してください。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatColor.StateAwaitingForeground,
+                        )
+                        SecondaryPillButton(
+                            label = "役割の追加ダイアログを開く",
+                            onClick = { showRoleDialog = true },
+                            enabled = !saving,
+                        )
+                    }
+                }
+            }
+
             if (WriteHoldTarget.MEMBER in state.writeUncertainTargets) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -1222,6 +1321,59 @@ private fun MemberEditor(
                                         color = ChatColor.StateAwaitingForeground,
                                     )
                                 }
+                                if (MemberDraftField.AVATAR in doublyChanged) {
+                                    // 画像は有無や文字だけでは比べられないため、
+                                    // 最新と下書きの実物を並べて確認できるように
+                                    // する（必須15）。
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            MemberAvatarView(
+                                                memberId = latest.id,
+                                                name = latest.name,
+                                                theme = latest.theme,
+                                                avatarImageData = latest.avatarImageData,
+                                                size = 48.dp,
+                                            )
+                                            Text(
+                                                text = "最新のアバター",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = ChatColor.StateAwaitingForeground,
+                                            )
+                                        }
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            MemberAvatarView(
+                                                memberId = member?.id ?: "",
+                                                name = name,
+                                                theme = resolvedTheme,
+                                                avatarImageData = avatarImageData,
+                                                size = 48.dp,
+                                            )
+                                            Text(
+                                                text = "下書きのアバター",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = ChatColor.StateAwaitingForeground,
+                                            )
+                                        }
+                                    }
+                                    SecondaryPillButton(
+                                        label = "最新のアバター画像を使う（他の下書きは保持）",
+                                        onClick = {
+                                            // アバターだけを最新に差し替える。他の
+                                            // 下書き項目はそのまま残る（必須15）。
+                                            avatarImageData = latest.avatarImageData
+                                            avatarError = null
+                                        },
+                                    )
+                                }
                                 Text(
                                     text = "重なる項目は下書きの値が優先されます。最新値にしたい項目は、" +
                                         "基準を切り替えた後に直してください。",
@@ -1254,6 +1406,70 @@ private fun MemberEditor(
                                 holder.refresh { onReopen() }
                             },
                         )
+                    }
+                }
+            }
+
+            // 最新版の接続先では送信できない下書き項目（必須24）。基準を最新へ
+            // 切り替えた後に残っていると、入力欄が無効で直せないまま保存が
+            // 400 で拒否されるため、項目ごとに最新の値へ戻せる導線を出す。
+            val unsupportedBase = baseline
+            if (unsupportedBase != null && !readOnly) {
+                val unsupportedProvider =
+                    state.providers.firstOrNull { it.id == unsupportedBase.providerId }
+                val unsupportedFields = unsupportedDraftFields(
+                    unsupportedProvider,
+                    currentDraft(),
+                    unsupportedBase,
+                )
+                if (unsupportedFields.isNotEmpty()) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        color = ChatColor.StateAwaitingBackground,
+                        border = BorderStroke(1.dp, ChatColor.StateAwaitingBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "接続先「${unsupportedBase.providerDisplayName}」では" +
+                                    "次の下書き項目が対応していないため、このままでは保存できません。" +
+                                    "項目ごとに最新の値へ戻すか確認してください。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ChatColor.StateAwaitingForeground,
+                            )
+                            unsupportedFields.forEach { field ->
+                                Text(
+                                    text = "${memberFieldLabel(field)}：" +
+                                        "下書き『${memberDraftFieldValue(field, currentDraft())}』／" +
+                                        "最新『${memberFieldValue(field, unsupportedBase)}』",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ChatColor.StateAwaitingForeground,
+                                )
+                                SecondaryPillButton(
+                                    label = "${memberFieldLabel(field)}を最新の値に戻す",
+                                    onClick = {
+                                        val draftNow = currentDraft()
+                                        applyDraft(
+                                            when (field) {
+                                                MemberDraftField.MODEL ->
+                                                    draftNow.copy(model = unsupportedBase.defaultModel)
+                                                MemberDraftField.EFFORT ->
+                                                    draftNow.copy(effort = unsupportedBase.defaultEffort)
+                                                MemberDraftField.PROMPT ->
+                                                    draftNow.copy(
+                                                        customPrompt = unsupportedBase.defaultCustomPrompt,
+                                                    )
+                                                else -> draftNow
+                                            },
+                                        )
+                                        onFormError(null)
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1549,7 +1765,10 @@ private fun MemberEditor(
                         color = ChatColor.Foreground,
                     )
                     Text(
-                        text = member.providerDisplayName,
+                        // 基準（競合後は最新版）の接続先表示にそろえる。編集開始時の
+                        // スナップショットのままでは内部の providerId と表示が
+                        // 一致しなくなる（必須24）。
+                        text = (baseline ?: member).providerDisplayName,
                         style = MaterialTheme.typography.bodyMedium,
                         color = ChatColor.Foreground,
                     )
@@ -1661,15 +1880,16 @@ private fun MemberEditor(
             }
 
             if (member != null) {
+                val displayMember = baseline ?: member
                 Text(
-                    text = "適用中: モデル ${member.effectiveModel ?: "未設定"} / 推論レベル ${member.effectiveEffort ?: "未設定"}",
+                    text = "適用中: モデル ${displayMember.effectiveModel ?: "未設定"} / 推論レベル ${displayMember.effectiveEffort ?: "未設定"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = ChatColor.SubtleForeground,
                 )
                 // Surface the Worker's effective_settings.adjustments so the
                 // reason a member cannot be newly assigned (409
                 // settings_require_adjustment) is visible, with Web wording.
-                member.effectiveAdjustments.forEach { adjustment ->
+                displayMember.effectiveAdjustments.forEach { adjustment ->
                     Text(
                         text = "要調整：${adjustmentFieldLabel(adjustment.field)} " +
                             "${adjustment.savedValue.orEmpty()}（${settingsReasonText(adjustment.reason)}）・新規受付不可",
@@ -1790,6 +2010,18 @@ private fun MemberEditor(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ChatColor.StateAwaitingForeground,
                             )
+                            // 入力を破棄する前に、作成が反映されたかを実際の一覧で
+                            // 見比べられるようにする（必須21）。
+                            Text(
+                                text = if (sortedRoles.isEmpty()) {
+                                    "現在の役割一覧：登録済みの役割はありません"
+                                } else {
+                                    "現在の役割一覧：" +
+                                        sortedRoles.joinToString("、") { it.name }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ChatColor.StateAwaitingForeground,
+                            )
                             SecondaryPillButton(
                                 label = "以前の入力を破棄して閉じる",
                                 onClick = {
@@ -1876,11 +2108,32 @@ private fun MemberEditor(
                             "過去の記録・戦歴・既存配属の設定値は保持されます",
                             style = MaterialTheme.typography.bodySmall,
                         )
-                        archiveNotice?.let { notice ->
+                        archiveNotices.forEach { notice ->
                             Text(
                                 text = notice,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ChatColor.StateAwaitingForeground,
+                            )
+                        }
+                        archiveMemberError?.let { message ->
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ChatColor.StateFailedForeground,
+                            )
+                            SecondaryPillButton(
+                                label = "メンバー本体を再取得",
+                                onClick = { refreshArchiveTarget() },
+                                enabled = !saving,
+                            )
+                        }
+                        if (!restoring && archiveProtection != null && !archiveTargetVerified &&
+                            archiveMemberError == null
+                        ) {
+                            Text(
+                                text = "メンバー本体の最新状態を確認中…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ChatColor.MutedForeground,
                             )
                         }
                         when {
@@ -1943,8 +2196,14 @@ private fun MemberEditor(
                     // Archiving stays blocked until the protection jobs have
                     // actually been fetched; a failed fetch never confirms.
                     // 個別取消の処理中も確定しない（結果が見えなくなるため）。
-                    enabled = !saving && archiveCancellingJobs.isEmpty() &&
-                        (restoring || archiveProtection != null),
+                    // さらに、メンバー本体の版確認が済むまでは古い版で確定
+                    // させない（必須20）。
+                    enabled = !saving && canConfirmMemberArchive(
+                        restoring = restoring,
+                        protectionLoaded = archiveProtection != null,
+                        targetVerified = archiveTargetVerified,
+                        cancelling = archiveCancellingJobs.isNotEmpty(),
+                    ),
                     onClick = {
                         confirmArchive = false
                         val target = archiveTarget ?: member
@@ -1959,13 +2218,26 @@ private fun MemberEditor(
                                     if (result.kind == HttpKind.CONFLICT) {
                                         // 競合してもフォームは作り直さず、下書きを
                                         // 保持したまま本体の最新版を取り直す（必須20）。
+                                        // 取り直しの失敗は握りつぶさず、未確認として
+                                        // 次回の確定を止める。
                                         onFormError(
                                             "別の操作で状態が変更されたため、反映できませんでした。" +
                                                 "入力中の内容（下書き）は保持しています。最新の状態で再度お試しください",
                                         )
+                                        archiveTargetVerified = false
                                         holder.loadMember(target.id) { latest ->
-                                            if (latest is ApiResult.Ok) {
-                                                archiveTarget = latest.value
+                                            when (latest) {
+                                                is ApiResult.Ok -> {
+                                                    archiveTarget = latest.value
+                                                    archiveTargetVerified = true
+                                                    archiveMemberError = null
+                                                }
+                                                is ApiResult.Err -> {
+                                                    archiveMemberError =
+                                                        "メンバー本体の最新状態を確認できませんでした。" +
+                                                            "古い版では確定できないため、再取得してください。" +
+                                                            settingsErrorMessage(latest)
+                                                }
                                             }
                                         }
                                     } else {
@@ -2387,26 +2659,108 @@ internal fun mergeMemberDraftWithLatest(
     )
 }
 
-/** 本人も最新側も変更した項目（競合画面で最新値と下書きを比較する対象）。 */
+internal fun memberDraftFrom(member: MemberDto): MemberDraftSnapshot = MemberDraftSnapshot(
+    name = member.name,
+    roleId = member.roleId,
+    roleTitle = member.roleTitle,
+    avatarImageData = member.avatarImageData,
+    theme = member.theme,
+    providerId = member.providerId,
+    model = member.defaultModel,
+    effort = member.defaultEffort,
+    customPrompt = member.defaultCustomPrompt,
+)
+
+private fun memberDraftFieldRaw(field: MemberDraftField, draft: MemberDraftSnapshot): Any? =
+    when (field) {
+        MemberDraftField.NAME -> draft.name.trim()
+        MemberDraftField.ROLE -> draft.roleId to draft.roleTitle
+        MemberDraftField.AVATAR -> draft.avatarImageData
+        MemberDraftField.THEME -> normalizedTheme(draft.theme)
+        MemberDraftField.PROVIDER -> draft.providerId
+        MemberDraftField.MODEL -> draft.model
+        MemberDraftField.EFFORT -> draft.effort
+        MemberDraftField.PROMPT -> draft.customPrompt
+    }
+
+/**
+ * 本人も最新側も変更した項目（競合画面で最新値と下書きを比較する対象）。
+ * 双方が同じ値へ変更した項目は実質競合していないため除く（アバター画像も
+ * データそのもので比較する。有無だけでは異なる画像を同じとみなしてしまう。
+ * 必須15）。
+ */
 internal fun doublyChangedMemberFields(
     original: MemberDto,
     draft: MemberDraftSnapshot,
     latest: MemberDto,
 ): Set<MemberDraftField> {
-    val latestAsDraft = MemberDraftSnapshot(
-        name = latest.name,
-        roleId = latest.roleId,
-        roleTitle = latest.roleTitle,
-        avatarImageData = latest.avatarImageData,
-        theme = latest.theme,
-        providerId = latest.providerId,
-        model = latest.defaultModel,
-        effort = latest.defaultEffort,
-        customPrompt = latest.defaultCustomPrompt,
-    )
-    return editedMemberFields(original, draft) intersect
+    val latestAsDraft = memberDraftFrom(latest)
+    val both = editedMemberFields(original, draft) intersect
         editedMemberFields(original, latestAsDraft)
+    return both.filter { field ->
+        memberDraftFieldRaw(field, draft) != memberDraftFieldRaw(field, latestAsDraft)
+    }.toSet()
 }
+
+/**
+ * アバター画像データの識別表示。画像の有無だけでは異なる画像を区別できない
+ * ため、データ長とハッシュで別画像かどうかを文字でも判別できるようにする
+ * （必須15）。実際の画像そのものは競合画面で並べて表示する。
+ */
+internal fun avatarImageFingerprint(data: String?): String =
+    if (data == null) {
+        "画像なし"
+    } else {
+        "画像あり（${data.length}文字・識別子 ${Integer.toHexString(data.hashCode())}）"
+    }
+
+/**
+ * 最新版の接続先では送信できない下書き項目（必須24）。基準（最新版）から
+ * 変更されている項目だけが PATCH に載るため、基準と同じ値の項目は対象外。
+ * モデル・推論レベルは候補に無い値も非対応として扱う。
+ */
+internal fun unsupportedDraftFields(
+    provider: ProviderDto?,
+    draft: MemberDraftSnapshot,
+    baseline: MemberDto,
+): Set<MemberDraftField> {
+    if (provider == null) return emptySet()
+    return buildSet {
+        if (draft.customPrompt != baseline.defaultCustomPrompt &&
+            !provider.supportsCustomPrompt
+        ) {
+            add(MemberDraftField.PROMPT)
+        }
+        if (draft.model != baseline.defaultModel) {
+            val modelUnsupported = !provider.supportsModelSelection ||
+                (draft.model != null &&
+                    modelOptions(provider).none { it.slug == draft.model })
+            if (modelUnsupported) add(MemberDraftField.MODEL)
+        }
+        if (draft.effort != baseline.defaultEffort) {
+            val effortUnsupported = !provider.supportsEffortSelection ||
+                (draft.effort != null &&
+                    draft.effort !in effortOptions(provider, draft.model))
+            if (effortUnsupported) add(MemberDraftField.EFFORT)
+        }
+    }
+}
+
+/** 未送信の案内はジョブごとに積む。後発の案内が先の案内を消さない（必須19）。 */
+internal fun appendArchiveNotice(current: List<String>, message: String): List<String> =
+    current + message
+
+/**
+ * 非表示・復帰を確定できる条件（必須20）。個別停止の送信後は、停止完了後の
+ * 保護ジョブ確認とメンバー本体の版確認がそろうまで確定しない。本体確認が
+ * 未完了・失敗の間は古い版で確定させない。
+ */
+internal fun canConfirmMemberArchive(
+    restoring: Boolean,
+    protectionLoaded: Boolean,
+    targetVerified: Boolean,
+    cancelling: Boolean,
+): Boolean = !cancelling && (restoring || (protectionLoaded && targetVerified))
 
 internal fun memberFieldLabel(field: MemberDraftField): String = when (field) {
     MemberDraftField.NAME -> "名前"
@@ -2429,7 +2783,7 @@ private fun themeDisplay(theme: ThemePref): String = when (theme) {
 internal fun memberFieldValue(field: MemberDraftField, member: MemberDto): String = when (field) {
     MemberDraftField.NAME -> member.name
     MemberDraftField.ROLE -> member.roleTitle.ifBlank { "なし" }
-    MemberDraftField.AVATAR -> if (member.avatarImageData != null) "画像あり" else "画像なし"
+    MemberDraftField.AVATAR -> avatarImageFingerprint(member.avatarImageData)
     MemberDraftField.THEME -> themeDisplay(member.theme)
     MemberDraftField.PROVIDER -> member.providerDisplayName
     MemberDraftField.MODEL -> member.defaultModel ?: "未設定"
@@ -2441,7 +2795,7 @@ internal fun memberDraftFieldValue(field: MemberDraftField, draft: MemberDraftSn
     when (field) {
         MemberDraftField.NAME -> draft.name
         MemberDraftField.ROLE -> draft.roleTitle.ifBlank { "なし" }
-        MemberDraftField.AVATAR -> if (draft.avatarImageData != null) "画像あり" else "画像なし"
+        MemberDraftField.AVATAR -> avatarImageFingerprint(draft.avatarImageData)
         MemberDraftField.THEME -> themeDisplay(draft.theme)
         MemberDraftField.PROVIDER -> draft.providerId
         MemberDraftField.MODEL -> draft.model ?: "未設定"
