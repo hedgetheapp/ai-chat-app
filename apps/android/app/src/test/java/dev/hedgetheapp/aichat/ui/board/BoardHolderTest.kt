@@ -1752,6 +1752,37 @@ class BoardHolderTest {
         assertTrue(f2.store.load("j") is PendingApprovalLoad.Present)
     }
 
+    @Test fun refusedUnsentCleanupKeepsHolderSuppressionWhenRecordReclassifiesPresent() {
+        // Mandatory 12 (round 8 regression table): the record first
+        // loads as FailedUnsent, but by the time the unsent cleanup
+        // re-verifies, the committed-evidence fault has cleared and the
+        // record is Present (possibly sent). The store refuses the
+        // cleanup — and the HOLDER must honour that refusal: the
+        // re-classified record is reflected in the sheet and new
+        // approvals/rejections stay suppressed while it stands.
+        val record = PendingApproval("j", "op1", "doc1", 3)
+        var loads = 0
+        val store = object : ApprovalPendingStore {
+            override fun load(jobId: String): PendingApprovalLoad {
+                loads++
+                return if (loads == 1) PendingApprovalLoad.FailedUnsent(record)
+                else PendingApprovalLoad.Present(record)
+            }
+            override fun save(record: PendingApproval) = true
+            override fun clear(jobId: String, operationId: String) = true
+            override fun clearFailedUnsent(jobId: String, operationId: String) = false
+        }
+        val f = ApproveFixture(store)
+        val h = f.holder()
+        assertTrue("cleanup refusal must keep the sheet suppressed",
+            h.flow.value.approvalPending)
+        assertFalse(h.flow.value.approvalUnreadable)
+        // No NEW operation may be sent while the possibly-sent record stands.
+        h.approve()
+        assertTrue(f.approveCalls.isEmpty())
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+    }
+
     /** A store whose delegate can be swapped mid-test (fault -> recovered). */
     private class SwappableStore(var delegate: ApprovalPendingStore) : ApprovalPendingStore {
         override fun load(jobId: String) = delegate.load(jobId)

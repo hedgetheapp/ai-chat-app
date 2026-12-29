@@ -462,7 +462,39 @@ internal class BoardHolder(
                 // Mandatory 12 (round 7): unsent cleanup goes through
                 // the purpose-specific entry point, which re-verifies
                 // the classification before erasing anything.
-                store.clearFailedUnsent(id, loaded.record.operationId)
+                // Mandatory 12 (round 8): the cleanup RESULT governs
+                // this holder too. When the store refuses (the record
+                // re-classified as possibly-sent Present, or as
+                // Unreadable, while the cleanup was being verified),
+                // the re-classification is reflected in the sheet and
+                // suppression is KEPT — the persistent record must never
+                // be liftable from the UI while it still stands.
+                if (!store.clearFailedUnsent(id, loaded.record.operationId)) {
+                    when (val reclassified = store.load(id)) {
+                        is PendingApprovalLoad.Present -> {
+                            val effective =
+                                if (reclassified.record.operationId in restrictedOps ||
+                                    restrictionScope(id)?.let {
+                                        ApprovalRestrictionRegistry.get(it, reclassified.record.operationId)
+                                    } != null) {
+                                    reclassified.record.copy(stateCheckOnly = true)
+                                } else reclassified.record
+                            if (effective.stateCheckOnly) restrictedRecords[id] = effective
+                            pendingRecord = effective; pendingUnreadable = false
+                            if (resumeJobId == id) resumeJobId = null
+                            change { it.copy(approvalPending = true, approvalUnreadable = false) }
+                            return
+                        }
+                        PendingApprovalLoad.Unreadable -> {
+                            pendingRecord = null; pendingUnreadable = true
+                            if (resumeJobId == id) resumeJobId = null
+                            change { it.copy(approvalPending = true, approvalUnreadable = true,
+                                approvalNotice = "前の承認の記録を確認できないため、新しい承認と差し戻しはできません。") }
+                            return
+                        }
+                        else -> Unit // None / still FailedUnsent: fall through to the free path
+                    }
+                }
                 if (pendingRecord?.operationId == loaded.record.operationId) pendingRecord = null
                 if (settledJobOps[id] == loaded.record.operationId) settledJobOps.remove(id)
                 pendingUnreadable = false
