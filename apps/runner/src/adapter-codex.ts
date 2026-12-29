@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { closeSync, type Dirent, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 import type { ExecutionHandle, ExecutionOutcome, ProviderAdapter } from "./adapter";
+import { guardSpawnHistory, type SpawnHistoryInput } from "./adapter-gemini";
 import {
   buildChildEnv,
   buildPreparationFailure,
@@ -265,7 +266,19 @@ export class CodexExecAdapter implements ProviderAdapter {
 
   constructor(private readonly options: CodexExecAdapterOptions) {}
 
-  start(input: Parameters<ProviderAdapter["start"]>[0]): ExecutionHandle {
+  start(input: SpawnHistoryInput): ExecutionHandle {
+    return guardSpawnHistory(
+      input,
+      (id) => verifyCodexRolloutThreadId(this.options.providerHome, id),
+      (ready, verifiedId, fetched) => this.startPrepared(ready, verifiedId, fetched),
+    );
+  }
+
+  private startPrepared(
+    input: SpawnHistoryInput,
+    verifiedId?: string | null,
+    fetched = false,
+  ): ExecutionHandle {
     const { claim } = input;
     const { job } = claim;
 
@@ -292,15 +305,20 @@ export class CodexExecAdapter implements ProviderAdapter {
       typeof claim.session_plan.provider_session_id === "string" &&
       claim.session_plan.provider_session_id.length > 0;
     const verifiedThreadId =
-      requestedReuse &&
-      claim.session_plan.provider_session_id !== null &&
-      verifyCodexRolloutThreadId(this.options.providerHome, claim.session_plan.provider_session_id)
-        ? claim.session_plan.provider_session_id
-        : null;
+      verifiedId !== undefined
+        ? verifiedId
+        : requestedReuse &&
+            claim.session_plan.provider_session_id !== null &&
+            verifyCodexRolloutThreadId(
+              this.options.providerHome,
+              claim.session_plan.provider_session_id,
+            )
+          ? claim.session_plan.provider_session_id
+          : null;
 
     const effectiveMode = verifiedThreadId
       ? "reuse_provider_session"
-      : requestedReuse || extracted.priorHistory.length > 0
+      : fetched || requestedReuse || extracted.priorHistory.length > 0
         ? "fresh_with_history"
         : "fresh_initial";
 

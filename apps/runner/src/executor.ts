@@ -10,6 +10,7 @@ import type { SlotManager } from "./slots";
 import { readProcStartTicks, writeJsonAtomic } from "./state-files";
 import {
   type CancelledBody,
+  type ClaimCapabilities,
   type ClaimResponse,
   type CompleteBody,
   type FailBody,
@@ -44,6 +45,10 @@ export type ExecutorDeps = {
 
 type PendingReport = {
   jobId: string;
+  // Older v1 records may lack local attribution. Replay the wire body, never infer its source.
+  providerKey?: string;
+  requestMessageId?: string;
+  executionSessionId?: string;
   ownership: Ownership;
   body: CompleteBody;
   retryAfterSec: number | null;
@@ -144,6 +149,78 @@ function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
       },
     );
   });
+}
+
+/** This Node runner owns the adapter registry. Match only the documented concrete
+ * class at the matching key, never configuration intent or the key by itself.
+ * A wrapper/unknown or renamed build does not negotiate a delta mode. */
+function claimCapabilities(adapters: ReadonlyMap<string, ProviderAdapter>): ClaimCapabilities {
+  const delta: Record<string, "append" | "empty_only"> = {};
+  for (const [key, resident, spawn] of [
+    ["gemini_agy", "GeminiAcpAdapter", "GeminiAgyAdapter"],
+    ["codex_exec", "CodexAppServerAdapter", "CodexExecAdapter"],
+  ] as const) {
+    const adapter = adapters.get(key);
+    if (!adapter) continue;
+    const concrete: string | undefined = Object.getPrototypeOf(adapter)?.constructor?.name;
+    if (concrete === resident) delta[key] = "append";
+    else if (concrete === spawn) delta[key] = "empty_only";
+  }
+  return { context_fetch_v1: true, history_delta_v1: delta };
+}
+
+type CompleteReply = Awaited<ReturnType<WorkerApi["complete"]>>;
+
+async function notifyCommitted(
+  adapter: ProviderAdapter | undefined,
+  jobId: string,
+  requestMessageId: string | undefined,
+  executionSessionId: string | undefined,
+  reply: CompleteReply,
+): Promise<void> {
+  if (
+    !adapter ||
+    typeof requestMessageId !== "string" ||
+    !requestMessageId ||
+    reply.kind !== "committed"
+  )
+    return;
+  // A fresh claim has no session ID yet. Leave binding to the adapter; never invent one.
+  if (executionSessionId != null && (typeof executionSessionId !== "string" || !executionSessionId))
+    return;
+  const {
+    resultMessageId,
+    syncedHistoryFingerprint,
+    syncedThroughTurnSeq,
+    syncedThroughServerSeq,
+  } = reply;
+  // WorkerApi normally returns the four fields together. Never derive a missing one.
+  if (
+    typeof resultMessageId !== "string" ||
+    !resultMessageId ||
+    typeof syncedHistoryFingerprint !== "string" ||
+    !syncedHistoryFingerprint ||
+    typeof syncedThroughTurnSeq !== "number" ||
+    !Number.isSafeInteger(syncedThroughTurnSeq) ||
+    syncedThroughTurnSeq < 0 ||
+    typeof syncedThroughServerSeq !== "number" ||
+    !Number.isSafeInteger(syncedThroughServerSeq) ||
+    syncedThroughServerSeq < 0
+  )
+    return;
+  try {
+    await adapter.confirmCommitted?.({
+      jobId,
+      requestMessageId,
+      ...(executionSessionId ? { executionSessionId } : {}),
+      resultMessageId,
+      syncedHistoryFingerprint,
+      syncedThroughTurnSeq,
+      syncedThroughServerSeq,
+    });
+  } catch {
+    // Reporting has already committed. A broken local cache must not replay/fail the job.
+  }
 }
 
 function pendingKey(report: PendingReport): string {
@@ -411,6 +488,7 @@ export class JobExecutor {
       if (probing) this.authProbeAt = this.now() + authProbeMs;
       this.lastClaimAt = new Date(this.now()).toISOString();
 
+      const capabilities = claimCapabilities(adapters);
       const settled = await Promise.allSettled(
         Array.from({ length: parallelism }, () =>
           abortable(
@@ -418,6 +496,7 @@ export class JobExecutor {
               runnerId: config.runnerId,
               runtimeEnvId: config.runtimeEnvId,
               eligibleProviderIds: eligible,
+              capabilities,
             }),
             this.shutdown.signal,
           ),
@@ -656,7 +735,10 @@ export class JobExecutor {
 
   private async execute(job: ActiveJob, adapter: ProviderAdapter): Promise<void> {
     const { api, config, slots, children } = this.deps;
-    const { id, provider_key: providerKey } = job.claim.job;
+    const { id, provider_key: providerKey, message_id: requestMessageId } = job.claim.job;
+    // Capture claim-time identity before passing the claim to the adapter.
+    const executionSessionId = job.claim.session_plan?.execution_session_id ?? undefined;
+    const ownership = job.ownership;
     this.armLease(job);
     if (job.reason) return;
 
@@ -700,6 +782,7 @@ export class JobExecutor {
         jobId: id,
         providerId: providerKey,
         claim: job.claim,
+        contextFetch: { fetchFullHistory: () => api.fetchFullHistory(id, ownership) },
         onProgress: (event) => progress.push(event),
       });
     } catch (error) {
@@ -759,10 +842,15 @@ export class JobExecutor {
     if (reply?.kind === "conflict" && reply.reason === "cancel_requested") {
       this.interrupt(job, "cancel");
     }
+    if (reply?.kind === "committed")
+      await notifyCommitted(adapter, id, requestMessageId, executionSessionId, reply);
     if (reply?.kind === "budget_exhausted") {
       const report: PendingReport = {
         jobId: id,
-        ownership: job.ownership,
+        providerKey,
+        requestMessageId,
+        ...(executionSessionId ? { executionSessionId } : {}),
+        ownership,
         body,
         retryAfterSec: reply.retryAfterSec,
         savedAt: new Date(this.now()).toISOString(),
@@ -1013,6 +1101,15 @@ export class JobExecutor {
         });
         await this.updatePending(key, updated);
       } else {
+        if (reply.kind === "committed" && typeof report.providerKey === "string") {
+          await notifyCommitted(
+            this.deps.adapters.get(report.providerKey),
+            report.jobId,
+            report.requestMessageId,
+            report.executionSessionId,
+            reply,
+          );
+        }
         await this.updatePending(key);
       }
       this.pendingBackoff.delete(key);

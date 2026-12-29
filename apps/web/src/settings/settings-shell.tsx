@@ -1,6 +1,6 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { CircleUserRound, ContactRound, PlugZap, Send, Users } from "lucide-react";
-import type { ReactNode } from "react";
+import { Activity, CircleUserRound, ContactRound, PlugZap, Send, Users } from "lucide-react";
+import { type ReactNode, useSyncExternalStore } from "react";
 import { useOutboxPendingCount } from "../frame";
 import { cn } from "../lib/utils";
 
@@ -20,10 +20,27 @@ const SETTINGS_CATEGORIES = [
   { to: "/settings/providers", label: "AI接続", Icon: PlugZap },
   { to: "/outbox", label: "送信箱", Icon: Send },
   { to: "/settings/account", label: "アカウント", Icon: CircleUserRound },
+  { to: "/settings/account", label: "稼働情報", Icon: Activity, hash: "account-system" },
 ] as const;
 
+// 「稼働情報」行は Android の設定トップ（狭幅の一覧）だけの補助入口（U-31 案1）。
+// PC の設定ナビ（左カラム）には足さない。幅の判定は board-view と同じ matchMedia 形。
+function desktopQuery() {
+  return typeof window !== "undefined" ? window.matchMedia?.("(min-width: 960px)") : undefined;
+}
+function subscribeDesktop(listener: () => void) {
+  const query = desktopQuery();
+  query?.addEventListener("change", listener);
+  return () => query?.removeEventListener("change", listener);
+}
+const readDesktop = () => desktopQuery()?.matches ?? true;
+const readDesktopServer = () => true;
+
 export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () => boolean } = {}) {
+  const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, readDesktopServer);
+  const categories = SETTINGS_CATEGORIES.filter((category) => !("hash" in category) || !desktop);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const locationHash = useRouterState({ select: (s) => s.location.hash.replace(/^#/, "") });
   const pendingCount = useOutboxPendingCount();
   // 未達件数が確定していて 1 件以上のときだけバッジを出す（件数は捏造しない）
   const outboxCount =
@@ -37,13 +54,21 @@ export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () 
       data-testid="settings-tabs"
       className="grid overflow-hidden rounded-[12px] border border-border bg-background min-[960px]:mt-0"
     >
-      {SETTINGS_CATEGORIES.map(({ to, label, Icon }) => {
+      {categories.map((category) => {
+        const { to, label, Icon } = category;
+        const hash = "hash" in category ? category.hash : undefined;
+        // 「稼働情報」行が表示対象に無い幅（PC）では、その hash の現在地は
+        // 同じ pathname の「アカウント」行が引き受ける（表示対象と現在地判定の対応）。
         const isCurrent =
-          pathname === to || (to === "/settings/providers" && pathname === SETTINGS_INDEX_PATH);
+          (pathname === to &&
+            (to !== "/settings/account" ||
+              (hash ? locationHash === hash : locationHash !== "account-system" || desktop))) ||
+          (to === "/settings/providers" && pathname === SETTINGS_INDEX_PATH);
         return (
           <Link
-            key={to}
+            key={label}
             to={to}
+            hash={hash}
             onClick={(event) => {
               if (to !== pathname && beforeNavigate && !beforeNavigate()) event.preventDefault();
             }}
