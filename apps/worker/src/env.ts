@@ -8,6 +8,12 @@ export type WorkerEnv = {
   RUNNER_AUTH_TOKEN: string;
   RUNNER_AUTH_TOKEN_NEXT?: string;
   RUNNER_HUB?: DurableObjectNamespace;
+  GADGET_LINK?: DurableObjectNamespace;
+  GADGET_IMPORT_TOKEN?: string;
+  GADGET_ADMIN_TOKEN?: string;
+  GADGET_MEMBER_ID?: string;
+  GADGET_SEAT_CONNECTION_ID?: string;
+  GADGET_VIEWER_CONNECTION_ID?: string;
   WEB_SYNC_HUB?: DurableObjectNamespace;
   RUNNER_WS_MAX_CONNECTION_MS?: string | number;
   WEB_SYNC_MODE?: string;

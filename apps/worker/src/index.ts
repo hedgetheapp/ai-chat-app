@@ -37,6 +37,7 @@ import { registerTaskRoutes } from "./tasks/routes";
 import { notifyConversationChanged } from "./web-sync-notify";
 import { registerWebSyncRoutes } from "./web-sync-ws";
 
+export { GadgetLink } from "./gadget-link/gadget-link";
 export { RunnerHub } from "./runner-hub";
 export { WebSyncHub } from "./web-sync-hub";
 
@@ -148,6 +149,13 @@ export function createApp({
   });
 
   worker.use("*", requirePublicHost(failures));
+
+  // Fixed instance only. Forward no arbitrary route; auth is checked in the DO.
+  worker.on(["GET","POST"], ["/gadget-link/import","/gadget-link/stage","/gadget-link/diagnostics"], async c=>{
+    const ns=c.env.GADGET_LINK;
+    if(!ns || (c.req.header("Origin")!==undefined && c.req.header("Origin")!==c.get("publicOrigin").origin))return c.notFound();
+    try{return await ns.get(ns.idFromName("gadget-link:muse_gadget")).fetch(c.req.raw)}catch{return c.json({error:"operation_unconfirmed"},503)}
+  });
 
   worker.get("/health", (c) => {
     return c.json({
