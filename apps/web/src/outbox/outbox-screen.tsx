@@ -38,7 +38,11 @@ import {
 import { OutboxAckedSection } from "./outbox-acked-section";
 import { type EvictedResyncStatus, OutboxBanners } from "./outbox-banners";
 import { type ConflictCheckState, OutboxEntryRow } from "./outbox-entry-row";
-import { useOutboxLookups } from "./use-outbox-lookups";
+import {
+  combineLookupStatus,
+  projectIdForConversation,
+  useOutboxLookups,
+} from "./use-outbox-lookups";
 
 function getUnreadableReasonText(status: OutboxStorageStatus): string {
   switch (status) {
@@ -841,6 +845,19 @@ export function OutboxScreen() {
                     const rawDraft = editDraftsById[entry.message_id] ?? null;
                     const matchedDraft =
                       rawDraft && isEditDraftMatchingEntry(rawDraft, entry) ? rawDraft : null;
+                    // U-23 R3 必須15: プロジェクト会話とそのスレッドでは、名鑑の
+                    // アーカイブ状態ではなく有効な配属一覧で宛先を検証する。
+                    // 配属解除済みの宛先は、本人が外すまで確定できない。
+                    const entryProjectId = projectIdForConversation(
+                      lookups.conversationsById.get(entry.conversation_id),
+                      lookups.conversationsById,
+                    );
+                    const entryActiveMembers = entryProjectId
+                      ? (lookups.projectRostersById.get(entryProjectId) ?? [])
+                      : lookups.activeMembers;
+                    const entryMembersStatus = entryProjectId
+                      ? combineLookupStatus(lookups.membersStatus, lookups.projectRostersStatus)
+                      : lookups.membersStatus;
 
                     return (
                       <OutboxEntryRow
@@ -848,8 +865,8 @@ export function OutboxScreen() {
                         entry={entry}
                         conversationInfo={convInfo}
                         memberInfos={memberInfos}
-                        activeMembers={lookups.activeMembers}
-                        membersStatus={lookups.membersStatus}
+                        activeMembers={entryActiveMembers}
+                        membersStatus={entryMembersStatus}
                         conversationsStatus={lookups.conversationsStatus}
                         globalPause={globalPause}
                         precedingHint={precedingHint}

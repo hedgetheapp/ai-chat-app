@@ -386,6 +386,12 @@ internal data class ConversationState(
     // as the speaker of their past messages, without becoming sendable again.
     val displayMembers: Map<String, Member> = emptyMap(),
     val recipientIds: List<String> = emptyList(),
+    // True only while [recipients] is a roster confirmed by a successful load
+    // that no later roster-change signal has invalidated. A roster change (or a
+    // failed reload) flips this back to false at the moment the change is
+    // noticed, and send() refuses to run until a reload succeeds again, so a
+    // stale roster can never be used for sending (U-23 R3 必須3).
+    val recipientsReady: Boolean = false,
     // True when a saved explicit selection no longer resolves against the
     // current roster. Sending is blocked until the user picks recipients again;
     // the saved selection is never silently remapped or shrunk.
@@ -587,11 +593,38 @@ internal class ConversationHolder(
         catch (_: Exception) { failed(Operation.PAGE) }
         finally { mutable.update { it.copy(paging = false) }; pageGate.unlock() }
     }
+    // Set when a loadMembers() call arrives while another load is running.
+    // The running load may have started before the roster change it must
+    // observe, so its result must not be treated as current: the load loops
+    // once more instead of dropping the request (U-23 R3 必須3).
+    private val membersReloadPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
     suspend fun loadMembers() {
-        if (expired || !membersGate.tryLock()) return
+        // Invalidate the current roster for sending the moment a (re)load is
+        // requested, even if the actual fetch has to wait for the gate: from
+        // here on the old list must not be used to send.
+        mutable.update { it.copy(recipientsReady = false) }
+        if (expired) return
+        if (!membersGate.tryLock()) {
+            membersReloadPending.set(true)
+            return
+        }
+        try {
+            var loaded = false
+            do {
+                membersReloadPending.set(false)
+                mutable.update { it.copy(recipientsReady = false) }
+                loaded = loadMembersOnce()
+            } while (membersReloadPending.get() && !expired)
+            if (loaded && !expired) mutable.update { it.copy(recipientsReady = true) }
+        } finally { membersGate.unlock() }
+    }
+
+    /** One roster fetch. Returns true only when the roster was applied. */
+    private suspend fun loadMembersOnce(): Boolean {
         try {
             clear(Operation.MEMBERS)
-            val members = value(port.recipientRoster(), Operation.MEMBERS) ?: return
+            val members = value(port.recipientRoster(), Operation.MEMBERS) ?: return false
             acceptOtherScreenClear()
             val active = members.filterNot { it.is_archived }.distinctBy { it.id }
             mutable.update { s ->
@@ -612,9 +645,9 @@ internal class ConversationHolder(
             if (display is ApiResult.Ok) {
                 mutable.update { s -> s.copy(displayMembers = display.value.associateBy { it.id }) }
             }
+            return true
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { failed(Operation.MEMBERS) }
-        finally { membersGate.unlock() }
+        catch (_: Exception) { failed(Operation.MEMBERS); return false }
     }
     fun toggleRecipient(id: String) {
         acceptOtherScreenClear()
@@ -657,6 +690,10 @@ internal class ConversationHolder(
         try {
             acceptOtherScreenClear()
             val s = mutable.value
+            if (!s.recipientsReady) {
+                draftWarning("宛先一覧を確認中です。取得が完了してから送信してください")
+                return
+            }
             if (s.recipientsInvalid) {
                 draftWarning("保存した宛先の一部が無効になりました。宛先を選び直してください")
                 return

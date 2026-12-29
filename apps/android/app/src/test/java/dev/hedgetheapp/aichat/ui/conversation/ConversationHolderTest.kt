@@ -23,6 +23,13 @@ class ConversationHolderTest {
         var pageImpl: suspend (Long) -> OlderPage = { error("no page") }
         var recipients: List<Member> = emptyList()
         var display: List<Member> = emptyList()
+        // 呼び出し回数つきで差し替えられる宛先取得 (再取得の競合テスト用)
+        var rosterCalls = 0
+        var rosterImpl: (suspend (Int) -> ApiResult<List<Member>>)? = null
+        override suspend fun recipientRoster(): ApiResult<List<Member>> {
+            val impl = rosterImpl ?: return ApiResult.Ok(recipients, 200)
+            return impl(++rosterCalls)
+        }
         // replay=1: 収集側 (watch 内の rosterWatch) の購読開始と tryEmit の競合で
         // 通知を取りこぼさないためのテスト側の固定 (実画面ではホルダーが編成画面より先に購読済み)
         val rosterFlow = MutableSharedFlow<Unit>(replay = 1, extraBufferCapacity = 8)
@@ -231,6 +238,66 @@ class ConversationHolderTest {
         h.send()
         assertEquals(listOf("all after change" to listOf("a", "b")), p.enqueues)
         watching.cancelAndJoin()
+    }
+
+    // U-23 R3 (必須3): 編成変更後の再取得が終わるまで・失敗した間は、旧一覧では送信できない。
+    // 再取得成功後に初めて、新しい一覧で送信が再開する。
+    @Test fun sendStaysBlockedWhileRosterReloadsAndAfterReloadFailure() = runBlocking {
+        val p = Fake()
+        p.recipients = listOf(testMember("a"), testMember("b"), testMember("c"))
+        val h = ConversationHolder("c", p) {}
+        h.loadMembers()
+        assertTrue(h.state.value.recipientsReady)
+        h.edit("reload gate")
+        // 再取得が通信中の間は送信できない
+        val gate = CompletableDeferred<Unit>()
+        p.rosterImpl = { gate.await(); ApiResult.Err(HttpKind.SERVER_ERROR, 503, null) }
+        val reloading = launch { h.loadMembers() }
+        yield()
+        assertFalse(h.state.value.recipientsReady)
+        h.send()
+        assertTrue(p.enqueues.isEmpty())
+        // 再取得が失敗しても旧一覧 (c を含む) では送信できない
+        gate.complete(Unit)
+        reloading.join()
+        assertFalse(h.state.value.recipientsReady)
+        h.send()
+        assertTrue(p.enqueues.isEmpty())
+        // 再取得が成功して初めて、新しい一覧 (c なし) で送信できる
+        p.rosterImpl = null
+        p.recipients = listOf(testMember("a"), testMember("b"))
+        h.loadMembers()
+        assertTrue(h.state.value.recipientsReady)
+        h.send()
+        assertEquals(listOf("reload gate" to listOf("a", "b")), p.enqueues)
+    }
+
+    // U-23 R3 (必須3): 取得中に届いた再取得要求は取りこぼさず、進行中の取得の
+    // 結果 (変更前の古い一覧) で確定せず、もう一度取得して最新化する。
+    @Test fun rosterReloadRequestedDuringInFlightLoadIsNotDropped() = runBlocking {
+        val p = Fake()
+        val firstGate = CompletableDeferred<Unit>()
+        p.rosterImpl = { call ->
+            if (call == 1) {
+                firstGate.await()
+                ApiResult.Ok(listOf(testMember("a"), testMember("b"), testMember("c")), 200)
+            } else {
+                ApiResult.Ok(listOf(testMember("a"), testMember("b")), 200)
+            }
+        }
+        val h = ConversationHolder("c", p) {}
+        val loading = launch { h.loadMembers() }
+        yield()
+        // 取得中に編成変更の再取得要求が来る (tryLock 失敗で従来は失われていた)
+        h.loadMembers()
+        firstGate.complete(Unit)
+        loading.join()
+        assertEquals(2, p.rosterCalls)
+        assertEquals(listOf("a", "b"), h.state.value.recipients.map { it.id })
+        assertTrue(h.state.value.recipientsReady)
+        h.edit("after in-flight change")
+        h.send()
+        assertEquals(listOf("after in-flight change" to listOf("a", "b")), p.enqueues)
     }
 
     // U-23 R2 (必須14): 送信候補は有効な配属だけだが、履歴表示用メンバーは分離して残る

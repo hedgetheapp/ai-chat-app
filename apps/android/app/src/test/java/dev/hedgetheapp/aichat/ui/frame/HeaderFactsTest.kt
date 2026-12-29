@@ -39,6 +39,13 @@ class HeaderFactsTest {
         assertNull(roster(a("ok"), a("broken", active=2)))
         assertNull(roster(a("ok"), a("b").replace("\"name\":\"b\"", "\"id\":\"wrong\",\"name\":\"b\"")))
     }
+    // U-23 R3 必須16: 参加者0人のプロジェクトでも編成画面への入口が残る。
+    // メイン会話には編成画面自体がないので入口は出ない。
+    @Test fun emptyProjectRosterKeepsEditorEntryWhileMainKeepsNone() {
+        assertTrue(showsEmptyRosterEditorEntry(HeaderSource.Project("p"), 0))
+        assertFalse(showsEmptyRosterEditorEntry(HeaderSource.Project("p"), 1))
+        assertFalse(showsEmptyRosterEditorEntry(HeaderSource.Main, 0))
+    }
     @Test fun stackWidthsAndOffsetsMatchU11() {
         assertNull(geometry(0))
         assertEquals(listOf(22,36,50,50,50), listOf(1,2,3,4,8).map { geometry(it)!!.width })
