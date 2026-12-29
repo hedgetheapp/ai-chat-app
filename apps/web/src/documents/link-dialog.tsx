@@ -23,7 +23,7 @@ export const conflictMessage =
   "対象タスクが別の操作で更新されました。最新の状態を読み直してからもう一度お試しください。";
 export const archivedMessage = "この文書はアーカイブされたため、新しく紐づけられません。";
 export const inOtherProject = (task: string, note: string) =>
-  `タスクとノートの所属が異なります（タスク：${task}／ノート：${note}）。清志の直接操作として紐づけます。なお、タスクへの紐づけだけでは AI の自動参照対象には含まれません。`;
+  `タスクとノートの所属が異なります（タスク：${task}／ノート：${note}）。清志の直接操作として紐づけます。なお、タスクへの紐づけだけでは AI参照の対象には含まれません。`;
 export function confirmArchived(note: string, task: string) {
   return window.confirm(
     `『${note}』はアーカイブ済みのため、タスク『${task}』との紐づけを解除すると再度紐づけることはできません。解除しますか？`,

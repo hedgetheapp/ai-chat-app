@@ -573,7 +573,7 @@ function RevisionReview({ documentId, panel = false }: { documentId: string; pan
               <p>
                 作成者：{authorText(value.base.author)} · {statusNames[value.base.doc_status]} ·
                 起案時の基準版 {value.proposal.base_document_revision ?? "記録なし"} · 現在の版{" "}
-                {value.base.revision} · 自動参照 {value.base.is_pinned_context ? "ON" : "OFF"} ·
+                {value.base.revision} · AI参照 {value.base.is_pinned_context ? "ON" : "OFF"} ·
                 リンク {value.links} 件 · 更新 <FullDateTime value={value.base.updated_at} />
               </p>
               <p>
@@ -670,8 +670,8 @@ function RevisionReview({ documentId, panel = false }: { documentId: string; pan
             {archive && (
               <Dialog title="アーカイブの確認" close={() => setArchive(false)}>
                 <p>
-                  『{value.proposal.title}』をアーカイブします。通常一覧・新規リンク候補・AI
-                  の自動参照から除外されます。Phase 1 では復元できません。
+                  『{value.proposal.title}』をアーカイブします。通常一覧・新規リンク候補・AI参照から除外されます。
+                  Phase 1 では復元できません。
                 </p>
                 <button type="button" onClick={() => setArchive(false)}>
                   キャンセル
@@ -695,7 +695,7 @@ function RevisionReview({ documentId, panel = false }: { documentId: string; pan
             )}
             {returned && (
               <p>
-                自動参照：{value.proposal.is_pinned_context ? "ON" : "OFF"}{" "}
+                AI参照：{value.proposal.is_pinned_context ? "ON" : "OFF"}{" "}
                 <Link to="/documents/$documentId" params={{ documentId }}>
                   新しい正本を開く
                 </Link>{" "}
@@ -716,7 +716,7 @@ function RevisionReview({ documentId, panel = false }: { documentId: string; pan
               disabled={!value.base.is_pinned_context || disabled}
               onChange={(e) => setInherit(e.target.checked)}
             />
-            自動参照（📌）を新しい正本へ引き継ぐ
+            AI参照を新しい正本へ引き継ぐ
           </label>
           {!value.base.is_pinned_context && <small>元正本が OFF のため引き継ぎません。</small>}
           <div>
