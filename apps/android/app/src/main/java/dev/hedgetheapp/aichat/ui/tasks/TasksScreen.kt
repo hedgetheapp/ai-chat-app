@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -71,7 +72,12 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
     key(services) {
         val screenScope = rememberCoroutineScope()
         val holder = remember {
-            TasksHolder(TasksIo(services.tasksApi, services.projectsApi), screenScope) { auth() }
+            TasksHolder(
+                TasksIo(services.tasksApi, services.projectsApi),
+                screenScope,
+                quickAddStore = services.quickAddStore,
+                processScope = services.appScope,
+            ) { auth() }
         }
         val state by holder.flow.collectAsState()
         LaunchedEffect(holder) { holder.refresh() }
@@ -90,16 +96,25 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
             owner?.lifecycle?.addObserver(observer)
             onDispose { owner?.lifecycle?.removeObserver(observer) }
         }
+        // ON_RESUME does not fire when the screen simply stays in the
+        // foreground across the Tokyo date boundary, so also wake exactly
+        // at the next Tokyo midnight and re-evaluate "today" then.
+        LaunchedEffect(today) {
+            kotlinx.coroutines.delay(nextTokyoMidnightDelayMillis(Instant.now()))
+            today = todayInTokyo(Instant.now())
+        }
         val visible = remember(state.tasks) { visibleTasks(state.tasks) }
         val active = remember(visible) { visible.filter { it.status != "done" } }
         val done = remember(visible) { visible.filter { it.status == "done" } }
         val projectsById = remember(state.projects) { state.projects.associateBy { it.id } }
 
         // Drag-reorder state for the active group (dated mode only).
-        // Placements are the actual laid-out top/height of every row.
+        // Placements are read from the LazyListState's CURRENT layout info
+        // at drop time, never from per-row callbacks that can go stale or
+        // miss unplaced (off-screen) rows.
         var draggingId by remember { mutableStateOf<String?>(null) }
         var dragOffsetPx by remember { mutableFloatStateOf(0f) }
-        val rowPlacements = remember { mutableMapOf<String, RowPlacement>() }
+        val listState = rememberLazyListState()
 
         Column(
             Modifier.fillMaxSize().background(ChatColor.Background).padding(horizontal = 12.dp),
@@ -129,17 +144,35 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
             if (state.error != null) {
                 Row(verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(state.error.orEmpty(), color = ChatColor.StateFailedForeground,
+                    // weight(1f) keeps a long error message from pushing the
+                    // retry button off a phone-width row.
+                    Text(state.error.orEmpty(), modifier = Modifier.weight(1f),
+                        color = ChatColor.StateFailedForeground,
                         style = MaterialTheme.typography.bodyMedium)
                     TaskPill("再試行", enabled = !state.loading && !state.writing) {
-                        // An outcome-unknown quick add is retried as the SAME
-                        // request (same operation_id); anything else is a
-                        // plain reload.
-                        if (state.pendingQuickAdd != null) {
-                            holder.retryPendingQuickAdd()
-                        } else {
-                            holder.refresh()
-                        }
+                        // This retry belongs to the error shown here (a list
+                        // load / other operation). An outcome-unknown quick
+                        // add is NEVER re-sent from here; it has its own
+                        // labelled row below.
+                        holder.refresh()
+                    }
+                }
+            }
+            // Outcome-unknown quick adds: each is re-sent only from its own
+            // row, which names the target day and title it will create.
+            state.pendingQuickAdds.forEach { pending ->
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "未確定の追加：" +
+                            (pending.day?.let { formatDayJa(it) } ?: "日付未指定") +
+                            "「${pending.title}」",
+                        modifier = Modifier.weight(1f),
+                        color = ChatColor.StateFailedForeground,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    TaskPill("この追加を再送", enabled = !state.writing) {
+                        holder.retryPendingQuickAdd(pending)
                     }
                 }
             }
@@ -150,7 +183,7 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                     style = MaterialTheme.typography.bodyMedium, color = ChatColor.MutedForeground,
                 )
             }
-            LazyColumn(Modifier.fillMaxWidth().weight(1f),
+            LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState,
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 itemsIndexed(active, key = { _, t -> t.id }) { index, task ->
                     val project = task.project_id?.let { projectsById[it] }
@@ -174,10 +207,19 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                         onDragEnd = {
                             val id = draggingId
                             if (id != null) {
-                                // Target from the actual placement of every
-                                // row; neighbours from the FULL list
-                                // (cancelled included), as the Worker does.
-                                val placements = active.mapNotNull { rowPlacements[it.id] }
+                                // Placements from the CURRENT layout info:
+                                // each visible item's key is its task id and
+                                // its position in the full group is looked up
+                                // in `active`, so unplaced (off-screen) rows
+                                // cannot shift the target index. Neighbours
+                                // come from the FULL list (cancelled
+                                // included), as the Worker computes them.
+                                val placements = listState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                                    val itemId = item.key as? String ?: return@mapNotNull null
+                                    val indexInGroup = active.indexOfFirst { it.id == itemId }
+                                    if (indexInGroup < 0) null
+                                    else RowPlacement(itemId, indexInGroup, item.offset, item.size)
+                                }
                                 val target = dragTargetIndex(placements, id, dragOffsetPx)
                                 val moving = active.firstOrNull { it.id == id }
                                 val adjacent = if (moving != null && target != null) {
@@ -196,9 +238,7 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                             draggingId = null
                             dragOffsetPx = 0f
                         },
-                        onPositionChanged = { top, height ->
-                            rowPlacements[task.id] = RowPlacement(task.id, top, height)
-                        },
+                        onPositionChanged = { _, _ -> },
                     )
                 }
                 if (done.isNotEmpty()) {

@@ -142,31 +142,23 @@ internal fun ConversationScreenActions(
     val proposalStates by proposalStore.states.collectAsState()
     val applyProposal: (Message, TaskOrganizeProposal) -> Unit = { message, proposal ->
         val storeKey = proposalStore.key(conversationId, message.id)
-        val pending = proposalStore.begin(storeKey, proposal)
-        if (pending != null) {
-            scope.launch {
-                val result = services.tasksApi.applyOrganization(
-                    proposalId = message.id,
-                    expectedListVersion = proposal.base_list_version,
-                    operationId = pending.operationId,
-                    selection = applyOrganizationSelection(
-                        proposal.add_user_tasks.map { it.item_key } +
-                            proposal.delegate_ai_tasks.map { it.item_key } +
-                            proposal.reorder_user_tasks.map { it.item_key } +
-                            proposal.link_documents.map { it.item_key },
-                        pending.selection
-                    ),
-                    approvalBasis = cardApprovalBasis(),
-                )
-                when (result) {
-                    is ApiResult.Ok -> proposalStore.onResponse(storeKey, result.value)
-                    is ApiResult.Err -> {
-                        if (result.kind == HttpKind.AUTH_REQUIRED) auth()
-                        val detail = if (result.status > 0) " (HTTP " + result.status + ")" else ""
-                        proposalStore.onError(storeKey, "反映に失敗しました" + detail)
-                    }
-                }
-            }
+        // The send runs on the store's process scope (AppServices), not on
+        // this screen's scope: leaving the screen mid-send cannot cancel it
+        // and strand the card in "applying".
+        proposalStore.submit(storeKey, proposal, onAuthExpired = { auth() }) { pending ->
+            services.tasksApi.applyOrganization(
+                proposalId = message.id,
+                expectedListVersion = proposal.base_list_version,
+                operationId = pending.operationId,
+                selection = applyOrganizationSelection(
+                    proposal.add_user_tasks.map { it.item_key } +
+                        proposal.delegate_ai_tasks.map { it.item_key } +
+                        proposal.reorder_user_tasks.map { it.item_key } +
+                        proposal.link_documents.map { it.item_key },
+                    pending.selection
+                ),
+                approvalBasis = cardApprovalBasis(),
+            )
         }
     }
     // U-24: `/` note candidates are the notes of this conversation's project.
@@ -317,6 +309,7 @@ internal fun ConversationScreenActions(
                                     applying = cardState.applying,
                                     appliedKeys = cardState.appliedKeys,
                                     failures = cardState.failures,
+                                    pendingSelection = cardState.pending?.selection,
                                     error = cardState.error,
                                     onAdjust = {},
                                     onApply = { applyProposal(message, parsed) },

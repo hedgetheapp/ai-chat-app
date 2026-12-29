@@ -38,7 +38,15 @@ class AppServices(context: Context, startEngineOnCreate: Boolean = true) {
     // S16 proposal-card state (selection / pending operation / per-item
     // results) lives at process scope so it survives conversation recreation.
     internal val proposalApplyStore by lazy {
-        dev.hedgetheapp.aichat.ui.tasks.ProposalApplyStore()
+        // Sends run on the process scope, so leaving the conversation
+        // screen cannot cancel an in-flight apply.
+        dev.hedgetheapp.aichat.ui.tasks.ProposalApplyStore(appScope)
+    }
+    // Outcome-unknown quick-add requests also live at process scope, so
+    // they survive tasks-screen recreation and are never overwritten by
+    // a later add.
+    internal val quickAddStore by lazy {
+        dev.hedgetheapp.aichat.ui.tasks.QuickAddStore()
     }
     internal val boardWriteGuard = dev.hedgetheapp.aichat.ui.board.BoardWriteGuard()
     val webSyncClient: WebSyncClient by lazy { WebSyncClient(apiClient) }
