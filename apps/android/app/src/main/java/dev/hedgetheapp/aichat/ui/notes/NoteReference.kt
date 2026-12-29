@@ -283,3 +283,22 @@ internal fun parseNoteReferences(text: String): List<NoteRefRun> {
     }
     return runs
 }
+
+/**
+ * Models one Backspace press at [caret] in [text].
+ *
+ * If the character at `caret - 1` belongs to a parsed note reference token
+ * (`rawStart < caret <= rawEnd`), the entire token is removed and the new
+ * caret position is the token's `rawStart`. Otherwise returns `null` so the
+ * editor can perform its normal single-character deletion.
+ */
+internal fun noteBackspaceDelete(text: String, caret: Int): Pair<String, Int>? {
+    if (caret <= 0 || caret > text.length) return null
+
+    val run = parseNoteReferences(text).firstOrNull { run ->
+        run.rawStart < caret && caret <= run.rawEnd
+    } ?: return null
+
+    val newText = text.removeRange(run.rawStart, run.rawEnd)
+    return newText to run.rawStart
+}
