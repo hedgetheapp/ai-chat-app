@@ -28,6 +28,7 @@ class AppServices(context: Context, startEngineOnCreate: Boolean = true) {
     val conversationApi: ConversationApi by lazy { ConversationApi(apiClient) }
     val projectsApi: ProjectsApi by lazy { ProjectsApi(apiClient) }
     val boardJobsApi: BoardJobsApi by lazy { BoardJobsApi(apiClient) }
+    val tasksApi: TasksApi by lazy { TasksApi(apiClient) }
     internal val boardWriteGuard = dev.hedgetheapp.aichat.ui.board.BoardWriteGuard()
     val webSyncClient: WebSyncClient by lazy { WebSyncClient(apiClient) }
     private val outboxDatabase: OutboxDatabase = OutboxDatabase.open(appContext)
