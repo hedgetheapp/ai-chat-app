@@ -53,8 +53,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.hedgetheapp.aichat.core.model.Message
+import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.ui.composer.Composer
 import dev.hedgetheapp.aichat.ui.composer.ComposerRecipient
+import dev.hedgetheapp.aichat.ui.notes.NoteCandidate
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import dev.hedgetheapp.aichat.ui.theme.ChatMotion
@@ -124,6 +126,24 @@ internal fun ConversationScreenActions(
         if (selected == null) panel = null
     }
     val scope = rememberCoroutineScope()
+    // U-24: `/` note candidates are the notes of this conversation's project.
+    // Auxiliary read only; any failure just leaves the feature without candidates.
+    var noteCandidates by remember(conversationId) { mutableStateOf<List<NoteCandidate>>(emptyList()) }
+    LaunchedEffect(conversationId) {
+        val segment = java.net.URLEncoder.encode(conversationId, "UTF-8").replace("+", "%20")
+        val projectId = when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
+            is ApiResult.Ok -> confirmationBinding(conversationId, r.value)?.projectId
+            is ApiResult.Err -> null
+        }
+        if (projectId != null) {
+            val listed = services.notesApi.listProject(projectId)
+            if (listed is ApiResult.Ok) {
+                noteCandidates = listed.value.map {
+                    NoteCandidate(it.id, it.title, it.is_pinned_context, it.is_favorite)
+                }
+            }
+        }
+    }
     val owner = LocalView.current.findViewTreeLifecycleOwner()
     LaunchedEffect(holder, owner, onOpenBoard != null) {
         if (owner != null) owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -235,6 +255,7 @@ internal fun ConversationScreenActions(
                         arrivals[message.id], reduced,
                         quote = quote, quoteColor = palette(quote?.memberId?.let(members::get)?.theme_color).name,
                         onQuoteJump = requestJump, onQuoteReply = routeQuoteReply,
+                        onNoteOpen = { services.noteOpenRequest.value = it },
                         flash = if (flashing?.id == message.id) flashAlpha.value else 0f)
                 }
             }
@@ -260,6 +281,7 @@ internal fun ConversationScreenActions(
                 QuotePreviewBar(preview, palette(preview?.memberId?.let(members::get)?.theme_color).name,
                     reduced, !s.sending, holder::clearQuote)
             },
+            noteCandidates = noteCandidates,
         )
     }
     val shown = panel
@@ -638,7 +660,7 @@ private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continua
     highlighted: Boolean, openActions: () -> Unit,
     arrival: AgentArrival? = null, reduced: Boolean = true,
     quote: QuotePresentation?, quoteColor: Color, onQuoteJump: (String) -> Unit,
-    onQuoteReply: (String) -> Unit, flash: Float = 0f) {
+    onQuoteReply: (String) -> Unit, onNoteOpen: (String) -> Unit, flash: Float = 0f) {
     val ink = palette(member?.theme_color)
     val name = member?.name?.takeIf { it.isNotBlank() }
     val appear = ChatMotion.Easing.transform(arrivalProgress(if (meta.self) null else arrival, reduced))
@@ -678,7 +700,7 @@ private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continua
                     // Non-weighted clock and gaps are measured first; never sacrifice them for wide code.
                     Box(Modifier.weight(1f, fill = false)) {
                         BubbleSurface(message.id, message.content_md, meta.self, ink, cap, entry, onOpenThread, openActions,
-                            quote, quoteColor, onQuoteJump)
+                            quote, quoteColor, onQuoteJump, onNoteOpen)
                     }
                     if (!meta.self && meta.time != null) {
                         Spacer(Modifier.width(7.dp))
@@ -714,7 +736,8 @@ private fun ClockLabel(time: String) {
 @Composable
 private fun BubbleSurface(id: String, body: String, self: Boolean, ink: Ink, cap: Dp, entry: ThreadEntry,
     onOpenThread: (String) -> Unit, openActions: () -> Unit,
-    quote: QuotePresentation?, quoteColor: Color, onQuoteJump: (String) -> Unit) {
+    quote: QuotePresentation?, quoteColor: Color, onQuoteJump: (String) -> Unit,
+    onNoteOpen: (String) -> Unit) {
     // The row owns M-02 / menu / jump highlighting; the normal bubble color is unchanged.
     Surface(modifier = Modifier.widthIn(max = cap).bubbleHold(id, openActions),
         shape = if (self) selfShape else memberShape,
@@ -724,7 +747,7 @@ private fun BubbleSurface(id: String, body: String, self: Boolean, ink: Ink, cap
                 QuoteCard(quote, quoteColor, preview = false, jump = { onQuoteJump(quote.id) })
                 Spacer(Modifier.height(6.dp))
             }
-            MessageBody(body)
+            MessageBody(body, onNoteOpen)
             entry.compactLabel?.let { label ->
                 Spacer(Modifier.height(3.dp))
                 Surface(shape = CircleShape, color = ChatColor.SurfaceSubtle,

@@ -28,6 +28,12 @@ class AppServices(context: Context, startEngineOnCreate: Boolean = true) {
     val conversationApi: ConversationApi by lazy { ConversationApi(apiClient) }
     val projectsApi: ProjectsApi by lazy { ProjectsApi(apiClient) }
     val boardJobsApi: BoardJobsApi by lazy { BoardJobsApi(apiClient) }
+    internal val notesApi: dev.hedgetheapp.aichat.ui.notes.NotesApi by lazy {
+        dev.hedgetheapp.aichat.ui.notes.NotesApi(apiClient)
+    }
+    // One-shot request to open a note (e.g. from a note chip in a message bubble).
+    // The notes screen consumes and clears it.
+    val noteOpenRequest = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     internal val boardWriteGuard = dev.hedgetheapp.aichat.ui.board.BoardWriteGuard()
     val webSyncClient: WebSyncClient by lazy { WebSyncClient(apiClient) }
     private val outboxDatabase: OutboxDatabase = OutboxDatabase.open(appContext)

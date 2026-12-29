@@ -29,10 +29,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import dev.hedgetheapp.aichat.core.model.Message
+import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.ui.composer.Composer
 import dev.hedgetheapp.aichat.ui.composer.ComposerRecipient
 import dev.hedgetheapp.aichat.ui.conversation.Member
 import dev.hedgetheapp.aichat.ui.conversation.MemberColor
+import dev.hedgetheapp.aichat.ui.conversation.MessageBody
+import dev.hedgetheapp.aichat.ui.conversation.confirmationBinding
+import dev.hedgetheapp.aichat.ui.notes.NoteCandidate
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import java.text.BreakIterator
@@ -83,6 +87,23 @@ fun ThreadScreen(
             onDispose { owner.lifecycle.removeObserver(observer); holder.stop() }
         }
         val state by holder.state.collectAsState()
+        // U-24: `/` note candidates are the notes of the parent conversation's project.
+        var noteCandidates by remember(parentConversationId) { mutableStateOf<List<NoteCandidate>>(emptyList()) }
+        LaunchedEffect(parentConversationId) {
+            val segment = java.net.URLEncoder.encode(parentConversationId, "UTF-8").replace("+", "%20")
+            val projectId = when (val r = services.apiClient.getJson("/api/v1/conversations/" + segment)) {
+                is ApiResult.Ok -> confirmationBinding(parentConversationId, r.value)?.projectId
+                is ApiResult.Err -> null
+            }
+            if (projectId != null) {
+                val listed = services.notesApi.listProject(projectId)
+                if (listed is ApiResult.Ok) {
+                    noteCandidates = listed.value.map {
+                        NoteCandidate(it.id, it.title, it.is_pinned_context, it.is_favorite)
+                    }
+                }
+            }
+        }
         val active = state.members.filterNot { it.archived }
         val threadMembers = remember(state.members) { state.members.associateBy { it.id } }
         val replies = state.replies
@@ -196,7 +217,8 @@ fun ThreadScreen(
                             Spacer(Modifier.height(if (continuation) 6.dp else 12.dp))
                         }
                         Reply(message, here, here.memberId?.let(state.displayMembers::get),
-                            here.memberId?.let(threadMembers::get)?.name, continuation)
+                            here.memberId?.let(threadMembers::get)?.name, continuation,
+                            onNoteOpen = { services.noteOpenRequest.value = it })
                     }
                 }
                 if (state.ready && replies.isEmpty()) item(key = "control:empty") { Text("まだ返信はありません") }
@@ -222,6 +244,7 @@ fun ThreadScreen(
                 canPick = state.canPick, onPick = holder::choose,
                 sendEnabled = state.canSend, sending = state.sending, onSend = holder::send,
                 modifier = Modifier.padding(horizontal = 12.dp),
+                noteCandidates = noteCandidates,
             )
         }
     }
@@ -293,7 +316,8 @@ private val selfShape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bot
 private val memberShape = RoundedCornerShape(topStart = 4.dp, topEnd = 14.dp, bottomEnd = 14.dp, bottomStart = 14.dp)
 
 @Composable
-private fun Reply(message: Message, meta: RowMeta, member: Member?, threadName: String?, continuation: Boolean) {
+private fun Reply(message: Message, meta: RowMeta, member: Member?, threadName: String?, continuation: Boolean,
+    onNoteOpen: (String) -> Unit) {
     val ink = palette(member?.theme_color)
     val name = member?.name?.takeIf { it.isNotBlank() } ?: threadName?.takeIf { it.isNotBlank() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -322,7 +346,7 @@ private fun Reply(message: Message, meta: RowMeta, member: Member?, threadName: 
                     }
                     // Non-weighted clock and gaps are measured first; never sacrifice them for wide code.
                     Box(Modifier.weight(1f, fill = false)) {
-                        BubbleSurface(message.content_md, meta.self, ink, cap)
+                        BubbleSurface(message.content_md, meta.self, ink, cap, onNoteOpen)
                     }
                     if (!meta.self && meta.time != null) {
                         Spacer(Modifier.width(7.dp))
@@ -356,10 +380,11 @@ private fun ClockLabel(time: String) {
 }
 
 @Composable
-private fun BubbleSurface(body: String, self: Boolean, ink: Ink, cap: Dp) {
+private fun BubbleSurface(body: String, self: Boolean, ink: Ink, cap: Dp, onNoteOpen: (String) -> Unit) {
     Surface(modifier = Modifier.widthIn(max = cap), shape = if (self) selfShape else memberShape,
         color = if (self) ChatColor.SelfMessageBg else ink.bubble, contentColor = ChatColor.Foreground) {
-        Text(body, modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-            fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Normal)
+        Box(Modifier.padding(horizontal = 11.dp, vertical = 7.dp)) {
+            MessageBody(body, onNoteOpen)
+        }
     }
 }
