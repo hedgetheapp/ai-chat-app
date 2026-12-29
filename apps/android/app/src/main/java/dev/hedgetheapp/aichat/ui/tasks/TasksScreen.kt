@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -85,12 +86,19 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
         // "Today" (Tokyo) is re-evaluated whenever the screen resumes, so
         // leaving the app open across midnight does not keep yesterday.
         var today by remember { mutableStateOf(todayInTokyo(Instant.now())) }
+        // Required 7: `delay` does not count deep-sleep time, so a wait
+        // armed before the device sleeps fires LATE after wake-up. Every
+        // resume therefore re-arms the midnight wait with a freshly
+        // computed delay (via resumeTick), instead of trusting the
+        // pre-sleep remainder.
+        var resumeTick by remember { mutableIntStateOf(0) }
         val view = LocalView.current
         DisposableEffect(view) {
             val owner = view.findViewTreeLifecycleOwner()
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
                     today = todayInTokyo(Instant.now())
+                    resumeTick++
                 }
             }
             owner?.lifecycle?.addObserver(observer)
@@ -99,7 +107,7 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
         // ON_RESUME does not fire when the screen simply stays in the
         // foreground across the Tokyo date boundary, so also wake exactly
         // at the next Tokyo midnight and re-evaluate "today" then.
-        LaunchedEffect(today) {
+        LaunchedEffect(today, resumeTick) {
             kotlinx.coroutines.delay(nextTokyoMidnightDelayMillis(Instant.now()))
             today = todayInTokyo(Instant.now())
         }
@@ -158,24 +166,6 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                     }
                 }
             }
-            // Outcome-unknown quick adds: each is re-sent only from its own
-            // row, which names the target day and title it will create.
-            state.pendingQuickAdds.forEach { pending ->
-                Row(verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "未確定の追加：" +
-                            (pending.day?.let { formatDayJa(it) } ?: "日付未指定") +
-                            "「${pending.title}」",
-                        modifier = Modifier.weight(1f),
-                        color = ChatColor.StateFailedForeground,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    TaskPill("この追加を再送", enabled = !state.writing) {
-                        holder.retryPendingQuickAdd(pending)
-                    }
-                }
-            }
             if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (state.loaded && !state.loading && visible.isEmpty()) {
                 Text(
@@ -185,6 +175,32 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
             }
             LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState,
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Outcome-unknown quick adds live INSIDE the scrollable
+                // list (required 19): in the fixed Column above, many
+                // pending rows (each at least 44dp) could consume the
+                // whole screen height and squeeze the task list — and
+                // the lower re-send buttons — out of reach. Each pending
+                // row is re-sent only from its own row, which names the
+                // target day and title it will create.
+                items(
+                    state.pendingQuickAdds,
+                    key = { pending -> "pending-quick-add:" + pending.operationId }
+                ) { pending ->
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "未確定の追加：" +
+                                (pending.day?.let { formatDayJa(it) } ?: "日付未指定") +
+                                "「${pending.title}」",
+                            modifier = Modifier.weight(1f),
+                            color = ChatColor.StateFailedForeground,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        TaskPill("この追加を再送", enabled = !state.writing) {
+                            holder.retryPendingQuickAdd(pending)
+                        }
+                    }
+                }
                 itemsIndexed(active, key = { _, t -> t.id }) { index, task ->
                     val project = task.project_id?.let { projectsById[it] }
                     TaskRow(
@@ -281,6 +297,7 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                 onDismiss = holder::closeEditor,
                 onSave = holder::saveEdit,
                 onDelete = holder::deleteEditing,
+                onReloadLatest = holder::reloadEditorLatest,
             )
         }
     }

@@ -4,6 +4,7 @@ import dev.hedgetheapp.aichat.core.model.ApplyOrganizationItemResult
 import dev.hedgetheapp.aichat.core.model.ApplyOrganizationResponse
 import dev.hedgetheapp.aichat.core.model.TaskOrganizeProposal
 import dev.hedgetheapp.aichat.core.model.allItemKeys
+import dev.hedgetheapp.aichat.core.model.dependentsOf
 import dev.hedgetheapp.aichat.core.model.proposalSelectionAfterToggle
 import dev.hedgetheapp.aichat.core.model.resolveSendSelection
 import dev.hedgetheapp.aichat.core.network.ApiResult
@@ -28,9 +29,60 @@ fun isNonRetryableApplyFailure(failure: ApplyOrganizationItemResult): Boolean =
         failure.reason == "list_version_changed" ||
         failure.reason == "task_revision_mismatch"
 
+/**
+ * Kind-aware variant (required 14): `invalid_item / project_mismatch`
+ * means the item's project, as SAVED in this proposal, disagrees with the
+ * project the Worker must run it under (a delegate candidate naming
+ * another / no project, or a note whose project differs from its task's).
+ * Re-sending the same proposal can never change that, so delegate and
+ * link items with this failure are unresolvable for this proposal. The
+ * same reason on any other kind keeps the kind-agnostic verdict above.
+ */
+fun isNonRetryableApplyFailure(
+    proposal: TaskOrganizeProposal,
+    failure: ApplyOrganizationItemResult
+): Boolean {
+    if (isNonRetryableApplyFailure(failure)) return true
+    if (failure.status != "invalid_item" || failure.reason != "project_mismatch") return false
+    return proposal.delegate_ai_tasks.any { it.item_key == failure.item_key } ||
+        proposal.link_documents.any { it.item_key == failure.item_key }
+}
+
+/**
+ * True only for a rejection the Worker issued BEFORE any write
+ * (HTTP 400 `apply_limit_exceeded`, required 15). Every other error —
+ * transport failures, 5xx, other 4xx — leaves the outcome unknown and
+ * must keep the pending operation for an exact replay.
+ */
+fun isPreWriteApplyRejection(result: ApiResult.Err): Boolean =
+    result.status == 400 && result.rawBody?.contains("apply_limit_exceeded") == true
+
 /** Failures that a re-send of the same proposal may resolve. */
 fun isRetryableApplyFailure(failure: ApplyOrganizationItemResult): Boolean =
     !isNonRetryableApplyFailure(failure)
+
+fun isRetryableApplyFailure(
+    proposal: TaskOrganizeProposal,
+    failure: ApplyOrganizationItemResult
+): Boolean = !isNonRetryableApplyFailure(proposal, failure)
+
+/**
+ * Item keys this proposal can no longer send: items with a
+ * non-retryable failure PLUS every item that (transitively) depends on
+ * one of them — a dependent cannot be applied while its dependency is
+ * stuck, so it needs the same fresh proposal.
+ */
+fun nonRetryableBlockedKeys(
+    proposal: TaskOrganizeProposal,
+    failures: Map<String, ApplyOrganizationItemResult>
+): Set<String> {
+    val direct = failures.values
+        .filter { isNonRetryableApplyFailure(proposal, it) }
+        .map { it.item_key }
+    val blocked = direct.toMutableSet()
+    for (key in direct) blocked += proposal.dependentsOf(key)
+    return blocked
+}
 
 /**
  * The selection that may actually be sent for [proposal]: the resolved
@@ -43,7 +95,7 @@ fun sendableProposalSelection(
     alreadyApplied: Set<String>,
     failures: Map<String, ApplyOrganizationItemResult>
 ): Set<String> {
-    val blocked = failures.filterValues { isNonRetryableApplyFailure(it) }.keys
+    val blocked = nonRetryableBlockedKeys(proposal, failures)
     return resolveSendSelection(proposal, selected, alreadyApplied) - blocked
 }
 
@@ -62,6 +114,11 @@ fun sendableProposalSelection(
  * - typed 200 response (outcome known, possibly partial): the pending
  *   operation is cleared, so remaining failed items are sent under a new
  *   operation_id with a selection of only the not-yet-applied items;
+ * - explicit pre-write rejection (HTTP 400 `apply_limit_exceeded`): the
+ *   Worker wrote nothing, so the pending operation is also cleared and a
+ *   corrected selection can be sent as a new operation (required 15).
+ *   While a pending operation exists, the selection is frozen to it
+ *   (required 16);
  * - items whose failure this proposal can never resolve
  *   ([isNonRetryableApplyFailure]) are excluded from further sends.
  *
@@ -99,6 +156,11 @@ class ProposalApplyStore(
     fun toggle(key: String, proposal: TaskOrganizeProposal, itemKey: String, checked: Boolean) {
         val current = stateFor(key)
         if (current.applying) return
+        // While an outcome-unknown operation is pending, the selection is
+        // frozen to that operation's selection (required 16): the card's
+        // checkboxes show exactly what a re-send will send, so a changed
+        // checkbox can never diverge from the replayed request.
+        if (current.pending != null) return
         if (itemKey in current.appliedKeys) return
         val next = proposalSelectionAfterToggle(
             proposal, effectiveSelection(key, proposal), itemKey, checked
@@ -163,8 +225,22 @@ class ProposalApplyStore(
                 is ApiResult.Ok -> onResponse(key, result.value)
                 is ApiResult.Err -> {
                     if (result.kind == HttpKind.AUTH_REQUIRED) onAuthExpired()
-                    val detail = if (result.status > 0) " (HTTP " + result.status + ")" else ""
-                    onError(key, "反映に失敗しました" + detail)
+                    if (isPreWriteApplyRejection(result)) {
+                        // The Worker refused BEFORE writing anything
+                        // (required 15): the outcome is known — nothing
+                        // was applied — so the pending operation is
+                        // released and the user may fix the selection and
+                        // send a NEW operation. Keeping it pending would
+                        // replay the original (over-limit) selection
+                        // forever.
+                        onPreWriteRejection(
+                            key,
+                            "件数の上限を超えたため、書き込まれずに拒否されました。項目を減らして、もう一度反映してください"
+                        )
+                    } else {
+                        val detail = if (result.status > 0) " (HTTP " + result.status + ")" else ""
+                        onError(key, "反映に失敗しました" + detail)
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -193,6 +269,19 @@ class ProposalApplyStore(
             appliedKeys = current.appliedKeys + response.appliedItemKeys(),
             failures = mergedFailures,
             error = null
+        ))
+    }
+
+    /**
+     * Known pre-write rejection (HTTP 400 `apply_limit_exceeded`): nothing
+     * was written, so the pending operation is RELEASED. The next [begin]
+     * builds a new operation from the current (user-corrected) selection.
+     */
+    @Synchronized
+    fun onPreWriteRejection(key: String, message: String) {
+        val current = stateFor(key)
+        _states.value = _states.value + (key to current.copy(
+            applying = false, pending = null, error = message
         ))
     }
 

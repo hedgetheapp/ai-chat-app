@@ -305,8 +305,34 @@ internal fun ConversationScreenActions(
                                 val storeKey = proposalStore.key(conversationId, message.id)
                                 val cardState = proposalStates[storeKey]
                                     ?: dev.hedgetheapp.aichat.ui.tasks.ProposalApplyStore.CardState()
+                                // Required 9: resolve the NAMES of the
+                                // existing tasks / notes this proposal
+                                // references by id, so approval targets
+                                // are identifiable (a UUIDv7 prefix is
+                                // not). Failures simply leave the full-id
+                                // fallback in place.
+                                var taskTitles by remember(parsed) {
+                                    mutableStateOf<Map<String, String>>(emptyMap())
+                                }
+                                var documentTitles by remember(parsed) {
+                                    mutableStateOf<Map<String, String>>(emptyMap())
+                                }
+                                LaunchedEffect(parsed) {
+                                    (services.tasksApi.dated(parsed.target_date) as? ApiResult.Ok)
+                                        ?.let { ok ->
+                                            taskTitles = ok.value.tasks.associate { it.id to it.title }
+                                        }
+                                    val docs = mutableMapOf<String, String>()
+                                    for (item in parsed.link_documents) {
+                                        (services.notesApi.detail(item.document_id) as? ApiResult.Ok)
+                                            ?.let { docs[item.document_id] = it.value.title }
+                                    }
+                                    if (docs.isNotEmpty()) documentTitles = docs
+                                }
                                 ProposalCard(
                                     proposal = parsed,
+                                    taskTitles = taskTitles,
+                                    documentTitles = documentTitles,
                                     selection = proposalStore.effectiveSelection(storeKey, parsed),
                                     onToggle = { itemKey, checked ->
                                         proposalStore.toggle(storeKey, parsed, itemKey, checked)

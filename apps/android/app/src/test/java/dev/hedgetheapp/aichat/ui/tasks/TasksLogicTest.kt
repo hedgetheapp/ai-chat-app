@@ -179,6 +179,55 @@ class TasksLogicTest {
         assertEquals(24 * 60 * 60 * 1000L - 1000L, delay)
     }
 
+    // ---- Required 7 (round 3): the midnight wait is recomputed on resume ----
+
+    @Test
+    fun midnightDelayRecomputedAtResumeAfterDeepSleep() {
+        // Armed at 23:00 Tokyo for 60 minutes; the device then deep-sleeps
+        // ~50 minutes (delay does not count sleep). On resume at 23:50
+        // Tokyo the wait must be recomputed as 10 minutes — reusing the
+        // pre-sleep remainder would fire at 00:50 instead of midnight.
+        assertEquals(
+            10 * 60 * 1000L,
+            nextTokyoMidnightDelayMillis(Instant.parse("2026-12-29T14:50:00Z")),
+        )
+    }
+
+    // ---- Required 18: editor reload target after a 409 ----
+
+    @Test
+    fun editorReloadDateUsesMovedDestinationWhenDayWasEdited() {
+        val editing = task("A").copy(scheduled_date = "2026-01-01", revision = 1)
+        val reapply = PendingEditReapply(
+            taskId = "A",
+            edit = TaskEdit(
+                title = "renamed",
+                descriptionMd = "",
+                projectId = null,
+                day = LocalDate.of(2026, 1, 3),
+                deferred = false,
+            ),
+            dirtyFields = setOf(TaskEditField.TITLE, TaskEditField.DAY),
+        )
+        // The task was moved: the reload must fetch the DESTINATION
+        // date's list, not the date the sheet was opened on.
+        assertEquals("2026-01-03", editorReloadDate(editing, reapply))
+        // No day change: reload the task's own current date.
+        val titleOnly = reapply.copy(dirtyFields = setOf(TaskEditField.TITLE))
+        assertEquals("2026-01-01", editorReloadDate(editing, titleOnly))
+        assertEquals("2026-01-01", editorReloadDate(editing, null))
+        // A reapply for a DIFFERENT task never redirects the fetch.
+        val other = reapply.copy(taskId = "B")
+        assertEquals("2026-01-01", editorReloadDate(editing, other))
+        // Moved to undated: fetch the undated list.
+        val toUndated = PendingEditReapply(
+            taskId = "A",
+            edit = reapply.edit.copy(day = null),
+            dirtyFields = setOf(TaskEditField.DAY),
+        )
+        assertEquals(null, editorReloadDate(editing, toUndated))
+    }
+
     // ---- Required 5: unsaved fields survive a committed date move ----
 
     @Test

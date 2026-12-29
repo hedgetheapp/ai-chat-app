@@ -1,6 +1,8 @@
 package dev.hedgetheapp.aichat.ui.tasks
 
 import java.time.LocalDate
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -30,6 +32,34 @@ class QuickAddStoreTest {
         store.add(b)
         store.remove("op-a")
         assertEquals(listOf(b), store.snapshot())
+    }
+
+    // ---- Required 17: a holder created later keeps following the store ----
+
+    @Test
+    fun lateSubscriberSeesRemovalByOlderHolderSend() {
+        val store = QuickAddStore()
+        val a = PendingQuickAdd("task A", day1, "op-a")
+        store.add(a)
+
+        // A NEW holder (after a tab switch) subscribes to the store's
+        // flow instead of only reading a one-time snapshot.
+        val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Unconfined
+        )
+        var observed: List<PendingQuickAdd> = store.snapshot()
+        val job = scope.launch {
+            store.pendings.collect { observed = it }
+        }
+        assertEquals(listOf(a), observed)
+
+        // The OLD holder's in-flight send succeeds and removes the entry:
+        // the current holder's observed list follows, so no stale
+        // "pending" row remains and the operation_id is free again.
+        store.remove("op-a")
+        assertEquals(emptyList(), observed)
+        job.cancel()
+        scope.cancel()
     }
 
     @Test
