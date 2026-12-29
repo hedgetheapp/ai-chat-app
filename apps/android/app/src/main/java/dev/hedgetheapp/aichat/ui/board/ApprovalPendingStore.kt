@@ -719,7 +719,8 @@ internal class FileApprovalPendingStore(
         var committed = readCommittedResult(jobId)
         var uncommitted = marker.uncommittedRecord()
         val committedFor: (String) -> Boolean = { op ->
-            committed is ReadResult.Ok && committed.value == op
+            val c = committed
+            c is ReadResult.Ok && c.value == op
         }
         // Mandatory 9 (round 7): settled evidence for the marker record's
         // operation — a matching tombstone (.cleared) or settled marker
