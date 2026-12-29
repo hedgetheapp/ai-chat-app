@@ -85,24 +85,29 @@ class SettingsFixRound3Test {
     )
 
     // 必須5：保留対象の取り違え。役割側の再取得成功ではメンバー作成の保留は解けない。
+    // 保留はすべて取得開始（fetchStartedAt=10）より前に発生したものとして固定する。
     @Test fun roleRefreshDoesNotClearMemberHold() {
-        val both = setOf(WriteHoldTarget.MEMBER, WriteHoldTarget.ROLE)
+        val both = mapOf(WriteHoldTarget.MEMBER to 1L, WriteHoldTarget.ROLE to 2L)
         assertEquals(
-            setOf(WriteHoldTarget.MEMBER),
-            clearVerifiedWriteHolds(both, setOf(WriteHoldTarget.ROLE)),
+            mapOf(WriteHoldTarget.MEMBER to 1L),
+            clearVerifiedWriteHolds(both, setOf(WriteHoldTarget.ROLE), fetchStartedAt = 10L),
         )
         assertEquals(
-            setOf(WriteHoldTarget.ROLE),
-            clearVerifiedWriteHolds(both, setOf(WriteHoldTarget.MEMBER)),
+            mapOf(WriteHoldTarget.ROLE to 2L),
+            clearVerifiedWriteHolds(both, setOf(WriteHoldTarget.MEMBER), fetchStartedAt = 10L),
         )
         assertEquals(
-            emptySet<WriteHoldTarget>(),
-            clearVerifiedWriteHolds(both, both),
+            emptyMap<WriteHoldTarget, Long>(),
+            clearVerifiedWriteHolds(both, both.keys, fetchStartedAt = 10L),
         )
         // 対象が1つだけの保留は、もう一方の確認では一切変わらない。
         assertEquals(
-            setOf(WriteHoldTarget.MEMBER),
-            clearVerifiedWriteHolds(setOf(WriteHoldTarget.MEMBER), setOf(WriteHoldTarget.ROLE)),
+            mapOf(WriteHoldTarget.MEMBER to 1L),
+            clearVerifiedWriteHolds(
+                mapOf(WriteHoldTarget.MEMBER to 1L),
+                setOf(WriteHoldTarget.ROLE),
+                fetchStartedAt = 10L,
+            ),
         )
     }
 
