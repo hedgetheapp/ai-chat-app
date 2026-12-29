@@ -17,8 +17,19 @@ import kotlinx.coroutines.sync.withLock
 
 internal object ThreadRules {
     fun recipient(rootSender: String?, members: List<ThreadMember>): String? =
-        members.firstOrNull { !it.archived && it.id == rootSender }?.id
-            ?: members.firstOrNull { !it.archived }?.id
+        rootSender?.takeIf { it.isNotBlank() }?.let { id ->
+            members.firstOrNull { !it.archived && it.id == id }?.id
+        }
+
+    fun rootSender(root: Message?): String? = root?.takeUnless { it.sender_type == "user" }?.sender_member_id
+
+    fun mergeRelations(rows: List<Message>, old: Map<String, ReplyRelation>, incoming: List<Message>,
+        relations: Map<String, ReplyRelation>): Map<String, ReplyRelation> {
+        val updated = old.toMutableMap()
+        // The newest version owns its own relation, even when that observation is UNKNOWN.
+        for (message in incoming) updated[message.id] = relations[message.id] ?: ReplyRelation.UNKNOWN
+        return rows.associate { it.id to (updated[it.id] ?: ReplyRelation.UNKNOWN) }
+    }
 
     fun merge(id: String, old: List<Message>, incoming: List<Message>): List<Message> {
         val rows = LinkedHashMap<String, Message>()
@@ -40,21 +51,25 @@ internal data class ThreadState(
     val syncCursor: Long = 0L, val historyEpoch: Long = 0L, val resetFor: String? = null,
     // Presentation only; never use these records as eligible send recipients.
     val displayMembers: Map<String, Member> = emptyMap(),
+    val replyRelations: Map<String, ReplyRelation> = emptyMap(),
 ) {
     // A retry may re-open the same thread. Its reset obligation survives lifecycle restarts.
-    fun emptyHistory(reset: String?) = copy(replies = emptyList(), syncCursor = 0L,
+    fun emptyHistory(reset: String?) = copy(replies = emptyList(), replyRelations = emptyMap(), syncCursor = 0L,
         more = false, paging = false, ready = false, historyEpoch = historyEpoch + 1, resetFor = reset)
 
     fun ownsOlder(id: String, epoch: Long) =
         threadId == id && historyEpoch == epoch && resetFor == null && ready && paging && more
 
-    val canSend: Boolean get() = resetFor == null && ready && !archived && threadId != null &&
-        !sending && draft.isNotBlank() && members.any { it.id == recipient && !it.archived }
+    val rootRecipient: String? get() = ThreadRules.recipient(ThreadRules.rootSender(root), members)
+    val canPick: Boolean get() = resetFor == null && ready && !archived && threadId != null && rootRecipient != null
+    val canSend: Boolean get() = canPick && !sending && draft.isNotBlank() &&
+        members.any { it.id == recipient && !it.archived }
 }
 
 // Local view of the existing sync envelope; no new endpoint or transport contract.
 internal data class ThreadDelta(
     val reset: Boolean, val rows: List<Message>, val applied: Long?, val hasMore: Boolean,
+    val relations: Map<String, ReplyRelation> = emptyMap(),
 )
 
 // Called under the holder's read mutex on main. A pending replacement is private until the
@@ -64,6 +79,7 @@ internal suspend fun syncThreadHistory(
     after: suspend (Long) -> ThreadDelta, latest: suspend () -> ThreadPage,
 ) {
     var rows = state.value.replies
+    var relations = state.value.replyRelations
     var cursor = state.value.syncCursor
     var more = state.value.more
     var needsPage = state.value.resetFor == id
@@ -72,6 +88,7 @@ internal suspend fun syncThreadHistory(
         if (needsPage) {
             val page = latest()
             rows = ThreadRules.merge(id, emptyList(), page.messages)
+            relations = ThreadRules.mergeRelations(rows, emptyMap(), page.messages, page.relations)
             cursor = rows.lastOrNull()?.server_seq ?: 0L
             more = page.has_more ?: ((rows.firstOrNull()?.server_seq ?: 0L) > 1L)
             needsPage = false
@@ -82,6 +99,7 @@ internal suspend fun syncThreadHistory(
             // Never publish delta.rows from a reset response.
             state.value = state.value.emptyHistory(id).copy(busy = true)
             rows = emptyList()
+            relations = emptyMap()
             cursor = 0L
             more = false
             check(!rebuilding) { "Repeated thread history reset" }
@@ -91,17 +109,18 @@ internal suspend fun syncThreadHistory(
         }
         val firstBatch = rows.isEmpty()
         rows = ThreadRules.merge(id, rows, delta.rows)
+        relations = ThreadRules.mergeRelations(rows, relations, delta.rows, delta.relations)
         val next = delta.applied ?: (delta.rows.maxOfOrNull { it.server_seq } ?: cursor)
         require(next >= cursor && (!delta.hasMore || next > cursor))
         cursor = next
         if (firstBatch && !rebuilding) more = (rows.firstOrNull()?.server_seq ?: 0L) > 1
         if (!delta.hasMore) {
-            state.value = state.value.copy(replies = rows, syncCursor = cursor, more = more,
+            state.value = state.value.copy(replies = rows, replyRelations = relations, syncCursor = cursor, more = more,
                 resetFor = null, ready = true, busy = false)
             return
         }
         // Preserve the existing incremental display for ordinary (non-reset) sync.
-        if (!rebuilding) state.value = state.value.copy(replies = rows, syncCursor = cursor, more = more)
+        if (!rebuilding) state.value = state.value.copy(replies = rows, replyRelations = relations, syncCursor = cursor, more = more)
     }
 }
 
@@ -136,9 +155,9 @@ internal class ThreadHolder(
         if (run != null || authLost) return
         val active = CoroutineScope(screenScope.coroutineContext + SupervisorJob(screenScope.coroutineContext[Job]))
         run = active
-        val preferred = s.recipient
+        // Every verified reopen starts from the root, not the previous selection.
         mutable.value = s.copy(busy = true, ready = false, threadId = null, failure = null, paging = false,
-            displayMembers = emptyMap())
+            recipient = null, members = emptyList(), displayMembers = emptyMap())
         active.launch {
             val signal = Channel<Unit>(Channel.CONFLATED)
             try {
@@ -146,8 +165,7 @@ internal class ThreadHolder(
                 mutable.value = s.copy(root = root)
                 val thread = api.open(parentId, rootId).need("スレッドを特定できないため送信できません")
                 val members = api.members().need("宛先を取得できません")
-                val selected = members.firstOrNull { !it.archived && it.id == preferred }?.id
-                    ?: ThreadRules.recipient(root.sender_member_id, members)
+                val selected = ThreadRules.recipient(ThreadRules.rootSender(root), members)
                 mutable.value = s.emptyHistory(s.resetFor?.takeIf { it == thread.id }).copy(
                     threadId = thread.id, members = members, recipient = selected,
                     archived = thread.is_archived != 0 || thread.project_is_archived == true ||
@@ -222,11 +240,7 @@ internal class ThreadHolder(
     fun retry() { if (!authLost) { stop(); start() } }
 
     private suspend fun sync(id: String) = syncThreadHistory(mutable, id,
-        after = { cursor ->
-            val result = services.conversationApi.sync(id, afterSeq = cursor).need("返信を同期できません")
-            require(result.conversation_id == id && result.boundary_seq >= 0)
-            ThreadDelta(result.reset_required, result.messages, result.applied_last_seq, result.has_more)
-        },
+        after = { cursor -> api.sync(id, cursor).need("返信を同期できません") },
         latest = { api.page(id).need("返信を取り直せません") },
     )
 
@@ -245,7 +259,11 @@ internal class ThreadHolder(
                     if (run !== active || !s.ownsOlder(id, epoch)) return@withLock
                     // Older snapshots never overwrite newer live versions with the same ID.
                     val rows = ThreadRules.merge(id, page.messages, s.replies)
-                    mutable.value = s.copy(replies = rows, more = rows.first().server_seq < before &&
+                    val relations = ThreadRules.mergeRelations(rows,
+                        ThreadRules.mergeRelations(page.messages, emptyMap(), page.messages, page.relations),
+                        s.replies, s.replyRelations)
+                    mutable.value = s.copy(replies = rows, replyRelations = relations,
+                        more = rows.first().server_seq < before &&
                         (page.has_more ?: (rows.first().server_seq > 1)))
                 }
                 if (run === active && s.historyEpoch == epoch) mutable.value = s.copy(paging = false)
@@ -256,7 +274,9 @@ internal class ThreadHolder(
 
     fun edit(text: String) { mutable.value = s.copy(draft = text, sendNotice = null) }
     fun choose(id: String) {
-        if (s.members.any { it.id == id && !it.archived }) mutable.value = s.copy(recipient = id)
+        if (run != null && s.canPick && s.members.any { it.id == id && !it.archived }) {
+            mutable.value = s.copy(recipient = id)
+        }
     }
 
     fun send() {

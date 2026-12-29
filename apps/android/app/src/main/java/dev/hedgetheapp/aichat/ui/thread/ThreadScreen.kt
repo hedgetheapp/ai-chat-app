@@ -1,6 +1,7 @@
 package dev.hedgetheapp.aichat.ui.thread
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -8,6 +9,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -39,10 +41,7 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.coroutines.flow.collect
 
 @Composable
 fun ThreadScreen(
@@ -75,7 +74,56 @@ fun ThreadScreen(
         val active = state.members.filterNot { it.archived }
         val threadMembers = remember(state.members) { state.members.associateBy { it.id } }
         val replies = state.replies
+        val relations = state.replyRelations
+        val ordered = remember(replies) { replies.asReversed() }
         val zone = ZoneId.systemDefault()
+
+        // Logical item 0 is the visible end of the conversation, independent of page prepends.
+        // Keep explicit following intent; automatic remeasure is NOT a user scroll.
+        val list = rememberLazyListState()
+        var following by remember(list) {
+            mutableStateOf(atThreadTail(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset))
+        }
+        var automatic by remember { mutableStateOf(false) }
+        var seenTail by remember { mutableStateOf<String?>(null) }
+        val tail = ordered.firstOrNull()?.id
+        LaunchedEffect(list) {
+            var manual = false
+            snapshotFlow {
+                ScrollObservation(list.isScrollInProgress, automatic,
+                    atThreadTail(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset))
+            }.collect { event ->
+                if (event.scrolling && !event.automatic) manual = true
+                if (manual && !event.automatic) {
+                    following = event.atTail
+                    if (!event.scrolling) manual = false
+                }
+            }
+        }
+        // Also latch the user's explicit drag, even if a layout change and a short
+        // gesture happen in the same frame. The scroll observer covers fling/accessibility.
+        LaunchedEffect(list) {
+            list.interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is DragInteraction.Start -> following = false
+                    is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                        if (!automatic) following = atThreadTail(list.firstVisibleItemIndex,
+                            list.firstVisibleItemScrollOffset)
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        LaunchedEffect(list, tail) {
+            val follow = shouldFollowThreadTail(seenTail, tail, following, list.isScrollInProgress)
+            seenTail = tail
+            if (follow) {
+                automatic = true
+                try {
+                    list.scrollToItem(0)
+                } finally { automatic = false }
+            }
+        }
         Column(Modifier.fillMaxSize().imePadding()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onBack) { Text("戻る") }
@@ -83,26 +131,34 @@ fun ThreadScreen(
             }
             state.root?.let { root ->
                 // Outside the LazyColumn: the origin remains visible while replies scroll.
-                var expanded by remember { mutableStateOf(false) }
+                var expanded by remember(root.id) { mutableStateOf(false) }
+                val meta = rowMeta(root, zone, ReplyRelation.UNKNOWN)
+                val member = meta.memberId?.let(state.displayMembers::get)
+                val origin = threadOrigin(meta, member?.name, meta.memberId?.let(threadMembers::get)?.name,
+                    root.content_md)
                 Surface(
+                    onClick = { expanded = true },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, ChatColor.Border),
                     color = ChatColor.Chrome, contentColor = ChatColor.Foreground,
                 ) {
-                    Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("起点のメッセージ", style = MaterialTheme.typography.titleSmall)
-                            Text(root.content_md, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodyMedium)
+                    Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(origin.title, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                            color = ChatColor.SubtleForeground)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(origin.speaker, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            ClockLabel(origin.time)
                         }
-                        TextButton(onClick = { expanded = true }) { Text("全文") }
+                        Text(origin.body, maxLines = origin.previewMaxLines, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium)
                     }
                 }
                 if (expanded) AlertDialog(onDismissRequest = { expanded = false },
-                    title = { Text("起点のメッセージ") },
-                    text = { Text(root.content_md, Modifier.verticalScroll(rememberScrollState())) },
+                    title = { Text(origin.title) },
+                    text = { Text(origin.body, Modifier.verticalScroll(rememberScrollState())) },
                     confirmButton = { TextButton(onClick = { expanded = false }) { Text("閉じる") } })
             }
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -112,24 +168,15 @@ fun ThreadScreen(
                     TextButton(onClick = holder::retry) { Text("再試行") }
                 }
             }
-            LazyColumn(Modifier.fillMaxWidth().weight(1f),
+            LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list, reverseLayout = true,
                 contentPadding = PaddingValues(horizontal = 12.dp)) {
-                if (state.resetFor == null && state.more) item(key = "control:older") {
-                    TextButton(onClick = holder::older, enabled = state.ready && !state.paging) {
-                        Text(if (state.paging) "読み込み中" else "過去の返信を読む")
-                    }
-                }
-                if (state.ready && state.replies.isEmpty()) item { Text("まだ返信はありません") }
-                if (state.resetFor == null) itemsIndexed(replies, key = { _, m -> "message:" + m.id }) { index, message ->
-                    // ThreadRules.merge returns reading order (oldest first); older pages prepend.
-                    val older = replies.getOrNull(index - 1)
-                    val here = remember(message, zone) { rowMeta(message, zone) }
-                    val before = remember(older, zone) { older?.let { rowMeta(it, zone) } }
+                if (state.resetFor == null) itemsIndexed(ordered, key = { _, m -> "message:" + m.id }) { index, message ->
+                    // In reverseLayout, the preceding message in reading order is index + 1.
+                    val older = ordered.getOrNull(index + 1)
+                    val here = rowMeta(message, zone, relations[message.id] ?: ReplyRelation.UNKNOWN)
+                    val before = older?.let { rowMeta(it, zone, relations[it.id] ?: ReplyRelation.UNKNOWN) }
                     val sameDay = here.day != null && here.day == before?.day
-                    val continuation = sameDay && before != null && (
-                        (here.self && before.self) || (!here.self && !before.self &&
-                            here.memberId != null && here.memberId == before.memberId)
-                    )
+                    val continuation = threadContinuation(here, before)
                     Column(Modifier.fillMaxWidth()) {
                         if (here.day != null && !sameDay) {
                             DatePill(here.day, Modifier.align(Alignment.CenterHorizontally))
@@ -140,16 +187,27 @@ fun ThreadScreen(
                             here.memberId?.let(threadMembers::get)?.name, continuation)
                     }
                 }
+                if (state.ready && replies.isEmpty()) item(key = "control:empty") { Text("まだ返信はありません") }
+                // After the messages in reverseLayout = above them, keeping the older action
+                // on the oldest side. Message keys remain stable as anything is prepended.
+                if (state.resetFor == null && state.more) item(key = "control:older") {
+                    TextButton(onClick = holder::older, enabled = state.ready && !state.paging) {
+                        Text(if (state.paging) "読み込み中" else "過去の返信を読む")
+                    }
+                }
             }
             state.sendNotice?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
             if (state.archived) Text("アーカイブ済みのため送信できません")
-            if (state.ready && active.isEmpty()) Text("送信できる宛先がありません")
+            if (state.ready && state.rootRecipient == null) {
+                Text("起点メンバーを特定できないか、送信不可のため送信できません",
+                    color = MaterialTheme.colorScheme.error)
+            }
             Composer(
                 value = state.draft, onValueChange = holder::edit, editable = true,
                 recipients = active.map { ComposerRecipient(it.id, it.name.ifBlank { it.id }) },
                 recipientId = state.recipient,
                 selectedLabel = active.firstOrNull { it.id == state.recipient }?.name ?: "なし",
-                canPick = state.ready && !state.archived && active.isNotEmpty(), onPick = holder::choose,
+                canPick = state.canPick, onPick = holder::choose,
                 sendEnabled = state.canSend, sending = state.sending, onSend = holder::send,
                 modifier = Modifier.padding(horizontal = 12.dp),
             )
@@ -157,25 +215,39 @@ fun ThreadScreen(
     }
 }
 
-private data class RowMeta(val self: Boolean, val memberId: String?, val day: LocalDate?, val time: String?)
+internal data class RowMeta(val self: Boolean, val memberId: String?, val day: LocalDate?,
+    val time: String?, val relation: ReplyRelation)
 private val clockFormat = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 private val dayFormat = DateTimeFormatter.ofPattern("uuuu年M月d日（E）", Locale.JAPANESE)
 
-private fun JsonObject.stringField(key: String): String? =
-    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
-
-private fun rowMeta(message: Message, zone: ZoneId): RowMeta {
-    // Use the same Message serializer as the history page. Missing wire metadata stays unknown.
-    val wire = Json.encodeToJsonElement(message) as? JsonObject
+internal fun rowMeta(message: Message, zone: ZoneId, relation: ReplyRelation): RowMeta {
     val self = message.sender_type == "user"
-    val memberId = if (self) null else {
-        wire?.stringField("sender_member_id")
-            ?: if (message.sender_type == "member" || message.sender_type == "ai") wire?.stringField("sender_id") else null
-    }
-    val local = wire?.stringField("created_at")?.let {
-        try { OffsetDateTime.parse(it).atZoneSameInstant(zone) } catch (_: DateTimeException) { null }
-    }
-    return RowMeta(self, memberId, local?.toLocalDate(), local?.format(clockFormat))
+    val memberId = if (self) null else message.sender_member_id?.takeIf { it.isNotBlank() }
+    val local = try { OffsetDateTime.parse(message.created_at).atZoneSameInstant(zone) }
+        catch (_: DateTimeException) { null }
+    return RowMeta(self, memberId, local?.toLocalDate(), local?.format(clockFormat), relation)
+}
+
+internal fun threadContinuation(here: RowMeta, before: RowMeta?): Boolean =
+    before != null && here.day != null && here.day == before.day &&
+        here.relation == ReplyRelation.NONE && before.relation == ReplyRelation.NONE &&
+        ((here.self && before.self) || (!here.self && !before.self &&
+            here.memberId != null && here.memberId == before.memberId))
+
+internal fun atThreadTail(firstIndex: Int, firstOffset: Int): Boolean = firstIndex == 0 && firstOffset == 0
+internal fun shouldFollowThreadTail(previous: String?, current: String?, following: Boolean,
+    userScrolling: Boolean): Boolean =
+    current != null && current != previous && following && !userScrolling
+
+private data class ScrollObservation(val scrolling: Boolean, val automatic: Boolean, val atTail: Boolean)
+
+internal data class ThreadOrigin(val title: String, val speaker: String, val time: String,
+    val body: String, val previewMaxLines: Int)
+
+internal fun threadOrigin(meta: RowMeta, memberName: String?, threadName: String?, body: String): ThreadOrigin {
+    val name = if (meta.self) "自分" else memberName?.takeIf { it.isNotBlank() }
+        ?: threadName?.takeIf { it.isNotBlank() } ?: "話者不明"
+    return ThreadOrigin("スレッド元", name, meta.time ?: "時刻不明", body, 6)
 }
 
 private data class Ink(val name: Color, val avatar: Color, val bubble: Color)

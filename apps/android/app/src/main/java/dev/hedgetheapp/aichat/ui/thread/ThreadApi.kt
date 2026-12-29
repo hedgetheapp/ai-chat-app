@@ -3,6 +3,8 @@ package dev.hedgetheapp.aichat.ui.thread
 import dev.hedgetheapp.aichat.core.model.Conversation
 import dev.hedgetheapp.aichat.core.model.F3Wire
 import dev.hedgetheapp.aichat.core.model.Message
+import dev.hedgetheapp.aichat.core.model.Sync
+import dev.hedgetheapp.aichat.core.model.publicView
 import dev.hedgetheapp.aichat.core.network.ApiClient
 import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
@@ -12,7 +14,32 @@ import kotlinx.serialization.json.*
 internal data class ThreadMember(val id: String, val name: String, val archived: Boolean)
 
 // Keep this page separate from the sync envelope. Older servers omit has_more.
-internal data class ThreadPage(val messages: List<Message>, val has_more: Boolean? = null)
+// quote_message_id exists in the message wire format, but not the legacy Android Message DTO.
+internal enum class ReplyRelation { NONE, REPLY, UNKNOWN }
+
+internal fun replyRelation(raw: JsonElement?): ReplyRelation {
+    val row = raw as? JsonObject ?: return ReplyRelation.UNKNOWN
+    return when (val quote = row["quote_message_id"]) {
+        JsonNull -> ReplyRelation.NONE
+        is JsonPrimitive -> if (quote.isString && quote.content.isNotBlank()) ReplyRelation.REPLY
+            else ReplyRelation.UNKNOWN
+        else -> ReplyRelation.UNKNOWN // Missing is not explicit null.
+    }
+}
+
+private fun replyRelations(items: JsonElement?): Map<String, ReplyRelation> {
+    val rows = items as? JsonArray ?: return emptyMap()
+    return buildMap {
+        for (item in rows) {
+            val id = ((item as? JsonObject)?.get("id") as? JsonPrimitive)
+                ?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() } ?: continue
+            put(id, replyRelation(item))
+        }
+    }
+}
+
+internal data class ThreadPage(val messages: List<Message>, val has_more: Boolean? = null,
+    val relations: Map<String, ReplyRelation> = emptyMap())
 
 private fun segment(id: String): String {
     require(id.isNotBlank() && id != "." && id != "..")
@@ -58,6 +85,17 @@ internal class ThreadApi(private val client: ApiClient) {
         }
     }
 
+    // Same GET and Sync DTO as ConversationApi.sync(id, afterSeq = cursor). Preserve the
+    // raw quote field at the decoding boundary before the old Message DTO discards it.
+    suspend fun sync(id: String, afterSeq: Long): ApiResult<ThreadDelta> =
+        client.getJson("/api/v1/conversations/" + segment(id) + "/sync?after_seq=" +
+            afterSeq.coerceAtLeast(0L)).read { wire ->
+            val result = F3Wire.json.decodeFromJsonElement<Sync>(wire).publicView()
+            require(result.conversation_id == id && result.boundary_seq >= 0)
+            ThreadDelta(result.reset_required, result.messages, result.applied_last_seq, result.has_more,
+                replyRelations((wire as? JsonObject)?.get("messages")))
+        }
+
     suspend fun page(id: String, before: Long? = null): ApiResult<ThreadPage> {
         require(before == null || before > 0)
         val query = if (before == null) "" else "?before_seq=" + before
@@ -69,7 +107,7 @@ internal class ThreadApi(private val client: ApiClient) {
                 require(!p.isString)
                 p.booleanOrNull ?: throw IllegalArgumentException("Invalid has_more")
             }
-            ThreadPage(F3Wire.json.decodeFromJsonElement<List<Message>>(items), hasMore).also { page ->
+            ThreadPage(F3Wire.json.decodeFromJsonElement<List<Message>>(items), hasMore, replyRelations(items)).also { page ->
                 require(page.messages.all { it.id.isNotBlank() && it.conversation_id == id &&
                     it.server_seq > 0 && (before == null || it.server_seq < before) })
                 require(page.has_more != true || page.messages.isNotEmpty())
