@@ -1,6 +1,8 @@
 package dev.hedgetheapp.aichat.ui.session
 
 import android.content.Context
+import dev.hedgetheapp.aichat.background.OutboxWorkSchedule
+import dev.hedgetheapp.aichat.core.outbox.MessageSender
 import dev.hedgetheapp.aichat.BuildConfig
 import dev.hedgetheapp.aichat.core.network.*
 import dev.hedgetheapp.aichat.core.outbox.OutboxDatabase
@@ -14,26 +16,36 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
-class AppServices(context: Context) {
+class AppServices(context: Context, startEngineOnCreate: Boolean = true) {
     private val appContext = context.applicationContext
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val cookieStore: CookieStore = EncryptedCookieStore(appContext)
-    val cfAccessStore: CfAccessStore = EncryptedCfAccessStore(appContext)
-    val apiClient: ApiClient = ApiClient(BuildConfig.API_BASE_URL, cookieStore, cfAccessStore)
-    val authApi: AuthApi = AuthApi(apiClient)
-    val sessionApi: TypedSessionApi = TypedSessionApi(apiClient)
-    val conversationApi: ConversationApi = ConversationApi(apiClient)
-    val projectsApi: ProjectsApi = ProjectsApi(apiClient)
-    val boardJobsApi: BoardJobsApi = BoardJobsApi(apiClient)
+    val cookieStore: CookieStore by lazy { EncryptedCookieStore(appContext) }
+    val cfAccessStore: CfAccessStore by lazy { EncryptedCfAccessStore(appContext) }
+    val apiClient: ApiClient by lazy { ApiClient(BuildConfig.API_BASE_URL, cookieStore, cfAccessStore) }
+    val authApi: AuthApi by lazy { AuthApi(apiClient) }
+    val sessionApi: TypedSessionApi by lazy { TypedSessionApi(apiClient) }
+    val conversationApi: ConversationApi by lazy { ConversationApi(apiClient) }
+    val projectsApi: ProjectsApi by lazy { ProjectsApi(apiClient) }
+    val boardJobsApi: BoardJobsApi by lazy { BoardJobsApi(apiClient) }
     internal val boardWriteGuard = dev.hedgetheapp.aichat.ui.board.BoardWriteGuard()
-    val webSyncClient: WebSyncClient = WebSyncClient(apiClient)
+    val webSyncClient: WebSyncClient by lazy { WebSyncClient(apiClient) }
     val outboxDatabase: OutboxDatabase = OutboxDatabase.open(appContext)
+    private val messageSender by lazy {
+        dev.hedgetheapp.aichat.ui.outbox.ApiMessageSender(conversationApi)
+    }
     val outboxEngine: OutboxEngine = OutboxEngine(
         outboxDatabase.outbox(),
-        dev.hedgetheapp.aichat.ui.outbox.ApiMessageSender(conversationApi),
+        MessageSender { row -> messageSender.send(row) },
         appScope,
     )
-    init { outboxEngine.start() }
+    internal val outboxSchedule = OutboxWorkSchedule(
+        appContext, outboxEngine, outboxDatabase.outbox(),
+    )
+
+    init {
+        if (startEngineOnCreate) outboxEngine.start()
+        outboxSchedule.observeIn(appScope)
+    }
 
     // The UI coordinator shares the process job but serializes transitions on Main.
     // In-flight sign-in/sign-out survives an Activity replacement. No view is retained.

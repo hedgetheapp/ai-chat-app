@@ -12,6 +12,8 @@ abstract class OutboxDao {
     @Query("SELECT * FROM outbox_entry WHERE messageId=:id") abstract suspend fun find(id: String): OutboxEntry?
     @Query("SELECT * FROM outbox_entry ORDER BY enqueueSeq") abstract fun observe(): Flow<List<OutboxEntry>>
     @Query("SELECT * FROM outbox_gate WHERE id=1") protected abstract suspend fun readGate(): OutboxGate?
+    // Observe gate-only changes, including relogin/resume without entry changes.
+    @Query("SELECT * FROM outbox_gate WHERE id=1") abstract fun observeWorkGate(): Flow<OutboxGate?>
     // Same initial generation as claim(); the read never creates or updates the gate.
     suspend fun currentAuthGeneration(): Long = (readGate() ?: OutboxGate()).authGeneration
     @Insert(onConflict = OnConflictStrategy.REPLACE) protected abstract suspend fun putGate(gate: OutboxGate)
