@@ -60,28 +60,26 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
             Modifier.fillMaxSize().background(ChatColor.Background).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            val filters = rememberScrollState()
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("ボード", modifier = Modifier.weight(1f).semantics { heading() },
-                    style = MaterialTheme.typography.titleLarge, color = ChatColor.Foreground)
+                Box(Modifier.weight(1f)) {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(filters),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        FilterPill("全員", current == null) { member = null }
+                        state.columns.forEach { c ->
+                            FilterPill(c.name, current?.member_id == c.member_id) { member = c.member_id }
+                        }
+                    }
+                    if (filters.canScrollForward) {
+                        Box(Modifier.align(Alignment.CenterEnd).width(12.dp).height(26.dp)
+                            .background(Brush.horizontalGradient(listOf(
+                                ChatColor.Background.copy(alpha = 0f), ChatColor.Background,
+                            ))))
+                    }
+                }
                 IconButton(onClick = holder::refresh, enabled = mayRefresh) {
                     Icon(imageVector = LucideIcons.RefreshCw, contentDescription = "ボードを再取得",
                         modifier = Modifier.size(22.dp))
-                }
-            }
-            val filters = rememberScrollState()
-            Box(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().horizontalScroll(filters),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    FilterPill("全員", current == null) { member = null }
-                    state.columns.forEach { c ->
-                        FilterPill(c.name, current?.member_id == c.member_id) { member = c.member_id }
-                    }
-                }
-                if (filters.canScrollForward) {
-                    Box(Modifier.align(Alignment.CenterEnd).width(12.dp).height(26.dp)
-                        .background(Brush.horizontalGradient(listOf(
-                            ChatColor.Background.copy(alpha = 0f), ChatColor.Background,
-                        ))))
                 }
             }
             if (current != null) {
