@@ -123,7 +123,6 @@ class OutboxQuoteMigrationTest {
             assertEquals(3, ids.distinct().size)
         } finally { engine.stop(); scope.cancel(); db.close() }
     }
-}
 
     @Test fun opensV2WithProductionMigrationAndKeepsRecipientAndQuote() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -158,3 +157,4 @@ class OutboxQuoteMigrationTest {
             } finally { db.close() }
         } finally { context.deleteDatabase(name) }
     }
+}

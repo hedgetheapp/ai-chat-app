@@ -140,7 +140,6 @@ class OutboxEngineTest {
         assertNull(dao.claim(13_999L))
         assertEquals(id,dao.claim(14_000L)?.messageId)
     }
-}
     @Test fun enqueueStoresFirstRecipientAndDeduplicatesInOrder() = runBlocking {
         val engine = OutboxEngine(dao, MessageSender { error("should not send") }, scope)
         val id = engine.enqueue("c", draft.copy(recipientMemberIds = listOf("m2", "m1", "m2", "m3", "m1")))
@@ -148,4 +147,4 @@ class OutboxEngineTest {
         assertEquals("m2", stored.recipientMemberId)
         assertEquals(listOf("m2", "m1", "m3"), stored.recipientIds())
     }
-
+}
