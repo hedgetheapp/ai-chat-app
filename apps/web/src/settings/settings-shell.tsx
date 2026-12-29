@@ -1,6 +1,6 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import { Activity, CircleUserRound, ContactRound, PlugZap, Send, Users } from "lucide-react";
-import { type ReactNode, useSyncExternalStore } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { useOutboxPendingCount } from "../frame";
 import { cn } from "../lib/utils";
 
@@ -102,6 +102,61 @@ export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () 
   );
 }
 
+// 同じ React コミットでルートごとにシェルが付け替わる場合も、入る面には開始値が必要。
+// マーカーはそのコミット限り。初回表示や設定外からの再入場では遷移を作らない。
+const leavingSettingsPane = new WeakMap<Document, { detail: boolean }>();
+
+function usePaneGroup(detail: boolean, standalone: boolean) {
+  const groupRef = useRef<HTMLDivElement>(null);
+  const committedDetail = useRef(detail);
+
+  useLayoutEffect(() => {
+    committedDetail.current = detail;
+  }, [detail]);
+
+  useLayoutEffect(() => {
+    const group = groupRef.current;
+    if (!group || standalone) return;
+    const doc = group.ownerDocument;
+    const previous = leavingSettingsPane.get(doc);
+    leavingSettingsPane.delete(doc);
+    const view = doc.defaultView;
+    if (
+      previous &&
+      previous.detail !== committedDetail.current &&
+      view?.matchMedia?.("(width < 960px) and (prefers-reduced-motion: no-preference)").matches
+    ) {
+      const incoming = group.querySelector<HTMLElement>('[data-settings-active="true"]');
+      if (incoming) {
+        // 新しい DOM には遷移前の computed style がない。開始値だけを確定し、
+        // 実際の補間・時間・幅変更時の打ち切りは通常の CSS と同じ経路に戻す。
+        incoming.style.transition = "none";
+        incoming.style.opacity = "0";
+        incoming.getBoundingClientRect();
+        incoming.style.removeProperty("transition");
+        incoming.style.removeProperty("opacity");
+      }
+    }
+    return () => {
+      const marker = { detail: committedDetail.current };
+      leavingSettingsPane.set(doc, marker);
+      queueMicrotask(() => {
+        if (leavingSettingsPane.get(doc) === marker) leavingSettingsPane.delete(doc);
+      });
+    };
+  }, [standalone]);
+
+  return groupRef;
+}
+
+// 非表示面は遷移中も描画するが、通常フローと入力対象からは切り離す。
+// visibility は opacity と一緒に切り替え、退場中に display:none で消さない。
+const paneTransition =
+  "transition-[opacity,visibility] ease-[var(--ease-standard,cubic-bezier(0.2,0,0,1))] motion-reduce:transition-none min-[960px]:transition-none";
+const activePane = "visible opacity-100";
+const inactivePane =
+  "pointer-events-none invisible absolute inset-0 overflow-clip opacity-0 min-[960px]:pointer-events-auto min-[960px]:visible min-[960px]:static min-[960px]:overflow-visible min-[960px]:opacity-100";
+
 export function SettingsShell({
   children,
   testId,
@@ -111,6 +166,11 @@ export function SettingsShell({
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   // 狭い画面では、カテゴリ配下のルートが開いているときだけ詳細を出す（それ以外は一覧）
   const isDetailActive = pathname !== SETTINGS_INDEX_PATH;
+  const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, readDesktopServer);
+  const groupRef = usePaneGroup(isDetailActive, standalone);
+  const listInert = !desktop && isDetailActive;
+  const detailInert = !desktop && !isDetailActive;
+  const duration = isDetailActive ? "duration-[180ms]" : "duration-[140ms]";
 
   return (
     <div
@@ -128,25 +188,33 @@ export function SettingsShell({
       {standalone ? (
         <div>{children}</div>
       ) : (
-        <div className="min-[960px]:grid min-[960px]:grid-cols-[minmax(180px,240px)_minmax(0,1fr)] min-[960px]:items-start min-[960px]:gap-6">
+        <div
+          ref={groupRef}
+          className="relative min-[960px]:static min-[960px]:grid min-[960px]:grid-cols-[minmax(180px,240px)_minmax(0,1fr)] min-[960px]:items-start min-[960px]:gap-6"
+        >
           <div
             data-testid="settings-category-list"
-            className={cn(
-              "transition-opacity motion-reduce:transition-none",
-              isDetailActive
-                ? "hidden duration-[140ms] min-[960px]:block"
-                : "block duration-[180ms]",
-            )}
+            data-settings-active={!isDetailActive}
+            aria-hidden={listInert || undefined}
+            ref={(node) => {
+              node?.toggleAttribute("inert", listInert);
+            }}
+            className={cn(paneTransition, duration, isDetailActive ? inactivePane : activePane)}
           >
             <SettingsTabs />
           </div>
           <div
             data-testid="settings-detail"
+            data-settings-active={isDetailActive}
+            aria-hidden={detailInert || undefined}
+            ref={(node) => {
+              node?.toggleAttribute("inert", detailInert);
+            }}
             className={cn(
-              "min-w-0 transition-opacity motion-reduce:transition-none",
-              isDetailActive
-                ? "block duration-[180ms]"
-                : "max-[959px]:hidden duration-[140ms] min-[960px]:block",
+              "min-w-0",
+              paneTransition,
+              duration,
+              isDetailActive ? activePane : inactivePane,
             )}
           >
             {children}
