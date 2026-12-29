@@ -522,6 +522,192 @@ class ProposalApplyStoreTest {
         assertTrue(namedLink.contains("掃除"))
     }
 
+    // ---- Required 14 (round 4): nonexistent reference ids ----
+
+    @Test
+    fun nonexistentReferenceFailuresAreNonRetryable() {
+        // A note id saved in the proposal that does not exist: re-sending
+        // the same proposal re-sends the same id and fails identically.
+        val docMissing = ApplyOrganizationItemResult("link-1", "invalid_item", reason = "document_not_found")
+        assertTrue(isNonRetryableApplyFailure(docMissing))
+        assertTrue(isNonRetryableApplyFailure(proposal, docMissing))
+        assertFalse(isRetryableApplyFailure(proposal, docMissing))
+        // A project id saved in the proposal that does not exist.
+        val projectMissing = ApplyOrganizationItemResult("add-1", "invalid_item", reason = "project_not_found")
+        assertTrue(isNonRetryableApplyFailure(projectMissing))
+        assertTrue(isNonRetryableApplyFailure(proposal, projectMissing))
+        // Other invalid_item reasons are unaffected.
+        assertTrue(
+            isRetryableApplyFailure(
+                ApplyOrganizationItemResult("add-1", "invalid_item", reason = "title_too_long")
+            )
+        )
+    }
+
+    @Test
+    fun nonexistentReferenceBlocksDependentsAndBegin() {
+        val failures = mapOf(
+            "add-1" to ApplyOrganizationItemResult("add-1", "invalid_item", reason = "project_not_found")
+        )
+        // The reorder and the link both reference add-1 by item_key, so
+        // the non-retryable verdict propagates to them.
+        assertEquals(
+            setOf("add-1", "re-1", "link-1"),
+            nonRetryableBlockedKeys(proposal, failures)
+        )
+        val store = ProposalApplyStore()
+        val first = store.begin(key, proposal)!!
+        store.onResponse(
+            key,
+            ApplyOrganizationResponse(
+                proposal_id = "msg-1", operation_id = first.operationId,
+                target_date = "2026-05-11", list_version = 4,
+                results = listOf(
+                    ApplyOrganizationItemResult("add-1", "invalid_item", reason = "project_not_found"),
+                    ApplyOrganizationItemResult("re-1", "dependency_unmet", reason = "dependency_not_applied"),
+                    ApplyOrganizationItemResult("link-1", "dependency_unmet", reason = "dependency_not_applied")
+                )
+            )
+        )
+        assertNull(store.begin(key, proposal))
+    }
+
+    // ---- Required 23: link mismatch against an already-added task ----
+
+    private val addThenLinkProposal = TaskOrganizeProposal(
+        target_date = "2026-05-11",
+        base_list_version = 3,
+        add_user_tasks = listOf(AddUserTaskItem(item_key = "add-1", title = "追加タスク")),
+        link_documents = listOf(
+            LinkDocumentItem(
+                item_key = "link-1",
+                task = ProposalTaskRef(item_key = "add-1"),
+                document_id = "doc-1"
+            )
+        )
+    )
+
+    @Test
+    fun linkMismatchAgainstAlreadyAppliedAddStaysRetryable() {
+        val failure = ApplyOrganizationItemResult("link-1", "invalid_item", reason = "project_mismatch")
+        // The add is NOT applied yet: the link would run under the
+        // proposal's planned (fixed) project, so the mismatch is
+        // non-retryable for this proposal.
+        assertTrue(isNonRetryableApplyFailure(addThenLinkProposal, failure))
+        assertTrue(isNonRetryableApplyFailure(addThenLinkProposal, failure, emptySet()))
+        // Once the add IS applied, the Worker re-reads the added task's
+        // CURRENT project: fixing the task's project makes the same
+        // proposal's link applicable, so it must stay retryable.
+        assertFalse(isNonRetryableApplyFailure(addThenLinkProposal, failure, setOf("add-1")))
+        assertTrue(isRetryableApplyFailure(addThenLinkProposal, failure, setOf("add-1")))
+        assertEquals(
+            emptySet<String>(),
+            nonRetryableBlockedKeys(addThenLinkProposal, mapOf("link-1" to failure), setOf("add-1"))
+        )
+    }
+
+    @Test
+    fun beginResendsLinkAfterAddAppliedWithMismatch() {
+        val store = ProposalApplyStore()
+        val linkKey = "conv-1\u0000msg-add-link"
+        val first = store.begin(linkKey, addThenLinkProposal)!!
+        assertEquals(setOf("add-1", "link-1"), first.selection)
+        store.onResponse(
+            linkKey,
+            ApplyOrganizationResponse(
+                proposal_id = "msg-add-link", operation_id = first.operationId,
+                target_date = "2026-05-11", list_version = 4,
+                results = listOf(
+                    ApplyOrganizationItemResult("add-1", "applied", task_id = "t-new"),
+                    ApplyOrganizationItemResult("link-1", "invalid_item", reason = "project_mismatch")
+                )
+            )
+        )
+        // The user can fix the added task's project and re-send JUST the
+        // link from the same proposal (previously begin() returned null).
+        val retry = store.begin(linkKey, addThenLinkProposal)
+        assertNotNull(retry)
+        assertEquals(setOf("link-1"), retry!!.selection)
+    }
+
+    @Test
+    fun delegateMismatchStaysNonRetryableEvenWhenLinkedAddApplied() {
+        // The delegate item's OWN mismatch is fixed by the conversation
+        // project in the saved proposal: appliedKeys must not revive it.
+        val failure = ApplyOrganizationItemResult("del-1", "invalid_item", reason = "project_mismatch")
+        assertTrue(isNonRetryableApplyFailure(delegateProposal, failure, setOf("del-1", "link-1")))
+    }
+
+    // ---- Required 9 (round 4): same-named targets stay distinguishable ----
+
+    @Test
+    fun sameNamedExistingTasksAreDistinguishedByProjectThenId() {
+        val dupProposal = TaskOrganizeProposal(
+            target_date = "2026-05-11",
+            base_list_version = 3,
+            reorder_user_tasks = listOf(
+                ReorderProposalItem(
+                    item_key = "re-1",
+                    ordered_tasks = listOf(
+                        ProposalTaskRef(task_id = "task-a", expected_revision = 1),
+                        ProposalTaskRef(task_id = "task-b", expected_revision = 1)
+                    )
+                )
+            )
+        )
+        val titles = mapOf("task-a" to "日報", "task-b" to "日報")
+        // With project names that differ, each label names its project:
+        // reversing the order visibly reverses the display.
+        val projects = mapOf("task-a" to "プロジェクトA", "task-b" to "プロジェクトB")
+        val forward = reorderItemTitle(dupProposal, dupProposal.reorder_user_tasks.single(), titles, projects)
+        assertTrue(forward.contains("プロジェクトA"))
+        assertTrue(forward.contains("プロジェクトB"))
+        assertTrue(forward.indexOf("プロジェクトA") < forward.indexOf("プロジェクトB"))
+        // Without project names, the full ids separate them instead.
+        val byId = reorderItemTitle(dupProposal, dupProposal.reorder_user_tasks.single(), titles)
+        assertTrue(byId.contains("task-a"))
+        assertTrue(byId.contains("task-b"))
+        // The re-send target list uses the same labelling.
+        val resend = proposalItemDisplayTitle(dupProposal, "re-1", titles, emptyMap(), projects)
+        assertEquals(forward, resend)
+        assertTrue(resend.contains("プロジェクトA"))
+        // A unique title needs no suffix.
+        val unique = reorderItemTitle(
+            dupProposal, dupProposal.reorder_user_tasks.single(),
+            mapOf("task-a" to "日報", "task-b" to "掃除"), projects
+        )
+        assertFalse(unique.contains("プロジェクト"))
+    }
+
+    @Test
+    fun sameNamedNotesAndNewTasksAreDistinguished() {
+        val dupLink = TaskOrganizeProposal(
+            target_date = "2026-05-11",
+            base_list_version = 3,
+            add_user_tasks = listOf(
+                AddUserTaskItem(item_key = "add-1", title = "日報"),
+                AddUserTaskItem(item_key = "add-2", title = "日報")
+            ),
+            link_documents = listOf(
+                LinkDocumentItem(
+                    item_key = "link-1",
+                    task = ProposalTaskRef(item_key = "add-2"),
+                    document_id = "doc-2"
+                )
+            )
+        )
+        // Two notes share the title メモ: the linked one carries its id.
+        val title = linkItemTitle(
+            dupLink, dupLink.link_documents.single(),
+            documentTitles = mapOf("doc-1" to "メモ", "doc-2" to "メモ")
+        )
+        assertTrue(title.contains("doc-2"))
+        // Two new tasks share the title 日報: the target carries its
+        // item_key, so add-1 and add-2 do not render identically.
+        assertTrue(title.contains("add-2"))
+        assertFalse(title.contains("add-1"))
+    }
+
     @Test
     fun stateIsPerMessage() {
         val store = ProposalApplyStore()

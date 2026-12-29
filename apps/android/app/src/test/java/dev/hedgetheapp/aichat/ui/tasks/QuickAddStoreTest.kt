@@ -62,6 +62,39 @@ class QuickAddStoreTest {
         scope.cancel()
     }
 
+    // ---- Required 22: removals carry their outcome ----
+
+    @Test
+    fun removalsDistinguishConfirmedFromFailed() {
+        val store = QuickAddStore()
+        val a = PendingQuickAdd("task A", day1, "op-a")
+        val b = PendingQuickAdd("task B", day1, "op-b")
+        store.add(a)
+        store.add(b)
+
+        store.removeConfirmed("op-a")
+        store.removeFailed("op-b")
+
+        // Both leave the pending list, but only A's removal may clear a
+        // draft: B's add failed (409), so its input must survive.
+        assertEquals(emptyList<PendingQuickAdd>(), store.snapshot())
+        val removals = store.removals.value
+        assertEquals(2, removals.size)
+        assertEquals(a, removals[0].pending)
+        assertEquals(QuickAddRemovalKind.CONFIRMED, removals[0].kind)
+        assertEquals(b, removals[1].pending)
+        assertEquals(QuickAddRemovalKind.FAILED, removals[1].kind)
+        org.junit.Assert.assertTrue(removals[0].sequence < removals[1].sequence)
+    }
+
+    @Test
+    fun removingUnknownOperationPublishesNoRemoval() {
+        val store = QuickAddStore()
+        store.removeConfirmed("op-missing")
+        store.removeFailed("op-missing")
+        assertEquals(emptyList<QuickAddRemoval>(), store.removals.value)
+    }
+
     @Test
     fun reAddingSameOperationReplacesInsteadOfDuplicating() {
         val store = QuickAddStore()

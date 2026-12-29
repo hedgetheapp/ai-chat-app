@@ -44,6 +44,11 @@ internal fun TaskEditSheet(
     // Required 18: reload the latest values from inside the sheet after
     // a conflict, without closing it (closing used to lose the edits).
     onReloadLatest: (() -> Unit)? = null,
+    // Required 21: report the current input on every change, so a reload
+    // started after a conflict carries the edits made SINCE the failed
+    // save (and any made while the reload is in flight), not only the
+    // snapshot taken when save was pressed.
+    onDraftChange: ((TaskEdit) -> Unit)? = null,
 ) {
     // Fields are keyed by revision as well as id: when the baseline task is
     // replaced (409 reread, or a committed date move), the inputs restart
@@ -59,6 +64,11 @@ internal fun TaskEditSheet(
     var calendarOpen by remember(task.id) { mutableStateOf(false) }
     var projectMenuOpen by remember(task.id) { mutableStateOf(false) }
     var confirmDelete by remember(task.id) { mutableStateOf(false) }
+
+    // Required 21: keep the holder's live draft in sync with the inputs.
+    LaunchedEffect(title, description, projectId, day, deferred) {
+        onDraftChange?.invoke(TaskEdit(title, description, projectId, day, deferred))
+    }
 
     // After a conflict, re-apply ONLY the fields the user actually edited
     // on top of the latest values shown above.

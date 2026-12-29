@@ -6,6 +6,17 @@ import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
 import kotlinx.serialization.json.*
 
+/**
+ * Whether [id] can be used as a document path segment at all (required
+ * 24). AI proposals can carry placeholder / malformed document ids such
+ * as "." or ".."; [NotesApi.segment] rejects those with
+ * [IllegalArgumentException], so callers resolving names for display
+ * must validate BEFORE fetching and treat an invalid id as an
+ * unresolvable reference (full-id fallback), never as a crash.
+ */
+internal fun isFetchableNoteId(id: String): Boolean =
+    id.isNotBlank() && id != "." && id != ".."
+
 internal class NotesApi(private val client: ApiClient) {
 
     private fun segment(id: String): String { require(id.isNotBlank() && id != "." && id != ".."); return java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20") }
@@ -28,12 +39,16 @@ internal class NotesApi(private val client: ApiClient) {
             }
         }
 
-    suspend fun detail(id: String): ApiResult<NoteDocument> =
-        client.getJson("/api/v1/documents/${segment(id)}").read { wire ->
+    suspend fun detail(id: String): ApiResult<NoteDocument> {
+        // Required 24: an unusable id is a plain fetch failure, not an
+        // exception escaping into composition / name resolution.
+        if (!isFetchableNoteId(id)) return ApiResult.Err(HttpKind.UNKNOWN, 0, null)
+        return client.getJson("/api/v1/documents/${segment(id)}").read { wire ->
             val document = F3Wire.json.decodeFromJsonElement<NoteDocumentResponse>(wire).document
             require(document.id == id)
             document
         }
+    }
 
     suspend fun create(title: String, contentMd: String, projectId: String?): ApiResult<NoteDocument> {
         val body = buildJsonObject {

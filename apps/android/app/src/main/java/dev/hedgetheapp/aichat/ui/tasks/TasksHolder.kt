@@ -41,6 +41,16 @@ internal data class TasksState(
     // After an edit conflict, the fields the user actually changed, to be
     // re-applied on top of the latest server values in the sheet.
     val editReapply: PendingEditReapply? = null,
+    // The sheet's CURRENT input, reported on every change (required 21):
+    // a reload started after a conflict must carry the edits made since
+    // the failed save, not just the snapshot taken at save time.
+    val editDraft: TaskEdit? = null,
+    // Required 18: a date move that the Worker actually COMMITTED during
+    // the current save (and the date it returned). An unsaved DAY change
+    // in [editReapply] alone does NOT mean the task moved — a 409 on the
+    // move leaves the task on its original date.
+    val editMoveCommitted: Boolean = false,
+    val editCommittedDay: String? = null,
 )
 
 internal data class PendingQuickAdd(
@@ -107,6 +117,13 @@ internal class TasksHolder(
     private var generation = 0L
     private var authExpired = false
     private val linkRevisions = mutableMapOf<String, Long>()
+    // Required 20: identifies the current editing session. Reload
+    // responses captured under an older session (sheet closed, another
+    // task opened) are discarded instead of overwriting the new sheet.
+    private var editSession = 0L
+    // Monotonic per-holder reload counter: of two overlapping editor
+    // reloads, only the LATEST one's response may be applied.
+    private var editReloadSequence = 0L
 
     init {
         // Required 17: keep following the process-scoped quick-add store
@@ -117,27 +134,42 @@ internal class TasksHolder(
         // same-title re-add would reuse the confirmed operation_id).
         val store = quickAddStore
         if (store != null) {
+            // Required 17 (round 4): pending-list SYNCHRONISATION is kept
+            // separate from the network-bound list refresh. The old
+            // single collector awaited readCurrent() inside the collect
+            // block, so while a slow list fetch was in flight, a SECOND
+            // removal was not applied to this holder's state — and
+            // quickAdd() consulted that stale snapshot and reused the
+            // already-confirmed operation_id. This collector only mirrors
+            // the store's list (no suspension on network calls).
             scope.launch {
-                var previous = state.value.pendingQuickAdds
                 store.pendings.collect { current ->
-                    val removed = previous.filter { old ->
-                        current.none { it.operationId == old.operationId }
+                    change { s -> s.copy(pendingQuickAdds = current) }
+                }
+            }
+            // Removals (with their outcome) drive the side effects: a
+            // CONFIRMED removal may clear the draft it came from
+            // (required 22 — a FAILED removal, e.g. a 409, must not) and
+            // refreshes the visible list. The refresh runs in its own
+            // launched coroutine so it never blocks list synchronisation.
+            scope.launch {
+                var seen = 0L
+                store.removals.collect { removals ->
+                    val fresh = removals.filter { it.sequence > seen }
+                    if (fresh.isNotEmpty()) {
+                        seen = fresh.maxOf { it.sequence }
+                        for (removal in fresh) {
+                            if (removal.kind != QuickAddRemovalKind.CONFIRMED) continue
+                            change { s ->
+                                s.copy(
+                                    quickAddText = if (
+                                        quickAddDraftMatches(removal.pending, s.quickAddText, s.day)
+                                    ) "" else s.quickAddText,
+                                )
+                            }
+                            if (!authExpired) scope.launch { readCurrent() }
+                        }
                     }
-                    previous = current
-                    change { s ->
-                        s.copy(
-                            pendingQuickAdds = current,
-                            // A request that was confirmed elsewhere clears
-                            // the draft it came from, like a local success.
-                            quickAddText = if (
-                                removed.any { it.title == s.quickAddText.trim() }
-                            ) "" else s.quickAddText,
-                        )
-                    }
-                    // A removal means an add was confirmed (or conflicted)
-                    // outside this holder: refresh the visible list so the
-                    // confirmed task appears here too.
-                    if (removed.isNotEmpty() && !authExpired) readCurrent()
                 }
             }
         }
@@ -327,13 +359,42 @@ internal class TasksHolder(
      * overwrite changes made elsewhere. If the latest task cannot be found
      * in the reloaded list, the sheet is NOT claimed to be up to date.
      */
+    /**
+     * The reapply to keep when a reload finishes NOW (required 21): the
+     * sheet's live draft may have moved on since the reload started
+     * (the user kept typing after the conflict, or even during the
+     * fetch). Recompute the dirty fields from the CURRENT draft against
+     * [baseline] — the task the sheet was showing — so post-conflict
+     * edits survive the reload. Falls back to [captured] when the sheet
+     * has not reported a draft.
+     */
+    private fun liveReapply(
+        taskId: String,
+        baseline: TaskDto,
+        captured: PendingEditReapply?,
+    ): PendingEditReapply? {
+        val draft = now.editDraft ?: return captured
+        val dirty = dirtyEditFields(baseline, draft)
+        return if (dirty.isEmpty()) null else PendingEditReapply(taskId, draft, dirty)
+    }
+
     private suspend fun rereadForEdit(
         taskId: String,
         fallback: TaskDto,
         reapply: PendingEditReapply? = null,
     ) {
+        // Required 20: if the sheet is closed or a different task is
+        // opened while this reload is in flight, its (late) response
+        // must not overwrite the current editing state.
+        val session = editSession
+        val sequence = ++editReloadSequence
         val refreshed = readCurrent()
         if (authExpired) return
+        if (session != editSession || sequence != editReloadSequence) return
+        if (now.editing?.id != taskId) return
+        // Required 21: fold in whatever the user typed after the failed
+        // save (and during this fetch), not only the save-time snapshot.
+        val effectiveReapply = liveReapply(taskId, fallback, reapply)
         // Only a task from THIS successful response counts as the latest
         // value; on failure the previously held list is stale.
         val latest = if (refreshed) now.tasks.find { it.id == taskId } else null
@@ -341,7 +402,7 @@ internal class TasksHolder(
             change {
                 it.copy(
                     editing = fallback,
-                    editReapply = reapply,
+                    editReapply = effectiveReapply,
                     // Required 18: do NOT send the user to close/reopen —
                     // that used to discard the reapply. The sheet offers
                     // an in-place reload, and the unsaved fields stay in
@@ -354,7 +415,7 @@ internal class TasksHolder(
         change {
             it.copy(
                 editing = latest,
-                editReapply = reapply,
+                editReapply = effectiveReapply,
                 editError = "他の変更と競合しました。最新の内容に更新し、変更した項目だけを残しました。内容を確認して保存し直してください",
             )
         }
@@ -370,7 +431,13 @@ internal class TasksHolder(
         val day = now.day
         // Same title on the same day as an outstanding request reuses that
         // request (same operation_id) instead of registering a duplicate.
-        val existing = now.pendingQuickAdds.firstOrNull {
+        // Required 17 (round 4): the reuse decision reads the STORE's
+        // latest snapshot at send time, not this holder's mirrored list —
+        // the mirror can lag behind a removal that is still being
+        // processed, and reusing a confirmed operation_id would make the
+        // Worker replay the old response instead of adding the new task.
+        val latestPendings = quickAddStore?.snapshot() ?: now.pendingQuickAdds
+        val existing = latestPendings.firstOrNull {
             it.title == trimmed && it.day == day
         }
         launchQuickAdd(existing ?: PendingQuickAdd(trimmed, day, UUID.randomUUID().toString()))
@@ -379,7 +446,8 @@ internal class TasksHolder(
     /** Re-issues the exact stored request (same title, day, operation_id). */
     fun retryPendingQuickAdd(pending: PendingQuickAdd) {
         if (now.writing || authExpired) return
-        if (pending !in now.pendingQuickAdds && pending !in (quickAddStore?.snapshot() ?: emptyList())) return
+        val latestPendings = quickAddStore?.snapshot() ?: now.pendingQuickAdds
+        if (pending !in latestPendings) return
         launchQuickAdd(pending)
     }
 
@@ -404,18 +472,30 @@ internal class TasksHolder(
                 if (auth(r)) return@launch
                 when (r) {
                     is ApiResult.Ok -> {
-                        quickAddStore?.remove(pending.operationId)
+                        quickAddStore?.removeConfirmed(pending.operationId)
                         change {
                             it.copy(
                                 pendingQuickAdds = it.pendingQuickAdds.filterNot { p -> p.operationId == pending.operationId },
-                                quickAddText = if (it.quickAddText.trim() == pending.title) "" else it.quickAddText,
+                                // Required 22: only THIS request's
+                                // confirmed success may clear the draft,
+                                // and only when the visible draft is the
+                                // one for this request (same title AND
+                                // same target day as the current view) —
+                                // an unrelated draft typed for another
+                                // day stays.
+                                quickAddText = if (
+                                    quickAddDraftMatches(pending, it.quickAddText, it.day)
+                                ) "" else it.quickAddText,
                             )
                         }
                         readCurrent()
                     }
                     is ApiResult.Err -> {
                         if (r.kind == HttpKind.CONFLICT) {
-                            quickAddStore?.remove(pending.operationId)
+                            // Required 22: a conflicted add created
+                            // nothing; the removal is FAILED, so no
+                            // holder clears any draft for it.
+                            quickAddStore?.removeFailed(pending.operationId)
                             change {
                                 it.copy(pendingQuickAdds = it.pendingQuickAdds.filterNot { p -> p.operationId == pending.operationId })
                             }
@@ -477,6 +557,9 @@ internal class TasksHolder(
 
     fun openEditor(task: TaskDto) {
         if (now.writing || authExpired) return
+        // Required 20: a new editing session begins; any reload response
+        // still in flight for a previous sheet is now stale.
+        editSession++
         // Required 18: unsaved fields from a failed (409) save survive
         // closing the sheet. Reopening the SAME task restores them and
         // immediately reloads the latest values from inside the sheet,
@@ -487,6 +570,9 @@ internal class TasksHolder(
                 editing = task,
                 editError = if (keep != null) it.editError else null,
                 editReapply = keep,
+                editDraft = null,
+                editMoveCommitted = false,
+                editCommittedDay = null,
             )
         }
         if (keep != null) reloadEditorLatest()
@@ -494,10 +580,22 @@ internal class TasksHolder(
 
     fun closeEditor() {
         if (now.savingEdit) return
+        // Required 20: closing the sheet invalidates in-flight reloads.
+        editSession++
         // editReapply is deliberately kept (see openEditor): it is only
         // dropped by a successful save/delete, or when a different task
         // is opened.
-        change { it.copy(editing = null, editError = null) }
+        change { it.copy(editing = null, editError = null, editDraft = null) }
+    }
+
+    /**
+     * Required 21: the sheet reports its current input on every change,
+     * so a reload can carry edits made after a conflict (and during the
+     * reload itself) instead of the save-time snapshot.
+     */
+    fun updateEditDraft(edit: TaskEdit) {
+        if (now.editing == null) return
+        change { it.copy(editDraft = edit) }
     }
 
     /**
@@ -510,8 +608,28 @@ internal class TasksHolder(
     fun reloadEditorLatest() {
         val current = now.editing ?: return
         if (now.savingEdit || authExpired) return
-        val reapply = now.editReapply?.takeIf { it.taskId == current.id }
-        val targetDate = editorReloadDate(current, reapply)
+        // Required 21: capture the sheet's CURRENT input first — edits
+        // made after the conflict (title tweaks, added description) are
+        // part of the unsaved set, not just the save-time snapshot.
+        val captured = liveReapply(
+            current.id,
+            current,
+            now.editReapply?.takeIf { it.taskId == current.id },
+        )
+        if (captured != now.editReapply) {
+            change { it.copy(editReapply = captured) }
+        }
+        val reapply = captured
+        // Required 18: the fetch target follows whether a date move was
+        // actually COMMITTED (and the date the Worker returned), not
+        // merely whether DAY is among the unsaved fields.
+        val targetDate = editorReloadDate(
+            current, reapply, now.editMoveCommitted, now.editCommittedDay,
+        )
+        // Required 20: only the latest reload of the current session may
+        // apply its response; earlier / other-sheet responses are dropped.
+        val session = editSession
+        val sequence = ++editReloadSequence
         if (targetDate == now.day?.toString()) {
             scope.launch { rereadForEdit(current.id, current, reapply) }
             return
@@ -523,6 +641,11 @@ internal class TasksHolder(
                 call { io.tasks.undated() }
             }
             if (auth(result)) return@launch
+            if (session != editSession || sequence != editReloadSequence) return@launch
+            if (now.editing?.id != current.id) return@launch
+            // The user may have typed more while this fetch was running:
+            // fold the live draft in before applying the response.
+            val effectiveReapply = liveReapply(current.id, current, reapply)
             val latest = when (result) {
                 is ApiResult.Ok -> when (val v = result.value) {
                     is DatedTasks -> v.tasks.find { it.id == current.id }
@@ -534,7 +657,7 @@ internal class TasksHolder(
             if (latest == null) {
                 change {
                     it.copy(
-                        editReapply = reapply,
+                        editReapply = effectiveReapply,
                         editError = "最新の内容を取得できませんでした。未保存の変更は保持されています。もう一度「最新の内容を再取得」を押してください",
                     )
                 }
@@ -543,7 +666,7 @@ internal class TasksHolder(
             change {
                 it.copy(
                     editing = latest,
-                    editReapply = reapply,
+                    editReapply = effectiveReapply,
                     editError = "最新の内容に更新し、変更した項目だけを残しました。内容を確認して保存し直してください",
                 )
             }
@@ -556,7 +679,16 @@ internal class TasksHolder(
         // Fields the user actually changed relative to the current baseline.
         // On a conflict only these are re-applied over the latest values.
         val dirty = dirtyEditFields(original, edit)
-        change { it.copy(savingEdit = true, writing = true, editError = null, editReapply = null) }
+        change {
+            it.copy(
+                savingEdit = true, writing = true, editError = null, editReapply = null,
+                // Required 18: this save's date change is UNSAVED until
+                // the Worker commits the move below; a previous save's
+                // committed move must not leak into this attempt.
+                editMoveCommitted = false, editCommittedDay = null,
+                editDraft = edit,
+            )
+        }
         scope.launch {
             try {
                 var base = original
@@ -625,6 +757,14 @@ internal class TasksHolder(
                                 it.copy(
                                     editing = base,
                                     editReapply = remaining,
+                                    // Required 18: record the COMMITTED
+                                    // move and the date the Worker
+                                    // returned, so a later reload fetches
+                                    // the destination — distinct from an
+                                    // unsaved DAY change, which must
+                                    // fetch the task's original date.
+                                    editMoveCommitted = true,
+                                    editCommittedDay = base.scheduled_date,
                                 )
                             }
                         }
@@ -703,7 +843,7 @@ internal class TasksHolder(
                     }
                 }
 
-                change { it.copy(editing = null, editError = null, editReapply = null) }
+                change { it.copy(editing = null, editError = null, editReapply = null, editDraft = null, editMoveCommitted = false, editCommittedDay = null) }
                 readCurrent()
             } finally {
                 if (!authExpired) {
@@ -723,7 +863,7 @@ internal class TasksHolder(
                 if (auth(r)) return@launch
                 when (r) {
                     is ApiResult.Ok -> {
-                        change { it.copy(editing = null, editError = null, editReapply = null) }
+                        change { it.copy(editing = null, editError = null, editReapply = null, editDraft = null, editMoveCommitted = false, editCommittedDay = null) }
                         readCurrent()
                     }
                     is ApiResult.Err -> {
@@ -784,6 +924,19 @@ internal class TasksHolder(
  * operation_id, so the Worker can deduplicate instead of creating a
  * second copy. Anything else is a new operation.
  */
+/**
+ * Required 22: a CONFIRMED quick-add may clear the quick-add draft only
+ * when the visible draft is the one that request came from — same title
+ * AND the view is still on the request's target day. A same-title draft
+ * typed for another day, or a draft belonging to a FAILED request, is
+ * never cleared.
+ */
+internal fun quickAddDraftMatches(
+    pending: PendingQuickAdd,
+    draftText: String,
+    currentDay: LocalDate?,
+): Boolean = pending.title == draftText.trim() && pending.day == currentDay
+
 internal fun quickAddOperationId(
     pendings: List<PendingQuickAdd>,
     title: String,
@@ -810,17 +963,29 @@ internal fun nextTokyoMidnightDelayMillis(now: java.time.Instant): Long {
 }
 
 /**
- * The date whose list an editor reload must fetch (required 18): when
- * the unsaved edit already moved the task, the DESTINATION date —
- * the task no longer appears under its old date. Otherwise the task's
- * current scheduled date (null = the undated list).
+ * The date whose list an editor reload must fetch (required 18).
+ *
+ * Round 4 correction: an unsaved DAY change in [reapply] does NOT mean
+ * the task moved. When the date move itself was rejected with a 409,
+ * the task still lives on its ORIGINAL date, and fetching the unsaved
+ * destination date can never find it. The destination is used only when
+ * a move was actually COMMITTED during this save ([moveCommitted]) —
+ * and then the date the Worker returned ([committedDay]) is used, not
+ * the typed value. In every other case the task's current scheduled
+ * date is the fetch target (null = the undated list).
  */
 internal fun editorReloadDate(
     editing: TaskDto,
     reapply: PendingEditReapply?,
+    moveCommitted: Boolean = false,
+    committedDay: String? = null,
 ): String? =
-    if (reapply != null && reapply.taskId == editing.id && TaskEditField.DAY in reapply.dirtyFields) {
-        reapply.edit.day?.toString()
+    if (
+        moveCommitted &&
+        reapply != null && reapply.taskId == editing.id &&
+        reapply.edit.day?.toString() == committedDay
+    ) {
+        committedDay
     } else {
         editing.scheduled_date
     }

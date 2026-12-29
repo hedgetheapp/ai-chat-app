@@ -317,15 +317,39 @@ internal fun ConversationScreenActions(
                                 var documentTitles by remember(parsed) {
                                     mutableStateOf<Map<String, String>>(emptyMap())
                                 }
+                                var taskProjectNames by remember(parsed) {
+                                    mutableStateOf<Map<String, String>>(emptyMap())
+                                }
                                 LaunchedEffect(parsed) {
-                                    (services.tasksApi.dated(parsed.target_date) as? ApiResult.Ok)
-                                        ?.let { ok ->
-                                            taskTitles = ok.value.tasks.associate { it.id to it.title }
-                                        }
+                                    // Each resolution is independent
+                                    // (required 24): one bad reference
+                                    // must not stop the rest of the card,
+                                    // and an id that cannot even be
+                                    // fetched (".", "..", blank) is
+                                    // skipped BEFORE any fetch, leaving
+                                    // the full-id fallback in place.
+                                    runCatching {
+                                        (services.tasksApi.dated(parsed.target_date) as? ApiResult.Ok)
+                                            ?.let { ok ->
+                                                taskTitles = ok.value.tasks.associate { it.id to it.title }
+                                                val projectNames =
+                                                    (services.projectsApi.list() as? ApiResult.Ok)
+                                                        ?.value?.projects?.associate { it.id to it.name }
+                                                        ?: emptyMap()
+                                                taskProjectNames = ok.value.tasks.mapNotNull { task ->
+                                                    task.project_id?.let { pid ->
+                                                        projectNames[pid]?.let { task.id to it }
+                                                    }
+                                                }.toMap()
+                                            }
+                                    }
                                     val docs = mutableMapOf<String, String>()
-                                    for (item in parsed.link_documents) {
-                                        (services.notesApi.detail(item.document_id) as? ApiResult.Ok)
-                                            ?.let { docs[item.document_id] = it.value.title }
+                                    for (documentId in parsed.link_documents.map { it.document_id }.distinct()) {
+                                        if (!dev.hedgetheapp.aichat.ui.notes.isFetchableNoteId(documentId)) continue
+                                        runCatching {
+                                            (services.notesApi.detail(documentId) as? ApiResult.Ok)
+                                                ?.let { docs[documentId] = it.value.title }
+                                        }
                                     }
                                     if (docs.isNotEmpty()) documentTitles = docs
                                 }
@@ -333,6 +357,7 @@ internal fun ConversationScreenActions(
                                     proposal = parsed,
                                     taskTitles = taskTitles,
                                     documentTitles = documentTitles,
+                                    taskProjectNames = taskProjectNames,
                                     selection = proposalStore.effectiveSelection(storeKey, parsed),
                                     onToggle = { itemKey, checked ->
                                         proposalStore.toggle(storeKey, parsed, itemKey, checked)

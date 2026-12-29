@@ -49,7 +49,12 @@ fun ProposalCard(
     // (required 9). Anything unresolved falls back to the FULL id, which
     // always distinguishes items (a UUIDv7 prefix does not).
     taskTitles: Map<String, String> = emptyMap(),
-    documentTitles: Map<String, String> = emptyMap()
+    documentTitles: Map<String, String> = emptyMap(),
+    // Project name per existing task id (required 9, round 4): when two
+    // referenced tasks share a title, the project name (or, failing that,
+    // the full id) is shown alongside so same-named targets stay
+    // distinguishable.
+    taskProjectNames: Map<String, String> = emptyMap()
 ) {
     // While an outcome-unknown operation is pending, the checkboxes show
     // THAT operation's selection and cannot be changed (required 16), so
@@ -59,7 +64,7 @@ fun ProposalCard(
     // Items this proposal can never resolve are excluded from the send
     // selection (they need a fresh proposal on the latest state).
     val sendSelection = sendableProposalSelection(proposal, displaySelection, appliedKeys, failures)
-    val blockedKeys = nonRetryableBlockedKeys(proposal, failures)
+    val blockedKeys = nonRetryableBlockedKeys(proposal, failures, appliedKeys)
     val allApplied = proposal.allItemKeys().isNotEmpty() &&
         appliedKeys.containsAll(proposal.allItemKeys().toSet())
     val applyEnabled = !applying && (pendingSelection != null || sendSelection.isNotEmpty())
@@ -123,7 +128,7 @@ fun ProposalCard(
                     failure = failures[item.item_key],
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = reorderItemTitle(proposal, item, taskTitles),
+                    title = reorderItemTitle(proposal, item, taskTitles, taskProjectNames),
                     label = "並び替え"
                 )
             }
@@ -137,7 +142,7 @@ fun ProposalCard(
                     failure = failures[item.item_key],
                     blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = linkItemTitle(proposal, item, taskTitles, documentTitles),
+                    title = linkItemTitle(proposal, item, taskTitles, documentTitles, taskProjectNames),
                     label = "ノート紐づけ"
                 )
             }
@@ -152,7 +157,7 @@ fun ProposalCard(
                 // count alone does not say WHAT will be sent.
                 Text(
                     text = "再送対象：" + pendingSelection.joinToString("、") { itemKey ->
-                        proposalItemDisplayTitle(proposal, itemKey, taskTitles, documentTitles)
+                        proposalItemDisplayTitle(proposal, itemKey, taskTitles, documentTitles, taskProjectNames)
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = ChatColor.StateFailedForeground
@@ -160,8 +165,8 @@ fun ProposalCard(
             }
 
             if (failures.isNotEmpty()) {
-                val retryable = failures.values.any { isRetryableApplyFailure(proposal, it) }
-                val nonRetryable = failures.values.any { isNonRetryableApplyFailure(proposal, it) }
+                val retryable = failures.values.any { isRetryableApplyFailure(proposal, it, appliedKeys) }
+                val nonRetryable = failures.values.any { isNonRetryableApplyFailure(proposal, it, appliedKeys) }
                 val guidance = buildString {
                     append("未反映の項目があります。")
                     if (retryable) append("再試行できる項目は、必要な項目だけ選んで再送できます。")
@@ -320,20 +325,48 @@ internal fun shortId(id: String): String = id
  * to a new-task item resolves to that item's title; an existing task is
  * shown by its resolved title when [taskTitles] has one, and otherwise
  * by its full id.
+ *
+ * Required 9 (round 4): a resolved NAME alone is not enough when another
+ * referenced target carries the SAME name — two different tasks both
+ * titled 「日報」 (e.g. in different projects) rendered identically, so
+ * the user could not tell which one a reorder / link approval applied
+ * to. When the title is shared, the project name is appended, and when
+ * that does not separate them either, the full id. The same rule applies
+ * to the re-send target list, which goes through these same functions.
  */
 internal fun proposalTaskRefLabel(
     proposal: TaskOrganizeProposal,
     ref: ProposalTaskRef,
-    taskTitles: Map<String, String> = emptyMap()
+    taskTitles: Map<String, String> = emptyMap(),
+    taskProjectNames: Map<String, String> = emptyMap()
 ): String {
     ref.item_key?.let { itemKey ->
-        proposal.add_user_tasks.firstOrNull { it.item_key == itemKey }?.let { return "「${it.title}」" }
-        proposal.delegate_ai_tasks.firstOrNull { it.item_key == itemKey }?.let { return "「${it.title}」" }
-        return "新規タスク（${shortId(itemKey)}）"
+        val newTaskTitles = proposal.add_user_tasks.map { it.item_key to it.title } +
+            proposal.delegate_ai_tasks.map { it.item_key to it.title }
+        val title = newTaskTitles.firstOrNull { it.first == itemKey }?.second
+            ?: return "新規タスク（${shortId(itemKey)}）"
+        // Another new-task item with the same title: the item_key is the
+        // only thing that separates them in this proposal.
+        return if (newTaskTitles.count { it.second == title } > 1) {
+            "「${title}」（${shortId(itemKey)}）"
+        } else {
+            "「${title}」"
+        }
     }
     ref.task_id?.let { taskId ->
-        taskTitles[taskId]?.let { return "タスク「${it}」" }
-        return "タスク（ID: ${shortId(taskId)}）"
+        val title = taskTitles[taskId] ?: return "タスク（ID: ${shortId(taskId)}）"
+        val sameTitleIds = taskTitles.filterValues { it == title }.keys - taskId
+        if (sameTitleIds.isEmpty()) return "タスク「${title}」"
+        // Same-named tasks exist: prefer the project name when it
+        // separates this task from every same-named one, else the id.
+        val project = taskProjectNames[taskId]
+        val projectSeparates = project != null &&
+            sameTitleIds.all { taskProjectNames[it] != project }
+        return if (projectSeparates) {
+            "タスク「${title}」（プロジェクト：${project}）"
+        } else {
+            "タスク「${title}」（ID: ${shortId(taskId)}）"
+        }
     }
     return "タスク（参照不明）"
 }
@@ -343,21 +376,32 @@ internal fun linkItemTitle(
     proposal: TaskOrganizeProposal,
     item: LinkDocumentItem,
     taskTitles: Map<String, String> = emptyMap(),
-    documentTitles: Map<String, String> = emptyMap()
+    documentTitles: Map<String, String> = emptyMap(),
+    taskProjectNames: Map<String, String> = emptyMap()
 ): String {
-    val note = documentTitles[item.document_id]?.let { "ノート「${it}」" }
-        ?: "ノート（ID: ${shortId(item.document_id)}）"
-    return note + "を" + proposalTaskRefLabel(proposal, item.task, taskTitles) + "に紐づけ"
+    val noteTitle = documentTitles[item.document_id]
+    val note = when {
+        noteTitle == null -> "ノート（ID: ${shortId(item.document_id)}）"
+        // Required 9 (round 4): same-named notes get their full id
+        // alongside, exactly like same-named tasks.
+        documentTitles.values.count { it == noteTitle } > 1 ->
+            "ノート「${noteTitle}」（ID: ${shortId(item.document_id)}）"
+        else -> "ノート「${noteTitle}」"
+    }
+    return note + "を" + proposalTaskRefLabel(proposal, item.task, taskTitles, taskProjectNames) + "に紐づけ"
 }
 
 /** Reorder rows must show the resulting order, not just a count. */
 internal fun reorderItemTitle(
     proposal: TaskOrganizeProposal,
     item: ReorderProposalItem,
-    taskTitles: Map<String, String> = emptyMap()
+    taskTitles: Map<String, String> = emptyMap(),
+    taskProjectNames: Map<String, String> = emptyMap()
 ): String {
     if (item.ordered_tasks.isEmpty()) return "タスクの並び替え（0件）"
-    val order = item.ordered_tasks.joinToString(" → ") { proposalTaskRefLabel(proposal, it, taskTitles) }
+    val order = item.ordered_tasks.joinToString(" → ") {
+        proposalTaskRefLabel(proposal, it, taskTitles, taskProjectNames)
+    }
     return "並び替え後の順序：$order"
 }
 
@@ -366,14 +410,15 @@ internal fun proposalItemDisplayTitle(
     proposal: TaskOrganizeProposal,
     itemKey: String,
     taskTitles: Map<String, String> = emptyMap(),
-    documentTitles: Map<String, String> = emptyMap()
+    documentTitles: Map<String, String> = emptyMap(),
+    taskProjectNames: Map<String, String> = emptyMap()
 ): String {
     proposal.add_user_tasks.firstOrNull { it.item_key == itemKey }?.let { return "タスク追加「${it.title}」" }
     proposal.delegate_ai_tasks.firstOrNull { it.item_key == itemKey }?.let { return "AIへ依頼「${it.title}」" }
     proposal.reorder_user_tasks.firstOrNull { it.item_key == itemKey }
-        ?.let { return reorderItemTitle(proposal, it, taskTitles) }
+        ?.let { return reorderItemTitle(proposal, it, taskTitles, taskProjectNames) }
     proposal.link_documents.firstOrNull { it.item_key == itemKey }
-        ?.let { return linkItemTitle(proposal, it, taskTitles, documentTitles) }
+        ?.let { return linkItemTitle(proposal, it, taskTitles, documentTitles, taskProjectNames) }
     return "項目（${shortId(itemKey)}）"
 }
 

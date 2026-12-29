@@ -27,7 +27,14 @@ import kotlinx.coroutines.launch
 fun isNonRetryableApplyFailure(failure: ApplyOrganizationItemResult): Boolean =
     failure.status == "requires_reconfirmation" ||
         failure.reason == "list_version_changed" ||
-        failure.reason == "task_revision_mismatch"
+        failure.reason == "task_revision_mismatch" ||
+        // Required 14 (round 4): a reference id SAVED in this proposal
+        // that does not exist (`document_not_found` for a link's note,
+        // `project_not_found` for an item's project). Re-sending the
+        // same proposal re-sends the same nonexistent id, so the failure
+        // repeats verbatim; only a fresh proposal can fix the reference.
+        (failure.status == "invalid_item" &&
+            (failure.reason == "document_not_found" || failure.reason == "project_not_found"))
 
 /**
  * Kind-aware variant (required 14): `invalid_item / project_mismatch`
@@ -37,15 +44,31 @@ fun isNonRetryableApplyFailure(failure: ApplyOrganizationItemResult): Boolean =
  * Re-sending the same proposal can never change that, so delegate and
  * link items with this failure are unresolvable for this proposal. The
  * same reason on any other kind keeps the kind-agnostic verdict above.
+ *
+ * Required 23 (round 4) narrows the link case: when a link's target task
+ * is referenced by `item_key` and that add/delegate item is ALREADY
+ * APPLIED ([appliedKeys]), the Worker re-reads the added task's CURRENT
+ * project and revision when the link is (re-)sent. Fixing the added
+ * task's project (in S15 or on the Web) therefore makes the SAME
+ * proposal's link applicable, so it stays retryable. A link whose
+ * target is only planned by this proposal (not yet applied) still runs
+ * under the proposal's fixed project, and a delegate item's own
+ * mismatch is fixed by the conversation's project: both stay
+ * non-retryable.
  */
 fun isNonRetryableApplyFailure(
     proposal: TaskOrganizeProposal,
-    failure: ApplyOrganizationItemResult
+    failure: ApplyOrganizationItemResult,
+    appliedKeys: Set<String> = emptySet()
 ): Boolean {
     if (isNonRetryableApplyFailure(failure)) return true
     if (failure.status != "invalid_item" || failure.reason != "project_mismatch") return false
-    return proposal.delegate_ai_tasks.any { it.item_key == failure.item_key } ||
-        proposal.link_documents.any { it.item_key == failure.item_key }
+    if (proposal.delegate_ai_tasks.any { it.item_key == failure.item_key }) return true
+    val link = proposal.link_documents.firstOrNull { it.item_key == failure.item_key }
+        ?: return false
+    val referencedKey = link.task.item_key
+    if (referencedKey != null && referencedKey in appliedKeys) return false
+    return true
 }
 
 /**
@@ -63,8 +86,9 @@ fun isRetryableApplyFailure(failure: ApplyOrganizationItemResult): Boolean =
 
 fun isRetryableApplyFailure(
     proposal: TaskOrganizeProposal,
-    failure: ApplyOrganizationItemResult
-): Boolean = !isNonRetryableApplyFailure(proposal, failure)
+    failure: ApplyOrganizationItemResult,
+    appliedKeys: Set<String> = emptySet()
+): Boolean = !isNonRetryableApplyFailure(proposal, failure, appliedKeys)
 
 /**
  * Item keys this proposal can no longer send: items with a
@@ -74,10 +98,11 @@ fun isRetryableApplyFailure(
  */
 fun nonRetryableBlockedKeys(
     proposal: TaskOrganizeProposal,
-    failures: Map<String, ApplyOrganizationItemResult>
+    failures: Map<String, ApplyOrganizationItemResult>,
+    appliedKeys: Set<String> = emptySet()
 ): Set<String> {
     val direct = failures.values
-        .filter { isNonRetryableApplyFailure(proposal, it) }
+        .filter { isNonRetryableApplyFailure(proposal, it, appliedKeys) }
         .map { it.item_key }
     val blocked = direct.toMutableSet()
     for (key in direct) blocked += proposal.dependentsOf(key)
@@ -95,7 +120,7 @@ fun sendableProposalSelection(
     alreadyApplied: Set<String>,
     failures: Map<String, ApplyOrganizationItemResult>
 ): Set<String> {
-    val blocked = nonRetryableBlockedKeys(proposal, failures)
+    val blocked = nonRetryableBlockedKeys(proposal, failures, alreadyApplied)
     return resolveSendSelection(proposal, selected, alreadyApplied) - blocked
 }
 

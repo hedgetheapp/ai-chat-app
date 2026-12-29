@@ -298,6 +298,7 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                 onSave = holder::saveEdit,
                 onDelete = holder::deleteEditing,
                 onReloadLatest = holder::reloadEditorLatest,
+                onDraftChange = holder::updateEditDraft,
             )
         }
     }
