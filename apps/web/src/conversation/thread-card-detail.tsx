@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useProjects, useProvidersStatus } from "../frame";
 import type { ConfirmedMessage } from "../lib/outbox";
 import {
@@ -9,8 +9,25 @@ import {
 } from "./api";
 import { InlineThread } from "./inline-thread";
 import { matchesThread } from "./landing";
+import { conversationSessionStore } from "./store";
 import type { ThreadRef } from "./thread-index-model";
-import type { ConversationDetail, ConversationMember } from "./types";
+import type { ConversationDetail, ConversationMember, ProjectMemberAssignment } from "./types";
+
+// プロジェクトの配属一覧から送信候補を導出する（通常会話と同じ条件）。
+function rosterFromAssignments(
+  projectId: string,
+  assign: readonly ProjectMemberAssignment[],
+): ConversationMember[] {
+  return assign
+    .filter(
+      (a) =>
+        a.project_id === projectId &&
+        a.is_active &&
+        a.member_id === a.member.id &&
+        !a.member.is_archived,
+    )
+    .map((a) => a.member);
+}
 
 type Model = {
   thread: ConversationDetail;
@@ -65,23 +82,53 @@ export function ThreadCardDetail({
           root,
           all: new Map(members.map((m) => [m.id, m])),
           roster:
-            assign === null
+            assign === null || project_id === null
               ? members.filter((m) => !m.is_archived)
-              : assign
-                  .filter(
-                    (a) =>
-                      a.project_id === project_id &&
-                      a.is_active &&
-                      a.member_id === a.member.id &&
-                      !a.member.is_archived,
-                  )
-                  .map((a) => a.member),
+              : rosterFromAssignments(project_id, assign),
         });
     })().catch(() => {
       if (!s.aborted) setFail(true);
     });
     return () => c.abort();
   }, [id, parent_id, root_id, project_id, seq]);
+  // U-23 R3 必須6: 一覧から開いたスレッドも通常会話と同じく編成変更の通知を
+  // 購読し、開いたままのスレッドの送信候補を取り直す（独自に保持した
+  // model.roster が古い配属のまま残ると、追加メンバーへ届かず解除済み
+  // メンバーを含む投稿が Worker に拒否される）。
+  const rosterReloadOwner = useRef<AbortController | null>(null);
+  useEffect(() => {
+    if (project_id === null) return;
+    return conversationSessionStore.subscribeProjectRoster(project_id, () => {
+      rosterReloadOwner.current?.abort();
+      const owner = new AbortController();
+      rosterReloadOwner.current = owner;
+      const signal = owner.signal;
+      void (async () => {
+        const [members, assign] = await Promise.all([
+          fetchMembers(true, signal),
+          fetchProjectMembers(project_id, signal),
+        ]);
+        if (signal.aborted) return;
+        setModel((prev) =>
+          prev && prev.thread.id === id
+            ? {
+                ...prev,
+                all: new Map(members.map((m) => [m.id, m])),
+                roster: rosterFromAssignments(project_id, assign),
+              }
+            : prev,
+        );
+      })().catch(() => {
+        // 再取得に失敗した場合は現在の表示を維持する（次回の通知で再試行される）
+      });
+    });
+  }, [id, project_id]);
+  useEffect(
+    () => () => {
+      rosterReloadOwner.current?.abort();
+    },
+    [],
+  );
   if (!model || model.thread.id !== id)
     return fail ? (
       <p role="alert">

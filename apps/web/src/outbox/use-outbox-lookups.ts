@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { fetchProjectMembers } from "../conversation/api";
 import { useProjects } from "../frame";
 import {
   type FetchConversationsResult,
@@ -27,11 +28,39 @@ export interface OutboxLookupsState {
   readonly membersById: ReadonlyMap<string, OutboxMemberSummary>;
   readonly activeMembers: readonly OutboxMemberSummary[];
   readonly membersStatus: OutboxLookupStatus;
+  readonly projectRostersById: ReadonlyMap<string, readonly OutboxMemberSummary[]>;
+  readonly projectRostersStatus: OutboxLookupStatus;
   readonly projectsById: ReadonlyMap<string, ReturnType<typeof useProjects>["projects"][number]>;
   readonly membersLoaded: boolean;
   readonly getAdoptedConversations: () => AdoptedConversationsSnapshot;
   readonly refetchConversations: () => Promise<RefetchConversationsResult>;
   readonly refetchMembers: () => Promise<FetchMembersResult>;
+}
+
+/**
+ * 会話が属するプロジェクト ID。プロジェクト会話は自身の project_id を持ち、
+ * プロジェクトのスレッドは親会話経由で辿る (U-23 R3 必須15)。
+ */
+export function projectIdForConversation(
+  conversation: OutboxConversationSummary | undefined,
+  conversationsById: ReadonlyMap<string, OutboxConversationSummary>,
+): string | null {
+  if (!conversation) return null;
+  if (conversation.project_id) return conversation.project_id;
+  if (conversation.parent_conversation_id) {
+    return conversationsById.get(conversation.parent_conversation_id)?.project_id ?? null;
+  }
+  return null;
+}
+
+/** 複数の取得状態を「最も進んでいないもの」に合わせる（検証は未完了側へ倒す）。 */
+export function combineLookupStatus(
+  a: OutboxLookupStatus,
+  b: OutboxLookupStatus,
+): OutboxLookupStatus {
+  if (a === "error" || b === "error") return "error";
+  if (a === "loading" || b === "loading") return "loading";
+  return "success";
 }
 
 /**
@@ -53,6 +82,72 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
   });
   const membersControllerRef = useRef<AbortController | null>(null);
   const membersRequestIdRef = useRef(0);
+  // U-23 R3 必須15: プロジェクト会話（とそのスレッド）の修正再送は、名鑑の
+  // アーカイブ状態ではなく「有効な配属一覧」で宛先を検証する。そのための
+  // プロジェクト別 roster を会話一覧に連動して取得する。
+  const [projectRosters, setProjectRosters] = useState<
+    ReadonlyMap<string, readonly OutboxMemberSummary[]>
+  >(new Map());
+  const [projectRostersStatus, setProjectRostersStatus] = useState<OutboxLookupStatus>("loading");
+  const rostersControllerRef = useRef<AbortController | null>(null);
+  const rostersRequestIdRef = useRef(0);
+
+  const loadProjectRosters = useCallback(
+    async (convs: readonly OutboxConversationSummary[]): Promise<void> => {
+      const byId = new Map(convs.map((c) => [c.id, c]));
+      const projectIds = new Set<string>();
+      for (const conv of convs) {
+        const pid = projectIdForConversation(conv, byId);
+        if (pid) projectIds.add(pid);
+      }
+      rostersControllerRef.current?.abort();
+      const controller = new AbortController();
+      rostersControllerRef.current = controller;
+      const requestId = rostersRequestIdRef.current + 1;
+      rostersRequestIdRef.current = requestId;
+      if (projectIds.size === 0) {
+        setProjectRosters(new Map());
+        setProjectRostersStatus("success");
+        return;
+      }
+      setProjectRostersStatus("loading");
+      try {
+        const entries = await Promise.all(
+          [...projectIds].map(async (pid) => {
+            const assignments = await fetchProjectMembers(pid, controller.signal, fetchFn);
+            const seen = new Set<string>();
+            const roster: OutboxMemberSummary[] = [];
+            for (const a of assignments) {
+              if (
+                a.project_id === pid &&
+                a.is_active &&
+                a.member_id === a.member.id &&
+                !a.member.is_archived &&
+                !seen.has(a.member.id)
+              ) {
+                seen.add(a.member.id);
+                roster.push({
+                  id: a.member.id,
+                  name: a.member.name,
+                  is_archived: a.member.is_archived,
+                });
+              }
+            }
+            return [pid, roster] as const;
+          }),
+        );
+        if (controller.signal.aborted || rostersRequestIdRef.current !== requestId) return;
+        setProjectRosters(new Map(entries));
+        setProjectRostersStatus("success");
+      } catch {
+        if (controller.signal.aborted || rostersRequestIdRef.current !== requestId) return;
+        // 取得できない roster は「有効な宛先なし」ではなく検証不能として
+        // error に倒し、確定を止める（画面側が status を合成する）。
+        setProjectRostersStatus("error");
+      }
+    },
+    [fetchFn],
+  );
 
   const getAdoptedConversations = useCallback(
     (): AdoptedConversationsSnapshot => adoptedConversationsRef.current,
@@ -82,6 +177,7 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
       };
       setConversations(result.conversations);
       setConversationsStatus("success");
+      void loadProjectRosters(result.conversations);
     } else {
       adoptedConversationsRef.current = {
         status: "error",
@@ -90,7 +186,7 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
       setConversationsStatus("error");
     }
     return { ...result, adopted: true };
-  }, [fetchFn]);
+  }, [fetchFn, loadProjectRosters]);
 
   const refetchMembers = useCallback(async (): Promise<FetchMembersResult> => {
     membersControllerRef.current?.abort();
@@ -107,11 +203,14 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
     if (result.ok) {
       setMembers(result.members);
       setMembersStatus("success");
+      // メンバーの再取得に合わせて配属 roster も取り直す（配属解除が
+      // 名鑑の変化なしに起きていても、再取得操作で検証へ反映される）。
+      void loadProjectRosters(adoptedConversationsRef.current.conversations);
     } else {
       setMembersStatus("error");
     }
     return result;
-  }, [fetchFn]);
+  }, [fetchFn, loadProjectRosters]);
 
   useEffect(() => {
     void refetchConversations();
@@ -126,6 +225,13 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
       membersControllerRef.current?.abort();
     };
   }, [refetchMembers]);
+
+  useEffect(
+    () => () => {
+      rostersControllerRef.current?.abort();
+    },
+    [],
+  );
 
   const conversationsById = useMemo(() => {
     const map = new Map<string, OutboxConversationSummary>();
@@ -163,6 +269,8 @@ export function useOutboxLookups(fetchFn: typeof fetch = globalThis.fetch): Outb
     membersById,
     activeMembers,
     membersStatus,
+    projectRostersById: projectRosters,
+    projectRostersStatus,
     projectsById,
     membersLoaded: membersStatus === "success",
     getAdoptedConversations,

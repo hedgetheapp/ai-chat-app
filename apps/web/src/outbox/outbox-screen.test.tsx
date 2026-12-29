@@ -202,6 +202,13 @@ interface MockLookupOptions {
   }[];
   readonly conversationsHandler?: () => Promise<Response> | Response;
   readonly membersHandler?: () => Promise<Response> | Response;
+  // U-23 R3 必須15: プロジェクト配属 (GET /api/v1/projects/:id/members) の応答。
+  // 未指定時は非アーカイブ全員が proj-1 に配属済みとして返す。
+  readonly projectAssignments?: readonly {
+    readonly project_id: string;
+    readonly member_id: string;
+    readonly is_active?: boolean;
+  }[];
 }
 
 function mockOutboxApis(options: MockLookupOptions = {}) {
@@ -248,6 +255,35 @@ function mockOutboxApis(options: MockLookupOptions = {}) {
     }
     if (endpoint.pathname === "/api/v1/members") {
       return options.membersHandler ? await options.membersHandler() : jsonResponse({ members });
+    }
+    const projectMembersMatch = endpoint.pathname.match(/^\/api\/v1\/projects\/([^/]+)\/members$/);
+    if (projectMembersMatch) {
+      const projectId = decodeURIComponent(projectMembersMatch[1] ?? "");
+      const assignmentList =
+        options.projectAssignments ??
+        members
+          .filter((m) => !m.is_archived)
+          .map((m) => ({ project_id: "proj-1", member_id: m.id, is_active: true }));
+      const assignments = assignmentList
+        .filter((a) => a.project_id === projectId)
+        .map((a) => {
+          const member = members.find((m) => m.id === a.member_id);
+          return {
+            id: `as-${a.member_id}`,
+            project_id: a.project_id,
+            member_id: a.member_id,
+            is_active: a.is_active ?? true,
+            member: {
+              id: a.member_id,
+              name: member?.name ?? a.member_id,
+              role_title: "",
+              icon_preset_id: null,
+              theme_color: null,
+              is_archived: member?.is_archived ?? false,
+            },
+          };
+        });
+      return jsonResponse({ assignments });
     }
     if (url.includes("/api/v1/projects")) {
       return jsonResponse({ projects });
@@ -920,6 +956,104 @@ describe("S21 OutboxScreen", () => {
         recipients: [{ member_id: "mem-1" }],
       });
     });
+  });
+
+  // 4d. U-23 R3 必須15: プロジェクト会話では配属解除済み (名鑑には残る) 宛先も
+  // 有効とみなさず、本人が外すまで修正再送を確定できない
+  it("4d. blocks resend for a project entry while a recipient is unassigned, until removed", async () => {
+    mockOutboxApis({
+      // mem-2 は名鑑に残っているが proj-1 への配属だけが解除されている
+      projectAssignments: [{ project_id: "proj-1", member_id: "mem-1", is_active: true }],
+    });
+    const entry = makeEntry({
+      message_id: "m-400-unassigned",
+      conversation_id: "conv-proj-1",
+      state: "failed_permanent",
+      last_error_class: "http_400",
+      attempt_count: 1,
+      request: {
+        message_id: "m-400-unassigned",
+        content_md: "配属解除済み宛先を含む原文",
+        recipients: [{ member_id: "mem-1" }, { member_id: "mem-2" }],
+      },
+    });
+    const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+    renderOutboxScreen(stub);
+
+    const row = await screen.findByTestId("outbox-row-m-400-unassigned");
+    fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
+    const form = screen.getByTestId("outbox-edit-form-m-400-unassigned");
+    // 配属解除済みの宛先は元の配列に残り、解除用チェックボックスが表示される
+    const unassignedBox = await within(form).findByRole("checkbox", {
+      name: "設計 AI（現在は選択できません）",
+    });
+    expect(unassignedBox).toBeChecked();
+    expect(within(form).getByRole("checkbox", { name: "司会 AI" })).toBeChecked();
+    // 本文だけ直しても確定できない (従来は有効扱いで 409 になっていた)
+    fireEvent.change(within(form).getByLabelText("本文"), {
+      target: { value: "本文だけ修正" },
+    });
+    expect(within(form).getByRole("button", { name: "修正して再送を確定" })).toBeDisabled();
+    expect(stub.replaceFailed).not.toHaveBeenCalled();
+
+    // 本人が明示的に外すと、残りの宛先だけで確定できる
+    fireEvent.click(unassignedBox);
+    const confirm = within(form).getByRole("button", { name: "修正して再送を確定" });
+    expect(confirm).not.toBeDisabled();
+    fireEvent.click(confirm);
+    await waitFor(() => {
+      expect(stub.replaceFailed).toHaveBeenCalledWith("m-400-unassigned", {
+        content_md: "本文だけ修正",
+        recipients: [{ member_id: "mem-1" }],
+      });
+    });
+  });
+
+  // 4e. U-23 R3 必須15: プロジェクトのスレッドでも親プロジェクトの配属で検証する
+  it("4e. blocks resend for a project thread entry while a recipient is unassigned", async () => {
+    mockOutboxApis({
+      conversations: [
+        {
+          id: "conv-proj-1",
+          scope_type: "project_stream" as const,
+          project_id: "proj-1",
+          parent_conversation_id: null,
+          title: "仕様議論",
+        },
+        {
+          id: "conv-thread-1",
+          scope_type: "thread" as const,
+          project_id: null,
+          parent_conversation_id: "conv-proj-1",
+          title: "派生スレッド",
+        },
+      ],
+      projectAssignments: [{ project_id: "proj-1", member_id: "mem-1", is_active: true }],
+    });
+    const entry = makeEntry({
+      message_id: "m-400-thread-unassigned",
+      conversation_id: "conv-thread-1",
+      state: "failed_permanent",
+      last_error_class: "http_400",
+      attempt_count: 1,
+      request: {
+        message_id: "m-400-thread-unassigned",
+        content_md: "スレッドの原文",
+        recipients: [{ member_id: "mem-1" }, { member_id: "mem-2" }],
+      },
+    });
+    const stub = new StubOutboxEngine(makeSnapshot({ entries: [entry] }));
+    renderOutboxScreen(stub);
+
+    const row = await screen.findByTestId("outbox-row-m-400-thread-unassigned");
+    fireEvent.click(within(row).getByRole("button", { name: "修正して再送" }));
+    const form = screen.getByTestId("outbox-edit-form-m-400-thread-unassigned");
+    const unassignedBox = await within(form).findByRole("checkbox", {
+      name: "設計 AI（現在は選択できません）",
+    });
+    expect(unassignedBox).toBeChecked();
+    expect(within(form).getByRole("button", { name: "修正して再送を確定" })).toBeDisabled();
+    expect(stub.replaceFailed).not.toHaveBeenCalled();
   });
 
   // 5. failed_permanent（403）

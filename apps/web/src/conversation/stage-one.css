@@ -898,6 +898,11 @@
 }
 .cv-picker {
   color: #1f1f1f;
+  /* U-23 R3 必須10: ピッカー自体も flex アイテムとして縮小できるようにする。
+     min-width の既定 (auto) のままだと、折り返し禁止のチップ列の最小幅が残り、
+     +N と矢印が会話領域の外へ押し出される。 */
+  min-width: 0;
+  max-width: 100%;
 }
 .cv-picker fieldset {
   display: flex;

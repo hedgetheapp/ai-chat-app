@@ -118,6 +118,14 @@ internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthEx
         }
     }
     if (geometry(roster.size) != null) MemberStack(roster, onEdit = project?.let { { editing = true } })
+    else if (showsEmptyRosterEditorEntry(source, roster.size)) {
+        // U-23 R3 必須16: 最後の配属を解除して roster が空になっても、編成画面を
+        // 開ける入口を残す（スタックが消えると再配属できなくなるため）。
+        TextButton(onClick = { editing = true },
+            modifier = Modifier.semantics { contentDescription = "参加メンバー（0人）" }) {
+            Text("メンバー編成")
+        }
+    }
     if (editing && project != null) {
         ProjectMembersSheet(services, project.id,
             onClose = {
@@ -128,6 +136,13 @@ internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthEx
             }, onAuthExpired = { expire() })
     }
 }
+
+// The member stack is the only editor entry while it exists. When a project
+// roster becomes empty the stack disappears (geometry(0) == null), so an
+// explicit editor entry must take its place; the main conversation has no
+// editor and keeps no entry at zero (U-23 R3 必須16).
+internal fun showsEmptyRosterEditorEntry(source: HeaderSource, rosterSize: Int): Boolean =
+    source is HeaderSource.Project && rosterSize == 0
 
 internal data class StackGeometry(val width: Int, val diameter: Int, val step: Int)
 internal fun geometry(count: Int): StackGeometry? = when {

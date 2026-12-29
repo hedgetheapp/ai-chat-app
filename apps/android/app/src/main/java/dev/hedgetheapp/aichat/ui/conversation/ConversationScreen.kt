@@ -338,7 +338,7 @@ internal fun ConversationScreenActions(
             selectedIds = s.recipientIds,
             canPick = s.recipients.isNotEmpty() && !s.sending,
             onToggle = holder::toggleRecipient, onSelectAll = holder::selectAllRecipients,
-            sendEnabled = !s.sending && s.text.isNotBlank() && s.recipients.isNotEmpty(),
+            sendEnabled = !s.sending && s.text.isNotBlank() && s.recipients.isNotEmpty() && s.recipientsReady,
             sending = s.sending, onSend = { scope.launch { holder.send() } },
             modifier = Modifier.padding(horizontal = 12.dp),
             quotePreview = {
