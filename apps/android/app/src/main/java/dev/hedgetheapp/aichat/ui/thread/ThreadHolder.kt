@@ -9,6 +9,8 @@ import dev.hedgetheapp.aichat.ui.conversation.Member
 import dev.hedgetheapp.aichat.ui.conversation.MembersApi
 import dev.hedgetheapp.aichat.ui.draft.DeviceDrafts
 import dev.hedgetheapp.aichat.ui.draft.DraftData
+import dev.hedgetheapp.aichat.ui.draft.DraftEditor
+import dev.hedgetheapp.aichat.ui.draft.DraftVersion
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -70,6 +72,35 @@ internal data class ThreadState(
     val canPick: Boolean get() = resetFor == null && ready && !archived && threadId != null && rootRecipient != null
     val canSend: Boolean get() = canPick && !sending && draft.isNotBlank() &&
         members.any { it.id == recipient && !it.archived }
+}
+
+// Used at the live holder entry points, not as a new navigation/read/transport path.
+// Null means no direct accepted predecessor: do not adopt any other editor's contents.
+internal fun ThreadState.adoptAcceptedDraft(editor: DraftEditor?): ThreadState? =
+    if (editor?.adoptAcceptedClear() == true) copy(draft = "", sendNotice = null) else null
+
+internal fun ThreadState.localDraftData(editor: DraftEditor?): DraftData =
+    DraftData(draft, recipient ?: editor?.version?.data?.recipient)
+
+internal data class ThreadDraftAcceptance(val sameEdit: Boolean, val cleared: DraftVersion?)
+
+// The local submission boundary, shared with the JVM regression. The caller's existing
+// canSend/run/auth/thread-ID checks remain outside this function. Null means no enqueue
+// took place because another holder owns this generation (or it is no longer current).
+internal suspend fun ThreadState.enqueueDraft(
+    editor: DraftEditor?, version: DraftVersion?, unchanged: () -> Boolean,
+    enqueue: suspend (String, String) -> Unit,
+): ThreadDraftAcceptance? {
+    check(canSend)
+    val recipient = requireNotNull(this.recipient)
+    if (version != null && editor?.beginSend(version) != true) return null
+    try {
+        enqueue(draft, recipient)
+        val same = unchanged()
+        return ThreadDraftAcceptance(same, if (same && version != null) editor?.clearAccepted(version) else null)
+    } finally {
+        version?.let { editor?.endSend(it) }
+    }
 }
 
 // Local view of the existing sync envelope; no new endpoint or transport contract.
@@ -160,18 +191,30 @@ internal class ThreadHolder(
     private var authLost = false
     private val reads = Mutex()
 
+    private fun acceptOtherScreenClear() {
+        if (authLost) return
+        val rebased = s.adoptAcceptedDraft(drafts) ?: return
+        conflict = false
+        mutable.value = rebased
+    }
+
     fun start() {
         if (run != null || authLost) return
+        acceptOtherScreenClear()
         val active = CoroutineScope(screenScope.coroutineContext + SupervisorJob(screenScope.coroutineContext[Job]))
         run = active
         // Empty composer starts at the origin. Only an actual saved draft can restore a target.
         mutable.value = s.copy(busy = true, ready = false, threadId = null, failure = null, paging = false,
             recipient = null, members = emptyList(), displayMembers = emptyMap())
-        drafts?.let { editor -> active.launch {
-            editor.failure.collect { failed -> if (failed && run === active) mutable.value = s.copy(
-                sendNotice = "下書きを端末に保存できません。送信前に確認してください")
+        drafts?.let { editor ->
+            active.launch { editor.versions.collect { if (run === active) acceptOtherScreenClear() } }
+            active.launch {
+                editor.failure.collect { failed -> if (failed && run === active) mutable.value = s.copy(
+                    sendNotice = "下書きを端末に保存できません。送信前に確認してください")
+                }
             }
-        } }
+            }
+        }
         active.launch {
             val signal = Channel<Unit>(Channel.CONFLATED)
             try {
@@ -180,6 +223,7 @@ internal class ThreadHolder(
                 mutable.value = s.copy(root = root)
                 val thread = api.open(parentId, rootId).need("スレッドを特定できないため送信できません")
                 val members = api.members().need("宛先を取得できません")
+                acceptOtherScreenClear()
                 val origin = ThreadRules.recipient(ThreadRules.rootSender(root), members)
                 val saved = drafts?.version?.data?.recipient
                 val selected = ThreadRules.draftRecipient(origin, saved) { target ->
@@ -294,22 +338,27 @@ internal class ThreadHolder(
     private fun editDraft(next: ThreadState) {
         if (authLost) return
         edited++
-        val recipient = next.recipient ?: drafts?.version?.data?.recipient
-        conflict = drafts?.change(DraftData(next.draft, recipient)) == false
+        conflict = drafts?.change(next.localDraftData(drafts)) == false
         mutable.value = next.copy(sendNotice = if (conflict) "下書きを保存できません。画面を開き直してください" else null)
     }
-    fun edit(text: String) = editDraft(s.copy(draft = text))
+    fun edit(text: String) {
+        val before = s.draft
+        acceptOtherScreenClear()
+        if (text != before) editDraft(s.copy(draft = text))
+    }
     fun choose(id: String) {
+        acceptOtherScreenClear()
         if (run != null && s.canPick && s.members.any { it.id == id && !it.archived }) {
             editDraft(s.copy(recipient = id))
         }
     }
 
     fun send() {
+        acceptOtherScreenClear()
         val snap = s
         if (run == null || !snap.canSend) return
         val id = snap.threadId ?: return
-        val recipient = snap.recipient ?: return
+        if (snap.recipient == null) return
         val version = drafts?.version
         val atSend = edited
         if (conflict || (version != null && drafts?.currentForSend(version) != true)) {
@@ -325,13 +374,23 @@ internal class ThreadHolder(
                     mutable.value = s.copy(sending = false)
                     return@launch
                 }
-                services.outboxEngine.enqueue(id, NewMessageDraft(contentMd = snap.draft, recipientMemberId = recipient))
-                accepted = true
-                val cleared = if (edited == atSend && version != null) drafts?.clearAccepted(version) else null
-                val same = edited == atSend && (version == null || cleared != null)
-                mutable.value = s.copy(sending = false, draft = if (same) "" else s.draft,
-                    sendNotice = "送信箱に追加しました")
-                if (cleared != null && !cleared.written.await() && drafts?.version === cleared) {
+                val outcome = snap.enqueueDraft(drafts, version, unchanged = { edited == atSend }) { text, target ->
+                    services.outboxEngine.enqueue(id, NewMessageDraft(contentMd = text, recipientMemberId = target))
+                    accepted = true
+                }
+                if (outcome == null) {
+                    mutable.value = s.copy(sending = false,
+                        sendNotice = "下書きが別画面で変更されたか、送信受付中です。重ねて送信しないでください")
+                    return@launch
+                }
+                val cleared = outcome.cleared
+                val sameEdit = outcome.sameEdit
+                val otherWon = sameEdit && version != null && cleared == null
+                if (otherWon) conflict = true
+                mutable.value = s.copy(sending = false, draft = if (sameEdit) "" else s.draft,
+                    sendNotice = if (otherWon) "送信箱に追加しました。別の下書きは消去していません。画面を開き直してください"
+                    else "送信箱に追加しました")
+                if (cleared != null && !cleared.written.await() && drafts?.isCurrent(cleared) == true) {
                     mutable.value = s.copy(sendNotice = "送信箱に追加済みです。端末下書きの消去を確認できません。再送しないでください")
                 }
             } catch (e: CancellationException) { throw e }

@@ -9,6 +9,7 @@ import dev.hedgetheapp.aichat.core.outbox.NewMessageDraft
 import dev.hedgetheapp.aichat.ui.draft.DeviceDrafts
 import dev.hedgetheapp.aichat.ui.draft.DraftData
 import dev.hedgetheapp.aichat.ui.draft.DraftEditor
+import dev.hedgetheapp.aichat.ui.draft.DraftVersion
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import java.net.URLEncoder
 import kotlinx.coroutines.CancellationException
@@ -377,6 +378,15 @@ internal class ConversationHolder(
     private fun draftWarning(message: String) = mutable.update {
         it.copy(failures = it.failures + (Operation.SEND to message))
     }
+    // This is the only version adoption allowed without a new read of the screen.
+    // Retain the visible recipient selection, not the accepted text or quote.
+    private fun acceptOtherScreenClear() {
+        if (expired || drafts?.adoptAcceptedClear() != true) return
+        restoredQuote = null
+        draftConflict = false
+        mutable.update { it.copy(text = "", quote = null, failures = it.failures - Operation.SEND) }
+    }
+
     private fun editDraft(next: ConversationState, resetQuoteCheck: Boolean = false) {
         if (expired || mutable.value.sending) return
         val previous = mutable.value
@@ -446,6 +456,9 @@ internal class ConversationHolder(
 
     /** Called on the screen's main dispatcher; callbacks on F4's executor only signal the channel. */
     suspend fun watch(withConfirmation: Boolean = false): Unit = coroutineScope {
+        val acceptedWatch = drafts?.let { editor -> launch {
+            editor.versions.collect { acceptOtherScreenClear() }
+        } }
         val diskWatch = drafts?.let { editor -> launch {
             editor.failure.collect { failed ->
                 if (failed) draftWarning("下書きを端末に保存できません。送信前に確認してください")
@@ -466,7 +479,7 @@ internal class ConversationHolder(
                 invalidateConfirmation()
             }
             reader?.cancel(); requests?.close()
-            diskWatch?.cancel(); stop(); wake.close()
+            acceptedWatch?.cancel(); diskWatch?.cancel(); stop(); wake.close()
         }
     }
     suspend fun refresh() = timelineGate.withLock {
@@ -540,6 +553,7 @@ internal class ConversationHolder(
         try {
             clear(Operation.MEMBERS)
             val members = value(port.members(), Operation.MEMBERS) ?: return
+            acceptOtherScreenClear()
             val active = members.filterNot { it.is_archived }.distinctBy { it.id }
             mutable.update { s ->
                 val savedTarget = drafts?.version?.data?.recipient
@@ -553,21 +567,33 @@ internal class ConversationHolder(
         finally { membersGate.unlock() }
     }
     fun select(id: String) {
+        acceptOtherScreenClear()
         val s = mutable.value
         if (s.recipients.any { it.id == id }) editDraft(s.copy(recipientId = id))
     }
-    fun edit(text: String) = editDraft(mutable.value.copy(text = text))
+    fun edit(text: String) {
+        val before = mutable.value.text
+        acceptOtherScreenClear()
+        // A same-value callback from the old composition is not a new body.
+        if (text != before) editDraft(mutable.value.copy(text = text))
+    }
     fun selectQuote(messageId: String) {
+        acceptOtherScreenClear()
         val s = mutable.value
         val source = loadedQuoteSource(s.timeline.messages, conversationId, messageId) ?: return
         editDraft(s.copy(quote = source), resetQuoteCheck = true)
     }
-    fun clearQuote() = editDraft(mutable.value.copy(quote = null), resetQuoteCheck = true)
+    fun clearQuote() {
+        acceptOtherScreenClear()
+        editDraft(mutable.value.copy(quote = null), resetQuoteCheck = true)
+    }
 
     suspend fun send() {
         if (expired || !sendGate.tryLock()) return
         var accepted = false
+        var reserved: DraftVersion? = null
         try {
+            acceptOtherScreenClear()
             val s = mutable.value
             val target = s.recipients.firstOrNull { it.id == s.recipientId } ?: return
             if (s.text.isBlank()) return
@@ -585,6 +611,13 @@ internal class ConversationHolder(
                 return
             }
             if (expired || mutable.value.recipients.none { it.id == target.id }) return
+            if (version != null) {
+                if (drafts?.beginSend(version) != true) {
+                    draftWarning("下書きが別画面で変更されたか、送信受付中です。重ねて送信しないでください")
+                    return
+                }
+                reserved = version
+            }
             port.enqueue(s.text, target.id, s.quote?.id)
             accepted = true
             // Return from enqueue is the durable queue boundary, not network delivery.
@@ -592,11 +625,15 @@ internal class ConversationHolder(
             if (version == null || cleared != null) {
                 restoredQuote = null
                 mutable.update { it.copy(text = "", quote = null) }
-                if (cleared != null && !cleared.written.await() && drafts?.version === cleared) {
+                if (cleared != null && !cleared.written.await() && drafts?.isCurrent(cleared) == true) {
                     draftWarning("送信箱に追加済みです。端末下書きの消去を確認できません。再送しないでください")
                 }
             } else {
+                // This screen rejected edits while sending. Remove its accepted display,
+                // but never touch the newer generation in the other screen.
+                restoredQuote = null
                 draftConflict = true
+                mutable.update { it.copy(text = "", quote = null) }
                 draftWarning("送信箱に追加しました。別の下書きは消去していません。画面を開き直してください")
             }
         } catch (e: CancellationException) { throw e }
@@ -604,7 +641,11 @@ internal class ConversationHolder(
             if (accepted) draftWarning("送信箱に追加済みです。下書きの状態は未確認です。再送しないでください")
             else failed(Operation.SEND)
         }
-        finally { mutable.update { it.copy(sending = false) }; sendGate.unlock() }
+        finally {
+            reserved?.let { drafts?.endSend(it) }
+            mutable.update { it.copy(sending = false) }
+            sendGate.unlock()
+        }
     }
     suspend fun retry(op: Operation) = when (op) {
         Operation.SYNC -> refresh()

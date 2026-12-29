@@ -28,7 +28,10 @@ internal data class DraftData(
     val text: String = "", val recipient: String? = null, val quote: Message? = null,
 )
 internal data class DraftVersion(val id: String, val data: DraftData,
-    val written: CompletableDeferred<Boolean>)
+    val written: CompletableDeferred<Boolean>,
+    // Only a successful enqueue cleanup can publish this predecessor link.
+    val acceptedFrom: String? = null,
+)
 
 // One cell per live key. Old screen instances cannot clear a newer revision, even A→B→A.
 // The single I/O executor serializes all writes. A queued intermediate value can be skipped
@@ -39,14 +42,33 @@ internal class DraftCell(
 ) {
     private val mutableFailure = MutableStateFlow(!readable)
     val failure = mutableFailure.asStateFlow()
-    @Volatile var current = DraftVersion(UUID.randomUUID().toString(), initial,
-        CompletableDeferred<Boolean>().also { it.complete(readable) })
-        private set
+    private val mutableCurrent = MutableStateFlow(DraftVersion(UUID.randomUUID().toString(), initial,
+        CompletableDeferred<Boolean>().also { it.complete(readable) }))
+    val versions = mutableCurrent.asStateFlow()
+    val current get() = mutableCurrent.value
+    // Different holders can share the exact same restored generation. Only one of them
+    // can begin the existing enqueue for that generation. A newer edit remains independent.
+    private val sending = mutableSetOf<String>()
 
-    @Synchronized fun replace(expected: String, data: DraftData): DraftVersion? {
+    @Synchronized fun beginSend(expected: String): Boolean =
+        readable && current.id == expected && sending.add(expected)
+
+    @Synchronized fun endSend(expected: String) {
+        sending.remove(expected)
+    }
+
+    @Synchronized fun replace(expected: String, data: DraftData): DraftVersion? =
+        publish(expected, data, acceptedFrom = null)
+
+    @Synchronized fun clearAccepted(expected: String): DraftVersion? =
+        publish(expected, DraftData(), acceptedFrom = expected)
+
+    private fun publish(expected: String, data: DraftData, acceptedFrom: String?): DraftVersion? {
         if (!readable || current.id != expected) return null
-        val next = DraftVersion(UUID.randomUUID().toString(), data, CompletableDeferred())
-        current = next
+        val next = DraftVersion(UUID.randomUUID().toString(), data, CompletableDeferred(), acceptedFrom)
+        mutableCurrent.value = next
+        // A reentrant observer may have already advanced the generation. The executor
+        // checks current at execution, so an older queued value cannot win.
         io.execute {
             if (current !== next) {
                 next.written.complete(false)
@@ -64,24 +86,62 @@ internal class DraftEditor(private val cell: DraftCell, private val live: () -> 
     var version = cell.current
         private set
     val failure get() = cell.failure
+    val versions get() = cell.versions
+    // Adopt only the empty successor from acceptance of THIS exact observed generation.
+    // Never rebase onto an ordinary edit, even if it is empty or the text matches (ABA).
+    // This does not write anything and MUST precede reconstructing an explicit UI edit.
+    fun adoptAcceptedClear(): Boolean {
+        if (!live()) return false
+        val next = cell.current
+        if (next.acceptedFrom != version.id) return false
+        version = next
+        return true
+    }
+
     fun change(data: DraftData): Boolean {
         if (!live()) return false
         val next = cell.replace(version.id, data) ?: return false
         version = next
         return true
     }
+    fun isCurrent(captured: DraftVersion): Boolean = cell.current.id == captured.id
     fun ownsSession(): Boolean = live()
     fun currentForSend(captured: DraftVersion): Boolean =
         live() && cell.current.id == captured.id
+    fun beginSend(captured: DraftVersion): Boolean =
+        live() && version.id == captured.id && cell.beginSend(captured.id)
+    fun endSend(captured: DraftVersion) = cell.endSend(captured.id)
+
     fun clearAccepted(captured: DraftVersion): DraftVersion? =
-        if (version.id != captured.id) null else cell.replace(captured.id, DraftData())?.also { version = it }
+        if (version.id != captured.id) null else cell.clearAccepted(captured.id)?.also { version = it }
+}
+
+// The production AtomicFile reader and JVM real-byte test use the same opening path.
+// v1 fields have defaults, so sparse records remain valid. Unknown keys are never
+// interpreted as defaults: the malformed record is retained without writes.
+internal object DraftRecord {
+    private val json = Json { ignoreUnknownKeys = false }
+
+    fun open(io: Executor, read: () -> ByteArray?, persist: (DraftData) -> Unit): DraftCell {
+        var readable = true
+        val initial = try {
+            read()?.let { json.decodeFromString<DraftData>(it.decodeToString(throwOnInvalidSequence = true)) }
+                ?: DraftData()
+        } catch (_: Exception) {
+            readable = false
+            DraftData()
+        }
+        return DraftCell(initial, readable, io, persist)
+    }
+
+    fun encode(data: DraftData): ByteArray = json.encodeToString(data).toByteArray(Charsets.UTF_8)
 }
 
 internal object DeviceDrafts {
     private var root: File? = null
     private val cells = mutableMapOf<File, WeakReference<DraftCell>>()
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "local-draft-io") }
-    private val json = Json { ignoreUnknownKeys = true }
+    private val keyJson = Json
     @Synchronized fun install(noBackupDirectory: File) { root = noBackupDirectory }
 
     fun conversation(services: AppServices, id: String): DraftEditor? =
@@ -102,7 +162,7 @@ internal object DeviceDrafts {
 
     internal fun path(dir: File, environment: String, owner: String, parts: List<String>): File {
         // A bounded, opaque filename, not authentication. JSON preserves tuple boundaries.
-        val key = json.encodeToString(listOf(environment, owner) + parts)
+        val key = keyJson.encodeToString(listOf(environment, owner) + parts)
         val name = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
             .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
         return File(dir, "composer-draft-v1-" + name)
@@ -111,22 +171,19 @@ internal object DeviceDrafts {
     internal fun openFile(path: File, io: Executor): DraftCell {
         val file = AtomicFile(path)
         // One cold read on opening a key; individual edits never fsync the UI thread.
-        var readable = true
-        val initial = try {
-            file.openRead().bufferedReader(Charsets.UTF_8).use { json.decodeFromString<DraftData>(it.readText()) }
-        } catch (_: FileNotFoundException) {
-            readable = !path.exists() && !File(path.path + ".bak").exists()
-            DraftData()
-        } catch (_: Exception) {
-            readable = false
-            DraftData() // do not overwrite an unreadable record
-        }
-        return DraftCell(initial, readable, io) { value ->
+        return DraftRecord.open(io, read = {
+            try {
+                file.openRead().use { it.readBytes() }
+            } catch (missing: FileNotFoundException) {
+                if (path.exists() || File(path.path + ".bak").exists() || File(path.path + ".new").exists()) throw missing
+                null
+            }
+        }) { value ->
             if (value == DraftData()) {
                 file.delete()
                 if (path.exists() || File(path.path + ".bak").exists() || File(path.path + ".new").exists()) throw IOException("draft not removed")
             } else {
-                val bytes = json.encodeToString(value).toByteArray(Charsets.UTF_8)
+                val bytes = DraftRecord.encode(value)
                 val stream = file.startWrite()
                 try { stream.write(bytes); file.finishWrite(stream) }
                 catch (t: Throwable) { file.failWrite(stream); throw t }

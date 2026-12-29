@@ -1,12 +1,25 @@
 package dev.hedgetheapp.aichat.ui.draft
 
 import java.io.IOException
+import java.io.File
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+import dev.hedgetheapp.aichat.core.model.Message
+import dev.hedgetheapp.aichat.ui.thread.ThreadMember
+import dev.hedgetheapp.aichat.ui.thread.ThreadState
+import dev.hedgetheapp.aichat.ui.thread.adoptAcceptedDraft
+import dev.hedgetheapp.aichat.ui.thread.localDraftData
+import dev.hedgetheapp.aichat.ui.thread.enqueueDraft
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import java.util.concurrent.Executor
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
 class DraftRevisionTest {
+    @get:Rule val folder = TemporaryFolder()
     private val immediate = Executor { it.run() }
 
     @Test fun editsWhileAcceptedCannotEraseEvenIfTheTextReturnsToA() {
@@ -84,5 +97,146 @@ class DraftRevisionTest {
         assertTrue(broken.change(DraftData("in memory only")))
         assertFalse(broken.version.written.await())
         assertTrue(broken.failure.value)
+    }
+
+    @Test fun exactAcceptedSuccessorCanBeAdoptedButOrdinaryEmptyEditCannot() {
+        val c = DraftCell(DraftData("accepted", "a"), true, immediate) {}
+        val old = DraftEditor(c) { true }
+        val waiting = DraftEditor(c) { true }
+        val unrelated = DraftEditor(c) { true }
+        val sent = old.version
+        assertTrue(old.beginSend(sent))
+        assertFalse(waiting.beginSend(waiting.version))
+        assertNotNull(old.clearAccepted(sent))
+        old.endSend(sent)
+        assertFalse(waiting.beginSend(sent))
+        assertTrue(waiting.adoptAcceptedClear())
+        assertEquals(DraftData(), waiting.version.data)
+        assertTrue(waiting.change(DraftData("new", "b")))
+        assertFalse(unrelated.adoptAcceptedClear())
+        assertFalse(unrelated.change(DraftData("stale", "a")))
+        val another = DraftEditor(c) { true }
+        assertTrue(waiting.change(DraftData())) // ordinary empty edit, NOT acceptance
+        assertFalse(another.adoptAcceptedClear())
+        assertFalse(another.change(DraftData("stale")))
+        assertEquals(DraftData(), c.current.data)
+    }
+
+    @Test fun threadProjectionUsesOnlyNewDraftAfterAcceptedClear() = runBlocking {
+        val oldDraft = DraftData("already queued", "root-ai")
+        var disk = oldDraft
+        val cell = DraftCell(disk, true, immediate) { disk = it }
+        val x = DraftEditor(cell) { true }
+        val y = DraftEditor(cell) { true }
+        val accepted = x.version
+        val root = Message("root", "parent", null, 1L, 1L, "ai_member", "root-ai",
+            "origin", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
+        val stale = ThreadState(root = root, threadId = "thread", members = listOf(
+            ThreadMember("root-ai", "Root", false), ThreadMember("other-ai", "Other", false)),
+            draft = oldDraft.text, recipient = oldDraft.recipient, ready = true)
+        assertTrue(stale.canSend)
+        val enqueues = mutableListOf<DraftData>()
+        // The two screens have one shared generation, not one queue slot each.
+        val permit = CompletableDeferred<Unit>()
+        val first = launch(start = CoroutineStart.UNDISPATCHED) {
+            val result = checkNotNull(stale.enqueueDraft(x, accepted, { true }) { text, target ->
+                enqueues += DraftData(text, target)
+                permit.await()
+            })
+            assertTrue(checkNotNull(result.cleared).written.await())
+        }
+        assertEquals(listOf(oldDraft), enqueues)
+        assertNull(stale.enqueueDraft(y, y.version, { true }) { _, _ -> error("double enqueue") })
+        permit.complete(Unit)
+        first.join()
+        assertNull(stale.enqueueDraft(y, accepted, { true }) { _, _ -> error("old accepted body") })
+        // Same projection as ThreadHolder's read/compose/edit/choose/send entry.
+        val blank = checkNotNull(stale.adoptAcceptedDraft(y))
+        assertEquals("", blank.draft)
+        assertFalse(blank.canSend)
+        assertEquals("root-ai", blank.recipient)
+        val choiceOnly = blank.copy(recipient = "other-ai")
+        assertTrue(y.change(choiceOnly.localDraftData(y)))
+        assertEquals("", disk.text)
+        assertTrue(y.change(choiceOnly.copy(draft = "new reply").localDraftData(y)))
+        val reopen = DraftEditor(DraftCell(disk, true, immediate) { disk = it }) { true }
+        assertEquals(DraftData("new reply", "other-ai"), reopen.version.data)
+        val next = reopen.version
+        val newScreen = stale.copy(draft = next.data.text, recipient = next.data.recipient)
+        assertTrue(newScreen.canSend)
+        val result = checkNotNull(newScreen.enqueueDraft(reopen, next, { true }) { text, target ->
+            enqueues += DraftData(text, target)
+        })
+        assertTrue(checkNotNull(result.cleared).written.await())
+        assertEquals(listOf(oldDraft, DraftData("new reply", "other-ai")), enqueues)
+        assertEquals(DraftData(), disk)
+    }
+
+    @Test fun reservationIsReleasedAfterObservedFailureWithoutErasingDraft() {
+        val cell = DraftCell(DraftData("retry manually"), true, immediate) {}
+        val x = DraftEditor(cell) { true }
+        val y = DraftEditor(cell) { true }
+        val version = x.version
+        assertTrue(x.beginSend(version))
+        assertFalse(y.beginSend(y.version))
+        try {
+            throw IOException("rejected")
+        } catch (_: IOException) {
+            // No accepted cleanup.
+        } finally {
+            x.endSend(version)
+        }
+        assertEquals("retry manually", cell.current.data.text)
+        assertTrue(y.beginSend(y.version))
+        y.endSend(y.version)
+    }
+
+    private fun open(path: File): DraftEditor {
+        // Actual bytes on disk through the production decoding/opening path;
+        // the JVM substitutes only the AtomicFile primitive with a test file.
+        val cell = DraftRecord.open(immediate, { if (path.exists()) path.readBytes() else null }) {
+            if (it == DraftData()) path.delete() else path.writeBytes(DraftRecord.encode(it))
+        }
+        return DraftEditor(cell) { true }
+    }
+
+    @Test fun malformedUnknownKeyIsNotAnEmptyReadableDraftAndCannotBeOverwritten() {
+        val path = folder.newFile("draft")
+        val raw = """{"texu":"原稿"}""".toByteArray(Charsets.UTF_8)
+        path.writeBytes(raw)
+        val editor = open(path)
+        assertTrue(editor.failure.value)
+        assertFalse(editor.change(DraftData("new edit", "member")))
+        assertFalse(editor.beginSend(editor.version))
+        assertArrayEquals(raw, path.readBytes())
+        assertTrue(open(path).failure.value)
+    }
+
+    @Test fun validSparseV1OpensIncludingMissingNullableFieldsAndUpdates() {
+        val path = folder.newFile("v1")
+        for ((raw, expected) in listOf(
+            """{"text":"原稿"}""" to DraftData("原稿"),
+            """{"recipient":"member"}""" to DraftData(recipient = "member"),
+            """{"text":"原稿","recipient":null,"quote":null}""" to DraftData("原稿"),
+            "{}" to DraftData(),
+        )) {
+            path.writeText(raw, Charsets.UTF_8)
+            val editor = open(path)
+            assertFalse(editor.failure.value)
+            assertEquals(expected, editor.version.data)
+            assertTrue(editor.change(DraftData("updated", "m")))
+            assertEquals(DraftData("updated", "m"), open(path).version.data)
+        }
+    }
+
+    @Test fun currentV1QuoteRoundTripsTheSameReader() {
+        val path = folder.newFile("quote")
+        val quote = Message("quote", "conversation", null, 1L, 1L, "ai_member", "member",
+            "source", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
+        val saved = DraftData("reply", "member", quote)
+        path.writeBytes(DraftRecord.encode(saved))
+        val editor = open(path)
+        assertFalse(editor.failure.value)
+        assertEquals(saved, editor.version.data)
     }
 }
