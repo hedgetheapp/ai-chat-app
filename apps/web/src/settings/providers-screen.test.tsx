@@ -245,18 +245,24 @@ describe("S3 ProvidersScreen key branches", () => {
     for (const link of links.filter((el) => el !== aiLink)) {
       expect(link).not.toHaveAttribute("aria-current");
     }
-    expect(screen.getByTestId("settings-detail")).toHaveClass("max-[959px]:hidden");
-    expect(screen.getByTestId("settings-category-list")).toHaveClass("block");
+    // 狭幅では非表示側は display:none ではなく opacity/visibility + aria-hidden で隠す
+    // （フェード遷移の前提）。一覧表示中は詳細側がその状態になる。
+    expect(screen.getByTestId("settings-detail")).toHaveClass("opacity-0", "invisible");
+    expect(screen.getByTestId("settings-detail")).toHaveAttribute("aria-hidden", "true");
+    expect(screen.getByTestId("settings-category-list")).toHaveClass("opacity-100", "visible");
+    expect(screen.getByTestId("settings-category-list")).not.toHaveAttribute("aria-hidden");
 
     fireEvent.click(aiLink);
     await screen.findByTestId("provider-row-prov-1", undefined, { timeout: 5000 });
     await waitFor(() => {
-      expect(screen.getByTestId("settings-detail")).not.toHaveClass("max-[959px]:hidden");
+      expect(screen.getByTestId("settings-detail")).not.toHaveClass("opacity-0");
     });
-    expect(screen.getByTestId("settings-detail")).toHaveClass("block");
-    expect(screen.getByTestId("settings-category-list")).toHaveClass("hidden", "min-[960px]:block");
+    expect(screen.getByTestId("settings-detail")).toHaveClass("opacity-100", "visible");
+    expect(screen.getByTestId("settings-detail")).not.toHaveAttribute("aria-hidden");
+    expect(screen.getByTestId("settings-category-list")).toHaveClass("opacity-0", "invisible");
+    expect(screen.getByTestId("settings-category-list")).toHaveAttribute("aria-hidden", "true");
     const updatedNav = within(screen.getByTestId("settings-tabs"));
-    expect(updatedNav.getByRole("link", { name: "AI接続" })).toHaveAttribute(
+    expect(updatedNav.getByRole("link", { name: "AI接続", hidden: true })).toHaveAttribute(
       "aria-current",
       "page",
     );

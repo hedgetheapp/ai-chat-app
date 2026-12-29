@@ -135,10 +135,12 @@ describe("U-31 アカウントの稼働情報", () => {
     const list = await screen.findByTestId("settings-category-list", undefined, {
       timeout: 20000,
     });
-    const nav = within(list).getByRole("navigation", { name: "設定ナビゲーション" });
-    const links = within(nav).getAllByRole("link");
+    // 狭幅の詳細表示中、一覧ペインは aria-hidden + inert になる（フェード遷移の前提）。
+    // 現在地の担い手の検証が目的なので、隠れた側も対象に含めて引く。
+    const nav = within(list).getByRole("navigation", { name: "設定ナビゲーション", hidden: true });
+    const links = within(nav).getAllByRole("link", { hidden: true });
     expect(links).toHaveLength(6);
-    const systemLink = within(nav).getByRole("link", { name: "稼働情報" });
+    const systemLink = within(nav).getByRole("link", { name: "稼働情報", hidden: true });
     expect(emphasized(links)).toEqual([systemLink]);
   });
   it("初回失敗は未取得、再試行で取得した後の失敗は前回確認と区別する", {
