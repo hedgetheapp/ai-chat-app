@@ -17,6 +17,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import dev.hedgetheapp.aichat.core.model.JobDetail
 import dev.hedgetheapp.aichat.core.model.Usage
+import dev.hedgetheapp.aichat.ui.components.DestructivePillButton
+import dev.hedgetheapp.aichat.ui.components.PrimaryPillButton
+import dev.hedgetheapp.aichat.ui.components.SecondaryPillButton
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import java.time.DateTimeException
@@ -83,21 +86,43 @@ import java.util.Locale
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (opts?.approvalRow == true) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SheetPill("会話で返信・調整", convId != null && !s.writing, Modifier.weight(1f)) {
-                            convId?.let(navigate)
-                        }
+                        SecondaryPillButton(
+                            label = "会話で返信・調整",
+                            onClick = { convId?.let(navigate) },
+                            modifier = Modifier.weight(1f),
+                            enabled = convId != null && !s.writing,
+                        )
                         // A blue pill does not grant approval: no approved user-message reference exists.
-                        SheetPill("✓ 承認する", enabled = false, modifier = Modifier.weight(1f),
-                            kind = SheetPillKind.Primary, onClick = {})
+                        PrimaryPillButton(
+                            label = "✓ 承認する",
+                            onClick = {},
+                            modifier = Modifier.weight(1f),
+                            enabled = false,
+                        )
                     }
-                    SheetPill("差し戻し", writeReady && opts.reject, Modifier.fillMaxWidth()) { dialog = Write.Reject }
+                    SecondaryPillButton(
+                        label = "差し戻し",
+                        onClick = { dialog = Write.Reject },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = writeReady && opts.reject,
+                    )
                 } else {
                     if (job?.cancel_requested == true) Text("停止を要求済み")
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (opts?.stop == true) SheetPill("手動停止", writeReady, Modifier.weight(1f),
-                            SheetPillKind.Destructive) { dialog = Write.Cancel }
-                        SheetPill("元の会話を開く", convId != null && !s.writing, Modifier.weight(1f),
-                            SheetPillKind.Primary) { convId?.let(navigate) }
+                        if (opts?.stop == true) {
+                            DestructivePillButton(
+                                label = "手動停止",
+                                onClick = { dialog = Write.Cancel },
+                                modifier = Modifier.weight(1f),
+                                enabled = writeReady,
+                            )
+                        }
+                        PrimaryPillButton(
+                            label = "元の会話を開く",
+                            onClick = { convId?.let(navigate) },
+                            modifier = Modifier.weight(1f),
+                            enabled = convId != null && !s.writing,
+                        )
                     }
                 }
             }
@@ -118,32 +143,6 @@ import java.util.Locale
 }
 
 private const val SheetHeightFraction = 0.82f
-
-private enum class SheetPillKind { Neutral, Primary, Destructive }
-
-@Composable private fun SheetPill(label: String, enabled: Boolean, modifier: Modifier = Modifier,
-                                  kind: SheetPillKind = SheetPillKind.Neutral, onClick: () -> Unit) {
-    val fill = if (kind == SheetPillKind.Primary) ChatColor.Accent else ChatColor.Surface
-    val ink = when (kind) {
-        SheetPillKind.Primary -> ChatColor.AccentForeground
-        SheetPillKind.Neutral -> ChatColor.Foreground
-        SheetPillKind.Destructive -> ChatColor.DestructiveForeground
-    }
-    val outline = when (kind) {
-        SheetPillKind.Primary -> null
-        SheetPillKind.Neutral -> BorderStroke(1.dp, ChatColor.BorderStrong)
-        SheetPillKind.Destructive -> BorderStroke(1.dp, ChatColor.DestructiveBorder)
-    }
-    Button(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 44.dp),
-        shape = CircleShape, border = outline,
-        colors = ButtonDefaults.buttonColors(containerColor = fill, contentColor = ink,
-            disabledContainerColor = if (kind == SheetPillKind.Primary) ChatColor.Border else ChatColor.Chrome,
-            disabledContentColor = if (kind == SheetPillKind.Primary) ChatColor.ButtonPrimaryDisabledForeground
-                else ChatColor.ButtonDisabledForeground),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) {
-        Text(label, style = MaterialTheme.typography.labelLarge)
-    }
-}
 
 @Composable private fun InfoCard(title: String, content: @Composable ColumnScope.() -> Unit) {
     Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
