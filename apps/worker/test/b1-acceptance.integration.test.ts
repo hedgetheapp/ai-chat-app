@@ -133,6 +133,66 @@ async function seedFixtures(
 
 type Fixtures = Awaited<ReturnType<typeof seedFixtures>>;
 
+// U-23 必須2の回帰用：1つのプロジェクトと会話を共有し、配属済みメンバーを count 人作る。
+async function seedProjectMembers(db: D1Database, count: number) {
+  const projectId = fixtureId();
+  const conversationId = fixtureId();
+  const memberIds: string[] = [];
+  const statements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO projects (id, name, status, created_at, updated_at)
+         VALUES (?, 'Project', 'active', ?, ?)`,
+      )
+      .bind(projectId, initialTime, initialTime),
+    db
+      .prepare(
+        `INSERT INTO conversations (id, scope_type, project_id, created_at, updated_at)
+         VALUES (?, 'project_stream', ?, ?, ?)`,
+      )
+      .bind(conversationId, projectId, initialTime, initialTime),
+  ];
+  for (let i = 0; i < count; i++) {
+    const providerId = fixtureId();
+    const memberId = fixtureId();
+    memberIds.push(memberId);
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO ai_providers (
+             id, provider_key, display_name, adapter_type, is_enabled, supports_model_selection,
+             supports_effort_selection, supports_custom_prompt, created_at, updated_at
+           ) VALUES (?, ?, 'Codex', 'codex_exec', 1, 1, 1, 1, ?, ?)`,
+        )
+        .bind(providerId, `test-${providerId}`, initialTime, initialTime),
+      db
+        .prepare(
+          `INSERT INTO ai_provider_models (
+             id, provider_id, model_slug, display_name, allowed_efforts_json, is_default, is_enabled
+           ) VALUES (?, ?, 'model-a', 'Model A', ?, 1, 1)`,
+        )
+        .bind(fixtureId(), providerId, '["low","high"]'),
+      db
+        .prepare(
+          `INSERT INTO ai_members (
+             id, name, provider_id, default_model, default_effort, default_custom_prompt,
+             created_at, updated_at
+           ) VALUES (?, 'Member', ?, 'model-a', 'high', 'Member prompt', ?, ?)`,
+        )
+        .bind(memberId, providerId, initialTime, initialTime),
+      db
+        .prepare(
+          `INSERT INTO project_members (
+             id, project_id, member_id, is_active, created_at, updated_at
+           ) VALUES (?, ?, ?, 1, ?, ?)`,
+        )
+        .bind(fixtureId(), projectId, memberId, initialTime, initialTime),
+    );
+  }
+  await db.batch(statements);
+  return { projectId, conversationId, memberIds };
+}
+
 function messageBody({ memberId }: Fixtures) {
   return {
     message_id: fixtureId(),
@@ -569,6 +629,128 @@ describe("T-09 B1 メッセージ受付", () => {
       } finally {
         readConnection.mockRestore();
       }
+    },
+    testTimeout,
+  );
+
+  test(
+    "宛先 32 件でも D1 バインド上限を超えず受付できる（必須2）",
+    async () => {
+      const db = harness.appDb;
+      const fixtures = await seedFixtures(db);
+      const memberIds = [fixtures.memberId];
+      for (let i = 1; i < 32; i++) {
+        const extra = await seedFixtures(db);
+        memberIds.push(extra.memberId);
+      }
+      const body = {
+        message_id: fixtureId(),
+        content_md: "32人への本文",
+        recipients: memberIds.map((member_id) => ({ member_id })),
+      };
+      const response = await post(fixtures, body);
+      expect(response.status).toBe(200);
+      const ack = (await response.json()) as { job_ids: string[] };
+      expect(ack.job_ids).toHaveLength(32);
+      // job_ids は宛先順に並ぶ。
+      for (const [index, memberId] of memberIds.entries()) {
+        const jobId = ack.job_ids[index];
+        if (!jobId) throw new Error("Missing job ID in ACK");
+        expect(await getJob(db, jobId)).toMatchObject({ target_member_id: memberId });
+      }
+      const count = await db
+        .prepare("SELECT count(*) AS jobs FROM ai_jobs WHERE message_id = ?")
+        .bind(body.message_id)
+        .first<{ jobs: number }>();
+      expect(count?.jobs).toBe(32);
+    },
+    300_000,
+  );
+
+  test(
+    "プロジェクト会話で宛先 9 件でも D1 バインド上限を超えず受付できる（必須2）",
+    async () => {
+      const db = harness.appDb;
+      const seeded = await seedProjectMembers(db, 9);
+      const body = {
+        message_id: fixtureId(),
+        content_md: "プロジェクト9人への本文",
+        recipients: seeded.memberIds.map((member_id) => ({ member_id })),
+      };
+      const response = await post(
+        { conversationId: seeded.conversationId } as Fixtures,
+        body,
+      );
+      expect(response.status).toBe(200);
+      const ack = (await response.json()) as { job_ids: string[] };
+      expect(ack.job_ids).toHaveLength(9);
+      for (const [index, memberId] of seeded.memberIds.entries()) {
+        const jobId = ack.job_ids[index];
+        if (!jobId) throw new Error("Missing job ID in ACK");
+        expect(await getJob(db, jobId)).toMatchObject({
+          target_member_id: memberId,
+          project_id: seeded.projectId,
+        });
+      }
+    },
+    180_000,
+  );
+
+  test(
+    "競合再送の後続 batch で片方の宛先設定が変わっても、既存メッセージを根拠にジョブが重複しない（必須1）",
+    async () => {
+      const db = harness.appDb;
+      const first = await seedFixtures(db);
+      const second = await seedFixtures(db);
+      const body = messageBody(first);
+      body.recipients.push({ member_id: second.memberId });
+      const original = await post(first, body);
+      expect(original.status).toBe(200);
+
+      // 競合再送の再現：後続リクエストは先行確定前に事前検証へ入っていたものとして、
+      // 受付記録（operations）だけを取り除き、後続 batch が走る状態を作る。
+      // 先行確定済みのメッセージとジョブは残っている。
+      await db
+        .prepare("DELETE FROM operations WHERE operation_id = ?")
+        .bind(body.message_id)
+        .run();
+      // 後続 batch の直前に B の設定が変わる。ただし B の初回読み取りだけには
+      // 変更前の行を返し、後続リクエストの事前検証は通過した状態を再現する。
+      const staleSecond = await members.getMember(db, second.memberId);
+      expect(staleSecond?.default_model).toBe("model-a");
+      await db
+        .prepare("UPDATE ai_members SET default_model = NULL WHERE id = ?")
+        .bind(second.memberId)
+        .run();
+      const originalGetMember = members.getMember;
+      let staleUsed = false;
+      const getMemberSpy = vi
+        .spyOn(members, "getMember")
+        .mockImplementation(async (dbArg: D1Database, memberId: string) => {
+          if (memberId === second.memberId && !staleUsed) {
+            staleUsed = true;
+            return staleSecond;
+          }
+          return originalGetMember(dbArg, memberId);
+        });
+      try {
+        const retry = await post(first, body);
+        expect(retry.status).toBe(409);
+        expect(await retry.json()).toEqual({ error: "acceptance_conditions_changed" });
+      } finally {
+        getMemberSpy.mockRestore();
+      }
+      const counts = await db
+        .prepare(
+          `SELECT
+           (SELECT count(*) FROM messages WHERE id = ?) AS messages,
+           (SELECT count(*) FROM ai_jobs WHERE message_id = ?) AS jobs,
+           (SELECT count(*) FROM ai_jobs WHERE message_id = ? AND target_member_id = ?) AS jobs_a,
+           (SELECT count(*) FROM ai_jobs WHERE message_id = ? AND target_member_id = ?) AS jobs_b`,
+        )
+        .bind(body.message_id, body.message_id, body.message_id, first.memberId, body.message_id, second.memberId)
+        .first();
+      expect(counts).toEqual({ messages: 1, jobs: 2, jobs_a: 1, jobs_b: 1 });
     },
     testTimeout,
   );
