@@ -115,7 +115,31 @@ internal data class RolesState(
     val editorError: String? = null,
     val busy: Boolean = false,
     val expired: Boolean = false,
+    // 成否を確認できなかった書き込みはサーバー側で確定済みの可能性がある。
+    // 最新の一覧の取得が成功するまで、再送（作成・更新・削除・並び替え）を保留する。
+    val writeUncertain: Boolean = false,
 )
+
+/**
+ * 書き込み結果を受けた状態遷移。結果不明（[isUncertainWriteError]）なら保留に入り、
+ * それ以外（成功・確定した拒否）では状態を変えない。
+ */
+internal fun RolesState.withWriteResult(result: ApiResult<*>): RolesState =
+    if (result is ApiResult.Err && isUncertainWriteError(result)) {
+        copy(writeUncertain = true)
+    } else {
+        this
+    }
+
+/** 一覧の取得成功を受けた状態遷移。最新の状態を確認できたので保留を解除する。 */
+internal fun RolesState.withRefreshedRoles(fresh: List<RoleDto>): RolesState =
+    copy(
+        roles = fresh.sortedBy { role -> role.sortOrder },
+        loading = false,
+        loaded = true,
+        loadError = null,
+        writeUncertain = false,
+    )
 
 internal class RolesSettingsHolder(
     private val api: SettingsApi,
@@ -156,23 +180,18 @@ internal class RolesSettingsHolder(
         val r = call { api.roles() }
         if (auth(r) || token != generation) return
         when (r) {
-            is ApiResult.Ok -> change {
-                it.copy(
-                    roles = r.value.sortedBy { role -> role.sortOrder },
-                    loading = false, loaded = true, loadError = null,
-                )
-            }
+            is ApiResult.Ok -> change { it.withRefreshedRoles(r.value) }
             is ApiResult.Err -> change { it.copy(loading = false, loadError = settingsErrorMessage(r)) }
         }
     }
 
     fun openNew() {
-        if (now.busy || now.expired || !now.loaded || now.editor != null) return
+        if (now.busy || now.expired || now.writeUncertain || !now.loaded || now.editor != null) return
         change { it.copy(editor = RoleEdit(null, "", "", ""), editorError = null, listError = null) }
     }
 
     fun openEdit(role: RoleDto) {
-        if (now.busy || now.expired || !now.loaded || now.editor != null) return
+        if (now.busy || now.expired || now.writeUncertain || !now.loaded || now.editor != null) return
         change {
             it.copy(
                 editor = RoleEdit(
@@ -198,7 +217,7 @@ internal class RolesSettingsHolder(
 
     fun save() {
         val editor = now.editor ?: return
-        if (now.busy || now.expired) return
+        if (now.busy || now.expired || now.writeUncertain) return
         val name = editor.name.trim()
         if (name.isEmpty()) {
             change { it.copy(editorError = "役割名を入力してください") }
@@ -226,7 +245,7 @@ internal class RolesSettingsHolder(
     fun delete() {
         val editor = now.editor ?: return
         val id = editor.id ?: return
-        if (now.busy || now.expired) return
+        if (now.busy || now.expired || now.writeUncertain) return
         send { api.deleteRole(id) }
     }
 
@@ -242,7 +261,9 @@ internal class RolesSettingsHolder(
                         change { it.copy(editor = null, editorError = null) }
                         load()
                     }
-                    is ApiResult.Err -> change { it.copy(editorError = settingsErrorMessage(r)) }
+                    is ApiResult.Err -> change {
+                        it.copy(editorError = settingsErrorMessage(r)).withWriteResult(r)
+                    }
                 }
             } finally {
                 if (!now.expired) change { it.copy(busy = false) }
@@ -252,7 +273,7 @@ internal class RolesSettingsHolder(
 
     /** delta = -1 で上へ、+1 で下へ。[roleMovePlan] の PATCH を順に送る。 */
     fun move(role: RoleDto, delta: Int) {
-        if (now.busy || now.loading || now.expired || now.editor != null || !now.loaded) return
+        if (now.busy || now.loading || now.expired || now.writeUncertain || now.editor != null || !now.loaded) return
         val list = now.roles
         val from = list.indexOfFirst { it.id == role.id }
         val plan = roleMovePlan(list, from, delta) ?: return
@@ -267,8 +288,9 @@ internal class RolesSettingsHolder(
                     if (auth(r)) return@launch
                     if (r is ApiResult.Err) {
                         // 途中失敗時は再取得する。同順位が残っても次の移動で付け直し計画が
-                        // 立つため、復旧不能にはならない。
-                        change { it.copy(listError = settingsErrorMessage(r)) }
+                        // 立つため、復旧不能にはならない。再取得が成功すれば保留は解け、
+                        // 失敗したままなら結果不明の間は保留が残る。
+                        change { it.copy(listError = settingsErrorMessage(r)).withWriteResult(r) }
                         load()
                         return@launch
                     }
@@ -305,9 +327,33 @@ internal fun roleMovePlan(roles: List<RoleDto>, from: Int, delta: Int): List<Pai
         .filter { (id, target) -> roles.first { it.id == id }.sortOrder != target }
 }
 
+/** 結果不明の書き込みがある間に出す保留の案内。最新の一覧の確認で保留が解ける。 */
+@Composable
+private fun WriteUncertainNotice(onConfirm: () -> Unit, enabled: Boolean) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = ChatShape.Card,
+        color = ChatColor.StateAwaitingBackground,
+        border = BorderStroke(1.dp, ChatColor.StateAwaitingBorder),
+    ) {
+        Column(
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "送信結果が確認できませんでした。すでに登録されている可能性があるため、再送は保留しています。最新の一覧を確認してください。",
+                style = MaterialTheme.typography.bodySmall,
+                color = ChatColor.StateAwaitingForeground,
+            )
+            SecondaryPillButton("最新の一覧を確認", onClick = onConfirm, enabled = enabled)
+        }
+    }
+}
+
 @Composable
 private fun RoleListView(state: RolesState, holder: RolesSettingsHolder) {
-    val canWrite = state.loaded && state.loadError == null && !state.loading && !state.busy
+    val canWrite = state.loaded && state.loadError == null && !state.loading && !state.busy &&
+        !state.writeUncertain
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         val fetchError = state.loadError
@@ -323,6 +369,9 @@ private fun RoleListView(state: RolesState, holder: RolesSettingsHolder) {
                 onClick = holder::refresh,
                 enabled = !state.loading && !state.busy,
             )
+        }
+        if (state.writeUncertain) {
+            WriteUncertainNotice(onConfirm = holder::refresh, enabled = !state.loading && !state.busy)
         }
         val reorderError = state.listError
         if (reorderError != null && fetchError == null) {
@@ -489,6 +538,9 @@ private fun RoleEditorView(state: RolesState, editor: RoleEdit, holder: RolesSet
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
+        if (state.writeUncertain) {
+            WriteUncertainNotice(onConfirm = holder::refresh, enabled = !state.busy)
+        }
         Column(
             Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -532,14 +584,14 @@ private fun RoleEditorView(state: RolesState, editor: RoleEdit, holder: RolesSet
                 DestructivePillButton(
                     "削除する",
                     onClick = { confirmDelete = true },
-                    enabled = !state.busy,
+                    enabled = !state.busy && !state.writeUncertain,
                 )
             }
             Spacer(Modifier.weight(1f))
             PrimaryPillButton(
                 "保存する",
                 onClick = holder::save,
-                enabled = !state.busy,
+                enabled = !state.busy && !state.writeUncertain,
             )
         }
     }
@@ -554,7 +606,7 @@ private fun RoleEditorView(state: RolesState, editor: RoleEdit, holder: RolesSet
                         confirmDelete = false
                         holder.delete()
                     },
-                    enabled = !state.busy,
+                    enabled = !state.busy && !state.writeUncertain,
                 ) { Text("削除する", color = ChatColor.DestructiveForeground) }
             },
             dismissButton = {
