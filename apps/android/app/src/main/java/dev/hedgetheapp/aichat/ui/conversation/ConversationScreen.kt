@@ -53,11 +53,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.hedgetheapp.aichat.core.model.Message
+import dev.hedgetheapp.aichat.core.model.TaskOrganizeProposal
+import dev.hedgetheapp.aichat.core.model.applyOrganizationSelection
+import dev.hedgetheapp.aichat.core.model.cardApprovalBasis
+import dev.hedgetheapp.aichat.core.model.parseTaskOrganizeProposal
 import dev.hedgetheapp.aichat.core.network.ApiResult
+import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.ui.composer.Composer
 import dev.hedgetheapp.aichat.ui.composer.ComposerRecipient
 import dev.hedgetheapp.aichat.ui.notes.NoteCandidate
 import dev.hedgetheapp.aichat.ui.session.AppServices
+import dev.hedgetheapp.aichat.ui.tasks.ProposalCard
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import dev.hedgetheapp.aichat.ui.theme.ChatMotion
 import dev.hedgetheapp.aichat.ui.theme.rememberReduceMotionEnabled
@@ -69,6 +75,7 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -126,6 +133,45 @@ internal fun ConversationScreenActions(
         if (selected == null) panel = null
     }
     val scope = rememberCoroutineScope()
+    // S16: proposal application is local to this conversation. An operation ID is
+    // retained for the same message/selection so a retry replays the same request.
+    var proposalApplying by remember(conversationId) { mutableStateOf(emptySet<String>()) }
+    var proposalApplied by remember(conversationId) { mutableStateOf(emptySet<String>()) }
+    var proposalErrors by remember(conversationId) { mutableStateOf(emptyMap<String, String>()) }
+    val proposalOperationIds = remember(conversationId) { linkedMapOf<String, String>() }
+    val applyProposal: (Message, TaskOrganizeProposal, Set<String>) -> Unit = { message, proposal, selected ->
+        if (message.id !in proposalApplying && message.id !in proposalApplied) {
+            val allItemKeys = proposal.add_user_tasks.map { it.item_key } +
+                proposal.delegate_ai_tasks.map { it.item_key } +
+                proposal.reorder_user_tasks.map { it.item_key } +
+                proposal.link_documents.map { it.item_key }
+            val operationKey = message.id + "|" + selected.sorted().joinToString(",")
+            val operationId = proposalOperationIds.getOrPut(operationKey) { UUID.randomUUID().toString() }
+            proposalApplying = proposalApplying + message.id
+            proposalErrors = proposalErrors - message.id
+            scope.launch {
+                val result = services.tasksApi.applyOrganization(
+                    proposalId = message.id,
+                    expectedListVersion = proposal.base_list_version,
+                    operationId = operationId,
+                    selection = applyOrganizationSelection(allItemKeys, selected),
+                    approvalBasis = cardApprovalBasis(),
+                )
+                proposalApplying = proposalApplying - message.id
+                when (result) {
+                    is ApiResult.Ok -> {
+                        proposalApplied = proposalApplied + message.id
+                        proposalOperationIds.remove(operationKey)
+                    }
+                    is ApiResult.Err -> {
+                        if (result.kind == HttpKind.AUTH_REQUIRED) auth()
+                        val detail = if (result.status > 0) " (HTTP " + result.status + ")" else ""
+                        proposalErrors = proposalErrors + (message.id to ("反映に失敗しました" + detail))
+                    }
+                }
+            }
+        }
+    }
     // U-24: `/` note candidates are the notes of this conversation's project.
     // Auxiliary read only; any failure just leaves the feature without candidates.
     var noteCandidates by remember(conversationId) { mutableStateOf<List<NoteCandidate>>(emptyList()) }
@@ -248,6 +294,9 @@ internal fun ConversationScreenActions(
                     val quote = message.quote_message_id?.let { id ->
                         quotePresentation(id, loaded[id]?.takeIf { it.conversation_id == conversationId }, memberNames)
                     }
+                    val proposal = remember(message.structured_actions_json) {
+                        parseTaskOrganizeProposal(message.structured_actions_json)
+                    }
                     BubbleRow(message, here, here.memberId?.let(members::get), continuation,
                         threadEntryFor(message.id) { id -> s.timeline.replies[id] }, onOpenThread,
                         highlightOwnRow(panel, message.id, here.self),
@@ -256,7 +305,19 @@ internal fun ConversationScreenActions(
                         quote = quote, quoteColor = palette(quote?.memberId?.let(members::get)?.theme_color).name,
                         onQuoteJump = requestJump, onQuoteReply = routeQuoteReply,
                         onNoteOpen = { services.noteOpenRequest.value = it },
-                        flash = if (flashing?.id == message.id) flashAlpha.value else 0f)
+                        flash = if (flashing?.id == message.id) flashAlpha.value else 0f,
+                        proposalContent = proposal?.let { parsed ->
+                            {
+                                ProposalCard(
+                                    proposal = parsed,
+                                    applying = message.id in proposalApplying,
+                                    applied = message.id in proposalApplied,
+                                    error = proposalErrors[message.id],
+                                    onAdjust = {},
+                                    onApply = { selected -> applyProposal(message, parsed, selected) },
+                                )
+                            }
+                        })
                 }
             }
         }
@@ -660,7 +721,8 @@ private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continua
     highlighted: Boolean, openActions: () -> Unit,
     arrival: AgentArrival? = null, reduced: Boolean = true,
     quote: QuotePresentation?, quoteColor: Color, onQuoteJump: (String) -> Unit,
-    onQuoteReply: (String) -> Unit, onNoteOpen: (String) -> Unit, flash: Float = 0f) {
+    onQuoteReply: (String) -> Unit, onNoteOpen: (String) -> Unit, flash: Float = 0f,
+    proposalContent: (@Composable () -> Unit)? = null) {
     val ink = palette(member?.theme_color)
     val name = member?.name?.takeIf { it.isNotBlank() }
     val appear = ChatMotion.Easing.transform(arrivalProgress(if (meta.self) null else arrival, reduced))
@@ -700,7 +762,7 @@ private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continua
                     // Non-weighted clock and gaps are measured first; never sacrifice them for wide code.
                     Box(Modifier.weight(1f, fill = false)) {
                         BubbleSurface(message.id, message.content_md, meta.self, ink, cap, entry, onOpenThread, openActions,
-                            quote, quoteColor, onQuoteJump, onNoteOpen)
+                            quote, quoteColor, onQuoteJump, onNoteOpen, proposalContent)
                     }
                     if (!meta.self && meta.time != null) {
                         Spacer(Modifier.width(7.dp))
@@ -737,7 +799,7 @@ private fun ClockLabel(time: String) {
 private fun BubbleSurface(id: String, body: String, self: Boolean, ink: Ink, cap: Dp, entry: ThreadEntry,
     onOpenThread: (String) -> Unit, openActions: () -> Unit,
     quote: QuotePresentation?, quoteColor: Color, onQuoteJump: (String) -> Unit,
-    onNoteOpen: (String) -> Unit) {
+    onNoteOpen: (String) -> Unit, proposalContent: (@Composable () -> Unit)? = null) {
     // The row owns M-02 / menu / jump highlighting; the normal bubble color is unchanged.
     Surface(modifier = Modifier.widthIn(max = cap).bubbleHold(id, openActions),
         shape = if (self) selfShape else memberShape,
@@ -748,6 +810,10 @@ private fun BubbleSurface(id: String, body: String, self: Boolean, ink: Ink, cap
                 Spacer(Modifier.height(6.dp))
             }
             MessageBody(body, onNoteOpen)
+            proposalContent?.let { content ->
+                Spacer(Modifier.height(6.dp))
+                content()
+            }
             entry.compactLabel?.let { label ->
                 Spacer(Modifier.height(3.dp))
                 Surface(shape = CircleShape, color = ChatColor.SurfaceSubtle,
