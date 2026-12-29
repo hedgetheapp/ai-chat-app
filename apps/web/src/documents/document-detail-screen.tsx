@@ -1316,7 +1316,8 @@ function DetailView({
             {proposals && proposals.length > 1 && (
               <details>
                 <summary className="doc-proposal-pill">
-                  改訂案 {proposals.length}件 <ChevronRight size={14} aria-hidden="true" />
+                  改訂案 {proposals.length}件{" "}
+                  <ChevronRight size={14} aria-hidden="true" className="inline-block" />
                 </summary>
                 <ul>
                   {proposals.map((p) => (
