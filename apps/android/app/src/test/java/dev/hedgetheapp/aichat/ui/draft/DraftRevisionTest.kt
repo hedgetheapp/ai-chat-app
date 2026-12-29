@@ -13,7 +13,7 @@ import dev.hedgetheapp.aichat.ui.thread.adoptAcceptedDraft
 import dev.hedgetheapp.aichat.ui.thread.localDraftData
 import dev.hedgetheapp.aichat.ui.thread.enqueueDraft
 import dev.hedgetheapp.aichat.ui.thread.ThreadDraftEdits
-import dev.hedgetheapp.aichat.ui.thread.pickDraftRecipient
+import dev.hedgetheapp.aichat.ui.thread.toggleDraftRecipient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -143,14 +143,14 @@ class DraftRevisionTest {
             "origin", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
         val stale = ThreadState(root = root, threadId = "thread", members = listOf(
             ThreadMember("root-ai", "Root", false), ThreadMember("other-ai", "Other", false)),
-            draft = oldDraft.text, recipient = oldDraft.recipients.single(), ready = true)
+            draft = oldDraft.text, recipientIds = oldDraft.recipients, ready = true)
         assertTrue(stale.canSend)
         val enqueues = mutableListOf<DraftData>()
         // The two screens have one shared generation, not one queue slot each.
         val permit = CompletableDeferred<Unit>()
         val first = launch(start = CoroutineStart.UNDISPATCHED) {
             val result = checkNotNull(stale.enqueueDraft(x, accepted, { true }) { text, target ->
-                enqueues += DraftData(text, listOfNotNull(target))
+                enqueues += DraftData(text, target)
                 permit.await()
             })
             assertTrue(checkNotNull(result.cleared).written.await())
@@ -164,18 +164,18 @@ class DraftRevisionTest {
         val blank = checkNotNull(stale.adoptAcceptedDraft(y))
         assertEquals("", blank.draft)
         assertFalse(blank.canSend)
-        assertEquals("root-ai", blank.recipient)
-        val choiceOnly = blank.copy(recipient = "other-ai")
+        assertEquals(listOf("root-ai"), blank.effectiveRecipientIds)
+        val choiceOnly = blank.copy(recipientIds = listOf("other-ai"))
         assertTrue(y.change(choiceOnly.localDraftData(y)))
         assertEquals("", disk.text)
         assertTrue(y.change(choiceOnly.copy(draft = "new reply").localDraftData(y)))
         val reopen = DraftEditor(DraftCell(disk, true, immediate) { disk = it }) { true }
         assertEquals(DraftData("new reply", listOf("other-ai")), reopen.version.data)
         val next = reopen.version
-        val newScreen = stale.copy(draft = next.data.text, recipient = next.data.recipients.single())
+        val newScreen = stale.copy(draft = next.data.text, recipientIds = next.data.recipients)
         assertTrue(newScreen.canSend)
         val result = checkNotNull(newScreen.enqueueDraft(reopen, next, { true }) { text, target ->
-            enqueues += DraftData(text, listOfNotNull(target))
+            enqueues += DraftData(text, target)
         })
         assertTrue(checkNotNull(result.cleared).written.await())
         assertEquals(listOf(oldDraft, DraftData("new reply", listOf("other-ai"))), enqueues)
@@ -409,7 +409,7 @@ class DraftRevisionTest {
 
         val y = DraftEditor(cell) { true }
         val clock = ThreadDraftEdits()
-        val selected = ThreadState(draft = "new", recipient = "B")
+        val selected = ThreadState(draft = "new", recipientIds = listOf("B"))
         assertTrue(x.beginSend(v))
         fail = false
         assertTrue(clock.change(selected, selected, y))
@@ -457,14 +457,14 @@ class DraftRevisionTest {
             "origin", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
         val ready = ThreadState(root = root, threadId = "thread", members = listOf(
             ThreadMember("B", "B", false), ThreadMember("C", "C", false)),
-            draft = initial.text, recipient = initial.recipients.single(), ready = true)
+            draft = initial.text, recipientIds = initial.recipients, ready = true)
         val v = x.version
         val atSend = xEdits.count
         val permit = CompletableDeferred<Unit>()
         val enqueues = mutableListOf<DraftData>()
         val first = launch(start = CoroutineStart.UNDISPATCHED) {
             val outcome = checkNotNull(ready.enqueueDraft(x, v, { xEdits.count == atSend }) { text, target ->
-                enqueues += DraftData(text, listOfNotNull(target))
+                enqueues += DraftData(text, target)
                 permit.await()
             })
             assertTrue(outcome.sameEdit)
@@ -474,9 +474,9 @@ class DraftRevisionTest {
         // Both the original in-flight screen and a separately opened one use
         // the exact pick + edit-clock operations invoked by ThreadHolder.choose.
         val sending = ready.copy(sending = true)
-        val sameX = checkNotNull(sending.pickDraftRecipient("B"))
+        val sameX = checkNotNull(checkNotNull(sending.toggleDraftRecipient("C")).toggleDraftRecipient("C"))
         assertTrue(xEdits.change(sending, sameX, x))
-        val sameY = checkNotNull(ready.pickDraftRecipient("B"))
+        val sameY = checkNotNull(checkNotNull(ready.toggleDraftRecipient("C")).toggleDraftRecipient("C"))
         assertTrue(yEdits.change(ready, sameY, y))
         assertEquals(0L, xEdits.count)
         assertEquals(0L, yEdits.count)
@@ -492,7 +492,7 @@ class DraftRevisionTest {
         assertEquals(listOf(initial), enqueues)
 
         // Real explicit recipient and body operations after acceptance still work.
-        val chosen = checkNotNull(blank.pickDraftRecipient("C"))
+        val chosen = checkNotNull(checkNotNull(blank.toggleDraftRecipient("B")).toggleDraftRecipient("C"))
         assertTrue(yEdits.change(blank, chosen, y))
         assertEquals(1L, yEdits.count)
         assertEquals(DraftData(recipients = listOf("C")), disk)
@@ -502,7 +502,7 @@ class DraftRevisionTest {
         val reopen = DraftEditor(cell) { true }
         assertEquals(DraftData("new", listOf("C")), reopen.version.data)
         val nextAcceptance = checkNotNull(newScreen.enqueueDraft(reopen, reopen.version, { true }) { text, target ->
-            enqueues += DraftData(text, listOfNotNull(target))
+            enqueues += DraftData(text, target)
         })
         assertTrue(checkNotNull(nextAcceptance.cleared).written.await())
         assertEquals(listOf(initial, DraftData("new", listOf("C"))), enqueues)
@@ -510,7 +510,7 @@ class DraftRevisionTest {
     }
 
     @Test fun threadEditClockTracksInitialExplicitTargetAndRealAbaEvenWithoutStore() {
-        val view = ThreadState(draft = "body", recipient = "B")
+        val view = ThreadState(draft = "body", recipientIds = listOf("B"))
         // The UI may display a default target that was never written to disk.
         // Choosing it explicitly then changes the saved value; it is not a no-op.
         var disk = DraftData("body")
@@ -546,7 +546,7 @@ class DraftRevisionTest {
         val other = DraftEditor(cell) { true }
         assertTrue(other.change(DraftData("other screen", listOf("B"))))
         val clock = ThreadDraftEdits()
-        val shown = ThreadState(draft = "old", recipient = "B")
+        val shown = ThreadState(draft = "old", recipientIds = listOf("B"))
         assertFalse(clock.change(shown, shown, stale))
         assertEquals(0L, clock.count)
         val changed = shown.copy(draft = "local new text")

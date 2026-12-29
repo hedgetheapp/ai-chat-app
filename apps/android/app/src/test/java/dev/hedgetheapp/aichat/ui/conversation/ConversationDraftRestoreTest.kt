@@ -169,10 +169,10 @@ class ConversationDraftRestoreTest {
 
     @Test fun onlyVerifiedEligibleSavedThreadRecipientOverridesDefaultOrigin() {
         val active: (String) -> Boolean = { it == "root-member" || it == "previous" }
-        assertEquals("root-member", ThreadRules.draftRecipient("root-member", null, active))
-        assertEquals("previous", ThreadRules.draftRecipient("root-member", "previous", active))
-        assertNull(ThreadRules.draftRecipient("root-member", "archived", active))
-        assertNull(ThreadRules.draftRecipient(null, "previous", active))
+        assertEquals(listOf("root-member"), ThreadRules.draftRecipients("root-member", emptyList(), active))
+        assertEquals(listOf("previous"), ThreadRules.draftRecipients("root-member", listOf("previous"), active))
+        assertEquals(listOf("root-member"), ThreadRules.draftRecipients("root-member", listOf("archived"), active))
+        assertNull(ThreadRules.draftRecipients(null, listOf("previous"), active))
     }
 
     @Test fun reselectAndAlreadyClearQuoteWhileOldAcceptanceWaitsCannotCreateAnotherGeneration() = runBlocking {
