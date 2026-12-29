@@ -194,7 +194,9 @@ internal fun resultBelongsTo(body: ConfirmedAgentBody, job: AgentRow): Boolean =
  */
 private class AgentArrivals {
     private data class Attempt(val jobId: String, val startedAt: String?)
-    private fun AgentRow.attempt() = Attempt(id, startedAt)
+    // An empty/unparseable start is not an execution identity that can be carried
+    // across snapshots of a job. Keep it as unknown, even when the row is queued.
+    private fun AgentRow.attempt() = Attempt(id, startedAt?.takeIf { stamp(it) != null })
     private data class Observed(val body: ConfirmedAgentBody, val createdAt: java.time.Instant?)
     private fun stamp(text: String?) = try { text?.let { java.time.Instant.parse(it) } }
         catch (_: java.time.DateTimeException) { null }
@@ -207,6 +209,12 @@ private class AgentArrivals {
     // Index by ID / job rather than decoding all accumulated message text on every empty sync.
     private val unbound = mutableMapOf<String, Observed>()
     private val byJob = mutableMapOf<String, MutableSet<String>>()
+
+    private fun isSettled(row: AgentRow): Boolean {
+        val key = row.attempt()
+        return (key.startedAt != null && key in settled) ||
+            row.resultId?.let { owner[it] == key } == true
+    }
 
     private fun take(id: String): Observed? {
         val found = unbound.remove(id) ?: return null
@@ -253,18 +261,31 @@ private class AgentArrivals {
             }
         }
         // Resolve unambiguous links only. An exact result ID wins within a job; a contradictory
-        // job ID is never accepted. Without an exact link, an older dated body cannot finish
-        // a later run. Once claimed, its ID is not available to any subsequent attempt.
+        // job ID is never accepted. Job-only linkage requires both comparable timestamps.
+        // In particular, queued with no start time and no exact result ID cannot claim an
+        // old result from the same job, even after reset or replay.
         val claims = mutableMapOf<String, MutableList<AgentRow>>()
         for (row in awaiting.values) {
-            if (row.attempt() in settled) continue
-            val candidates: Collection<String> = row.resultId?.let { listOf(it) }
-                ?: byJob[row.id].orEmpty()
+            if (isSettled(row)) continue
+            val attempt = row.attempt()
+            val explicit = row.resultId
+            if (attempt.startedAt != null && explicit != null &&
+                owner[explicit] == Attempt(row.id, null)) {
+                // An already verified exact link has acquired a concrete start time.
+                // Refine that same result's ownership without animating/claiming it again.
+                // Never move a result from another job or an already known execution.
+                owner[explicit] = attempt
+                settled[attempt] = explicit
+                continue
+            }
             val start = stamp(row.startedAt)
+            if (explicit == null && start == null) continue
+            val candidates: Collection<String> = explicit?.let { listOf(it) }
+                ?: byJob[row.id].orEmpty()
             val id = candidates.singleOrNull { candidate ->
                 val item = unbound[candidate] ?: return@singleOrNull false
-                resultBelongsTo(item.body, row) && (row.resultId != null || start == null ||
-                    item.createdAt == null || !item.createdAt.isBefore(start))
+                resultBelongsTo(item.body, row) && (explicit != null ||
+                    (start != null && item.createdAt != null && !item.createdAt.isBefore(start)))
             } ?: continue
             claims.getOrPut(id) { mutableListOf() }.add(row)
         }
@@ -272,7 +293,9 @@ private class AgentArrivals {
             val row = rows.singleOrNull() ?: continue
             val attempt = row.attempt()
             owner[id] = attempt
-            settled[attempt] = id
+            // Unknown-start rows are resolved only while the exact result ID is observed.
+            // An unstarted retry with no ID must not inherit a synthetic (job, null) settlement.
+            if (attempt.startedAt != null) settled[attempt] = id
             take(id)
             if (id in fresh) {
                 val retiring = before[row.id]?.takeIf { it.attempt() == attempt }
@@ -283,11 +306,11 @@ private class AgentArrivals {
             }
         }
         awaiting.entries.removeAll { (id, row) ->
-            row.attempt() in settled || (row.kind == AgentKind.Hidden &&
+            isSettled(row) || (row.kind == AgentKind.Hidden &&
                 pendingBeforePage[id]?.attempt() != row.attempt())
         }
         if (completePage) ready = true
-        val currentRows = snapshots.filter { it.kind != AgentKind.Hidden && it.attempt() !in settled }
+        val currentRows = snapshots.filter { it.kind != AgentKind.Hidden && !isSettled(it) }
         return AgentVisuals(currentRows, arrivals)
     }
 }

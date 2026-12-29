@@ -78,9 +78,10 @@ class ConversationAgentPresentationTest {
             delivery_status = if (job == null) "accepted" else "completed", job_id = job,
             created_at = time, updated_at = time)
 
-    private fun page(at: Long, jobs: List<JobSnapshot>, vararg messages: Message, more: Boolean = false) =
+    private fun page(at: Long, jobs: List<JobSnapshot>, vararg messages: Message,
+                     more: Boolean = false, reset: Boolean = false) =
         Sync(conversation_id = "c", boundary_seq = at, applied_last_seq = at,
-            has_more = more, reset_required = false, messages = messages.toList(), job_snapshot = jobs,
+            has_more = more, reset_required = reset, messages = messages.toList(), job_snapshot = jobs,
             summary = SyncSummary(false, false), thread_reply_counts = emptyList())
 
     private class ForwardPort : ConversationPort {
@@ -167,5 +168,91 @@ class ConversationAgentPresentationTest {
         assertTrue(s.failures.isEmpty())
         assertEquals(listOf("A"), s.agents.active.map { it.id })
         assertTrue(s.agents.arrivals.isEmpty())
+    }
+
+    @Test fun earlier_result_at_initial_load_and_reset_does_not_hide_a_queued_retry() = runBlocking {
+        val p = ForwardPort(); val h = ConversationHolder("c", p) {}
+        val a = snapshot("A", null, status = "queued")
+        val b = snapshot("B", null, status = "queued")
+        val old = msg("old", 1, "A", firstStart)
+        val both = listOf(a, b)
+        fun queuedVisible() {
+            val s = h.state.value
+            assertTrue(s.failures.isEmpty()); assertTrue(s.initialReady)
+            assertEquals(listOf("old"), s.timeline.messages.map { it.id })
+            assertEquals(listOf("A", "B"), s.agents.active.map { it.id })
+            assertTrue(s.agents.active.all { it.kind == AgentKind.Waiting })
+            assertTrue(s.agents.arrivals.isEmpty())
+        }
+        suspend fun forward(s: Sync) {
+            p.pages.addLast(s); h.refresh(); queuedVisible()
+        }
+        forward(page(1, both, old)) // initial owner/settled are empty
+        forward(page(1, both)) // no new body
+        forward(page(1, both, old)) // old body replayed
+        p.pages.addLast(page(0, emptyList(), reset = true))
+        forward(page(1, both, old)) // refresh handles reset, then a real cursor-0 reload
+        forward(page(1, both, old))
+        forward(page(1, both))
+        assertEquals(listOf(0L, 1L, 1L, 1L, 0L, 1L, 1L), p.cursors)
+
+        // The now-started attempt must not inherit the old queued body's success either.
+        val started = snapshot("A", secondStart)
+        p.pages.addLast(page(1, listOf(started, b))); h.refresh()
+        assertTrue(h.state.value.failures.isEmpty())
+        assertEquals(listOf("A", "B"), h.state.value.agents.active.map { it.id })
+        assertEquals(listOf("old"), h.state.value.timeline.messages.map { it.id })
+        // Once a provable new result appears, settle only A; leave B and both real messages.
+        p.pages.addLast(page(2, listOf(started, b), msg("new", 2, "A", secondStart))); h.refresh()
+        assertTrue(h.state.value.failures.isEmpty())
+        assertEquals(listOf("B"), h.state.value.agents.active.map { it.id })
+        assertEquals(listOf("old", "new"), h.state.value.timeline.messages.map { it.id })
+        assertEquals(listOf("new"), h.state.value.agents.arrivals.map { it.messageId })
+    }
+
+    @Test fun exact_current_result_with_no_start_is_suppressed_but_not_a_new_queued_retry() = runBlocking {
+        val p = ForwardPort(); val h = ConversationHolder("c", p) {}
+        val a = snapshot("A", null, "current", status = "queued")
+        val b = snapshot("B", null, status = "queued")
+        val old = msg("old", 1, "A", firstStart)
+        val current = msg("current", 2, "A", secondStart)
+        suspend fun forward(s: Sync, expected: List<String>) {
+            p.pages.addLast(s); h.refresh()
+            val state = h.state.value
+            assertTrue(state.failures.isEmpty()); assertTrue(state.initialReady)
+            assertEquals(listOf("old", "current"), state.timeline.messages.map { it.id })
+            assertEquals(expected, state.agents.active.map { it.id })
+            assertTrue(state.agents.arrivals.isEmpty())
+        }
+        forward(page(2, listOf(a, b), old, current), listOf("B")) // exact ID, not job-only
+        forward(page(2, listOf(a, b)), listOf("B"))
+        forward(page(2, listOf(a, b), current), listOf("B"))
+        // No start and no current result ID: cannot carry a (job, null) settlement forward.
+        val retry = a.copy(result_message_id = null)
+        forward(page(2, listOf(retry, b)), listOf("A", "B"))
+        forward(page(2, listOf(retry, b), current), listOf("A", "B"))
+        // If the same exact ID is now observed with a start time, refine the verified
+        // result's identity; do not replay the promotion or let a subsequent empty page revive it.
+        val started = a.copy(status = "running", started_at = secondStart)
+        forward(page(2, listOf(started, b), current), listOf("B"))
+        forward(page(2, listOf(started.copy(result_message_id = null), b)), listOf("B"))
+        forward(page(2, listOf(retry, b)), listOf("A", "B"))
+        p.pages.addLast(page(0, emptyList(), reset = true))
+        forward(page(2, listOf(retry, b), old, current), listOf("A", "B"))
+        forward(page(2, listOf(a, b)), listOf("B")) // exact link can also arrive after reset
+    }
+
+    @Test fun job_only_link_needs_comparable_time_but_an_exact_id_can_resolve_it() = runBlocking {
+        val p = ForwardPort(); val h = ConversationHolder("c", p) {}
+        val a = snapshot("A", secondStart)
+        val unknownTime = msg("M", 1, "A", "")
+        p.pages.addLast(page(1, listOf(a), unknownTime)); h.refresh()
+        assertTrue(h.state.value.failures.isEmpty())
+        assertEquals(listOf("A"), h.state.value.agents.active.map { it.id })
+        p.pages.addLast(page(1, listOf(a.copy(result_message_id = "M")))); h.refresh()
+        assertTrue(h.state.value.failures.isEmpty())
+        assertTrue(h.state.value.agents.active.isEmpty())
+        assertEquals(listOf("M"), h.state.value.timeline.messages.map { it.id })
+        assertTrue(h.state.value.agents.arrivals.isEmpty())
     }
 }
