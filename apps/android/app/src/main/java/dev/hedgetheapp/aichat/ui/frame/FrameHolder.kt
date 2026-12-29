@@ -8,6 +8,7 @@ import dev.hedgetheapp.aichat.core.network.ApiResult
 import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.ui.AppDestination
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -15,6 +16,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
 
 internal sealed interface Section<out T> {
     data object Loading : Section<Nothing>
@@ -72,6 +75,27 @@ internal class FrameHolder(
     private val mutable = MutableStateFlow(FrameState())
     val state = mutable.asStateFlow()
 
+    // This holder is remembered inside the signed-in frame, not the process/AppServices
+    // or a lifecycle STARTED block. All updates and expiry decisions are on Main.
+    private val vmMutable = MutableStateFlow(VmHistory())
+    val vmHistory = vmMutable.asStateFlow()
+
+    /** false ends polling (this frame is no longer authenticated). */
+    suspend fun recordVm(response: ApiResult<JsonElement>, observed: Long): Boolean {
+        if (mutable.value.expired) return false
+        if (response is ApiResult.Err && vmError(response) == VmError.AuthExpired) {
+            expireOnce()
+            return false
+        }
+        val prior = vmMutable.value
+        val next = withContext(Dispatchers.Default) { prior.after(response, observed) }
+        currentCoroutineContext().ensureActive()
+        if (mutable.value.expired) return false
+        // An obsolete poll must neither restore cleared history nor overwrite a newer one.
+        if (vmMutable.value === prior) vmMutable.value = next
+        return true
+    }
+
     private suspend fun <T, R> fetch(
         call: suspend () -> ApiResult<T>,
         value: (T) -> R,
@@ -102,6 +126,7 @@ internal class FrameHolder(
     fun expireOnce() {
         if (mutable.value.expired) return
         mutable.value = FrameState(expired = true)
+        vmMutable.value = VmHistory()
         onAuthExpired()
     }
 

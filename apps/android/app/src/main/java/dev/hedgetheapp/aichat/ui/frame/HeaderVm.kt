@@ -23,11 +23,9 @@ import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 private const val WindowSec = 150L // packages/shared/src/runner.ts: ONLINE_WINDOW_SEC
@@ -93,70 +91,93 @@ internal fun VmReading.display(now: Long) = VmUi(when {
     else -> VmKind.Offline
 })
 
-/** Visible conversation only. A deadline timer is independent of an in-flight (possibly slow) poll. */
-@Composable
-internal fun rememberHeaderVm(services: AppServices, onAuthExpired: () -> Unit): VmUi? {
-    val owner = LocalView.current.findViewTreeLifecycleOwner()
-    val expire by rememberUpdatedState(onAuthExpired)
-    var reading by remember { mutableStateOf<VmReading?>(null) }
-    var failedView by remember { mutableStateOf<VmUi?>(null) }
-    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    LaunchedEffect(services, owner) {
-        if (owner != null) owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var previousBeat: Heartbeat? = null
-            var lastConfirmed: VmUi? = null
-            try {
-                while (true) {
-                    val response = try {
-                        services.apiClient.getJson("/api/v1/runner/status")
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (_: Exception) { ApiResult.Err(HttpKind.UNKNOWN, -1, null) }
-                    currentCoroutineContext().ensureActive()
-                    val observed = SystemClock.elapsedRealtime()
-                    reading?.let { lastConfirmed = it.display(observed) }
-                    when (response) {
-                        is ApiResult.Ok -> {
-                            val previous = previousBeat
-                            val next = withContext(Dispatchers.Default) { parseVm(response.value, observed, previous) }
-                            reading = next
-                            failedView = null // missing/invalid response has no dot
-                            if (next != null) {
-                                next.beat?.let { previousBeat = it }
-                                lastConfirmed = next.display(SystemClock.elapsedRealtime())
-                            }
-                        }
-                        is ApiResult.Err -> {
-                            reading = null
-                            if (response.kind == HttpKind.AUTH_REQUIRED) {
-                                failedView = null
-                                expire()
-                                return@repeatOnLifecycle
-                            }
-                            // A 2xx that the transport could not decode or persist is not a known VM state.
-                            failedView = if (response.kind == HttpKind.NOT_FOUND || response.status in 200..299)
-                                null
-                            else lastConfirmed?.copy(stale = true) ?: VmUi(VmKind.ReadError)
-                        }
-                    }
-                    now = SystemClock.elapsedRealtime()
-                    delay(PollMs)
-                }
-            } finally {
-                reading = null
-                failedView = null
+internal enum class VmError { AuthExpired, Unavailable, FetchFailed }
+
+/**
+ * ApiClient.json returns the completely read raw string (including "") on malformed JSON.
+ * ApiClient.send returns null rawBody on a 2xx success-decoder IOException, and marks a
+ * cookie-persistence failure separately. Test the presence of the string, never log or
+ * interpret its contents here. No ApiResult or other caller's behavior needs changing.
+ */
+internal fun vmError(error: ApiResult.Err): VmError = when {
+    error.kind == HttpKind.AUTH_REQUIRED -> VmError.AuthExpired
+    error.kind == HttpKind.NOT_FOUND -> VmError.Unavailable
+    error.status in 200..299 && (error.rawBody != null || error.cookiePersistenceFailed) -> VmError.Unavailable
+    else -> VmError.FetchFailed
+}
+
+/** Last observation and the comparison deadline belong to the authenticated frame, not STARTED. */
+internal data class VmHistory(
+    val previousBeat: Heartbeat? = null,
+    val reading: VmReading? = null,
+    val lastConfirmed: VmUi? = null,
+    val failedView: VmUi? = null,
+) {
+    fun display(now: Long): VmUi? = failedView ?: reading?.display(now)
+
+    fun after(response: ApiResult<JsonElement>, observed: Long): VmHistory {
+        // While a valid report is current, age it against the monotonic time even
+        // if the next retrieval fails after resuming from the background.
+        val last = reading?.display(observed) ?: lastConfirmed
+        return when (response) {
+            is ApiResult.Ok -> {
+                val next = parseVm(response.value, observed, previousBeat)
+                copy(
+                    previousBeat = next?.beat ?: previousBeat,
+                    reading = next,
+                    lastConfirmed = next?.display(observed) ?: last,
+                    failedView = null,
+                )
+            }
+            is ApiResult.Err -> when (vmError(response)) {
+                VmError.AuthExpired -> VmHistory()
+                VmError.Unavailable -> copy(reading = null, lastConfirmed = last, failedView = null)
+                VmError.FetchFailed -> copy(
+                    reading = null,
+                    lastConfirmed = last,
+                    failedView = last?.copy(stale = true) ?: VmUi(VmKind.ReadError),
+                )
             }
         }
     }
-    val deadline = reading?.beat?.deadline
-    LaunchedEffect(deadline) {
+}
+
+/** Visible conversation only. History survives lifecycle restarts within this frame. */
+@Composable
+internal fun rememberHeaderVm(services: AppServices, holder: FrameHolder): VmUi? {
+    val owner = LocalView.current.findViewTreeLifecycleOwner()
+    val history by holder.vmHistory.collectAsState()
+    var now by remember(holder) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(services, holder, owner) {
+        if (owner != null) owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            // Re-evaluate the previous report immediately; do not give it a new deadline.
+            now = SystemClock.elapsedRealtime()
+            while (true) {
+                val response = try {
+                    services.apiClient.getJson("/api/v1/runner/status")
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    ApiResult.Err(HttpKind.UNKNOWN, -1, null)
+                }
+                currentCoroutineContext().ensureActive()
+                val observed = SystemClock.elapsedRealtime()
+                if (!holder.recordVm(response, observed)) return@repeatOnLifecycle
+                now = SystemClock.elapsedRealtime()
+                delay(PollMs)
+            }
+        }
+    }
+    // The deadline timer remains independent of the duration of the in-flight poll.
+    val deadline = history.reading?.beat?.deadline
+    LaunchedEffect(holder, deadline) {
         if (deadline != null) {
             val current = SystemClock.elapsedRealtime()
             if (deadline > current) delay(deadline - current)
             now = SystemClock.elapsedRealtime()
         }
     }
-    return failedView ?: reading?.display(now)
+    return history.display(now)
 }
 
 @Composable

@@ -1,7 +1,6 @@
 package dev.hedgetheapp.aichat.ui.frame
 
 import androidx.activity.OnBackPressedCallback
-import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.core.Animatable
@@ -42,6 +41,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.supervisorScope
 
@@ -149,38 +149,37 @@ internal fun NavigationFrame(
         val groups = remember(projects, chats) { groupDrawer(projects, chats) }
         val dest = nav.destination
         val tab = tabFor(dest)
-        val vm = if (dest is AppDestination.Conversation) rememberHeaderVm(services, holder::expireOnce) else null
+        val vm = if (dest is AppDestination.Conversation) rememberHeaderVm(services, holder) else null
         val imeVisible = WindowInsets.isImeVisible
         var confirmLogout by remember { mutableStateOf(false) }
         fun backTarget(): FrameBackTarget =
             frameBackTarget(motion.ownsBack(), settingsDepth(dest), confirmLogout)
 
-        // Always receive the next Back, including the instant a library drag changes offset
-        // before Compose can observe that change. Ownership itself is read at dispatch.
+        // A request can precede both DrawerState's target update and the next composition.
+        // Arm this callback in the event itself; track library-driven movement as well.
         val backOwner = checkNotNull(LocalOnBackPressedDispatcherOwner.current)
         val dispatcher = backOwner.onBackPressedDispatcher
         val lifecycleOwner = LocalLifecycleOwner.current
-        fun dismissConfirmation() { confirmLogout = false }
-        val latestConfirmationBack = rememberUpdatedState<() -> Boolean> {
-            // The shown dialog has its own window/dispatcher. Only if the frame is still
-            // receiving the event while confirmation is being shown, dismiss it identically.
-            if (confirmLogout) {
-                dismissConfirmation()
-                true
-            } else false
-        }
-        val latestDrawerOwned = rememberUpdatedState<() -> Boolean> { motion.ownsBack() }
+        val latestDrawerTarget = rememberUpdatedState<() -> Boolean> { backTarget() == FrameBackTarget.Drawer }
         val latestDrawerClose = rememberUpdatedState<() -> Unit> { motion.request(DrawerCommand.BackClose) }
         val drawerBack = remember(dispatcher) {
-            DrawerPriorityBackCallback(
-                dispatcher,
-                confirmationBack = { latestConfirmationBack.value() },
-                drawerOwned = { latestDrawerOwned.value() },
-                closeDrawer = { latestDrawerClose.value() },
-            )
+            object : OnBackPressedCallback(false) {
+                override fun handleOnBackPressed() {
+                    if (latestDrawerTarget.value()) {
+                        latestDrawerClose.value()
+                    } else {
+                        // A Back can arrive after settling but before the observer/recomposition.
+                        // Release this callback for exactly this event, preserving normal dispatch.
+                        isEnabled = false
+                        try { dispatcher.onBackPressed() }
+                        finally { isEnabled = latestDrawerTarget.value() }
+                    }
+                }
+            }
         }
         fun requestDrawer(action: DrawerCommand) {
             motion.request(action)
+            drawerBack.isEnabled = backTarget() == FrameBackTarget.Drawer
         }
         fun fromDrawer(d: AppDestination) {
             onVisit(d)
@@ -260,37 +259,16 @@ internal fun NavigationFrame(
             dispatcher.addCallback(lifecycleOwner, drawerBack)
             onDispose { drawerBack.remove() }
         }
+        SideEffect { drawerBack.isEnabled = latestDrawerTarget.value() }
+        LaunchedEffect(drawerBack) {
+            snapshotFlow { latestDrawerTarget.value() }.collect { drawerBack.isEnabled = it }
+        }
         if (confirmLogout) AlertDialog(
-            onDismissRequest = ::dismissConfirmation,
+            onDismissRequest = { confirmLogout = false },
             title = { Text("ログアウトしますか？") },
             confirmButton = { TextButton(onClick = { confirmLogout = false; onLogout() }) { Text("ログアウト") } },
             dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text("キャンセル") } },
         )
-    }
-}
-
-// The registered callback itself is the delivery gate. There is no observer or
-// render step between library movement and the next Back event.
-internal class DrawerPriorityBackCallback(
-    private val dispatcher: OnBackPressedDispatcher,
-    private val confirmationBack: () -> Boolean,
-    private val drawerOwned: () -> Boolean,
-    private val closeDrawer: () -> Unit,
-) : OnBackPressedCallback(true) {
-    override fun handleOnBackPressed() {
-        if (confirmationBack()) return
-        if (drawerOwned()) {
-            closeDrawer()
-            return
-        }
-        // At the completely closed state, hand this event to the original lower
-        // callback or Activity fallback. Temporarily exclude only this callback.
-        isEnabled = false
-        try {
-            dispatcher.onBackPressed()
-        } finally {
-            isEnabled = true
-        }
     }
 }
 

@@ -31,7 +31,6 @@ import dev.hedgetheapp.aichat.ui.conversation.Member
 import dev.hedgetheapp.aichat.ui.conversation.MemberColor
 import dev.hedgetheapp.aichat.ui.conversation.MembersApi
 import dev.hedgetheapp.aichat.ui.session.AppServices
-import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import java.text.BreakIterator
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -68,6 +67,12 @@ private suspend fun readHeader(services: AppServices, source: HeaderSource): Api
     }
 }
 
+// Empty and failed rosters both have no stack. This fact never gates the VM read or dot.
+internal fun rosterForHeader(response: ApiResult<List<Member>>): List<Member> = when (response) {
+    is ApiResult.Ok -> response.value
+    is ApiResult.Err -> emptyList()
+}
+
 @Composable
 internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthExpired: () -> Unit) {
     // Caller keys the entire subtree by signed-in identity, conversation ID and source.
@@ -79,10 +84,8 @@ internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthEx
             try {
                 val response = withContext(Dispatchers.IO) { readHeader(services, source) }
                 currentCoroutineContext().ensureActive()
-                when (response) {
-                    is ApiResult.Ok -> roster = response.value
-                    is ApiResult.Err -> if (response.kind == HttpKind.AUTH_REQUIRED) expire()
-                }
+                roster = rosterForHeader(response)
+                if (response is ApiResult.Err && response.kind == HttpKind.AUTH_REQUIRED) expire()
                 // Keep this snapshot only during the current visible lifecycle.
                 awaitCancellation()
             } catch (cancel: CancellationException) {
@@ -94,7 +97,7 @@ internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthEx
             }
         }
     }
-    if (roster.isNotEmpty()) MemberStack(roster)
+    if (geometry(roster.size) != null) MemberStack(roster)
 }
 
 internal data class StackGeometry(val width: Int, val diameter: Int, val step: Int)
@@ -146,16 +149,28 @@ private fun MemberStack(members: List<Member>) {
     }
 }
 
+// Values are the existing member palette (ChatColor.Member*) and neutral fallback.
+// A declared valid six-digit RGB is the circle's literal opaque color, not a soft tint.
+internal data class HeaderAvatarInk(val foreground: Int, val background: Int)
+private val memberRgb = Regex("^#[0-9a-fA-F]{6}$")
+
+internal fun avatarInk(value: MemberColor?): HeaderAvatarInk {
+    val key = (value as? MemberColor.UnverifiedKey)?.key
+    val rgb = when (key?.lowercase(Locale.ROOT)) {
+        "blue" -> 0x1967D2
+        "green" -> 0x137333
+        "purple" -> 0x7627BB
+        "amber" -> 0xB06000
+        "rose" -> 0xC5221F
+        else -> key?.takeIf { memberRgb.matches(it) }?.substring(1)?.toIntOrNull(16)
+    }
+    return if (rgb != null) HeaderAvatarInk(0xFFFFFFFF.toInt(), 0xFF000000.toInt() or rgb)
+    else HeaderAvatarInk(0xFF5F6368.toInt(), 0xFFF0F4F9.toInt())
+}
+
 @Composable
 private fun Avatar(member: Member, size: Dp, modifier: Modifier = Modifier) {
-    val (foreground, background) = when ((member.theme_color as? MemberColor.UnverifiedKey)?.key?.lowercase(Locale.ROOT)) {
-        "blue", "#1967d2" -> ChatColor.MemberBlue to ChatColor.MemberBlueSoft
-        "green", "#137333" -> ChatColor.MemberGreen to ChatColor.MemberGreenSoft
-        "purple", "#7627bb" -> ChatColor.MemberPurple to ChatColor.MemberPurpleSoft
-        "amber", "#b06000" -> ChatColor.MemberAmber to ChatColor.MemberAmberSoft
-        "rose", "#c5221f" -> ChatColor.MemberRose to ChatColor.MemberRoseSoft
-        else -> ChatColor.SubtleForeground to ChatColor.SurfaceSubtle
-    }
+    val ink = avatarInk(member.theme_color)
     val initial = remember(member.name) {
         val name = member.name.trim()
         if (name.isEmpty()) "?" else {
@@ -164,8 +179,8 @@ private fun Avatar(member: Member, size: Dp, modifier: Modifier = Modifier) {
             name.substring(0, it.next())
         }
     }
-    Surface(modifier.size(size).clearAndSetSemantics {}, shape = CircleShape, color = background,
-        contentColor = foreground) {
+    Surface(modifier.size(size).clearAndSetSemantics {}, shape = CircleShape, color = Color(ink.background),
+        contentColor = Color(ink.foreground)) {
         Box(contentAlignment = Alignment.Center) {
             Text(initial, fontSize = if (size <= 22.dp) 10.sp else 12.5.sp,
                 lineHeight = if (size <= 22.dp) 13.sp else 16.sp,
