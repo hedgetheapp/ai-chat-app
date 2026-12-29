@@ -118,10 +118,22 @@ internal val OUTBOX_MIGRATION_1_2 = object : Migration(1, 2) {
 }
 
 // Add the multi-recipient JSON column and backfill it from the legacy single recipient.
+// The backfill runs in Kotlin (not json_array) so it works on SQLite builds without JSON1.
 internal val OUTBOX_MIGRATION_2_3 = object : Migration(2, 3) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE outbox_entry ADD COLUMN recipientMemberIdsJson TEXT NOT NULL DEFAULT '[]'")
-        db.execSQL("UPDATE outbox_entry SET recipientMemberIdsJson = json_array(recipientMemberId)")
+        val updates = mutableListOf<Pair<String, String>>()
+        db.query("SELECT messageId, recipientMemberId FROM outbox_entry").use { cursor ->
+            while (cursor.moveToNext()) {
+                updates += cursor.getString(0) to encodeRecipientIds(listOf(cursor.getString(1)))
+            }
+        }
+        for ((messageId, json) in updates) {
+            db.execSQL(
+                "UPDATE outbox_entry SET recipientMemberIdsJson = ? WHERE messageId = ?",
+                arrayOf<Any>(json, messageId),
+            )
+        }
     }
 }
 
