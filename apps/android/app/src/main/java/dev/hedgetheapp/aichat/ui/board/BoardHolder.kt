@@ -697,8 +697,9 @@ internal class BoardHolder(
     }
 
     /**
-     * §4 order is fixed: generate the operation_id, persist the record, and
-     * only send after the save succeeded. A failed save sends nothing.
+     * §4 order is fixed: consult the store for an outstanding record,
+     * generate the operation_id, persist the record, and only send after
+     * the save succeeded. A failed save sends nothing.
      */
     fun approve() {
         val detail = now.detail ?: return
@@ -710,8 +711,6 @@ internal class BoardHolder(
             change { it.copy(approvalNotice = "承認の記録を保存できないため、送信していません。") }
             return
         }
-        val record = PendingApproval(job.id, java.util.UUID.randomUUID().toString(),
-            target.document_id, target.revision)
         change { it.copy(approving = true, approvalNotice = null) }
         scope.launch {
             // Mandatory 5-2 (round 10): the sheet flags are not the only
@@ -723,6 +722,11 @@ internal class BoardHolder(
             // different operation_id must never replace it. A
             // known-unsent remnant is cleaned by syncPending first and
             // the new operation proceeds only once the store is free.
+            // Round 11 (mandatory 5-2): the operation_id is minted only
+            // AFTER this store check — the round-10 code generated the
+            // UUID first, so the claimed order "check, then mint" did
+            // not match the code. Now it does: check -> mint -> save ->
+            // send (§4-2).
             when (store.load(job.id)) {
                 is PendingApprovalLoad.Present, PendingApprovalLoad.Unreadable -> {
                     syncPending(job.id, resume = false)
@@ -738,6 +742,8 @@ internal class BoardHolder(
                 }
                 PendingApprovalLoad.None -> Unit
             }
+            val record = PendingApproval(job.id, java.util.UUID.randomUUID().toString(),
+                target.document_id, target.revision)
             // The record is a few hundred bytes in one small file; the save stays
             // on the holder's confined dispatcher so ordering is deterministic:
             // generate -> save -> only then send.

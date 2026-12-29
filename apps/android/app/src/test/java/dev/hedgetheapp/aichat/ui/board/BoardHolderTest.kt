@@ -525,6 +525,31 @@ class BoardHolderTest {
         scope.cancel()
     }
 
+    @Test fun loneCommitEvidenceRecoversAndResendsSameOperationOnReopen() {
+        // Mandatory 21 (round 11 regression table): A's save committed
+        // and its POST response was lost; the body and the marker file
+        // were then lost too, leaving a lone commit channel. Before
+        // round 11 this loaded Unreadable forever: no resend, no manual
+        // re-check, no termination outcome was reachable from a fresh
+        // process. The recovery copy written at the commit point now
+        // restores the record, so reopening resends the SAME
+        // operation_id and the success response settles it (§5 (a)).
+        val dir = java.nio.file.Files.createTempDirectory("u28-r21").toFile()
+        val fileStore = FileApprovalPendingStore(dir, "scope")
+        val recordA = PendingApproval("j", "opA", "doc1", 3)
+        assertTrue(fileStore.save(recordA))
+        assertTrue(fileStore.fileFor("j").delete())
+        assertTrue(java.io.File(fileStore.fileFor("j").path + ".failed").delete())
+        assertEquals(PendingApprovalLoad.Present(recordA), fileStore.load("j"))
+        val f = ApproveFixture(store = fileStore)
+        f.approveResponse = { ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200) }
+        val h = f.holder() // reopening the detail auto-resends the SAME operation_id
+        assertEquals(listOf("opA"), f.approveCalls)
+        assertEquals(PendingApprovalLoad.None, fileStore.load("j"))
+        assertTrue(h.flow.value.approved)
+        dir.deleteRecursively()
+    }
+
     @Test fun fingerprintMismatchKeepsRecordAndNeverMintsNewOperationId() {
         val f = ApproveFixture()
         f.approveResponse = { conflict("fingerprint_mismatch") }
