@@ -206,7 +206,8 @@ class ProposalApplyStoreTest {
                         ApplyOrganizationItemResult("re-1", "applied", task_id = "t-1"),
                         ApplyOrganizationItemResult("link-1", "applied", task_id = "t-1", document_id = "doc-1")
                     )
-                )
+                ),
+                200
             )
         }
         assertTrue(started)
