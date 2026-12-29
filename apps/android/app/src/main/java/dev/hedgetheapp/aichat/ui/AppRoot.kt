@@ -181,6 +181,13 @@ private fun SignedInFrame(services: AppServices, session: SessionState.SignedIn,
     var nav by remember { mutableStateOf(FrameNavigation()) }
     val expire = remember(holder, session) { { holder.onAuthExpired(session) } }
 
+    // U-24: a note chip tap posts the note id; bring the notes tab forward and
+    // let NotesScreen consume the request and open the editor (S18).
+    val noteOpen by services.noteOpenRequest.collectAsState()
+    LaunchedEffect(noteOpen) {
+        if (noteOpen != null) nav = nav.visit(AppDestination.Notes)
+    }
+
     LaunchedEffect(services, session) {
         val main = try { services.conversationApi.main() }
             catch (cancelled: CancellationException) { throw cancelled }

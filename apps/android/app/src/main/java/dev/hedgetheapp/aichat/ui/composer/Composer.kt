@@ -39,14 +39,22 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
+import dev.hedgetheapp.aichat.ui.notes.NoteCandidate
+import dev.hedgetheapp.aichat.ui.notes.NoteTrigger
+import dev.hedgetheapp.aichat.ui.notes.filterNoteCandidates
+import dev.hedgetheapp.aichat.ui.notes.insertNoteReference
+import dev.hedgetheapp.aichat.ui.notes.noteBackspaceDelete
+import dev.hedgetheapp.aichat.ui.notes.noteTriggerAt
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import kotlin.math.roundToInt
 
@@ -65,6 +73,7 @@ internal fun Composer(
     sendEnabled: Boolean, sending: Boolean, onSend: () -> Unit,
     modifier: Modifier = Modifier,
     quotePreview: (@Composable () -> Unit)? = null,
+    noteCandidates: List<NoteCandidate> = emptyList(),
 ) {
     var expanded by remember { mutableStateOf(false) }
     val visible = expanded && canPick
@@ -77,6 +86,37 @@ internal fun Composer(
     var width by remember { mutableIntStateOf(0) }
     val transition = remember { MutableTransitionState(false) }
     transition.targetState = visible
+    // The draft itself stays a plain String in the screens/holders; the field
+    // keeps a TextFieldValue locally so the caret is available for the `/`
+    // note trigger (U-24) and for one-press note-token deletion.
+    var field by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
+    LaunchedEffect(value) {
+        if (value != field.text) field = TextFieldValue(value, TextRange(value.length))
+    }
+    fun applyField(next: TextFieldValue) {
+        val prev = field
+        var applied = next
+        if (prev.selection.collapsed && next.selection.collapsed && prev.selection.start >= 1 &&
+            next.text.length == prev.text.length - 1 &&
+            next.text == prev.text.removeRange(prev.selection.start - 1, prev.selection.start)) {
+            noteBackspaceDelete(prev.text, prev.selection.start)?.let { (text, caret) ->
+                applied = TextFieldValue(text, TextRange(caret))
+            }
+        }
+        field = applied
+        if (applied.text != prev.text) onValueChange(applied.text)
+    }
+    val noteTrigger = if (field.selection.collapsed) noteTriggerAt(field.text, field.selection.start) else null
+    val noteMatches = if (noteTrigger != null) filterNoteCandidates(noteCandidates, noteTrigger.query)
+        else emptyList()
+    val noteVisible = noteTrigger != null && noteMatches.isNotEmpty() && !visible
+    val noteTransition = remember { MutableTransitionState(false) }
+    noteTransition.targetState = noteVisible
+    // Snapshot so the exit animation keeps its rows after the trigger is gone.
+    var notePopupData by remember { mutableStateOf<Pair<NoteTrigger, List<NoteCandidate>>?>(null) }
+    LaunchedEffect(noteTrigger, noteMatches) {
+        if (noteTrigger != null && noteMatches.isNotEmpty()) notePopupData = noteTrigger to noteMatches
+    }
     // The anchor is the decorated frame, not the screen or the 26dp button.
     Box(modifier.fillMaxWidth()) {
         Box(Modifier.fillMaxWidth().onGloballyPositioned {
@@ -105,14 +145,14 @@ internal fun Composer(
                 }
                 val style = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, color = ink)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                    BasicTextField(value = value, onValueChange = onValueChange,
+                    BasicTextField(value = field, onValueChange = { applyField(it) },
                         modifier = Modifier.weight(1f).heightIn(min = 28.dp),
                         enabled = editable, singleLine = false, maxLines = 5, textStyle = style,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
                         cursorBrush = SolidColor(ChatColor.Accent),
                         decorationBox = { inner ->
                             Box(contentAlignment = Alignment.CenterStart) {
-                                if (value.isEmpty()) Text("メッセージを入力", color = subtle, style = style)
+                                if (field.text.isEmpty()) Text("メッセージを入力", color = subtle, style = style)
                                 inner()
                             }
                         })
@@ -149,6 +189,47 @@ internal fun Composer(
                                     Text(item.menuLabel, Modifier.weight(1f), color = ink, maxLines = 1,
                                         overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
                                     if (selected) Text("✓", color = ChatColor.Accent)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val noteData = notePopupData
+            if ((noteVisible || noteTransition.currentState || !noteTransition.isIdle) &&
+                noteData != null && top > gap && width > 0) {
+                // focusable = false: the user keeps typing to narrow the query.
+                Popup(popupPositionProvider = remember(gap) { AboveComposer(gap) },
+                    onDismissRequest = {}, properties = PopupProperties(focusable = false)) {
+                    AnimatedVisibility(visibleState = noteTransition,
+                        enter = fadeIn(tween(140)) + slideInVertically(tween(140)) { gap },
+                        exit = fadeOut(tween(100)) + slideOutVertically(tween(100)) { exitOffset }) {
+                        val shape = RoundedCornerShape(14.dp)
+                        Column(Modifier.width(minOf(272.dp, with(density) { width.toDp() }))
+                            .heightIn(max = minOf(320.dp, with(density) { (top - gap).toDp() }))
+                            .shadow(6.dp, shape).background(Color.White, shape)
+                            .border(1.dp, Color(0xFFD6DEEA), shape).clip(shape)
+                            .verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
+                            Text("ノートを参照", Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                color = subtle, fontSize = 11.sp, lineHeight = 14.sp)
+                            noteData.second.forEach { candidate ->
+                                Row(Modifier.fillMaxWidth().clickable(enabled = noteVisible) {
+                                    val inserted = insertNoteReference(field.text, noteData.first, candidate)
+                                    if (inserted != null) {
+                                        val next = TextFieldValue(inserted.first, TextRange(inserted.second))
+                                        field = next
+                                        onValueChange(next.text)
+                                    }
+                                }.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(LucideIcons.FileText, null, Modifier.size(16.dp), tint = ChatColor.Accent)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(candidate.title, Modifier.weight(1f), color = ink, maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                                    if (candidate.aiReference || candidate.favorite) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Icon(LucideIcons.Pin, null, Modifier.size(13.dp), tint = subtle)
+                                    }
                                 }
                             }
                         }
