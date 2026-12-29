@@ -38,6 +38,7 @@ data class BoardColumn(
     val growth: Growth,
     val action_required_count: Long,
     val groups: Groups,
+    val connection_label: String? = null,
 )
 
 @Serializable
@@ -235,6 +236,7 @@ data class Card(
     val related_notes: List<NoteRef>,
     @kotlinx.serialization.SerialName("execution_session")
     private val sessionWire: CardExecution? = null,
+    val current_stage: String? = null,
 ) {
     init {
         require(sessionWire == null || (!sessionWire.has_session && sessionWire.id == null) ||

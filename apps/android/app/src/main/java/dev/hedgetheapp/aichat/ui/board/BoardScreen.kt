@@ -99,7 +99,7 @@ fun BoardScreen(services: AppServices, projectId: String, onAuthExpired: () -> U
                     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                         Text(listOfNotNull(current.name, current.role_title).joinToString(" · "),
                             style = MaterialTheme.typography.titleSmall)
-                        Text("接続先：未確認　モデル：" + model + effort, style = MaterialTheme.typography.bodySmall)
+                        Text("接続先：${current.connection_label.orEmpty().ifEmpty { "未確認" }}　モデル：$model$effort", style = MaterialTheme.typography.bodySmall)
                         Text(activity, style = MaterialTheme.typography.bodySmall, color = ChatColor.MutedForeground)
                     }
                 }
@@ -280,7 +280,7 @@ private fun BoardEntry(card: BoardCard, section: String, name: String?, open: ()
                 Text("経過 " + elapsedLabel(it.toLong()), fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall)
             }
-            if (running) Text("現在工程：未確認", maxLines = 1, style = MaterialTheme.typography.bodySmall,
+            if (running) Text("現在工程：${card.current_stage ?: "工程未確認"}", maxLines = 1, style = MaterialTheme.typography.bodySmall,
                 color = ChatColor.MutedForeground)
             if (confirm || (!running && isJob) || conv != null) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
