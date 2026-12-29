@@ -18,8 +18,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.hedgetheapp.aichat.core.model.ApplyOrganizationItemResult
+import dev.hedgetheapp.aichat.core.model.LinkDocumentItem
+import dev.hedgetheapp.aichat.core.model.ProposalTaskRef
+import dev.hedgetheapp.aichat.core.model.ReorderProposalItem
 import dev.hedgetheapp.aichat.core.model.TaskOrganizeProposal
-import dev.hedgetheapp.aichat.core.model.resolveSendSelection
+import dev.hedgetheapp.aichat.core.model.allItemKeys
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import dev.hedgetheapp.aichat.ui.theme.ChatShape
 import java.time.DayOfWeek
@@ -38,15 +41,21 @@ fun ProposalCard(
     applying: Boolean,
     appliedKeys: Set<String>,
     failures: Map<String, ApplyOrganizationItemResult>,
+    pendingSelection: Set<String>? = null,
     error: String?,
     onAdjust: () -> Unit,
     onApply: () -> Unit
 ) {
-    val sendSelection = resolveSendSelection(proposal, selection, appliedKeys)
-    val applyEnabled = !applying && sendSelection.isNotEmpty()
+    // Items this proposal can never resolve are excluded from the send
+    // selection (they need a fresh proposal on the latest state).
+    val sendSelection = sendableProposalSelection(proposal, selection, appliedKeys, failures)
+    val allApplied = proposal.allItemKeys().isNotEmpty() &&
+        appliedKeys.containsAll(proposal.allItemKeys().toSet())
+    val applyEnabled = !applying && (pendingSelection != null || sendSelection.isNotEmpty())
     val applyLabel = when {
         applying -> "反映中"
-        sendSelection.isEmpty() && appliedKeys.isNotEmpty() && failures.isEmpty() -> "反映済み"
+        pendingSelection != null -> "未確定の${pendingSelection.size}件を再送して確認"
+        allApplied && failures.isEmpty() -> "反映済み"
         else -> "${sendSelection.size}件を反映"
     }
 
@@ -100,7 +109,7 @@ fun ProposalCard(
                     applied = item.item_key in appliedKeys,
                     failure = failures[item.item_key],
                     onToggle = onToggle,
-                    title = "タスクの並び替え（${item.ordered_tasks.size}件の順序）",
+                    title = reorderItemTitle(proposal, item),
                     label = "並び替え"
                 )
             }
@@ -113,14 +122,29 @@ fun ProposalCard(
                     applied = item.item_key in appliedKeys,
                     failure = failures[item.item_key],
                     onToggle = onToggle,
-                    title = "ノートをタスクに紐づけ",
+                    title = linkItemTitle(proposal, item),
                     label = "ノート紐づけ"
                 )
             }
 
-            if (failures.isNotEmpty()) {
+            if (pendingSelection != null && !applying) {
                 Text(
-                    text = "未反映の項目があります。理由を確認して、必要な項目だけ再試行できます。",
+                    text = "前回の反映（${pendingSelection.size}件）の結果が未確定です。再送すると同じ内容で結果を確認します（内容は変更されません）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatColor.StateFailedForeground
+                )
+            }
+
+            if (failures.isNotEmpty()) {
+                val retryable = failures.values.any { isRetryableApplyFailure(it) }
+                val nonRetryable = failures.values.any { isNonRetryableApplyFailure(it) }
+                val guidance = buildString {
+                    append("未反映の項目があります。")
+                    if (retryable) append("再試行できる項目は、必要な項目だけ選んで再送できます。")
+                    if (nonRetryable) append("「再提案が必要」と表示された項目は、この提案では再試行しても解消しません。最新の状態で提案を作り直して再確認してください。")
+                }
+                Text(
+                    text = guidance,
                     style = MaterialTheme.typography.bodySmall,
                     color = ChatColor.StateFailedForeground
                 )
@@ -229,6 +253,14 @@ private fun ProposalItemRow(
                 style = MaterialTheme.typography.bodySmall,
                 color = ChatColor.StateFailedForeground
             )
+            if (isNonRetryableApplyFailure(failure)) {
+                Text(
+                    text = "この項目は再提案が必要です（同じ提案の再試行では解消しません）",
+                    modifier = Modifier.padding(start = 12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatColor.StateFailedForeground
+                )
+            }
         }
     }
 }
@@ -242,6 +274,37 @@ private fun applyFailureLabel(failure: ApplyOrganizationItemResult): String {
         else -> failure.status
     }
     return if (failure.reason != null) status + "（" + failure.reason + "）" else status
+}
+
+/** Short, recognisable form of an id the proposal carries no title for. */
+internal fun shortId(id: String): String =
+    if (id.length > 8) id.take(8) + "…" else id
+
+/**
+ * Identifiable label for a task reference inside a proposal: a reference
+ * to a new-task item resolves to that item's title; an existing task is
+ * shown by its (shortened) id, which is all the proposal carries.
+ */
+internal fun proposalTaskRefLabel(proposal: TaskOrganizeProposal, ref: ProposalTaskRef): String {
+    ref.item_key?.let { itemKey ->
+        proposal.add_user_tasks.firstOrNull { it.item_key == itemKey }?.let { return "「${it.title}」" }
+        proposal.delegate_ai_tasks.firstOrNull { it.item_key == itemKey }?.let { return "「${it.title}」" }
+        return "新規タスク（${shortId(itemKey)}）"
+    }
+    ref.task_id?.let { return "タスク（ID: ${shortId(it)}）" }
+    return "タスク（参照不明）"
+}
+
+/** Link rows must identify BOTH the note and the task it attaches to. */
+internal fun linkItemTitle(proposal: TaskOrganizeProposal, item: LinkDocumentItem): String =
+    "ノート（ID: ${shortId(item.document_id)}）を" +
+        proposalTaskRefLabel(proposal, item.task) + "に紐づけ"
+
+/** Reorder rows must show the resulting order, not just a count. */
+internal fun reorderItemTitle(proposal: TaskOrganizeProposal, item: ReorderProposalItem): String {
+    if (item.ordered_tasks.isEmpty()) return "タスクの並び替え（0件）"
+    val order = item.ordered_tasks.joinToString(" → ") { proposalTaskRefLabel(proposal, it) }
+    return "並び替え後の順序：$order"
 }
 
 private fun formatTargetDate(targetDate: String): String {

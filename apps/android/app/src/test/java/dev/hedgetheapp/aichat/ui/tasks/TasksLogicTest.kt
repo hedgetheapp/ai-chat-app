@@ -47,10 +47,29 @@ class TasksLogicTest {
     // ---- Required 3: drag target from actual row placements ----
 
     private val placements = listOf(
-        RowPlacement("A", topPx = 0, heightPx = 100),
-        RowPlacement("B", topPx = 108, heightPx = 40),
-        RowPlacement("C", topPx = 156, heightPx = 100),
+        RowPlacement("A", indexInGroup = 0, topPx = 0, heightPx = 100),
+        RowPlacement("B", indexInGroup = 1, topPx = 108, heightPx = 40),
+        RowPlacement("C", indexInGroup = 2, topPx = 156, heightPx = 100),
     )
+
+    @Test
+    fun dragTargetWithUnplacedRowsUsesFullGroupIndex() {
+        // Reviewer reproduction: full order [A,B,C,D,E,F], only [A,D,E,F]
+        // are placed (B and C are off-screen / unmeasured). Dragging E
+        // below F must target full index 5; the old subset-count logic
+        // returned 3 with neighbours (C,D).
+        val subset = listOf(
+            RowPlacement("A", indexInGroup = 0, topPx = 0, heightPx = 50),
+            RowPlacement("D", indexInGroup = 3, topPx = 300, heightPx = 50),
+            RowPlacement("E", indexInGroup = 4, topPx = 358, heightPx = 50),
+            RowPlacement("F", indexInGroup = 5, topPx = 416, heightPx = 50),
+        )
+        assertEquals(5, dragTargetIndex(subset, "E", 100f))
+        // A small drag that does not pass F's centre keeps E at index 4.
+        assertEquals(4, dragTargetIndex(subset, "E", 10f))
+        // Dragging F up past E's centre only (D's centre not passed) -> 4.
+        assertEquals(4, dragTargetIndex(subset, "F", -80f))
+    }
 
     @Test
     fun dragTargetUsesActualHeightsNotMovingRowHeight() {
@@ -131,14 +150,69 @@ class TasksLogicTest {
     @Test
     fun quickAddOperationIdReuseRules() {
         val day = LocalDate.of(2026, 1, 1)
-        val pending = PendingQuickAdd("buy milk", day, "op-1")
-        assertEquals("op-1", quickAddOperationId(pending, "buy milk", day) { "op-new" })
+        val pendings = listOf(
+            PendingQuickAdd("buy milk", day, "op-1"),
+            PendingQuickAdd("water plants", day, "op-2"),
+        )
+        assertEquals("op-1", quickAddOperationId(pendings, "buy milk", day) { "op-new" })
+        assertEquals("op-2", quickAddOperationId(pendings, "water plants", day) { "op-new" })
         // Different title or different day is a new operation.
-        assertEquals("op-new", quickAddOperationId(pending, "other", day) { "op-new" })
+        assertEquals("op-new", quickAddOperationId(pendings, "other", day) { "op-new" })
         assertEquals(
             "op-new",
-            quickAddOperationId(pending, "buy milk", day.plusDays(1)) { "op-new" },
+            quickAddOperationId(pendings, "buy milk", day.plusDays(1)) { "op-new" },
         )
-        assertEquals("op-new", quickAddOperationId(null, "buy milk", day) { "op-new" })
+        assertEquals("op-new", quickAddOperationId(emptyList(), "buy milk", day) { "op-new" })
+    }
+
+    // ---- Required 7: delay until the next Tokyo midnight ----
+
+    @Test
+    fun nextTokyoMidnightDelayTargetsComingMidnight() {
+        // 2026-12-29T14:30Z = 23:30 Tokyo: 30 minutes to midnight.
+        assertEquals(
+            30 * 60 * 1000L,
+            nextTokyoMidnightDelayMillis(Instant.parse("2026-12-29T14:30:00Z")),
+        )
+        // Just after Tokyo midnight: almost a full day remains.
+        val delay = nextTokyoMidnightDelayMillis(Instant.parse("2026-12-29T15:00:01Z"))
+        assertEquals(24 * 60 * 60 * 1000L - 1000L, delay)
+    }
+
+    // ---- Required 5: unsaved fields survive a committed date move ----
+
+    @Test
+    fun editReapplyAfterMoveKeepsUnsavedFieldsOnly() {
+        // Baseline AFTER the move: new date + new revision, old title/text.
+        val moved = task("A").copy(
+            title = "old title",
+            description_md = "old description",
+            scheduled_date = "2026-01-02",
+            revision = 2,
+        )
+        val edit = TaskEdit(
+            title = "new title",
+            descriptionMd = "new description",
+            projectId = null,
+            day = LocalDate.of(2026, 1, 2),
+            deferred = false,
+        )
+        val reapply = editReapplyAfterMove("A", moved, edit)
+        assertEquals(
+            setOf(TaskEditField.TITLE, TaskEditField.DESCRIPTION),
+            reapply!!.dirtyFields,
+        )
+        assertEquals("new title", reapply.edit.title)
+        assertEquals("new description", reapply.edit.descriptionMd)
+
+        // Nothing left unsaved -> no reapply.
+        val clean = TaskEdit(
+            title = "old title",
+            descriptionMd = "old description",
+            projectId = null,
+            day = LocalDate.of(2026, 1, 2),
+            deferred = false,
+        )
+        assertNull(editReapplyAfterMove("A", moved, clean))
     }
 }
