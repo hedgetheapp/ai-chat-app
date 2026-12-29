@@ -2,6 +2,8 @@ package dev.hedgetheapp.aichat.ui.conversation
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
@@ -26,6 +28,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -75,6 +79,8 @@ internal class ThreadEntry(private val rootMessageId: String, replyCount: Long?)
 internal fun threadEntryFor(rootId: String, countFor: (String) -> Long?) =
     ThreadEntry(rootId, countFor(rootId))
 
+private data class QuoteJumpRequest(val id: String, val serial: Long)
+
 @Composable
 fun ConversationScreen(
     services: AppServices, conversationId: String, onAuthExpired: () -> Unit,
@@ -96,6 +102,12 @@ internal fun ConversationScreenActions(
     val auth by rememberUpdatedState(onAuthExpired)
     val holder = remember { ConversationHolder(conversationId, ConversationServices(services, conversationId)) { auth() } }
     val s by holder.state.collectAsState()
+    // Single Quote route. The existing onQuoteReply hook stays an observer of the action;
+    // the production wrapper supplies a no-op and only this keyed holder writes the quote state.
+    val routeQuoteReply: (String) -> Unit = { messageId ->
+        holder.selectQuote(messageId)
+        onQuoteReply(messageId)
+    }
     var panel by remember { mutableStateOf<ActionPanel?>(null) }
     val selected = findTarget(s.timeline.messages, panel?.id) { it.id }
     LaunchedEffect(panel, selected?.id) {
@@ -115,6 +127,49 @@ internal fun ConversationScreenActions(
     val reduced = rememberReduceMotionEnabled()
     val syncUnknown = Operation.SYNC in s.failures
     val arrivals = remember(s.agents.arrivals) { s.agents.arrivals.associateBy { it.messageId } }
+    val members = remember(s.recipients) { s.recipients.associateBy { it.id } }
+    val memberNames = remember(members) { members.mapValues { it.value.name } }
+    val loaded = remember(s.timeline.messages) { s.timeline.messages.associateBy { it.id } }
+    val latestOrdered by rememberUpdatedState(ordered)
+    val latestReduced by rememberUpdatedState(reduced)
+    var jumpSerial by remember { mutableStateOf(0L) }
+    var jump by remember { mutableStateOf<QuoteJumpRequest?>(null) }
+    var flashing by remember { mutableStateOf<QuoteJumpRequest?>(null) }
+    val flashAlpha = remember { Animatable(0f) }
+    val requestJump: (String) -> Unit = { id ->
+        // Never fetch a missing target; verify against the live holder, not a stale click closure.
+        if (loadedQuoteSource(holder.state.value.timeline.messages, conversationId, id) != null) {
+            jumpSerial += 1
+            jump = QuoteJumpRequest(id, jumpSerial)
+        }
+    }
+    LaunchedEffect(jump) {
+        val request = jump ?: return@LaunchedEffect
+        flashing = null
+        flashAlpha.snapTo(0f)
+        // Resolve by ID in the latest reverse order; index 0 is the agent tail.
+        // Retry only a changed local layout, never an API fetch for the quotation.
+        var reached = false
+        for (attempt in 0..1) {
+            val index = quoteJumpIndex(latestOrdered, conversationId, request.id) ?: break
+            if (index >= list.layoutInfo.totalItemsCount) {
+                withFrameNanos { }
+                continue
+            }
+            if (latestReduced) list.scrollToItem(index) else list.animateScrollToItem(index)
+            reached = list.layoutInfo.visibleItemsInfo.any { it.key == request.id }
+            if (reached) break
+        }
+        if (reached && loadedQuoteSource(holder.state.value.timeline.messages, conversationId, request.id) != null) {
+            flashing = request
+            flashAlpha.snapTo(1f)
+            try {
+                if (latestReduced) delay(600L) else flashAlpha.animateTo(0f, tween(600, easing = ChatMotion.Easing))
+            } finally {
+                if (flashing == request) flashing = null
+            }
+        }
+    }
     // Reverse-layout item 0 is a presentation-only tail; all message keys/order stay unchanged.
     // Translate the previous near-top threshold by one and never count that tail as a message.
     LaunchedEffect(list, oldest, ordered.size, s.initialReady, s.timeline.canLoadOlder) {
@@ -136,7 +191,6 @@ internal fun ConversationScreenActions(
                 TextButton(onClick = { scope.launch { holder.retry(op) } }) { Text("再試行") }
             }
         }
-        val members = remember(s.recipients) { s.recipients.associateBy { it.id } }
         val zone = ZoneId.systemDefault()
         LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f), state = list, reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 12.dp)) {
@@ -161,11 +215,17 @@ internal fun ConversationScreenActions(
                     } else if (older != null) {
                         Spacer(Modifier.height(if (continuation) 6.dp else 12.dp))
                     }
+                    val quote = message.quote_message_id?.let { id ->
+                        quotePresentation(id, loaded[id]?.takeIf { it.conversation_id == conversationId }, memberNames)
+                    }
                     BubbleRow(message, here, here.memberId?.let(members::get), continuation,
                         threadEntryFor(message.id) { id -> s.timeline.replies[id] }, onOpenThread,
                         highlightOwnRow(panel, message.id, here.self),
                         { panel = ActionPanel(message.id) },
-                        arrivals[message.id], reduced)
+                        arrivals[message.id], reduced,
+                        quote = quote, quoteColor = palette(quote?.memberId?.let(members::get)?.theme_color).name,
+                        onQuoteJump = requestJump,
+                        flash = if (flashing?.id == message.id) flashAlpha.value else 0f)
                 }
             }
         }
@@ -176,6 +236,9 @@ internal fun ConversationScreenActions(
             }
             Spacer(Modifier.height(6.dp))
         }
+        val preview = s.quote?.let { quotePresentation(it.id, it, memberNames) }
+        QuotePreviewBar(preview, palette(preview?.memberId?.let(members::get)?.theme_color).name,
+            reduced, !s.sending, holder::clearQuote)
         Composer(
             value = s.text, onValueChange = holder::edit, editable = !s.sending,
             recipients = s.recipients.map { ComposerRecipient(it.id, it.name) },
@@ -199,13 +262,64 @@ internal fun ConversationScreenActions(
                     if (current == null) { panel = null; return@choose }
                     panel = nextPanel(shown, action)
                     when (action) {
-                        MessageAction.Quote -> onQuoteReply(current.id)
-                        MessageAction.Thread -> ThreadEntry(current.id, holder.state.value.timeline.replies[current.id])
+                        MessageAction.Quote -> routeQuoteReply(current.id)
+                        MessageAction.Thread -> threadEntryFor(current.id) { id -> holder.state.value.timeline.replies[id] }
                             .open(onOpenThread)
                         MessageAction.Copy -> copyWholeMessage(context, current.content_md)
                         MessageAction.Select -> Unit
                     }
                 })
+        }
+    }
+}
+
+@Composable
+private fun QuotePreviewBar(quote: QuotePresentation?, color: Color, reduced: Boolean,
+    editable: Boolean, clear: () -> Unit) {
+    // Retain the *visual* content through the 100ms exit. The holder has already cleared the quote.
+    var previous by remember { mutableStateOf<Pair<QuotePresentation, Color>?>(null) }
+    val visible = remember { androidx.compose.animation.core.MutableTransitionState(false) }
+    visible.targetState = quote != null
+    SideEffect { if (quote != null) previous = quote to color }
+    LaunchedEffect(visible.isIdle, visible.currentState, quote) {
+        if (visible.isIdle && !visible.currentState && quote == null) previous = null
+    }
+    val shown = quote?.let { it to color } ?: previous
+    AnimatedVisibility(visibleState = visible,
+        enter = if (reduced) EnterTransition.None else expandVertically(
+            animationSpec = tween(140, easing = ChatMotion.Easing), expandFrom = Alignment.Bottom),
+        exit = if (reduced) ExitTransition.None else shrinkVertically(
+            animationSpec = tween(100, easing = ChatMotion.Easing), shrinkTowards = Alignment.Bottom)) {
+        shown?.let { (item, ink) ->
+            QuoteCard(item, ink, preview = true, clearEnabled = editable && quote != null,
+                clear = clear, jump = {}, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp))
+        }
+    }
+}
+
+@Composable
+private fun QuoteCard(quote: QuotePresentation, lineColor: Color, preview: Boolean,
+    modifier: Modifier = Modifier, clearEnabled: Boolean = false, clear: () -> Unit = {}, jump: () -> Unit = {}) {
+    // Unavailable source still has a block, but no click action and no fabricated speaker/body.
+    val action = if (!preview && quote.loaded) Modifier.clickable(role = Role.Button,
+        onClickLabel = "引用元へ移動", onClick = jump) else Modifier
+    Surface(modifier.then(action), color = Color.White.copy(alpha = if (preview) 0.85f else 0.72f),
+        shape = RoundedCornerShape(if (preview) 10.dp else 8.dp), contentColor = ChatColor.Foreground) {
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(2.5.dp).fillMaxHeight().background(lineColor, RoundedCornerShape(2.dp)))
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                val title = if (!quote.loaded) quote.speaker else if (preview) "↩ ${quote.speaker} の発言を引用"
+                    else "↩ ${quote.speaker} を引用"
+                Text(title, color = lineColor, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(quote.excerpt, fontSize = 12.sp, maxLines = 1, softWrap = false,
+                    overflow = TextOverflow.Ellipsis)
+            }
+            if (preview) TextButton(onClick = clear, enabled = clearEnabled,
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "引用を解除" },
+                contentPadding = PaddingValues(0.dp)) { Text("×", fontSize = 20.sp) }
         }
     }
 }
@@ -456,15 +570,20 @@ private val memberShape = RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bo
 private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continuation: Boolean,
     entry: ThreadEntry, onOpenThread: (String) -> Unit,
     highlighted: Boolean, openActions: () -> Unit,
-    arrival: AgentArrival? = null, reduced: Boolean = true) {
+    arrival: AgentArrival? = null, reduced: Boolean = true,
+    quote: QuotePresentation?, quoteColor: Color, onQuoteJump: (String) -> Unit, flash: Float = 0f) {
     val ink = palette(member?.theme_color)
     val name = member?.name?.takeIf { it.isNotBlank() }
     val appear = ChatMotion.Easing.transform(arrivalProgress(if (meta.self) null else arrival, reduced))
     // The date pill and its spacer belong to the parent; avatar, label, clock and bubble move together.
     val entrance = if (arrival == null || reduced || meta.self || appear >= 1f) Modifier else
         Modifier.graphicsLayer { alpha = appear; translationY = (4f * (1f - appear)).dp.toPx() }
-    BoxWithConstraints(Modifier.fillMaxWidth().then(entrance)
-        .background(if (highlighted) Color(0xFFE8F0FE) else Color.Transparent)) {
+    val emphasis = when {
+        highlighted -> Color(0xFFE8F0FE)
+        flash > 0f -> Color(0xFFE8F0FE).copy(alpha = flash.coerceIn(0f, 1f))
+        else -> Color.Transparent
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().then(entrance).background(emphasis)) {
         val cap = maxWidth * 0.82f
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
             if (!meta.self) {
@@ -490,7 +609,8 @@ private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continua
                     }
                     // Non-weighted clock and gaps are measured first; never sacrifice them for wide code.
                     Box(Modifier.weight(1f, fill = false)) {
-                        BubbleSurface(message.id, message.content_md, meta.self, ink, cap, entry, onOpenThread, openActions)
+                        BubbleSurface(message.id, message.content_md, meta.self, ink, cap, entry, onOpenThread, openActions,
+                            quote, quoteColor, onQuoteJump)
                     }
                     if (!meta.self && meta.time != null) {
                         Spacer(Modifier.width(7.dp))
@@ -525,12 +645,17 @@ private fun ClockLabel(time: String) {
 
 @Composable
 private fun BubbleSurface(id: String, body: String, self: Boolean, ink: Ink, cap: Dp, entry: ThreadEntry,
-    onOpenThread: (String) -> Unit, openActions: () -> Unit) {
-    // No existing conversation highlight is available here: keep the ordinary surface color.
+    onOpenThread: (String) -> Unit, openActions: () -> Unit,
+    quote: QuotePresentation?, quoteColor: Color, onQuoteJump: (String) -> Unit) {
+    // The row owns M-02 / menu / jump highlighting; the normal bubble color is unchanged.
     Surface(modifier = Modifier.widthIn(max = cap).bubbleHold(id, openActions),
         shape = if (self) selfShape else memberShape,
         color = if (self) ChatColor.SelfMessageBg else ink.bubble, contentColor = ChatColor.Foreground) {
         Column(Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
+            if (quote != null) {
+                QuoteCard(quote, quoteColor, preview = false, jump = { onQuoteJump(quote.id) })
+                Spacer(Modifier.height(6.dp))
+            }
             MessageBody(body)
             entry.compactLabel?.let { label ->
                 Spacer(Modifier.height(3.dp))
