@@ -947,6 +947,27 @@ export function registerBatonRoutes(
       }
     };
 
+    // 拒否記録が0件だった場合の再判定（§2.3）：確定結果→最新ジョブ状態→対象の
+    // 有効性の順に照合し、理由に対応する応答を返す。事前検証の拒否経路と
+    // バッチ不成立後の経路で共用する。どれにも当たらなければ null を返す。
+    const resolveUnrecordedFailure = async (): Promise<Response | null> => {
+      const op = await getOperation(db, appUserId, operationId);
+      if (op) return replayApproveOperation(op, fingerprint);
+      const latestJob = await getJob(db, id);
+      if (latestJob?.status !== "waiting_approval") {
+        return c.json(
+          { error: "invalid_state", current: { status: latestJob?.status ?? null } },
+          409,
+        );
+      }
+      if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
+        const opAfterTarget = await getOperation(db, appUserId, operationId);
+        if (opAfterTarget) return replayApproveOperation(opAfterTarget, fingerprint);
+        return c.json({ error: "approval_target_changed" }, 409);
+      }
+      return null;
+    };
+
     const checked = await checkMemberAcceptance(db, job.project_id, job.target_member_id);
     if (checked instanceof Response) {
       // §2.6：受入条件系の不成立は確定拒否として operations へ記録してから返す。
@@ -961,22 +982,9 @@ export function registerBatonRoutes(
       if (failureBody && failureCode && ACCEPTANCE_REJECTION_CODES.has(failureCode)) {
         const recordedResponse = await tryRecordRejection(failureBody, failureCode);
         if (recordedResponse) return recordedResponse;
-        // 記録できなかった場合は、記録のない受入条件系 409 を確定拒否として
-        // 返さない。確定結果→状態→対象の順に再判定し、理由に対応する応答を返す。
-        const recheckedOp = await getOperation(db, appUserId, operationId);
-        if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
-        const latestJob = await getJob(db, id);
-        if (latestJob?.status !== "waiting_approval") {
-          return c.json(
-            { error: "invalid_state", current: { status: latestJob?.status ?? null } },
-            409,
-          );
-        }
-        if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
-          const opAfterTarget = await getOperation(db, appUserId, operationId);
-          if (opAfterTarget) return replayApproveOperation(opAfterTarget, fingerprint);
-          return c.json({ error: "approval_target_changed" }, 409);
-        }
+        // 記録できなかった場合は、記録のない受入条件系 409 を確定拒否として返さない。
+        const resolved = await resolveUnrecordedFailure();
+        if (resolved) return resolved;
       }
       const recheckedOp = await getOperation(db, appUserId, operationId);
       if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
@@ -1240,14 +1248,11 @@ export function registerBatonRoutes(
       "acceptance_conditions_changed",
     );
     if (recordedResponse) return recordedResponse;
-    // 記録できなかった場合は理由を再判定する（確定結果→対象の順）。
-    const opAfterRecord = await getOperation(db, appUserId, operationId);
-    if (opAfterRecord) return replayApproveOperation(opAfterRecord, fingerprint);
-    if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
-      const opAfterTarget = await getOperation(db, appUserId, operationId);
-      if (opAfterTarget) return replayApproveOperation(opAfterTarget, fingerprint);
-      return c.json({ error: "approval_target_changed" }, 409);
-    }
+    // 記録できなかった場合は、事前検証の拒否経路と同じ再判定を行う
+    // （確定結果→最新ジョブ状態→対象の有効性）。記録を確認できない
+    // 受入条件系 409 へ落ちる経路は残さない。
+    const resolved = await resolveUnrecordedFailure();
+    if (resolved) return resolved;
     return c.json({ error: "acceptance_conditions_changed" }, 409);
   });
 

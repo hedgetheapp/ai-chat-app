@@ -308,8 +308,13 @@ describe("U-28: job_detail instant approval (worker)", () => {
 
   // 指定した SQL の first() が ok=1 を返した直後に、実 DB へ競合書き込みを
   // 1回だけ差し込む（bta-approval-target のテスト09と同じ方式）。
-  function hookFirstRead(sqlPattern: RegExp, mutate: () => Promise<void>) {
+  function hookFirstRead(
+    sqlPattern: RegExp,
+    mutate: () => Promise<void>,
+    baseDb?: Harness["appDb"],
+  ) {
     const realDb = harness.appDb;
+    const sourceDb = baseDb ?? realDb;
     let injected = false;
     const wrap = (statement: Stmt): Stmt =>
       new Proxy(statement, {
@@ -337,7 +342,7 @@ describe("U-28: job_detail instant approval (worker)", () => {
           return typeof value === "function" ? value.bind(target) : value;
         },
       });
-    return new Proxy(realDb, {
+    return new Proxy(sourceDb, {
       get(target, prop, receiver) {
         if (prop === "prepare") {
           return (sql: string) => {
@@ -351,18 +356,60 @@ describe("U-28: job_detail instant approval (worker)", () => {
     }) as Harness["appDb"];
   }
 
-  // 最初の batch() の直前に、実 DB へ競合書き込みを1回だけ差し込む。
-  function hookBatch(mutate: () => Promise<void>) {
+  // 指定した SQL の first() が実行される直前に、実 DB へ競合書き込みを
+  // 1回だけ差し込む（読み取り自体に競合後の状態を見せたい場合に使う）。
+  function hookFirstReadBefore(
+    sqlPattern: RegExp,
+    mutate: () => Promise<void>,
+    baseDb?: Harness["appDb"],
+  ) {
     const realDb = harness.appDb;
+    const sourceDb = baseDb ?? realDb;
     let injected = false;
-    return new Proxy(realDb, {
+    const wrap = (statement: Stmt): Stmt =>
+      new Proxy(statement, {
+        get(target, prop, receiver) {
+          if (prop === "bind") {
+            return (...values: unknown[]) => wrap(target.bind(...values));
+          }
+          if (prop === "first") {
+            return async (...args: unknown[]) => {
+              if (!injected) {
+                injected = true;
+                await mutate();
+              }
+              return Reflect.apply(target.first, target, args);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    return new Proxy(sourceDb, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            return sqlPattern.test(sql) ? wrap(stmt) : stmt;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as Harness["appDb"];
+  }
+
+  // batch() の直前に、実 DB へ競合書き込みを差し込む。承認書き込みバッチより
+  // 先に走る batch（受入確認中の readConnection 等）も対象になるため、承認
+  // バッチそのものだけを狙うことはできない。mutate は冪等にするか、呼び出し側で
+  // 1回だけに絞ること。
+  function hookBatch(mutate: () => Promise<void>, baseDb?: Harness["appDb"]) {
+    const sourceDb = baseDb ?? harness.appDb;
+    return new Proxy(sourceDb, {
       get(target, prop, receiver) {
         if (prop === "batch") {
           return async (statements: unknown) => {
-            if (!injected) {
-              injected = true;
-              await mutate();
-            }
+            await mutate();
             return Reflect.apply(target.batch, target, [statements]);
           };
         }
@@ -373,8 +420,9 @@ describe("U-28: job_detail instant approval (worker)", () => {
   }
 
   // 指定した SQL の run() の直前に、実 DB へ競合書き込みを1回だけ差し込む。
-  function hookRun(sqlPattern: RegExp, mutate: () => Promise<void>) {
+  function hookRun(sqlPattern: RegExp, mutate: () => Promise<void>, baseDb?: Harness["appDb"]) {
     const realDb = harness.appDb;
+    const sourceDb = baseDb ?? realDb;
     let injected = false;
     const wrap = (statement: Stmt): Stmt =>
       new Proxy(statement, {
@@ -395,7 +443,7 @@ describe("U-28: job_detail instant approval (worker)", () => {
           return typeof value === "function" ? value.bind(target) : value;
         },
       });
-    return new Proxy(realDb, {
+    return new Proxy(sourceDb, {
       get(target, prop, receiver) {
         if (prop === "prepare") {
           return (sql: string) => {
@@ -415,6 +463,18 @@ describe("U-28: job_detail instant approval (worker)", () => {
       .bind(jobId)
       .first<{ n: number }>();
     return row?.n ?? 0;
+  }
+
+  async function expBalances(memberId: string) {
+    const member = await harness.appDb
+      .prepare("SELECT rpg_exp FROM ai_members WHERE id = ?")
+      .bind(memberId)
+      .first<{ rpg_exp: number }>();
+    const user = await harness.appDb
+      .prepare("SELECT commander_exp FROM app_users WHERE id = ?")
+      .bind(appUserId)
+      .first<{ commander_exp: number }>();
+    return { member: member?.rpg_exp ?? null, user: user?.commander_exp ?? null };
   }
 
   async function approvalAuditCount(jobId: string) {
@@ -767,6 +827,7 @@ describe("U-28: job_detail instant approval (worker)", () => {
       const setup = await setupWaiting(fixture, fixture.conversationId);
       const operationId = id();
       const before = await conversationSnapshot(fixture.conversationId);
+      const balancesBefore = await expBalances(fixture.members[0]);
 
       const hookedDb = hookFirstRead(/FROM documents p/, async () => {
         await harness.appDb
@@ -787,6 +848,7 @@ describe("U-28: job_detail instant approval (worker)", () => {
       expect(after.jobs).toEqual(before.jobs);
       expect(after.conversation).toEqual(before.conversation);
       expect(await expEventCount(setup.jobId)).toBe(0);
+      expect(await expBalances(fixture.members[0])).toEqual(balancesBefore);
       expect(await approvalAuditCount(setup.jobId)).toBe(0);
       expect(await operationRow(operationId)).toBeNull();
       const job = await getJob(harness.appDb, setup.jobId);
@@ -964,8 +1026,11 @@ describe("U-28: job_detail instant approval (worker)", () => {
       const setup = await setupWaiting(fixture, fixture.conversationId);
       const operationId = id();
       let winnerSuccessorId: string | null = null;
+      let winnerDone = false;
 
       const hookedDb = hookBatch(async () => {
+        if (winnerDone) return;
+        winnerDone = true;
         // バッチ実行直前に、同一 ID の別リクエストを完走させる
         const winner = await approve(setup.jobId, {
           operation_id: operationId,
@@ -1085,6 +1150,240 @@ describe("U-28: job_detail instant approval (worker)", () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as { status: string };
       expect(body.status).toBe("completed");
+    },
+    testTimeout,
+  );
+
+  test(
+    "バッチ不成立後の拒否記録の直前に対象が失効した場合：approval_target_changed で記録は残らない",
+    async () => {
+      const fixture = await seedFixture();
+      const setup = await setupWaiting(fixture, fixture.conversationId);
+      const operationId = id();
+
+      const batchHooked = hookBatch(async () => {
+        await harness.appDb
+          .prepare(
+            "UPDATE ai_members SET default_custom_prompt = 'changed-after-check' WHERE id = ?",
+          )
+          .bind(fixture.members[0])
+          .run();
+      });
+      const hookedDb = hookRun(
+        /INSERT INTO operations/,
+        async () => {
+          await harness.appDb
+            .prepare("UPDATE documents SET revision = revision + 1 WHERE id = ?")
+            .bind(setup.proposalId)
+            .run();
+        },
+        batchHooked,
+      );
+      const res = await approveDb(
+        setup.jobId,
+        { operation_id: operationId, approval_source: "job_detail" },
+        hookedDb,
+      );
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toBe("approval_target_changed");
+      expect(await operationRow(operationId)).toBeNull();
+      const job = await getJob(harness.appDb, setup.jobId);
+      expect(job?.status).toBe("waiting_approval");
+    },
+    testTimeout,
+  );
+
+  test(
+    "バッチ不成立後の拒否記録の直前に別 ID の差し戻しが確定した場合：invalid_state で記録は残らない",
+    async () => {
+      const fixture = await seedFixture();
+      const setup = await setupWaiting(fixture, fixture.conversationId);
+      const operationId = id();
+
+      const batchHooked = hookBatch(async () => {
+        await harness.appDb
+          .prepare(
+            "UPDATE ai_members SET default_custom_prompt = 'changed-after-check' WHERE id = ?",
+          )
+          .bind(fixture.members[0])
+          .run();
+      });
+      const hookedDb = hookRun(
+        /INSERT INTO operations/,
+        async () => {
+          const rejectRes = await userReq(`/api/v1/jobs/${setup.jobId}/reject`, "POST", {
+            operation_id: id(),
+          });
+          expect(rejectRes.status).toBe(200);
+        },
+        batchHooked,
+      );
+      const res = await approveDb(
+        setup.jobId,
+        { operation_id: operationId, approval_source: "job_detail" },
+        hookedDb,
+      );
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toBe("invalid_state");
+      expect(await operationRow(operationId)).toBeNull();
+      const job = await getJob(harness.appDb, setup.jobId);
+      expect(job?.status).toBe("cancelled");
+    },
+    testTimeout,
+  );
+
+  test(
+    "同一 ID の競合（拒否先行）：成功側のバッチは一意制約でロールバックされ、記録済み拒否へ収束する",
+    async () => {
+      const fixture = await seedFixture();
+      const setup = await setupWaiting(fixture, fixture.conversationId);
+      const operationId = id();
+      let raced = false;
+
+      const hookedDb = hookBatch(async () => {
+        if (raced) return;
+        raced = true;
+        // 受入条件を壊してから、同一 ID の別リクエストに確定拒否を記録させる
+        await harness.appDb
+          .prepare("UPDATE ai_members SET is_archived = 1 WHERE id = ?")
+          .bind(fixture.members[0])
+          .run();
+        const first = await approve(setup.jobId, {
+          operation_id: operationId,
+          approval_source: "job_detail",
+        });
+        expect(first.status).toBe(409);
+        expect(((await first.json()) as { error: string }).error).toBe("member_not_nominatable");
+        await harness.appDb
+          .prepare("UPDATE ai_members SET is_archived = 0 WHERE id = ?")
+          .bind(fixture.members[0])
+          .run();
+      });
+      const res = await approveDb(
+        setup.jobId,
+        { operation_id: operationId, approval_source: "job_detail" },
+        hookedDb,
+      );
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toBe("member_not_nominatable");
+
+      const row = await operationRow(operationId);
+      const envelope = JSON.parse(row?.response_json ?? "{}") as {
+        rejection?: { error_code?: string };
+      };
+      expect(envelope.rejection?.error_code).toBe("member_not_nominatable");
+      // 成功側の書き込み（後継・生成メッセージ・EXP）は残っていない
+      const successors = await harness.appDb
+        .prepare(
+          "SELECT COUNT(*) AS n FROM ai_jobs WHERE conversation_id = ? AND baton_source_job_id = ?",
+        )
+        .bind(fixture.conversationId, setup.jobId)
+        .first<{ n: number }>();
+      expect(successors?.n).toBe(0);
+      const grants = await harness.appDb
+        .prepare(
+          "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND json_extract(structured_actions_json, '$.kind') = 'approval_grant'",
+        )
+        .bind(fixture.conversationId)
+        .first<{ n: number }>();
+      expect(grants?.n).toBe(0);
+      expect(await expEventCount(setup.jobId)).toBe(0);
+      const job = await getJob(harness.appDb, setup.jobId);
+      expect(job?.status).toBe("waiting_approval");
+    },
+    testTimeout,
+  );
+
+  test(
+    "別 ID の承認同士の競合：どちらか一方だけが成立する",
+    async () => {
+      const fixture = await seedFixture();
+      const setup = await setupWaiting(fixture, fixture.conversationId);
+
+      const [r1, r2] = await Promise.all([
+        approve(setup.jobId, { operation_id: id(), approval_source: "job_detail" }),
+        approve(setup.jobId, { operation_id: id(), approval_source: "job_detail" }),
+      ]);
+      const statuses = [r1.status, r2.status].sort();
+      expect(statuses).toEqual([200, 409]);
+      const loser = r1.status === 409 ? r1 : r2;
+      expect(((await loser.json()) as { error: string }).error).toBe("invalid_state");
+
+      const successors = await harness.appDb
+        .prepare(
+          "SELECT COUNT(*) AS n FROM ai_jobs WHERE conversation_id = ? AND baton_source_job_id = ?",
+        )
+        .bind(fixture.conversationId, setup.jobId)
+        .first<{ n: number }>();
+      expect(successors?.n).toBe(1);
+      expect(await expEventCount(setup.jobId)).toBe(3);
+      const job = await getJob(harness.appDb, setup.jobId);
+      expect(job?.status).toBe("completed");
+    },
+    testTimeout,
+  );
+
+  test(
+    "approval_target_changed の直前に同一 ID の成功が確定した場合：その成功を返す",
+    async () => {
+      const fixture = await seedFixture();
+      const setup = await setupWaiting(fixture, fixture.conversationId);
+      const operationId = id();
+      let winnerSuccessorId: string | null = null;
+
+      const hookedDb = hookFirstReadBefore(/FROM documents p/, async () => {
+        const winner = await approve(setup.jobId, {
+          operation_id: operationId,
+          approval_source: "job_detail",
+        });
+        expect(winner.status).toBe(200);
+        winnerSuccessorId = ((await winner.json()) as { successor_job_id: string })
+          .successor_job_id;
+        await harness.appDb
+          .prepare("UPDATE documents SET revision = revision + 1 WHERE id = ?")
+          .bind(setup.proposalId)
+          .run();
+      });
+      const res = await approveDb(
+        setup.jobId,
+        { operation_id: operationId, approval_source: "job_detail" },
+        hookedDb,
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { successor_job_id: string };
+      expect(body.successor_job_id).toBe(winnerSuccessorId);
+      const successors = await harness.appDb
+        .prepare(
+          "SELECT COUNT(*) AS n FROM ai_jobs WHERE conversation_id = ? AND baton_source_job_id = ?",
+        )
+        .bind(fixture.conversationId, setup.jobId)
+        .first<{ n: number }>();
+      expect(successors?.n).toBe(1);
+    },
+    testTimeout,
+  );
+
+  test(
+    "スレッドで対象失効した場合：返信数は変わらず、状態は approval のまま",
+    async () => {
+      const fixture = await seedFixture();
+      const threadId = await createThread(fixture);
+      const setup = await setupWaiting(fixture, threadId);
+      expect(await threadState(threadId)).toBe("approval");
+      const repliesBefore = await threadReplyCount(threadId);
+
+      await harness.appDb
+        .prepare("UPDATE documents SET revision = revision + 1 WHERE id = ?")
+        .bind(setup.proposalId)
+        .run();
+      const res = await approve(setup.jobId, {
+        operation_id: id(),
+        approval_source: "job_detail",
+      });
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toBe("approval_target_changed");
+      expect(await threadReplyCount(threadId)).toBe(repliesBefore);
+      expect(await threadState(threadId)).toBe("approval");
     },
     testTimeout,
   );
