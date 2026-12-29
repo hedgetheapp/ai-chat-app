@@ -32,10 +32,9 @@ class QuotePayloadTest {
             assertEquals(body, fixedPayload(quoted.copy(attemptCount = 3L, lastAttemptAt = 400L)))
         }
     }
-}
     @Test fun payloadKeepsRecipientOrder() {
         val multi = entry.copy(recipientMemberIdsJson = "[\"m\",\"a\"]")
         val expected = Json.parseToJsonElement("""[{"member_id":"m"},{"member_id":"a"}]""")
         assertEquals(expected, fixedPayload(multi)["recipients"])
     }
-
+}

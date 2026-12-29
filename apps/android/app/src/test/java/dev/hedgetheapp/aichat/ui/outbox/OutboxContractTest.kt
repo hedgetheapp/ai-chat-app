@@ -357,13 +357,12 @@ class OutboxContractTest {
             assertEquals(0, checks)
         }
     }
-}
     @Test fun jobCountMustMatchRecipientsForConfirmation() {
         val multi = entry.copy(recipientMemberIdsJson = "[\"m\",\"a\"]")
-        assertEquals(unknown, receiptOutcome(multi, ApiResult.Ok(PostMessageReceipt(ack), 200)))
+        assertEquals(unknown, receiptOutcome(id, 2, ApiResult.Ok(PostMessageReceipt(ack), 200)))
         val twoJobs = field("job_ids", """["a","b"]""")
         assertEquals(SendOutcome.Confirmed(id),
-            receiptOutcome(multi, ApiResult.Ok(PostMessageReceipt(twoJobs), 200)))
-        assertEquals(unknown, receiptOutcome(entry, ApiResult.Ok(PostMessageReceipt(twoJobs), 200)))
+            receiptOutcome(id, 2, ApiResult.Ok(PostMessageReceipt(twoJobs), 200)))
+        assertEquals(unknown, receiptOutcome(id, 1, ApiResult.Ok(PostMessageReceipt(twoJobs), 200)))
     }
-
+}
