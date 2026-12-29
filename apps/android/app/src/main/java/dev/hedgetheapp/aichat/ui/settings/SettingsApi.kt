@@ -154,6 +154,27 @@ internal sealed interface JobCancelOutcome {
     data class Failed(val error: ApiResult.Err) : JobCancelOutcome
 }
 
+internal fun jobStatusLabel(status: String): String = when (status) {
+    "queued" -> "待機中"
+    "running" -> "作業中"
+    "handoff" -> "引き継ぎ中"
+    "waiting_approval" -> "承認待ち"
+    "manual_review" -> "手動確認待ち"
+    "unresumable" -> "再開不可"
+    "failed" -> "失敗"
+    "completed" -> "完了"
+    "cancelled" -> "取消済み"
+    else -> status
+}
+
+/**
+ * 状態変化で取消を送信しなかったことの案内文。対象ジョブの行が再取得後の
+ * 一覧から消えても（承認待ちは保護ジョブ一覧の対象外）、この文だけで
+ * 未送信の結果と変化後の状態を確認できる（必須19）。
+ */
+internal fun cancelNotSentMessage(jobTitle: String, freshStatus: String): String =
+    "『$jobTitle』は${jobStatusLabel(freshStatus)}に変わったため、取消・停止を送信していません"
+
 /** セッション期限切れとして扱うのは 401 のみ。403 はアクセス拒否であり再ログインでは解決しない。 */
 internal fun isSessionExpiredError(result: ApiResult<*>): Boolean =
     result is ApiResult.Err && result.kind == HttpKind.AUTH_REQUIRED
@@ -597,9 +618,17 @@ internal class SettingsApi(private val client: ApiClient) {
             .decodeBody { raw -> parseConnectionCheck(raw, providerId) }
     }
 
-    suspend fun cancelJob(jobId: String): ApiResult<CancelJobReceiptDto> {
+    /**
+     * 取消 POST。[expectedStatus] を指定すると Worker 側でも現在状態との一致を
+     * 取消の条件にする（任意パラメータで、未指定の呼び出し元の契約は従来どおり）。
+     * 詳細 GET から POST 到達までの間に状態が遷移していたら Worker が 409 を返す。
+     */
+    suspend fun cancelJob(jobId: String, expectedStatus: String? = null): ApiResult<CancelJobReceiptDto> {
         val segment = encodeSegment(jobId) ?: return ApiResult.Err(HttpKind.UNKNOWN, -1, null)
-        return client.postJson("/api/v1/jobs/$segment/cancel", null)
+        val body = expectedStatus?.let { status ->
+            buildJsonObject { put("expected_status", status) }
+        }
+        return client.postJson("/api/v1/jobs/$segment/cancel", body)
             .decodeBody(::parseCancelJobReceipt)
     }
 
@@ -621,7 +650,9 @@ internal class SettingsApi(private val client: ApiClient) {
                 if (fresh.value != job.status) {
                     JobCancelOutcome.StatusChanged(fresh.value)
                 } else {
-                    when (val sent = cancelJob(job.id)) {
+                    // 確認済み状態を Worker へも渡し、POST 到達までの遷移でも
+                    // 取り消されないようにする（必須18）。
+                    when (val sent = cancelJob(job.id, expectedStatus = fresh.value)) {
                         is ApiResult.Ok -> JobCancelOutcome.Sent(sent.value)
                         is ApiResult.Err -> JobCancelOutcome.Failed(sent)
                     }

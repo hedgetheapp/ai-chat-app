@@ -118,6 +118,9 @@ internal data class RolesState(
     // 成否を確認できなかった書き込みはサーバー側で確定済みの可能性がある。
     // 最新の一覧の取得が成功するまで、再送（作成・更新・削除・並び替え）を保留する。
     val writeUncertain: Boolean = false,
+    // 保留中に最新の一覧を取得・確認できたか。一覧確認と入力破棄は分離し、
+    // 入力の破棄は本人が明示的に選んだ時だけ行う（必須21）。
+    val holdObserved: Boolean = false,
 )
 
 /**
@@ -126,16 +129,18 @@ internal data class RolesState(
  */
 internal fun RolesState.withWriteResult(result: ApiResult<*>): RolesState =
     if (result is ApiResult.Err && isUncertainWriteError(result)) {
-        copy(writeUncertain = true)
+        copy(writeUncertain = true, holdObserved = false)
     } else {
         this
     }
 
 /**
- * 一覧の取得成功を受けた状態遷移。最新の状態を確認できたので保留を解除する。
- * 保留中だった場合は、取得結果を本人が一覧で確認できるよう編集画面を閉じる
- * （Web roles-screen の releaseHold と同じ分離）。以前の作成フォームを保持した
- * まま保留だけ解くと、同じ入力をそのまま再送して重複登録できてしまう。
+ * 一覧の取得成功を受けた状態遷移。保留中は「一覧を確認できた」ことだけを記録し、
+ * 入力（editor）は破棄せず、保留も解除しない。保留の解除と入力の破棄は、
+ * 本人が一覧と以前の入力を見比べた上で明示的に選ぶ [RolesState.releaseHold]
+ * でだけ行う（Web roles-screen の分離と同じ。必須21）。
+ * 直接再送の禁止は維持する：保留が解けるまで save/delete/move は従来どおり
+ * writeUncertain で抑止される。
  */
 internal fun RolesState.withRefreshedRoles(fresh: List<RoleDto>): RolesState =
     copy(
@@ -143,10 +148,19 @@ internal fun RolesState.withRefreshedRoles(fresh: List<RoleDto>): RolesState =
         loading = false,
         loaded = true,
         loadError = null,
-        writeUncertain = false,
-        editor = if (writeUncertain) null else editor,
-        editorError = if (writeUncertain) null else editorError,
+        holdObserved = if (writeUncertain) true else holdObserved,
     )
+
+/**
+ * 本人が「以前の入力を破棄して編集を再開」を選んだ時の状態遷移。
+ * 一覧を確認済み（holdObserved）の場合だけ有効で、入力を破棄して保留を解除する。
+ */
+internal fun RolesState.releaseHold(): RolesState =
+    if (writeUncertain && holdObserved) {
+        copy(writeUncertain = false, holdObserved = false, editor = null, editorError = null)
+    } else {
+        this
+    }
 
 internal class RolesSettingsHolder(
     private val api: SettingsApi,
@@ -179,6 +193,12 @@ internal class RolesSettingsHolder(
         if (now.busy || now.expired || (now.loading && now.loaded)) return
         change { it.copy(listError = null) }
         scope.launch { load() }
+    }
+
+    /** 一覧確認後に本人が選んだ場合だけ、入力を破棄して保留を解除する（必須21）。 */
+    fun releaseHold() {
+        if (now.busy || now.expired) return
+        change { it.releaseHold() }
     }
 
     private suspend fun load() {
@@ -342,9 +362,17 @@ internal fun roleMovePlan(roles: List<RoleDto>, from: Int, delta: Int): List<Pai
         .filter { (id, target) -> roles.first { it.id == id }.sortOrder != target }
 }
 
-/** 結果不明の書き込みがある間に出す保留の案内。最新の一覧の確認で保留が解ける。 */
+/**
+ * 結果不明の書き込みがある間に出す保留の案内。一覧の確認と入力の破棄を分離し、
+ * 確認だけでは入力も保留も変わらない。破棄を伴う編集再開は本人が選ぶ（必須21）。
+ */
 @Composable
-private fun WriteUncertainNotice(onConfirm: () -> Unit, enabled: Boolean) {
+private fun WriteUncertainNotice(
+    observed: Boolean,
+    onConfirm: () -> Unit,
+    onRelease: () -> Unit,
+    enabled: Boolean,
+) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = ChatShape.Card,
@@ -360,7 +388,20 @@ private fun WriteUncertainNotice(onConfirm: () -> Unit, enabled: Boolean) {
                 style = MaterialTheme.typography.bodySmall,
                 color = ChatColor.StateAwaitingForeground,
             )
-            SecondaryPillButton("最新の一覧を確認", onClick = onConfirm, enabled = enabled)
+            if (!observed) {
+                SecondaryPillButton("最新の一覧を確認", onClick = onConfirm, enabled = enabled)
+            } else {
+                Text(
+                    "最新の一覧を確認しました。以前の入力は保持しています。破棄して編集を再開する場合だけ、次のボタンを押してください。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatColor.StateAwaitingForeground,
+                )
+                SecondaryPillButton(
+                    "以前の入力を破棄して編集を再開",
+                    onClick = onRelease,
+                    enabled = enabled,
+                )
+            }
         }
     }
 }
@@ -386,7 +427,7 @@ private fun RoleListView(state: RolesState, holder: RolesSettingsHolder) {
             )
         }
         if (state.writeUncertain) {
-            WriteUncertainNotice(onConfirm = holder::refresh, enabled = !state.loading && !state.busy)
+            WriteUncertainNotice(observed = state.holdObserved, onConfirm = holder::refresh, onRelease = holder::releaseHold, enabled = !state.loading && !state.busy)
         }
         val reorderError = state.listError
         if (reorderError != null && fetchError == null) {
@@ -554,7 +595,7 @@ private fun RoleEditorView(state: RolesState, editor: RoleEdit, holder: RolesSet
             )
         }
         if (state.writeUncertain) {
-            WriteUncertainNotice(onConfirm = holder::refresh, enabled = !state.busy)
+            WriteUncertainNotice(observed = state.holdObserved, onConfirm = holder::refresh, onRelease = holder::releaseHold, enabled = !state.busy)
         }
         Column(
             Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
