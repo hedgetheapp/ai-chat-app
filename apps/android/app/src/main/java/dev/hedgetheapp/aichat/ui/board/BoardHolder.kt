@@ -303,6 +303,12 @@ internal class BoardHolder(
         if (seq <= barrierFor(id)) return
         if (r is ApiResult.Ok && r.value.job.id == id && r.value.job.project_id == projectId) {
             guard.reconcile(observed, r.value.job.target())
+            // Mandatory 7 (round 5): a successfully APPLIED fetch advances
+            // this job's barrier to its own sequence number. Without this,
+            // only settlements raised the barrier, so a slow post-409 GET
+            // (started earlier) could still overwrite a NEWER detail that
+            // a normal/manual GET had already applied for the same job.
+            raiseBarrier(id, seq)
             change { it.copy(detail = r.value, detailError = null,
                 comparison = null, comparisonLoading = false, comparisonError = null) }
             syncPending(id, resume)
@@ -335,7 +341,7 @@ internal class BoardHolder(
                 // could not complete. Never resurrect it as unconfirmed —
                 // retry the clear and keep the sheet settled.
                 if (loaded.record.operationId in settledOps) {
-                    store.clear(id, loaded.record.operationId)
+                    clearWithRetry(id, loaded.record.operationId)
                     if (pendingRecord?.operationId == loaded.record.operationId) pendingRecord = null
                     if (resumeJobId == id) resumeJobId = null
                     change { it.copy(approvalPending = false, approvalUnreadable = false) }
@@ -414,6 +420,17 @@ internal class BoardHolder(
         }
     }
 
+    /**
+     * Mandatory 9-1: a persistent clear that reports failure is retried —
+     * the settled outcome must not depend on a single deletion attempt.
+     * The store additionally leaves durable settled evidence (tombstone /
+     * settled marker) for other holders when the deletion keeps failing.
+     */
+    private fun clearWithRetry(jobId: String, operationId: String) {
+        val store = pendingStore ?: return
+        repeat(3) { if (store.clear(jobId, operationId)) return }
+    }
+
     private fun resumeApproval(record: PendingApproval) {
         // A fingerprint-mismatch record is state-check-only (§5): reopening
         // or re-checking must never resend approve for it.
@@ -461,7 +478,7 @@ internal class BoardHolder(
                 // Mandatory 9: a settled operation is never resumed, even
                 // if its persistent clear is still lagging behind.
                 if (loaded.record.operationId in settledOps) {
-                    store.clear(jobId, loaded.record.operationId)
+                    clearWithRetry(jobId, loaded.record.operationId)
                     continue
                 }
                 if (!conversationResumeAttempted.add(loaded.record.operationId)) continue
@@ -499,6 +516,9 @@ internal class BoardHolder(
                 if (fresh !is ApiResult.Ok || fresh.value.job.id != record.jobId ||
                     fresh.value.job.project_id != projectId) return@launch
                 if (now.selected == record.jobId) {
+                    // Mandatory 7: an applied reconciliation fetch is an
+                    // applied fetch — it advances the job's barrier too.
+                    raiseBarrier(record.jobId, seq)
                     change { it.copy(detail = fresh.value,
                         approvalNotice = "承認の状態を照合しましたが、結果はまだ確定していません。新しい承認は送信していません。") }
                 }
@@ -589,7 +609,7 @@ internal class BoardHolder(
                 // persistent clear cannot complete right now.
                 settledOps.add(record.operationId)
                 settledJobOps[record.jobId] = record.operationId
-                pendingStore?.clear(record.jobId, record.operationId)
+                clearWithRetry(record.jobId, record.operationId)
                 restrictedOps.remove(record.operationId)
                 restrictedRecords.remove(record.jobId)
                 if (pendingRecord?.operationId == record.operationId) pendingRecord = null
@@ -800,15 +820,21 @@ internal class BoardHolder(
             (now.selected == record.jobId || pendingRecord?.jobId == record.jobId)) {
             pendingUnreadable = false
         }
-        pendingStore?.clear(record.jobId, record.operationId)
+        clearWithRetry(record.jobId, record.operationId)
         restrictedOps.remove(record.operationId)
         if (restrictedRecords[record.jobId]?.operationId == record.operationId) {
             restrictedRecords.remove(record.jobId)
         }
         if (resumeJobId == record.jobId) resumeJobId = null
-        if (pendingRecord?.operationId == record.operationId) {
-            pendingRecord = null
-            if (now.selected == record.jobId) change { it.copy(approvalPending = false) }
+        if (pendingRecord?.operationId == record.operationId) pendingRecord = null
+        // Mandatory 9-2: the sheet's suppression flags must be reconciled
+        // whenever a termination outcome settles this job's record — even
+        // when an in-flight read fault had already nulled pendingRecord
+        // (the previous shape only updated the sheet inside the
+        // pendingRecord-match branch, leaving approvalPending /
+        // approvalUnreadable stuck on and rejection disabled forever).
+        if (now.selected == record.jobId) {
+            change { it.copy(approvalPending = false, approvalUnreadable = false) }
         }
     }
 

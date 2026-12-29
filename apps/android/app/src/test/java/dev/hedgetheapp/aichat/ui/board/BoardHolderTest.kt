@@ -1292,10 +1292,221 @@ class BoardHolderTest {
             h2.perform(h2.flow.value.detail!!.job.target(), Write.Reject)
             assertEquals(1, f2.rejectCalls.size)
             // …and a new explicit approval (fresh operation_id) is too.
-            h2.approve()
-            assertEquals(1, f2.approveCalls.size)
-            assertTrue(h2.flow.value.approved)
+            // Optional follow-up: rejection and approval are verified from
+            // SEPARATE equivalent recovered states — in the real Worker a
+            // successful rejection makes the job `cancelled`, so approving
+            // the same sheet afterwards would not be a valid sequence.
+            val f3 = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            val h3 = f3.holder()
+            assertTrue(f3.approveCalls.isEmpty())
+            h3.approve()
+            assertEquals(1, f3.approveCalls.size)
+            assertTrue(h3.flow.value.approved)
+            assertEquals(PendingApprovalLoad.None, f3.store.load("j"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // ---- Review follow-up 5: rounds for mandatories 5/6/7/9/11/12 ----
+
+    @Test fun stalePost409GetDoesNotOverwriteNewerManualGet() {
+        // Mandatory 7, round 5: the post-409 GET (started first) is
+        // delayed; meanwhile the user rejects the job on Web and a manual
+        // Android GET already applied the resulting `cancelled` detail.
+        // When the stale post-409 GET finally arrives with its older
+        // waiting_approval / explicit-null payload, it must neither
+        // overwrite the newer detail nor terminate the record on stale
+        // evidence.
+        val f = ApproveFixture()
+        val h = f.holder()
+        // Capture the stale payload (waiting + explicit null target).
+        f.targetField = ApprovalTargetField.ExplicitNull
+        val stale = f.detailNow()
+        f.targetField = ApprovalTargetField.Present(VerifiedApprovalTarget("document_revision", "doc1", 3))
+        val get409 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get409.await() } // the post-409 GET, delayed
+        f.approveResponse = { conflict("approval_target_changed") }
+        h.approve() // POST -> 409 -> post-409 GET starts and stalls
+        assertEquals(1, f.approveCalls.size)
+        // Web rejection lands; the manual Android GET applies `cancelled`.
+        f.status = "cancelled"; f.targetField = ApprovalTargetField.Absent
+        val cancelled = f.detailNow()
+        f.detailQueue.add { ApiResult.Ok(cancelled, 200) }
+        h.reread()
+        assertEquals("cancelled", h.flow.value.detail!!.job.status)
+        // The stale GET arrives last: nothing may change.
+        get409.complete(ApiResult.Ok(stale, 200))
+        assertEquals("cancelled", h.flow.value.detail!!.job.status)
+        assertTrue("stale evidence must not terminate the record",
+            f.store.load("j") is PendingApprovalLoad.Present)
+        assertTrue(h.flow.value.approvalPending)
+    }
+
+    @Test fun targetChangedAfterReadFaultReleasesSheetSuppression() {
+        // Mandatory 9-2, round 5: during the approve POST a refetch hits
+        // a store read fault, so pendingRecord becomes null and both
+        // suppression flags turn on. The POST then returns
+        // approval_target_changed and the post-409 GET confirms an
+        // explicit null target. Termination must reconcile the sheet AND
+        // the internal suppression even though pendingRecord is null —
+        // rejection must actually be sendable afterwards.
+        val dir = java.nio.file.Files.createTempDirectory("u28-sync92").toFile()
+        try {
+            var fault = false
+            val f = ApproveFixture(faultyReadStore(dir) { fault })
+            val post = CompletableDeferred<ApiResult<ApproveReceipt>>()
+            f.approveResponse = { post.await() }
+            val h = f.holder()
+            h.approve()
+            assertEquals(1, f.approveCalls.size)
+            fault = true
+            h.reread() // GET succeeds, store load is Unreadable under the fault
+            assertTrue(h.flow.value.approvalUnreadable)
+            assertTrue(h.flow.value.approvalPending)
+            fault = false
+            f.targetField = ApprovalTargetField.ExplicitNull
+            post.complete(conflict("approval_target_changed"))
+            assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+            assertFalse(h.flow.value.approvalPending)
+            assertFalse(h.flow.value.approvalUnreadable)
+            // The rejection the sheet offers must actually be sent.
+            h.perform(h.flow.value.detail!!.job.target(), Write.Reject)
+            assertEquals(1, f.rejectCalls.size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun settledOperationSurvivesClearFailureAcrossHolders() {
+        // Mandatory 9-1, round 5 (holder level): at success-settle time
+        // the main deletion fails AND the tombstone write fails (a
+        // directory sits at .cleared). The holder retries the clear and
+        // the store's fallback settled evidence keeps the operation
+        // settled; a NEW holder over recovered storage must not resend it.
+        val dir = java.nio.file.Files.createTempDirectory("u28-settled91").toFile()
+        try {
+            val probe = FileApprovalPendingStore(dir, "scope")
+            val mainPath = probe.fileFor("j")
+            assertTrue(java.io.File(mainPath.path + ".cleared").mkdir())
+            val faulty = FileApprovalPendingStore(dir, "scope",
+                deleteOp = { file -> if (file == mainPath) false else file.delete() })
+            val f1 = ApproveFixture(faulty)
+            val h1 = f1.holder()
+            h1.approve()
+            assertEquals(1, f1.approveCalls.size)
+            assertTrue(h1.flow.value.approved)
+            // New holder, healthy storage, same directory.
+            val f2 = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            val h2 = f2.holder()
+            assertTrue("settled operation must not be resent", f2.approveCalls.isEmpty())
+            assertFalse(h2.flow.value.approvalPending)
             assertEquals(PendingApprovalLoad.None, f2.store.load("j"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun restrictionFromMarkerEvidenceIsReconciledNotResentOnConversationRecovery() {
+        // Mandatory 6, round 5 (holder/conversation level): the
+        // restriction update fails on both the main rename and the
+        // sidecar creation, but the marker evidence saved. A fresh
+        // holder's conversation recovery must restore the record as
+        // state-check-only and reconcile it — never resend approve.
+        val dir = java.nio.file.Files.createTempDirectory("u28-restr6").toFile()
+        try {
+            val original = PendingApproval("j", "op-r", "doc1", 3)
+            assertTrue(FileApprovalPendingStore(dir, "scope").save(original))
+            val failing = FileApprovalPendingStore(dir, "scope",
+                renameOp = { _, _ -> false },
+                writeOp = { file, bytes ->
+                    if (file.path.contains(".restricted")) false
+                    else try { file.writeBytes(bytes); true } catch (_: Exception) { false }
+                })
+            assertFalse(failing.save(original.copy(stateCheckOnly = true)))
+            val f = ApproveFixture(FileApprovalPendingStore(dir, "scope"))
+            val h = f.bareHolder()
+            h.resumePendingForJobs(listOf("j"))
+            assertTrue("restricted record must not be resent", f.approveCalls.isEmpty())
+            assertEquals(
+                PendingApprovalLoad.Present(original.copy(stateCheckOnly = true)),
+                f.store.load("j"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** A store whose delegate can be swapped mid-test (fault -> recovered). */
+    private class SwappableStore(var delegate: ApprovalPendingStore) : ApprovalPendingStore {
+        override fun load(jobId: String) = delegate.load(jobId)
+        override fun save(record: PendingApproval) = delegate.save(record)
+        override fun clear(jobId: String, operationId: String) = delegate.clear(jobId, operationId)
+        override fun markRestricted(record: PendingApproval) = delegate.markRestricted(record)
+    }
+
+    @Test fun failedUnsentTempCleanupViaConversationThenDetailReopenAllowsExplicitOps() {
+        // Mandatory 11, round 5 (holder level): a save fails at the
+        // rename AND the temp deletion, leaving `.new` + F: marker and
+        // no body. After recovery, the conversation route cleans the
+        // known-unsent operation up (temp included), and reopening the
+        // detail must NOT be permanently suppressed: a new explicit
+        // approval goes through.
+        val dir = java.nio.file.Files.createTempDirectory("u28-unsent11").toFile()
+        try {
+            val faulty = FileApprovalPendingStore(dir, "scope",
+                renameOp = { _, _ -> false }, deleteOp = { false })
+            assertFalse(faulty.save(PendingApproval("j", "op-old", "doc1", 3)))
+            val swap = SwappableStore(FileApprovalPendingStore(dir, "scope"))
+            val f = ApproveFixture(swap)
+            val h = f.bareHolder()
+            h.resumePendingForJobs(listOf("j")) // conversation recovery: cleanup, never a send
+            assertTrue(f.approveCalls.isEmpty())
+            assertEquals(PendingApprovalLoad.None, swap.load("j"))
+            h.open("j") // detail reopen: no permanent suppression
+            assertFalse(h.flow.value.approvalPending)
+            assertFalse(h.flow.value.approvalUnreadable)
+            h.approve() // a new explicit approval is possible
+            assertEquals(1, f.approveCalls.size)
+            assertTrue(h.flow.value.approved)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun commitMarkerFailureStillRecoversSameIdAfterResponseLoss() {
+        // Mandatory 12 (holder level): the F: -> C: marker rewrite fails
+        // (injected), but the committed-evidence channel is durable, so
+        // the save succeeds and the POST starts. The response is then
+        // lost; after a restart (fresh holder + fresh store instance)
+        // the SAME operation_id is resumed and settles.
+        val dir = java.nio.file.Files.createTempDirectory("u28-commit12").toFile()
+        try {
+            fun commitFailingStore() = FileApprovalPendingStore(dir, "scope",
+                markerWriteOp = { file, bytes ->
+                    when {
+                        file.path.endsWith(".committed") -> { file.writeBytes(bytes); true }
+                        String(bytes, Charsets.UTF_8).startsWith("C:") -> false
+                        else -> {
+                            val tmpF = java.io.File(file.path + ".tmp")
+                            tmpF.writeBytes(bytes); tmpF.renameTo(file)
+                        }
+                    }
+                })
+            val f = ApproveFixture(commitFailingStore())
+            val s = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            f.approveResponse = { ApiResult.Err(HttpKind.UNKNOWN, 0, null) } // response lost
+            val first = f.holder(s); first.approve()
+            assertEquals(1, f.approveCalls.size)
+            assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+            s.cancel()
+            // Restart: fresh store instance (same marker seam) + holder.
+            val f2 = ApproveFixture(commitFailingStore())
+            f2.approveResponse = { ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200) }
+            val next = f2.holder()
+            assertEquals(1, f2.approveCalls.size) // one resumed send in the new holder
+            assertEquals(f.approveCalls.single(), f2.approveCalls.single()) // SAME operation_id
+            assertEquals(PendingApprovalLoad.None, f2.store.load("j"))
+            assertTrue(next.flow.value.approved)
         } finally {
             dir.deleteRecursively()
         }
