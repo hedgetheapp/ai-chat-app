@@ -28,7 +28,7 @@ internal data class ThreadIndexState(
 
 private sealed class Fetch<out T> {
     data class Success<T>(val value: T) : Fetch<T>()
-    data class AuthError(val status: Int, val body: String?) : Fetch<Nothing>()
+    data class AuthError(val status: Int) : Fetch<Nothing>()
     data class Failure(val status: Int) : Fetch<Nothing>()
 }
 
@@ -109,7 +109,7 @@ internal class ThreadIndexHolder(
             when (val result = block()) {
                 is ApiResult.Ok -> Fetch.Success(result.value)
                 is ApiResult.Err -> if (result.kind == HttpKind.AUTH_REQUIRED) {
-                    Fetch.AuthError(result.status, result.body)
+                    Fetch.AuthError(result.status)
                 } else {
                     Fetch.Failure(result.status)
                 }

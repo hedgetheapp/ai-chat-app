@@ -71,10 +71,13 @@ internal object ThreadIndexRules {
         else -> actor
     }
 
-    fun senderName(item: ThreadIndexItem, memberName: (String) -> String?): String = when {
-        item.sender_type == "user" -> USER_NAME
-        item.sender_member_id != null -> memberName(item.sender_member_id) ?: "メンバー " + item.sender_member_id.take(8)
-        else -> "AI メンバー"
+    fun senderName(item: ThreadIndexItem, memberName: (String) -> String?): String {
+        val memberId = item.sender_member_id
+        return when {
+            item.sender_type == "user" -> USER_NAME
+            memberId != null -> memberName(memberId) ?: "メンバー " + memberId.take(8)
+            else -> "AI メンバー"
+        }
     }
 
     fun excerptLine(item: ThreadIndexItem, memberName: (String) -> String?): String {
