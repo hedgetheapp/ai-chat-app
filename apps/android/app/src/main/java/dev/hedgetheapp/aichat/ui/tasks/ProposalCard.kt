@@ -14,45 +14,40 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import dev.hedgetheapp.aichat.core.model.ApplyOrganizationItemResult
 import dev.hedgetheapp.aichat.core.model.TaskOrganizeProposal
+import dev.hedgetheapp.aichat.core.model.resolveSendSelection
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import dev.hedgetheapp.aichat.ui.theme.ChatShape
 import java.time.DayOfWeek
 import java.time.LocalDate
 
+/**
+ * Stateless S16 card: selection and per-item apply state live in
+ * [ProposalApplyStore] (keyed by message), so recreating this composable
+ * never resets the user's choices. All four item kinds are selectable.
+ */
 @Composable
 fun ProposalCard(
     proposal: TaskOrganizeProposal,
+    selection: Set<String>,
+    onToggle: (itemKey: String, checked: Boolean) -> Unit,
     applying: Boolean,
-    applied: Boolean,
+    appliedKeys: Set<String>,
+    failures: Map<String, ApplyOrganizationItemResult>,
     error: String?,
     onAdjust: () -> Unit,
-    onApply: (selectedItemKeys: Set<String>) -> Unit
+    onApply: () -> Unit
 ) {
-    val candidateKeys = proposal.add_user_tasks.map { it.item_key } +
-        proposal.delegate_ai_tasks.map { it.item_key }
-
-    var selected by remember(proposal) {
-        mutableStateOf(candidateKeys.toSet())
-    }
-
-    val autoKeys = proposal.reorder_user_tasks.map { it.item_key } +
-        proposal.link_documents.map { it.item_key }
-
-    val selectedCandidateCount = candidateKeys.count { it in selected }
-    val applyEnabled = !applying && !applied && selectedCandidateCount > 0
-
+    val sendSelection = resolveSendSelection(proposal, selection, appliedKeys)
+    val applyEnabled = !applying && sendSelection.isNotEmpty()
     val applyLabel = when {
-        applied -> "追加済み"
-        applying -> "追加中"
-        else -> "${selectedCandidateCount}件を追加"
+        applying -> "反映中"
+        sendSelection.isEmpty() && appliedKeys.isNotEmpty() && failures.isEmpty() -> "反映済み"
+        else -> "${sendSelection.size}件を反映"
     }
 
     Surface(
@@ -72,40 +67,62 @@ fun ProposalCard(
             )
 
             proposal.add_user_tasks.forEach { item ->
-                CandidateRow(
-                    checked = item.item_key in selected,
-                    onCheckedChange = { checked ->
-                        selected = if (checked) {
-                            selected + item.item_key
-                        } else {
-                            selected - item.item_key
-                        }
-                    },
+                ProposalItemRow(
+                    itemKey = item.item_key,
+                    checked = item.item_key in selection,
+                    enabled = !applying,
+                    applied = item.item_key in appliedKeys,
+                    failure = failures[item.item_key],
+                    onToggle = onToggle,
                     title = item.title,
                     label = "タスク追加"
                 )
             }
 
             proposal.delegate_ai_tasks.forEach { item ->
-                CandidateRow(
-                    checked = item.item_key in selected,
-                    onCheckedChange = { checked ->
-                        selected = if (checked) {
-                            selected + item.item_key
-                        } else {
-                            selected - item.item_key
-                        }
-                    },
+                ProposalItemRow(
+                    itemKey = item.item_key,
+                    checked = item.item_key in selection,
+                    enabled = !applying,
+                    applied = item.item_key in appliedKeys,
+                    failure = failures[item.item_key],
+                    onToggle = onToggle,
                     title = item.title,
                     label = "AIへ依頼"
                 )
             }
 
-            if (proposal.reorder_user_tasks.isNotEmpty() || proposal.link_documents.isNotEmpty()) {
+            proposal.reorder_user_tasks.forEach { item ->
+                ProposalItemRow(
+                    itemKey = item.item_key,
+                    checked = item.item_key in selection,
+                    enabled = !applying,
+                    applied = item.item_key in appliedKeys,
+                    failure = failures[item.item_key],
+                    onToggle = onToggle,
+                    title = "タスクの並び替え（${item.ordered_tasks.size}件の順序）",
+                    label = "並び替え"
+                )
+            }
+
+            proposal.link_documents.forEach { item ->
+                ProposalItemRow(
+                    itemKey = item.item_key,
+                    checked = item.item_key in selection,
+                    enabled = !applying,
+                    applied = item.item_key in appliedKeys,
+                    failure = failures[item.item_key],
+                    onToggle = onToggle,
+                    title = "ノートをタスクに紐づけ",
+                    label = "ノート紐づけ"
+                )
+            }
+
+            if (failures.isNotEmpty()) {
                 Text(
-                    text = "並び替え案・ノート紐づけ案も含まれます（自動で対象になります）",
+                    text = "未反映の項目があります。理由を確認して、必要な項目だけ再試行できます。",
                     style = MaterialTheme.typography.bodySmall,
-                    color = ChatColor.MutedForeground
+                    color = ChatColor.StateFailedForeground
                 )
             }
 
@@ -142,7 +159,7 @@ fun ProposalCard(
                 }
 
                 Surface(
-                    onClick = { onApply(selected + autoKeys) },
+                    onClick = onApply,
                     enabled = applyEnabled,
                     modifier = Modifier.heightIn(min = 44.dp),
                     shape = ChatShape.Pill,
@@ -166,39 +183,65 @@ fun ProposalCard(
 }
 
 @Composable
-private fun CandidateRow(
+private fun ProposalItemRow(
+    itemKey: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean,
+    applied: Boolean,
+    failure: ApplyOrganizationItemResult?,
+    onToggle: (itemKey: String, checked: Boolean) -> Unit,
     title: String,
     label: String
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Checkbox(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = CheckboxDefaults.colors(
-                checkedColor = ChatColor.Accent,
-                uncheckedColor = ChatColor.BorderStrong,
-                checkmarkColor = ChatColor.AccentForeground
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(
+                checked = checked || applied,
+                onCheckedChange = { onToggle(itemKey, it) },
+                enabled = enabled && !applied,
+                colors = CheckboxDefaults.colors(
+                    checkedColor = ChatColor.Accent,
+                    uncheckedColor = ChatColor.BorderStrong,
+                    checkmarkColor = ChatColor.AccentForeground
+                )
             )
-        )
 
-        Text(
-            text = title,
-            modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyMedium,
-            color = ChatColor.Foreground
-        )
+            Text(
+                text = title,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+                color = ChatColor.Foreground
+            )
 
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = ChatColor.MutedForeground
-        )
+            Text(
+                text = if (applied) "反映済み" else label,
+                style = MaterialTheme.typography.bodySmall,
+                color = ChatColor.MutedForeground
+            )
+        }
+        if (failure != null) {
+            Text(
+                text = "未反映：" + applyFailureLabel(failure),
+                modifier = Modifier.padding(start = 12.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = ChatColor.StateFailedForeground
+            )
+        }
     }
+}
+
+private fun applyFailureLabel(failure: ApplyOrganizationItemResult): String {
+    val status = when (failure.status) {
+        "conflict" -> "競合しました"
+        "invalid_item" -> "項目が無効です"
+        "dependency_unmet" -> "依存する項目が未反映です"
+        "requires_reconfirmation" -> "再確認が必要です"
+        else -> failure.status
+    }
+    return if (failure.reason != null) status + "（" + failure.reason + "）" else status
 }
 
 private fun formatTargetDate(targetDate: String): String {

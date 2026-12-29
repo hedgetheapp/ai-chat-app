@@ -35,6 +35,11 @@ class AppServices(context: Context, startEngineOnCreate: Boolean = true) {
     // The notes screen consumes and clears it.
     val noteOpenRequest = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     val tasksApi: TasksApi by lazy { TasksApi(apiClient) }
+    // S16 proposal-card state (selection / pending operation / per-item
+    // results) lives at process scope so it survives conversation recreation.
+    internal val proposalApplyStore by lazy {
+        dev.hedgetheapp.aichat.ui.tasks.ProposalApplyStore()
+    }
     internal val boardWriteGuard = dev.hedgetheapp.aichat.ui.board.BoardWriteGuard()
     val webSyncClient: WebSyncClient by lazy { WebSyncClient(apiClient) }
     private val outboxDatabase: OutboxDatabase = OutboxDatabase.open(appContext)
