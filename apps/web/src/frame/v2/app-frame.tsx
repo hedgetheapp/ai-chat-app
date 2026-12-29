@@ -1241,6 +1241,7 @@ function Workspace({ pathname }: { pathname: string }) {
                 disabled={!menuOpen}
                 onClick={close}
               />
+              {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole: role="dialog" と aria-modal は menuOpen の時だけ同時に付く（閉時は inert で対話要素ではない） */}
               <div
                 ref={menu}
                 inert={!menuOpen}
@@ -1265,7 +1266,8 @@ function Workspace({ pathname }: { pathname: string }) {
             </div>
           )}
 
-          {mobile && overlay === "projects" && (            <div className="v2-sheet">
+          {mobile && overlay === "projects" && (
+            <div className="v2-sheet">
               <ProjectSwitcherSheet
                 open
                 targetTab={projectTab}

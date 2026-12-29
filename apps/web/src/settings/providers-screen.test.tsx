@@ -65,7 +65,9 @@ function stubViewportWidth(px: number, motion = false) {
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: query.includes("min-width: 960px")
       ? px >= 960
-      : query === "(width < 960px) and (prefers-reduced-motion: no-preference)" && px < 960 && motion,
+      : query === "(width < 960px) and (prefers-reduced-motion: no-preference)" &&
+        px < 960 &&
+        motion,
     media: query,
     onchange: null,
     addEventListener: () => {},
@@ -206,66 +208,80 @@ describe("M-01 settings shell remount", () => {
     vi.useRealTimers();
   });
 
-  it.each([false, true])("keeps only the old visual pane until the exit ends (detail=%s)", (detail) => {
-    stubViewportWidth(390, true);
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    // Animation APIのない環境の実タイマー経路を決定的に検証する。
-    const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "getAnimations");
-    Object.defineProperty(HTMLElement.prototype, "getAnimations", {
-      configurable: true, value: undefined,
-    });
-    const originalRect = HTMLElement.prototype.getBoundingClientRect;
-    const startingOpacity: string[] = [];
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-      if (this.hasAttribute("data-settings-exit") || this.dataset.settingsActive === "true") {
-        startingOpacity.push(this.style.opacity);
+  it.each([false, true])(
+    "keeps only the old visual pane until the exit ends (detail=%s)",
+    (detail) => {
+      stubViewportWidth(390, true);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      // Animation APIのない環境の実タイマー経路を決定的に検証する。
+      const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "getAnimations");
+      Object.defineProperty(HTMLElement.prototype, "getAnimations", {
+        configurable: true,
+        value: undefined,
+      });
+      const originalRect = HTMLElement.prototype.getBoundingClientRect;
+      const startingOpacity: string[] = [];
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+        this: HTMLElement,
+      ) {
+        if (this.hasAttribute("data-settings-exit") || this.dataset.settingsActive === "true") {
+          startingOpacity.push(this.style.opacity);
+        }
+        return originalRect.call(this);
+      });
+      try {
+        const { container, rerender } = render(<RemountPaneFixture key="old" detail={detail} />);
+        expect(container.querySelector("[data-settings-exit]")).toBeNull();
+        const oldActive = container.querySelector('[data-settings-active="true"]');
+        rerender(<RemountPaneFixture key="new" detail={!detail} />);
+        const ghost = container.querySelector<HTMLElement>("[data-settings-exit]");
+        if (!ghost) throw new Error("prior pane is not retained");
+        expect(oldActive).not.toBeInTheDocument();
+        expect(ghost).toHaveAttribute("aria-hidden", "true");
+        expect(ghost).toHaveAttribute("inert");
+        expect(ghost.style.pointerEvents).toBe("none");
+        expect(ghost).toHaveTextContent(detail ? "詳細の旧内容" : "一覧の旧内容");
+        expect(ghost).not.toHaveTextContent(detail ? "一覧の旧内容" : "詳細の旧内容");
+        expect(ghost.querySelector("[id], [data-testid], [name], form")).toBeNull();
+        if (detail) {
+          const fields = ghost.querySelectorAll("input");
+          expect(fields).toHaveLength(2);
+          for (const field of fields) expect(field).toHaveValue("••••••••");
+          expect(ghost.innerHTML).not.toContain("fixture-test-secret");
+          expect(ghost.innerHTML).not.toContain("fixture-visible-test-key");
+          expect(ghost.innerHTML).not.toContain("fixture-hidden-test-secret");
+        }
+        const incoming = container.querySelector<HTMLElement>('[data-settings-active="true"]');
+        expect(incoming).not.toBeNull();
+        expect(incoming).not.toHaveAttribute("inert");
+        expect(incoming).not.toHaveAttribute("aria-hidden");
+        expect(startingOpacity).toContain("0"); // 入場の開始値が確定された
+        expect(startingOpacity).toContain("1"); // 旧描画の開始値が確定された
+        expect(ghost.style.opacity).toBe("0"); // 退出の目標値
+        expect(incoming?.style.opacity).toBe(""); // CSSの入場目標値へ復帰
+        const ms = detail ? 140 : 180;
+        expect(ghost.style.transitionProperty).toBe("opacity");
+        expect(ghost.style.transitionDuration).toBe(`${ms}ms`);
+        act(() => {
+          vi.advanceTimersByTime(ms - 1);
+        });
+        expect(ghost).toBeInTheDocument();
+        act(() => {
+          vi.advanceTimersByTime(1);
+        });
+        expect(ghost).not.toBeInTheDocument();
+      } finally {
+        if (descriptor) Object.defineProperty(HTMLElement.prototype, "getAnimations", descriptor);
+        else Reflect.deleteProperty(HTMLElement.prototype, "getAnimations");
       }
-      return originalRect.call(this);
-    });
-    try {
-      const { container, rerender } = render(<RemountPaneFixture key="old" detail={detail} />);
-      expect(container.querySelector("[data-settings-exit]")).toBeNull();
-      const oldActive = container.querySelector('[data-settings-active="true"]');
-      rerender(<RemountPaneFixture key="new" detail={!detail} />);
-      const ghost = container.querySelector<HTMLElement>("[data-settings-exit]");
-      if (!ghost) throw new Error("prior pane is not retained");
-      expect(oldActive).not.toBeInTheDocument();
-      expect(ghost).toHaveAttribute("aria-hidden", "true");
-      expect(ghost).toHaveAttribute("inert");
-      expect(ghost.style.pointerEvents).toBe("none");
-      expect(ghost).toHaveTextContent(detail ? "詳細の旧内容" : "一覧の旧内容");
-      expect(ghost).not.toHaveTextContent(detail ? "一覧の旧内容" : "詳細の旧内容");
-      expect(ghost.querySelector("[id], [data-testid], [name], form")).toBeNull();
-      if (detail) {
-        const fields = ghost.querySelectorAll("input");
-        expect(fields).toHaveLength(2);
-        for (const field of fields) expect(field).toHaveValue("••••••••");
-        expect(ghost.innerHTML).not.toContain("fixture-test-secret");
-        expect(ghost.innerHTML).not.toContain("fixture-visible-test-key");
-        expect(ghost.innerHTML).not.toContain("fixture-hidden-test-secret");
-      }
-      const incoming = container.querySelector<HTMLElement>('[data-settings-active="true"]');
-      expect(incoming).not.toBeNull();
-      expect(incoming).not.toHaveAttribute("inert");
-      expect(incoming).not.toHaveAttribute("aria-hidden");
-      expect(startingOpacity).toContain("0"); // 入場の開始値が確定された
-      expect(startingOpacity).toContain("1"); // 旧描画の開始値が確定された
-      expect(ghost.style.opacity).toBe("0"); // 退出の目標値
-      expect(incoming?.style.opacity).toBe(""); // CSSの入場目標値へ復帰
-      const ms = detail ? 140 : 180;
-      expect(ghost.style.transitionProperty).toBe("opacity");
-      expect(ghost.style.transitionDuration).toBe(ms + "ms");
-      act(() => { vi.advanceTimersByTime(ms - 1); });
-      expect(ghost).toBeInTheDocument();
-      act(() => { vi.advanceTimersByTime(1); });
-      expect(ghost).not.toBeInTheDocument();
-    } finally {
-      if (descriptor) Object.defineProperty(HTMLElement.prototype, "getAnimations", descriptor);
-      else Reflect.deleteProperty(HTMLElement.prototype, "getAnimations");
-    }
-  });
+    },
+  );
 
-  it.each([[390, false], [960, true], [1440, true]] as const)(
+  it.each([
+    [390, false],
+    [960, true],
+    [1440, true],
+  ] as const)(
     "does not add remount animation outside narrow normal motion (%ipx, motion=%s)",
     (px, motion) => {
       stubViewportWidth(px, motion);
@@ -281,7 +297,9 @@ describe("M-01 settings shell remount", () => {
     rerender(<RemountPaneFixture detail />);
     expect(container.querySelector("[data-settings-exit]")).toBeNull();
     rerender(<div>設定外</div>);
-    await act(async () => { await Promise.resolve(); });
+    await act(async () => {
+      await Promise.resolve();
+    });
     rerender(<RemountPaneFixture detail={false} />);
     expect(container.querySelector("[data-settings-exit]")).toBeNull();
   });
@@ -349,41 +367,50 @@ describe("S3 ProvidersScreen key branches", () => {
     expect(nav.queryByRole("link", { name: "稼働情報" })).toBeNull();
   });
 
-  it.each([960, 1440])("keeps both settings panes visible and operable on PC (%ipx)", async (px) => {
-    stubViewportWidth(px);
-    mockSettingsApis({
-      getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
-    });
-    renderSettings();
-    await screen.findByTestId("provider-row-prov-1", undefined, { timeout: 5000 });
+  it.each([960, 1440])(
+    "keeps both settings panes visible and operable on PC (%ipx)",
+    async (px) => {
+      stubViewportWidth(px);
+      mockSettingsApis({
+        getProviders: async () => jsonResponse({ providers: [makeProvider({ id: "prov-1" })] }),
+      });
+      renderSettings();
+      await screen.findByTestId("provider-row-prov-1", undefined, { timeout: 5000 });
 
-    function expectDesktopPanes(detailActive: boolean) {
-      const list = screen.getByTestId("settings-category-list");
-      const detail = screen.getByTestId("settings-detail");
-      const active = detailActive ? detail : list;
-      const inactive = detailActive ? list : detail;
-      expect(active).toHaveClass("opacity-100", "visible");
-      // CSS を計算しないDOM環境でも、PCの復元クラスを一つでも落とせば失敗する。
-      expect(inactive).toHaveClass(
-        "opacity-0", "invisible", "pointer-events-none",
-        "min-[960px]:opacity-100", "min-[960px]:visible",
-        "min-[960px]:pointer-events-auto", "min-[960px]:static",
-        "min-[960px]:overflow-visible",
-      );
-      for (const pane of [list, detail]) {
-        expect(pane).not.toHaveAttribute("aria-hidden");
-        expect(pane).not.toHaveAttribute("inert");
+      function expectDesktopPanes(detailActive: boolean) {
+        const list = screen.getByTestId("settings-category-list");
+        const detail = screen.getByTestId("settings-detail");
+        const active = detailActive ? detail : list;
+        const inactive = detailActive ? list : detail;
+        expect(active).toHaveClass("opacity-100", "visible");
+        // CSS を計算しないDOM環境でも、PCの復元クラスを一つでも落とせば失敗する。
+        expect(inactive).toHaveClass(
+          "opacity-0",
+          "invisible",
+          "pointer-events-none",
+          "min-[960px]:opacity-100",
+          "min-[960px]:visible",
+          "min-[960px]:pointer-events-auto",
+          "min-[960px]:static",
+          "min-[960px]:overflow-visible",
+        );
+        for (const pane of [list, detail]) {
+          expect(pane).not.toHaveAttribute("aria-hidden");
+          expect(pane).not.toHaveAttribute("inert");
+        }
+        expect(within(list).getByRole("link", { name: "AI接続" })).toBeInTheDocument();
+        expect(within(detail).getByTestId("provider-row-prov-1")).toBeInTheDocument();
       }
-      expect(within(list).getByRole("link", { name: "AI接続" })).toBeInTheDocument();
-      expect(within(detail).getByTestId("provider-row-prov-1")).toBeInTheDocument();
-    }
 
-    expectDesktopPanes(false);
-    fireEvent.click(within(screen.getByTestId("settings-category-list")).getByRole("link", {
-      name: "AI接続",
-    }));
-    await waitFor(() => expectDesktopPanes(true));
-  });
+      expectDesktopPanes(false);
+      fireEvent.click(
+        within(screen.getByTestId("settings-category-list")).getByRole("link", {
+          name: "AI接続",
+        }),
+      );
+      await waitFor(() => expectDesktopPanes(true));
+    },
+  );
 
   it("separates all six category routes from /settings so narrow view shows AI接続 detail", async () => {
     stubViewportWidth(390);

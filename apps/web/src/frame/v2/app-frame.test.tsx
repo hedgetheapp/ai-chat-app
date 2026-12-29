@@ -518,13 +518,19 @@ describe("通常ルートのフレーム", () => {
     // 実時間を待つ代わりに、その閉操作から待たれる二本の終了通知を制御する。
     let panelDone!: () => void;
     let scrimDone!: () => void;
-    const panelExit = new Promise<void>((resolve) => { panelDone = resolve; });
-    const scrimExit = new Promise<void>((resolve) => { scrimDone = resolve; });
+    const panelExit = new Promise<void>((resolve) => {
+      panelDone = resolve;
+    });
+    const scrimExit = new Promise<void>((resolve) => {
+      scrimDone = resolve;
+    });
     Object.defineProperty(drawer, "getAnimations", {
-      configurable: true, value: () => [{ finished: panelExit }],
+      configurable: true,
+      value: () => [{ finished: panelExit }],
     });
     Object.defineProperty(scrim, "getAnimations", {
-      configurable: true, value: () => [{ finished: scrimExit }],
+      configurable: true,
+      value: () => [{ finished: scrimExit }],
     });
 
     fireEvent.click(within(drawer).getByRole("button", { name: "メニューを閉じる" }));
@@ -540,7 +546,9 @@ describe("通常ルートのフレーム", () => {
     expect(screen.getByTestId("c1-bottomnav")).toBeInTheDocument();
 
     // パネルのみ終了してもスクリムの終了までは描画保持。
-    await act(async () => { panelDone(); });
+    await act(async () => {
+      panelDone();
+    });
     expect(layer).toBeInTheDocument();
     // 退場途中に背後のトリガーを1回押し、同じ保持層が再び操作可能になる。
     fireEvent.click(trigger);
@@ -556,9 +564,15 @@ describe("通常ルートのフレーム", () => {
     // 古い Promise が完了しても再開中の data-shown が一瞬 false に戻らない。
     const changes: MutationRecord[] = [];
     const observer = new MutationObserver((records) => changes.push(...records));
-    observer.observe(layer, { attributes: true, attributeFilter: ["data-shown"], attributeOldValue: true });
+    observer.observe(layer, {
+      attributes: true,
+      attributeFilter: ["data-shown"],
+      attributeOldValue: true,
+    });
     try {
-      await act(async () => { scrimDone(); });
+      await act(async () => {
+        scrimDone();
+      });
       changes.push(...observer.takeRecords());
       expect(changes).toHaveLength(0);
       expect(screen.getByRole("dialog", { name: "メニュー" })).toBe(drawer);
@@ -569,21 +583,31 @@ describe("通常ルートのフレーム", () => {
 
     let newPanelDone!: () => void;
     let newScrimDone!: () => void;
-    const newPanelExit = new Promise<void>((resolve) => { newPanelDone = resolve; });
-    const newScrimExit = new Promise<void>((resolve) => { newScrimDone = resolve; });
+    const newPanelExit = new Promise<void>((resolve) => {
+      newPanelDone = resolve;
+    });
+    const newScrimExit = new Promise<void>((resolve) => {
+      newScrimDone = resolve;
+    });
     Object.defineProperty(drawer, "getAnimations", {
-      configurable: true, value: () => [{ finished: newPanelExit }],
+      configurable: true,
+      value: () => [{ finished: newPanelExit }],
     });
     Object.defineProperty(scrim, "getAnimations", {
-      configurable: true, value: () => [{ finished: newScrimExit }],
+      configurable: true,
+      value: () => [{ finished: newScrimExit }],
     });
     // 開いている間のスクリムで閉じる経路も維持。今回は本当に退出完了する。
     fireEvent.click(scrim);
     expect(layer).toHaveAttribute("data-open", "false");
     expect(layer).toBeInTheDocument();
-    await act(async () => { newPanelDone(); });
+    await act(async () => {
+      newPanelDone();
+    });
     expect(layer).toBeInTheDocument();
-    await act(async () => { newScrimDone(); });
+    await act(async () => {
+      newScrimDone();
+    });
     expect(layer).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "メニューを開く" })).toBeEnabled();
   });

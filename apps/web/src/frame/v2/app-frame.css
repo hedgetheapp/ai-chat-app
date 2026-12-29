@@ -450,6 +450,7 @@
    Keep both exit transitions, but let the next tap reach the underlying UI. */
 .v2-menu-layer[data-open="false"],
 .v2-menu-layer[data-open="false"] * {
+  /* biome-ignore lint/complexity/noImportantStyles: 閉じ始めのタップ透過は、背後のあらゆる要素指定に優先させる必要がある */
   pointer-events: none !important;
 }
 .v2-menu-scrim {

@@ -119,23 +119,116 @@ const leavingSettingsPane = new WeakMap<Document, PaneSnapshot>();
 // 退場は短時間だけの表示専用コピー。実DOMを cloneNode で無差別に複製しない。
 // ID・フォームとの関連・イベント・テストID・外部リソースの読み直しを持ち込まない。
 const visualHtml = new Set([
-  "a", "abbr", "article", "aside", "b", "blockquote", "br", "button", "caption", "code",
-  "col", "colgroup", "dd", "details", "div", "dl", "dt", "em", "fieldset", "figcaption",
-  "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "i",
-  "input", "kbd", "label", "legend", "li", "main", "mark", "meter", "nav", "ol", "optgroup",
-  "option", "p", "pre", "progress", "s", "section", "select", "small", "span", "strong",
-  "sub", "summary", "sup", "table", "tbody", "td", "textarea", "tfoot", "th", "thead",
-  "time", "tr", "u", "ul",
+  "a",
+  "abbr",
+  "article",
+  "aside",
+  "b",
+  "blockquote",
+  "br",
+  "button",
+  "caption",
+  "code",
+  "col",
+  "colgroup",
+  "dd",
+  "details",
+  "div",
+  "dl",
+  "dt",
+  "em",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "footer",
+  "form",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "header",
+  "hr",
+  "i",
+  "input",
+  "kbd",
+  "label",
+  "legend",
+  "li",
+  "main",
+  "mark",
+  "meter",
+  "nav",
+  "ol",
+  "optgroup",
+  "option",
+  "p",
+  "pre",
+  "progress",
+  "s",
+  "section",
+  "select",
+  "small",
+  "span",
+  "strong",
+  "sub",
+  "summary",
+  "sup",
+  "table",
+  "tbody",
+  "td",
+  "textarea",
+  "tfoot",
+  "th",
+  "thead",
+  "time",
+  "tr",
+  "u",
+  "ul",
 ]);
 const visualSvg = new Set([
-  "svg", "g", "path", "circle", "ellipse", "line", "polyline", "polygon", "rect",
-  "text", "tspan", "title",
+  "svg",
+  "g",
+  "path",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "rect",
+  "text",
+  "tspan",
+  "title",
 ]);
 const visualHtmlAttributes = new Set([
-  "class", "style", "dir", "lang", "hidden", "open", "disabled", "type", "placeholder",
-  "rows", "cols", "size", "multiple", "colspan", "rowspan", "min", "max", "step", "width", "height",
-  "aria-current", "aria-expanded", "aria-checked", "aria-selected", "aria-pressed",
-  "data-state", "data-orientation",
+  "class",
+  "style",
+  "dir",
+  "lang",
+  "hidden",
+  "open",
+  "disabled",
+  "type",
+  "placeholder",
+  "rows",
+  "cols",
+  "size",
+  "multiple",
+  "colspan",
+  "rowspan",
+  "min",
+  "max",
+  "step",
+  "width",
+  "height",
+  "aria-current",
+  "aria-expanded",
+  "aria-checked",
+  "aria-selected",
+  "aria-pressed",
+  "data-state",
+  "data-orientation",
 ]);
 
 function isSecretField(source: HTMLInputElement | HTMLTextAreaElement) {
@@ -146,14 +239,12 @@ function isSecretField(source: HTMLInputElement | HTMLTextAreaElement) {
     source.placeholder,
     source.getAttribute("aria-label"),
   ].join(" ");
-  return /password|passphrase|secret|token|api[-_\s]?key|credential|one-time-code|パスワード|秘密|トークン|APIキー|認証情報/i.test(hints);
+  return /password|passphrase|secret|token|api[-_\s]?key|credential|one-time-code|パスワード|秘密|トークン|APIキー|認証情報/i.test(
+    hints,
+  );
 }
 
-function copyPaneVisual(
-  source: Node,
-  doc: Document,
-  scroll: PaneSnapshot["scroll"],
-): Node | null {
+function copyPaneVisual(source: Node, doc: Document, scroll: PaneSnapshot["scroll"]): Node | null {
   if (source.nodeType === 3) return doc.createTextNode(source.textContent ?? "");
   if (!(source instanceof Element)) return null;
   const tag = source.localName;
@@ -168,7 +259,11 @@ function copyPaneVisual(
   }
 
   const computed = doc.defaultView?.getComputedStyle(source);
-  if (computed?.display === "none" || computed?.visibility === "hidden" || computed?.visibility === "collapse") {
+  if (
+    computed?.display === "none" ||
+    computed?.visibility === "hidden" ||
+    computed?.visibility === "collapse"
+  ) {
     return null;
   }
   const svg = source.namespaceURI === "http://www.w3.org/2000/svg";
@@ -184,8 +279,8 @@ function copyPaneVisual(
     } else return null;
     const bounds = source.getBoundingClientRect();
     canvas.className = source.getAttribute("class") ?? "";
-    canvas.style.width = bounds.width + "px";
-    canvas.style.height = bounds.height + "px";
+    canvas.style.width = `${bounds.width}px`;
+    canvas.style.height = `${bounds.height}px`;
     try {
       canvas.getContext("2d")?.drawImage(source as HTMLImageElement | HTMLCanvasElement, 0, 0);
     } catch {
@@ -200,9 +295,16 @@ function copyPaneVisual(
   for (const { name, value } of Array.from(source.attributes)) {
     // SVG の形状属性は保持。ただし識別子・外部参照・イベントは保持しない。
     if (svg) {
-      if (name === "id" || name === "href" || name === "xlink:href" || name.startsWith("on") ||
-          name.startsWith("data-") || /url\s*\(/i.test(value)) continue;
-    } else if (!visualHtmlAttributes.has(name) || name === "style" && /url\s*\(/i.test(value)) {
+      if (
+        name === "id" ||
+        name === "href" ||
+        name === "xlink:href" ||
+        name.startsWith("on") ||
+        name.startsWith("data-") ||
+        /url\s*\(/i.test(value)
+      )
+        continue;
+    } else if (!visualHtmlAttributes.has(name) || (name === "style" && /url\s*\(/i.test(value))) {
       continue;
     }
     copy.setAttribute(name, value);
@@ -238,8 +340,11 @@ function copyPaneVisual(
   }
   if (copy instanceof HTMLButtonElement) copy.type = "button";
   if (
-    copy instanceof HTMLInputElement || copy instanceof HTMLTextAreaElement ||
-    copy instanceof HTMLSelectElement || copy instanceof HTMLButtonElement || tag === "a"
+    copy instanceof HTMLInputElement ||
+    copy instanceof HTMLTextAreaElement ||
+    copy instanceof HTMLSelectElement ||
+    copy instanceof HTMLButtonElement ||
+    tag === "a"
   ) {
     copy.setAttribute("tabindex", "-1");
   }
@@ -281,17 +386,21 @@ function capturePane(group: HTMLDivElement, view: Window, detail: boolean): Pane
   ghost.setAttribute("aria-hidden", "true");
   Object.assign(ghost.style, {
     position: "fixed",
-    left: rect.left + "px",
-    top: rect.top + "px",
-    width: rect.width + "px",
-    height: rect.height + "px",
+    left: `${rect.left}px`,
+    top: `${rect.top}px`,
+    width: `${rect.width}px`,
+    height: `${rect.height}px`,
     overflow: "hidden",
     pointerEvents: "none",
     zIndex: "10",
-    clipPath: "inset(" + [
-      Math.max(0, top - rect.top), Math.max(0, rect.right - right),
-      Math.max(0, rect.bottom - bottom), Math.max(0, left - rect.left),
-    ].map((px) => px + "px").join(" ") + ")",
+    clipPath: `inset(${[
+      Math.max(0, top - rect.top),
+      Math.max(0, rect.right - right),
+      Math.max(0, rect.bottom - bottom),
+      Math.max(0, left - rect.left),
+    ]
+      .map((px) => `${px}px`)
+      .join(" ")})`,
   });
   Object.assign(copy.style, { opacity: "1", visibility: "visible" });
   ghost.appendChild(copy);
@@ -347,7 +456,7 @@ export function usePaneGroup(detail: boolean, standalone: boolean) {
         incoming.style.removeProperty("opacity");
         ghost.style.removeProperty("transition");
         ghost.style.transitionProperty = "opacity";
-        ghost.style.transitionDuration = ms + "ms";
+        ghost.style.transitionDuration = `${ms}ms`;
         ghost.style.transitionTimingFunction = "var(--ease-standard, cubic-bezier(0.2, 0, 0, 1))";
         ghost.style.opacity = "0";
         ghost.getBoundingClientRect();
@@ -369,7 +478,9 @@ export function usePaneGroup(detail: boolean, standalone: boolean) {
         if (typeof ghost.getAnimations === "function") {
           const transitions = ghost.getAnimations();
           if (transitions.length) {
-            void Promise.allSettled(transitions.map((transition) => transition.finished)).then(finish);
+            void Promise.allSettled(transitions.map((transition) => transition.finished)).then(
+              finish,
+            );
           } else finish();
         } else {
           timer = view.setTimeout(finish, ms);
@@ -464,7 +575,12 @@ export function SettingsShell({
           >
             {children}
           </div>
-          <div ref={exitHostRef} aria-hidden="true" inert className="pointer-events-none contents" />
+          <div
+            ref={exitHostRef}
+            aria-hidden="true"
+            inert
+            className="pointer-events-none contents"
+          />
         </div>
       )}
     </div>
