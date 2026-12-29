@@ -1367,11 +1367,12 @@ export function ConversationView({
     )
       return null;
 
-    const entry =
-      conversationSessionStore.getViewState(conversationId).expandedThreads[b.rootMessageId];
-    if (!entry || entry.rootMessageId !== b.rootMessageId) return null;
-    if (entry.threadConversationId === null) {
+    // remember() can publish a confirmed entrance before the owner's pending
+    // draft is promoted. While the owner is still pending, require its host.
+    const pending = w.slot.readPendingEntry(b);
+    if (pending) {
       if (
+        pending.rootMessageId !== b.rootMessageId ||
         w.slot.get()?.local.binding !== b ||
         w.tab !== "thread" ||
         w.portal?.parentNode !== w.host ||
@@ -1380,7 +1381,16 @@ export function ConversationView({
       )
         return null;
     } else {
-      if (!allowConfirmed || entry.verifiedParent !== true) return null;
+      if (!allowConfirmed) return null;
+      const entry =
+        conversationSessionStore.getViewState(conversationId).expandedThreads[b.rootMessageId];
+      if (
+        !entry ||
+        entry.threadConversationId === null ||
+        entry.rootMessageId !== b.rootMessageId ||
+        entry.verifiedParent !== true
+      )
+        return null;
       if (!matchesConfirmedPendingHandoff(b, entry.threadConversationId, w.target)) return null;
     }
 
