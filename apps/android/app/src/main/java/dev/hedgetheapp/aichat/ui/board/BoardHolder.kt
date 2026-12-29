@@ -414,7 +414,7 @@ internal class BoardHolder(
                 // still in force in memory; never let a reloaded original
                 // record lift it back to resendable.
                 val effective = if (loaded.record.operationId in restrictedOps ||
-                    restrictionScope(loaded.jobId)?.let { ApprovalRestrictionRegistry.get(it, loaded.record.operationId) } != null)
+                    restrictionScope(id)?.let { ApprovalRestrictionRegistry.get(it, loaded.record.operationId) } != null)
                     loaded.record.copy(stateCheckOnly = true) else loaded.record
                 if (effective.stateCheckOnly) restrictedRecords[id] = effective
                 pendingRecord = effective; pendingUnreadable = false
@@ -620,7 +620,7 @@ internal class BoardHolder(
                 // failed in the holder that received the mismatch) applies
                 // on this route too — the record is reconciled, not resent.
                 val effective = if (loaded.record.operationId in restrictedOps ||
-                    restrictionScope(loaded.jobId)?.let { ApprovalRestrictionRegistry.get(it, loaded.record.operationId) } != null)
+                    restrictionScope(jobId)?.let { ApprovalRestrictionRegistry.get(it, loaded.record.operationId) } != null)
                     loaded.record.copy(stateCheckOnly = true) else loaded.record
                 if (effective.stateCheckOnly) restrictedRecords[jobId] = effective
                 resumeApproval(effective)
