@@ -23,6 +23,23 @@ internal fun settingsDepth(d: AppDestination?): Int = when (d) {
     else -> 0
 }
 
+// Pure dispatch rules used by both callback levels; no Android or Compose clock required.
+internal enum class FrameBackTarget { Drawer, Settings, Host }
+
+internal fun drawerOwnsBack(
+    requested: Boolean, currentOpen: Boolean, targetOpen: Boolean, animating: Boolean,
+    offsetPx: Float, sheetWidthPx: Int,
+): Boolean = requested || currentOpen || targetOpen || animating ||
+    (sheetWidthPx > 0 && offsetPx.isFinite() && offsetPx > -sheetWidthPx.toFloat())
+
+internal fun frameBackTarget(drawerOwned: Boolean, depth: Int, confirmationVisible: Boolean): FrameBackTarget =
+    when {
+        confirmationVisible -> FrameBackTarget.Host // the dialog owns its own Back
+        drawerOwned -> FrameBackTarget.Drawer
+        depth > 0 -> FrameBackTarget.Settings
+        else -> FrameBackTarget.Host
+    }
+
 // One immutable snapshot per signed-in session. Leaving a tab doesn't forget the last chat.
 internal data class FrameNavigation(
     val destination: AppDestination? = null,

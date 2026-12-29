@@ -1,6 +1,8 @@
 package dev.hedgetheapp.aichat.ui.frame
 
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -14,6 +16,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -32,8 +36,14 @@ import dev.hedgetheapp.aichat.ui.settings.AccountScreen
 import dev.hedgetheapp.aichat.ui.settings.PreparingScreen
 import dev.hedgetheapp.aichat.ui.settings.SettingsScreen
 import dev.hedgetheapp.aichat.ui.thread.ThreadScreen
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 
 // The fixed S-A entry has only one session-exit callback.
 @Composable
@@ -128,7 +138,11 @@ internal fun NavigationFrame(
         LaunchedEffect(conversationRequest) { holder.conversations() }
         LaunchedEffect(holder) { holder.observeBadge() }
         val drawer = rememberDrawerState(DrawerValue.Closed)
-        val scope = rememberCoroutineScope()
+        val motion = remember(drawer) { DrawerMotion(drawer) }
+        val command = motion.command
+        LaunchedEffect(motion, command) {
+            if (command != null) motion.run(command)
+        }
         val appName = stringResource(R.string.app_name)
         val projects = state.projects.readyOrNull().orEmpty()
         val chats = state.conversations.readyOrNull().orEmpty()
@@ -138,27 +152,71 @@ internal fun NavigationFrame(
         val vm = if (dest is AppDestination.Conversation) rememberHeaderVm(services, holder::expireOnce) else null
         val imeVisible = WindowInsets.isImeVisible
         var confirmLogout by remember { mutableStateOf(false) }
+        fun backTarget(): FrameBackTarget =
+            frameBackTarget(motion.ownsBack(), settingsDepth(dest), confirmLogout)
+
+        // A request can precede both DrawerState's target update and the next composition.
+        // Arm this callback in the event itself; track library-driven movement as well.
+        val backOwner = checkNotNull(LocalOnBackPressedDispatcherOwner.current)
+        val dispatcher = backOwner.onBackPressedDispatcher
+        val lifecycleOwner = LocalLifecycleOwner.current
+        val latestDrawerTarget = rememberUpdatedState<() -> Boolean> { backTarget() == FrameBackTarget.Drawer }
+        val latestDrawerClose = rememberUpdatedState<() -> Unit> { motion.request(DrawerCommand.BackClose) }
+        val drawerBack = remember(dispatcher) {
+            object : OnBackPressedCallback(false) {
+                override fun handleOnBackPressed() {
+                    if (latestDrawerTarget.value()) {
+                        latestDrawerClose.value()
+                    } else {
+                        // A Back can arrive after settling but before the observer/recomposition.
+                        // Release this callback for exactly this event, preserving normal dispatch.
+                        isEnabled = false
+                        try { dispatcher.onBackPressed() }
+                        finally { isEnabled = latestDrawerTarget.value() }
+                    }
+                }
+            }
+        }
+        fun requestDrawer(action: DrawerCommand) {
+            motion.request(action)
+            drawerBack.isEnabled = backTarget() == FrameBackTarget.Drawer
+        }
         fun fromDrawer(d: AppDestination) {
             onVisit(d)
-            scope.launch { drawer.close() }
+            requestDrawer(DrawerCommand.Close)
         }
-        BackHandler(enabled = settingsDepth(dest) > 0 && !drawer.isOpen && !confirmLogout, onBack = onBack)
+        // Keep the prior settings fallback below the drawer and host content. Read live state
+        // again at dispatch, not the last composition's isOpen flag.
+        BackHandler(enabled = settingsDepth(dest) > 0 && !confirmLogout) {
+            when (backTarget()) {
+                FrameBackTarget.Drawer -> requestDrawer(DrawerCommand.BackClose)
+                FrameBackTarget.Settings -> onBack()
+                FrameBackTarget.Host -> Unit
+            }
+        }
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val width = minOf(maxWidth * 0.74f, dimensionResource(R.dimen.sb_drawer_width))
-            ModalNavigationDrawer(drawerState = drawer, drawerContent = {
-                ModalDrawerSheet(modifier = Modifier.width(width)) {
-                    DrawerContent(state, groups, dest, appName,
-                        onSelectProject = { fromDrawer(AppDestination.Board(it)) },
-                        onSelectChat = { fromDrawer(AppDestination.Conversation(it)) },
-                        onSettings = { fromDrawer(AppDestination.Settings) },
-                        retryProjects = { projectRequest++ }, retryChats = { conversationRequest++ })
-                }
-            }) {
+            ModalNavigationDrawer(
+                drawerState = drawer,
+                // While Back is closing the drawer, revoke an in-flight drag so it cannot
+                // take ownership back from the dismissal. Normal gesture behavior is unchanged.
+                gesturesEnabled = command?.action != DrawerCommand.BackClose,
+                drawerContent = {
+                    ModalDrawerSheet(modifier = Modifier.width(width).onSizeChanged { motion.sheetWidthPx = it.width }) {
+                        DrawerContent(state, groups, dest, appName,
+                            onSelectProject = { fromDrawer(AppDestination.Board(it)) },
+                            onSelectChat = { fromDrawer(AppDestination.Conversation(it)) },
+                            onSettings = { fromDrawer(AppDestination.Settings) },
+                            retryProjects = { projectRequest++ }, retryChats = { conversationRequest++ })
+                    }
+                },
+            ) {
                 Scaffold(topBar = {
-                    Column {
-                        Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-                            .height(52.dp), verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { scope.launch { drawer.open() } }) {
+                    Column(Modifier.fillMaxWidth().windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                    )) {
+                        Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { requestDrawer(DrawerCommand.Open) }) {
                                 Icon(LucideIcons.Menu, contentDescription = "メニュー")
                             }
                             Row(Modifier.weight(1f).padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -196,13 +254,79 @@ internal fun NavigationFrame(
                 }
             }
         }
-        BackHandler(enabled = drawer.isOpen && !confirmLogout) { scope.launch { drawer.close() } }
+        // Register above the content just as the previous drawer BackHandler was registered.
+        DisposableEffect(lifecycleOwner, drawerBack) {
+            dispatcher.addCallback(lifecycleOwner, drawerBack)
+            onDispose { drawerBack.remove() }
+        }
+        SideEffect { drawerBack.isEnabled = latestDrawerTarget.value() }
+        LaunchedEffect(drawerBack) {
+            snapshotFlow { latestDrawerTarget.value() }.collect { drawerBack.isEnabled = it }
+        }
         if (confirmLogout) AlertDialog(
             onDismissRequest = { confirmLogout = false },
             title = { Text("ログアウトしますか？") },
             confirmButton = { TextButton(onClick = { confirmLogout = false; onLogout() }) { Text("ログアウト") } },
             dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text("キャンセル") } },
         )
+    }
+}
+
+// Identity, rather than just direction, prevents the cancelled opener's cleanup from
+// clearing a newer close (including when Back arrived before its effect started).
+private enum class DrawerCommand { Open, Close, BackClose }
+private class DrawerRequest(val action: DrawerCommand)
+
+private class DrawerMotion(private val drawer: DrawerState) {
+    var command by mutableStateOf<DrawerRequest?>(null)
+        private set
+    var sheetWidthPx by mutableIntStateOf(0)
+    private var running: Job? = null
+
+    fun ownsBack(): Boolean = drawerOwnsBack(
+        requested = command != null,
+        currentOpen = drawer.isOpen,
+        targetOpen = drawer.targetValue == DrawerValue.Open,
+        animating = drawer.isAnimationRunning,
+        offsetPx = drawer.currentOffset,
+        sheetWidthPx = sheetWidthPx,
+    )
+
+    // Invoked on the composition's Main thread. Publish the successor before cancelling.
+    fun request(action: DrawerCommand) {
+        if (command?.action == action) return
+        command = DrawerRequest(action)
+        running?.cancel()
+    }
+
+    // A LaunchedEffect owns the operation. On BackClose, gesturesEnabled=false has
+    // already been applied; isolate cancellation by a previous user-input mutation.
+    suspend fun run(request: DrawerRequest) {
+        if (command !== request) return
+        val self = currentCoroutineContext()[Job]
+        running = self
+        try {
+            when (request.action) {
+                DrawerCommand.Open -> drawer.open()
+                DrawerCommand.Close -> drawer.close()
+                DrawerCommand.BackClose -> supervisorScope {
+                    while (true) {
+                        val attempt = async { drawer.close() }
+                        try {
+                            attempt.await()
+                            break
+                        } catch (_: CancellationException) {
+                            // If the frame/request itself was cancelled, do not retry.
+                            currentCoroutineContext().ensureActive()
+                            withFrameNanos { }
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (running === self) running = null
+            if (command === request) command = null
+        }
     }
 }
 
