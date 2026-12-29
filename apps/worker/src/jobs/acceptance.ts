@@ -331,6 +331,12 @@ export function registerAcceptanceRoutes(
       ).trim();
     }
 
+    const rawQuoteMessageId = input.quote_message_id;
+    const requestedQuoteMessageId =
+      typeof rawQuoteMessageId === "string" && rawQuoteMessageId.trim().length > 0
+        ? rawQuoteMessageId.trim()
+        : null;
+
     const db = c.env.APP_DB;
     const appUserId = c.get("appUserId");
     const conversationId = c.req.param("conversationId");
@@ -371,6 +377,9 @@ export function registerAcceptanceRoutes(
           };
     if (crossReferenceProjectId !== undefined) {
       fingerprintInput.cross_reference_project_id = crossReferenceProjectId;
+    }
+    if (requestedQuoteMessageId !== null) {
+      fingerprintInput.quote_message_id = requestedQuoteMessageId;
     }
     const fingerprint = await defaultWebCryptoSha256Hex(JSON.stringify(fingerprintInput));
 
@@ -439,9 +448,11 @@ export function registerAcceptanceRoutes(
             `INSERT INTO messages (
                id, conversation_id, project_id, server_seq, turn_seq,
                sender_type, content_md, delivery_status, structured_actions_json,
-               created_at, updated_at
+               quote_message_id, created_at, updated_at
              )
-             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?, ?, ?
+             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?,
+                    (SELECT q.id FROM messages AS q WHERE q.id = ? AND q.conversation_id = ?),
+                    ?, ?
              FROM conversations WHERE id = ? AND ${guard.sql}`,
           )
           .bind(
@@ -450,6 +461,8 @@ export function registerAcceptanceRoutes(
             projectId,
             content,
             structuredActionsJson,
+            requestedQuoteMessageId,
+            conversationId,
             nowIso,
             nowIso,
             conversationId,

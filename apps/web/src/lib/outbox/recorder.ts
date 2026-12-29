@@ -78,6 +78,7 @@ function buildFixedRequestPayload(
     job_type?: string;
     target_date?: string;
     cross_reference_project_id?: string;
+    quote_message_id?: string | null;
   } = {
     message_id: messageId,
     content_md: input.content_md,
@@ -91,6 +92,9 @@ function buildFixedRequestPayload(
   }
   if (input.cross_reference_project_id !== undefined) {
     payload.cross_reference_project_id = input.cross_reference_project_id;
+  }
+  if (input.quote_message_id !== undefined) {
+    payload.quote_message_id = input.quote_message_id;
   }
   return payload;
 }

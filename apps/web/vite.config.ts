@@ -8,7 +8,7 @@ export default defineConfig(async ({ mode }) => {
     test: {
       environment: "jsdom",
       setupFiles: ["./src/test/setup.ts"],
-      exclude: ["node_modules/**", "dist/**", "e2e/**"],
+      exclude: ["node_modules/**", "dist/**", "e2e/**", "**/*.test.mjs"],
     },
   };
   if (mode !== "ui-v2-preview" || process.env.VITE_UI_V2_PREVIEW !== "1") return normal;

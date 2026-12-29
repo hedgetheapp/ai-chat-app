@@ -75,7 +75,7 @@ function minimumDisplayRevision(values: readonly unknown[]): number | null {
   for (let i = 0; i < values.length; i += 1) {
     const value = values[i];
     // 欠落・暗黙変換可能な値・小数・安全範囲外は観測値として扱わない。
-    if (!Object.prototype.hasOwnProperty.call(values, i) || !isDisplayRevision(value)) {
+    if (!Object.hasOwn(values, i) || !isDisplayRevision(value)) {
       return null;
     }
     smallest = Math.min(smallest, value);
@@ -118,10 +118,7 @@ function adoptDisplayCandidate<T>(
   if (candidate.kind !== "full" && candidate.kind !== "incremental") {
     return reject("invalid_kind");
   }
-  if (
-    !Object.prototype.hasOwnProperty.call(candidate, "display") ||
-    candidate.display === undefined
-  ) {
+  if (!Object.hasOwn(candidate, "display") || candidate.display === undefined) {
     return reject("missing_display");
   }
   const least = minimumDisplayRevision(candidate.pageRevisions);

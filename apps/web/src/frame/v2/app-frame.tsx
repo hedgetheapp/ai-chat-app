@@ -42,6 +42,25 @@ import { clamp, layout, loadPanes, type Side, savePanes } from "./panes";
 import { Splitter } from "./splitter";
 import "./app-frame.css";
 
+type PublishedNoteScope = {
+  readonly project: string | null;
+  readonly conversation: string;
+  readonly locked: boolean;
+};
+function isPublishedNoteScope(value: unknown): value is PublishedNoteScope {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "project" in value &&
+    (value.project === null || typeof value.project === "string") &&
+    "conversation" in value &&
+    typeof value.conversation === "string" &&
+    value.conversation.length > 0 &&
+    "locked" in value &&
+    typeof value.locked === "boolean"
+  );
+}
+
 function usePanes() {
   const outer = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState(() => {
@@ -329,18 +348,32 @@ function Workspace({ pathname }: { pathname: string }) {
   const [notesVisit, visitNotes] = useState<string | null>(null);
   const requestKey = JSON.stringify([
     pathname,
-    focusTarget?.generation ?? null,
+    focusTarget?.kind === "pending"
+      ? [
+          "pending",
+          focusTarget.path,
+          focusTarget.ref.parent_id,
+          focusTarget.ref.root_id,
+          focusTarget.ref.project_id,
+        ]
+      : (focusTarget?.generation ?? null),
     c?.boardOpenSeq ?? 0,
   ]);
+  const pendingPresentation = focusTarget?.kind === "pending" ? focusTarget : null;
   const showingNotes = notesVisit === requestKey;
+  // Do not derive a note permission from the route. Accept only the workspace's
+  // published, structurally bound scope; older/missing publishers fail closed.
+  const suppliedScope = c && "noteScope" in c ? c.noteScope : null;
   const noteScope =
-    (isMainConversation || inProject) && c?.noteScope?.project === currentProjectKey
-      ? c.noteScope
+    (isMainConversation || inProject) &&
+    isPublishedNoteScope(suppliedScope) &&
+    suppliedScope.project === currentProjectKey
+      ? suppliedScope
       : null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: A change of requestKey itself resets the visit; dropping it would keep a stale selection.
   useLayoutEffect(() => {
     visitNotes(null);
-  }, [requestKey]);
+  }, [requestKey, pendingPresentation]);
   const panelActive = chat || pathname === "/threads" || !!focusTarget;
   type Destination = {
     id: string;
@@ -436,7 +469,7 @@ function Workspace({ pathname }: { pathname: string }) {
     moves.clear();
     notifyMove(false);
     return () => moves.clear();
-  }, [moves, moveKey]);
+  }, [moves, moveKey, pendingPresentation]);
   // A move, unlike a user edit, must not silently dispose a dirty editor when switching panes.
   // On ownership loss the editor is removed; its normal draft is retained locally by DetailView.
   useLayoutEffect(() => {
@@ -556,6 +589,12 @@ function Workspace({ pathname }: { pathname: string }) {
     boardConfirmationCount > 0;
   const searchTab = useRouterState({ select: (s) => (s.location.search as { tab?: unknown }).tab });
   const topTab = topTabFor(pathname, searchTab);
+  // U-23/24: the chat/notes body owns its mobile inset; board/replies keep the frame padding.
+  const flushMainOnMobile =
+    topTab === "notes" ||
+    (topTab === "chat" &&
+      (!inProject ||
+        (projectWorkspace?.activeTab !== "board" && projectWorkspace?.activeTab !== "replies")));
   const bottomVisible = showBottomNav(topTab, mobile, overlay !== null, hasWindow);
   const title = inProject
     ? (currentProject?.name ?? "プロジェクト")
@@ -1028,7 +1067,12 @@ function Workspace({ pathname }: { pathname: string }) {
             {view.desktop && !view.right && toggle("right")}
           </header>
           {status.notices}
-          <main className="min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)]">
+          <main
+            className={cn(
+              "min-h-0 flex-1 overflow-auto p-[var(--density-frame-padding)]",
+              flushMainOnMobile && "max-[959px]:px-0 max-[959px]:pb-0",
+            )}
+          >
             <div
               hidden={!!centerMove?.adopted}
               style={{ display: centerMove?.adopted ? "none" : "contents" }}
