@@ -15,8 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -50,7 +49,7 @@ import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import kotlin.math.roundToInt
 
-internal data class ComposerRecipient(val id: String, val menuLabel: String)
+internal data class ComposerRecipient(val id: String, val menuLabel: String, val dotColor: Color? = null)
 private val ink = Color(0xFF1F1F1F)
 private val subtle = Color(0xFF5F6368)
 private val hintTint = Color(0xFFBDC1C6)
@@ -60,8 +59,8 @@ private const val future = "今後対応予定"
 @Composable
 internal fun Composer(
     value: String, onValueChange: (String) -> Unit, editable: Boolean,
-    recipients: List<ComposerRecipient>, recipientId: String?, selectedLabel: String,
-    canPick: Boolean, onPick: (String) -> Unit,
+    recipients: List<ComposerRecipient>, selectedIds: List<String>,
+    canPick: Boolean, onToggle: (String) -> Unit, onSelectAll: () -> Unit,
     sendEnabled: Boolean, sending: Boolean, onSend: () -> Unit,
     modifier: Modifier = Modifier,
     quotePreview: (@Composable () -> Unit)? = null,
@@ -89,14 +88,45 @@ internal fun Composer(
                 quotePreview?.invoke()
                 Row(Modifier.fillMaxWidth().height(26.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
-                        Row(Modifier.height(26.dp).clip(CircleShape).background(Color.White)
-                            .clickable(enabled = canPick, role = Role.Button) { expanded = !expanded }
-                            .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("宛先：" + selectedLabel, Modifier.weight(1f, fill = false), color = ink,
-                                fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1,
-                                softWrap = false, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.width(4.dp))
-                            Icon(LucideIcons.ChevronDown, null, Modifier.size(14.dp).rotate(rotation), tint = subtle)
+                        if (selectedIds.isEmpty()) {
+                            Row(Modifier.height(26.dp).clip(CircleShape).background(Color.White)
+                                .clickable(enabled = canPick, role = Role.Button) { expanded = !expanded }
+                                .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("宛先：全員", Modifier.weight(1f, fill = false), color = ink,
+                                    fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1,
+                                    softWrap = false, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.width(4.dp))
+                                Icon(LucideIcons.ChevronDown, null, Modifier.size(14.dp).rotate(rotation), tint = subtle)
+                            }
+                        } else {
+                            Row(Modifier.height(26.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                selectedIds.take(2).forEach { id ->
+                                    val item = recipients.firstOrNull { it.id == id } ?: return@forEach
+                                    Row(Modifier.height(26.dp).clip(CircleShape).background(Color.White)
+                                        .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Box(Modifier.size(14.dp).clip(CircleShape)
+                                            .background(item.dotColor ?: Color(0xFF9AA0A6)))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(item.menuLabel, color = ink, fontSize = 12.sp, lineHeight = 16.sp,
+                                            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("×", Modifier.clickable(enabled = canPick, role = Role.Button) { onToggle(id) },
+                                            color = subtle, fontSize = 14.sp, lineHeight = 16.sp)
+                                    }
+                                }
+                                if (selectedIds.size > 2) {
+                                    Row(Modifier.height(26.dp).clip(CircleShape).background(Color.White)
+                                        .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("+${selectedIds.size - 2}", color = ink, fontSize = 12.sp, lineHeight = 16.sp)
+                                    }
+                                }
+                                Box(Modifier.size(26.dp).clip(CircleShape)
+                                    .clickable(enabled = canPick, role = Role.Button) { expanded = !expanded },
+                                    contentAlignment = Alignment.Center) {
+                                    Icon(LucideIcons.ChevronDown, null, Modifier.size(14.dp).rotate(rotation), tint = subtle)
+                                }
+                            }
                         }
                     }
                     FutureAction("ファイル添付", LucideIcons.Paperclip)
@@ -137,14 +167,27 @@ internal fun Composer(
                             .heightIn(max = minOf(320.dp, with(density) { (top - gap).toDp() }))
                             .shadow(6.dp, shape).background(Color.White, shape)
                             .border(1.dp, Color(0xFFD6DEEA), shape).clip(shape)
-                            .selectableGroup().verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
+                            .verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
+                            Row(Modifier.fillMaxWidth().clickable(enabled = visible, role = Role.Button) {
+                                onSelectAll()
+                                expanded = false
+                            }.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Icon(LucideIcons.Users, null, Modifier.size(18.dp), tint = subtle)
+                                Spacer(Modifier.width(8.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("全員", color = ink, fontSize = 14.sp)
+                                    Text("メンバー全員へ送信", color = subtle, fontSize = 11.sp)
+                                }
+                            }
+                            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp).height(1.dp)
+                                .background(Color(0xFFE3E7ED)))
                             recipients.forEach { item ->
-                                val selected = item.id == recipientId
-                                Row(Modifier.fillMaxWidth().selectable(selected = selected,
-                                    enabled = visible, role = Role.RadioButton, onClick = {
-                                        expanded = false
-                                        onPick(item.id)
-                                    }).padding(horizontal = 12.dp, vertical = 10.dp),
+                                val selected = item.id in selectedIds
+                                Row(Modifier.fillMaxWidth().toggleable(value = selected,
+                                    enabled = visible, role = Role.Checkbox,
+                                    onValueChange = { onToggle(item.id) })
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically) {
                                     Text(item.menuLabel, Modifier.weight(1f), color = ink, maxLines = 1,
                                         overflow = TextOverflow.Ellipsis, fontSize = 14.sp)

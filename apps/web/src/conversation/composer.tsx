@@ -4,16 +4,20 @@ import { useOutboxEngine, useOutboxSnapshot } from "../frame";
 import { conversationSessionStore, selectedRecipientIds } from "./store";
 import type { ComposerDraftState, ConversationMember } from "./types";
 
-/** The existing outbox supports exactly one explicit recipient, not a fan-out. */
+/** Sends can fan out to multiple recipients. 全員 (empty selection) expands to an explicit list at send time. */
 export function explicitRecipients(
   ids: readonly string[],
   members: readonly ConversationMember[],
-): readonly [string] | null {
-  const memberId = ids.length === 1 ? ids[0] : undefined;
-  if (!memberId || members.filter((m) => m.id === memberId && !m.is_archived).length !== 1) {
+): readonly string[] | null {
+  const active = members.filter((member) => !member.is_archived);
+  const selection = ids.length === 0 ? active.map((member) => member.id) : [...new Set(ids)];
+  if (selection.length === 0) return null;
+  if (
+    ids.length > 0 &&
+    selection.some((id) => active.filter((member) => member.id === id).length !== 1)
+  )
     return null;
-  }
-  return [memberId];
+  return selection;
 }
 
 export function storageBlocked(snapshot: ReturnType<typeof useOutboxSnapshot>) {
@@ -273,10 +277,17 @@ export function ConversationComposer({
       !latest.content.trim()
     )
       return;
-    const selection = explicitRecipients(selectedRecipientIds(latest), current.candidateMembers);
+    const capturedIds = selectedRecipientIds(latest);
+    const selection = explicitRecipients(capturedIds, current.candidateMembers);
     if (selection === null) return;
-    const [memberId] = selection;
-    const capturedRecipients: readonly [{ readonly member_id: string }] = [{ member_id: memberId }];
+    const capturedRecipients = selection.map((id) => ({ member_id: id }));
+    const matchesCapturedRecipients = (
+      draftIds: readonly string[],
+      members: readonly ConversationMember[],
+    ) => {
+      const validated = explicitRecipients(draftIds, members);
+      return validated?.length === selection.length && selection.every((id, i) => id === validated[i]);
+    };
     const submittingGeneration = generation.current;
     const capturedContent = latest.content;
 
@@ -315,7 +326,7 @@ export function ConversationComposer({
               threadTitle: threadInfo?.title ?? null,
               threadIsArchived: threadInfo?.isArchived ?? false,
               content: capturedContent,
-              recipientMemberIds: [memberId],
+              recipientMemberIds: capturedIds,
               reason,
             },
             preservedThreadDraft ? { preservedThreadDraft: true } : undefined,
@@ -352,8 +363,7 @@ export function ConversationComposer({
           conversationSessionStore.getPendingThreadDraft(pendingParentId, pendingRootId) !==
             latest ||
           storageBlocked(engine.getSnapshot()) ||
-          explicitRecipients(selectedRecipientIds(latest), acquired.candidateMembers)?.[0] !==
-            memberId
+          !matchesCapturedRecipients(capturedIds, acquired.candidateMembers)
         ) {
           if (!stillPending()) {
             recordRecovery(
@@ -429,7 +439,7 @@ export function ConversationComposer({
           const preserved = conversationSessionStore.preservePendingDraftForRecovery(
             targetConversationId,
             capturedContent,
-            [memberId],
+            capturedIds,
             staleMsg,
           );
           recordRecovery(created, staleMsg, submittingPendingSessionId, preserved);
@@ -449,10 +459,10 @@ export function ConversationComposer({
           latestPendingDraft !== latest ||
           latestPendingDraft.saveOutcomeUnknown ||
           storageBlocked(engine.getSnapshot()) ||
-          explicitRecipients(
+          !matchesCapturedRecipients(
             selectedRecipientIds(latestPendingDraft),
             prePromoteGate.candidateMembers,
-          )?.[0] !== memberId
+          )
         ) {
           const msg = "送信条件を満たさないため送信を停止しています";
           const rec = recordRecovery(created, msg, submittingPendingSessionId);
@@ -485,7 +495,7 @@ export function ConversationComposer({
             const preserved = conversationSessionStore.preservePendingDraftForRecovery(
               targetConversationId,
               capturedContent,
-              [memberId],
+              capturedIds,
               staleMsg,
             );
             recordRecovery(created, staleMsg, submittingPendingSessionId, preserved);
@@ -523,10 +533,10 @@ export function ConversationComposer({
           storageBlocked(engine.getSnapshot()) ||
           (postCreateGate &&
             (postCreateGate.blocked ||
-              explicitRecipients(
+              !matchesCapturedRecipients(
                 selectedRecipientIds(promotedDraft),
                 postCreateGate.candidateMembers,
-              )?.[0] !== memberId))
+              )))
         ) {
           if (!promotedDraft.saveOutcomeUnknown) {
             conversationSessionStore.setComposerDraft(targetConversationId, {
@@ -549,8 +559,7 @@ export function ConversationComposer({
           composing.current ||
           conversationSessionStore.getViewState(targetConversationId).composerDraft !== latest ||
           storageBlocked(engine.getSnapshot()) ||
-          explicitRecipients(selectedRecipientIds(latest), acquired.candidateMembers)?.[0] !==
-            memberId
+          !matchesCapturedRecipients(capturedIds, acquired.candidateMembers)
         )
           return;
       }
@@ -566,7 +575,11 @@ export function ConversationComposer({
           // 保存した入力だけをクリアし、保存後に書き足された入力は消さない（判断5）
           conversationSessionStore.setComposerDraft(targetConversationId, (prev) => {
             const previousIds = selectedRecipientIds(prev);
-            if (previousIds.length !== 1 || previousIds[0] !== memberId) return prev;
+            if (
+              previousIds.length !== capturedIds.length ||
+              capturedIds.some((id, i) => previousIds[i] !== id)
+            )
+              return prev;
             let remaining = "";
             if (prev.content === capturedContent) {
               remaining = "";
@@ -692,11 +705,7 @@ export function ConversationComposer({
 
         {!stageOne && validIds === null && (
           <p className="text-xs text-muted-foreground">
-            {ids.length > 1
-              ? "複数宛先への送信は未対応です。送信する1名を選択してください。"
-              : ids.length === 0
-                ? "宛先が未確定です。送信する1名を選択してください。"
-                : "宛先が現在の許可された一覧にありません。選択し直してください。"}
+            宛先が現在の許可された一覧にありません。選択し直してください。
           </p>
         )}
         {membersError && onRetryMembers ? (
@@ -729,9 +738,9 @@ export function ConversationComposer({
         ) : null}
       </div>
 
-      {stageOne && ids.length > 1 && (
+      {stageOne && validIds === null && (
         <p className="text-xs text-muted-foreground">
-          複数宛先への送信は未対応です。送信する1名を選択してください。
+          宛先が現在の許可された一覧にありません。選択し直してください。
         </p>
       )}
 

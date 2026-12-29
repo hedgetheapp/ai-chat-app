@@ -8,7 +8,7 @@ import org.junit.Test
 
 class QuotePayloadTest {
     private val entry = OutboxEntry(messageId = "id", conversationId = "c", contentMd = "本文",
-        recipientMemberId = "m", jobType = "chat", targetDate = "2026-12-29",
+        recipientMemberId = "m", recipientMemberIdsJson = "[\"m\"]", jobType = "chat", targetDate = "2026-12-29",
         crossReferenceProjectId = "p", enqueuedAt = 123L)
 
     @Test fun unquotedPayloadIsTheLiteralPreviousContract() {
@@ -33,3 +33,9 @@ class QuotePayloadTest {
         }
     }
 }
+    @Test fun payloadKeepsRecipientOrder() {
+        val multi = entry.copy(recipientMemberIdsJson = "[\"m\",\"a\"]")
+        val expected = Json.parseToJsonElement("""[{"member_id":"m"},{"member_id":"a"}]""")
+        assertEquals(expected, fixedPayload(multi)["recipients"])
+    }
+

@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.hedgetheapp.aichat.core.outbox.EntryState
 import dev.hedgetheapp.aichat.core.outbox.OutboxEntry
+import dev.hedgetheapp.aichat.core.outbox.recipientIds
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import kotlinx.coroutines.CancellationException
@@ -136,7 +137,7 @@ fun OutboxScreen(services: AppServices, onRelogin: () -> Unit) {
                     onDismissRequest = { pending = null },
                     title = { Text("このメッセージを" + dialog.action.label + "しますか？") },
                     text = { Column {
-                        Text("宛先：" + current.recipientMemberId)
+                        Text("宛先：" + current.recipientIds().joinToString(", "))
                         Text(current.contentMd, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text("送信箱から削除されます。この操作は元に戻せません。")
                     } },
@@ -237,7 +238,7 @@ private fun OutboxRow(row: OutboxEntry, onAction: (RowAction) -> Unit) {
                 style = MaterialTheme.typography.bodyLarge
             )
             Text(
-                text = "宛先：" + row.recipientMemberId,
+                text = "宛先：" + row.recipientIds().joinToString(", "),
                 color = ChatColor.MutedForeground,
                 style = MaterialTheme.typography.bodyMedium
             )

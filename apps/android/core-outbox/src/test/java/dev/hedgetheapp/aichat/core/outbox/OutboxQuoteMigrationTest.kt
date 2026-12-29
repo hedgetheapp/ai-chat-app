@@ -60,11 +60,17 @@ class OutboxQuoteMigrationTest {
             val db = OutboxDatabase.open(context)
             try {
                 val dao = db.outbox()
+                val unsent = dao.find("unsent")!!
+                val retry = dao.find("retry")!!
+                assertEquals(listOf("m"), unsent.recipientIds())
+                assertEquals(listOf("m"), retry.recipientIds())
                 assertEquals(OutboxEntry(enqueueSeq = 1L, messageId = "unsent", conversationId = "c",
                     contentMd = "草稿", recipientMemberId = "m", jobType = null, targetDate = null,
-                    crossReferenceProjectId = null, enqueuedAt = 100L), dao.find("unsent"))
+                    recipientMemberIdsJson = unsent.recipientMemberIdsJson,
+                    crossReferenceProjectId = null, enqueuedAt = 100L), unsent)
                 assertEquals(OutboxEntry(enqueueSeq = 3L, messageId = "retry", conversationId = "c",
                     contentMd = "再送", recipientMemberId = "m", jobType = "chat", targetDate = "2026-12-29",
+                    recipientMemberIdsJson = retry.recipientMemberIdsJson,
                     crossReferenceProjectId = "p", enqueuedAt = 200L, state = EntryState.QUEUED,
                     attemptCount = 2L, lastAttemptAt = 888L, lastError = "RATE_LIMITED", acceptanceUnknown = true,
                     consecutiveTempFailures = 2, tempFailureStartedAt = 800L, nextAttemptAt = 999L,
@@ -81,7 +87,7 @@ class OutboxQuoteMigrationTest {
                     assertEquals(listOf(1L, 0L, 0L, 7L, 999L, 0L), (0..5).map(c::getLong))
                     assertFalse(c.moveToNext())
                 }
-                assertEquals(2, sql.version)
+                assertEquals(3, sql.version)
             } finally { db.close() }
         } finally { context.deleteDatabase(name) }
     }
@@ -96,7 +102,7 @@ class OutboxQuoteMigrationTest {
             val ids = mutableListOf<String>()
             for (source in listOf("source-a", "source-b", null)) {
                 // The same content/recipient must not cause quote ID to be lost, reused, or inferred.
-                val id = engine.enqueue("c", NewMessageDraft("same", "m", quoteMessageId = source))
+                val id = engine.enqueue("c", NewMessageDraft("same", listOf("m"), quoteMessageId = source))
                 ids += id
                 val stored = dao.find(id)!!
                 assertEquals(source, stored.quoteMessageId)
@@ -118,3 +124,37 @@ class OutboxQuoteMigrationTest {
         } finally { engine.stop(); scope.cancel(); db.close() }
     }
 }
+
+    @Test fun opensV2WithProductionMigrationAndKeepsRecipientAndQuote() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "ai_chat_app_outbox"
+        context.deleteDatabase(name)
+        val path = context.getDatabasePath(name)
+        path.parentFile?.mkdirs()
+        try {
+            SQLiteDatabase.openOrCreateDatabase(path, null).use { old ->
+                old.execSQL(createV1)
+                old.execSQL("ALTER TABLE outbox_entry ADD COLUMN quoteMessageId TEXT")
+                old.execSQL("CREATE UNIQUE INDEX index_outbox_entry_messageId ON outbox_entry(messageId)")
+                old.execSQL("""
+                    CREATE TABLE outbox_gate (
+                        id INTEGER NOT NULL PRIMARY KEY, authPaused INTEGER NOT NULL, loggedOut INTEGER NOT NULL,
+                        authGeneration INTEGER NOT NULL, rateLimitUntil INTEGER NOT NULL, prolongedPaused INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                old.execSQL("""
+                    INSERT INTO outbox_entry VALUES
+                        (1,'unsent','c','草稿','m1',NULL,NULL,NULL,100,'QUEUED',0,NULL,NULL,0,0,NULL,NULL,NULL,'source')
+                """.trimIndent())
+                old.version = 2
+            }
+            val db = OutboxDatabase.open(context)
+            try {
+                val stored = db.outbox().find("unsent")!!
+                assertEquals("m1", stored.recipientMemberId)
+                assertEquals(listOf("m1"), stored.recipientIds())
+                assertEquals("source", stored.quoteMessageId)
+                assertEquals(3, db.openHelper.readableDatabase.version)
+            } finally { db.close() }
+        } finally { context.deleteDatabase(name) }
+    }

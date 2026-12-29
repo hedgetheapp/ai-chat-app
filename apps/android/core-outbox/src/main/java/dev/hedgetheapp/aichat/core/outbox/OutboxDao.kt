@@ -117,14 +117,22 @@ internal val OUTBOX_MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
-@Database(entities = [OutboxEntry::class, OutboxGate::class], version = 2, exportSchema = false)
+// Add the multi-recipient JSON column and backfill it from the legacy single recipient.
+internal val OUTBOX_MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE outbox_entry ADD COLUMN recipientMemberIdsJson TEXT NOT NULL DEFAULT '[]'")
+        db.execSQL("UPDATE outbox_entry SET recipientMemberIdsJson = json_array(recipientMemberId)")
+    }
+}
+
+@Database(entities = [OutboxEntry::class, OutboxGate::class], version = 3, exportSchema = false)
 abstract class OutboxDatabase : RoomDatabase() {
     abstract fun outbox(): OutboxDao
     companion object {
         // Application owns this RoomDatabase; do not recreate/clear on stop.
         fun open(context: android.content.Context): OutboxDatabase =
             Room.databaseBuilder(context.applicationContext, OutboxDatabase::class.java, "ai_chat_app_outbox")
-                .addMigrations(OUTBOX_MIGRATION_1_2)
+                .addMigrations(OUTBOX_MIGRATION_1_2, OUTBOX_MIGRATION_2_3)
                 .build()
     }
 }

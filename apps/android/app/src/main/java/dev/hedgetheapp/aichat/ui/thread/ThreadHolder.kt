@@ -26,8 +26,8 @@ internal object ThreadRules {
             members.firstOrNull { !it.archived && it.id == id }?.id
         }
 
-    fun draftRecipient(origin: String?, saved: String?, eligible: (String) -> Boolean): String? =
-        if (origin == null) null else if (saved == null) origin else saved.takeIf(eligible)
+    fun draftRecipients(origin: String?, saved: List<String>, eligible: (String) -> Boolean): List<String>? =
+        if (origin == null) null else (saved.filter(eligible).takeIf { it.isNotEmpty() } ?: listOf(origin))
 
     fun rootSender(root: Message?): String? = root?.takeUnless { it.sender_type == "user" }?.sender_member_id
 
@@ -52,7 +52,7 @@ internal object ThreadRules {
 internal data class ThreadState(
     val root: Message? = null, val replies: List<Message> = emptyList(),
     val threadId: String? = null, val members: List<ThreadMember> = emptyList(),
-    val recipient: String? = null, val draft: String = "", val busy: Boolean = false,
+    val recipientIds: List<String>? = null, val draft: String = "", val busy: Boolean = false,
     val ready: Boolean = false, val archived: Boolean = false, val more: Boolean = false,
     val paging: Boolean = false, val sending: Boolean = false, val failure: String? = null,
     val sendNotice: String? = null,
@@ -69,9 +69,12 @@ internal data class ThreadState(
         threadId == id && historyEpoch == epoch && resetFor == null && ready && paging && more
 
     val rootRecipient: String? get() = ThreadRules.recipient(ThreadRules.rootSender(root), members)
+    val effectiveRecipientIds: List<String> get() = recipientIds ?: listOfNotNull(rootRecipient)
+    val sendTargets: List<String> get() = if (effectiveRecipientIds.isEmpty())
+        members.filter { !it.archived }.map { it.id }
+    else effectiveRecipientIds.filter { id -> members.any { it.id == id && !it.archived } }
     val canPick: Boolean get() = resetFor == null && ready && !archived && threadId != null && rootRecipient != null
-    val canSend: Boolean get() = canPick && !sending && draft.isNotBlank() &&
-        members.any { it.id == recipient && !it.archived }
+    val canSend: Boolean get() = canPick && !sending && draft.isNotBlank() && sendTargets.isNotEmpty()
 }
 
 // Used at the live holder entry points, not as a new navigation/read/transport path.
@@ -80,10 +83,17 @@ internal fun ThreadState.adoptAcceptedDraft(editor: DraftEditor?): ThreadState? 
     if (editor?.adoptAcceptedClear() == true) copy(draft = "", sendNotice = null) else null
 
 internal fun ThreadState.localDraftData(editor: DraftEditor?): DraftData =
-    DraftData(draft, recipient ?: editor?.version?.data?.recipient)
+    DraftData(draft, recipientIds ?: editor?.version?.data?.recipients.orEmpty())
 
-internal fun ThreadState.pickDraftRecipient(id: String): ThreadState? =
-    if (canPick && members.any { it.id == id && !it.archived }) copy(recipient = id) else null
+internal fun ThreadState.toggleDraftRecipient(id: String): ThreadState? {
+    if (!canPick || members.none { it.id == id && !it.archived }) return null
+    val base = effectiveRecipientIds
+    val toggled = if (id in base) base - id else base + id
+    return copy(recipientIds = toggled)
+}
+
+internal fun ThreadState.selectAllDraftRecipients(): ThreadState? =
+    if (canPick) copy(recipientIds = emptyList()) else null
 
 // Used by the live holder and the local submission regression. Use the real
 // saved version identity for successful edits, not merely a UI callback count.
@@ -110,13 +120,14 @@ internal data class ThreadDraftAcceptance(val sameEdit: Boolean, val cleared: Dr
 // took place because another holder owns this generation (or it is no longer current).
 internal suspend fun ThreadState.enqueueDraft(
     editor: DraftEditor?, version: DraftVersion?, unchanged: () -> Boolean,
-    enqueue: suspend (String, String) -> Unit,
+    enqueue: suspend (String, List<String>) -> Unit,
 ): ThreadDraftAcceptance? {
     check(canSend)
-    val recipient = requireNotNull(this.recipient)
+    val sendTargets = this.sendTargets
+    require(sendTargets.isNotEmpty())
     if (version != null && editor?.beginSend(version) != true) return null
     try {
-        enqueue(draft, recipient)
+        enqueue(draft, sendTargets)
         val same = unchanged()
         return ThreadDraftAcceptance(same, if (same && version != null) editor?.clearAccepted(version) else null)
     } finally {
@@ -226,7 +237,7 @@ internal class ThreadHolder(
         run = active
         // Empty composer starts at the origin. Only an actual saved draft can restore a target.
         mutable.value = s.copy(busy = true, ready = false, threadId = null, failure = null, paging = false,
-            recipient = null, members = emptyList(), displayMembers = emptyMap())
+            recipientIds = null, members = emptyList(), displayMembers = emptyMap())
         drafts?.let { editor ->
             active.launch { editor.versions.collect { if (run === active) acceptOtherScreenClear() } }
             active.launch {
@@ -245,12 +256,11 @@ internal class ThreadHolder(
                 val members = api.members().need("宛先を取得できません")
                 acceptOtherScreenClear()
                 val origin = ThreadRules.recipient(ThreadRules.rootSender(root), members)
-                val saved = drafts?.version?.data?.recipient
-                val selected = ThreadRules.draftRecipient(origin, saved) { target ->
-                    members.any { it.id == target && !it.archived }
+                val selected = ThreadRules.draftRecipients(origin, drafts?.version?.data?.recipients.orEmpty()) { id ->
+                    members.any { it.id == id && !it.archived }
                 }
                 mutable.value = s.emptyHistory(s.resetFor?.takeIf { it == thread.id }).copy(
-                    threadId = thread.id, members = members, recipient = selected,
+                    threadId = thread.id, members = members, recipientIds = selected,
                     archived = thread.is_archived != 0 || thread.project_is_archived == true ||
                         thread.project_status == "archived")
                 unlisten = services.webSyncClient.onChanged { if (it == thread.id) signal.trySend(Unit) }
@@ -367,7 +377,11 @@ internal class ThreadHolder(
     }
     fun choose(id: String) {
         acceptOtherScreenClear()
-        if (run != null) s.pickDraftRecipient(id)?.let(::editDraft)
+        if (run != null) s.toggleDraftRecipient(id)?.let(::editDraft)
+    }
+    fun chooseAll() {
+        acceptOtherScreenClear()
+        if (run != null) s.selectAllDraftRecipients()?.let(::editDraft)
     }
 
     fun send() {
@@ -375,7 +389,6 @@ internal class ThreadHolder(
         val snap = s
         if (run == null || !snap.canSend) return
         val id = snap.threadId ?: return
-        if (snap.recipient == null) return
         val version = drafts?.version
         val atSend = draftEdits.count
         if (conflict || (version != null && drafts?.currentForSend(version) != true)) {
@@ -391,8 +404,8 @@ internal class ThreadHolder(
                     mutable.value = s.copy(sending = false)
                     return@launch
                 }
-                val outcome = snap.enqueueDraft(drafts, version, unchanged = { draftEdits.count == atSend }) { text, target ->
-                    services.outboxEngine.enqueue(id, NewMessageDraft(contentMd = text, recipientMemberId = target))
+                val outcome = snap.enqueueDraft(drafts, version, unchanged = { draftEdits.count == atSend }) { text, targets ->
+                    services.outboxEngine.enqueue(id, NewMessageDraft(contentMd = text, recipientMemberIds = targets))
                     accepted = true
                 }
                 if (outcome == null) {

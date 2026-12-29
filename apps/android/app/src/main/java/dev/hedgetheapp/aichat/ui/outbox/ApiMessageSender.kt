@@ -8,6 +8,7 @@ import dev.hedgetheapp.aichat.core.network.HttpKind
 import dev.hedgetheapp.aichat.core.outbox.MessageSender
 import dev.hedgetheapp.aichat.core.outbox.OutboxEntry
 import dev.hedgetheapp.aichat.core.outbox.SendOutcome
+import dev.hedgetheapp.aichat.core.outbox.recipientIds
 import kotlin.math.floor
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -19,7 +20,7 @@ import kotlinx.serialization.json.put
 
 class ApiMessageSender(private val conversationApi: ConversationApi) : MessageSender {
     override suspend fun send(entry: OutboxEntry): SendOutcome =
-        receiptOutcome(entry.messageId, conversationApi.postMessage(
+        receiptOutcome(entry.messageId, entry.recipientIds().size, conversationApi.postMessage(
             entry.conversationId, PostMessageRequest(fixedPayload(entry))
         ))
 }
@@ -29,7 +30,9 @@ internal fun fixedPayload(entry: OutboxEntry): JsonObject = buildJsonObject {
     put("message_id", entry.messageId)
     put("content_md", entry.contentMd)
     put("recipients", buildJsonArray {
-        add(buildJsonObject { put("member_id", entry.recipientMemberId) })
+        entry.recipientIds().forEach { memberId ->
+            add(buildJsonObject { put("member_id", memberId) })
+        }
     })
     entry.jobType?.let { put("job_type", it) }
     entry.targetDate?.let { put("target_date", it) }
@@ -51,17 +54,20 @@ private fun JsonElement?.isPositiveSafeInteger(): Boolean {
     return number >= 1.0 && number <= 9_007_199_254_740_991.0 && floor(number) == number
 }
 
-internal fun isValidSaveAck(raw: JsonElement, expectedId: String): Boolean {
+internal fun isValidSaveAck(raw: JsonElement, expectedId: String, expectedJobs: Int): Boolean {
     val obj = raw as? JsonObject ?: return false
     if (obj["ack"] != JsonPrimitive(true) || obj["message_id"].stringValue() != expectedId) return false
     val jobs = obj["job_ids"] as? JsonArray ?: return false
-    return jobs.all { !it.stringValue().isNullOrEmpty() } &&
+    return jobs.size == expectedJobs && jobs.all { !it.stringValue().isNullOrEmpty() } &&
         obj["server_seq"].isPositiveSafeInteger() && obj["turn_seq"].isPositiveSafeInteger()
 }
 
-internal fun receiptOutcome(expectedId: String, result: ApiResult<PostMessageReceipt>): SendOutcome =
+internal fun receiptOutcome(
+    expectedId: String, expectedJobs: Int, result: ApiResult<PostMessageReceipt>,
+): SendOutcome =
     when (result) {
-        is ApiResult.Ok -> if (result.status in 200..299 && isValidSaveAck(result.value.payload, expectedId)) {
+        is ApiResult.Ok -> if (result.status in 200..299 &&
+            isValidSaveAck(result.value.payload, expectedId, expectedJobs)) {
             SendOutcome.Confirmed(expectedId)
         } else {
             SendOutcome.Failure(HttpKind.UNKNOWN, true)

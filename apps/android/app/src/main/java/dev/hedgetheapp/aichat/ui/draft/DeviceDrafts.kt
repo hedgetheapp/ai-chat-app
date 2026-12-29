@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -26,11 +27,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-// Never fill in a missing recipient from another context. Quote is a local presentation
+// Never fill in missing recipients from another context. Quote is a local presentation
 // snapshot; the conversation holder rechecks its ID against live same-conversation rows.
 // A local UI value, not a generated wire model. DraftRecord owns the v1 envelope codec.
 internal data class DraftData(
-    val text: String = "", val recipient: String? = null, val quote: Message? = null,
+    val text: String = "", val recipients: List<String> = emptyList(), val quote: Message? = null,
 )
 internal data class DraftVersion(val id: String, val data: DraftData,
     val written: CompletableDeferred<Boolean>,
@@ -144,7 +145,7 @@ internal class DraftEditor(private val cell: DraftCell, private val live: () -> 
 // interpreted as defaults: the malformed record is retained without writes.
 internal object DraftRecord {
     private val json = Json { ignoreUnknownKeys = false }
-    private val keys = setOf("text", "recipient", "quote")
+    private val keys = setOf("text", "recipients", "recipient", "quote")
 
     private fun string(value: JsonElement, key: String): String =
         (value as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -152,23 +153,28 @@ internal object DraftRecord {
 
     // Decode the local envelope explicitly. No serializer for the app's DraftData
     // is required; only the core DTO's own Message serializer handles a quote.
-    // Absent fields use the original defaults. Explicit null is valid only for
-    // recipient and quote, which were nullable in v1.
+    // Absent fields use their defaults. Only quote is nullable in the current format.
+    // Recipients are a list of strings; read the legacy nullable recipient only
+    // when the recipients field is absent.
     fun decode(bytes: ByteArray): DraftData {
         val obj = json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
             ?: throw SerializationException("v1 draft must be an object")
         if (obj.keys.any { it !in keys }) throw SerializationException("Unknown v1 draft field")
         val text = obj["text"]?.let { string(it, "text") } ?: ""
-        val recipient = when (val raw = obj["recipient"]) {
-            null, JsonNull -> null
-            else -> string(raw, "recipient")
+        val recipients = when (val raw = obj["recipients"]) {
+            null -> when (val legacy = obj["recipient"]) {
+                null, JsonNull -> emptyList()
+                else -> listOf(string(legacy, "recipient"))
+            }
+            is JsonArray -> raw.map { string(it, "recipients") }
+            else -> throw SerializationException("v1 draft field recipients must be an array of strings")
         }
         val quote = when (val raw = obj["quote"]) {
             null, JsonNull -> null
             is JsonObject -> json.decodeFromJsonElement(Message.serializer(), raw)
             else -> throw SerializationException("v1 draft field quote must be an object or null")
         }
-        return DraftData(text, recipient, quote)
+        return DraftData(text, recipients, quote)
     }
 
     fun open(io: Executor, read: () -> ByteArray?, persist: (DraftData) -> Unit): DraftCell {
@@ -183,10 +189,12 @@ internal object DraftRecord {
     }
 
     fun encode(data: DraftData): ByteArray {
-        // Same sparse v1 field names/default omission as the previous writer.
+        // Omit defaults and write only the recipients list, never the legacy recipient.
         val obj = buildJsonObject {
             if (data.text.isNotEmpty()) put("text", data.text)
-            data.recipient?.let { put("recipient", it) }
+            if (data.recipients.isNotEmpty()) {
+                put("recipients", JsonArray(data.recipients.map { JsonPrimitive(it) }))
+            }
             data.quote?.let { put("quote", json.encodeToJsonElement(Message.serializer(), it)) }
         }
         return json.encodeToString(JsonObject.serializer(), obj).toByteArray(Charsets.UTF_8)

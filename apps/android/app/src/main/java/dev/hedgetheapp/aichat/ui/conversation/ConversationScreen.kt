@@ -249,11 +249,11 @@ internal fun ConversationScreenActions(
         val preview = s.quote?.let { quotePresentation(it.id, it, memberNames) }
         Composer(
             value = s.text, onValueChange = holder::edit, editable = !s.sending,
-            recipients = s.recipients.map { ComposerRecipient(it.id, it.name) },
-            recipientId = s.recipientId,
-            selectedLabel = s.recipients.firstOrNull { it.id == s.recipientId }?.name ?: "選択できるメンバーなし",
-            canPick = s.recipients.isNotEmpty() && !s.sending, onPick = holder::select,
-            sendEnabled = !s.sending && s.text.isNotBlank() && s.recipientId != null,
+            recipients = s.recipients.map { ComposerRecipient(it.id, it.name, palette(it.theme_color).avatar) },
+            selectedIds = s.recipientIds,
+            canPick = s.recipients.isNotEmpty() && !s.sending,
+            onToggle = holder::toggleRecipient, onSelectAll = holder::selectAllRecipients,
+            sendEnabled = !s.sending && s.text.isNotBlank() && s.recipients.isNotEmpty(),
             sending = s.sending, onSend = { scope.launch { holder.send() } },
             modifier = Modifier.padding(horizontal = 12.dp),
             quotePreview = {

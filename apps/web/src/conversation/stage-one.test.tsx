@@ -1400,13 +1400,13 @@ it("stage-one stylesheet keeps the self filled bubble on the bubble, not the row
   expect(css).toContain("background: #f1f3f4;");
 });
 
-it("B07–08: explicitly selected set only, no implicit all or partial fan-out if a recipient disappears", () => {
+it("B07–08: expands all, deduplicates explicit recipients, and rejects invalid selections", () => {
   const a = MEMBERS.find((m) => m.id === "mem-ai-1");
   if (!a) throw Error("member fixture");
   const b = { ...a, id: "member-b" },
     c = { ...a, id: "new-seat" };
-  expect(explicitRecipients([], [a, b])).toBeNull();
-  expect(explicitRecipients([a.id, b.id, a.id], [a, b, c])).toBeNull();
+  expect(explicitRecipients([], [a, b])).toEqual([a.id, b.id]);
+  expect(explicitRecipients([a.id, b.id, a.id], [a, b, c])).toEqual([a.id, b.id]);
   expect(explicitRecipients([a.id], [a, b, c])).toEqual([a.id]);
   expect(explicitRecipients([a.id, b.id], [a])).toBeNull();
   expect(explicitRecipients([a.id, b.id], [a, { ...b, is_archived: true }])).toBeNull();
@@ -1898,8 +1898,8 @@ it("R1: all select, explicit ID updates, one-element enqueue and live gates", as
   expect(selectedRecipientIds(draft())).toHaveLength(2);
   submit();
   expect(spy).not.toHaveBeenCalled();
-  // U2-5(a): stageOne でも複数宛先時は理由文言を表示する（送信自体は従来どおり不可）。
-  expect(screen.queryByText(/複数宛先への送信は未対応/)).not.toBeNull();
+  // U-23: 複数宛先は送信可能になり、未対応の文言は表示しない。
+  expect(screen.queryByText(/複数宛先への送信は未対応/)).toBeNull();
   const bob = screen.getByRole("checkbox", { name: "ボブ" });
   expect(bob).toBeChecked();
   fireEvent.click(bob);
