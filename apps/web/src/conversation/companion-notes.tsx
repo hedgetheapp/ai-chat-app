@@ -10,6 +10,11 @@ import {
   visible as visibleNotes,
 } from "../documents/documents-api";
 import { NoteGrip, useNoteSource } from "../documents/note-move";
+import {
+  PanelCreateHost,
+  usePanelCreateSlot,
+  usePanelCreateState,
+} from "../frame/panel-create-host";
 import { Refusal } from "../tasks/api";
 import type { NoteScope } from "./thread-workspace";
 import "./companion-notes.css";
@@ -45,36 +50,47 @@ type Props = {
   consume?: () => void;
   scope: NoteScope | null;
   choices: Map<string, string>;
-  onOpenCreateArea: () => void;
 };
 
-export function CompanionNotes({ scope, choices, onOpenCreateArea, ...move }: Props) {
+export function CompanionNotes({ scope, choices, ...move }: Props) {
+  const slot = usePanelCreateSlot();
   if (!scope)
     return <p role="status">現在の会話と所属を確認できません。ノートは取得していません。</p>;
   const scopeKey = JSON.stringify([scope.project, scope.conversation]);
+  if (!slot)
+    return (
+      <PanelCreateHost scope={scope}>
+        <CompanionNotes scope={scope} choices={choices} {...move} />
+      </PanelCreateHost>
+    );
+  if (slot.scope !== scopeKey) return null;
   return (
     <BoundNotes
+      slot={slot}
       key={scopeKey}
       scopeKey={scopeKey}
       scope={scope}
       {...move}
       choices={choices}
-      onOpenCreateArea={onOpenCreateArea}
     />
   );
 }
 
 function BoundNotes({
+  slot,
   scopeKey,
   scope,
   choices,
-  onOpenCreateArea,
   visible = true,
   incoming,
   ready,
   refuse,
   consume,
-}: Omit<Props, "scope"> & { scope: NoteScope; scopeKey: string }) {
+}: Omit<Props, "scope"> & {
+  scope: NoteScope;
+  scopeKey: string;
+  slot: NonNullable<ReturnType<typeof usePanelCreateSlot>>;
+}) {
   const source = useNoteSource();
   const [seq, reload] = useState(0);
   const [updates] = useState(createDocumentListUpdates);
@@ -89,7 +105,16 @@ function BoundNotes({
   const visiblePanel = useRef<HTMLDivElement>(null);
   const renderEpoch = noticeEpoch.current;
   const readOwner = useRef<string | undefined>(undefined);
-  const [state, settle] = useState<ListState>({ seq: 0, reason: "reading" });
+  const { form, opened, refusals } = usePanelCreateState(slot);
+  const [readState, settle] = useState<ListState & { refusals: number }>({
+    seq: 0,
+    reason: "reading",
+    refusals,
+  });
+  // A denial observed by the other reader invalidates cached and in-flight
+  // evidence immediately. Only a subsequently started read can restore it.
+  const state: ListState =
+    readState.refusals === refusals ? readState : { seq, reason: "forbidden" };
   const [wanted, want] = useState(() => choices.get(scopeKey));
   const [held, retain] = useState<EditorRecord | null>(null);
   const [heldTarget, retainTarget] = useState<EditorRecord | null>(null);
@@ -113,6 +138,10 @@ function BoundNotes({
     });
   const [floors, setFloors] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [drawer, draw] = useState<"closed" | "open" | "closing">("closed");
+  const creating = form !== 0;
+  const [createdId, setCreatedId] = useState<string | null>(null);
+  const [openNotice, setOpenNotice] = useState("");
+  const focusCreated = useRef<string | null>(null);
   const [query, search] = useState("");
   const trigger = useRef<HTMLButtonElement>(null),
     dialog = useRef<HTMLDivElement>(null);
@@ -140,6 +169,7 @@ function BoundNotes({
     const ctl = new AbortController();
     const detailRevision = pendingDetailRevision.current;
     const startedAt = noticeEpoch.current;
+    const readRefusals = slot.read().refusals;
     void updates
       .read(() => listing(scope.project, false, ctl.signal))
       .then(
@@ -147,11 +177,11 @@ function BoundNotes({
           if (ctl.signal.aborted) return;
           if (startedAt === noticeEpoch.current) setChangedIds(null);
           if (docs.some((d) => d.project_id !== scope.project)) {
-            settle({ seq, reason: "unknown" });
+            settle({ refusals: readRefusals, seq, reason: "unknown" });
             return;
           }
           if (new Set(docs.map((d) => d.id)).size !== docs.length) {
-            settle({ seq, reason: "unknown" });
+            settle({ refusals: readRefusals, seq, reason: "unknown" });
             return;
           }
           const rows = visibleNotes(
@@ -172,11 +202,12 @@ function BoundNotes({
               revision,
             }),
           );
-          settle({ seq, rows, detailRevision });
+          settle({ refusals: readRefusals, seq, rows, detailRevision });
         },
         (error) => {
           if (!ctl.signal.aborted)
             settle({
+              refusals: readRefusals,
               seq,
               reason:
                 error instanceof Refusal && (error.status === 403 || error.status === 401)
@@ -186,7 +217,7 @@ function BoundNotes({
         },
       );
     return () => ctl.abort();
-  }, [scope.project, seq, updates]);
+  }, [scope.project, seq, updates, slot]);
 
   const rows = !changedIds && state.seq === seq && "rows" in state ? state.rows : null;
   const requested = incoming && incoming.project === scope.project ? incoming : null;
@@ -229,7 +260,7 @@ function BoundNotes({
       ? heldTarget
       : null;
   const replaceable = () => !base || controls.current.get(base.id)?.canReplace() === true;
-  const replacementAllowed = !base || controls.current.get(base.id)?.canReplace() === true;
+  const replacementAllowed = !creating && !opened && !createdId && replaceable();
   // Stage a different final editor alongside the existing one. Do not dispose
   // the latter before adoption. Same-ID target uses its existing instance.
   const staged = requested && !requested.adopted;
@@ -237,10 +268,94 @@ function BoundNotes({
   const selected = requested?.adopted && target ? target : base;
   const selectedId = selected?.id;
 
+  useEffect(() => {
+    if (!focusCreated.current) return;
+    if (!visible || scope.locked || requested || drawer !== "closed") {
+      focusCreated.current = null;
+      return;
+    }
+    if (!selected || selected.id !== focusCreated.current || !rows) return;
+    const panel = visiblePanel.current;
+    if (!panel) return;
+    const tryFocus = () => {
+      if (
+        focusCreated.current !== selected.id ||
+        renderEpoch !== noticeEpoch.current ||
+        !sameEditor(verifiedDisplay.current, selected) ||
+        !panel.isConnected ||
+        panel.hidden
+      )
+        return;
+      const input = panel.querySelector<HTMLInputElement>(
+        "input.s18-heading-title:not([disabled]):not([readonly])",
+      );
+      if (input) {
+        focusCreated.current = null;
+        input.focus();
+      }
+    };
+    tryFocus();
+    if (!focusCreated.current) return;
+    const observer = new MutationObserver(tryFocus);
+    observer.observe(panel, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["readonly", "disabled"],
+    });
+    return () => observer.disconnect();
+  }, [selected, rows, visible, scope.locked, requested, drawer, renderEpoch]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: replaceable は呼び出し時点の現在値（ref と base）を読むプローブで、依存に入れると毎 render の再実行が createdId の一度きりの消費と競合するため、消費に必要な値だけを依存に固定する
+  useLayoutEffect(() => {
+    if (!createdId || createdId !== opened || !visible) return;
+    if (
+      scope.locked ||
+      requested?.adopted ||
+      (state.seq === seq && "reason" in state && state.reason === "forbidden")
+    ) {
+      if (!slot.takeOpen(createdId)) return;
+      setCreatedId(null);
+      setOpenNotice("保存済みです。表示できる状態を確認して一覧から開いてください。");
+      return;
+    }
+    // A staged (not adopted) drop is refused by the transfer effect below.
+    // Leave the durable ID alone, even if list confirmation arrives in this commit.
+    if (requested) return;
+    if (!rows || noticeEpoch.current !== renderEpoch || !slot.takeOpen(createdId)) return;
+    setCreatedId(null);
+    if (
+      !rows.some((row) => row.id === createdId) ||
+      failedDetails.has(createdId) ||
+      !replaceable()
+    ) {
+      setOpenNotice("保存済みですが、所属または編集状態を確認できず、選択を変更していません。");
+      return;
+    }
+    verifiedDisplay.current = null;
+    focusCreated.current = createdId;
+    choices.set(scopeKey, createdId);
+    retain(null);
+    want(createdId);
+  }, [
+    createdId,
+    opened,
+    slot,
+    renderEpoch,
+    rows,
+    visible,
+    scope.locked,
+    requested,
+    choices,
+    scopeKey,
+    state,
+    seq,
+    failedDetails,
+    replacementAllowed,
+  ]);
   useLayoutEffect(() => {
     if (!requested) {
       if (heldTarget) retainTarget(null);
-      if (rows && baseRow && wanted !== baseRow.id) {
+      if (rows && !opened && !createdId && baseRow && wanted !== baseRow.id) {
         choices.set(scopeKey, baseRow.id);
         want(baseRow.id);
       }
@@ -301,6 +416,8 @@ function BoundNotes({
     replacementAllowed,
     nextRow,
     heldTarget,
+    opened,
+    createdId,
   ]);
   useLayoutEffect(() => {
     if (rows || (state.seq === seq && "reason" in state && state.reason !== "reading"))
@@ -352,6 +469,9 @@ function BoundNotes({
         visible &&
         !requested &&
         !scope.locked &&
+        !opened &&
+        !createdId &&
+        !creating &&
         !failedDetails.has(id) &&
         replaceable() &&
         !!rows?.some((r) => r.id === id) &&
@@ -379,6 +499,23 @@ function BoundNotes({
       : row,
   );
   const reason = state.seq === seq && "reason" in state ? state.reason : "reading";
+  const locked = !visible || scope.locked || !rows || !!requested;
+  useLayoutEffect(() => {
+    slot.access(locked, !visible, !!requested);
+    if (reason === "forbidden") slot.revoke();
+  }, [slot, locked, reason, visible, requested]);
+  useLayoutEffect(() => {
+    if (!opened || !visible) {
+      if (createdId) setCreatedId(null);
+      return;
+    }
+    if (createdId === opened || reason === "forbidden") return;
+    // Only this read cycle belongs to this mount. The durable intent stays in
+    // the membership slot until a settled decision or revocation.
+    setCreatedId(opened);
+    reload((n) => n + 1);
+  }, [opened, visible, reason, createdId]);
+
   const feedback = rows
     ? rows.length === 0
       ? "この所属に通常ノートはありません"
@@ -397,7 +534,11 @@ function BoundNotes({
           aria-expanded={drawer !== "closed"}
           aria-haspopup="dialog"
           aria-label="ノート一覧を開く"
-          onClick={() => draw("open")}
+          disabled={creating || !!opened || !!createdId}
+          onClick={() => {
+            focusCreated.current = null;
+            draw("open");
+          }}
         >
           ≡
         </button>
@@ -405,6 +546,8 @@ function BoundNotes({
         <span>ノート</span>
       </header>
       {feedback && <p role="status">{feedback}</p>}
+      {openNotice && <p role="status">{openNotice}</p>}
+      <div ref={slot.attach} style={{ display: "contents" }} />
       {!rows && reason !== "reading" && (
         <button type="button" onClick={() => reload((n) => n + 1)}>
           一覧を再確認
@@ -418,7 +561,7 @@ function BoundNotes({
         .map((item) => {
           const isTarget = showTarget && item.id === target?.id;
           const isStaged = !!(isTarget && staged);
-          const display = selectedId === item.id && !isStaged;
+          const display = !creating && selectedId === item.id && !isStaged;
           return (
             <div
               key={item.id}
@@ -444,8 +587,18 @@ function BoundNotes({
                       !requested &&
                       rows?.some((r) => r.id === item.id) &&
                       renderEpoch === noticeEpoch.current
-                    )
+                    ) {
                       verifiedDisplay.current = item;
+                      if (drawer === "closed" && focusCreated.current === item.id) {
+                        const input = visiblePanel.current?.querySelector<HTMLInputElement>(
+                          "input.s18-heading-title:not([disabled]):not([readonly])",
+                        );
+                        if (input) {
+                          focusCreated.current = null;
+                          input.focus();
+                        }
+                      }
+                    }
                     if (isTarget && requested && !requested.adopted) {
                       if (
                         visible &&
@@ -559,16 +712,19 @@ function BoundNotes({
               <button
                 type="button"
                 onClick={() => {
-                  if (!replaceable()) {
+                  if (!visible || requested || !rows || scope.locked || !replaceable()) {
                     blockReplace(true);
                     return;
                   }
                   blockReplace(false);
-                  close();
-                  onOpenCreateArea();
+                  focusOnClose.current = false;
+                  draw("closed");
+                  search("");
+                  setOpenNotice("");
+                  slot.start();
                 }}
               >
-                ＋ 新規（既存のノート一覧で作成）
+                ＋ 新規ノート
               </button>
             )}
           </div>
