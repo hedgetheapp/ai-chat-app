@@ -287,8 +287,9 @@ internal class ThreadHolder(
                 val thread = api.open(parentId, rootId).need("スレッドを特定できないため送信できません")
                 // A thread in a project conversation expands "all" over the
                 // project's active assignments, not the global member list.
-                val members = if (thread.project_id != null) {
-                    displayApi.projectRoster(thread.project_id).need("宛先を取得できません")
+                val threadProjectId = thread.project_id
+                val members = if (threadProjectId != null) {
+                    displayApi.projectRoster(threadProjectId).need("宛先を取得できません")
                         .map { ThreadMember(it.id, it.name, it.is_archived) }
                 } else api.members().need("宛先を取得できません")
                 acceptOtherScreenClear()
