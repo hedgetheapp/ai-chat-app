@@ -11,7 +11,10 @@ data class TaskDto(
     val title: String,
     val description_md: String = "",
     val scheduled_date: String? = null,
-    val sort_order: Long = 0,
+    // Worker computes fractional sort orders when inserting between two
+    // tasks (e.g. 1.5), so this must stay a Double: a Long fails to decode
+    // any list containing such a task.
+    val sort_order: Double = 0.0,
     val status: String,
     val source_type: String,
     val estimated_sec: Long? = null,

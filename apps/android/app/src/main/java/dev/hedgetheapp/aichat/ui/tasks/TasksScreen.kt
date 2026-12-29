@@ -24,21 +24,23 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.findViewTreeLifecycleOwner
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import dev.hedgetheapp.aichat.ui.theme.ChatMotion
 import dev.hedgetheapp.aichat.ui.theme.ChatShape
 import java.time.DayOfWeek
+import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneId
-import kotlin.math.roundToInt
 
 private val QuickAddBackground = Color(0xFFF1F3F6)
-private val TokyoZone: ZoneId = ZoneId.of("Asia/Tokyo")
 
 internal fun weekdayJa(day: DayOfWeek): String = when (day) {
     DayOfWeek.MONDAY -> "月"
@@ -74,16 +76,30 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
         val state by holder.flow.collectAsState()
         LaunchedEffect(holder) { holder.refresh() }
 
-        val today = remember { LocalDate.now(TokyoZone) }
+        // "Today" (Tokyo) is re-evaluated whenever the screen resumes, so
+        // leaving the app open across midnight does not keep yesterday.
+        var today by remember { mutableStateOf(todayInTokyo(Instant.now())) }
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val owner = view.findViewTreeLifecycleOwner()
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    today = todayInTokyo(Instant.now())
+                }
+            }
+            owner?.lifecycle?.addObserver(observer)
+            onDispose { owner?.lifecycle?.removeObserver(observer) }
+        }
         val visible = remember(state.tasks) { visibleTasks(state.tasks) }
         val active = remember(visible) { visible.filter { it.status != "done" } }
         val done = remember(visible) { visible.filter { it.status == "done" } }
         val projectsById = remember(state.projects) { state.projects.associateBy { it.id } }
 
         // Drag-reorder state for the active group (dated mode only).
+        // Placements are the actual laid-out top/height of every row.
         var draggingId by remember { mutableStateOf<String?>(null) }
         var dragOffsetPx by remember { mutableFloatStateOf(0f) }
-        val rowHeights = remember { mutableMapOf<String, Int>() }
+        val rowPlacements = remember { mutableMapOf<String, RowPlacement>() }
 
         Column(
             Modifier.fillMaxSize().background(ChatColor.Background).padding(horizontal = 12.dp),
@@ -95,10 +111,18 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                 onStep = { delta ->
                     state.day?.let { holder.selectDay(it.plusDays(delta.toLong())) }
                 },
-                onToday = { holder.selectDay(today) },
+                onToday = {
+                    val fresh = todayInTokyo(Instant.now())
+                    today = fresh
+                    holder.selectDay(fresh)
+                },
                 onUndated = { holder.selectDay(null) },
             )
-            QuickAddRow(enabled = !state.writing) { holder.quickAdd(it) }
+            QuickAddRow(
+                text = state.quickAddText,
+                onTextChange = holder::setQuickAddText,
+                enabled = !state.writing,
+            ) { holder.quickAdd(it) }
             state.notice?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = ChatColor.MutedForeground)
             }
@@ -107,7 +131,16 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(state.error.orEmpty(), color = ChatColor.StateFailedForeground,
                         style = MaterialTheme.typography.bodyMedium)
-                    TaskPill("再試行", enabled = !state.loading && !state.writing) { holder.refresh() }
+                    TaskPill("再試行", enabled = !state.loading && !state.writing) {
+                        // An outcome-unknown quick add is retried as the SAME
+                        // request (same operation_id); anything else is a
+                        // plain reload.
+                        if (state.pendingQuickAdd != null) {
+                            holder.retryPendingQuickAdd()
+                        } else {
+                            holder.refresh()
+                        }
+                    }
                 }
             }
             if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -132,6 +165,7 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                         dragging = draggingId == task.id,
                         onCycleStatus = { holder.cycleStatus(task) },
                         onOpenEditor = { holder.openEditor(task) },
+                        onOpenDocument = { services.noteOpenRequest.value = it },
                         onDragStart = {
                             draggingId = task.id
                             dragOffsetPx = 0f
@@ -139,13 +173,18 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                         onDrag = { delta -> dragOffsetPx += delta },
                         onDragEnd = {
                             val id = draggingId
-                            val height = id?.let { rowHeights[it] }
-                            if (id != null && height != null && height > 0) {
-                                val from = active.indexOfFirst { it.id == id }
-                                val target = (from + (dragOffsetPx / height).roundToInt())
-                                    .coerceIn(0, active.lastIndex.coerceAtLeast(0))
+                            if (id != null) {
+                                // Target from the actual placement of every
+                                // row; neighbours from the FULL list
+                                // (cancelled included), as the Worker does.
+                                val placements = active.mapNotNull { rowPlacements[it.id] }
+                                val target = dragTargetIndex(placements, id, dragOffsetPx)
                                 val moving = active.firstOrNull { it.id == id }
-                                val adjacent = moving?.let { reorderAdjacent(visible, it.id, target) }
+                                val adjacent = if (moving != null && target != null) {
+                                    reorderAdjacent(state.tasks, moving.id, target)
+                                } else {
+                                    null
+                                }
                                 if (moving != null && adjacent != null) {
                                     holder.reorder(moving, adjacent.first, adjacent.second)
                                 }
@@ -157,7 +196,9 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                             draggingId = null
                             dragOffsetPx = 0f
                         },
-                        onSizeChanged = { rowHeights[task.id] = it },
+                        onPositionChanged = { top, height ->
+                            rowPlacements[task.id] = RowPlacement(task.id, top, height)
+                        },
                     )
                 }
                 if (done.isNotEmpty()) {
@@ -178,11 +219,12 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                                 dragging = false,
                                 onCycleStatus = { holder.cycleStatus(task) },
                                 onOpenEditor = { holder.openEditor(task) },
+                                onOpenDocument = { services.noteOpenRequest.value = it },
                                 onDragStart = {},
                                 onDrag = {},
                                 onDragEnd = {},
                                 onDragCancel = {},
-                                onSizeChanged = {},
+                                onPositionChanged = { _, _ -> },
                             )
                         }
                     }
@@ -195,6 +237,7 @@ fun TasksScreen(services: AppServices, onAuthExpired: () -> Unit) {
                 projects = state.projects,
                 saving = state.savingEdit,
                 error = state.editError,
+                reapply = state.editReapply?.takeIf { it.taskId == editing.id },
                 onDismiss = holder::closeEditor,
                 onSave = holder::saveEdit,
                 onDelete = holder::deleteEditing,
@@ -262,8 +305,14 @@ private fun DatePill(label: String, selected: Boolean, action: () -> Unit) {
 }
 
 @Composable
-private fun QuickAddRow(enabled: Boolean, submit: (String) -> Unit) {
-    var text by remember { mutableStateOf("") }
+private fun QuickAddRow(
+    text: String,
+    onTextChange: (String) -> Unit,
+    enabled: Boolean,
+    submit: (String) -> Unit,
+) {
+    // The text lives in the holder: it is cleared only after the add is
+    // confirmed, never at submit time, so a failed add loses nothing.
     Box(
         Modifier.fillMaxWidth().heightIn(min = 44.dp)
             .background(QuickAddBackground, ChatShape.Card)
@@ -276,7 +325,7 @@ private fun QuickAddRow(enabled: Boolean, submit: (String) -> Unit) {
         }
         BasicTextField(
             value = text,
-            onValueChange = { text = it },
+            onValueChange = onTextChange,
             enabled = enabled,
             singleLine = true,
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = ChatColor.Foreground),
@@ -285,7 +334,6 @@ private fun QuickAddRow(enabled: Boolean, submit: (String) -> Unit) {
             keyboardActions = KeyboardActions(onDone = {
                 if (text.isNotBlank()) {
                     submit(text)
-                    text = ""
                 }
             }),
             modifier = Modifier.fillMaxWidth(),

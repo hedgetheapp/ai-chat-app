@@ -18,13 +18,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -51,12 +54,20 @@ internal fun TaskRow(
     dragging: Boolean,
     onCycleStatus: () -> Unit,
     onOpenEditor: () -> Unit,
+    onOpenDocument: (String) -> Unit,
     onDragStart: () -> Unit,
     onDrag: (Float) -> Unit,
     onDragEnd: () -> Unit,
     onDragCancel: () -> Unit,
-    onSizeChanged: (Int) -> Unit,
+    onPositionChanged: (topPx: Int, heightPx: Int) -> Unit,
 ) {
+    // pointerInput(task.id) keeps its first gesture detector alive across
+    // recompositions; route every drag callback through the latest lambda
+    // so a re-drag never acts on a stale list / revision.
+    val latestDragStart by rememberUpdatedState(onDragStart)
+    val latestDrag by rememberUpdatedState(onDrag)
+    val latestDragEnd by rememberUpdatedState(onDragEnd)
+    val latestDragCancel by rememberUpdatedState(onDragCancel)
     val isRunning = task.status == "in_progress"
     val surfaceColor = if (isRunning) RunningSurface else ChatColor.Surface
     val borderColor = if (isRunning) RunningBorder else ChatColor.Border
@@ -69,7 +80,9 @@ internal fun TaskRow(
 
     val rowModifier = Modifier
         .fillMaxWidth()
-        .onSizeChanged { onSizeChanged(it.height) }
+        .onGloballyPositioned {
+            onPositionChanged(it.positionInRoot().y.toInt(), it.size.height)
+        }
         .then(
             if (dragging) {
                 Modifier
@@ -169,6 +182,18 @@ internal fun TaskRow(
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         documents.forEach { doc ->
                             Row(
+                                // Each linked note has its own tap target:
+                                // it opens the note detail instead of falling
+                                // through to the row's editor (requirements
+                                // v0.6: open a linked note from the task list).
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(
+                                        enabled = !writing,
+                                        role = Role.Button,
+                                        onClickLabel = "ノートを開く",
+                                    ) { onOpenDocument(doc.id) }
+                                    .padding(vertical = 4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -198,12 +223,12 @@ internal fun TaskRow(
                         .semantics { contentDescription = "並び替え" }
                         .pointerInput(task.id) {
                             detectDragGesturesAfterLongPress(
-                                onDragStart = { onDragStart() },
-                                onDragEnd = { onDragEnd() },
-                                onDragCancel = { onDragCancel() },
+                                onDragStart = { latestDragStart() },
+                                onDragEnd = { latestDragEnd() },
+                                onDragCancel = { latestDragCancel() },
                                 onDrag = { change, dragAmount ->
                                     change.consume()
-                                    onDrag(dragAmount.y)
+                                    latestDrag(dragAmount.y)
                                 },
                             )
                         },

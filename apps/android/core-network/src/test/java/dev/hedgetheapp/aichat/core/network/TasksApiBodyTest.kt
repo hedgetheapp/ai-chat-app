@@ -2,6 +2,7 @@ package dev.hedgetheapp.aichat.core.network
 
 import dev.hedgetheapp.aichat.core.model.DatedTasks
 import dev.hedgetheapp.aichat.core.model.F3Wire
+import dev.hedgetheapp.aichat.core.model.SavedTask
 import dev.hedgetheapp.aichat.core.model.TaskDocumentLinks
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -130,8 +131,60 @@ class TasksApiBodyTest {
         assertEquals(5L, decoded.list_version)
         assertEquals(1, decoded.tasks.size)
         assertEquals("", decoded.tasks[0].description_md)
-        assertEquals(0L, decoded.tasks[0].sort_order)
+        assertEquals(0.0, decoded.tasks[0].sort_order, 0.0)
         assertNull(decoded.tasks[0].project_id)
+    }
+
+    @Test
+    fun decodesDatedTasksWithFractionalSortOrder() {
+        // Worker stores sort_order 1.5 when a task is inserted between two
+        // others; the whole dated list must still decode.
+        val json = """
+            {
+              "date": "2026-01-01",
+              "list_version": 6,
+              "tasks": [
+                {
+                  "id": "task-1", "owner_type": "user", "title": "A", "status": "todo",
+                  "source_type": "manual", "sort_order": 1, "revision": 1,
+                  "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+                },
+                {
+                  "id": "task-2", "owner_type": "user", "title": "B", "status": "todo",
+                  "source_type": "manual", "sort_order": 1.5, "revision": 2,
+                  "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+                },
+                {
+                  "id": "task-3", "owner_type": "user", "title": "C", "status": "todo",
+                  "source_type": "manual", "sort_order": 2, "revision": 1,
+                  "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+                }
+              ]
+            }
+        """.trimIndent()
+        val decoded = F3Wire.json.decodeFromJsonElement<DatedTasks>(Json.parseToJsonElement(json))
+        assertEquals(3, decoded.tasks.size)
+        assertEquals(1.0, decoded.tasks[0].sort_order, 0.0)
+        assertEquals(1.5, decoded.tasks[1].sort_order, 0.0)
+        assertEquals(2.0, decoded.tasks[2].sort_order, 0.0)
+    }
+
+    @Test
+    fun decodesSavedTaskWithFractionalSortOrder() {
+        // The reorder / patch response carries the same fractional value.
+        val json = """
+            {
+              "task": {
+                "id": "task-2", "owner_type": "user", "title": "B", "status": "todo",
+                "source_type": "manual", "sort_order": 1.5, "revision": 3,
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+              },
+              "list_version": 7
+            }
+        """.trimIndent()
+        val decoded = F3Wire.json.decodeFromJsonElement<SavedTask>(Json.parseToJsonElement(json))
+        assertEquals(1.5, decoded.task.sort_order, 0.0)
+        assertEquals(7L, decoded.list_version)
     }
 
     @Test
