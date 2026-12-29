@@ -6,7 +6,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ConversationDetail } from "../conversation/types";
 import type { OutboxEntry } from "../lib/outbox/types";
 import { blockedQueue, confirmEmptyTail } from "./api";
-import { loadPendingBoardRefreshes, savePendingBoardRefresh } from "./approval-unconfirmed";
+import {
+  loadPendingBoardRefreshes,
+  saveApprovalResolution,
+  savePendingBoardRefresh,
+} from "./approval-unconfirmed";
 import { BoardView, Commander, localStatusLabel } from "./board-view";
 import { Consumption, representative } from "./job-detail";
 import { buildLanding, navigationTo, watchDestination } from "./landing";
@@ -1926,6 +1930,128 @@ it("pays a persisted U-28 board refresh debt for a displayed job (review item 7)
     // detail component. The board store pays it from its own loaded data.
     savePendingBoardRefresh("j");
     await vi.waitFor(() => expect(boardGets()).toBe(before + 1));
+    expect(loadPendingBoardRefreshes()).toEqual([]);
+  } finally {
+    stop();
+    window.localStorage.clear();
+  }
+});
+
+it("round4 7-A: a board load started before a success does not discharge its debt on arrival", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  const store = new BoardStore("p");
+  let releaseFirst: (() => void) | undefined;
+  let boardCalls = 0;
+  const request = vi.fn(async (path: string) => {
+    if (String(path).endsWith("/board")) {
+      boardCalls += 1;
+      if (boardCalls === 1)
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      return Response.json(board);
+    }
+    return Response.json({ conversations: [], assignments: [], members: [] });
+  });
+  vi.stubGlobal("fetch", request);
+  const stop = store.start();
+  try {
+    await vi.waitFor(() => expect(releaseFirst).toBeDefined());
+    // The approval success lands while the first board GET — started
+    // before it — is still in flight. Its response may carry the
+    // pre-approval state whenever it arrives.
+    savePendingBoardRefresh("j");
+    releaseFirst?.();
+    // The debt is paid by a second GET started after the success, not
+    // discharged by the stale arrival.
+    await vi.waitFor(() => expect(boardCalls).toBeGreaterThanOrEqual(2), { timeout: 10000 });
+    await vi.waitFor(() => expect(loadPendingBoardRefreshes()).toEqual([]), { timeout: 10000 });
+  } finally {
+    stop();
+    window.localStorage.clear();
+  }
+});
+
+it("round4 7-B: detects another tab's shared success with no detail open on this board", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  const store = new BoardStore("p");
+  const request = vi.fn(async (path: string) =>
+    String(path).endsWith("/board")
+      ? Response.json(board)
+      : Response.json({ conversations: [], assignments: [], members: [] }),
+  );
+  vi.stubGlobal("fetch", request);
+  const boardGets = () =>
+    request.mock.calls.filter((call) => String(call[0]).endsWith("/board")).length;
+  const stop = store.start();
+  try {
+    await vi.waitFor(() => expect(store.snapshot().data).not.toBeNull());
+    const before = boardGets();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // No detail for job "j" exists on this board and no debt was saved:
+    // the shared resolution itself is the success signal.
+    await saveApprovalResolution("j", "op-other-tab", "success");
+    await vi.waitFor(() => expect(boardGets()).toBeGreaterThanOrEqual(before + 1), {
+      timeout: 10000,
+    });
+    expect(loadPendingBoardRefreshes()).toEqual([]);
+  } finally {
+    stop();
+    window.localStorage.clear();
+  }
+});
+
+it("round4 7-C: an extra page arriving with a debt job pays the debt by its fetch start", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  const head = s14Board([
+    s14Column("alice", "アリス", [s14Card("completed", "completed", "done1")], 1),
+  ]);
+  const pageCard = s14Card("completed", "completed", "j2");
+  let releasePage: (() => void) | undefined;
+  let boardCalls = 0;
+  const request = vi.fn(async (path: string) => {
+    const p = String(path);
+    if (p.endsWith("/board")) {
+      boardCalls += 1;
+      return Response.json(head);
+    }
+    if (p.includes("/board/cards")) {
+      await new Promise<void>((resolve) => {
+        releasePage = resolve;
+      });
+      return Response.json({
+        member_id: "alice",
+        group: "completed",
+        cards: [pageCard],
+        has_more: false,
+        next_cursor: null,
+      });
+    }
+    return Response.json({ conversations: [], assignments: [], members: [] });
+  });
+  vi.stubGlobal("fetch", request);
+  const store = new BoardStore("p");
+  const stop = store.start();
+  try {
+    await vi.waitFor(() => expect(store.snapshot().data).not.toBeNull());
+    const before = boardCalls;
+    const morePromise = store.more("alice", "completed");
+    await vi.waitFor(() => expect(releasePage).toBeDefined());
+    // The success lands while the extra page — started before it — is
+    // still in flight; the page then makes job j2 visible on this board.
+    savePendingBoardRefresh("j2");
+    releasePage?.();
+    await morePromise;
+    // The stale page arrival pays the debt with a fresh head GET.
+    await vi.waitFor(() => expect(boardCalls).toBeGreaterThanOrEqual(before + 1), {
+      timeout: 10000,
+    });
     expect(loadPendingBoardRefreshes()).toEqual([]);
   } finally {
     stop();

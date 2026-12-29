@@ -3,9 +3,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearPendingBoardRefresh,
   clearUnconfirmedApproval,
+  hasUnresolvedApproval,
   loadApprovalResolution,
+  loadConfirmedResolutionFor,
   loadPendingBoardRefreshes,
   loadUnconfirmedApproval,
+  resolutionPredatesRecord,
   saveApprovalResolution,
   savePendingBoardRefresh,
   saveUnconfirmedApproval,
@@ -98,12 +101,15 @@ describe("unconfirmed approval storage (cross-tab races, review item 3)", () => 
 });
 
 describe("shared approval resolutions (review item 4)", () => {
-  it("publishes and reads back a confirmed resolution for the exact operation", () => {
-    saveApprovalResolution("job-1", "op-1", "invalid_state");
+  it("publishes and reads back a confirmed resolution for the exact operation", async () => {
+    await expect(saveApprovalResolution("job-1", "op-1", "invalid_state")).resolves.toBe(
+      "published",
+    );
     expect(loadApprovalResolution("job-1")).toEqual({
       job_id: "job-1",
       operation_id: "op-1",
       resolution: "invalid_state",
+      at: expect.any(Number),
     });
     expect(loadApprovalResolution("job-2")).toBeNull();
   });
@@ -112,26 +118,27 @@ describe("shared approval resolutions (review item 4)", () => {
   // a newer operation's confirmed resolution in shared storage.
   it("refuses to overwrite a newer operation's resolution with an older one", async () => {
     await saveUnconfirmedApproval(record("op-2"));
-    expect(saveApprovalResolution("job-1", "op-2", "success")).toBe(true);
+    await expect(saveApprovalResolution("job-1", "op-2", "success")).resolves.toBe("published");
     await clearUnconfirmedApproval("job-1", "op-2");
     // The op-1 attempt settles late, after op-2 already succeeded: its
     // refusal is not published and the shared success survives.
-    expect(saveApprovalResolution("job-1", "op-1", "refusal")).toBe(false);
+    await expect(saveApprovalResolution("job-1", "op-1", "refusal")).resolves.toBe("superseded");
     expect(loadApprovalResolution("job-1")).toEqual({
       job_id: "job-1",
       operation_id: "op-2",
       resolution: "success",
+      at: expect.any(Number),
     });
   });
 
   it("lets a genuinely newer operation supersede an older published resolution", async () => {
     await saveUnconfirmedApproval(record("op-1"));
-    expect(saveApprovalResolution("job-1", "op-1", "refusal")).toBe(true);
+    await expect(saveApprovalResolution("job-1", "op-1", "refusal")).resolves.toBe("published");
     await clearUnconfirmedApproval("job-1", "op-1");
     // A fresh approval (op-2) is created afterwards; while its record is
     // held, its own confirmed outcome replaces the older resolution.
     await saveUnconfirmedApproval(record("op-2"));
-    expect(saveApprovalResolution("job-1", "op-2", "success")).toBe(true);
+    await expect(saveApprovalResolution("job-1", "op-2", "success")).resolves.toBe("published");
     expect(loadApprovalResolution("job-1")?.operation_id).toBe("op-2");
   });
 });
@@ -158,6 +165,95 @@ describe("Web Locks request rejection (review item 8)", () => {
     // The record stays for a later resend; the caller is not thrown into
     // reclassifying an already-confirmed outcome.
     expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
+  });
+});
+
+describe("review round 4: publish serialization, confirmed-vs-unconfirmed, ordering", () => {
+  // Item 4-B: the resolution publish (check + write) must run inside the
+  // same per-job exclusive lock as record saves/clears. A manual lock
+  // manager shared by every caller stands in for two tabs on Web Locks:
+  // nothing may be written before its grant, grants run in call order,
+  // and a newer operation's save+publish queued behind an older publish
+  // still ends up as the stored resolution.
+  it("4-B: resolution publication is serialized with saves under the shared per-job lock", async () => {
+    await saveUnconfirmedApproval(record("op-1"));
+    const names: string[] = [];
+    const grants: Array<() => void> = [];
+    Object.defineProperty(window.navigator, "locks", {
+      configurable: true,
+      value: {
+        request: (name: string, callback: () => unknown) => {
+          names.push(name);
+          return new Promise((resolve) => {
+            grants.push(() => {
+              Promise.resolve().then(callback).then(resolve, resolve);
+            });
+          });
+        },
+      },
+    });
+    // Tab A publishes ID1's refusal; tab B (queued behind A on the same
+    // lock) publishes the same refusal, clears ID1, saves ID2 and
+    // publishes ID2's success.
+    const publishA = saveApprovalResolution("job-1", "op-1", "refusal");
+    const publishB1 = saveApprovalResolution("job-1", "op-1", "refusal");
+    const clearB = clearUnconfirmedApproval("job-1", "op-1");
+    const saveB = saveUnconfirmedApproval(record("op-2"));
+    const publishB2 = saveApprovalResolution("job-1", "op-2", "success");
+    // No grant yet: despite all five calls having started, nothing was
+    // checked-and-written outside the lock.
+    expect(loadApprovalResolution("job-1")).toBeNull();
+    expect(names).toHaveLength(5);
+    expect(new Set(names).size).toBe(1);
+    expect(names[0]).toContain("job-1");
+    while (grants.length) {
+      const grant = grants.shift();
+      if (!grant) break;
+      grant();
+      // Let the granted callback finish and the next caller queue up.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    await expect(publishA).resolves.toBe("published");
+    await expect(publishB1).resolves.toBe("published");
+    await expect(clearB).resolves.toBe(true);
+    await expect(saveB).resolves.toBe(true);
+    await expect(publishB2).resolves.toBe("published");
+    expect(loadApprovalResolution("job-1")).toMatchObject({
+      operation_id: "op-2",
+      resolution: "success",
+    });
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-2");
+  });
+
+  // Item 8: a record whose operation already has a shared confirmed
+  // resolution is confirmed, not unconfirmed — even while the record
+  // itself is still in storage (its clear failed).
+  it("8: a surviving record with a confirmed resolution for its ID is not unresolved", async () => {
+    await saveUnconfirmedApproval(record("op-1"));
+    expect(hasUnresolvedApproval("job-1")).toBe(true);
+    await saveApprovalResolution("job-1", "op-1", "refusal");
+    expect(loadUnconfirmedApproval("job-1")?.operation_id).toBe("op-1");
+    expect(loadConfirmedResolutionFor("job-1", "op-1")?.resolution).toBe("refusal");
+    expect(loadConfirmedResolutionFor("job-1", "op-2")).toBeNull();
+    expect(hasUnresolvedApproval("job-1")).toBe(false);
+  });
+
+  // Item 9: ordering is by publication time vs the record's save time,
+  // never by the mere fact that the operation_id differs.
+  it("9: a resolution published at/before a record's save is stale for that record", async () => {
+    await saveUnconfirmedApproval(record("op-1"));
+    await saveApprovalResolution("job-1", "op-1", "refusal");
+    const shared = loadApprovalResolution("job-1");
+    if (!shared) throw new Error("resolution missing");
+    const newer: UnconfirmedApproval = {
+      ...record("op-2"),
+      saved_at: shared.at,
+    };
+    expect(resolutionPredatesRecord(shared, newer)).toBe(true);
+    expect(resolutionPredatesRecord(shared, { ...newer, saved_at: shared.at - 1 })).toBe(false);
+    // Records without a stamp cannot be ordered and are never stale-proof.
+    expect(resolutionPredatesRecord(shared, record("op-2"))).toBe(false);
+    expect(resolutionPredatesRecord(shared, null)).toBe(false);
   });
 });
 

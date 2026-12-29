@@ -9,6 +9,7 @@ import { fetchApprovalTargetState } from "./api";
 import {
   type ApprovalResolutionKind,
   clearUnconfirmedApproval,
+  loadConfirmedResolutionFor,
   saveApprovalResolution,
   type UnconfirmedApproval,
 } from "./approval-unconfirmed";
@@ -82,11 +83,19 @@ async function finishResolution(
   rec: UnconfirmedApproval,
   resolution: ApprovalResolutionKind,
 ): Promise<void> {
+  let published: Awaited<ReturnType<typeof saveApprovalResolution>>;
   try {
-    saveApprovalResolution(rec.job_id, rec.operation_id, resolution);
+    published = await saveApprovalResolution(rec.job_id, rec.operation_id, resolution);
   } catch {
-    // Sharing is best-effort; the local outcome is already confirmed.
+    published = "failed";
   }
+  // Review round 4, item 9: when the publication itself failed (e.g.
+  // storage quota), the record is the only remaining channel that can
+  // re-confirm this outcome — a later same-ID resend replays the server's
+  // stored result. Clearing it here would leave an older operation's
+  // shared resolution as the only "confirmed" result on other screens.
+  // The local outcome stays confirmed either way; only the cleanup waits.
+  if (published === "failed") return;
   try {
     await clearUnconfirmedApproval(rec.job_id, rec.operation_id);
   } catch {
@@ -95,6 +104,16 @@ async function finishResolution(
 }
 
 async function attemptApprovalResolution(rec: UnconfirmedApproval): Promise<ApprovalResolution> {
+  // Review round 4, item 8: a shared resolution already confirms this
+  // exact operation (an earlier attempt confirmed it but its record
+  // clear failed, so the record survived). The outcome is already final:
+  // retry only the publication/clear bookkeeping instead of resending —
+  // and never let the surviving record be treated as unconfirmed again.
+  const already = loadConfirmedResolutionFor(rec.job_id, rec.operation_id);
+  if (already) {
+    await finishResolution(rec, already.resolution);
+    return already.resolution;
+  }
   // Review item 8: the approve API call is classified on its own. The
   // terminal bookkeeping (finishResolution) runs outside this try so a
   // cleanup failure can never be misread as an approval failure.

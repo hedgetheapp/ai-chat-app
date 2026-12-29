@@ -1495,7 +1495,7 @@ describe("U-28 review round 3 (items 4-A/4-B/5/7-A/7-B/8, optional A)", { timeou
     operationId: string,
     kind: "success" | "invalid_state" | "refusal",
   ) {
-    saveApprovalResolution("job-test", operationId, kind);
+    await saveApprovalResolution("job-test", operationId, kind);
     await clearUnconfirmedApproval("job-test", operationId);
   }
 
@@ -1589,6 +1589,7 @@ describe("U-28 review round 3 (items 4-A/4-B/5/7-A/7-B/8, optional A)", { timeou
           job_id: "job-test",
           operation_id: "op-2",
           resolution: "success",
+          at: expect.any(Number),
         }),
       { timeout: 5000 },
     );
@@ -1733,5 +1734,296 @@ describe("U-28 review round 3 (items 4-A/4-B/5/7-A/7-B/8, optional A)", { timeou
     await new Promise((resolve) => setTimeout(resolve, 50));
     // Initial read + exactly one re-read for the confirmed success.
     expect(mocks.read).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("U-28 review round 4 (items 4-A/4-B/5/7/8/9)", { timeout: 30000 }, () => {
+  const mark = { kind: "document_revision", document_id: "rev-1", revision: 3 };
+  const key = "ai-chat-app:u28:unconfirmed-approval:job-test";
+  const resolutionKey = "ai-chat-app:u28:approval-resolution:job-test";
+  const success = { status: "completed", successor_job_id: "job-next" };
+  const refusalError = (code: string) => Object.assign(new Error(code), { status: 409, code });
+
+  afterEach(() => {
+    Reflect.deleteProperty(window.navigator, "locks");
+  });
+
+  function seedRecord(operationId = "op-seeded", savedAt?: number) {
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({
+        job_id: "job-test",
+        operation_id: operationId,
+        approval_source: "job_detail",
+        document_id: "rev-1",
+        revision: 3,
+        project_id: "p",
+        ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
+      }),
+    );
+  }
+  function stored(): { operation_id: string } | null {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  }
+  function mountRaw() {
+    const content: WindowContentProps = {
+      target: { kind: "job", id: "job-test" },
+      dirtyId: "s13-test",
+      windowKey: "job:job-test",
+      form: "drawer",
+      requestClose: vi.fn(),
+      registerSaveHandler: () => () => {},
+    };
+    return render(<JobDetail content={content} title="試験ジョブ" />);
+  }
+  function mountWaiting() {
+    return mount("waiting_approval", "drawer", true, {
+      job: { result_message_id: "request-msg", verified_approval_target: mark },
+    });
+  }
+  function stubRejectingLocks() {
+    const error = Object.assign(new Error("lock unavailable"), { name: "SecurityError" });
+    Object.defineProperty(window.navigator, "locks", {
+      configurable: true,
+      value: { request: vi.fn().mockRejectedValue(error) },
+    });
+  }
+  function dispatchStorage(k: string) {
+    const event = new Event("storage");
+    Object.assign(event, { key: k, newValue: null, oldValue: null });
+    window.dispatchEvent(event);
+  }
+  // An older operation (op-1) whose definitive refusal is the shared
+  // resolution; its record is already cleared.
+  async function seedStaleRefusal() {
+    await saveUnconfirmedApproval({
+      job_id: "job-test",
+      operation_id: "op-1",
+      approval_source: "job_detail",
+    });
+    await saveApprovalResolution("job-test", "op-1", "refusal");
+    await clearUnconfirmedApproval("job-test", "op-1");
+  }
+  function failResolutionWrites() {
+    const original = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      k: string,
+      value: string,
+    ) {
+      if (k === resolutionKey) throw new Error("quota");
+      return original.call(this, k, value);
+    });
+  }
+
+  // 4-A: the other tab's save → publish → clear all landed before this
+  // screen processed ANY notification, and this screen never held the
+  // record (its detail GET is still in flight). The other tab runs on an
+  // independent module instance, so none of its calls notify this screen
+  // synchronously — the notifications arrive batched, afterwards.
+  it("4-A: adopts a success resolved entirely before this screen processed any notification", async () => {
+    vi.resetModules();
+    const other = await import("./approval-unconfirmed");
+    mocks.read.mockImplementation(() => new Promise(() => {}));
+    mountRaw();
+    await other.saveUnconfirmedApproval({
+      job_id: "job-test",
+      operation_id: "op-b",
+      approval_source: "job_detail",
+      project_id: "p",
+    });
+    await other.saveApprovalResolution("job-test", "op-b", "success");
+    await other.clearUnconfirmedApproval("job-test", "op-b");
+    expect(mocks.approve).not.toHaveBeenCalled();
+    dispatchStorage(key);
+    expect(await screen.findByText("承認しました")).toBeTruthy();
+    // No new operation_id was ever generated or sent from the stale screen.
+    expect(mocks.approve).not.toHaveBeenCalled();
+    expect(stored()).toBeNull();
+  });
+
+  it("4-A: adopts an invalid_state ending resolved entirely before any notification was processed", async () => {
+    vi.resetModules();
+    const other = await import("./approval-unconfirmed");
+    mocks.read.mockImplementation(() => new Promise(() => {}));
+    mountRaw();
+    await other.saveUnconfirmedApproval({
+      job_id: "job-test",
+      operation_id: "op-b",
+      approval_source: "job_detail",
+      project_id: "p",
+    });
+    await other.saveApprovalResolution("job-test", "op-b", "invalid_state");
+    await other.clearUnconfirmedApproval("job-test", "op-b");
+    dispatchStorage(key);
+    expect(
+      await screen.findByText(/状態が変わっていました。最新の状態は取得できていません/),
+    ).toBeTruthy();
+    expect(mocks.approve).not.toHaveBeenCalled();
+    expect(stored()).toBeNull();
+  });
+
+  // Item 5: with the first detail GET failing, every confirmed terminal
+  // kind — not only success — stays visible.
+  it("5: shows a confirmed refusal when the first detail read fails", async () => {
+    seedRecord("op-seeded");
+    mocks.approve.mockRejectedValue(refusalError("acceptance_conditions_changed"));
+    mocks.read.mockRejectedValue(new Error("offline"));
+    mountRaw();
+    expect(await screen.findByText("ジョブ詳細を取得できませんでした")).toBeTruthy();
+    expect(await screen.findByText(/条件が変わったため承認できませんでした/)).toBeTruthy();
+    expect(stored()).toBeNull();
+  });
+
+  it("5: shows a confirmed target change when the first detail read fails", async () => {
+    seedRecord("op-seeded");
+    mocks.approve.mockRejectedValue(refusalError("approval_target_changed"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "waiting_approval",
+      target: { state: "explicit_null" },
+    });
+    mocks.read.mockRejectedValue(new Error("offline"));
+    mountRaw();
+    expect(await screen.findByText("ジョブ詳細を取得できませんでした")).toBeTruthy();
+    expect(
+      await screen.findByText(/承認対象が変わっていたため、承認は成立していません/),
+    ).toBeTruthy();
+    expect(stored()).toBeNull();
+  });
+
+  it("5: shows a confirmed state change without claiming the latest detail was obtained", async () => {
+    seedRecord("op-seeded");
+    mocks.approve.mockRejectedValue(refusalError("invalid_state"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "cancelled",
+      target: { state: "explicit_null" },
+    });
+    mocks.read.mockRejectedValue(new Error("offline"));
+    mountRaw();
+    expect(await screen.findByText("ジョブ詳細を取得できませんでした")).toBeTruthy();
+    expect(
+      await screen.findByText(/状態が変わっていました。最新の状態は取得できていません/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/最新の状態を表示しています/)).toBeNull();
+    expect(stored()).toBeNull();
+  });
+
+  // Item 8: the record clear cannot take the lock, so the record survives
+  // in storage (asserted) — yet the confirmed outcome must stand alone:
+  // no "承認結果が未確認です" notice anywhere (the exact text the last
+  // round's tests could not detect), no recheck button, no suppression.
+  it("8: after a success whose clear failed, the surviving record is not shown as unconfirmed", async () => {
+    seedRecord("op-seeded");
+    stubRejectingLocks();
+    mocks.approve.mockResolvedValue(success);
+    mountWaiting();
+    expect((await screen.findAllByText("承認しました")).length).toBeGreaterThan(0);
+    expect(stored()?.operation_id).toBe("op-seeded");
+    expect(screen.queryByText(/承認結果が未確認です/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "承認結果を再確認" })).toBeNull();
+  });
+
+  it("8: after a definitive refusal whose clear failed, reject suppression does not survive", async () => {
+    seedRecord("op-seeded");
+    stubRejectingLocks();
+    mocks.approve.mockRejectedValue(refusalError("acceptance_conditions_changed"));
+    const view = mountWaiting();
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    const bar = within(view.container).getByTestId("s13-actions");
+    expect(await within(bar).findByText(/条件が変わったため承認できませんでした/)).toBeTruthy();
+    expect(stored()?.operation_id).toBe("op-seeded");
+    expect(screen.queryByText(/承認結果が未確認です/)).toBeNull();
+    expect(within(bar).queryByRole("button", { name: "承認結果を再確認" })).toBeNull();
+    // Suppression is lifted: a fresh approval may be started again.
+    expect(
+      (within(bar).getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it("8: after an invalid_state ending whose clear failed, no unconfirmed notice remains", async () => {
+    seedRecord("op-seeded");
+    stubRejectingLocks();
+    mocks.approve.mockRejectedValue(refusalError("invalid_state"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "cancelled",
+      target: { state: "explicit_null" },
+    });
+    const view = mountWaiting();
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    const bar = within(view.container).getByTestId("s13-actions");
+    expect(await within(bar).findByText(/最新の状態を取得しています/)).toBeTruthy();
+    expect(stored()?.operation_id).toBe("op-seeded");
+    expect(screen.queryByText(/承認結果が未確認です/)).toBeNull();
+    expect(
+      (within(bar).getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  // Item 9: op-2's own confirmed outcome is published nowhere (the
+  // resolution write fails on quota). The screen that confirmed it
+  // directly keeps it; the stale op-1 refusal must not replace it.
+  it("9: keeps the directly confirmed success when publishing it fails over a stale refusal", async () => {
+    await seedStaleRefusal();
+    seedRecord("op-2", Date.now());
+    failResolutionWrites();
+    mocks.approve.mockResolvedValue(success);
+    mountWaiting();
+    expect(await screen.findByText("承認しました")).toBeTruthy();
+    expect(screen.queryByText(/条件が変わったため承認できませんでした/)).toBeNull();
+    expect(loadApprovalResolution("job-test")).toMatchObject({
+      operation_id: "op-1",
+      resolution: "refusal",
+    });
+    // The record survives so the outcome stays re-confirmable by resend.
+    expect(stored()?.operation_id).toBe("op-2");
+  });
+
+  it("9: keeps the directly confirmed invalid_state when publishing it fails over a stale refusal", async () => {
+    await seedStaleRefusal();
+    seedRecord("op-2", Date.now());
+    failResolutionWrites();
+    mocks.approve.mockRejectedValue(refusalError("invalid_state"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "cancelled",
+      target: { state: "explicit_null" },
+    });
+    const view = mountWaiting();
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    const bar = within(view.container).getByTestId("s13-actions");
+    expect(await within(bar).findByText(/最新の状態を取得しています/)).toBeTruthy();
+    expect(screen.queryByText(/条件が変わったため承認できませんでした/)).toBeNull();
+    expect(
+      (within(bar).getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(stored()?.operation_id).toBe("op-2");
+  });
+
+  // Item 9 (suppression side): this screen's resend of op-2 fails on the
+  // network after another screen cleared op-2's record without managing
+  // to publish its outcome. Only the stale op-1 refusal is shared — that
+  // alone must neither present the old refusal nor permit a new approval.
+  it("9: a stale shared refusal alone never permits a new approval after the record vanished", async () => {
+    await seedStaleRefusal();
+    seedRecord("op-2", Date.now());
+    let rejectApprove: ((error: Error) => void) | undefined;
+    mocks.approve.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectApprove = reject;
+        }),
+    );
+    const view = mountWaiting();
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    await clearUnconfirmedApproval("job-test", "op-2");
+    rejectApprove?.(new Error("offline"));
+    const bar = within(view.container).getByTestId("s13-actions");
+    expect(await within(bar).findByText(/最新の状態を確認しています/)).toBeTruthy();
+    expect(screen.queryByText(/条件が変わったため承認できませんでした/)).toBeNull();
+    expect(
+      (within(bar).getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(mocks.approve).toHaveBeenCalledTimes(1);
   });
 });

@@ -12,6 +12,7 @@ import {
 } from "./api";
 import {
   clearPendingBoardRefresh,
+  loadApprovalResolution,
   loadPendingBoardRefreshes,
   subscribeUnconfirmedApprovals,
 } from "./approval-unconfirmed";
@@ -537,6 +538,16 @@ export class BoardStore {
   };
   private readonly blocked = new Set<string>();
   private head: Board | null = null;
+  // When the most recent head load *started* (review round 4, item 7-A).
+  // A response is only known to reflect events up to its start, never up
+  // to its arrival: a load that started before a confirmed approval
+  // success may still carry the pre-approval state whenever it lands.
+  private loadStartedAt = 0;
+  // Shared approval successes already evaluated by this board (item 7-B),
+  // and the coalesced refresh they may have scheduled.
+  private readonly handledResolutions = new Set<string>();
+  private resolutionTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingResolutionAt = 0;
 
   readonly operations: Operations;
   constructor(projectId: string, operations = standalone) {
@@ -580,13 +591,20 @@ export class BoardStore {
     // unknown (old record, detail already closed) leaves a persisted board
     // refresh debt. Pay it from the board's own loaded data — independent
     // of the detail component's lifetime.
-    const unsubscribeDebts = subscribeUnconfirmedApprovals(() => this.payBoardRefreshDebts());
+    // Review round 4, item 7-B: the board also watches the shared
+    // resolutions themselves, so a success confirmed by another tab is
+    // detected even when no detail for the job is open on this board.
+    const unsubscribeDebts = subscribeUnconfirmedApprovals(() => {
+      this.payBoardRefreshDebts();
+      this.checkSharedResolutions();
+    });
     document.addEventListener("visibilitychange", restore);
     window.addEventListener("online", restore);
     restore();
     return () => {
       this.running = false;
       clearTimeout(this.timer);
+      clearTimeout(this.resolutionTimer);
       this.generation.abort();
       for (const chain of this.inflight.values()) chain.owner.abort();
       this.inflight.clear();
@@ -599,9 +617,14 @@ export class BoardStore {
   };
 
   // Discharges persisted board-refresh debts for jobs this board displays.
-  // A load received at/after the success already reflects it (or a later
-  // state), so the debt simply ends; older displayed data is refreshed.
-  private payBoardRefreshDebts() {
+  // A load *started* at/after the success already reflects it (or a later
+  // state), so the debt simply ends; data from a load started earlier is
+  // refreshed — its arrival time proves nothing, because the request may
+  // have been issued before the success landed (round 4, item 7-A).
+  // `pageArrivals` (item 7-C) carries the fetch start of cards an extra
+  // page just delivered: a job that only became visible through that page
+  // is judged against the page's start, not the head load's.
+  private payBoardRefreshDebts(pageArrivals?: Array<{ cards: Card[]; startedAt: number }>) {
     const data = this.state.data;
     if (!data || !this.running) return;
     const jobs = new Set(
@@ -609,11 +632,54 @@ export class BoardStore {
         .filter((card) => card.card_type === "job")
         .map((card) => card.card_key),
     );
+    let needed = false;
     for (const debt of loadPendingBoardRefreshes()) {
       if (!jobs.has(debt.job_id)) continue;
+      const arrival = pageArrivals?.find((entry) =>
+        entry.cards.some((card) => card.card_type === "job" && card.card_key === debt.job_id),
+      );
+      const basis = arrival ? arrival.startedAt : this.loadStartedAt;
       clearPendingBoardRefresh(debt.job_id);
-      if (this.state.received < debt.at && !document.hidden) void this.refresh();
+      if (basis < debt.at) needed = true;
     }
+    if (needed && !document.hidden) void this.refresh();
+  }
+
+  // Review round 4, item 7-B: a confirmed success shared by another tab
+  // (or by a detail that has since closed) owes this board a re-read when
+  // the board displays the job with data from a load that started before
+  // the success. The refresh is coalesced on a zero timer: a detail in
+  // this same tab that received the success itself starts its own board
+  // re-read synchronously (operations.recheck), and that load — started
+  // at/after the success — then satisfies this check instead of doubling
+  // the GET (optional item A).
+  private checkSharedResolutions() {
+    const data = this.state.data;
+    if (!data || !this.running) return;
+    const jobs = new Set(
+      cardsOf(data)
+        .filter((card) => card.card_type === "job")
+        .map((card) => card.card_key),
+    );
+    for (const jobId of jobs) {
+      const shared = loadApprovalResolution(jobId);
+      if (shared?.resolution !== "success") continue;
+      const key = `${jobId}:${shared.operation_id}`;
+      if (this.handledResolutions.has(key)) continue;
+      this.handledResolutions.add(key);
+      if (this.loadStartedAt < shared.at) {
+        this.pendingResolutionAt = Math.max(this.pendingResolutionAt, shared.at);
+      }
+    }
+    if (!this.pendingResolutionAt) return;
+    clearTimeout(this.resolutionTimer);
+    this.resolutionTimer = setTimeout(() => {
+      const at = this.pendingResolutionAt;
+      this.pendingResolutionAt = 0;
+      if (!this.running || document.hidden) return;
+      if (this.loadStartedAt >= at) return;
+      void this.refresh();
+    }, 0);
   }
 
   loadDirectory = async () => {
@@ -850,6 +916,7 @@ export class BoardStore {
     pos.id = data.columns[pos.index]?.member_id ?? null;
     this.update({ data, pages, loading: false, received, error: false });
     this.payBoardRefreshDebts();
+    this.checkSharedResolutions();
     this.schedule();
     const started = reads.map((read) => read());
     if (conflict && repair) return this.load(false);
@@ -865,6 +932,7 @@ export class BoardStore {
     this.generation = new AbortController();
     const { signal } = this.generation;
     const version = beginRead();
+    this.loadStartedAt = Date.now();
     this.update({ loading: true });
     try {
       const head = await fetchBoard(this.project, signal);
@@ -941,7 +1009,12 @@ export class BoardStore {
     const cursors = new Set<string>();
     let data = start;
     let count = depth;
-    const arrivals: Array<{ cards: Card[]; version: number; received: number }> = [];
+    const arrivals: Array<{
+      cards: Card[];
+      version: number;
+      received: number;
+      startedAt: number;
+    }> = [];
     try {
       while (count < target) {
         const col = data.columns.find((c) => c.member_id === member);
@@ -950,6 +1023,7 @@ export class BoardStore {
         if (!cursor || cursors.has(cursor)) throw new PageConflict();
         cursors.add(cursor);
         const version = beginRead();
+        const startedAt = Date.now();
         const page = await fetchBoardCards(this.project, member, group, cursor, signal);
         if (signal.aborted) return;
         const received = Date.now();
@@ -967,7 +1041,7 @@ export class BoardStore {
           (!part.groups[group].omitted_count && page.has_more)
         )
           throw new PageConflict();
-        arrivals.push({ cards: added, version, received });
+        arrivals.push({ cards: added, version, received, startedAt });
         data = next;
         count++;
       }
@@ -1011,6 +1085,11 @@ export class BoardStore {
       );
       this.inflight.delete(key);
       this.update({ data: updated, pages });
+      // Review round 4, item 7-C: a job that only became visible through
+      // this extra page may already carry a board-refresh debt; page
+      // arrivals pay debts too, judged by when the page fetch started.
+      this.payBoardRefreshDebts(arrivals);
+      this.checkSharedResolutions();
     } catch (error) {
       if (signal.aborted) return;
       this.inflight.delete(key);

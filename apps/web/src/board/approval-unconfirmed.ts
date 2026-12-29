@@ -32,6 +32,11 @@ export type UnconfirmedApproval = {
   // the detail re-read has revealed the project again; the board refresh for
   // that success is addressed with this saved value (§4-3, review item 7).
   project_id?: string;
+  // When this record was first saved (ms epoch). A shared resolution
+  // published at or before this moment belongs to an *older* operation and
+  // must never be adopted as this record's outcome (review round 4, item 9).
+  // Absent on records written before this field existed.
+  saved_at?: number;
 };
 
 const keyFor = (jobId: string) => `ai-chat-app:u28:unconfirmed-approval:${jobId}`;
@@ -86,6 +91,9 @@ export function loadUnconfirmedApproval(jobId: string): UnconfirmedApproval | nu
     }
     if (typeof row.project_id === "string" && row.project_id.length > 0) {
       record.project_id = row.project_id;
+    }
+    if (typeof row.saved_at === "number" && Number.isFinite(row.saved_at) && row.saved_at > 0) {
+      record.saved_at = row.saved_at;
     }
     return record;
   } catch {
@@ -150,12 +158,7 @@ function webLocks(): LockManagerLike | null {
 
 const localChains = new Map<string, Promise<void>>();
 
-export async function withUnconfirmedApprovalLock<T>(
-  jobId: string,
-  fn: () => T | Promise<T>,
-): Promise<T> {
-  const locks = webLocks();
-  if (locks) return (await locks.request(`${LOCK_PREFIX}${jobId}`, fn)) as T;
+async function withLocalLock<T>(jobId: string, fn: () => T | Promise<T>): Promise<T> {
   const previous = localChains.get(jobId) ?? Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -169,6 +172,36 @@ export async function withUnconfirmedApprovalLock<T>(
   } finally {
     release();
     if (localChains.get(jobId) === chain) localChains.delete(jobId);
+  }
+}
+
+export async function withUnconfirmedApprovalLock<T>(
+  jobId: string,
+  fn: () => T | Promise<T>,
+): Promise<T> {
+  const locks = webLocks();
+  if (locks) return (await locks.request(`${LOCK_PREFIX}${jobId}`, fn)) as T;
+  return withLocalLock(jobId, fn);
+}
+
+/**
+ * Same per-job lock, but when the Web Locks request itself is rejected
+ * (the lock manager is unavailable, review item 8) the sequence still runs
+ * under the module-level chain instead of being dropped. Used for
+ * publishing a confirmed resolution: losing the publication entirely would
+ * lose a result the server already confirmed, so availability wins and
+ * cross-tab protection degrades to same-tab serialization in that case.
+ */
+export async function withUnconfirmedApprovalLockOrLocal<T>(
+  jobId: string,
+  fn: () => T | Promise<T>,
+): Promise<T> {
+  const locks = webLocks();
+  if (!locks) return withLocalLock(jobId, fn);
+  try {
+    return (await locks.request(`${LOCK_PREFIX}${jobId}`, fn)) as T;
+  } catch {
+    return withLocalLock(jobId, fn);
   }
 }
 
@@ -190,8 +223,15 @@ export async function saveUnconfirmedApproval(record: UnconfirmedApproval): Prom
     saved = await withUnconfirmedApprovalLock(record.job_id, () => {
       const existing = loadUnconfirmedApproval(record.job_id);
       if (existing && existing.operation_id !== record.operation_id) return false;
+      // Stamp the first-save time (review round 4, item 9): re-saving the
+      // same operation keeps the original stamp, so a shared resolution
+      // can always be ordered against the operation it claims to settle.
+      const stamped: UnconfirmedApproval =
+        existing && existing.operation_id === record.operation_id
+          ? { ...record, saved_at: existing.saved_at ?? record.saved_at ?? Date.now() }
+          : { ...record, saved_at: record.saved_at ?? Date.now() };
       try {
-        store.setItem(keyFor(record.job_id), JSON.stringify(record));
+        store.setItem(keyFor(record.job_id), JSON.stringify(stamped));
       } catch {
         return false;
       }
@@ -264,6 +304,10 @@ export type SavedApprovalResolution = {
   job_id: string;
   operation_id: string;
   resolution: ApprovalResolutionKind;
+  // Publication time (ms epoch); 0 when the stored value predates this
+  // field. Orders a shared resolution against the record it may settle
+  // (review round 4, item 9).
+  at: number;
 };
 
 const RESOLUTION_KINDS: ReadonlySet<string> = new Set([
@@ -273,42 +317,58 @@ const RESOLUTION_KINDS: ReadonlySet<string> = new Set([
   "invalid_state",
 ]);
 
+export type PublishResolutionResult = "published" | "superseded" | "failed";
+
 /**
- * Publishes a confirmed resolution for one operation. Returns true when the
- * given resolution is the stored one afterwards.
+ * Publishes a confirmed resolution for one operation.
  *
  * Review item 4-B: a late-arriving outcome for an OLD operation must never
  * overwrite the confirmed result of a NEWER operation. Publication is
- * therefore refused when a different operation's resolution is already
- * stored — unless this operation is the one whose unconfirmed record is
- * currently held (a genuinely newer operation superseding an older
- * published resolution: its own record is still in storage at publish
- * time, because publication precedes the clear). Re-publishing the same
- * operation is idempotent and the first kind stored wins.
+ * therefore refused ("superseded") when a different operation's resolution
+ * is already stored — unless this operation is the one whose unconfirmed
+ * record is currently held (a genuinely newer operation superseding an
+ * older published resolution: its own record is still in storage at
+ * publish time, because publication precedes the clear). Re-publishing
+ * the same operation is idempotent and the first kind stored wins.
+ *
+ * Review round 4, item 4-B: the eligibility check above and the write are
+ * one unit under the same per-job exclusive lock that serializes record
+ * saves and clears, so another tab's newer save/publish cannot slip
+ * between this check and this write (and this publish cannot slip into a
+ * newer operation's save either). "failed" means the write itself could
+ * not be made (e.g. storage quota): the caller must keep the unconfirmed
+ * record so the outcome stays recoverable by a same-ID resend (item 9).
  */
-export function saveApprovalResolution(
+export async function saveApprovalResolution(
   jobId: string,
   operationId: string,
   resolution: ApprovalResolutionKind,
-): boolean {
+): Promise<PublishResolutionResult> {
   const store = storage();
-  if (!store) return false;
-  const existing = loadApprovalResolution(jobId);
-  if (existing) {
-    if (existing.operation_id === operationId) return existing.resolution === resolution;
-    const held = loadUnconfirmedApproval(jobId);
-    if (!held || held.operation_id !== operationId) return false;
-  }
-  try {
-    store.setItem(
-      `${RESOLUTION_KEY_PREFIX}${jobId}`,
-      JSON.stringify({ job_id: jobId, operation_id: operationId, resolution }),
-    );
-  } catch {
-    return false;
-  }
-  notifyUnconfirmedChanged();
-  return true;
+  if (!store) return "failed";
+  let changed = false;
+  const result = await withUnconfirmedApprovalLockOrLocal(jobId, () => {
+    const existing = loadApprovalResolution(jobId);
+    if (existing) {
+      if (existing.operation_id === operationId) {
+        return existing.resolution === resolution ? "published" : "superseded";
+      }
+      const held = loadUnconfirmedApproval(jobId);
+      if (!held || held.operation_id !== operationId) return "superseded";
+    }
+    try {
+      store.setItem(
+        `${RESOLUTION_KEY_PREFIX}${jobId}`,
+        JSON.stringify({ job_id: jobId, operation_id: operationId, resolution, at: Date.now() }),
+      );
+    } catch {
+      return "failed";
+    }
+    changed = true;
+    return "published";
+  });
+  if (result === "published" && changed) notifyUnconfirmedChanged();
+  return result;
 }
 
 export function loadApprovalResolution(jobId: string): SavedApprovalResolution | null {
@@ -337,10 +397,49 @@ export function loadApprovalResolution(jobId: string): SavedApprovalResolution |
       job_id: jobId,
       operation_id: row.operation_id,
       resolution: row.resolution as ApprovalResolutionKind,
+      at: typeof row.at === "number" && Number.isFinite(row.at) && row.at > 0 ? row.at : 0,
     };
   } catch {
     return null;
   }
+}
+
+/**
+ * Review round 4, item 9: a shared resolution is *stale* for a record when
+ * it was published no later than that record was saved — it then belongs
+ * to an older operation and says nothing about this record's outcome,
+ * however different its operation_id is. Records without a saved_at stamp
+ * (written before the stamp existed) cannot be ordered this way and are
+ * never treated as stale-proof.
+ */
+export function resolutionPredatesRecord(
+  shared: SavedApprovalResolution,
+  record: UnconfirmedApproval | null | undefined,
+): boolean {
+  if (!record || record.saved_at === undefined) return false;
+  return shared.at <= record.saved_at;
+}
+
+/**
+ * The shared confirmed resolution for exactly this operation, or null.
+ * A record whose operation already has one is *confirmed*, not
+ * unconfirmed, even when removing the record itself failed (review
+ * round 4, item 8): screens must not keep showing it as unconfirmed or
+ * keep suppressions (e.g. the conversation reject) alive for it.
+ */
+export function loadConfirmedResolutionFor(
+  jobId: string,
+  operationId: string,
+): SavedApprovalResolution | null {
+  const shared = loadApprovalResolution(jobId);
+  return shared && shared.operation_id === operationId ? shared : null;
+}
+
+/** True while a record exists whose outcome is not yet confirmed anywhere. */
+export function hasUnresolvedApproval(jobId: string): boolean {
+  const record = loadUnconfirmedApproval(jobId);
+  if (!record) return false;
+  return loadConfirmedResolutionFor(jobId, record.operation_id) === null;
 }
 
 // ---------------------------------------------------------------------------

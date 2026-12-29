@@ -7,6 +7,7 @@ import {
   resolveUnconfirmedApproval,
 } from "../board/approval-recovery";
 import {
+  hasUnresolvedApproval,
   loadUnconfirmedApproval,
   subscribeUnconfirmedApprovals,
   unconfirmedApprovalsVersion,
@@ -332,7 +333,9 @@ export function JobStatusBar({
     if (!job || (action === "cancel" && guarded(job))) return;
     // §5: while an instant approval for this job is unconfirmed, the reject
     // must not race it; suppression lifts when the record is resolved.
-    if (action === "reject" && loadUnconfirmedApproval(jobId)) return;
+    // Review round 4, item 8: a record that survived only because its
+    // clear failed is already confirmed — it must not keep suppressing.
+    if (action === "reject" && hasUnresolvedApproval(jobId)) return;
     const operation = channel.beginOperation(job, action);
     if (!operation) return;
 
@@ -489,9 +492,7 @@ export function JobStatusBar({
             const canConfirmHandoff = job.status === "handoff" || job.status === "manual_review";
             const jobReason = publicJobReason(job);
             const jobFeedback = pendingOperations.get(job.job_id);
-            const approvalUnconfirmed = canApproveReject
-              ? loadUnconfirmedApproval(job.job_id)
-              : null;
+            const approvalUnconfirmed = canApproveReject && hasUnresolvedApproval(job.job_id);
             const outcome = jobFeedback?.outcome;
             const refusal = jobRefusals.get(job.job_id);
             const sourceMember = job.baton_source_member_id
