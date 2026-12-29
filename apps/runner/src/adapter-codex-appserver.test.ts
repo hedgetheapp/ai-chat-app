@@ -1,9 +1,11 @@
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { extendHistoryFingerprint } from "@ai-chat-app/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExecutionInput } from "./adapter";
 import { CodexExecAdapter, type CodexExecAdapterOptions } from "./adapter-codex";
@@ -16,7 +18,7 @@ import {
 } from "./adapter-runtime";
 import { loadConfig } from "./config";
 import { createDefaultAdapters } from "./runner";
-import type { HistoryEntry } from "./worker-api";
+import type { FullHistoryResult, HistoryEntry } from "./worker-api";
 
 const fake = String.raw`#!${process.execPath}
 const fs=require("node:fs"),path=require("node:path");
@@ -30,7 +32,7 @@ const mode=process.env.FAKE_CODEX_MODE;
 const send=x=>console.log(JSON.stringify(x).replace(/\u2028/g,"\\u2028").replace(/\u2029/g,"\\u2029")); // server may omit jsonrpc
 const notif=(method,params)=>send({method,params});
 const end=(status,error)=>notif("turn/completed",{threadId:thread,turn:{id:turn,status,...(error?{error}:{})}});
-require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
+require("node:readline").createInterface({input:process.stdin}).on("line",async line=>{
  const x=JSON.parse(line);log(x);
  const {method,params:p,id}=x;
  const ok=result=>send({id,result});
@@ -39,6 +41,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
  if(method==="initialized")return;
  if(method==="thread/start"||method==="thread/resume"){
    if(method==="thread/resume"&&mode==="noresume")return err();
+   if(method==="thread/resume"&&mode==="identity_resume")return ok({thread:{id:"wrong"},model:p.model});
    if(method==="thread/resume"&&mode==="die_resume"&&!fs.existsSync(path.join(process.env.HOME,"die-once"))){
       fs.writeFileSync(path.join(process.env.HOME,"die-once"),"1");process.exit(2);
    }
@@ -100,6 +103,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
  if(mode==="failed_nocode")return end("failed",{message:"something broke"});
  if(mode==="failed_unicode_separators")return end("failed",{message:"first\u0085second\u2028third\u2029fourth\u009b fifth"});
  if(["hold","silent","lost","timeout","natural-completed","natural-failed"].includes(mode))return;
+ if(mode==="gate-second" && nturn===2) {while(!fs.existsSync(path.join(process.env.HOME,"release-second"))) await new Promise(r=>setTimeout(r,5));}
  const cached=mode==="cached"?{cachedInputTokens:4}:mode==="cached-zero"?{cachedInputTokens:0}:{};
  notif("thread/tokenUsage/updated",{...base,tokenUsage:{last:{inputTokens:7,outputTokens:2,reasoningOutputTokens:1,totalTokens:9,...cached}}});
  notif("item/completed",{...base,item:{type:"agentMessage",id:"answer",text:"答え\n"}});
@@ -1125,5 +1129,678 @@ describe("CodexAppServerAdapter", () => {
       CodexAppServerAdapter,
     );
     expect(c.codexAppServerEnabled).toBe(false);
+  });
+});
+
+describe("Codex app-server verified delta", () => {
+  const stamp = {
+    jobId: "j1",
+    executionSessionId: "exec-1",
+    conversationId: "c",
+    memberId: "member",
+    requestMessageId: "m1",
+    resultMessageId: "a1",
+    syncedHistoryFingerprint: "S",
+    syncedThroughTurnSeq: 3,
+    syncedThroughServerSeq: 3,
+  };
+  const startText = () => calls("turn/start").at(-1)?.params?.input?.[0]?.text ?? "";
+  const table = () => readFileSync(join(home, "appserver-sessions.json"), "utf8");
+  async function seed(a: CodexAppServerAdapter, sync = true) {
+    const q = input();
+    q.claim.session_plan.execution_session_id = stamp.executionSessionId;
+    assert.equal((await a.start(q).completion).kind, "completed");
+    if (sync) await a.confirmCommitted(stamp);
+  }
+  function trial(
+    full: HistoryEntry[],
+    compact: HistoryEntry[],
+    fetch: () => Promise<FullHistoryResult>,
+    sync = "S",
+  ) {
+    const q = input(true);
+    q.claim.confirmed_history = [...compact, full.at(-1)!];
+    const base = full.slice(0, -1).map((e) => e.id);
+    q.claim.session_plan = {
+      mode: "reuse_provider_session",
+      provider_session_id: savedSession().threadId,
+      execution_session_id: "exec",
+      history_transfer: {
+        mode: "delta_verified",
+        synced_fingerprint: sync,
+        synced_through_turn_seq: 3,
+        synced_through_server_seq: 3,
+        base_fingerprint: "B",
+        base_entry_ids: base,
+        full_entry_count: base.length,
+        delta_entry_count: compact.length,
+      },
+    };
+    return { ...q, contextFetch: { fetchFullHistory: fetch } };
+  }
+  const full = (...extras: HistoryEntry[]) => [
+    entry("prior", 1, "OLD-CONTEXT"),
+    entry("m1", 2),
+    entry("a1", 3, "答え\n", "member"),
+    ...extras,
+    entry("m2", 20, "CURRENT-ONLY"),
+  ];
+  function rejected(
+    out: Awaited<ReturnType<CodexAppServerAdapter["start"]>["completion"]>,
+    reason: string,
+  ) {
+    assert.equal(out.kind, "failed");
+    if (out.kind !== "failed") throw Error("expected failed");
+    assert.equal(out.errorCode, "SESSION_UNRESUMABLE");
+    assert.equal(out.sessionDirty, false);
+    assert.equal(out.outcomeUnknown, false);
+    const d = JSON.parse(out.errorMessage!);
+    assert.equal(d.stage, "prepare");
+    assert.equal(d.reason, reason);
+    return d;
+  }
+
+  function fingerprint(h: HistoryEntry[], base = "") {
+    return extendHistoryFingerprint(
+      base,
+      h.map((e) => ({
+        ...e,
+        delivery_status: e.sender_type === "user" ? "accepted" : "completed",
+      })),
+    );
+  }
+  async function firstStamp() {
+    const first = input();
+    const reply = entry("a1", 2, "答え\n", "member");
+    return {
+      ...stamp,
+      executionSessionId: undefined,
+      syncedThroughTurnSeq: 2,
+      syncedHistoryFingerprint: await fingerprint([...first.claim.confirmed_history, reply]),
+    };
+  }
+  it("NC N1: fresh null-ID commit unlocks the first nonempty delta without a full fetch", async () => {
+    const a = adapter(),
+      info = await firstStamp();
+    assert.equal((await a.start(input()).completion).kind, "completed");
+    const before = table();
+    for (const diff of [
+      { syncedHistoryFingerprint: "wrong" },
+      { executionSessionId: "other" },
+      { requestMessageId: "wrong" },
+      { jobId: "other" },
+      { syncedThroughTurnSeq: 3 },
+    ]) {
+      await a.confirmCommitted({ ...info, ...diff });
+      assert.equal(table(), before);
+    }
+    await a.confirmCommitted(info);
+    assert.equal(savedSession().absorbed[0].resultMessageId, "a1");
+    assert.equal(savedSession().syncedFingerprint, info.syncedHistoryFingerprint);
+    const x = entry("x", 4, "NC-NEW"),
+      all = full(x);
+    let fetches = 0;
+    const q = trial(
+      all,
+      [x],
+      async () => {
+        fetches++;
+        return { kind: "failed", reason: "unexpected" };
+      },
+      info.syncedHistoryFingerprint,
+    );
+    assert.equal((await a.start(q).completion).kind, "completed");
+    assert.equal(fetches, 0);
+    assert.ok(startText().includes("NC-NEW"));
+    assert.equal(calls("thread/start").length, 1);
+    const p = savedSession().absorbed[1];
+    assert.equal(p.proof.base, info.syncedHistoryFingerprint);
+    assert.deepEqual(
+      p.proof.entries.map((e: HistoryEntry) => e.id),
+      ["x", "m2"],
+    );
+  });
+
+  it.each(["missing", "ambiguous"])("NC N1: never guesses for %s proof/identity", async (mode) => {
+    const a = adapter();
+    assert.equal((await a.start(input()).completion).kind, "completed");
+    await a.shutdown();
+    const raw = JSON.parse(table()),
+      s = raw.sessions[JSON.stringify(["c", "member"])];
+    if (mode === "missing") delete s.absorbed[0].proof;
+    else {
+      s.absorbed.push({ ...s.absorbed[0] });
+      s.turnCount++;
+    }
+    await writeFile(join(home, "appserver-sessions.json"), JSON.stringify(raw));
+    const before = table();
+    await adapter().confirmCommitted(await firstStamp());
+    assert.equal(table(), before);
+  });
+
+  it.each([false, true])(
+    "NC N2: retain first commit while second turn is detached, with ID=%s",
+    async (bound) => {
+      const a = adapter("gate-second"),
+        q1 = input(),
+        q2 = input(true);
+      if (bound) q1.claim.session_plan.execution_session_id = "exec-1";
+      q2.claim.session_plan.execution_session_id = "exec-2";
+      assert.equal((await a.start(q1).completion).kind, "completed");
+      const info = bound ? stamp : await firstStamp();
+      const run = a.start(q2);
+      await until(() => calls("turn/start").length === 2 && run.partialContent() === "答え");
+      assert.equal(savedSession(), undefined);
+      await a.confirmCommitted({ ...info, jobId: "unrelated" });
+      await a.confirmCommitted(info);
+      assert.equal(savedSession(), undefined);
+      await writeFile(join(home, "release-second"), "1");
+      assert.equal((await run.completion).kind, "completed");
+      assert.equal(savedSession().absorbed[0].resultMessageId, "a1");
+      assert.equal(savedSession().syncedFingerprint, info.syncedHistoryFingerprint);
+      await a.confirmCommitted({
+        ...stamp,
+        jobId: "j2",
+        requestMessageId: "m2",
+        executionSessionId: "exec-2",
+        resultMessageId: "a2",
+        syncedThroughTurnSeq: 4,
+        syncedThroughServerSeq: 5,
+        syncedHistoryFingerprint: "S2",
+      });
+      assert.deepEqual(
+        savedSession().absorbed.map((p: { resultMessageId: string }) => p.resultMessageId),
+        ["a1", "a2"],
+      );
+      assert.equal(savedSession().syncedFingerprint, "S2");
+      const x = entry("x", 5),
+        all = [
+          ...q2.claim.confirmed_history,
+          entry("a2", 4, "答え\n", "member"),
+          x,
+          entry("m3", 6),
+        ];
+      let fetches = 0;
+      const q3 = trial(
+        all,
+        [x],
+        async () => {
+          fetches++;
+          return { kind: "failed", reason: "unexpected" };
+        },
+        "S2",
+      );
+      q3.jobId = q3.claim.job.id = "j3";
+      q3.claim.job.message_id = "m3";
+      q3.claim.job.turn_seq = 6;
+      assert.equal((await a.start(q3).completion).kind, "completed");
+      assert.equal(fetches, 0);
+      assert.equal(calls("thread/start").length, 1);
+    },
+  );
+
+  it("NC default 65536 B refuses a lost required entry among two 40960 B bodies", async () => {
+    const a = adapter();
+    await seed(a);
+    const x = entry("big-a", 4, "A".repeat(40960)),
+      y = entry("big-b", 5, "B".repeat(40960));
+    const before = table(),
+      q = trial(full(x, y), [x, y], async () => ({ kind: "failed", reason: "unexpected" }));
+    const d = rejected(await a.start(q).completion, "required_history_dropped");
+    assert.deepEqual(d.dropped_ids, ["big-a"]);
+    assert.equal(calls("turn/start").length, 1);
+    assert.equal(table(), before);
+  });
+
+  it("accepts verified unsent entries in base order, skips duplicate/already-sent content", async () => {
+    const a = adapter();
+    await seed(a);
+    const x = entry("x", 4, "FIRST-ADD"),
+      y = entry("y", 5, "SECOND-ADD");
+    let n = 0;
+    const all = full(x, y);
+    const q = trial(all, [y, all[0]!, x], async () => {
+      n++;
+      return { kind: "failed", reason: "unexpected" };
+    });
+    const out = await a.start(q).completion;
+    assert.equal(out.kind, "completed");
+    assert.equal(n, 0);
+    assert.equal(calls("thread/start").length, 1);
+    const p = startText();
+    assert.ok(p.includes("FIRST-ADD") && p.indexOf("FIRST-ADD") < p.indexOf("SECOND-ADD"));
+    assert.ok(!p.includes("OLD-CONTEXT"));
+    assert.equal(p.split("CURRENT-ONLY").length, 2);
+    assert.deepEqual(savedSession().appendedIds, ["x", "y"]);
+  });
+
+  it.each(["synced", "pair", "missing", "old_record"])(
+    "fetches full then verifies stored response body: %s",
+    async (mode) => {
+      const a = adapter();
+      await seed(a, mode !== "pair" && mode !== "old_record");
+      if (mode === "pair") {
+        // Keep the fingerprint valid but remove only the result ID, as in a legacy pair.
+        await a.shutdown();
+        const data = JSON.parse(table());
+        data.sessions[JSON.stringify(["c", "member"])].syncedFingerprint = "S";
+        await writeFile(join(home, "appserver-sessions.json"), JSON.stringify(data));
+      }
+      const b = mode === "pair" ? adapter() : a;
+      const recover = entry("recover", 4, "RECOVERED-ONLY"),
+        add = entry("add", 5, "NORMAL-ADD");
+      const all = full(recover, add);
+      let n = 0;
+      const q = trial(
+        all,
+        mode === "missing" ? [add] : [recover, add],
+        async () => {
+          n++;
+          return { kind: "ok", entries: all };
+        },
+        mode === "synced" ? "STALE" : "S",
+      );
+      const out = await b.start(q).completion;
+      assert.equal(out.kind, "completed");
+      assert.equal(calls("thread/start").length, 1);
+      assert.equal(n, 1);
+      assert.ok(startText().includes("RECOVERED-ONLY"));
+      assert.ok(!startText().includes("OLD-CONTEXT"));
+      assert.equal(startText().split("CURRENT-ONLY").length, 2);
+    },
+  );
+
+  it.each(["failed", "too_large", "throw", "no_fetch", "incomplete"])(
+    "rejects unsuccessful full fetch without dispatch or state change: %s",
+    async (mode) => {
+      const a = adapter();
+      await seed(a);
+      const before = table(),
+        all = full();
+      const q = trial(
+        all,
+        [],
+        async () => {
+          if (mode === "throw") throw Error("offline");
+          if (mode === "too_large") return { kind: "too_large", entry: all[0]! };
+          if (mode === "incomplete") return { kind: "ok", entries: [all.at(-1)!] };
+          return { kind: "failed", reason: "offline" };
+        },
+        "stale",
+      );
+      const out = await a.start(mode === "no_fetch" ? { ...q, contextFetch: undefined } : q)
+        .completion;
+      rejected(
+        out,
+        mode === "no_fetch"
+          ? "history_full_unavailable"
+          : mode === "too_large"
+            ? "history_full_too_large"
+            : mode === "incomplete"
+              ? "history_full_identity_mismatch"
+              : "history_full_failed",
+      );
+      assert.equal(calls("turn/start").length, 1);
+      assert.equal(calls("thread/start").length, 1);
+      assert.equal(table(), before);
+    },
+  );
+
+  it.each(["accepted", "full_union", "fresh"])(
+    "checks the actual serialization before dispatch and preserves the record: %s",
+    async (mode) => {
+      const a = adapter();
+      await seed(a);
+      await a.shutdown();
+      const before = table();
+      const x = entry("sacrificed", 4, "X".repeat(700)),
+        y = entry("last", 5, "tiny"),
+        all = full(x, y);
+      const b = adapter(mode === "fresh" ? "noresume" : "normal", {
+        limits: { historyBytes: utf8ByteLength(serializeStructuredHistory([y])) + 10 },
+      });
+      let n = 0;
+      // In full_union, the recovered entry was absent from the initial claim.
+      const q = trial(all, mode === "full_union" ? [y] : [x, y], async () => {
+        n++;
+        return { kind: "ok", entries: all };
+      });
+      const out = await b.start(q).completion,
+        d = rejected(out, "required_history_dropped");
+      assert.ok(d.dropped_ids.includes("sacrificed"));
+      assert.equal(d.dropped_count, d.dropped_ids.length);
+      assert.equal(n, mode === "accepted" ? 0 : 1);
+      assert.equal(calls("turn/start").length, 1);
+      assert.equal(calls("thread/start").length, 1);
+      assert.equal(table(), before);
+    },
+  );
+
+  it("includes original claim delta even when full analysis already knows that entry", async () => {
+    const a = adapter();
+    await seed(a);
+    const x = entry("x", 4, "NEW-ADD"),
+      all = full(x);
+    const q = trial(all, [all[0]!, x], async () => ({ kind: "ok", entries: all }), "stale");
+    assert.equal((await a.start(q).completion).kind, "completed");
+    assert.ok(startText().includes("OLD-CONTEXT"));
+    assert.ok(startText().includes("NEW-ADD"));
+    // The retransmitted creation ID doesn't become an additional appended marker.
+    assert.deepEqual(savedSession().appendedIds, ["x"]);
+  });
+
+  it.each(["noresume", "identity_resume", "die_resume"])(
+    "waits for successful full fetch before a fresh thread: %s",
+    async (mode) => {
+      const a = adapter();
+      await seed(a);
+      await a.shutdown();
+      const b = adapter(mode);
+      const all = full();
+      let started!: () => void, release!: () => void;
+      const fetched = new Promise<void>((resolve) => {
+          started = resolve;
+        }),
+        gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      let n = 0;
+      const q = trial(all, [], async () => {
+        n++;
+        started();
+        await gate;
+        return { kind: "ok", entries: all };
+      });
+      const run = b.start(q).completion;
+      try {
+        await Promise.race([
+          fetched,
+          run.then(() => {
+            throw Error("terminated before full fetch");
+          }),
+        ]);
+        assert.equal(calls("thread/start").length, 1);
+        assert.equal(calls("turn/start").length, 1);
+      } finally {
+        release();
+      }
+      const out = await run;
+      assert.equal(out.kind, "completed");
+      assert.equal(n, 1);
+      assert.equal(calls("thread/start").length, 2);
+      assert.equal(calls("turn/start").length, 2);
+      assert.ok(startText().includes("OLD-CONTEXT"));
+      assert.equal(startText().split("CURRENT-ONLY").length, 2);
+      assert.deepEqual(
+        q.claim.confirmed_history.map((e) => e.id),
+        ["m2"],
+      );
+    },
+  );
+
+  it.each(["noresume", "identity_resume", "die_resume"])(
+    "never starts a fresh thread if full fetch after resume fails: %s",
+    async (mode) => {
+      const a = adapter();
+      await seed(a);
+      await a.shutdown();
+      const before = table(),
+        b = adapter(mode);
+      const q = trial(full(), [], async () => ({ kind: "failed", reason: "offline" }));
+      rejected(await b.start(q).completion, "history_full_failed");
+      assert.equal(calls("thread/start").length, 1);
+      assert.equal(calls("turn/start").length, 1);
+      assert.equal(table(), before);
+    },
+  );
+
+  it("fetches only once for a failed ID check followed by full-body mismatch and fresh start", async () => {
+    const a = adapter();
+    await seed(a);
+    const all = full();
+    all[2] = { ...all[2]!, content_md: "DIFFERENT-REPLY" };
+    let n = 0;
+    const q = trial(
+      all,
+      [],
+      async () => {
+        n++;
+        return { kind: "ok", entries: all };
+      },
+      "stale",
+    );
+    assert.equal((await a.start(q).completion).kind, "completed");
+    assert.equal(n, 1);
+    assert.equal(calls("thread/start").length, 2);
+    assert.ok(startText().includes("DIFFERENT-REPLY"));
+    assert.equal(startText().split("CURRENT-ONLY").length, 2);
+  });
+
+  it("preserves the complete-base order of old and new appended IDs across compact claims", async () => {
+    const a = adapter();
+    await seed(a);
+    const x = entry("x", 4),
+      all = full(x);
+    const nofetch = async (): Promise<FullHistoryResult> => {
+      throw Error("unexpected");
+    };
+    assert.equal((await a.start(trial(all, [x], nofetch)).completion).kind, "completed");
+    await a.confirmCommitted({
+      ...stamp,
+      jobId: "j2",
+      executionSessionId: "exec",
+      requestMessageId: "m2",
+      resultMessageId: "a2",
+    });
+    const y = entry("y", 25);
+    const next = [...all, entry("a2", 21, "答え\n", "member"), y, entry("m3", 26)];
+    const q = trial(next, [y], nofetch);
+    q.claim.job.message_id = "m3";
+    assert.equal((await a.start(q).completion).kind, "completed");
+    assert.deepEqual(savedSession().appendedIds, ["x", "y"]);
+    assert.equal(calls("thread/start").length, 1);
+  });
+
+  it("updates only the matched committed pair and persists all sync fields; other targets are no-ops", async () => {
+    const a = adapter();
+    await seed(a, false);
+    await a.shutdown();
+    const b = adapter(),
+      before = table();
+    await b.confirmCommitted({ ...stamp, conversationId: "elsewhere" });
+    await b.confirmCommitted({ ...stamp, requestMessageId: "absent" });
+    assert.equal(table(), before);
+    await b.confirmCommitted(stamp);
+    const s = savedSession();
+    assert.deepEqual(s.absorbed, [
+      {
+        messageId: "m1",
+        responseMd: "答え\n",
+        resultMessageId: "a1",
+        generationJobId: "j1",
+        generationExecutionSessionId: "exec-1",
+        proof: {
+          base: "",
+          entries: input().claim.confirmed_history.map(({ server_seq: _, ...e }) => e),
+        },
+      },
+    ]);
+    assert.equal(s.syncedFingerprint, "S");
+    assert.equal(s.syncedThroughTurnSeq, 3);
+    assert.equal(s.syncedThroughServerSeq, 3);
+  });
+
+  it("persists the origin and ignores another generation or a notification without evidence", async () => {
+    const a = adapter();
+    await seed(a, false);
+    await a.shutdown();
+    const b = adapter(),
+      before = table();
+    for (const ids of [
+      { jobId: "other" },
+      { executionSessionId: "other" },
+      { executionSessionId: undefined },
+      { jobId: "" },
+      { executionSessionId: "" },
+    ]) {
+      await b.confirmCommitted({ ...stamp, ...ids });
+      assert.equal(table(), before);
+    }
+    const [p] = savedSession().absorbed;
+    assert.deepEqual([p.generationJobId, p.generationExecutionSessionId], ["j1", "exec-1"]);
+    await b.confirmCommitted(stamp);
+    assert.equal(savedSession().absorbed[0].resultMessageId, "a1");
+  });
+
+  it("loads a legacy pair, never binds it, and still reuses the same thread", async () => {
+    const a = adapter();
+    await seed(a, false);
+    await a.shutdown();
+    const raw = JSON.parse(table()),
+      pair = raw.sessions[JSON.stringify(["c", "member"])].absorbed[0];
+    delete pair.generationJobId;
+    delete pair.generationExecutionSessionId;
+    await writeFile(join(home, "appserver-sessions.json"), JSON.stringify(raw));
+    const b = adapter(),
+      old = table(),
+      tid = savedSession().threadId;
+    await b.confirmCommitted(stamp);
+    assert.equal(table(), old);
+    assert.equal((await b.start(input(true)).completion).kind, "completed");
+    assert.equal(savedSession().threadId, tid);
+    assert.equal(savedSession().absorbed.length, 2);
+    assert.equal(savedSession().absorbed[0].resultMessageId, undefined);
+  });
+
+  it("does not invent generation evidence for a claim without an execution session", async () => {
+    const a = adapter();
+    assert.equal((await a.start(input()).completion).kind, "completed");
+    const before = table();
+    await a.confirmCommitted(stamp);
+    assert.equal(table(), before);
+  });
+
+  it("keeps a newer head on old-pair backfill and replay", async () => {
+    const a = adapter();
+    await seed(a, false);
+    const second = input(true);
+    second.claim.session_plan.execution_session_id = "exec-2";
+    assert.equal((await a.start(second).completion).kind, "completed");
+    await a.shutdown();
+    const b = adapter();
+    const newer = {
+      ...stamp,
+      jobId: "j2",
+      executionSessionId: "exec-2",
+      requestMessageId: "m2",
+      resultMessageId: "a2",
+      syncedHistoryFingerprint: "NEW",
+      syncedThroughTurnSeq: 4,
+      syncedThroughServerSeq: 1,
+    };
+    await b.confirmCommitted(newer);
+    assert.equal(savedSession().absorbed[0].resultMessageId, undefined);
+    await b.confirmCommitted({ ...stamp, syncedThroughTurnSeq: 3, syncedThroughServerSeq: 999 });
+    const after = table(),
+      s = savedSession();
+    assert.deepEqual(
+      s.absorbed.map((p: { resultMessageId?: string }) => p.resultMessageId),
+      ["a1", "a2"],
+    );
+    assert.deepEqual(
+      [s.syncedThroughTurnSeq, s.syncedThroughServerSeq, s.syncedFingerprint],
+      [4, 1, "NEW"],
+    );
+    await b.confirmCommitted(newer);
+    await b.confirmCommitted({ ...stamp, syncedThroughTurnSeq: 3, syncedThroughServerSeq: 999 });
+    assert.equal(table(), after);
+    await b.confirmCommitted({
+      ...newer,
+      syncedThroughServerSeq: 2,
+      syncedHistoryFingerprint: "NEXT",
+    });
+    assert.deepEqual(
+      [
+        savedSession().syncedThroughTurnSeq,
+        savedSession().syncedThroughServerSeq,
+        savedSession().syncedFingerprint,
+      ],
+      [4, 2, "NEXT"],
+    );
+    const advanced = table();
+    await b.confirmCommitted(newer);
+    assert.equal(table(), advanced); // lower server, same turn
+    await b.confirmCommitted({
+      ...newer,
+      resultMessageId: "other-result",
+      syncedThroughTurnSeq: 5,
+    });
+    assert.equal(table(), advanced);
+  });
+
+  it("rejects an equal-position conflict before filling even a missing result; a consistent stamp can fill it", async () => {
+    const a = adapter();
+    await seed(a, false);
+    const second = input(true);
+    second.claim.session_plan.execution_session_id = "exec-2";
+    assert.equal((await a.start(second).completion).kind, "completed");
+    const head = {
+      ...stamp,
+      jobId: "j2",
+      executionSessionId: "exec-2",
+      requestMessageId: "m2",
+      resultMessageId: "a2",
+    };
+    await a.confirmCommitted(head);
+    const before = table();
+    await a.confirmCommitted({ ...stamp, syncedHistoryFingerprint: "CONFLICT" });
+    assert.equal(table(), before);
+    assert.equal(savedSession().absorbed[0].resultMessageId, undefined);
+    await a.confirmCommitted(stamp);
+    assert.equal(savedSession().absorbed[0].resultMessageId, "a1");
+    const path = join(home, "appserver-sessions.json"),
+      inode = statSync(path).ino;
+    await a.confirmCommitted(stamp);
+    assert.equal(statSync(path).ino, inode);
+  });
+
+  it.each(["no_record", "prompt", "aux_clear"])(
+    "fresh paths do not start or discard a record without full context: %s",
+    async (mode) => {
+      const a = adapter();
+      const first = input();
+      first.claim.session_plan.execution_session_id = stamp.executionSessionId;
+      first.claim.auxiliary_context = auxFixture("old-aux");
+      assert.equal((await a.start(first).completion).kind, "completed");
+      await a.confirmCommitted(stamp);
+      const before = table(),
+        q = trial(full(), [], async () => ({ kind: "failed", reason: "offline" }));
+      if (mode === "no_record") q.claim.job.conversation_id = "other";
+      if (mode === "prompt") q.claim.job.effective_custom_prompt = "different";
+      if (mode === "aux_clear") q.claim.auxiliary_context = {};
+      rejected(await a.start(q).completion, "history_full_failed");
+      assert.equal(calls("thread/start").length, 1);
+      assert.equal(calls("turn/start").length, 1);
+      assert.equal(table(), before);
+    },
+  );
+
+  it("retains the byte-measurement gate even if the only required entry is included", async () => {
+    const a = adapter();
+    await seed(a);
+    await a.shutdown();
+    const before = table();
+    const b = adapter("normal", { limits: { historyBytes: 150 } });
+    const big = entry("big", 4, "Z".repeat(1800)),
+      all = full(big);
+    const q = trial(all, [big], async () => ({ kind: "failed", reason: "unexpected" }));
+    const out = await b.start(q).completion;
+    assert.equal(out.kind, "failed");
+    if (out.kind === "failed") {
+      assert.equal(out.sessionDirty, false);
+      assert.notEqual(JSON.parse(out.errorMessage!).reason, "required_history_dropped");
+    }
+    assert.equal(calls("turn/start").length, 1);
+    assert.equal(table(), before);
   });
 });

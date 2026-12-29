@@ -13,6 +13,7 @@ export type WorkerEnv = {
   WEB_SYNC_MODE?: string;
   LIVE_PROGRESS_MODE?: string;
   CONTEXT_PINNED_CAPS?: string;
+  CONTEXT_HISTORY_DELTA?: string;
   SIGNIN_RATE_LIMITER?: {
     limit(input: { key: string }): Promise<{ success: boolean }>;
   };

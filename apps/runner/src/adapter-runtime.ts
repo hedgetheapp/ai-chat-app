@@ -73,14 +73,22 @@ export function isValidSessionRecord(value: unknown, fields: SessionRecordFields
     typeof s.customPromptHash === "string" &&
     // 旧形式では auxiliaryHash が無い場合もある。
     (s.auxiliaryHash === undefined || typeof s.auxiliaryHash === "string") &&
+    (s.syncedFingerprint === undefined || typeof s.syncedFingerprint === "string") &&
+    (s.syncedThroughTurnSeq === undefined ||
+      toNonNegativeInt(s.syncedThroughTurnSeq) !== undefined) &&
+    (s.syncedThroughServerSeq === undefined ||
+      toNonNegativeInt(s.syncedThroughServerSeq) !== undefined) &&
     Array.isArray(s.creationPriorIds) &&
     s.creationPriorIds.every((id) => typeof id === "string") &&
     Array.isArray(s.absorbed) &&
-    s.absorbed.every(
-      (pair: unknown) =>
-        typeof asRecord(pair)?.messageId === "string" &&
-        typeof asRecord(pair)?.responseMd === "string",
-    ) &&
+    s.absorbed.every((pair: unknown) => {
+      const p = asRecord(pair);
+      return (
+        typeof p?.messageId === "string" &&
+        typeof p.responseMd === "string" &&
+        (p.resultMessageId === undefined || typeof p.resultMessageId === "string")
+      );
+    }) &&
     // 旧形式のセッションファイルには appendedIds が無い。欠落は [] として扱う。
     (s.appendedIds === undefined ||
       (Array.isArray(s.appendedIds) && s.appendedIds.every((id) => typeof id === "string"))) &&
@@ -360,10 +368,69 @@ export function extractTurnInput(claim: ClaimResponse): TurnExtraction {
 
 export type SessionHistoryState = {
   creationPriorIds: readonly string[];
-  absorbed: readonly { messageId: string; responseMd: string }[];
+  syncedFingerprint?: string;
+  syncedThroughTurnSeq?: number;
+  syncedThroughServerSeq?: number;
+  absorbed: readonly { messageId: string; responseMd: string; resultMessageId?: string }[];
   memberId: string;
   appendedIds: readonly string[];
 };
+
+export type DeltaHistoryAnalysis = { ok: true; unsentIds: string[] } | { ok: false };
+
+/** 差分形では、確定返信 ID と起点直後の ID の一致だけが返信の送信証拠になる。 */
+export function analyzeDeltaHistory(input: {
+  baseEntryIds: readonly string[];
+  creationPriorIds: readonly string[];
+  absorbed: readonly { messageId: string; resultMessageId?: string }[];
+  appendedIds: readonly string[];
+}): DeltaHistoryAnalysis {
+  const { baseEntryIds, creationPriorIds, absorbed, appendedIds } = input;
+  const origins = new Set(absorbed.map((pair) => pair.messageId));
+  const appended = new Set(appendedIds);
+  const unsentIds: string[] = [];
+  let creationIndex = 0;
+  let pairIndex = 0;
+  let appendedIndex = 0;
+
+  for (let i = 0; i < baseEntryIds.length; i += 1) {
+    const id = baseEntryIds[i];
+    if (id === undefined) return { ok: false };
+    if (id === creationPriorIds[creationIndex]) {
+      creationIndex += 1;
+      continue;
+    }
+    const pair = absorbed[pairIndex];
+    if (pair && id === pair.messageId) {
+      if (pair.resultMessageId === undefined || baseEntryIds[i + 1] !== pair.resultMessageId) {
+        return { ok: false };
+      }
+      pairIndex += 1;
+      i += 1;
+      continue;
+    }
+    if (origins.has(id)) return { ok: false };
+    if (appended.has(id)) {
+      if (id !== appendedIds[appendedIndex]) return { ok: false };
+      appendedIndex += 1;
+      continue;
+    }
+    unsentIds.push(id);
+  }
+
+  if (pairIndex !== absorbed.length || appendedIndex !== appendedIds.length) return { ok: false };
+  return { ok: true, unsentIds };
+}
+
+/** 直列化後に残った ID を対象にする。脱落は必須 ID の入力順で返す。 */
+export function checkRequiredIncluded(
+  requiredIds: readonly string[],
+  includedIds: readonly string[],
+): { ok: true } | { ok: false; droppedIds: string[] } {
+  const included = new Set(includedIds);
+  const droppedIds = requiredIds.filter((id) => !included.has(id));
+  return droppedIds.length === 0 ? { ok: true } : { ok: false, droppedIds };
+}
 
 export type SessionHistoryAnalysis = { ok: true; delta: HistoryEntry[] } | { ok: false };
 

@@ -52,6 +52,10 @@ export interface SyncJobSnapshot {
   /** ライブ進捗（job_live_progress の最新行）。旧 Worker では欠落しうるため任意。 */
   readonly live_phase?: string | null;
   readonly live_summary?: string | null;
+  /** ライブ進捗の世代・連番とジョブの現在世代。旧 Worker では欠落しうるため任意。 */
+  readonly live_generation?: number | null;
+  readonly live_seq?: number | null;
+  readonly job_generation?: number | null;
   /** Optional audience-safe, upstream-published facts, never inferred from private data. */
   readonly public_work_steps?: readonly PublicMilestone[];
   readonly public_phase?: PublicMilestone;

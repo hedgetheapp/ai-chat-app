@@ -2,12 +2,12 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CODEX_SANDBOX_MODE, CodexExecAdapter } from "./adapter-codex";
 import { serializeStructuredHistory, utf8ByteLength } from "./adapter-runtime";
 import { loadConfig, PROXY_ENV_KEYS } from "./config";
 import { createDefaultAdapters } from "./runner";
-import type { ClaimResponse } from "./worker-api";
+import type { ClaimResponse, FullHistoryResult } from "./worker-api";
 
 type CapturedCodexInvocation = {
   argv: string[];
@@ -664,6 +664,159 @@ process.exit(0);
           reason: "stdin_write_failed",
           side_effect: "unknown",
         });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("CodexExecAdapter: verified history transfer", () => {
+  const cases = [
+    "empty reuse",
+    "empty miss",
+    "nonempty reuse forbidden",
+    "only current",
+    "too_large",
+    "failed",
+    "rejected",
+    "wrong ID",
+    "duplicate current",
+    "missing capability with hit",
+    "missing capability with miss",
+    "stop pending",
+  ] as const;
+  it.each(cases)("%s", async (scenario) => {
+    const root = await mkdtemp(join(tmpdir(), "codex-history-guard-"));
+    const providerHome = join(root, "home");
+    const capture = join(root, "invocation.json");
+    try {
+      if (
+        scenario !== "empty miss" &&
+        scenario !== "only current" &&
+        scenario !== "missing capability with miss"
+      ) {
+        const dir = join(providerHome, ".codex", "sessions", "2026", "12", "12");
+        await mkdir(dir, { recursive: true });
+        await writeFile(
+          join(dir, "rollout-test-saved.jsonl"),
+          JSON.stringify({ type: "session_meta", payload: { id: "saved" } }) + "\n",
+        );
+      }
+      const binaryPath = await createStubCodex(
+        root,
+        capture,
+        'console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"ok"}}));',
+      );
+      const adapter = new CodexExecAdapter({
+        binaryPath,
+        providerHome,
+        trialRootDir: join(root, "trials"),
+        timeoutMs: 60000,
+      });
+      const fixture = makeClaim();
+      const [prior, current] = fixture.confirmed_history;
+      if (!prior || !current) throw new Error("invalid fixture");
+      const nonempty = ![
+        "empty reuse",
+        "empty miss",
+        "only current",
+        "missing capability with hit",
+        "missing capability with miss",
+      ].includes(scenario);
+      const older = { ...prior, id: "m0", content_md: "older-full-only" };
+      const fetchedPrior = { ...prior, content_md: "canonical-full-prior" };
+      const full = scenario === "only current" ? [current] : [older, fetchedPrior, current];
+      const claim = makeClaim({
+        history: nonempty ? [{ ...prior, content_md: "delta-body" }, current] : [current],
+        sessionPlan: {
+          mode: "reuse_provider_session",
+          provider_session_id: "saved",
+          execution_session_id: "exec-1",
+          history_transfer: {
+            mode: "delta_verified",
+            synced_fingerprint: "s",
+            synced_through_turn_seq: 1,
+            synced_through_server_seq: 1,
+            base_fingerprint: "b",
+            base_entry_ids: full.slice(0, -1).map((e) => e.id),
+            delta_entry_count: nonempty ? 1 : 0,
+            full_entry_count: full.length - 1,
+          },
+        },
+      });
+      const original = structuredClone(claim);
+      let release!: (value: FullHistoryResult) => void;
+      const fetchFullHistory = vi.fn(async (): Promise<FullHistoryResult> => {
+        if (scenario === "too_large") return { kind: "too_large", entry: prior };
+        if (scenario === "failed") return { kind: "failed", reason: "lease_lost" };
+        if (scenario === "rejected") throw new Error("network");
+        if (scenario === "wrong ID") return { kind: "ok", entries: [prior, older, current] };
+        if (scenario === "duplicate current") return { kind: "ok", entries: [...full, current] };
+        if (scenario === "stop pending")
+          return new Promise((resolve) => {
+            release = resolve;
+          });
+        return { kind: "ok", entries: full };
+      });
+      const handle = adapter.start({
+        jobId: claim.job.id,
+        providerId: adapter.providerId,
+        claim,
+        ...(scenario.startsWith("missing capability")
+          ? {}
+          : { contextFetch: { fetchFullHistory } }),
+      });
+      const pids: number[] = [];
+      handle.onChildStarted?.((pid) => pids.push(pid));
+      if (scenario === "stop pending") {
+        expect(await handle.stop(0, 0)).toBe("exited");
+        expect((await handle.completion).kind).toBe("failed");
+        release({ kind: "ok", entries: full });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const outcome = await handle.completion;
+      expect(claim).toEqual(original);
+      expect(fetchFullHistory).toHaveBeenCalledTimes(
+        scenario === "empty reuse" || scenario.startsWith("missing capability") ? 0 : 1,
+      );
+      const reused = scenario === "empty reuse";
+      if (
+        !reused &&
+        !["empty miss", "nonempty reuse forbidden", "only current"].includes(scenario)
+      ) {
+        expect(outcome).toMatchObject({
+          kind: "failed",
+          sessionDirty: false,
+          outcomeUnknown: false,
+          errorMessage: expect.stringContaining("prepare"),
+        });
+        expect(handle.pid).toBeUndefined();
+        expect(pids).toEqual([]);
+        expect(existsSync(capture)).toBe(false);
+        return;
+      }
+      expect(outcome).toMatchObject({
+        kind: "completed",
+        sessionOutcome: {
+          mode: reused ? "reuse_provider_session" : "fresh_with_history",
+          provider_session_id: reused ? "saved" : null,
+        },
+      });
+      if (!reused) {
+        expect(handle.pid).toBeGreaterThan(0);
+        expect(pids).toEqual([handle.pid]);
+        const late = vi.fn();
+        handle.onChildStarted?.(late);
+        expect(late).toHaveBeenCalledWith(handle.pid, handle.pgid);
+      }
+      const invocation = JSON.parse(await readFile(capture, "utf8")) as CapturedCodexInvocation;
+      expect(invocation.argv.includes("resume")).toBe(reused);
+      const sent = invocation.stdin;
+      expect(sent).not.toContain("delta-body");
+      expect(sent.split(current.content_md)).toHaveLength(2);
+      for (const marker of ["older-full-only", "canonical-full-prior"]) {
+        expect(sent.includes(marker)).toBe(!reused && scenario !== "only current");
       }
     } finally {
       await rm(root, { recursive: true, force: true });
