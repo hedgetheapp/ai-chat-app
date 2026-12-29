@@ -57,7 +57,7 @@ class QuickAddStoreTest {
         // the current holder's observed list follows, so no stale
         // "pending" row remains and the operation_id is free again.
         store.remove("op-a")
-        assertEquals(emptyList(), observed)
+        assertEquals(emptyList<PendingQuickAdd>(), observed)
         job.cancel()
         scope.cancel()
     }
