@@ -237,8 +237,6 @@ internal fun ConversationScreenActions(
             Spacer(Modifier.height(6.dp))
         }
         val preview = s.quote?.let { quotePresentation(it.id, it, memberNames) }
-        QuotePreviewBar(preview, palette(preview?.memberId?.let(members::get)?.theme_color).name,
-            reduced, !s.sending, holder::clearQuote)
         Composer(
             value = s.text, onValueChange = holder::edit, editable = !s.sending,
             recipients = s.recipients.map { ComposerRecipient(it.id, it.name) },
@@ -248,6 +246,10 @@ internal fun ConversationScreenActions(
             sendEnabled = !s.sending && s.text.isNotBlank() && s.recipientId != null,
             sending = s.sending, onSend = { scope.launch { holder.send() } },
             modifier = Modifier.padding(horizontal = 12.dp),
+            quotePreview = {
+                QuotePreviewBar(preview, palette(preview?.memberId?.let(members::get)?.theme_color).name,
+                    reduced, !s.sending, holder::clearQuote)
+            },
         )
     }
     val shown = panel
@@ -292,7 +294,7 @@ private fun QuotePreviewBar(quote: QuotePresentation?, color: Color, reduced: Bo
             animationSpec = tween(100, easing = ChatMotion.Easing), shrinkTowards = Alignment.Bottom)) {
         shown?.let { (item, ink) ->
             QuoteCard(item, ink, preview = true, clearEnabled = editable && quote != null,
-                clear = clear, jump = {}, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp))
+                clear = clear, jump = {}, modifier = Modifier.fillMaxWidth())
         }
     }
 }

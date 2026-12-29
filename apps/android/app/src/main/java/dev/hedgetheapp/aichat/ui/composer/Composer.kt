@@ -47,12 +47,12 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
+import dev.hedgetheapp.aichat.ui.theme.ChatColor
 import kotlin.math.roundToInt
 
 internal data class ComposerRecipient(val id: String, val menuLabel: String)
 private val ink = Color(0xFF1F1F1F)
 private val subtle = Color(0xFF5F6368)
-private val blue = Color(0xFF2563EB)
 private val hintTint = Color(0xFFBDC1C6)
 private const val future = "今後対応予定"
 
@@ -64,6 +64,7 @@ internal fun Composer(
     canPick: Boolean, onPick: (String) -> Unit,
     sendEnabled: Boolean, sending: Boolean, onSend: () -> Unit,
     modifier: Modifier = Modifier,
+    quotePreview: (@Composable () -> Unit)? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val visible = expanded && canPick
@@ -85,6 +86,7 @@ internal fun Composer(
             Column(Modifier.fillMaxWidth().background(Color(0xFFF1F3F6), RoundedCornerShape(18.dp))
                 .padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                quotePreview?.invoke()
                 Row(Modifier.fillMaxWidth().height(26.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
                         Row(Modifier.height(26.dp).clip(CircleShape).background(Color.White)
@@ -107,7 +109,7 @@ internal fun Composer(
                         modifier = Modifier.weight(1f).heightIn(min = 28.dp),
                         enabled = editable, singleLine = false, maxLines = 5, textStyle = style,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                        cursorBrush = SolidColor(blue),
+                        cursorBrush = SolidColor(ChatColor.Accent),
                         decorationBox = { inner ->
                             Box(contentAlignment = Alignment.CenterStart) {
                                 if (value.isEmpty()) Text("メッセージを入力", color = subtle, style = style)
@@ -120,7 +122,7 @@ internal fun Composer(
                         .semantics { if (sending) stateDescription = "送信中" },
                         contentAlignment = Alignment.Center) {
                         Icon(LucideIcons.SendHorizontal, "送信", Modifier.size(20.dp),
-                            tint = if (sendEnabled) blue else Color(0xFF9AA0A6))
+                            tint = if (sendEnabled) ChatColor.Accent else Color(0xFF9AA0A6))
                     }
                 }
             }
@@ -146,7 +148,7 @@ internal fun Composer(
                                     verticalAlignment = Alignment.CenterVertically) {
                                     Text(item.menuLabel, Modifier.weight(1f), color = ink, maxLines = 1,
                                         overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
-                                    if (selected) Text("✓", color = blue)
+                                    if (selected) Text("✓", color = ChatColor.Accent)
                                 }
                             }
                         }
