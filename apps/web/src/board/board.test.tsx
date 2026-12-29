@@ -1930,7 +1930,10 @@ it("pays a persisted U-28 board refresh debt for a displayed job (review item 7)
     // detail component. The board store pays it from its own loaded data.
     savePendingBoardRefresh("j");
     await vi.waitFor(() => expect(boardGets()).toBe(before + 1));
-    expect(loadPendingBoardRefreshes()).toEqual([]);
+    // Round 5, item 7-C: the debt is discharged only once the covering
+    // load has actually landed (not when the refresh is merely issued),
+    // so the clear is awaited rather than asserted synchronously.
+    await vi.waitFor(() => expect(loadPendingBoardRefreshes()).toEqual([]), { timeout: 10000 });
   } finally {
     stop();
     window.localStorage.clear();
@@ -2055,6 +2058,146 @@ it("round4 7-C: an extra page arriving with a debt job pays the debt by its fetc
     expect(loadPendingBoardRefreshes()).toEqual([]);
   } finally {
     stop();
+    window.localStorage.clear();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// U-28 review round 5, item 7: causal (seq) ordering for board refreshes.
+
+it("round5 7-A: a clock rollback does not discharge a board refresh debt", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  const store = new BoardStore("p");
+  const request = vi.fn(async (path: string) =>
+    String(path).endsWith("/board")
+      ? Response.json(board)
+      : Response.json({ conversations: [], assignments: [], members: [] }),
+  );
+  vi.stubGlobal("fetch", request);
+  const boardGets = () =>
+    request.mock.calls.filter((call) => String(call[0]).endsWith("/board")).length;
+  let nowMs = 1_700_000_000_000;
+  const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+  const stop = store.start();
+  try {
+    await vi.waitFor(() => expect(store.snapshot().data).not.toBeNull());
+    const before = boardGets();
+    // The device clock is corrected backwards before the success lands:
+    // by wall-clock the earlier load now looks *newer* than the debt.
+    nowMs -= 60_000;
+    savePendingBoardRefresh("j");
+    await vi.waitFor(() => expect(boardGets()).toBeGreaterThanOrEqual(before + 1), {
+      timeout: 10000,
+    });
+    await vi.waitFor(() => expect(loadPendingBoardRefreshes()).toEqual([]), { timeout: 10000 });
+  } finally {
+    stop();
+    dateSpy.mockRestore();
+    window.localStorage.clear();
+  }
+});
+
+it("round5 7-A: a clock rollback does not hide another tab's shared success", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  const store = new BoardStore("p");
+  const request = vi.fn(async (path: string) =>
+    String(path).endsWith("/board")
+      ? Response.json(board)
+      : Response.json({ conversations: [], assignments: [], members: [] }),
+  );
+  vi.stubGlobal("fetch", request);
+  const boardGets = () =>
+    request.mock.calls.filter((call) => String(call[0]).endsWith("/board")).length;
+  let nowMs = 1_700_000_000_000;
+  const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+  const stop = store.start();
+  try {
+    await vi.waitFor(() => expect(store.snapshot().data).not.toBeNull());
+    const before = boardGets();
+    nowMs -= 60_000;
+    await saveApprovalResolution("j", "op-rolled-back", "success");
+    await vi.waitFor(() => expect(boardGets()).toBeGreaterThanOrEqual(before + 1), {
+      timeout: 10000,
+    });
+  } finally {
+    stop();
+    dateSpy.mockRestore();
+    window.localStorage.clear();
+  }
+});
+
+it("round5 7-B: two boards, only one holding the card, both refresh on a shared success", {
+  timeout: 30000,
+}, async () => {
+  window.localStorage.clear();
+  // Board B's project data totals 21 action-required jobs but its loaded
+  // cards do not include job "j" (it sits on an unloaded page).
+  const boardWithoutJ = {
+    ...board,
+    action_required_total: 21,
+    columns: [
+      {
+        ...column,
+        groups: {
+          ...column.groups,
+          awaiting_action: {
+            cards: [],
+            total_count: 21,
+            omitted_count: 21,
+            has_more: true,
+            next_cursor: "opaque#next",
+          },
+        },
+      },
+    ],
+  };
+  let currentBoard: unknown = board;
+  const request = vi.fn(async (path: string) =>
+    String(path).endsWith("/board")
+      ? Response.json(currentBoard)
+      : Response.json({ conversations: [], assignments: [], members: [] }),
+  );
+  vi.stubGlobal("fetch", request);
+  const boardGets = () =>
+    request.mock.calls.filter((call) => String(call[0]).endsWith("/board")).length;
+  const storeA = new BoardStore("p");
+  const stopA = storeA.start();
+  try {
+    await vi.waitFor(() => expect(storeA.snapshot().data).not.toBeNull());
+    currentBoard = boardWithoutJ;
+    const storeB = new BoardStore("p");
+    const stopB = storeB.start();
+    try {
+      await vi.waitFor(() => expect(storeB.snapshot().data).not.toBeNull());
+      const before = boardGets();
+      // Another tab approves job "j" (record carries project "p"): the
+      // success is published and the record cleared.
+      const { saveUnconfirmedApproval, clearUnconfirmedApproval } = await import(
+        "./approval-unconfirmed"
+      );
+      await saveUnconfirmedApproval({
+        job_id: "j",
+        operation_id: "op-other-tab",
+        approval_source: "job_detail",
+        project_id: "p",
+      });
+      await saveApprovalResolution("j", "op-other-tab", "success");
+      await clearUnconfirmedApproval("j", "op-other-tab");
+      // Both boards owe a re-read: A because it displays the job, B
+      // because the success belongs to its project even though the card
+      // itself was never loaded there.
+      await vi.waitFor(() => expect(boardGets()).toBeGreaterThanOrEqual(before + 2), {
+        timeout: 10000,
+      });
+    } finally {
+      stopB();
+    }
+  } finally {
+    stopA();
     window.localStorage.clear();
   }
 });

@@ -85,7 +85,10 @@ async function finishResolution(
 ): Promise<void> {
   let published: Awaited<ReturnType<typeof saveApprovalResolution>>;
   try {
-    published = await saveApprovalResolution(rec.job_id, rec.operation_id, resolution);
+    published = await saveApprovalResolution(rec.job_id, rec.operation_id, resolution, {
+      recordSeq: rec.seq,
+      projectId: rec.project_id,
+    });
   } catch {
     published = "failed";
   }

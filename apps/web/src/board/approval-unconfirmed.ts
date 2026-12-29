@@ -37,13 +37,59 @@ export type UnconfirmedApproval = {
   // must never be adopted as this record's outcome (review round 4, item 9).
   // Absent on records written before this field existed.
   saved_at?: number;
+  // Causal order of this record's first save, from the shared monotonic
+  // counter below (review round 5, item 9): unlike saved_at, this never
+  // runs backwards when the device clock is corrected, so resolutions can
+  // be ordered against the operation they belong to by *which record was
+  // saved first*, not by wall-clock timestamps. Absent on old records.
+  seq?: number;
 };
 
 const keyFor = (jobId: string) => `ai-chat-app:u28:unconfirmed-approval:${jobId}`;
 const KEY_PREFIX = "ai-chat-app:u28:unconfirmed-approval:";
 const RESOLUTION_KEY_PREFIX = "ai-chat-app:u28:approval-resolution:";
+const RESOLUTION_ENTRY_KEY_PREFIX = "ai-chat-app:u28:approval-resolution-entry:";
 const BOARD_DEBT_KEY_PREFIX = "ai-chat-app:u28:pending-board-refresh:";
 const LOCK_PREFIX = "ai-chat-app:u28:unconfirmed-approval-lock:";
+const ORDER_SEQ_KEY = "ai-chat-app:u28:order-seq";
+
+// ---------------------------------------------------------------------------
+// Shared monotonic counter (review round 5, items 7/9). Wall-clock
+// timestamps (Date.now) cannot order events across a clock correction: a
+// clock that jumps backwards makes a *newer* resolution look older than
+// the record it supersedes, and a board load started *before* a success
+// look newer than the success. This counter lives in the shared storage
+// itself and is only ever incremented — synchronously, inside the
+// caller's current task — so the order it assigns is the causal order in
+// which records, resolutions and debts were actually created, in every
+// tab. Returns 0 when storage is unavailable (callers fall back to the
+// timestamp comparisons for values that predate the counter).
+
+export function nextOrderSeq(): number {
+  const store = storage();
+  if (!store) return 0;
+  try {
+    const raw = store.getItem(ORDER_SEQ_KEY);
+    const current = raw ? Number.parseInt(raw, 10) : 0;
+    const next = (Number.isFinite(current) && current > 0 ? current : 0) + 1;
+    store.setItem(ORDER_SEQ_KEY, String(next));
+    return next;
+  } catch {
+    return 0;
+  }
+}
+
+export function currentOrderSeq(): number {
+  const store = storage();
+  if (!store) return 0;
+  try {
+    const raw = store.getItem(ORDER_SEQ_KEY);
+    const value = raw ? Number.parseInt(raw, 10) : 0;
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
 
 function storage(): Storage | null {
   try {
@@ -95,6 +141,9 @@ export function loadUnconfirmedApproval(jobId: string): UnconfirmedApproval | nu
     if (typeof row.saved_at === "number" && Number.isFinite(row.saved_at) && row.saved_at > 0) {
       record.saved_at = row.saved_at;
     }
+    if (typeof row.seq === "number" && Number.isFinite(row.seq) && row.seq > 0) {
+      record.seq = row.seq;
+    }
     return record;
   } catch {
     return null;
@@ -129,6 +178,7 @@ if (typeof window !== "undefined") {
       event.key === null ||
       event.key.startsWith(KEY_PREFIX) ||
       event.key.startsWith(RESOLUTION_KEY_PREFIX) ||
+      event.key.startsWith(RESOLUTION_ENTRY_KEY_PREFIX) ||
       event.key.startsWith(BOARD_DEBT_KEY_PREFIX)
     )
       notifyUnconfirmedChanged();
@@ -226,10 +276,16 @@ export async function saveUnconfirmedApproval(record: UnconfirmedApproval): Prom
       // Stamp the first-save time (review round 4, item 9): re-saving the
       // same operation keeps the original stamp, so a shared resolution
       // can always be ordered against the operation it claims to settle.
+      // The causal seq (round 5, item 9) is stamped the same way: a new
+      // operation takes the next counter value, a re-save keeps its own.
       const stamped: UnconfirmedApproval =
         existing && existing.operation_id === record.operation_id
-          ? { ...record, saved_at: existing.saved_at ?? record.saved_at ?? Date.now() }
-          : { ...record, saved_at: record.saved_at ?? Date.now() };
+          ? {
+              ...record,
+              saved_at: existing.saved_at ?? record.saved_at ?? Date.now(),
+              seq: existing.seq ?? record.seq ?? nextOrderSeq(),
+            }
+          : { ...record, saved_at: record.saved_at ?? Date.now(), seq: record.seq ?? nextOrderSeq() };
       try {
         store.setItem(keyFor(record.job_id), JSON.stringify(stamped));
       } catch {
@@ -310,6 +366,119 @@ export type SavedApprovalResolution = {
   at: number;
 };
 
+// Ordering / addressing metadata for a shared resolution (review round 5,
+// items 7/9). Kept out of SavedApprovalResolution itself: the causal order
+// comes from the shared monotonic counter, never from `at`, so a clock
+// correction cannot make a newer operation's resolution look older.
+export type ApprovalResolutionMeta = {
+  job_id: string;
+  operation_id: string;
+  resolution: ApprovalResolutionKind;
+  at: number;
+  // Publication order (monotonic counter at publish time); 0 when absent.
+  seq: number;
+  // Causal order of the *record* this resolution settles (the record's
+  // own seq). A resolution whose record was saved later belongs to a
+  // newer operation, whatever the publication/clock order was.
+  record_seq: number;
+  // Project saved in the record at send time, when known: lets a board
+  // refresh for a success whose job card it has not loaded (item 7-B).
+  project_id?: string;
+};
+
+function parseResolutionRow(
+  jobId: string,
+  value: unknown,
+): { resolution: SavedApprovalResolution; meta: ApprovalResolutionMeta } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (
+    row.job_id !== jobId ||
+    typeof row.operation_id !== "string" ||
+    row.operation_id.length === 0 ||
+    typeof row.resolution !== "string" ||
+    !RESOLUTION_KINDS.has(row.resolution)
+  )
+    return null;
+  const at = typeof row.at === "number" && Number.isFinite(row.at) && row.at > 0 ? row.at : 0;
+  const resolution: SavedApprovalResolution = {
+    job_id: jobId,
+    operation_id: row.operation_id,
+    resolution: row.resolution as ApprovalResolutionKind,
+    at,
+  };
+  const meta: ApprovalResolutionMeta = {
+    ...resolution,
+    seq: typeof row.seq === "number" && Number.isFinite(row.seq) && row.seq > 0 ? row.seq : 0,
+    record_seq:
+      typeof row.record_seq === "number" && Number.isFinite(row.record_seq) && row.record_seq > 0
+        ? row.record_seq
+        : 0,
+  };
+  if (typeof row.project_id === "string" && row.project_id.length > 0)
+    meta.project_id = row.project_id;
+  return { resolution, meta };
+}
+
+function readResolutionRow(key: string, jobId: string) {
+  const store = storage();
+  if (!store) return null;
+  let raw: string | null;
+  try {
+    raw = store.getItem(key);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    return parseResolutionRow(jobId, JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+// Per-operation resolution entries (review round 5, item 4-B): the single
+// shared slot above can be overwritten by a late publish whose lock was
+// degraded, so every published outcome is ALSO kept under its own
+// operation's key, where no other operation's publish can erase it.
+// Readers order entries by the record seq of the operation they settle:
+// the entry whose record was saved last is the newest operation's result,
+// regardless of publication order or clock corrections.
+const entryKeyFor = (jobId: string, operationId: string) =>
+  `${RESOLUTION_ENTRY_KEY_PREFIX}${jobId}:${operationId}`;
+
+function loadResolutionEntries(jobId: string): ApprovalResolutionMeta[] {
+  const store = storage();
+  if (!store) return [];
+  const entries: ApprovalResolutionMeta[] = [];
+  try {
+    for (let i = 0; i < store.length; i += 1) {
+      const key = store.key(i);
+      if (!key || !key.startsWith(`${RESOLUTION_ENTRY_KEY_PREFIX}${jobId}:`)) continue;
+      const parsed = readResolutionRow(key, jobId);
+      if (parsed) entries.push(parsed.meta);
+    }
+  } catch {
+    return entries;
+  }
+  return entries;
+}
+
+/** The causally newest resolution entry for a job, or null. */
+export function newestResolutionEntry(jobId: string): ApprovalResolutionMeta | null {
+  const entries = loadResolutionEntries(jobId);
+  let best: ApprovalResolutionMeta | null = null;
+  for (const entry of entries) {
+    if (
+      !best ||
+      entry.record_seq > best.record_seq ||
+      (entry.record_seq === best.record_seq && entry.seq > best.seq)
+    )
+      best = entry;
+  }
+  return best;
+}
+
 const RESOLUTION_KINDS: ReadonlySet<string> = new Set([
   "success",
   "refusal",
@@ -343,6 +512,7 @@ export async function saveApprovalResolution(
   jobId: string,
   operationId: string,
   resolution: ApprovalResolutionKind,
+  meta?: { recordSeq?: number; projectId?: string },
 ): Promise<PublishResolutionResult> {
   const store = storage();
   if (!store) return "failed";
@@ -356,52 +526,172 @@ export async function saveApprovalResolution(
       const held = loadUnconfirmedApproval(jobId);
       if (!held || held.operation_id !== operationId) return "superseded";
     }
+    const held = loadUnconfirmedApproval(jobId);
+    const row = {
+      job_id: jobId,
+      operation_id: operationId,
+      resolution,
+      at: Date.now(),
+      seq: nextOrderSeq(),
+      record_seq: meta?.recordSeq ?? (held?.operation_id === operationId ? (held.seq ?? 0) : 0),
+      ...(meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined)
+        ? {
+            project_id:
+              meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined),
+          }
+        : {}),
+    };
     try {
-      store.setItem(
-        `${RESOLUTION_KEY_PREFIX}${jobId}`,
-        JSON.stringify({ job_id: jobId, operation_id: operationId, resolution, at: Date.now() }),
-      );
+      store.setItem(`${RESOLUTION_KEY_PREFIX}${jobId}`, JSON.stringify(row));
     } catch {
       return "failed";
     }
     changed = true;
     return "published";
   });
+  if (result === "published") {
+    // Keep a per-operation entry as well (item 4-B): even if a later,
+    // lock-degraded publish overwrites the shared slot above, this
+    // operation's confirmed outcome stays readable under its own key and
+    // readers order it causally by its record seq. Best-effort only —
+    // the shared slot remains the primary channel.
+    try {
+      const held = loadUnconfirmedApproval(jobId);
+      store.setItem(
+        entryKeyFor(jobId, operationId),
+        JSON.stringify({
+          job_id: jobId,
+          operation_id: operationId,
+          resolution,
+          at: Date.now(),
+          seq: nextOrderSeq(),
+          record_seq:
+            meta?.recordSeq ?? (held?.operation_id === operationId ? (held.seq ?? 0) : 0),
+          ...(meta?.projectId ?? (held?.operation_id === operationId ? held.project_id : undefined)
+            ? {
+                project_id:
+                  meta?.projectId ??
+                  (held?.operation_id === operationId ? held.project_id : undefined),
+              }
+            : {}),
+        }),
+      );
+    } catch {
+      // The shared slot already carries the outcome.
+    }
+  }
   if (result === "published" && changed) notifyUnconfirmedChanged();
   return result;
 }
 
 export function loadApprovalResolution(jobId: string): SavedApprovalResolution | null {
-  const store = storage();
-  if (!store) return null;
-  let raw: string | null;
-  try {
-    raw = store.getItem(`${RESOLUTION_KEY_PREFIX}${jobId}`);
-  } catch {
-    return null;
-  }
-  if (!raw) return null;
-  try {
-    const value: unknown = JSON.parse(raw);
-    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-    const row = value as Record<string, unknown>;
+  const parsed = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+  const pointer = parsed?.resolution ?? null;
+  // Review round 5, item 4-B/9: if the shared slot was overwritten by a
+  // late publish for an older operation (its lock degraded), the
+  // per-operation entries still hold every outcome, and the entry whose
+  // record was saved last is the newest operation's confirmed result.
+  const newest = newestResolutionEntry(jobId);
+  if (newest && newest.record_seq > 0) {
+    if (!pointer) return { ...newest };
+    const pointerMeta = parsed?.meta;
     if (
-      row.job_id !== jobId ||
-      typeof row.operation_id !== "string" ||
-      row.operation_id.length === 0 ||
-      typeof row.resolution !== "string" ||
-      !RESOLUTION_KINDS.has(row.resolution)
+      pointer.operation_id !== newest.operation_id &&
+      pointerMeta &&
+      pointerMeta.record_seq < newest.record_seq
     )
-      return null;
-    return {
-      job_id: jobId,
-      operation_id: row.operation_id,
-      resolution: row.resolution as ApprovalResolutionKind,
-      at: typeof row.at === "number" && Number.isFinite(row.at) && row.at > 0 ? row.at : 0,
-    };
-  } catch {
-    return null;
+      return {
+        job_id: jobId,
+        operation_id: newest.operation_id,
+        resolution: newest.resolution,
+        at: newest.at,
+      };
   }
+  return pointer;
+}
+
+/** Ordering/addressing metadata of the shared resolution (items 7/9). */
+export function loadApprovalResolutionMeta(jobId: string): ApprovalResolutionMeta | null {
+  const parsed = readResolutionRow(`${RESOLUTION_KEY_PREFIX}${jobId}`, jobId);
+  const newest = newestResolutionEntry(jobId);
+  if (newest && newest.record_seq > 0) {
+    if (!parsed) return newest;
+    if (
+      parsed.resolution.operation_id !== newest.operation_id &&
+      parsed.meta.record_seq < newest.record_seq
+    )
+      return newest;
+    if (parsed.resolution.operation_id === newest.operation_id) return newest;
+  }
+  return parsed?.meta ?? null;
+}
+
+/** Every job's causally-newest resolution (board-wide watch, item 7-B). */
+export function loadAllApprovalResolutions(): ApprovalResolutionMeta[] {
+  const store = storage();
+  if (!store) return [];
+  const jobIds = new Set<string>();
+  try {
+    for (let i = 0; i < store.length; i += 1) {
+      const key = store.key(i);
+      if (!key) continue;
+      if (key.startsWith(RESOLUTION_KEY_PREFIX))
+        jobIds.add(key.slice(RESOLUTION_KEY_PREFIX.length));
+      else if (key.startsWith(RESOLUTION_ENTRY_KEY_PREFIX)) {
+        const rest = key.slice(RESOLUTION_ENTRY_KEY_PREFIX.length);
+        const sep = rest.lastIndexOf(":");
+        if (sep > 0) jobIds.add(rest.slice(0, sep));
+      }
+    }
+  } catch {
+    return [];
+  }
+  const result: ApprovalResolutionMeta[] = [];
+  for (const jobId of jobIds) {
+    const meta = loadApprovalResolutionMeta(jobId);
+    if (meta) result.push(meta);
+  }
+  return result;
+}
+
+/**
+ * Review round 5, items 4-A/9: the shared resolution that supersedes the
+ * outcome of `operationId`, or null when there is none. Causal, not
+ * clock-based: while the record for `operationId` itself is still held in
+ * storage, no newer operation could have started (a different ID can only
+ * be saved after this record is cleared), so a different operation's
+ * shared resolution is necessarily *older* and never supersedes. Once
+ * this record is gone, a different operation's shared resolution could
+ * only have been produced by an operation that started after this one
+ * was resolved and cleared — it supersedes, however the clocks compare.
+ */
+export function supersedingResolution(
+  jobId: string,
+  operationId: string,
+  myRecordSeq?: number,
+  mySavedAt?: number,
+): SavedApprovalResolution | null {
+  const shared = loadApprovalResolution(jobId);
+  if (!shared || shared.operation_id === operationId) return null;
+  const current = loadUnconfirmedApproval(jobId);
+  if (current && current.operation_id === operationId) return null;
+  // A record can also vanish without any newer operation (cleared after
+  // an unshared resolution, or by a screen that failed to publish): the
+  // shared resolution then supersedes only when the operation it settles
+  // was *saved after* this operation. The proof, in order of strength:
+  // (1) causal record seqs on both sides; (2) for records that predate
+  // seq but carry a save timestamp, publication order against it;
+  // (3) for records with neither, this operation must itself have a
+  // published resolution entry (it provably finished) and the shared
+  // one must have been published after it. Anything less — a merely
+  // different operation_id — never supersedes (round 5, item 9-A).
+  const meta = loadApprovalResolutionMeta(jobId);
+  if (!meta || meta.operation_id !== shared.operation_id) return null;
+  if (myRecordSeq && meta.record_seq) return meta.record_seq > myRecordSeq ? shared : null;
+  if (mySavedAt && meta.at) return meta.at > mySavedAt ? shared : null;
+  const mine = loadResolutionEntries(jobId).find((entry) => entry.operation_id === operationId);
+  if (mine && meta.seq > mine.seq && meta.record_seq >= mine.record_seq) return shared;
+  return null;
 }
 
 /**
@@ -431,6 +721,11 @@ export function loadConfirmedResolutionFor(
   jobId: string,
   operationId: string,
 ): SavedApprovalResolution | null {
+  // The per-operation entry is authoritative for its own operation: it
+  // survives even when the shared slot was overwritten by another
+  // operation's late publish (round 5, item 4-B).
+  const entry = readResolutionRow(entryKeyFor(jobId, operationId), jobId);
+  if (entry && entry.resolution.operation_id === operationId) return entry.resolution;
   const shared = loadApprovalResolution(jobId);
   return shared && shared.operation_id === operationId ? shared : null;
 }
@@ -452,20 +747,21 @@ export function hasUnresolvedApproval(jobId: string): boolean {
 // job and predates the success; a load that lands after the success
 // discharges it.
 
-export type PendingBoardRefresh = { job_id: string; at: number };
+export type PendingBoardRefresh = { job_id: string; at: number; seq?: number };
 
-export function savePendingBoardRefresh(jobId: string): void {
+export function savePendingBoardRefresh(jobId: string): boolean {
   const store = storage();
-  if (!store) return;
+  if (!store) return false;
   try {
     store.setItem(
       `${BOARD_DEBT_KEY_PREFIX}${jobId}`,
-      JSON.stringify({ job_id: jobId, at: Date.now() }),
+      JSON.stringify({ job_id: jobId, at: Date.now(), seq: nextOrderSeq() }),
     );
   } catch {
-    return;
+    return false;
   }
   notifyUnconfirmedChanged();
+  return true;
 }
 
 export function loadPendingBoardRefreshes(): PendingBoardRefresh[] {
@@ -488,7 +784,13 @@ export function loadPendingBoardRefreshes(): PendingBoardRefresh[] {
         typeof row.at === "number" &&
         Number.isFinite(row.at)
       )
-        debts.push({ job_id: row.job_id, at: row.at });
+        debts.push({
+          job_id: row.job_id,
+          at: row.at,
+          ...(typeof row.seq === "number" && Number.isFinite(row.seq) && row.seq > 0
+            ? { seq: row.seq }
+            : {}),
+        });
     }
   } catch {
     return debts;

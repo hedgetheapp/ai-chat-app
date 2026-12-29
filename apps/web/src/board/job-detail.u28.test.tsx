@@ -2027,3 +2027,312 @@ describe("U-28 review round 4 (items 4-A/4-B/5/7/8/9)", { timeout: 30000 }, () =
     expect(mocks.approve).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("U-28 review round 5 (items 4-A/4-B/5/7-C/8/9)", { timeout: 30000 }, () => {
+  const mark = { kind: "document_revision", document_id: "rev-1", revision: 3 };
+  const key = "ai-chat-app:u28:unconfirmed-approval:job-test";
+  const resolutionKey = "ai-chat-app:u28:approval-resolution:job-test";
+  const success = { status: "completed", successor_job_id: "job-next" };
+  const refusalError = (code: string) => Object.assign(new Error(code), { status: 409, code });
+
+  afterEach(() => {
+    Reflect.deleteProperty(window.navigator, "locks");
+    vi.restoreAllMocks();
+  });
+
+  function seedRecordRaw(value: Record<string, unknown>) {
+    window.localStorage.setItem(key, JSON.stringify({ job_id: "job-test", ...value }));
+  }
+  function stored(): { operation_id: string } | null {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  }
+  function mountWaiting() {
+    return mount("waiting_approval", "drawer", true, {
+      job: { result_message_id: "request-msg", verified_approval_target: mark },
+    });
+  }
+  function mountRaw() {
+    const content: WindowContentProps = {
+      target: { kind: "job", id: "job-test" },
+      dirtyId: "s13-test",
+      windowKey: "job:job-test",
+      form: "drawer",
+      requestClose: vi.fn(),
+      registerSaveHandler: () => () => {},
+    };
+    return render(<JobDetail content={content} title="試験ジョブ" />);
+  }
+  function dispatchStorage(k: string) {
+    const event = new Event("storage");
+    Object.assign(event, { key: k, newValue: null, oldValue: null });
+    window.dispatchEvent(event);
+  }
+  function stubRejectingLocks() {
+    const error = Object.assign(new Error("lock unavailable"), { name: "SecurityError" });
+    Object.defineProperty(window.navigator, "locks", {
+      configurable: true,
+      value: { request: vi.fn().mockRejectedValue(error) },
+    });
+  }
+  function failResolutionWrites() {
+    const original = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      k: string,
+      value: string,
+    ) {
+      if (k === resolutionKey) throw new Error("quota");
+      return original.call(this, k, value);
+    });
+  }
+
+  // 4-A: this screen already applied ID1's refusal (its record reference
+  // is still the last thing it held). ID2 is then saved, resolved and
+  // cleared entirely in another tab; the notifications arrive batched.
+  // The newer confirmed success must still be adopted.
+  it("4-A: adopts a newer success batched after an older refusal was already applied", async () => {
+    vi.resetModules();
+    const other = await import("./approval-unconfirmed");
+    await saveUnconfirmedApproval({
+      job_id: "job-test",
+      operation_id: "op-1",
+      approval_source: "job_detail",
+      project_id: "p",
+    });
+    mocks.approve.mockRejectedValue(refusalError("acceptance_conditions_changed"));
+    const view = mountWaiting();
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    const bar = within(view.container).getByTestId("s13-actions");
+    expect(await within(bar).findByText(/条件が変わったため承認できませんでした/)).toBeTruthy();
+    expect(mocks.approve).toHaveBeenCalledTimes(1);
+    // The other tab runs a fresh approval to success, all before this
+    // screen processes any of the notifications.
+    await other.saveUnconfirmedApproval({
+      job_id: "job-test",
+      operation_id: "op-2",
+      approval_source: "job_detail",
+      project_id: "p",
+    });
+    await other.saveApprovalResolution("job-test", "op-2", "success");
+    await other.clearUnconfirmedApproval("job-test", "op-2");
+    dispatchStorage(key);
+    expect(await screen.findByText("承認しました")).toBeTruthy();
+    // No operation_id was generated or sent by this screen for ID2/ID3.
+    expect(mocks.approve).toHaveBeenCalledTimes(1);
+  });
+
+  // 4-A (start-time reconciliation): even when NO notification has been
+  // processed at all, tapping approve on the stale detail must adopt the
+  // already-confirmed shared result instead of sending a new ID.
+  it("4-A: tapping approve before any notification adopts the shared success, sending nothing", async () => {
+    vi.resetModules();
+    const other = await import("./approval-unconfirmed");
+    const view = mountWaiting();
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    await other.saveUnconfirmedApproval({
+      job_id: "job-test",
+      operation_id: "op-2",
+      approval_source: "job_detail",
+      project_id: "p",
+    });
+    await other.saveApprovalResolution("job-test", "op-2", "success");
+    await other.clearUnconfirmedApproval("job-test", "op-2");
+    const bar = within(view.container).getByTestId("s13-actions");
+    fireEvent.click(within(bar).getByRole("button", { name: "✓ 承認する" }));
+    expect(await screen.findByText("承認しました")).toBeTruthy();
+    expect(mocks.approve).not.toHaveBeenCalled();
+    expect(stored()).toBeNull();
+  });
+
+  // 5: a non-waiting detail is already displayed; invalid_state is
+  // confirmed; the display re-read that follows fails. The confirmed
+  // state-change outcome stays visible (without claiming the latest
+  // state was obtained).
+  it("5: keeps the confirmed state-change outcome when the re-read after a displayed terminal detail fails", async () => {
+    seedRecordRaw({
+      operation_id: "op-seeded",
+      approval_source: "job_detail",
+      project_id: "p",
+    });
+    mocks.approve.mockRejectedValue(refusalError("invalid_state"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "cancelled",
+      target: { state: "explicit_null" },
+    });
+    mocks.read
+      .mockResolvedValueOnce(fixture("cancelled", true, { job: { result_message_id: "r" } }))
+      .mockRejectedValue(new Error("offline"));
+    mountRaw();
+    expect(
+      await screen.findByText(/承認は成立していません。最新の状態は取得できていません/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/最新の状態を表示しています/)).toBeNull();
+  });
+
+  // 8: the refusal is confirmed but its record clear fails on the lock.
+  // After the lock recovers, re-tapping the (enabled) approve button
+  // retries the clear and actually starts a fresh approval: a second
+  // POST goes out carrying a NEW operation_id.
+  it("8: re-tapping after a failed clear retries the clear and sends a fresh operation_id", async () => {
+    seedRecordRaw({
+      operation_id: "op-1",
+      approval_source: "job_detail",
+      document_id: "rev-1",
+      revision: 3,
+      project_id: "p",
+    });
+    stubRejectingLocks();
+    mocks.approve.mockRejectedValueOnce(refusalError("acceptance_conditions_changed"));
+    const view = mountWaiting();
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    const bar = within(view.container).getByTestId("s13-actions");
+    expect(await within(bar).findByText(/条件が変わったため承認できませんでした/)).toBeTruthy();
+    expect(stored()?.operation_id).toBe("op-1");
+    expect(mocks.approve).toHaveBeenCalledTimes(1);
+    // The lock recovers and the user re-taps the enabled button.
+    Reflect.deleteProperty(window.navigator, "locks");
+    mocks.approve.mockResolvedValue(success);
+    const button = within(bar).getByRole("button", {
+      name: "✓ 承認する",
+    }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    const secondId = (mocks.approve.mock.calls[1]?.[1] as { operationId: string }).operationId;
+    expect(secondId).not.toBe("op-1");
+    expect(await screen.findByText("承認しました")).toBeTruthy();
+    expect(stored()).toBeNull();
+  });
+
+  // 9-A: both records are old-format (no saved_at, no seq). ID2's direct
+  // success cannot be published (quota); the old ID1 refusal must not
+  // replace the directly confirmed success.
+  it("9-A: old-format records without timestamps keep the directly confirmed success", async () => {
+    await saveUnconfirmedApproval({
+      job_id: "job-test",
+      operation_id: "op-1",
+      approval_source: "job_detail",
+    });
+    await saveApprovalResolution("job-test", "op-1", "refusal");
+    await clearUnconfirmedApproval("job-test", "op-1");
+    seedRecordRaw({ operation_id: "op-2", approval_source: "job_detail" });
+    failResolutionWrites();
+    mocks.approve.mockResolvedValue(success);
+    mountWaiting();
+    expect(await screen.findByText("承認しました")).toBeTruthy();
+    expect(screen.queryByText(/条件が変わったため承認できませんでした/)).toBeNull();
+    expect(stored()?.operation_id).toBe("op-2");
+  });
+
+  // 9-B: the clock is rolled back between ID1's resolution and ID2's.
+  // ID2's timestamps now predate ID1's record, yet ID2's confirmed
+  // success is the newer operation's result and wins over ID1's late
+  // refusal response on this screen.
+  it("9-B: a rolled-back clock does not let ID1's late refusal overwrite ID2's success", async () => {
+    let nowMs = 1_700_000_000_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      await saveUnconfirmedApproval({
+        job_id: "job-test",
+        operation_id: "op-1",
+        approval_source: "job_detail",
+        project_id: "p",
+      });
+      let rejectApprove: ((error: Error) => void) | undefined;
+      mocks.approve.mockImplementation(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectApprove = reject;
+          }),
+      );
+      const view = mountWaiting();
+      await screen.findByRole("region", { name: "確認してほしい内容" });
+      await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 5000 });
+      // Elsewhere ID1 is refused and cleared; the clock then rolls back
+      // and a fresh approval ID2 succeeds with *earlier* timestamps.
+      await saveApprovalResolution("job-test", "op-1", "refusal");
+      await clearUnconfirmedApproval("job-test", "op-1");
+      nowMs -= 60_000;
+      await saveUnconfirmedApproval({
+        job_id: "job-test",
+        operation_id: "op-2",
+        approval_source: "job_detail",
+        project_id: "p",
+      });
+      await saveApprovalResolution("job-test", "op-2", "success");
+      await clearUnconfirmedApproval("job-test", "op-2");
+      rejectApprove?.(refusalError("acceptance_conditions_changed"));
+      expect(await screen.findByText("承認しました")).toBeTruthy();
+      expect(screen.queryByText(/条件が変わったため承認できませんでした/)).toBeNull();
+      const bar = within(view.container).getByTestId("s13-actions");
+      expect(within(bar).queryByRole("button", { name: "✓ 承認する" })).toBeNull();
+      void bar;
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
+
+  // 9-C: ID2's refusal was confirmed directly but publishing it failed,
+  // so the record survived. A later online re-confirmation of the same
+  // ID fails on the network: the confirmed refusal stays displayed and
+  // is not replaced by the generic unconfirmed notice.
+  it("9-C: a failed online re-confirmation does not erase a directly confirmed refusal", async () => {
+    seedRecordRaw({
+      operation_id: "op-2",
+      approval_source: "job_detail",
+      document_id: "rev-1",
+      revision: 3,
+      project_id: "p",
+      saved_at: Date.now(),
+    });
+    failResolutionWrites();
+    mocks.approve.mockRejectedValueOnce(refusalError("acceptance_conditions_changed"));
+    const view = mountWaiting();
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    const bar = within(view.container).getByTestId("s13-actions");
+    expect(await within(bar).findByText(/条件が変わったため承認できませんでした/)).toBeTruthy();
+    expect(stored()?.operation_id).toBe("op-2");
+    mocks.approve.mockRejectedValue(new Error("offline"));
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    // Let the failed re-confirmation settle, then check the display.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(within(bar).getByText(/条件が変わったため承認できませんでした/)).toBeTruthy();
+    expect(screen.queryByText(/承認結果を確認できませんでした/)).toBeNull();
+    expect(stored()?.operation_id).toBe("op-2");
+  });
+
+  // 7-C (detail side): the persisted board debt could not be written at
+  // success time (quota on the debt key). While the detail stays mounted,
+  // learning the project still pays the board refresh from this screen.
+  it("7-C: pays the board refresh when the project becomes known even if persisting the debt failed", async () => {
+    seedRecordRaw({ operation_id: "op-old", approval_source: "job_detail" });
+    const debtKey = "ai-chat-app:u28:pending-board-refresh:job-test";
+    const original = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      k: string,
+      value: string,
+    ) {
+      if (k === debtKey) throw new Error("quota");
+      return original.call(this, k, value);
+    });
+    mocks.approve.mockResolvedValue(success);
+    const recheck = vi.fn();
+    const operations = { recheck } as unknown as Parameters<typeof useApprovalRecovery>[1];
+    const projectRef: { current: string | null } = { current: null };
+    const refreshRef: { current: () => void } = { current: vi.fn() };
+    const view = renderHook(() =>
+      useApprovalRecovery("job-test", operations, projectRef, refreshRef, 0),
+    );
+    await waitFor(() => expect(view.result.current.outcome).toBe("approved"), { timeout: 5000 });
+    expect(loadPendingBoardRefreshes()).toEqual([]);
+    expect(recheck).not.toHaveBeenCalled();
+    projectRef.current = "p";
+    view.rerender();
+    await waitFor(() => expect(recheck).toHaveBeenCalledWith("p", "job-test", true), {
+      timeout: 5000,
+    });
+  });
+});

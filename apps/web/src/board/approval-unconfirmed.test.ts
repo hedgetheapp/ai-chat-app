@@ -267,3 +267,62 @@ describe("pending board refresh debts (review item 7)", () => {
     expect(loadPendingBoardRefreshes()).toEqual([]);
   });
 });
+
+describe("review round 5: causal ordering under lock degradation and clock rollback", () => {
+  // Item 4-B: when one tab's publish runs with a rejected Web Locks
+  // request (local fallback only) and lands after a newer operation has
+  // already resolved, the shared slot may flip — but readers must still
+  // surface the newer operation's confirmed result, because every
+  // outcome is also kept under its own operation's key and ordered by
+  // the record seq of the operation it settles.
+  it("4-B: a lock-degraded late publish does not hide the newer operation's result", async () => {
+    await saveUnconfirmedApproval(record("op-2"));
+    await expect(saveApprovalResolution("job-1", "op-2", "success")).resolves.toBe("published");
+    await clearUnconfirmedApproval("job-1", "op-2");
+    const error = Object.assign(new Error("lock unavailable"), { name: "SecurityError" });
+    Object.defineProperty(window.navigator, "locks", {
+      configurable: true,
+      value: { request: vi.fn().mockRejectedValue(error) },
+    });
+    // The degraded publish of the older operation's refusal proceeds
+    // under the local lock (availability for the confirmed outcome
+    // itself), yet the newer success remains what readers adopt.
+    await saveApprovalResolution("job-1", "op-1", "refusal");
+    expect(loadConfirmedResolutionFor("job-1", "op-2")?.resolution).toBe("success");
+    expect(loadApprovalResolution("job-1")).toMatchObject({
+      operation_id: "op-2",
+      resolution: "success",
+    });
+  });
+
+  // Item 9: ordering is causal. A record saved after another operation's
+  // resolution is never settled by it — regardless of timestamps.
+  it("9: supersedingResolution requires causal proof, not a different ID", async () => {
+    const { supersedingResolution } = await import("./approval-unconfirmed");
+    await saveUnconfirmedApproval(record("op-1"));
+    const first = loadUnconfirmedApproval("job-1");
+    await saveApprovalResolution("job-1", "op-1", "refusal");
+    await clearUnconfirmedApproval("job-1", "op-1");
+    await saveUnconfirmedApproval(record("op-2"));
+    const second = loadUnconfirmedApproval("job-1");
+    // While op-2's record is held, op-1's resolution cannot supersede it.
+    expect(supersedingResolution("job-1", "op-2", second?.seq, second?.saved_at)).toBeNull();
+    // op-2 resolves and is cleared; op-3 is saved afterwards. op-2's
+    // resolution supersedes a late op-1 outcome by record order alone.
+    await saveApprovalResolution("job-1", "op-2", "success");
+    await clearUnconfirmedApproval("job-1", "op-2");
+    expect(
+      supersedingResolution("job-1", "op-1", first?.seq, first?.saved_at),
+    ).toMatchObject({ operation_id: "op-2", resolution: "success" });
+  });
+
+  it("9: records carry a monotonic seq that never goes backwards", async () => {
+    await saveUnconfirmedApproval(record("op-1"));
+    const first = loadUnconfirmedApproval("job-1");
+    await clearUnconfirmedApproval("job-1", "op-1");
+    await saveUnconfirmedApproval(record("op-2"));
+    const second = loadUnconfirmedApproval("job-1");
+    expect(first?.seq).toBeGreaterThan(0);
+    expect(second?.seq).toBeGreaterThan(first?.seq ?? 0);
+  });
+});

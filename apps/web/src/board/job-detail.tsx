@@ -26,13 +26,15 @@ import {
 } from "./approval-recovery";
 import {
   clearPendingBoardRefresh,
+  clearUnconfirmedApproval,
   loadApprovalResolution,
+  loadConfirmedResolutionFor,
   loadPendingBoardRefreshes,
   loadUnconfirmedApproval,
-  resolutionPredatesRecord,
   savePendingBoardRefresh,
   saveUnconfirmedApproval,
   subscribeUnconfirmedApprovals,
+  supersedingResolution,
   type UnconfirmedApproval,
 } from "./approval-unconfirmed";
 import { useGoToConversation } from "./landing";
@@ -410,9 +412,19 @@ function JobBody({
             <Status item={displayJob} operations={operations} compact />
             {changed && <p role="status">状態が更新されました</p>}
             {approval.outcome === "approved" && <p role="status">承認しました</p>}
-            {approval.outcome === "state_changed" && !waiting && !error && (
-              <p role="status">状態が変わっていました。最新の状態を表示しています。</p>
-            )}
+            {approval.outcome === "state_changed" && !waiting &&
+              (error ? (
+                // Round 5, item 5: the confirmed outcome (the approval did
+                // not take effect because the state had changed) and the
+                // claim "the latest state was obtained" are separate
+                // facts. A failed re-read must not erase the former; it
+                // only changes which of the two texts may be shown.
+                <p role="status">
+                  状態が変わっていたため、承認は成立していません。最新の状態は取得できていません。
+                </p>
+              ) : (
+                <p role="status">状態が変わっていました。最新の状態を表示しています。</p>
+              ))}
           </div>
           <h3 className="text-lg font-semibold">{title}</h3>
           <p className="text-xs text-muted-foreground">ジョブ ID：{job.id}</p>
@@ -1216,19 +1228,29 @@ export function useApprovalRecovery(
       result !== "invalid_state"
     )
       return;
-    const shared = loadApprovalResolution(jobId);
-    if (shared && shared.operation_id !== operationId) {
-      // Review round 4, item 9: a different operation_id alone does not
-      // make the shared resolution newer. One published at or before
-      // this operation's record was saved belongs to an *older*
-      // operation (e.g. an old refusal whose replacement publication
-      // failed): it must not replace the outcome this screen confirmed
-      // directly, and it must not re-enable approval either — the direct
-      // outcome below is applied instead.
-      if (!resolutionPredatesRecord(shared, rec ?? lastAttempted.current)) {
-        applyResolutionRef.current(shared.operation_id, shared.resolution, null);
-        return;
-      }
+    const superseding = supersedingResolution(
+      jobId,
+      operationId,
+      rec?.seq ?? lastAttempted.current?.seq,
+      rec?.saved_at ?? lastAttempted.current?.saved_at,
+    );
+    if (superseding) {
+      // Review round 5, items 4-A/9: a different operation's shared
+      // resolution supersedes this operation's outcome only when it is
+      // *causally* newer — this operation's record is already gone (a
+      // newer operation can only have started after it was cleared) or
+      // the record now held is the newer operation's own. While this
+      // operation's record is still held, a different shared resolution
+      // belongs to an older operation (e.g. an old refusal whose
+      // replacement publication failed, or one that merely *looks* newer
+      // because the clock moved): it must not replace the outcome this
+      // screen confirmed directly. Timestamp ordering is not used here:
+      // a clock correction must not let an old response overwrite a
+      // newer confirmed operation (item 9-B), and an old-format record
+      // without timestamps must not let an old resolution win either
+      // (item 9-A).
+      applyResolutionRef.current(superseding.operation_id, superseding.resolution, null);
+      return;
     }
     if (live.current) setConfirmedOp(operationId);
     if (appliedOps.current.has(operationId)) {
@@ -1266,7 +1288,11 @@ export function useApprovalRecovery(
     lastAttempted.current = rec;
     if (live.current) {
       setSending(true);
-      setMessage("");
+      // Item 9-C: a re-confirmation attempt for an operation this screen
+      // already confirmed must not blank the confirmed message up front
+      // either — if the attempt then fails on the network, the confirmed
+      // outcome is still all this screen knows, and it stays displayed.
+      if (!appliedOps.current.has(rec.operation_id)) setMessage("");
     }
     try {
       const result = await resolveUnconfirmedApproval(rec);
@@ -1283,6 +1309,13 @@ export function useApprovalRecovery(
         handleResult(result);
         return;
       }
+      // Review round 5, item 9-C: this screen already confirmed this very
+      // operation's outcome directly (its publication failed, so the
+      // record survived and a later re-confirmation was attempted). A
+      // network failure on that re-confirmation proves nothing new — the
+      // directly confirmed outcome and its message stay, and must not be
+      // replaced by the generic "unconfirmed" notice.
+      if (appliedOps.current.has(rec.operation_id)) return;
       // Review item 4-A: this screen's own resend ended unconfirmed, but
       // another screen may have resolved the same operation in the
       // meantime and this attempt's storage re-read simply observed the
@@ -1294,7 +1327,14 @@ export function useApprovalRecovery(
       const shared = loadApprovalResolution(jobId);
       if (shared && shared.operation_id === rec.operation_id) {
         applyResolutionRef.current(rec.operation_id, shared.resolution, rec, true);
-      } else if (!current && shared && !resolutionPredatesRecord(shared, rec)) {
+      } else if (!current && shared && supersedingResolution(jobId, rec.operation_id, rec.seq, rec.saved_at)) {
+        // A different operation's resolution supersedes only when it is
+        // causally newer (items 4-A/9): this record is gone, so the
+        // shared one may belong to the operation that replaced it. A
+        // merely *different* resolution — an older operation's leftover
+        // that cannot be ordered against this record (old format, clock
+        // moved) — is never adopted unconditionally (item 9-A/9-B); the
+        // suppression below applies instead.
         applyResolutionRef.current(shared.operation_id, shared.resolution, null, true);
       } else if (!current) {
         externalPendingSince.current = Date.now();
@@ -1327,18 +1367,19 @@ export function useApprovalRecovery(
   useEffect(() => {
     if (!projectRef.current) return;
     const inStorage = loadPendingBoardRefreshes().some((debt) => debt.job_id === jobId);
-    // Optional item A (round 4): the flag alone is not proof this screen
-    // still owes the payment — the board store may already have paid the
-    // persisted debt while this detail was waiting for its project. A
-    // vanished persisted debt means the payment already happened; do not
-    // pay it a second time from here.
-    if (pendingBoardProject.current && !inStorage) {
-      pendingBoardProject.current = false;
-      return;
-    }
-    if (!inStorage) return;
+    if (!pendingBoardProject.current && !inStorage) return;
+    // Round 5, item 7-C: this screen's own success owes its board a
+    // refresh, and the debt's disappearance from storage does NOT prove
+    // this screen's board was paid — another tab's board may have paid
+    // and cleared it (that refresh updates the other tab's display, not
+    // this one's), and the persisted debt may never have been written at
+    // all (storage failure at success time). Pay from here whenever the
+    // project becomes known while this detail is mounted; clearing the
+    // persisted form first when it is still present. (A same-tab board
+    // that already paid may make this a second GET — optional item A
+    // yields to not losing the refresh.)
     pendingBoardProject.current = false;
-    clearPendingBoardRefresh(jobId);
+    if (inStorage) clearPendingBoardRefresh(jobId);
     operations.recheck(projectRef.current, jobId, true);
   });
 
@@ -1365,6 +1406,25 @@ export function useApprovalRecovery(
         // holds, or — after that record vanished before the notification
         // was processed (review item 4-A) — the one it last attempted.
         const knownOp = held?.operation_id ?? lastAttempted.current?.operation_id ?? null;
+        // Round 5, item 4-A: a *changed* shared resolution is adopted
+        // regardless of which operation this screen holds or has already
+        // applied. The previous branching required `!knownOp` for this
+        // case, so a screen that had applied an older operation's
+        // outcome (and still held its record reference) silently dropped
+        // a newer operation's confirmed result when the notifications
+        // arrived batched. The only blocker is a *different* record that
+        // is still genuinely unconfirmed in storage right now: a newer
+        // operation is in flight, and the changed resolution belongs to
+        // an older one.
+        if (sharedChanged && shared && !appliedOps.current.has(shared.operation_id)) {
+          const blockedByUnconfirmed =
+            current &&
+            current.operation_id !== shared.operation_id &&
+            !loadConfirmedResolutionFor(jobId, current.operation_id);
+          if (!blockedByUnconfirmed) {
+            applyResolutionRef.current(shared.operation_id, shared.resolution, current);
+          }
+        }
         if (knownOp && !appliedOps.current.has(knownOp)) {
           // A resolution another screen confirmed for this very record is
           // shared ahead of the clear: adopt the outcome itself, so this
@@ -1390,7 +1450,20 @@ export function useApprovalRecovery(
           // operation's leftover (round 4, item 9): it proves nothing
           // about this screen, so suppression — not adoption — follows.
           if (shared && !appliedOps.current.has(shared.operation_id)) {
-            if (resolutionPredatesRecord(shared, lastAttempted.current)) {
+            if (
+              shared.operation_id !== lastAttempted.current.operation_id &&
+              !supersedingResolution(
+                jobId,
+                lastAttempted.current.operation_id,
+                lastAttempted.current.seq,
+                lastAttempted.current.saved_at,
+              )
+            ) {
+              // Not causally newer than this screen's own attempt: an
+              // older operation's leftover (round 5, item 9 — judged
+              // without timestamps, so old-format records and clock
+              // corrections cannot flip the answer). It proves nothing
+              // about this screen, so suppression — not adoption.
               externalPendingSince.current = Date.now();
               setExternalPending(true);
               setMessage("他の画面で承認結果が確定しました。最新の状態を確認しています。");
@@ -1437,6 +1510,22 @@ export function useApprovalRecovery(
     }
   }, [externalPending, detailReceived]);
 
+  // The shared resolution as it stood when the latest detail read landed
+  // on this screen (round 5, item 4-A): approve() compares against this
+  // snapshot to tell "a resolution this screen's displayed state already
+  // reflects" (a fresh approval against the re-read state is the user's
+  // own new decision) from "a resolution that landed after the displayed
+  // state" (the displayed waiting_approval is stale; the confirmed
+  // outcome must be adopted, never bypassed with a new operation_id).
+  const sharedAtDetailRead = useRef<{ operation_id: string; resolution: string } | null>(null);
+  useEffect(() => {
+    if (!detailReceived) return;
+    const shared = loadApprovalResolution(jobId);
+    sharedAtDetailRead.current = shared
+      ? { operation_id: shared.operation_id, resolution: shared.resolution }
+      : null;
+  }, [detailReceived, jobId]);
+
   // §5 recovery triggers: reopening the detail (any job state) and regaining
   // connectivity resend the same operation_id. A record adopted from another
   // screen is attempted once here; the manual button and "online" retry it.
@@ -1470,8 +1559,63 @@ export function useApprovalRecovery(
     // job, adopt it — never generate, save or send a second operation_id.
     const existing = loadUnconfirmedApproval(jobId);
     if (existing) {
-      setRecord(existing);
-      return;
+      // Round 5, item 8: a surviving record whose operation is already
+      // confirmed (its clear failed earlier) is not an unconfirmed
+      // record. Apply the confirmed outcome, retry the clear, and — when
+      // the clear now succeeds and the outcome is one the user may act on
+      // again (a definitive refusal or a target change, against a detail
+      // that still shows waiting_approval) — fall through and actually
+      // start the fresh approval this tap asked for, instead of leaving
+      // an enabled button that does nothing. When the clear still fails,
+      // say so and do not start: the stale record would suppress or
+      // collide with a new operation_id.
+      const confirmed = loadConfirmedResolutionFor(jobId, existing.operation_id);
+      if (!confirmed) {
+        setRecord(existing);
+        return;
+      }
+      applyResolutionRef.current(existing.operation_id, confirmed.resolution, existing, true);
+      if (
+        confirmed.resolution === "success" ||
+        confirmed.resolution === "invalid_state"
+      )
+        return;
+      let removed = false;
+      try {
+        removed = await clearUnconfirmedApproval(jobId, existing.operation_id);
+      } catch {
+        removed = false;
+      }
+      if (!removed && loadUnconfirmedApproval(jobId)) {
+        if (live.current)
+          setMessage(
+            "確定済みの承認記録を削除できなかったため、新しい承認を開始できませんでした。通信状態を確認してから、もう一度お試しください。",
+          );
+        return;
+      }
+      if (live.current) setRecord(loadUnconfirmedApproval(jobId));
+      // Fall through: start the fresh approval below.
+    } else {
+      // Round 5, item 4-A: starting a new approval must reconcile the
+      // shared confirmed result itself, not only the notifications that
+      // happened to arrive. A resolution that landed *after* this
+      // screen's latest detail read (and was never applied here) settles
+      // this job already: adopt it and do not send a new operation_id
+      // against a stale waiting_approval display. A resolution the
+      // latest detail read already reflects is different — the user is
+      // looking at the post-resolution state and deciding again.
+      const shared = loadApprovalResolution(jobId);
+      if (shared && !appliedOps.current.has(shared.operation_id)) {
+        const seenAtRead = sharedAtDetailRead.current;
+        const reflectedInDetail =
+          seenAtRead !== null &&
+          seenAtRead.operation_id === shared.operation_id &&
+          seenAtRead.resolution === shared.resolution;
+        if (!reflectedInDetail) {
+          applyResolutionRef.current(shared.operation_id, shared.resolution, null);
+          return;
+        }
+      }
     }
     // §4-2 fixed order: generate the ID, persist the record, and only after a
     // successful save send with that same ID. A failed save sends nothing.

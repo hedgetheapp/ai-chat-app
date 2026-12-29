@@ -12,7 +12,8 @@ import {
 } from "./api";
 import {
   clearPendingBoardRefresh,
-  loadApprovalResolution,
+  currentOrderSeq,
+  loadAllApprovalResolutions,
   loadPendingBoardRefreshes,
   subscribeUnconfirmedApprovals,
 } from "./approval-unconfirmed";
@@ -543,11 +544,27 @@ export class BoardStore {
   // to its arrival: a load that started before a confirmed approval
   // success may still carry the pre-approval state whenever it lands.
   private loadStartedAt = 0;
-  // Shared approval successes already evaluated by this board (item 7-B),
-  // and the coalesced refresh they may have scheduled.
+  // Causal counterpart of loadStartedAt (review round 5, item 7-A): the
+  // shared monotonic counter's value when the most recent head load
+  // started. A debt/resolution created after that point carries a larger
+  // seq and can never be discharged by this load, even if the device
+  // clock moved backwards in between (timestamps alone misjudge that).
+  private loadStartOrder = 0;
+  // Shared approval successes already *covered* by a load of this board
+  // (item 7-B), the ones still waiting for a covering load, and the
+  // coalesced refresh they may have scheduled. A resolution is marked
+  // handled only once a load that started after it has landed — marking
+  // it at first sight would lose the refresh when the ordering check
+  // itself was fooled (round 5, item 7-A).
   private readonly handledResolutions = new Set<string>();
+  private readonly pendingResolutions = new Map<string, { seq: number; at: number }>();
   private resolutionTimer: ReturnType<typeof setTimeout> | undefined;
-  private pendingResolutionAt = 0;
+  // Debts this store has already triggered a refresh for, keyed by the
+  // debt's causal identity: a debt is removed from storage only by a
+  // load that covers it, never by the store that merely observed it, so
+  // one board paying/clearing cannot silently discharge another board's
+  // still-unpaid debt (round 5, item 7-C).
+  private readonly triggeredDebts = new Set<string>();
 
   readonly operations: Operations;
   constructor(projectId: string, operations = standalone) {
@@ -624,7 +641,9 @@ export class BoardStore {
   // `pageArrivals` (item 7-C) carries the fetch start of cards an extra
   // page just delivered: a job that only became visible through that page
   // is judged against the page's start, not the head load's.
-  private payBoardRefreshDebts(pageArrivals?: Array<{ cards: Card[]; startedAt: number }>) {
+  private payBoardRefreshDebts(
+    pageArrivals?: Array<{ cards: Card[]; startedAt: number; startedOrder?: number }>,
+  ) {
     const data = this.state.data;
     if (!data || !this.running) return;
     const jobs = new Set(
@@ -638,9 +657,25 @@ export class BoardStore {
       const arrival = pageArrivals?.find((entry) =>
         entry.cards.some((card) => card.card_type === "job" && card.card_key === debt.job_id),
       );
-      const basis = arrival ? arrival.startedAt : this.loadStartedAt;
-      clearPendingBoardRefresh(debt.job_id);
-      if (basis < debt.at) needed = true;
+      // Coverage is judged causally when the debt carries a seq (round 5,
+      // item 7-A): a load/page that started before the debt was created
+      // does not cover it, whatever the wall clock says. Debts written
+      // before seq existed fall back to the start-time comparison.
+      const covered =
+        debt.seq !== undefined
+          ? (arrival ? (arrival.startedOrder ?? 0) : this.loadStartOrder) >= debt.seq
+          : (arrival ? arrival.startedAt : this.loadStartedAt) >= debt.at;
+      if (covered) {
+        // Only a covering load discharges the debt. A store that merely
+        // observed it leaves it in place for other boards (item 7-C).
+        clearPendingBoardRefresh(debt.job_id);
+        continue;
+      }
+      const key = `${debt.job_id}:${debt.seq ?? debt.at}`;
+      if (!this.triggeredDebts.has(key)) {
+        this.triggeredDebts.add(key);
+        needed = true;
+      }
     }
     if (needed && !document.hidden) void this.refresh();
   }
@@ -661,23 +696,52 @@ export class BoardStore {
         .filter((card) => card.card_type === "job")
         .map((card) => card.card_key),
     );
-    for (const jobId of jobs) {
-      const shared = loadApprovalResolution(jobId);
-      if (shared?.resolution !== "success") continue;
-      const key = `${jobId}:${shared.operation_id}`;
+    // Round 5, item 7-B: watch every shared success, not only the ones
+    // whose job card this board has already loaded. A success addressed
+    // to this board's project (the project saved in the record at send
+    // time, carried by the resolution) owes this board a re-read even
+    // when the job sits on an unloaded page — the board's totals include
+    // it. Resolutions without a project (older records) keep the
+    // loaded-card rule.
+    for (const shared of loadAllApprovalResolutions()) {
+      if (shared.resolution !== "success") continue;
+      const addressed =
+        shared.project_id !== undefined
+          ? shared.project_id === this.project
+          : jobs.has(shared.job_id);
+      if (!addressed) continue;
+      const key = `${shared.job_id}:${shared.operation_id}`;
       if (this.handledResolutions.has(key)) continue;
-      this.handledResolutions.add(key);
-      if (this.loadStartedAt < shared.at) {
-        this.pendingResolutionAt = Math.max(this.pendingResolutionAt, shared.at);
+      // Covered only by a load that *started after* the success was
+      // published — judged by the causal seq when present (item 7-A),
+      // never discharged merely for having been seen.
+      const covered =
+        shared.seq > 0 ? this.loadStartOrder >= shared.seq : this.loadStartedAt >= shared.at;
+      if (covered) {
+        this.handledResolutions.add(key);
+        this.pendingResolutions.delete(key);
+        continue;
       }
+      this.pendingResolutions.set(key, { seq: shared.seq, at: shared.at });
     }
-    if (!this.pendingResolutionAt) return;
+    if (!this.pendingResolutions.size) return;
     clearTimeout(this.resolutionTimer);
     this.resolutionTimer = setTimeout(() => {
-      const at = this.pendingResolutionAt;
-      this.pendingResolutionAt = 0;
       if (!this.running || document.hidden) return;
-      if (this.loadStartedAt >= at) return;
+      // A load started after the pending resolutions (e.g. the detail's
+      // own direct recheck, optional item A) may already cover them:
+      // re-evaluate coverage instead of doubling the GET.
+      for (const [key, pending] of this.pendingResolutions) {
+        const covered =
+          pending.seq > 0
+            ? this.loadStartOrder >= pending.seq
+            : this.loadStartedAt >= pending.at;
+        if (covered) {
+          this.handledResolutions.add(key);
+          this.pendingResolutions.delete(key);
+        }
+      }
+      if (!this.pendingResolutions.size) return;
       void this.refresh();
     }, 0);
   }
@@ -933,6 +997,7 @@ export class BoardStore {
     const { signal } = this.generation;
     const version = beginRead();
     this.loadStartedAt = Date.now();
+    this.loadStartOrder = currentOrderSeq();
     this.update({ loading: true });
     try {
       const head = await fetchBoard(this.project, signal);
@@ -1014,6 +1079,7 @@ export class BoardStore {
       version: number;
       received: number;
       startedAt: number;
+      startedOrder: number;
     }> = [];
     try {
       while (count < target) {
@@ -1024,6 +1090,7 @@ export class BoardStore {
         cursors.add(cursor);
         const version = beginRead();
         const startedAt = Date.now();
+        const startedOrder = currentOrderSeq();
         const page = await fetchBoardCards(this.project, member, group, cursor, signal);
         if (signal.aborted) return;
         const received = Date.now();
@@ -1041,7 +1108,7 @@ export class BoardStore {
           (!part.groups[group].omitted_count && page.has_more)
         )
           throw new PageConflict();
-        arrivals.push({ cards: added, version, received, startedAt });
+        arrivals.push({ cards: added, version, received, startedAt, startedOrder });
         data = next;
         count++;
       }
