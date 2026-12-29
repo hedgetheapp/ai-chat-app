@@ -14,6 +14,7 @@ export function useDocumentLeave(
   routeEnabled = true,
   waitForSave = false,
   captureRouteDiscard?: () => () => boolean,
+  canOfferSave = true,
 ) {
   const [local, setLocal] = useState<(() => void) | null>(null);
   const [routePending, setRoutePending] = useState(false);
@@ -66,6 +67,7 @@ export function useDocumentLeave(
   }
   return {
     finishRoute,
+    routePending,
     waitingToLeave: routePending && waitForSave,
     ask: (fn: () => void) => {
       if (dirty()) setLocal(() => fn);
@@ -75,7 +77,7 @@ export function useDocumentLeave(
       <CloseConfirmDialog
         request={
           local || (routePending && !waitForSave)
-            ? { key: "note:edit", title: "ノート", hasSaveHandler: true }
+            ? { key: "note:edit", title: "ノート", hasSaveHandler: canOfferSave }
             : null
         }
         onCancel={() => finish(false)}
@@ -106,7 +108,13 @@ export function CreateForm({
   ordinaryOnly = false,
 }: {
   locked?: boolean;
-  placement?: { target: HTMLElement | null; retain: (keep: boolean) => void };
+  placement?: {
+    target: HTMLElement | null;
+    retain: (keep: boolean) => void;
+    refuse: () => void;
+    canSaveHidden: () => boolean;
+    confirmHidden: (signal: AbortSignal) => Promise<boolean>;
+  };
   onOpenCreated?: (id: string) => void;
   ordinaryOnly?: boolean;
   transferred?: () => void;
@@ -129,6 +137,7 @@ export function CreateForm({
     lock = useRef(false),
     done = useRef(false),
     live = useRef(true),
+    probe = useRef<AbortController | null>(null),
     paneSave = useRef<() => Promise<boolean>>(async () => false),
     pos = useRef({ a: 0, z: 0, top: 0 }),
     navigate = useNavigate();
@@ -148,9 +157,6 @@ export function CreateForm({
     dirty && !done.current,
   );
   const edits = useRef(0);
-  useLayoutEffect(() => {
-    placement?.retain(!done.current && (dirty || busy || unknown));
-  });
   const leave = useDocumentLeave(
     () => !done.current && dirty,
     () => save(false),
@@ -166,7 +172,13 @@ export function CreateForm({
           };
         }
       : undefined,
+    !placement || !locked || placement.canSaveHidden(),
   );
+  useLayoutEffect(() => {
+    // A confirmed hidden POST can make the form clean before the dialog's
+    // awaited continuation resumes the held navigation. Keep that resolver alive.
+    placement?.retain(leave.routePending || (!done.current && (dirty || busy || unknown)));
+  });
   paneSave.current = () => (done.current ? Promise.resolve(true) : save(false));
   const register = pane?.registerSaveHandler;
   useEffect(() => register?.(() => paneSave.current()), [register]);
@@ -174,6 +186,7 @@ export function CreateForm({
     live.current = true;
     return () => {
       live.current = false;
+      probe.current?.abort();
     };
   }, []);
   const edit = () => {
@@ -185,14 +198,34 @@ export function CreateForm({
     E("");
   };
   async function save(open = true) {
-    if (locked || lock.current || done.current || !title.trim()) return false;
+    const hidden = locked && !open && placement?.canSaveHidden() === true;
+    if ((locked && !hidden) || lock.current || done.current || !title.trim()) return false;
     lock.current = true;
     L(true);
     if (open) setDirectSavePending(true);
     E("");
-    if (!id.current) id.current = crypto.randomUUID();
-    const operation_id = id.current;
     try {
+      if (hidden && placement) {
+        const ctl = new AbortController();
+        probe.current = ctl;
+        // The closed pane has no current list reader. Read both the concrete
+        // membership/write gate and scoped list before sending, then check owner again.
+        try {
+          if (!(await placement.confirmHidden(ctl.signal))) return false;
+          if (ctl.signal.aborted || !live.current || !placement.canSaveHidden()) return false;
+          const rows = await listing(project, false, ctl.signal);
+          if (new Set(rows.map((d) => d.id)).size !== rows.length) return false;
+        } catch (e) {
+          if (live.current && e instanceof Refusal && (e.status === 401 || e.status === 403))
+            placement.refuse();
+          return false;
+        } finally {
+          if (probe.current === ctl) probe.current = null;
+        }
+        if (ctl.signal.aborted || !live.current || !placement.canSaveHidden()) return false;
+      }
+      if (!id.current) id.current = crypto.randomUUID();
+      const operation_id = id.current;
       const d = await write("documents", "POST", {
         operation_id,
         title,
@@ -245,8 +278,10 @@ export function CreateForm({
     if (!unknown || lock.current || !id.current) return;
     lock.current = true;
     L(true);
+    const ctl = new AbortController();
+    probe.current = ctl;
     try {
-      const rows = await listing(project, false, new AbortController().signal);
+      const rows = await listing(project, false, ctl.signal);
       if (!live.current) return;
       const result = rows.find(
         (d) =>
@@ -255,22 +290,22 @@ export function CreateForm({
           d.doc_kind === kind &&
           d.doc_status === status,
       );
-      if (result) {
-        notice(result.id);
-        found(result.id);
-        done.current = true;
-        if (placement) {
-          T("");
-          B("");
-        }
-        transferred?.();
-        E("同じ内容の作成済み文書を確認しました。");
-      } else E("一覧ではまだ確認できません。同じ入力で再試行できます。");
-    } catch {
-      E("一覧を取得できず、まだ確認できません。");
+      E(
+        result
+          ? "同じ内容の文書はありますが、今回の作成かは確認できていません。同じ入力で再試行できます。"
+          : "一覧ではまだ確認できません。同じ入力で再試行できます。",
+      );
+    } catch (e) {
+      if (!live.current || ctl.signal.aborted) return;
+      if (e instanceof Refusal && (e.status === 401 || e.status === 403)) {
+        U(false);
+        E(`一覧の確認が拒否されました：${e.code}`);
+        placement?.refuse();
+      } else E("一覧を取得できず、まだ確認できません。");
     } finally {
+      if (probe.current === ctl) probe.current = null;
       lock.current = false;
-      L(false);
+      if (live.current) L(false);
     }
   }
   const surface = (

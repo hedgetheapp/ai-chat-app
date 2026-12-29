@@ -105,7 +105,16 @@ function BoundNotes({
   const visiblePanel = useRef<HTMLDivElement>(null);
   const renderEpoch = noticeEpoch.current;
   const readOwner = useRef<string | undefined>(undefined);
-  const [state, settle] = useState<ListState>({ seq: 0, reason: "reading" });
+  const { form, opened, refusals } = usePanelCreateState(slot);
+  const [readState, settle] = useState<ListState & { refusals: number }>({
+    seq: 0,
+    reason: "reading",
+    refusals,
+  });
+  // A denial observed by the other reader invalidates cached and in-flight
+  // evidence immediately. Only a subsequently started read can restore it.
+  const state: ListState =
+    readState.refusals === refusals ? readState : { seq, reason: "forbidden" };
   const [wanted, want] = useState(() => choices.get(scopeKey));
   const [held, retain] = useState<EditorRecord | null>(null);
   const [heldTarget, retainTarget] = useState<EditorRecord | null>(null);
@@ -129,7 +138,6 @@ function BoundNotes({
     });
   const [floors, setFloors] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [drawer, draw] = useState<"closed" | "open" | "closing">("closed");
-  const { form, opened } = usePanelCreateState(slot);
   const creating = form !== 0;
   const [createdId, setCreatedId] = useState<string | null>(null);
   const [openNotice, setOpenNotice] = useState("");
@@ -161,6 +169,7 @@ function BoundNotes({
     const ctl = new AbortController();
     const detailRevision = pendingDetailRevision.current;
     const startedAt = noticeEpoch.current;
+    const readRefusals = slot.read().refusals;
     void updates
       .read(() => listing(scope.project, false, ctl.signal))
       .then(
@@ -168,11 +177,11 @@ function BoundNotes({
           if (ctl.signal.aborted) return;
           if (startedAt === noticeEpoch.current) setChangedIds(null);
           if (docs.some((d) => d.project_id !== scope.project)) {
-            settle({ seq, reason: "unknown" });
+            settle({ refusals: readRefusals, seq, reason: "unknown" });
             return;
           }
           if (new Set(docs.map((d) => d.id)).size !== docs.length) {
-            settle({ seq, reason: "unknown" });
+            settle({ refusals: readRefusals, seq, reason: "unknown" });
             return;
           }
           const rows = visibleNotes(
@@ -193,11 +202,12 @@ function BoundNotes({
               revision,
             }),
           );
-          settle({ seq, rows, detailRevision });
+          settle({ refusals: readRefusals, seq, rows, detailRevision });
         },
         (error) => {
           if (!ctl.signal.aborted)
             settle({
+              refusals: readRefusals,
               seq,
               reason:
                 error instanceof Refusal && (error.status === 403 || error.status === 401)
@@ -207,7 +217,7 @@ function BoundNotes({
         },
       );
     return () => ctl.abort();
-  }, [scope.project, seq, updates]);
+  }, [scope.project, seq, updates, slot]);
 
   const rows = !changedIds && state.seq === seq && "rows" in state ? state.rows : null;
   const requested = incoming && incoming.project === scope.project ? incoming : null;
@@ -250,7 +260,7 @@ function BoundNotes({
       ? heldTarget
       : null;
   const replaceable = () => !base || controls.current.get(base.id)?.canReplace() === true;
-  const replacementAllowed = !creating && !createdId && replaceable();
+  const replacementAllowed = !creating && !opened && !createdId && replaceable();
   // Stage a different final editor alongside the existing one. Do not dispose
   // the latter before adoption. Same-ID target uses its existing instance.
   const staged = requested && !requested.adopted;
@@ -297,18 +307,18 @@ function BoundNotes({
   }, [selected, rows, visible, scope.locked, requested, drawer, renderEpoch]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: replaceable は呼び出し時点の現在値（ref と base）を読むプローブで、依存に入れると毎 render の再実行が createdId の一度きりの消費と競合するため、消費に必要な値だけを依存に固定する
   useLayoutEffect(() => {
-    if (!createdId) return;
+    if (!createdId || createdId !== opened || !visible) return;
     if (
-      !visible ||
       scope.locked ||
       requested ||
-      (state.seq === seq && "reason" in state && state.reason !== "reading")
+      (state.seq === seq && "reason" in state && state.reason === "forbidden")
     ) {
+      if (!slot.takeOpen(createdId)) return;
       setCreatedId(null);
       setOpenNotice("保存済みです。表示できる状態を確認して一覧から開いてください。");
       return;
     }
-    if (!rows) return;
+    if (!rows || noticeEpoch.current !== renderEpoch || !slot.takeOpen(createdId)) return;
     setCreatedId(null);
     if (
       !rows.some((row) => row.id === createdId) ||
@@ -325,6 +335,9 @@ function BoundNotes({
     want(createdId);
   }, [
     createdId,
+    opened,
+    slot,
+    renderEpoch,
     rows,
     visible,
     scope.locked,
@@ -339,7 +352,7 @@ function BoundNotes({
   useLayoutEffect(() => {
     if (!requested) {
       if (heldTarget) retainTarget(null);
-      if (rows && !createdId && baseRow && wanted !== baseRow.id) {
+      if (rows && !opened && !createdId && baseRow && wanted !== baseRow.id) {
         choices.set(scopeKey, baseRow.id);
         want(baseRow.id);
       }
@@ -400,6 +413,7 @@ function BoundNotes({
     replacementAllowed,
     nextRow,
     heldTarget,
+    opened,
     createdId,
   ]);
   useLayoutEffect(() => {
@@ -452,6 +466,7 @@ function BoundNotes({
         visible &&
         !requested &&
         !scope.locked &&
+        !opened &&
         !createdId &&
         !creating &&
         !failedDetails.has(id) &&
@@ -483,14 +498,20 @@ function BoundNotes({
   const reason = state.seq === seq && "reason" in state ? state.reason : "reading";
   const locked = !visible || scope.locked || !rows || !!requested;
   useLayoutEffect(() => {
-    slot.access(locked);
+    slot.access(locked, !visible, !!requested);
     if (reason === "forbidden") slot.revoke();
-  }, [slot, locked, reason]);
+  }, [slot, locked, reason, visible, requested]);
   useLayoutEffect(() => {
-    if (!visible || !opened || reason === "forbidden" || !slot.takeOpen(opened)) return;
+    if (!opened || !visible) {
+      if (createdId) setCreatedId(null);
+      return;
+    }
+    if (createdId === opened || reason === "forbidden") return;
+    // Only this read cycle belongs to this mount. The durable intent stays in
+    // the membership slot until a settled decision or revocation.
     setCreatedId(opened);
     reload((n) => n + 1);
-  }, [slot, opened, visible, reason]);
+  }, [opened, visible, reason, createdId]);
 
   const feedback = rows
     ? rows.length === 0
@@ -510,7 +531,7 @@ function BoundNotes({
           aria-expanded={drawer !== "closed"}
           aria-haspopup="dialog"
           aria-label="ノート一覧を開く"
-          disabled={creating || !!createdId}
+          disabled={creating || !!opened || !!createdId}
           onClick={() => {
             focusCreated.current = null;
             draw("open");

@@ -6,11 +6,16 @@ import { DocumentList } from "../documents/document-list-screen";
 import { NotesWorkspace } from "../documents/notes-workspace";
 import { PanelCreateHost } from "../frame/panel-create-host";
 import { defaults, layout } from "../frame/v2/panes";
+import { Refusal } from "../tasks/api";
 import { CompanionNotes } from "./companion-notes";
 
 const f = vi.hoisted(() => ({
   ids: [] as string[],
   mode: "ok",
+  list: null as null | (() => Promise<void>),
+  same: false,
+  conversation: vi.fn(),
+  opened: vi.fn(),
   canReplace: true,
   nav: vi.fn(),
   posts: vi.fn(),
@@ -37,12 +42,16 @@ vi.mock("@tanstack/react-router", () => ({
     f.shellGo = shouldBlockFn;
   },
 }));
+vi.mock("./api", async (imp) => ({
+  ...(await imp<typeof import("./api")>()),
+  fetchConversationDetail: f.conversation,
+}));
 vi.mock("../documents/documents-api", async (imp) => {
   const m = await imp<typeof import("../documents/documents-api")>();
   const { Refusal } = await import("../tasks/api");
   const row = (id: string) => ({
     id,
-    title: id,
+    title: f.same && id === "old" ? "test" : id,
     revision: 1,
     project_id: "p",
     doc_kind: "project_note",
@@ -61,7 +70,11 @@ vi.mock("../documents/documents-api", async (imp) => {
         return () => w.removeEventListener("notes:document-updated", cb);
       },
     }),
-    listing: async () => f.ids.map(row),
+    listing: async () => {
+      const rows = f.ids.map(row);
+      await f.list?.();
+      return rows;
+    },
     write: async (_path: string, _method: string, data: unknown) => {
       f.posts(data);
       if (f.defer)
@@ -119,6 +132,9 @@ vi.mock("../documents/document-detail-screen", () => ({
     readScope: { displayAllowed: boolean };
   }) => {
     const [draft, setDraft] = useState(id);
+    useEffect(() => {
+      if (id === "new" && readScope.displayAllowed) f.opened(id);
+    }, [id, readScope.displayAllowed]);
     const reg = registerPanelControl ?? registerCentralControl;
     useLayoutEffect(() => {
       reg?.(id, {
@@ -134,7 +150,7 @@ vi.mock("../documents/document-detail-screen", () => ({
     return readScope.displayAllowed ? (
       <input
         className="s18-heading-title"
-        aria-label={"本文 " + id}
+        aria-label={`本文 ${id}`}
         value={draft}
         onChange={(e) => setDraft(e.currentTarget.value)}
       />
@@ -184,6 +200,17 @@ beforeEach(() => {
   f.shellGo = null;
   f.waiting = null;
   f.defer = false;
+  f.list = null;
+  f.same = false;
+  f.opened.mockReset();
+  f.conversation.mockReset().mockResolvedValue({
+    id: "c",
+    project_id: "p",
+    scope_type: "project_stream",
+    is_archived: 0,
+    project_status: "active",
+    project_is_archived: false,
+  });
 });
 afterEach(cleanup);
 describe("作成の実入口、隔離されたHTTP・編集所有者", () => {
@@ -308,6 +335,7 @@ describe("作成の実入口、隔離されたHTTP・編集所有者", () => {
       }),
     );
     expect(f.posts).toHaveBeenCalledTimes(1);
+    expect(f.nav).toHaveBeenCalledTimes(1);
   });
   it("保留中のシェル遷移をホストのオープンより優先", async () => {
     f.defer = true;
@@ -352,10 +380,16 @@ it("フレームのview.right条件相当の折りたたみ・再展開で未保
   );
 });
 
-function ResponsivePanel({ membership = "c" }: { membership?: string | null }) {
+function ResponsivePanel({
+  membership = "c",
+  locked = false,
+}: {
+  membership?: string | null;
+  locked?: boolean;
+}) {
   const [width, set] = useState(1280);
   const [choices] = useState(() => new Map<string, string>());
-  const s = membership === null ? null : { ...scope, conversation: membership };
+  const s = membership === null ? null : { ...scope, conversation: membership, locked };
   const view = layout(width, defaults());
   return (
     <PanelCreateHost scope={s}>
@@ -511,4 +545,203 @@ it("フォームが畳まれていてもシェル離脱の取消と明示破棄�
   await screen.findByLabelText("本文 old");
   expect(screen.queryByLabelText("作成タイトル")).toBeNull();
   expect(f.posts).not.toHaveBeenCalled();
+});
+
+describe("Fix-V : POSTの証拠・所属の失効・離脱・再展開", () => {
+  it.each(["panel", "center", "route"] as const)(
+    "%s: 同内容の既存文書は今回のPOSTの証拠ではない",
+    async (side) => {
+      f.same = true;
+      f.mode = "unknown";
+      mount(side);
+      await create(side);
+      await screen.findByText(/作成できたか確認できません/);
+      click("一覧で確認する");
+      await screen.findByText(/同じ内容.*今回.*確認でき/);
+      expect((screen.getByLabelText("作成タイトル") as HTMLInputElement).value).toBe("test");
+      expect(screen.queryByText("作成済みの文書を開く")).toBeNull();
+      expect(f.nav).not.toHaveBeenCalled();
+      f.mode = "ok";
+      click("保存");
+      if (side === "route") await waitFor(() => expect(f.nav).toHaveBeenCalledOnce());
+      else await screen.findByLabelText("本文 new");
+      expect(f.posts).toHaveBeenCalledTimes(2);
+      expect(f.posts.mock.calls[0]?.[0]?.operation_id).toBeTruthy();
+      expect(f.posts.mock.calls[1]).toEqual(f.posts.mock.calls[0]);
+    },
+  );
+  it.each([401, 403, 0])("右フォーム側の一覧: %i", async (status) => {
+    f.mode = "unknown";
+    render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "draft" } });
+    click("保存");
+    await screen.findByText(/作成できたか確認できません/);
+    f.list = async () => {
+      throw status ? new Refusal(status, "denied", undefined) : Error("offline");
+    };
+    click("一覧で確認する");
+    if (status) {
+      await waitFor(() => expect(screen.queryByLabelText("作成タイトル")).toBeNull());
+      await screen.findByText("この所属のノートは閲覧できません");
+      expect(screen.queryByLabelText("本文 old")).toBeNull();
+    } else await screen.findByText(/一覧を取得できず/);
+    f.list = null;
+    click("狭幅");
+    click("広幅");
+    if (status) {
+      await screen.findByLabelText("本文 old");
+      expect(screen.queryByLabelText("作成タイトル")).toBeNull();
+    } else {
+      expect(((await screen.findByLabelText("作成タイトル")) as HTMLInputElement).value).toBe(
+        "draft",
+      );
+      expect(screen.getByRole("button", { name: "一覧で確認する" })).toBeTruthy();
+    }
+    expect(f.posts).toHaveBeenCalledTimes(1);
+  });
+  it.each(["center", "route"] as const)("%s: 照合401は明示拒否", async (side) => {
+    f.mode = "unknown";
+    mount(side);
+    await create(side);
+    await screen.findByText(/作成できたか確認できません/);
+    f.list = async () => {
+      throw new Refusal(401, "denied", undefined);
+    };
+    click("一覧で確認する");
+    await screen.findByText(/denied/);
+    expect(screen.queryByText("一覧で確認する")).toBeNull();
+    expect((screen.getByLabelText("作成タイトル") as HTMLInputElement).value).toBe("test");
+  });
+  it("隠れたまま権限を再確認して同じIDで一度再送し、成功後だけ離脱", async () => {
+    f.mode = "unknown";
+    render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "retry" } });
+    click("保存");
+    await screen.findByText(/作成できたか確認できません/);
+    click("狭幅");
+    let result: boolean | Promise<boolean> | undefined;
+    act(() => {
+      result = f.shellGo?.();
+    });
+    f.mode = "ok";
+    f.defer = true;
+    click("保存して閉じる");
+    await waitFor(() => expect(f.posts).toHaveBeenCalledTimes(2));
+    expect(f.conversation).toHaveBeenCalledTimes(1);
+    expect(f.posts.mock.calls[1]).toEqual(f.posts.mock.calls[0]);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    await act(async () => f.waiting?.());
+    expect(await result).toBe(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(f.opened).not.toHaveBeenCalled();
+  });
+  it.each([
+    "owner",
+    "archive",
+    "unknown",
+    "wrong-project",
+    "list-offline",
+    "duplicate-list",
+    "post-unknown",
+  ])("隠れた離脱の保存は %s で先に進めない", async (mode) => {
+    const m = render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "keep" } });
+    click("狭幅");
+    if (mode === "duplicate-list") f.ids.push("old");
+    if (mode === "owner") m.rerender(<ResponsivePanel locked />);
+    if (mode === "archive" || mode === "wrong-project")
+      f.conversation.mockResolvedValue({
+        id: "c",
+        scope_type: "project_stream",
+        project_id: mode === "archive" ? "p" : "q",
+        is_archived: 0,
+        project_status: mode === "archive" ? "archived" : "active",
+      });
+    if (mode === "unknown") f.conversation.mockRejectedValue(Error("offline"));
+    if (mode === "list-offline")
+      f.list = async () => {
+        throw Error("offline");
+      };
+    if (mode === "post-unknown") f.mode = "unknown";
+    let result: boolean | Promise<boolean> | undefined;
+    act(() => {
+      result = f.shellGo?.();
+    });
+    const save = screen.queryByRole("button", { name: "保存して閉じる" });
+    if (save) {
+      fireEvent.click(save);
+      await screen.findByRole("alert");
+    }
+    expect(f.posts).toHaveBeenCalledTimes(mode === "post-unknown" ? 1 : 0);
+    click("キャンセル");
+    expect(await result).toBe(true);
+    f.list = null;
+    if (mode === "duplicate-list") f.ids = ["old"];
+    click("広幅");
+    expect(((await screen.findByLabelText("作成タイトル")) as HTMLInputElement).value).toBe("keep");
+  });
+  it("隠れた一覧の返答前に現在の所属が閲覧専用へ変わるとPOSTしない", async () => {
+    const m = render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "new draft" } });
+    click("狭幅");
+    let resume: (() => void) | undefined;
+    f.list = () =>
+      new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+    let route: boolean | Promise<boolean> | undefined;
+    act(() => {
+      route = f.shellGo?.();
+    });
+    click("保存して閉じる");
+    await waitFor(() => expect(resume).toBeTypeOf("function"));
+    m.rerender(<ResponsivePanel locked />);
+    await act(async () => resume?.());
+    await screen.findByRole("alert");
+    expect(f.posts).not.toHaveBeenCalled();
+    click("キャンセル");
+    expect(await route).toBe(true);
+  });
+  it("成功IDの所属一覧が一時的に不明でも再確認で一度だけ引き継ぐ", async () => {
+    render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "retry the list" } });
+    f.list = async () => {
+      throw Error("offline");
+    };
+    click("保存");
+    await screen.findByText("ノート一覧を確認できません");
+    expect(screen.queryByLabelText("本文 new")).toBeNull();
+    f.list = null;
+    click("一覧を再確認");
+    await screen.findByLabelText("本文 new");
+    expect(f.opened).toHaveBeenCalledTimes(1);
+    expect(f.posts).toHaveBeenCalledTimes(1);
+  });
+  it("再確認の途中で再マウントしても、古い一覧では開かず有効な新一覧で一度だけ開く", async () => {
+    render(<ResponsivePanel />);
+    fireEvent.change(await startPanel(), { target: { value: "handoff" } });
+    const reads: (() => void)[] = [];
+    f.list = () => new Promise<void>((resolve) => reads.push(resolve));
+    click("保存");
+    await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    const old = reads.splice(0);
+    click("狭幅");
+    click("広幅");
+    await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    await act(async () =>
+      old.forEach((r) => {
+        r();
+      }),
+    );
+    expect(screen.queryByLabelText("本文 new")).toBeNull();
+    f.list = null;
+    await act(async () =>
+      reads.splice(0).forEach((r) => {
+        r();
+      }),
+    );
+    await screen.findByLabelText("本文 new");
+    expect(f.opened).toHaveBeenCalledTimes(1);
+    expect(f.posts).toHaveBeenCalledTimes(1);
+  });
 });

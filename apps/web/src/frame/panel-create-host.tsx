@@ -4,10 +4,13 @@ import {
   useContext,
   useLayoutEffect,
   useMemo,
+  useRef,
   useSyncExternalStore,
 } from "react";
+import { ConversationApiError, fetchConversationDetail } from "../conversation/api";
 import type { NoteScope } from "../conversation/thread-workspace";
 import { CreateForm } from "../documents/document-create-form";
+import { Refusal } from "../tasks/api";
 
 const keyFor = (scope: NoteScope | null) =>
   scope && JSON.stringify([scope.project, scope.conversation]);
@@ -23,6 +26,9 @@ class PanelCreateSlot {
     form: 0,
     target: null as HTMLElement | null,
     locked: true,
+    hidden: true,
+    competing: false,
+    refusals: 0,
     opened: null as string | null,
   };
   constructor(readonly scope: string | null) {}
@@ -44,8 +50,13 @@ class PanelCreateSlot {
       ...(!target ? { locked: true, form: this.keep ? this.value.form : 0 } : {}),
     });
   };
-  access = (locked: boolean) => {
-    if (locked !== this.value.locked) this.change({ locked });
+  access = (locked: boolean, hidden: boolean, competing: boolean) => {
+    if (
+      locked !== this.value.locked ||
+      hidden !== this.value.hidden ||
+      competing !== this.value.competing
+    )
+      this.change({ locked, hidden, competing });
   };
   start = () => {
     if (this.value.form || !this.scope || !this.value.target || this.value.locked) return;
@@ -62,9 +73,14 @@ class PanelCreateSlot {
     this.keep = false;
     this.change({ form: 0, opened });
   };
-  revoke = () => {
+  revoke = (deniedByForm = false) => {
     this.keep = false;
-    if (this.value.form || this.value.opened) this.change({ form: 0, opened: null });
+    if (deniedByForm || this.value.form || this.value.opened)
+      this.change({
+        form: 0,
+        opened: null,
+        ...(deniedByForm ? { locked: true, refusals: this.value.refusals + 1 } : {}),
+      });
   };
   takeOpen(id: string) {
     if (this.value.opened !== id) return false;
@@ -79,8 +95,24 @@ export function usePanelCreateSlot() {
 export function usePanelCreateState(slot: PanelCreateSlot) {
   return useSyncExternalStore(slot.listen, slot.read, slot.read);
 }
-function Owner({ slot, project }: { slot: PanelCreateSlot; project: string | null }) {
+function Owner({ slot, scope }: { slot: PanelCreateSlot; scope: NoteScope }) {
   const { form, target, locked } = usePanelCreateState(slot);
+  const { project } = scope;
+  const latest = useRef(scope);
+  useLayoutEffect(() => {
+    latest.current = scope;
+  }, [scope]);
+  const sameOwner = () => form !== 0 && slot.read().form === form;
+  const canSaveHidden = () => {
+    const state = slot.read();
+    return (
+      sameOwner() &&
+      !latest.current.locked &&
+      !scope.locked &&
+      !state.competing &&
+      (!state.target || state.hidden)
+    );
+  };
   if (!form) return null;
   return (
     <CreateForm
@@ -91,7 +123,36 @@ function Owner({ slot, project }: { slot: PanelCreateSlot; project: string | nul
       locked={locked}
       cancel={() => slot.end(form)}
       onOpenCreated={(id) => slot.end(form, id)}
-      placement={{ target, retain: (keep) => slot.retain(form, keep) }}
+      placement={{
+        target,
+        retain: (keep) => slot.retain(form, keep),
+        refuse: () => {
+          if (sameOwner()) slot.revoke(true);
+        },
+        canSaveHidden,
+        confirmHidden: async (signal) => {
+          if (!canSaveHidden()) return false;
+          try {
+            const d = await fetchConversationDetail(scope.conversation, signal);
+            return (
+              !signal.aborted &&
+              canSaveHidden() &&
+              d.id === scope.conversation &&
+              d.project_id === project &&
+              d.is_archived === 0 &&
+              (project === null
+                ? d.scope_type === "main" && d.project_status === null
+                : d.scope_type === "project_stream" &&
+                  d.project_status === "active" &&
+                  d.project_is_archived === false)
+            );
+          } catch (e) {
+            if (e instanceof ConversationApiError && (e.status === 401 || e.status === 403))
+              throw new Refusal(e.status, e.code ?? "forbidden", undefined);
+            throw e;
+          }
+        },
+      }}
     />
   );
 }
@@ -108,7 +169,7 @@ export function PanelCreateHost({
   return (
     <Context.Provider value={slot}>
       {children}
-      {scope && <Owner key={key} slot={slot} project={scope.project} />}
+      {scope && <Owner key={key} slot={slot} scope={scope} />}
     </Context.Provider>
   );
 }
