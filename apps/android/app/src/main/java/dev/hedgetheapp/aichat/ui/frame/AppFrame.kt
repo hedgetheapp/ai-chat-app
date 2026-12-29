@@ -135,6 +135,7 @@ internal fun NavigationFrame(
         val groups = remember(projects, chats) { groupDrawer(projects, chats) }
         val dest = nav.destination
         val tab = tabFor(dest)
+        val vm = if (dest is AppDestination.Conversation) rememberHeaderVm(services, holder::expireOnce) else null
         val imeVisible = WindowInsets.isImeVisible
         var confirmLogout by remember { mutableStateOf(false) }
         fun fromDrawer(d: AppDestination) {
@@ -154,13 +155,25 @@ internal fun NavigationFrame(
                 }
             }) {
                 Scaffold(topBar = {
-                    Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-                        .height(52.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { scope.launch { drawer.open() } }) {
-                            Icon(LucideIcons.Menu, contentDescription = "メニュー")
+                    Column {
+                        Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                            .height(52.dp), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { scope.launch { drawer.open() } }) {
+                                Icon(LucideIcons.Menu, contentDescription = "メニュー")
+                            }
+                            Row(Modifier.weight(1f).padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(destinationTitle(dest, projects, chats, appName), Modifier.weight(1f, fill = false),
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                                if (vm != null) VmDot(vm)
+                            }
+                            if (dest is AppDestination.Conversation) {
+                                val source = headerSource(dest.conversationId, chats)
+                                if (source != null) key(dest.conversationId, source) {
+                                    HeaderMembers(services, source, holder::expireOnce)
+                                }
+                            }
                         }
-                        Text(destinationTitle(dest, projects, chats, appName), Modifier.weight(1f).padding(end = 12.dp),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                        vm?.warning?.let { VmWarning(it) }
                     }
                 }, bottomBar = {
                     if (tab != null && !imeVisible) TabBar(tab) { t ->

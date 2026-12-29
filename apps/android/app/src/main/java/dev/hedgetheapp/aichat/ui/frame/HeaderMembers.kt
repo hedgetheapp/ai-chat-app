@@ -1,0 +1,175 @@
+package dev.hedgetheapp.aichat.ui.frame
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.findViewTreeLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import dev.hedgetheapp.aichat.core.model.Conversation
+import dev.hedgetheapp.aichat.core.network.ApiResult
+import dev.hedgetheapp.aichat.core.network.HttpKind
+import dev.hedgetheapp.aichat.ui.conversation.Member
+import dev.hedgetheapp.aichat.ui.conversation.MemberColor
+import dev.hedgetheapp.aichat.ui.conversation.MembersApi
+import dev.hedgetheapp.aichat.ui.session.AppServices
+import dev.hedgetheapp.aichat.ui.theme.ChatColor
+import java.text.BreakIterator
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+internal sealed interface HeaderSource {
+    data object Main : HeaderSource
+    data class Project(val id: String) : HeaderSource
+}
+
+// A missing drawer row or a null project alone is not evidence of the main conversation.
+internal fun headerSource(id: String, chats: List<Conversation>): HeaderSource? {
+    val c = chats.singleOrNull { it.id == id } ?: return null
+    if (id.isBlank() || c.is_archived != 0 || c.parent_conversation_id != null || c.root_message_id != null) return null
+    return when (c.scope_type) {
+        "main" -> if (c.project_id == null) HeaderSource.Main else null
+        "project_stream" -> c.project_id?.takeIf { it.isNotBlank() }?.let { HeaderSource.Project(it) }
+        else -> null
+    }
+}
+
+private suspend fun readHeader(services: AppServices, source: HeaderSource): ApiResult<List<Member>> {
+    val api = MembersApi(services.apiClient)
+    return when (source) {
+        HeaderSource.Main -> when (val result = api.completeList()) {
+            is ApiResult.Err -> result
+            is ApiResult.Ok -> ApiResult.Ok(result.value.filterNot { it.is_archived }, result.status)
+        }
+        is HeaderSource.Project -> api.projectRoster(source.id)
+    }
+}
+
+@Composable
+internal fun HeaderMembers(services: AppServices, source: HeaderSource, onAuthExpired: () -> Unit) {
+    // Caller keys the entire subtree by signed-in identity, conversation ID and source.
+    val owner = LocalView.current.findViewTreeLifecycleOwner()
+    val expire by rememberUpdatedState(onAuthExpired)
+    var roster by remember { mutableStateOf(emptyList<Member>()) }
+    LaunchedEffect(services, source, owner) {
+        if (owner != null) owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            try {
+                val response = withContext(Dispatchers.IO) { readHeader(services, source) }
+                currentCoroutineContext().ensureActive()
+                when (response) {
+                    is ApiResult.Ok -> roster = response.value
+                    is ApiResult.Err -> if (response.kind == HttpKind.AUTH_REQUIRED) expire()
+                }
+                // Keep this snapshot only during the current visible lifecycle.
+                awaitCancellation()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // Optional read only: no navigation, retry loop, screen error or synthetic member.
+            } finally {
+                roster = emptyList()
+            }
+        }
+    }
+    if (roster.isNotEmpty()) MemberStack(roster)
+}
+
+internal data class StackGeometry(val width: Int, val diameter: Int, val step: Int)
+internal fun geometry(count: Int): StackGeometry? = when {
+    count <= 0 -> null
+    count == 1 -> StackGeometry(22, 22, 14)
+    count == 2 -> StackGeometry(36, 22, 14)
+    count == 3 -> StackGeometry(50, 22, 14)
+    else -> StackGeometry(50, 20, 9)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MemberStack(members: List<Member>) {
+    val g = geometry(members.size) ?: return
+    var show by remember { mutableStateOf(false) }
+    val label = "参加メンバー（${members.size}人）"
+    Box(Modifier.padding(end = 8.dp).width(g.width.dp).height(48.dp)
+        .clickable(role = Role.Button, onClickLabel = "一覧を開く") { show = true }
+        .semantics { contentDescription = label }, contentAlignment = Alignment.CenterStart) {
+        members.take(3).forEachIndexed { index, m ->
+            Avatar(m, g.diameter.dp, Modifier.offset(x = (index * g.step).dp))
+        }
+        // Three period marks inside the remaining 12dp; no badge, border or visible count.
+        if (members.size >= 4) Canvas(Modifier.offset(x = 38.dp).size(12.dp, 22.dp)) {
+            for (x in listOf(2, 6, 10)) drawCircle(Color(0xFF9AA0A6), 0.9.dp.toPx(),
+                Offset(x.dp.toPx(), 14.dp.toPx()))
+        }
+    }
+    if (show) ModalBottomSheet(onDismissRequest = { show = false }) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            Text(label, style = MaterialTheme.typography.titleMedium)
+            LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                contentPadding = PaddingValues(vertical = 8.dp)) {
+                items(members, key = { it.id }) { m ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Avatar(m, 28.dp)
+                        Column(Modifier.weight(1f)) {
+                            Text(m.name.ifBlank { "名称未確認" })
+                            if (m.role_title.isNotBlank()) Text(m.role_title, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+            TextButton(onClick = { show = false }, modifier = Modifier.align(Alignment.End)) { Text("閉じる") }
+        }
+    }
+}
+
+@Composable
+private fun Avatar(member: Member, size: Dp, modifier: Modifier = Modifier) {
+    val (foreground, background) = when ((member.theme_color as? MemberColor.UnverifiedKey)?.key?.lowercase(Locale.ROOT)) {
+        "blue", "#1967d2" -> ChatColor.MemberBlue to ChatColor.MemberBlueSoft
+        "green", "#137333" -> ChatColor.MemberGreen to ChatColor.MemberGreenSoft
+        "purple", "#7627bb" -> ChatColor.MemberPurple to ChatColor.MemberPurpleSoft
+        "amber", "#b06000" -> ChatColor.MemberAmber to ChatColor.MemberAmberSoft
+        "rose", "#c5221f" -> ChatColor.MemberRose to ChatColor.MemberRoseSoft
+        else -> ChatColor.SubtleForeground to ChatColor.SurfaceSubtle
+    }
+    val initial = remember(member.name) {
+        val name = member.name.trim()
+        if (name.isEmpty()) "?" else {
+            val it = BreakIterator.getCharacterInstance(Locale.JAPANESE)
+            it.setText(name)
+            name.substring(0, it.next())
+        }
+    }
+    Surface(modifier.size(size).clearAndSetSemantics {}, shape = CircleShape, color = background,
+        contentColor = foreground) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(initial, fontSize = if (size <= 22.dp) 10.sp else 12.5.sp,
+                lineHeight = if (size <= 22.dp) 13.sp else 16.sp,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+        }
+    }
+}

@@ -93,10 +93,16 @@ internal class FrameHolder(
         when (response) {
             is ApiResult.Ok -> publish(Section.Ready(value(response.value)))
             is ApiResult.Err -> if (response.kind == HttpKind.AUTH_REQUIRED) {
-                mutable.value = FrameState(expired = true)
-                onAuthExpired()
+                expireOnce()
             } else publish(Section.Failed)
         }
+    }
+
+    // All callers resume on the frame's Main scope, including optional header reads.
+    fun expireOnce() {
+        if (mutable.value.expired) return
+        mutable.value = FrameState(expired = true)
+        onAuthExpired()
     }
 
     suspend fun projects() = fetch(listProjects, { it.projects }) { section ->
