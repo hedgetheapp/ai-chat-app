@@ -144,6 +144,7 @@ data class ProjectSummary(
     val id: String,
     val name: String,
     val status: String? = null,
+    val icon_preset_id: String? = null,
 )
 
 @Serializable
