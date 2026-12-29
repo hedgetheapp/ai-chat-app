@@ -181,6 +181,20 @@ export type VerifiedApprovalTarget = {
   revision: number;
 };
 
+// U-28 §2.6/§5: termination of an unconfirmed approval record may only rely on
+// a null the server explicitly sent. A value that merely fails to parse is
+// "invalid" (uninterpretable) and must never be treated as an explicit null.
+export type VerifiedApprovalTargetParse =
+  | { state: "explicit_null" }
+  | { state: "target"; target: VerifiedApprovalTarget }
+  | { state: "invalid" };
+
+export function parseVerifiedApprovalTargetDetailed(raw: unknown): VerifiedApprovalTargetParse {
+  if (raw === null) return { state: "explicit_null" };
+  const target = parseVerifiedApprovalTarget(raw);
+  return target ? { state: "target", target } : { state: "invalid" };
+}
+
 // Match the server-owned projection, never the opaque approval_payload.
 // A malformed optional projection must not invalidate the rest of the job.
 export function parseVerifiedApprovalTarget(raw: unknown): VerifiedApprovalTarget | null {

@@ -1,6 +1,15 @@
 import { ConversationApiError, cancelJobApi, fetchConversations } from "../conversation/api";
 import { ApiBodyReadError, fetchJson } from "../lib/api-client";
-import { type Card, type Group, groups, parseBoard, parseDetail, parsePage } from "./types";
+import {
+  type Card,
+  type Group,
+  groups,
+  parseBoard,
+  parseDetail,
+  parsePage,
+  parseVerifiedApprovalTargetDetailed,
+  type VerifiedApprovalTargetParse,
+} from "./types";
 
 export const cancelJob = cancelJobApi;
 export const listConversations = (signal: AbortSignal) => fetchConversations(undefined, signal);
@@ -96,6 +105,33 @@ export async function fetchJobDetail(jobId: string, signal: AbortSignal) {
   )
     invalid();
   return data;
+}
+
+export type ApprovalTargetState = {
+  jobStatus: string;
+  target: VerifiedApprovalTargetParse;
+};
+
+// U-28 §2.6/§5 re-check after approval_target_changed / invalid_state. Unlike
+// fetchJobDetail this keeps the raw verified_approval_target distinction:
+// an explicit server null vs. a value that fails to parse ("invalid").
+// Throws on any fetch/parse failure so callers keep the unconfirmed record.
+export async function fetchApprovalTargetState(
+  jobId: string,
+  signal: AbortSignal,
+): Promise<ApprovalTargetState> {
+  const raw = await get(`jobs/${encodeURIComponent(jobId)}`, signal, (value) => value);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalid();
+  const job = (raw as Record<string, unknown>).job;
+  if (!job || typeof job !== "object" || Array.isArray(job)) return invalid();
+  const row = job as Record<string, unknown>;
+  if (row.id !== jobId || typeof row.status !== "string") return invalid();
+  return {
+    jobStatus: row.status,
+    target: Object.hasOwn(row, "verified_approval_target")
+      ? parseVerifiedApprovalTargetDetailed(row.verified_approval_target)
+      : { state: "invalid" },
+  };
 }
 
 // No message row exists to bind a view sync on an empty tail. Verify the boundary.

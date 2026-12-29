@@ -9,7 +9,7 @@ import {
 } from "react";
 import { FullDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
-import { fetchConversationDetail, fetchMembers } from "../conversation/api";
+import { approveJobApi, fetchConversationDetail, fetchMembers } from "../conversation/api";
 import { getJobStatusPresentation } from "../conversation/labels";
 import { write } from "../documents/documents-api";
 import { useOpenNote } from "../documents/use-open-note";
@@ -17,7 +17,13 @@ import { useOutboxEngine } from "../frame";
 import { Refusal } from "../tasks/api";
 import { useWindows } from "../windows";
 import type { WindowContentProps } from "../windows/types";
-import { fetchJobDetail } from "./api";
+import { fetchApprovalTargetState, fetchJobDetail } from "./api";
+import {
+  clearUnconfirmedApproval,
+  loadUnconfirmedApproval,
+  saveUnconfirmedApproval,
+  type UnconfirmedApproval,
+} from "./approval-unconfirmed";
 import { useGoToConversation } from "./landing";
 import { BatonView, CancelControl, FetchFailure, Records, Section, Status, Times } from "./parts";
 import {
@@ -318,6 +324,9 @@ function JobBody({
       });
   };
   const origin = () => open(job.message_id, true);
+  // Same conversation value the summary receives, so display and the approve
+  // button share one eligibility judgement (§3).
+  const eligibility = approvalEligibility(job, error ? null : conversation);
   return (
     <div
       className="flex h-full min-h-0 flex-col"
@@ -470,7 +479,19 @@ function JobBody({
         className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-surface p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
       >
         {waiting ? (
-          <ApprovalActions canVisit={!!conv} visit={origin} />
+          <ApprovalActions
+            key={
+              eligibility.target
+                ? `${job.id}:${eligibility.target.document_id}:${eligibility.target.revision}`
+                : `${job.id}:none`
+            }
+            jobId={job.id}
+            canApprove={eligibility.canApprove}
+            target={eligibility.target}
+            canVisit={!!conv}
+            visit={origin}
+            refresh={retry}
+          />
         ) : (
           <>
             {isMoving(job.status) && (
@@ -646,6 +667,38 @@ type ApprovalSummaryJob = Pick<Job, "id" | "status_label" | "error"> &
     >
   >;
 
+export type ApprovalEligibility = {
+  /** The persisted request reference matches this job's conversation/project. */
+  matched: boolean;
+  /** The verified target that can be displayed in S13, or null when unverified. */
+  target: VerifiedApprovalTarget | null;
+  /** U-28 §3: instant approval is enabled only for a verified, displayable target. */
+  canApprove: boolean;
+};
+
+// U-28 §3 (任意指摘2): the summary display and the approve button share this
+// single judgement, so the card never says "verified" while the button uses a
+// different condition (or vice versa).
+export function approvalEligibility(
+  job: ApprovalSummaryJob,
+  conversation: Detail["conversation"],
+): ApprovalEligibility {
+  // A known result row is the persisted request reference, not a user approval
+  // message. Only expose a read-only visit for the matching conversation/project.
+  const requestId = job.result_message_id;
+  const matched =
+    job.status === "waiting_approval" &&
+    typeof requestId === "string" &&
+    requestId.trim() !== "" &&
+    requestId !== job.message_id &&
+    !!job.conversation_id &&
+    conversation !== null &&
+    conversation.id === job.conversation_id &&
+    conversation.project_id === job.project_id;
+  const target = matched && job.project_id ? publicTarget(job.verified_approval_target) : null;
+  return { matched, target, canApprove: matched && target !== null };
+}
+
 export function ApprovalSummary({
   job,
   boardTitle,
@@ -660,19 +713,8 @@ export function ApprovalSummary({
   noteWriteAllowed?: boolean;
 }) {
   const reason = [job.error?.code, job.error?.message].filter(Boolean).join(" / ");
-  // A known result row is the persisted request reference, not a user approval
-  // message. Only expose a read-only visit for the matching conversation/project.
   const requestId = job.result_message_id;
-  const matched =
-    job.status === "waiting_approval" &&
-    typeof requestId === "string" &&
-    requestId.trim() !== "" &&
-    requestId !== job.message_id &&
-    !!job.conversation_id &&
-    conversation !== null &&
-    conversation.id === job.conversation_id &&
-    conversation.project_id === job.project_id;
-  const target = matched && job.project_id ? publicTarget(job.verified_approval_target) : null;
+  const { matched, target } = approvalEligibility(job, conversation);
   return (
     <section
       aria-label="確認してほしい内容"
@@ -682,7 +724,7 @@ export function ApprovalSummary({
       <p>対象ジョブ：{job.id}</p>
       {boardTitle?.trim() && <p>ボード上のジョブ名：{boardTitle}</p>}
       <p>状態：{job.status_label}</p>
-      {matched && (
+      {matched && typeof requestId === "string" && (
         <>
           <p>確認内容：この依頼に対する後続作業の承認</p>
           <p>
@@ -698,19 +740,27 @@ export function ApprovalSummary({
         </>
       )}
       {target && job.project_id ? (
-        <RevisionRead
-          key={JSON.stringify([
-            job.id,
-            job.result_message_id,
-            job.project_id,
-            target.document_id,
-            target.revision,
-          ])}
-          target={target}
-          project={job.project_id}
-        />
+        <>
+          <RevisionRead
+            key={JSON.stringify([
+              job.id,
+              job.result_message_id,
+              job.project_id,
+              target.document_id,
+              target.revision,
+            ])}
+            target={target}
+            project={job.project_id}
+          />
+          <p>
+            検証済みなのは、指定された改訂案と元の正本の対応関係と、その版の有効性までです。後続作業の全内容や変更理由までは検証されていません。
+          </p>
+          <p>この承認は後続作業の受付です。改訂案を正本へ反映する操作は別です。</p>
+        </>
       ) : (
-        <p>承認する操作・変更対象：未確認。元の会話の承認依頼で確認してください。</p>
+        <p>
+          承認する操作・変更対象：未確認。依頼内容は元の会話で確認してください。会話で返信しても承認待ちは解消されません。承認できない場合は、却下・再依頼を会話で伝えてください。
+        </p>
       )}
       {reason && <p>ジョブに記録された理由：{reason}</p>}
       <ApprovalNoteActions
@@ -911,32 +961,244 @@ function ApprovalNoteActions({
   );
 }
 
-export function ApprovalActions({ canVisit, visit }: { canVisit: boolean; visit: () => void }) {
+// U-28 §5: acceptance-condition refusals are definitive server results (§2.6).
+const ACCEPTANCE_REFUSAL_CODES = new Set([
+  "acceptance_conditions_changed",
+  "project_archived",
+  "member_not_nominatable",
+  "settings_require_adjustment",
+]);
+// §2.6: job states in which approval can no longer happen (terminal).
+const TERMINAL_JOB_STATUSES = new Set(["completed", "cancelled", "failed", "unresumable"]);
+
+function approvalError(error: unknown): { status: number | null; code: string | null } {
+  if (!error || typeof error !== "object") return { status: null, code: null };
+  const row = error as Record<string, unknown>;
+  return {
+    status: typeof row.status === "number" ? row.status : null,
+    code: typeof row.code === "string" ? row.code : null,
+  };
+}
+
+const UNCONFIRMED_MESSAGE =
+  "承認結果を確認できませんでした。結果が確定するまで、新しい承認や差し戻しはできません。";
+
+export function ApprovalActions({
+  jobId,
+  canApprove,
+  target,
+  canVisit,
+  visit,
+  refresh,
+}: {
+  jobId: string;
+  canApprove: boolean;
+  target: VerifiedApprovalTarget | null;
+  canVisit: boolean;
+  visit: () => void;
+  refresh: () => void;
+}) {
   const hint = useId();
+  const [record, setRecord] = useState<UnconfirmedApproval | null>(() =>
+    loadUnconfirmedApproval(jobId),
+  );
+  const [sending, setSending] = useState(false);
+  const [done, setDone] = useState(false);
+  const [targetGone, setTargetGone] = useState(false);
+  const [message, setMessage] = useState("");
+  const inFlight = useRef(false);
+  const live = useRef(false);
+  const autoResent = useRef(false);
+  useLayoutEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+
+  // §2.6/§5: expiry is confirmed only by an explicit server null, or by a
+  // version mismatch against the document_id/revision saved before sending.
+  // An uninterpretable re-read ("invalid") never confirms expiry.
+  async function targetExpired(rec: UnconfirmedApproval): Promise<boolean> {
+    let state: Awaited<ReturnType<typeof fetchApprovalTargetState>>;
+    try {
+      state = await fetchApprovalTargetState(jobId, new AbortController().signal);
+    } catch {
+      return false;
+    }
+    if (state.target.state === "explicit_null") return true;
+    if (state.target.state !== "target") return false;
+    if (rec.document_id === undefined || rec.revision === undefined) return false;
+    return (
+      state.target.target.document_id !== rec.document_id ||
+      state.target.target.revision !== rec.revision
+    );
+  }
+
+  async function jobTerminal(): Promise<boolean> {
+    try {
+      const state = await fetchApprovalTargetState(jobId, new AbortController().signal);
+      return TERMINAL_JOB_STATUSES.has(state.jobStatus);
+    } catch {
+      return false;
+    }
+  }
+
+  async function send(rec: UnconfirmedApproval) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setSending(true);
+    setMessage("");
+    try {
+      await approveJobApi(jobId, {
+        operationId: rec.operation_id,
+        approvalSource: "job_detail",
+      });
+      // (a) success, including an idempotent replay of the stored response.
+      clearUnconfirmedApproval(jobId);
+      if (!live.current) return;
+      setRecord(null);
+      setDone(true);
+      setMessage("承認しました");
+      refresh();
+    } catch (error) {
+      if (!live.current) return;
+      const { status, code } = approvalError(error);
+      if (status === 409 && code !== null && ACCEPTANCE_REFUSAL_CODES.has(code)) {
+        // (b) definitive refusal recorded by the server (§2.6).
+        clearUnconfirmedApproval(jobId);
+        setRecord(null);
+        setMessage("条件が変わったため承認できませんでした。元の会話で確認してください。");
+        refresh();
+      } else if (status === 409 && code === "approval_target_changed") {
+        if (await targetExpired(rec)) {
+          // (c) re-checked 409 plus confirmed expiry of the saved target.
+          if (!live.current) return;
+          clearUnconfirmedApproval(jobId);
+          setRecord(null);
+          setTargetGone(true);
+          setMessage(
+            "承認対象が変わっていたため、承認は成立していません。最新の対象を確認し、承認できない場合は却下・再依頼を会話で伝えてください。",
+          );
+          refresh();
+        } else if (live.current) {
+          setMessage(UNCONFIRMED_MESSAGE);
+        }
+      } else if (status === 409 && code === "invalid_state") {
+        if (await jobTerminal()) {
+          // (d) re-checked 409 plus a confirmed terminal job state.
+          if (!live.current) return;
+          clearUnconfirmedApproval(jobId);
+          setRecord(null);
+          setMessage("状態が変わっていました。最新の状態を表示しています。");
+          refresh();
+        } else if (live.current) {
+          // Never claim the latest state was shown when it was not fetched.
+          setMessage(UNCONFIRMED_MESSAGE);
+        }
+      } else if (status === 409 && code === "fingerprint_mismatch") {
+        // Never auto-issue a new operation_id; a human judges after a state check.
+        setMessage(
+          "承認の状態を照合できませんでした。新しい承認は出さず、状態を確認してから判断してください。",
+        );
+      } else {
+        // Network failure, 5xx or an uninterpretable response: keep the
+        // record and the suppression; only a same-ID resend can resolve it.
+        setMessage(UNCONFIRMED_MESSAGE);
+      }
+    } finally {
+      inFlight.current = false;
+      if (live.current) setSending(false);
+    }
+  }
+  const sendRef = useRef(send);
+  useLayoutEffect(() => {
+    sendRef.current = send;
+  });
+
+  // §5 recovery: reopening the detail with an unconfirmed record resends the
+  // same operation_id once connectivity is attempted again.
+  useEffect(() => {
+    if (autoResent.current) return;
+    autoResent.current = true;
+    const pending = loadUnconfirmedApproval(jobId);
+    if (pending) void sendRef.current(pending);
+  }, [jobId]);
+
+  const approve = () => {
+    // While a record is held, no new operation_id approval leaves this screen.
+    if (!canApprove || targetGone || done || record || inFlight.current) return;
+    // §4-2 fixed order: generate the ID, persist the record, and only after a
+    // successful save send with that same ID. A failed save sends nothing.
+    const rec: UnconfirmedApproval = {
+      job_id: jobId,
+      operation_id: crypto.randomUUID(),
+      approval_source: "job_detail",
+      ...(target ? { document_id: target.document_id, revision: target.revision } : {}),
+    };
+    if (!saveUnconfirmedApproval(rec)) {
+      setMessage("承認の記録を保存できなかったため、送信しませんでした。");
+      return;
+    }
+    setRecord(rec);
+    void send(rec);
+  };
+
+  const hintText = done
+    ? "承認しました。"
+    : record
+      ? "承認結果が未確認のため、新しい承認とこの画面からの差し戻しはできません。「承認結果を再確認」で同じ操作を再送できます。"
+      : targetGone
+        ? "承認対象が変わっています。最新の対象を確認し、承認できない場合は却下・再依頼を会話で伝えてください。"
+        : canApprove
+          ? "検証済みの対象を確認できます。承認はこの依頼に対する後続作業の受付です。"
+          : canVisit
+            ? "承認対象を確認できないため、ここでは承認できません。依頼内容は元の会話で確認し、必要な場合は却下・再依頼を伝えてください。会話で返信しても承認待ちは解消されません。"
+            : "承認対象を確認できず、元の会話のリンクも未確認です。";
   return (
     <>
       <p id={hint} className="w-full text-xs text-muted-foreground">
-        {canVisit
-          ? "ここでは書き込み先と変更理由を確認できないため、承認は元の会話で行ってください。"
-          : "ここでは書き込み先と変更理由を確認できません。元の会話のリンクも未確認です。"}
+        {hintText}
       </p>
+      {target && !done && (
+        <span className="text-xs text-muted-foreground">
+          対象：{target.document_id}（改訂番号：{target.revision}）
+        </span>
+      )}
       <Button
         size="sm"
         variant="outline"
         className="rounded-full bg-white text-slate-900"
-        disabled={!canVisit}
+        disabled={!canVisit || !!record || sending}
         onClick={visit}
       >
         会話で返信・調整
       </Button>
+      {record && !done && (
+        <Button
+          size="sm"
+          variant="outline"
+          className="rounded-full bg-white text-slate-900"
+          disabled={sending}
+          onClick={() => void send(record)}
+        >
+          承認結果を再確認
+        </Button>
+      )}
       <Button
         size="sm"
         className="rounded-full bg-blue-700 text-white"
-        disabled
+        disabled={done || sending || !canApprove || !!record || targetGone}
         aria-describedby={hint}
+        onClick={approve}
       >
-        ✓ 承認する
+        {done ? "承認しました" : sending ? "承認しています…" : "✓ 承認する"}
       </Button>
+      {message && (
+        <span role="status" aria-live="polite" className="w-full text-xs">
+          {message}
+        </span>
+      )}
     </>
   );
 }

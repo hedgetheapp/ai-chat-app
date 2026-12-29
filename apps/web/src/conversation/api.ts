@@ -961,24 +961,70 @@ export async function cancelJobApi(
   throw new ConversationApiError("Invalid cancel response", 500, "invalid_response");
 }
 
+export type ApproveJobResult = {
+  status: "completed";
+  successor_job_id: string;
+  approval_message_id?: string;
+};
+
+// U-28 §2.1: the two input modes are exclusive. `approval_source: "job_detail"`
+// is the only source that may omit `approval_message_id`; specifying both, or
+// an unknown source, is a client-side input error and nothing is sent.
 export async function approveJobApi(
   jobId: string,
-  params: { readonly operationId: string; readonly approvalMessageId: string },
+  params: {
+    readonly operationId: string;
+    readonly approvalMessageId?: string;
+    readonly approvalSource?: string;
+  },
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
-): Promise<unknown> {
-  return fetchConversationJson(
+): Promise<ApproveJobResult> {
+  if (!params.operationId) {
+    throw new ConversationApiError("operation_id is required", 400, "invalid_approve_input");
+  }
+  if (params.approvalMessageId !== undefined && params.approvalSource !== undefined) {
+    throw new ConversationApiError(
+      "approval_message_id and approval_source are exclusive",
+      400,
+      "invalid_approve_input",
+    );
+  }
+  if (params.approvalSource !== undefined && params.approvalSource !== "job_detail") {
+    throw new ConversationApiError("unknown approval_source", 400, "invalid_approve_input");
+  }
+  const raw = await fetchConversationJson(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/approve`,
     {
       method: "POST",
       body: {
         operation_id: params.operationId,
-        approval_message_id: params.approvalMessageId,
+        ...(params.approvalMessageId !== undefined
+          ? { approval_message_id: params.approvalMessageId }
+          : {}),
+        ...(params.approvalSource !== undefined ? { approval_source: params.approvalSource } : {}),
       },
       signal,
     },
     fetchFn,
   );
+  // A success is only confirmed by the contract shape (also on idempotent
+  // replay). Anything else is uninterpretable, never a success.
+  if (
+    isRecord(raw) &&
+    raw.status === "completed" &&
+    typeof raw.successor_job_id === "string" &&
+    raw.successor_job_id.length > 0
+  ) {
+    return {
+      status: "completed",
+      successor_job_id: raw.successor_job_id,
+      ...(typeof raw.approval_message_id === "string"
+        ? { approval_message_id: raw.approval_message_id }
+        : {}),
+    };
+  }
+  throw new ConversationApiError("Invalid approve response", 500, "invalid_response");
 }
 
 export async function rejectJobApi(

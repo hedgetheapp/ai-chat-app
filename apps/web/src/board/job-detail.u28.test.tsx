@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WindowContentProps } from "../windows/types";
 import { JobDetail } from "./job-detail";
-import { parseDetail } from "./types";
+import { parseDetail, parseVerifiedApprovalTargetDetailed } from "./types";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn(),
@@ -14,15 +14,24 @@ const mocks = vi.hoisted(() => ({
   cancel: vi.fn(),
   events: vi.fn(() => () => {}),
   idle: vi.fn(() => undefined),
+  approve: vi.fn(),
+  targetState: vi.fn(),
 }));
 
-vi.mock("./api", () => ({ fetchJobDetail: mocks.read }));
+vi.mock("./api", () => ({
+  fetchJobDetail: mocks.read,
+  fetchApprovalTargetState: mocks.targetState,
+}));
 vi.mock("../windows", () => ({
   useWindows: () => ({ requestClose: mocks.close, open: mocks.open }),
 }));
 vi.mock("../frame", () => ({ useOutboxEngine: () => ({}) }));
 vi.mock("./landing", () => ({ useGoToConversation: () => mocks.go }));
-vi.mock("../conversation/api", () => ({ fetchConversationDetail: vi.fn(), fetchMembers: vi.fn() }));
+vi.mock("../conversation/api", () => ({
+  fetchConversationDetail: vi.fn(),
+  fetchMembers: vi.fn(),
+  approveJobApi: mocks.approve,
+}));
 vi.mock("./store", () => {
   const operations = {
     recordRead: mocks.idle,
@@ -105,6 +114,7 @@ function mount(
 afterEach(() => {
   cleanup();
   mocks.title.mockReset();
+  window.localStorage.clear();
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -801,5 +811,252 @@ describe("U-22 S13 card note actions", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("U-28 instant approve (job_detail mode)", () => {
+  const mark = { kind: "document_revision", document_id: "rev-1", revision: 3 };
+  const key = "ai-chat-app:u28:unconfirmed-approval:job-test";
+  const success = { status: "completed", successor_job_id: "job-next" };
+
+  async function mountVerified() {
+    const view = mount("waiting_approval", "drawer", true, {
+      job: { result_message_id: "request-msg", verified_approval_target: mark },
+    });
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    return view;
+  }
+  function footer() {
+    return within(screen.getByTestId("s13-actions"));
+  }
+  function stored(): { operation_id: string; document_id?: string; revision?: number } | null {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  }
+  function seedRecord(operationId = "op-seeded") {
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({
+        job_id: "job-test",
+        operation_id: operationId,
+        approval_source: "job_detail",
+        document_id: "rev-1",
+        revision: 3,
+      }),
+    );
+  }
+  const refusal = (code: string) => Object.assign(new Error(code), { status: 409, code });
+  function approveCall(index: number): {
+    jobId: unknown;
+    operationId: string;
+    approvalSource: string;
+  } {
+    const call = mocks.approve.mock.calls[index];
+    if (!call) throw new Error("expected an approve call");
+    const params = call[1] as { operationId: string; approvalSource: string };
+    return {
+      jobId: call[0],
+      operationId: params.operationId,
+      approvalSource: params.approvalSource,
+    };
+  }
+
+  it("distinguishes an explicit server null from a parse failure", () => {
+    expect(parseVerifiedApprovalTargetDetailed(null)).toEqual({ state: "explicit_null" });
+    expect(parseVerifiedApprovalTargetDetailed(mark)).toEqual({ state: "target", target: mark });
+    expect(parseVerifiedApprovalTargetDetailed(undefined)).toEqual({ state: "invalid" });
+    expect(parseVerifiedApprovalTargetDetailed({ ...mark, revision: "3" })).toEqual({
+      state: "invalid",
+    });
+    expect(parseVerifiedApprovalTargetDetailed({ ...mark, extra: 1 })).toEqual({
+      state: "invalid",
+    });
+  });
+
+  it("enables approve only for the verified target, persists before sending, and confirms success", async () => {
+    let atSendTime: string | null = null;
+    mocks.approve.mockImplementation(async () => {
+      atSendTime = window.localStorage.getItem(key);
+      return success;
+    });
+    await mountVerified();
+    const bar = footer();
+    // §6: the target name/version stays next to the fixed action bar.
+    expect(bar.getByText("対象：rev-1（改訂番号：3）")).toBeTruthy();
+    const approve = bar.getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement;
+    expect(approve.disabled).toBe(false);
+    fireEvent.click(approve);
+    expect(await bar.findByRole("button", { name: "承認しました" })).toBeTruthy();
+    expect(mocks.approve).toHaveBeenCalledTimes(1);
+    const params = approveCall(0);
+    expect(params.jobId).toBe("job-test");
+    expect(params.approvalSource).toBe("job_detail");
+    // The record (with the same operation_id) already existed at send time.
+    expect(atSendTime).not.toBeNull();
+    const saved = JSON.parse(atSendTime!) as {
+      operation_id: string;
+      document_id: string;
+      revision: number;
+    };
+    expect(saved.operation_id).toBe(params.operationId);
+    expect(saved.document_id).toBe("rev-1");
+    expect(saved.revision).toBe(3);
+    // Success is a terminal outcome: the record is gone.
+    expect(stored()).toBeNull();
+  });
+
+  it("does not send when the pre-send persistence fails", async () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota");
+    });
+    await mountVerified();
+    const bar = footer();
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    expect(await bar.findByText(/保存できなかったため、送信しませんでした/)).toBeTruthy();
+    expect(mocks.approve).not.toHaveBeenCalled();
+  });
+
+  it("keeps the record on network failure, suppresses new approval and reject paths, and resends the same ID", async () => {
+    mocks.approve.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(success);
+    await mountVerified();
+    const bar = footer();
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    const recheck = await bar.findByRole("button", { name: "承認結果を再確認" });
+    const first = stored();
+    expect(first?.operation_id).toBeTruthy();
+    expect((bar.getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (bar.getByRole("button", { name: "会話で返信・調整" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(mocks.go).not.toHaveBeenCalled();
+    fireEvent.click(recheck);
+    expect(await bar.findByRole("button", { name: "承認しました" })).toBeTruthy();
+    expect(mocks.approve).toHaveBeenCalledTimes(2);
+    expect(approveCall(1).operationId).toBe(first!.operation_id);
+    expect(stored()).toBeNull();
+  });
+
+  it("auto-resends the same operation_id when the detail is reopened with a record", async () => {
+    seedRecord();
+    mocks.approve.mockResolvedValue(success);
+    await mountVerified();
+    const bar = footer();
+    expect(await bar.findByRole("button", { name: "承認しました" })).toBeTruthy();
+    expect(mocks.approve).toHaveBeenCalledTimes(1);
+    expect(approveCall(0).operationId).toBe("op-seeded");
+    expect(stored()).toBeNull();
+  });
+
+  it("keeps suppression while an auto-resend stays unconfirmed", async () => {
+    seedRecord();
+    mocks.approve.mockRejectedValue(new Error("offline"));
+    await mountVerified();
+    const bar = footer();
+    await bar.findByRole("button", { name: "承認結果を再確認" });
+    expect(stored()?.operation_id).toBe("op-seeded");
+    expect(
+      (bar.getByRole("button", { name: "会話で返信・調整" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("clears the record on a definitive acceptance refusal", async () => {
+    mocks.approve.mockRejectedValue(refusal("acceptance_conditions_changed"));
+    await mountVerified();
+    const bar = footer();
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    expect(await bar.findByText(/条件が変わったため承認できませんでした/)).toBeTruthy();
+    expect(stored()).toBeNull();
+    expect(bar.queryByRole("button", { name: "承認結果を再確認" })).toBeNull();
+  });
+
+  it("clears on approval_target_changed only when expiry is confirmed by an explicit null", async () => {
+    mocks.approve.mockRejectedValue(refusal("approval_target_changed"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "waiting_approval",
+      target: { state: "explicit_null" },
+    });
+    await mountVerified();
+    const bar = footer();
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    expect(await bar.findByText(/承認対象が変わっていたため/)).toBeTruthy();
+    expect(stored()).toBeNull();
+    // No re-verifiable target remains: the button stays disabled.
+    expect((bar.getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
+  it("clears on approval_target_changed when the re-read version differs from the saved one", async () => {
+    mocks.approve.mockRejectedValue(refusal("approval_target_changed"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "waiting_approval",
+      target: { state: "target", target: { ...mark, revision: 4 } },
+    });
+    await mountVerified();
+    const bar = footer();
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    expect(await bar.findByText(/承認対象が変わっていたため/)).toBeTruthy();
+    expect(stored()).toBeNull();
+  });
+
+  it("keeps the record when the re-read target is uninterpretable", async () => {
+    mocks.approve.mockRejectedValue(refusal("approval_target_changed"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "waiting_approval",
+      target: { state: "invalid" },
+    });
+    await mountVerified();
+    const bar = footer();
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    expect(await bar.findByText(/承認結果を確認できませんでした/)).toBeTruthy();
+    expect(stored()).not.toBeNull();
+    expect(bar.getByRole("button", { name: "承認結果を再確認" })).toBeTruthy();
+  });
+
+  it("clears on invalid_state only when the job is confirmed terminal, without claiming a refresh otherwise", async () => {
+    mocks.approve.mockRejectedValue(refusal("invalid_state"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "waiting_approval",
+      target: { state: "explicit_null" },
+    });
+    await mountVerified();
+    const bar = footer();
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    expect(await bar.findByText(/承認結果を確認できませんでした/)).toBeTruthy();
+    expect(bar.queryByText(/最新の状態を表示しています/)).toBeNull();
+    expect(stored()).not.toBeNull();
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "completed",
+      target: { state: "explicit_null" },
+    });
+    fireEvent.click(bar.getByRole("button", { name: "承認結果を再確認" }));
+    expect(
+      await bar.findByText(/状態が変わっていました。最新の状態を表示しています。/),
+    ).toBeTruthy();
+    expect(stored()).toBeNull();
+  });
+
+  it("keeps the same operation_id on fingerprint_mismatch and never reissues", async () => {
+    mocks.approve.mockRejectedValue(refusal("fingerprint_mismatch"));
+    await mountVerified();
+    const bar = footer();
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    expect(await bar.findByText(/照合できませんでした/)).toBeTruthy();
+    expect(mocks.approve).toHaveBeenCalledTimes(1);
+    expect(stored()?.operation_id).toBe(approveCall(0).operationId);
+    expect((bar.getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
+  it("keeps the record on a 5xx response", async () => {
+    mocks.approve.mockRejectedValue(Object.assign(new Error("boom"), { status: 500, code: null }));
+    await mountVerified();
+    const bar = footer();
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    expect(await bar.findByText(/承認結果を確認できませんでした/)).toBeTruthy();
+    expect(stored()).not.toBeNull();
   });
 });
