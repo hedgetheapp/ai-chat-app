@@ -1388,6 +1388,37 @@ describe("U-28: job_detail instant approval (worker)", () => {
     testTimeout,
   );
 
+  test(
+    "スレッドで事前検証成功後に対象が失効した場合：バッチ内の返信数加算も含め全書き込み0件",
+    async () => {
+      const fixture = await seedFixture();
+      const threadId = await createThread(fixture);
+      const setup = await setupWaiting(fixture, threadId);
+      expect(await threadState(threadId)).toBe("approval");
+      const repliesBefore = await threadReplyCount(threadId);
+      const balancesBefore = await expBalances(fixture.members[0]);
+
+      const hookedDb = hookFirstRead(/FROM documents p/, async () => {
+        await harness.appDb
+          .prepare("UPDATE documents SET revision = revision + 1 WHERE id = ?")
+          .bind(setup.proposalId)
+          .run();
+      });
+      const res = await approveDb(
+        setup.jobId,
+        { operation_id: id(), approval_source: "job_detail" },
+        hookedDb,
+      );
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toBe("approval_target_changed");
+      expect(await threadReplyCount(threadId)).toBe(repliesBefore);
+      expect(await threadState(threadId)).toBe("approval");
+      expect(await expEventCount(setup.jobId)).toBe(0);
+      expect(await expBalances(fixture.members[0])).toEqual(balancesBefore);
+    },
+    testTimeout,
+  );
+
   // ---- §2.7 スレッド一覧の評価是正 ----
 
   async function createThread(fixture: Fixture): Promise<string> {

@@ -1249,8 +1249,11 @@ export function registerBatonRoutes(
     );
     if (recordedResponse) return recordedResponse;
     // 記録できなかった場合は、事前検証の拒否経路と同じ再判定を行う
-    // （確定結果→最新ジョブ状態→対象の有効性）。記録を確認できない
-    // 受入条件系 409 へ落ちる経路は残さない。
+    // （確定結果→最新ジョブ状態→対象の有効性）。記録の INSERT が0件になる
+    // 条件は「承認待ち状態の不成立」または「保存済み対象の失効」であり、
+    // 現行の状態遷移では再判定時にその両方が再び有効へ戻る経路はないため、
+    // resolveUnrecordedFailure が null を返すのは状態が読み取りの間に揺れた
+    // 場合に限られる。その場合の受け皿として受入条件系 409 を返す。
     const resolved = await resolveUnrecordedFailure();
     if (resolved) return resolved;
     return c.json({ error: "acceptance_conditions_changed" }, 409);
