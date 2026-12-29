@@ -5,6 +5,7 @@ import { useOpenJobDetail } from "../board/open-job-detail";
 import { CancelControl, Status } from "../board/parts";
 import { beginRead, operationsFor } from "../board/store";
 import { useOutboxEngine } from "../frame";
+import { formatDateTime } from "../lib/datetime";
 import { sanitizeRelativeRedirect } from "../lib/redirect";
 import { useWindows } from "../windows";
 import type { WindowInstance } from "../windows/types";
@@ -65,7 +66,7 @@ function JobRow({
           {row.status === "queued" ? "待機中" : "作業中"}
         </span>{" "}
         {row.started_at ? "開始" : "受付"}{" "}
-        {new Date(row.started_at ?? row.created_at).toLocaleString("ja-JP")}
+        {formatDateTime(row.started_at ?? row.created_at)}
       </p>
       <button type="button" className={action} onClick={(e) => open(e.currentTarget)}>
         ジョブ詳細
@@ -238,13 +239,13 @@ function Confirmation({ id, kind, back }: { id: string; kind: Kind; back: string
           <>
             <p>
               現在：{provider ? (done ? "無効" : "有効") : done ? "アーカイブ済み" : "未アーカイブ"}
-              （更新 {new Date(t.item.updated_at).toLocaleString("ja-JP")}）
+              （更新 {formatDateTime(t.item.updated_at)}）
             </p>
             <p className="text-base font-medium">
               受付済み（待機中）：{j.counts.queued}件　作業中：{j.counts.working}件
             </p>
             <p>
-              件数は {new Date(at).toLocaleString("ja-JP")}{" "}
+              件数は {formatDateTime(new Date(at))}{" "}
               時点の値です。確認表示の後に受付済みになったジョブにも同じ保護が適用されます。
             </p>
             <button

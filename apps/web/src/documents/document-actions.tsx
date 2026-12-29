@@ -136,9 +136,9 @@ export function Actions({
         <p>
           <Sparkles size={14} aria-hidden="true" />{" "}
           {doc.doc_status === "archived" ? (
-            "アーカイブ済みのため自動参照は OFF です"
+            "アーカイブ済みのためAI参照は OFF です"
           ) : readonly ? (
-            `自動参照：${aiReferenceOn ? "ON" : "OFF"}`
+            `AI参照：${aiReferenceOn ? "ON" : "OFF"}`
           ) : (
             <label>
               <input
@@ -149,9 +149,9 @@ export function Actions({
                 disabled={disabled || doc.doc_status !== "canonical"}
                 onChange={(e) => void submit("pinned", doc, e.target.checked)}
               />
-              自動参照
+              AI参照
               {doc.doc_status !== "canonical" &&
-                "：正本にするとプロジェクト AI の自動参照に指定できます"}
+                "：正本にすると、このプロジェクトのAI参照対象に指定できます"}
             </label>
           )}
           {desired !== null && `（保存済み：${aiReferenceOn ? "ON" : "OFF"}）`}
@@ -200,11 +200,11 @@ export function Actions({
           <p>
             『{dialog.snapshot.title}』
             {dialog.action === "archive"
-              ? "をアーカイブします。通常一覧・新規リンク候補・AI の自動参照から除外されます。Phase 1 では復元できません。"
-              : "を正本にします。作成者情報は変更されません。自動参照の指定は OFF のまま開始されます。"}
+              ? "をアーカイブします。通常一覧・新規リンク候補・AI参照から除外されます。Phase 1 では復元できません。"
+              : "を正本にします。作成者情報は変更されません。AI参照は OFF の状態で始まります。"}
             {dialog.action === "archive" &&
               !!dialog.snapshot.is_pinned_context &&
-              "現在の自動参照の指定も OFF になります。"}
+              "現在のAI参照も OFF になります。"}
           </p>
           <button type="button" onClick={() => D(null)}>
             キャンセル

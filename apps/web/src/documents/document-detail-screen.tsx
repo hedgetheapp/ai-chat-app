@@ -1176,7 +1176,7 @@ function DetailView({
         <aside aria-label="承認完了">
           <p>
             承認しました。この文書が新しい正本です。タスクへのリンク {notice.tasks}{" "}
-            件は旧版に残ります。{notice.pinOmitted && "この正本の自動参照は OFF です。"}
+            件は旧版に残ります。{notice.pinOmitted && "この正本のAI参照は OFF です。"}
           </p>
           <Link to="/documents/$documentId" params={{ documentId: notice.previous }}>
             アーカイブされた旧版を確認する
@@ -1190,7 +1190,7 @@ function DetailView({
                 target?.focus({ preventScroll: true });
               }}
             >
-              自動参照を再指定する
+              AI参照を再指定する
             </button>
           )}
         </aside>
@@ -1287,7 +1287,7 @@ function DetailView({
           <span className={`doc-badge ${doc.doc_status}`}>{statusNames[doc.doc_status]}</span>
           {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context && (
             <span className="doc-pin">
-              <Sparkles size={14} aria-hidden="true" /> 自動参照中
+              <Sparkles size={14} aria-hidden="true" /> AI参照中
             </span>
           )}
         </div>
@@ -1298,7 +1298,7 @@ function DetailView({
             <span>作成者：{authorText(doc.author)}</span>
             {!!doc.project_id && doc.doc_status === "canonical" && !!doc.is_pinned_context && (
               <span className="doc-pin">
-                <Sparkles size={14} aria-hidden="true" /> 自動参照中
+                <Sparkles size={14} aria-hidden="true" /> AI参照中
               </span>
             )}
           </div>
