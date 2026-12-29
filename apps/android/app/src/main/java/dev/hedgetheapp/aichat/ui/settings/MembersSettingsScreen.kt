@@ -281,7 +281,7 @@ internal class MembersSettingsHolder(
     ) {
         if (state.value.expired) return
         scope.launch {
-            val wrapped = call { api.cancelProtectionJob(job) }
+            val wrapped = call { ApiResult.Ok(api.cancelProtectionJob(job), 200) }
             val outcome = when (wrapped) {
                 is ApiResult.Ok -> wrapped.value
                 is ApiResult.Err -> JobCancelOutcome.Failed(wrapped)

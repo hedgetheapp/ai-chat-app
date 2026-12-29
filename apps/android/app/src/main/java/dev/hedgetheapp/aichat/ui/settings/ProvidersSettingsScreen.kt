@@ -324,7 +324,7 @@ internal class ProvidersSettingsHolder(
         scope.launch {
             // 送信直前に詳細を取得し、表示時点から状態が変わっていたら送信しない
             // （承認待ちへ遷移したジョブを古い「停止」で取り消さないため）。
-            val wrapped = call { api.cancelProtectionJob(job) }
+            val wrapped = call { ApiResult.Ok(api.cancelProtectionJob(job), 200) }
             state.update { it.copy(cancellingJobs = it.cancellingJobs - job.id) }
             val outcome = when (wrapped) {
                 is ApiResult.Ok -> wrapped.value
