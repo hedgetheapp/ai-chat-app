@@ -29,6 +29,7 @@ import dev.hedgetheapp.aichat.R
 import dev.hedgetheapp.aichat.core.model.Conversation
 import dev.hedgetheapp.aichat.ui.AppDestination
 import dev.hedgetheapp.aichat.ui.icons.LucideIcons
+import dev.hedgetheapp.aichat.ui.theme.ChatShape
 
 @Composable
 internal fun DrawerContent(
@@ -121,7 +122,7 @@ private fun DrawerRow(label: String, selected: Boolean, icon: ImageVector, neste
     val inset = dimensionResource(R.dimen.sb_drawer_inset)
     Surface(
         modifier = Modifier.fillMaxWidth().then(if (nested) Modifier.padding(start = inset) else Modifier),
-        shape = MaterialTheme.shapes.medium,
+        shape = if (selected) ChatShape.Pill else MaterialTheme.shapes.medium,
         color = if (selected) c.secondaryContainer else c.surface,
         contentColor = when { selected -> c.onSecondaryContainer; archived -> Color(0xFF70757A); else -> c.onSurface },
     ) {
