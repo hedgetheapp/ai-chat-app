@@ -43,13 +43,19 @@ class RolesSettingsHolderTest {
         assertFalse(base.withWriteResult(ApiResult.Ok(Unit, 200)).writeUncertain)
     }
 
-    @Test fun successfulRefreshClearsHoldAndSortsRoles() {
+    @Test fun successfulRefreshMarksHoldObservedAndSortsRoles() {
+        // 必須21：一覧取得の成功は「確認できた」記録まで。保留は解除されない。
         val held = RolesState(loaded = true, loading = true, writeUncertain = true)
         val refreshed = held.withRefreshedRoles(listOf(role("b", 2), role("a", 1)))
-        assertFalse(refreshed.writeUncertain)
+        assertTrue(refreshed.writeUncertain)
+        assertTrue(refreshed.holdObserved)
         assertTrue(refreshed.loaded)
         assertFalse(refreshed.loading)
         assertEquals(listOf("a", "b"), refreshed.roles.map { it.id })
+        // 本人が破棄を選んで初めて保留が解ける。
+        val released = refreshed.releaseHold()
+        assertFalse(released.writeUncertain)
+        assertFalse(released.holdObserved)
     }
 
     @Test fun holdSurvivesUntilRefreshSucceeds() {
@@ -59,9 +65,10 @@ class RolesSettingsHolderTest {
         assertTrue(next.writeUncertain)
     }
 
-    @Test fun refreshAfterHoldDiscardsCreateFormSoItCannotResend() {
-        // 必須5：保留解除は一覧確認と分離する。作成フォームを保持したまま解くと
-        // 同じ入力を再送して重複登録できるため、取得成功でフォームは閉じる。
+    @Test fun refreshAfterHoldKeepsInputUntilUserChoosesDiscard() {
+        // 必須21（第3ラウンドで必須5の扱いを更新）：一覧確認と入力破棄を分離する。
+        // 取得成功だけでは入力を破棄せず保留も解けない（直接再送は引き続き禁止）。
+        // 本人が「破棄して編集を再開」を選んだ時だけ入力が破棄され保留が解ける。
         val held = RolesState(
             loaded = true,
             loading = true,
@@ -70,10 +77,18 @@ class RolesSettingsHolderTest {
             editorError = "通信の成否を確認できません",
         )
         val refreshed = held.withRefreshedRoles(listOf(role("created", 0)))
-        assertFalse(refreshed.writeUncertain)
-        assertEquals(null, refreshed.editor)
-        assertEquals(null, refreshed.editorError)
+        assertTrue(refreshed.writeUncertain)
+        assertTrue(refreshed.holdObserved)
+        assertEquals("新しい役割", refreshed.editor?.name)
+        assertEquals("プロンプト", refreshed.editor?.prompt)
         assertEquals(listOf("created"), refreshed.roles.map { it.id })
+        // 確認前の releaseHold は無効。
+        assertTrue(held.releaseHold().writeUncertain)
+        assertEquals("新しい役割", held.releaseHold().editor?.name)
+        val released = refreshed.releaseHold()
+        assertFalse(released.writeUncertain)
+        assertEquals(null, released.editor)
+        assertEquals(null, released.editorError)
     }
 
     @Test fun refreshWithoutHoldKeepsEditor() {

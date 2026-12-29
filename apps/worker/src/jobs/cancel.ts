@@ -24,6 +24,28 @@ export function registerCancelRoutes(
   app.post("/api/v1/jobs/:id/cancel", async (c) => {
     const db = c.env.APP_DB;
     const id = c.req.param("id");
+    // 任意の期待状態（S4 の Android が送信直前確認で見た状態を送る）。
+    // 指定された場合、Worker 側でも現在状態との一致を取消の条件にする。
+    // 未指定の呼び出し元（Web 等）の契約は従来どおり。
+    let expectedStatus: string | null = null;
+    const rawBody = await c.req.text().catch(() => "");
+    if (rawBody.trim().length > 0) {
+      try {
+        const parsed: unknown = JSON.parse(rawBody);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const value = (parsed as Record<string, unknown>).expected_status;
+          if (value !== undefined) {
+            if (typeof value !== "string" || value.length === 0) {
+              return c.json({ error: "invalid_expected_status" }, 400);
+            }
+            expectedStatus = value;
+          }
+        }
+      } catch {
+        // JSON でないボディは期待状態の指定なしとして扱う（従来の呼び出し元の契約を壊さない）。
+        expectedStatus = null;
+      }
+    }
     const audit = {
       actorType: "user",
       actorId: c.get("appUserId"),
@@ -36,6 +58,15 @@ export function registerCancelRoutes(
     for (;;) {
       const job = await getJob(db, id);
       if (!job) return c.json({ error: "not_found" }, 404);
+
+      // 期待状態が指定され、現在の状態と異なる場合は取り消さない。
+      // 状態遷移でバッチのガードが外れた場合もループ先頭で再読してここで判定する。
+      if (expectedStatus !== null && job.status !== expectedStatus) {
+        return c.json(
+          { error: "status_changed", current: { status: job.status } },
+          409,
+        );
+      }
 
       const { status } = job;
       switch (status) {

@@ -234,6 +234,39 @@ describe("T-34 監査と結果確定の予算", () => {
   );
 
   test(
+    "期待状態を指定した取消は、状態が変わっているジョブを取り消さない（必須18）",
+    async () => {
+      const fixture = await seed(harness);
+      const jobId = await accept(fixture);
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({ status: "queued" });
+
+      // 確認済み状態（queued）と異なる期待状態では 409 で、ジョブは変わらない。
+      const mismatch = await post(app, `/api/v1/jobs/${jobId}/cancel`, {
+        expected_status: "running",
+      });
+      expect(mismatch.status).toBe(409);
+      expect(await mismatch.json()).toMatchObject({
+        error: "status_changed",
+        current: { status: "queued" },
+      });
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({ status: "queued" });
+      const cancelAudits = (await auditRows("job.manual_cancel")).filter(
+        (row) => row.target_id === jobId,
+      );
+      expect(cancelAudits).toHaveLength(0);
+
+      // 期待状態が一致すれば従来どおり取り消せる。
+      const matched = await post(app, `/api/v1/jobs/${jobId}/cancel`, {
+        expected_status: "queued",
+      });
+      expect(matched.status).toBe(200);
+      expect(await matched.json()).toEqual({ status: "cancelled" });
+      expect(await getJob(harness.appDb, jobId)).toMatchObject({ status: "cancelled" });
+    },
+    testTimeout,
+  );
+
+  test(
     "メンバー作成と接続の状態変更を監査し、表示名を記録しない",
     async () => {
       const { provider } = await seed(harness);

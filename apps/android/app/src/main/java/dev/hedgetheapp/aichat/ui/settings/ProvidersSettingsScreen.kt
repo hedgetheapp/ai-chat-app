@@ -80,6 +80,9 @@ internal data class ProvidersUiState(
     val disableError: String? = null,
     val cancellingJobs: Set<String> = emptySet(),
     val jobErrors: Map<String, String> = emptyMap(),
+    // 状態変化で取消を送信しなかった案内。対象行が再取得後の一覧から消えても
+    // 表示先を失わないよう、行に紐づけない形で保持する（必須19）。
+    val jobNotices: List<String> = emptyList(),
     val expired: Boolean = false,
 )
 
@@ -125,6 +128,17 @@ internal fun ProvidersUiState.applyProviderListRefresh(fresh: List<ProviderDto>)
     }
 }
 
+/**
+ * S4 の再確認で接続本体の一覧取得に失敗した時の状態遷移。接続本体を取得できて
+ * いない以上、確認は失敗として扱い、古い保護ジョブ確認結果では再確定できない
+ * ようにする（protection.data を落とすことで canConfirmDisable も false になる。
+ * 必須17）。
+ */
+internal fun ProvidersUiState.onProtectionProviderListFailed(message: String): ProvidersUiState =
+    copy(
+        protection = ProviderProtectionUi(loading = false, data = null, error = message),
+    )
+
 internal class ProvidersSettingsHolder(
     private val api: SettingsApi,
     private val scope: CoroutineScope,
@@ -133,8 +147,9 @@ internal class ProvidersSettingsHolder(
     private val state = MutableStateFlow(ProvidersUiState())
     val flow = state.asStateFlow()
     private var expired = false
+    // 一覧全体を更新する取得（通常の一覧取得と S4 の再確認）は世代を統一する。
+    // 別々に管理すると、一方の古い応答が他方の新しい結果を巻き戻せる（必須22）。
     private var listGeneration = 0L
-    private var protectionGeneration = 0L
 
     private suspend fun <T> call(block: suspend () -> ApiResult<T>): ApiResult<T> =
         try {
@@ -151,7 +166,6 @@ internal class ProvidersSettingsHolder(
             if (!expired) {
                 expired = true
                 listGeneration++
-                protectionGeneration++
                 state.update {
                     it.copy(
                         loading = false,
@@ -186,6 +200,8 @@ internal class ProvidersSettingsHolder(
                     state.update {
                         it.copy(loading = false, loaded = true, error = null, providers = providers)
                     }
+                    // S4 表示中は保護ジョブ側も最新の一覧に追随させる。
+                    if (state.value.disableTarget != null) reloadProtection()
                 }
                 is ApiResult.Err -> state.update {
                     val message = if (it.loaded) {
@@ -277,11 +293,12 @@ internal class ProvidersSettingsHolder(
 
     fun startDisable(provider: ProviderDto) {
         if (expired) return
-        protectionGeneration++
+        listGeneration++
         state.update {
             it.copy(
                 notice = null,
                 noticeFailed = false,
+                jobNotices = emptyList(),
                 disableTarget = provider,
                 protection = ProviderProtectionUi(loading = true),
                 disableSubmitting = false,
@@ -294,7 +311,7 @@ internal class ProvidersSettingsHolder(
     fun cancelDisable() {
         // 個別取消の処理中に画面を閉じると、その結果（失敗）を確認できなくなる。
         if (state.value.disableSubmitting || state.value.cancellingJobs.isNotEmpty()) return
-        protectionGeneration++
+        listGeneration++
         state.update {
             it.copy(
                 disableTarget = null,
@@ -303,6 +320,7 @@ internal class ProvidersSettingsHolder(
                 disableError = null,
                 cancellingJobs = emptySet(),
                 jobErrors = emptyMap(),
+                jobNotices = emptyList(),
             )
         }
     }
@@ -343,6 +361,9 @@ internal class ProvidersSettingsHolder(
                         it.copy(
                             jobErrors = it.jobErrors + (job.id to
                                 "ジョブの状態が変わりました。送信していません。再取得して最新の状態を確認してください"),
+                            // 行が一覧から消えても消えない案内にも残す（必須19）。
+                            jobNotices = it.jobNotices +
+                                cancelNotSentMessage(job.title, outcome.freshStatus),
                         )
                     }
                     if (state.value.disableTarget?.id == target.id) reloadProtection()
@@ -378,13 +399,24 @@ internal class ProvidersSettingsHolder(
     }
 
     private fun loadProtection(providerId: String) {
-        val token = ++protectionGeneration
+        val token = ++listGeneration
         scope.launch {
             // ジョブ一覧だけでなく接続本体の最新状態も取得する。無効化の成否不明後に
             // ジョブだけ再取得しても、既に無効な接続が「現在：有効」のまま残る。
             val listResult = call { api.providers() }
             if (handleAuth(listResult)) return@launch
-            if (token != protectionGeneration || state.value.disableTarget?.id != providerId) return@launch
+            if (token != listGeneration || state.value.disableTarget?.id != providerId) return@launch
+            if (listResult is ApiResult.Err) {
+                // 接続本体を取得できなかった場合は確認失敗として扱い、古い状態での
+                // 再確定を抑止する。保護ジョブの取得は続けず、再取得を促す（必須17）。
+                val message = "接続の最新状態を取得できなかったため、確認を続けられません。" +
+                    "再取得して最新の状態を確認してください。${settingsErrorMessage(listResult)}"
+                state.update {
+                    if (token != listGeneration || it.disableTarget?.id != providerId) it
+                    else it.onProtectionProviderListFailed(message)
+                }
+                return@launch
+            }
             if (listResult is ApiResult.Ok) {
                 state.update { it.applyProviderListRefresh(listResult.value) }
                 // 既に無効だった場合は applyProviderListRefresh が確認操作を終了させる。
@@ -392,12 +424,12 @@ internal class ProvidersSettingsHolder(
             }
             val r = call { api.protectionJobs("providers", providerId) }
             if (handleAuth(r)) return@launch
-            if (token != protectionGeneration || state.value.disableTarget?.id != providerId) return@launch
+            if (token != listGeneration || state.value.disableTarget?.id != providerId) return@launch
             when (r) {
                 is ApiResult.Ok -> {
                     val protection = r.value
                     state.update {
-                        if (token != protectionGeneration || it.disableTarget?.id != providerId) it
+                        if (token != listGeneration || it.disableTarget?.id != providerId) it
                         else it.copy(
                             protection = ProviderProtectionUi(loading = false, data = protection, error = null),
                         )
@@ -406,7 +438,7 @@ internal class ProvidersSettingsHolder(
                 is ApiResult.Err -> {
                     val message = "受付済みのジョブを取得できませんでした。${settingsErrorMessage(r)}"
                     state.update {
-                        if (token != protectionGeneration || it.disableTarget?.id != providerId) it
+                        if (token != listGeneration || it.disableTarget?.id != providerId) it
                         else it.copy(
                             protection = ProviderProtectionUi(loading = false, data = null, error = message),
                         )
@@ -427,7 +459,7 @@ internal class ProvidersSettingsHolder(
             if (handleAuth(r)) return@launch
             when (r) {
                 is ApiResult.Ok -> {
-                    protectionGeneration++
+                    listGeneration++
                     state.update {
                         it.copy(
                             disableSubmitting = false,
@@ -443,7 +475,7 @@ internal class ProvidersSettingsHolder(
                 }
                 is ApiResult.Err -> {
                     if (r.kind == HttpKind.CONFLICT) {
-                        protectionGeneration++
+                        listGeneration++
                         state.update {
                             it.copy(
                                 disableSubmitting = false,
@@ -460,7 +492,7 @@ internal class ProvidersSettingsHolder(
                     } else {
                         // 成否不明（競合以外の失敗）では、古いジョブ確認結果のまま再確定させない。
                         // 確認結果を無効化し、再取得（再確認）を経由させる。
-                        protectionGeneration++
+                        listGeneration++
                         state.update {
                             it.copy(
                                 disableSubmitting = false,
@@ -869,6 +901,13 @@ private fun DisableConfirmation(
                 style = MaterialTheme.typography.bodySmall,
                 color = ChatColor.MutedForeground,
             )
+            state.jobNotices.forEach { notice ->
+                Text(
+                    notice,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatColor.StateAwaitingForeground,
+                )
+            }
             when {
                 protection == null || protection.loading -> {
                     Text(
