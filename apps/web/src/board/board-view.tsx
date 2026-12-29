@@ -7,6 +7,7 @@ import { ActualDuration, StandardDateTime } from "../components/time";
 import { Button } from "../components/ui/button";
 import { StateBadge } from "../components/ui/state-badge";
 import { useOutboxSnapshot } from "../frame/outbox-context";
+import { formatDateTime } from "../lib/datetime";
 import type { OutboxEntry } from "../lib/outbox/types";
 import { BoardHistory } from "./board-history";
 import {
@@ -705,7 +706,7 @@ function BoardSurface({ store, visible, taskLandingHash }: BoardProps) {
                   {name}を取得できませんでした。
                   {info.at === null
                     ? "未取得"
-                    : `前回の情報（${new Date(info.at).toLocaleString()}）を表示中`}
+                    : `前回の情報（${formatDateTime(new Date(info.at))}）を表示中`}
                 </p>
               ) : info.at === null ? (
                 <p key={source}>{name}を取得中</p>

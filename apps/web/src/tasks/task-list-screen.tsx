@@ -1,6 +1,7 @@
 import { useSearch } from "@tanstack/react-router";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { fetchBoard } from "../board/api";
+import { formatDateTime } from "../lib/datetime";
 import { projects as getProjects } from "./api";
 import { DatePicker, useTokyo } from "./date-picker";
 import { groupedMove, taskGroups } from "./grouping";
@@ -298,7 +299,7 @@ function TaskListView({
         {(failed || !online) && data && (
           <p>
             {online ? "最新のタスクを取得できません。" : "オフライン。前回取得したタスクを表示中 "}
-            最終取得 {new Date(last).toLocaleString("ja-JP")}
+            最終取得 {formatDateTime(new Date(last))}
           </p>
         )}
         {(failed || state.unverified || belowFloor) && (
