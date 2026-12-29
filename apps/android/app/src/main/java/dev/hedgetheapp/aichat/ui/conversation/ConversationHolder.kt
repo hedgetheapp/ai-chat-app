@@ -70,6 +70,11 @@ internal interface ConversationPort {
     suspend fun page(before: Long): ApiResult<OlderPage>
     suspend fun members(): ApiResult<List<Member>>
     suspend fun enqueue(text: String, id: String)
+    // Keep existing test ports/callers compatible; never silently drop a non-null quote.
+    suspend fun enqueue(text: String, id: String, quoteMessageId: String?) {
+        require(quoteMessageId == null) { "This port does not support quotation" }
+        enqueue(text, id)
+    }
     fun listen(changed: () -> Unit): () -> Unit
 }
 internal class ConversationServices(private val services: AppServices, private val id: String) : ConversationPort {
@@ -86,8 +91,10 @@ internal class ConversationServices(private val services: AppServices, private v
             is ApiResult.Ok -> confirmationCount(projectId, result.value)
             is ApiResult.Err -> null
         }
-    override suspend fun enqueue(text: String, id: String) {
-        services.outboxEngine.enqueue(this.id, NewMessageDraft(contentMd = text, recipientMemberId = id))
+    override suspend fun enqueue(text: String, id: String) = enqueue(text, id, null)
+    override suspend fun enqueue(text: String, id: String, quoteMessageId: String?) {
+        services.outboxEngine.enqueue(this.id, NewMessageDraft(contentMd = text, recipientMemberId = id,
+            quoteMessageId = quoteMessageId))
     }
     override suspend fun page(before: Long): ApiResult<OlderPage> {
         require(id.isNotBlank() && id != "." && id != ".." && before >= 0)
@@ -296,6 +303,27 @@ private fun merge(older: List<Message>, newer: List<Message>): List<Message> =
 internal enum class Operation(val label: String) {
     SYNC("会話の更新"), PAGE("過去のメッセージ"), MEMBERS("宛先の取得"), SEND("送信箱への保存")
 }
+// Same-conversation loaded messages only. Do not fetch or guess a missing source.
+internal fun loadedQuoteSource(rows: List<Message>, conversationId: String, id: String?): Message? =
+    id?.takeIf { it.isNotBlank() }?.let { target -> rows.firstOrNull { it.id == target && it.conversation_id == conversationId } }
+
+internal data class QuotePresentation(val id: String, val speaker: String, val excerpt: String,
+    val memberId: String?, val loaded: Boolean)
+
+internal fun quotePresentation(id: String, source: Message?, memberNames: Map<String, String>): QuotePresentation {
+    if (source == null || source.id != id) return QuotePresentation(id, "引用元未読み込み",
+        "元の発言は読み込み範囲外です", null, false)
+    val member = source.sender_member_id?.takeIf { it.isNotBlank() && source.sender_type != "user" }
+    val speaker = if (source.sender_type == "user") "自分" else
+        member?.let(memberNames::get)?.takeIf { it.isNotBlank() } ?: "話者不明"
+    val excerpt = source.content_md.trim().replace(Regex("\\s+"), " ")
+    return QuotePresentation(id, speaker, excerpt, member, true)
+}
+
+// The reverse-layout tail is always item zero; message order is exactly ordered.
+internal fun quoteJumpIndex(ordered: List<Message>, conversationId: String, id: String): Int? =
+    ordered.indexOfFirst { it.id == id && it.conversation_id == conversationId }.takeIf { it >= 0 }?.plus(1)
+
 internal data class ConversationState(
     val timeline: Timeline = Timeline(), val recipients: List<Member> = emptyList(),
     val recipientId: String? = null, val text: String = "", val syncing: Boolean = false,
@@ -303,6 +331,9 @@ internal data class ConversationState(
     val failures: Map<Operation, String> = emptyMap(),
     val confirmation: ConversationConfirmation? = null,
     val agents: AgentVisuals = AgentVisuals(),
+    // Immutable selected source survives a same-conversation transient sync reset.
+    // The screen keys the holder by conversationId, so no quote leaks to another conversation.
+    val quote: Message? = null,
 )
 internal class ConversationHolder(
     private val conversationId: String, private val port: ConversationPort, private val authExpired: () -> Unit
@@ -466,6 +497,15 @@ internal class ConversationHolder(
         if (!s.sending && s.recipients.any { it.id == id }) s.copy(recipientId = id) else s
     }
     fun edit(text: String) = mutable.update { if (it.sending) it else it.copy(text = text) }
+    fun selectQuote(messageId: String) {
+        if (expired) return
+        mutable.update { s ->
+            val source = loadedQuoteSource(s.timeline.messages, conversationId, messageId)
+            if (s.sending || source == null) s else s.copy(quote = source)
+        }
+    }
+    fun clearQuote() = mutable.update { if (it.sending) it else it.copy(quote = null) }
+
     suspend fun send() {
         if (expired || !sendGate.tryLock()) return
         try {
@@ -473,8 +513,9 @@ internal class ConversationHolder(
             val target = s.recipients.firstOrNull { it.id == s.recipientId } ?: return
             if (s.text.isBlank()) return
             mutable.update { it.copy(sending = true) }; clear(Operation.SEND)
-            port.enqueue(s.text, target.id)
-            mutable.update { it.copy(text = "") }
+            port.enqueue(s.text, target.id, s.quote?.id)
+            // Return from enqueue is the durable queue boundary, not network delivery.
+            mutable.update { it.copy(text = "", quote = null) }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed(Operation.SEND) }
         finally { mutable.update { it.copy(sending = false) }; sendGate.unlock() }

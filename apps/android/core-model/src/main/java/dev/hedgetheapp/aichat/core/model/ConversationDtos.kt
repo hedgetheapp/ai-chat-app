@@ -67,6 +67,7 @@ data class Message(
     val public_steps: PublicSteps? = null,
     val created_at: String,
     val updated_at: String,
+    val quote_message_id: String? = null,
 )
 
 @Serializable

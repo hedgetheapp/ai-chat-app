@@ -12,6 +12,7 @@ data class NewMessageDraft(
     val jobType: String? = null,
     val targetDate: String? = null,
     val crossReferenceProjectId: String? = null,
+    val quoteMessageId: String? = null,
 )
 
 enum class EntryState { QUEUED, SENDING, PAUSED_AUTH, FAILED_PERMANENT }
@@ -38,6 +39,7 @@ data class OutboxEntry(
     val tempFailureStartedAt: Long? = null,
     val nextAttemptAt: Long? = null,
     val attemptAuthGeneration: Long? = null,
+    val quoteMessageId: String? = null,
 )
 
 @Entity(tableName = "outbox_gate")

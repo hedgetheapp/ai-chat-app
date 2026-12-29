@@ -34,6 +34,7 @@ internal fun fixedPayload(entry: OutboxEntry): JsonObject = buildJsonObject {
     entry.jobType?.let { put("job_type", it) }
     entry.targetDate?.let { put("target_date", it) }
     entry.crossReferenceProjectId?.let { put("cross_reference_project_id", it) }
+    entry.quoteMessageId?.let { put("quote_message_id", it) }
 }
 
 private fun JsonElement?.stringValue(): String? =

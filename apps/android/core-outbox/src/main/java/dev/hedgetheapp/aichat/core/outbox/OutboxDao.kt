@@ -1,6 +1,8 @@
 package dev.hedgetheapp.aichat.core.outbox
 
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import dev.hedgetheapp.aichat.core.network.HttpKind
 import kotlinx.coroutines.flow.Flow
 
@@ -108,13 +110,21 @@ abstract class OutboxDao {
     }
 }
 
-@Database(entities = [OutboxEntry::class, OutboxGate::class], version = 1, exportSchema = false)
+// Add only a nullable payload column: old rows remain intact (NULL = no quotation).
+internal val OUTBOX_MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE outbox_entry ADD COLUMN quoteMessageId TEXT")
+    }
+}
+
+@Database(entities = [OutboxEntry::class, OutboxGate::class], version = 2, exportSchema = false)
 abstract class OutboxDatabase : RoomDatabase() {
     abstract fun outbox(): OutboxDao
     companion object {
         // Application owns this RoomDatabase; do not recreate/clear on stop.
         fun open(context: android.content.Context): OutboxDatabase =
             Room.databaseBuilder(context.applicationContext, OutboxDatabase::class.java, "ai_chat_app_outbox")
+                .addMigrations(OUTBOX_MIGRATION_1_2)
                 .build()
     }
 }

@@ -27,6 +27,7 @@ class OutboxEngine(
         val id = UUID.randomUUID().toString()
         dao.insertNew(OutboxEntry(messageId = id, conversationId = conversationId, contentMd = body.contentMd,
             recipientMemberId = body.recipientMemberId, jobType = body.jobType, targetDate = body.targetDate,
+            quoteMessageId = body.quoteMessageId,
             crossReferenceProjectId = body.crossReferenceProjectId, enqueuedAt = System.currentTimeMillis()))
         wake.trySend(Unit)
         return id
