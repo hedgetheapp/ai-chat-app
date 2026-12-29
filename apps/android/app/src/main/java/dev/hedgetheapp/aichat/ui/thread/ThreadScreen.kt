@@ -239,9 +239,8 @@ fun ThreadScreen(
             Composer(
                 value = state.draft, onValueChange = holder::edit, editable = true,
                 recipients = active.map { ComposerRecipient(it.id, it.name.ifBlank { it.id }) },
-                recipientId = state.recipient,
-                selectedLabel = active.firstOrNull { it.id == state.recipient }?.name ?: "なし",
-                canPick = state.canPick, onPick = holder::choose,
+                selectedIds = state.effectiveRecipientIds,
+                canPick = state.canPick, onToggle = holder::choose, onSelectAll = holder::chooseAll,
                 sendEnabled = state.canSend, sending = state.sending, onSend = holder::send,
                 modifier = Modifier.padding(horizontal = 12.dp),
                 noteCandidates = noteCandidates,

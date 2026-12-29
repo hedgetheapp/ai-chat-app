@@ -300,12 +300,23 @@ export function registerAcceptanceRoutes(
     if (!Array.isArray(recipients)) {
       return invalid("recipients", "expected_array");
     }
-    if (recipients.length !== 1) {
-      return invalid("recipients", "phase1_single_recipient");
+    const uniqueMemberIds = new Set<string>();
+    for (let index = 0; index < recipients.length; index++) {
+      const el = asInput(recipients[index], `recipients[${index}]`);
+      uniqueMemberIds.add(nonemptyString(el.member_id, `recipients[${index}].member_id`));
     }
-    const recipient = asInput(recipients[0], "recipients[0]");
-    const memberId = nonemptyString(recipient.member_id, "recipients[0].member_id");
+    const memberIds: string[] = [...uniqueMemberIds];
+    const memberId = memberIds[0];
+    if (recipients.length === 0 || memberId === undefined) {
+      return invalid("recipients", "expected_nonempty_array");
+    }
+    if (memberIds.length > 32) {
+      return invalid("recipients", "too_many_recipients");
+    }
     const jobType = optionalString(input, "job_type") ?? "chat_reply";
+    if (memberIds.length > 1 && jobType !== "chat_reply") {
+      return invalid("recipients", "multi_recipient_chat_reply_only");
+    }
     const rawTargetDate = input.target_date;
     let explicitTargetDate: string | undefined;
     if (jobType !== "task_organize") {
@@ -360,14 +371,14 @@ export function registerAcceptanceRoutes(
             conversation_id: conversationId,
             content_md: content,
             job_type: jobType,
-            recipients: [memberId],
+            recipients: memberIds,
             target_date: resolvedTargetDate,
           }
         : {
             conversation_id: conversationId,
             content_md: content,
             job_type: jobType,
-            recipients: [memberId],
+            recipients: memberIds,
           };
     if (crossReferenceProjectId !== undefined) {
       fingerprintInput.cross_reference_project_id = crossReferenceProjectId;
@@ -383,28 +394,46 @@ export function registerAcceptanceRoutes(
       return c.json({ error: "job_type_not_integrated" }, 400);
     }
 
-    const checked = await checkAcceptance(db, conversationId, memberId, crossReferenceProjectId);
-    if (checked instanceof Response) {
-      const recheckedOp = await getOperation(db, appUserId, messageId);
-      if (recheckedOp) {
-        return replayOperation(recheckedOp, fingerprint);
+    async function checkRecipients(): Promise<AcceptanceSnapshot[] | Response> {
+      const snapshots: AcceptanceSnapshot[] = [];
+      for (const id of memberIds) {
+        const checked = await checkAcceptance(db, conversationId, id, crossReferenceProjectId);
+        if (checked instanceof Response) {
+          const recheckedOp = await getOperation(db, appUserId, messageId);
+          if (recheckedOp) {
+            return replayOperation(recheckedOp, fingerprint);
+          }
+          return checked;
+        }
+        snapshots.push(checked);
       }
-      return checked;
+      return snapshots;
     }
-    const { projectId, member, effective } = checked;
-    const baseGuard = acceptanceGuard(checked);
-    const guard = {
-      sql: `${baseGuard.sql} AND EXISTS (
+
+    const checkeds = await checkRecipients();
+    if (checkeds instanceof Response) return checkeds;
+    const projectId = checkeds[0]!.projectId;
+    const conversationGuardSql = `EXISTS (
         SELECT 1 FROM conversations AS c_guard
         LEFT JOIN conversations AS p_guard ON p_guard.id = c_guard.parent_conversation_id
         WHERE c_guard.id = ? AND c_guard.is_archived = 0
           AND (p_guard.id IS NULL OR p_guard.is_archived = 0)
-      )`,
-      binds: [...baseGuard.binds, conversationId],
+      )`;
+    const guards = checkeds.map(acceptanceGuard);
+    const guardAll = {
+      sql: `${guards.map((guard) => guard.sql).join(" AND ")} AND ${conversationGuardSql}`,
+      binds: [...guards.flatMap((guard) => guard.binds), conversationId],
     };
+    function guardFor(snapshot: AcceptanceSnapshot) {
+      const guard = acceptanceGuard(snapshot);
+      return {
+        sql: `${guard.sql} AND ${conversationGuardSql} AND EXISTS (SELECT 1 FROM messages AS m_guard WHERE m_guard.id = ?)`,
+        binds: [...guard.binds, conversationId, messageId],
+      };
+    }
 
     const nowIso = new Date(timestampMs).toISOString();
-    const jobId = newId(timestampMs);
+    const jobIds = memberIds.map(() => newId(timestampMs));
     const { retry_policy, max_attempts } = handler.defaults;
     const structuredActionsJson =
       jobType === "task_organize"
@@ -431,9 +460,9 @@ export function registerAcceptanceRoutes(
              SET last_server_seq = last_server_seq + 1,
                  last_turn_seq = last_turn_seq + 1,
                  updated_at = ${nextUpdatedAtSql}
-             WHERE id = ? AND ${guard.sql}`,
+             WHERE id = ? AND ${guardAll.sql}`,
           )
-          .bind(nowIso, conversationId, ...guard.binds),
+          .bind(nowIso, conversationId, ...guardAll.binds),
         db
           .prepare(
             `INSERT INTO messages (
@@ -442,7 +471,7 @@ export function registerAcceptanceRoutes(
                created_at, updated_at
              )
              SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?, ?, ?
-             FROM conversations WHERE id = ? AND ${guard.sql}`,
+             FROM conversations WHERE id = ? AND ${guardAll.sql}`,
           )
           .bind(
             messageId,
@@ -453,45 +482,49 @@ export function registerAcceptanceRoutes(
             nowIso,
             nowIso,
             conversationId,
-            ...guard.binds,
+            ...guardAll.binds,
           ),
         incrementThreadReplyCountStatement(db, {
           conversationId,
           messageId,
-          guard,
+          guard: guardAll,
         }),
-        db
-          .prepare(
-            `INSERT INTO ai_jobs (
-               id, message_id, project_id, conversation_id, turn_group_id, turn_seq,
-               target_member_id, provider_id, effective_model, effective_effort,
-               effective_custom_prompt, effective_config_hash, job_type, status,
-               retry_policy, max_attempts, created_at, updated_at
-             )
-             SELECT ?, ?, ?, ?, ?, last_turn_seq,
-                    ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?
-             FROM conversations WHERE id = ? AND ${guard.sql}`,
-          )
-          .bind(
-            jobId,
-            messageId,
-            projectId,
-            conversationId,
-            messageId,
-            memberId,
-            member.provider_id,
-            effective.model,
-            effective.effort,
-            effective.custom_prompt,
-            effective.config_hash,
-            jobType,
-            retry_policy,
-            max_attempts,
-            nowIso,
-            nowIso,
-            conversationId,
-            ...guard.binds,
-          ),
+        ...checkeds.map((snapshot, index) => {
+          const { member, effective } = snapshot;
+          const guard = guardFor(snapshot);
+          return db
+            .prepare(
+              `INSERT INTO ai_jobs (
+                 id, message_id, project_id, conversation_id, turn_group_id, turn_seq,
+                 target_member_id, provider_id, effective_model, effective_effort,
+                 effective_custom_prompt, effective_config_hash, job_type, status,
+                 retry_policy, max_attempts, created_at, updated_at
+               )
+               SELECT ?, ?, ?, ?, ?, last_turn_seq,
+                      ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?
+               FROM conversations WHERE id = ? AND ${guard.sql}`,
+            )
+            .bind(
+              jobIds[index],
+              messageId,
+              projectId,
+              conversationId,
+              messageId,
+              memberIds[index],
+              member.provider_id,
+              effective.model,
+              effective.effort,
+              effective.custom_prompt,
+              effective.config_hash,
+              jobType,
+              retry_policy,
+              max_attempts,
+              nowIso,
+              nowIso,
+              conversationId,
+              ...guard.binds,
+            );
+        }),
         db
           .prepare(
             `INSERT INTO operations (
@@ -500,13 +533,14 @@ export function registerAcceptanceRoutes(
              )
              SELECT ?, m.id, 'post_message', ?,
                     json_object(
-                      'ack', json('true'), 'message_id', m.id, 'job_ids', json_array(?),
+                      'ack', json('true'), 'message_id', m.id,
+                      'job_ids', json_array(${jobIds.map(() => "?").join(", ")}),
                       'server_seq', m.server_seq, 'turn_seq', m.turn_seq
                     ),
                     ?
-             FROM messages AS m WHERE m.id = ? AND ${guard.sql}`,
+             FROM messages AS m WHERE m.id = ? AND ${guardAll.sql}`,
           )
-          .bind(appUserId, fingerprint, jobId, nowIso, messageId, ...guard.binds),
+          .bind(appUserId, fingerprint, ...jobIds, nowIso, messageId, ...guardAll.binds),
       ]);
       insertedOperation = results.at(-1)?.meta.changes === 1;
     } catch (error) {
@@ -526,7 +560,9 @@ export function registerAcceptanceRoutes(
     // （2026-12-26 配線時判断。ai_jobs に相当列が無く、受付 fingerprint は読み口に
     // 露出しないため。受け手は読み口で取得した origin メッセージの content_md を
     // ハッシュして照合できる）。
-    if (insertedOperation && checked.provider.provider_key === "dots") {
+    for (const [index, checked] of checkeds.entries()) {
+      if (!insertedOperation || checked.provider.provider_key !== "dots") continue;
+      const jobId = jobIds[index]!;
       const createdJob = await db
         .prepare("SELECT attempt_generation FROM ai_jobs WHERE id = ?")
         .bind(jobId)
@@ -537,7 +573,7 @@ export function registerAcceptanceRoutes(
           generation: createdJob.attempt_generation,
           requestSha256: await defaultWebCryptoSha256Hex(content),
           kind: "job_assigned",
-          memberId,
+          memberId: memberIds[index]!,
           now: nowIso,
         });
       }
@@ -546,11 +582,13 @@ export function registerAcceptanceRoutes(
     const saved = await getOperation(db, appUserId, messageId);
     if (saved) {
       if (insertedOperation) {
-        await notifyJobQueued(c.env, {
-          job_id: jobId,
-          provider_id: member.provider_id,
-          queued_at: nowIso,
-        });
+        for (const [index, checked] of checkeds.entries()) {
+          await notifyJobQueued(c.env, {
+            job_id: jobIds[index]!,
+            provider_id: checked.member.provider_id,
+            queued_at: nowIso,
+          });
+        }
         // 発言＋ジョブの確定を証拠（operations 行の新規挿入）で確かめてから通知する。
         try {
           await notifyConversationChanged(
@@ -564,14 +602,8 @@ export function registerAcceptanceRoutes(
       return replayOperation(saved, fingerprint);
     }
 
-    const rechecked = await checkAcceptance(db, conversationId, memberId, crossReferenceProjectId);
-    if (rechecked instanceof Response) {
-      const recheckedOp = await getOperation(db, appUserId, messageId);
-      if (recheckedOp) {
-        return replayOperation(recheckedOp, fingerprint);
-      }
-      return rechecked;
-    }
+    const rechecked = await checkRecipients();
+    if (rechecked instanceof Response) return rechecked;
     return c.json({ error: "acceptance_conditions_changed" }, 409);
   });
 }

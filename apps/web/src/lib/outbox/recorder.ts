@@ -57,14 +57,10 @@ function isValidMessageInput(input: OutboxReplaceInput): boolean {
   if (!input.content_md || input.content_md.trim().length === 0) {
     return false;
   }
-  if (!Array.isArray(input.recipients) || input.recipients.length !== 1) {
+  if (!Array.isArray(input.recipients) || input.recipients.length === 0) {
     return false;
   }
-  const memberId = input.recipients[0]?.member_id;
-  if (!memberId || memberId.trim().length === 0) {
-    return false;
-  }
-  return true;
+  return input.recipients.every((r) => !!r?.member_id && r.member_id.trim().length > 0);
 }
 
 function buildFixedRequestPayload(
@@ -74,14 +70,14 @@ function buildFixedRequestPayload(
   const payload: {
     message_id: string;
     content_md: string;
-    recipients: readonly [{ readonly member_id: string }];
+    recipients: readonly { readonly member_id: string }[];
     job_type?: string;
     target_date?: string;
     cross_reference_project_id?: string;
   } = {
     message_id: messageId,
     content_md: input.content_md,
-    recipients: [{ member_id: input.recipients[0].member_id }],
+    recipients: input.recipients.map((r) => ({ member_id: r.member_id })),
   };
   if (input.job_type !== undefined) {
     payload.job_type = input.job_type;

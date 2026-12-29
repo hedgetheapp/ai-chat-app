@@ -93,7 +93,9 @@ class ConversationAgentPresentationTest {
         }
         override suspend fun page(before: Long): ApiResult<OlderPage> = error("unexpected history read")
         override suspend fun members(): ApiResult<List<Member>> = error("unexpected member read")
-        override suspend fun enqueue(text: String, id: String): Unit = error("unexpected enqueue")
+        override suspend fun enqueue(text: String, recipientIds: List<String>): Unit = error("unexpected enqueue")
+        override suspend fun enqueue(text: String, recipientIds: List<String>, quoteMessageId: String?): Unit =
+            error("unexpected enqueue")
         override fun listen(changed: () -> Unit): () -> Unit = {}
     }
 

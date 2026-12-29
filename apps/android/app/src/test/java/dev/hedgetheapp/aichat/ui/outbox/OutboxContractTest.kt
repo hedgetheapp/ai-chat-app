@@ -24,45 +24,46 @@ import org.junit.Test
 class OutboxContractTest {
     private fun parse(s: String) = Json.parseToJsonElement(s)
     private val id = "same-id"
-    private val ack = parse("""{"ack":true,"message_id":"same-id","job_ids":[],"server_seq":1,"turn_seq":3}""").jsonObject
+    private val ack = parse("""{"ack":true,"message_id":"same-id","job_ids":["a"],"server_seq":1,"turn_seq":3}""").jsonObject
     private fun field(key: String, value: String) = JsonObject(ack + (key to parse(value)))
     private val entry = OutboxEntry(messageId = id, conversationId = "c/1", contentMd = "  本文\n",
-        recipientMemberId = "m", jobType = null, targetDate = null, crossReferenceProjectId = null,
+        recipientMemberId = "m", recipientMemberIdsJson = "[\"m\"]",
+        jobType = null, targetDate = null, crossReferenceProjectId = null,
         enqueuedAt = 42L)
     private val unknown = SendOutcome.Failure(HttpKind.UNKNOWN, true)
 
     @Test fun exactAckOnly() {
-        assertTrue(isValidSaveAck(ack, id))
-        assertFalse(isValidSaveAck(ack, "other"))
+        assertTrue(isValidSaveAck(ack, id, 1))
+        assertFalse(isValidSaveAck(ack, "other", 1))
         for (raw in listOf("null", "[]", "true", "{}", "\"ok\"")) {
-            assertFalse(isValidSaveAck(parse(raw), id))
+            assertFalse(isValidSaveAck(parse(raw), id, 1))
         }
-        for (key in ack.keys) assertFalse(isValidSaveAck(JsonObject(ack - key), id))
+        for (key in ack.keys) assertFalse(isValidSaveAck(JsonObject(ack - key), id, 1))
         for (raw in listOf("false", "\"true\"", "1", "null", "{}")) {
-            assertFalse(isValidSaveAck(field("ack", raw), id))
+            assertFalse(isValidSaveAck(field("ack", raw), id, 1))
         }
-        assertFalse(isValidSaveAck(field("message_id", "1"), "1"))
-        assertFalse(isValidSaveAck(field("message_id", "null"), "null"))
-        assertFalse(isValidSaveAck(field("message_id", "\"SAME-ID\""), id))
+        assertFalse(isValidSaveAck(field("message_id", "1"), "1", 1))
+        assertFalse(isValidSaveAck(field("message_id", "null"), "null", 1))
+        assertFalse(isValidSaveAck(field("message_id", "\"SAME-ID\""), id, 1))
     }
 
     @Test fun jobIdsMustAllBeNonemptyStrings() {
-        for (raw in listOf("[]", """["a","b"]""", """[" "]""")) {
-            assertTrue(raw, isValidSaveAck(field("job_ids", raw), id))
+        for ((raw, count) in listOf("[]" to 0, """["a","b"]""" to 2, """[" "]""" to 1)) {
+            assertTrue(raw, isValidSaveAck(field("job_ids", raw), id, count))
         }
-        for (raw in listOf("null", "{}", "\"id\"", """["a",""]""", "[1]", "[null]", "[true]", "[{}]")) {
-            assertFalse(raw, isValidSaveAck(field("job_ids", raw), id))
+        for (raw in listOf("null", "{}", "\"id\"", """[""]""", "[1]", "[null]", "[true]", "[{}]")) {
+            assertFalse(raw, isValidSaveAck(field("job_ids", raw), id, 1))
         }
     }
 
     @Test fun bothSequencesUseJavascriptSafeIntegers() {
         for (key in listOf("server_seq", "turn_seq")) {
             for (raw in listOf("1", "1.0", "1e0", "9007199254740991")) {
-                assertTrue("$key=$raw", isValidSaveAck(field(key, raw), id))
+                assertTrue("$key=$raw", isValidSaveAck(field(key, raw), id, 1))
             }
             for (raw in listOf("-1", "0", "0.5", "1.5", "\"1\"", "true", "null",
                 "9007199254740992", "9007199254740993", "1e300", "1e9999")) {
-                assertFalse("$key=$raw", isValidSaveAck(field(key, raw), id))
+                assertFalse("$key=$raw", isValidSaveAck(field(key, raw), id, 1))
             }
         }
     }
@@ -88,7 +89,7 @@ class OutboxContractTest {
 
     @Test fun resultMapping() {
         fun ok(body: JsonElement, status: Int = 200) =
-            receiptOutcome(id, ApiResult.Ok(PostMessageReceipt(body), status))
+            receiptOutcome(id, 1, ApiResult.Ok(PostMessageReceipt(body), status))
         assertEquals(SendOutcome.Confirmed(id), ok(ack, 201))
         assertEquals(unknown, ok(ack, 500))
         for (bad in listOf(JsonNull, parse("[]"), JsonObject(ack - "job_ids"), field("ack", "\"true\""),
@@ -98,7 +99,7 @@ class OutboxContractTest {
         val retryable = setOf(HttpKind.UNKNOWN, HttpKind.RATE_LIMITED, HttpKind.SERVER_ERROR)
         for (kind in HttpKind.values()) {
             assertEquals(SendOutcome.Failure(kind, kind in retryable),
-                receiptOutcome(id, ApiResult.Err(kind, 0, null)))
+                receiptOutcome(id, 1, ApiResult.Err(kind, 0, null)))
         }
     }
 
@@ -355,5 +356,13 @@ class OutboxContractTest {
             assertEquals(0, reads)
             assertEquals(0, checks)
         }
+    }
+    @Test fun jobCountMustMatchRecipientsForConfirmation() {
+        val multi = entry.copy(recipientMemberIdsJson = "[\"m\",\"a\"]")
+        assertEquals(unknown, receiptOutcome(id, 2, ApiResult.Ok(PostMessageReceipt(ack), 200)))
+        val twoJobs = field("job_ids", """["a","b"]""")
+        assertEquals(SendOutcome.Confirmed(id),
+            receiptOutcome(id, 2, ApiResult.Ok(PostMessageReceipt(twoJobs), 200)))
+        assertEquals(unknown, receiptOutcome(id, 1, ApiResult.Ok(PostMessageReceipt(twoJobs), 200)))
     }
 }

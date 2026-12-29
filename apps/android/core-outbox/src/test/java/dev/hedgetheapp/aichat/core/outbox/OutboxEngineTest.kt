@@ -21,7 +21,7 @@ class OutboxEngineTest {
     private lateinit var db: OutboxDatabase
     private lateinit var dao: OutboxDao
     private lateinit var scope: CoroutineScope
-    private val draft = NewMessageDraft("本文 > 引用", "m1", "chat", "2026-12-28", "p2")
+    private val draft = NewMessageDraft("本文 > 引用", listOf("m1"), "chat", "2026-12-28", "p2")
     @Before fun setUp() {
         db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), OutboxDatabase::class.java)
             .allowMainThreadQueries().build()
@@ -139,5 +139,12 @@ class OutboxEngineTest {
         dao.settle(third,SendOutcome.Failure(HttpKind.SERVER_ERROR,true),12_000L)
         assertNull(dao.claim(13_999L))
         assertEquals(id,dao.claim(14_000L)?.messageId)
+    }
+    @Test fun enqueueStoresFirstRecipientAndDeduplicatesInOrder() = runBlocking {
+        val engine = OutboxEngine(dao, MessageSender { error("should not send") }, scope)
+        val id = engine.enqueue("c", draft.copy(recipientMemberIds = listOf("m2", "m1", "m2", "m3", "m1")))
+        val stored = dao.find(id)!!
+        assertEquals("m2", stored.recipientMemberId)
+        assertEquals(listOf("m2", "m1", "m3"), stored.recipientIds())
     }
 }

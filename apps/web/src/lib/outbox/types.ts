@@ -60,7 +60,7 @@ export interface OutboxRecipient {
 export interface OutboxRequestPayload {
   readonly message_id: string;
   readonly content_md: string;
-  readonly recipients: readonly [OutboxRecipient];
+  readonly recipients: readonly OutboxRecipient[];
   readonly job_type?: string;
   readonly target_date?: string;
   readonly cross_reference_project_id?: string;
@@ -69,7 +69,7 @@ export interface OutboxRequestPayload {
 export interface OutboxDraftInput {
   readonly conversation_id: string;
   readonly content_md: string;
-  readonly recipients: readonly [OutboxRecipient];
+  readonly recipients: readonly OutboxRecipient[];
   readonly job_type?: string;
   readonly target_date?: string;
   readonly cross_reference_project_id?: string;
@@ -77,7 +77,7 @@ export interface OutboxDraftInput {
 
 export interface OutboxReplaceInput {
   readonly content_md: string;
-  readonly recipients: readonly [OutboxRecipient];
+  readonly recipients: readonly OutboxRecipient[];
   readonly job_type?: string;
   readonly target_date?: string;
   readonly cross_reference_project_id?: string;

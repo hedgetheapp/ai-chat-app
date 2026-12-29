@@ -27,6 +27,14 @@ class ThreadRulesTest {
     @Test fun archivedRootNeverReceives() { assertNull(ThreadRules.recipient("gone", members)) }
     @Test fun noActiveRecipients() { assertNull(ThreadRules.recipient("gone", listOf(gone))) }
 
+    @Test fun draftRecipientsRequireOriginAndRestoreOnlyEligibleMembers() {
+        fun eligible(id: String) = members.any { it.id == id && !it.archived }
+        assertNull(ThreadRules.draftRecipients(null, listOf("b"), ::eligible))
+        assertEquals(listOf("a"), ThreadRules.draftRecipients("a", emptyList(), ::eligible))
+        assertEquals(listOf("b", "a"), ThreadRules.draftRecipients("a", listOf("b", "gone", "a"), ::eligible))
+        assertEquals(listOf("a"), ThreadRules.draftRecipients("a", listOf("gone", "missing"), ::eligible))
+    }
+
     private fun m(id: String, seq: Long, body: String = id) = Message(
         id = id, conversation_id = "thread", project_id = null, server_seq = seq, turn_seq = 1,
         sender_type = "user", sender_member_id = null, content_md = body, delivery_status = "sent",
@@ -51,18 +59,18 @@ class ThreadRulesTest {
     }
     @Test fun unresolvedArchivedAndBlankDraftCannotSend() {
         val ready = ThreadState(root = root(), threadId = "thread", ready = true, draft = "text",
-            members = members, recipient = "a")
+            members = members, recipientIds = listOf("a"))
         assertTrue(ready.canSend)
         assertFalse(ready.copy(threadId = null).canSend)
         assertFalse(ready.copy(ready = false).canSend)
         assertFalse(ready.copy(draft = " ").canSend)
         assertFalse(ready.copy(archived = true).canSend)
-        assertFalse(ready.copy(recipient = "gone").canSend)
+        assertFalse(ready.copy(recipientIds = listOf("gone")).canSend)
         assertFalse(ready.copy(sending = true).canSend)
     }
 
     private fun loadedHistory() = ThreadState(
-        root = root(), threadId = "thread", members = members, recipient = "a", draft = "keep",
+        root = root(), threadId = "thread", members = members, recipientIds = listOf("a"), draft = "keep",
         replies = listOf(m("discard", 89)), syncCursor = 89L, historyEpoch = 4L,
         ready = true, more = true, paging = true,
     )
@@ -166,13 +174,15 @@ class ThreadRulesTest {
 
     @Test fun rootGatesExplicitSelectionAndReopenResetsToRoot() {
         val opened = ThreadState(root = root(), threadId = "thread", ready = true, draft = "keep",
-            members = members, recipient = ThreadRules.recipient("a", members))
-        assertEquals("a", opened.recipient)
-        val changed = opened.copy(recipient = "b")
+            members = members)
+        assertEquals(listOf("a"), opened.effectiveRecipientIds)
+        val multiple = requireNotNull(opened.toggleDraftRecipient("b"))
+        assertEquals(listOf("a", "b"), multiple.recipientIds)
+        val changed = requireNotNull(multiple.toggleDraftRecipient("a"))
         assertTrue(changed.canPick && changed.canSend)
-        assertEquals("b", changed.recipient)
-        val reopened = changed.copy(recipient = ThreadRules.recipient(ThreadRules.rootSender(changed.root), members))
-        assertEquals("a", reopened.recipient)
+        assertEquals(listOf("b"), changed.recipientIds)
+        val reopened = changed.copy(recipientIds = null)
+        assertEquals(listOf("a"), reopened.effectiveRecipientIds)
         for (invalid in listOf(null, "missing", "gone", " ")) {
             // Even if another active recipient was stored or explicitly supplied, no send.
             val blocked = changed.copy(root = root(invalid))
@@ -181,6 +191,24 @@ class ThreadRulesTest {
             assertEquals("keep", blocked.draft)
         }
         assertFalse(changed.copy(root = root().copy(sender_type = "user")).canSend)
+    }
+
+    @Test fun emptySelectionExpandsToAllEligibleMembersAtSend() = runBlocking {
+        val ready = loadedHistory()
+        val all = requireNotNull(ready.selectAllDraftRecipients())
+        assertEquals(emptyList<String>(), all.recipientIds)
+        assertEquals(all, ready.toggleDraftRecipient("a"))
+        assertTrue(all.canSend)
+        assertEquals(listOf("a", "b"), all.sendTargets)
+        assertEquals(listOf("b"), all.toggleDraftRecipient("b")?.sendTargets)
+        assertNull(all.toggleDraftRecipient("gone"))
+        assertNull(all.copy(ready = false).selectAllDraftRecipients())
+        assertEquals(listOf("b"), ready.copy(recipientIds = listOf("gone", "b")).sendTargets)
+        val outcome = all.enqueueDraft(null, null, unchanged = { true }) { text, targets ->
+            assertEquals("keep", text)
+            assertEquals(listOf("a", "b"), targets)
+        }
+        assertNotNull(outcome)
     }
 
     @Test fun delayedConfirmedRowAppearsOnceAndOnlyNewTailRequestsFollowing() = runBlocking {

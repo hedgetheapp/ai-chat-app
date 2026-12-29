@@ -13,7 +13,7 @@ import dev.hedgetheapp.aichat.ui.thread.adoptAcceptedDraft
 import dev.hedgetheapp.aichat.ui.thread.localDraftData
 import dev.hedgetheapp.aichat.ui.thread.enqueueDraft
 import dev.hedgetheapp.aichat.ui.thread.ThreadDraftEdits
-import dev.hedgetheapp.aichat.ui.thread.pickDraftRecipient
+import dev.hedgetheapp.aichat.ui.thread.toggleDraftRecipient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -21,6 +21,7 @@ import java.util.concurrent.Executor
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -34,11 +35,11 @@ class DraftRevisionTest {
     @Test fun editsWhileAcceptedCannotEraseEvenIfTheTextReturnsToA() {
         val cell = DraftCell(DraftData(), true, immediate) {}
         val editor = DraftEditor(cell) { true }
-        val a = DraftData("A", "alice")
+        val a = DraftData("A", listOf("alice"))
         assertTrue(editor.change(a))
         val sent = editor.version
         assertTrue(editor.currentForSend(sent))
-        assertTrue(editor.change(DraftData("B", "bob")))
+        assertTrue(editor.change(DraftData("B", listOf("bob"))))
         assertTrue(editor.change(a))
         assertNull(editor.clearAccepted(sent))
         assertEquals(a, cell.current.data)
@@ -48,19 +49,19 @@ class DraftRevisionTest {
     @Test fun anotherHolderCanContinueButOldCompletionCannotClearItsRecipient() {
         val cell = DraftCell(DraftData(), true, immediate) {}
         val first = DraftEditor(cell) { true }
-        first.change(DraftData("msg", "one"))
+        first.change(DraftData("msg", listOf("one")))
         val sent = first.version
         val reopened = DraftEditor(cell) { true }
-        assertTrue(reopened.change(DraftData("msg", "two")))
+        assertTrue(reopened.change(DraftData("msg", listOf("two"))))
         assertNull(first.clearAccepted(sent))
         assertFalse(first.change(DraftData("stale")))
-        assertEquals("two", cell.current.data.recipient)
+        assertEquals(listOf("two"), cell.current.data.recipients)
     }
 
     @Test fun rejectionDoesNotAdvanceOrClearAcceptanceTicket() = runBlocking {
         val cell = DraftCell(DraftData(), true, immediate) {}
         val e = DraftEditor(cell) { true }
-        val draft = DraftData("後で送る", "member")
+        val draft = DraftData("後で送る", listOf("member"))
         e.change(draft)
         val captured = e.version
         try {
@@ -109,7 +110,7 @@ class DraftRevisionTest {
     }
 
     @Test fun exactAcceptedSuccessorCanBeAdoptedButOrdinaryEmptyEditCannot() {
-        val c = DraftCell(DraftData("accepted", "a"), true, immediate) {}
+        val c = DraftCell(DraftData("accepted", listOf("a")), true, immediate) {}
         val old = DraftEditor(c) { true }
         val waiting = DraftEditor(c) { true }
         val unrelated = DraftEditor(c) { true }
@@ -121,9 +122,9 @@ class DraftRevisionTest {
         assertFalse(waiting.beginSend(sent))
         assertTrue(waiting.adoptAcceptedClear())
         assertEquals(DraftData(), waiting.version.data)
-        assertTrue(waiting.change(DraftData("new", "b")))
+        assertTrue(waiting.change(DraftData("new", listOf("b"))))
         assertFalse(unrelated.adoptAcceptedClear())
-        assertFalse(unrelated.change(DraftData("stale", "a")))
+        assertFalse(unrelated.change(DraftData("stale", listOf("a"))))
         val another = DraftEditor(c) { true }
         assertTrue(waiting.change(DraftData())) // ordinary empty edit, NOT acceptance
         assertFalse(another.adoptAcceptedClear())
@@ -132,7 +133,7 @@ class DraftRevisionTest {
     }
 
     @Test fun threadProjectionUsesOnlyNewDraftAfterAcceptedClear() = runBlocking {
-        val oldDraft = DraftData("already queued", "root-ai")
+        val oldDraft = DraftData("already queued", listOf("root-ai"))
         var disk = oldDraft
         val cell = DraftCell(disk, true, immediate) { disk = it }
         val x = DraftEditor(cell) { true }
@@ -142,7 +143,7 @@ class DraftRevisionTest {
             "origin", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
         val stale = ThreadState(root = root, threadId = "thread", members = listOf(
             ThreadMember("root-ai", "Root", false), ThreadMember("other-ai", "Other", false)),
-            draft = oldDraft.text, recipient = oldDraft.recipient, ready = true)
+            draft = oldDraft.text, recipientIds = oldDraft.recipients, ready = true)
         assertTrue(stale.canSend)
         val enqueues = mutableListOf<DraftData>()
         // The two screens have one shared generation, not one queue slot each.
@@ -163,21 +164,21 @@ class DraftRevisionTest {
         val blank = checkNotNull(stale.adoptAcceptedDraft(y))
         assertEquals("", blank.draft)
         assertFalse(blank.canSend)
-        assertEquals("root-ai", blank.recipient)
-        val choiceOnly = blank.copy(recipient = "other-ai")
+        assertEquals(listOf("root-ai"), blank.effectiveRecipientIds)
+        val choiceOnly = blank.copy(recipientIds = listOf("other-ai"))
         assertTrue(y.change(choiceOnly.localDraftData(y)))
         assertEquals("", disk.text)
         assertTrue(y.change(choiceOnly.copy(draft = "new reply").localDraftData(y)))
         val reopen = DraftEditor(DraftCell(disk, true, immediate) { disk = it }) { true }
-        assertEquals(DraftData("new reply", "other-ai"), reopen.version.data)
+        assertEquals(DraftData("new reply", listOf("other-ai")), reopen.version.data)
         val next = reopen.version
-        val newScreen = stale.copy(draft = next.data.text, recipient = next.data.recipient)
+        val newScreen = stale.copy(draft = next.data.text, recipientIds = next.data.recipients)
         assertTrue(newScreen.canSend)
         val result = checkNotNull(newScreen.enqueueDraft(reopen, next, { true }) { text, target ->
             enqueues += DraftData(text, target)
         })
         assertTrue(checkNotNull(result.cleared).written.await())
-        assertEquals(listOf(oldDraft, DraftData("new reply", "other-ai")), enqueues)
+        assertEquals(listOf(oldDraft, DraftData("new reply", listOf("other-ai"))), enqueues)
         assertEquals(DraftData(), disk)
     }
 
@@ -215,7 +216,7 @@ class DraftRevisionTest {
         path.writeBytes(raw)
         val editor = open(path)
         assertTrue(editor.failure.value)
-        assertFalse(editor.change(DraftData("new edit", "member")))
+        assertFalse(editor.change(DraftData("new edit", listOf("member"))))
         assertFalse(editor.beginSend(editor.version))
         assertArrayEquals(raw, path.readBytes())
         assertTrue(open(path).failure.value)
@@ -225,7 +226,9 @@ class DraftRevisionTest {
         val path = folder.newFile("v1")
         for ((raw, expected) in listOf(
             """{"text":"原稿"}""" to DraftData("原稿"),
-            """{"recipient":"member"}""" to DraftData(recipient = "member"),
+            """{"recipient":"member"}""" to DraftData(recipients = listOf("member")),
+            """{"text":"a","recipient":"m1"}""" to DraftData("a", listOf("m1")),
+            """{"recipients":[],"recipient":"m1"}""" to DraftData(),
             """{"text":"原稿","recipient":null,"quote":null}""" to DraftData("原稿"),
             """{"quote":null}""" to DraftData(),
             """{"recipient":null}""" to DraftData(),
@@ -235,11 +238,11 @@ class DraftRevisionTest {
             val editor = open(path)
             assertFalse("valid v1 record refused: $raw", editor.failure.value)
             assertEquals(raw, expected, editor.version.data)
-            assertTrue("valid record cannot be edited: $raw", editor.change(DraftData("updated", "m")))
+            assertTrue("valid record cannot be edited: $raw", editor.change(DraftData("updated", listOf("m"))))
             assertTrue("v1 write failed after opening $raw", editor.version.written.await())
             val reopened = open(path)
             assertFalse("updated record unreadable after opening $raw", reopened.failure.value)
-            assertEquals(DraftData("updated", "m"), reopened.version.data)
+            assertEquals(DraftData("updated", listOf("m")), reopened.version.data)
         }
     }
 
@@ -247,8 +250,8 @@ class DraftRevisionTest {
         val cases = listOf(
             DraftData() to emptySet<String>(),
             DraftData("原稿") to setOf("text"),
-            DraftData(recipient = "member") to setOf("recipient"),
-            DraftData("本文", "member") to setOf("text", "recipient"),
+            DraftData(recipients = listOf("member")) to setOf("recipients"),
+            DraftData("本文", listOf("m1", "m2")) to setOf("text", "recipients"),
         )
         for ((data, expected) in cases) {
             val bytes = DraftRecord.encode(data)
@@ -265,6 +268,10 @@ class DraftRevisionTest {
             """{"text":null}""" to "text",
             """{"text":42}""" to "text",
             """{"recipient":true}""" to "recipient",
+            """{"recipients":"m1"}""" to "recipients",
+            """{"recipients":null,"recipient":"m1"}""" to "recipients",
+            """{"recipients":["m1",42]}""" to "recipients",
+            """{"recipients":[null]}""" to "recipients",
             """{"quote":"not an object"}""" to "quote",
             """[]""" to "object",
         )) {
@@ -290,10 +297,10 @@ class DraftRevisionTest {
         val path = folder.newFile("quote")
         val quote = Message("quote", "conversation", null, 1L, 1L, "ai_member", "member",
             "source", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
-        val saved = DraftData("reply", "member", quote)
+        val saved = DraftData("reply", listOf("member"), quote)
         val bytes = DraftRecord.encode(saved)
         val outer = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
-        assertEquals(setOf("text", "recipient", "quote"), outer.keys)
+        assertEquals(setOf("text", "recipients", "quote"), outer.keys)
         assertEquals(Json.encodeToJsonElement(Message.serializer(), quote), outer["quote"])
         path.writeBytes(bytes)
         val editor = open(path)
@@ -310,7 +317,7 @@ class DraftRevisionTest {
         val path = folder.newFile("nested-unknown")
         val quote = Message("quote", "conversation", null, 1L, 1L, "ai_member", "member",
             "source", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
-        val outer = Json.parseToJsonElement(DraftRecord.encode(DraftData("reply", "member", quote)).decodeToString())
+        val outer = Json.parseToJsonElement(DraftRecord.encode(DraftData("reply", listOf("member"), quote)).decodeToString())
             .jsonObject
         val nested = JsonObject(outer.getValue("quote").jsonObject + ("bad_field" to JsonPrimitive("typo")))
         val raw = Json.encodeToString(JsonObject.serializer(), JsonObject(outer + ("quote" to nested)))
@@ -329,7 +336,7 @@ class DraftRevisionTest {
             structured_actions_json = """{"kind":"note"}""",
             public_steps = PublicSteps(1, listOf(PublicStep("step", "detail")), true),
             created_at = "old", updated_at = "new", quote_message_id = "origin")
-        val saved = DraftData("reply", "member", quote)
+        val saved = DraftData("reply", listOf("member"), quote)
         // Simulate an existing v1 file with the original DTO serializer and the
         // original envelope keys, not just an encode/decode pair that both dropped fields.
         val oldShape = JsonObject(mapOf(
@@ -341,11 +348,13 @@ class DraftRevisionTest {
         val editor = open(path)
         assertFalse(editor.failure.value)
         assertEquals(saved, editor.version.data)
-        assertEquals(oldShape, Json.parseToJsonElement(DraftRecord.encode(saved).decodeToString()))
+        val migrated = JsonObject((oldShape - "recipient") +
+            ("recipients" to JsonArray(listOf(JsonPrimitive("member")))))
+        assertEquals(migrated, Json.parseToJsonElement(DraftRecord.encode(saved).decodeToString()))
     }
 
     @Test fun equalDraftDoesNotAdvanceUuidOrEscapeReservationButRealAbaDoes() = runBlocking {
-        val a = DraftData("old", "B")
+        val a = DraftData("old", listOf("B"))
         val writes = mutableListOf<DraftData>()
         val cell = DraftCell(a, true, immediate) { writes += it }
         val x = DraftEditor(cell) { true }
@@ -377,7 +386,7 @@ class DraftRevisionTest {
     }
 
     @Test fun equalPendingWriteIsNotDuplicatedAndEqualFailedWriteRetriesSameIdentity() = runBlocking {
-        var disk = DraftData("old", "B")
+        var disk = DraftData("old", listOf("B"))
         var fail = true
         val pending = mutableListOf<Runnable>()
         var writes = 0
@@ -387,7 +396,7 @@ class DraftRevisionTest {
             disk = it
         }
         val x = DraftEditor(cell) { true }
-        val target = DraftData("new", "B")
+        val target = DraftData("new", listOf("B"))
         assertTrue(x.change(target))
         val v = x.version
         assertTrue(x.change(target))
@@ -400,7 +409,7 @@ class DraftRevisionTest {
 
         val y = DraftEditor(cell) { true }
         val clock = ThreadDraftEdits()
-        val selected = ThreadState(draft = "new", recipient = "B")
+        val selected = ThreadState(draft = "new", recipientIds = listOf("B"))
         assertTrue(x.beginSend(v))
         fail = false
         assertTrue(clock.change(selected, selected, y))
@@ -437,7 +446,7 @@ class DraftRevisionTest {
     }
 
     @Test fun equalChooseThroughLiveThreadEditPathDoesNotAdvanceCountOrRequeueOldDraft() = runBlocking {
-        val initial = DraftData("old", "B")
+        val initial = DraftData("old", listOf("B"))
         var disk = initial
         val cell = DraftCell(disk, true, immediate) { disk = it }
         val x = DraftEditor(cell) { true }
@@ -448,7 +457,7 @@ class DraftRevisionTest {
             "origin", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
         val ready = ThreadState(root = root, threadId = "thread", members = listOf(
             ThreadMember("B", "B", false), ThreadMember("C", "C", false)),
-            draft = initial.text, recipient = initial.recipient, ready = true)
+            draft = initial.text, recipientIds = initial.recipients, ready = true)
         val v = x.version
         val atSend = xEdits.count
         val permit = CompletableDeferred<Unit>()
@@ -465,9 +474,9 @@ class DraftRevisionTest {
         // Both the original in-flight screen and a separately opened one use
         // the exact pick + edit-clock operations invoked by ThreadHolder.choose.
         val sending = ready.copy(sending = true)
-        val sameX = checkNotNull(sending.pickDraftRecipient("B"))
+        val sameX = checkNotNull(checkNotNull(sending.toggleDraftRecipient("C")).toggleDraftRecipient("C"))
         assertTrue(xEdits.change(sending, sameX, x))
-        val sameY = checkNotNull(ready.pickDraftRecipient("B"))
+        val sameY = checkNotNull(checkNotNull(ready.toggleDraftRecipient("C")).toggleDraftRecipient("C"))
         assertTrue(yEdits.change(ready, sameY, y))
         assertEquals(0L, xEdits.count)
         assertEquals(0L, yEdits.count)
@@ -483,25 +492,25 @@ class DraftRevisionTest {
         assertEquals(listOf(initial), enqueues)
 
         // Real explicit recipient and body operations after acceptance still work.
-        val chosen = checkNotNull(blank.pickDraftRecipient("C"))
+        val chosen = checkNotNull(checkNotNull(blank.toggleDraftRecipient("B")).toggleDraftRecipient("C"))
         assertTrue(yEdits.change(blank, chosen, y))
         assertEquals(1L, yEdits.count)
-        assertEquals(DraftData(recipient = "C"), disk)
+        assertEquals(DraftData(recipients = listOf("C")), disk)
         val newScreen = chosen.copy(draft = "new")
         assertTrue(yEdits.change(chosen, newScreen, y))
         assertEquals(2L, yEdits.count)
         val reopen = DraftEditor(cell) { true }
-        assertEquals(DraftData("new", "C"), reopen.version.data)
+        assertEquals(DraftData("new", listOf("C")), reopen.version.data)
         val nextAcceptance = checkNotNull(newScreen.enqueueDraft(reopen, reopen.version, { true }) { text, target ->
             enqueues += DraftData(text, target)
         })
         assertTrue(checkNotNull(nextAcceptance.cleared).written.await())
-        assertEquals(listOf(initial, DraftData("new", "C")), enqueues)
+        assertEquals(listOf(initial, DraftData("new", listOf("C"))), enqueues)
         assertEquals(DraftData(), disk)
     }
 
     @Test fun threadEditClockTracksInitialExplicitTargetAndRealAbaEvenWithoutStore() {
-        val view = ThreadState(draft = "body", recipient = "B")
+        val view = ThreadState(draft = "body", recipientIds = listOf("B"))
         // The UI may display a default target that was never written to disk.
         // Choosing it explicitly then changes the saved value; it is not a no-op.
         var disk = DraftData("body")
@@ -512,7 +521,7 @@ class DraftRevisionTest {
         assertTrue(clock.change(view, view, editor))
         assertNotEquals(before, editor.version.id)
         assertEquals(1L, clock.count)
-        assertEquals(DraftData("body", "B"), disk)
+        assertEquals(DraftData("body", listOf("B")), disk)
         assertTrue(clock.change(view, view, editor))
         assertEquals(1L, clock.count)
         val atA = editor.version.id
@@ -531,13 +540,13 @@ class DraftRevisionTest {
     }
 
     @Test fun rejectedOtherScreenCasStillCountsActualLocalEditButNotAnEqualCallback() {
-        val old = DraftData("old", "B")
+        val old = DraftData("old", listOf("B"))
         val cell = DraftCell(old, true, immediate) {}
         val stale = DraftEditor(cell) { true }
         val other = DraftEditor(cell) { true }
-        assertTrue(other.change(DraftData("other screen", "B")))
+        assertTrue(other.change(DraftData("other screen", listOf("B"))))
         val clock = ThreadDraftEdits()
-        val shown = ThreadState(draft = "old", recipient = "B")
+        val shown = ThreadState(draft = "old", recipientIds = listOf("B"))
         assertFalse(clock.change(shown, shown, stale))
         assertEquals(0L, clock.count)
         val changed = shown.copy(draft = "local new text")
@@ -545,6 +554,6 @@ class DraftRevisionTest {
         assertEquals(1L, clock.count)
         assertFalse(clock.change(changed, changed, stale))
         assertEquals(1L, clock.count)
-        assertEquals(DraftData("other screen", "B"), cell.current.data)
+        assertEquals(DraftData("other screen", listOf("B")), cell.current.data)
     }
 }

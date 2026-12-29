@@ -23,10 +23,13 @@ class OutboxEngine(
     private var stopped = false
 
     suspend fun enqueue(conversationId: String, body: NewMessageDraft): String {
-        require(conversationId.isNotBlank() && body.contentMd.isNotBlank() && body.recipientMemberId.isNotBlank())
+        require(conversationId.isNotBlank() && body.contentMd.isNotBlank() &&
+            body.recipientMemberIds.isNotEmpty() && body.recipientMemberIds.all { it.isNotBlank() })
+        val ids = body.recipientMemberIds.distinct()
         val id = UUID.randomUUID().toString()
         dao.insertNew(OutboxEntry(messageId = id, conversationId = conversationId, contentMd = body.contentMd,
-            recipientMemberId = body.recipientMemberId, jobType = body.jobType, targetDate = body.targetDate,
+            recipientMemberId = ids.first(), recipientMemberIdsJson = encodeRecipientIds(ids),
+            jobType = body.jobType, targetDate = body.targetDate,
             quoteMessageId = body.quoteMessageId,
             crossReferenceProjectId = body.crossReferenceProjectId, enqueuedAt = System.currentTimeMillis()))
         wake.trySend(Unit)

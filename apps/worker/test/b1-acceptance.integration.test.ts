@@ -300,22 +300,142 @@ describe("T-09 B1 メッセージ受付", () => {
   );
 
   test(
-    "宛先が 0 件または 2 件の投稿と、未統合ジョブ種別を拒否する",
+    "宛先が 0 件の投稿と、未統合ジョブ種別を拒否する",
     async () => {
       const fixtures = await seedFixtures(harness.appDb);
       const body = messageBody(fixtures);
-      for (const recipients of [[], [...body.recipients, ...body.recipients]]) {
-        const response = await post(fixtures, { ...body, recipients });
-        expect(response.status).toBe(400);
-        expect(await response.json()).toEqual({
-          error: "validation_error",
-          details: [{ field: "recipients", reason: "phase1_single_recipient" }],
-        });
-      }
+      const empty = await post(fixtures, { ...body, recipients: [] });
+      expect(empty.status).toBe(400);
+      expect(await empty.json()).toEqual({
+        error: "validation_error",
+        details: [{ field: "recipients", reason: "expected_nonempty_array" }],
+      });
 
       const response = await post(fixtures, { ...body, job_type: "council_turn" });
       expect(response.status).toBe(400);
       expect(await response.json()).toEqual({ error: "job_type_not_integrated" });
+    },
+    testTimeout,
+  );
+
+  test(
+    "宛先が 2 件の投稿でメッセージ 1 件とジョブ 2 件を保存し、再送時は同じ ACK を返す",
+    async () => {
+      const db = harness.appDb;
+      const fixtures = await seedFixtures(db);
+      const second = await seedFixtures(db);
+      const body = messageBody(fixtures);
+      body.recipients.push({ member_id: second.memberId });
+
+      const original = await post(fixtures, body);
+      expect(original.status).toBe(200);
+      const ack = (await original.json()) as { job_ids: string[] };
+      expect(ack).toMatchObject({
+        ack: true,
+        message_id: body.message_id,
+        server_seq: 1,
+        turn_seq: 1,
+      });
+      expect(ack.job_ids).toHaveLength(2);
+      const counts = await db
+        .prepare(
+          `SELECT
+           (SELECT count(*) FROM messages WHERE conversation_id = ?) AS messages,
+           (SELECT count(*) FROM ai_jobs WHERE message_id = ?) AS jobs`,
+        )
+        .bind(fixtures.conversationId, body.message_id)
+        .first();
+      expect(counts).toEqual({ messages: 1, jobs: 2 });
+
+      for (const [index, recipient] of [fixtures, second].entries()) {
+        const jobId = ack.job_ids[index];
+        if (!jobId) throw new Error("Missing job ID in ACK");
+        expect(await getJob(db, jobId)).toMatchObject({
+          message_id: body.message_id,
+          turn_group_id: body.message_id,
+          turn_seq: 1,
+          target_member_id: recipient.memberId,
+          provider_id: recipient.providerId,
+        });
+      }
+
+      const before = await acceptanceState(fixtures);
+      const retry = await post(fixtures, body);
+      expect(retry.status).toBe(200);
+      expect(await retry.json()).toEqual(ack);
+      expect(await acceptanceState(fixtures)).toEqual(before);
+    },
+    testTimeout,
+  );
+
+  test(
+    "同じ宛先を複数回指定してもジョブを 1 件だけ保存する",
+    async () => {
+      const fixtures = await seedFixtures(harness.appDb);
+      const body = messageBody(fixtures);
+      const response = await post(fixtures, {
+        ...body,
+        recipients: [...body.recipients, ...body.recipients],
+      });
+      expect(response.status).toBe(200);
+      const ack = (await response.json()) as { job_ids: string[] };
+      expect(ack.job_ids).toHaveLength(1);
+      const count = await harness.appDb
+        .prepare("SELECT count(*) AS jobs FROM ai_jobs WHERE message_id = ?")
+        .bind(body.message_id)
+        .first("jobs");
+      expect(count).toBe(1);
+    },
+    testTimeout,
+  );
+
+  test(
+    "宛先に存在しないメンバーが含まれる場合は投稿全体を拒否する",
+    async () => {
+      const fixtures = await seedFixtures(harness.appDb);
+      const body = messageBody(fixtures);
+      body.recipients.push({ member_id: fixtureId() });
+      const before = await acceptanceState(fixtures);
+      const response = await post(fixtures, body);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        error: "member_not_nominatable",
+        reason: "member_not_found",
+      });
+      expect(await acceptanceState(fixtures)).toEqual(before);
+    },
+    testTimeout,
+  );
+
+  test(
+    "task_organize で宛先を 2 件指定すると拒否する",
+    async () => {
+      const fixtures = await seedFixtures(harness.appDb);
+      const body = messageBody(fixtures);
+      body.recipients.push({ member_id: fixtureId() });
+      const response = await post(fixtures, { ...body, job_type: "task_organize" });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: "validation_error",
+        details: [{ field: "recipients", reason: "multi_recipient_chat_reply_only" }],
+      });
+    },
+    testTimeout,
+  );
+
+  test(
+    "異なる宛先を 33 件指定すると拒否する",
+    async () => {
+      const fixtures = await seedFixtures(harness.appDb);
+      const response = await post(fixtures, {
+        ...messageBody(fixtures),
+        recipients: Array.from({ length: 33 }, () => ({ member_id: fixtureId() })),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: "validation_error",
+        details: [{ field: "recipients", reason: "too_many_recipients" }],
+      });
     },
     testTimeout,
   );

@@ -24,18 +24,18 @@ class ConversationQuoteTest {
         var fail = false
         var entered: CompletableDeferred<Unit>? = null
         var release: CompletableDeferred<Unit>? = null
-        val enqueues = mutableListOf<Triple<String, String, String?>>()
+        val enqueues = mutableListOf<Triple<String, List<String>, String?>>()
         override suspend fun sync(after: Long): ApiResult<Sync> = ApiResult.Ok(
             Sync(conversation, 2L, 2L, false, false, rows, emptyList(), SyncSummary(false, false), emptyList()), 200)
         override suspend fun page(before: Long): ApiResult<OlderPage> = error("no history read")
         override suspend fun members(): ApiResult<List<Member>> = ApiResult.Ok(
             listOfNotNull(parseMember(Json.parseToJsonElement("""{"id":"m","name":"花子","is_archived":0}"""))), 200)
-        override suspend fun enqueue(text: String, id: String) = enqueue(text, id, null)
-        override suspend fun enqueue(text: String, id: String, quoteMessageId: String?) {
+        override suspend fun enqueue(text: String, recipientIds: List<String>) = enqueue(text, recipientIds, null)
+        override suspend fun enqueue(text: String, recipientIds: List<String>, quoteMessageId: String?) {
             entered?.complete(Unit)
             release?.await()
             if (fail) error("store unavailable")
-            enqueues += Triple(text, id, quoteMessageId)
+            enqueues += Triple(text, recipientIds, quoteMessageId)
         }
         override fun listen(changed: () -> Unit): () -> Unit = {}
     }
@@ -57,11 +57,11 @@ class ConversationQuoteTest {
         assertTrue(Operation.SEND in holder.state.value.failures)
         assertTrue(fake.enqueues.isEmpty())
         fake.fail = false; holder.retry(Operation.SEND)
-        assertEquals(listOf(Triple("返信", "m", "origin")), fake.enqueues)
+        assertEquals(listOf(Triple("返信", listOf("m"), "origin")), fake.enqueues)
         assertNull(holder.state.value.quote)
         assertEquals("", holder.state.value.text)
         holder.selectQuote("mine"); holder.clearQuote(); holder.edit("通常"); holder.send()
-        assertEquals(Triple("通常", "m", null), fake.enqueues.last())
+        assertEquals(Triple("通常", listOf("m"), null), fake.enqueues.last())
         holder.selectQuote("origin")
         val other = ConversationHolder("other", Fake("other", listOf(row("other-id", 1, "other")))) {}
         assertNull(other.state.value.quote)
@@ -84,7 +84,7 @@ class ConversationQuoteTest {
         assertEquals(origin, holder.state.value.quote)
         assertTrue(fake.enqueues.isEmpty())
         fake.release!!.complete(Unit); send.join()
-        assertEquals(listOf(Triple("本文", "m", "origin")), fake.enqueues)
+        assertEquals(listOf(Triple("本文", listOf("m"), "origin")), fake.enqueues)
         assertNull(holder.state.value.quote)
     }
 

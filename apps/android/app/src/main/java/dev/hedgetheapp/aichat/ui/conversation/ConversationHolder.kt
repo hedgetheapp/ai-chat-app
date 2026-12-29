@@ -74,11 +74,11 @@ internal interface ConversationPort {
     suspend fun sync(after: Long): ApiResult<Sync>
     suspend fun page(before: Long): ApiResult<OlderPage>
     suspend fun members(): ApiResult<List<Member>>
-    suspend fun enqueue(text: String, id: String)
+    suspend fun enqueue(text: String, recipientIds: List<String>)
     // Keep existing test ports/callers compatible; never silently drop a non-null quote.
-    suspend fun enqueue(text: String, id: String, quoteMessageId: String?) {
+    suspend fun enqueue(text: String, recipientIds: List<String>, quoteMessageId: String?) {
         require(quoteMessageId == null) { "This port does not support quotation" }
-        enqueue(text, id)
+        enqueue(text, recipientIds)
     }
     fun listen(changed: () -> Unit): () -> Unit
 }
@@ -97,9 +97,9 @@ internal class ConversationServices(private val services: AppServices, private v
             is ApiResult.Ok -> confirmationCount(projectId, result.value)
             is ApiResult.Err -> null
         }
-    override suspend fun enqueue(text: String, id: String) = enqueue(text, id, null)
-    override suspend fun enqueue(text: String, id: String, quoteMessageId: String?) {
-        services.outboxEngine.enqueue(this.id, NewMessageDraft(contentMd = text, recipientMemberId = id,
+    override suspend fun enqueue(text: String, recipientIds: List<String>) = enqueue(text, recipientIds, null)
+    override suspend fun enqueue(text: String, recipientIds: List<String>, quoteMessageId: String?) {
+        services.outboxEngine.enqueue(this.id, NewMessageDraft(contentMd = text, recipientMemberIds = recipientIds,
             quoteMessageId = quoteMessageId))
     }
     override suspend fun page(before: Long): ApiResult<OlderPage> {
@@ -355,7 +355,7 @@ internal fun quoteJumpIndex(ordered: List<Message>, conversationId: String, id: 
 
 internal data class ConversationState(
     val timeline: Timeline = Timeline(), val recipients: List<Member> = emptyList(),
-    val recipientId: String? = null, val text: String = "", val syncing: Boolean = false,
+    val recipientIds: List<String> = emptyList(), val text: String = "", val syncing: Boolean = false,
     val paging: Boolean = false, val sending: Boolean = false, val initialReady: Boolean = false,
     val failures: Map<Operation, String> = emptyMap(),
     val confirmation: ConversationConfirmation? = null,
@@ -372,7 +372,7 @@ internal class ConversationHolder(
     private var restoredQuote = initial.quote?.id
     private var draftConflict = false
     private val mutable = MutableStateFlow(ConversationState(
-        text = initial.text, recipientId = initial.recipient,
+        text = initial.text, recipientIds = initial.recipients,
         quote = initial.quote?.takeIf { it.conversation_id == conversationId && it.id.isNotBlank() },
     ))
     private fun draftWarning(message: String) = mutable.update {
@@ -391,9 +391,7 @@ internal class ConversationHolder(
         if (expired || mutable.value.sending) return
         val previous = mutable.value
         if (resetQuoteCheck) restoredQuote = null
-        // A temporarily missing saved target is not permission to select a different member.
-        val recipient = next.recipientId ?: drafts?.version?.data?.recipient
-        val data = DraftData(next.text, recipient, next.quote)
+        val data = DraftData(next.text, next.recipientIds, next.quote)
         draftConflict = drafts?.change(data) == false
         mutable.value = next.copy(failures = previous.failures)
         if (draftConflict) draftWarning("下書きを保存できません。画面を開き直してください")
@@ -556,20 +554,25 @@ internal class ConversationHolder(
             acceptOtherScreenClear()
             val active = members.filterNot { it.is_archived }.distinctBy { it.id }
             mutable.update { s ->
-                val savedTarget = drafts?.version?.data?.recipient
-                val wanted = s.recipientId ?: savedTarget
-                val target = active.firstOrNull { it.id == wanted }?.id
-                    ?: if (savedTarget == null) active.firstOrNull()?.id else null
-                s.copy(recipients = active, recipientId = target)
+                val saved = drafts?.version?.data?.recipients.orEmpty()
+                val wanted = s.recipientIds.ifEmpty { saved }
+                val pruned = wanted.filter { id -> active.any { it.id == id } }
+                s.copy(recipients = active, recipientIds = pruned)
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed(Operation.MEMBERS) }
         finally { membersGate.unlock() }
     }
-    fun select(id: String) {
+    fun toggleRecipient(id: String) {
         acceptOtherScreenClear()
         val s = mutable.value
-        if (s.recipients.any { it.id == id }) editDraft(s.copy(recipientId = id))
+        if (s.recipients.none { it.id == id }) return
+        val ids = if (id in s.recipientIds) s.recipientIds.filterNot { it == id } else s.recipientIds + id
+        editDraft(s.copy(recipientIds = ids))
+    }
+    fun selectAllRecipients() {
+        acceptOtherScreenClear()
+        editDraft(mutable.value.copy(recipientIds = emptyList()))
     }
     fun edit(text: String) {
         val before = mutable.value.text
@@ -595,7 +598,9 @@ internal class ConversationHolder(
         try {
             acceptOtherScreenClear()
             val s = mutable.value
-            val target = s.recipients.firstOrNull { it.id == s.recipientId } ?: return
+            val targets = s.recipientIds.ifEmpty { s.recipients.map { it.id } }
+                .filter { id -> s.recipients.any { it.id == id } }.distinct()
+            if (targets.isEmpty()) return
             if (s.text.isBlank()) return
             mutable.update { it.copy(sending = true) }; clear(Operation.SEND)
             val version = drafts?.version
@@ -610,7 +615,7 @@ internal class ConversationHolder(
                 draftWarning("引用元を読み込むか、引用を解除してから送信してください")
                 return
             }
-            if (expired || mutable.value.recipients.none { it.id == target.id }) return
+            if (expired || targets.any { id -> mutable.value.recipients.none { it.id == id } }) return
             if (version != null) {
                 if (drafts?.beginSend(version) != true) {
                     draftWarning("下書きが別画面で変更されたか、送信受付中です。重ねて送信しないでください")
@@ -618,7 +623,7 @@ internal class ConversationHolder(
                 }
                 reserved = version
             }
-            port.enqueue(s.text, target.id, s.quote?.id)
+            port.enqueue(s.text, targets, s.quote?.id)
             accepted = true
             // Return from enqueue is the durable queue boundary, not network delivery.
             val cleared = version?.let { drafts?.clearAccepted(it) }

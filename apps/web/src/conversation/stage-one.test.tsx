@@ -1400,13 +1400,13 @@ it("stage-one stylesheet keeps the self filled bubble on the bubble, not the row
   expect(css).toContain("background: #f1f3f4;");
 });
 
-it("B07–08: explicitly selected set only, no implicit all or partial fan-out if a recipient disappears", () => {
+it("B07–08: expands all, deduplicates explicit recipients, and rejects invalid selections", () => {
   const a = MEMBERS.find((m) => m.id === "mem-ai-1");
   if (!a) throw Error("member fixture");
   const b = { ...a, id: "member-b" },
     c = { ...a, id: "new-seat" };
-  expect(explicitRecipients([], [a, b])).toBeNull();
-  expect(explicitRecipients([a.id, b.id, a.id], [a, b, c])).toBeNull();
+  expect(explicitRecipients([], [a, b])).toEqual([a.id, b.id]);
+  expect(explicitRecipients([a.id, b.id, a.id], [a, b, c])).toEqual([a.id, b.id]);
   expect(explicitRecipients([a.id], [a, b, c])).toEqual([a.id]);
   expect(explicitRecipients([a.id, b.id], [a])).toBeNull();
   expect(explicitRecipients([a.id, b.id], [a, { ...b, is_archived: true }])).toBeNull();
@@ -1475,7 +1475,7 @@ it("B18–19: baton chip only for the known handoff from the exact origin; absen
   expect(screen.getByRole("status")).toHaveTextContent("バトン上限に達しました");
 });
 
-it("B07–09: main and thread placeholders, unconfirmed all never enables send without selection", () => {
+it("B07–09: main and thread placeholders, default all enables send without explicit selection", () => {
   const engine = createTestEngine("g4-composer");
   const renderComposer = (thread: boolean) => (
     <OutboxProvider engine={engine}>
@@ -1493,7 +1493,8 @@ it("B07–09: main and thread placeholders, unconfirmed all never enables send w
   const view = render(renderComposer(false));
   const input = screen.getByPlaceholderText("何でも相談・タスクを投げ込む…");
   fireEvent.change(input, { target: { value: "テスト" } });
-  expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
+  // U-23: 宛先の既定は全員。明示選択なしでも送信できる。
+  expect(screen.getByRole("button", { name: "送信" })).toBeEnabled();
   view.rerender(renderComposer(true));
   expect(screen.getByPlaceholderText("スレッドに返信…")).toBeVisible();
 });
@@ -1868,7 +1869,7 @@ it("R1: selecting all with one candidate does not include a later arrival in the
   });
 });
 
-it("R1: all select, explicit ID updates, one-element enqueue and live gates", async () => {
+it("R1: all select, explicit ID updates, fan-out enqueue and live gates", async () => {
   const engine = createTestEngine("single-contract");
   await engine.start();
   const spy = vi.spyOn(engine, "enqueue");
@@ -1880,26 +1881,34 @@ it("R1: all select, explicit ID updates, one-element enqueue and live gates", as
     r1Composer(engine, conversationId, members, disabled);
   const view = render(ui(allowed));
   const submit = () => fireEvent.submit(screen.getByTestId(`conversation-composer-${id}`));
-  submit();
-  expect(spy).not.toHaveBeenCalled();
+  // U-23: 未選択は全員として展開され、両宛先へ enqueue される。
+  await act(async () => {
+    submit();
+    await spy.mock.results[0]?.value;
+  });
+  expect(spy).toHaveBeenCalledTimes(1);
+  expect(spy).toHaveBeenLastCalledWith({
+    conversation_id: id,
+    content_md: "依頼",
+    recipients: [{ member_id: "mem-ai-1" }, { member_id: "mem-ai-2" }],
+  });
+  spy.mockClear();
+  conversationSessionStore.setComposerDraft(id, { content: "依頼" });
   const summary = screen.getByLabelText("宛先の選択");
   fireEvent.click(summary);
   const details = summary.closest("details");
   if (details) details.open = true;
   fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
   expect(selectedRecipientIds(draft())).toHaveLength(2);
-  expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "送信" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "選択解除" }));
   expect(selectedRecipientIds(draft())).toEqual([]);
-  expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
-  submit();
-  expect(spy).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "送信" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "宛先：全員 ▾" }));
   expect(selectedRecipientIds(draft())).toHaveLength(2);
-  submit();
   expect(spy).not.toHaveBeenCalled();
-  // U2-5(a): stageOne でも複数宛先時は理由文言を表示する（送信自体は従来どおり不可）。
-  expect(screen.queryByText(/複数宛先への送信は未対応/)).not.toBeNull();
+  // U-23: 複数宛先は送信可能になり、未対応の文言は表示しない。
+  expect(screen.queryByText(/複数宛先への送信は未対応/)).toBeNull();
   const bob = screen.getByRole("checkbox", { name: "ボブ" });
   expect(bob).toBeChecked();
   fireEvent.click(bob);

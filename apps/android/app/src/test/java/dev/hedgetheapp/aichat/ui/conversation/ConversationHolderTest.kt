@@ -21,19 +21,48 @@ class ConversationHolderTest {
         var pageImpl: suspend (Long) -> OlderPage = { error("no page") }
         var recipients: List<Member> = emptyList()
         var changed: (() -> Unit)? = null
-        val enqueues = mutableListOf<Pair<String, String>>()
+        val enqueues = mutableListOf<Pair<String, List<String>>>()
         var failSend = false
         override suspend fun sync(after: Long): ApiResult<Sync> { reads += after; return queue.removeFirst() }
         override suspend fun page(before: Long): ApiResult<OlderPage> {
             history += before; return ApiResult.Ok(pageImpl(before), 200)
         }
         override suspend fun members(): ApiResult<List<Member>> = ApiResult.Ok(recipients, 200)
-        override suspend fun enqueue(text: String, id: String) {
+        override suspend fun enqueue(text: String, recipientIds: List<String>) {
             if (failSend) error("store unavailable")
-            enqueues += text to id
+            enqueues += text to recipientIds
         }
         override fun listen(changed: () -> Unit): () -> Unit { this.changed = changed; return { this.changed = null } }
     }
+    private fun testMember(id: String, archived: Boolean = false): Member = requireNotNull(parseMember(
+        Json.parseToJsonElement("""{"id":"$id","name":"$id","is_archived":$archived}""")))
+
+    @Test fun sendEnqueuesOnlyTheTwoSelectedRecipients() = runBlocking {
+        val p = Fake()
+        p.recipients = listOf(testMember("a"), testMember("b"), testMember("c"))
+        val h = ConversationHolder("c", p) {}
+        h.loadMembers()
+        h.toggleRecipient("b")
+        h.toggleRecipient("a")
+        h.toggleRecipient("c")
+        h.toggleRecipient("a")
+        assertEquals(listOf("b", "c"), h.state.value.recipientIds)
+        h.edit("two")
+        h.send()
+        assertEquals(listOf("two" to listOf("b", "c")), p.enqueues)
+    }
+
+    @Test fun emptySelectionEnqueuesAllEligibleRecipientsOnce() = runBlocking {
+        val p = Fake()
+        p.recipients = listOf(testMember("a"), testMember("old", archived = true), testMember("b"), testMember("a"))
+        val h = ConversationHolder("c", p) {}
+        h.loadMembers()
+        assertTrue(h.state.value.recipientIds.isEmpty())
+        h.edit("all")
+        h.send()
+        assertEquals(listOf("all" to listOf("a", "b")), p.enqueues)
+    }
+
     @Test fun syncPagesAdvanceByAppliedNotBoundaryAndNewestWins() = runBlocking {
         val p = Fake()
         p.queue.add(ok(sync(3, message("y", 3), message("x", 2, "old"), more = true)))
@@ -164,12 +193,12 @@ class ConversationHolderTest {
             member("""{"id":"a","name":"A","is_archived":0}"""),
             member("""{"id":"b","name":"B","is_archived":false,"role_title":2}"""))
         h.loadMembers(); assertEquals(listOf("a", "b"), h.state.value.recipients.map { it.id })
-        assertEquals("a", h.state.value.recipientId)
-        h.select("old"); assertEquals("a", h.state.value.recipientId)
-        h.select("b"); h.edit("hello"); p.failSend = true; h.send()
+        assertTrue(h.state.value.recipientIds.isEmpty())
+        h.toggleRecipient("old"); assertTrue(h.state.value.recipientIds.isEmpty())
+        h.toggleRecipient("b"); h.edit("hello"); p.failSend = true; h.send()
         assertEquals("hello", h.state.value.text); assertTrue(Operation.SEND in h.state.value.failures)
         p.failSend = false; h.retry(Operation.SEND)
-        assertEquals(listOf("hello" to "b"), p.enqueues); assertEquals("", h.state.value.text)
+        assertEquals(listOf("hello" to listOf("b")), p.enqueues); assertEquals("", h.state.value.text)
     }
     @Test fun splitsClosedFencesOnlyAndPreservesUnclosedAndInline() {
         assertEquals(listOf(BodyBlock("before\r\n", false), BodyBlock("val x = 1", true), BodyBlock("after", false)),

@@ -11,7 +11,8 @@ class OutboxPlanTest {
     private fun row(seq: Long = 1, at: Long? = null, state: EntryState = EntryState.QUEUED) =
         OutboxEntry(
             enqueueSeq = seq, messageId = "id" + seq, conversationId = "t", contentMd = "x",
-            recipientMemberId = "m", jobType = null, targetDate = null, crossReferenceProjectId = null,
+            recipientMemberId = "m", recipientMemberIdsJson = "[\"m\"]",
+            jobType = null, targetDate = null, crossReferenceProjectId = null,
             enqueuedAt = 1L, nextAttemptAt = at, state = state,
         )
 
