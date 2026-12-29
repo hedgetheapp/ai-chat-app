@@ -1,4 +1,4 @@
-import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
+import { createMemoryHistory, RouterContextProvider, RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { OutboxEngine, OutboxSnapshot, PendingCountState } from "../lib/outbox";
@@ -206,6 +206,50 @@ describe("M-01 settings shell remount", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("captures the list on router navigation to providers", { timeout: 30_000 }, async () => {
+    await import("./providers-screen");
+    stubViewportWidth(390, true);
+    mockSettingsApis({});
+    renderSettings();
+    const list = await screen.findByTestId("settings-category-list", {}, { timeout: 5000 });
+    fireEvent.click(within(list).getByRole("link", { name: "AI接続" }));
+    await waitFor(() => expect(list).not.toBeInTheDocument());
+    expect(document.querySelector("[data-settings-exit]")).toHaveTextContent("AI接続");
+  });
+
+  it.each([false, true])("fades across separate commits (detail=%s)", async (detail) => {
+    stubViewportWidth(390, true);
+    vi.useFakeTimers();
+    const to = detail ? "/settings/providers" : "/settings";
+    const router = createAppRouter({ history: createMemoryHistory({ initialEntries: [to] }) });
+    const starts: HTMLElement[] = [];
+    const rect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.style.opacity === "0") starts.push(this);
+      return rect.call(this);
+    });
+    const { container, rerender } = render(<RemountPaneFixture detail={!detail} />, {
+      wrapper: ({ children }) => (
+        <RouterContextProvider router={router}>{children}</RouterContextProvider>
+      ),
+    });
+    rerender(<></>);
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(32);
+    rerender(<RemountPaneFixture detail={detail} />);
+    const ghost = container.querySelector<HTMLElement>("[data-settings-exit]");
+    expect(ghost).toHaveTextContent(detail ? "一覧の旧内容" : "詳細の旧内容");
+    expect(ghost?.style.transitionDuration).toBe(detail ? "180ms" : "140ms");
+    expect(starts).toContain(container.querySelector('[data-settings-active="true"]'));
+
+    rerender(<></>);
+    vi.advanceTimersByTime(500);
+    rerender(<RemountPaneFixture detail={!detail} />);
+    expect(container.querySelector("[data-settings-exit]")).toBeNull();
   });
 
   it.each([false, true])(
