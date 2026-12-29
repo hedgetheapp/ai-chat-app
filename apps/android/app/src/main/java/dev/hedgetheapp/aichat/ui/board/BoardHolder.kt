@@ -1030,10 +1030,22 @@ internal class BoardHolder(
                     store.save(restricted) -> true
                     else -> {
                         val loaded = store.load(record.jobId)
-                        (loaded is PendingApprovalLoad.Present &&
-                            loaded.record.operationId == record.operationId &&
-                            loaded.record.stateCheckOnly) ||
-                            store.markRestricted(restricted)
+                        // Mandatory 5-1 (round 12): if this load just
+                        // confirmed a DIFFERENT operation's Present, the
+                        // alternative restriction save must NOT run at
+                        // all — publishing this operation's sidecar
+                        // could hide that operation's evidence. The
+                        // store's own pre-check is fail-closed too, but
+                        // the holder must not even attempt it here.
+                        if (loaded is PendingApprovalLoad.Present &&
+                            loaded.record.operationId != record.operationId) {
+                            false
+                        } else {
+                            (loaded is PendingApprovalLoad.Present &&
+                                loaded.record.operationId == record.operationId &&
+                                loaded.record.stateCheckOnly) ||
+                                store.markRestricted(restricted)
+                        }
                     }
                 }
                 if (pendingRecord?.operationId == record.operationId) pendingRecord = restricted
