@@ -17,6 +17,7 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import { ArrowDown, ArrowUp, GripVertical } from "lucide-react";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { type Adjacent, position } from "./store";
 
@@ -61,7 +62,12 @@ function Item({
     useSortable({
       id: row.id,
       ...(taskCards
-        ? { transition: { duration: active || released ? 140 : 160, easing: "ease-out" } }
+        ? {
+            transition: {
+              duration: active || released ? 140 : 160,
+              easing: "cubic-bezier(0.2, 0, 0, 1)",
+            },
+          }
         : {}),
       disabled,
     });
@@ -77,9 +83,8 @@ function Item({
               transform: CSS.Transform.toString(transform),
               transition: [
                 transition,
-                "box-shadow 140ms ease-out",
-                "background-color 140ms ease-out",
-                "border-color 140ms ease-out",
+                "box-shadow 140ms var(--t33-ease)",
+                "background-color var(--t33-state-ms, 120ms) var(--t33-ease)",
               ]
                 .filter(Boolean)
                 .join(", "),
@@ -105,7 +110,7 @@ function Item({
         className="t25-grip"
         disabled={disabled}
       >
-        ⋮⋮
+        {taskCards ? <GripVertical size={16} aria-hidden="true" /> : "⋮⋮"}
       </button>
       <div className="t25-steps">
         {([-1, 1] as const).map((by) => (
@@ -118,7 +123,11 @@ function Item({
             aria-label={row.title + (by < 0 ? "を上へ移動" : "を下へ移動")}
             onClick={() => move(by)}
           >
-            {by < 0 ? "↑" : "↓"}
+            {by < 0 ? (
+              <ArrowUp size={14} aria-hidden="true" />
+            ) : (
+              <ArrowDown size={14} aria-hidden="true" />
+            )}
           </button>
         ))}
       </div>

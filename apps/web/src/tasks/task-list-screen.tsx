@@ -1,3 +1,4 @@
+import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { useSearch } from "@tanstack/react-router";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { fetchBoard } from "../board/api";
@@ -8,13 +9,18 @@ import { groupedMove, taskGroups } from "./grouping";
 import { Modal } from "./modal";
 import { NoteLinks } from "./note-links";
 import { subscribeProposalArrival } from "./proposal-arrival";
+import { SectionBand } from "./section-band";
+import { TimelineRelease } from "./timeline-release";
+import { durationLabel } from "./timeline-values";
 import { SortableList } from "./sortable-list";
 import { canSort, empty, label, needsZone, shift, tasks } from "./store";
 import { ApprovalPanel, type TaskChatNavigation } from "./task-chat-panel";
 import { TaskEditDialog } from "./task-edit-dialog";
 import { TaskRow } from "./task-row";
 import { type Day, isDay, type Option, type Task } from "./types";
+import { usePaneEdges } from "./use-pane-edges";
 import "./style.css";
+import "./u33.css";
 
 // Read only the initial board per project. Paging across requests has no snapshot token.
 async function readApprovals(projects: readonly Option[], signal: AbortSignal) {
@@ -111,7 +117,9 @@ function TaskListView({
     | undefined;
   scope: ReturnType<typeof useProjectScope>;
 }) {
+  const pane = usePaneEdges();
   const accordion = useId();
+  const [foldedActiveDay, foldActive] = useState<Day | undefined>();
   const [expandedDay, setExpandedDay] = useState<Day | undefined>(undefined);
   const [showReorderDraft, setShowReorderDraft] = useState(false);
   const state = useSyncExternalStore(tasks.subscribe, tasks.snapshot);
@@ -196,6 +204,13 @@ function TaskListView({
         setExpandedDay(day);
         return;
       }
+      if (
+        foldedActiveDay === day &&
+        data.rows.some((r) => r.id === state.focusId && r.status !== "done")
+      ) {
+        foldActive(undefined);
+        return;
+      }
       const target = Array.from(box.current.querySelectorAll<HTMLElement>("[data-task-id]")).find(
         (el) => el.dataset.taskId === state.focusId,
       );
@@ -206,12 +221,13 @@ function TaskListView({
         tasks.consumeFocus();
       }
     }
-  }, [data, loading, failed, belowFloor, state.focusId, expandedDay, day]);
+  }, [data, loading, failed, belowFloor, state.focusId, expandedDay, foldedActiveDay, day]);
   const select = (d: Day) => {
     if (saving) return;
     tasks.remember(box.current?.scrollTop ?? 0);
     restored.current = false;
     setExpandedDay(undefined);
+    foldActive(undefined);
     setRow(null);
     setProposalArrived(false);
     tasks.select(d);
@@ -234,56 +250,53 @@ function TaskListView({
       aria-label="日付別タスク"
       className="t25-page mx-auto max-w-[var(--container-conversation)] bg-surface text-foreground"
     >
-      <nav aria-label="表示日" className="t25-datebar">
-        <span className="t25-datepill">
-          <button
-            className="t25-control"
-            type="button"
-            aria-label="前日"
-            disabled={saving}
-            onClick={() => select(shift(day ?? clock, -1))}
-          >
-            ‹
-          </button>
-          <DatePicker value={day} change={select} disabled={saving} />
-          <button
-            className="t25-control"
-            type="button"
-            aria-label="翌日"
-            disabled={saving}
-            onClick={() => select(shift(day ?? clock, 1))}
-          >
-            ›
-          </button>
-        </span>
-        <button
-          type="button"
-          className="t25-control t25-pill"
-          aria-pressed={day === null}
-          disabled={saving}
-          onClick={() => select(null)}
-        >
-          日付未指定
-        </button>
-        {day !== clock && (
+      <header className="t33-day-header">
+        <h1>タスク</h1>
+        <span className="t33-end-pill">終了予定 —</span>
+        <nav aria-label="表示日" className="t25-datebar">
+          <span className="t25-datepill">
+            <button
+              className="t25-control"
+              type="button"
+              aria-label="前日"
+              disabled={saving}
+              onClick={() => select(shift(day ?? clock, -1))}
+            >
+              <ChevronLeft size={16} aria-hidden="true" />
+            </button>
+            <DatePicker value={day} change={select} disabled={saving} />
+            <button
+              className="t25-control"
+              type="button"
+              aria-label="翌日"
+              disabled={saving}
+              onClick={() => select(shift(day ?? clock, 1))}
+            >
+              <ChevronRight size={16} aria-hidden="true" />
+            </button>
+          </span>
           <button
             type="button"
             className="t25-control t25-pill"
+            aria-pressed={day === null}
             disabled={saving}
-            onClick={() => select(clock)}
+            onClick={() => select(null)}
           >
-            今日
+            日付未指定
           </button>
-        )}
-      </nav>
-      <button
-        type="button"
-        className="t25-quick"
-        disabled={!data || busy || !!failed}
-        onClick={() => open("edit", null)}
-      >
-        + タスクを追加…
-      </button>
+          {day !== clock && (
+            <button
+              type="button"
+              className="t25-control t25-pill"
+              disabled={saving}
+              onClick={() => select(clock)}
+            >
+              今日
+            </button>
+          )}
+        </nav>
+        <span className="t33-remaining">残 —</span>
+      </header>
       {needsZone() && <p className="text-sm">日本時間（Asia/Tokyo）の日付で表示しています</p>}
       {noProjects && (
         <p>
@@ -337,90 +350,114 @@ function TaskListView({
           )}
       </div>
       <div className="t25-columns">
-        <div
-          key={day ?? "undated"}
-          ref={box}
-          className="overflow-auto max-h-[65dvh] overscroll-contain"
-          onScroll={(e) => tasks.remember(e.currentTarget.scrollTop)}
-          data-today={clock}
-        >
-          {data && !rows.length && !belowFloor && (
-            <>
-              <p className="py-6">{day === null ? empty(data) : "この日のタスクはありません。"}</p>
-              {day !== null && (!data.any || data.undated > 0) && <p>{empty(data)}</p>}
-              {day !== null && data.undated > 0 && (
-                <button type="button" className="t25-control" onClick={() => select(null)}>
-                  日付未指定を開く
-                </button>
-              )}
-            </>
-          )}
-          {data &&
-            taskGroups(rows).map((group) => (
-              <section key={group.key} aria-label={group.title}>
-                <header className="t25-header">
-                  {group.key === "done" && (
-                    <h2>
-                      <button
-                        type="button"
-                        className="t25-accordion-toggle"
-                        aria-controls={accordion}
-                        aria-expanded={expandedDay === day}
-                        disabled={locked === "drag"}
-                        onClick={() => setExpandedDay(expandedDay === day ? undefined : day)}
+        <div className="t33-pane" ref={pane}>
+          <div
+            key={day ?? "undated"}
+            ref={box}
+            className="t33-scroll overflow-auto overscroll-contain"
+            onScroll={(e) => tasks.remember(e.currentTarget.scrollTop)}
+            data-today={clock}
+          >
+            {data && !rows.length && !belowFloor && (
+              <>
+                <p className="py-6">
+                  {day === null ? empty(data) : "この日のタスクはありません。"}
+                </p>
+                {day !== null && (!data.any || data.undated > 0) && <p>{empty(data)}</p>}
+                {day !== null && data.undated > 0 && (
+                  <button type="button" className="t25-control" onClick={() => select(null)}>
+                    日付未指定を開く
+                  </button>
+                )}
+              </>
+            )}
+            {data && day !== null && (
+              <button
+                type="button"
+                className="t25-text-action"
+                disabled={busy || !!failed}
+                onClick={() => setShowReorderDraft(true)}
+              >
+                AIに並び替えを依頼
+              </button>
+            )}
+            {data && rows.length > 0 && (
+              <div className="t33-labels" aria-hidden="true">
+                <span>開始</span>
+                <span />
+                <span>タスク名</span>
+                <span>カテゴリ</span>
+                <span />
+                <span>見積</span>
+                <span>実績/経過</span>
+                <span />
+              </div>
+            )}
+            <TimelineRelease rows={rows} day={day}>
+              {data &&
+                taskGroups(rows).map((group) => {
+                  const done = group.key === "done";
+                  const expanded = done ? expandedDay === day : foldedActiveDay !== day;
+                  const total =
+                    done && group.rows.length > 0 && group.rows.every((r) => r.actual_sec !== null)
+                      ? group.rows.reduce((sum, r) => sum + (r.actual_sec ?? 0), 0)
+                      : null;
+                  return (
+                    <SectionBand
+                      key={group.key}
+                      id={accordion + "-" + group.key}
+                      title={done ? "完了" : "時間帯未設定"}
+                      count={group.rows.length}
+                      summary={done ? "合計 " + durationLabel(total) : "終了予定 —"}
+                      expanded={expanded}
+                      disabled={locked === "drag"}
+                      toggle={() =>
+                        done
+                          ? setExpandedDay(expanded ? undefined : day)
+                          : foldActive(expanded ? day : undefined)
+                      }
+                    >
+                      <SortableList
+                        taskCards
+                        rows={group.rows}
+                        resolveMove={(key, to) => groupedMove(rows, key, to)}
+                        disabled={!canSort(state) || group.rows.length < 2}
+                        settling={saving || loading || (!failed && syncing)}
+                        onGrab={(owner) => {
+                          if (!tasks.lock("drag", owner)) return false;
+                          setProposalArrived(false);
+                          return true;
+                        }}
+                        onCancel={(owner) => {
+                          if (tasks.unlock(owner)) setProposalArrived(false);
+                        }}
+                        onCommit={(move, owner) => void tasks.sort(move, owner)}
                       >
-                        <span aria-hidden="true">›</span> 完了（{group.rows.length}件）
-                      </button>
-                    </h2>
-                  )}
-                  {group.key === "active" && day !== null && (
-                    <button
-                      type="button"
-                      className="t25-text-action"
-                      disabled={busy || !!failed}
-                      onClick={() => setShowReorderDraft(true)}
-                    >
-                      AIに並び替えを依頼
-                    </button>
-                  )}
-                </header>
-                <div
-                  className={group.key === "done" ? "t25-collapse" : undefined}
-                  id={group.key === "done" ? accordion : undefined}
-                  data-expanded={expandedDay === day}
-                  inert={group.key === "done" && expandedDay !== day}
-                  aria-hidden={group.key === "done" && expandedDay !== day ? true : undefined}
-                >
-                  <div className={group.key === "done" ? "t25-collapse-inner" : undefined}>
-                    <SortableList
-                      taskCards
-                      rows={group.rows}
-                      resolveMove={(key, to) => groupedMove(rows, key, to)}
-                      disabled={!canSort(state) || group.rows.length < 2}
-                      settling={saving || loading || (!failed && syncing)}
-                      onGrab={(owner) => {
-                        if (!tasks.lock("drag", owner)) return false;
-                        setProposalArrived(false);
-                        return true;
-                      }}
-                      onCancel={(owner) => {
-                        if (tasks.unlock(owner)) setProposalArrived(false);
-                      }}
-                      onCommit={(move, owner) => void tasks.sort(move, owner)}
-                    >
-                      {(r) => (
-                        <TaskRow
-                          row={r}
-                          projects={projects}
-                          disabled={busy || failed}
-                          open={(mode) => open(mode, r)}
-                        />
-                      )}
-                    </SortableList>
-                  </div>
-                </div>
-              </section>
-            ))}
+                        {(r) => (
+                          <TaskRow
+                            row={r}
+                            projects={projects}
+                            disabled={busy || failed}
+                            open={(mode) => open(mode, r)}
+                          />
+                        )}
+                      </SortableList>
+                    </SectionBand>
+                  );
+                })}
+            </TimelineRelease>
+            {data && rows.length > 0 && day !== null && <p className="t33-tail">— 終了予定</p>}
+          </div>
+          <button
+            className="t33-fab"
+            type="button"
+            aria-label="タスクを追加"
+            aria-haspopup="dialog"
+            disabled={!data || busy || !!failed}
+            onClick={() => open("edit", null)}
+          >
+            <Plus aria-hidden="true" size={24} />
+          </button>
         </div>
         <ApprovalPanel chat={chat} projects={projects} />
       </div>
