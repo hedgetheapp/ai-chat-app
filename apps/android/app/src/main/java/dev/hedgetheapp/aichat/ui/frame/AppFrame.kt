@@ -32,6 +32,21 @@ fun AppFrame(
     onLogout = onLogout, onAuthExpired = onLogout, content = content)
 
 // Optional explicit session-expiry route when the root distinguishes expiry from manual logout.
+@Composable
+fun AppFrame(
+    services: AppServices,
+    user: SessionUser,
+    destination: AppDestination?,
+    onSelectConversation: (String) -> Unit,
+    onSelectBoard: (String) -> Unit,
+    onOpenOutbox: () -> Unit,
+    onLogout: () -> Unit,
+    onAuthExpired: () -> Unit,
+    content: @Composable () -> Unit,
+) = AppFrame(services, user, destination, onSelectConversation, onSelectBoard, onOpenOutbox,
+    onLogout, onAuthExpired, onAccessSettings = null, content = content)
+
+// Optional explicit session-expiry route when the root distinguishes expiry from manual logout.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppFrame(
@@ -43,6 +58,7 @@ fun AppFrame(
     onOpenOutbox: () -> Unit,
     onLogout: () -> Unit,
     onAuthExpired: () -> Unit,
+    onAccessSettings: (() -> Unit)?,
     content: @Composable () -> Unit,
 ) {
     key(services, user.id) {
@@ -94,6 +110,7 @@ fun AppFrame(
                                 onLogout = { confirmLogout = true },
                                 retryProjects = { projectRequest++ },
                                 retryChats = { conversationRequest++ },
+                                onAccessSettings = onAccessSettings?.let { open -> { select(open) } },
                             )
                         }
                     },

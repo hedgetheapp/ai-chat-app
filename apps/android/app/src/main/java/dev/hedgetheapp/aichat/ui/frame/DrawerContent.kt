@@ -29,6 +29,22 @@ internal fun DrawerContent(
     onLogout: () -> Unit,
     retryProjects: () -> Unit,
     retryChats: () -> Unit,
+) = DrawerContent(state, groups, destination, email, onSelectProject, onSelectChat, onOutbox,
+    onLogout, retryProjects, retryChats, onAccessSettings = null)
+
+@Composable
+internal fun DrawerContent(
+    state: FrameState,
+    groups: DrawerGroups,
+    destination: AppDestination?,
+    email: String,
+    onSelectProject: (String) -> Unit,
+    onSelectChat: (String) -> Unit,
+    onOutbox: () -> Unit,
+    onLogout: () -> Unit,
+    retryProjects: () -> Unit,
+    retryChats: () -> Unit,
+    onAccessSettings: (() -> Unit)?,
 ) {
     val chatId = (destination as? AppDestination.Conversation)?.conversationId
     val projectId = (destination as? AppDestination.Board)?.projectId
@@ -38,6 +54,7 @@ internal fun DrawerContent(
                 style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = onLogout) { Text("ログアウト") }
         }
+        onAccessSettings?.let { FrameRow("本番接続の設定", false, false, it) }
         HorizontalDivider()
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(dimensionResource(R.dimen.sb_row_gap))) {
             item { SectionTitle("プロジェクト") }
