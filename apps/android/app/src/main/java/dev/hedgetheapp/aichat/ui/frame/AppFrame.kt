@@ -38,6 +38,7 @@ import dev.hedgetheapp.aichat.ui.settings.PreparingScreen
 import dev.hedgetheapp.aichat.ui.settings.SettingsScreen
 import dev.hedgetheapp.aichat.ui.thread.ThreadScreen
 import dev.hedgetheapp.aichat.ui.thread.LocalThreadBackIntercept
+import dev.hedgetheapp.aichat.ui.threadindex.ThreadIndexScreen
 import dev.hedgetheapp.aichat.ui.theme.ChatMotion
 import dev.hedgetheapp.aichat.ui.theme.rememberReduceMotionEnabled
 import kotlinx.coroutines.CancellationException
@@ -110,6 +111,10 @@ fun AppFrame(
         when {
             d is AppDestination.Thread && destination != d -> ThreadScreen(services, d.parentConversationId,
                 d.rootMessageId, onAuthExpired, onBack = { apply(local.visit(AppDestination.Conversation(d.parentConversationId))) })
+            d is AppDestination.ThreadIndex && destination != d -> ThreadIndexScreen(services, nav.conversationId,
+                onAuthExpired,
+                onOpenThread = { parentId, rootId -> apply(local.visit(AppDestination.Thread(parentId, rootId))) },
+                onBack = { nav.conversationId?.let { apply(local.visit(AppDestination.Conversation(it))) } })
             d == null && destination != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("ドロワーから会話を選んでください")
             }
@@ -211,6 +216,7 @@ internal fun NavigationFrame(
                             onSelectProject = { fromDrawer(AppDestination.Board(it)) },
                             onSelectChat = { fromDrawer(AppDestination.Conversation(it)) },
                             onSettings = { fromDrawer(AppDestination.Settings) },
+                            onOpenThreads = { fromDrawer(AppDestination.ThreadIndex) },
                             retryProjects = { projectRequest++ }, retryChats = { conversationRequest++ })
                     }
                 },

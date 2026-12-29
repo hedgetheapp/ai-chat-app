@@ -58,6 +58,7 @@ internal fun destinationTitle(
     is AppDestination.Board -> projects.firstOrNull { it.id == destination.projectId }
         ?.name?.takeIf { it.isNotBlank() } ?: "ボード"
     is AppDestination.Thread -> "スレッド"
+    AppDestination.ThreadIndex -> "スレッド一覧"
     AppDestination.Tasks -> "タスク"
     AppDestination.Notes -> "ノート"
     AppDestination.Settings -> "設定"
