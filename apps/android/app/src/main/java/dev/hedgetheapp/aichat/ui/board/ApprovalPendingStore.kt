@@ -431,8 +431,14 @@ internal class FileApprovalPendingStore(
             // load stays suppressed instead of guessing.
             if (marker is FailedMarker.ReadFailed) return PendingApprovalLoad.Unreadable
             // Mandatory 9 (round 6): a tombstone that cannot be read is not
-            // an absent tombstone, even with no body left.
-            if (cleared is ReadResult.Failed) return PendingApprovalLoad.Unreadable
+            // an absent tombstone — but only when some record evidence
+            // remains for it to settle. A tombstone remnant ALONE (no
+            // body, no marker record, no committed evidence) settles
+            // nothing and must not suppress a job that was never saved.
+            if (cleared is ReadResult.Failed &&
+                (uncommitted != null || committed is ReadResult.Ok)) {
+                return PendingApprovalLoad.Unreadable
+            }
             if (marker is FailedMarker.Corrupt) {
                 // Mandatory 11: a partially written marker ALONE (no main
                 // file, no temp file, no committed evidence) can only come
@@ -525,20 +531,20 @@ internal class FileApprovalPendingStore(
         if (cleared is ReadResult.Failed) return PendingApprovalLoad.Unreadable
         // Mandatory 6 (round 6): ALL restriction evidence for this
         // operation is evaluated BEFORE any unrestricted Present return.
-        // A sidecar that exists but cannot be read means the restriction
-        // state is UNKNOWN — the committed channel's early return must
-        // not bypass the sidecar judgement.
-        if (restricted is ReadResult.Failed) return PendingApprovalLoad.Unreadable
+        // A durable sidecar for this operation, or restriction evidence
+        // in the marker channel, upgrades the record to state-check-only.
         if (restricted is ReadResult.Ok && restricted.value.operationId == record.operationId) {
             return PendingApprovalLoad.Present(restricted.value)
         }
-        // Mandatory 6: restriction evidence in the marker channel upgrades
-        // the loaded record to state-check-only, whatever the main file
-        // and the (possibly uncreated) sidecar still say.
         if (uncommitted != null && uncommitted.stateCheckOnly &&
             uncommitted.operationId == record.operationId) {
             return PendingApprovalLoad.Present(uncommitted)
         }
+        // A sidecar that exists but cannot be read means the restriction
+        // state is UNKNOWN — the committed channel's early return must
+        // not bypass the sidecar judgement. (Positive restriction
+        // evidence above outranks this: it is not unknown.)
+        if (restricted is ReadResult.Failed) return PendingApprovalLoad.Unreadable
         // Mandatory 5/11/12: this exact record's save reported failure
         // before any send — UNLESS durable committed evidence says the
         // save did commit, in which case the record may have been sent
