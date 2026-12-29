@@ -79,6 +79,20 @@ internal fun moveDateBody(
     afterTaskId?.let { put("after_task_id", JsonPrimitive(it)) }
 }
 
+internal fun applyOrganizationBody(
+    proposalId: String,
+    expectedListVersion: Long,
+    operationId: String,
+    selection: JsonElement,
+    approvalBasis: JsonElement
+): JsonObject = buildJsonObject {
+    put("proposal_id", JsonPrimitive(proposalId))
+    put("expected_list_version", JsonPrimitive(expectedListVersion))
+    put("operation_id", JsonPrimitive(operationId))
+    put("selection", selection)
+    put("approval_basis", approvalBasis)
+}
+
 internal fun reorderBody(
     expectedRevision: Long,
     scheduledDate: String,
@@ -218,15 +232,17 @@ class TasksApi(private val client: ApiClient) {
         operationId: String,
         selection: JsonElement,
         approvalBasis: JsonElement
-    ): ApiResult<JsonElement> {
-        val body = buildJsonObject {
-            put("proposal_id", JsonPrimitive(proposalId))
-            put("expected_list_version", JsonPrimitive(expectedListVersion))
-            put("operation_id", JsonPrimitive(operationId))
-            put("selection", selection)
-            put("approval_basis", approvalBasis)
+    ): ApiResult<ApplyOrganizationResponse> {
+        val body = applyOrganizationBody(
+            proposalId = proposalId,
+            expectedListVersion = expectedListVersion,
+            operationId = operationId,
+            selection = selection,
+            approvalBasis = approvalBasis
+        )
+        return client.postJson("$base/apply-organization", body).taskConvert { raw ->
+            decodeApplyOrganizationResponse(raw, proposalId, operationId)
         }
-        return client.postJson("$base/apply-organization", body)
     }
 }
 

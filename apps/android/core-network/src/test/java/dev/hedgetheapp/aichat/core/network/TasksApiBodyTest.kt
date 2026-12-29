@@ -107,6 +107,24 @@ class TasksApiBodyTest {
     }
 
     @Test
+    fun applyOrganizationBodyCarriesOperationAndSelection() {
+        val body = applyOrganizationBody(
+            proposalId = "msg-1",
+            expectedListVersion = 3L,
+            operationId = "op-1",
+            selection = dev.hedgetheapp.aichat.core.model.applyOrganizationSelection(
+                listOf("add-1", "re-1"), setOf("re-1")
+            ),
+            approvalBasis = dev.hedgetheapp.aichat.core.model.cardApprovalBasis()
+        )
+        assertEquals(JsonPrimitive("msg-1"), body["proposal_id"])
+        assertEquals(JsonPrimitive(3L), body["expected_list_version"])
+        assertEquals(JsonPrimitive("op-1"), body["operation_id"])
+        val selection = body["selection"] as kotlinx.serialization.json.JsonObject
+        assertEquals(JsonPrimitive("selected"), selection["mode"])
+    }
+
+    @Test
     fun decodesDatedTasksMinimalJson() {
         val json = """
             {

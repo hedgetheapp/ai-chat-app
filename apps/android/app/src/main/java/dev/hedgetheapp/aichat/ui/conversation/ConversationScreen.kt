@@ -75,7 +75,6 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.UUID
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -133,40 +132,38 @@ internal fun ConversationScreenActions(
         if (selected == null) panel = null
     }
     val scope = rememberCoroutineScope()
-    // S16: proposal application is local to this conversation. An operation ID is
-    // retained for the same message/selection so a retry replays the same request.
-    var proposalApplying by remember(conversationId) { mutableStateOf(emptySet<String>()) }
-    var proposalApplied by remember(conversationId) { mutableStateOf(emptySet<String>()) }
-    var proposalErrors by remember(conversationId) { mutableStateOf(emptyMap<String, String>()) }
-    val proposalOperationIds = remember(conversationId) { linkedMapOf<String, String>() }
-    val applyProposal: (Message, TaskOrganizeProposal, Set<String>) -> Unit = { message, proposal, selected ->
-        if (message.id !in proposalApplying && message.id !in proposalApplied) {
-            val allItemKeys = proposal.add_user_tasks.map { it.item_key } +
-                proposal.delegate_ai_tasks.map { it.item_key } +
-                proposal.reorder_user_tasks.map { it.item_key } +
-                proposal.link_documents.map { it.item_key }
-            val operationKey = message.id + "|" + selected.sorted().joinToString(",")
-            val operationId = proposalOperationIds.getOrPut(operationKey) { UUID.randomUUID().toString() }
-            proposalApplying = proposalApplying + message.id
-            proposalErrors = proposalErrors - message.id
+    // S16: selection, the pending operation (operation_id + selection) and
+    // per-item results live in the process-scoped ProposalApplyStore, keyed by
+    // message, so they survive card recreation and leaving this screen.
+    // A retry after an unknown outcome replays the stored operation; a retry
+    // after a typed partial response sends only the unapplied items under a
+    // new operation_id (handled inside the store).
+    val proposalStore = services.proposalApplyStore
+    val proposalStates by proposalStore.states.collectAsState()
+    val applyProposal: (Message, TaskOrganizeProposal) -> Unit = { message, proposal ->
+        val storeKey = proposalStore.key(conversationId, message.id)
+        val pending = proposalStore.begin(storeKey, proposal)
+        if (pending != null) {
             scope.launch {
                 val result = services.tasksApi.applyOrganization(
                     proposalId = message.id,
                     expectedListVersion = proposal.base_list_version,
-                    operationId = operationId,
-                    selection = applyOrganizationSelection(allItemKeys, selected),
+                    operationId = pending.operationId,
+                    selection = applyOrganizationSelection(
+                        proposal.add_user_tasks.map { it.item_key } +
+                            proposal.delegate_ai_tasks.map { it.item_key } +
+                            proposal.reorder_user_tasks.map { it.item_key } +
+                            proposal.link_documents.map { it.item_key },
+                        pending.selection
+                    ),
                     approvalBasis = cardApprovalBasis(),
                 )
-                proposalApplying = proposalApplying - message.id
                 when (result) {
-                    is ApiResult.Ok -> {
-                        proposalApplied = proposalApplied + message.id
-                        proposalOperationIds.remove(operationKey)
-                    }
+                    is ApiResult.Ok -> proposalStore.onResponse(storeKey, result.value)
                     is ApiResult.Err -> {
                         if (result.kind == HttpKind.AUTH_REQUIRED) auth()
                         val detail = if (result.status > 0) " (HTTP " + result.status + ")" else ""
-                        proposalErrors = proposalErrors + (message.id to ("反映に失敗しました" + detail))
+                        proposalStore.onError(storeKey, "反映に失敗しました" + detail)
                     }
                 }
             }
@@ -308,13 +305,21 @@ internal fun ConversationScreenActions(
                         flash = if (flashing?.id == message.id) flashAlpha.value else 0f,
                         proposalContent = proposal?.let { parsed ->
                             {
+                                val storeKey = proposalStore.key(conversationId, message.id)
+                                val cardState = proposalStates[storeKey]
+                                    ?: dev.hedgetheapp.aichat.ui.tasks.ProposalApplyStore.CardState()
                                 ProposalCard(
                                     proposal = parsed,
-                                    applying = message.id in proposalApplying,
-                                    applied = message.id in proposalApplied,
-                                    error = proposalErrors[message.id],
+                                    selection = proposalStore.effectiveSelection(storeKey, parsed),
+                                    onToggle = { itemKey, checked ->
+                                        proposalStore.toggle(storeKey, parsed, itemKey, checked)
+                                    },
+                                    applying = cardState.applying,
+                                    appliedKeys = cardState.appliedKeys,
+                                    failures = cardState.failures,
+                                    error = cardState.error,
                                     onAdjust = {},
-                                    onApply = { selected -> applyProposal(message, parsed, selected) },
+                                    onApply = { applyProposal(message, parsed) },
                                 )
                             }
                         })
