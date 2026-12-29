@@ -1,6 +1,20 @@
 package dev.hedgetheapp.aichat.ui.conversation
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.StartOffset
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -14,6 +28,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -31,8 +47,11 @@ import dev.hedgetheapp.aichat.ui.composer.Composer
 import dev.hedgetheapp.aichat.ui.composer.ComposerRecipient
 import dev.hedgetheapp.aichat.ui.session.AppServices
 import dev.hedgetheapp.aichat.ui.theme.ChatColor
+import dev.hedgetheapp.aichat.ui.theme.ChatMotion
+import dev.hedgetheapp.aichat.ui.theme.rememberReduceMotionEnabled
 import java.text.BreakIterator
 import java.time.DateTimeException
+import java.time.Instant
 import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneId
@@ -42,6 +61,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
@@ -76,13 +96,17 @@ fun ConversationScreen(
     val list = rememberLazyListState()
     val ordered = remember(s.timeline.messages) { s.timeline.messages.asReversed() }
     val oldest = ordered.lastOrNull()?.id
-    // Item 0 is at the bottom. Stable message keys pin the viewport as older pages arrive.
+    val reduced = rememberReduceMotionEnabled()
+    val syncUnknown = Operation.SYNC in s.failures
+    val arrivals = remember(s.agents.arrivals) { s.agents.arrivals.associateBy { it.messageId } }
+    // Reverse-layout item 0 is a presentation-only tail; all message keys/order stay unchanged.
+    // Translate the previous near-top threshold by one and never count that tail as a message.
     LaunchedEffect(list, oldest, ordered.size, s.initialReady, s.timeline.canLoadOlder) {
         if (oldest != null && s.initialReady && s.timeline.canLoadOlder) {
             snapshotFlow {
                 val layout = list.layoutInfo
-                layout.visibleItemsInfo.any { it.index >= ordered.lastIndex - 1 } &&
-                    layout.totalItemsCount == ordered.size
+                layout.visibleItemsInfo.any { messageNearTop(it.index, ordered.size) } &&
+                    layout.totalItemsCount == ordered.size + 1
             }.collect { nearTop ->
                 if (nearTop && Operation.PAGE !in holder.state.value.failures) holder.older()
             }
@@ -96,12 +120,14 @@ fun ConversationScreen(
                 TextButton(onClick = { scope.launch { holder.retry(op) } }) { Text("再試行") }
             }
         }
-        s.timeline.jobs.filter { it.status !in setOf("completed", "cancelled", "failed", "unresumable") }
-            .forEach { Text("ジョブ：" + it.status, style = MaterialTheme.typography.labelMedium) }
         val members = remember(s.recipients) { s.recipients.associateBy { it.id } }
         val zone = ZoneId.systemDefault()
         LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f), state = list, reverseLayout = true,
             contentPadding = PaddingValues(horizontal = 12.dp)) {
+            // One stable auxiliary item (not a Message); it scrolls with the actual newest end.
+            item(key = "\u0000au3-agent-tail") {
+                AgentTail(s.agents, members, reduced, syncUnknown)
+            }
             itemsIndexed(ordered, key = { _, m -> m.id }) { index, message ->
                 // Previous in reading order = the older item, not the preceding lazy index.
                 val older = ordered.getOrNull(index + 1)
@@ -112,7 +138,7 @@ fun ConversationScreen(
                     (here.self && before.self) ||
                         (!here.self && !before.self && here.memberId != null && here.memberId == before.memberId)
                     )
-                // A date is part of its first loaded message: lazy indices/count/keys stay message-only.
+                // A date stays part of its first loaded message; no date-only lazy items.
                 Column(Modifier.fillMaxWidth()) {
                     if (here.day != null && !sameDay) {
                         DatePill(here.day, Modifier.align(Alignment.CenterHorizontally))
@@ -120,7 +146,8 @@ fun ConversationScreen(
                         Spacer(Modifier.height(if (continuation) 6.dp else 12.dp))
                     }
                     BubbleRow(message, here, here.memberId?.let(members::get), continuation,
-                        ThreadEntry(message.id, s.timeline.replies[message.id]), onOpenThread)
+                        ThreadEntry(message.id, s.timeline.replies[message.id]), onOpenThread,
+                        arrivals[message.id], reduced)
                 }
             }
         }
@@ -156,6 +183,184 @@ private fun ConfirmationBar(count: Long, open: () -> Unit) {
                 overflow = TextOverflow.Ellipsis)
         }
     }
+}
+
+@Composable
+private fun AgentTail(visuals: AgentVisuals, members: Map<String, Member>, reduced: Boolean, syncUnknown: Boolean) {
+    val activeIds = visuals.active.mapTo(hashSetOf()) { it.id }
+    Column(Modifier.fillMaxWidth()) {
+        visuals.arrivals.forEach { arrival ->
+            val row = arrival.retiring
+            if (row != null && row.id !in activeIds) key("retire", arrival.messageId) {
+                RetiringAgent(row, row.memberId?.let(members::get), arrival, reduced)
+            }
+        }
+        visuals.active.forEach { row ->
+            key("active", row.id) {
+                AgentDisplay(row, row.memberId?.let(members::get), reduced, syncUnknown)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RetiringAgent(row: AgentRow, member: Member?, arrival: AgentArrival, reduced: Boolean) {
+    if (reduced) return
+    val remaining = remember(arrival) {
+        (ChatMotion.CloseMillis - (monotonicMillis() - arrival.atMillis)).coerceIn(0L, ChatMotion.CloseMillis.toLong()).toInt()
+    }
+    if (remaining <= 0) return
+    val visible = remember(arrival) { androidx.compose.animation.core.MutableTransitionState(true).apply { targetState = false } }
+    AnimatedVisibility(visibleState = visible, enter = EnterTransition.None,
+        exit = shrinkVertically(animationSpec = tween(remaining, easing = ChatMotion.Easing),
+            shrinkTowards = Alignment.Top) + fadeOut(tween(remaining, easing = ChatMotion.Easing))) {
+        AgentDisplay(row, member, reduced = true, syncUnknown = false)
+    }
+}
+
+@Composable
+private fun AgentDisplay(row: AgentRow, member: Member?, reduced: Boolean, syncUnknown: Boolean) {
+    val name = member?.name?.takeIf { it.isNotBlank() } ?: "担当未確認"
+    val ink = palette(member?.theme_color)
+    if (row.kind == AgentKind.Waiting) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.Top) {
+            Surface(Modifier.size(28.dp), shape = CircleShape, color = ink.avatar, contentColor = ink.name) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(remember(name) { initial(name) }, fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
+            Spacer(Modifier.width(6.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(name, Modifier.weight(1f, fill = false), color = ink.name, fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.width(6.dp))
+                    if (!syncUnknown && !row.cancelRequested) {
+                        WaitingDots(ink.name, reduced)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(if (syncUnknown) "状態を確認できません" else row.label,
+                        fontSize = 11.5.sp, lineHeight = 15.sp, color = ChatColor.SubtleForeground,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (!syncUnknown && !row.cancelRequested && row.summary != null) {
+                    LiveSummary(row.summary, reduced)
+                }
+            }
+        }
+    } else if (row.kind == AgentKind.Running) {
+        RunningAgentBar(row, name, syncUnknown)
+    }
+}
+
+@Composable
+private fun LiveSummary(summary: String, reduced: Boolean) {
+    // Single line only. A summary change fades the new string, never expands a second row.
+    val opacity = remember(summary, reduced) { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(opacity, reduced) {
+        if (!reduced) opacity.animateTo(1f, tween(ChatMotion.OpenMillis, easing = ChatMotion.Easing))
+    }
+    Text(summary, Modifier.fillMaxWidth().padding(top = 3.dp).graphicsLayer { alpha = opacity.value },
+        color = ChatColor.SubtleForeground, fontSize = 12.5.sp, lineHeight = 18.sp,
+        maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+}
+
+private val waitingEase = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
+
+@Composable
+private fun WaitingDots(color: Color, reduced: Boolean) {
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.height(12.dp)) {
+        if (reduced) repeat(3) { Box(Modifier.size(5.5.dp).background(color, CircleShape)) }
+        else {
+            val motion = rememberInfiniteTransition()
+            repeat(3) { index ->
+                val offset by motion.animateFloat(0f, 0f, animationSpec = infiniteRepeatable(
+                    animation = keyframes {
+                        durationMillis = 1400
+                        0f at 0 using waitingEase
+                        -3f at 700 using waitingEase
+                        0f at 1400
+                    }, initialStartOffset = StartOffset(index * 160)))
+                Box(Modifier.graphicsLayer { translationY = offset.dp.toPx() }
+                    .size(5.5.dp).background(color, CircleShape))
+            }
+        }
+    }
+}
+
+private fun isoMillis(value: String?): Long? = try { value?.let { Instant.parse(it).toEpochMilli() } }
+    catch (_: DateTimeException) { null }
+
+private fun elapsedLabel(start: Long, now: Long): String {
+    val seconds = ((now - start).coerceAtLeast(0L)) / 1000L
+    val h = seconds / 3600
+    val m = seconds / 60 % 60
+    val s = seconds % 60
+    return if (h > 0) String.format(Locale.ROOT, "%d:%02d:%02d", h, m, s)
+        else String.format(Locale.ROOT, "%d:%02d", m, s)
+}
+
+@Composable
+private fun RunningAgentBar(row: AgentRow, name: String, syncUnknown: Boolean) {
+    val start = remember(row.startedAt) { isoMillis(row.startedAt) }
+    val end = remember(row.endedAt) { isoMillis(row.endedAt) }
+    var now by remember(row.id, start) { mutableStateOf(System.currentTimeMillis()) }
+    val owner = LocalView.current.findViewTreeLifecycleOwner()
+    LaunchedEffect(row.id, start, row.endedAt, syncUnknown, owner) {
+        if (start != null && row.endedAt == null && !syncUnknown && owner != null) {
+            owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) { now = System.currentTimeMillis(); delay(1000) }
+            }
+        }
+    }
+    Surface(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        shape = RoundedCornerShape(8.dp), color = ChatColor.StateWorkingBackground) {
+        Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.Top) {
+            Box(Modifier.padding(top = 5.dp).size(6.dp).background(ChatColor.StateWorkingForeground, CircleShape))
+            Spacer(Modifier.width(6.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val status = if (syncUnknown) "状態を確認できません" else row.label
+                    Text("$name  $status", Modifier.weight(1f), fontSize = 12.5.sp,
+                        color = ChatColor.StateWorkingForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (start != null && !syncUnknown && (row.endedAt == null || end != null) &&
+                        (end ?: now) >= start) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(elapsedLabel(start, end ?: now), fontSize = 12.5.sp, fontFamily = FontFamily.Monospace,
+                            color = ChatColor.StateWorkingForeground, maxLines = 1, softWrap = false)
+                    }
+                }
+                if (!syncUnknown && !row.cancelRequested) {
+                    row.summary?.let {
+                        Text("いま：$it", fontSize = 11.5.sp, color = ChatColor.MutedForeground,
+                            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                    row.step?.let {
+                        Text("ステップ $it", fontSize = 11.5.sp, color = ChatColor.MutedForeground,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            // Stop stays in Board; there is no verified conversation-level write-guard route.
+        }
+    }
+}
+
+@Composable
+private fun arrivalProgress(arrival: AgentArrival?, reduced: Boolean): Float {
+    if (arrival == null || reduced) return 1f
+    val initial = remember(arrival) {
+        ((monotonicMillis() - arrival.atMillis).toFloat() / ChatMotion.HighlightMillis).coerceIn(0f, 1f)
+    }
+    val progress = remember(arrival) { Animatable(initial) }
+    LaunchedEffect(arrival, progress) {
+        val duration = ((1f - progress.value) * ChatMotion.HighlightMillis).toInt()
+        if (duration > 0) progress.animateTo(1f, tween(duration, easing = LinearEasing))
+        else progress.snapTo(1f)
+    }
+    return progress.value
 }
 
 private data class RowMeta(val self: Boolean, val memberId: String?, val day: LocalDate?, val time: String?)
@@ -211,7 +416,8 @@ private val memberShape = RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bo
 
 @Composable
 private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continuation: Boolean,
-    entry: ThreadEntry, onOpenThread: (String) -> Unit) {
+    entry: ThreadEntry, onOpenThread: (String) -> Unit,
+    arrival: AgentArrival? = null, reduced: Boolean = true) {
     val ink = palette(member?.theme_color)
     val name = member?.name?.takeIf { it.isNotBlank() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -240,7 +446,7 @@ private fun BubbleRow(message: Message, meta: RowMeta, member: Member?, continua
                     }
                     // Non-weighted clock and gaps are measured first; never sacrifice them for wide code.
                     Box(Modifier.weight(1f, fill = false)) {
-                        BubbleSurface(message.content_md, meta.self, ink, cap, entry, onOpenThread)
+                        BubbleSurface(message.content_md, meta.self, ink, cap, entry, onOpenThread, arrival, reduced)
                     }
                     if (!meta.self && meta.time != null) {
                         Spacer(Modifier.width(7.dp))
@@ -275,9 +481,17 @@ private fun ClockLabel(time: String) {
 
 @Composable
 private fun BubbleSurface(body: String, self: Boolean, ink: Ink, cap: Dp, entry: ThreadEntry,
-    onOpenThread: (String) -> Unit) {
-    Surface(modifier = Modifier.widthIn(max = cap), shape = if (self) selfShape else memberShape,
-        color = if (self) ChatColor.SelfMessageBg else ink.bubble, contentColor = ChatColor.Foreground) {
+    onOpenThread: (String) -> Unit, arrival: AgentArrival?, reduced: Boolean) {
+    val progress = arrivalProgress(if (self) null else arrival, reduced)
+    val appear = ChatMotion.Easing.transform((progress * ChatMotion.HighlightMillis /
+        ChatMotion.OpenMillis).coerceIn(0f, 1f))
+    val bubble = if (self) ChatColor.SelfMessageBg
+        else lerp(ink.avatar, ink.bubble, ChatMotion.Easing.transform(progress))
+    Surface(modifier = Modifier.widthIn(max = cap).graphicsLayer {
+        alpha = appear
+        translationY = (4f * (1f - appear)).dp.toPx()
+    }, shape = if (self) selfShape else memberShape,
+        color = bubble, contentColor = ChatColor.Foreground) {
         Column(Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
             MessageBody(body)
             TextButton(onClick = { entry.open(onOpenThread) }) { Text(entry.label) }

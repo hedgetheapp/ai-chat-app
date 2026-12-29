@@ -108,6 +108,130 @@ internal class ConversationServices(private val services: AppServices, private v
     }
 }
 
+// Status vocabulary is the origin/main board grouping; unknown states are not running.
+internal enum class AgentKind { Waiting, Running, Hidden }
+
+// The only non-message item is reverse-layout index 0. The old message-only
+// near-top predicate was index >= messages.size - 2.
+internal fun messageNearTop(displayIndex: Int, messageCount: Int): Boolean =
+    displayIndex in 1..messageCount && displayIndex >= messageCount - 1
+internal fun agentKind(status: String): AgentKind = when (status) {
+    "queued" -> AgentKind.Waiting
+    "running", "handoff" -> AgentKind.Running
+    else -> AgentKind.Hidden
+}
+
+internal data class AgentRow(
+    val id: String, val memberId: String?, val status: String, val resultId: String?,
+    val cancelRequested: Boolean, val phase: String?, val summary: String?,
+    val step: Long?, val startedAt: String?, val endedAt: String?,
+) {
+    val kind get() = agentKind(status)
+    val label get() = when {
+        cancelRequested -> "停止要求中"
+        status == "queued" -> "待機中"
+        status == "handoff" -> "AI 間連携中"
+        else -> "作業中"
+    }
+}
+internal data class AgentArrival(val messageId: String, val retiring: AgentRow?, val atMillis: Long)
+internal data class AgentVisuals(
+    val active: List<AgentRow> = emptyList(), val arrivals: List<AgentArrival> = emptyList(),
+)
+internal fun monotonicMillis(): Long = System.nanoTime() / 1_000_000L
+
+private val agentWire = Json { encodeDefaults = true }
+private fun JsonObject.textField(name: String): String? =
+    (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+
+// Project only the existing snapshot; do not read job detail or infer long work from elapsed time.
+internal fun agentRowFromSnapshot(job: JobSnapshot): AgentRow? {
+    val raw = agentWire.encodeToJsonElement(job) as? JsonObject ?: return null
+    val id = stringId(raw["job_id"]) ?: return null
+    val cancelled = (raw["cancel_requested"] as? JsonPrimitive)?.let {
+        !it.isString && (it.booleanOrNull == true || it.intOrNull == 1)
+    } ?: false
+    val step = (raw["public_step_number"] as? JsonPrimitive)?.takeIf { !it.isString }
+        ?.longOrNull?.takeIf { it in 1L..MAX_SAFE_COUNT }
+    return AgentRow(id, stringId(raw["target_member_id"]), job.status, stringId(raw["result_message_id"]),
+        cancelled, raw.textField("live_phase"), raw.textField("live_summary"), step,
+        raw.textField("started_at"), raw.textField("ended_at"))
+}
+
+internal data class ConfirmedAgentBody(val messageId: String, val jobId: String?)
+private fun confirmedAgentBody(m: Message): ConfirmedAgentBody? {
+    if (m.sender_type != "ai_member" || m.content_md.isBlank()) return null
+    val raw = agentWire.encodeToJsonElement(m) as? JsonObject ?: return null
+    // Never treat a cancellation notice, failed action or an accepted placeholder as a result.
+    if (raw.textField("delivery_status") != "completed") return null
+    return ConfirmedAgentBody(m.id, stringId(raw["job_id"]))
+}
+
+internal fun resultBelongsTo(body: ConfirmedAgentBody, job: AgentRow): Boolean =
+    if (body.jobId != null && body.jobId != job.id) false
+    else if (job.resultId != null) job.resultId == body.messageId
+    else body.jobId == job.id
+
+/** Presentation-only state, fed exclusively by validated forward sync pages, never history pages.
+ *  Keep preceding pending identity for a later body even when terminal status precedes the body.
+ */
+private class AgentArrivals {
+    private var ready = false
+    private val awaiting = linkedMapOf<String, AgentRow>()
+    private data class ActiveVersion(val status: String, val startedAt: String?, val resultId: String?)
+    private fun AgentRow.version() = ActiveVersion(status, startedAt, resultId)
+    private val resolved = mutableMapOf<String, ActiveVersion>()
+    fun reset() { ready = false; awaiting.clear(); resolved.clear() }
+
+    fun apply(old: ConversationState, newMessages: List<Message>, jobs: List<JobSnapshot>,
+              cursor: Long, completePage: Boolean): AgentVisuals {
+        val snapshots = jobs.mapNotNull(::agentRowFromSnapshot).distinctBy { it.id }
+        val byId = snapshots.associateBy { it.id }
+        val before = old.agents.active.associateBy { it.id }
+        // Do not keep a suppression across a visible new execution or a disappeared status.
+        resolved.entries.removeAll { (id, version) ->
+            byId[id]?.version() != version
+        }
+        val at = monotonicMillis()
+        val arrivals = old.agents.arrivals.filter { at - it.atMillis < 600L }.toMutableList()
+        if (ready) {
+            val existingIds = old.timeline.messages.mapTo(hashSetOf()) { it.id }
+            for (m in newMessages) {
+                if (m.server_seq <= cursor || !existingIds.add(m.id)) continue
+                val body = confirmedAgentBody(m) ?: continue
+                val matches = awaiting.values.filter { prev ->
+                    val current = byId[prev.id]
+                    // Current adverse/attention status is not a success. A terminal success
+                    // can supply the result ID before the body, even if it was not in the old row.
+                    val status = current?.status
+                    (status == null || status == "completed" || agentKind(status) != AgentKind.Hidden) &&
+                        resultBelongsTo(body, current ?: prev)
+                }
+                val matched = matches.singleOrNull() ?: continue
+                arrivals.add(AgentArrival(m.id, before[matched.id], at))
+                byId[matched.id]?.takeIf { it.kind != AgentKind.Hidden }?.let {
+                    resolved[matched.id] = it.version()
+                }
+                awaiting.remove(matched.id)
+            }
+        }
+        for (job in snapshots) {
+            if (job.kind == AgentKind.Hidden) {
+                resolved.remove(job.id)
+                if (job.status == "completed" && job.id in awaiting &&
+                    (job.resultId == null || old.timeline.messages.none { it.id == job.resultId })) {
+                    awaiting[job.id] = job // keep exact result link for late arrival
+                } else awaiting.remove(job.id)
+            } else if (job.id !in resolved) {
+                awaiting[job.id] = job
+            }
+        }
+        if (completePage) ready = true // initial backfill itself is never a promotion
+        val currentRows = snapshots.filter { it.kind != AgentKind.Hidden && it.id !in resolved }
+        return AgentVisuals(currentRows, arrivals)
+    }
+}
+
 internal data class Timeline(
     val messages: List<Message> = emptyList(), val applied: Long = 0, val boundary: Long = 0,
     val jobs: List<JobSnapshot> = emptyList(), val replies: Map<String, Long> = emptyMap(),
@@ -124,12 +248,14 @@ internal data class ConversationState(
     val recipientId: String? = null, val text: String = "", val syncing: Boolean = false,
     val paging: Boolean = false, val sending: Boolean = false, val initialReady: Boolean = false,
     val failures: Map<Operation, String> = emptyMap(),
-    val confirmation: ConversationConfirmation? = null
+    val confirmation: ConversationConfirmation? = null,
+    val agents: AgentVisuals = AgentVisuals(),
 )
 internal class ConversationHolder(
     private val conversationId: String, private val port: ConversationPort, private val authExpired: () -> Unit
 ) {
     private val mutable = MutableStateFlow(ConversationState())
+    private val agentArrivals = AgentArrivals()
     val state = mutable.asStateFlow()
     // Both cursor-bearing reads share a lock: a delayed page can never repopulate a reset.
     private val timelineGate = Mutex()
@@ -218,7 +344,8 @@ internal class ConversationHolder(
                 require(s.conversation_id == conversationId)
                 if (s.reset_required) {
                     invalidateConfirmation()
-                    mutable.update { it.copy(timeline = Timeline(), initialReady = false,
+                    agentArrivals.reset()
+                    mutable.update { it.copy(timeline = Timeline(), initialReady = false, agents = AgentVisuals(),
                         failures = it.failures - Operation.PAGE) }
                     require(!resetOnce)
                     resetOnce = true
@@ -230,9 +357,16 @@ internal class ConversationHolder(
                 val counts = s.thread_reply_counts.mapNotNull { item ->
                     item.root_message_id?.let { it to item.reply_count }
                 }.toMap()
+                val agents = try {
+                    agentArrivals.apply(mutable.value, s.messages, s.job_snapshot, cursor, !s.has_more)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) {
+                    // A display projection must not turn a valid conversation sync into a failure.
+                    agentArrivals.reset(); AgentVisuals()
+                }
                 mutable.update { state ->
                     val old = state.timeline
-                    state.copy(initialReady = !s.has_more,
+                    state.copy(initialReady = !s.has_more, agents = agents,
                         timeline = old.copy(messages = merge(old.messages, s.messages), applied = next,
                             boundary = s.boundary_seq, jobs = s.job_snapshot, replies = counts))
                 }
