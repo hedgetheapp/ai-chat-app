@@ -99,7 +99,7 @@ export function currentConversationPredicate(): string {
   return predicate(
     "SELECT id FROM permitted",
     "SELECT id FROM permitted",
-    "(SELECT include_main FROM viewer)",
+    "v.include_main",
   );
 }
 function predicate(projectStream: string, threadProject: string, mainAllowed: string): string {

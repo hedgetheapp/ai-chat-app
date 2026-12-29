@@ -52,19 +52,19 @@ export function int(v: unknown, lo: number, hi = Number.MAX_SAFE_INTEGER): numbe
   return v;
 }
 // Check both the authenticated grant set and the live grant at the data read.
-const base = `WITH viewer AS (
+const base = `WITH viewer AS MATERIALIZED (
  SELECT k.member_id, (k.include_main=1 AND ?5=1) AS include_main
  FROM mcp_connections k JOIN ai_members m ON m.id=k.member_id
  WHERE k.id=?1 AND k.member_id=?2 AND k.status='active' AND k.qualification='viewer'
  AND (k.expires_at IS NULL OR k.expires_at>?3) AND m.is_archived=0),
- permitted AS (SELECT p.id FROM projects p JOIN project_members pm ON pm.project_id=p.id
+ permitted AS MATERIALIZED (SELECT p.id FROM projects p JOIN project_members pm ON pm.project_id=p.id
  JOIN mcp_connection_project_grants g ON g.project_id=p.id AND g.connection_id=?1
  JOIN viewer ON viewer.member_id=pm.member_id
  WHERE p.status='active' AND pm.is_active=1 AND g.is_active=1 AND g.revoked_at IS NULL
  AND p.id IN (SELECT value FROM json_each(?4))),
  conv AS (SELECT c.id,c.project_id,c.title,c.scope_type,c.last_server_seq,c.last_turn_seq,c.last_message_at
- FROM conversations c LEFT JOIN conversations parent ON parent.id=c.parent_conversation_id
- WHERE EXISTS(SELECT 1 FROM viewer) AND ${currentConversationPredicate()}) `;
+ FROM conversations c LEFT JOIN conversations parent ON parent.id=c.parent_conversation_id CROSS JOIN viewer v
+ WHERE ${currentConversationPredicate()}) `;
 export function q(c: C, sql: string, ...v: V[]) {
   return c.db
     .prepare(base + sql)
