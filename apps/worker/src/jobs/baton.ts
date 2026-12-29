@@ -17,10 +17,10 @@ import { notifyConversationChanged } from "../web-sync-notify";
 import { acceptanceGuard, checkMemberAcceptance, type RouteOptions } from "./acceptance";
 import {
   currentTarget,
+  type RevisionTarget,
   requestedTarget,
   revisionExists,
   revisionTarget,
-  type RevisionTarget,
 } from "./approval-target";
 import { replyMessageCommitted, replyStatements } from "./runner-api";
 import {
@@ -887,22 +887,70 @@ export function registerBatonRoutes(
     }
 
     // §2.2：対象失効時は拒否記録を含め全書き込み0件で approval_target_changed を返す。
-    // 返す直前に確定済み結果を再確認し、競合した同一 ID の成立済み結果を取りこぼさない（§2.3 手順3）。
-    if (
-      jobDetailMode &&
-      savedTarget &&
-      !(await currentTarget(db, savedTarget, job.project_id))
-    ) {
+    // 対象の再検証は即承認・既存モード共通（§2.2）。返す直前に確定済み結果を
+    // 再確認し、競合した同一 ID の成立済み結果を取りこぼさない（§2.3 手順3）。
+    if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
       const recheckedOp = await getOperation(db, appUserId, operationId);
       if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
       return c.json({ error: "approval_target_changed" }, 409);
     }
 
+    // §2.6：確定拒否の記録（事前検証の不成立と、バッチ内での受入条件変化の
+    // 両経路で共用する）。記録の前提（承認待ち状態・対象の有効性）はガードで
+    // 保証する。記録できたら記録済み 409 を返し、記録できなければ null を返す
+    // （呼び出し側が理由を再判定する）。同一 ID の確定結果が競合で先に記録されて
+    // いた場合は、その結果のリプレイを返す。
+    const tryRecordRejection = async (
+      failureBody: Record<string, unknown>,
+      failureCode: string,
+    ): Promise<Response | null> => {
+      const rejectedAt = new Date(now()).toISOString();
+      const envelope = JSON.stringify({
+        rejection: {
+          status: 409,
+          body: failureBody,
+          error_code: failureCode,
+          rejected_at: rejectedAt,
+        },
+      });
+      const rejectionGuard = savedTarget
+        ? {
+            sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND ${revisionExists}`,
+            binds: [id, savedTarget.document_id, savedTarget.revision, job.project_id] as unknown[],
+          }
+        : {
+            sql: "EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval')",
+            binds: [id] as unknown[],
+          };
+      try {
+        const recorded = await db
+          .prepare(
+            `INSERT INTO operations (
+               app_user_id, operation_id, command_type, request_fingerprint,
+               response_json, created_at
+             )
+             SELECT ?, ?, 'approve_job', ?, ?, ?
+             WHERE ${rejectionGuard.sql}`,
+          )
+          .bind(appUserId, operationId, fingerprint, envelope, rejectedAt, ...rejectionGuard.binds)
+          .run();
+        if (recorded.meta.changes === 1) {
+          return c.json(failureBody, 409);
+        }
+        return null;
+      } catch (error) {
+        if (isUniqueConstraintError(error)) {
+          const winner = await getOperation(db, appUserId, operationId);
+          if (winner) return replayApproveOperation(winner, fingerprint);
+        }
+        throw error;
+      }
+    };
+
     const checked = await checkMemberAcceptance(db, job.project_id, job.target_member_id);
     if (checked instanceof Response) {
       // §2.6：受入条件系の不成立は確定拒否として operations へ記録してから返す。
-      // 記録の前提（対象の有効性・承認待ち状態）はガードで別途保証する。対象失効と
-      // 同時に起きた場合はガードが成立せず記録されない（対象失効が優先）。
+      // 対象失効と同時に起きた場合はガードが成立せず記録されない（対象失効が優先）。
       let failureBody: Record<string, unknown> | null = null;
       try {
         failureBody = (await checked.clone().json()) as Record<string, unknown>;
@@ -911,57 +959,23 @@ export function registerBatonRoutes(
       }
       const failureCode = typeof failureBody?.error === "string" ? failureBody.error : null;
       if (failureBody && failureCode && ACCEPTANCE_REJECTION_CODES.has(failureCode)) {
-        const rejectedAt = new Date(now()).toISOString();
-        const envelope = JSON.stringify({
-          rejection: {
-            status: 409,
-            body: failureBody,
-            error_code: failureCode,
-            rejected_at: rejectedAt,
-          },
-        });
-        const rejectionGuard = savedTarget
-          ? {
-              sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND ${revisionExists}`,
-              binds: [
-                id,
-                savedTarget.document_id,
-                savedTarget.revision,
-                job.project_id,
-              ] as unknown[],
-            }
-          : {
-              sql: "EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval')",
-              binds: [id] as unknown[],
-            };
-        try {
-          const recorded = await db
-            .prepare(
-              `INSERT INTO operations (
-                 app_user_id, operation_id, command_type, request_fingerprint,
-                 response_json, created_at
-               )
-               SELECT ?, ?, 'approve_job', ?, ?, ?
-               WHERE ${rejectionGuard.sql}`,
-            )
-            .bind(
-              appUserId,
-              operationId,
-              fingerprint,
-              envelope,
-              rejectedAt,
-              ...rejectionGuard.binds,
-            )
-            .run();
-          if (recorded.meta.changes === 1) {
-            return checked;
-          }
-        } catch (error) {
-          if (isUniqueConstraintError(error)) {
-            const winner = await getOperation(db, appUserId, operationId);
-            if (winner) return replayApproveOperation(winner, fingerprint);
-          }
-          throw error;
+        const recordedResponse = await tryRecordRejection(failureBody, failureCode);
+        if (recordedResponse) return recordedResponse;
+        // 記録できなかった場合は、記録のない受入条件系 409 を確定拒否として
+        // 返さない。確定結果→状態→対象の順に再判定し、理由に対応する応答を返す。
+        const recheckedOp = await getOperation(db, appUserId, operationId);
+        if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
+        const latestJob = await getJob(db, id);
+        if (latestJob?.status !== "waiting_approval") {
+          return c.json(
+            { error: "invalid_state", current: { status: latestJob?.status ?? null } },
+            409,
+          );
+        }
+        if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
+          const opAfterTarget = await getOperation(db, appUserId, operationId);
+          if (opAfterTarget) return replayApproveOperation(opAfterTarget, fingerprint);
+          return c.json({ error: "approval_target_changed" }, 409);
         }
       }
       const recheckedOp = await getOperation(db, appUserId, operationId);
@@ -980,22 +994,22 @@ export function registerBatonRoutes(
       : (givenApprovalMessageId as string);
     const accGuard = acceptanceGuard(checked);
     // §2.2：承認対象の有効性を、すべての書き込みに同じ条件として適用する共通ガード。
-    const combinedGuard =
-      jobDetailMode && savedTarget
-        ? {
-            sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND (${accGuard.sql}) AND ${revisionExists}`,
-            binds: [
-              id,
-              ...accGuard.binds,
-              savedTarget.document_id,
-              savedTarget.revision,
-              job.project_id,
-            ],
-          }
-        : {
-            sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND (${accGuard.sql})`,
-            binds: [id, ...accGuard.binds],
-          };
+    // 即承認・既存モード共通で、成功側と拒否記録側の適用条件を一致させる。
+    const combinedGuard = savedTarget
+      ? {
+          sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND (${accGuard.sql}) AND ${revisionExists}`,
+          binds: [
+            id,
+            ...accGuard.binds,
+            savedTarget.document_id,
+            savedTarget.revision,
+            job.project_id,
+          ],
+        }
+      : {
+          sql: `EXISTS (SELECT 1 FROM ai_jobs WHERE id = ? AND status = 'waiting_approval') AND (${accGuard.sql})`,
+          binds: [id, ...accGuard.binds],
+        };
 
     const responseBody = {
       status: "completed" as const,
@@ -1158,9 +1172,9 @@ export function registerBatonRoutes(
           .prepare(
             `UPDATE ai_jobs
              SET status = 'completed', updated_at = ${nextUpdatedAtSql}
-             WHERE id = ? AND status = 'waiting_approval' AND (${accGuard.sql})`,
+             WHERE id = ? AND (${combinedGuard.sql})`,
           )
-          .bind(nowIso, id, ...accGuard.binds),
+          .bind(nowIso, id, ...combinedGuard.binds),
       ]);
       committed = results.at(-1)?.meta.changes === 1;
     } catch (error) {
@@ -1183,15 +1197,18 @@ export function registerBatonRoutes(
         provider_id: checked.member.provider_id,
         queued_at: nowIso,
       });
-      try {
-        await notifyConversationChanged(c.env, [job.conversation_id]);
-      } catch {
-        // 通知経路の失敗は確定済みの業務応答へ波及させない。
-      }
       if (jobDetailMode) {
         // §2.4：確定後に親会話を含む関係先へ更新を通知する。
+        // notifyConversationTargets は対象会話自身も含むため、こちらへ一本化する
+        // （notifyConversationChanged との併用は同一会話への二重通知になる）。
         try {
           await notifyConversationTargets(c.env, db, [job.conversation_id]);
+        } catch {
+          // 通知経路の失敗は確定済みの業務応答へ波及させない。
+        }
+      } else {
+        try {
+          await notifyConversationChanged(c.env, [job.conversation_id]);
         } catch {
           // 通知経路の失敗は確定済みの業務応答へ波及させない。
         }
@@ -1209,13 +1226,26 @@ export function registerBatonRoutes(
       if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
       return c.json({ error: "invalid_state", current: { status: latest?.status ?? null } }, 409);
     }
-    if (
-      jobDetailMode &&
-      savedTarget &&
-      !(await currentTarget(db, savedTarget, job.project_id))
-    ) {
+    if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
       const recheckedOp = await getOperation(db, appUserId, operationId);
       if (recheckedOp) return replayApproveOperation(recheckedOp, fingerprint);
+      return c.json({ error: "approval_target_changed" }, 409);
+    }
+    // バッチ内で受入条件が変化して不成立になった場合も、確定拒否として記録して
+    // から返す（§2.6）。ここまでで状態・対象は有効と再確認できているため、
+    // バッチ不成立の残る原因は受入条件の変化である。記録しないまま返すと、
+    // 同一 ID の遅着分が新しい設定で成立してしまう。
+    const recordedResponse = await tryRecordRejection(
+      { error: "acceptance_conditions_changed" },
+      "acceptance_conditions_changed",
+    );
+    if (recordedResponse) return recordedResponse;
+    // 記録できなかった場合は理由を再判定する（確定結果→対象の順）。
+    const opAfterRecord = await getOperation(db, appUserId, operationId);
+    if (opAfterRecord) return replayApproveOperation(opAfterRecord, fingerprint);
+    if (savedTarget && !(await currentTarget(db, savedTarget, job.project_id))) {
+      const opAfterTarget = await getOperation(db, appUserId, operationId);
+      if (opAfterTarget) return replayApproveOperation(opAfterTarget, fingerprint);
       return c.json({ error: "approval_target_changed" }, 409);
     }
     return c.json({ error: "acceptance_conditions_changed" }, 409);
