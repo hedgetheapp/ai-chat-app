@@ -48,7 +48,7 @@ function* fields(data: B): Generator<F> {
     let v = 0n;
     for (let i = 0; i < 10; i++) {
       if (pos >= data.length) fail("truncated varint");
-      const b = data[pos++];
+      const b = data[pos++]!;
       if (i === 9 && b & 254) fail("varint overflow");
       v |= BigInt(b & 127) << BigInt(i * 7);
       if (!(b & 128)) return v;
@@ -297,7 +297,7 @@ export const MAX_CHUNK_PAYLOAD = 65489,
   MAX_INBOUND_BYTES = 4 * 1024 * 1024;
 export function encodeNoiseFrames(
   data: B,
-  chunkId: bigint = crypto.getRandomValues(new BigInt64Array(1))[0],
+  chunkId: bigint = crypto.getRandomValues(new BigInt64Array(1))[0]!,
 ) {
   const total = Math.max(1, Math.ceil(data.length / MAX_CHUNK_PAYLOAD));
   if (total > 256) fail("too many chunks");

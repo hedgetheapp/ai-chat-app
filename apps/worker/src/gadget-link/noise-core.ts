@@ -17,14 +17,14 @@ export async function fresh(): Promise<Pair> {
   ])) as CryptoKeyPair;
   return {
     secret: k.privateKey,
-    pub: new Uint8Array(await crypto.subtle.exportKey("raw", k.publicKey)),
+    pub: new Uint8Array(await crypto.subtle.exportKey("raw", k.publicKey) as ArrayBuffer),
   };
 }
 export async function dh(k: CryptoKey, p: Bytes): Promise<Bytes> {
   if (p.length !== 32) throw Error("invalid public key length");
   const r = await crypto.subtle.importKey("raw", p, "X25519", false, []);
   const a = new Uint8Array(
-    await crypto.subtle.deriveBits({ name: "X25519", public: r }, k, 256),
+    await crypto.subtle.deriveBits({ name: "X25519", public: r } as { name: "X25519"; public: CryptoKey }, k, 256),
   );
   if (a.length !== 32 || !a.some((b) => b !== 0))
     throw Error("invalid shared key");

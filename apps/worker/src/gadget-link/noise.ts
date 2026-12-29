@@ -13,8 +13,8 @@ export interface NoiseSession {
 }
 function transport(tx: Cipher, rx: Cipher): NoiseSession {
   let dead = false;
-  const lanes = [Promise.resolve(), Promise.resolve()];
-  function op(i: number, src: Uint8Array) {
+  const lanes: [Promise<void>, Promise<void>] = [Promise.resolve(), Promise.resolve()];
+  function op(i: 0 | 1, src: Uint8Array) {
     if (dead) return Promise.reject(Error("closed session"));
     const copy = Uint8Array.from(src);
     const run = lanes[i].then(async () => {
