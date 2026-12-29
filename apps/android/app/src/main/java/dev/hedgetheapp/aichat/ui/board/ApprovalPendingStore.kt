@@ -170,6 +170,10 @@ internal class FileApprovalPendingStore(
     // the production atomic temp+rename write, which never truncates the
     // existing marker in place.
     private val markerWriteOp: ((File, ByteArray) -> Boolean)? = null,
+    // Seam for the post-rename verification read of a marker/evidence file
+    // (mandatory 13: a read-back failure AFTER the rename published the
+    // bytes must be injectable separately from a pre-publish failure).
+    private val markerReadBackOp: (File) -> ByteArray = { it.readBytes() },
 ) : ApprovalPendingStore {
     private fun restrictedFile(jobId: String) = File(fileFor(jobId).path + ".restricted")
     private fun clearedFile(jobId: String) = File(fileFor(jobId).path + ".cleared")
@@ -202,10 +206,8 @@ internal class FileApprovalPendingStore(
         } catch (_: Exception) { ReadResult.Failed }
     }
 
-    private fun writeClearedMarker(jobId: String, operationId: String): Boolean = try {
-        clearedFile(jobId).writeBytes(operationId.toByteArray(Charsets.UTF_8))
-        clearedFile(jobId).exists()
-    } catch (_: Exception) { false }
+    private fun writeClearedMarker(jobId: String, operationId: String): Boolean =
+        writeMarkerBytes(clearedFile(jobId), operationId.toByteArray(Charsets.UTF_8))
 
     // ---- Failed-save marker (mandatory 5 + 11) ----
     // save() writes this marker BEFORE publishing the record (temp+rename):
@@ -225,13 +227,22 @@ internal class FileApprovalPendingStore(
          *  both the main deletion and the tombstone write fail). */
         data class Settled(val operationId: String) : FailedMarker
         data object Corrupt : FailedMarker
+        /**
+         * The marker EXISTS but could not be read at all (mandatory 5,
+         * round 6): a transient read failure is a different fact from a
+         * partially written (corrupt) marker. ReadFailed evidence must
+         * never be overwritten or deleted on the assumption that it is
+         * stale — its operation is simply unknown right now.
+         */
+        data object ReadFailed : FailedMarker
     }
 
     private fun readFailedMarker(jobId: String): FailedMarker {
         val f = failedFile(jobId)
         if (!f.exists()) return FailedMarker.Absent
+        val bytes = try { readOp(f) } catch (_: Exception) { return FailedMarker.ReadFailed }
         return try {
-            val text = f.readBytes().decodeToString(throwOnInvalidSequence = true)
+            val text = bytes.decodeToString(throwOnInvalidSequence = true)
             when {
                 text.startsWith("C:") -> FailedMarker.Committed(text.substring(2))
                 text.startsWith("S:") -> FailedMarker.Settled(text.substring(2))
@@ -243,37 +254,64 @@ internal class FileApprovalPendingStore(
     }
 
     /**
+     * Outcome of a marker/evidence write (mandatory 13): [Verified] means
+     * the published bytes were read back and match. [PublishedUnverified]
+     * means the rename DID publish the verified temp bytes but the
+     * post-rename read-back itself failed — the evidence is on disk, so
+     * the write is a commit, exactly like the main record's rename commit
+     * point (mandatory 5). Reporting it as a failure would let save()
+     * claim "never sent" for an operation a later load restores as
+     * sendable. [Failed] means nothing was published (or what was
+     * published verifiably differs), so the previous bytes stand.
+     */
+    private enum class MarkerWriteResult { Verified, PublishedUnverified, Failed }
+
+    /**
      * Writes marker/evidence bytes WITHOUT ever truncating the target in
      * place (mandatory 12): the production path writes a sibling temp file,
      * verifies it, and renames it over the target, so a failed rewrite
      * leaves the previous marker byte-for-byte intact. The result is
      * always reported to the caller — never swallowed as best effort.
      */
-    private fun writeMarkerBytes(file: File, bytes: ByteArray): Boolean {
+    private fun writeMarkerBytesEx(file: File, bytes: ByteArray): MarkerWriteResult {
         val injected = markerWriteOp
         if (injected != null) {
             val ok = try { injected(file, bytes) } catch (_: Exception) { false }
-            if (!ok) return false
+            if (!ok) return MarkerWriteResult.Failed
             // A seam that claims success but left different bytes behind
-            // (e.g. a truncated write) is a failure, not a commit.
-            return try { file.readBytes().contentEquals(bytes) } catch (_: Exception) { false }
+            // (e.g. a truncated write) is a failure, not a commit. A
+            // verification read that throws after the seam published the
+            // bytes is PublishedUnverified, as on the production path.
+            return try {
+                if (markerReadBackOp(file).contentEquals(bytes)) MarkerWriteResult.Verified
+                else MarkerWriteResult.Failed
+            } catch (_: Exception) { MarkerWriteResult.PublishedUnverified }
         }
         return try {
             val tmp = File(file.path + ".tmp")
             tmp.writeBytes(bytes)
-            if (!tmp.readBytes().contentEquals(bytes)) { tmp.delete(); return false }
-            if (!tmp.renameTo(file)) { tmp.delete(); return false }
-            file.readBytes().contentEquals(bytes)
-        } catch (_: Exception) { false }
+            if (!tmp.readBytes().contentEquals(bytes)) { tmp.delete(); return MarkerWriteResult.Failed }
+            if (!tmp.renameTo(file)) { tmp.delete(); return MarkerWriteResult.Failed }
+            // The rename published the verified temp bytes. A read-back
+            // EXCEPTION here does not un-publish them (mandatory 13);
+            // read-back bytes that actively DIFFER are a failed write.
+            try {
+                if (markerReadBackOp(file).contentEquals(bytes)) MarkerWriteResult.Verified
+                else MarkerWriteResult.Failed
+            } catch (_: Exception) { MarkerWriteResult.PublishedUnverified }
+        } catch (_: Exception) { MarkerWriteResult.Failed }
     }
+
+    private fun writeMarkerBytes(file: File, bytes: ByteArray): Boolean =
+        writeMarkerBytesEx(file, bytes) != MarkerWriteResult.Failed
 
     private fun writeFailedMarker(record: PendingApproval): Boolean =
         writeMarkerBytes(failedFile(record.jobId),
             ("F:" + PendingApprovalRecord.encode(record).decodeToString()).toByteArray(Charsets.UTF_8))
 
-    /** F: -> C: transition. Returns whether the committed token is durable. */
-    private fun commitFailedMarker(record: PendingApproval): Boolean =
-        writeMarkerBytes(failedFile(record.jobId),
+    /** F: -> C: transition. Returns the write outcome (mandatory 13). */
+    private fun commitFailedMarker(record: PendingApproval): MarkerWriteResult =
+        writeMarkerBytesEx(failedFile(record.jobId),
             ("C:" + record.operationId).toByteArray(Charsets.UTF_8))
 
     /**
@@ -283,15 +321,15 @@ internal class FileApprovalPendingStore(
      * is durable, so a possibly-sent record can always be restored as
      * such after a restart even if one channel's write failed.
      */
-    private fun writeCommittedEvidence(record: PendingApproval): Boolean =
-        writeMarkerBytes(committedFile(record.jobId),
+    private fun writeCommittedEvidence(record: PendingApproval): MarkerWriteResult =
+        writeMarkerBytesEx(committedFile(record.jobId),
             record.operationId.toByteArray(Charsets.UTF_8))
 
     private fun readCommittedResult(jobId: String): ReadResult<String> {
         val f = committedFile(jobId)
         if (!f.exists()) return ReadResult.Absent
         return try {
-            val op = f.readBytes().decodeToString(throwOnInvalidSequence = true)
+            val op = readOp(f).decodeToString(throwOnInvalidSequence = true)
             if (op.isBlank()) ReadResult.Failed else ReadResult.Ok(op)
         } catch (_: Exception) { ReadResult.Failed }
     }
@@ -371,6 +409,12 @@ internal class FileApprovalPendingStore(
             if (uncommitted != null && uncommitted.stateCheckOnly) {
                 return PendingApprovalLoad.Present(uncommitted)
             }
+            // Mandatory 12 (round 6): committed evidence that EXISTS but
+            // cannot be read right now proves nothing either way — the
+            // marker record must not be classified known-unsent on it.
+            if (uncommitted != null && committed is ReadResult.Failed) {
+                return PendingApprovalLoad.Unreadable
+            }
             // Mandatory 12: the marker still holds the full record of a
             // save whose committed evidence IS durable — that record may
             // have been sent, so it comes back Present (resendable with
@@ -382,6 +426,13 @@ internal class FileApprovalPendingStore(
             if (uncommitted != null) return PendingApprovalLoad.FailedUnsent(uncommitted)
             // A settled marker with no body left: the operation is over.
             if (marker is FailedMarker.Settled) return PendingApprovalLoad.None
+            // Mandatory 5 (round 6): a marker that cannot be READ is not a
+            // partially written marker — its operation is unknown, so the
+            // load stays suppressed instead of guessing.
+            if (marker is FailedMarker.ReadFailed) return PendingApprovalLoad.Unreadable
+            // Mandatory 9 (round 6): a tombstone that cannot be read is not
+            // an absent tombstone, even with no body left.
+            if (cleared is ReadResult.Failed) return PendingApprovalLoad.Unreadable
             if (marker is FailedMarker.Corrupt) {
                 // Mandatory 11: a partially written marker ALONE (no main
                 // file, no temp file, no committed evidence) can only come
@@ -410,10 +461,29 @@ internal class FileApprovalPendingStore(
                 }
                 return PendingApprovalLoad.Present(restricted.value)
             }
+            // Mandatory 9 (round 6): settled evidence for the marker
+            // record's operation settles it even while the BODY cannot be
+            // read — the tombstone / settled marker must be evaluated
+            // before the committed channel resurrects the record.
+            if (uncommitted != null &&
+                ((cleared is ReadResult.Ok && cleared.value == uncommitted.operationId) ||
+                    (marker is FailedMarker.Settled &&
+                        marker.operationId == uncommitted.operationId))) {
+                return PendingApprovalLoad.None
+            }
+            // Mandatory 6 (round 6): an unreadable restriction sidecar
+            // means the restriction state is unknown — the committed
+            // channel must not bypass it.
+            if (restricted is ReadResult.Failed) return PendingApprovalLoad.Unreadable
             // Mandatory 6: restriction evidence in the marker channel is
             // used even when the main file cannot be read.
             if (uncommitted != null && uncommitted.stateCheckOnly) {
                 return PendingApprovalLoad.Present(uncommitted)
+            }
+            // Mandatory 12 (round 6): unreadable committed evidence is
+            // not proof of "never sent".
+            if (uncommitted != null && committed is ReadResult.Failed) {
+                return PendingApprovalLoad.Unreadable
             }
             if (uncommitted != null && committedFor(uncommitted.operationId)) {
                 return PendingApprovalLoad.Present(uncommitted)
@@ -447,6 +517,21 @@ internal class FileApprovalPendingStore(
             }
             return PendingApprovalLoad.None
         }
+        // Mandatory 9 (round 6): a tombstone that EXISTS but cannot be
+        // read right now is not an absent tombstone. Returning the record
+        // as resendable could resurrect a settled operation, so stay
+        // suppressed — and this check must precede every Present return
+        // below, including the committed-evidence one.
+        if (cleared is ReadResult.Failed) return PendingApprovalLoad.Unreadable
+        // Mandatory 6 (round 6): ALL restriction evidence for this
+        // operation is evaluated BEFORE any unrestricted Present return.
+        // A sidecar that exists but cannot be read means the restriction
+        // state is UNKNOWN — the committed channel's early return must
+        // not bypass the sidecar judgement.
+        if (restricted is ReadResult.Failed) return PendingApprovalLoad.Unreadable
+        if (restricted is ReadResult.Ok && restricted.value.operationId == record.operationId) {
+            return PendingApprovalLoad.Present(restricted.value)
+        }
         // Mandatory 6: restriction evidence in the marker channel upgrades
         // the loaded record to state-check-only, whatever the main file
         // and the (possibly uncreated) sidecar still say.
@@ -457,31 +542,23 @@ internal class FileApprovalPendingStore(
         // Mandatory 5/11/12: this exact record's save reported failure
         // before any send — UNLESS durable committed evidence says the
         // save did commit, in which case the record may have been sent
-        // and must come back Present for same-ID recovery.
+        // and must come back Present for same-ID recovery. Mandatory 12
+        // (round 6): committed evidence that cannot be READ is not a
+        // basis for the known-unsent classification either.
         if (uncommitted != null && uncommitted.operationId == record.operationId) {
-            return if (committedFor(record.operationId)) PendingApprovalLoad.Present(record)
-            else PendingApprovalLoad.FailedUnsent(record)
+            return when {
+                committedFor(record.operationId) -> PendingApprovalLoad.Present(record)
+                committed is ReadResult.Failed -> PendingApprovalLoad.Unreadable
+                else -> PendingApprovalLoad.FailedUnsent(record)
+            }
         }
-        if (marker is FailedMarker.Corrupt) {
+        if (marker is FailedMarker.Corrupt || marker is FailedMarker.ReadFailed) {
             // Mandatory 12: committed evidence for exactly this record
-            // proves it may have been sent; a damaged marker alone must
-            // not bury a healthy record whose committed channel is intact.
+            // proves it may have been sent; a damaged/unreadable marker
+            // alone must not bury a healthy record whose committed
+            // channel is intact.
             return if (committedFor(record.operationId)) PendingApprovalLoad.Present(record)
             else PendingApprovalLoad.Unreadable
-        }
-        // Mandatory 9: a tombstone that EXISTS but cannot be read right now
-        // is not an absent tombstone. Returning the record as resendable
-        // could resurrect a settled operation, so stay suppressed.
-        if (cleared is ReadResult.Failed) return PendingApprovalLoad.Unreadable
-        // Mandatory 6-1: a sidecar that exists but cannot be read means the
-        // restriction state is UNKNOWN — the record must not come back as
-        // resendable while that is unresolved.
-        if (restricted is ReadResult.Failed) return PendingApprovalLoad.Unreadable
-        // Mandatory 6: a durable restriction sidecar for this operation
-        // upgrades the loaded record to state-check-only, whatever the main
-        // file still says.
-        if (restricted is ReadResult.Ok && restricted.value.operationId == record.operationId) {
-            return PendingApprovalLoad.Present(restricted.value)
         }
         return PendingApprovalLoad.Present(record)
     }
@@ -534,7 +611,18 @@ internal class FileApprovalPendingStore(
         // prior evidence survives for the next load, which classifies the
         // prior record (FailedUnsent / restricted) and lets it be cleared
         // before a new operation is attempted.
+        //
+        // Mandatory 14 (round 6) refines one case: a prior operation that
+        // is PROVABLY unsent (load() classifies it FailedUnsent) may be
+        // superseded by a new explicit operation — otherwise a same-screen
+        // retry after a save failure would be refused forever even with
+        // healthy storage. The supersede is transactional: the prior
+        // evidence bytes are snapshotted first, and if the new save does
+        // not commit, they are restored verbatim, so a failed new save
+        // leaves the prior unsent evidence exactly as it was (mandatory 5).
         val priorMarker = readFailedMarker(record.jobId)
+        var priorBodyBytes: ByteArray? = null
+        var priorMarkerBytes: ByteArray? = null
         if (priorMarker is FailedMarker.Uncommitted &&
             priorMarker.record.operationId != record.operationId && path.exists()) {
             val priorBody = try {
@@ -542,9 +630,56 @@ internal class FileApprovalPendingStore(
             } catch (_: Exception) { null }
             // An unreadable body cannot prove the evidence is stale either.
             if (priorBody == null || priorBody.operationId == priorMarker.record.operationId) {
+                val priorLoad = load(record.jobId)
+                if (priorLoad is PendingApprovalLoad.FailedUnsent &&
+                    priorLoad.record.operationId == priorMarker.record.operationId) {
+                    priorBodyBytes = try { readOp(path) } catch (_: Exception) { null }
+                    priorMarkerBytes = try { failedFile(record.jobId).readBytes() }
+                        catch (_: Exception) { null }
+                    if (priorBodyBytes == null || priorMarkerBytes == null) return false
+                } else {
+                    return false
+                }
+            }
+        }
+        // Mandatory 9-1 (round 6): a settled marker (S:) for a previous
+        // operation whose body still remains must not be overwritten by a
+        // new operation's marker — the settled evidence is the only thing
+        // keeping the settled operation from resurfacing as Present.
+        if (priorMarker is FailedMarker.Settled &&
+            priorMarker.operationId != record.operationId && path.exists()) {
+            val priorBody = try {
+                PendingApprovalRecord.decode(readOp(path), record.jobId)
+            } catch (_: Exception) { null }
+            if (priorBody == null || priorBody.operationId == priorMarker.operationId) {
                 return false
             }
         }
+        // Mandatory 5 (round 6): a prior marker that cannot be READ at all
+        // is neither corrupt nor stale — while a readable body remains,
+        // refuse the new save rather than overwriting evidence whose
+        // operation is currently unknown.
+        if (priorMarker is FailedMarker.ReadFailed && path.exists()) {
+            val priorBody = try {
+                PendingApprovalRecord.decode(readOp(path), record.jobId)
+            } catch (_: Exception) { null }
+            if (priorBody != null) return false
+        }
+        val ok = saveInternal(record)
+        if (!ok && priorBodyBytes != null && priorMarkerBytes != null) {
+            // The new save did not commit: restore the prior unsent
+            // operation's evidence verbatim (mandatory 5). The body is
+            // restored with a plain direct write (the marker channel's
+            // own method), because the injected rename/delete faults that
+            // made the new save fail must not be able to veto the restore.
+            try { path.writeBytes(priorBodyBytes) } catch (_: Exception) { Unit }
+            writeMarkerBytes(failedFile(record.jobId), priorMarkerBytes)
+        }
+        return ok
+    }
+
+    private fun saveInternal(record: PendingApproval): Boolean {
+        val path = fileFor(record.jobId)
         // Mandatory 6: for a restriction update, persist the restriction
         // evidence FIRST, through every channel available: the marker
         // channel (a full copy of the restricted record, which load()
@@ -564,8 +699,14 @@ internal class FileApprovalPendingStore(
                 return sidecarDurable && record.stateCheckOnly
             }
             // Verify the temp file before committing: a short/corrupt write
-            // must never become the stored record.
-            if (!readOp(temp).contentEquals(bytes)) {
+            // must never become the stored record. Mandatory 11 (round 6):
+            // a read EXCEPTION during this verification is a failure stage
+            // like any other — the temp file still gets its cleanup attempt
+            // instead of being left behind as a marker-less `.new` that
+            // every later load reads as Unreadable (permanent suppression
+            // for an operation that was never sent).
+            val tempVerified = try { readOp(temp).contentEquals(bytes) } catch (_: Exception) { false }
+            if (!tempVerified) {
                 deleteOp(temp)
                 return sidecarDurable && record.stateCheckOnly
             }
@@ -614,8 +755,16 @@ internal class FileApprovalPendingStore(
             // classifies the record as known-unsent, which is true,
             // because no POST was started.
             if (!record.stateCheckOnly) {
-                val committedEvidence = commitFailedMarker(record) ||
-                    writeCommittedEvidence(record)
+                // Mandatory 13: a channel whose rename published the
+                // evidence but whose read-back failed (PublishedUnverified)
+                // IS committed — the evidence is on disk and a later load
+                // would restore the record as sendable, so reporting
+                // failure here would create exactly the "told unsent, sent
+                // later" contradiction. Only a channel that published
+                // nothing counts as failed.
+                val committedEvidence =
+                    commitFailedMarker(record) != MarkerWriteResult.Failed ||
+                        writeCommittedEvidence(record) != MarkerWriteResult.Failed
                 if (!committedEvidence) return false
             } else {
                 // A restricted record is already sent by definition; still
@@ -636,30 +785,51 @@ internal class FileApprovalPendingStore(
             }
             true
         } catch (_: Exception) {
+            // Mandatory 11 (round 6): even on an unexpected exception the
+            // temp file gets its cleanup attempt — a leftover `.new` with
+            // no marker is permanent Unreadable suppression.
+            try { deleteOp(File(path.path + ".new")) } catch (_: Exception) { Unit }
             sidecarDurable && record.stateCheckOnly
         }
     }
 
-    /** The operation_id a leftover temp file belongs to, if it decodes. */
-    private fun tempRecordOperation(jobId: String): String? {
+    /** Tri-state temp ownership (mandatory 11, round 6). */
+    private sealed interface TempOp {
+        data object Absent : TempOp
+        data class Known(val operationId: String) : TempOp
+        /** The temp exists but its operation cannot be determined right
+         *  now (read exception or partial write). Unknown is NOT the same
+         *  as "a different operation's temp". */
+        data object Unknown : TempOp
+    }
+
+    private fun tempRecordOperation(jobId: String): TempOp {
         val temp = File(fileFor(jobId).path + ".new")
-        if (!temp.exists()) return null
+        if (!temp.exists()) return TempOp.Absent
         return try {
-            PendingApprovalRecord.decode(readOp(temp), jobId).operationId
-        } catch (_: Exception) { null }
+            TempOp.Known(PendingApprovalRecord.decode(readOp(temp), jobId).operationId)
+        } catch (_: Exception) { TempOp.Unknown }
     }
 
     /**
      * Removes a leftover temp file that belongs to [operationId]
      * (mandatory 11: cleanup of a known-unsent / settled operation must
      * not leave a `.new` behind that the next load reads as Unreadable).
-     * Returns true when no temp file for this operation remains.
+     * Returns true when no temp file for this operation remains. A temp
+     * whose operation is KNOWN to be another operation's is left alone; a
+     * temp whose operation is UNKNOWN is deleted on this operation's
+     * behalf — and if that deletion fails, false is returned so the
+     * caller does NOT go on to delete the unsent evidence marker first
+     * (mandatory 11, round 6).
      */
     private fun deleteTempFor(jobId: String, operationId: String): Boolean {
         val temp = File(fileFor(jobId).path + ".new")
-        if (!temp.exists()) return true
-        if (tempRecordOperation(jobId) != operationId) return true // another op's temp
-        return deleteOp(temp) || !temp.exists()
+        return when (val op = tempRecordOperation(jobId)) {
+            TempOp.Absent -> true
+            is TempOp.Known -> if (op.operationId != operationId) true // another op's temp
+                else deleteOp(temp) || !temp.exists()
+            TempOp.Unknown -> deleteOp(temp) || !temp.exists()
+        }
     }
 
     override fun clear(jobId: String, operationId: String): Boolean {
@@ -698,6 +868,16 @@ internal class FileApprovalPendingStore(
                 // flip the next load to Unreadable and suppress the job
                 // forever for an operation that was never sent.
                 if (current.record.operationId != operationId) return false
+                // Mandatory 12 (round 6): re-verify the committed channel
+                // at deletion time. If it now proves this operation may
+                // have been sent — or cannot be read at all — the record
+                // is NOT erased as known-unsent.
+                when (val committedNow = readCommittedResult(jobId)) {
+                    is ReadResult.Ok ->
+                        if (committedNow.value == operationId) return false
+                    ReadResult.Failed -> return false
+                    ReadResult.Absent -> Unit
+                }
                 val mainGone = deleteOp(path) || !path.exists()
                 val tempGone = deleteTempFor(jobId, operationId)
                 if (mainGone && tempGone) {

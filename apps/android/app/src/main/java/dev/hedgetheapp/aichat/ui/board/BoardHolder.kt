@@ -157,6 +157,16 @@ internal class BoardHolder(
     // holder's lifetime; a non-terminating outcome is not retried until a
     // genuinely new reopen creates a new holder or detail open.
     private val conversationResumeAttempted = mutableSetOf<String>()
+    // Mandatory 7 (round 6): operation_ids for which this holder has
+    // RECEIVED a §2.6 termination-class 409 (approval_target_changed /
+    // invalid_state). The 409 alone does not end the record — but once a
+    // detail GET started after that 409 is APPLIED and itself satisfies
+    // termination condition (c)/(d), the record may end on that detail's
+    // evidence even if the 409 handler's own refetch was overtaken by the
+    // ordering barrier. A GET with no preceding 409 for the operation
+    // never ends anything here (mandatory 8 stays intact: state-check-only
+    // records are excluded, and fingerprint_mismatch is not recorded).
+    private val termination409 = mutableMapOf<String, String>()
 
     /**
      * Attribution of one approve send: ONLY the job (optional 2: the
@@ -355,6 +365,14 @@ internal class BoardHolder(
                 if (effective.stateCheckOnly) restrictedRecords[id] = effective
                 pendingRecord = effective; pendingUnreadable = false
                 change { it.copy(approvalPending = true, approvalUnreadable = false) }
+                // Mandatory 7 (round 6): a 409 for this operation was
+                // already received, and the detail that was just applied
+                // (started after that 409) itself satisfies termination
+                // (c)/(d) — end the record on that evidence instead of
+                // keeping suppression until yet another send. A
+                // state-check-only record is never ended by a GET
+                // (mandatory 8).
+                if (!effective.stateCheckOnly && endRecordOnCurrentDetail(effective)) return
                 // Auto-resend fires only on a fresh open (§5). Internal refetches
                 // after an error classification must not loop the same send.
                 if (resume) {
@@ -418,6 +436,55 @@ internal class BoardHolder(
                 }
             }
         }
+    }
+
+    /**
+     * Mandatory 7 (round 6): does [detail] satisfy the §2.6 termination
+     * evidence for [record], given the 409 class recorded for its
+     * operation? (c) target expiry: an explicit server null, or a
+     * different document/revision than the saved target. (d) the job is
+     * in a terminal status. Identity must match this holder's project.
+     */
+    private fun detailTerminates(record: PendingApproval, detail: JobDetail): Boolean {
+        if (detail.job.id != record.jobId || detail.job.project_id != projectId) return false
+        return when (termination409[record.operationId]) {
+            "approval_target_changed" -> when (val field = detail.job.verified_approval_target) {
+                ApprovalTargetField.ExplicitNull -> true
+                is ApprovalTargetField.Present ->
+                    record.documentId != null &&
+                        (field.target.document_id != record.documentId ||
+                            field.target.revision != record.revision)
+                else -> false
+            }
+            "invalid_state" -> isTerminalJobStatus(detail.job.status)
+            else -> false
+        }
+    }
+
+    /**
+     * Ends [record] on termination evidence carried by the CURRENTLY
+     * APPLIED detail (mandatory 7, round 6). Used when a newer detail was
+     * applied after the operation's 409 while the 409 handler's own
+     * refetch was discarded as stale. Returns true when it ended.
+     */
+    private fun endRecordOnCurrentDetail(record: PendingApproval): Boolean {
+        val detail = now.detail ?: return false
+        if (!detailTerminates(record, detail)) return false
+        val code = termination409[record.operationId]
+        endRecord(record)
+        if (now.selected == record.jobId) {
+            val notice = when {
+                code == "invalid_state" ->
+                    "状態が変わっていました。最新の状態を表示しています。"
+                detail.job.verified_approval_target is ApprovalTargetField.Present ->
+                    "承認対象が変わりました。最新の対象を確認してください。"
+                else ->
+                    "承認対象が変わったため承認できませんでした。却下はこの画面の「差し戻し」で行い、依頼内容の確認と再依頼は元の会話で行ってください。"
+            }
+            change { it.copy(approving = false, approvalPending = false,
+                approvalUnreadable = false, approvalNotice = notice) }
+        }
+        return true
     }
 
     /**
@@ -605,6 +672,7 @@ internal class BoardHolder(
                 // before this settlement is now stale and must not
                 // overwrite it. Other jobs' in-flight GETs are untouched.
                 raiseBarrier(record.jobId)
+                termination409.remove(record.operationId)
                 // Mandatory 9: the outcome is settled even if the
                 // persistent clear cannot complete right now.
                 settledOps.add(record.operationId)
@@ -639,6 +707,12 @@ internal class BoardHolder(
         record: PendingApproval, reply: ApiResult.Err, ctx: ApprovalContext,
     ) {
         val code = if (reply.status == 409) jobErrorCode(reply.rawBody) else null
+        // Mandatory 7 (round 6): remember the termination-class 409 for
+        // this operation, so a detail applied later (started after this
+        // 409) can end the record when it satisfies (c)/(d).
+        if (code == "invalid_state" || code == "approval_target_changed") {
+            termination409[record.operationId] = code
+        }
         when {
             code == "invalid_state" -> {
                 // Termination (d) additionally requires the refetched detail to
@@ -653,7 +727,13 @@ internal class BoardHolder(
                 // stale: do not apply it and do not end the record on it.
                 // The barrier never retreats (raiseBarrier takes the max).
                 if (freshSeq <= barrierFor(record.jobId)) {
-                    if (isSelected(ctx)) change { it.copy(approving = false) }
+                    // Mandatory 7 (round 6): this refetch is stale for
+                    // DISPLAY, but a newer detail applied after the 409
+                    // may already satisfy termination (d) — end on that
+                    // evidence instead of discarding the outcome.
+                    if (!endRecordOnCurrentDetail(record) && isSelected(ctx)) {
+                        change { it.copy(approving = false) }
+                    }
                     return
                 }
                 if (fresh is ApiResult.Ok) raiseBarrier(record.jobId, freshSeq)
@@ -685,7 +765,13 @@ internal class BoardHolder(
                 // post-409 GET must not resurrect the expired target (or
                 // re-enable approve), and the barrier never retreats.
                 if (freshSeq <= barrierFor(record.jobId)) {
-                    if (isSelected(ctx)) change { it.copy(approving = false) }
+                    // Mandatory 7 (round 6): same as invalid_state — the
+                    // stale refetch must not overwrite the display, but a
+                    // newer applied detail that satisfies termination (c)
+                    // still ends the record.
+                    if (!endRecordOnCurrentDetail(record) && isSelected(ctx)) {
+                        change { it.copy(approving = false) }
+                    }
                     return
                 }
                 if (fresh is ApiResult.Ok) raiseBarrier(record.jobId, freshSeq)
@@ -808,6 +894,7 @@ internal class BoardHolder(
      * release job B's suppression.
      */
     private fun endRecord(record: PendingApproval) {
+        termination409.remove(record.operationId)
         // Mandatory 9: settled in this holder even if the persistent clear
         // lags; the store's tombstone covers other holders/processes.
         settledOps.add(record.operationId)

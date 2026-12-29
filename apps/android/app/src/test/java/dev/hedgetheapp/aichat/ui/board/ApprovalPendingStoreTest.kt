@@ -554,6 +554,367 @@ class ApprovalPendingStoreTest {
         assertEquals(PendingApprovalLoad.Unreadable, s.load("job1"))
     }
 
+    // ---- Review follow-up 6: rounds for mandatories 5/6/7/9/11/12/13/14 ----
+
+    /** Atomic marker write used by several seams below (production shape). */
+    private fun atomicMarkerWrite(f: File, bytes: ByteArray): Boolean {
+        val tmpF = File(f.path + ".tmp")
+        tmpF.writeBytes(bytes)
+        return tmpF.renameTo(f)
+    }
+
+    @Test fun markerReadFailureDuringNextSavePreservesPriorUnsentEvidence() {
+        // Mandatory 5, round 6: A is FailedUnsent (body published, content
+        // mismatch, deletion refused). B's save starts while the prior
+        // MARKER cannot be read at all (transient I/O fault) and B's own
+        // rename then fails. A must not come back Present afterwards: the
+        // read failure is not proof that A's evidence was stale, so B's
+        // save is refused before it can overwrite anything.
+        val dir = tmp.newFolder()
+        var mainReads = 0
+        val faultyA = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (!f.path.endsWith(".new") && f.name.matches(Regex("pending-approval-v1-[0-9a-f]+"))) {
+                    mainReads++
+                    if (mainReads == 1) byteArrayOf(9, 9, 9) else f.readBytes()
+                } else f.readBytes()
+            },
+            deleteOp = { false })
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        assertFalse(faultyA.save(recordA))
+        assertEquals(PendingApprovalLoad.FailedUnsent(recordA), store(dir).load("job1"))
+        val markerPath = File(store(dir).fileFor("job1").path + ".failed")
+        val markerBefore = markerPath.readBytes()
+        // B: the marker read throws; the body itself reads fine.
+        val faultyB = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path.endsWith(".failed")) throw java.io.IOException("marker read fault")
+                f.readBytes()
+            },
+            renameOp = { _, _ -> false })
+        assertFalse(faultyB.save(PendingApproval("job1", "opB", "doc1", 3)))
+        assertTrue("prior marker must be byte-for-byte intact",
+            markerPath.readBytes().contentEquals(markerBefore))
+        assertEquals(PendingApprovalLoad.FailedUnsent(recordA), store(dir).load("job1"))
+    }
+
+    @Test fun markerSaveFailureCleanupDoesNotDeleteExistingMarkerWhenReadFails() {
+        // Mandatory 5, round 6 (583-line path): B's pre-publish marker
+        // write fails after a partial write; the post-failure re-read of
+        // the marker throws. The cleanup must NOT delete the existing
+        // .failed file — a read exception cannot distinguish a partial
+        // write of B from a pre-existing marker of A.
+        val dir = tmp.newFolder()
+        val failedPath = File(store(dir).fileFor("job1").path + ".failed")
+        failedPath.writeBytes("F:{".toByteArray()) // a pre-existing marker remnant
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path.endsWith(".failed")) throw java.io.IOException("marker read fault")
+                f.readBytes()
+            },
+            markerWriteOp = { f, bytes ->
+                if (f.path.endsWith(".failed")) { f.writeBytes(bytes.copyOf(3)); false }
+                else atomicMarkerWrite(f, bytes)
+            })
+        assertFalse(faulty.save(PendingApproval("job1", "opB", "doc1", 3)))
+        assertTrue("the existing .failed must not be deleted on a read exception",
+            failedPath.exists())
+    }
+
+    @Test fun committedRecordStillHonoursRestrictionSidecar() {
+        // Mandatory 6, round 6: the initial save succeeded ONLY through
+        // the .committed channel (C: rewrite failed, F: marker intact).
+        // The restriction update then fails its marker rewrite and its
+        // body update, but the sidecar saves. A fresh load must evaluate
+        // the sidecar BEFORE the committed channel's early Present return.
+        val dir = tmp.newFolder()
+        val original = PendingApproval("job1", "op1", "doc1", 3)
+        val initial = FileApprovalPendingStore(dir, "scope",
+            markerWriteOp = { f, bytes ->
+                when {
+                    f.path.endsWith(".committed") -> atomicMarkerWrite(f, bytes)
+                    String(bytes, Charsets.UTF_8).startsWith("C:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            })
+        assertTrue(initial.save(original))
+        assertEquals(PendingApprovalLoad.Present(original), store(dir).load("job1"))
+        val mainPath = store(dir).fileFor("job1")
+        val updating = FileApprovalPendingStore(dir, "scope",
+            renameOp = { from, to -> if (to == mainPath) false else from.renameTo(to) },
+            markerWriteOp = { f, bytes ->
+                // The restricted record's marker rewrite fails; anything
+                // else uses the production atomic write.
+                if (String(bytes, Charsets.UTF_8).contains("state_check_only")) false
+                else atomicMarkerWrite(f, bytes)
+            })
+        updating.save(original.copy(stateCheckOnly = true))
+        assertEquals(
+            PendingApprovalLoad.Present(original.copy(stateCheckOnly = true)),
+            store(dir).load("job1"))
+    }
+
+    @Test fun committedRecordWithUnreadableSidecarIsNotResendable() {
+        // Mandatory 6, round 6: same initial state as above, restriction
+        // sidecar durable — but at load time the sidecar alone cannot be
+        // read. The committed channel must not bypass the unknown
+        // restriction state with an unrestricted Present.
+        val dir = tmp.newFolder()
+        val original = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(store(dir).save(original))
+        assertTrue(store(dir).markRestricted(original))
+        val faulty = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (f.path.endsWith(".restricted")) throw java.io.IOException("sidecar read fault")
+            f.readBytes()
+        })
+        assertEquals(PendingApprovalLoad.Unreadable, faulty.load("job1"))
+        assertEquals(
+            PendingApprovalLoad.Present(original.copy(stateCheckOnly = true)),
+            store(dir).load("job1"))
+    }
+
+    @Test fun settledMarkerSurvivesSubsequentSaveAttemptWhileBodyRemains() {
+        // Mandatory 9-1, round 6: A's settle could neither delete the body
+        // nor write the tombstone, so the S: fallback is durable while the
+        // body remains. A subsequent operation B's save must NOT
+        // overwrite the S: evidence.
+        val dir = tmp.newFolder()
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(store(dir).save(record))
+        val mainPath = store(dir).fileFor("job1")
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            deleteOp = { f -> if (f == mainPath) false else f.delete() },
+            markerWriteOp = { f, bytes ->
+                if (f.path.endsWith(".cleared")) false else atomicMarkerWrite(f, bytes)
+            })
+        assertTrue(faulty.clear("job1", "op1")) // settled via the S: fallback
+        assertTrue(mainPath.exists())
+        assertTrue(File(mainPath.path + ".failed").readBytes().decodeToString().startsWith("S:"))
+        // B's save is refused; the settled evidence survives.
+        assertFalse(store(dir).save(PendingApproval("job1", "opB", "doc1", 3)))
+        assertTrue(File(mainPath.path + ".failed").readBytes().decodeToString().startsWith("S:"))
+        // A fresh load settles A for good (and never returns Present).
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun clearedEvidenceIsEvaluatedWhenBodyOrTombstoneCannotBeRead() {
+        // Mandatory 9, round 6: F:A + .committed=A + .cleared=A on disk.
+        // (i) While the BODY cannot be read, the tombstone still settles
+        // the operation — the committed channel must not resurrect it as
+        // Present. (ii) While the TOMBSTONE cannot be read, the load must
+        // not bypass it via the committed channel either.
+        val dir = tmp.newFolder()
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        val probe = store(dir)
+        probe.fileFor("job1").writeBytes(PendingApprovalRecord.encode(record))
+        File(probe.fileFor("job1").path + ".failed").writeBytes(
+            ("F:" + PendingApprovalRecord.encode(record).decodeToString()).toByteArray())
+        File(probe.fileFor("job1").path + ".committed").writeBytes("op1".toByteArray())
+        File(probe.fileFor("job1").path + ".cleared").writeBytes("op1".toByteArray())
+        val bodyFault = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (f.name.matches(Regex("pending-approval-v1-[0-9a-f]+")))
+                throw java.io.IOException("body read fault")
+            f.readBytes()
+        })
+        assertEquals(PendingApprovalLoad.None, bodyFault.load("job1"))
+        val tombstoneFault = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (f.path.endsWith(".cleared")) throw java.io.IOException("tombstone read fault")
+            f.readBytes()
+        })
+        assertEquals(PendingApprovalLoad.Unreadable, tombstoneFault.load("job1"))
+        // With reads healthy the operation is settled, never Present.
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun clearReportsFailureWhenEverySettledChannelFailsAndRetryThenWorks() {
+        // Mandatory 9, round 6: the main deletion fails (injected through
+        // the delete seam — NOT a directory at the tombstone location),
+        // the tombstone write fails and the S: fallback write fails, so
+        // clear() reports failure. A later retry with healthy storage
+        // actually completes the erasure.
+        val dir = tmp.newFolder()
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(store(dir).save(record))
+        val mainPath = store(dir).fileFor("job1")
+        val faulty = FileApprovalPendingStore(dir, "scope",
+            deleteOp = { f -> if (f == mainPath) false else f.delete() },
+            markerWriteOp = { f, bytes ->
+                when {
+                    f.path.endsWith(".cleared") -> false
+                    String(bytes, Charsets.UTF_8).startsWith("S:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            })
+        assertFalse(faulty.clear("job1", "op1"))
+        assertTrue(mainPath.exists())
+        assertEquals(PendingApprovalLoad.Present(record), store(dir).load("job1"))
+        // The retry is effective: the operation is erased for good.
+        assertTrue(store(dir).clear("job1", "op1"))
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun tempVerificationReadExceptionCleansUpTempAndDoesNotSuppress() {
+        // Mandatory 11, round 6 (i): the temp write succeeds but reading
+        // it back for verification throws. The save fails BEFORE any
+        // marker exists and BEFORE any send — and the temp file must
+        // still be cleaned up, so later loads are None, not a permanent
+        // Unreadable.
+        val dir = tmp.newFolder()
+        val faulty = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (f.path.endsWith(".new")) throw java.io.IOException("temp read fault")
+            f.readBytes()
+        })
+        assertFalse(faulty.save(PendingApproval("job1", "op1", "doc1", 3)))
+        assertFalse(File(store(dir).fileFor("job1").path + ".new").exists())
+        assertEquals(PendingApprovalLoad.None, faulty.load("job1"))
+        assertEquals(PendingApprovalLoad.None, faulty.load("job1")) // repeated loads too
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun cleanupWithUnreadableTempDoesNotDeleteUnsentMarkerFirst() {
+        // Mandatory 11, round 6 (ii): rename + temp-delete both failed,
+        // leaving `.new` + F:A. At cleanup time the temp's operation
+        // cannot be determined (read exception) and its deletion fails
+        // too — the F: marker must NOT be deleted first (that ordering
+        // flipped the next load to permanent Unreadable).
+        val dir = tmp.newFolder()
+        val stuck = FileApprovalPendingStore(dir, "scope",
+            renameOp = { _, _ -> false }, deleteOp = { false })
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertFalse(stuck.save(record))
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), store(dir).load("job1"))
+        val tempPath = File(store(dir).fileFor("job1").path + ".new")
+        val markerPath = File(store(dir).fileFor("job1").path + ".failed")
+        assertTrue(tempPath.exists()); assertTrue(markerPath.exists())
+        val cleanupFault = FileApprovalPendingStore(dir, "scope",
+            readOp = { f ->
+                if (f.path.endsWith(".new")) throw java.io.IOException("temp read fault")
+                f.readBytes()
+            },
+            deleteOp = { f -> if (f.path.endsWith(".new")) false else f.delete() })
+        assertFalse(cleanupFault.clear("job1", "op1"))
+        assertTrue("unsent marker must survive a failed temp cleanup", markerPath.exists())
+        assertEquals(PendingApprovalLoad.FailedUnsent(record), store(dir).load("job1"))
+        // Once the fault clears, the same cleanup completes.
+        assertTrue(store(dir).clear("job1", "op1"))
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun cleanupWithPartialTempContentStillCompletes() {
+        // Mandatory 11, round 6 (ii, partial-write variant): the leftover
+        // temp cannot be decoded at all. Unknown ownership is not "a
+        // different operation" — cleanup deletes the temp together with
+        // the marker instead of leaving permanent suppression behind.
+        val dir = tmp.newFolder()
+        val stuck = FileApprovalPendingStore(dir, "scope",
+            renameOp = { _, _ -> false }, deleteOp = { false })
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertFalse(stuck.save(record))
+        File(store(dir).fileFor("job1").path + ".new").writeBytes(byteArrayOf(1, 2, 3))
+        assertTrue(store(dir).clear("job1", "op1"))
+        assertEquals(PendingApprovalLoad.None, store(dir).load("job1"))
+    }
+
+    @Test fun committedReadFailureDoesNotClassifySentRecordAsUnsent() {
+        // Mandatory 12, round 6: the save committed through the
+        // .committed channel (F: marker intact, .committed durable) and
+        // the POST was started. At load time ONLY the .committed read
+        // fails: the record must not be classified FailedUnsent (which
+        // the holder would erase), and once reads recover it must come
+        // back Present for same-ID recovery.
+        val dir = tmp.newFolder()
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        val initial = FileApprovalPendingStore(dir, "scope",
+            markerWriteOp = { f, bytes ->
+                when {
+                    f.path.endsWith(".committed") -> atomicMarkerWrite(f, bytes)
+                    String(bytes, Charsets.UTF_8).startsWith("C:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            })
+        assertTrue(initial.save(record))
+        val faulty = FileApprovalPendingStore(dir, "scope", readOp = { f ->
+            if (f.path.endsWith(".committed")) throw java.io.IOException("committed read fault")
+            f.readBytes()
+        })
+        val duringFault = faulty.load("job1")
+        assertTrue("committed read failure must not prove unsent, was $duringFault",
+            duringFault !is PendingApprovalLoad.FailedUnsent)
+        assertEquals(PendingApprovalLoad.Unreadable, duringFault)
+        assertEquals(PendingApprovalLoad.Present(record), store(dir).load("job1"))
+    }
+
+    @Test fun readBackFailureAfterCommittedRenameCountsAsCommitted() {
+        // Mandatory 13: the C: rewrite's rename SUCCEEDS but the
+        // post-rename read-back throws, and the .committed channel fails
+        // without publishing. The evidence IS on disk, so the save must
+        // report success (the POST may start) — never save=false for an
+        // operation a later load restores as sendable.
+        val dir = tmp.newFolder()
+        var failedReads = 0
+        val s = FileApprovalPendingStore(dir, "scope",
+            markerWriteOp = { f, bytes ->
+                if (f.path.endsWith(".committed")) false else atomicMarkerWrite(f, bytes)
+            },
+            markerReadBackOp = { f ->
+                if (f.path.endsWith(".failed")) {
+                    failedReads++
+                    // 1st read-back verifies the F: write; the 2nd is the
+                    // C: rewrite's post-rename read-back.
+                    if (failedReads == 2) throw java.io.IOException("read-back fault")
+                }
+                f.readBytes()
+            })
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(s.save(record))
+        assertEquals(PendingApprovalLoad.Present(record), store(dir).load("job1"))
+    }
+
+    @Test fun readBackFailureAfterCommittedFileRenameCountsAsCommitted() {
+        // Mandatory 13 (other channel): the C: rewrite fails without
+        // publishing, while the .committed rename succeeds and only its
+        // read-back throws. Same guarantee: save reports success and the
+        // record loads Present — the two facts never contradict.
+        val dir = tmp.newFolder()
+        val s = FileApprovalPendingStore(dir, "scope",
+            markerWriteOp = { f, bytes ->
+                when {
+                    String(bytes, Charsets.UTF_8).startsWith("C:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            },
+            markerReadBackOp = { f ->
+                if (f.path.endsWith(".committed")) throw java.io.IOException("read-back fault")
+                f.readBytes()
+            })
+        val record = PendingApproval("job1", "op1", "doc1", 3)
+        assertTrue(s.save(record))
+        assertEquals(PendingApprovalLoad.Present(record), store(dir).load("job1"))
+    }
+
+    @Test fun newSaveSupersedesProvablyUnsentPriorOnceStorageRecovers() {
+        // Mandatory 14 (store level): both committed channels fail before
+        // publishing, so A's save reports failure and nothing is sent.
+        // After storage recovers, a NEW explicit operation's save must be
+        // accepted (the provably-unsent prior is superseded), not refused
+        // forever by the prior-evidence guard.
+        val dir = tmp.newFolder()
+        val failing = FileApprovalPendingStore(dir, "scope",
+            markerWriteOp = { f, bytes ->
+                when {
+                    f.path.endsWith(".committed") -> false
+                    String(bytes, Charsets.UTF_8).startsWith("C:") -> false
+                    else -> atomicMarkerWrite(f, bytes)
+                }
+            })
+        val recordA = PendingApproval("job1", "opA", "doc1", 3)
+        assertFalse(failing.save(recordA))
+        assertEquals(PendingApprovalLoad.FailedUnsent(recordA), store(dir).load("job1"))
+        val recordB = PendingApproval("job1", "opB", "doc1", 3)
+        assertTrue(store(dir).save(recordB))
+        assertEquals(PendingApprovalLoad.Present(recordB), store(dir).load("job1"))
+    }
+
     @Test fun codecRejectsIncompleteTargetPair() {
         assertThrows(Exception::class.java) {
             PendingApprovalRecord.decode(

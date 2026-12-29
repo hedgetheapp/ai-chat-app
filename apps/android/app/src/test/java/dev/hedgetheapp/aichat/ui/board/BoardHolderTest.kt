@@ -1330,17 +1330,181 @@ class BoardHolderTest {
         h.approve() // POST -> 409 -> post-409 GET starts and stalls
         assertEquals(1, f.approveCalls.size)
         // Web rejection lands; the manual Android GET applies `cancelled`.
-        f.status = "cancelled"; f.targetField = ApprovalTargetField.Absent
+        // The Worker returns verified_approval_target explicitly (null)
+        // for every non-waiting_approval status, so the fixture uses
+        // ExplicitNull here — Absent is not a value the real contract
+        // produces for a cancelled job (mandatory 7, round 6).
+        f.status = "cancelled"; f.targetField = ApprovalTargetField.ExplicitNull
         val cancelled = f.detailNow()
         f.detailQueue.add { ApiResult.Ok(cancelled, 200) }
         h.reread()
         assertEquals("cancelled", h.flow.value.detail!!.job.status)
-        // The stale GET arrives last: nothing may change.
+        // The stale GET arrives last: the DISPLAY must not rewind.
         get409.complete(ApiResult.Ok(stale, 200))
         assertEquals("cancelled", h.flow.value.detail!!.job.status)
-        assertTrue("stale evidence must not terminate the record",
-            f.store.load("j") is PendingApprovalLoad.Present)
-        assertTrue(h.flow.value.approvalPending)
+        // Termination itself is governed by the mandatory-7 round-6 test
+        // below: the NEWER applied GET (cancelled + explicit null) is
+        // post-409 evidence satisfying (c)/(d), so the record has ended —
+        // what the stale GET must never do is resurrect the old detail.
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertFalse(h.flow.value.approvalPending)
+    }
+
+    @Test fun newerGetWithExplicitNullEndsRecordAfterStalePost409Get() {
+        // Mandatory 7, round 6: the post-409 GET① is delayed; a manual
+        // GET② (started after the 409) returns waiting_approval with an
+        // explicit null target — termination condition (c) is satisfied
+        // by GET②'s evidence. When GET① finally arrives (also explicit
+        // null, but stale), the record must already be ended and the
+        // suppression lifted; GET① must not overwrite GET②'s detail.
+        val f = ApproveFixture()
+        val h = f.holder()
+        val get409 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get409.await() } // GET①, delayed
+        f.approveResponse = { conflict("approval_target_changed") }
+        h.approve() // POST -> 409 -> GET① starts and stalls
+        assertEquals(1, f.approveCalls.size)
+        assertTrue(f.store.load("j") is PendingApprovalLoad.Present)
+        // GET②: the user re-fetches; the server explicitly reports the
+        // target as gone while the job still waits.
+        f.targetField = ApprovalTargetField.ExplicitNull
+        val newer = f.detailNow()
+        f.detailQueue.add { ApiResult.Ok(newer, 200) }
+        h.reread()
+        // (c) is satisfied by the applied GET②: the record ends.
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertFalse(h.flow.value.approvalPending)
+        assertFalse(h.flow.value.approvalUnreadable)
+        // GET① arrives last with its older payload: no display rewind,
+        // no resurrection of the record.
+        f.targetField =
+            ApprovalTargetField.Present(VerifiedApprovalTarget("document_revision", "doc1", 3))
+        get409.complete(ApiResult.Ok(f.detailNow(), 200))
+        assertEquals(ApprovalTargetField.ExplicitNull,
+            h.flow.value.detail!!.job.verified_approval_target)
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        // Suppression is lifted: rejection from this sheet is sendable.
+        h.perform(h.flow.value.detail!!.job.target(), Write.Reject)
+        assertEquals(1, f.rejectCalls.size)
+    }
+
+    @Test fun newerGetWithTerminalStatusEndsRecordAfterInvalidState409() {
+        // Mandatory 7, round 6 (invalid_state variant): the post-409
+        // GET① is delayed; a manual GET② shows a terminal status (with
+        // the Worker's explicit-null target for non-waiting jobs) —
+        // termination condition (d). The stale GET① must not rewind the
+        // display or resurrect the record.
+        val f = ApproveFixture()
+        val h = f.holder()
+        val get409 = CompletableDeferred<ApiResult<JobDetail>>()
+        f.detailQueue.add { get409.await() } // GET①, delayed
+        f.approveResponse = { conflict("invalid_state") }
+        h.approve()
+        assertEquals(1, f.approveCalls.size)
+        f.status = "cancelled"; f.targetField = ApprovalTargetField.ExplicitNull
+        val newer = f.detailNow()
+        f.detailQueue.add { ApiResult.Ok(newer, 200) }
+        h.reread()
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+        assertFalse(h.flow.value.approvalPending)
+        f.status = "waiting_approval"
+        f.targetField =
+            ApprovalTargetField.Present(VerifiedApprovalTarget("document_revision", "doc1", 3))
+        get409.complete(ApiResult.Ok(f.detailNow(), 200)) // stale GET①
+        assertEquals("cancelled", h.flow.value.detail!!.job.status)
+        assertEquals(PendingApprovalLoad.None, f.store.load("j"))
+    }
+
+    @Test fun committedReadFailureKeepsSentRecordRecoverableWithSameId() {
+        // Mandatory 12, round 6 (holder level): the save committed via
+        // the .committed channel and the POST's response was lost. On
+        // reopen, ONLY the .committed read fails: the record must not be
+        // classified/erased as known-unsent. Once reads recover, the
+        // SAME operation_id is resumed and settles.
+        val dir = java.nio.file.Files.createTempDirectory("u28-commit12r6").toFile()
+        try {
+            var failCommittedRead = false
+            fun channelStore() = FileApprovalPendingStore(dir, "scope",
+                readOp = { file ->
+                    if (failCommittedRead && file.path.endsWith(".committed"))
+                        throw java.io.IOException("committed read fault")
+                    file.readBytes()
+                },
+                markerWriteOp = { file, bytes ->
+                    when {
+                        file.path.endsWith(".committed") -> {
+                            val tmpF = java.io.File(file.path + ".tmp")
+                            tmpF.writeBytes(bytes); tmpF.renameTo(file)
+                        }
+                        String(bytes, Charsets.UTF_8).startsWith("C:") -> false
+                        else -> {
+                            val tmpF = java.io.File(file.path + ".tmp")
+                            tmpF.writeBytes(bytes); tmpF.renameTo(file)
+                        }
+                    }
+                })
+            val f1 = ApproveFixture(channelStore())
+            f1.approveResponse = { ApiResult.Err(HttpKind.UNKNOWN, 0, null) } // response lost
+            val s = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            val first = f1.holder(s); first.approve()
+            assertEquals(1, f1.approveCalls.size)
+            s.cancel()
+            // Reopen under the committed-read fault: suppressed as
+            // unreadable, never erased, never resent under a new ID.
+            failCommittedRead = true
+            val f2 = ApproveFixture(channelStore())
+            val second = f2.holder()
+            assertTrue(second.flow.value.approvalUnreadable)
+            assertTrue(f2.approveCalls.isEmpty())
+            assertTrue(FileApprovalPendingStore(dir, "scope").load("j")
+                is PendingApprovalLoad.Present)
+            // Reads recover: reopening the detail (the §5 recovery route)
+            // resumes the same operation_id and settles it.
+            failCommittedRead = false
+            f2.approveResponse = { ApiResult.Ok(ApproveReceipt("completed", "j", "succ"), 200) }
+            second.open("j")
+            assertEquals(listOf(f1.approveCalls.single()), f2.approveCalls)
+            assertEquals(PendingApprovalLoad.None, f2.store.load("j"))
+            assertTrue(second.flow.value.approved)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun saveFailureThenSameHolderRetrySucceedsAfterStorageRecovers() {
+        // Mandatory 14: both committed channels fail before publishing,
+        // so the first approve() sends nothing and reports the save
+        // failure. After storage recovers, pressing approve AGAIN on the
+        // SAME holder (no recreation, no manual clear by the test) must
+        // go through with a fresh operation_id.
+        val dir = java.nio.file.Files.createTempDirectory("u28-retry14").toFile()
+        try {
+            val failing = FileApprovalPendingStore(dir, "scope",
+                markerWriteOp = { file, bytes ->
+                    when {
+                        file.path.endsWith(".committed") -> false
+                        String(bytes, Charsets.UTF_8).startsWith("C:") -> false
+                        else -> {
+                            val tmpF = java.io.File(file.path + ".tmp")
+                            tmpF.writeBytes(bytes); tmpF.renameTo(file)
+                        }
+                    }
+                })
+            val swap = SwappableStore(failing)
+            val f = ApproveFixture(swap)
+            val h = f.holder()
+            h.approve()
+            assertTrue("save failed: nothing may be sent", f.approveCalls.isEmpty())
+            assertFalse(h.flow.value.approving)
+            // Storage recovers; the same holder retries.
+            swap.delegate = FileApprovalPendingStore(dir, "scope")
+            h.approve()
+            assertEquals(1, f.approveCalls.size)
+            assertTrue(h.flow.value.approved)
+            assertEquals(PendingApprovalLoad.None, swap.load("j"))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test fun targetChangedAfterReadFaultReleasesSheetSuppression() {
