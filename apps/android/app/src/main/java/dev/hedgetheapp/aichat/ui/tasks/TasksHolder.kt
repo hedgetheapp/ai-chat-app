@@ -141,6 +141,34 @@ internal class TasksHolder(
     // what distinguishes known from unknown.
     private val committedMoveDays = mutableMapOf<String, String?>()
     private val recoveredCurrentDays = mutableMapOf<String, String?>()
+    // Required 25: at most one coalesced quick-add list refresh is
+    // scheduled at a time (see scheduleQuickAddListRefresh).
+    private val quickAddRefreshScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Coalesced list refresh after quick-add confirmations (required
+     * 25): waits until the store's removal sequence has been quiet for
+     * a short window, then fetches ONCE — a burst of consecutive
+     * confirmations costs one list fetch, not one per confirmation.
+     */
+    private fun scheduleQuickAddListRefresh() {
+        val store = quickAddStore ?: return
+        if (!quickAddRefreshScheduled.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                var target = store.currentRemovalSequence()
+                while (true) {
+                    kotlinx.coroutines.delay(80)
+                    val current = store.currentRemovalSequence()
+                    if (current == target) break
+                    target = current
+                }
+            } finally {
+                quickAddRefreshScheduled.set(false)
+            }
+            if (!authExpired) readCurrent()
+        }
+    }
     // Required 20: identifies the current editing session. Reload
     // responses captured under an older session (sheet closed, another
     // task opened) are discarded instead of overwriting the new sheet.
@@ -176,14 +204,18 @@ internal class TasksHolder(
             // (required 22 — a FAILED removal, e.g. a 409, must not) and
             // refreshes the visible list. The refresh runs in its own
             // launched coroutine so it never blocks list synchronisation.
+            // Required 25: start AFTER the already-processed removal
+            // history. The starting sequence is captured HERE, in the
+            // (synchronous) constructor — capturing it inside the
+            // launched collector would lose removals published between
+            // construction and the collector's first run. Replaying
+            // every past confirmation on each tab return used to fire
+            // one list fetch per past add (12 past adds -> 13 fetches);
+            // a new holder only handles removals published from now on,
+            // plus the current pending snapshot it was built with.
+            val removalStartSequence = store.currentRemovalSequence()
             scope.launch {
-                // Required 25: start AFTER the already-processed
-                // removal history. Replaying every past confirmation on
-                // each tab return used to fire one list fetch per past
-                // add (12 past adds -> 13 fetches); a new holder only
-                // handles removals published from now on, plus the
-                // current pending snapshot it was constructed with.
-                var seen = store.currentRemovalSequence()
+                var seen = removalStartSequence
                 store.removals.collect { removals ->
                     val fresh = removals.filter { it.sequence > seen }
                     if (fresh.isNotEmpty()) {
@@ -210,9 +242,10 @@ internal class TasksHolder(
                             }
                         }
                         // Required 25: a burst of confirmations is
-                        // coalesced into ONE list refresh, not one
-                        // fetch per removal.
-                        if (anyConfirmed && !authExpired) scope.launch { readCurrent() }
+                        // coalesced into ONE list refresh (see
+                        // scheduleQuickAddListRefresh), not one fetch
+                        // per removal.
+                        if (anyConfirmed && !authExpired) scheduleQuickAddListRefresh()
                     }
                 }
             }

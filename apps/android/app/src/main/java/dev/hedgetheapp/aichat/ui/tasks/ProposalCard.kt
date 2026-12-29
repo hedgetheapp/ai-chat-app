@@ -467,13 +467,14 @@ private fun candidateTitle(
     val sameTitle = proposalCandidates(proposal)
         .filter { it.itemKey != self.itemKey && it.title == self.title }
     if (sameTitle.isEmpty()) return self.title
-    // Parts that may separate this candidate from the same-named ones.
+    // Parts that may separate this candidate from the same-named ones:
+    // resolved NAMES only. An unresolved project/member falls through
+    // to the item_key below — the identifier the reference labels use.
     fun partsOf(candidate: CandidateIdentity): List<String> {
         val parts = mutableListOf<String>()
         projectNames[candidate.projectId]?.let { parts += "プロジェクト：$it" }
-            ?: candidate.projectId?.let { parts += "プロジェクトID：${shortId(it)}" }
         candidate.ownerMemberId?.let { memberId ->
-            parts += "担当AI：" + (memberNames[memberId] ?: shortId(memberId))
+            memberNames[memberId]?.let { parts += "担当AI：$it" }
         }
         return parts
     }
