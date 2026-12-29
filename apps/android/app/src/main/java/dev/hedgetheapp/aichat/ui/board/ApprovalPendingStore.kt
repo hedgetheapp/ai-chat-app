@@ -681,6 +681,11 @@ internal class FileApprovalPendingStore(
                     cleared is ReadResult.Ok) {
                     deleteOp(clearedFile(jobId))
                 }
+                // Same partial-temp disposal as the commit-evidence
+                // form below (mandatory 11/19, round 10).
+                if (tempState(jobId) is TempState.DecodeFailed) {
+                    gone(File(path.path + ".new"))
+                }
                 return PendingApprovalLoad.None
             }
             // Mandatory 18 (round 10): the tombstone + commit-evidence
@@ -694,6 +699,17 @@ internal class FileApprovalPendingStore(
                 deleteCommittedEvidence(jobId, commitSettledOp)
                 if (evidenceGone(jobId, commitSettledOp)) {
                     deleteOp(clearedFile(jobId))
+                }
+                // Mandatory 11 (round 10): a partially written temp
+                // beside the settled remnants is pre-publish scratch of
+                // a later, never-sent save — dispose of it together
+                // with the remnants instead of leaving it behind for
+                // the next load. A temp that cannot be READ is not
+                // touched (mandatory 19); if this disposal fails, the
+                // next load's temp branch keeps suppression until it
+                // succeeds.
+                if (tempState(jobId) is TempState.DecodeFailed) {
+                    gone(File(path.path + ".new"))
                 }
                 return PendingApprovalLoad.None
             }
