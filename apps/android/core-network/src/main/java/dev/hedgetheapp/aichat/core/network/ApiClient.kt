@@ -59,6 +59,7 @@ class ApiClient(baseUrl: String, private val cookieStore: CookieStore, cfAccessS
 
     suspend fun getJson(path: String) = json("GET", path, null)
     suspend fun putJson(path: String, body: JsonElement?) = json("PUT", path, body)
+    suspend fun patchJson(path: String, body: JsonElement?) = json("PATCH", path, body)
     suspend fun deleteJson(path: String) = json("DELETE", path, null)
 
     suspend fun postJson(path: String, body: JsonElement?): ApiResult<JsonElement> {

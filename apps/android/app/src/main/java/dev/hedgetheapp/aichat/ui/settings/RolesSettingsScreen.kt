@@ -1,0 +1,553 @@
+package dev.hedgetheapp.aichat.ui.settings
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.hedgetheapp.aichat.core.network.ApiResult
+import dev.hedgetheapp.aichat.core.network.HttpKind
+import dev.hedgetheapp.aichat.ui.components.DestructivePillButton
+import dev.hedgetheapp.aichat.ui.components.PrimaryPillButton
+import dev.hedgetheapp.aichat.ui.components.SecondaryPillButton
+import dev.hedgetheapp.aichat.ui.icons.LucideIcons
+import dev.hedgetheapp.aichat.ui.session.AppServices
+import dev.hedgetheapp.aichat.ui.theme.ChatColor
+import dev.hedgetheapp.aichat.ui.theme.ChatShape
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+@Composable
+fun RolesSettingsScreen(services: AppServices, onAuthExpired: () -> Unit) {
+    val auth by rememberUpdatedState(onAuthExpired)
+    key(services) {
+        val api = remember { SettingsApi(services.apiClient) }
+        val scope = rememberCoroutineScope()
+        val holder = remember { RolesSettingsHolder(api, scope) { auth() } }
+        val state by holder.flow.collectAsState()
+        LaunchedEffect(holder) { holder.refresh() }
+        Column(
+            Modifier.fillMaxSize().background(ChatColor.Background).imePadding().padding(12.dp),
+        ) {
+            if (state.expired) {
+                Text(
+                    "セッションの有効期限が切れました",
+                    color = ChatColor.StateFailedForeground,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            } else {
+                val editor = state.editor
+                if (editor == null) RoleListView(state, holder) else RoleEditorView(state, editor, holder)
+            }
+        }
+    }
+}
+
+/** null の id は新規作成。saved* はサーバーに保存済みの値（差分計算の基準）。 */
+internal data class RoleEdit(
+    val id: String?,
+    val name: String,
+    val description: String,
+    val prompt: String,
+    val savedName: String = name,
+    val savedDescription: String = description,
+    val savedPrompt: String = prompt,
+) {
+    val isNew: Boolean get() = id == null
+}
+
+internal data class RolesState(
+    val roles: List<RoleDto> = emptyList(),
+    val loading: Boolean = true,
+    val loaded: Boolean = false,
+    val loadError: String? = null,
+    val listError: String? = null,
+    val editor: RoleEdit? = null,
+    val editorError: String? = null,
+    val busy: Boolean = false,
+    val expired: Boolean = false,
+)
+
+internal class RolesSettingsHolder(
+    private val api: SettingsApi,
+    private val scope: CoroutineScope,
+    private val onAuthExpired: () -> Unit,
+) {
+    // All entry points and continuations are confined to the rememberCoroutineScope main dispatcher.
+    private val state = MutableStateFlow(RolesState())
+    val flow = state.asStateFlow()
+    private val now get() = state.value
+    private var generation = 0L
+
+    private fun change(f: (RolesState) -> RolesState) { state.value = f(now) }
+
+    private suspend fun <T> call(f: suspend () -> ApiResult<T>): ApiResult<T> =
+        try { f() } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { ApiResult.Err(HttpKind.UNKNOWN, 0, null) }
+
+    private fun auth(r: ApiResult<*>): Boolean {
+        if (r is ApiResult.Err &&
+            (r.kind == HttpKind.AUTH_REQUIRED || r.kind == HttpKind.FORBIDDEN) && !now.expired) {
+            generation++
+            state.value = RolesState(loading = false, expired = true)
+            onAuthExpired()
+        }
+        return now.expired
+    }
+
+    fun refresh() {
+        if (now.busy || now.expired || (now.loading && now.loaded)) return
+        change { it.copy(listError = null) }
+        scope.launch { load() }
+    }
+
+    private suspend fun load() {
+        val token = ++generation
+        change { it.copy(loading = true, loadError = null) }
+        val r = call { api.roles() }
+        if (auth(r) || token != generation) return
+        when (r) {
+            is ApiResult.Ok -> change {
+                it.copy(
+                    roles = r.value.sortedBy { role -> role.sortOrder },
+                    loading = false, loaded = true, loadError = null,
+                )
+            }
+            is ApiResult.Err -> change { it.copy(loading = false, loadError = settingsErrorMessage(r)) }
+        }
+    }
+
+    fun openNew() {
+        if (now.busy || now.expired || !now.loaded || now.editor != null) return
+        change { it.copy(editor = RoleEdit(null, "", "", ""), editorError = null, listError = null) }
+    }
+
+    fun openEdit(role: RoleDto) {
+        if (now.busy || now.expired || !now.loaded || now.editor != null) return
+        change {
+            it.copy(
+                editor = RoleEdit(
+                    role.id, role.name, role.description, role.prompt,
+                    role.name, role.description, role.prompt,
+                ),
+                editorError = null,
+                listError = null,
+            )
+        }
+    }
+
+    fun edit(transform: (RoleEdit) -> RoleEdit) {
+        val current = now.editor ?: return
+        if (now.busy) return
+        change { it.copy(editor = transform(current), editorError = null) }
+    }
+
+    fun closeEditor() {
+        if (now.busy) return
+        change { it.copy(editor = null, editorError = null) }
+    }
+
+    fun save() {
+        val editor = now.editor ?: return
+        if (now.busy || now.expired) return
+        val name = editor.name.trim()
+        if (name.isEmpty()) {
+            change { it.copy(editorError = "役割名を入力してください") }
+            return
+        }
+        if (editor.isNew) {
+            send { api.createRole(name, editor.description, editor.prompt) }
+            return
+        }
+        val id = editor.id ?: return
+        val patch = buildMap<String, JsonElement> {
+            if (name != editor.savedName) put("name", JsonPrimitive(name))
+            if (editor.description != editor.savedDescription)
+                put("description", JsonPrimitive(editor.description))
+            if (editor.prompt != editor.savedPrompt) put("prompt", JsonPrimitive(editor.prompt))
+        }
+        // 変更が無ければ送信せず一覧へ戻る。
+        if (patch.isEmpty()) {
+            change { it.copy(editor = null, editorError = null) }
+            return
+        }
+        send { api.updateRole(id, JsonObject(patch)) }
+    }
+
+    fun delete() {
+        val editor = now.editor ?: return
+        val id = editor.id ?: return
+        if (now.busy || now.expired) return
+        send { api.deleteRole(id) }
+    }
+
+    // 保存・削除は成功で一覧へ戻り再取得、失敗はフォーム上部に表示する。
+    private fun <T> send(callApi: suspend () -> ApiResult<T>) {
+        change { it.copy(busy = true, editorError = null) }
+        scope.launch {
+            try {
+                val r = call(callApi)
+                if (auth(r)) return@launch
+                when (r) {
+                    is ApiResult.Ok -> {
+                        change { it.copy(editor = null, editorError = null) }
+                        load()
+                    }
+                    is ApiResult.Err -> change { it.copy(editorError = settingsErrorMessage(r)) }
+                }
+            } finally {
+                if (!now.expired) change { it.copy(busy = false) }
+            }
+        }
+    }
+
+    /** delta = -1 で上へ、+1 で下へ。隣の役割と sort_order を交換する。 */
+    fun move(role: RoleDto, delta: Int) {
+        if (now.busy || now.loading || now.expired || now.editor != null || !now.loaded) return
+        val list = now.roles
+        val from = list.indexOfFirst { it.id == role.id }
+        val to = from + delta
+        if (from < 0 || to < 0 || to > list.lastIndex) return
+        val a = list[from]
+        val b = list[to]
+        // 同値の sort_order は交換しても変わらないため送らない。
+        if (a.sortOrder == b.sortOrder) return
+        change { it.copy(busy = true, listError = null) }
+        scope.launch {
+            try {
+                val first = call {
+                    api.updateRole(a.id, JsonObject(mapOf("sort_order" to JsonPrimitive(b.sortOrder))))
+                }
+                if (auth(first)) return@launch
+                if (first is ApiResult.Err) {
+                    change { it.copy(listError = settingsErrorMessage(first)) }
+                    load()
+                    return@launch
+                }
+                val second = call {
+                    api.updateRole(b.id, JsonObject(mapOf("sort_order" to JsonPrimitive(a.sortOrder))))
+                }
+                if (auth(second)) return@launch
+                if (second is ApiResult.Err) {
+                    change { it.copy(listError = settingsErrorMessage(second)) }
+                    load()
+                    return@launch
+                }
+                load()
+            } finally {
+                if (!now.expired) change { it.copy(busy = false) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoleListView(state: RolesState, holder: RolesSettingsHolder) {
+    val canWrite = state.loaded && state.loadError == null && !state.loading && !state.busy
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        val fetchError = state.loadError
+        if (fetchError != null) {
+            Text(
+                fetchError,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = ChatColor.StateFailedForeground,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            SecondaryPillButton(
+                "再取得",
+                onClick = holder::refresh,
+                enabled = !state.loading && !state.busy,
+            )
+        }
+        val reorderError = state.listError
+        if (reorderError != null && fetchError == null) {
+            Text(
+                reorderError,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = ChatColor.StateFailedForeground,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            when {
+                !state.loaded && fetchError == null -> Text(
+                    "役割一覧を取得中",
+                    color = ChatColor.MutedForeground,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                state.loaded && state.roles.isEmpty() -> Text(
+                    "登録済みの役割はありません",
+                    color = ChatColor.MutedForeground,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                state.loaded -> LazyColumn(
+                    Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    itemsIndexed(state.roles, key = { _, role -> role.id }) { index, role ->
+                        RoleRow(role, index, state.roles.lastIndex, canWrite, holder)
+                    }
+                }
+            }
+        }
+        AddRoleRow(enabled = canWrite, onClick = holder::openNew)
+    }
+}
+
+@Composable
+private fun AddRoleRow(enabled: Boolean, onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().clip(ChatShape.Card)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        shape = ChatShape.Card,
+        color = ChatColor.Surface,
+        contentColor = if (enabled) ChatColor.Accent else ChatColor.ButtonDisabledForeground,
+        border = BorderStroke(1.dp, ChatColor.Border),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("+ 新しい役割を追加", style = MaterialTheme.typography.titleSmall)
+        }
+    }
+}
+
+@Composable
+private fun RoleRow(
+    role: RoleDto,
+    index: Int,
+    lastIndex: Int,
+    enabled: Boolean,
+    holder: RolesSettingsHolder,
+) {
+    val description = role.description.replace('\n', ' ').replace('\r', ' ')
+    Surface(
+        modifier = Modifier.fillMaxWidth().clip(ChatShape.Card)
+            .clickable(
+                enabled = enabled, role = Role.Button, onClickLabel = "編集",
+                onClick = { holder.openEdit(role) },
+            ),
+        shape = ChatShape.Card,
+        color = ChatColor.Surface,
+        contentColor = ChatColor.Foreground,
+        border = BorderStroke(1.dp, ChatColor.Border),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    role.name,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = ChatColor.Foreground,
+                )
+                if (description.isNotBlank()) {
+                    Text(
+                        description,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ChatColor.MutedForeground,
+                    )
+                }
+                Text(
+                    if (role.prompt.isBlank()) "プロンプトなし" else "プロンプトあり",
+                    maxLines = 1,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ChatColor.SubtleForeground,
+                )
+            }
+            IconButton(
+                onClick = { holder.move(role, -1) },
+                enabled = enabled && index > 0,
+            ) {
+                // ChevronUp は LucideIcons に無いため ChevronDown を 180° 回転して使う。
+                Icon(
+                    LucideIcons.ChevronDown,
+                    contentDescription = "上へ移動",
+                    modifier = Modifier.size(20.dp).rotate(180f),
+                )
+            }
+            IconButton(
+                onClick = { holder.move(role, 1) },
+                enabled = enabled && index < lastIndex,
+            ) {
+                Icon(
+                    LucideIcons.ChevronDown,
+                    contentDescription = "下へ移動",
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoleEditorView(state: RolesState, editor: RoleEdit, holder: RolesSettingsHolder) {
+    var confirmDelete by remember(editor.id) { mutableStateOf(false) }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = ChatColor.Accent,
+        unfocusedBorderColor = ChatColor.BorderStrong,
+        disabledBorderColor = ChatColor.Border,
+        focusedContainerColor = ChatColor.Surface,
+        unfocusedContainerColor = ChatColor.Surface,
+        disabledContainerColor = ChatColor.Chrome,
+        focusedTextColor = ChatColor.Foreground,
+        unfocusedTextColor = ChatColor.Foreground,
+        disabledTextColor = ChatColor.ButtonPrimaryDisabledForeground,
+        focusedLabelColor = ChatColor.Accent,
+        unfocusedLabelColor = ChatColor.MutedForeground,
+        disabledLabelColor = ChatColor.ButtonDisabledForeground,
+        cursorColor = ChatColor.Accent,
+    )
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (editor.isNew) "新しい役割を作成" else "役割を編集",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+                color = ChatColor.Foreground,
+            )
+            TextButton(onClick = holder::closeEditor, enabled = !state.busy) { Text("一覧へ戻る") }
+        }
+        val editorError = state.editorError
+        if (editorError != null) {
+            Text(
+                editorError,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = ChatColor.StateFailedForeground,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        Column(
+            Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedTextField(
+                value = editor.name,
+                onValueChange = { value -> holder.edit { it.copy(name = value) } },
+                enabled = !state.busy,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                shape = ChatShape.Input,
+                colors = fieldColors,
+                label = { Text("役割名（必須）") },
+            )
+            OutlinedTextField(
+                value = editor.description,
+                onValueChange = { value -> holder.edit { it.copy(description = value) } },
+                enabled = !state.busy,
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 3,
+                shape = ChatShape.Input,
+                colors = fieldColors,
+                label = { Text("説明（任意）") },
+            )
+            OutlinedTextField(
+                value = editor.prompt,
+                onValueChange = { value -> holder.edit { it.copy(prompt = value) } },
+                enabled = !state.busy,
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 6,
+                shape = ChatShape.Input,
+                colors = fieldColors,
+                label = { Text("役割プロンプト") },
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(top = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!editor.isNew) {
+                DestructivePillButton(
+                    "削除する",
+                    onClick = { confirmDelete = true },
+                    enabled = !state.busy,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            PrimaryPillButton(
+                "保存する",
+                onClick = holder::save,
+                enabled = !state.busy,
+            )
+        }
+    }
+    if (confirmDelete && !editor.isNew) {
+        AlertDialog(
+            onDismissRequest = { if (!state.busy) confirmDelete = false },
+            title = { Text("役割を削除しますか？") },
+            text = { Text(editor.savedName) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDelete = false
+                        holder.delete()
+                    },
+                    enabled = !state.busy,
+                ) { Text("削除する", color = ChatColor.DestructiveForeground) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirmDelete = false },
+                    enabled = !state.busy,
+                ) { Text("キャンセル") }
+            },
+        )
+    }
+}
