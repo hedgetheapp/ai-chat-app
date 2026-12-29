@@ -785,15 +785,16 @@ internal class FileApprovalPendingStore(
             }
             // Mandatory 19 (round 12): a temp whose READ failed has
             // unknown content — it may be the restricted record of an
-            // already-sent operation. That fact outranks EVERY later
-            // early return in this body-absent path (the settled
-            // cleanups returning None, and the .recovery restoration
-            // returning an unrestricted Present): while the temp is
-            // unreadable, the load stays suppressed.
+            // already-sent operation. That fact guards the exits that
+            // would RELEASE suppression or RESURRECT a record (the
+            // settled cleanups' None returns and the .recovery
+            // restoration below): those exits check [earlyTempState]
+            // first. Classifications that themselves keep suppression
+            // (FailedUnsent from a readable F: record, Unreadable) are
+            // not overridden — the F: record's own operation is known,
+            // and its cleanup still refuses to delete a read-failed
+            // temp (deleteTempFor).
             val earlyTempState = tempState(jobId)
-            if (earlyTempState is TempState.ReadFailed) {
-                return PendingApprovalLoad.Unreadable
-            }
             // Mandatory 9 (round 7): settled evidence settles the marker
             // record even with no body left — BEFORE the committed channel
             // can resurrect it as Present. Remnants are dropped best
@@ -814,6 +815,9 @@ internal class FileApprovalPendingStore(
                 // form below (mandatory 11/19, round 10).
                 if (tempState(jobId) is TempState.DecodeFailed) {
                     gone(File(path.path + ".new"))
+                }
+                if (earlyTempState is TempState.ReadFailed) {
+                    return PendingApprovalLoad.Unreadable
                 }
                 return PendingApprovalLoad.None
             }
@@ -871,7 +875,12 @@ internal class FileApprovalPendingStore(
                     (committed is ReadResult.Ok && committed.value != commitSettledOp) ||
                     (committed is ReadResult.Failed) ||
                     (uncommitted != null && uncommitted.operationId != commitSettledOp)
-                if (!otherEvidence) return PendingApprovalLoad.None
+                if (!otherEvidence) {
+                    if (earlyTempState is TempState.ReadFailed) {
+                        return PendingApprovalLoad.Unreadable
+                    }
+                    return PendingApprovalLoad.None
+                }
             }
             if (marker is FailedMarker.Settled) {
                 // Retry the remnant cleanup on every load (mandatory
@@ -884,6 +893,9 @@ internal class FileApprovalPendingStore(
                 // surviving .recovery) nor strand as lone .committed.
                 deleteCommittedEvidence(jobId, marker.operationId)
                 deleteFailedMarkerGuardingSettled(jobId, marker.operationId)
+                if (earlyTempState is TempState.ReadFailed) {
+                    return PendingApprovalLoad.Unreadable
+                }
                 return PendingApprovalLoad.None
             }
             // Mandatory 5 (round 6/7): a marker that cannot be READ is not a
@@ -1019,6 +1031,9 @@ internal class FileApprovalPendingStore(
             // already honoured above, and restriction evidence (sidecar
             // / restricted F:) outranks this branch, so a restored
             // record can never come back less restricted than it was.
+            if (earlyTempState is TempState.ReadFailed) {
+                return PendingApprovalLoad.Unreadable
+            }
             val recovery = readRecoveryResult(jobId)
             if (recovery is ReadResult.Ok) {
                 val commitNamesRecovery =

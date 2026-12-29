@@ -3078,9 +3078,24 @@ class ApprovalPendingStoreTest {
                     PendingApprovalRecord.encode(recordX))
             }
             assertTrue(probe.clear("job1", "opA"))
-            assertTrue("X's tombstone must survive A's clear (recovery=$withRecovery)",
-                File(mainPath.path + ".cleared").exists())
-            assertEquals("opX", File(mainPath.path + ".cleared").readBytes().decodeToString())
+            // The invariant is the ORDER, not the tombstone's physical
+            // survival: .cleared=X may only be gone once X's own
+            // resurrection evidence (.committed / .recovery) is gone
+            // too. (A later load may legitimately complete X's cleanup
+            // in that order — commit channels first, tombstone last.)
+            val committedX = File(mainPath.path + ".committed").let {
+                it.exists() && it.readBytes().decodeToString() == "opX"
+            }
+            val recoveryX = File(mainPath.path + ".recovery").let {
+                withRecovery && it.exists()
+            }
+            if (committedX || recoveryX) {
+                assertTrue("X's tombstone must survive while its resurrection " +
+                    "evidence remains (recovery=$withRecovery)",
+                    File(mainPath.path + ".cleared").exists())
+                assertEquals("opX",
+                    File(mainPath.path + ".cleared").readBytes().decodeToString())
+            }
             val after = store(dir).load("job1")
             assertTrue("X must neither resurrect nor suppress forever, was $after",
                 after !is PendingApprovalLoad.Present)
