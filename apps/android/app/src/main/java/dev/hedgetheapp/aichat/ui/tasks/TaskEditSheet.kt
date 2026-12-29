@@ -41,6 +41,9 @@ internal fun TaskEditSheet(
     onDismiss: () -> Unit,
     onSave: (TaskEdit) -> Unit,
     onDelete: () -> Unit,
+    // Required 18: reload the latest values from inside the sheet after
+    // a conflict, without closing it (closing used to lose the edits).
+    onReloadLatest: (() -> Unit)? = null,
 ) {
     // Fields are keyed by revision as well as id: when the baseline task is
     // replaced (409 reread, or a committed date move), the inputs restart
@@ -187,6 +190,13 @@ internal fun TaskEditSheet(
                 if (error != null) {
                     Text(error, color = ChatColor.StateFailedForeground,
                         style = MaterialTheme.typography.bodyMedium)
+                    if (onReloadLatest != null) {
+                        SecondaryPillButton(
+                            "最新の内容を再取得",
+                            enabled = !saving,
+                            onClick = onReloadLatest,
+                        )
+                    }
                 }
             }
             Row(

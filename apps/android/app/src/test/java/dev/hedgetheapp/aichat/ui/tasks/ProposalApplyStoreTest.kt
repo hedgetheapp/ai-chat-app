@@ -267,6 +267,191 @@ class ProposalApplyStoreTest {
         assertEquals(setOf("re-1"), store.stateFor(key).failures.keys)
     }
 
+    // ---- Required 14 (round 3): invalid_item / project_mismatch ----
+
+    private val delegateProposal = TaskOrganizeProposal(
+        target_date = "2026-05-11",
+        base_list_version = 3,
+        delegate_ai_tasks = listOf(
+            dev.hedgetheapp.aichat.core.model.DelegateAiTaskItem(
+                item_key = "del-1", title = "委任タスク", owner_member_id = "m-1",
+                project_id = "project-b"
+            )
+        ),
+        link_documents = listOf(
+            LinkDocumentItem(
+                item_key = "link-1",
+                task = ProposalTaskRef(item_key = "del-1"),
+                document_id = "doc-1"
+            )
+        )
+    )
+
+    @Test
+    fun delegateProjectMismatchIsNonRetryableForThisProposal() {
+        val failure = ApplyOrganizationItemResult("del-1", "invalid_item", reason = "project_mismatch")
+        // Kind-agnostic check alone cannot tell; with the item kind it is
+        // unresolvable: the saved proposal's project never changes.
+        assertTrue(isRetryableApplyFailure(failure))
+        assertTrue(isNonRetryableApplyFailure(delegateProposal, failure))
+        assertFalse(isRetryableApplyFailure(delegateProposal, failure))
+    }
+
+    @Test
+    fun projectMismatchOnNonDelegateKindStaysRetryable() {
+        // The kind matters: project_mismatch is only classified
+        // non-retryable for delegate / link items.
+        val addFailure = ApplyOrganizationItemResult("add-1", "invalid_item", reason = "project_mismatch")
+        assertFalse(isNonRetryableApplyFailure(proposal, addFailure))
+        val linkFailure = ApplyOrganizationItemResult("link-1", "invalid_item", reason = "project_mismatch")
+        val linkProposal = proposal.copy(
+            link_documents = listOf(
+                LinkDocumentItem(
+                    item_key = "link-1",
+                    task = ProposalTaskRef(task_id = "task-9", expected_revision = 2),
+                    document_id = "doc-1"
+                )
+            )
+        )
+        assertTrue(isNonRetryableApplyFailure(linkProposal, linkFailure))
+    }
+
+    @Test
+    fun beginExcludesProjectMismatchDelegateAndItsDependents() {
+        val store = ProposalApplyStore()
+        val first = store.begin("conv-1\u0000msg-delegate", delegateProposal)!!
+        assertEquals(setOf("del-1", "link-1"), first.selection)
+        store.onResponse(
+            "conv-1\u0000msg-delegate",
+            ApplyOrganizationResponse(
+                proposal_id = "msg-delegate", operation_id = first.operationId,
+                target_date = "2026-05-11", list_version = 4,
+                results = listOf(
+                    ApplyOrganizationItemResult("del-1", "invalid_item", reason = "project_mismatch"),
+                    ApplyOrganizationItemResult("link-1", "dependency_unmet", reason = "dependency_not_applied")
+                )
+            )
+        )
+        // The delegate is excluded AND the link that depends on it is
+        // blocked too: nothing may be re-sent from this proposal.
+        assertEquals(
+            setOf("del-1", "link-1"),
+            nonRetryableBlockedKeys(
+                delegateProposal,
+                mapOf(
+                    "del-1" to ApplyOrganizationItemResult("del-1", "invalid_item", reason = "project_mismatch"),
+                    "link-1" to ApplyOrganizationItemResult("link-1", "dependency_unmet", reason = "dependency_not_applied")
+                )
+            )
+        )
+        assertNull(store.begin("conv-1\u0000msg-delegate", delegateProposal))
+    }
+
+    // ---- Required 15: pre-write rejection releases the pending operation ----
+
+    @Test
+    fun preWriteRejectionDetectionOnlyMatchesApplyLimit400() {
+        assertTrue(
+            isPreWriteApplyRejection(
+                dev.hedgetheapp.aichat.core.network.ApiResult.Err(
+                    dev.hedgetheapp.aichat.core.network.HttpKind.CLIENT_ERROR, 400,
+                    """{"error":"apply_limit_exceeded","reason":"item_count_exceeded","limit":40}"""
+                )
+            )
+        )
+        // Other errors leave the outcome unknown: NOT pre-write rejections.
+        assertFalse(
+            isPreWriteApplyRejection(
+                dev.hedgetheapp.aichat.core.network.ApiResult.Err(
+                    dev.hedgetheapp.aichat.core.network.HttpKind.CLIENT_ERROR, 400,
+                    """{"error":"validation_failed"}"""
+                )
+            )
+        )
+        assertFalse(
+            isPreWriteApplyRejection(
+                dev.hedgetheapp.aichat.core.network.ApiResult.Err(
+                    dev.hedgetheapp.aichat.core.network.HttpKind.SERVER_ERROR, 500, null
+                )
+            )
+        )
+        assertFalse(
+            isPreWriteApplyRejection(
+                dev.hedgetheapp.aichat.core.network.ApiResult.Err(
+                    dev.hedgetheapp.aichat.core.network.HttpKind.UNKNOWN, 0, null
+                )
+            )
+        )
+    }
+
+    @Test
+    fun applyLimitRejectionLetsUserReduceSelectionAndSendNewOperation() {
+        // 41 add items: one over the Worker's apply limit.
+        val big = TaskOrganizeProposal(
+            target_date = "2026-05-11",
+            base_list_version = 3,
+            add_user_tasks = (1..41).map { AddUserTaskItem(item_key = "add-$it", title = "タスク$it") }
+        )
+        val bigKey = "conv-1\u0000msg-big"
+        val store = ProposalApplyStore()
+        val first = store.begin(bigKey, big)!!
+        assertEquals(41, first.selection.size)
+
+        // The Worker rejects with HTTP 400 apply_limit_exceeded BEFORE
+        // writing: the pending operation must be released.
+        kotlinx.coroutines.runBlocking {
+            store.runSend(bigKey, first) {
+                dev.hedgetheapp.aichat.core.network.ApiResult.Err(
+                    dev.hedgetheapp.aichat.core.network.HttpKind.CLIENT_ERROR, 400,
+                    """{"error":"apply_limit_exceeded","reason":"item_count_exceeded","limit":40}"""
+                )
+            }
+        }
+        val afterReject = store.stateFor(bigKey)
+        assertNull(afterReject.pending)
+        assertFalse(afterReject.applying)
+        assertNotNull(afterReject.error)
+
+        // The user unchecks one item; the next send is a NEW operation
+        // carrying the reduced 40-item selection (not the original 41).
+        store.toggle(bigKey, big, "add-41", checked = false)
+        val second = store.begin(bigKey, big)!!
+        assertNotEquals(first.operationId, second.operationId)
+        assertEquals(40, second.selection.size)
+        assertFalse("add-41" in second.selection)
+    }
+
+    @Test
+    fun unknownOutcomeErrorStillKeepsPendingOperation() {
+        val store = ProposalApplyStore()
+        val first = store.begin(key, proposal)!!
+        kotlinx.coroutines.runBlocking {
+            store.runSend(key, first) {
+                dev.hedgetheapp.aichat.core.network.ApiResult.Err(
+                    dev.hedgetheapp.aichat.core.network.HttpKind.UNKNOWN, 0, null
+                )
+            }
+        }
+        assertEquals(first, store.stateFor(key).pending)
+    }
+
+    // ---- Required 16: selection is frozen while a pending operation exists ----
+
+    @Test
+    fun toggleIsSuppressedWhilePendingOperationExists() {
+        val store = ProposalApplyStore()
+        val first = store.begin(key, proposal)!!
+        store.onError(key, "反映に失敗しました")
+        // Not applying anymore, but the pending operation is unresolved:
+        // toggles must not move the displayed selection away from what a
+        // re-send will actually send.
+        store.toggle(key, proposal, "add-1", checked = false)
+        store.toggle(key, proposal, "link-1", checked = false)
+        assertEquals(first.selection, store.effectiveSelection(key, proposal))
+        val retry = store.begin(key, proposal)!!
+        assertEquals(first.selection, retry.selection)
+    }
+
     // ---- Required 9: proposal rows identify their targets ----
 
     @Test
@@ -281,6 +466,60 @@ class ProposalApplyStoreTest {
         val reorderTitle = reorderItemTitle(proposal, proposal.reorder_user_tasks.single())
         assertTrue(reorderTitle.contains("追加"))
         assertTrue(reorderTitle.contains("task-9"))
+    }
+
+    @Test
+    fun realUuidV7IdsSharingTimestampPrefixAreDistinguishable() {
+        // Real UUIDv7 shape (version 7, variant 8/b): both ids were
+        // minted in the same timestamp window, so their first 8 chars —
+        // the old display — are identical.
+        val idA = "01a2c13e-5f00-7000-8000-000000000001"
+        val idB = "01a2c13e-5f00-7000-b000-000000000002"
+        assertEquals(idA.take(8), idB.take(8))
+
+        val v7Proposal = TaskOrganizeProposal(
+            target_date = "2026-05-11",
+            base_list_version = 3,
+            reorder_user_tasks = listOf(
+                ReorderProposalItem(
+                    item_key = "re-1",
+                    ordered_tasks = listOf(
+                        ProposalTaskRef(task_id = idA, expected_revision = 1),
+                        ProposalTaskRef(task_id = idB, expected_revision = 1)
+                    )
+                )
+            ),
+            link_documents = listOf(
+                LinkDocumentItem(
+                    item_key = "link-1",
+                    task = ProposalTaskRef(task_id = idB, expected_revision = 1),
+                    document_id = "01a2c13e-5f00-7000-a000-0000000000aa"
+                )
+            )
+        )
+        // Without resolved names, the FULL ids keep the two tasks (and
+        // the note) distinguishable.
+        val reorderTitle = reorderItemTitle(v7Proposal, v7Proposal.reorder_user_tasks.single())
+        assertTrue(reorderTitle.contains(idA))
+        assertTrue(reorderTitle.contains(idB))
+        val linkTitle = linkItemTitle(v7Proposal, v7Proposal.link_documents.single())
+        assertTrue(linkTitle.contains("01a2c13e-5f00-7000-a000-0000000000aa"))
+        assertTrue(linkTitle.contains(idB))
+
+        // With resolved names, the titles are shown instead.
+        val named = reorderItemTitle(
+            v7Proposal, v7Proposal.reorder_user_tasks.single(),
+            taskTitles = mapOf(idA to "買い物", idB to "掃除")
+        )
+        assertTrue(named.contains("買い物"))
+        assertTrue(named.contains("掃除"))
+        val namedLink = linkItemTitle(
+            v7Proposal, v7Proposal.link_documents.single(),
+            taskTitles = mapOf(idB to "掃除"),
+            documentTitles = mapOf("01a2c13e-5f00-7000-a000-0000000000aa" to "手順メモ")
+        )
+        assertTrue(namedLink.contains("手順メモ"))
+        assertTrue(namedLink.contains("掃除"))
     }
 
     @Test

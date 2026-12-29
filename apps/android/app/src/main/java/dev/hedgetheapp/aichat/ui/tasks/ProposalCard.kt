@@ -44,11 +44,22 @@ fun ProposalCard(
     pendingSelection: Set<String>? = null,
     error: String?,
     onAdjust: () -> Unit,
-    onApply: () -> Unit
+    onApply: () -> Unit,
+    // Resolved display names for existing tasks / notes referenced by id
+    // (required 9). Anything unresolved falls back to the FULL id, which
+    // always distinguishes items (a UUIDv7 prefix does not).
+    taskTitles: Map<String, String> = emptyMap(),
+    documentTitles: Map<String, String> = emptyMap()
 ) {
+    // While an outcome-unknown operation is pending, the checkboxes show
+    // THAT operation's selection and cannot be changed (required 16), so
+    // what is checked is exactly what a re-send will send.
+    val displaySelection = pendingSelection ?: selection
+    val selectionLocked = pendingSelection != null
     // Items this proposal can never resolve are excluded from the send
     // selection (they need a fresh proposal on the latest state).
-    val sendSelection = sendableProposalSelection(proposal, selection, appliedKeys, failures)
+    val sendSelection = sendableProposalSelection(proposal, displaySelection, appliedKeys, failures)
+    val blockedKeys = nonRetryableBlockedKeys(proposal, failures)
     val allApplied = proposal.allItemKeys().isNotEmpty() &&
         appliedKeys.containsAll(proposal.allItemKeys().toSet())
     val applyEnabled = !applying && (pendingSelection != null || sendSelection.isNotEmpty())
@@ -78,10 +89,11 @@ fun ProposalCard(
             proposal.add_user_tasks.forEach { item ->
                 ProposalItemRow(
                     itemKey = item.item_key,
-                    checked = item.item_key in selection,
-                    enabled = !applying,
+                    checked = item.item_key in displaySelection,
+                    enabled = !applying && !selectionLocked,
                     applied = item.item_key in appliedKeys,
                     failure = failures[item.item_key],
+                    blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
                     title = item.title,
                     label = "タスク追加"
@@ -91,10 +103,11 @@ fun ProposalCard(
             proposal.delegate_ai_tasks.forEach { item ->
                 ProposalItemRow(
                     itemKey = item.item_key,
-                    checked = item.item_key in selection,
-                    enabled = !applying,
+                    checked = item.item_key in displaySelection,
+                    enabled = !applying && !selectionLocked,
                     applied = item.item_key in appliedKeys,
                     failure = failures[item.item_key],
+                    blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
                     title = item.title,
                     label = "AIへ依頼"
@@ -104,12 +117,13 @@ fun ProposalCard(
             proposal.reorder_user_tasks.forEach { item ->
                 ProposalItemRow(
                     itemKey = item.item_key,
-                    checked = item.item_key in selection,
-                    enabled = !applying,
+                    checked = item.item_key in displaySelection,
+                    enabled = !applying && !selectionLocked,
                     applied = item.item_key in appliedKeys,
                     failure = failures[item.item_key],
+                    blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = reorderItemTitle(proposal, item),
+                    title = reorderItemTitle(proposal, item, taskTitles),
                     label = "並び替え"
                 )
             }
@@ -117,12 +131,13 @@ fun ProposalCard(
             proposal.link_documents.forEach { item ->
                 ProposalItemRow(
                     itemKey = item.item_key,
-                    checked = item.item_key in selection,
-                    enabled = !applying,
+                    checked = item.item_key in displaySelection,
+                    enabled = !applying && !selectionLocked,
                     applied = item.item_key in appliedKeys,
                     failure = failures[item.item_key],
+                    blockedByNonRetryable = item.item_key in blockedKeys,
                     onToggle = onToggle,
-                    title = linkItemTitle(proposal, item),
+                    title = linkItemTitle(proposal, item, taskTitles, documentTitles),
                     label = "ノート紐づけ"
                 )
             }
@@ -133,11 +148,20 @@ fun ProposalCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = ChatColor.StateFailedForeground
                 )
+                // The re-send targets, item by item (required 16): the
+                // count alone does not say WHAT will be sent.
+                Text(
+                    text = "再送対象：" + pendingSelection.joinToString("、") { itemKey ->
+                        proposalItemDisplayTitle(proposal, itemKey, taskTitles, documentTitles)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatColor.StateFailedForeground
+                )
             }
 
             if (failures.isNotEmpty()) {
-                val retryable = failures.values.any { isRetryableApplyFailure(it) }
-                val nonRetryable = failures.values.any { isNonRetryableApplyFailure(it) }
+                val retryable = failures.values.any { isRetryableApplyFailure(proposal, it) }
+                val nonRetryable = failures.values.any { isNonRetryableApplyFailure(proposal, it) }
                 val guidance = buildString {
                     append("未反映の項目があります。")
                     if (retryable) append("再試行できる項目は、必要な項目だけ選んで再送できます。")
@@ -213,6 +237,7 @@ private fun ProposalItemRow(
     enabled: Boolean,
     applied: Boolean,
     failure: ApplyOrganizationItemResult?,
+    blockedByNonRetryable: Boolean = false,
     onToggle: (itemKey: String, checked: Boolean) -> Unit,
     title: String,
     label: String
@@ -253,14 +278,20 @@ private fun ProposalItemRow(
                 style = MaterialTheme.typography.bodySmall,
                 color = ChatColor.StateFailedForeground
             )
-            if (isNonRetryableApplyFailure(failure)) {
-                Text(
-                    text = "この項目は再提案が必要です（同じ提案の再試行では解消しません）",
-                    modifier = Modifier.padding(start = 12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ChatColor.StateFailedForeground
-                )
-            }
+        }
+        if (blockedByNonRetryable) {
+            // Either this item's own failure is unresolvable for this
+            // proposal, or it depends on such an item (required 14).
+            Text(
+                text = if (failure != null) {
+                    "この項目は再提案が必要です（同じ提案の再試行では解消しません）"
+                } else {
+                    "依存する項目が再提案必要なため、この項目も再提案が必要です"
+                },
+                modifier = Modifier.padding(start = 12.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = ChatColor.StateFailedForeground
+            )
         }
     }
 }
@@ -276,35 +307,74 @@ private fun applyFailureLabel(failure: ApplyOrganizationItemResult): String {
     return if (failure.reason != null) status + "（" + failure.reason + "）" else status
 }
 
-/** Short, recognisable form of an id the proposal carries no title for. */
-internal fun shortId(id: String): String =
-    if (id.length > 8) id.take(8) + "…" else id
+/**
+ * Fallback display for an id with no resolved name (required 9): the
+ * FULL id. A UUIDv7's first 8 characters are the high bits of its
+ * timestamp — every id minted in the same ~65 second window shares
+ * them — so a short prefix cannot distinguish approval targets.
+ */
+internal fun shortId(id: String): String = id
 
 /**
  * Identifiable label for a task reference inside a proposal: a reference
  * to a new-task item resolves to that item's title; an existing task is
- * shown by its (shortened) id, which is all the proposal carries.
+ * shown by its resolved title when [taskTitles] has one, and otherwise
+ * by its full id.
  */
-internal fun proposalTaskRefLabel(proposal: TaskOrganizeProposal, ref: ProposalTaskRef): String {
+internal fun proposalTaskRefLabel(
+    proposal: TaskOrganizeProposal,
+    ref: ProposalTaskRef,
+    taskTitles: Map<String, String> = emptyMap()
+): String {
     ref.item_key?.let { itemKey ->
         proposal.add_user_tasks.firstOrNull { it.item_key == itemKey }?.let { return "「${it.title}」" }
         proposal.delegate_ai_tasks.firstOrNull { it.item_key == itemKey }?.let { return "「${it.title}」" }
         return "新規タスク（${shortId(itemKey)}）"
     }
-    ref.task_id?.let { return "タスク（ID: ${shortId(it)}）" }
+    ref.task_id?.let { taskId ->
+        taskTitles[taskId]?.let { return "タスク「${it}」" }
+        return "タスク（ID: ${shortId(taskId)}）"
+    }
     return "タスク（参照不明）"
 }
 
 /** Link rows must identify BOTH the note and the task it attaches to. */
-internal fun linkItemTitle(proposal: TaskOrganizeProposal, item: LinkDocumentItem): String =
-    "ノート（ID: ${shortId(item.document_id)}）を" +
-        proposalTaskRefLabel(proposal, item.task) + "に紐づけ"
+internal fun linkItemTitle(
+    proposal: TaskOrganizeProposal,
+    item: LinkDocumentItem,
+    taskTitles: Map<String, String> = emptyMap(),
+    documentTitles: Map<String, String> = emptyMap()
+): String {
+    val note = documentTitles[item.document_id]?.let { "ノート「${it}」" }
+        ?: "ノート（ID: ${shortId(item.document_id)}）"
+    return note + "を" + proposalTaskRefLabel(proposal, item.task, taskTitles) + "に紐づけ"
+}
 
 /** Reorder rows must show the resulting order, not just a count. */
-internal fun reorderItemTitle(proposal: TaskOrganizeProposal, item: ReorderProposalItem): String {
+internal fun reorderItemTitle(
+    proposal: TaskOrganizeProposal,
+    item: ReorderProposalItem,
+    taskTitles: Map<String, String> = emptyMap()
+): String {
     if (item.ordered_tasks.isEmpty()) return "タスクの並び替え（0件）"
-    val order = item.ordered_tasks.joinToString(" → ") { proposalTaskRefLabel(proposal, it) }
+    val order = item.ordered_tasks.joinToString(" → ") { proposalTaskRefLabel(proposal, it, taskTitles) }
     return "並び替え後の順序：$order"
+}
+
+/** Display title of any proposal item, for per-item lists (e.g. re-send targets). */
+internal fun proposalItemDisplayTitle(
+    proposal: TaskOrganizeProposal,
+    itemKey: String,
+    taskTitles: Map<String, String> = emptyMap(),
+    documentTitles: Map<String, String> = emptyMap()
+): String {
+    proposal.add_user_tasks.firstOrNull { it.item_key == itemKey }?.let { return "タスク追加「${it.title}」" }
+    proposal.delegate_ai_tasks.firstOrNull { it.item_key == itemKey }?.let { return "AIへ依頼「${it.title}」" }
+    proposal.reorder_user_tasks.firstOrNull { it.item_key == itemKey }
+        ?.let { return reorderItemTitle(proposal, it, taskTitles) }
+    proposal.link_documents.firstOrNull { it.item_key == itemKey }
+        ?.let { return linkItemTitle(proposal, it, taskTitles, documentTitles) }
+    return "項目（${shortId(itemKey)}）"
 }
 
 private fun formatTargetDate(targetDate: String): String {
