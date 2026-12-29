@@ -1,5 +1,6 @@
 package dev.hedgetheapp.aichat.ui.login
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -133,6 +134,24 @@ fun LoginScreen(
                     ),
                     interactionSource = buttonInteraction,
                 ) { Text(if (submitting) "ログイン中…" else "ログイン") }
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {},
+                        enabled = false,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, Color(0xFFD8DEE6)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            disabledContainerColor = Color.White,
+                            disabledContentColor = Color(0xFF85858F),
+                        ),
+                    ) { Text("Google でログイン") }
+                    Text("今後対応予定", style = MaterialTheme.typography.bodySmall, color = secondaryInk)
+                }
             }
             Text(
                 "許可された本人アカウントのみログイン可能（新規登録は無効）",
