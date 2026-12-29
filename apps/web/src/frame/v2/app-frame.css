@@ -446,6 +446,12 @@
 .v2-menu-layer[data-shown="true"] {
   --menu-duration: var(--duration-drawer-open, 200ms);
 }
+/* Logical close, not data-shown, controls hit testing (including the first frame of opening).
+   Keep both exit transitions, but let the next tap reach the underlying UI. */
+.v2-menu-layer[data-open="false"],
+.v2-menu-layer[data-open="false"] * {
+  pointer-events: none !important;
+}
 .v2-menu-scrim {
   position: absolute;
   inset: 0;

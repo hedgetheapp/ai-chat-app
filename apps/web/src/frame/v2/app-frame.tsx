@@ -1234,6 +1234,8 @@ function Workspace({ pathname }: { pathname: string }) {
           <div
             className="v2-menu-layer fixed inset-0 z-50"
             data-shown={menuOpen && retainMenu}
+            data-open={menuOpen}
+            inert={!menuOpen}
             aria-hidden={menuOpen ? undefined : true}
           >
             <button

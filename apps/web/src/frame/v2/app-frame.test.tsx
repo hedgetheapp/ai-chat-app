@@ -44,6 +44,15 @@ it("U-31: 縦スクロールと8pxの境界影はプロジェクト一覧領域�
   expect(css).toMatch(/\.v2-project-scroll-frame::after\s*\{[^}]*bottom:\s*0;/);
 });
 
+it("M-01: 退場中のドロワーの外枠・スクリム・全子孫を入力透過にする", () => {
+  const css = readFileSync(resolve(import.meta.dirname, "app-frame.css"), "utf-8");
+  // Vitest のDOM環境は座標のヒットテストをしない。実CSSのセレクターと
+  // 下の実フレームの論理状態を対で固定し、fireEvent だけで透過を証明しない。
+  expect(css).toMatch(
+    /\.v2-menu-layer\[data-open="false"\],\s*\.v2-menu-layer\[data-open="false"\]\s+\*\s*\{[^}]*pointer-events:\s*none\s*!important\s*;/,
+  );
+});
+
 function expectNoConversationScopeLabel(header: HTMLElement) {
   const top = within(header);
   expect(top.queryByTestId("frame-main-cross-ref-pill")).toBeNull();
@@ -484,6 +493,99 @@ describe("通常ルートのフレーム", () => {
     expect(top.queryByRole("button", { name: "検索" })).toBeNull();
     expect(screen.getByRole("button", { name: "右ペインを再表示" })).toBeInTheDocument();
     expect(localStorage.getItem(PANE_KEY)).toBeNull();
+  });
+
+  it("M-01: 退場を描画だけ保持し、再開後は旧終了通知で表示を戻さない", {
+    timeout: 60000,
+  }, async () => {
+    vi.stubGlobal("innerWidth", 390);
+    mount();
+    await screen.findByTestId("ui-v2-app-frame");
+    const trigger = screen.getByRole("button", { name: "メニューを開く" });
+    fireEvent.click(trigger);
+    const drawer = screen.getByRole("dialog", { name: "メニュー" });
+    const layer = drawer.parentElement;
+    if (!layer) throw new Error("drawer layer missing");
+    const scrim = layer.querySelector<HTMLButtonElement>(".v2-menu-scrim");
+    if (!scrim) throw new Error("drawer scrim missing");
+    expect(scrim).toHaveAttribute("aria-label", "背景を押してメニューを閉じる");
+    expect(layer).toHaveAttribute("data-open", "true");
+    expect(layer).toHaveAttribute("data-shown", "true");
+    expect(layer).not.toHaveAttribute("inert");
+    expect(drawer).toHaveAttribute("aria-modal", "true");
+    expect(scrim).toBeEnabled();
+
+    // 実時間を待つ代わりに、その閉操作から待たれる二本の終了通知を制御する。
+    let panelDone!: () => void;
+    let scrimDone!: () => void;
+    const panelExit = new Promise<void>((resolve) => { panelDone = resolve; });
+    const scrimExit = new Promise<void>((resolve) => { scrimDone = resolve; });
+    Object.defineProperty(drawer, "getAnimations", {
+      configurable: true, value: () => [{ finished: panelExit }],
+    });
+    Object.defineProperty(scrim, "getAnimations", {
+      configurable: true, value: () => [{ finished: scrimExit }],
+    });
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "メニューを閉じる" }));
+    expect(layer).toBeInTheDocument();
+    expect(layer).toHaveAttribute("data-open", "false"); // CSS透過条件
+    expect(layer).toHaveAttribute("data-shown", "false");
+    expect(layer).toHaveAttribute("inert");
+    expect(layer).toHaveAttribute("aria-hidden", "true");
+    expect(drawer).toHaveAttribute("inert");
+    expect(scrim).toBeDisabled();
+    expect(screen.queryByRole("dialog", { name: "メニュー" })).toBeNull();
+    expect(screen.getByRole("button", { name: "メニューを開く" })).toBeEnabled();
+    expect(screen.getByTestId("c1-bottomnav")).toBeInTheDocument();
+
+    // パネルのみ終了してもスクリムの終了までは描画保持。
+    await act(async () => { panelDone(); });
+    expect(layer).toBeInTheDocument();
+    // 退場途中に背後のトリガーを1回押し、同じ保持層が再び操作可能になる。
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "メニュー" })).toBe(drawer);
+    expect(layer).toHaveAttribute("data-open", "true");
+    expect(layer).toHaveAttribute("data-shown", "true");
+    expect(layer).not.toHaveAttribute("inert");
+    expect(layer).not.toHaveAttribute("aria-hidden");
+    expect(drawer).not.toHaveAttribute("inert");
+    expect(drawer).toHaveAttribute("aria-modal", "true");
+    expect(scrim).toBeEnabled();
+
+    // 古い Promise が完了しても再開中の data-shown が一瞬 false に戻らない。
+    const changes: MutationRecord[] = [];
+    const observer = new MutationObserver((records) => changes.push(...records));
+    observer.observe(layer, { attributes: true, attributeFilter: ["data-shown"], attributeOldValue: true });
+    try {
+      await act(async () => { scrimDone(); });
+      changes.push(...observer.takeRecords());
+      expect(changes).toHaveLength(0);
+      expect(screen.getByRole("dialog", { name: "メニュー" })).toBe(drawer);
+      expect(layer).toHaveAttribute("data-shown", "true");
+    } finally {
+      observer.disconnect();
+    }
+
+    let newPanelDone!: () => void;
+    let newScrimDone!: () => void;
+    const newPanelExit = new Promise<void>((resolve) => { newPanelDone = resolve; });
+    const newScrimExit = new Promise<void>((resolve) => { newScrimDone = resolve; });
+    Object.defineProperty(drawer, "getAnimations", {
+      configurable: true, value: () => [{ finished: newPanelExit }],
+    });
+    Object.defineProperty(scrim, "getAnimations", {
+      configurable: true, value: () => [{ finished: newScrimExit }],
+    });
+    // 開いている間のスクリムで閉じる経路も維持。今回は本当に退出完了する。
+    fireEvent.click(scrim);
+    expect(layer).toHaveAttribute("data-open", "false");
+    expect(layer).toBeInTheDocument();
+    await act(async () => { newPanelDone(); });
+    expect(layer).toBeInTheDocument();
+    await act(async () => { newScrimDone(); });
+    expect(layer).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "メニューを開く" })).toBeEnabled();
   });
 
   it("認証停止では未達ゼロでもバッジと再ログインを表示する", async () => {
