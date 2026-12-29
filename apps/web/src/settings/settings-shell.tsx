@@ -1,4 +1,10 @@
-import { Link, useRouterState } from "@tanstack/react-router";
+import {
+  Link,
+  type ParsedLocation,
+  useMatch,
+  useRouter,
+  useRouterState,
+} from "@tanstack/react-router";
 import { Activity, CircleUserRound, ContactRound, PlugZap, Send, Users } from "lucide-react";
 import { type ReactNode, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { useOutboxPendingCount } from "../frame";
@@ -102,7 +108,7 @@ export function SettingsTabs({ beforeNavigate }: { readonly beforeNavigate?: () 
   );
 }
 
-// 同じ React コミットで旧シェルを外す時は、その時点の表示だけを引き継ぐ。
+// 旧シェルを外す時は、その時点の表示だけを引き継ぐ。
 // React コンポーネント・購読・フォーム・ポータルを再マウントしない。
 const paneMotionQuery = "(width < 960px) and (prefers-reduced-motion: no-preference)";
 const activePaneSelector = '[data-settings-active="true"]';
@@ -114,7 +120,11 @@ type PaneSnapshot = {
   scroll: Array<{ node: Element; left: number; top: number }>;
 };
 
-const leavingSettingsPane = new WeakMap<Document, PaneSnapshot>();
+const remountWindowMs = 500;
+const leavingSettingsPane = new WeakMap<
+  Document,
+  { snapshot: PaneSnapshot; destination: ParsedLocation | undefined; expiresAt: number }
+>();
 
 // 退場は短時間だけの表示専用コピー。実DOMを cloneNode で無差別に複製しない。
 // ID・フォームとの関連・イベント・テストID・外部リソースの読み直しを持ち込まない。
@@ -414,6 +424,7 @@ function capturePane(group: HTMLDivElement, view: Window, detail: boolean): Pane
 
 // exported for the isolated remount regression test (real React layout effects / DOM).
 export function usePaneGroup(detail: boolean, standalone: boolean) {
+  const router = useRouter({ warn: false });
   const groupRef = useRef<HTMLDivElement>(null);
   const exitHostRef = useRef<HTMLDivElement>(null);
   const committedDetail = useRef(detail);
@@ -434,10 +445,17 @@ export function usePaneGroup(detail: boolean, standalone: boolean) {
     leavingSettingsPane.delete(doc);
     const view = doc.defaultView;
     const motion = view?.matchMedia?.(paneMotionQuery);
-    if (previous && previous.detail !== committedDetail.current && view && motion?.matches) {
+    if (
+      previous &&
+      previous.destination === router?.state.location &&
+      previous.snapshot.detail !== committedDetail.current &&
+      view &&
+      view.performance.now() < previous.expiresAt &&
+      motion?.matches
+    ) {
       const incoming = group.querySelector<HTMLElement>(activePaneSelector);
       if (incoming) {
-        const { ghost, opacity, scroll } = previous;
+        const { ghost, opacity, scroll } = previous.snapshot;
         const ms = committedDetail.current ? 180 : 140;
         ghost.style.opacity = opacity;
         ghost.style.transition = "none";
@@ -491,16 +509,21 @@ export function usePaneGroup(detail: boolean, standalone: boolean) {
     return () => {
       finishExit.current?.();
       // Deletion の layout-effect cleanup は旧DOMが外される前に走る。
-      // 同じコミットに次の設定シェルが無ければ、マイクロタスクで捨てる。
       if (!view || !group.isConnected || !view.matchMedia?.(paneMotionQuery).matches) return;
-      const marker = capturePane(group, view, committedDetail.current);
-      if (!marker) return;
+      // lazy 読込を挟んでも、同じ遷移先の location にだけ引き継ぐ。
+      const destination = router?.state.location;
+      if (destination && !/^\/settings(?:\/|$)/.test(destination.pathname)) return;
+      const snapshot = capturePane(group, view, committedDetail.current);
+      if (!snapshot) return;
+      const marker = { snapshot, destination, expiresAt: view.performance.now() + remountWindowMs };
       leavingSettingsPane.set(doc, marker);
-      queueMicrotask(() => {
+      const discard = () => {
         if (leavingSettingsPane.get(doc) === marker) leavingSettingsPane.delete(doc);
-      });
+      };
+      if (destination) view.setTimeout(discard, remountWindowMs);
+      else queueMicrotask(discard);
     };
-  }, [standalone]);
+  }, [router, standalone]);
 
   return { groupRef, exitHostRef };
 }
@@ -519,9 +542,11 @@ export function SettingsShell({
   standalone = false,
   headerAction,
 }: SettingsShellProps) {
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
-  // 狭い画面では、カテゴリ配下のルートが開いているときだけ詳細を出す（それ以外は一覧）
-  const isDetailActive = pathname !== SETTINGS_INDEX_PATH;
+  // location は旧シェルの削除より先に変わる。表示面はこのシェル自身のルートで決める。
+  const isDetailActive = useMatch({
+    strict: false,
+    select: (match) => match.routeId !== SETTINGS_INDEX_PATH,
+  });
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, readDesktopServer);
   const { groupRef, exitHostRef } = usePaneGroup(isDetailActive, standalone);
   const listInert = !desktop && isDetailActive;
