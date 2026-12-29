@@ -169,6 +169,101 @@ describe("EV-1a 受付フック（seat_event_outbox）", () => {
   );
 
   test(
+    "dots 宛2件ではジョブ2件と配属イベント2件が同じ受付で確定し、再送でも増えない（必須9）",
+    async () => {
+      const db = harness.appDb;
+      // provider_key='dots' は一意で、同一ハーネス内の先行テストが既に作っている場合は
+      // その接続を再利用する（単独実行時は新規に作る）。接続はメンバー間で共有する。
+      let fixtures: Awaited<ReturnType<typeof seedFixtures>>;
+      const existingProvider = await db
+        .prepare("SELECT id FROM ai_providers WHERE provider_key = 'dots'")
+        .first<{ id: string }>();
+      if (existingProvider) {
+        const existingMember = await db
+          .prepare("SELECT id FROM ai_members WHERE provider_id = ? LIMIT 1")
+          .bind(existingProvider.id)
+          .first<{ id: string }>();
+        if (!existingMember) throw new Error("Missing existing dots member");
+        const conversationId = fixtureId();
+        await db
+          .prepare(
+            `INSERT INTO conversations (id, scope_type, project_id, created_at, updated_at)
+             VALUES (?, 'main', NULL, ?, ?)`,
+          )
+          .bind(conversationId, initialTime, initialTime)
+          .run();
+        fixtures = {
+          providerId: existingProvider.id,
+          memberId: existingMember.id,
+          conversationId,
+        };
+      } else {
+        fixtures = await seedFixtures(db, "dots");
+      }
+      // 同じ dots 接続に2人目のメンバーを足す。
+      const secondMemberId = fixtureId();
+      await db
+        .prepare(
+          `INSERT INTO ai_members (
+             id, name, provider_id, default_model, default_effort, default_custom_prompt,
+             created_at, updated_at
+           ) VALUES (?, 'Member2', ?, 'model-a', 'high', 'Member prompt', ?, ?)`,
+        )
+        .bind(secondMemberId, fixtures.providerId, initialTime, initialTime)
+        .run();
+      const content = "Dots 2人への本文";
+      const body = {
+        message_id: fixtureId(),
+        content_md: content,
+        recipients: [{ member_id: fixtures.memberId }, { member_id: secondMemberId }],
+      };
+      const response = await post(fixtures.conversationId, body);
+      expect(response.status).toBe(200);
+      const ack = (await response.json()) as { job_ids: string[] };
+      expect(ack.job_ids).toHaveLength(2);
+
+      const expectedSha = await defaultWebCryptoSha256Hex(content);
+      const rows = await db
+        .prepare(
+          `SELECT job_id, member_id, generation, request_sha256, kind, status
+           FROM seat_event_outbox WHERE job_id IN (?, ?) ORDER BY member_id ASC`,
+        )
+        .bind(ack.job_ids[0], ack.job_ids[1])
+        .all<{
+          job_id: string;
+          member_id: string;
+          generation: number;
+          request_sha256: string;
+          kind: string;
+          status: string;
+        }>();
+      expect(rows.results).toHaveLength(2);
+      expect(new Set(rows.results.map((row) => row.job_id))).toEqual(new Set(ack.job_ids));
+      expect(new Set(rows.results.map((row) => row.member_id))).toEqual(
+        new Set([fixtures.memberId, secondMemberId]),
+      );
+      for (const row of rows.results) {
+        expect(row.generation).toBe(0);
+        expect(row.request_sha256).toBe(expectedSha);
+        expect(row.kind).toBe("job_assigned");
+        expect(row.status).toBe("pending");
+      }
+
+      const replay = await post(fixtures.conversationId, body);
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual(ack);
+      const count = await db
+        .prepare(
+          "SELECT count(*) AS n FROM seat_event_outbox WHERE job_id IN (?, ?)",
+        )
+        .bind(ack.job_ids[0], ack.job_ids[1])
+        .first<{ n: number }>();
+      expect(count?.n).toBe(2);
+    },
+    testTimeout,
+  );
+
+  test(
     "dots 以外の宛先では outbox に積まれない",
     async () => {
       const fixtures = await seedFixtures(harness.appDb, "codex_exec");
