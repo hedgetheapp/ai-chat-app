@@ -68,9 +68,8 @@ const row = (id: string, title: string, day: string, project: string | null): Do
 const A: NoteScope = { conversation: "ca", project: "pa", locked: false };
 const B: NoteScope = { conversation: "cb", project: "pb", locked: false };
 const main: NoteScope = { conversation: "main", project: null, locked: false };
-const noOp = () => {};
 const options = (s: NoteScope | null, m: Map<string, string>) => (
-  <CompanionNotes scope={s} choices={m} onOpenCreateArea={noOp} />
+  <CompanionNotes scope={s} choices={m} />
 );
 const changed = (id: string) =>
   act(() => {
@@ -85,7 +84,7 @@ function NotesTabHost({ ids }: { ids: Map<string, string> }) {
         ノート
       </button>
       <VisitedSurface visible={active}>
-        <CompanionNotes scope={A} choices={ids} visible={active} onOpenCreateArea={noOp} />
+        <CompanionNotes scope={A} choices={ids} visible={active} />
       </VisitedSurface>
     </>
   );

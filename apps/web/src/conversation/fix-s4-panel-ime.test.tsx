@@ -81,7 +81,7 @@ async function mount(controlClock = false) {
       <ProjectsProvider>
         <UnsavedChangesProvider>
           <WindowsProvider>
-            <CompanionNotes scope={scope} choices={choices} onOpenCreateArea={() => {}} />
+            <CompanionNotes scope={scope} choices={choices} />
           </WindowsProvider>
         </UnsavedChangesProvider>
       </ProjectsProvider>

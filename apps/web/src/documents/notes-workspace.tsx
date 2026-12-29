@@ -341,6 +341,7 @@ function BoundWorkspace({
               name={name}
               archivedProject={scope.locked}
               selection={{
+                createdInPlace: true,
                 selectedId: selected,
                 enabled: visible,
                 onSelect: choose,
