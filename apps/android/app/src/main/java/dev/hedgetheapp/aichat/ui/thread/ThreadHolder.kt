@@ -26,8 +26,25 @@ internal object ThreadRules {
             members.firstOrNull { !it.archived && it.id == id }?.id
         }
 
+    /** Restored recipient selection: [ids] is null only before an origin exists.
+     * [invalid] means a saved explicit selection no longer fully resolves; the
+     * caller must block sending until the user picks recipients again, instead
+     * of falling back to the origin or shrinking to the survivors. */
+    data class DraftSelection(val ids: List<String>?, val invalid: Boolean = false)
+
+    fun draftSelection(origin: String?, saved: List<String>, allSelected: Boolean = false,
+        savedInvalid: Boolean = false, eligible: (String) -> Boolean): DraftSelection {
+        if (origin == null) return DraftSelection(null)
+        // An explicit "all" choice (empty list) must survive the round trip and
+        // stay distinct from the initial origin-only default.
+        if (allSelected) return DraftSelection(emptyList())
+        if (saved.isEmpty()) return DraftSelection(listOf(origin))
+        val invalid = savedInvalid || saved.any { !eligible(it) }
+        return DraftSelection(saved, invalid)
+    }
+
     fun draftRecipients(origin: String?, saved: List<String>, eligible: (String) -> Boolean): List<String>? =
-        if (origin == null) null else (saved.filter(eligible).takeIf { it.isNotEmpty() } ?: listOf(origin))
+        draftSelection(origin, saved, eligible = eligible).ids
 
     fun rootSender(root: Message?): String? = root?.takeUnless { it.sender_type == "user" }?.sender_member_id
 
@@ -52,7 +69,11 @@ internal object ThreadRules {
 internal data class ThreadState(
     val root: Message? = null, val replies: List<Message> = emptyList(),
     val threadId: String? = null, val members: List<ThreadMember> = emptyList(),
-    val recipientIds: List<String>? = null, val draft: String = "", val busy: Boolean = false,
+    val recipientIds: List<String>? = null,
+    // A saved explicit selection that no longer fully resolves. Blocks sending
+    // until the user picks recipients again; never remapped to the origin.
+    val recipientsInvalid: Boolean = false,
+    val draft: String = "", val busy: Boolean = false,
     val ready: Boolean = false, val archived: Boolean = false, val more: Boolean = false,
     val paging: Boolean = false, val sending: Boolean = false, val failure: String? = null,
     val sendNotice: String? = null,
@@ -70,11 +91,13 @@ internal data class ThreadState(
 
     val rootRecipient: String? get() = ThreadRules.recipient(ThreadRules.rootSender(root), members)
     val effectiveRecipientIds: List<String> get() = recipientIds ?: listOfNotNull(rootRecipient)
-    val sendTargets: List<String> get() = if (effectiveRecipientIds.isEmpty())
-        members.filter { !it.archived }.map { it.id }
-    else effectiveRecipientIds.filter { id -> members.any { it.id == id && !it.archived } }
+    val sendTargets: List<String> get() = when {
+        recipientsInvalid -> emptyList()
+        effectiveRecipientIds.isEmpty() -> members.filter { !it.archived }.map { it.id }
+        else -> effectiveRecipientIds.filter { id -> members.any { it.id == id && !it.archived } }
+    }
     val canPick: Boolean get() = resetFor == null && ready && !archived && threadId != null && rootRecipient != null
-    val canSend: Boolean get() = canPick && !sending && draft.isNotBlank() && sendTargets.isNotEmpty()
+    val canSend: Boolean get() = canPick && !recipientsInvalid && !sending && draft.isNotBlank() && sendTargets.isNotEmpty()
 }
 
 // Used at the live holder entry points, not as a new navigation/read/transport path.
@@ -82,18 +105,27 @@ internal data class ThreadState(
 internal fun ThreadState.adoptAcceptedDraft(editor: DraftEditor?): ThreadState? =
     if (editor?.adoptAcceptedClear() == true) copy(draft = "", sendNotice = null) else null
 
-internal fun ThreadState.localDraftData(editor: DraftEditor?): DraftData =
-    DraftData(draft, recipientIds ?: editor?.version?.data?.recipients.orEmpty())
+internal fun ThreadState.localDraftData(editor: DraftEditor?): DraftData {
+    val ids = recipientIds ?: return editor?.version?.data?.copy(text = draft) ?: DraftData(draft)
+    // Persist the explicit-all marker alongside the empty list, and the invalid
+    // marker alongside an unresolvable selection, so both survive a restore.
+    return DraftData(draft, ids, allSelected = ids.isEmpty(), recipientsInvalid = recipientsInvalid)
+}
 
 internal fun ThreadState.toggleDraftRecipient(id: String): ThreadState? {
     if (!canPick || members.none { it.id == id && !it.archived }) return null
-    val base = effectiveRecipientIds
+    // Re-selecting from an invalid selection starts from its resolvable part;
+    // the user's tap is the explicit new selection that replaces the stale one.
+    val base = if (recipientsInvalid)
+        effectiveRecipientIds.filter { m -> members.any { it.id == m && !it.archived } }
+    else effectiveRecipientIds
     val toggled = if (id in base) base - id else base + id
-    return copy(recipientIds = toggled)
+    // A fresh explicit pick is the user's re-selection: it clears the invalid state.
+    return copy(recipientIds = toggled, recipientsInvalid = false)
 }
 
 internal fun ThreadState.selectAllDraftRecipients(): ThreadState? =
-    if (canPick) copy(recipientIds = emptyList()) else null
+    if (canPick) copy(recipientIds = emptyList(), recipientsInvalid = false) else null
 
 // Used by the live holder and the local submission regression. Use the real
 // saved version identity for successful edits, not merely a UI callback count.
@@ -253,14 +285,24 @@ internal class ThreadHolder(
                 require(root.id == rootId && root.conversation_id == parentId)
                 mutable.value = s.copy(root = root)
                 val thread = api.open(parentId, rootId).need("スレッドを特定できないため送信できません")
-                val members = api.members().need("宛先を取得できません")
+                // A thread in a project conversation expands "all" over the
+                // project's active assignments, not the global member list.
+                val threadProjectId = thread.project_id
+                val members = if (threadProjectId != null) {
+                    displayApi.projectRoster(threadProjectId).need("宛先を取得できません")
+                        .map { ThreadMember(it.id, it.name, it.is_archived) }
+                } else api.members().need("宛先を取得できません")
                 acceptOtherScreenClear()
                 val origin = ThreadRules.recipient(ThreadRules.rootSender(root), members)
-                val selected = ThreadRules.draftRecipients(origin, drafts?.version?.data?.recipients.orEmpty()) { id ->
+                val savedData = drafts?.version?.data
+                val selection = ThreadRules.draftSelection(origin, savedData?.recipients.orEmpty(),
+                    allSelected = savedData?.allSelected == true,
+                    savedInvalid = savedData?.recipientsInvalid == true) { id ->
                     members.any { it.id == id && !it.archived }
                 }
                 mutable.value = s.emptyHistory(s.resetFor?.takeIf { it == thread.id }).copy(
-                    threadId = thread.id, members = members, recipientIds = selected,
+                    threadId = thread.id, members = members, recipientIds = selection.ids,
+                    recipientsInvalid = selection.invalid,
                     archived = thread.is_archived != 0 || thread.project_is_archived == true ||
                         thread.project_status == "archived")
                 unlisten = services.webSyncClient.onChanged { if (it == thread.id) signal.trySend(Unit) }

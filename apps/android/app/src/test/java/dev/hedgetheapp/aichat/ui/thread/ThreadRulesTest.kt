@@ -31,8 +31,48 @@ class ThreadRulesTest {
         fun eligible(id: String) = members.any { it.id == id && !it.archived }
         assertNull(ThreadRules.draftRecipients(null, listOf("b"), ::eligible))
         assertEquals(listOf("a"), ThreadRules.draftRecipients("a", emptyList(), ::eligible))
-        assertEquals(listOf("b", "a"), ThreadRules.draftRecipients("a", listOf("b", "gone", "a"), ::eligible))
-        assertEquals(listOf("a"), ThreadRules.draftRecipients("a", listOf("gone", "missing"), ::eligible))
+        assertEquals(listOf("b", "a"), ThreadRules.draftRecipients("a", listOf("b", "a"), ::eligible))
+        // Any disappeared member marks the whole selection invalid instead of
+        // shrinking it to the survivors or falling back to the origin.
+        val partial = ThreadRules.draftSelection("a", listOf("b", "gone", "a"), eligible = ::eligible)
+        assertEquals(listOf("b", "gone", "a"), partial.ids)
+        assertTrue(partial.invalid)
+        val gone = ThreadRules.draftSelection("a", listOf("gone", "missing"), eligible = ::eligible)
+        assertEquals(listOf("gone", "missing"), gone.ids)
+        assertTrue(gone.invalid)
+    }
+
+    @Test fun explicitAllSelectionRestoresAsAllNotOrigin() {
+        fun eligible(id: String) = members.any { it.id == id && !it.archived }
+        val all = ThreadRules.draftSelection("a", emptyList(), allSelected = true, eligible = ::eligible)
+        assertEquals(emptyList<String>(), all.ids)
+        assertFalse(all.invalid)
+        // The persisted form distinguishes explicit all from the origin default.
+        val state = ThreadState(root = root(), threadId = "thread", ready = true, draft = "keep",
+            members = members, recipientIds = emptyList())
+        val data = state.localDraftData(null)
+        assertTrue(data.allSelected)
+        assertEquals(emptyList<String>(), data.recipients)
+        val restored = ThreadRules.draftSelection("a", data.recipients,
+            allSelected = data.allSelected, savedInvalid = data.recipientsInvalid, eligible = ::eligible)
+        assertEquals(emptyList<String>(), restored.ids)
+        assertFalse(restored.invalid)
+    }
+
+    @Test fun invalidSelectionBlocksThreadSendUntilReselected() {
+        val blocked = ThreadState(root = root(), threadId = "thread", ready = true, draft = "keep",
+            members = members, recipientIds = listOf("gone", "b"), recipientsInvalid = true)
+        assertFalse(blocked.canSend)
+        assertTrue(blocked.sendTargets.isEmpty())
+        assertTrue(blocked.localDraftData(null).recipientsInvalid)
+        // Toggling a live member re-selects from the resolvable part only.
+        val reselected = requireNotNull(blocked.toggleDraftRecipient("a"))
+        assertFalse(reselected.recipientsInvalid)
+        assertEquals(listOf("b", "a"), reselected.recipientIds)
+        assertTrue(reselected.canSend)
+        val all = requireNotNull(blocked.selectAllDraftRecipients())
+        assertFalse(all.recipientsInvalid)
+        assertTrue(all.canSend)
     }
 
     private fun m(id: String, seq: Long, body: String = id) = Message(

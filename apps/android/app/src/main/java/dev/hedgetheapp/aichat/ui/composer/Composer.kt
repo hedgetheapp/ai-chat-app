@@ -139,26 +139,36 @@ internal fun Composer(
                                 Icon(LucideIcons.ChevronDown, null, Modifier.size(14.dp).rotate(rotation), tint = subtle)
                             }
                         } else {
+                            // U-23: the row is one line at any width. The +N chip and
+                            // the re-selection chevron sit OUTSIDE the flexible chip
+                            // area so their width is always reserved; name chips
+                            // shrink and ellipsize instead of pushing them out.
                             Row(Modifier.height(26.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                selectedIds.take(2).forEach { id ->
-                                    val item = recipients.firstOrNull { it.id == id } ?: return@forEach
-                                    Row(Modifier.height(26.dp).clip(CircleShape).background(Color.White)
-                                        .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Box(Modifier.size(14.dp).clip(CircleShape)
-                                            .background(item.dotColor ?: Color(0xFF9AA0A6)))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(item.menuLabel, color = ink, fontSize = 12.sp, lineHeight = 16.sp,
-                                            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("×", Modifier.clickable(enabled = canPick, role = Role.Button) { onToggle(id) },
-                                            color = subtle, fontSize = 14.sp, lineHeight = 16.sp)
+                                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    selectedIds.take(2).forEach { id ->
+                                        val item = recipients.firstOrNull { it.id == id } ?: return@forEach
+                                        Row(Modifier.weight(1f, fill = false).height(26.dp).clip(CircleShape)
+                                            .background(Color.White)
+                                            .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Box(Modifier.size(14.dp).clip(CircleShape)
+                                                .background(item.dotColor ?: Color(0xFF9AA0A6)))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(item.menuLabel, Modifier.weight(1f, fill = false), color = ink,
+                                                fontSize = 12.sp, lineHeight = 16.sp,
+                                                maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("×", Modifier.clickable(enabled = canPick, role = Role.Button) { onToggle(id) },
+                                                color = subtle, fontSize = 14.sp, lineHeight = 16.sp)
+                                        }
                                     }
                                 }
                                 if (selectedIds.size > 2) {
                                     Row(Modifier.height(26.dp).clip(CircleShape).background(Color.White)
                                         .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Text("+${selectedIds.size - 2}", color = ink, fontSize = 12.sp, lineHeight = 16.sp)
+                                        Text("+${selectedIds.size - 2}", color = ink, fontSize = 12.sp, lineHeight = 16.sp,
+                                            maxLines = 1, softWrap = false)
                                     }
                                 }
                                 Box(Modifier.size(26.dp).clip(CircleShape)

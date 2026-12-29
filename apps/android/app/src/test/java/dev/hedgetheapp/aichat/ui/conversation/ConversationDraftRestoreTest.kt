@@ -18,10 +18,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConversationDraftRestoreTest {
+    private fun member(id: String): Member = requireNotNull(parseMember(
+        Json.parseToJsonElement("""{"id":"$id","name":"Member $id","is_archived":0}""")))
+
     private class Fixture(initial: DraftData) {
         var disk = initial
         val cell = DraftCell(disk, true, Executor { it.run() }) { disk = it }
         var members = listOf(member("B"))
+        var roster: List<Member>? = null
         var rows = emptyList<Message>()
         val enqueues = mutableListOf<Triple<String, List<String>, String?>>()
         var onEnqueue: suspend () -> Unit = {}
@@ -35,6 +39,8 @@ class ConversationDraftRestoreTest {
                         emptyList(), SyncSummary(false, false), emptyList()), 200)
                 override suspend fun page(before: Long): ApiResult<OlderPage> = error("not requested")
                 override suspend fun members(): ApiResult<List<Member>> = ApiResult.Ok(this@Fixture.members, 200)
+                override suspend fun recipientRoster(): ApiResult<List<Member>> =
+                    ApiResult.Ok(this@Fixture.roster ?: this@Fixture.members, 200)
                 override suspend fun enqueue(text: String, recipientIds: List<String>) = enqueue(text, recipientIds, null)
                 override suspend fun enqueue(text: String, recipientIds: List<String>, quoteMessageId: String?) {
                     enqueues += Triple(text, recipientIds, quoteMessageId)
@@ -51,20 +57,61 @@ class ConversationDraftRestoreTest {
         }
     }
 
-    @Test fun invalidSavedRecipientsArePrunedToAllEligibleRecipients() = runBlocking {
+    @Test fun disappearedSavedRecipientBlocksSendingInsteadOfRemappingToAll() = runBlocking {
+        // Contract: a saved explicit recipient who has since disappeared must
+        // NOT turn the draft into an "all members" send. Sending stays blocked
+        // until the user explicitly picks recipients again.
         val f = Fixture(DraftData("pending", listOf("A")))
         val h = f.holder(freshDisk = true)
         assertEquals("pending", h.state.value.text)
         assertEquals(listOf("A"), h.state.value.recipientIds)
         h.loadMembers()
         assertEquals(listOf("B"), h.state.value.recipients.map { it.id })
-        assertTrue(h.state.value.recipientIds.isEmpty())
+        assertEquals(listOf("A"), h.state.value.recipientIds)
+        assertTrue(h.state.value.recipientsInvalid)
         assertEquals(DraftData("pending", listOf("A")), f.disk)
         h.edit("updated")
-        assertEquals(DraftData("updated"), f.disk)
+        assertEquals(DraftData("updated", listOf("A"), recipientsInvalid = true), f.disk)
+        h.send()
+        assertTrue(f.enqueues.isEmpty())
+        assertEquals("updated", h.state.value.text)
+        // Explicit re-selection (here: all) unblocks and sends to the roster.
+        h.selectAllRecipients()
+        assertFalse(h.state.value.recipientsInvalid)
         h.send()
         assertEquals(listOf(Triple("updated", listOf("B"), null)), f.enqueues)
         assertEquals(DraftData(), f.disk)
+    }
+
+    @Test fun partiallyDisappearedSelectionIsNotShrunkToTheSurvivors() = runBlocking {
+        val f = Fixture(DraftData("pending", listOf("A", "B")))
+        val h = f.holder(freshDisk = true)
+        h.loadMembers()
+        assertEquals(listOf("A", "B"), h.state.value.recipientIds)
+        assertTrue(h.state.value.recipientsInvalid)
+        h.send()
+        assertTrue(f.enqueues.isEmpty())
+        // Toggling a live member is an explicit re-selection from the
+        // resolvable part: B alone becomes the new, valid selection.
+        h.toggleRecipient("B")
+        assertFalse(h.state.value.recipientsInvalid)
+        assertEquals(DraftData("pending", recipientsInvalid = false), f.disk)
+        h.toggleRecipient("B")
+        h.send()
+        assertEquals(listOf(Triple("pending", listOf("B"), null)), f.enqueues)
+    }
+
+    @Test fun projectAllExpandsOverProjectRosterNotGlobalMembers() = runBlocking {
+        // Global list has A/B/C; the project roster has only A/B assigned.
+        // "All" must expand over the roster so C is never a target.
+        val f = Fixture(DraftData("pending"))
+        f.members = listOf(member("A"), member("B"), member("C"))
+        f.roster = listOf(member("A"), member("B"))
+        val h = f.holder(freshDisk = true)
+        h.loadMembers()
+        assertEquals(listOf("A", "B"), h.state.value.recipients.map { it.id })
+        h.send()
+        assertEquals(listOf(Triple("pending", listOf("A", "B"), null)), f.enqueues)
     }
 
     @Test fun restoredQuoteMustBeLoadedFromSameConversationThenOriginalIdIsSentOnce() = runBlocking {
@@ -73,12 +120,17 @@ class ConversationDraftRestoreTest {
         val f = Fixture(DraftData("reply", listOf("A", "B"), source))
         val h = f.holder()
         h.loadMembers()
-        assertEquals(listOf("B"), h.state.value.recipientIds)
+        // A disappeared from the roster: the selection is invalid, not shrunk
+        // to B, and nothing can be sent until the user re-selects.
+        assertEquals(listOf("A", "B"), h.state.value.recipientIds)
+        assertTrue(h.state.value.recipientsInvalid)
         assertEquals("quoted", h.state.value.quote?.id)
         assertTrue(h.state.value.timeline.messages.isEmpty())
         h.send()
         assertTrue(f.enqueues.isEmpty())
         assertEquals("quoted", f.disk.quote?.id)
+        h.selectAllRecipients()
+        assertFalse(h.state.value.recipientsInvalid)
         f.rows = listOf(source)
         h.refresh()
         assertEquals(listOf("quoted"), h.state.value.timeline.messages.map { it.id })
@@ -171,8 +223,16 @@ class ConversationDraftRestoreTest {
         val active: (String) -> Boolean = { it == "root-member" || it == "previous" }
         assertEquals(listOf("root-member"), ThreadRules.draftRecipients("root-member", emptyList(), active))
         assertEquals(listOf("previous"), ThreadRules.draftRecipients("root-member", listOf("previous"), active))
-        assertEquals(listOf("root-member"), ThreadRules.draftRecipients("root-member", listOf("archived"), active))
         assertNull(ThreadRules.draftRecipients(null, listOf("previous"), active))
+        // A disappeared saved recipient no longer falls back to the origin:
+        // the selection is kept and marked invalid so sending stays blocked.
+        val gone = ThreadRules.draftSelection("root-member", listOf("archived"), eligible = active)
+        assertEquals(listOf("archived"), gone.ids)
+        assertTrue(gone.invalid)
+        // An explicit "all" selection restores as all, not as the origin.
+        val all = ThreadRules.draftSelection("root-member", emptyList(), allSelected = true, eligible = active)
+        assertEquals(emptyList<String>(), all.ids)
+        assertFalse(all.invalid)
     }
 
     @Test fun reselectAndAlreadyClearQuoteWhileOldAcceptanceWaitsCannotCreateAnotherGeneration() = runBlocking {
