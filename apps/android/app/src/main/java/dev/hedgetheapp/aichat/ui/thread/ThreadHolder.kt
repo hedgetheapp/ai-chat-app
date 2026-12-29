@@ -213,7 +213,6 @@ internal class ThreadHolder(
                     sendNotice = "下書きを端末に保存できません。送信前に確認してください")
                 }
             }
-            }
         }
         active.launch {
             val signal = Channel<Unit>(Channel.CONFLATED)
