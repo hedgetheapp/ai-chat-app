@@ -1596,6 +1596,10 @@ private fun JsonObjectBuilder.putNullable(key: String, value: String?) {
     put(key, if (value == null) JsonNull else JsonPrimitive(value))
 }
 
+private fun JsonObjectBuilder.putStr(key: String, value: String) {
+    put(key, JsonPrimitive(value))
+}
+
 private fun buildMemberBody(
     member: MemberDto?,
     name: String,
@@ -1610,25 +1614,25 @@ private fun buildMemberBody(
 ): JsonObject = buildJsonObject {
     val trimmedName = name.trim()
     if (member == null) {
-        put("provider_id", providerId)
-        put("name", trimmedName)
+        putStr("provider_id", providerId)
+        putStr("name", trimmedName)
         putNullable("role_id", roleId)
-        put("role_title", roleTitle)
+        putStr("role_title", roleTitle)
         putNullable("avatar_image_data", avatarImageData)
         put("icon_preset_id", JsonNull)
         putNullable("default_model", model)
         putNullable("default_effort", effort)
         putNullable("default_custom_prompt", customPrompt)
         when (theme) {
-            is ThemePref.Palette -> put("theme_color", theme.key)
-            is ThemePref.Hex -> put("theme_color", theme.value)
+            is ThemePref.Palette -> putStr("theme_color", theme.key)
+            is ThemePref.Hex -> putStr("theme_color", theme.value)
             ThemePref.Automatic, ThemePref.Unknown -> Unit
         }
     } else {
-        if (trimmedName != member.name) put("name", trimmedName)
+        if (trimmedName != member.name) putStr("name", trimmedName)
         if (roleId != member.roleId || roleTitle != member.roleTitle) {
             putNullable("role_id", roleId)
-            put("role_title", roleTitle)
+            putStr("role_title", roleTitle)
         }
         if (avatarImageData != member.avatarImageData) {
             putNullable("avatar_image_data", avatarImageData)
@@ -1636,16 +1640,16 @@ private fun buildMemberBody(
         when (val saved = member.theme) {
             is ThemePref.Palette, is ThemePref.Hex -> {
                 when (theme) {
-                    is ThemePref.Palette -> if (saved != theme) put("theme_color", theme.key)
-                    is ThemePref.Hex -> if (saved != theme) put("theme_color", theme.value)
+                    is ThemePref.Palette -> if (saved != theme) putStr("theme_color", theme.key)
+                    is ThemePref.Hex -> if (saved != theme) putStr("theme_color", theme.value)
                     ThemePref.Automatic -> put("theme_color", JsonNull)
                     ThemePref.Unknown -> Unit
                 }
             }
             ThemePref.Automatic, ThemePref.Unknown -> {
                 when (theme) {
-                    is ThemePref.Palette -> put("theme_color", theme.key)
-                    is ThemePref.Hex -> put("theme_color", theme.value)
+                    is ThemePref.Palette -> putStr("theme_color", theme.key)
+                    is ThemePref.Hex -> putStr("theme_color", theme.value)
                     ThemePref.Automatic, ThemePref.Unknown -> Unit
                 }
             }
