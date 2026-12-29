@@ -30,7 +30,7 @@ export type NoteSelectionIntent = {
   id: string;
   project: string | null;
   revision: number;
-  reason: "initial" | "row" | "hash";
+  reason: "initial" | "row" | "hash" | "created";
 };
 
 type ListRow = { id: string; revision: number };
@@ -42,6 +42,7 @@ export type CentralListSnapshot = {
   unaffectedEditors?: readonly ListRow[];
 };
 type SelectionMode = {
+  createdInPlace?: boolean;
   selectedId: string | null;
   onSelect: (intent: NoteSelectionIntent) => void;
   onSnapshot?: (snapshot: CentralListSnapshot) => void;
@@ -83,6 +84,8 @@ function DocumentListContents({
     ...memory.get(key)?.filters,
   }));
   const [create, C] = useState(false);
+  const opening = useRef<string | null>(null);
+  const [createNotice, setCreateNotice] = useState("");
   const box = useRef<HTMLDivElement>(null),
     focus = useRef(memory.get(key)?.focus ?? ""),
     top = useRef(memory.get(key)?.top ?? 0),
@@ -228,7 +231,25 @@ function DocumentListContents({
       hashObserved.current = target;
       hashOffered.current = null;
     }
-    if (!selection || selection.enabled === false || !fresh || archivedProject) return;
+    if (!selection || selection.enabled === false || archivedProject || data.error) {
+      opening.current = null;
+      return;
+    }
+    if (!fresh) return;
+    if (opening.current !== null) {
+      const id = opening.current;
+      opening.current = null;
+      initialOffered.current = true;
+      hashOffered.current = target;
+      const created = proof?.docs.find((doc) => doc.id === id);
+      if (created && !selection.deniedIds?.has(id) && ordinary(created, { id, project })) {
+        selection.onSelect({ id, project, revision: created.revision, reason: "created" });
+      } else
+        setCreateNotice(
+          "保存済みですが、この所属の通常ノートとして確認できないため開いていません。",
+        );
+      return;
+    }
     if (target !== null) {
       if (hashOffered.current === target || !match || !ordinary(match, { id: match.id, project }))
         return;
@@ -242,7 +263,18 @@ function DocumentListContents({
       initialOffered.current = true;
       selection.onSelect({ id: first.id, project, revision: first.revision, reason: "initial" });
     }
-  }, [target, selection, fresh, archivedProject, match, project, rows, boundSelection]);
+  }, [
+    target,
+    selection,
+    fresh,
+    archivedProject,
+    match,
+    project,
+    rows,
+    boundSelection,
+    proof,
+    data.error,
+  ]);
   useEffect(() => {
     const remember = () => memory.set(key, { filters, top: top.current, focus: focus.current });
     remember();
@@ -261,7 +293,17 @@ function DocumentListContents({
   if (create)
     return (
       <CreateForm
-        locked={archivedProject}
+        locked={archivedProject || selection?.enabled === false}
+        onOpenCreated={
+          selection?.createdInPlace
+            ? (id) => {
+                opening.current = id;
+                invalidate();
+                C(false);
+                void data.refresh();
+              }
+            : undefined
+        }
         project={project}
         name={name}
         cancel={() => {
@@ -285,6 +327,7 @@ function DocumentListContents({
       {target !== null && data.value && !data.loading && !data.error && !match && (
         <p role="status">この所属の一覧に指定された文書はありません。</p>
       )}
+      {createNotice && <p role="status">{createNotice}</p>}
       <nav>
         {project ? (
           <Link to="/documents/unaffiliated" search={{ fromProject: project }}>
@@ -309,6 +352,8 @@ function DocumentListContents({
           type="button"
           onClick={() => {
             if (selection?.canCreate?.() === false) return;
+            opening.current = null;
+            setCreateNotice("");
             if (boundSelection) invalidate();
             C(true);
           }}
