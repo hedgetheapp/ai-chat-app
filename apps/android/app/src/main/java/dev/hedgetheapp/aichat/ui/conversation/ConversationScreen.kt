@@ -192,7 +192,12 @@ internal fun ConversationScreenActions(
     val reduced = rememberReduceMotionEnabled()
     val syncUnknown = Operation.SYNC in s.failures
     val arrivals = remember(s.agents.arrivals) { s.agents.arrivals.associateBy { it.messageId } }
-    val members = remember(s.recipients) { s.recipients.associateBy { it.id } }
+    // Display resolution (speaker names, colors, quote sources) uses the
+    // display-only directory, so members removed from the roster still show
+    // as speakers of their past messages. Sending uses s.recipients only.
+    val members = remember(s.recipients, s.displayMembers) {
+        s.recipients.associateBy { it.id } + s.displayMembers
+    }
     val memberNames = remember(members) { members.mapValues { it.value.name } }
     val loaded = remember(s.timeline.messages) { s.timeline.messages.associateBy { it.id } }
     val latestOrdered by rememberUpdatedState(ordered)

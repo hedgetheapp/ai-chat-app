@@ -411,6 +411,33 @@ class ConversationSessionStore {
     }
   }
 
+  // プロジェクトのメンバー編成が変わった事実の通知。編成画面は表示中も
+  // アンマウントされない会話側へ、候補一覧の再取得を促すために使う。
+  private readonly projectRosterListeners = new Map<string, Set<() => void>>();
+
+  subscribeProjectRoster(projectId: string, listener: () => void): () => void {
+    let set = this.projectRosterListeners.get(projectId);
+    if (!set) {
+      set = new Set();
+      this.projectRosterListeners.set(projectId, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) {
+        this.projectRosterListeners.delete(projectId);
+      }
+    };
+  }
+
+  notifyProjectMembersChanged(projectId: string): void {
+    const set = this.projectRosterListeners.get(projectId);
+    if (!set) return;
+    for (const listener of [...set]) {
+      listener();
+    }
+  }
+
   // 全表示面で同じ所有権を使う。閉じる／再マウントでは解除しない。
   private readonly sends = new Map<string, symbol>();
 

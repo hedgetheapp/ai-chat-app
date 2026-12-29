@@ -3,6 +3,8 @@ package dev.hedgetheapp.aichat.ui.conversation
 import dev.hedgetheapp.aichat.core.model.*
 import dev.hedgetheapp.aichat.core.network.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Test
@@ -20,10 +22,16 @@ class ConversationHolderTest {
         val queue = ArrayDeque<ApiResult<Sync>>()
         var pageImpl: suspend (Long) -> OlderPage = { error("no page") }
         var recipients: List<Member> = emptyList()
+        var display: List<Member> = emptyList()
+        // replay=1: 収集側 (watch 内の rosterWatch) の購読開始と tryEmit の競合で
+        // 通知を取りこぼさないためのテスト側の固定 (実画面ではホルダーが編成画面より先に購読済み)
+        val rosterFlow = MutableSharedFlow<Unit>(replay = 1, extraBufferCapacity = 8)
+        override val rosterChanges: Flow<Unit> get() = rosterFlow
         var changed: (() -> Unit)? = null
         val enqueues = mutableListOf<Pair<String, List<String>>>()
         var failSend = false
         override suspend fun sync(after: Long): ApiResult<Sync> { reads += after; return queue.removeFirst() }
+        override suspend fun displayMembers(): ApiResult<List<Member>> = ApiResult.Ok(display, 200)
         override suspend fun page(before: Long): ApiResult<OlderPage> {
             history += before; return ApiResult.Ok(pageImpl(before), 200)
         }
@@ -200,6 +208,53 @@ class ConversationHolderTest {
         p.failSend = false; h.retry(Operation.SEND)
         assertEquals(listOf("hello" to listOf("b")), p.enqueues); assertEquals("", h.state.value.text)
     }
+    // U-23 R2 (必須3): 編成変更の確定通知で、維持されているホルダーの宛先一覧が取り直される
+    @Test fun rosterChangeSignalReloadsRecipientsWhileHolderStaysAlive() = runBlocking {
+        val p = Fake()
+        p.recipients = listOf(testMember("a"), testMember("b"), testMember("c"))
+        p.queue.add(ok(sync(1)))
+        val h = ConversationHolder("c", p) {}
+        val watching = launch(start = CoroutineStart.UNDISPATCHED) { h.watch() }
+        h.loadMembers()
+        assertEquals(listOf("a", "b", "c"), h.state.value.recipients.map { it.id })
+        // C の配属が解除された後のサーバ状態。ホルダーは作り直されない。
+        p.recipients = listOf(testMember("a"), testMember("b"))
+        assertTrue(p.rosterFlow.tryEmit(Unit))
+        var reloaded = false
+        repeat(100) {
+            if (h.state.value.recipients.map { it.id } == listOf("a", "b")) { reloaded = true; return@repeat }
+            delay(10)
+        }
+        assertTrue("roster change signal must reload recipients", reloaded)
+        // 全員送信は新しい宛先だけに展開される（C を含む投稿は作られない）
+        h.edit("all after change")
+        h.send()
+        assertEquals(listOf("all after change" to listOf("a", "b")), p.enqueues)
+        watching.cancelAndJoin()
+    }
+
+    // U-23 R2 (必須14): 送信候補は有効な配属だけだが、履歴表示用メンバーは分離して残る
+    @Test fun displayMembersKeepRemovedMemberForHistoryWhileRecipientsShrink() = runBlocking {
+        val p = Fake()
+        p.recipients = listOf(testMember("a"), testMember("b"))
+        // 名鑑には残っている（配属だけ解除された）メンバー c も表示用には含まれる
+        p.display = listOf(testMember("a"), testMember("b"), testMember("c"))
+        val h = ConversationHolder("c", p) {}
+        h.loadMembers()
+        assertEquals(listOf("a", "b"), h.state.value.recipients.map { it.id })
+        assertEquals(setOf("a", "b", "c"), h.state.value.displayMembers.keys)
+        // 過去の発言者名・引用元の名前解決は表示用マップで c を引ける
+        val names = h.state.value.displayMembers.mapValues { it.value.name }
+        val past = Message("past", "c", null, 1, 1, "ai_member", "c", "過去の回答", "completed", null,
+            created_at = "", updated_at = "")
+        val quote = quotePresentation("past", past, names)
+        assertEquals("c", quote.speaker)
+        // 表示用メンバーは送信候補にはならない
+        h.edit("宛先確認")
+        h.send()
+        assertEquals(listOf("宛先確認" to listOf("a", "b")), p.enqueues)
+    }
+
     @Test fun splitsClosedFencesOnlyAndPreservesUnclosedAndInline() {
         assertEquals(listOf(BodyBlock("before\r\n", false), BodyBlock("val x = 1", true), BodyBlock("after", false)),
             splitBody("before\r\n```kt\r\nval x = 1\r\n```\r\nafter"))

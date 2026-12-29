@@ -923,6 +923,23 @@
 .cv-picker .cv-recipient {
   padding: 0 9px;
 }
+/* U-23 R2: 名前チップは縮小・省略し、集約表示（+N）と矢印の幅を確保する */
+.cv-picker summary .cv-recipient-name-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.cv-recipient-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cv-picker summary .cv-recipient-more {
+  flex: none;
+}
+.cv-recipient-arrow {
+  flex: none;
+}
 .cv-picker fieldset {
   background: white;
   padding: 6px;

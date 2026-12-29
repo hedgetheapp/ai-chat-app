@@ -232,6 +232,15 @@ export function ConversationView({
     return () => memberOwner.current?.abort();
   }, [loadMembers]);
 
+  // U-23 R2: プロジェクト会話は編成画面の表示中もアンマウントされないため、
+  // 編成変更の通知を受けて候補一覧を取り直す（初回取得だけでは古いまま残る）。
+  useEffect(() => {
+    if (!projectId) return;
+    return conversationSessionStore.subscribeProjectRoster(projectId, () => {
+      void loadMembers();
+    });
+  }, [projectId, loadMembers]);
+
   // 開いた会話を記録（メイン面表示時のみ・判断7）
   useEffect(() => {
     if (!isInWindow) {
