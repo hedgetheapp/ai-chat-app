@@ -267,13 +267,15 @@ export function ConversationView({
     setMembersLoading(true);
     setMembersError(null);
     try {
-      const members = await fetchMembers(true, signal);
+      const [members, assignments] = await Promise.all([
+        fetchMembers(true, signal),
+        projectId ? fetchProjectMembers(projectId, signal) : Promise.resolve(null),
+      ]);
       if (signal?.aborted) return;
       setAllMembers(members);
       publishMembers?.(members);
       if (projectId) {
-        const assignments = await fetchProjectMembers(projectId, signal);
-        if (signal?.aborted) return;
+        if (!assignments) return;
         const seen = new Set<string>();
         const roster: ConversationMember[] = [];
         for (const a of assignments) {
