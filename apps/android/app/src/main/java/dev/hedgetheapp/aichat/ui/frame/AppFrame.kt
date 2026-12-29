@@ -250,7 +250,8 @@ internal fun NavigationFrame(
                                     SettingsCategory.Account -> AccountScreen(user.email, { confirmLogout = true }, onAccessSettings)
                                     else -> PreparingScreen()
                                 }
-                                AppDestination.Notes, AppDestination.Tasks -> PreparingScreen()
+                                AppDestination.Notes -> dev.hedgetheapp.aichat.ui.notes.NotesScreen(services, onAuthExpired)
+                                AppDestination.Tasks -> PreparingScreen()
                                 else -> CompositionLocalProvider(LocalThreadBackIntercept provides drawerBack::consumeTop) {
                                     hostContent(dest)
                                 }
