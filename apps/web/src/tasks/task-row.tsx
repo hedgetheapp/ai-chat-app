@@ -1,3 +1,4 @@
+import { Ban, Check, Clock, Play, Square } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { PROJECT_ICON_PRESETS } from "../frame/project-icon-presets";
 import { linked } from "./api";
@@ -5,9 +6,16 @@ import { linkCountVersion, subscribeLinkCounts } from "./link-count";
 import { NoteChip } from "./note-chip";
 import { projectName } from "./presentation";
 import { tasks } from "./store";
+import { durationLabel, startLabel } from "./timeline-values";
 import { type DocumentInfo, type Option, statuses, type Task } from "./types";
 
-const symbols = { todo: "○", in_progress: "◐", done: "✓", deferred: "◷", cancelled: "⊘" } as const;
+const symbols = {
+  todo: Play,
+  in_progress: Square,
+  done: Check,
+  deferred: Clock,
+  cancelled: Ban,
+} as const;
 export function TaskRow({
   row,
   projects,
@@ -63,8 +71,14 @@ export function TaskRow({
   const color = project
     ? (PROJECT_ICON_PRESETS.find((p) => p.id === preset) ?? PROJECT_ICON_PRESETS[0])?.color
     : undefined;
+  const Icon = symbols[row.status];
+  const estimate = durationLabel(row.estimated_sec);
+  const actual = row.status === "todo" ? "—" : durationLabel(row.actual_sec);
   return (
     <>
+      <span className="t33-time" aria-label={"開始 " + startLabel(row.started_at)}>
+        {startLabel(row.started_at)}
+      </span>
       <button
         type="button"
         className="t25-status-cycle"
@@ -79,7 +93,11 @@ export function TaskRow({
           if (next) void tasks.status(row, next);
         }}
       >
-        {symbols[row.status]}
+        <Icon
+          aria-hidden="true"
+          size={12}
+          fill={row.status === "todo" || row.status === "in_progress" ? "currentColor" : "none"}
+        />
       </button>
       <div className="t25-row-content">
         <button
@@ -112,24 +130,38 @@ export function TaskRow({
           onPointerLeave={cancel}
           onBlur={cancel}
         >
-          <span>
-            <strong>{row.title}</strong>
-            <small className="t25-row-meta">
-              <span
-                className="t25-project-dot"
-                aria-hidden="true"
-                style={{ backgroundColor: color }}
-              />
-              {projectName(projects, row.project_id)}{" "}
-              <span className="t25-status-pill">{statuses[row.status]}</span>
-            </small>
+          <strong>{row.title}</strong>
+          <span className="t33-project" title={projectName(projects, row.project_id)}>
+            <i className="t25-project-dot" aria-hidden="true" style={{ backgroundColor: color }} />
+            {projectName(projects, row.project_id)}
           </span>
         </button>
-        {info?.docs?.map((doc) => (
-          <NoteChip key={doc.id} doc={doc} />
-        ))}
-        {info?.docs === null && <small>関連ノートを取得できません</small>}
+        <small className="t33-mobile-meta">
+          {row.status === "in_progress" && actual + " / "}見積 {estimate}
+        </small>
+        <span className="t33-notes">
+          {info?.docs?.map((doc) => (
+            <NoteChip key={doc.id} doc={doc} />
+          ))}
+          {info?.docs === null && <small>関連ノートを取得できません</small>}
+        </span>
       </div>
+      <span className="t33-pc-cell" aria-label="カテゴリ未設定">
+        —
+      </span>
+      <span className="t33-pc-cell" aria-label="ルーチン情報なし">
+        —
+      </span>
+      <span className="t33-pc-cell t33-duration" aria-label={"見積 " + estimate}>
+        {estimate}
+      </span>
+      <span
+        className="t33-pc-cell t33-duration"
+        data-elapsed={(row.status === "in_progress" && actual !== "—") || undefined}
+        aria-label={"実績/経過 " + actual}
+      >
+        {actual}
+      </span>
     </>
   );
 }

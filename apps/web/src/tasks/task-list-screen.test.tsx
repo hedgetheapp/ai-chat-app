@@ -61,12 +61,12 @@ it("keeps input and never infers an interrupted add from an empty list", async (
   await screen.findByText("この日のタスクはありません。");
   expect(screen.queryByRole("heading", { name: "今日のタスク" })).toBeNull();
   expect(screen.queryByRole("heading", { name: "進行中・未着手（0）" })).toBeNull();
-  expect(screen.getByRole("button", { name: "完了（0件）" }).getAttribute("aria-expanded")).toBe(
+  expect(screen.getByRole("button", { name: /完了.*0件/ }).getAttribute("aria-expanded")).toBe(
     "false",
   );
   expect(screen.getByText("確認：未確認")).toBeTruthy();
   expect(operations).toHaveLength(0);
-  fireEvent.click(screen.getByRole("button", { name: "+ タスクを追加…" }));
+  fireEvent.click(screen.getByRole("button", { name: "タスクを追加" }));
   const modal = within(screen.getByRole("dialog"));
   fireEvent.change(modal.getByLabelText("タイトル"), { target: { value: "A" } });
   fireEvent.click(modal.getByText("追加"));
@@ -166,13 +166,13 @@ it("direct undated landing and unsent add retain null day; explicit save sends n
   await screen.findByText("日付未指定のタスクはありません");
   await waitFor(() =>
     expect(
-      (screen.getByRole("button", { name: "+ タスクを追加…" }) as HTMLButtonElement).disabled,
+      (screen.getByRole("button", { name: "タスクを追加" }) as HTMLButtonElement).disabled,
     ).toBe(false),
   );
   expect(tasks.snapshot().day).toBeNull();
   expect(undated().getAttribute("aria-pressed")).toBe("true");
   expect(bar().getByRole("button", { name: "カレンダー：日付未指定" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "+ タスクを追加…" }));
+  fireEvent.click(screen.getByRole("button", { name: "タスクを追加" }));
   const modal = within(screen.getByRole("dialog"));
   expect(modal.getByRole("button", { name: "カレンダー：日付未指定" })).toBeTruthy();
   expect((modal.getByRole("button", { name: "日付を外す" }) as HTMLButtonElement).disabled).toBe(
@@ -234,9 +234,10 @@ it("cycles using the revision-checked status route without opening an editor; co
     screen.findByRole("button", { name: "実装確認：" + from + " → " + to });
   fireEvent.click(await button("未着手", "実行中"));
   const working = await button("実行中", "完了");
-  expect(working.textContent).toBe("◐");
+  expect(working.querySelector("svg")).not.toBeNull();
+  expect(working.closest("[data-state]")?.getAttribute("data-state")).toBe("in_progress");
   fireEvent.click(working);
-  const done = await screen.findByRole("button", { name: "完了（1件）" });
+  const done = await screen.findByRole("button", { name: /完了.*1件/ });
   expect(done.getAttribute("aria-expanded")).toBe("false");
   expect(screen.queryByRole("button", { name: "実装確認：完了 → 未着手" })).toBeNull();
   fireEvent.click(done);
@@ -252,14 +253,16 @@ it("cycles using the revision-checked status route without opening an editor; co
   expect(screen.getByRole("dialog", { name: "タスクを編集" })).toBeTruthy();
 });
 
-it("quick-add follows the date bar and closing its blank sheet does not create a task", async () => {
+it("the sole FAB replaces quick-add and closing its blank sheet does not create a task", async () => {
   const date = shift(today(), 15);
   tasks.select(date);
   const writes = observeTaskRequests();
   renderTaskRoute("/tasks");
   await screen.findByText("この日のタスクはありません。");
-  const quick = screen.getByRole("button", { name: "+ タスクを追加…" });
-  expect(screen.getByRole("navigation", { name: "表示日" }).nextElementSibling).toBe(quick);
+  const quick = screen.getByRole("button", { name: "タスクを追加" });
+  expect(screen.queryByText("+ タスクを追加…")).toBeNull();
+  expect(quick.classList.contains("t33-fab")).toBe(true);
+  expect(quick.getAttribute("aria-haspopup")).toBe("dialog");
   fireEvent.click(quick);
   const modal = within(screen.getByRole("dialog"));
   expect(modal.getByRole("button", { name: "カレンダー：" + label(date) })).toBeTruthy();
