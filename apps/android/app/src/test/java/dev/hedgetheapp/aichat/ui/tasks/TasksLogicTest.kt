@@ -196,7 +196,7 @@ class TasksLogicTest {
     // ---- Required 18: editor reload target after a 409 ----
 
     @Test
-    fun editorReloadDateUsesMovedDestinationWhenDayWasEdited() {
+    fun editorReloadDateDistinguishesUnsavedDayChangeFromCommittedMove() {
         val editing = task("A").copy(scheduled_date = "2026-01-01", revision = 1)
         val reapply = PendingEditReapply(
             taskId = "A",
@@ -209,23 +209,62 @@ class TasksLogicTest {
             ),
             dirtyFields = setOf(TaskEditField.TITLE, TaskEditField.DAY),
         )
-        // The task was moved: the reload must fetch the DESTINATION
-        // date's list, not the date the sheet was opened on.
-        assertEquals("2026-01-03", editorReloadDate(editing, reapply))
+        // Round 4 premise correction: DAY being among the unsaved fields
+        // does NOT mean the move succeeded. When the move was REJECTED
+        // (409), the task still lives on 2026-01-01, so the reload must
+        // fetch the ORIGINAL date — fetching 2026-01-03 (the old test's
+        // premise) can never find the task.
+        assertEquals("2026-01-01", editorReloadDate(editing, reapply))
+        assertEquals(
+            "2026-01-01",
+            editorReloadDate(editing, reapply, moveCommitted = false, committedDay = null),
+        )
+        // A move that was actually COMMITTED: the reload uses the date
+        // the Worker returned for the moved task.
+        assertEquals(
+            "2026-01-03",
+            editorReloadDate(
+                editing, reapply,
+                moveCommitted = true, committedDay = "2026-01-03",
+            ),
+        )
+        // Committed elsewhere than the typed day (Worker's returned
+        // date wins over the unsaved value): the typed destination is
+        // not trusted.
+        assertEquals(
+            "2026-01-01",
+            editorReloadDate(
+                editing, reapply,
+                moveCommitted = true, committedDay = "2026-01-02",
+            ),
+        )
         // No day change: reload the task's own current date.
         val titleOnly = reapply.copy(dirtyFields = setOf(TaskEditField.TITLE))
         assertEquals("2026-01-01", editorReloadDate(editing, titleOnly))
         assertEquals("2026-01-01", editorReloadDate(editing, null))
         // A reapply for a DIFFERENT task never redirects the fetch.
         val other = reapply.copy(taskId = "B")
-        assertEquals("2026-01-01", editorReloadDate(editing, other))
-        // Moved to undated: fetch the undated list.
-        val toUndated = PendingEditReapply(
-            taskId = "A",
-            edit = reapply.edit.copy(day = null),
-            dirtyFields = setOf(TaskEditField.DAY),
+        assertEquals(
+            "2026-01-01",
+            editorReloadDate(editing, other, moveCommitted = true, committedDay = "2026-01-03"),
         )
-        assertEquals(null, editorReloadDate(editing, toUndated))
+    }
+
+    // ---- Required 22: only the matching confirmed add clears the draft ----
+
+    @Test
+    fun quickAddDraftMatchesOnlySameTitleAndSameDay() {
+        val day = LocalDate.of(2026, 12, 29)
+        val pending = PendingQuickAdd("日報", day, "op-1")
+        // The draft this request came from: same title, view on its day.
+        org.junit.Assert.assertTrue(quickAddDraftMatches(pending, "日報", day))
+        org.junit.Assert.assertTrue(quickAddDraftMatches(pending, "  日報 ", day))
+        // Same title typed for ANOTHER day is an unrelated draft.
+        org.junit.Assert.assertFalse(quickAddDraftMatches(pending, "日報", day.plusDays(1)))
+        org.junit.Assert.assertFalse(quickAddDraftMatches(pending, "日報", null))
+        // A different draft entirely.
+        org.junit.Assert.assertFalse(quickAddDraftMatches(pending, "別のタスク", day))
+        org.junit.Assert.assertFalse(quickAddDraftMatches(pending, "", day))
     }
 
     // ---- Required 5: unsaved fields survive a committed date move ----
