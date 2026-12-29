@@ -5,6 +5,8 @@ import java.io.File
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import dev.hedgetheapp.aichat.core.model.Message
+import dev.hedgetheapp.aichat.core.model.PublicStep
+import dev.hedgetheapp.aichat.core.model.PublicSteps
 import dev.hedgetheapp.aichat.ui.thread.ThreadMember
 import dev.hedgetheapp.aichat.ui.thread.ThreadState
 import dev.hedgetheapp.aichat.ui.thread.adoptAcceptedDraft
@@ -15,6 +17,11 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executor
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -212,31 +219,126 @@ class DraftRevisionTest {
         assertTrue(open(path).failure.value)
     }
 
-    @Test fun validSparseV1OpensIncludingMissingNullableFieldsAndUpdates() {
+    @Test fun validSparseV1OpensIncludingMissingNullableFieldsAndUpdates() = runBlocking {
         val path = folder.newFile("v1")
         for ((raw, expected) in listOf(
             """{"text":"原稿"}""" to DraftData("原稿"),
             """{"recipient":"member"}""" to DraftData(recipient = "member"),
             """{"text":"原稿","recipient":null,"quote":null}""" to DraftData("原稿"),
+            """{"quote":null}""" to DraftData(),
+            """{"recipient":null}""" to DraftData(),
             "{}" to DraftData(),
         )) {
             path.writeText(raw, Charsets.UTF_8)
             val editor = open(path)
-            assertFalse(editor.failure.value)
-            assertEquals(expected, editor.version.data)
-            assertTrue(editor.change(DraftData("updated", "m")))
-            assertEquals(DraftData("updated", "m"), open(path).version.data)
+            assertFalse("valid v1 record refused: $raw", editor.failure.value)
+            assertEquals(raw, expected, editor.version.data)
+            assertTrue("valid record cannot be edited: $raw", editor.change(DraftData("updated", "m")))
+            assertTrue("v1 write failed after opening $raw", editor.version.written.await())
+            val reopened = open(path)
+            assertFalse("updated record unreadable after opening $raw", reopened.failure.value)
+            assertEquals(DraftData("updated", "m"), reopened.version.data)
         }
     }
 
-    @Test fun currentV1QuoteRoundTripsTheSameReader() {
+    @Test fun sparseV1WriterUsesOnlyExistingFieldsAndOmitsDefaults() {
+        val cases = listOf(
+            DraftData() to emptySet<String>(),
+            DraftData("原稿") to setOf("text"),
+            DraftData(recipient = "member") to setOf("recipient"),
+            DraftData("本文", "member") to setOf("text", "recipient"),
+        )
+        for ((data, expected) in cases) {
+            val bytes = DraftRecord.encode(data)
+            val obj = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
+            assertEquals(expected, obj.keys)
+            assertEquals(data, DraftRecord.decode(bytes))
+        }
+    }
+
+    @Test fun malformedKnownFieldTypesAndUnknownFieldAlongsideTextCannotBeOverwritten() {
+        val path = folder.newFile("wrong-shapes")
+        for ((raw, field) in listOf(
+            """{"text":"original","texu":"typo"}""" to "Unknown v1 draft field",
+            """{"text":null}""" to "text",
+            """{"text":42}""" to "text",
+            """{"recipient":true}""" to "recipient",
+            """{"quote":"not an object"}""" to "quote",
+            """[]""" to "object",
+        )) {
+            val bytes = raw.toByteArray(Charsets.UTF_8)
+            // The actual codec must reject the specified field or top-level shape,
+            // not accidentally fail before any schema validation.
+            try {
+                DraftRecord.decode(bytes)
+                fail("accepted malformed v1 record: $raw")
+            } catch (e: SerializationException) {
+                assertTrue("unexpected codec rejection: ${e.message}", e.message.orEmpty().contains(field))
+            }
+            path.writeBytes(bytes)
+            val editor = open(path)
+            assertTrue(editor.failure.value)
+            assertFalse(editor.change(DraftData("replacement")))
+            assertFalse(editor.beginSend(editor.version))
+            assertArrayEquals(bytes, path.readBytes())
+        }
+    }
+
+    @Test fun currentV1QuoteRoundTripsTheSameReader() = runBlocking {
         val path = folder.newFile("quote")
         val quote = Message("quote", "conversation", null, 1L, 1L, "ai_member", "member",
             "source", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
         val saved = DraftData("reply", "member", quote)
-        path.writeBytes(DraftRecord.encode(saved))
+        val bytes = DraftRecord.encode(saved)
+        val outer = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
+        assertEquals(setOf("text", "recipient", "quote"), outer.keys)
+        assertEquals(Json.encodeToJsonElement(Message.serializer(), quote), outer["quote"])
+        path.writeBytes(bytes)
         val editor = open(path)
         assertFalse(editor.failure.value)
         assertEquals(saved, editor.version.data)
+        assertTrue(editor.change(saved.copy(text = "edited")))
+        assertTrue(editor.version.written.await())
+        val reopened = open(path)
+        assertFalse(reopened.failure.value)
+        assertEquals(saved.copy(text = "edited"), reopened.version.data)
+    }
+
+    @Test fun unknownNestedQuoteFieldIsNotSilentlyIgnored() {
+        val path = folder.newFile("nested-unknown")
+        val quote = Message("quote", "conversation", null, 1L, 1L, "ai_member", "member",
+            "source", "completed", null, created_at = "", updated_at = "", quote_message_id = null)
+        val outer = Json.parseToJsonElement(DraftRecord.encode(DraftData("reply", "member", quote)).decodeToString())
+            .jsonObject
+        val nested = JsonObject(outer.getValue("quote").jsonObject + ("bad_field" to JsonPrimitive("typo")))
+        val raw = Json.encodeToString(JsonObject.serializer(), JsonObject(outer + ("quote" to nested)))
+            .toByteArray(Charsets.UTF_8)
+        path.writeBytes(raw)
+        val editor = open(path)
+        assertTrue(editor.failure.value)
+        assertFalse(editor.change(DraftData("replacement")))
+        assertArrayEquals(raw, path.readBytes())
+    }
+
+    @Test fun richQuoteFromTheV1DtoCodecRetainsEverySnapshotField() {
+        val path = folder.newFile("rich-quote")
+        val quote = Message("quote", "conversation", "project", 7L, 3L, "ai_member", "member",
+            "line 1\nline 2", "completed", "job",
+            structured_actions_json = """{"kind":"note"}""",
+            public_steps = PublicSteps(1, listOf(PublicStep("step", "detail")), true),
+            created_at = "old", updated_at = "new", quote_message_id = "origin")
+        val saved = DraftData("reply", "member", quote)
+        // Simulate an existing v1 file with the original DTO serializer and the
+        // original envelope keys, not just an encode/decode pair that both dropped fields.
+        val oldShape = JsonObject(mapOf(
+            "text" to JsonPrimitive(saved.text),
+            "recipient" to JsonPrimitive("member"),
+            "quote" to Json.encodeToJsonElement(Message.serializer(), quote),
+        ))
+        path.writeBytes(Json.encodeToString(JsonObject.serializer(), oldShape).toByteArray(Charsets.UTF_8))
+        val editor = open(path)
+        assertFalse(editor.failure.value)
+        assertEquals(saved, editor.version.data)
+        assertEquals(oldShape, Json.parseToJsonElement(DraftRecord.encode(saved).decodeToString()))
     }
 }
