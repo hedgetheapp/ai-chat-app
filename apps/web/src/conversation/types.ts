@@ -52,6 +52,10 @@ export interface SyncJobSnapshot {
   /** ライブ進捗（job_live_progress の最新行）。旧 Worker では欠落しうるため任意。 */
   readonly live_phase?: string | null;
   readonly live_summary?: string | null;
+  /** ライブ進捗の世代・連番とジョブの現在世代。旧 Worker では欠落しうるため任意。 */
+  readonly live_generation?: number | null;
+  readonly live_seq?: number | null;
+  readonly job_generation?: number | null;
   /** Optional audience-safe, upstream-published facts, never inferred from private data. */
   readonly public_work_steps?: readonly PublicMilestone[];
   readonly public_phase?: PublicMilestone;
@@ -171,6 +175,12 @@ export interface PendingExpandedThreadEntry {
 export type ExpandedThreadEntry = ConfirmedExpandedThreadEntry | PendingExpandedThreadEntry;
 
 export interface ComposerDraftState {
+  readonly quote?: {
+    readonly messageId: string;
+    readonly authorName: string;
+    readonly excerpt: string;
+    readonly memberColor: string | null;
+  } | null;
   readonly content: string;
   readonly recipientMemberIds: readonly string[]; // explicit snapshot; never dynamic fan-out
   readonly saveError: string | null;
@@ -188,6 +198,7 @@ export interface PendingSendRecoveryRecord {
   readonly threadIsArchived: boolean;
   readonly content: string;
   readonly recipientMemberIds: readonly string[];
+  readonly quote?: NonNullable<ComposerDraftState["quote"]>;
   readonly reason: string;
   readonly createdAt: number;
   readonly resumedAt: number | null;

@@ -7,7 +7,7 @@ import type { Hono } from "hono";
 import { incrementThreadReplyCountStatement } from "../conversations/reply-count";
 import type { AppEnv } from "../env";
 import type { BudgetTracker } from "../observability/budget";
-import { notifyJobQueued } from "../runner-hub";
+import { notifyJobQueued, notifySeatJobQueued } from "../runner-hub";
 import { enqueueSeatEvent } from "../seat-events/outbox";
 import type { AssignmentRow, RouteOptions as SettingsRouteOptions } from "../settings/members";
 import {
@@ -331,6 +331,12 @@ export function registerAcceptanceRoutes(
       ).trim();
     }
 
+    const rawQuoteMessageId = input.quote_message_id;
+    const requestedQuoteMessageId =
+      typeof rawQuoteMessageId === "string" && rawQuoteMessageId.trim().length > 0
+        ? rawQuoteMessageId.trim()
+        : null;
+
     const db = c.env.APP_DB;
     const appUserId = c.get("appUserId");
     const conversationId = c.req.param("conversationId");
@@ -371,6 +377,9 @@ export function registerAcceptanceRoutes(
           };
     if (crossReferenceProjectId !== undefined) {
       fingerprintInput.cross_reference_project_id = crossReferenceProjectId;
+    }
+    if (requestedQuoteMessageId !== null) {
+      fingerprintInput.quote_message_id = requestedQuoteMessageId;
     }
     const fingerprint = await defaultWebCryptoSha256Hex(JSON.stringify(fingerprintInput));
 
@@ -439,9 +448,11 @@ export function registerAcceptanceRoutes(
             `INSERT INTO messages (
                id, conversation_id, project_id, server_seq, turn_seq,
                sender_type, content_md, delivery_status, structured_actions_json,
-               created_at, updated_at
+               quote_message_id, created_at, updated_at
              )
-             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?, ?, ?
+             SELECT ?, ?, ?, last_server_seq, last_turn_seq, 'user', ?, 'accepted', ?,
+                    (SELECT q.id FROM messages AS q WHERE q.id = ? AND q.conversation_id = ?),
+                    ?, ?
              FROM conversations WHERE id = ? AND ${guard.sql}`,
           )
           .bind(
@@ -450,6 +461,8 @@ export function registerAcceptanceRoutes(
             projectId,
             content,
             structuredActionsJson,
+            requestedQuoteMessageId,
+            conversationId,
             nowIso,
             nowIso,
             conversationId,
@@ -551,6 +564,13 @@ export function registerAcceptanceRoutes(
           provider_id: member.provider_id,
           queued_at: nowIso,
         });
+        // U1: 席宛て（muse_gadget）の時だけ席へ起床合図を送る。保存した本文を渡すので、
+        // 指紋は EV-1a と同じ定義（保存した content の SHA-256）で計算される。
+        await notifySeatJobQueued(
+          c.env,
+          { job_id: jobId, provider_id: member.provider_id, queued_at: nowIso },
+          content,
+        );
         // 発言＋ジョブの確定を証拠（operations 行の新規挿入）で確かめてから通知する。
         try {
           await notifyConversationChanged(

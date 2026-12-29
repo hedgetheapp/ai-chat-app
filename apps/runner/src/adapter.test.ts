@@ -1,7 +1,15 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
-import { expect, it } from "vitest";
-import { type ExecutionOutcome, processExecutionHandle } from "./adapter";
+import { expect, expectTypeOf, it } from "vitest";
+import {
+  type CommittedInfo,
+  type ExecutionContextFetch,
+  type ExecutionInput,
+  type ExecutionOutcome,
+  type ProviderAdapter,
+  processExecutionHandle,
+} from "./adapter";
+import type { FullHistoryResult } from "./worker-api";
 
 const outcome: ExecutionOutcome = { kind: "failed", errorCode: "TEST_EXIT" };
 
@@ -111,3 +119,13 @@ it.skipIf(process.platform === "win32")(
     });
   },
 );
+
+it("preserves optional hooks and the worker history result contract", () => {
+  expectTypeOf<ExecutionInput["contextFetch"]>().toEqualTypeOf<ExecutionContextFetch | undefined>();
+  expectTypeOf<ReturnType<ExecutionContextFetch["fetchFullHistory"]>>().toEqualTypeOf<
+    Promise<FullHistoryResult>
+  >();
+  expectTypeOf<ProviderAdapter["confirmCommitted"]>().toEqualTypeOf<
+    ((info: CommittedInfo) => Promise<void> | void) | undefined
+  >();
+});

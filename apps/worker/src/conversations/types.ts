@@ -43,6 +43,7 @@ export type MessageRow = {
   delivery_status: MessageDeliveryStatus;
   job_id: string | null;
   structured_actions_json: string | null;
+  quote_message_id: string | null;
   created_at: string;
   updated_at: string;
 };

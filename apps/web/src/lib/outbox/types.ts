@@ -64,6 +64,7 @@ export interface OutboxRequestPayload {
   readonly job_type?: string;
   readonly target_date?: string;
   readonly cross_reference_project_id?: string;
+  readonly quote_message_id?: string | null;
 }
 
 export interface OutboxDraftInput {
@@ -73,6 +74,7 @@ export interface OutboxDraftInput {
   readonly job_type?: string;
   readonly target_date?: string;
   readonly cross_reference_project_id?: string;
+  readonly quote_message_id?: string | null;
 }
 
 export interface OutboxReplaceInput {
@@ -81,6 +83,7 @@ export interface OutboxReplaceInput {
   readonly job_type?: string;
   readonly target_date?: string;
   readonly cross_reference_project_id?: string;
+  readonly quote_message_id?: string | null;
 }
 
 export interface OutboxSaveAck {
@@ -217,6 +220,7 @@ export interface ConfirmedMessage {
   readonly delivery_status: ConfirmedDeliveryStatus;
   readonly job_id: string | null;
   readonly structured_actions_json?: string | null;
+  readonly quote_message_id?: string | null;
   /** 保存済みステップがある発言だけに付く（無い場合は欠落または null）。 */
   readonly public_steps?: PublicStepsForm | null;
   readonly created_at: string;

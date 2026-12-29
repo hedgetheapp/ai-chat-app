@@ -41,6 +41,12 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Verify before deploy
+        env:
+          # ライブ進捗の本番 on 構成（2026-12-29 本人承認、LIVEIMPL ライン）：
+          # Web のビルド時 env が無いとクライアント側モードが off になり、
+          # Worker 側の WEB_SYNC_MODE/LIVE_PROGRESS_MODE（wrangler.jsonc env.prod）
+          # だけではライブ進捗が表示されない。配備時に落とさないこと。
+          VITE_WEB_SYNC_MODE: primary
         run: |
           pnpm lint
           pnpm typecheck

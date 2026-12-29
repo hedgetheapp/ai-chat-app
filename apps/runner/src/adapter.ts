@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { processGroupHasLiveMembers } from "./state-files";
-import type { ClaimResponse, LimitBreakdown, SessionOutcome } from "./worker-api";
+import type { ClaimResponse, HistoryEntry, LimitBreakdown, SessionOutcome } from "./worker-api";
 
 /**
  * 実行中イベントの公開用進捗。phase はプロバイダーが公開する作業段階、
@@ -16,7 +16,27 @@ export type ProgressEvent = {
   stepKind?: "thought" | "summary";
 };
 
+export type CommittedInfo = {
+  jobId: string;
+  /** The runner execution session that generated this result, never the provider session. */
+  executionSessionId?: string;
+  requestMessageId: string;
+  resultMessageId: string;
+  syncedHistoryFingerprint: string;
+  syncedThroughTurnSeq: number;
+  syncedThroughServerSeq: number;
+};
+
+export type ExecutionContextFetch = {
+  fetchFullHistory(): Promise<
+    | { kind: "ok"; entries: HistoryEntry[] }
+    | { kind: "too_large"; entry: Pick<HistoryEntry, "id" | "turn_seq" | "server_seq"> }
+    | { kind: "failed"; reason: string }
+  >;
+};
+
 export type ExecutionInput = {
+  contextFetch?: ExecutionContextFetch;
   jobId: string;
   providerId: string;
   claim: ClaimResponse;
@@ -58,6 +78,7 @@ export interface ExecutionHandle {
 export interface ProviderAdapter {
   readonly providerId: string;
   start(input: ExecutionInput): ExecutionHandle;
+  confirmCommitted?(info: CommittedInfo): Promise<void> | void;
 }
 
 export function processExecutionHandle(

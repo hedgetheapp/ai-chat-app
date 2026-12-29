@@ -480,4 +480,89 @@ describe("T-09 B1 メッセージ受付", () => {
     },
     testTimeout,
   );
+
+  function sync({ conversationId }: Fixtures) {
+    return app.request(
+      `${PUBLIC_ORIGIN}/api/v1/conversations/${conversationId}/sync?after_seq=0`,
+      {
+        method: "GET",
+        headers: { Cookie: cookie, Origin: PUBLIC_ORIGIN },
+      },
+      harness.env,
+    );
+  }
+
+  test(
+    "引用つき投稿で同一会話の実在メッセージを参照すると同期応答に quote_message_id が返る",
+    async () => {
+      const fixtures = await seedFixtures(harness.appDb);
+      const targetBody = messageBody(fixtures);
+      const targetRes = await post(fixtures, targetBody);
+      expect(targetRes.status).toBe(200);
+
+      const quotedBody = {
+        ...messageBody(fixtures),
+        quote_message_id: targetBody.message_id,
+      };
+      const quotedRes = await post(fixtures, quotedBody);
+      expect(quotedRes.status).toBe(200);
+
+      const syncRes = await sync(fixtures);
+      expect(syncRes.status).toBe(200);
+      const syncJson = (await syncRes.json()) as {
+        messages: Array<{ id: string; quote_message_id: string | null }>;
+      };
+      expect(syncJson.messages.find((m) => m.id === targetBody.message_id)?.quote_message_id).toBe(
+        null,
+      );
+      expect(syncJson.messages.find((m) => m.id === quotedBody.message_id)?.quote_message_id).toBe(
+        targetBody.message_id,
+      );
+
+      // 同一内容の再送は冪等に同じ ACK を返す。
+      const retry = await post(fixtures, quotedBody);
+      expect(retry.status).toBe(200);
+      expect(await retry.json()).toEqual(await quotedRes.json());
+    },
+    testTimeout,
+  );
+
+  test(
+    "不正な quote_message_id（不存在・他会話・空文字・非文字列）は投稿を失敗させず null になる",
+    async () => {
+      const fixtures = await seedFixtures(harness.appDb);
+      const otherFixtures = await seedFixtures(harness.appDb);
+      const otherBody = messageBody(otherFixtures);
+      expect((await post(otherFixtures, otherBody)).status).toBe(200);
+
+      const cases = [
+        { label: "nonexistent", quote_message_id: fixtureId() },
+        { label: "other_conversation", quote_message_id: otherBody.message_id },
+        { label: "empty", quote_message_id: "   " },
+        { label: "non_string", quote_message_id: 12345 },
+      ];
+      const postedIds: string[] = [];
+      for (const testCase of cases) {
+        const body = {
+          ...messageBody(fixtures),
+          quote_message_id: testCase.quote_message_id,
+        };
+        const res = await post(fixtures, body);
+        expect(res.status, testCase.label).toBe(200);
+        postedIds.push(body.message_id);
+      }
+
+      const syncRes = await sync(fixtures);
+      expect(syncRes.status).toBe(200);
+      const syncJson = (await syncRes.json()) as {
+        messages: Array<{ id: string; quote_message_id: string | null }>;
+      };
+      for (const id of postedIds) {
+        const msg = syncJson.messages.find((m) => m.id === id);
+        expect(msg, id).toBeDefined();
+        expect(msg?.quote_message_id, id).toBe(null);
+      }
+    },
+    testTimeout,
+  );
 });

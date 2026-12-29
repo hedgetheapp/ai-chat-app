@@ -183,6 +183,8 @@ function parseConfirmedMessage(raw: unknown): ConfirmedMessage | null {
       ? (raw.delivery_status as MessageDeliveryStatus)
       : null;
   const jobId = asNullableString(raw.job_id);
+  const quoteMessageId =
+    raw.quote_message_id === undefined ? null : asNullableString(raw.quote_message_id);
   const structuredActionsJson =
     raw.structured_actions_json === undefined
       ? null
@@ -201,6 +203,7 @@ function parseConfirmedMessage(raw: unknown): ConfirmedMessage | null {
     contentMd === null ||
     !deliveryStatus ||
     jobId === undefined ||
+    quoteMessageId === undefined ||
     structuredActionsJson === undefined ||
     !createdAt ||
     !updatedAt
@@ -219,6 +222,7 @@ function parseConfirmedMessage(raw: unknown): ConfirmedMessage | null {
     content_md: contentMd,
     delivery_status: deliveryStatus,
     job_id: jobId,
+    quote_message_id: quoteMessageId,
     structured_actions_json: structuredActionsJson,
     public_steps: raw.public_steps === undefined ? null : parsePublicSteps(raw.public_steps),
     created_at: createdAt,
@@ -283,6 +287,9 @@ function parseSyncJobSnapshot(raw: unknown): SyncJobSnapshot | null {
     // 旧 Worker は送らないため、欠落・不正は null として寛容に扱う。
     live_phase: asNullableString(raw.live_phase) ?? null,
     live_summary: asNullableString(raw.live_summary) ?? null,
+    live_generation: asSafeNonNegativeInt(raw.live_generation),
+    live_seq: asSafeNonNegativeInt(raw.live_seq),
+    job_generation: asSafeNonNegativeInt(raw.job_generation),
     ...parsePublicJobFields(raw),
     target_member_id: asNullableString(raw.target_member_id) ?? null,
   };

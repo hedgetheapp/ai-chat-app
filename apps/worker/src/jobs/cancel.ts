@@ -6,7 +6,7 @@ import {
   auditInsertStatementGuarded,
 } from "../observability/audit";
 import type { BudgetTracker } from "../observability/budget";
-import { notifyJobCancel } from "../runner-hub";
+import { notifyJobCancel, notifySeatJobCancel } from "../runner-hub";
 import { newId, type RouteOptions } from "../settings/members";
 import { notifyConversationChanged } from "../web-sync-notify";
 import {
@@ -83,6 +83,8 @@ export function registerCancelRoutes(
         }
         if (results.at(-1)?.meta.changes === 1) {
           await notifyJobCancel(c.env, { job_id: id });
+          // U2: 席宛て（muse_gadget）の取消を席へも知らせる。宛先は保持している job 行の provider_id。
+          await notifySeatJobCancel(c.env, { job_id: id, provider_id: job.provider_id });
           try {
             await notifyConversationChanged(c.env, [job.conversation_id]);
           } catch {
@@ -136,6 +138,9 @@ export function registerCancelRoutes(
         budget.recordD1("audit", auditMeta?.rows_read ?? 0, auditMeta?.rows_written ?? 0);
       }
       if (results.at(-1)?.meta.changes === 1) {
+        // U2: 即時取消の確定分岐。席宛て（muse_gadget）の時だけ席へ取消合図を送る
+        // （runner への通知は足さない。宛先は保持している job 行の provider_id）。
+        await notifySeatJobCancel(c.env, { job_id: id, provider_id: job.provider_id });
         // 到達記録（system 発言）の確定後に、その会話の変更を通知する（親へは通知しない）。
         try {
           await notifyConversationChanged(c.env, [job.conversation_id]);

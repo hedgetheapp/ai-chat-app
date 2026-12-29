@@ -94,7 +94,13 @@
         "PUBLIC_ORIGIN": "https://ai-chat-app-worker-prod.taskfulness-sync.workers.dev",
         // T-31 項目4(c)（2026-12-24 本人決定）：Runner WS の最大接続時間を1か月（30日）にする。
         // 未設定時はコード既定の24時間（runner-hub.ts の DEFAULT_MAX_CONNECTION_MS）。
-        "RUNNER_WS_MAX_CONNECTION_MS": "2592000000"
+        "RUNNER_WS_MAX_CONNECTION_MS": "2592000000",
+        // ライブ進捗の本番 on（2026-12-29 本人承認、LIVEIMPL ライン）。
+        // WEB_SYNC_MODE=primary と対でないと LIVE_PROGRESS_MODE=on は shadow へ倒れる。
+        // Web 側もビルド時 env VITE_WEB_SYNC_MODE=primary が必須（deploy.yml で指定）。
+        // この2変数を外すと本番のライブ進捗が off に戻るため、通常配備で落とさないこと。
+        "WEB_SYNC_MODE": "primary",
+        "LIVE_PROGRESS_MODE": "on"
       },
       // 10 回 / 60 秒は判断3 で確定（2026-12-19）。
       "ratelimits": [
