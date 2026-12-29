@@ -969,14 +969,21 @@ export type ApproveJobResult = {
 
 // U-28 §2.1: the two input modes are exclusive. `approval_source: "job_detail"`
 // is the only source that may omit `approval_message_id`; specifying both, or
-// an unknown source, is a client-side input error and nothing is sent.
+// an unknown source, is a client-side input error and nothing is sent. The
+// parameter type itself is a discriminated union so the exclusivity also
+// holds at compile time; the runtime checks below stay as a guard for
+// untyped callers.
+export type ApproveJobParams = {
+  readonly operationId: string;
+} & (
+  | { readonly approvalMessageId: string; readonly approvalSource?: never }
+  | { readonly approvalMessageId?: never; readonly approvalSource: "job_detail" }
+  | { readonly approvalMessageId?: never; readonly approvalSource?: never }
+);
+
 export async function approveJobApi(
   jobId: string,
-  params: {
-    readonly operationId: string;
-    readonly approvalMessageId?: string;
-    readonly approvalSource?: string;
-  },
+  params: ApproveJobParams,
   signal?: AbortSignal,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<ApproveJobResult> {

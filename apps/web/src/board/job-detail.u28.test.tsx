@@ -1027,15 +1027,42 @@ describe("U-28 instant approve (job_detail mode)", () => {
     expect(await bar.findByText(/承認結果を確認できませんでした/)).toBeTruthy();
     expect(bar.queryByText(/最新の状態を表示しています/)).toBeNull();
     expect(stored()).not.toBeNull();
+    // Terminal is confirmed by the re-check, and the detail GET now returns
+    // the real terminal state: only once that state is on screen may the
+    // "latest state is displayed" notice appear (outside the action bar,
+    // which unmounts with the waiting state).
     mocks.targetState.mockResolvedValue({
       jobStatus: "completed",
       target: { state: "explicit_null" },
     });
+    mocks.read.mockResolvedValue(fixture("completed", true, { job: { result_message_id: "r" } }));
     fireEvent.click(bar.getByRole("button", { name: "承認結果を再確認" }));
     expect(
-      await bar.findByText(/状態が変わっていました。最新の状態を表示しています。/),
+      await screen.findByText(/状態が変わっていました。最新の状態を表示しています。/),
     ).toBeTruthy();
     expect(stored()).toBeNull();
+    expect(screen.queryByRole("button", { name: "✓ 承認する" })).toBeNull();
+  });
+
+  it("keeps approval disabled after invalid_state when the display re-read fails", async () => {
+    mocks.approve.mockRejectedValue(refusal("invalid_state"));
+    mocks.targetState.mockResolvedValue({
+      jobStatus: "completed",
+      target: { state: "explicit_null" },
+    });
+    await mountVerified();
+    const bar = footer();
+    mocks.read.mockRejectedValue(new Error("offline"));
+    fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
+    expect(await bar.findByText(/最新の状態を取得しています/)).toBeTruthy();
+    // The record itself is terminated (terminal state confirmed), but the
+    // approval must not be re-enabled and the latest state must not be
+    // claimed as displayed while the screen still shows waiting_approval.
+    expect(stored()).toBeNull();
+    expect(bar.queryByText(/最新の状態を表示しています/)).toBeNull();
+    expect((bar.getByRole("button", { name: "✓ 承認する" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 
   it("keeps the same operation_id on fingerprint_mismatch and never reissues", async () => {
@@ -1058,5 +1085,170 @@ describe("U-28 instant approve (job_detail mode)", () => {
     fireEvent.click(bar.getByRole("button", { name: "✓ 承認する" }));
     expect(await bar.findByText(/承認結果を確認できませんでした/)).toBeTruthy();
     expect(stored()).not.toBeNull();
+  });
+});
+
+describe(
+  "U-28 review fixes (recovery independent of the waiting-only action bar)",
+  { timeout: 30000 },
+  () => {
+  const mark = { kind: "document_revision", document_id: "rev-1", revision: 3 };
+  const key = "ai-chat-app:u28:unconfirmed-approval:job-test";
+  const success = { status: "completed", successor_job_id: "job-next" };
+
+  function seedRecord(operationId = "op-seeded") {
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({
+        job_id: "job-test",
+        operation_id: operationId,
+        approval_source: "job_detail",
+        document_id: "rev-1",
+        revision: 3,
+      }),
+    );
+  }
+  function stored(): { operation_id: string } | null {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  }
+  function mountStatus(status: string) {
+    return mount(status, "drawer", true, {
+      job: { result_message_id: "request-msg", verified_approval_target: mark },
+    });
+  }
+
+  it.each(["completed", "cancelled"])(
+    "recovers a seeded record on revisit even though the job is already %s",
+    async (status) => {
+      seedRecord();
+      mocks.approve.mockResolvedValue(success);
+      mountStatus(status);
+      await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 5000 });
+      expect(mocks.approve.mock.calls[0]?.[1]).toEqual(
+        expect.objectContaining({ operationId: "op-seeded", approvalSource: "job_detail" }),
+      );
+      await waitFor(() => expect(stored()).toBeNull(), { timeout: 5000 });
+    },
+  );
+
+  it("offers a manual recheck in a terminal state and resolves with the same ID", async () => {
+    seedRecord();
+    mocks.approve.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(success);
+    mountStatus("completed");
+    const bar = within(await screen.findByTestId("s13-actions"));
+    const recheck = await bar.findByRole("button", { name: "承認結果を再確認" });
+    expect(stored()?.operation_id).toBe("op-seeded");
+    fireEvent.click(recheck);
+    await waitFor(() => expect(stored()).toBeNull(), { timeout: 5000 });
+    expect(mocks.approve).toHaveBeenCalledTimes(2);
+    expect(mocks.approve.mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({ operationId: "op-seeded" }),
+    );
+    expect(bar.queryByRole("button", { name: "承認結果を再確認" })).toBeNull();
+  });
+
+  it("resends the same ID when connectivity returns (online) in the detail", async () => {
+    seedRecord();
+    mocks.approve.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(success);
+    mountStatus("waiting_approval");
+    const bar = within(await screen.findByTestId("s13-actions"));
+    await bar.findByRole("button", { name: "承認結果を再確認" });
+    expect(mocks.approve).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => expect(stored()).toBeNull(), { timeout: 5000 });
+    expect(mocks.approve).toHaveBeenCalledTimes(2);
+    expect(mocks.approve.mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({ operationId: "op-seeded" }),
+    );
+  });
+
+  it("keeps the confirmed success visible after the detail re-read shows completed", async () => {
+    mocks.approve.mockResolvedValue(success);
+    const view = mountStatus("waiting_approval");
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    mocks.read.mockResolvedValue(fixture("completed", true, { job: { result_message_id: "r" } }));
+    const bar = within(view.container).getByTestId("s13-actions");
+    fireEvent.click(within(bar).getByRole("button", { name: "✓ 承認する" }));
+    // The waiting-only action bar unmounts; the confirmed result stays.
+    expect(await screen.findByText("承認しました")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "✓ 承認する" })).toBeNull();
+    expect(stored()).toBeNull();
+  });
+
+  it("keeps the confirmed success visible when the detail re-read fails", async () => {
+    mocks.approve.mockResolvedValue(success);
+    const view = mountStatus("waiting_approval");
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    mocks.read.mockRejectedValue(new Error("offline"));
+    const bar = within(view.container).getByTestId("s13-actions");
+    fireEvent.click(within(bar).getByRole("button", { name: "✓ 承認する" }));
+    expect(await within(bar).findByRole("button", { name: "承認しました" })).toBeTruthy();
+    expect(stored()).toBeNull();
+  });
+
+  it("notifies the board on success directly, not via the detail re-read", async () => {
+    mocks.approve.mockResolvedValue(success);
+    const view = mountStatus("waiting_approval");
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    const bar = within(view.container).getByTestId("s13-actions");
+    fireEvent.click(within(bar).getByRole("button", { name: "✓ 承認する" }));
+    await within(bar).findByRole("button", { name: "承認しました" });
+    expect(mocks.idle).toHaveBeenCalledWith("p", "job-test", true);
+  });
+
+  it("still notifies the board when the detail is closed before the success arrives", async () => {
+    let resolveApprove: ((value: typeof success) => void) | undefined;
+    mocks.approve.mockImplementation(
+      () =>
+        new Promise<typeof success>((resolve) => {
+          resolveApprove = resolve;
+        }),
+    );
+    const view = mountStatus("waiting_approval");
+    await screen.findByRole("region", { name: "確認してほしい内容" });
+    const bar = within(view.container).getByTestId("s13-actions");
+    fireEvent.click(within(bar).getByRole("button", { name: "✓ 承認する" }));
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    view.unmount();
+    resolveApprove?.(success);
+    await waitFor(() => expect(mocks.idle).toHaveBeenCalledWith("p", "job-test", true), { timeout: 5000 });
+    expect(stored()).toBeNull();
+  });
+
+  it("two screens sharing one storage never save or send a second operation_id", async () => {
+    let resolveApprove: ((value: typeof success) => void) | undefined;
+    mocks.approve.mockImplementation(
+      () =>
+        new Promise<typeof success>((resolve) => {
+          resolveApprove = resolve;
+        }),
+    );
+    const first = mountStatus("waiting_approval");
+    await screen.findAllByRole("region", { name: "確認してほしい内容" });
+    const second = mountStatus("waiting_approval");
+    await screen.findAllByRole("region", { name: "確認してほしい内容" });
+    const barA = within(first.container).getByTestId("s13-actions");
+    fireEvent.click(within(barA).getByRole("button", { name: "✓ 承認する" }));
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    const saved = stored();
+    expect(saved?.operation_id).toBeTruthy();
+    // The second screen adopts the stored record: its approve is suppressed
+    // and it does not generate, save or send another ID.
+    const barB = within(second.container).getByTestId("s13-actions");
+    await waitFor(
+      () =>
+        expect(
+          (within(barB).getByRole("button", {
+            name: /✓ 承認する|承認しています…/,
+          }) as HTMLButtonElement).disabled,
+        ).toBe(true),
+      { timeout: 5000 },
+    );
+    expect(within(barB).getByRole("button", { name: "承認結果を再確認" })).toBeTruthy();
+    expect(stored()?.operation_id).toBe(saved!.operation_id);
+    resolveApprove?.(success);
+    await waitFor(() => expect(stored()).toBeNull(), { timeout: 5000 });
+    expect(mocks.approve).toHaveBeenCalledTimes(1);
   });
 });

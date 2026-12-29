@@ -1,6 +1,12 @@
 import { Link } from "@tanstack/react-router";
-import { useContext, useEffect, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useOpenJobDetail } from "../board";
+import { resolveUnconfirmedApproval } from "../board/approval-recovery";
+import {
+  loadUnconfirmedApproval,
+  subscribeUnconfirmedApprovals,
+  unconfirmedApprovalsVersion,
+} from "../board/approval-unconfirmed";
 import { BoardProject } from "../board/pane";
 import { beginRead, operationsFor } from "../board/store";
 import { ActualDuration, OngoingElapsed } from "../components/time";
@@ -137,6 +143,79 @@ export function JobStatusBar({
     }
     return ok;
   };
+  // U-28 §5: an unconfirmed instant-approval record for a job in this
+  // conversation is recovered from here too — reopening the conversation or
+  // regaining connectivity resends the same operation_id — and while the
+  // record exists the competing reject action below is suppressed. The
+  // version subscription re-renders this bar when a record is saved or
+  // cleared anywhere (detail screen, another tab), so suppression lifts as
+  // soon as the outcome is confirmed.
+  const unconfirmedVersion = useSyncExternalStore(
+    subscribeUnconfirmedApprovals,
+    unconfirmedApprovalsVersion,
+    () => 0,
+  );
+  void unconfirmedVersion;
+  const approvalAttempted = useRef(new Map<string, string>());
+  const approvalInFlight = useRef(new Set<string>());
+  const approvalOnlinePending = useRef(new Set<string>());
+  const recoverApproval = async (job: SyncJobSnapshot, viaOnline = false) => {
+    const rec = loadUnconfirmedApproval(job.job_id);
+    if (!rec) return;
+    if (approvalInFlight.current.has(job.job_id)) {
+      // An "online" that arrives mid-attempt must not be swallowed by the
+      // in-flight dedupe: retry once the current attempt settles.
+      if (viaOnline) approvalOnlinePending.current.add(job.job_id);
+      return;
+    }
+    approvalInFlight.current.add(job.job_id);
+    try {
+      await resolveUnconfirmedApproval(rec);
+      recheck(project, job.job_id);
+      try {
+        await syncAction(job);
+      } catch {
+        // The record state already reflects the outcome; a failed re-sync only
+        // leaves the displayed snapshot stale, as with other job actions.
+      }
+    } finally {
+      approvalInFlight.current.delete(job.job_id);
+      if (approvalOnlinePending.current.delete(job.job_id)) {
+        const current = jobsRef.current.find((item) => item.job_id === job.job_id);
+        if (current && loadUnconfirmedApproval(job.job_id)) {
+          void recoverApprovalRef.current(current);
+        }
+      }
+    }
+  };
+  const recoverApprovalRef = useRef(recoverApproval);
+  useEffect(() => {
+    recoverApprovalRef.current = recoverApproval;
+  });
+  const jobsRef = useRef(jobs);
+  useEffect(() => {
+    jobsRef.current = jobs;
+  });
+  useEffect(() => {
+    for (const job of jobs) {
+      if (job.status !== "waiting_approval") continue;
+      const rec = loadUnconfirmedApproval(job.job_id);
+      if (!rec || approvalAttempted.current.get(job.job_id) === rec.operation_id) continue;
+      approvalAttempted.current.set(job.job_id, rec.operation_id);
+      void recoverApprovalRef.current(job);
+    }
+  }, [jobs, unconfirmedVersion]);
+  useEffect(() => {
+    const onOnline = () => {
+      for (const job of jobsRef.current) {
+        if (job.status === "waiting_approval" && loadUnconfirmedApproval(job.job_id)) {
+          void recoverApprovalRef.current(job, true);
+        }
+      }
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []);
   useEffect(() => {
     if (!proof || hasSyncError || !hasCaughtUpToBoundary || isSyncing) return;
     const { previous, version } = proof;
@@ -242,6 +321,9 @@ export function JobStatusBar({
   const runJobAction = async (jobId: string, action: "cancel" | "reject" | "confirm-handoff") => {
     const job = jobs.find((j) => j.job_id === jobId);
     if (!job || (action === "cancel" && guarded(job))) return;
+    // §5: while an instant approval for this job is unconfirmed, the reject
+    // must not race it; suppression lifts when the record is resolved.
+    if (action === "reject" && loadUnconfirmedApproval(jobId)) return;
     const operation = channel.beginOperation(job, action);
     if (!operation) return;
 
@@ -398,6 +480,9 @@ export function JobStatusBar({
             const canConfirmHandoff = job.status === "handoff" || job.status === "manual_review";
             const jobReason = publicJobReason(job);
             const jobFeedback = pendingOperations.get(job.job_id);
+            const approvalUnconfirmed = canApproveReject
+              ? loadUnconfirmedApproval(job.job_id)
+              : null;
             const outcome = jobFeedback?.outcome;
             const refusal = jobRefusals.get(job.job_id);
             const sourceMember = job.baton_source_member_id
@@ -496,7 +581,7 @@ export function JobStatusBar({
                         <Button
                           variant="outline"
                           size="sm"
-                          disabled={!!jobFeedback}
+                          disabled={!!jobFeedback || !!approvalUnconfirmed}
                           data-testid={`job-reject-${job.job_id}`}
                           onClick={() => void runJobAction(job.job_id, "reject")}
                         >
@@ -562,6 +647,12 @@ export function JobStatusBar({
                   // 横断参照先や自由文から、書込の対象・理由を推定しない。
                   <p id={`job-approval-unverified-${job.job_id}`} className="text-muted-foreground">
                     書き込みの対象と理由を確認できないため、承認できません。
+                  </p>
+                ) : null}
+
+                {approvalUnconfirmed ? (
+                  <p role="status" className="text-muted-foreground">
+                    承認結果が未確認のため、結果が確定するまで却下はできません。
                   </p>
                 ) : null}
 

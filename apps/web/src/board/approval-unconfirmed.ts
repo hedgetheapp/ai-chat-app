@@ -5,6 +5,12 @@
 // approval_target_changed with confirmed target expiry, or invalid_state with
 // a confirmed terminal job state). Network failures, 5xx and uninterpretable
 // responses never remove it.
+//
+// §4-2/§5 multi-tab rule: a job that already holds an unconfirmed record must
+// never be overwritten by a different operation_id, and a terminal outcome
+// may only remove the record for its own operation_id. Another tab (or
+// another mounted screen in this tab) may hold the record; callers re-read
+// storage before saving or clearing instead of trusting local state.
 
 export type UnconfirmedApproval = {
   job_id: string;
@@ -17,6 +23,7 @@ export type UnconfirmedApproval = {
 };
 
 const keyFor = (jobId: string) => `ai-chat-app:u28:unconfirmed-approval:${jobId}`;
+const KEY_PREFIX = "ai-chat-app:u28:unconfirmed-approval:";
 
 function storage(): Storage | null {
   try {
@@ -68,25 +75,74 @@ export function loadUnconfirmedApproval(jobId: string): UnconfirmedApproval | nu
   }
 }
 
-/** Returns false when persistence failed; the caller must not send (§4-2). */
+// Change notification so every mounted screen (job detail, conversation job
+// status bar, another detail instance) observes saves/clears made elsewhere
+// in this tab. Cross-tab changes arrive through the window "storage" event,
+// which fires only in the *other* tabs, and are folded into the same counter.
+const listeners = new Set<() => void>();
+let version = 0;
+function notifyUnconfirmedChanged(): void {
+  version += 1;
+  for (const listener of [...listeners]) listener();
+}
+
+export function subscribeUnconfirmedApprovals(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function unconfirmedApprovalsVersion(): number {
+  return version;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key === null || event.key.startsWith(KEY_PREFIX)) notifyUnconfirmedChanged();
+  });
+}
+
+/**
+ * Returns false when persistence failed; the caller must not send (§4-2).
+ * Also returns false — without overwriting — when a *different* operation_id
+ * is already recorded for this job (§5: never save/send a second ID while an
+ * unconfirmed record exists). Re-saving the same operation_id is idempotent.
+ */
 export function saveUnconfirmedApproval(record: UnconfirmedApproval): boolean {
+  const existing = loadUnconfirmedApproval(record.job_id);
+  if (existing && existing.operation_id !== record.operation_id) return false;
   const store = storage();
   if (!store) return false;
   try {
     store.setItem(keyFor(record.job_id), JSON.stringify(record));
-    return true;
   } catch {
     return false;
   }
+  if (!existing || existing.operation_id !== record.operation_id) notifyUnconfirmedChanged();
+  return true;
 }
 
-export function clearUnconfirmedApproval(jobId: string): void {
+/**
+ * Removes the record for this job. When `operationId` is given, only the
+ * record carrying that exact operation_id is removed: a late-arriving
+ * outcome for an older operation must not erase a newer record saved by
+ * another screen (§5). Returns true when a record was actually removed.
+ */
+export function clearUnconfirmedApproval(jobId: string, operationId?: string): boolean {
   const store = storage();
-  if (!store) return;
+  if (!store) return false;
+  if (operationId !== undefined) {
+    const existing = loadUnconfirmedApproval(jobId);
+    if (!existing || existing.operation_id !== operationId) return false;
+  }
   try {
     store.removeItem(keyFor(jobId));
   } catch {
     // A failed removal leaves the record for a later resend; it must not turn
     // a confirmed outcome into an error.
+    return false;
   }
+  notifyUnconfirmedChanged();
+  return true;
 }

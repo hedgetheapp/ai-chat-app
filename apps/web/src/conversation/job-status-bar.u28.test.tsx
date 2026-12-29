@@ -1,0 +1,195 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ConfirmedMessage } from "../lib/outbox";
+import { JobStatusBar } from "./job-status-bar";
+import type { SyncJobSnapshot } from "./types";
+
+const mocks = vi.hoisted(() => ({
+  approve: vi.fn(),
+  reject: vi.fn(),
+  recheck: vi.fn(),
+  sync: vi.fn(async () => true),
+  channelSnapshot: {
+    pendingOperations: new Map(),
+    jobRefusals: new Map(),
+    isSyncing: false,
+  },
+}));
+
+vi.mock("../board", () => ({ useOpenJobDetail: () => () => {} }));
+vi.mock("../board/pane", async () => {
+  const React = await import("react");
+  return { BoardProject: React.createContext<string | null>(null) };
+});
+vi.mock("../board/store", () => ({
+  beginRead: () => 1,
+  operationsFor: () => ({
+    beginCancel: vi.fn(),
+    finishCancel: vi.fn(),
+    permits: () => true,
+    subscribeOperation: () => () => {},
+    verifyOperation: vi.fn(),
+    recheck: mocks.recheck,
+    confirmConversation: vi.fn(),
+  }),
+}));
+vi.mock("../frame", () => ({ useOutboxEngine: () => ({}) }));
+vi.mock("../components/time", () => ({
+  ActualDuration: () => null,
+  OngoingElapsed: () => null,
+}));
+vi.mock("./stage-one", () => ({
+  SmallAvatar: () => null,
+  StageFields: () => null,
+  stageFieldsOf: () => ({}),
+}));
+vi.mock("./sync-session", () => ({
+  conversationSession: () => ({
+    subscribe: () => () => {},
+    snapshot: () => mocks.channelSnapshot,
+    beginOperation: () => null,
+  }),
+}));
+vi.mock("./api", () => {
+  class ConversationApiError extends Error {
+    status: number;
+    code: string;
+    constructor(message: string, status: number, code: string) {
+      super(message);
+      this.status = status;
+      this.code = code;
+    }
+  }
+  return {
+    ConversationApiError,
+    approveJobApi: mocks.approve,
+    rejectJobApi: mocks.reject,
+    cancelJobApi: vi.fn(),
+    confirmHandoffJobApi: vi.fn(),
+    fetchConversations: vi.fn(async () => []),
+    isExplicitJobRefusal: () => false,
+  };
+});
+
+const origin: ConfirmedMessage = {
+  id: "msg-1",
+  conversation_id: "conv-main",
+  project_id: null,
+  server_seq: 1,
+  turn_seq: 1,
+  sender_type: "user",
+  sender_member_id: null,
+  content_md: "ユーザー発言",
+  delivery_status: "accepted",
+  job_id: null,
+  structured_actions_json: null,
+  created_at: "2026-12-15T01:02:03.000Z",
+  updated_at: "2026-12-15T01:02:03.000Z",
+};
+
+const waitingJob: SyncJobSnapshot = {
+  job_id: "job-wait",
+  message_id: "msg-1",
+  turn_seq: 1,
+  status: "waiting_approval",
+  cancel_requested: false,
+  baton_source_type: "user_instruction",
+  baton_source_member_id: null,
+  baton_source_job_id: null,
+  result_message_id: null,
+  error_code: null,
+  error_message: null,
+  started_at: null,
+  ended_at: null,
+  updated_at: "2026-12-15T01:02:10.000Z",
+};
+
+const KEY = "ai-chat-app:u28:unconfirmed-approval:job-wait";
+const success = { status: "completed", successor_job_id: "job-next" };
+
+function seedRecord(operationId = "op-seeded") {
+  window.localStorage.setItem(
+    KEY,
+    JSON.stringify({
+      job_id: "job-wait",
+      operation_id: operationId,
+      approval_source: "job_detail",
+      document_id: "rev-1",
+      revision: 3,
+    }),
+  );
+}
+
+function mountBar() {
+  return render(
+    <JobStatusBar
+      originMessage={origin}
+      jobs={[waitingJob]}
+      confirmedRows={[]}
+      membersById={new Map()}
+      projects={[]}
+      isMainConversation={false}
+      isArchived={false}
+      hasZeroEnabledProviders={false}
+      hasCaughtUpToBoundary
+      hasSyncError={false}
+      frozenNowMs={null}
+      onSyncNow={mocks.sync}
+    />,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+  vi.clearAllMocks();
+});
+
+describe(
+  "U-28 conversation side: unconfirmed approval recovery and reject suppression",
+  { timeout: 30000 },
+  () => {
+  it("suppresses reject while unconfirmed, recovers on revisit with the same ID, then lifts suppression", async () => {
+    seedRecord();
+    mocks.approve.mockResolvedValue(success);
+    mountBar();
+    const reject = screen.getByTestId("job-reject-job-wait") as HTMLButtonElement;
+    expect(reject.disabled).toBe(true);
+    expect(screen.getByText(/承認結果が未確認のため/)).toBeTruthy();
+    // Reopening the conversation resends the saved operation_id.
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 20000 });
+    expect(mocks.approve.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({ operationId: "op-seeded", approvalSource: "job_detail" }),
+    );
+    await waitFor(() => expect(window.localStorage.getItem(KEY)).toBeNull(), { timeout: 20000 });
+    // Once the outcome is confirmed, the reject suppression is lifted.
+    await waitFor(() => expect(reject.disabled).toBe(false), { timeout: 20000 });
+    expect(mocks.reject).not.toHaveBeenCalled();
+  });
+
+  it("never sends a reject while the approval outcome is still unconfirmed", async () => {
+    seedRecord("op-pending");
+    mocks.approve.mockImplementation(() => new Promise(() => {}));
+    mountBar();
+    const reject = screen.getByTestId("job-reject-job-wait") as HTMLButtonElement;
+    expect(reject.disabled).toBe(true);
+    fireEvent.click(reject);
+    expect(mocks.reject).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(KEY)).not.toBeNull();
+  });
+
+  it("resends the same ID when connectivity returns (online)", async () => {
+    seedRecord("op-online");
+    mocks.approve.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(success);
+    mountBar();
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(1), { timeout: 20000 });
+    expect(window.localStorage.getItem(KEY)).not.toBeNull();
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => expect(mocks.approve).toHaveBeenCalledTimes(2), { timeout: 20000 });
+    expect(mocks.approve.mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({ operationId: "op-online" }),
+    );
+    await waitFor(() => expect(window.localStorage.getItem(KEY)).toBeNull(), { timeout: 20000 });
+  });
+});
