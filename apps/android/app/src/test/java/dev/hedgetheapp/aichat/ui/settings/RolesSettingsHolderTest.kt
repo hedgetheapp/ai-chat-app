@@ -58,4 +58,67 @@ class RolesSettingsHolderTest {
         val next = held.withWriteResult(ApiResult.Err(HttpKind.CLIENT_ERROR, 400, null))
         assertTrue(next.writeUncertain)
     }
+
+    @Test fun refreshAfterHoldDiscardsCreateFormSoItCannotResend() {
+        // 必須5：保留解除は一覧確認と分離する。作成フォームを保持したまま解くと
+        // 同じ入力を再送して重複登録できるため、取得成功でフォームは閉じる。
+        val held = RolesState(
+            loaded = true,
+            loading = true,
+            writeUncertain = true,
+            editor = RoleEdit(null, "新しい役割", "説明", "プロンプト"),
+            editorError = "通信の成否を確認できません",
+        )
+        val refreshed = held.withRefreshedRoles(listOf(role("created", 0)))
+        assertFalse(refreshed.writeUncertain)
+        assertEquals(null, refreshed.editor)
+        assertEquals(null, refreshed.editorError)
+        assertEquals(listOf("created"), refreshed.roles.map { it.id })
+    }
+
+    @Test fun refreshWithoutHoldKeepsEditor() {
+        val editing = RolesState(
+            loaded = true,
+            loading = true,
+            editor = RoleEdit("a", "A", "", ""),
+        )
+        val refreshed = editing.withRefreshedRoles(listOf(role("a", 0)))
+        assertEquals("a", refreshed.editor?.id)
+    }
+
+    // 必須16：同順位を含む一覧での移動計画。
+    @Test fun movePlanSwapsWhenBothSortOrdersAreUnique() {
+        val roles = listOf(role("a", 0), role("b", 1), role("c", 2))
+        assertEquals(
+            listOf("a" to 1L, "b" to 0L),
+            roleMovePlan(roles, from = 0, delta = 1),
+        )
+    }
+
+    @Test fun movePlanRenumbersWhenNeighborSortOrderIsShared() {
+        // レビュー再現例：C(0) A(1) B(1) で C を1回下げると A C B になる。
+        // 単純交換では B まで巻き込んで A B C になってしまう。
+        val roles = listOf(role("c", 0), role("a", 1), role("b", 1))
+        val plan = roleMovePlan(roles, from = 0, delta = 1)!!
+        val after = roles.map { r -> r.copy(sortOrder = plan.toMap()[r.id] ?: r.sortOrder) }
+            .sortedWith(compareBy({ it.sortOrder }, { it.id }))
+        assertEquals(listOf("a", "c", "b"), after.map { it.id })
+    }
+
+    @Test fun movePlanRenumbersWhenOwnSortOrderIsShared() {
+        // 自分の順位を別の役割が共有している場合も交換では保証できない。
+        val roles = listOf(role("a", 1), role("b", 1), role("c", 2))
+        val plan = roleMovePlan(roles, from = 1, delta = 1)!!
+        val after = roles.map { r -> r.copy(sortOrder = plan.toMap()[r.id] ?: r.sortOrder) }
+            .sortedWith(compareBy({ it.sortOrder }, { it.id }))
+        assertEquals(listOf("a", "c", "b"), after.map { it.id })
+    }
+
+    @Test fun movePlanRenumbersForEqualSortOrders() {
+        val roles = listOf(role("a", 1), role("b", 1))
+        val plan = roleMovePlan(roles, from = 0, delta = 1)!!
+        val after = roles.map { r -> r.copy(sortOrder = plan.toMap()[r.id] ?: r.sortOrder) }
+            .sortedWith(compareBy({ it.sortOrder }, { it.id }))
+        assertEquals(listOf("b", "a"), after.map { it.id })
+    }
 }

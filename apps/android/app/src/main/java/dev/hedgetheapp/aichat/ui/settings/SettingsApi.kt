@@ -127,6 +127,33 @@ internal fun parseCancelJobReceipt(raw: JsonElement): CancelJobReceiptDto? {
     return CancelJobReceiptDto(status, requested)
 }
 
+/** ジョブ詳細 GET（Board の JobDetail と同じ Worker ルート）から対象ジョブの現在状態だけを取り出す。 */
+internal fun parseJobStatus(raw: JsonElement, expectedJobId: String): String? {
+    val job = (raw as? JsonObject)?.get("job") as? JsonObject ?: return null
+    if (job["id"].wireId() != expectedJobId) return null
+    val status = job["status"].wireString() ?: return null
+    return status.takeIf { it in jobStatuses }
+}
+
+/**
+ * S4 の個別取消の結果。表示済みの状態を根拠にそのまま取消 POST を送ると、
+ * その間に承認待ち等へ遷移したジョブまで取り消してしまうため、送信直前に
+ * 詳細を取得して状態が変わっていないことを確認してから送る（BoardHolder と同じ）。
+ */
+internal sealed interface JobCancelOutcome {
+    /** 状態が変わっていないことを確認し、取消 POST が受理された。 */
+    data class Sent(val receipt: CancelJobReceiptDto) : JobCancelOutcome
+
+    /** 状態が変わっていたため送信しなかった。 */
+    data class StatusChanged(val freshStatus: String) : JobCancelOutcome
+
+    /** 送信直前の詳細取得に失敗したため送信しなかった（書き込みは開始していない）。 */
+    data class PreflightFailed(val error: ApiResult.Err) : JobCancelOutcome
+
+    /** 取消 POST 自体が失敗した（成否不明を含む）。 */
+    data class Failed(val error: ApiResult.Err) : JobCancelOutcome
+}
+
 /** セッション期限切れとして扱うのは 401 のみ。403 はアクセス拒否であり再ログインでは解決しない。 */
 internal fun isSessionExpiredError(result: ApiResult<*>): Boolean =
     result is ApiResult.Err && result.kind == HttpKind.AUTH_REQUIRED
@@ -576,6 +603,33 @@ internal class SettingsApi(private val client: ApiClient) {
             .decodeBody(::parseCancelJobReceipt)
     }
 
+    /** ジョブ詳細 GET で現在の状態を取得する（S4 の個別取消の送信直前確認用）。 */
+    suspend fun jobStatus(jobId: String): ApiResult<String> {
+        val segment = encodeSegment(jobId) ?: return ApiResult.Err(HttpKind.UNKNOWN, -1, null)
+        return client.getJson("/api/v1/jobs/$segment")
+            .decodeBody { raw -> parseJobStatus(raw, jobId) }
+    }
+
+    /**
+     * S4 の個別取消：送信直前に詳細を取得し、表示時点の状態から変わっていたら
+     * 送信しない。変わっていない場合だけ取消 POST を送る。
+     */
+    suspend fun cancelProtectionJob(job: ProtectionJobDto): JobCancelOutcome {
+        return when (val fresh = jobStatus(job.id)) {
+            is ApiResult.Err -> JobCancelOutcome.PreflightFailed(fresh)
+            is ApiResult.Ok -> {
+                if (fresh.value != job.status) {
+                    JobCancelOutcome.StatusChanged(fresh.value)
+                } else {
+                    when (val sent = cancelJob(job.id)) {
+                        is ApiResult.Ok -> JobCancelOutcome.Sent(sent.value)
+                        is ApiResult.Err -> JobCancelOutcome.Failed(sent)
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun protectionJobs(kind: String, id: String): ApiResult<ProtectionDto> {
         val kindSegment = encodeSegment(kind) ?: return ApiResult.Err(HttpKind.UNKNOWN, -1, null)
         val idSegment = encodeSegment(id) ?: return ApiResult.Err(HttpKind.UNKNOWN, -1, null)
@@ -684,6 +738,14 @@ internal fun isUncertainWriteError(err: ApiResult.Err): Boolean =
     err.kind == HttpKind.UNKNOWN ||
         err.kind == HttpKind.SERVER_ERROR ||
         err.kind == HttpKind.RATE_LIMITED
+
+/**
+ * 保留（再送禁止）に入るのは、書き込みを開始した後の結果不明だけ。
+ * 書き込み開始前の取得失敗は未送信なので保留に入れず、入力を保持したまま
+ * 再試行できる（そうしないと未送信の下書きまで失われる）。
+ */
+internal fun writeHoldApplies(result: ApiResult<*>, writeStarted: Boolean): Boolean =
+    writeStarted && result is ApiResult.Err && isUncertainWriteError(result)
 
 // Pre-save freshness check equivalent to Web members-screen.tsx: the member
 // must not have been touched (updated_at), re-pointed (provider_id), or

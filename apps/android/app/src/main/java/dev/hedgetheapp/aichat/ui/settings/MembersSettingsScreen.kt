@@ -84,6 +84,35 @@ internal data class MembersSettingsState(
     val writeUncertain: Boolean = false,
 )
 
+/**
+ * 取得の世代管理。ダイアログを閉じても Holder 側の取得は継続するため、
+ * 古い取得の成功が新しい確認操作の結果として採用されないよう、開始時点の
+ * 世代が現在の世代と一致する結果だけを反映する。
+ */
+internal class GenerationGate {
+    private var current = 0L
+
+    fun begin(): Long = ++current
+
+    fun invalidate() {
+        current++
+    }
+
+    fun isCurrent(token: Long): Boolean = token == current
+}
+
+/** メンバー保存の結果。書き込み開始前の取得失敗は、書き込み結果とは分けて扱う。 */
+internal sealed interface MemberSaveOutcome {
+    /** 書き込みを開始した（または新規作成を送信した）結果。 */
+    data class Completed(val result: ApiResult<MemberDto>) : MemberSaveOutcome
+
+    /**
+     * 保存直前の詳細取得に失敗し、書き込みは開始していない。
+     * 結果不明として扱わず、入力を保持したまま再試行できる。
+     */
+    data class PreflightFailed(val error: ApiResult.Err) : MemberSaveOutcome
+}
+
 internal class MembersSettingsHolder(
     private val api: SettingsApi,
     private val scope: CoroutineScope,
@@ -127,8 +156,8 @@ internal class MembersSettingsHolder(
         return state.value.expired
     }
 
-    private fun noteWriteResult(result: ApiResult<*>) {
-        if (result is ApiResult.Err && isUncertainWriteError(result)) {
+    private fun noteWriteResult(result: ApiResult<*>, writeStarted: Boolean = true) {
+        if (writeHoldApplies(result, writeStarted)) {
             change { it.copy(writeUncertain = true) }
         }
     }
@@ -174,30 +203,43 @@ internal class MembersSettingsHolder(
     fun saveMember(
         existing: MemberDto?,
         body: JsonObject,
-        onResult: (ApiResult<MemberDto>) -> Unit,
+        onResult: (MemberSaveOutcome) -> Unit,
     ) {
         if (state.value.saving || state.value.expired || state.value.writeUncertain) return
         change { it.copy(saving = true) }
         scope.launch {
-            val result = if (existing == null) {
-                call { api.createMember(body) }
-            } else {
-                // Re-read the member right before saving and refuse to write
-                // from a stale form (Web members-screen.tsx does the same).
-                when (val latest = call { api.member(existing.id) }) {
-                    is ApiResult.Err -> latest
-                    is ApiResult.Ok ->
-                        if (memberSaveBaselineChanged(existing, latest.value)) {
-                            ApiResult.Err(HttpKind.CONFLICT, 409, null)
-                        } else {
-                            call { api.updateMember(existing.id, body) }
-                        }
+            if (existing == null) {
+                val result = call { api.createMember(body) }
+                change { it.copy(saving = false) }
+                noteWriteResult(result)
+                auth(result)
+                onResult(MemberSaveOutcome.Completed(result))
+                return@launch
+            }
+            // Re-read the member right before saving and refuse to write
+            // from a stale form (Web members-screen.tsx does the same).
+            when (val latest = call { api.member(existing.id) }) {
+                is ApiResult.Err -> {
+                    // 書き込み開始前の取得失敗は結果不明ではない。保留にも入れず、
+                    // 入力を保持したまま再試行できる形で返す。
+                    change { it.copy(saving = false) }
+                    auth(latest)
+                    onResult(MemberSaveOutcome.PreflightFailed(latest))
+                }
+                is ApiResult.Ok -> {
+                    // 競合（版照合で弾いた場合）は書き込み未開始なので保留対象にしない。
+                    val writeStarted = !memberSaveBaselineChanged(existing, latest.value)
+                    val result = if (!writeStarted) {
+                        ApiResult.Err(HttpKind.CONFLICT, 409, null)
+                    } else {
+                        call { api.updateMember(existing.id, body) }
+                    }
+                    change { it.copy(saving = false) }
+                    noteWriteResult(result, writeStarted = writeStarted)
+                    auth(result)
+                    onResult(MemberSaveOutcome.Completed(result))
                 }
             }
-            change { it.copy(saving = false) }
-            noteWriteResult(result)
-            auth(result)
-            onResult(result)
         }
     }
 
@@ -226,6 +268,31 @@ internal class MembersSettingsHolder(
             val result = call { api.protectionJobs("members", memberId) }
             auth(result)
             onResult(result)
+        }
+    }
+
+    /**
+     * S4（メンバー非表示確認）の個別取消導線。接続側と同じく、送信直前に詳細を
+     * 取得して状態が変わっていたら送信しない（[SettingsApi.cancelProtectionJob]）。
+     */
+    fun cancelProtectionJob(
+        job: ProtectionJobDto,
+        onResult: (JobCancelOutcome) -> Unit,
+    ) {
+        if (state.value.expired) return
+        scope.launch {
+            val wrapped = call { ApiResult.Ok(api.cancelProtectionJob(job), 200) }
+            val outcome = when (wrapped) {
+                is ApiResult.Ok -> wrapped.value
+                is ApiResult.Err -> JobCancelOutcome.Failed(wrapped)
+            }
+            val error = when (outcome) {
+                is JobCancelOutcome.PreflightFailed -> outcome.error
+                is JobCancelOutcome.Failed -> outcome.error
+                else -> null
+            }
+            if (error != null) auth(error)
+            onResult(outcome)
         }
     }
 
@@ -618,6 +685,12 @@ private fun MemberEditor(
     // into the next PATCH. (key(formEpoch) at the call site re-snapshots on
     // an explicit reopen.)
     val member = remember { openedMember }
+    // 保存の差分・版照合の基準。保存時競合のあと、本人が最新状態を確認して
+    // 「最新を基準に編集を続ける」を選んだ時だけ最新へ差し替える（入力中の
+    // 下書きは差し替えない）。
+    var baseline by remember { mutableStateOf(openedMember) }
+    // 保存時競合で取得した最新のメンバー。下書きを保持したまま本人に確認させる。
+    var conflictLatest by remember { mutableStateOf<MemberDto?>(null) }
     // Archived members are read-only, matching Web (edit after restoring).
     val readOnly = member?.isArchived == true
 
@@ -646,23 +719,68 @@ private fun MemberEditor(
     var archiveProtection by remember { mutableStateOf<ProtectionDto?>(null) }
     var archiveProtectionError by remember { mutableStateOf<String?>(null) }
     var archiveProtectionLoading by remember { mutableStateOf(false) }
+    // 非表示確認の取得世代。閉じて開き直した時に、古い取得の成功が新しい確認の
+    // 結果として採用されて確定できてしまわないようにする。
+    val archiveProtectionGate = remember { GenerationGate() }
+    var archiveCancellingJobs by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var archiveJobErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
 
     fun loadArchiveProtection() {
         val target = member ?: return
+        val token = archiveProtectionGate.begin()
         archiveProtection = null
         archiveProtectionError = null
         archiveProtectionLoading = true
-        holder.loadMemberProtection(target.id) { result ->
+        holder.loadMemberProtection(target.id) cb@{ result ->
+            // 現在の確認操作に対する取得結果だけを反映する。
+            if (!archiveProtectionGate.isCurrent(token)) return@cb
             archiveProtectionLoading = false
             when (result) {
                 is ApiResult.Ok -> archiveProtection = result.value
-                is ApiResult.Err -> archiveProtectionError = settingsErrorMessage(result)
+                is ApiResult.Err -> {
+                    // 失敗時は成功結果を持たない（確定は archiveProtection の
+                    // 非 null が条件なので、古い成功が残ると確定できてしまう）。
+                    archiveProtection = null
+                    archiveProtectionError = settingsErrorMessage(result)
+                }
+            }
+        }
+    }
+
+    fun cancelArchiveProtectionJob(job: ProtectionJobDto) {
+        if (job.id in archiveCancellingJobs || saving) return
+        archiveCancellingJobs = archiveCancellingJobs + job.id
+        archiveJobErrors = archiveJobErrors - job.id
+        holder.cancelProtectionJob(job) { outcome ->
+            archiveCancellingJobs = archiveCancellingJobs - job.id
+            when (outcome) {
+                is JobCancelOutcome.Sent -> loadArchiveProtection()
+                is JobCancelOutcome.StatusChanged -> {
+                    archiveJobErrors = archiveJobErrors + (job.id to
+                        "ジョブの状態が変わりました。送信していません")
+                    loadArchiveProtection()
+                }
+                is JobCancelOutcome.PreflightFailed -> {
+                    archiveJobErrors = archiveJobErrors + (job.id to
+                        "ジョブの最新状態を確認できなかったため、送信していません")
+                }
+                is JobCancelOutcome.Failed -> {
+                    val message = if (outcome.error.kind == HttpKind.CONFLICT) {
+                        "ジョブの状態が変わりました。再取得して確認してください"
+                    } else {
+                        "取消・停止の成否を確認できませんでした。${settingsErrorMessage(outcome.error)}"
+                    }
+                    archiveJobErrors = archiveJobErrors + (job.id to message)
+                }
             }
         }
     }
 
     LaunchedEffect(confirmArchive, member?.id, member?.isArchived) {
-        if (confirmArchive && member != null && !member.isArchived) {
+        if (!confirmArchive) {
+            // 閉じた時点で進行中の取得を失効させる。
+            archiveProtectionGate.invalidate()
+        } else if (member != null && !member.isArchived) {
             loadArchiveProtection()
         }
     }
@@ -765,7 +883,7 @@ private fun MemberEditor(
             themeToSave = theme
         }
         val body = buildMemberBody(
-            member = member,
+            member = baseline,
             name = trimmedName,
             roleId = roleId,
             roleTitle = roleTitle,
@@ -782,26 +900,44 @@ private fun MemberEditor(
                 customPrompt
             },
         )
-        if (member != null && body.isEmpty()) {
+        if (baseline != null && body.isEmpty()) {
             onFormError(null)
             holder.refresh()
             onClose()
             return
         }
         onFormError(null)
-        holder.saveMember(member, body) { result ->
-            when (result) {
-                is ApiResult.Ok -> {
-                    holder.refresh()
-                    onClose()
+        conflictLatest = null
+        holder.saveMember(baseline, body) { outcome ->
+            when (outcome) {
+                is MemberSaveOutcome.PreflightFailed -> {
+                    // 書き込みは開始していない。入力は保持したまま再試行できる。
+                    onFormError(
+                        "保存前の最新状態を確認できなかったため、送信していません。" +
+                            "入力は保持されています。そのまま再度保存できます",
+                    )
                 }
-                is ApiResult.Err -> {
-                    onFormError(settingsErrorMessage(result))
-                    if (result.kind == HttpKind.CONFLICT) {
-                        if (member != null) {
-                            holder.refresh { onReopen() }
-                        } else {
-                            holder.refresh()
+                is MemberSaveOutcome.Completed -> when (val result = outcome.result) {
+                    is ApiResult.Ok -> {
+                        holder.refresh()
+                        onClose()
+                    }
+                    is ApiResult.Err -> {
+                        onFormError(settingsErrorMessage(result))
+                        if (result.kind == HttpKind.CONFLICT) {
+                            if (baseline != null) {
+                                // 競合時はフォームを作り直さない。通常のジョブ完了
+                                // （稼働秒数加算）でも updated_at は進むため、版照合は
+                                // 維持しつつ、下書きを保持して最新状態を本人に
+                                // 確認できるようにする。
+                                val targetId = baseline!!.id
+                                holder.refresh {
+                                    conflictLatest =
+                                        holder.flow.value.members.firstOrNull { it.id == targetId }
+                                }
+                            } else {
+                                holder.refresh()
+                            }
                         }
                     }
                 }
@@ -899,6 +1035,53 @@ private fun MemberEditor(
                                     holder.refresh()
                                     onClose()
                                 }
+                            },
+                        )
+                    }
+                }
+            }
+
+            conflictLatest?.let { latest ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = ChatColor.StateAwaitingBackground,
+                    border = BorderStroke(1.dp, ChatColor.StateAwaitingBorder),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "別の操作で状態が変更されたため、保存できませんでした。" +
+                                "入力中の内容（下書き）はこの画面に保持しています。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatColor.StateAwaitingForeground,
+                        )
+                        Text(
+                            text = "最新の状態：${latest.name} ・ ${latest.providerDisplayName} ・ " +
+                                "更新 ${memberJobTime(latest.updatedAt)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatColor.StateAwaitingForeground,
+                        )
+                        Text(
+                            text = "下書きと最新の状態を見比べてから、どちらで進めるか選んでください。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatColor.StateAwaitingForeground,
+                        )
+                        SecondaryPillButton(
+                            label = "最新を基準に編集を続ける（下書きは保持）",
+                            onClick = {
+                                baseline = latest
+                                conflictLatest = null
+                                onFormError(null)
+                            },
+                        )
+                        SecondaryPillButton(
+                            label = "下書きを破棄して最新で開き直す",
+                            onClick = {
+                                conflictLatest = null
+                                holder.refresh { onReopen() }
                             },
                         )
                     }
@@ -1419,7 +1602,18 @@ private fun MemberEditor(
                         )
                         SecondaryPillButton(
                             label = "最新の一覧を確認",
-                            onClick = { holder.refresh() },
+                            onClick = {
+                                // 取得結果は役割の選択肢（最新の一覧）で本人が確認する。
+                                // ダイアログと入力は破棄し、以前のフォームからそのまま
+                                // 再送できないようにする（Web roles-screen の分離と同じ）。
+                                holder.refresh {
+                                    showRoleDialog = false
+                                    roleDialogName = ""
+                                    roleDialogDescription = ""
+                                    roleDialogPrompt = ""
+                                    roleDialogError = null
+                                }
+                            },
                             enabled = !roleDialogBusy,
                         )
                     }
@@ -1534,7 +1728,13 @@ private fun MemberEditor(
                                     )
                                 } else {
                                     protection.jobs.forEach { job ->
-                                        MemberProtectionJobRow(job)
+                                        MemberProtectionJobRow(
+                                            job = job,
+                                            cancelling = job.id in archiveCancellingJobs,
+                                            error = archiveJobErrors[job.id],
+                                            actionsEnabled = !saving,
+                                            onCancel = { cancelArchiveProtectionJob(job) },
+                                        )
                                     }
                                 }
                             }
@@ -1546,7 +1746,9 @@ private fun MemberEditor(
                 TextButton(
                     // Archiving stays blocked until the protection jobs have
                     // actually been fetched; a failed fetch never confirms.
-                    enabled = !saving && (restoring || archiveProtection != null),
+                    // 個別取消の処理中も確定しない（結果が見えなくなるため）。
+                    enabled = !saving && archiveCancellingJobs.isEmpty() &&
+                        (restoring || archiveProtection != null),
                     onClick = {
                         confirmArchive = false
                         holder.setArchived(member, archived = !restoring) { result ->
@@ -1585,7 +1787,13 @@ private fun MemberEditor(
 }
 
 @Composable
-private fun MemberProtectionJobRow(job: ProtectionJobDto) {
+private fun MemberProtectionJobRow(
+    job: ProtectionJobDto,
+    cancelling: Boolean,
+    error: String?,
+    actionsEnabled: Boolean,
+    onCancel: () -> Unit,
+) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = ChatShape.NestedCard,
@@ -1613,6 +1821,28 @@ private fun MemberProtectionJobRow(job: ProtectionJobDto) {
                 style = MaterialTheme.typography.bodySmall,
                 color = ChatColor.MutedForeground,
             )
+            // 共通 S4 の個別取消導線（接続側の ProtectionJobRow と同じ）。
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            ) {
+                TextButton(onClick = onCancel, enabled = actionsEnabled && !cancelling) {
+                    Text(
+                        when {
+                            cancelling -> "送信中…"
+                            job.status == "queued" -> "取消"
+                            else -> "停止"
+                        },
+                    )
+                }
+            }
+            error?.let { message ->
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatColor.StateFailedForeground,
+                )
+            }
         }
     }
 }
